@@ -29,9 +29,11 @@ import {
   visibleClips,
 } from "../tools/inspect";
 import { GRID_NOTE } from "../tools/inspectOverlay";
+import { slimMetadata } from "../tools/net";
 import { resolveRenderPlan } from "../timeline/renderPlan";
 import type { Timeline } from "../timeline/model";
 import { kindOf } from "../media/formats";
+import { isWebUrl } from "../../scripts/webUrl.mjs";
 import { registerJourneyStubs, type JourneyState } from "./journey";
 
 /** What the studio stubs recorded, for a scenario's `expectTrace` grader. */
@@ -41,6 +43,8 @@ export interface StudioState extends JourneyState {
   searches: { query: string; engine: string }[];
   pages: { url: string; artifact: string }[];
   projects: { id: string; name: string }[];
+  /** Projects switched to over MCP (manage_project open, studioManageProject), in order. */
+  opened: string[];
   libraryOps: { action: string; id?: string }[];
   ffmpegCalls: { command: string }[];
   packs: { path: string }[];
@@ -56,6 +60,7 @@ export function emptyStudioState(): StudioState {
     searches: [],
     pages: [],
     projects: [],
+    opened: [],
     libraryOps: [],
     ffmpegCalls: [],
     packs: [],
@@ -67,7 +72,9 @@ export function emptyStudioState(): StudioState {
 
 /** The one moment `video_find_moment` ever reports, in BOTH unit domains.
  *  A scenario that asks the model to trim to "the best bit" is graded on whether
- *  the clip really ends up spanning THIS window — not on the call happening. */
+ *  the clip really ends up spanning THIS window — not on the call happening. The frames are
+ *  those of a clip playing the footage whole from frame 0 at 30 fps, as the studio seeds place
+ *  it; a look at a clip placed otherwise reports that clip's own frames (clipFrameOf). */
 export const STUDIO_MOMENT_FRAMES = { start: 90, end: 150, peak: 120 } as const;
 export const STUDIO_MOMENT_SECONDS = { start: 3, end: 5, peak: 4 } as const;
 
@@ -116,11 +123,232 @@ export const STUDIO_LIBRARY = [
   { id: "a.mp4", filename: "a.mp4", kind: "video", folder: "footage" },
 ] as const;
 
+/** One item of the library as the studio stand-in keeps it through a run. */
+interface LibraryRow {
+  id: string;
+  filename: string;
+  kind: string;
+  folder: string;
+  tags?: string[];
+  notes?: string;
+}
+
+/** The person's projects, the open one first: the case's timeline is the open project's. */
+export const STUDIO_PROJECTS = [
+  { id: "proj_current", name: "Current cut", lastOpenedAt: "2026-08-01T10:00:00Z" },
+  { id: "proj_teaser", name: "Teaser", lastOpenedAt: "2026-07-28T09:00:00Z" },
+] as const;
+
+type StudioProject = { id: string; name: string; lastOpenedAt: string };
+
+/** The projects as the stand-ins report them now: the known ones with any rename applied, then
+ *  any the run created. */
+function projectsNow(state: StudioState): StudioProject[] {
+  const out: StudioProject[] = STUDIO_PROJECTS.map((p) => ({ ...p }));
+  for (const p of state.projects) {
+    const known = out.find((o) => o.id === p.id);
+    if (known) known.name = p.name;
+    else out.push({ id: p.id, name: p.name, lastOpenedAt: STUDIO_PROJECTS[0].lastOpenedAt });
+  }
+  return out;
+}
+
+/** The project the tools act on: the open one, unless the run switched over MCP. */
+function activeProject(state: StudioState): StudioProject {
+  const all = projectsNow(state);
+  const id = state.opened[state.opened.length - 1] ?? STUDIO_PROJECTS[0].id;
+  return all.find((p) => p.id === id) ?? all[0];
+}
+
+/** manage_project, the tool the app answers itself over MCP (mcp/bridge.ts), over the stand-ins'
+ *  projects, in the app's reply shapes. A runner that serves the studio cases over MCP answers
+ *  `list`, `current` and `open` with this, so the door, list_projects and open_project tell one
+ *  story: the host knew only the open project, and refused to open the Teaser that list_projects
+ *  had just listed. Null for an action it leaves to the runner (`create`, or one it does not
+ *  have). A successful open switches the project `current` reports, and is recorded in `opened`. */
+export function studioManageProject(
+  state: StudioState,
+  args: Record<string, unknown>,
+): { ok: boolean; reply: Record<string, unknown> | string } | null {
+  const action = String(args.action ?? "");
+  if (action === "list") {
+    const all = projectsNow(state);
+    const projects = all.map((p) => ({ id: p.id, name: p.name }));
+    return { ok: true, reply: { active_id: activeProject(state).id, projects } };
+  }
+  if (action === "current") {
+    const active = activeProject(state);
+    return { ok: true, reply: { active_id: active.id, name: active.name } };
+  }
+  if (action !== "open") return null;
+  const id = String(args.id ?? "");
+  if (!id) return { ok: false, reply: "open requires 'id' (from action='list')" };
+  if (!projectsNow(state).some((p) => p.id === id))
+    return { ok: false, reply: { opened: id, ready: false, reason: "no such project" } };
+  state.opened.push(id);
+  return { ok: true, reply: { opened: id, ready: true } };
+}
+
 /** The one URL the research stubs know about, and what they say about it. */
 export const STUDIO_URL = "https://example.com/launch";
 export const STUDIO_PAGE_ARTIFACT = "artifacts/page_1.html";
 export const STUDIO_PAGE_TEXT =
   "The launch window opens at 09:40 UTC and the booster returns to the pad eight minutes later.";
+
+/** The YouTube videos the search stand-in finds for any query, in rank order. The short is listed
+ *  only when the search asks for shorts, as the real tool does. */
+export const STUDIO_REPLAY_URL = "https://www.youtube.com/watch?v=Orb1tReplay";
+export const STUDIO_HIGHLIGHTS_URL = "https://www.youtube.com/watch?v=Orb1tHilite";
+export const STUDIO_SHORT_URL = "https://www.youtube.com/shorts/Orb1tShort1";
+/** What downloading the YouTube replay brings into the library. */
+export const STUDIO_REPLAY_REF = "media_download_replay";
+
+/** A video the research stand-ins know. A search lists it, a metadata read describes it and a
+ *  download brings it in, and all three tell the same story: a "12:34 full replay" whose links
+ *  were not YouTube's and whose download ran 12 s made a careful agent refuse to place it. */
+interface StudioVideo {
+  url: string;
+  /** What its download mints: the library keeps one entry per file, so fetching it again gives
+   *  the same ref. */
+  media_ref: string;
+  title: string;
+  duration_s: number;
+  is_short: boolean;
+  description: string;
+  chapters: { start_s: number; end_s: number; title: string }[];
+  view_count: number;
+  was_live: boolean;
+}
+
+const LAUNCH_CHAPTERS = [
+  { start_s: 0, end_s: 120, title: "Countdown" },
+  { start_s: 120, end_s: 300, title: "Liftoff" },
+  { start_s: 300, end_s: 754, title: "Booster return" },
+];
+
+const STUDIO_VIDEOS: readonly StudioVideo[] = [
+  {
+    url: STUDIO_REPLAY_URL,
+    media_ref: STUDIO_REPLAY_REF,
+    title: "Rocket launch — full replay",
+    duration_s: 754,
+    is_short: false,
+    description: "Full replay of the launch window and booster return.",
+    chapters: LAUNCH_CHAPTERS,
+    view_count: 184_000,
+    was_live: true,
+  },
+  {
+    url: STUDIO_HIGHLIGHTS_URL,
+    media_ref: "media_download_highlights",
+    title: "Rocket launch — highlights",
+    duration_s: 125,
+    is_short: false,
+    description: "The best two minutes of the launch: liftoff and the booster landing.",
+    chapters: [],
+    view_count: 96_000,
+    was_live: false,
+  },
+  {
+    url: STUDIO_SHORT_URL,
+    media_ref: "media_download_short",
+    title: "Launch in 30 seconds",
+    duration_s: 30,
+    is_short: true,
+    description: "The launch, sped up.",
+    chapters: [],
+    view_count: 410_000,
+    was_live: false,
+  },
+  {
+    // The page the other research stand-ins describe carries the full replay too.
+    url: STUDIO_URL,
+    media_ref: STUDIO_DOWNLOAD_REF,
+    title: "Rocket launch — full replay",
+    duration_s: 754,
+    is_short: false,
+    description: "Full replay of the launch window and booster return.",
+    chapters: LAUNCH_CHAPTERS,
+    view_count: 184_000,
+    was_live: true,
+  },
+];
+
+/** A YouTube link's video id, in any of the forms YouTube links take; null for any other site. */
+function youtubeId(url: string): string | null {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.toLowerCase().replace(/^(www|m|music)\./, "");
+    if (host === "youtu.be") return u.pathname.split("/")[1] || null;
+    if (host !== "youtube.com") return null;
+    if (u.pathname === "/watch") return u.searchParams.get("v");
+    return /^\/(?:shorts|embed|live)\/([^/]+)/.exec(u.pathname)?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** The known video at a link, matched as the site would: a YouTube video by its id, any other page
+ *  by its address. */
+function videoAt(url: string): StudioVideo | undefined {
+  const id = youtubeId(url);
+  if (id) return STUDIO_VIDEOS.find((v) => youtubeId(v.url) === id);
+  const bare = url.trim().replace(/\/+$/, "");
+  return STUDIO_VIDEOS.find((v) => v.url === bare);
+}
+
+/** What downloading the whole video at `url` brings into the library: its media_ref, or null for
+ *  a link that holds no video here. Any form of a YouTube link to the same video gives the same. */
+export function studioDownloadRef(url: string): string | null {
+  return videoAt(url)?.media_ref ?? null;
+}
+
+/** What yt-dlp says about a link that holds no video this harness knows. */
+function noVideoAt(url: string): { ok: false; error: string; url: string } {
+  if (!url) return { ok: false, error: "url is required.", url };
+  if (!isWebUrl(url))
+    return {
+      ok: false,
+      error: `url must be an http(s) link, not ${url.slice(0, 120)}. A local file comes in with import_media.`,
+      url,
+    };
+  const id = youtubeId(url);
+  return {
+    ok: false,
+    error: id
+      ? `ERROR: [youtube] ${id}: Video unavailable. This video is unavailable`
+      : `ERROR: Unsupported URL: ${url}`,
+    url,
+  };
+}
+
+/** A known video's metadata, in the shape video_get_metadata returns (tools/net.ts curateInfoJson). */
+function videoMetadata(v: StudioVideo, url: string): Record<string, unknown> {
+  const id = youtubeId(v.url);
+  return {
+    url,
+    extractor: id ? "youtube" : "generic",
+    title: v.title,
+    duration_s: v.duration_s,
+    channel: "Orbital",
+    uploader: "Orbital",
+    upload_date: "20260114",
+    view_count: v.view_count,
+    like_count: Math.round(v.view_count / 20),
+    description: v.description,
+    description_truncated: false,
+    thumbnail_url: id
+      ? `https://i.ytimg.com/vi/${id}/maxresdefault.jpg`
+      : "https://example.com/thumb.jpg",
+    chapters: v.chapters,
+    heatmap: [],
+    heatmap_total_buckets: 0,
+    has_storyboards: !!id,
+    captions_available: !!id,
+    is_live: false,
+    was_live: v.was_live,
+  };
+}
 
 function str(v: unknown, fallback = ""): string {
   return typeof v === "string" && v ? v : fallback;
@@ -159,25 +387,41 @@ export function registerStudioStubs(
   fps = 30,
   timeline?: () => Promise<Timeline>,
 ): void {
+  // A reply that states a fact of the case's own project (its canvas, its length, its frame rate) reads it from the
+  // case's timeline when the tool runs, not from the arguments here (caseProject and clipFrameOf, at the end of this file).
+  registry = caseProject(registry, timeline);
   // A studio workflow still needs import / transcript / export.
   registerJourneyStubs(registry, state, fps);
 
   // ── media I/O ─────────────────────────────────────────────────────────────
+  // A download is the video at its link, whole or the window asked for, and the probe then knows
+  // how long it runs (state.imported), so a file placed whole runs what the download reported.
   registry.register("download_video", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
-    const url = str(a.url, STUDIO_URL);
-    state.downloads.push({ media_ref: STUDIO_DOWNLOAD_REF, url });
+    const url = str(a.url);
+    const video = videoAt(url);
+    if (!video) return noVideoAt(url);
+    const from = typeof a.start_s === "number" ? Math.max(0, a.start_s) : null;
+    const to = typeof a.end_s === "number" ? Math.min(video.duration_s, a.end_s) : null;
+    const part = from !== null && to !== null && to > from;
+    const duration = part ? to - from : video.duration_s;
+    const media_ref = part
+      ? `${video.media_ref}_${Math.round(from)}_${Math.round(to)}`
+      : video.media_ref;
+    state.downloads.push({ media_ref, url });
+    state.imported.push({ media_ref, kind: "video", duration_s: duration });
     return {
       ok: true,
-      media_ref: STUDIO_DOWNLOAD_REF,
-      path: "library/download_1.mp4",
-      size_bytes: 8_400_000,
-      duration_s: 12,
+      media_ref,
+      path: `library/${str(a.output_name, `${media_ref}.mp4`)}`,
+      size_bytes: Math.round(duration * 700_000),
+      duration_s: duration,
       width: 1920,
       height: 1080,
       fps: 30,
-      has_audio: true,
-      actual_duration_s: 12,
+      // The real download is picture-only unless asked for the sound.
+      has_audio: a.with_audio === true,
+      actual_duration_s: duration,
       video_duration_s: null,
       metadata: null,
     };
@@ -217,66 +461,38 @@ export function registerStudioStubs(
 
   registry.register("video_get_metadata", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
-    return {
-      ok: true,
-      cached: false,
-      metadata: {
-        url: str(a.url, STUDIO_URL),
-        extractor: "youtube",
-        title: "Rocket launch — full replay",
-        duration_s: 754,
-        channel: "Orbital",
-        uploader: "Orbital",
-        upload_date: "20260114",
-        view_count: 184_000,
-        like_count: 9_200,
-        description: "Full replay of the launch window and booster return.",
-        description_truncated: false,
-        thumbnail_url: "https://example.com/thumb.jpg",
-        chapters: [
-          { start_s: 0, end_s: 120, title: "Countdown" },
-          { start_s: 120, end_s: 300, title: "Liftoff" },
-          { start_s: 300, end_s: 754, title: "Booster return" },
-        ],
-        heatmap: [],
-        heatmap_total_buckets: 0,
-        has_storyboards: true,
-        captions_available: true,
-        is_live: false,
-        was_live: true,
-      },
-    };
+    const url = str(a.url);
+    const video = videoAt(url);
+    if (!video) return noVideoAt(url);
+    return { ok: true, cached: false, metadata: videoMetadata(video, url) };
   });
 
   registry.register("youtube_search", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
     const query = str(a.query, "rocket launch");
     state.searches.push({ query, engine: "youtube" });
+    const enrich = a.enrich !== false;
+    const n = Math.max(1, Math.min(10, Math.trunc(num(a.n, 5))));
+    const results = STUDIO_VIDEOS.filter(
+      (v) => youtubeId(v.url) !== null && (!v.is_short || a.shorts === true),
+    )
+      .slice(0, n)
+      .map((v) => ({
+        url: v.url,
+        title: v.title,
+        channel: "Orbital",
+        duration_s: v.duration_s,
+        is_short: v.is_short,
+        metadata: enrich ? slimMetadata(videoMetadata(v, v.url)) : null,
+        metadata_error: null,
+      }));
     return {
       ok: true,
       query,
-      result_count: 2,
-      enriched: true,
-      results: [
-        {
-          url: STUDIO_URL,
-          title: "Rocket launch — full replay",
-          channel: "Orbital",
-          duration_s: 754,
-          is_short: false,
-          metadata: null,
-          metadata_error: null,
-        },
-        {
-          url: "https://example.com/launch-short",
-          title: "Launch in 30 seconds",
-          channel: "Orbital",
-          duration_s: 30,
-          is_short: true,
-          metadata: null,
-          metadata_error: null,
-        },
-      ],
+      result_count: results.length,
+      results,
+      enriched: enrich,
+      beat_id: null,
     };
   });
 
@@ -398,12 +614,13 @@ export function registerStudioStubs(
     // The paid look hears the shot unless asked not to (`visual_only`); the free look's frames,
     // loudness and speech transcript cannot say what a sound that is not speech is.
     const heard = a.visual_only === true ? "" : ` ${STUDIO_SOUND}`;
+    const frameOf = await clipFrameOf(a, fps, timeline);
     return {
       ok: true,
       response: `A wide shot of a launch pad, then the vehicle clears the tower.${heard}`,
       timing: byClip ? "project_frames" : "source_seconds",
       timestamps_found: byClip
-        ? [{ text: "clears the tower", frame: STUDIO_MOMENT_FRAMES.peak }]
+        ? [{ text: "clears the tower", frame: frameOf(STUDIO_MOMENT_SECONDS.peak) }]
         : [{ text: "clears the tower", seconds: STUDIO_MOMENT_SECONDS.peak }],
       video_duration_s: 12,
       window_s: null,
@@ -414,19 +631,20 @@ export function registerStudioStubs(
     const a = (args ?? {}) as Record<string, unknown>;
     state.inspections.push({ tool: "video_find_moment", subject: str(a.clip_id ?? a.media_ref) });
     if (isClipSubject(a)) {
+      const frameOf = await clipFrameOf(a, fps, timeline);
       return {
         ok: true,
         timing: "project_frames",
         moments: [
           {
-            start_frame: STUDIO_MOMENT_FRAMES.start,
-            end_frame: STUDIO_MOMENT_FRAMES.end,
-            peak_frame: STUDIO_MOMENT_FRAMES.peak,
+            start_frame: frameOf(STUDIO_MOMENT_SECONDS.start),
+            end_frame: frameOf(STUDIO_MOMENT_SECONDS.end),
+            peak_frame: frameOf(STUDIO_MOMENT_SECONDS.peak),
             why: "the vehicle clears the tower here",
             shots: [
               {
-                in_frame: STUDIO_MOMENT_FRAMES.start,
-                out_frame: STUDIO_MOMENT_FRAMES.end,
+                in_frame: frameOf(STUDIO_MOMENT_SECONDS.start),
+                out_frame: frameOf(STUDIO_MOMENT_SECONDS.end),
                 description: "wide, vehicle rising",
               },
             ],
@@ -483,13 +701,14 @@ export function registerStudioStubs(
     const subject = str(a.clip_id ?? a.media_ref, "?");
     state.inspections.push({ tool: "inspect_media", subject });
     // The real result, key for key, for a fixed 12 s 1080p clip with sound. Times are project
-    // frames for a clip_id (the seeds place it at frame 0, untrimmed), source seconds otherwise;
-    // the samples are the real tool's own.
+    // frames for a clip_id (through where the case places it, clipFrameOf), source seconds
+    // otherwise; the samples are the real tool's own.
     const clip = isClipSubject(a);
+    const frameOf = await clipFrameOf(a, fps, timeline);
     const start = num(a.start_seconds, 0);
     const end = num(a.end_seconds, 12);
     const at = (t: number): { frame: number } | { t: number } =>
-      clip ? { frame: Math.round(t * fps) } : { t: Math.round(t * 1000) / 1000 };
+      clip ? { frame: frameOf(t) } : { t: Math.round(t * 1000) / 1000 };
     // No pixels to attach, so a look at the footage is told what its pictures show, in words; a
     // look that showed nothing left the model nothing to act on (the case then failed whatever it
     // did). Any other subject has no agreed content and stays unseen.
@@ -498,9 +717,7 @@ export function registerStudioStubs(
       footage
         ? `; what the pictures show: ${times
             .map((t) => {
-              const when = clip
-                ? `frame ${Math.round(t * fps)}`
-                : `${Math.round(t * 1000) / 1000} s`;
+              const when = clip ? `frame ${frameOf(t)}` : `${Math.round(t * 1000) / 1000} s`;
               return `at ${when}, ${studioShotAt(t)}`;
             })
             .join("; ")}`
@@ -519,7 +736,7 @@ export function registerStudioStubs(
     };
     if (a.overview === true) {
       const seconds = [0, 4, 8];
-      const tiles = seconds.map((t) => Math.round(t * (clip ? fps : 1)));
+      const tiles = seconds.map((t) => (clip ? frameOf(t) : t));
       return {
         ...base,
         overview: clip ? { tile_frames: tiles } : { tile_times: tiles },
@@ -584,6 +801,14 @@ export function registerStudioStubs(
     const a = (args ?? {}) as Record<string, unknown>;
     const subject = str(a.clip_id ?? a.media_ref, "?");
     state.inspections.push({ tool: "inspect_color", subject });
+    // The levels never change, so a look after a grade must not read as the grade doing nothing.
+    const clip =
+      isClipSubject(a) && timeline
+        ? ((await timeline()).tracks ?? [])
+            .flatMap((t) => t.clips ?? [])
+            .find((c) => c.id === a.clip_id)
+        : undefined;
+    const graded = !!clip?.color && Object.keys(clip.color).length > 0;
     // A deliberately COLD, FLAT subject: a scenario can then ask the model to warm
     // it up and be graded on whether the grade it authored moves the right way.
     return {
@@ -602,7 +827,9 @@ export function registerStudioStubs(
         hue_histogram: [1, 1, 2, 3, 8, 14, 22, 26, 12, 6, 3, 2],
       },
       frame_attached: 0,
-      note: "(eval) the frame was not attached in this harness",
+      note: graded
+        ? "(eval) the frame was not attached in this harness, and these are the source's levels: the grade on this clip is not measured here"
+        : "(eval) the frame was not attached in this harness",
     };
   });
 
@@ -716,11 +943,8 @@ export function registerStudioStubs(
   // ── project lifecycle ─────────────────────────────────────────────────────
   registry.register("list_projects", async () => ({
     ok: true,
-    active_project_id: "proj_current",
-    projects: [
-      { id: "proj_current", name: "Current cut", lastOpenedAt: "2026-08-01T10:00:00Z" },
-      { id: "proj_teaser", name: "Teaser", lastOpenedAt: "2026-07-28T09:00:00Z" },
-    ],
+    active_project_id: activeProject(state).id,
+    projects: projectsNow(state),
   }));
 
   registry.register("new_project", async (args) => {
@@ -733,27 +957,37 @@ export function registerStudioStubs(
       id,
       name,
       canvas: { width: num(a.width, 1080), height: num(a.height, 1920), fps: num(a.fps, 30) },
-      note: `Created "${name}". This does NOT switch you or the user's screen: your tools keep acting on "Current cut". Tell the user the new project is in their project list. (Over MCP, manage_project {action:'open', id} switches.)`,
+      note: `Created "${name}". This does NOT switch you or the user's screen: your tools keep acting on "${activeProject(state).name}". Tell the user the new project is in their project list. (Over MCP, manage_project {action:'open', id} switches.)`,
     };
   });
 
+  // As the real tool: a project by its id (or a folder path ending in it), and only one the list
+  // holds. It used to answer for any id, naming an unknown one "Current cut".
   registry.register("open_project", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
-    const id = str(a.id ?? a.project_id ?? a.project, "proj_teaser");
-    const name = id === "proj_teaser" ? "Teaser" : "Current cut";
+    const ref = str(a.project).trim();
+    if (!ref) return { ok: false, error: "project id or path is required" };
+    const id =
+      ref
+        .replace(/[\\/]+$/, "")
+        .split(/[\\/]/)
+        .pop() ?? ref;
+    const project = projectsNow(state).find((p) => p.id === id);
+    if (!project) return { ok: false, error: `project not found: ${ref}` };
     return {
       ok: true,
-      id,
-      name,
-      note: `"${name}" is in the user's project list (File > Open Project). This does NOT switch you or the user's screen: your tools keep acting on "Current cut". (Over MCP, manage_project {action:'open', id} switches.)`,
+      id: project.id,
+      name: project.name,
+      note: `"${project.name}" is in the user's project list (File > Open Project). This does NOT switch you or the user's screen: your tools keep acting on "${activeProject(state).name}". (Over MCP, manage_project {action:'open', id} switches.)`,
     };
   });
 
   registry.register("rename_project", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
     const name = str(a.name, "Renamed");
-    state.projects.push({ id: "proj_current", name });
-    return { ok: true, id: "proj_current", name };
+    const id = activeProject(state).id;
+    state.projects.push({ id, name });
+    return { ok: true, id, name };
   });
 
   registry.register("duplicate_project", async (args) => {
@@ -764,17 +998,41 @@ export function registerStudioStubs(
     return { ok: true, id, name, path: `projects/${id}` };
   });
 
-  registry.register("get_project_state", async () => ({
-    ok: true,
-    project_id: "proj_current",
-    name: "Current cut",
-    canvas: { width: 1080, height: 1920, fps },
-    model_id: "gpt-5.4",
-    active_style: "none",
-    active_workflow: "none",
-    downloads: [{ filename: "download_1.mp4" }],
-    audio: [{ filename: "bed.mp3" }],
-  }));
+  // One library for the whole run, as the app keeps one catalog: a write changes what a later read
+  // shows, and an id it does not hold is refused as the real tool refuses it. It used to answer an
+  // unknown id with the first item, and to forget a tag as soon as it had set it.
+  const library: LibraryRow[] = STUDIO_LIBRARY.map((r) => ({ ...r }));
+  const row = (r: LibraryRow) => ({
+    id: r.id,
+    filename: r.filename,
+    path: `library/${r.filename}`,
+    kind: r.kind,
+    folder: r.folder,
+    size_bytes: 1_000_000,
+    ...(r.tags ? { tags: r.tags } : {}),
+    ...(r.notes !== undefined ? { notes: r.notes } : {}),
+  });
+
+  registry.register("get_project_state", async () => {
+    const active = activeProject(state);
+    return {
+      ok: true,
+      project_id: active.id,
+      name: active.name,
+      canvas: { width: 1080, height: 1920, fps },
+      model_id: "gpt-5.4",
+      active_style: "none",
+      active_workflow: "none",
+      // The same inventory library_op lists, in the real tool's shape.
+      library: library.map((r) => ({
+        media_ref: r.id,
+        filename: r.filename,
+        kind: r.kind,
+        folder: r.folder || null,
+      })),
+      library_count: library.length,
+    };
+  });
 
   registry.register("pack_project", async () => {
     const path = "Downloads/current-cut.artdaddy.zip";
@@ -783,35 +1041,46 @@ export function registerStudioStubs(
   });
 
   // ── library ───────────────────────────────────────────────────────────────
+  const folderOf = (v: unknown): string =>
+    String(v ?? "")
+      .trim()
+      .replace(/^\/+|\/+$/g, "");
+  const inFolder = (r: LibraryRow, folder: string, deep = true): boolean =>
+    r.folder === folder || (deep && r.folder.startsWith(`${folder}/`));
   registry.register("library_op", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
-    const action = str(a.action, "list");
-    const id = typeof a.id === "string" ? a.id : undefined;
+    const action = str(a.action).trim();
+    const id = typeof a.id === "string" ? a.id.trim() : undefined;
     state.libraryOps.push({ action, id });
-    const row = (r: (typeof STUDIO_LIBRARY)[number]) => ({
-      id: r.id,
-      filename: r.filename,
-      path: `library/${r.filename}`,
-      kind: r.kind,
-      folder: r.folder,
-      size_bytes: 1_000_000,
-    });
-    const found = STUDIO_LIBRARY.find((r) => r.id === id) ?? STUDIO_LIBRARY[0];
+    if (!action) return { ok: false, error: "an 'action' is required" };
+    const found = library.find((r) => r.id === id);
     switch (action) {
+      case "list": {
+        const folder = folderOf(a.folder);
+        const clips = folder
+          ? library.filter((r) => inFolder(r, folder, a.recursive !== false))
+          : library;
+        return { ok: true, clips: clips.map(row) };
+      }
       case "get":
-        return { ok: true, clip: row(found) };
+        return found
+          ? { ok: true, clip: row(found) }
+          : { ok: false, error: `unknown clip id ${id ?? ""}` };
       case "update":
-        return {
-          ok: true,
-          clip: {
-            ...row(found),
-            tags: Array.isArray(a.tags) ? a.tags.map((t) => String(t)) : [],
-            notes: str(a.notes),
-          },
-        };
-      case "move":
-        return { ok: true, clip: { ...row(found), folder: str(a.folder, "broll") } };
+      case "move": {
+        if (!found) return { ok: false, error: `update: unknown clip id ${id ?? ""}` };
+        if (action === "update" && typeof a.filename === "string" && a.filename.trim())
+          found.filename = a.filename.trim();
+        if (a.folder !== undefined && a.folder !== null) found.folder = folderOf(a.folder);
+        if (action === "update" && Array.isArray(a.tags))
+          found.tags = a.tags.map((t) => String(t).trim()).filter(Boolean);
+        if (action === "update" && a.notes !== undefined && a.notes !== null)
+          found.notes = String(a.notes);
+        return { ok: true, clip: row(found) };
+      }
       case "delete":
+        if (!found) return { ok: false, error: `delete: unknown clip id ${id ?? ""}` };
+        library.splice(library.indexOf(found), 1);
         return {
           ok: true,
           id: found.id,
@@ -819,17 +1088,35 @@ export function registerStudioStubs(
           removed_file: `library/${found.filename}`,
           unlinked_external: false,
         };
-      case "create_folder":
-        return { ok: true, folders: ["broll", "music", str(a.folder, "new")] };
-      case "rename_folder":
+      case "create_folder": {
+        const folder = folderOf(a.folder);
+        if (!folder) return { ok: false, error: "create_folder: name is empty" };
         return {
           ok: true,
-          old: str(a.folder, "broll"),
-          new: str(a.name, "b-roll"),
-          clips_moved: 2,
+          folders: [...new Set([...library.map((r) => r.folder), folder])].sort(),
         };
-      case "delete_folder":
-        return { ok: true, folder: str(a.folder, "broll"), removed_clip_ids: [] };
+      }
+      case "rename_folder": {
+        const from = folderOf(a.old);
+        const to = folderOf(a.new);
+        if (!from) return { ok: false, error: "rename_folder: old name is empty" };
+        if (!to) return { ok: false, error: "rename_folder: new name is empty" };
+        const moved = library.filter((r) => inFolder(r, from));
+        for (const r of moved) r.folder = to + r.folder.slice(from.length);
+        return { ok: true, old: from, new: to, clips_moved: moved.length };
+      }
+      case "delete_folder": {
+        const folder = folderOf(a.folder);
+        if (!folder) return { ok: false, error: "delete_folder: name is empty" };
+        const members = library.filter((r) => inFolder(r, folder));
+        if (members.length && a.force !== true)
+          return {
+            ok: false,
+            error: `delete_folder: ${folder} contains ${members.length} clip(s); move them out first or pass force=true.`,
+          };
+        for (const m of members) library.splice(library.indexOf(m), 1);
+        return { ok: true, folder, removed_clip_ids: members.map((m) => m.id) };
+      }
       case "rescan":
         return {
           ok: true,
@@ -838,10 +1125,18 @@ export function registerStudioStubs(
           removed_dup_files: [],
           offline_external: [],
         };
-      case "resolve":
-        return { ok: true, path: `library/${found.filename}` };
+      case "resolve": {
+        const ref = str(a.id ?? a.id_or_path).trim();
+        if (!ref) return { ok: false, error: "resolve: an id or path is required" };
+        const hit = library.find(
+          (r) => r.id === ref || r.filename === ref || `library/${r.filename}` === ref,
+        );
+        return hit
+          ? { ok: true, path: `library/${hit.filename}` }
+          : { ok: false, error: `resolve: unknown library id ${ref}` };
+      }
       default:
-        return { ok: true, clips: STUDIO_LIBRARY.map(row) };
+        return { ok: false, error: `library_op: unknown action ${action}` };
     }
   });
 
@@ -874,4 +1169,90 @@ export function studioRefIsAudio(ref: string): boolean {
   return (
     ref === STUDIO_VOICEOVER_REF || ref === STUDIO_MUSIC_REF || /voiceover|music|_bed/.test(ref)
   );
+}
+
+/** How long a timeline runs, in seconds, to the millisecond (as an export of it reports). */
+export function timelineSeconds(tl: Timeline): number {
+  const fps = Number(tl?.canvas?.fps) > 0 ? Number(tl.canvas.fps) : 30;
+  const ends = (tl?.tracks ?? []).flatMap((t) =>
+    (t.clips ?? []).map((c) => Number(c.timeline_out) || 0),
+  );
+  return Math.round((Math.max(0, ...ends) / fps) * 1000) / 1000;
+}
+
+/** The case's timeline as it is now, or undefined when there is none to read. */
+async function caseTimeline(timeline?: () => Promise<Timeline>): Promise<Timeline | undefined> {
+  return timeline ? timeline().catch(() => undefined) : undefined;
+}
+
+/** For a look at a placed clip: the PROJECT frame that `seconds` into the footage it plays lands on, at the project's
+ *  own frame rate and through the clip's trim, speed and position, by the mapping of clipSpanToFrames (frame =
+ *  timeline_in + (seconds * fps - source_in) / speed); unlike the real look, a time the clip does not show is not
+ *  dropped. A clip the timeline does not hold is taken as the footage placed whole from frame 0, as the studio seeds
+ *  place it; with no timeline to read, at `fps`. */
+async function clipFrameOf(
+  a: Record<string, unknown>,
+  fps: number,
+  timeline?: () => Promise<Timeline>,
+): Promise<(seconds: number) => number> {
+  const tl = isClipSubject(a) ? await caseTimeline(timeline) : undefined;
+  const rate = Number(tl?.canvas?.fps) > 0 ? Number(tl?.canvas.fps) : fps;
+  const clip = (tl?.tracks ?? []).flatMap((t) => t.clips ?? []).find((c) => c.id === a.clip_id);
+  const tin = Number(clip?.timeline_in) || 0;
+  const srcIn = Number(clip?.source_in) || 0;
+  const speed = Number(clip?.speed) > 0 ? Number(clip?.speed) : 1;
+  return (seconds) => Math.round(tin + (seconds * rate - srcIn) / speed);
+}
+
+type Handler = Parameters<ClientToolRegistry["register"]>[1];
+type Args = Record<string, unknown>;
+
+/** The facts of the case's own project that a stand-in's reply states, read from the case's timeline when the tool
+ *  runs: the canvas get_project_state reports (a widescreen case was told 1080x1920), how long an export of the whole
+ *  timeline says the video runs (a 15 s timeline was said to run 10 s), and the frame rate a transcript's frames are
+ *  at (a 24 fps case was told 30). Each patch rewrites only that fact of the handler's reply. */
+const CASE_FACTS: Record<string, (reply: Args, tl: Timeline, args: Args) => Args> = {
+  get_project_state: (reply, tl) => (tl.canvas ? { ...reply, canvas: tl.canvas } : reply),
+  // Clips or library files exported as separate files are not the timeline's length; the stand-in does not make them.
+  export: (reply, tl, args) =>
+    typeof reply.duration_s === "number" && !hasItems(args.clip_ids) && !hasItems(args.media_refs)
+      ? { ...reply, duration_s: timelineSeconds(tl) }
+      : reply,
+  get_transcript: (reply, tl) =>
+    typeof reply.fps === "number" && Number(tl.canvas?.fps) > 0
+      ? { ...reply, fps: tl.canvas.fps }
+      : reply,
+};
+
+function hasItems(v: unknown): boolean {
+  return Array.isArray(v) && v.length > 0;
+}
+
+/** `registry`, with every reply of a tool in CASE_FACTS that succeeded patched from the case's timeline. Anything
+ *  else passes through untouched; with no timeline to read, the registry is returned as it is. */
+function caseProject(
+  registry: ClientToolRegistry,
+  timeline?: () => Promise<Timeline>,
+): ClientToolRegistry {
+  if (!timeline) return registry;
+  return new Proxy(registry, {
+    get(target, prop, receiver) {
+      if (prop !== "register") return Reflect.get(target, prop, receiver);
+      return (name: string, handler: Handler) => {
+        const patch = CASE_FACTS[name];
+        target.register(
+          name,
+          patch
+            ? async (args) => {
+                const reply = (await handler(args)) as Args | null;
+                if (!reply || typeof reply !== "object" || reply.ok === false) return reply;
+                const tl = await caseTimeline(timeline);
+                return tl ? patch(reply, tl, args ?? {}) : reply;
+              }
+            : handler,
+        );
+        return receiver;
+      };
+    },
+  });
 }
