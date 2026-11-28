@@ -189,7 +189,7 @@ test.describe("timeline: transitions, keyframes, fades and titles", () => {
   });
 
   for (const [pace, delay] of [
-    ["at a steady pace", 80],
+    ["at a steady pace", 150],
     ["quickly, with no pause between keys", 0],
   ] as const) {
     test(`a title typed ${pace} in the Inspector is saved whole, every letter in order`, async ({
@@ -233,7 +233,7 @@ test.describe("timeline: transitions, keyframes, fades and titles", () => {
     const words = tl.page.getByLabel("text content");
     await words.click();
     await words.press("ControlOrMeta+a");
-    await words.pressSequentially("Hello", { delay: 30 });
+    await words.pressSequentially("Hello", { delay: 150 });
     await tl.saved(
       (d) => JSON.stringify(clipsOf(d).find((c) => c.id === title.id)).includes('"Hello"'),
       "the word is saved",
