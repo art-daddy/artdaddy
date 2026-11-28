@@ -65,7 +65,7 @@ const PAID = [
 ];
 /** Found by this lane (28 Nov 2026), written to the QA catch-up's bug list. */
 const BUG_PAID_DESCRIPTIONS =
-  "Over MCP, four of the six paid tools do not say in their own description that they cost money";
+  "art-daddy/backlog#158: Over MCP, four of the six paid tools do not say in their own description that they cost money";
 
 const report = {
   lane: "e2e/desktop/mcp",

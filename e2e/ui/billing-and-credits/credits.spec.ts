@@ -164,7 +164,7 @@ test.describe("credits", () => {
     await expect(discordReadout(qa)).toHaveCount(0);
     expect(qa.server.modelRounds()).toHaveLength(1);
     knownBug(
-      "When AI is paused for everyone, the chat still tells the person to join Discord for more credits",
+      "art-daddy/backlog#156: When AI is paused for everyone, the chat still tells the person to join Discord for more credits",
       /a pause for everyone does not send the person off for more credits/,
     );
     await expect

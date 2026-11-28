@@ -44,7 +44,7 @@ The real OLE drag moves the PC's mouse and holds its button: run it only when no
    - True: an audio clip appears on a1 where the line was. On disk: `timeline.json` has a clip on track "a1" whose
      `media_ref` is the new row's `id`.
 7. Drag `shot list.pdf` onto the Library pane and release it.
-   - True today: nothing at all happens and nothing is said (a known bug: "Dropping a file the app does not import
+   - True today: nothing at all happens and nothing is said (a known bug, art-daddy/backlog#144: "Dropping a file the app does not import
      shows nothing"). What a person needs: a word that it was not imported and why. Record what you see. On disk:
      `library.json` has no row for it.
 8. Drag `wide.mp4` onto the Assistant's message box and release it.

@@ -57,7 +57,10 @@ test.describe("the update box", () => {
   });
 
   test("the box says what the new version changes (its release notes)", async ({ qa }) => {
-    knownBug("The update box never shows the release notes", /getByText\('The notes of 9\.9\.9/);
+    knownBug(
+      "art-daddy/backlog#161: The update box never shows the release notes",
+      /getByText\('The notes of 9\.9\.9/,
+    );
     qa.native("check_for_update", () => OFFER);
     await qa.open();
     await expect(box(qa)).toBeVisible({ timeout: 90_000 });

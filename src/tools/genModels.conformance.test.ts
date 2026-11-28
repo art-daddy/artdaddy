@@ -289,7 +289,7 @@ describe("what an image call may ask for is what every image model makes", () =>
   });
 
   // The schema names the models that have a resolution lever and says every other one ignores it; a model that instead
-  // refuses the resolution fails a call the agent was told would work.
+  // refuses the resolution fails a call the agent was told would work. Known bug, art-daddy/backlog#162.
   it.fails(
     "known bug: nano-banana-2-lite refuses a resolution the generate_image schema says it ignores",
     async () => {
@@ -369,10 +369,12 @@ const listedInText = (name: string): string[] =>
     .sort();
 
 describe("the tool texts name the models their schemas offer", () => {
+  // Known bug, art-daddy/backlog#163.
   it.fails("known bug: the generate_image text leaves out nano-banana-2-lite", () => {
     expect(listedInText("generate_image")).toEqual([...offered("generate_image", "model")].sort());
   });
 
+  // Known bug, art-daddy/backlog#163.
   it.fails("known bug: the generate_video text leaves out veo-3.1-lite", () => {
     expect(listedInText("generate_video")).toEqual([...offered("generate_video", "model")].sort());
   });

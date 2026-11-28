@@ -141,7 +141,7 @@ test.describe("a paid generation that is refused", () => {
     expect(gen.desk.calls()).toHaveLength(1);
     // What the person reads is for the person: the instructions written for the agent stay with the agent.
     knownBug(
-      "A failed generation's note in the chat shows the person the instructions written for the agent",
+      "art-daddy/backlog#155: A failed generation's note in the chat shows the person the instructions written for the agent",
       /the person's note carries no instructions meant for the agent/,
     );
     await expect
@@ -158,7 +158,7 @@ test.describe("a paid generation that is refused", () => {
       gen,
     }) => {
       knownBug(
-        "A generation the vendor refused as busy stays 'Generating…' and the agent is never told",
+        "art-daddy/backlog#151: A generation the vendor refused as busy stays 'Generating…' and the agent is never told",
         /an? (image|video) the vendor refused as busy is failed, not left generating/,
       );
       const proxy = kind === "image" ? "generate_image" : "generate_video";

@@ -248,4 +248,4 @@ test.describe("timeline: moving clips", () => {
 });
 
 const NOOP_BUG =
-  "A drag that changes nothing still takes an Undo step and wipes Redo (QA catch-up, qa-timeline, 28 Nov)";
+  "art-daddy/backlog#134: A drag that changes nothing still takes an Undo step and wipes Redo (QA catch-up, qa-timeline, 28 Nov)";

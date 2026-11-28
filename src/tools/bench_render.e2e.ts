@@ -757,7 +757,7 @@ describe.skipIf(process.env.ARTDADDY_EXPORT_BOUNDARY !== "1")(
       return { work, context, captured };
     }
 
-    // KNOWN BUG (found 28 Nov 2026, the first time this case ran since it was parked behind ARTDADDY_EXPORT_BOUNDARY):
+    // KNOWN BUG, art-daddy/backlog#169 (found 28 Nov 2026, the first time this case ran since it was parked behind ARTDADDY_EXPORT_BOUNDARY):
     // prepareRenderSubmission copies the request only after awaiting the encoder check and the rung plan, so a caller that
     // changes the request after queueRenderJob returns changes the export that runs (here it fails on the replaced
     // arguments). Remove `.fails` once the request is copied before the first await.

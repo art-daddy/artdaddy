@@ -34,7 +34,7 @@ test.describe("editing captions", () => {
     qa,
   }) => {
     knownBug(
-      "Selecting a caption shows an empty Text box in the Inspector (it reads the clip's text, captions keep their words in content)",
+      "art-daddy/backlog#136: Selecting a caption shows an empty Text box in the Inspector (it reads the clip's text, captions keep their words in content)",
       /Text box for a caption/,
     );
     const { captions } = await captioned(qa, "sweep_qa_caption_box");
@@ -132,7 +132,7 @@ test.describe("editing captions", () => {
     qa,
   }) => {
     knownBug(
-      "Cutting a stretch out of a captioned clip is refused because of the captions track, and the way the refusal offers leaves the captions out of step with the voice",
+      "art-daddy/backlog#148: Cutting a stretch out of a captioned clip is refused because of the captions track, and the way the refusal offers leaves the captions out of step with the voice",
       /sync-locked track 'captions'/,
     );
     chromiumCovers();

@@ -150,7 +150,7 @@ export async function serveAssetsLikeTauri(qa: AgentRig): Promise<void> {
 
 /** Start the app and make a fresh project, with the app's files served as Tauri serves them and the internet shut for
  *  the whole browser context. The shell shuts https for the page, yet the speech model's download (the app asks for it
- *  when a video comes in) still reached huggingface.co from this lane: a test's disk held 100 MB of `ggml-small.bin`. */
+ *  when a video comes in) still reached huggingface.co from this lane (art-daddy/backlog#142): a test's disk held 100 MB of `ggml-small.bin`. */
 export async function openProject(qa: AgentRig, name: string): Promise<string> {
   await qa.page.context().route(/^https:\/\//, async (route) => {
     qa.shell.blocked.add(new URL(route.request().url()).origin);
@@ -376,4 +376,4 @@ export function tornPreviewSound(
 
 /** The known bug behind a torn preview sound, in one line. */
 export const PREVIEW_SOUND_TORN =
-  "A clip just placed can play silent in the preview: its sound is read while ffmpeg is still writing it, and never again";
+  "art-daddy/backlog#146: A clip just placed can play silent in the preview: its sound is read while ffmpeg is still writing it, and never again";

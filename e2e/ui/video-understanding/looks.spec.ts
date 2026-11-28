@@ -97,7 +97,7 @@ test.describe("the free looks", () => {
     qa,
   }) => {
     knownBug(
-      "inspect_media sends the assistant grey frames of a colour video (the grey sharpness branch reaches the frames)",
+      "art-daddy/backlog#149: inspect_media sends the assistant grey frames of a colour video (the grey sharpness branch reaches the frames)",
       /colours seen/,
     );
     const { video } = await projectWithClip(qa, "sweep_qa_look_colour");

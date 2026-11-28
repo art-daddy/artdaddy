@@ -79,7 +79,7 @@ test.describe("a generation after its turn", () => {
     expect(gen.desk.calls()).toHaveLength(1);
     // And the clip shows the picture now that it exists (a reopen shows it; the live clip should too).
     knownBug(
-      "A picture placed while it was being made stays blank on the timeline after it lands, until the project is reopened",
+      "art-daddy/backlog#152: A picture placed while it was being made stays blank on the timeline after it lands, until the project is reopened",
       /the placed clip shows its picture once it has landed/,
     );
     await expect
@@ -126,7 +126,7 @@ test.describe("a generation after its turn", () => {
     // The agent hears of it once and is never left out: by itself once the chat is ready, or at the latest
     // when the person's next turn ends. Which one is recorded: by itself is what a person should get, and the
     // other is a known race (the QA worker's bug report "after reopening, a finished generation may not wake
-    // the agent until the next message").
+    // the agent until the next message", art-daddy/backlog#157).
     const byItself = await expect
       .poll(() => gen.wakeRounds().length, { timeout: 8_000 })
       .toBe(1)
