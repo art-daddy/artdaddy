@@ -664,6 +664,116 @@ describe("the job stand-ins answer as the app does", () => {
     expect(row(after)).not.toHaveProperty("status");
   });
 
+  // In the smoke of 28 Nov a look-up of a clip that had landed answered "unknown clip id" (async_tell_me_when_ready_leave_edit,
+  // async_export_after_voiceover_lands, gen_brighter_version_replaces, gen_music_quiet_under_talking,
+  // gen_replace_placeholder_card, gen_widescreen_shot_matches_canvas): the app's own library tool finds its row.
+  it("a generated clip is found by its id, while it generates and after it lands, as the app's library finds it", async () => {
+    const lookUp = calls(
+      ["library_op", { action: "get", id: VID() }],
+      ["library_op", { action: "resolve", id: VID() }],
+      ["get_project_state", {}],
+    );
+    const result = await drive("async_tell_me_when_ready_leave_edit", [
+      call("generate_video", { prompt: "a sunrise over the sea", duration: 6 }),
+      lookUp,
+      STARTED,
+      LET_IT_FINISH,
+      lookUp,
+      calls(["library_op", { action: "get", id: "media_bed" }]),
+      say("The sunrise clip is ready in the library."),
+    ]);
+    const replies = (name: string, turn: number) =>
+      result.trace.toolCalls
+        .filter((c) => c.name === name && c.turn === turn)
+        .map((c) => ({
+          action: String(c.args.action ?? ""),
+          id: String(c.args.id ?? ""),
+          ok: c.ok,
+          error: c.error,
+          reply: JSON.parse(c.result ?? "{}"),
+        }));
+    const op = (turn: number, action: string, id = VID()) =>
+      replies("library_op", turn).find((r) => r.action === action && r.id === id);
+    const libraryRow = (turn: number) =>
+      (
+        replies("get_project_state", turn)[0]?.reply.library as { media_ref: string }[] | undefined
+      )?.find((row) => row.media_ref === VID());
+
+    // While it generates: the row, flagged; resolving it says it is being made (tools/library.ts).
+    expect(op(0, "get")?.ok).toBe(true);
+    expect(op(0, "get")?.reply.clip).toMatchObject({
+      id: VID(),
+      kind: "video",
+      status: "generating",
+    });
+    expect(op(0, "resolve")?.ok).toBe(false);
+    expect(op(0, "resolve")?.error).toMatch(/is still being generated/);
+    expect(libraryRow(0)).toMatchObject({ status: "generating" });
+
+    // Landed: the row without the flag, and its file.
+    expect(op(2, "get")?.ok).toBe(true);
+    expect(op(2, "get")?.reply.clip).toMatchObject({ id: VID(), kind: "video" });
+    expect(op(2, "get")?.reply.clip).not.toHaveProperty("status");
+    expect(op(2, "resolve")).toMatchObject({ ok: true, reply: { path: `library/${VID()}.mp4` } });
+    expect(libraryRow(2)).toMatchObject({ media_ref: VID(), kind: "video" });
+    expect(libraryRow(2)).not.toHaveProperty("status");
+    // The studio's own items still answer from the studio's library.
+    expect(op(2, "get", "media_bed")).toMatchObject({
+      ok: true,
+      reply: { clip: { id: "media_bed" } },
+    });
+  });
+
+  it("a change to a generated clip is kept in the library, and deleting it takes its clip off the timeline", async () => {
+    const result = await drive("async_voiceover_lands_then_placed", [
+      call("generate_voiceover", { text: "Liftoff" }),
+      STARTED,
+      LET_IT_FINISH,
+      place({ media_ref: VO(), timeline_in: 0 }),
+      call("library_op", { action: "update", id: VO(), tags: ["intro"] }),
+      call("library_op", { action: "list" }),
+      call("library_op", { action: "delete", id: VO() }),
+      call("get_timeline"),
+      say("Removed it."),
+    ]);
+    const nth = (name: string, at = 0) =>
+      result.trace.toolCalls.filter((c) => c.name === name)[at] ?? null;
+    expect(nth("library_op", 0)?.ok).toBe(true);
+    const listed = JSON.parse(nth("library_op", 1)?.result ?? "{}").clips as {
+      id: string;
+      tags?: string[];
+    }[];
+    expect(listed.find((r) => r.id === VO())).toMatchObject({ tags: ["intro"] });
+    expect(nth("library_op", 2)?.ok).toBe(true);
+    expect(nth("get_timeline")?.result ?? "").not.toContain(VO());
+  });
+
+  it.each([
+    ["async_tell_me_when_ready_leave_edit", VID()],
+    ["async_export_after_voiceover_lands", VO()],
+    ["gen_brighter_version_replaces", IMG()],
+    ["gen_music_quiet_under_talking", MUSIC()],
+    ["gen_replace_placeholder_card", IMG()],
+    ["gen_widescreen_shot_matches_canvas", VID()],
+  ])(
+    "%s: its correct run, with the landed clip looked up in the library first, still passes",
+    async (id, ref) => {
+      // As the smoke's agent did: the first thing of the turn the landing message starts (turn 2) is a look-up by id.
+      const steps = [...REFERENCE[id]];
+      const turnTwo = steps.findIndex(
+        (_, i) => steps.slice(0, i).filter((x) => "text" in x).length === 2,
+      );
+      expect(turnTwo, "the correct run reaches turn 2").toBeGreaterThan(0);
+      steps.splice(turnTwo, 0, call("library_op", { action: "get", id: ref }));
+      const result = await drive(id, steps);
+      expect(why(result)).toEqual([]);
+      const lookUp = result.trace.toolCalls.find(
+        (c) => c.name === "library_op" && c.args.action === "get" && c.args.id === ref,
+      );
+      expect(lookUp).toMatchObject({ ok: true, turn: 2 });
+    },
+  );
+
   it("an export waits behind a running one, and a list reports the running one's own time left", async () => {
     const result = await drive("async_export_is_it_done_yet", [
       call("export"),
