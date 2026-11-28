@@ -1033,6 +1033,8 @@ const TURKISH: Scenario[] = [
     id: "lang_tr_bw_undo_first_only",
     title: "Black and white on every clip, then: undo, only the first (Turkish)",
     tags: tags("tr", 2, 3, "multi-turn", "undo", "color"),
+    // A colour edit is measured first (inspect_color): the look surface answers it, as the app does.
+    surface: "look",
     scope: { change: ["a", "b", "c"] },
     seed: row(90, 90, 90),
     prompt: "Bütün kliplere siyah beyaz efekt ver.",

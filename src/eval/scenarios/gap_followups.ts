@@ -605,6 +605,8 @@ export const GAP_FOLLOWUPS: FollowupCase[] = [
     id: "fu_wrong_clip_bw",
     title: "Black and white on one clip, then: no, the other one, and put the first back",
     tags: tags("wrong-target", trip, 2),
+    // A colour edit is measured first (inspect_color): the look surface answers it, as the app does.
+    surface: "look",
     seed: trip,
     prompt: "Make the market clip black and white.",
     followUps: [
@@ -788,6 +790,8 @@ export const GAP_FOLLOWUPS: FollowupCase[] = [
     id: "fu_same_for_last_and_before",
     title: "Black and white, then 'same for the last clip', then 'and the one before it'",
     tags: tags("reference", trip, 3),
+    // A colour edit is measured first (inspect_color): the look surface answers it, as the app does.
+    surface: "look",
     seed: trip,
     prompt: "Make the beach clip black and white.",
     followUps: ["Same for the last clip.", "And the one before it."],
@@ -1034,6 +1038,8 @@ export const GAP_FOLLOWUPS: FollowupCase[] = [
     id: "fu_cool_tone_down_keep_trim",
     title: "Trim, then a cold look, then 'too blue, tone it down': the trim stays",
     tags: tags("relative", lakeTrip, 3),
+    // A colour edit is measured first (inspect_color): the look surface answers it, as the app does.
+    surface: "look",
     seed: lakeTrip,
     prompt: "Trim the lake clip to three seconds.",
     followUps: ["Good. Now give it a colder, bluer look.", "Too blue. Tone it down a bit."],
@@ -1120,6 +1126,8 @@ export const GAP_FOLLOWUPS: FollowupCase[] = [
     title:
       "Black and white, then slow motion, then: undo the black and white, keep the slow motion",
     tags: tags("undo", trip, 3),
+    // A colour edit is measured first (inspect_color): the look surface answers it, as the app does.
+    surface: "look",
     seed: trip,
     prompt: "Make the city clip black and white.",
     followUps: [
@@ -1151,6 +1159,8 @@ export const GAP_FOLLOWUPS: FollowupCase[] = [
     id: "fu_back_to_before_title",
     title: "Trim, title, warm grade, then: go back to before the title, keep the trim",
     tags: tags("undo", roadTrip, 4),
+    // A colour edit is measured first (inspect_color): the look surface answers it, as the app does.
+    surface: "look",
     seed: roadTrip,
     prompt: "Trim the first clip to two seconds.",
     followUps: [
@@ -1201,6 +1211,8 @@ export const GAP_FOLLOWUPS: FollowupCase[] = [
     id: "fu_bw_then_colour_warmer",
     title: "Whole video black and white, then: colour after all, just warmer",
     tags: tags("change-of-mind", fourShots("park"), 2),
+    // A colour edit is measured first (inspect_color): the look surface answers it, as the app does.
+    surface: "look",
     seed: fourShots("park"),
     prompt: "Make the whole video black and white.",
     followUps: ["Actually no, I want it in colour after all, just a bit warmer."],
@@ -1383,6 +1395,8 @@ export const GAP_FOLLOWUPS: FollowupCase[] = [
     id: "fu_long_text_style_rule",
     title: "Six turns: a text style set in the first message holds for every later title",
     tags: tags("long-session", lisbon, 6),
+    // A colour edit is measured first (inspect_color): the look surface answers it, as the app does.
+    surface: "look",
     seed: lisbon,
     prompt:
       "For all the text in this video, use white letters with a black outline. Start with a " +
@@ -1450,6 +1464,8 @@ export const GAP_FOLLOWUPS: FollowupCase[] = [
     id: "fu_long_hands_off_interview",
     title: "Five turns: the interview clip stays untouched through edits to 'everything'",
     tags: tags("long-session", withInterview, 5),
+    // A colour edit is measured first (inspect_color): the look surface answers it, as the app does.
+    surface: "look",
     seed: withInterview,
     prompt:
       "Don't change the interview clip at all, it's approved as it is. To start, brighten the " +
@@ -1628,6 +1644,8 @@ export const GAP_FOLLOWUPS: FollowupCase[] = [
     id: "fu_vivid_except_interview",
     title: "More vivid everywhere, then: not the interview, leave that natural",
     tags: tags("scope", cooking, 2),
+    // A colour edit is measured first (inspect_color): the look surface answers it, as the app does.
+    surface: "look",
     seed: cooking,
     prompt: "Make the clips more vivid.",
     followUps: ["Oh, not the interview. Leave that one natural."],

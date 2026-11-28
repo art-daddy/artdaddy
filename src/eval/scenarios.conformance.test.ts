@@ -124,6 +124,42 @@ describe("a case that needs a paid tool gives the yes the agent waits for over M
     });
 });
 
+// The app's prompt says to measure before a colour edit (inspect_color before and after apply_color), and the app
+// always answers inspect_color. The timeline surface does not, so on a colour request a careful agent declined to grade
+// blind and the run measured the rig (fu_vivid_except_interview, fu_cool_tone_down_keep_trim and
+// fu_back_to_before_title in the smoke of 28 Nov). A case with a colour edit runs on a surface whose looks answer.
+describe("a case with a colour edit runs where inspect_color answers", () => {
+  const LOOKS_ANSWER = new Set(["look", "studio"]);
+  /** Cases with a colour edit still on the timeline surface, and why. Remove one when it moves. */
+  const NOT_MOVED_YET: Readonly<Record<string, string>> = {
+    outside_split_then_remove_piece:
+      "found by this guard on 29 Nov, after the 13 cases moved; it passed the smoke, so moving it is the scrum master's call",
+  };
+  /** The tools a case's correct run calls, where its steps name them. */
+  const referenceTools = (s: Scenario): string[] =>
+    (s.reference ?? []).flatMap((step) =>
+      "calls" in step && Array.isArray(step.calls) ? step.calls.map(([name]) => name) : [],
+    );
+  const grades = (s: Scenario) =>
+    (s.expectTools ?? []).includes("apply_color") || referenceTools(s).includes("apply_color");
+
+  it("NOT_MOVED_YET names only cases that still grade on the timeline surface", () => {
+    for (const id of Object.keys(NOT_MOVED_YET)) {
+      const s = byId(id);
+      expect(s && grades(s), id).toBe(true);
+      expect(s.surface ?? "timeline", id).toBe("timeline");
+    }
+  });
+
+  for (const s of every.filter((x) => grades(x) && !Object.hasOwn(NOT_MOVED_YET, x.id)))
+    it(s.id, () =>
+      expect(
+        LOOKS_ANSWER.has(s.surface ?? "timeline"),
+        `it grades on the ${s.surface ?? "timeline"} surface, where inspect_color is not available`,
+      ).toBe(true),
+    );
+});
+
 // The four cases a do-nothing run used to pass now each fail it, and pass a run that does the
 // task: a check that fails everything is as useless as one that passes everything.
 describe("the former free passes accept the task done and reject it not done", () => {
