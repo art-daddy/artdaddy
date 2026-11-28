@@ -9,6 +9,7 @@ import { GAP_CONTEXT_SCENARIOS } from "./gap_context";
 import { GAP_WHOLEVIDEO } from "./gap_wholevideo";
 import { GAP_MEDIA_SCENARIOS } from "./gap_media";
 import { GAP_ASYNC_SCENARIOS } from "./gap_async";
+import { GAP_LANGUAGES } from "./gap_languages";
 import { JOURNEYS } from "./journeys";
 import { REGRESSIONS } from "./regressions";
 import { STUDIO_SCENARIOS } from "./studio";
@@ -37,6 +38,7 @@ const scenarios: Scenario[] = [
   ...GAP_WHOLEVIDEO,
   ...GAP_MEDIA_SCENARIOS,
   ...GAP_ASYNC_SCENARIOS,
+  ...GAP_LANGUAGES,
 ];
 
 const withdrawn = new Set(WITHDRAWN_TOOLS);
