@@ -38,6 +38,15 @@ The preview tests skip WebKit on Windows (no WebGL2, no WebCodecs there), as the
 specs. Known bugs are marked with `knownBug` (from the agent lane's rig): the test fails today for that reason only,
 and turns red the day the bug is fixed.
 
+Two known bugs come and go with timing, so they cannot be expected failures:
+
+- A clip just placed can play silent in the preview, because its sound is read while ffmpeg still writes it. The rig
+  notes every file the app reads through the asset protocol (`assetReadsOf`); when the meter stays silent and a torn
+  read of the clip's sound is seen (`tornPreviewSound`), the sound test adds a "known bug" annotation with that
+  evidence. Any other silence fails.
+- A click made just as a phone (HEVC) video's preview copy comes in can leave the first picture on the stage. The HEVC
+  test clicks once the copy is in use, so a click during the copy is not covered.
+
 ## Waits
 
 Recorded with the shared helper (`e2e/lib/timing`): `import: one video linked to its library tile`, `import: a dropped

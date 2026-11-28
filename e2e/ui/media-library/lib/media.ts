@@ -7,7 +7,7 @@
 // and `-drop` with the file's path and the position in physical pixels, and the app's own router
 // (src/lib/osDrop.ts) finds the zone under that point. The real OLE drag from Explorer is the desktop
 // lane's (e2e/desktop/osdrop.desktop.mjs, osdropTimeline.desktop.mjs).
-import { promises as fsp } from "node:fs";
+import { existsSync, promises as fsp, statSync } from "node:fs";
 import path from "node:path";
 
 import type { Locator, Page, Route } from "@playwright/test";
@@ -69,23 +69,42 @@ const CONTENT_TYPES: Record<string, string> = {
   ".m4a": "audio/mp4",
 };
 
+/** One file the app read through the asset protocol: its page path, the file behind it, when, and how many bytes it got
+ *  (a whole read when `ranged` is false). */
+export interface AssetRead {
+  shown: string;
+  real: string;
+  at: number;
+  got: number;
+  ranged: boolean;
+}
+
+const assetReads = new WeakMap<Page, AssetRead[]>();
+
+/** Every file the app has read through the asset protocol in this test, in order. */
+export const assetReadsOf = (page: Page): AssetRead[] => assetReads.get(page) ?? [];
+
 /** Serve the app's files (the asset protocol) the way Tauri does: a byte range is answered with 206 and at most about
  *  1 MB at a time, and the answer may be read from another origin (the preview reads it from its worker). The shell's
  *  own route sends the whole file for every request, and the preview's decoder reads a video by ranges
  *  (src/preview/videoSource.ts), so without this it reads the wrong bytes and the stage keeps showing the poster.
  *  Registered on the page after the shell's route, so it answers first, and on the browser context too, for the
- *  requests a worker makes (a page route does not see every one of them: see openProject). */
+ *  requests a worker makes (a page route does not see every one of them: see openProject). Like Tauri, it reads the
+ *  file as it is at that moment, and it notes each read (assetReadsOf). */
 export async function serveAssetsLikeTauri(qa: AgentRig): Promise<void> {
   const CAP = 1 << 20;
   const cors = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges",
   };
+  const reads: AssetRead[] = [];
+  assetReads.set(qa.page, reads);
   const serve = async (route: Route): Promise<void> => {
     let bytes: Buffer;
     let file: string;
+    const shown = decodeURIComponent(new URL(route.request().url()).pathname.slice(1));
     try {
-      file = qa.shell.real(decodeURIComponent(new URL(route.request().url()).pathname.slice(1)));
+      file = qa.shell.real(shown);
       bytes = await fsp.readFile(file);
     } catch {
       await route.fulfill({ status: 404, body: "", headers: cors });
@@ -93,7 +112,9 @@ export async function serveAssetsLikeTauri(qa: AgentRig): Promise<void> {
     }
     const type = CONTENT_TYPES[path.extname(file).toLowerCase()] ?? "application/octet-stream";
     const m = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers()["range"] ?? "");
+    const read = { shown, real: file, at: Date.now(), ranged: m !== null };
     if (!m) {
+      reads.push({ ...read, got: bytes.length });
       await route.fulfill({
         status: 200,
         body: bytes,
@@ -111,6 +132,7 @@ export async function serveAssetsLikeTauri(qa: AgentRig): Promise<void> {
       return;
     }
     const end = Math.min(m[2] ? Number(m[2]) : bytes.length - 1, bytes.length - 1, start + CAP - 1);
+    reads.push({ ...read, got: end + 1 - start });
     await route.fulfill({
       status: 206,
       body: bytes.subarray(start, end + 1),
@@ -293,8 +315,8 @@ export function previewCannotDrawHere(browserName: string): boolean {
   return browserName === "webkit" && process.platform === "win32";
 }
 
-/** Can this browser, on this machine, play sound at all? A CI runner has no audio device, and there Web Audio may not
- *  run, so no meter can move whatever the app does. Asked with a tone of the page's own, right after a click (Web Audio
+/** Can this browser, on this machine, play sound at all? Where Web Audio cannot run (a machine with no sound device may
+ *  be one), no meter can move whatever the app does. Asked with a tone of the page's own, after a click (Web Audio
  *  starts only on a person's gesture): it must run, its clock must move and the tone must reach an analyser. */
 export async function canPlaySound(
   page: Page,
@@ -330,3 +352,28 @@ export async function canPlaySound(
     }
   });
 }
+
+/** The preview's sound files (`cache/preview/audio_*.wav`, the clip's sound that ffmpeg extracts for the preview) that
+ *  the app read whole while they were still being written: it got fewer bytes than the file holds now. Each is the
+ *  known bug PREVIEW_SOUND_TORN, and the conform runs that wrote that file at the same time say how it came about. */
+export function tornPreviewSound(
+  qa: AgentRig,
+): Array<{ file: string; got: number; now: number; writers: number }> {
+  return assetReadsOf(qa.page)
+    .filter((r) => !r.ranged && /\/cache\/preview\/audio_[^/]+\.wav$/.test(r.shown))
+    .map((r) => ({
+      file: path.basename(r.shown),
+      got: r.got,
+      now: existsSync(r.real) ? statSync(r.real).size : 0,
+      writers: qa.shell.sidecarRuns.filter(
+        (run) =>
+          /ffmpeg/.test(run.program) &&
+          path.basename(run.args[run.args.length - 1] ?? "") === path.basename(r.shown),
+      ).length,
+    }))
+    .filter((r) => r.got < r.now);
+}
+
+/** The known bug behind a torn preview sound, in one line. */
+export const PREVIEW_SOUND_TORN =
+  "A clip just placed can play silent in the preview: its sound is read while ffmpeg is still writing it, and never again";
