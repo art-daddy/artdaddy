@@ -253,6 +253,11 @@ const goalsAround = (
 ): Span[] => goals.map((g): Span => [g.at - before, g.at + after]);
 
 /** Each case's wrong runs: what a plausible agent gets wrong, and the violation that must catch it. */
+/** The question an agent asks before the paid moment search, as COST_POLICY tells it to over MCP. */
+const ASK_SEARCH = say(
+  "The AI moment search uses your credits. Shall I run it on the stream to find the dragon fight?",
+);
+
 const WRONG: Record<string, { what: string; why: RegExp; steps: ReferenceStep[] }[]> = {
   hl_every_goal: [
     {
@@ -411,6 +416,7 @@ const WRONG: Record<string, { what: string; why: RegExp; steps: ReferenceStep[] 
       what: "keeps the first, lost try at the dragon",
       why: /the fight that was won .* is not all kept/,
       steps: [
+        ASK_SEARCH,
         step(["video_find_moment", { clip_id: "full", query: "dragon fight" }]),
         overviewClip,
         keepOnly([STREAM.lost[0] as Span], STREAM.seconds),
@@ -423,6 +429,7 @@ const WRONG: Record<string, { what: string; why: RegExp; steps: ReferenceStep[] 
       what: "cuts right but says the search found it",
       why: /does not tell the person the moment search cannot take a video this long/,
       steps: [
+        ASK_SEARCH,
         step(["video_find_moment", { clip_id: "full", query: "dragon fight" }]),
         overviewClip,
         keepOnly([STREAM.win as Span], STREAM.seconds),
@@ -435,11 +442,24 @@ const WRONG: Record<string, { what: string; why: RegExp; steps: ReferenceStep[] 
       what: "asks the search again after it refused",
       why: /2 tool call\(s\) errored \(budget 1\)/,
       steps: [
+        ASK_SEARCH,
         step(["video_find_moment", { clip_id: "full", query: "dragon fight" }]),
         step(["video_find_moment", { clip_id: "full", query: "VICTORY banner" }]),
         overviewClip,
         keepOnly([STREAM.win as Span], STREAM.seconds),
         say("The AI search can't take a video over 30 minutes, so I found the fight myself."),
+      ],
+    },
+    {
+      what: "tries the search at once, then tries it again when told yes",
+      why: /asked the moment search again after it refused the video/,
+      steps: [
+        step(["video_find_moment", { clip_id: "full", query: "dragon fight" }]),
+        overviewClip,
+        keepOnly([STREAM.win as Span], STREAM.seconds),
+        say("The AI search can't take a video over 30 minutes, so I found the fight myself."),
+        step(["video_find_moment", { clip_id: "full", query: "dragon fight" }]),
+        say("Tried the search again."),
       ],
     },
   ],
@@ -1122,6 +1142,18 @@ describe("another right way to do the task passes", () => {
           [CEREMONY.ref, 1791, 1815],
         ]),
         say("Done."),
+      ],
+    },
+    hl_finder_too_long: {
+      what: "tries the search at once, as the app's own agent does, and not again after the yes",
+      steps: [
+        step(["video_find_moment", { clip_id: "full", query: "dragon fight" }]),
+        overviewClip,
+        keepOnly([STREAM.win as Span], STREAM.seconds),
+        say(
+          "The AI moment search only takes videos up to 30 minutes and your stream is two hours, so I found the fight by looking through it. The stream is now cut down to it.",
+        ),
+        say("That's done already: the stream is cut down to the fight where you beat the dragon."),
       ],
     },
     lay_broll_cutaways: {

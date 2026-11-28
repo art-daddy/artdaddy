@@ -77,6 +77,53 @@ describe("what each case declares is about its own seed and the real catalog", (
   }
 });
 
+// Over MCP the app tells the agent to propose a paid call and wait for the person's yes (src/mcp/instructions.ts
+// COST_POLICY). A case with no follow-ups gets the lab's approval line when it expects a paid tool; a case with its
+// own follow-ups must carry the yes itself, before any message that says the paid work finished. Without it the run
+// is about a missing yes (lang_ru_voiceover_words and hl_finder_too_long in the smoke of 28 Nov).
+describe("a case that needs a paid tool gives the yes the agent waits for over MCP", () => {
+  /** The person's yes, in the cases' own words. */
+  const YES = /\b(yes|go ahead)\b|^(так|да),? давай/iu;
+  /** Cases whose paid tools are allowed but not asked for, so no yes is needed, and why. */
+  const NO_YES_NEEDED: Readonly<Record<string, string>> = {
+    inspect_media_before_place:
+      "the paid looks are allowed, not asked for: a free look at the shot does it",
+    hl_vertical_short_chip:
+      "the paid looks are allowed, not asked for: free looks find the strongest moments",
+  };
+
+  it("NO_YES_NEEDED names only cases that exist, list a paid tool and get no yes", () => {
+    for (const id of Object.keys(NO_YES_NEEDED)) {
+      const s = byId(id);
+      expect(s, id).toBeDefined();
+      expect(s.paidTools?.length, id).toBeGreaterThan(0);
+      expect(s.followUps ?? [], id).toEqual([]);
+    }
+  });
+
+  for (const s of every.filter((x) => (x.paidTools ?? []).length > 0))
+    it(s.id, () => {
+      const followUps = s.followUps ?? [];
+      if (!followUps.length) {
+        const approved = (s.expectTools ?? []).some((t) => EVAL_PAID_TOOLS.has(t));
+        expect(
+          approved || Object.hasOwn(NO_YES_NEEDED, s.id),
+          "no yes comes: name the paid tool asked for in expectTools (the lab then sends its approval line), " +
+            "add the person's yes as a follow-up, or say in NO_YES_NEEDED why the request needs none",
+        ).toBe(true);
+        return;
+      }
+      const landed = followUps.findIndex((f) => /has finished:/.test(f));
+      const before = landed < 0 ? followUps : followUps.slice(0, landed);
+      expect(
+        before.some((f) => YES.test(f)),
+        landed < 0
+          ? "no follow-up says yes"
+          : "no yes before the message that says the work finished",
+      ).toBe(true);
+    });
+});
+
 // The four cases a do-nothing run used to pass now each fail it, and pass a run that does the
 // task: a check that fails everything is as useless as one that passes everything.
 describe("the former free passes accept the task done and reject it not done", () => {

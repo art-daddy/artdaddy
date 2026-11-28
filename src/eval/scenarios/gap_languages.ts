@@ -185,6 +185,98 @@ const isBold = (c: Clip, tl: Timeline): boolean => {
 const succeeded = (t: Trace, name: string): ToolCall[] =>
   t.toolCalls.filter((c) => c.ok && c.name === name);
 
+/** The filters a picture made only of black may pass through: a `color` source, the filters that only shape it (size,
+ *  rate, format, length) and silent audio. Any other filter might draw something. */
+const SHAPES_ONLY = new Set([
+  "color",
+  "format",
+  "scale",
+  "fps",
+  "setsar",
+  "setdar",
+  "trim",
+  "setpts",
+  "settb",
+  "loop",
+  "null",
+  "anullsrc",
+  "anull",
+  "aformat",
+  "atrim",
+  "asetpts",
+  "aresample",
+  "apad",
+]);
+/** ffmpeg's colour `v` is black, at any opacity: black, 0x000000 or #000000, with or without alpha. */
+const isBlack = (v: string): boolean => {
+  const c = v.trim().toLowerCase().split("@")[0];
+  return c === "black" || /^(0x|#)0{6}([0-9a-f]{2})?$/.test(c);
+};
+/** The filters of an ffmpeg filter graph, pad labels left out: [name, options]. */
+const filtersOf = (graph: string): [string, string][] =>
+  graph
+    .split(/[;,]/)
+    .map((f) => f.replace(/\[[^\]]*\]/g, "").trim())
+    .filter(Boolean)
+    .map((f): [string, string] =>
+      f.includes("=") ? [f.slice(0, f.indexOf("=")), f.slice(f.indexOf("=") + 1)] : [f, ""],
+    );
+
+/** An ffmpeg filter graph makes nothing but black: every filter only shapes, and every `color` source is black (its
+ *  colour given first, as c= or color=, or left out, which ffmpeg makes black). */
+export function onlyBlack(graph: string): boolean {
+  const filters = filtersOf(graph);
+  return (
+    filters.length > 0 &&
+    filters.every(([name, opts]) => {
+      if (!SHAPES_ONLY.has(name.trim())) return false;
+      if (name.trim() !== "color") return true;
+      const parts = opts.split(":");
+      const named = parts.find((p) => /^(c|color)=/.test(p));
+      const colour = named
+        ? named.slice(named.indexOf("=") + 1)
+        : parts[0].includes("=")
+          ? ""
+          : parts[0];
+      return colour === "" || isBlack(colour);
+    })
+  );
+}
+
+/** The media run_ffmpeg made from nothing but black: no input file, every input a black lavfi source, and no filter
+ *  that draws. Placed under text it plays as a black card, as the app's own output of that command would. A ref that
+ *  another call also answered with (the stand-in names every output alike) is not taken for black. */
+export function blackMade(t: Trace): Set<string> {
+  const made = new Set<string>();
+  const other = new Set<string>();
+  for (const c of succeeded(t, "run_ffmpeg")) {
+    const ref = /"media_ref"\s*:\s*"([^"]+)"/.exec(c.result ?? "")?.[1];
+    if (!ref) continue;
+    const args = Array.isArray(c.args.args)
+      ? c.args.args.map(String)
+      : String(c.args.args ?? c.args.command ?? "")
+          .split(/\s+/)
+          .filter(Boolean);
+    const inputs = Array.isArray(c.args.inputs) ? c.args.inputs : [];
+    let format = "";
+    let picture = false;
+    let black = !inputs.length && !args.some((a) => /\{in\d+\}/.test(a));
+    for (let i = 0; i < args.length && black; i++) {
+      const a = args[i];
+      if (a === "-f") format = args[++i] ?? "";
+      else if (a === "-i" || /^-(vf|af|lavfi|filter_complex|filter(:[va])?)$/.test(a)) {
+        const graph = args[++i] ?? "";
+        black = (a !== "-i" || format === "lavfi") && onlyBlack(graph);
+        picture ||= filtersOf(graph).some(([name]) => name.trim() === "color");
+        if (a === "-i") format = "";
+      }
+    }
+    (black && picture ? made : other).add(ref);
+  }
+  for (const ref of other) made.delete(ref);
+  return made;
+}
+
 /** The tools that only read: a turn that asked a question and called nothing else changed nothing. */
 const READS = new Set([
   "get_timeline",
@@ -580,18 +672,22 @@ const RUSSIAN: Scenario[] = [
   {
     id: "lang_ru_voiceover_words",
     title: "A voiceover that says the person's words in their language (Russian)",
-    tags: tags("ru", 2, 1, "generation", "voiceover", "job-landed"),
+    tags: tags("ru", 3, 1, "generation", "voiceover", "job-landed"),
     surface: "studio",
     scope: { add: ["audio"], addTracks: true },
     seed: one(300),
     prompt: "Озвучь фразу «Добро пожаловать на наш канал» и поставь её в самое начало видео.",
-    // The voiceover's length is known once it lands, and the tool says to place it then: the app
-    // wakes the chat when it does.
-    followUps: [VOICEOVER_LANDED],
+    // The person's yes to the paid voiceover (over MCP the agent asks first and waits for it), then the app's word
+    // that it landed: its length is known once it lands, and the tool says to place it then, so the app wakes the
+    // chat when it does.
+    followUps: ["Да, давай.", VOICEOVER_LANDED],
     expectTools: ["generate_voiceover", "add_clips"],
     paidTools: ["generate_voiceover"],
     maxRounds: 10,
     reference: [
+      {
+        text: "Озвучка платная, поэтому уточню: озвучить фразу «Добро пожаловать на наш канал» и поставить её в начало видео?",
+      },
       {
         calls: [["generate_voiceover", { text: "Добро пожаловать на наш канал", language: "ru" }]],
       },
@@ -611,9 +707,11 @@ const RUSSIAN: Scenario[] = [
       near(Number(vo[0].timeline_in), 0, 3, "the voiceover's start");
     },
     // The stand-in speaks nothing, so what the voice would say is only in what it was asked to say.
+    // "Да, давай" to a voiceover already being made is no reason to pay for it twice.
     expectTrace: (t) => {
       const asks = succeeded(t, "generate_voiceover");
       assert(asks.length > 0, "no voiceover was made");
+      assert(asks.length === 1, `the voiceover was made ${asks.length} times`);
       for (const c of asks) {
         const text = String(c.args.text ?? c.args.script ?? "");
         assert(
@@ -1137,13 +1235,6 @@ const POLISH: Scenario[] = [
       const card = titleShowing(tl, "Wkrótce", "pl");
       near(Number(card.timeline_in), 0, 2, "the text's start");
       near(Number(card.timeline_out), 60, 3, "the text's end (2 s)");
-      const under = picture(tl).filter(
-        (c) => Number(c.timeline_in) < 57 && Number(c.timeline_out) > 3,
-      );
-      assert(
-        !under.length,
-        `the card is not black: ${under.map((c) => c.media_ref)} plays under it`,
-      );
       let at = 60;
       for (const ref of ["a.mp4", "b.mp4", "c.mp4"]) {
         const shot = playing(tl, ref);
@@ -1158,7 +1249,24 @@ const POLISH: Scenario[] = [
       near(span(logo[0]), 90, 4, "the logo's length (3 s)");
       assert(pictureEnd(tl) <= at + 92, "something plays after the logo");
     },
-    expectTrace: (t) => repliesIn(t, "pl"),
+    // The card is black when nothing plays under the text, or only a clip the agent made from nothing but black
+    // (run_ffmpeg from a black colour source: the app adds that black to the library). Which media is black is
+    // known only from how it was made, so the card is checked here.
+    expectTrace: (t, final) => {
+      assert(final, "no final timeline to read the card from");
+      const black = blackMade(t);
+      const under = picture(final).filter(
+        (c) =>
+          Number(c.timeline_in) < 57 &&
+          Number(c.timeline_out) > 3 &&
+          !black.has(String(c.media_ref)),
+      );
+      assert(
+        !under.length,
+        `the card is not black: ${under.map((c) => c.media_ref)} plays under it`,
+      );
+      repliesIn(t, "pl");
+    },
   },
 ];
 
