@@ -1377,6 +1377,14 @@ mod tests {
     while looks.load(Ordering::SeqCst) <= super::super::budget::PC_FLOOR_LOOKS && !stopped() && Instant::now() < end {
       std::thread::sleep(Duration::from_millis(5));
     }
+    // A stop marks the export cancelled before it kills the workers (`Control::stop`), so a worker let finish the moment
+    // the mark is seen could still beat the kill (it did once on a Windows runner). Once the watch has stopped the
+    // export, the worker is given until `end` to be gone first.
+    if stopped() {
+      while matches!(worker.child().try_wait(), Ok(None)) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+      }
+    }
     // Then the worker is let finish if it is still there to.
     let _ = input.write_all(&[1]);
     let finished = worker.wait().is_ok();
