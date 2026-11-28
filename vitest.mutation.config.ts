@@ -35,6 +35,10 @@ export const EXCLUDED_FILES: Record<string, string> = {
 
 /** Single tests the mutation run skips: file, then "describe > ... > test", then why. */
 export const SKIPPED_TESTS: Record<string, Record<string, string>> = {
+  "src/eval/scenarios.gap_languages.test.ts": {
+    "the app's words for a generation that landed, sent as a follow-up > are the words the app sends when it wakes the chat":
+      "looks for the voiceover and music bed labels in the text of src/tools/audio.ts, which the tools shard rewrites, and does not find them there; its other check, the wake words, runs no code the run mutates (src/store/chat.ts, src/eval)",
+  },
   "src/timeline/chipTest.test.ts": {
     "the words a chip test can say are words a report may carry, and words the memory can keep > reads the type it guards (a parse that found nothing would pass everything below)":
       "parses the ChipTestResult type out of the text of src/timeline/chipTest.ts, which the timeline shard rewrites, and finds nothing there",
