@@ -18,6 +18,7 @@
 //
 // The shape is shared with the lab's Copilot host, which calls `useFootage` the way the harness does.
 import { CAPTION_DEFAULT_POSITION } from "../tools/captions";
+import { kindOf } from "../media/formats";
 import type { CommandRunner } from "../tools/command";
 import type { ClientToolContext } from "../tools/context";
 import { mediaLookTimes, planTimelineLook, visibleClips } from "../tools/inspect";
@@ -51,7 +52,8 @@ export type FootageWords = readonly (readonly [string, number, number])[];
 /** One file of a case's footage, as the library and the looks know it. */
 export interface FootageClip {
   /** The library id the tools hand out (an image's carries its extension, so placement sees a still:
-   *  the harness has no catalog that resolves an id to a file). */
+   *  the harness has no catalog that resolves an id to a file). The app's id for an image is this ref
+   *  without its extension, and it names the image too (footageClip, useFootage). */
   media_ref: string;
   filename: string;
   kind: "video" | "audio" | "image";
@@ -89,19 +91,27 @@ const extOf = (s: string): string => (/\.[^./\\]+$/.exec(s)?.[0] ?? "").toLowerC
 const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 
 /** The footage clip a tool was given, by any name the app accepts from the agent: its library id, its
- *  filename, or a library path ending in either. Never an absolute path or a `..` escape: the app's
- *  tools refuse those (tools/store.ts isUnsafeAgentRef), so they name no clip here either. */
+ *  filename, or a library path ending in either. An image's ref here carries its extension; the app's
+ *  own id for it is that ref without it (tools/import.ts mints `media_<hash>` and keeps the file at
+ *  `library/<id><ext>`), and that bare id names the image too, as the app's catalog finds it
+ *  (tools/store.ts rowFor). Never an absolute path or a `..` escape: the app's tools refuse those
+ *  (tools/store.ts isUnsafeAgentRef), so they name no clip here either. */
 export function footageClip(footage: Footage, ref: unknown): FootageClip | undefined {
   const raw = str(ref);
   if (!raw || isUnsafeAgentRef(raw)) return undefined;
   const name = baseName(raw);
   const lower = name.toLowerCase();
-  return footage.clips.find(
-    (c) =>
-      c.media_ref === raw ||
-      c.media_ref === name ||
-      stem(name) === c.media_ref ||
-      c.filename.toLowerCase() === lower,
+  return (
+    footage.clips.find(
+      (c) =>
+        c.media_ref === raw ||
+        c.media_ref === name ||
+        stem(name) === c.media_ref ||
+        c.filename.toLowerCase() === lower,
+    ) ??
+    footage.clips.find(
+      (c) => raw === name && c.kind === "image" && c.media_ref !== raw && stem(c.media_ref) === raw,
+    )
   );
 }
 
@@ -273,6 +283,17 @@ export function useFootage(
   const known = (ref: unknown): FootageClip | undefined => {
     const c = footageClip(footage, ref);
     return c && inLibrary.has(c.media_ref) ? c : undefined;
+  };
+  // Placement reads a source's kind off the path the store resolves a ref to (timeline/placement.ts), and the app's
+  // catalog resolves a copied image's bare id to its file, so the picture is placed. This harness has no catalog: the
+  // image's own ref, which carries its extension, stands in for that file when the store finds nothing else.
+  const store = ctx.store;
+  const resolveMediaRef = store.resolveMediaRef.bind(store);
+  store.resolveMediaRef = async (ref: string): Promise<string | null> => {
+    const found = await resolveMediaRef(ref);
+    if (found) return found;
+    const c = known(ref);
+    return c?.kind === "image" && kindOf(ref) !== "image" ? c.media_ref : null;
   };
   const row = (c: FootageClip): Result => {
     const extra = notes.get(c.media_ref) ?? {};

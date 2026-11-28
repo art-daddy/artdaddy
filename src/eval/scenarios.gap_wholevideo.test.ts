@@ -1137,6 +1137,61 @@ describe("the footage stand-ins answer from the case's footage, in the real tool
       ]),
     );
   });
+
+  // In the smoke of 28 Nov an agent placed a pasted logo by its library id, the ref the message showed
+  // (library/media_e93b0d5a7c21.png) without the folder and the extension, and got a video clip of nothing.
+  it("a copied image is found by the app's id for it, the ref without its extension, and placed as the picture", async () => {
+    const still = {
+      media_ref: "media_5d1e7a9c3b20.png",
+      filename: "badge.png",
+      kind: "image" as const,
+      width: 800,
+      height: 400,
+      shots: [{ from: 0, to: 1, shows: "a round badge" }],
+    };
+    const clip = {
+      media_ref: "media_0c4b8e2f6a13",
+      filename: "walk.mp4",
+      kind: "video" as const,
+      duration_s: 4,
+      shots: [{ from: 0, to: 4, shows: "a person walking" }],
+    };
+    const footage: Footage = { clips: [still, clip] };
+    // The app's catalog names the image `media_5d1e7a9c3b20` (tools/import.ts) and finds it by that id.
+    expect(footageClip(footage, "media_5d1e7a9c3b20")).toBe(still);
+    // A path resolves as a path, never by its stem (tools/store.ts resolveRef): no file is named that.
+    expect(footageClip(footage, "library/media_5d1e7a9c3b20")).toBeUndefined();
+    expect(footageClip(footage, "media_5d1e7a9c3b2")).toBeUndefined();
+    expect(footageClip(footage, "media_0c4b8e2f6a13")).toBe(clip);
+    const p = await footageProject(footage);
+    try {
+      const placed = await p.run("add_clips", {
+        entries: [
+          { media_ref: "media_5d1e7a9c3b20", timeline_in: 0, timeline_out: 60 },
+          { media_ref: "media_0c4b8e2f6a13", timeline_in: 60 },
+        ],
+      });
+      expect(placed.ok).toBe(true);
+      const clips = (await p.timeline()).tracks.flatMap((t) => t.clips ?? []);
+      expect(clips.map((c) => [c.kind, footageClip(footage, String(c.media_ref))])).toEqual([
+        ["image", still],
+        ["video", clip],
+      ]);
+      expect(await p.run("inspect_media", { media_ref: "media_5d1e7a9c3b20" })).toMatchObject({
+        ok: true,
+        kind: "image",
+        media_ref: still.media_ref,
+      });
+      expect(await p.run("library_op", { action: "get", id: "media_5d1e7a9c3b20" })).toMatchObject({
+        ok: true,
+        clip: { filename: "badge.png", kind: "image" },
+      });
+      // A name the library does not hold resolves to nothing, as before.
+      expect(await p.store.resolveMediaRef("media_5d1e7a9c3b2")).toBeNull();
+    } finally {
+      await p.close();
+    }
+  });
 });
 
 // ── the checks are about the outcome, not the route ────────────────────────────────────
