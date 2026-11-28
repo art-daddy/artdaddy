@@ -891,6 +891,8 @@ const OUTSIDE_EDITS: Scenario[] = [
     id: "outside_split_then_remove_piece",
     title: "The person splits a clip by hand, then asks to delete the piece they cut off",
     tags: ["gap:outside-change-mentions", "lang:en", "turns:2", "clips:2", "outside:split"],
+    // A colour edit is measured first (inspect_color): the look surface answers it, as the app does.
+    surface: "look",
     seed: () =>
       timeline([
         vtrack("v1", 0, [vclip("talk", "talk.mp4", 0, 300), vclip("beach", "beach.mp4", 300, 450)]),

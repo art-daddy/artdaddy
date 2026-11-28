@@ -454,6 +454,7 @@ describe("the colour cases moved to the look surface look first and still pass t
     "fu_long_hands_off_interview",
     "fu_vivid_except_interview",
     "outside_reorder_then_fade_first",
+    "outside_split_then_remove_piece",
     "lang_tr_bw_undo_first_only",
   ];
   for (const id of MOVED)
