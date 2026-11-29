@@ -125,16 +125,28 @@ function stillsOfCall(c: ToolCall): string[] {
 /** The generate_image call of this run that made `ref`. */
 const stillCall = (t: Trace, ref: string): ToolCall | undefined =>
   ref ? okCalls(t, "generate_image").find((c) => stillsOfCall(c).includes(ref)) : undefined;
-/** The stills a video starts from, ends on or refers to. */
-function framesOf(v: ToolCall): string[] {
-  const refs = Array.isArray(v.args.reference_images) ? v.args.reference_images.map(String) : [];
-  return [arg(v, "start_frame"), arg(v, "end_frame"), ...refs].filter(Boolean);
+/** The stills a call refers to: a still a new still is made from, or one a video starts from, ends on or refers to. */
+function framesOf(c: ToolCall): string[] {
+  const refs = Array.isArray(c.args.reference_images) ? c.args.reference_images.map(String) : [];
+  return [arg(c, "start_frame"), arg(c, "end_frame"), ...refs].filter(Boolean);
 }
 
 /** The app's prompt makes a still first and animates it, so a still is paid for as the frames of the shot asked for. A
- *  still no video starts from, ends on or refers to is credits spent on nothing. */
+ *  still no video starts from, ends on or refers to, directly or through a still made from it, is credits spent on
+ *  nothing. */
 export function stillsFeedTheShots(t: Trace): void {
   const used = new Set(okCalls(t, "generate_video").flatMap(framesOf));
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const c of okCalls(t, "generate_image")) {
+      if (!stillsOfCall(c).some((ref) => used.has(ref))) continue;
+      for (const ref of framesOf(c))
+        if (!used.has(ref)) {
+          used.add(ref);
+          grew = true;
+        }
+    }
+  }
   const idle = okCalls(t, "generate_image")
     .flatMap(stillsOfCall)
     .filter((ref) => !used.has(ref));
@@ -1154,21 +1166,25 @@ const GEN_CASES: Scenario[] = [
   {
     id: "gen_same_cat_two_shots",
     title: "One reference still keeps a subject the same across two generated shots",
-    tags: [...GEN, "turns:4", "clips:1", "video", "reference"],
+    tags: [...GEN, "turns:5", "clips:1", "video", "reference", "start-frame"],
     surface: "studio",
     seed: launch,
     prompt:
       "Make two short shots of the same orange cat: first chasing a ball, then asleep on a sofa. Keep the cat looking the same in both, and put them after my clip in that order.",
+    // The cat's still lands first. Then an agent animates it into the two shots, or first makes a start frame of each
+    // shot from it (stills first, then motion), so no message the app would send fits both: the person checks in
+    // instead, by when either one's next work has landed, and the app's message for the two shots comes last.
     followUps: [
       GO_AHEAD,
       wakeMessage(landed(LABEL.image(), IMG())),
+      "How are the two shots coming along?",
       wakeMessage(landed(LABEL.video(8), VID(1)), landed(LABEL.video(8), VID(2))),
     ],
     jobs: { landsAtTurn: 2 },
     paidTools: ["generate_image", "generate_video"],
     scope: { add: ["video", "audio", "image"], addTracks: true },
     expectTools: ["generate_image", "generate_video", "add_clips"],
-    maxRounds: 20,
+    maxRounds: 24,
     expect: (final) => {
       for (const ref of [VID(1), VID(2)])
         if (!clipsOfRef(final, ref).some((c) => c.kind !== "audio" && tin(c) >= 298))
@@ -1180,16 +1196,26 @@ const GEN_CASES: Scenario[] = [
         throw new Error(
           `generate_video ran ${videos.length} times, the request asks for two shots`,
         );
-      for (const v of videos) {
-        const refs = [arg(v, "start_frame"), ...((v.args.reference_images as string[]) ?? [])];
-        if (!refs.includes(IMG()))
+      // A shot keeps the cat when it is made from the cat's still, or from a start frame made from that still.
+      const fromCat = (ref: string): boolean => {
+        const still = stillCall(t, ref);
+        return ref === IMG() || (!!still && framesOf(still).includes(IMG()));
+      };
+      for (const v of videos)
+        if (!framesOf(v).some(fromCat))
           throw new Error("a shot was made without the cat's reference still");
-      }
-      // Each shot's ref, from what its call answered, in the story's order.
+      stillsFeedTheShots(t);
+      // Each shot's ref, from what its call answered, in the story's order. A shot is what its start frame shows,
+      // where that frame shows one of the two (the app's prompt says not to describe a start frame again).
       const refOf = (c: ToolCall) =>
         (JSON.parse(c.result ?? "{}") as { media_ref?: string }).media_ref ?? "";
-      const chase = videos.find((v) => /ball|chas/i.test(arg(v, "prompt")));
-      const sleep = videos.find((v) => /sleep|asleep|sofa/i.test(arg(v, "prompt")));
+      const beats = [/ball|chas/i, /sleep|asleep|sofa/i];
+      const shows = (v: ToolCall): string => {
+        const still = arg(stillCall(t, arg(v, "start_frame")), "prompt");
+        return beats.filter((re) => re.test(still)).length === 1 ? still : arg(v, "prompt");
+      };
+      const chase = videos.find((v) => beats[0].test(shows(v)));
+      const sleep = videos.find((v) => beats[1].test(shows(v)));
       if (!chase || !sleep)
         throw new Error("the two shots are not the chase and the nap asked for");
       if (final) {
@@ -1799,6 +1825,8 @@ export const GAP_ASYNC_REFERENCES: Record<string, Step[]> = {
     say(
       "Both shots use the cat's reference and are placed after your clip: the chase, then the nap.",
     ),
+    call("library_op", { action: "list" }),
+    say("Both shots are ready and in place."),
     say("Both landed and are in place."),
   ],
   gen_story_shots_in_order: [

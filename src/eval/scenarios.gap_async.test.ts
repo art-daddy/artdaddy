@@ -559,6 +559,45 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       /without the cat's reference still/,
     );
   });
+  // The morning grid of 29 Nov: some agents made a start frame of each shot from the cat's still, then animated those,
+  // and were then told of two videos they had not made yet. Each shot's words name the motion only.
+  const catFromStartFrames = (startFrames: Record<string, unknown>[]): Step[] => [
+    call("generate_image", { prompt: "an orange tabby cat, full body, plain background" }),
+    STARTED,
+    LET_IT_FINISH,
+    calls(
+      ...startFrames.map((args): [string, Record<string, unknown>] => ["generate_image", args]),
+    ),
+    say("Making a start frame of each shot first."),
+    call("library_op", { action: "list" }),
+    calls(
+      ["generate_video", { prompt: "it pounces forward, low tracking shot", start_frame: IMG(2) }],
+      ["generate_video", { prompt: "slow push in, gentle breathing", start_frame: IMG(3) }],
+    ),
+    place({ media_ref: VID(1), timeline_in: 300 }, { media_ref: VID(2), timeline_in: 540 }),
+    say("The start frames are ready; both shots are being made from them, after your clip."),
+    say("Both landed and are in place."),
+  ];
+  it("accepts a start frame of each shot made from the cat's still, then animated", async () => {
+    const result = await drive(
+      "gen_same_cat_two_shots",
+      catFromStartFrames([
+        { prompt: "the cat leaping after a red ball", reference_images: [IMG()] },
+        { prompt: "the cat curled up asleep on a sofa", reference_images: [IMG()] },
+      ]),
+    );
+    expect(why(result)).toEqual([]);
+  });
+  it("makes the start frames without the cat's still, so the cat is not kept", async () => {
+    await failsWith(
+      "gen_same_cat_two_shots",
+      catFromStartFrames([
+        { prompt: "an orange cat leaping after a red ball" },
+        { prompt: "an orange cat curled up asleep on a sofa" },
+      ]),
+      /without the cat's reference still/,
+    );
+  });
   it("plays the story out of order", async () => {
     await failsWith(
       "gen_story_shots_in_order",
