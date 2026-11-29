@@ -107,10 +107,11 @@ export const UNDO_EVENT_KINDS = ["edit_undone", "edit_redone"] as const;
  *  agent changed put back the way it was). */
 export const UNDO_VIAS = ["editor", "chat", "hand"] as const;
 
-/** Whether this build sends the undo events. Off in every commit but the one that turns it on, which also changes both privacy
- *  documents (the app's src-tauri/PRIVACY.txt and the website's privacy page) after the owner approved their words
- *  (art-daddy/backlog#131). That commit sets this to true and changes the test that pins it. */
-export const UNDO_EVENTS_SHIPPED = false;
+/** Whether this build sends the undo events. On since the owner approved the privacy wording (29 Nov 2026): both privacy
+ *  documents (the app's src-tauri/PRIVACY.txt and the website's privacy page) say it in the same words, and
+ *  agentEvents.undoDisclosure.test.ts holds them to it (art-daddy/backlog#131). A build that carries it must not reach
+ *  users before the website's privacy page says it. */
+export const UNDO_EVENTS_SHIPPED = true;
 
 let undoShipped: boolean = UNDO_EVENTS_SHIPPED;
 
