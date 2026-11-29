@@ -320,7 +320,9 @@ describe("get_page", () => {
       html_chars: html.length,
       cached: false,
     });
-    expect(new TextDecoder().decode(fs.files.get(norm(reply.html_artifact_id))!)).toBe(html);
+    expect(new TextDecoder().decode(fs.files.get(norm(String(reply.html_artifact_id)))!)).toBe(
+      html,
+    );
   });
 
   it("reuses the saved page unless told to fetch it again, per URL and per viewport", async () => {
@@ -399,7 +401,7 @@ describe("get_page_image", () => {
     expect(reply._attachments).toHaveLength(1);
     expect(reply.note).toBeUndefined();
     const [store, bytes, name, kind, source] = register.mock.calls[0];
-    expect([store, [...bytes], kind, source]).toEqual([
+    expect([store, [...(bytes as Uint8Array)], kind, source]).toEqual([
       ctx.store,
       [0x89, 0x50],
       "image",
@@ -444,11 +446,10 @@ describe("get_page_image", () => {
       ctx,
     );
     expect(local.ok).toBe(false);
-    expect(local.error).toMatch(
-      /^url must be an http\(s\) web page, not file:\/\/\/C:\/Users\/me\/deep/,
-    );
-    expect(local.error).toMatch(/A local image comes in with import_media\.$/);
-    expect(local.error.length).toBeLessThan(240);
+    const said = String(local.error);
+    expect(said).toMatch(/^url must be an http\(s\) web page, not file:\/\/\/C:\/Users\/me\/deep/);
+    expect(said).toMatch(/A local image comes in with import_media\.$/);
+    expect(said.length).toBeLessThan(240);
     expect(calls).toEqual([]);
     expect(await web.getPageImageTool({ url: "" }, ctx)).toEqual({
       ok: false,
