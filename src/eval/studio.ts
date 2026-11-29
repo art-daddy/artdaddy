@@ -861,6 +861,11 @@ export function registerStudioStubs(
     defaults: { image: "gemini-image", video: "veo-video", tts: "tts-1", music: "music-1" },
   }));
 
+  // What the studio's own generations made, as the app catalogs it from the moment a generation starts
+  // (tools/import.ts registerPendingClip): the library below finds it by id and lists it. The job stand-ins (jobs.ts)
+  // replace these four tools and answer from the app's own catalog, so this stays empty there.
+  const generatedHere = new Map<string, { kind: string; filename: string }>();
+
   registry.register("generate_image", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
     const prompt = str(a.prompt, "an image");
@@ -870,8 +875,13 @@ export function registerStudioStubs(
       path: `library/gen_image_${i + 1}.png`,
       kind: "image" as const,
     }));
-    for (const asset of assets)
+    for (const asset of assets) {
       state.generated.push({ media_ref: asset.media_ref, kind: "image", prompt });
+      generatedHere.set(asset.media_ref, {
+        kind: "image",
+        filename: asset.path.slice("library/".length),
+      });
+    }
     return { ok: true, model: str(a.model, "gemini-image"), status: "generating", count, assets };
   });
 
@@ -879,6 +889,7 @@ export function registerStudioStubs(
     const a = (args ?? {}) as Record<string, unknown>;
     const prompt = str(a.prompt, "a video");
     state.generated.push({ media_ref: STUDIO_VIDEO_REF, kind: "video", prompt });
+    generatedHere.set(STUDIO_VIDEO_REF, { kind: "video", filename: `${STUDIO_VIDEO_REF}.mp4` });
     return {
       ok: true,
       model: str(a.model, "veo-video"),
@@ -892,6 +903,10 @@ export function registerStudioStubs(
     const a = (args ?? {}) as Record<string, unknown>;
     const text = str(a.text ?? a.script, "Welcome to the show.");
     state.generated.push({ media_ref: STUDIO_VOICEOVER_REF, kind: "audio", prompt: text });
+    generatedHere.set(STUDIO_VOICEOVER_REF, {
+      kind: "audio",
+      filename: `${STUDIO_VOICEOVER_REF}.mp3`,
+    });
     return {
       ok: true,
       status: "generating",
@@ -907,6 +922,7 @@ export function registerStudioStubs(
     const a = (args ?? {}) as Record<string, unknown>;
     const prompt = str(a.prompt, "a music bed");
     state.generated.push({ media_ref: STUDIO_MUSIC_REF, kind: "audio", prompt });
+    generatedHere.set(STUDIO_MUSIC_REF, { kind: "audio", filename: `${STUDIO_MUSIC_REF}.mp3` });
     return {
       ok: true,
       model: str(a.model, "music-1"),
@@ -1012,8 +1028,19 @@ export function registerStudioStubs(
     ...(r.tags ? { tags: r.tags } : {}),
     ...(r.notes !== undefined ? { notes: r.notes } : {}),
   });
+  /** The studio's generations join the catalog as they are made. The studio lands everything at once, so they join as
+   *  landed rows; one the person deleted stays deleted, and an id nothing made stays unknown. */
+  const cataloged = new Set<string>();
+  const catalogGenerated = (): void => {
+    for (const [id, g] of generatedHere) {
+      if (cataloged.has(id)) continue;
+      cataloged.add(id);
+      library.push({ id, filename: g.filename, kind: g.kind, folder: "" });
+    }
+  };
 
   registry.register("get_project_state", async () => {
+    catalogGenerated();
     const active = activeProject(state);
     return {
       ok: true,
@@ -1053,6 +1080,7 @@ export function registerStudioStubs(
     const id = typeof a.id === "string" ? a.id.trim() : undefined;
     state.libraryOps.push({ action, id });
     if (!action) return { ok: false, error: "an 'action' is required" };
+    catalogGenerated();
     const found = library.find((r) => r.id === id);
     switch (action) {
       case "list": {
