@@ -14,6 +14,7 @@ export interface ParamSchema {
   type?: string | string[];
   minimum?: number;
   maximum?: number;
+  enum?: readonly unknown[];
   required?: string[];
   properties?: Record<string, ParamSchema>;
   items?: ParamSchema;

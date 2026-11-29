@@ -300,9 +300,16 @@ describe("manage_project", () => {
     expect(body(reply)).toEqual({ created: "made_1", name: "Trailer", ready: true });
   });
 
-  it("create: an fps that is not a number is not passed on as one", async () => {
+  it("create: an fps written as plain text is passed on as that number, and other text is not", async () => {
+    // A number written as text is read as the number at every numeric parameter
+    // (art-daddy/backlog#209), manage_project's fps included, though the bridge answers that tool
+    // itself. Until then "25" was not passed on at all. Text that is no plain number still is not.
     await call("manage_project", { action: "create", name: "T", fps: "25" });
-    expect(h.created).toEqual([["T", undefined, undefined]]);
+    await call("manage_project", { action: "create", name: "T", fps: "25 fps" });
+    expect(h.created).toEqual([
+      ["T", undefined, 25],
+      ["T", undefined, undefined],
+    ]);
   });
 
   it.each([
