@@ -190,9 +190,15 @@ describe("displaySize: the shape a source is shown in", () => {
         (w, h, a, b) => {
           const shown = displaySize({ width: w, height: h, sample_aspect_ratio: `${a}:${b}` })!;
           expect(shown.h).toBe(h);
-          expect(shown.w).toBe(Math.max(1, Math.round((w * a) / b)));
+          expect(Number.isInteger(shown.w)).toBe(true);
+          expect(shown.w).toBeGreaterThanOrEqual(1);
+          // The whole pixel nearest the stretched width, give or take float error; one pixel when it is under one.
+          // On an exact half either neighbour is right: 6687 at 49:6 is 54610.5, and 6687 * (49 / 6) lands just under.
+          expect(Math.abs(shown.w - Math.max(1, (w * a) / b))).toBeLessThanOrEqual(0.5 + 1e-6);
         },
       ),
+      // An exact half that a CI run hit, run first every time.
+      { examples: [[6687, 1, 49, 6]] },
     );
   });
 
