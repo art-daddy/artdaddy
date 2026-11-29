@@ -1,11 +1,13 @@
 // The MCP door, fuzzed in both directions: a malformed or unknown request is refused cleanly and runs nothing, and a
-// legitimate one, generated from the real tool schemas, is never refused and reaches its tool unchanged.
+// legitimate one, generated from the real tool schemas, is never refused and reaches its tool unchanged (a number
+// written as text aside, which arrives as the number).
 //
 // The door is `dispatch` (bridge.ts), what Rust hands every `tools/list` and `tools/call` to, and below it the REAL tool host
 // and the REAL argument gate (ClientToolRegistry: arguments must be an object, an undeclared top-level name is refused,
-// numbers are clamped to the catalog's range, a strict-mode null or empty string is dropped). Only the tools themselves are
-// recorders, so a test sees exactly which tool ran and with what, and that nothing ran for a refused call. The catalog is
-// the real one. Rust's own framing (malformed JSON, batches, notifications, bodies) is tested in src-tauri/src/mcp.rs.
+// numbers are clamped to the catalog's range, a strict-mode null or empty string is dropped, a number written as text is
+// read as the number). Only the tools themselves are recorders, so a test sees exactly which tool ran and with what, and
+// that nothing ran for a refused call. The catalog is the real one. Rust's own framing (malformed JSON, batches,
+// notifications, bodies) is tested in src-tauri/src/mcp.rs.
 import fc from "fast-check";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -213,6 +215,7 @@ const json = (value: unknown): unknown => JSON.parse(JSON.stringify(value));
 
 describe("a legitimate request is never refused or changed", () => {
   it("runs the tool it names, once, with exactly the arguments it sent, and hands back what the tool answered", async () => {
+    const { numbersFromText } = await import("../contract/clamp");
     const calls = await legitimateCalls();
     await fc.assert(
       fc.asyncProperty(calls, async ({ name, args }) => {
@@ -220,7 +223,10 @@ describe("a legitimate request is never refused or changed", () => {
         const reply = await call(name, args);
         expect(reply.isError, replyText(reply)).toBe(false);
         expect(h.calls.map((c) => c.name)).toEqual([name]);
-        expect(h.calls[0].args).toEqual(json(args));
+        // Exactly as sent, but for one reading the door makes on purpose (art-daddy/backlog#209): a number written as
+        // text, where the parameter takes a number, arrives as that number. A font size takes a number or text, so its
+        // generated text can be "0" or "48", which arrives as 0 or 48. numbersFromText has tests of its own.
+        expect(h.calls[0].args).toEqual(json(numbersFromText(name, args)));
         // The tool knows it was called over MCP: that decides what it tells an agent nothing will wake (refState.ts).
         expect(h.calls[0].surface).toBe("mcp");
         expect(JSON.parse(replyText(reply))).toEqual({ ok: true, ran: name });
