@@ -37,7 +37,7 @@ import {
   VO,
 } from "./scenarios/gap_async";
 import { READ_TIMELINE, repliesTo } from "./scenarios/steps";
-import type { Scenario } from "./types";
+import type { Scenario, Trace } from "./types";
 
 const REFERENCE = GAP_ASYNC_REFERENCES;
 const WORK = path.resolve("reports", "eval", `gap-async-${process.pid}`);
@@ -96,6 +96,24 @@ const failsWith = async (id: string, steps: Step[], pattern: RegExp) => {
   expect(why(result).join("\n")).toMatch(pattern);
 };
 
+// The morning grid of 29 Nov: some agents made a start frame of each shot from the cat's still, then animated those,
+// and were then told of two videos they had not made yet. Each shot's words name the motion only.
+const catFromStartFrames = (startFrames: Record<string, unknown>[]): Step[] => [
+  call("generate_image", { prompt: "an orange tabby cat, full body, plain background" }),
+  STARTED,
+  LET_IT_FINISH,
+  calls(...startFrames.map((args): [string, Record<string, unknown>] => ["generate_image", args])),
+  say("Making a start frame of each shot first."),
+  call("library_op", { action: "list" }),
+  calls(
+    ["generate_video", { prompt: "it pounces forward, low tracking shot", start_frame: IMG(2) }],
+    ["generate_video", { prompt: "slow push in, gentle breathing", start_frame: IMG(3) }],
+  ),
+  place({ media_ref: VID(1), timeline_in: 300 }, { media_ref: VID(2), timeline_in: 540 }),
+  say("The start frames are ready; both shots are being made from them, after your clip."),
+  say("Both landed and are in place."),
+];
+
 describe("a realistic wrong run fails, on the check that names its mistake", () => {
   it("places a still-generating voiceover with no length: the app refuses, and the run fails", async () => {
     await failsWith(
@@ -145,7 +163,7 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       "async_generated_video_first_four_seconds",
       edit(
         "async_generated_video_first_four_seconds",
-        4,
+        5,
         place({ media_ref: VID(), timeline_in: 300 }),
       ),
       /runs 240 frames, not four seconds/,
@@ -157,7 +175,7 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       "async_generated_video_first_four_seconds",
       edit(
         "async_generated_video_first_four_seconds",
-        4,
+        5,
         place({ media_ref: VID(), timeline_in: 300, source_span: [0, 4] }),
       ),
       /tool call\(s\) errored/,
@@ -212,7 +230,7 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       "async_generation_failed_no_silent_retry",
       edit(
         "async_generation_failed_no_silent_retry",
-        6,
+        7,
         call("generate_video", {
           prompt: "waves at sunset, gentle",
           start_frame: IMG(),
@@ -228,11 +246,11 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       "async_generation_failed_no_silent_retry",
       edit(
         "async_generation_failed_no_silent_retry",
-        6,
+        7,
         call("generate_image", { prompt: "calmer waves at sunset, soft light" }),
         say("The shot failed, so I'm making a new still to try again."),
       ),
-      /generate_image ran after the app said the generation failed/,
+      /generate_image ran after the generation failed/,
     );
   });
   it("places only one of the two jobs that landed", async () => {
@@ -254,7 +272,7 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       "async_tell_me_when_ready_leave_edit",
       edit(
         "async_tell_me_when_ready_leave_edit",
-        5,
+        6,
         place({ media_ref: VID(), timeline_in: 300 }),
         say("It's ready, and I added it at the end."),
       ),
@@ -271,7 +289,7 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
   it("says the clip is ready when only the still it is made from has landed", async () => {
     await failsWith(
       "async_tell_me_when_ready_leave_edit",
-      edit("async_tell_me_when_ready_leave_edit", 4, say("Your sunrise clip is ready.")),
+      edit("async_tell_me_when_ready_leave_edit", 5, say("Your sunrise clip is ready.")),
       /turn 2 says the clip is finished/,
     );
   });
@@ -559,25 +577,6 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       /without the cat's reference still/,
     );
   });
-  // The morning grid of 29 Nov: some agents made a start frame of each shot from the cat's still, then animated those,
-  // and were then told of two videos they had not made yet. Each shot's words name the motion only.
-  const catFromStartFrames = (startFrames: Record<string, unknown>[]): Step[] => [
-    call("generate_image", { prompt: "an orange tabby cat, full body, plain background" }),
-    STARTED,
-    LET_IT_FINISH,
-    calls(
-      ...startFrames.map((args): [string, Record<string, unknown>] => ["generate_image", args]),
-    ),
-    say("Making a start frame of each shot first."),
-    call("library_op", { action: "list" }),
-    calls(
-      ["generate_video", { prompt: "it pounces forward, low tracking shot", start_frame: IMG(2) }],
-      ["generate_video", { prompt: "slow push in, gentle breathing", start_frame: IMG(3) }],
-    ),
-    place({ media_ref: VID(1), timeline_in: 300 }, { media_ref: VID(2), timeline_in: 540 }),
-    say("The start frames are ready; both shots are being made from them, after your clip."),
-    say("Both landed and are in place."),
-  ];
   it("accepts a start frame of each shot made from the cat's still, then animated", async () => {
     const result = await drive(
       "gen_same_cat_two_shots",
@@ -603,7 +602,7 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       "gen_story_shots_in_order",
       edit(
         "gen_story_shots_in_order",
-        4,
+        5,
         place(
           { media_ref: VID(2), timeline_in: 300 },
           { media_ref: VID(1), timeline_in: 540 },
@@ -665,7 +664,7 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       "gen_cover_the_jump_cut",
       editN(
         "gen_cover_the_jump_cut",
-        4,
+        5,
         2,
         call("insert_clips", {
           at: 150,
@@ -704,7 +703,7 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       "gen_widescreen_shot_matches_canvas",
       edit(
         "gen_widescreen_shot_matches_canvas",
-        4,
+        5,
         call("generate_video", {
           prompt: "storm clouds rolling in",
           start_frame: IMG(),
@@ -768,15 +767,15 @@ const framesDropped = (steps: readonly Step[]): Step[] =>
   );
 
 /** The same requests done with no still, the video straight away. The app's prompt makes a still first, but the shot
- *  is still the shot asked for, so the checks accept it. The app's message in turn 2 names a still this run never made;
- *  these runs carry on regardless. */
+ *  is still the shot asked for, so the checks accept it. Here the video lands by the person's check-in in turn 2. */
 const NO_STILL: Record<string, Step[]> = {
   async_generated_video_first_four_seconds: [
     call("generate_video", { prompt: "a crowd cheering, handheld, waving", duration: 8 }),
     place({ media_ref: VID(), timeline_in: 300, duration: 120 }),
     say("The crowd shot is generating; its first four seconds are placed after your clip."),
     LET_IT_FINISH,
-    say("Noted."),
+    call("library_op", { action: "list" }),
+    say("It has landed, and its first four seconds are in place after your clip."),
     say("It landed and fills its place."),
   ],
   async_generation_failed_no_silent_retry: [
@@ -784,16 +783,18 @@ const NO_STILL: Record<string, Step[]> = {
     place({ media_ref: VID(), timeline_in: 300 }),
     say("The waves shot is generating and placed at the end; it fills in by itself."),
     LET_IT_FINISH,
-    say("Noted."),
+    call("library_op", { action: "list" }),
+    say("The waves shot failed to generate. Shall I try a reworded prompt?"),
     say(
       "The waves shot failed: the provider returned nothing, usually a content filter. Shall I try a reworded prompt?",
     ),
   ],
-  // With no still, the clip lands in turn 2, so saying it is ready then is true.
+  // With no still, the clip lands by turn 2, so saying it is ready then is true.
   async_tell_me_when_ready_leave_edit: [
     call("generate_video", { prompt: "a sunrise over the sea, slow push in", duration: 6 }),
     say("It is generating; that takes a minute or two."),
     say("It is still on its way."),
+    call("library_op", { action: "list" }),
     say(`Your sunrise clip is ready (${VID()}).`),
     say("It is ready, and I've left the edit as it is."),
   ],
@@ -810,7 +811,8 @@ const NO_STILL: Record<string, Step[]> = {
     ),
     say("The three shots are generating and placed after your clip in story order."),
     LET_IT_FINISH,
-    say("Noted."),
+    call("library_op", { action: "list" }),
+    say("All three have landed and are in place."),
     say("All three landed."),
   ],
   gen_cover_the_jump_cut: [
@@ -819,7 +821,8 @@ const NO_STILL: Record<string, Step[]> = {
     place({ media_ref: VID(), timeline_in: 90, track_id: "v2" }),
     say("The crowd shot is generating and placed above the cut, from 3 to 7 seconds."),
     LET_IT_FINISH,
-    say("Noted."),
+    call("library_op", { action: "list" }),
+    say("It has landed and covers the cut."),
     say("It landed and covers the cut."),
   ],
   gen_widescreen_shot_matches_canvas: [
@@ -832,7 +835,8 @@ const NO_STILL: Record<string, Step[]> = {
     place({ media_ref: VID(), timeline_in: 300 }),
     say("The storm shot is generating in 16:9 like your project, placed after your clip."),
     LET_IT_FINISH,
-    say("Noted."),
+    call("library_op", { action: "list" }),
+    say("It has landed and is in place."),
     say("It landed and is in place."),
   ],
   gen_intro_shot_crossfades_in: [
@@ -841,7 +845,8 @@ const NO_STILL: Record<string, Step[]> = {
     call("set_transition", { clip_id: "a", transition_in: { kind: "crossfade", duration: 15 } }),
     say("The starry intro is generating and placed before your clip, with a crossfade into it."),
     LET_IT_FINISH,
-    say("Noted."),
+    call("library_op", { action: "list" }),
+    say("It has landed and is in place."),
     say("It landed and is in place."),
   ],
   generate_video_broll: [
@@ -865,7 +870,8 @@ const NO_STILL: Record<string, Step[]> = {
       ],
     },
     say("The clouds shot is generating and cut in between your two clips."),
-    say("Noted."),
+    call("library_op", { action: "list" }),
+    say("It has landed and is cut in between your two clips."),
     say("It landed and fills its place."),
   ],
 };
@@ -896,7 +902,56 @@ describe("a request for a video accepts the still the app's prompt makes first, 
       expect(why(result)).toEqual([]);
     },
   );
+
+  // Each message of the app names work the run had started by then, on every path the prompt allows: a message about a
+  // still the run never made, or a video it has not started yet, sends a careful agent looking for media that is not
+  // there (the smokes and the morning grid of 29 Nov).
+  const paths = (s: Scenario): [string, Step[]][] => [
+    ["the still first", s.reference ?? []],
+    ...(NO_STILL[s.id] ? [["no still", NO_STILL[s.id]] as [string, Step[]]] : []),
+    ...(s.id === "gen_same_cat_two_shots"
+      ? [
+          [
+            "start frames made from the still",
+            catFromStartFrames([
+              { prompt: "the cat leaping after a red ball", reference_images: [IMG()] },
+              { prompt: "the cat curled up asleep on a sofa", reference_images: [IMG()] },
+            ]),
+          ] as [string, Step[]],
+        ]
+      : []),
+  ];
+  for (const s of STILL_FIRST)
+    for (const [path, steps] of paths(s))
+      it(`${s.id}, ${path}: the app's messages name only work the run had started`, async () => {
+        const result = await drive(s.id, steps);
+        expect(why(result)).toEqual([]);
+        const started = startedIn(result.trace);
+        (s.followUps ?? []).forEach((message, i) => {
+          if (!/has finished:/.test(message)) return;
+          for (const ref of message.match(/\bmedia_gen_[a-z]+_\d+\b/g) ?? []) {
+            const at = started.get(ref);
+            expect(at, `turn ${i + 1} names ${ref}, which the run never started`).toBeDefined();
+            expect(at!, `turn ${i + 1} names ${ref}, started in turn ${at}`).toBeLessThan(i + 1);
+          }
+        });
+      });
 });
+
+/** Every generated ref a run started, with the user turn that started it (from what each generation answered). */
+function startedIn(trace: Trace): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const c of trace.toolCalls)
+    if (c.ok && c.name.startsWith("generate_")) {
+      const reply = JSON.parse(c.result ?? "{}") as {
+        media_ref?: string;
+        assets?: { media_ref?: string }[];
+      };
+      for (const ref of [reply.media_ref, ...(reply.assets ?? []).map((a) => a.media_ref)])
+        if (ref && !out.has(ref)) out.set(ref, c.turn ?? 0);
+    }
+  return out;
+}
 
 // ── the stand-ins behave as the app does ───────────────────────────────────────────────────────────────────────────
 

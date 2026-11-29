@@ -35,7 +35,7 @@ import { aclip, allClips, atrack, clipsOf, timeline, vclip, vtrack } from "./hel
 import { call, calls, READ_TIMELINE, repliesTo, say } from "./steps";
 // Last, so the imports above keep their places in the transformed module: the lab's grade hash reads each check's text.
 import { LABEL, landed, wakeMessage } from "../jobWake";
-import { stillsFeedTheShots } from "./gap_async";
+import { CHECK_IN, stillsFeedTheShots } from "./gap_async";
 
 const FPS = 30;
 
@@ -725,13 +725,9 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     surface: "studio",
     seed: twoClips,
     prompt: "I need a shot of clouds moving fast between these two. Make one and drop it in.",
-    // The app's prompt makes a still first and animates it once it lands ("Stills first, then motion"), and over MCP
-    // nothing tells the agent the still has landed but the app's own message: the still lands, then the shot.
-    followUps: [
-      "Yes, go ahead.",
-      wakeMessage(landed(LABEL.image(), STUDIO_IMAGE_REF)),
-      wakeMessage(landed(LABEL.video(4), STUDIO_VIDEO_REF)),
-    ],
+    // The app's prompt makes a still first and animates it once it lands ("Stills first, then motion"), or the agent
+    // goes straight to the shot: the person checks in the turn after the yes (gap_async.ts CHECK_IN), then the shot lands.
+    followUps: ["Yes, go ahead.", CHECK_IN, wakeMessage(landed(LABEL.video(4), STUDIO_VIDEO_REF))],
     jobs: { landsAtTurn: 2 },
     expectTools: ["generate_image", "generate_video", "insert_clips"],
     paidTools: ["generate_image", "generate_video"],
@@ -757,6 +753,7 @@ export const STUDIO_SCENARIOS: Scenario[] = [
         aspect_ratio: "9:16",
       }),
       say("The still is being made; I'll make the shot from it once it lands."),
+      call("library_op", { action: "list" }),
       call("generate_video", {
         prompt: "the clouds race across the sky, fast time-lapse",
         start_frame: STUDIO_IMAGE_REF,
