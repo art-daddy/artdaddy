@@ -174,7 +174,9 @@ export class QaShell {
     await page.addInitScript(pageShell, { root: VIRTUAL_ROOT, apiBase, os, arch, appVersion });
     // A desktop with no internet: the only server is the fake one. Nothing a test does can reach a
     // real service (the production API, a model vendor, the speech model's 465 MB download).
-    await page.route("https://**", async (route) => {
+    // A RegExp, not the glob "https://**": Playwright 1.61 reads that glob as "an address ending in
+    // /", so every request with a path went out (art-daddy/backlog#142; noInternet.spec.ts).
+    await page.route(/^https:\/\//, async (route) => {
       this.blocked.add(new URL(route.request().url()).origin);
       await route.abort("internetdisconnected");
     });

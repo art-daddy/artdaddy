@@ -29,8 +29,9 @@ Two stand-ins, both started fresh for every test by the fixture in `lib/qa.ts`:
   browser. Files live in a real folder under the test's output folder (the app sees it as
   `/qa-home/...`), `sidecar_run` runs the shipped ffprobe/ffmpeg from `src-tauri/binaries`, the OS
   file dialog answers what the test queued (`qa.shell.pickFiles`), the keychain holds a saved
-  session, and the internet is cut off (only the fake server answers). An unknown native command is
-  refused and listed in the test's `qa-shell.json` attachment.
+  session, and the internet is cut off: every https request is refused and its address kept in
+  `qa.shell.blocked` (`noInternet.spec.ts` holds the shell to it), so only the fake server answers.
+  An unknown native command is refused and listed in the test's `qa-shell.json` attachment.
 
 What the shell does not cover: the real Rust commands, WebView2 and WKWebView themselves, real OS
 dialogs and the MCP server. Those belong to `e2e/desktop`.
