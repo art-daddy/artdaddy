@@ -86,6 +86,7 @@ describe("pixFmtHasAlpha, against every pixel format the shipped ffmpeg knows", 
     "rgba64le",
     "bgra64be",
     "ayuv64le",
+    "ayuv",
   ])("knows %s, and says what ffmpeg says of it", async (name) => {
     const hasAlpha = await load();
     expect(ALPHA.has(name), `${name} is a format the shipped ffmpeg knows`).toBe(true);

@@ -157,6 +157,23 @@ describe("the reference images the generate_image schema offers every model", ()
 });
 
 describe("the vendor model each offered model runs", () => {
+  // A model the agent names wrongly is refused with the list to pick from: that list is the one the schema offers.
+  it("is refused, for a model no schema offers, with the models the schema does offer", async () => {
+    const { run } = await load();
+    const refused: Array<[string, Record<string, unknown>]> = [
+      ["generate_image", { prompt: "a red kite", model: "nope" }],
+      ["generate_video", { prompt: "a red kite", model: "nope" }],
+      ["generate_voiceover", { text: "Hello there.", model: "nope" }],
+      ["generate_music", { prompt: "a calm bed", model: "nope" }],
+    ];
+    for (const [name, args] of refused) {
+      const reply = await run(name, args);
+      expect(reply.ok, name).toBe(false);
+      const options = /options: ([^)]*)\)?$/.exec(String(reply.error))?.[1].split(", ");
+      expect(options?.sort(), `${name}: ${reply.error}`).toEqual([...offered(name)].sort());
+    }
+  });
+
   // The server routes a call by its provider; a vendor id of another family is a call to the wrong vendor.
   const FAMILY: Record<string, RegExp> = {
     gemini: /^(gemini|veo)-/,
