@@ -50,7 +50,17 @@ export default {
     "!src/**/*.test.ts",
     "!src/**/*.e2e.ts",
     "!src/tools/__e2e.ts",
+    // Whole files of data, not logic (no function in either): what a change in one would measure is how many
+    // numbers a test restates. The font table is generated from the shipped fonts and fontMetrics.test.ts compares
+    // every number with them; the cost table is held placeholders, its shape pinned by costTable.test.ts. Tables
+    // inside files of logic are left out by the ignorer below, which names each with the test that pins it.
+    "!src/timeline/fontMetrics.data.ts",
+    "!src/timeline/costTable.ts",
   ],
+  // The tables named in scripts/ci/strykerDataTables.mjs are data, as the server's mutation run treats a table built at
+  // load time: not mutated, and each pinned by a conformance test instead.
+  plugins: ["@stryker-mutator/*", "./scripts/ci/strykerDataTables.mjs"],
+  ignorers: ["data-tables"],
   coverageAnalysis: "perTest",
   concurrency: 4,
   timeoutMS: 20000,

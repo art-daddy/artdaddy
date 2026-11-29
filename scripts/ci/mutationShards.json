@@ -80,7 +80,6 @@
           "src/timeline/bus.ts": 0.02,
           "src/timeline/exportActivity.ts": 0.18,
           "src/timeline/exportQueue.ts@track": 2.19,
-          "src/timeline/fontMetrics.data.ts": 0.52,
           "src/timeline/leanGrade.ts": 0.06,
           "src/timeline/model.ts": 0.04,
           "src/timeline/shapeMemory.ts": 0.36
@@ -152,7 +151,6 @@
         },
         "timeline-15": {
           "src/timeline/costShape.ts": 0.44,
-          "src/timeline/costTable.ts": 0.1,
           "src/timeline/exportAttempts.ts": 0.55,
           "src/timeline/exportChoiceView.ts": 0.69,
           "src/timeline/exportKeepGoing.ts": 0.01,
