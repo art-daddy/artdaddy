@@ -3,7 +3,7 @@
 // The contract is the REAL bundled one, not a stand-in: what an external agent receives is the
 // committed catalog, and a substitute catalog would agree with itself while the shipped file was
 // empty or names-only — the exact regression bundling was meant to end.
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { WITHDRAWN_TOOLS } from "../contract/withdrawn";
 
 async function listTools(): Promise<Record<string, unknown>> {
@@ -430,6 +430,14 @@ describe("what a program was answered with, for the panel (UJ-085)", () => {
 });
 
 describe("MCP trace delivery", () => {
+  // The first get_timeline call imports every tool the registry holds. On a busy machine compiling
+  // them took longer than the 15 s each test here allows (29 Nov, at 100% CPU, with and without
+  // the change of art-daddy/backlog#209), so they are compiled here, once. Each test still imports
+  // them afresh after its reset, which then takes well under a second.
+  beforeAll(async () => {
+    await import("../tools");
+  }, 180_000);
+
   beforeEach(() => {
     vi.resetModules();
     vi.doUnmock("../contract");
