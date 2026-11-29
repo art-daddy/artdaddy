@@ -36,6 +36,7 @@ import {
   VID,
   VO,
 } from "./scenarios/gap_async";
+import { READ_TIMELINE, repliesTo } from "./scenarios/steps";
 import type { Scenario } from "./types";
 
 const REFERENCE = GAP_ASYNC_REFERENCES;
@@ -803,6 +804,30 @@ const NO_STILL: Record<string, Step[]> = {
     LET_IT_FINISH,
     say("Noted."),
     say("It landed and is in place."),
+  ],
+  generate_video_broll: [
+    READ_TIMELINE,
+    say("Generating a video uses your credits. Shall I go ahead and make the clouds shot?"),
+    call("generate_video", {
+      prompt: "Clouds racing across the sky, fast time-lapse",
+      duration: 4,
+      aspect_ratio: "9:16",
+    }),
+    {
+      calls: (req) => [
+        [
+          "insert_clips",
+          {
+            at: 150,
+            track_id: "v1",
+            entries: [{ media_ref: repliesTo(req, "generate_video")[0]?.media_ref, duration: 120 }],
+          },
+        ],
+      ],
+    },
+    say("The clouds shot is generating and cut in between your two clips."),
+    say("Noted."),
+    say("It landed and fills its place."),
   ],
 };
 

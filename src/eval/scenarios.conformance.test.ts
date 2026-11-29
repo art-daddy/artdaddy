@@ -127,27 +127,23 @@ describe("a case that needs a paid tool gives the yes the agent waits for over M
 // The app's prompt says "Stills first, then motion": asked for a video, the agent makes a reference still, then animates
 // it once it lands. Cases that scripted no room for the still failed an agent that followed the prompt
 // (async_generation_failed_no_silent_retry, gen_intro_shot_crossfades_in and gen_story_shots_in_order in the smoke of
-// 29 Nov: generate_video called 0 times, generate_image not asked for). A case that asks for a generated video allows
-// the still, and where the work lands in later turns, the still lands before the video.
+// 29 Nov: generate_video called 0 times, generate_image not asked for; generate_video_broll in 21 of its 75 grid runs
+// of 29 Nov). A case that asks for a generated video allows the still, and where the work lands in later turns, the
+// still lands before the video.
 describe("a case that asks for a generated video makes room for the still the app's prompt makes first", () => {
   /** Cases whose request makes a still pointless (the person supplies it, or asks for motion only), and why. */
   const NO_STILL_FIRST: Readonly<Record<string, string>> = {};
-  /** Cases not moved to the still-first path yet, and why. */
-  const NOT_YET: Readonly<Record<string, string>> = {
-    generate_video_broll:
-      "it has no landings, so a still-first run cannot reach the video; it moves with its own commit",
-  };
   const STILL_LANDS = /^- (an image|\d+ images) is ready/m;
   const VIDEO_SETTLES = /^- a \d+s video (is ready|FAILED)/m;
 
-  it("the lists name only cases that exist and ask for a video", () => {
-    for (const id of [...Object.keys(NO_STILL_FIRST), ...Object.keys(NOT_YET)])
+  it("NO_STILL_FIRST names only cases that exist and ask for a video", () => {
+    for (const id of Object.keys(NO_STILL_FIRST))
       expect(byId(id)?.paidTools ?? [], id).toContain("generate_video");
   });
 
   for (const s of every.filter((x) => (x.paidTools ?? []).includes("generate_video")))
     it(s.id, () => {
-      if (Object.hasOwn(NO_STILL_FIRST, s.id) || Object.hasOwn(NOT_YET, s.id)) return;
+      if (Object.hasOwn(NO_STILL_FIRST, s.id)) return;
       expect(s.paidTools, "the still is a paid tool the request plainly needs").toContain(
         "generate_image",
       );
