@@ -495,6 +495,17 @@ describe("a look-up never finds what is not in the person's library", () => {
     expect((await run("library_op", { action: "get", id: STUDIO_REPLAY_REF })).ok).toBe(true);
   });
 
+  it("an absolute path names only a linked file's own path, not any file of the same name", async () => {
+    const registry = new ClientToolRegistry();
+    const tl = timeline([vtrack("v1", 0, [vclip("held", HELD, 0, 90)])]);
+    registerStudioStubs(registry, emptyStudioState(), 30, async () => tl);
+    const resolve = async (name: string) =>
+      (await registry.run("library_op", { action: "resolve", id_or_path: name })) as Reply;
+    expect((await resolve(`library/${HELD}`)).ok).toBe(true);
+    for (const elsewhere of [`C:/Elsewhere/${HELD}`, `/home/someone/${HELD}`])
+      expect((await resolve(elsewhere)).ok, elsewhere).toBe(false);
+  });
+
   it("footage answers for its own files alone: one deleted stays gone though the project played it", async () => {
     const s = caseOn("footage", {
       seed: () => timeline([vtrack("v1", 0, [vclip("shore", "media_shore", 0, 90)])]),
