@@ -58,7 +58,7 @@ const GUESS = "A rough guess";
 const input = (over: Partial<DialogEstimateInput> = {}): DialogEstimateInput => ({
   workload,
   settings: { resolution: "source", quality: "medium", fps: null },
-  mode: "full",
+  mode: "quality",
   chip: null,
   faster: false,
   history: [earlier],
@@ -80,17 +80,17 @@ afterEach(() => {
 describe("which way the sentence is about", () => {
   // The earlier export prices every way, each by its own speed: three different sentences.
   it("Full quality reads the normal setting, or the faster one when it is on", () => {
-    const normal = dialogEstimate(input({ mode: "full", faster: false }));
+    const normal = dialogEstimate(input({ mode: "quality", faster: false }));
     expect(normal.line).toContain(FROM_HISTORY);
     expect(normal.line).toMatch(/^Expected: /);
-    const faster = dialogEstimate(input({ mode: "full", faster: true }));
+    const faster = dialogEstimate(input({ mode: "quality", faster: true }));
     expect(faster.line).toContain(FROM_HISTORY);
     expect(faster.line).not.toBe(normal.line);
   });
 
   it("Fast reads the chip that passed its test, and the normal setting when no chip did", () => {
-    const normal = dialogEstimate(input({ mode: "full", faster: false })).line;
-    const faster = dialogEstimate(input({ mode: "full", faster: true })).line;
+    const normal = dialogEstimate(input({ mode: "quality", faster: false })).line;
+    const faster = dialogEstimate(input({ mode: "quality", faster: true })).line;
     const noChip = dialogEstimate(input({ mode: "fast", chip: null }));
     expect(noChip.line).toBe(normal);
     expect(dialogEstimate(input({ mode: "fast", chip: undefined })).line).toBe(normal);
@@ -149,8 +149,8 @@ describe("the other lines", () => {
 
   it("with the new estimate off, Fast with a chip and Full quality's faster setting are each their own line", () => {
     __setExportFlag("estimate_v2", false);
-    const full = dialogEstimate(input({ mode: "full", faster: false, history: [] })).line;
-    const faster = dialogEstimate(input({ mode: "full", faster: true, history: [] })).line;
+    const full = dialogEstimate(input({ mode: "quality", faster: false, history: [] })).line;
+    const faster = dialogEstimate(input({ mode: "quality", faster: true, history: [] })).line;
     const chip = dialogEstimate(input({ mode: "fast", chip: "nvidia", history: [] })).line;
     expect(faster).not.toBe(full);
     expect(chip).not.toBe(full);
