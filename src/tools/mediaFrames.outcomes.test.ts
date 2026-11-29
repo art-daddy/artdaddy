@@ -1,0 +1,425 @@
+// What inspect_media's frames are made of, read from what reaches the agent: the shape a source is shown in, the frame
+// files it is handed, the sharpness and noise beside each, and what it is told when a frame cannot be had. ffmpeg is a
+// stand-in that writes (or fails to write) the files a real run would; the store is in memory.
+import fc from "fast-check";
+import { describe, expect, it, vi } from "vitest";
+
+import { STOPPED_ERROR } from "../lib/stopped";
+import { useFontDirOutsideTauri } from "./assScratch";
+import type { ClientToolContext } from "./context";
+import { laplacianVariance, noiseSigma } from "./frameMeasures";
+import { OVERLAY_FONT_FILE } from "./inspectOverlay";
+import type { LookDecoder } from "./lookDecode";
+import {
+  displaySize,
+  mediaFrameDims,
+  MEDIA_FRAME_EDGE,
+  sampleFrames,
+  stillWithGrid,
+} from "./mediaFrames";
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Any = any;
+
+const FONTS = "C:/app/fonts";
+const SRC = "C:/proj/media/clip.mp4";
+
+/** A project store in memory: what mediaFrames reads, writes, renames and removes. */
+function memoryStore(canRename = true) {
+  const files = new Map<string, Uint8Array>();
+  files.set(`${FONTS}/${OVERLAY_FONT_FILE}`, new Uint8Array([7, 7, 7]));
+  return {
+    files,
+    canRename,
+    prepareArtifact: async (rel: string) => `C:/proj/internals/cache/${rel}`,
+    prepareWork: async (rel: string) => `C:/proj/internals/work/${rel}`,
+    exists: async (p: string) => [...files.keys()].some((k) => k === p || k.startsWith(`${p}/`)),
+    remove: async (p: string) => {
+      for (const k of [...files.keys()]) if (k === p || k.startsWith(`${p}/`)) files.delete(k);
+    },
+    rename: async (from: string, to: string) => {
+      const bytes = files.get(from);
+      if (!bytes) throw new Error(`ENOENT ${from}`);
+      files.delete(from);
+      files.set(to, bytes);
+    },
+    readBytes: async (p: string) => {
+      const bytes = files.get(p);
+      if (!bytes) throw new Error(`ENOENT ${p}`);
+      return bytes;
+    },
+    writeBytes: async (p: string, bytes: Uint8Array) => void files.set(p, bytes),
+    writeText: async (p: string, text: string) => void files.set(p, new TextEncoder().encode(text)),
+  };
+}
+type Store = ReturnType<typeof memoryStore>;
+
+/** A decoder that always decodes in software, as on a PC with no proven hardware path. */
+const software: LookDecoder = {
+  enabled: () => false,
+  flags: async () => [],
+  demote: () => undefined,
+  run: async (_runner, _src, _video, _signal, attempt, onMode) => {
+    onMode?.("software");
+    return (await attempt([])).value;
+  },
+};
+
+interface Run {
+  args: string[];
+  cwd?: string;
+  staged: string[];
+}
+/** An ffmpeg that writes the frame files a run names (the JPEG after -q:v, the grey copy last), unless told not to. */
+function ffmpeg(
+  store: Store,
+  how: (args: string[]) => {
+    code?: number;
+    stderr?: string;
+    jpg?: boolean;
+    grey?: Uint8Array | null;
+  } = () => ({}),
+) {
+  const runs: Run[] = [];
+  const runner = {
+    run: vi.fn(async (_cmd: string, args: string[], _signal?: AbortSignal, cwd?: string) => {
+      runs.push({
+        args,
+        cwd,
+        staged: cwd ? [...store.files.keys()].filter((k) => k.startsWith(`${cwd}/`)) : [],
+      });
+      const said = how(args);
+      const jpg = args[args.indexOf("-q:v") + 2];
+      const grey = args.includes("rawvideo") ? args.at(-1)! : undefined;
+      if (said.jpg !== false && jpg) store.files.set(jpg, new Uint8Array([0xff, 0xd8]));
+      if (grey && said.grey !== null) store.files.set(grey, said.grey ?? new Uint8Array(0));
+      return { code: said.code ?? 0, stdout: "", stderr: said.stderr ?? "" };
+    }),
+  };
+  return { runner, runs };
+}
+
+function context(store: Store, runner: Any, signal?: AbortSignal): ClientToolContext {
+  return { store, runner, signal, lookDecode: software } as unknown as ClientToolContext;
+}
+
+/** A grey picture with detail in it, so its sharpness and noise are numbers worth comparing. */
+function greyPicture(w: number, h: number): Uint8Array {
+  const px = new Uint8Array(w * h);
+  for (let i = 0; i < px.length; i++) px[i] = (i * 37 + ((i / w) | 0) * 11) % 256;
+  return px;
+}
+
+const DIMS = { w: 32, h: 18 };
+
+describe("displaySize: the shape a source is shown in", () => {
+  it("is none for a probe with no usable size", () => {
+    for (const video of [
+      null,
+      {},
+      { width: 0, height: 1080 },
+      { width: 1920, height: 0 },
+      { width: -1920, height: 1080 },
+      { width: 1920, height: -1 },
+      { width: "wide", height: 1080 },
+    ])
+      expect(displaySize(video as Any), JSON.stringify(video)).toBeNull();
+  });
+
+  it("is the probe's size for square pixels, and for a pixel aspect that is not two whole numbers", () => {
+    for (const sar of [
+      undefined,
+      "1:1",
+      "",
+      "N/A",
+      "4:0",
+      "0:1",
+      "4:3x",
+      "x4:3",
+      "4:3:1",
+      "4.5:3",
+      "-4:3",
+    ])
+      expect(
+        displaySize({ width: 1440, height: 1080, sample_aspect_ratio: sar }),
+        String(sar),
+      ).toEqual({
+        w: 1440,
+        h: 1080,
+      });
+  });
+
+  it("stretches the width by a pixel aspect written either way, with any whitespace around it", () => {
+    // HDV: 1440x1080 stored, 1920x1080 shown. DV PAL wide: 720x576 at 64:45 shows 1024 wide.
+    for (const sar of ["4:3", "4/3", " 4:3 ", "\t4/3\n"])
+      expect(displaySize({ width: 1440, height: 1080, sample_aspect_ratio: sar }), sar).toEqual({
+        w: 1920,
+        h: 1080,
+      });
+    expect(displaySize({ width: 720, height: 576, sample_aspect_ratio: "64:45" })).toEqual({
+      w: 1024,
+      h: 576,
+    });
+    expect(displaySize({ width: 720, height: 480, sample_aspect_ratio: "10:11" })).toEqual({
+      w: 655,
+      h: 480,
+    });
+  });
+
+  it("turns the pixel aspect with a quarter-turned source, and not with a half turn", () => {
+    // A phone's HDV-style portrait: the probe already reports the turned size, so its pixels are tall, not wide.
+    for (const rotation of [90, -90, 270, "90"])
+      expect(
+        displaySize({ width: 1080, height: 1440, sample_aspect_ratio: "4:3", rotation }),
+        String(rotation),
+      ).toEqual({ w: 810, h: 1440 });
+    for (const rotation of [0, 180, -180, undefined, "sideways"])
+      expect(
+        displaySize({ width: 1440, height: 1080, sample_aspect_ratio: "4:3", rotation }),
+        String(rotation),
+      ).toEqual({ w: 1920, h: 1080 });
+  });
+
+  it("is never narrower than one pixel, whatever the pixel aspect", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 8000 }),
+        fc.integer({ min: 1, max: 8000 }),
+        fc.integer({ min: 1, max: 99 }),
+        fc.integer({ min: 1, max: 99 }),
+        (w, h, a, b) => {
+          const shown = displaySize({ width: w, height: h, sample_aspect_ratio: `${a}:${b}` })!;
+          expect(shown.h).toBe(h);
+          expect(shown.w).toBe(Math.max(1, Math.round((w * a) / b)));
+        },
+      ),
+    );
+  });
+
+  it("frames a shown size within the edge the agent is handed", () => {
+    const dims = mediaFrameDims({ w: 1920, h: 1080 });
+    expect(Math.max(dims.w, dims.h)).toBeLessThanOrEqual(MEDIA_FRAME_EDGE);
+    expect(dims.w / dims.h).toBeCloseTo(1920 / 1080, 1);
+  });
+});
+
+describe("sampleFrames: the frames inspect_media hands the agent", () => {
+  it("hands each frame as a finished file, with the sharpness and noise of exactly its grey copy", async () => {
+    const store = memoryStore();
+    const grey = greyPicture(DIMS.w, DIMS.h);
+    const { runner, runs } = ffmpeg(store, () => ({ grey }));
+    const look = { frame: vi.fn() };
+    const [shot] = await sampleFrames(
+      context(store, runner),
+      SRC,
+      [1.5],
+      DIMS,
+      "k",
+      null,
+      look as Any,
+    );
+    expect(runs).toHaveLength(1);
+    expect(shot.path).toMatch(/^C:\/proj\/internals\/cache\/inspect\/mf_[^/]+\.jpg$/);
+    expect(store.files.has(shot.path!)).toBe(true);
+    expect(shot.sharpness).toBe(laplacianVariance(grey, DIMS.w, DIMS.h));
+    expect(shot.noise).toBe(noiseSigma(grey, DIMS.w, DIMS.h));
+    expect(shot.sharpness).toBeGreaterThan(0);
+    // Nothing temporary is left beside it, and the run wrote under names the agent is never handed.
+    expect([...store.files.keys()].filter((k) => k.includes(".tmp"))).toEqual([]);
+    expect(runs[0].args).not.toContain(shot.path);
+    expect(look.frame).toHaveBeenCalledWith({ mode: "software", ms: expect.any(Number) });
+  });
+
+  it("gives no measures for a grey copy of another size, and still hands the frame", async () => {
+    const store = memoryStore();
+    const { runner } = ffmpeg(store, () => ({ grey: greyPicture(DIMS.w, DIMS.h - 1) }));
+    const [shot] = await sampleFrames(context(store, runner), SRC, [2], DIMS, "k");
+    expect(shot.path).toBeDefined();
+    expect(shot.error).toBeUndefined();
+    expect(shot.sharpness).toBeUndefined();
+    expect(shot.noise).toBeUndefined();
+  });
+
+  it("reuses a frame made before without running ffmpeg, and makes it again when half of it is gone", async () => {
+    const store = memoryStore();
+    const { runner, runs } = ffmpeg(store, () => ({ grey: greyPicture(DIMS.w, DIMS.h) }));
+    const ctx = context(store, runner);
+    const [first] = await sampleFrames(ctx, SRC, [3], DIMS, "k");
+    const look = { frame: vi.fn() };
+    const [again] = await sampleFrames(ctx, SRC, [3], DIMS, "k", null, look as Any);
+    expect(runs).toHaveLength(1);
+    expect(again).toEqual(first);
+    expect(look.frame).toHaveBeenCalledWith({ mode: "cached", ms: expect.any(Number) });
+    // The grey copy alone gone: the frame is made again, and so is the JPEG alone gone.
+    store.files.delete(first.path!.replace(/\.jpg$/, ".gray"));
+    await sampleFrames(ctx, SRC, [3], DIMS, "k");
+    expect(runs).toHaveLength(2);
+    store.files.delete(first.path!);
+    await sampleFrames(ctx, SRC, [3], DIMS, "k");
+    expect(runs).toHaveLength(3);
+    // Another time, size or key is another frame.
+    await sampleFrames(ctx, SRC, [3.001], DIMS, "k");
+    await sampleFrames(ctx, SRC, [3], { w: 16, h: 9 }, "k");
+    await sampleFrames(ctx, SRC, [3], DIMS, "other");
+    expect(runs).toHaveLength(6);
+  });
+
+  it("says a frame was stopped, and runs nothing, once Stop was pressed", async () => {
+    const store = memoryStore();
+    const { runner, runs } = ffmpeg(store);
+    const stop = new AbortController();
+    stop.abort();
+    const shots = await sampleFrames(context(store, runner, stop.signal), SRC, [1, 2], DIMS, "k");
+    expect(shots).toEqual([
+      { t: 1, error: STOPPED_ERROR },
+      { t: 2, error: STOPPED_ERROR },
+    ]);
+    expect(runs).toHaveLength(0);
+  });
+
+  it("says a frame could not be read, with ffmpeg's last words, when the run leaves either file out", async () => {
+    for (const [said, note] of [
+      [
+        { code: 1, stderr: "first line\nInvalid data found when processing input\n\n" },
+        "Invalid data found when processing input",
+      ],
+      [{ code: 0, jpg: false, stderr: "only the grey one\r\n" }, "only the grey one"],
+      [{ code: 0, grey: null, stderr: "" }, ""],
+    ] as const) {
+      const store = memoryStore();
+      const { runner } = ffmpeg(store, () => said as Any);
+      const look = { frame: vi.fn() };
+      const [shot] = await sampleFrames(
+        context(store, runner),
+        SRC,
+        [1.5],
+        DIMS,
+        "k",
+        null,
+        look as Any,
+      );
+      expect(shot).toEqual({
+        t: 1.5,
+        error: `the frame at 1.50s could not be read${note ? ` — ${note}` : ""}`,
+      });
+      expect(look.frame).toHaveBeenCalledWith({ mode: "failed", ms: expect.any(Number) });
+      expect(look.frame.mock.calls[0][0].ms).toBeGreaterThanOrEqual(0);
+      expect(look.frame.mock.calls[0][0].ms).toBeLessThan(60_000);
+      // Nothing half-made is left to be taken for a frame the next time.
+      expect([...store.files.keys()].filter((k) => k.includes("/inspect/"))).toEqual([]);
+    }
+  });
+
+  it("keeps the other frames when one cannot be read, each at its own time and in the order asked", async () => {
+    const store = memoryStore();
+    const { runner } = ffmpeg(store, (args) => {
+      const at = Number(args[args.indexOf("-ss") + 1]);
+      return at === 2 ? { code: 1, stderr: "bad frame" } : { grey: greyPicture(DIMS.w, DIMS.h) };
+    });
+    const times = [4, 2, 0.5, 3, 1, 6];
+    const shots = await sampleFrames(context(store, runner), SRC, times, DIMS, "k");
+    expect(shots.map((s) => s.t)).toEqual(times);
+    expect(shots.map((s) => (s.error ? "error" : "frame"))).toEqual([
+      "frame",
+      "error",
+      "frame",
+      "frame",
+      "frame",
+      "frame",
+    ]);
+    expect(new Set(shots.filter((s) => s.path).map((s) => s.path)).size).toBe(5);
+  });
+
+  it("never seeks before the start of the source", async () => {
+    const store = memoryStore();
+    const { runner, runs } = ffmpeg(store, () => ({ grey: greyPicture(DIMS.w, DIMS.h) }));
+    await sampleFrames(context(store, runner), SRC, [-2], DIMS, "k");
+    expect(runs[0].args[runs[0].args.indexOf("-ss") + 1]).toBe("0.000");
+  });
+
+  it("keeps the frame a parallel look finished first, and drops its own copy", async () => {
+    const store = memoryStore();
+    const theirs = new Uint8Array([1, 2, 3]);
+    const { runner } = ffmpeg(store, (args) => {
+      // Another look at the same frame lands its files while this run is still writing under its own names.
+      const jpg = args[args.indexOf("-q:v") + 2];
+      const final = jpg.replace(/\.[^./]+\.tmp\.jpg$/, ".jpg");
+      store.files.set(final, theirs);
+      store.files.set(final.replace(/\.jpg$/, ".gray"), greyPicture(DIMS.w, DIMS.h));
+      return { grey: greyPicture(DIMS.w, DIMS.h) };
+    });
+    const [shot] = await sampleFrames(context(store, runner), SRC, [1], DIMS, "k");
+    expect(store.files.get(shot.path!)).toBe(theirs);
+    expect([...store.files.keys()].filter((k) => k.includes(".tmp"))).toEqual([]);
+  });
+
+  it("writes two looks at the same frame, at the same moment, under names of their own", async () => {
+    const store = memoryStore();
+    const { runner, runs } = ffmpeg(store, () => ({ grey: greyPicture(DIMS.w, DIMS.h) }));
+    await Promise.all([
+      sampleFrames(context(store, runner), SRC, [1], DIMS, "k"),
+      sampleFrames(context(store, runner), SRC, [1], DIMS, "k"),
+    ]);
+    const outputs = runs.map((r) => r.args.at(-1));
+    expect(runs).toHaveLength(2);
+    expect(new Set(outputs).size).toBe(2);
+  });
+
+  it("writes in place on a store that cannot rename", async () => {
+    const store = memoryStore(false);
+    const { runner, runs } = ffmpeg(store, () => ({ grey: greyPicture(DIMS.w, DIMS.h) }));
+    const [shot] = await sampleFrames(context(store, runner), SRC, [1], DIMS, "k");
+    expect(runs[0].args).toContain(shot.path);
+    expect(store.files.has(shot.path!)).toBe(true);
+  });
+
+  it("stages the grid and the font it is drawn in beside the run, and clears them after", async () => {
+    useFontDirOutsideTauri(FONTS);
+    const store = memoryStore();
+    const { runner, runs } = ffmpeg(store, () => ({ grey: greyPicture(DIMS.w, DIMS.h) }));
+    await sampleFrames(context(store, runner), SRC, [1], DIMS, "k");
+    const { cwd, staged } = runs[0];
+    expect(cwd).toBeDefined();
+    expect(staged).toContain(`${cwd}/grid_${DIMS.w}x${DIMS.h}.ass`);
+    expect(staged).toContain(`${cwd}/fonts/${OVERLAY_FONT_FILE}`);
+    expect([...store.files.keys()].filter((k) => k.startsWith(`${cwd}/`))).toEqual([]);
+  });
+});
+
+describe("stillWithGrid: a still the agent is handed with the grid on it", () => {
+  it("is the finished file, made once and then reused", async () => {
+    const store = memoryStore();
+    const { runner, runs } = ffmpeg(store);
+    const ctx = context(store, runner);
+    const first = await stillWithGrid(ctx, "C:/proj/media/still.png", DIMS, "k");
+    expect(first).toMatch(/^C:\/proj\/internals\/cache\/inspect\/mi_[^/]+\.jpg$/);
+    expect(store.files.has(first!)).toBe(true);
+    expect([...store.files.keys()].filter((k) => k.includes(".tmp"))).toEqual([]);
+    expect(await stillWithGrid(ctx, "C:/proj/media/still.png", DIMS, "k")).toBe(first);
+    expect(runs).toHaveLength(1);
+    expect(await stillWithGrid(ctx, "C:/proj/media/other.png", DIMS, "k")).not.toBe(first);
+    expect(runs).toHaveLength(2);
+  });
+
+  it("is none when ffmpeg cannot make it, and leaves nothing to be reused the next time", async () => {
+    for (const said of [{ code: 1 }, { code: 0, jpg: false }]) {
+      const store = memoryStore();
+      const { runner, runs } = ffmpeg(store, () => said);
+      const ctx = context(store, runner);
+      expect(await stillWithGrid(ctx, "C:/proj/media/still.png", DIMS, "k")).toBeNull();
+      expect([...store.files.keys()].filter((k) => k.includes("/inspect/"))).toEqual([]);
+      expect(await stillWithGrid(ctx, "C:/proj/media/still.png", DIMS, "k")).toBeNull();
+      expect(runs).toHaveLength(2);
+    }
+  });
+
+  it("stages its grid and font beside the run", async () => {
+    useFontDirOutsideTauri(FONTS);
+    const store = memoryStore();
+    const { runner, runs } = ffmpeg(store);
+    await stillWithGrid(context(store, runner), "C:/proj/media/still.png", DIMS, "k");
+    const { cwd, staged } = runs[0];
+    expect(staged).toContain(`${cwd}/grid_${DIMS.w}x${DIMS.h}.ass`);
+    expect(staged).toContain(`${cwd}/fonts/${OVERLAY_FONT_FILE}`);
+  });
+});
