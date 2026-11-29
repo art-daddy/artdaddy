@@ -31,3 +31,35 @@ Output: `reports/qa/mcp/run-<stamp>/report.json`. Waits go to the shared timing 
 
 The panel's words for the other ways a port can be lost (another copy of ArtDaddy, a port Windows reserved), the
 setups' Copy and Install, and an agent talking to a signed-out app are the browser lane's: `e2e/ui/mcp/panel.spec.ts`.
+
+## Numbers written as text (`numberText.mjs`)
+
+What an outside agent's tool calls do when a number, or the canvas size, arrives as text (art-daddy/backlog#209,
+art-daddy/artdaddy#55): a model over MCP sent `set_project_settings` its `size` as the JSON text of the object
+(`'{"width": 1920, "height": 1080}'`) and as the text `"null"`. The lane makes those calls, and the numbers-as-text and
+refusal cases around them, through the real door to a throwaway project, and judges what the app saved:
+`internals/timeline.json` (the canvas, the clip, its keyframes) and `internals/project.json` (the project's copy of the
+canvas), both with their types, so a number saved as text fails.
+
+```
+python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/mcp/numberText.mjs [filter] [--label L] [--hold <stop file>]
+```
+
+| Scenario | The calls | Checked on |
+| --- | --- | --- |
+| `size-json-text` | `size` as the JSON text of `{width, height}` (with `fps: "null"`, as sent), of 1080x1350 without spaces, of a preset, of `"1280x720"` | the canvas in both files |
+| `size-null-text` | `size: "null"` with `fps: 24`; `size: "null"` alone | the canvas kept, 24 fps, the clip rescaled; alone, the words `size: null` gets |
+| `number-text` | `size: {width: "1920", height: "1080"}`, `fps: "24"`, keyframes `{t: "30", v: "0.25"}`; a time `"0.25"` | numbers in both files and in the keyframes; the fraction refused |
+| `manage-project-fps-text` | `manage_project` create with `fps: "25"` (the bridge answers it, not the registry) | the new project's canvas |
+| `not-a-number-text` | `fps` `"24fps"`, `"abc"`, `""`, `"999"`; `size` `{width: "1920px", height: "1080px"}`, `"abc"`, `""` | the canvas kept; each answer recorded |
+| `one-side-units` | `size: {width: "1920px", height: "1080"}` | the canvas not half-applied (an expected failure while the bug stands) |
+| `object-size` | an object, `"1920x1080"`, a preset object | the canvas |
+| `still-refused` | a negative width, a width past 8192 (as a number, in JSON text, as text), JSON text cut short, a list | refused in plain words; nothing moved |
+| `manage-project-fps-out-of-range` | `manage_project` create with `fps` `"-24"` and -24 | the frame rate saved (an expected failure while the bug stands) |
+
+`--hold <file>` keeps the app up after the scenarios with two fresh projects (their ids in `<run>/hold.json`) for an
+outside agent to work on, until that file exists, then keeps what the agent left in them (recorded, not judged: read the
+agent's calls as its runtime recorded them, not its own summary). Its rules are run.mjs's: the real-app slot, nothing
+sent unless this run's app holds port 19787, the stand-in server, only free tools. It creates only `sweep_qa-numtext …`
+projects, checks before every edit that one of them is open, and removes them through the app at the end. Output:
+`reports/qa/mcp/numtext-<label>-<stamp>/report.json`.
