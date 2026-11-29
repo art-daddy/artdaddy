@@ -32,12 +32,14 @@ function counting(dims: { w: unknown; h: unknown } | "throw" = { w: 1280, h: 720
       if (armed) probes.push(a[a.length - 1]);
       if (armed && dims === "throw") throw new Error("ffprobe is not installed");
       const d = dims === "throw" ? { w: 1280, h: 720 } : dims;
+      // A number too large for a double is written as ffprobe would print it, and reads back as Infinity.
+      const num = (x: unknown) => (x === Infinity ? "__HUGE__" : x);
       return {
         code: 0,
         stdout: JSON.stringify({
           format: { format_name: "mov,mp4,m4a,3gp,3g2,mj2" },
-          streams: [{ codec_type: "video", width: d.w, height: d.h }],
-        }),
+          streams: [{ codec_type: "video", width: num(d.w), height: num(d.h) }],
+        }).replace(/"__HUGE__"/g, "1e400"),
         stderr: "",
       };
     }
@@ -140,6 +142,8 @@ describe("sourceDims answers", () => {
       { w: 1280, h: -1 },
       { w: "wide", h: 720 },
       { w: 1280, h: null },
+      { w: Infinity, h: 720 },
+      { w: 1280, h: Infinity },
     ]) {
       clearSourceDimsCache();
       const f = counting(dims);
@@ -161,6 +165,17 @@ describe("sourceDims answers", () => {
     const broken = { store: {}, runner: makeRunner() } as unknown as ClientToolContext;
     const got = await sourceDims(broken, ["a", "b"]);
     expect(got.size).toBe(0);
+  });
+
+  it("no size, and no failure, when the clip's media cannot be looked up", async () => {
+    const f = counting();
+    const { ctx, ids } = await place(f.runner, [video("a.mp4")]);
+    const store = Object.create(ctx.store) as typeof ctx.store;
+    store.resolveMediaRef = async () => {
+      throw new Error("library unreadable");
+    };
+    const got = await sourceDims({ ...ctx, store }, [ids[0]]);
+    expect([...got.entries()]).toEqual([[ids[0], null]]);
   });
 });
 

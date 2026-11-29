@@ -130,6 +130,10 @@ describe("the open timeline and the clock", () => {
     expect(now).toBeGreaterThanOrEqual(before);
     expect(now).toBeLessThanOrEqual(Date.now());
   });
+
+  it("has no speed check, rather than a failure, while the app has not started the check", () => {
+    expect(estimateDepsNow().speedCheck()).toBeNull();
+  });
 });
 
 describe("what a caller replaces", () => {

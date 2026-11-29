@@ -28,8 +28,8 @@ describe("readAnim", () => {
 });
 
 describe("writeAnim", () => {
-  it("builds the objects it needs over a transform that is null, a number or missing", () => {
-    for (const transform of [null, 5, undefined]) {
+  it("builds the objects it needs over a transform that is null, a number, text or missing", () => {
+    for (const transform of [null, 5, "big", undefined]) {
       const clip = asClip({ id: "c", transform });
       const patched = { ...clip, ...writeAnim(clip, "transform.position.x", 0.3) } as Clip;
       expect(readAnim(patched, "transform.position.x"), String(transform)).toBe(0.3);

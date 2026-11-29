@@ -69,6 +69,8 @@ function project(opts: {
   settings?: Record<string, unknown> | null;
   media?: Media[];
   catalog?: Record<string, unknown>;
+  /** What the catalog's clips field holds, when it is not the media list. */
+  rawClips?: unknown;
   downloads?: boolean;
 }) {
   const dir = opts.dir ?? "C:/data/projects/p1";
@@ -89,7 +91,10 @@ function project(opts: {
       version: 1,
       folders: [{ id: "f1", name: "Shots" }],
       ...opts.catalog,
-      clips: media.map(({ bytes: _b, ...c }) => ({ kind: "video", ...c })),
+      clips:
+        "rawClips" in opts
+          ? opts.rawClips
+          : media.map(({ bytes: _b, ...c }) => ({ kind: "video", ...c })),
     }),
   );
   for (const m of media)
@@ -113,10 +118,12 @@ describe("what goes into the bundle", () => {
   it("each media file under library/ by its id, with its extension in lower case from the file name, the path or the file", async () => {
     const { store } = project({
       media: [
-        { id: "m1", path: "library/m1.mp4", filename: "Holiday.MOV", bytes: [1] },
+        { id: "m1", path: "library/m1.mp4", filename: "Holiday.2024.MOV", bytes: [1] },
         { id: "m2", path: "library/m2.WebM", bytes: [2] },
         { id: "m3", path: "library/m3", filename: "README", bytes: [3] },
         { id: "m4", path: "library/m4", bytes: [4] },
+        // A Windows path: a dot in a folder's name is not the file's extension.
+        { id: "m5", path: "D:\\shots.v2\\take", external: true, bytes: [5] },
       ],
     });
     const entries = unzip((await packProject(store)).zip);
@@ -124,7 +131,7 @@ describe("what goes into the bundle", () => {
       Object.keys(entries)
         .filter((n) => n.startsWith("library/"))
         .sort(),
-    ).toEqual(["library/m1.mov", "library/m2.webm", "library/m3", "library/m4"]);
+    ).toEqual(["library/m1.mov", "library/m2.webm", "library/m3", "library/m4", "library/m5"]);
     expect([...entries["library/m1.mov"]]).toEqual([1]);
     const cat = json(entries, "internals/library.json");
     expect(cat.clips.map((c: { path: string }) => c.path)).toEqual([
@@ -132,7 +139,15 @@ describe("what goes into the bundle", () => {
       "library/m2.webm",
       "library/m3",
       "library/m4",
+      "library/m5",
     ]);
+  });
+
+  it("packs a catalog whose clips field is not a list as one with no clips", async () => {
+    const { store } = project({ rawClips: "none" });
+    const { zip, report } = await packProject(store);
+    expect(report).toEqual({ clips: 0, collected: 0, missing: [], bytes: 0 });
+    expect(json(unzip(zip), "internals/library.json").clips).toEqual([]);
   });
 
   it("keeps the rest of the catalog (folders, version) as it was", async () => {
@@ -267,6 +282,20 @@ describe("packing to Downloads", () => {
     const { path } = await packProjectToDownloads(p.store);
     expect(path).toBe(joinPath(p.dir, `My Reel.${PACKAGE_EXT}`));
     expect(p.disk.bytes.has(joinPath(path))).toBe(true);
+  });
+
+  it("names the file safely: one underscore for a run of unsafe characters, no spaces at the ends, never empty", async () => {
+    const named = async (dir: string, settings: Record<string, unknown> | null) =>
+      (await packProjectToDownloads(project({ dir, settings }).store)).path;
+    expect(await named("C:/data/projects/p1", { name: "My//Reel??" })).toBe(
+      joinPath("C:/Users/x/Downloads", `My_Reel_.${PACKAGE_EXT}`),
+    );
+    expect(await named("C:/data/projects/Trip  ", null)).toBe(
+      joinPath("C:/Users/x/Downloads", `Trip.${PACKAGE_EXT}`),
+    );
+    expect(await named("C:/data/projects/   ", null)).toBe(
+      joinPath("C:/Users/x/Downloads", `project.${PACKAGE_EXT}`),
+    );
   });
 });
 

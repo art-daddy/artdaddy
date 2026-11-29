@@ -39,6 +39,8 @@ interface Model {
   names: NameRec[];
   /** Tables to leave out, to see the parser say which one is missing. */
   omit?: string[];
+  /** A table to place at the very end of the file, so nothing follows its last byte. */
+  last?: string;
 }
 
 function bytes(n: number): { b: Uint8Array; v: DataView } {
@@ -152,6 +154,7 @@ function writeFont(m: Model): Uint8Array {
       ["post", new Uint8Array(32)],
     ] as [string, Uint8Array][]
   ).filter(([tag]) => !m.omit?.includes(tag));
+  if (m.last) tables.sort((a, b) => Number(a[0] === m.last) - Number(b[0] === m.last));
   let at = 12 + 16 * tables.length;
   const placed = tables.map(([tag, data]) => {
     at = (at + 3) & ~3;
@@ -356,6 +359,8 @@ describe("the characters a font maps", () => {
       ).toBe(1);
     for (const [platform, encoding] of [
       [1, 0],
+      [1, 1],
+      [2, 10],
       [3, 0],
       [3, 2],
     ])
@@ -363,6 +368,58 @@ describe("the characters a font maps", () => {
         () => parseFont(writeFont(base({ cmaps: [{ platform, encoding, format: 4, segs: seg }] }))),
         `${platform}/${encoding}`,
       ).toThrow("font has no Unicode cmap (format 4 or 12)");
+  });
+
+  it("takes the first full-repertoire table when there are two", () => {
+    const a = {
+      platform: 3,
+      encoding: 10,
+      format: 12 as const,
+      groups: [{ start: 0x41, end: 0x41, glyph: 1 }],
+    };
+    const b = {
+      platform: 0,
+      encoding: 4,
+      format: 12 as const,
+      groups: [{ start: 0x5a, end: 0x5a, glyph: 2 }],
+    };
+    expect([...parseFont(writeFont(base({ cmaps: [a, b] }))).advances.keys()]).toEqual([0x41]);
+    expect([...parseFont(writeFont(base({ cmaps: [b, a] }))).advances.keys()]).toEqual([0x5a]);
+  });
+
+  it("reads no further than the last group or segment, even at the very end of the file", () => {
+    const twelve = parseFont(
+      writeFont(
+        base({
+          last: "cmap",
+          cmaps: [
+            {
+              platform: 3,
+              encoding: 10,
+              format: 12,
+              groups: [{ start: 0x41, end: 0x42, glyph: 1 }],
+            },
+          ],
+        }),
+      ),
+    );
+    expect([...twelve.advances.keys()]).toEqual([0x41, 0x42]);
+    const four = parseFont(
+      writeFont(
+        base({
+          last: "cmap",
+          cmaps: [
+            {
+              platform: 3,
+              encoding: 1,
+              format: 4,
+              segs: [{ start: 0x41, end: 0x42, delta: 1 - 0x41 }],
+            },
+          ],
+        }),
+      ),
+    );
+    expect([...four.advances.keys()]).toEqual([0x41, 0x42]);
   });
 
   it("ignores a Unicode table of another format", () => {
@@ -487,6 +544,7 @@ describe("the family name", () => {
     expect(
       fam([
         { platform: 1, language: 0, id: 16, text: "MacName" },
+        { platform: 1, language: 0x409, id: 16, text: "Mac English" },
         { platform: 3, language: 0x407, id: 16, text: "Deutsch" },
         win(2, "Bold"),
         win(4, "Sample Bold"),
