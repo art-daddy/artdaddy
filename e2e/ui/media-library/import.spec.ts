@@ -159,7 +159,7 @@ test.describe("importing media", () => {
     browserName,
   }) => {
     knownBug(
-      "The library shows every file copied into the project as media_<id>.<ext>, not by its name",
+      "art-daddy/backlog#145: The library shows every file copied into the project as media_<id>.<ext>, not by its name",
       /copies shown by their names/,
     );
     const id = await openProject(qa, PROJECT);
@@ -223,7 +223,7 @@ test.describe("importing media", () => {
     qa,
   }) => {
     knownBug(
-      "File > Import Media drops a file it cannot import without saying why (it reports 'Linked 0 file(s)')",
+      "art-daddy/backlog#143: File > Import Media drops a file it cannot import without saying why (it reports 'Linked 0 file(s)')",
       /the reason is shown/,
     );
     const id = await openProject(qa, PROJECT);
@@ -281,7 +281,7 @@ test.describe("importing media", () => {
     qa,
   }) => {
     knownBug(
-      "Dropping a file the app does not import (a PDF) shows nothing at all: no import and no message",
+      "art-daddy/backlog#144: Dropping a file the app does not import (a PDF) shows nothing at all: no import and no message",
       /the person is told/,
     );
     const id = await openProject(qa, PROJECT);

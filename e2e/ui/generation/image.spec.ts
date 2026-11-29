@@ -165,7 +165,7 @@ test.describe("generating an image", () => {
     expect(gen.desk.calls()).toHaveLength(1);
     // The library lists it under the name it was given (the one the timeline shows), not its id.
     knownBug(
-      "A generated picture is listed in the Library under its internal id (media_gen_….png), not the name the timeline shows",
+      "art-daddy/backlog#145: A generated picture is listed in the Library under its internal id (media_gen_….png), not the name the timeline shows",
       /the library lists a generated picture under the name it was given/,
     );
     await expect
@@ -202,7 +202,7 @@ test.describe("generating an image", () => {
     expect(gen.desk.calls()).toHaveLength(1);
     // Both the agent and the person should hear that one of the two did not come.
     knownBug(
-      "When one of several pictures is filtered out, the chat says they are all ready and the agent is not told one failed",
+      "art-daddy/backlog#154: When one of several pictures is filtered out, the chat says they are all ready and the agent is not told one failed",
       /the agent is told one picture of two did not come/,
     );
     await expect
@@ -236,7 +236,7 @@ test.describe("generating an image", () => {
     await qa.reopen(name);
     await expect(qa.reply("Your picture is ready.")).toBeVisible({ timeout: 20_000 });
     knownBug(
-      "After a restart, the app's 'background work finished' note shows as a message the person typed, with the agent's instructions",
+      "art-daddy/backlog#153: After a restart, the app's 'background work finished' note shows as a message the person typed, with the agent's instructions",
       /the app's own note reads as a note after a restart/,
     );
     await expect

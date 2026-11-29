@@ -203,7 +203,7 @@ describe("ripple trim (Shift+drag an edge)", () => {
     });
   });
 
-  // KNOWN BUG (found 2026-11-28 by the testing catch-up; pre-existing). Remove `.fails` once fixed.
+  // KNOWN BUG, art-daddy/backlog#164 (found 2026-11-28 by the testing catch-up; pre-existing). Remove `.fails` once fixed.
   // Dragging a head OUTWARD with ripple grows the clip by twice the drag and moves its start onto the
   // clip before it, so the edit is refused by validation (or, with a gap before the clip, lands 20
   // frames early and 40 frames long).
@@ -229,7 +229,7 @@ describe("ripple trim (Shift+drag an edge)", () => {
     expect(() => rippleTrim(threeShots(), id, edge, to, NO_LIMIT)).toThrow(/whole clip/);
   });
 
-  // KNOWN BUG (found 2026-11-28 by the testing catch-up; pre-existing). Remove `.fails` once fixed.
+  // KNOWN BUG, art-daddy/backlog#165 (found 2026-11-28 by the testing catch-up; pre-existing). Remove `.fails` once fixed.
   // Lengthened past the end of its footage, the clip stops at its last frame but everything after it
   // has already been pushed out by the whole drag, so a gap opens.
   it.fails(
@@ -281,7 +281,7 @@ describe("roll (drag the cut between two clips)", () => {
     expect(() => rollEdit(threeShots(), "c", 150, NO_LIMIT)).toThrow(/BOTH sides/);
   });
 
-  // KNOWN BUG (found 2026-11-28 by the testing catch-up; pre-existing). Remove `.fails` once fixed.
+  // KNOWN BUG, art-daddy/backlog#165 (found 2026-11-28 by the testing catch-up; pre-existing). Remove `.fails` once fixed.
   // A roll is not bounded by the footage either clip has. Rolled past the end of the outgoing clip's
   // file, that clip stops at its last frame while the incoming one has already given up its head, so
   // a black gap opens at the cut; rolled before the first frame of the incoming clip's file, that
@@ -297,6 +297,7 @@ describe("roll (drag the cut between two clips)", () => {
     expect(footage(t, "a")[1]).toBeLessThanOrEqual(60);
   });
 
+  // Known bug, art-daddy/backlog#165.
   it.fails(
     "a roll before the first frame of the incoming clip's footage does not slip its picture",
     () => {
@@ -342,7 +343,7 @@ describe("slip (move the footage inside a clip that stays put)", () => {
     expect(footage(t, "a")).toEqual([0, 60]);
   });
 
-  // KNOWN BUG (found 2026-11-28 by the testing catch-up; pre-existing). Remove `.fails` once fixed.
+  // KNOWN BUG, art-daddy/backlog#165 (found 2026-11-28 by the testing catch-up; pre-existing). Remove `.fails` once fixed.
   // A slip past the END of the footage shortens the clip (a gap opens after it) instead of stopping at
   // the last frame the way a slip into the head stops at the first.
   it.fails("stops at the last frame of the footage, keeping its place and length", () => {
@@ -352,7 +353,7 @@ describe("slip (move the footage inside a clip that stays put)", () => {
     expect(footage(t, "a")).toEqual([140, 200]);
   });
 
-  // KNOWN BUG (found 2026-11-28 by the testing catch-up; pre-existing). Remove `.fails` once fixed.
+  // KNOWN BUG, art-daddy/backlog#165 (found 2026-11-28 by the testing catch-up; pre-existing). Remove `.fails` once fixed.
   // A slip by the clip's own length or more is refused outright ("source_out must be after
   // source_in"), even when the file has all the footage it needs: the new in-point is checked against
   // the OLD out-point before the window is worked out.

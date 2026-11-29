@@ -391,7 +391,7 @@ async function main() {
         "naming the language the background heard also answers at once (under 5 s)",
         tEn < 5000,
         `${tEn} ms`,
-        "Captions asked for in a named language transcribe the clip again although the background already transcribed it",
+        "art-daddy/backlog#150: Captions asked for in a named language transcribe the clip again although the background already transcribed it",
       );
       const t1 = Date.now();
       const tr = (await mcp.call("get_transcript", {})).json;
@@ -419,7 +419,7 @@ async function main() {
           "inspect_media",
           { clip_id: video?.id, max_frames: 6 },
           ["red", "green", "blue"],
-          "inspect_media sends the assistant grey frames of a colour video",
+          "art-daddy/backlog#149: inspect_media sends the assistant grey frames of a colour video",
         ],
         ["inspect_timeline", { start_frame: Math.round(6 * fps) }, ["green"], null],
         ["inspect_color", { clip_id: video?.id, at_frame: Math.round(2 * fps) }, ["red"], null],

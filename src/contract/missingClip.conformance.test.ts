@@ -51,7 +51,7 @@ const CALLS: Record<string, Record<string, unknown>> = {
   video_find_moment: { clip_id: GONE, query: "a rocket" },
 };
 
-/** Tools that do NOT yet explain a missing clip actionably (found 2026-09-27). Each is an
+/** Tools that do NOT yet explain a missing clip actionably (found 2026-09-27). Known gap, art-daddy/backlog#168. Each is an
  *  expected failure: fixing one flips its test red until it is removed from here. */
 const KNOWN_GAPS: Record<string, string> = {
   remove_clips: '"no matching clip ids" — does not say WHICH id',

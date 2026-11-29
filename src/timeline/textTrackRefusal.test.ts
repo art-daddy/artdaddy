@@ -161,7 +161,7 @@ describe("add_text_clips refusals, through the registry, against the saved docum
   // The guard's own contract: "a text clip with nothing to draw is never what anyone meant, and
   // it is invisible rather than noisy". It only catches the literal empty string. Each of these
   // renders NOTHING yet comes back ok:true.
-  // KNOWN GAP (found 2026-09-27 by mutation testing; pre-existing). Remove `.fails` once fixed.
+  // KNOWN GAP, art-daddy/backlog#167 (found 2026-09-27 by mutation testing; pre-existing). Remove `.fails` once fixed.
   it.fails.each([
     ["whitespace only", "   "],
     ["an empty runs list", []],

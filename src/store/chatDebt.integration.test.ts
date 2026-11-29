@@ -194,7 +194,7 @@ describe("tool-call debt across the real store + runner, judged by a provider-sh
   // writes again. The payment was sent but never written to the transcript, so the only record
   // of the call is still an unanswered tool_call two turns back.
   //
-  // KNOWN BUG (found 2026-09-27; unreleased, introduced with the 3ba29aa walk-back): the next
+  // KNOWN BUG, art-daddy/backlog#166 (found 2026-09-27; unreleased, introduced with the 3ba29aa walk-back): the next
   // message re-sends the settled output, forcing a silent chain reset. Remove `.fails` when fixed.
   it.fails("does not re-pay a debt the recovery round already settled", async () => {
     server.script.push(toolCalls("add_track"));
@@ -211,7 +211,7 @@ describe("tool-call debt across the real store + runner, judged by a provider-sh
   // together once it drains). The transcript shows an answered call, which the recovery rule
   // reads as proof the provider accepted it — so only the unfinished call is owed.
   //
-  // KNOWN BUG (found 2026-09-27): the finished call's output never reaches the provider, forcing
+  // KNOWN BUG, art-daddy/backlog#166 (found 2026-09-27): the finished call's output never reaches the provider, forcing
   // a silent chain reset. Remove `.fails` when fixed.
   it.fails("pays every call of a batch the app died in, including one that finished", async () => {
     server.script.push(toolCalls("add_track", "add_track"));

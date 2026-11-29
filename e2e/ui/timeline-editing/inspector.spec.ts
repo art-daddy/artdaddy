@@ -250,11 +250,11 @@ test.describe("timeline: transitions, keyframes, fades and titles", () => {
 });
 
 const TITLE_BUG =
-  "The Inspector's Text box is blank for a title the agent made, and words typed there leave the old words in the title (QA catch-up, qa-timeline, 28 Nov)";
+  "art-daddy/backlog#136: The Inspector's Text box is blank for a title the agent made, and words typed there leave the old words in the title (QA catch-up, qa-timeline, 28 Nov)";
 const TYPING_BUG =
-  "Each letter typed in the Inspector's Text box is its own Undo step (QA catch-up, qa-timeline, 28 Nov)";
+  "art-daddy/backlog#138: Each letter typed in the Inspector's Text box is its own Undo step (QA catch-up, qa-timeline, 28 Nov)";
 const TYPING_RACE_BUG =
-  "Letters typed quickly into the Inspector's Text box are lost (QA catch-up, qa-timeline, 28 Nov)";
+  "art-daddy/backlog#139: Letters typed quickly into the Inspector's Text box are lost (QA catch-up, qa-timeline, 28 Nov)";
 
 /** Ask for a title (the scripted replies are queued by the test) and return the saved text clip. */
 async function agentTitle(tl: TimelineRig): Promise<SavedClip> {

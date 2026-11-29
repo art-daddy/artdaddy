@@ -291,7 +291,7 @@ test.describe("the live preview", () => {
     const wait = startTimer(`preview: an HEVC clip to its first true picture [${browser()}]`);
     // The stage says it is preparing a preview copy. Once the copy is in use (the pill has gone and the preview has
     // read the copy), a click shows the moment clicked. The known bug "a click made just as a phone video's preview
-    // copy comes in can leave the clip's first picture on the stage" comes and goes with timing: not tested here.
+    // copy comes in can leave the clip's first picture on the stage" (art-daddy/backlog#147) comes and goes with timing: not tested here.
     const copyReads = () =>
       assetReadsOf(qa.page).filter((r) => /\/cache\/proxies\/[^/]+\.mp4$/.test(r.shown)).length;
     await expect

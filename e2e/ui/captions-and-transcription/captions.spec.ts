@@ -112,7 +112,7 @@ test.describe("captions from the assistant", () => {
     qa,
   }) => {
     knownBug(
-      "Captions asked for in a named language transcribe the clip again although the background already transcribed it",
+      "art-daddy/backlog#150: Captions asked for in a named language transcribe the clip again although the background already transcribed it",
       /the engine ran again/,
     );
     const speech = await SpeechStandIn.install(qa);

@@ -12,7 +12,7 @@ import {
 } from "./lib/timeline";
 
 const FOCUS_BUG =
-  "After typing in the chat box, clicking a clip leaves the keyboard in the chat box (QA catch-up, qa-timeline, 28 Nov)";
+  "art-daddy/backlog#135: After typing in the chat box, clicking a clip leaves the keyboard in the chat box (QA catch-up, qa-timeline, 28 Nov)";
 
 test.describe("timeline: selection and keys", () => {
   onShippedEngineOnly();

@@ -253,7 +253,7 @@ test.describe("an outside agent at work", () => {
     signedOutApp,
   }) => {
     knownBug(
-      "A signed-out app tells an outside agent to finish an update or build check, not to sign in",
+      "art-daddy/backlog#160: A signed-out app tells an outside agent to finish an update or build check, not to sign in",
       /signed out, so nothing can be listed or run/,
     );
     qa.shell.refreshToken = null;
@@ -275,7 +275,7 @@ test.describe("an outside agent at work", () => {
     qa,
   }) => {
     knownBug(
-      "On the start screen, MCP manage_project current reports the last project as open, and the agent's next tool call reopens it",
+      "art-daddy/backlog#159: On the start screen, MCP manage_project current reports the last project as open, and the agent's next tool call reopens it",
       /active_id/,
     );
     serverWorks(qa);
@@ -300,7 +300,7 @@ test.describe("an outside agent at work", () => {
     qa,
   }) => {
     knownBug(
-      "On the start screen, MCP manage_project current reports the last project as open, and the agent's next tool call reopens it",
+      "art-daddy/backlog#159: On the start screen, MCP manage_project current reports the last project as open, and the agent's next tool call reopens it",
       /toHaveURL|Expected pattern/,
     );
     serverWorks(qa);

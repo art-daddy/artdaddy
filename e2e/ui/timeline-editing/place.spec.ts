@@ -14,7 +14,7 @@ import {
 } from "./lib/timeline";
 
 const FIRST_DROP_BUG =
-  "Undoing the first clip dropped into a new project takes two Undos: the first leaves the project at that clip's size (QA catch-up, qa-timeline, 28 Nov)";
+  "art-daddy/backlog#137: Undoing the first clip dropped into a new project takes two Undos: the first leaves the project at that clip's size (QA catch-up, qa-timeline, 28 Nov)";
 
 /** Press on the library tile of `file`, carry it to `to`, and hand back before the release. */
 async function carryTile(tl: TimelineRig, file: string, to: { x: number; y: number }) {

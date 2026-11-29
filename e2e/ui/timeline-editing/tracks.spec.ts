@@ -13,7 +13,7 @@ import {
 } from "./lib/timeline";
 
 const LOCK_BUG =
-  "A locked track still lets the agent animate and grade its clips (QA catch-up, qa-timeline, 28 Nov)";
+  "art-daddy/backlog#141: A locked track still lets the agent animate and grade its clips (QA catch-up, qa-timeline, 28 Nov)";
 
 test.describe("timeline: tracks", () => {
   onShippedEngineOnly();
