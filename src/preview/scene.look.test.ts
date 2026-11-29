@@ -166,7 +166,7 @@ describe("the colour grade a clip previews with", () => {
   });
 
   it("a grade that is not an object is no grade", () => {
-    for (const color of ["warm", 3, true]) {
+    for (const color of ["warm", 3, true, null]) {
       const l = still({ color });
       expect([l.eq, l.exposure, l.wb, l.levels, l.hs]).toEqual([
         [0, 1, 1, 1],
