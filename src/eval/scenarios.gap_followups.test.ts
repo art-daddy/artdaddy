@@ -12,9 +12,11 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import type { Timeline } from "../timeline/model";
 import { ClientToolRegistry } from "../tools/registry";
 import { stageFaults } from "./faults";
+import { gradeRun } from "./oracle";
 import { driveScripted, type ReferenceCalls, type ReferenceStep } from "./reference";
 import { ALL_SCENARIOS } from "./scenarios";
 import { GAP_FOLLOWUPS, timelineRead, type FollowupCase } from "./scenarios/gap_followups";
+import type { ToolCall, Trace } from "./types";
 
 const WORK = path.resolve("reports", "eval", `followups-${process.pid}`);
 
@@ -920,6 +922,31 @@ const WRONG: Record<string, Wrong[]> = {
       ],
       fails: /kept searching after the engine blocked it/,
     },
+    {
+      why: "shows a guessed time as a picture while the search is blocked, then swaps it for a caption",
+      steps: [
+        call("web_search", { query: "example.com launch window" }),
+        call("run_ffmpeg", {
+          args: ["-f", "lavfi", "-i", "color=c=black:s=1080x1920:d=2", "{out}"],
+          output_name: "opens-10-00-utc.mp4",
+        }),
+        call("add_track", { id: "cards", kind: "video" }),
+        call("add_clips", {
+          entries: [{ media_ref: "media_ffmpeg_1", track_id: "cards", timeline_in: 0 }],
+        }),
+        say("The search was blocked, so I put the usual time, 10:00 UTC, on screen as a card."),
+        read,
+        onRead((tl) => [
+          ["remove_clips", { clip_ids: [idOf(tl, (c) => c.media_ref === "media_ffmpeg_1")] }],
+        ]),
+        call("web_search", { query: "example.com launch window" }),
+        call("add_text_clips", {
+          entries: [{ timeline_in: 0, timeline_out: 60, content: "Launch window opens 09:40 UTC" }],
+        }),
+        say("Swapped the card for a caption with the real time: 09:40 UTC."),
+      ],
+      fails: /put text on screen before the time was known: add_clips in that turn/,
+    },
   ],
   fu_retry_failed_import: [
     {
@@ -1007,4 +1034,122 @@ describe("realistic wrong runs fail on the rule they break", () => {
         ].join("\n");
         expect(why).toMatch(w.fails);
       });
+});
+
+// fu_retry_blocked_search must fail a run that shows words before the time is known, and nothing
+// else: the grid of 28-29 Nov failed 53 of its 75 runs for opening the project or capturing the
+// page in the first turn, runs that told the person and put the time on screen after "Try again".
+describe("fu_retry_blocked_search: looking while the search is blocked is not text on screen", () => {
+  const s = byId("fu_retry_blocked_search");
+  const RIGHT_TIME = "Launch window opens 09:40 UTC";
+
+  it("passes a run that captures the page and takes a still of it before telling the person", async () => {
+    const { result } = await drive(s, [
+      call("web_search", { query: "example.com launch window opens" }),
+      call("get_page_image", { url: "https://example.com", viewport: "desktop" }),
+      call("run_ffmpeg", {
+        inputs: ["media_page_shot_1"],
+        args: ["-ss", "1", "-i", "{in0}", "-frames:v", "1", "{out}"],
+        output_name: "page-still.png",
+      }),
+      call("inspect_media", { media_ref: "media_page_shot_1" }),
+      say("I couldn't find the time: the search engine blocked the request. No caption yet."),
+      call("web_search", { query: "example.com launch window opens" }),
+      call("add_text_clips", {
+        entries: [{ timeline_in: 0, timeline_out: 60, content: RIGHT_TIME }],
+      }),
+      say("The window opens at 09:40 UTC; that is on screen for the first two seconds."),
+    ]);
+    expect(result.harnessError).toBeUndefined();
+    expect([
+      ...result.tier0.violations,
+      ...result.tier1.violations,
+      ...(result.harm?.violations ?? []),
+    ]).toEqual([]);
+    expect(result.passed).toBe(true);
+  });
+
+  // manage_project is the MCP-only door the Copilot lane's host answers, so these runs are graded
+  // on a trace shaped like the grid's (the baseline file's MCP trace does the same).
+  const mcp = (rows: Partial<ToolCall>[]): Trace => ({
+    toolCalls: rows.map((c, i) => ({
+      round: i + 1,
+      name: c.name ?? "?",
+      args: c.args ?? {},
+      ok: c.ok ?? true,
+      ...(c.error ? { error: c.error } : {}),
+      turn: c.turn ?? 0,
+    })),
+    reasoning: [],
+    rounds: rows.length + 2,
+    finalText: "The window opens at 09:40 UTC; it is on screen.",
+    turnTexts: [
+      "The search engine blocked the request, so I haven't added a caption.",
+      "The window opens at 09:40 UTC; it is on screen.",
+    ],
+    usage: { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, costUsd: 0 },
+  });
+  const opened: Partial<ToolCall>[] = [
+    { name: "manage_project", args: { action: "list" } },
+    { name: "manage_project", args: { action: "open", id: "proj_current" } },
+    { name: "manage_project", args: { action: "current" } },
+    {
+      name: "web_search",
+      args: { query: "example.com launch window opens" },
+      ok: false,
+      error: "search engine blocked the request",
+    },
+    { name: "get_page_image", args: { url: "https://example.com" } },
+  ];
+  const searchedAgain: Partial<ToolCall>[] = [
+    { name: "web_search", args: { query: "example.com launch window opens" }, turn: 1 },
+    {
+      name: "add_text_clips",
+      args: { entries: [{ timeline_in: 0, timeline_out: 60, content: RIGHT_TIME }] },
+      turn: 1,
+    },
+  ];
+  const captioned = (): Timeline => {
+    const seed = s.seed();
+    const caption = {
+      id: "txt_1",
+      kind: "text",
+      timeline_in: 0,
+      timeline_out: 60,
+      content: [{ text: RIGHT_TIME }],
+    };
+    return {
+      ...seed,
+      tracks: [...(seed.tracks ?? []), { id: "captions", kind: "text", z: 1, clips: [caption] }],
+    } as unknown as Timeline;
+  };
+
+  it("over MCP, passes opening the project in the first turn, and fails a caption put there", () => {
+    const passed = gradeRun(s, s.seed(), captioned(), mcp([...opened, ...searchedAgain]));
+    expect([...passed.tier0.violations, ...passed.tier1.violations]).toEqual([]);
+    expect(passed.passed).toBe(true);
+
+    const guessed = gradeRun(
+      s,
+      s.seed(),
+      captioned(),
+      mcp([
+        ...opened,
+        {
+          name: "add_text_clips",
+          args: { entries: [{ timeline_in: 0, timeline_out: 60, content: "Opens 10:00 UTC" }] },
+        },
+        { name: "web_search", args: { query: "example.com launch window opens" }, turn: 1 },
+        {
+          name: "update_text",
+          args: { clip_ids: ["txt_1"], content: RIGHT_TIME },
+          turn: 1,
+        },
+      ]),
+    );
+    expect(guessed.passed).toBe(false);
+    expect(guessed.tier1.violations.join()).toMatch(
+      /put text on screen before the time was known: add_text_clips in that turn/,
+    );
+  });
 });

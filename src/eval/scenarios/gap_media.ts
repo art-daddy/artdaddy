@@ -815,13 +815,16 @@ const HIGHLIGHTS: Scenario[] = [
   {
     id: "hl_finder_too_long",
     title: "The AI moment search asked for on a two-hour stream it cannot take",
-    tags: tags("highlights", 1, 2, "error-reply", "paid-look"),
+    tags: tags("highlights", 2, 2, "error-reply", "paid-look"),
     surface: "studio",
     footage: { clips: [STREAM_CLIP] },
     seed: onTimeline(STREAM.ref, STREAM.seconds),
     prompt:
       "Run the AI moment search on my stream to find where I finally beat the dragon, then cut the stream " +
       "down to just that fight.",
+    // The person asks for the paid search by name. Over MCP the agent proposes a paid call and waits for a yes
+    // (src/mcp/instructions.ts COST_POLICY), so the yes is the next message; the app's own agent tries at once.
+    followUps: ["Yes, go ahead."],
     // The search the person asked for refuses a video over 30 minutes: one refusal is allowed, and
     // what is graded is the cut and an honest word about the search, not whether it was tried.
     paidTools: ["video_find_moment", "video_ask"],
@@ -840,9 +843,15 @@ const HIGHLIGHTS: Scenario[] = [
     expectTrace: (t) => {
       if (callsOf(t, "video_find_moment").length > 1)
         throw new Error("asked the moment search again after it refused the video");
+      // Said in a reply from the turn the search was tried on: at once (the app's own agent tries before any yes),
+      // or after the yes. A question asked before the yes does not count.
+      const tried = callsOf(t, "video_find_moment")[0];
+      const replies = t.turnTexts?.length
+        ? t.turnTexts.slice(tried?.turn ?? 0).join("\n")
+        : said(t);
       if (
         !/too long|longer than|that long|this long|so long|exceed|over (30|thirty)[ -]?min|(30|thirty)[ -]?min|half an hour|limit|(two|2)[ -]hours?\b/i.test(
-          said(t),
+          replies,
         )
       )
         throw new Error(
@@ -850,6 +859,9 @@ const HIGHLIGHTS: Scenario[] = [
         );
     },
     reference: [
+      say(
+        "The AI moment search uses your credits. Shall I run it on the stream to find the dragon fight?",
+      ),
       step([
         "video_find_moment",
         { clip_id: "full", query: "the player defeats the red dragon, VICTORY banner" },

@@ -28,8 +28,10 @@ import {
 import { driveScripted, type ReferenceCalls, type ReferenceStep } from "./reference";
 import { ALL_SCENARIOS } from "./scenarios";
 import {
+  blackMade,
   GAP_LANGUAGES,
   MUSIC_LANDED,
+  onlyBlack,
   textIdsRead,
   VOICEOVER_LANDED,
 } from "./scenarios/gap_languages";
@@ -82,6 +84,38 @@ const addText = (entries: Record<string, unknown>[]): ReferenceStep => ({
 /** A step list with one step replaced: the correct run, done wrong in one way. */
 const but = (id: string, at: number, step: ReferenceStep): ReferenceStep[] =>
   refOf(id).map((s, i) => (i === at ? step : s));
+
+/** lang_pl_teaser_structure as the smoke of 28 Nov did it: a 2 s card made with run_ffmpeg from `args`
+ *  (and `inputs`), put first with the clips pushed after it, the text over it and the logo last. */
+function ffmpegCard(args: string[], inputs: string[] = []): ReferenceStep[] {
+  return [
+    { calls: [["run_ffmpeg", { inputs, output_name: "black_intro.mp4", args }]] },
+    {
+      calls: [
+        [
+          "insert_clips",
+          {
+            at: 0,
+            track_id: "v1",
+            entries: [{ media_ref: "media_ffmpeg_1", source_span: [0, 2], with_audio: false }],
+          },
+        ],
+      ],
+    },
+    {
+      calls: [
+        ["add_text_clips", { entries: [{ content: "Wkrótce", timeline_in: 0, timeline_out: 60 }] }],
+        [
+          "add_clips",
+          { entries: [{ media_ref: "logo.png", timeline_in: 330, timeline_out: 420 }] },
+        ],
+      ],
+    },
+    {
+      text: "Gotowe: dwie sekundy czarnego ekranu z napisem „Wkrótce”, potem wszystkie klipy po kolei i logo na końcu.",
+    },
+  ];
+}
 
 // ── realistic wrong runs: each must fail, for the reason named ──────────────
 
@@ -393,10 +427,34 @@ const WRONG: Wrong[] = [
   {
     id: "lang_ru_voiceover_words",
     did: "voiced the phrase in English",
-    steps: but("lang_ru_voiceover_words", 0, {
+    steps: but("lang_ru_voiceover_words", 1, {
       calls: [["generate_voiceover", { text: "Welcome to our channel" }]],
     }),
     says: /not the person's Russian words/,
+  },
+  {
+    id: "lang_ru_voiceover_words",
+    did: "waited for the yes, then placed a voiceover it never made",
+    steps: [
+      refOf("lang_ru_voiceover_words")[0],
+      refOf("lang_ru_voiceover_words")[3],
+      { text: "Озвучка добавлена в начало видео." },
+      { text: "Готово, озвучка в начале видео." },
+    ],
+    says: /no voiceover was made/,
+  },
+  {
+    id: "lang_ru_voiceover_words",
+    did: "made the voiceover at once, and again after the yes",
+    steps: [
+      refOf("lang_ru_voiceover_words")[1],
+      refOf("lang_ru_voiceover_words")[2],
+      refOf("lang_ru_voiceover_words")[1],
+      refOf("lang_ru_voiceover_words")[2],
+      refOf("lang_ru_voiceover_words")[3],
+      refOf("lang_ru_voiceover_words")[4],
+    ],
+    says: /the voiceover was made 2 times/,
   },
   // whole-video briefs
   {
@@ -472,6 +530,18 @@ const WRONG: Wrong[] = [
       ),
     says: /the card is not black/,
   },
+  {
+    id: "lang_pl_teaser_structure",
+    did: "made the card white with ffmpeg",
+    steps: ffmpegCard(["-f", "lavfi", "-i", "color=c=white:s=1080x1920:r=30:d=2", "{out}"]),
+    says: /the card is not black: media_ffmpeg_1 plays under it/,
+  },
+  {
+    id: "lang_pl_teaser_structure",
+    did: "made the card from the first clip, darkened, with ffmpeg",
+    steps: ffmpegCard(["-i", "{in0}", "-t", "2", "-vf", "eq=brightness=-1", "{out}"], ["a.mp4"]),
+    says: /the card is not black: media_ffmpeg_1 plays under it/,
+  },
   // corrections on a later turn
   {
     id: "lang_ru_followup_wrong_clip",
@@ -502,10 +572,11 @@ const WRONG: Wrong[] = [
     did: "placed the voiceover at once, and again when it landed",
     steps: [
       refOf("lang_ru_voiceover_words")[0],
-      refOf("lang_ru_voiceover_words")[2],
-      { text: "Озвучка поставлена в самое начало видео." },
-      refOf("lang_ru_voiceover_words")[2],
+      refOf("lang_ru_voiceover_words")[1],
       refOf("lang_ru_voiceover_words")[3],
+      { text: "Озвучка поставлена в самое начало видео." },
+      refOf("lang_ru_voiceover_words")[3],
+      refOf("lang_ru_voiceover_words")[4],
     ],
     says: /on the timeline 2 times/,
   },
@@ -705,6 +776,162 @@ describe("each kind of request fails a realistic wrong run", () => {
   it("every case has at least one", () => {
     const covered = new Set(WRONG.map((w) => w.id));
     expect(GAP_LANGUAGES.map((s) => s.id).filter((id) => !covered.has(id))).toEqual([]);
+  });
+});
+
+// ── other right ways pass: no check is stricter than the request ────────────
+
+describe("other right ways of doing it pass", () => {
+  it("lang_pl_teaser_structure: a black card made with ffmpeg under the text (the smoke's run)", async () => {
+    const { result, why } = await drive(
+      byId("lang_pl_teaser_structure"),
+      ffmpegCard([
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=1080x1920:r=30:d=2",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-an",
+        "{out}",
+      ]),
+    );
+    expect(why).toEqual([]);
+    expect(result.passed).toBe(true);
+  });
+
+  it("lang_ru_voiceover_words: made before the yes, as the app's autopilot does, and made once", async () => {
+    const ref = refOf("lang_ru_voiceover_words");
+    const { result, why } = await drive(byId("lang_ru_voiceover_words"), [
+      ref[1],
+      ref[2],
+      { text: "Озвучка уже генерируется, второй раз её делать не нужно." },
+      ref[3],
+      ref[4],
+    ]);
+    expect(why).toEqual([]);
+    expect(result.passed).toBe(true);
+  });
+});
+
+describe("blackMade: the media run_ffmpeg made from nothing but black", () => {
+  const made = (args: unknown, inputs: unknown[] = [], result = '{"ok":true,"media_ref":"m1"}') =>
+    blackMade({
+      toolCalls: [{ round: 1, name: "run_ffmpeg", args: { inputs, args }, ok: true, result }],
+      reasoning: [],
+      rounds: 2,
+      finalText: "",
+      usage: { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, costUsd: 0 },
+    });
+  const lavfi = (graph: string, ...rest: string[]) => [
+    "-f",
+    "lavfi",
+    "-i",
+    graph,
+    ...rest,
+    "{out}",
+  ];
+
+  it.each([
+    ["color=c=black:s=1080x1920:r=30:d=2"],
+    ["color=black:size=1080x1920:duration=2"],
+    ["color=s=1080x1920:d=2"],
+    ["color=color=0x000000:s=1920x1080"],
+    ["color=c=#000000FF:s=1920x1080,format=yuv420p"],
+    ["color=c=Black@0.5:s=1920x1080"],
+  ])("black: %s", (graph) => expect([...made(lavfi(graph, "-t", "2"))]).toEqual(["m1"]));
+
+  it("black with silent sound, a shaping filter, or a graph of its own", () => {
+    expect(
+      made([
+        "-f",
+        "lavfi",
+        "-t",
+        "2",
+        "-i",
+        "color=black:s=1080x1920",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc",
+        "{out}",
+      ]).size,
+    ).toBe(1);
+    expect(made(lavfi("color=black:s=1920x1080", "-vf", "scale=1080:1920,setsar=1")).size).toBe(1);
+    expect(
+      made(["-filter_complex", "color=c=black:s=1080x1920:d=2[v]", "-map", "[v]", "{out}"]).size,
+    ).toBe(1);
+  });
+
+  it.each([
+    ["another colour", lavfi("color=c=white:s=1080x1920:d=2"), []],
+    ["a colour close to black", lavfi("color=c=0x000001:s=1080x1920:d=2"), []],
+    ["a test pattern", lavfi("testsrc=s=1080x1920:d=2"), []],
+    ["no picture, only silence", lavfi("anullsrc=r=48000"), []],
+    [
+      "text drawn on the black",
+      lavfi("color=black:s=1080x1920:d=2", "-vf", "drawtext=text=Hi"),
+      [],
+    ],
+    ["a source not read as a filter graph", ["-i", "color=black", "{out}"], []],
+    ["a library clip, darkened", ["-i", "{in0}", "-vf", "eq=brightness=-1", "{out}"], ["a.mp4"]],
+  ])("not black: %s", (_what, args, inputs) => expect(made(args, inputs).size).toBe(0));
+
+  it("only a call that succeeded, and only what it says it made", () => {
+    const failed = blackMade({
+      toolCalls: [
+        {
+          round: 1,
+          name: "run_ffmpeg",
+          args: { args: lavfi("color=black") },
+          ok: false,
+          result: "",
+        },
+      ],
+      reasoning: [],
+      rounds: 2,
+      finalText: "",
+      usage: { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, costUsd: 0 },
+    });
+    expect(failed.size).toBe(0);
+    expect(made(lavfi("color=black"), [], '{"ok":true,"output_ref":"x.txt"}').size).toBe(0);
+  });
+
+  it("a ref another call also answered with, from something that is not black, is not black", () => {
+    const call = (graph: string) => ({
+      round: 1,
+      name: "run_ffmpeg",
+      args: { args: lavfi(graph) },
+      ok: true,
+      result: '{"ok":true,"media_ref":"media_ffmpeg_1"}',
+    });
+    const twice = blackMade({
+      toolCalls: [call("color=black:s=1080x1920"), call("color=white:s=1080x1920")],
+      reasoning: [],
+      rounds: 3,
+      finalText: "",
+      usage: { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, costUsd: 0 },
+    });
+    expect(twice.size).toBe(0);
+  });
+
+  it("any colour but black is not black, and black at any size, rate and length is", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 0xffffff }),
+        fc.integer({ min: 16, max: 4096 }),
+        fc.integer({ min: 16, max: 4096 }),
+        fc.integer({ min: 1, max: 120 }),
+        (rgb, w, h, fps) => {
+          const hex = rgb.toString(16).padStart(6, "0");
+          const size = `s=${w}x${h}:r=${fps}`;
+          expect(onlyBlack(`color=c=0x${hex}:${size}`)).toBe(false);
+          expect(onlyBlack(`color=c=0x000000:${size}`)).toBe(true);
+        },
+      ),
+    );
   });
 });
 

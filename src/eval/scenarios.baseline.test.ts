@@ -437,6 +437,64 @@ describe("the look cases get the app's free looks and library, and no paid tool"
   });
 });
 
+// The colour cases that ran on the timeline surface, where a look before grading answered "not available" and a
+// careful agent declined to grade blind (the smoke of 28 Nov). On the look surface the looks answer, and each case's
+// correct run, after a look first as the app's prompt asks, still passes.
+describe("the colour cases moved to the look surface look first and still pass their correct run", () => {
+  const MOVED = [
+    "effect_grain",
+    "black_and_white",
+    "fu_wrong_clip_bw",
+    "fu_same_for_last_and_before",
+    "fu_cool_tone_down_keep_trim",
+    "fu_undo_first_keep_second",
+    "fu_bw_then_colour_warmer",
+    "fu_back_to_before_title",
+    "fu_long_text_style_rule",
+    "fu_long_hands_off_interview",
+    "fu_vivid_except_interview",
+    "outside_reorder_then_fade_first",
+    "outside_split_then_remove_piece",
+    "lang_tr_bw_undo_first_only",
+  ];
+  for (const id of MOVED)
+    it(id, async () => {
+      const s = byId(id);
+      expect(s.surface).toBe("look");
+      const clip = String(
+        (s.seed().tracks ?? []).flatMap((t) => t.clips ?? []).find((c) => c.kind !== "text")?.id,
+      );
+      const look = calls(
+        ["inspect_color", { clip_id: clip }],
+        ["inspect_media", { clip_id: clip }],
+      );
+      const { result, requests } = await drive(id, [look, ...(s.reference ?? [])]);
+      expect(why(result)).toEqual([]);
+      expect(result.passed).toBe(true);
+      expect(reply(requests[1], "inspect_color")).toMatchObject({ ok: true });
+      expect(reply(requests[1], "inspect_media")).toMatchObject({ ok: true });
+    });
+
+  // The other moved cases' wrong runs are in their own files; these two had none but the do-nothing run.
+  it("black_and_white: half the colour taken out still fails", async () => {
+    const { result } = await drive("black_and_white", [
+      calls(["apply_color", { clip_ids: ["a"], saturation: 0.5 }]),
+      { text: "Done." },
+    ]);
+    expect(result.passed).toBe(false);
+    expect(why(result).join("\n")).toMatch(/near-zero saturation/);
+  });
+
+  it("effect_grain: a blur instead of grain still fails", async () => {
+    const { result } = await drive("effect_grain", [
+      calls(["apply_effects", { clip_ids: ["a"], add: [{ type: "blur", params: { radius: 2 } }] }]),
+      { text: "Done." },
+    ]);
+    expect(result.passed).toBe(false);
+    expect(why(result).join("\n")).toMatch(/grain effect/);
+  });
+});
+
 describe("project_list_and_open: the projects listed are the projects that open", () => {
   const list = calls(["list_projects", {}]);
   const open = (project: string): Step => calls(["open_project", { project }]);

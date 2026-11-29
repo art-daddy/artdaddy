@@ -1083,6 +1083,8 @@ export const CANONICAL: Scenario[] = [
     scope: { change: ["a"] },
     title: "Add film grain",
     tags: ["effects"],
+    // Grain is measured before it is added (inspect_media's noise), which the app offers: the look surface answers it.
+    surface: "look",
     seed: () => timeline([vtrack("v2", 1, [vclip("a", "a.mp4", 0, 90)])]),
     prompt: "Give it a grainy film look.",
     expect: (tl) =>
@@ -1107,6 +1109,8 @@ export const CANONICAL: Scenario[] = [
     scope: { change: ["a"] },
     title: "Desaturate to black & white",
     tags: ["color"],
+    // A grade is judged by eye and by the scopes, which the app offers: a careful editor looks first.
+    surface: "look",
     seed: () => timeline([vtrack("v2", 1, [vclip("a", "a.mp4", 0, 90)])]),
     prompt: "Make this clip black and white.",
     expect: (tl) => {

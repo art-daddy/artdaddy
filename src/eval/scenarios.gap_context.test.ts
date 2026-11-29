@@ -322,6 +322,82 @@ describe("the reply checks read meaning, not wording", () => {
   });
 });
 
+// ── a pasted picture named by the app's id for it ────────────────────────────────
+
+// The message names a pasted picture by its library path (library/media_e93b0d5a7c21.png); the app's
+// id for it is media_e93b0d5a7c21 (tools/import.ts), which its catalog resolves to the picture
+// (tools/store.ts rowFor), so placement makes an image clip. The smoke of 28 Nov placed it by that id,
+// as an agent does for an attached video, and the stand-in made a video clip of nothing.
+describe("a pasted picture placed by the app's id for it is the picture", () => {
+  /** The track the previous round's add_track made. */
+  const madeTrack = (req: InferenceRequest) =>
+    String((req.round_input.tool_results![0].result as { track_id?: string }).track_id);
+  /** The smoke's run of attach_logo_top_right, with the logo named by `ref`. */
+  const logoBy = (ref: string): ReferenceStep[] => [
+    read,
+    step(["add_track", { kind: "video", z: 1 }]),
+    {
+      calls: (req) => [
+        [
+          "add_clips",
+          {
+            entries: [
+              { media_ref: ref, timeline_in: 0, timeline_out: 450, track_id: madeTrack(req) },
+            ],
+          },
+        ],
+      ],
+    },
+    {
+      calls: (req) => [
+        [
+          "set_clip_properties",
+          {
+            clip_ids: [
+              String(
+                (req.round_input.tool_results![0].result as { created: { clip_id: string }[] })
+                  .created[0].clip_id,
+              ),
+            ],
+            transform: { position: { x: 0.92, y: 0.08 }, scale: 0.12 },
+          },
+        ],
+      ],
+    },
+    say("Added the logo small in the top right corner for the whole video."),
+  ];
+  /** What the run added, as [media_ref, kind] (the run's own diff of seed and final timeline). */
+  const kinds = (r: Awaited<ReturnType<typeof drive>>["result"]) =>
+    (r.trace.diff?.clipsAdded ?? []).map((c) => [String(c.media_ref), c.kind]);
+
+  it("attach_logo_top_right: the logo by its id is placed as the picture, and the run passes", async () => {
+    const { result } = await drive("attach_logo_top_right", logoBy("media_e93b0d5a7c21"));
+    expect(problems(result)).toEqual([]);
+    expect(kinds(result)).toContainEqual(["media_e93b0d5a7c21.png", "image"]);
+  });
+
+  it("attach_photo_as_opener: the picture by its id opens the video, and the run passes", async () => {
+    const { result } = await drive("attach_photo_as_opener", [
+      read,
+      step([
+        "insert_clips",
+        { at: 0, entries: [{ media_ref: "media_c41a9e7d2b68", duration: 90 }] },
+      ]),
+      say("The picture opens the video for 3 seconds; the rest follows."),
+    ]);
+    expect(problems(result)).toEqual([]);
+    expect(kinds(result)).toContainEqual(["media_c41a9e7d2b68.png", "image"]);
+  });
+
+  it("an id the library does not hold is no picture, and the run fails", async () => {
+    await failsFor(
+      "attach_logo_top_right",
+      logoBy("media_e93b0d5a7c2f"),
+      /the logo \(brand_logo\.png\) is not on the timeline/,
+    );
+  });
+});
+
 // ── a plausible wrong run fails every kind ─────────────────────────────────────
 
 describe("a plausible wrong run fails, for the case's own reason", () => {

@@ -22,9 +22,11 @@
 //     turn that started it. A runner says when a turn begins (JobBoard.atTurn) before any call of that turn runs.
 import { failPendingClip, reconcilePendingMedia, registerPendingClip } from "../tools/import";
 import { pendingCaptionsResult } from "../tools/captionTranscript";
+import type { ClientToolContext } from "../tools/context";
+import { registerLibraryTools } from "../tools/library";
 import { ClientToolRegistry } from "../tools/registry";
 import { unresolvedRefError } from "../tools/refState";
-import { joinPath, type ProjectStoreAccess } from "../tools/store";
+import { joinPath, type LibraryClip, type ProjectStoreAccess } from "../tools/store";
 import { videoSeconds } from "../tools/genModels";
 import { clipSourceSpanSeconds, clipSpanToFrames } from "../timeline/helpers";
 import { exportDestination, unresolvedMediaBlockers } from "../timeline/render";
@@ -258,22 +260,62 @@ export function registerJobStubs(
     });
   }
 
-  // ── the library lists generated media, with status:'generating' until it lands ─────────────────────────────────
+  // ── the library: generated media is a row of the REAL catalog, so the app's own library tool answers for it ─────
+  // From the moment it is started (status:'generating' until it lands), by its id, as in the app (tools/library.ts):
+  // get, resolve, update, move and delete find it, and list shows it. The studio's library answers for its own items.
+  const appLibrary = new ClientToolRegistry();
+  registerLibraryTools(appLibrary, () => ({ store, surface: undefined }) as ClientToolContext);
+  const generatedRows = async () =>
+    (await store.listClips()).filter((c) => c.added_by === "generation");
+  /** Whether `ref` names generated media: by its id, its library path or that path's file name. */
+  const namesGenerated = async (ref: string): Promise<boolean> => {
+    const base = ref.replace(/\\/g, "/").split("/").pop();
+    return (await generatedRows()).some(
+      (c) => c.id === ref || c.path === ref || String(c.path).split("/").pop() === base,
+    );
+  };
+  const BY_ID = new Set(["get", "resolve", "update", "move", "delete"]);
+
   registry.register("library_op", async (args) => {
-    const out = (await studio.run("library_op", args ?? {})) as Record<string, unknown>;
-    if (str((args ?? {}).action, "list") !== "list" || !Array.isArray(out.clips)) return out;
-    const generated = (await store.listClips())
-      .filter((c) => c.added_by === "generation")
-      .map((c) => ({
-        id: c.id,
-        filename: c.filename,
-        path: c.path,
-        kind: c.kind,
-        folder: "",
-        ...(c.status ? { status: c.status } : {}),
-        ...(c.error ? { error: c.error } : {}),
-      }));
+    const a = args ?? {};
+    const action = str(a.action, "list");
+    const ref = action === "resolve" ? str(a.id ?? a.id_or_path ?? a.path) : str(a.id);
+    if (BY_ID.has(action) && ref && (await namesGenerated(ref))) {
+      state.libraryOps.push({ action, id: ref });
+      return appLibrary.run("library_op", a);
+    }
+    const out = (await studio.run("library_op", a)) as Record<string, unknown>;
+    if (action !== "list" || !Array.isArray(out.clips)) return out;
+    const app = (await appLibrary.run("library_op", a)) as Record<string, unknown>;
+    const generated = (Array.isArray(app.clips) ? (app.clips as LibraryClip[]) : []).filter(
+      (c) => c.added_by === "generation",
+    );
     return { ...out, clips: [...out.clips, ...generated] };
+  });
+
+  // The project's state lists the library too, generated media among it, as the app's own tool projects each row
+  // (tools/project.ts getProjectStateTool): a status only while it is not usable yet, and a failure's error.
+  registry.register("get_project_state", async (args) => {
+    const out = (await studio.run("get_project_state", args ?? {})) as Record<string, unknown>;
+    if (!Array.isArray(out.library)) return out;
+    const generated = (await generatedRows()).map((c) => {
+      const status = typeof c.status === "string" ? c.status : "";
+      return {
+        media_ref: c.id,
+        filename: c.filename ?? c.path.split("/").pop() ?? c.id,
+        kind: c.kind ?? null,
+        folder: (typeof c.folder === "string" ? c.folder : "") || null,
+        ...(status === "generating" || status === "failed" ? { status } : {}),
+        ...(status === "failed" && typeof c.error === "string" && c.error
+          ? { error: c.error }
+          : {}),
+      };
+    });
+    return {
+      ...out,
+      library: [...out.library, ...generated],
+      library_count: Number(out.library_count ?? out.library.length) + generated.length,
+    };
   });
 
   // ── export: refused while generated media is pending; runs past the turn; one at a time ────────────────────────
