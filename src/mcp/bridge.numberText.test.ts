@@ -1,4 +1,5 @@
-// A number written as text, through the whole path a tool call takes (art-daddy/backlog#209).
+// A number written as text, and the canvas size written as JSON text, through the whole path a tool
+// call takes (art-daddy/backlog#209).
 //
 // Some models over MCP write a number as a JSON string: "1920" where the schema says integer. Before
 // the dispatch boundary read it, set_project_settings took the text as "no size given", kept the
@@ -242,5 +243,36 @@ describe.each([
     // Out of range as text is not clamped into range: 999 as a NUMBER would be clamped to 120.
     const outOfRange = await outcome(caller, "set_project_settings", { fps: "999" });
     expect(canvasOf(outOfRange)).toEqual({ width: 1080, height: 1920, fps: 30 });
+  });
+});
+
+// The canvas size itself written as text: `size` takes an object or "WIDTHxHEIGHT", and a model
+// over MCP sent the object as its JSON text, with null as the text "null". These are the exact
+// arguments it sent (the fps "null" too), which the tool used to refuse.
+describe.each([
+  ["over MCP", overMcp],
+  ["from the in-app agent", inApp],
+] as const)("the canvas size written as JSON text, %s", (_who, caller) => {
+  it("the size object's JSON text resizes the canvas exactly as the retry the agent fell back on", async () => {
+    const sent = await outcome(caller, "set_project_settings", {
+      size: '{"width": 1920, "height": 1080}',
+      fps: "null",
+    });
+    const retry = await outcome(caller, "set_project_settings", {
+      fps: "null",
+      size: "1920x1080",
+    });
+    expect(retry.reply).toMatchObject({ ok: true, resolution: "1920x1080" });
+    expect(sent.reply).toEqual(retry.reply);
+    expect(sent.timeline).toEqual(retry.timeline);
+    expect(sent.project.settings).toEqual(retry.project.settings);
+  });
+
+  it('size "null" on a frame-rate change leaves the canvas and changes the frame rate', async () => {
+    const sent = await outcome(caller, "set_project_settings", { fps: 24, size: "null" });
+    const asNull = await outcome(caller, "set_project_settings", { fps: 24, size: null });
+    expect(asNull.reply).toMatchObject({ ok: true, resolution: "1080x1920", fps: 24 });
+    expect(sent.reply).toEqual(asNull.reply);
+    expect(sent.timeline).toEqual(asNull.timeline);
   });
 });
