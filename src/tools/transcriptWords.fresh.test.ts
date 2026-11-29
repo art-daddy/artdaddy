@@ -2,9 +2,15 @@
 // of transcriptWords.ts in each test: the table of words is built when the file loads, and the mutation run only sees
 // a test read load-time code when the test itself did the loading. The words are held to the study's frozen output
 // (__fixtures__/notReadyWording.json), as transcriptWords.test.ts holds them; the edges of the time words are here.
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import golden from "./__fixtures__/notReadyWording.json";
+
+// The first load of these modules is the slow one (they are transformed then): done once here, so that a test's own
+// fresh load only runs them again, well inside a test's time on a busy machine.
+beforeAll(async () => {
+  await Promise.all([import("./transcriptWords")]);
+}, 120_000);
 
 async function load() {
   vi.resetModules();

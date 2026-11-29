@@ -3,13 +3,19 @@
 // patterns and the prompt's fixed text are built when the file loads, and the mutation run only sees a test read
 // load-time code when the test itself did the loading.
 import fc from "fast-check";
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { CommandRunner } from "./command";
 import type { FsLike } from "./store";
 
 vi.mock("../api/ai", () => ({ callAiProxy: vi.fn() }));
 vi.mock("./geminiEncode", () => ({ encodeVideoForGemini: vi.fn() }));
+
+// The first load of these modules is the slow one (they are transformed then): done once here, so that a test's own
+// fresh load only runs them again, well inside a test's time on a busy machine.
+beforeAll(async () => {
+  await Promise.all([import("./store"), import("./registry"), import("./video")]);
+}, 120_000);
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;

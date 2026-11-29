@@ -8,11 +8,17 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import iso from "./__fixtures__/iso639-2.json";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+
+// The first load of these modules is the slow one (they are transformed then): done once here, so that a test's own
+// fresh load only runs them again, well inside a test's time on a busy machine.
+beforeAll(async () => {
+  await Promise.all([import("./whisperLanguages")]);
+}, 120_000);
 
 type Row = [bibliographic: string, terminologic: string, alpha2: string, english: string];
 const ROWS = iso.rows as Row[];

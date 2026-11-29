@@ -2,7 +2,7 @@
 // genModels.ts lets the tool send. The agent reads the schema, not the table: a lever the schema offers every model and
 // one model lacks is a call refused after the person approved it, and a model that sends a blank or another model's
 // vendor id makes a picture or a voice other than the one that was picked and priced. Only the paid call is faked.
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import catalog from "../contract/catalog.json";
 import iso from "./__fixtures__/iso639-2.json";
@@ -14,6 +14,17 @@ vi.mock("../api/ai", () => ({
 }));
 vi.mock("./geminiEncode", () => ({ encodeImageForGemini: vi.fn(async () => "/encoded.jpg") }));
 vi.mock("./genJobs", () => ({ submitGeneration: vi.fn() }));
+
+// The first load of these modules is the slow one (they are transformed then): done once here, so that a test's own
+// fresh load only runs them again, well inside a test's time on a busy machine.
+beforeAll(async () => {
+  await Promise.all([
+    import("./registry"),
+    import("./generation"),
+    import("./audio"),
+    import("./genModels"),
+  ]);
+}, 120_000);
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;

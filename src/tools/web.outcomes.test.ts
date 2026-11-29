@@ -2,7 +2,7 @@
 // (scripts/artdaddy-browser.mjs: `<command> --name value ...`). The helper is a stand-in that answers as the real one
 // does; the store is in memory. Each test loads web.ts afresh: its viewport tables are built when the file loads, and
 // the mutation run only sees a test read load-time code when the test itself did the loading.
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import catalog from "../contract/catalog.json";
 import type { FsLike } from "./store";
@@ -11,6 +11,12 @@ vi.mock("./geminiEncode", () => ({
   encodeImageForGemini: vi.fn(async () => "C:/proj/internals/cache/research/enc.jpg"),
 }));
 vi.mock("./import", () => ({ registerLibraryClip: vi.fn() }));
+
+// The first load of these modules is the slow one (they are transformed then): done once here, so that a test's own
+// fresh load only runs them again, well inside a test's time on a busy machine.
+beforeAll(async () => {
+  await Promise.all([import("./web"), import("./store")]);
+}, 120_000);
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;

@@ -1,11 +1,17 @@
 // Where find_content tells the agent the region is: the box it hands back, in the full picture's pixels, read from the
 // model's answer about one tile of a picture that may have been shrunk and cut into tiles first. ffmpeg and ffprobe are
 // stand-ins that make and measure the files a real run would; the model's answer is pre-written.
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { FsLike } from "./store";
 
 vi.mock("../api/ai", () => ({ callAiProxy: vi.fn(), toB64: () => "b64" }));
+
+// The first load of these modules is the slow one (they are transformed then): done once here, so that a test's own
+// fresh load only runs them again, well inside a test's time on a busy machine.
+beforeAll(async () => {
+  await Promise.all([import("./store"), import("./registry"), import("./vision")]);
+}, 120_000);
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;

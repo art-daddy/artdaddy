@@ -3,13 +3,19 @@
 // costs a person something when it is wrong: the export then takes the opaque fast path (leanZoom.ts), and a see-through
 // overlay (a PNG logo, a ProRes 4444 or WebM title) is drawn over black. "Alpha" and "unknown" only keep the careful path.
 import fc from "fast-check";
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import facts from "./__fixtures__/pixelFormats.ffprobe.json";
 
 type Row = [name: string, alpha: boolean, palette: boolean, hwaccel: boolean];
 const ROWS = facts.formats as Row[];
 const ALPHA = new Map(ROWS.map(([name, alpha]) => [name, alpha]));
+
+// The first load of these modules is the slow one (they are transformed then): done once here, so that a test's own
+// fresh load only runs them again, well inside a test's time on a busy machine.
+beforeAll(async () => {
+  await Promise.all([import("./pixelFormats")]);
+}, 120_000);
 
 /** The function, from a fresh load of its file. Its two pattern tables are built when the file loads, and the mutation
  *  run only sees a test read load-time code when the test itself did the loading. */
