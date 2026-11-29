@@ -502,7 +502,7 @@ describe("a look-up never finds what is not in the person's library", () => {
     const resolve = async (name: string) =>
       (await registry.run("library_op", { action: "resolve", id_or_path: name })) as Reply;
     expect((await resolve(`library/${HELD}`)).ok).toBe(true);
-    for (const elsewhere of [`C:/Elsewhere/${HELD}`, `/home/someone/${HELD}`])
+    for (const elsewhere of [`C:/Elsewhere/${HELD}`, `/media/elsewhere/${HELD}`])
       expect((await resolve(elsewhere)).ok, elsewhere).toBe(false);
   });
 
