@@ -8,6 +8,9 @@
 // The governing rule: an omitted field KEEPS ITS CURRENT VALUE. The model sent
 // `width: 0` (and then `1`) because it didn't know the size and we made it say
 // something anyway — remove the need to guess and the bad values stop.
+import { toolDefinition } from "../contract";
+import { readNumbersWrittenAsText } from "../contract/clamp";
+
 export type Args = Record<string, unknown>;
 
 /** Aspect presets -> their canonical 1080-short-edge size. */
@@ -69,6 +72,31 @@ export interface ResolvedCanvas {
   note?: string;
 }
 
+/** The "WIDTHxHEIGHT" text this tool reports the canvas back as. */
+const WXH = /^\s*(\d{2,5})\s*[x×]\s*(\d{2,5})\s*$/;
+
+/** `size` as the value it stands for when it came as the JSON text of a size: of a size object
+ *  ('{"width": 1920, "height": 1080}'), of the "WIDTHxHEIGHT" text ('"1080x1920"'), or of null
+ *  ('null', which leaves the canvas as it is). Some models write a value of `size`, which takes
+ *  an object or text, as the JSON text of the object, and the text "null" when they mean null;
+ *  read that way, the call does what the value itself would. Anything else comes back as it came,
+ *  so a text that is no size is refused as before, in the same words. */
+function sizeFromJsonText(size: unknown): unknown {
+  if (typeof size !== "string") return size;
+  let value: unknown;
+  try {
+    value = JSON.parse(size);
+  } catch {
+    return size; // "WIDTHxHEIGHT" itself lands here too: it is not JSON
+  }
+  if (typeof value === "string") return WXH.test(value) ? value : size;
+  // Null (an object to typeof) or an object, as the dispatch boundary would have handed it on:
+  // numbers written as text inside it included.
+  if (typeof value !== "object" || Array.isArray(value)) return size;
+  const schema = toolDefinition("set_project_settings")?.parameters?.properties?.size;
+  return schema ? readNumbersWrittenAsText(schema, value) : value;
+}
+
 /**
  * Resolve a requested canvas against the CURRENT one.
  *
@@ -87,13 +115,12 @@ export function resolveCanvas(
   // null instead of four independent blank-or-fill decisions — flat-per-knob, both
   // models volunteered an aspect_ratio on a frame-rate-only request and reshaped the
   // video. The manual editor still calls this with flat args, so accept both.
-  const nested = args.size;
+  const nested = sizeFromJsonText(args.size);
   if (nested !== undefined) {
     // A "1080x1920" STRING is accepted because it is the form this tool REPORTS the canvas back
     // in (`resolution`), and read-then-write-it-back is the obvious round-trip. Refusing it with
     // "must be object" made the tool disagree with its own output.
-    const wh =
-      typeof nested === "string" ? /^\s*(\d{2,5})\s*[x×]\s*(\d{2,5})\s*$/.exec(nested) : null;
+    const wh = typeof nested === "string" ? WXH.exec(nested) : null;
     args = wh
       ? { ...args, width: Number(wh[1]), height: Number(wh[2]) }
       : nested !== null && typeof nested === "object" && !Array.isArray(nested)

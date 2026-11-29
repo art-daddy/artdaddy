@@ -1,7 +1,7 @@
 // A registry of tools this client can execute locally. Handlers take the tool's
 // JSON args and return a JSON-serialisable result (the same shape a server-side
 // tool returns). Populated per platform (empty on web; Tauri/Node fills it in).
-import { clampArgs, dropStrictNulls } from "../contract/clamp";
+import { clampArgs, dropStrictNulls, numbersFromText } from "../contract/clamp";
 import { toolParams, unknownParams } from "../contract/params";
 import { toolDefinition, type RawTool } from "../contract";
 import { assertCompatibleClient } from "../update/compatibility";
@@ -65,8 +65,9 @@ export class ClientToolRegistry {
     }
     // Strict mode forces the model to emit EVERY declared property, so "I'm not
     // setting this" arrives as an explicit null. Normalise that back to absent
-    // before anything reads the args (see dropStrictNulls).
-    const args = dropStrictNulls(name, rawArgs);
+    // before anything reads the args (see dropStrictNulls). Then read a number the
+    // model wrote as text ("1920" for an integer) as the number (see numbersFromText).
+    const args = numbersFromText(name, dropStrictNulls(name, rawArgs));
     // Reject any top-level arg the served schema does not declare, so a mis-named
     // or hallucinated param fails LOUDLY instead of being silently ignored (our
     // server-declares / client-executes split can't catch that at compile time).

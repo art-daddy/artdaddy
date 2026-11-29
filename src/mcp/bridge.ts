@@ -219,7 +219,10 @@ async function callTool(
   const name = String(params.name ?? "");
   const args = (params.arguments ?? {}) as Record<string, unknown>;
 
-  if (name === "manage_project") return manageProject(args);
+  // manage_project never reaches the registry, so it reads a number written as text ("24" for its
+  // fps) here, by the same rule every other tool gets there.
+  if (name === "manage_project")
+    return manageProject((await import("../contract/clamp")).numbersFromText(name, args));
 
   const activeId = trace.context.project_id;
   if (!activeId) {
