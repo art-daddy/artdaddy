@@ -21,7 +21,7 @@
 //      Per the repo test standard, the call is not the evidence — the artifact is.
 //   3. Its facts are FIXED and exported, so a grader asserts the model carried
 //      THIS bbox / THIS moment through, not merely that it called something.
-import type { ClientToolRegistry } from "../tools/registry";
+import type { ClientToolRegistry, ToolHandler } from "../tools/registry";
 import {
   mediaLookTimes,
   planTimelineLook,
@@ -35,6 +35,7 @@ import type { Timeline } from "../timeline/model";
 import { kindOf } from "../media/formats";
 import { isWebUrl } from "../../scripts/webUrl.mjs";
 import { registerJourneyStubs, type JourneyState } from "./journey";
+import { clipKind } from "../timeline/helpers";
 
 /** What the studio stubs recorded, for a scenario's `expectTrace` grader. */
 export interface StudioState extends JourneyState {
@@ -109,6 +110,7 @@ export const STUDIO_CROP_REF = "media_crop_1";
 export const STUDIO_DOWNLOAD_REF = "media_download_1";
 export const STUDIO_CLIP_REF = "media_clipped_1";
 export const STUDIO_SCREENSHOT_REF = "media_page_shot_1";
+export const STUDIO_FFMPEG_REF = "media_ffmpeg_1";
 
 /** The library catalog `library_op` reports. Two b-roll items, a music bed, and
  *  the stills the scenarios seed onto the timeline — a model that goes looking for
@@ -123,14 +125,181 @@ export const STUDIO_LIBRARY = [
   { id: "a.mp4", filename: "a.mp4", kind: "video", folder: "footage" },
 ] as const;
 
-/** One item of the library as the studio stand-in keeps it through a run. */
-interface LibraryRow {
+/** One item of the library as the stand-ins keep it through a run. */
+export interface LibraryRow {
   id: string;
   filename: string;
   kind: string;
   folder: string;
   tags?: string[];
   notes?: string;
+  /** Where the file is when that is not library/<filename>: a linked file's own path (a delivered export). */
+  path?: string;
+  external?: boolean;
+}
+
+/** An item as library_op answers for it: the studio's shape, a linked file's own path among it. */
+function libraryRow(r: LibraryRow): Record<string, unknown> {
+  return {
+    id: r.id,
+    filename: r.filename,
+    path: rowPath(r),
+    ...(r.external ? { external: true } : {}),
+    kind: r.kind,
+    folder: r.folder,
+    size_bytes: 1_000_000,
+    ...(r.tags ? { tags: r.tags } : {}),
+    ...(r.notes !== undefined ? { notes: r.notes } : {}),
+  };
+}
+const rowPath = (r: LibraryRow): string => r.path ?? `library/${r.filename}`;
+const fileName = (s: string): string => s.replace(/\\/g, "/").split("/").pop() ?? s;
+
+// ── the person's library through a run ──────────────────────────────────────
+// In the app every tool that makes media files it in the project's library through one door (tools/import.ts
+// registerLibraryClip, registerPendingClip for a generation), and library_op finds it there by its id: an import, a
+// download, a crop, a page's picture, an ffmpeg output, a generation (from the moment it starts) and an export once it
+// is delivered (timeline/exportQueue.ts registerExportInLibrary). The project's own media is in it from the start.
+// The stand-ins answer library_op on four surfaces (the plain studio below, jobs.ts, footage.ts, look.ts), and each
+// knew only its own items: a look-up of what another tool had made, or of a clip the case's timeline held, answered
+// "unknown clip id" where the app finds it (in the grid of 29 Nov, in over a hundred runs of some thirty cases).
+//
+// So one run library holds what entered the library in a run beyond a surface's own items: the case's own media (its
+// timeline as the run starts) and everything the run's tools filed. Every stand-in of the run shares it through the
+// studio state they are all given; footage.ts, which is given only the registry, reaches it through that
+// (studioStateOf). A surface asks its own items first and this library after, by the same names the app's look-ups
+// take, so an id nothing made and an item the person deleted stay unknown. What the plain studio lists (library_op
+// list, get_project_state) is unchanged: its own items and its generations, not yet the rest.
+
+/** What entered the person's library in a run beyond a surface's own items, in the order it came in. */
+export interface RunLibrary {
+  rows: LibraryRow[];
+  /** Ids the person deleted. */
+  deleted: Set<string>;
+  /** Settles once the case's own media (its timeline as the run starts) is in `rows`. */
+  ready: Promise<void>;
+  /** Whether the case's own media has been asked for. */
+  seeded: boolean;
+}
+
+const RUN_LIBRARIES = new WeakMap<StudioState, RunLibrary>();
+const STATE_OF_REGISTRY = new WeakMap<object, StudioState>();
+
+/** The run library of the run whose stand-ins share `state`. */
+export function runLibraryOf(state: StudioState): RunLibrary {
+  let lib = RUN_LIBRARIES.get(state);
+  if (!lib) {
+    lib = { rows: [], deleted: new Set(), ready: Promise.resolve(), seeded: false };
+    RUN_LIBRARIES.set(state, lib);
+  }
+  return lib;
+}
+
+/** The studio state of the run whose studio stand-ins were registered on `registry`, if any were. */
+export function studioStateOf(registry: ClientToolRegistry): StudioState | undefined {
+  return STATE_OF_REGISTRY.get(registry);
+}
+
+/** `row` entered the library. Media filed again comes back after a delete, as the app files the same bytes under the
+ *  same id; `revive: false` keeps a deleted one deleted (the case's own media, and the studio's generations, which it
+ *  makes under one id per kind). */
+export function fileMedia(lib: RunLibrary, row: LibraryRow, opts: { revive?: boolean } = {}): void {
+  if (lib.deleted.has(row.id)) {
+    if (opts.revive === false) return;
+    lib.deleted.delete(row.id);
+  }
+  if (!lib.rows.some((r) => r.id === row.id)) lib.rows.push(row);
+}
+
+/** The person deleted `id`: it is unknown from now on. */
+function forget(lib: RunLibrary, id: string): void {
+  const at = lib.rows.findIndex((r) => r.id === id);
+  if (at >= 0) lib.rows.splice(at, 1);
+  lib.deleted.add(id);
+}
+
+/** The item a name gives, as the app's resolve finds one (tools/library.ts, tools/store.ts rowFor): a library id
+ *  (media_…) by that id alone; any other name by the item's id, its file name, its path or that path's file name, and
+ *  an absolute path only by a linked file's own path. */
+function memberByName(lib: RunLibrary, ref: string): LibraryRow | undefined {
+  if (ref.startsWith("media_")) return lib.rows.find((r) => r.id === ref);
+  if (/^([a-z]:)?[\\/]/i.test(ref)) return lib.rows.find((r) => rowPath(r) === ref);
+  const base = fileName(ref);
+  return lib.rows.find(
+    (r) =>
+      r.id === ref || r.filename === ref || rowPath(r) === ref || fileName(rowPath(r)) === base,
+  );
+}
+
+/** library_op's look-ups by name (get, resolve, update, move, delete) on what the run filed, in the studio's reply
+ *  shapes: null when the run library holds nothing by that name, so the surface answers as it always has. */
+export async function runMemberOp(
+  lib: RunLibrary,
+  action: string,
+  a: Record<string, unknown>,
+): Promise<Record<string, unknown> | null> {
+  await lib.ready;
+  if (action === "resolve") {
+    const hit = memberByName(lib, str(a.id ?? a.id_or_path).trim());
+    return hit ? { ok: true, path: rowPath(hit) } : null;
+  }
+  const id = typeof a.id === "string" ? a.id.trim() : "";
+  const hit = lib.rows.find((r) => r.id === id);
+  if (!hit) return null;
+  switch (action) {
+    case "get":
+      return { ok: true, clip: libraryRow(hit) };
+    case "update":
+    case "move":
+      updateRow(hit, action, a);
+      return { ok: true, clip: libraryRow(hit) };
+    case "delete":
+      forget(lib, hit.id);
+      return deletedReply(hit);
+    default:
+      return null;
+  }
+}
+
+/** An update or a move of one item, as library_op makes it. */
+function updateRow(r: LibraryRow, action: string, a: Record<string, unknown>): void {
+  if (action === "update" && typeof a.filename === "string" && a.filename.trim())
+    r.filename = a.filename.trim();
+  if (a.folder !== undefined && a.folder !== null) r.folder = folderName(a.folder);
+  if (action === "update" && Array.isArray(a.tags))
+    r.tags = a.tags.map((t) => String(t).trim()).filter(Boolean);
+  if (action === "update" && a.notes !== undefined && a.notes !== null) r.notes = String(a.notes);
+}
+
+const folderName = (v: unknown): string =>
+  String(v ?? "")
+    .trim()
+    .replace(/^\/+|\/+$/g, "");
+
+const deletedReply = (r: LibraryRow): Record<string, unknown> => ({
+  ok: true,
+  id: r.id,
+  removed_clips: 0,
+  removed_file: rowPath(r),
+  unlinked_external: r.external === true,
+});
+
+/** The media a timeline's clips play, as library items: each clip's source is in the person's library. */
+function timelineMedia(tl: Timeline | undefined): LibraryRow[] {
+  const out = new Map<string, LibraryRow>();
+  for (const track of tl?.tracks ?? [])
+    for (const clip of track.clips ?? []) {
+      const ref = typeof clip.media_ref === "string" ? clip.media_ref.trim() : "";
+      const kind = clipKind(clip);
+      if (!ref || kind === "text" || out.has(ref)) continue;
+      out.set(ref, {
+        id: ref,
+        filename: fileName(ref),
+        kind: kind === "image" || kind === "audio" ? kind : "video",
+        folder: "",
+      });
+    }
+  return [...out.values()];
 }
 
 /** The person's projects, the open one first: the case's timeline is the open project's. */
@@ -387,11 +556,42 @@ export function registerStudioStubs(
   fps = 30,
   timeline?: () => Promise<Timeline>,
 ): void {
+  // The run's library, shared by every stand-in of the run, with the case's own media in it: the timeline as the run
+  // starts, read now, before any tool can change it (a clip the agent removes stays in the person's library).
+  const run = runLibraryOf(state);
+  STATE_OF_REGISTRY.set(registry, state);
+  if (timeline && !run.seeded) {
+    run.seeded = true;
+    run.ready = caseTimeline(timeline).then((tl) => {
+      for (const media of timelineMedia(tl)) fileMedia(run, media, { revive: false });
+    });
+  }
   // A reply that states a fact of the case's own project (its canvas, its length, its frame rate) reads it from the
   // case's timeline when the tool runs, not from the arguments here (caseProject and clipFrameOf, at the end of this file).
   registry = caseProject(registry, timeline);
-  // A studio workflow still needs import / transcript / export.
-  registerJourneyStubs(registry, state, fps);
+  // A studio workflow still needs import / transcript / export. What the import brings in is filed in the library.
+  const filing = {
+    register(name: string, handler: ToolHandler) {
+      registry.register(
+        name,
+        name !== "import_media"
+          ? handler
+          : async (args) => {
+              const reply = (await handler(args)) as Record<string, unknown> | null;
+              if (reply?.ok === true && typeof reply.media_ref === "string")
+                fileMedia(run, {
+                  id: reply.media_ref,
+                  filename: str(reply.filename, reply.media_ref),
+                  kind: str(reply.kind, "video"),
+                  folder: "",
+                });
+              return reply;
+            },
+      );
+      return filing;
+    },
+  };
+  registerJourneyStubs(filing as unknown as ClientToolRegistry, state, fps);
 
   // ── media I/O ─────────────────────────────────────────────────────────────
   // A download is the video at its link, whole or the window asked for, and the probe then knows
@@ -408,12 +608,14 @@ export function registerStudioStubs(
     const media_ref = part
       ? `${video.media_ref}_${Math.round(from)}_${Math.round(to)}`
       : video.media_ref;
+    const path = `library/${str(a.output_name, `${media_ref}.mp4`)}`;
     state.downloads.push({ media_ref, url });
     state.imported.push({ media_ref, kind: "video", duration_s: duration });
+    fileMedia(run, { id: media_ref, filename: fileName(path), kind: "video", folder: "", path });
     return {
       ok: true,
       media_ref,
-      path: `library/${str(a.output_name, `${media_ref}.mp4`)}`,
+      path,
       size_bytes: Math.round(duration * 700_000),
       duration_s: duration,
       width: 1920,
@@ -429,10 +631,12 @@ export function registerStudioStubs(
 
   registry.register("clip_video", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
+    const filename = str(a.name, "clipped_1") + ".mp4";
+    fileMedia(run, { id: STUDIO_CLIP_REF, filename, kind: "video", folder: "" });
     return {
       ok: true,
       media_ref: STUDIO_CLIP_REF,
-      filename: str(a.name, "clipped_1") + ".mp4",
+      filename,
       size_bytes: 2_100_000,
     };
   });
@@ -534,6 +738,12 @@ export function registerStudioStubs(
 
   registry.register("get_page_image", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
+    fileMedia(run, {
+      id: STUDIO_SCREENSHOT_REF,
+      filename: "page_shot_1.png",
+      kind: "image",
+      folder: "",
+    });
     return {
       ok: true,
       url: str(a.url, STUDIO_URL),
@@ -597,6 +807,7 @@ export function registerStudioStubs(
     const bbox = (a.bbox ?? {}) as Record<string, unknown>;
     const w = num(bbox.w, STUDIO_BBOX.w);
     const h = num(bbox.h, STUDIO_BBOX.h);
+    fileMedia(run, { id: STUDIO_CROP_REF, filename: "crop_1.png", kind: "image", folder: "" });
     return {
       ok: true,
       media_ref: STUDIO_CROP_REF,
@@ -862,9 +1073,14 @@ export function registerStudioStubs(
   }));
 
   // What the studio's own generations made, as the app catalogs it from the moment a generation starts
-  // (tools/import.ts registerPendingClip): the library below finds it by id and lists it. The job stand-ins (jobs.ts)
-  // replace these four tools and answer from the app's own catalog, so this stays empty there.
+  // (tools/import.ts registerPendingClip): the library below finds it by id and lists it, and it is in the run's
+  // library for a surface that keeps its own (footage.ts). The job stand-ins (jobs.ts) replace these four tools and
+  // answer from the app's own catalog, so this stays empty there.
   const generatedHere = new Map<string, { kind: string; filename: string }>();
+  const generated = (id: string, kind: string, filename: string): void => {
+    generatedHere.set(id, { kind, filename });
+    fileMedia(run, { id, filename, kind, folder: "" }, { revive: false });
+  };
 
   registry.register("generate_image", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
@@ -877,10 +1093,7 @@ export function registerStudioStubs(
     }));
     for (const asset of assets) {
       state.generated.push({ media_ref: asset.media_ref, kind: "image", prompt });
-      generatedHere.set(asset.media_ref, {
-        kind: "image",
-        filename: asset.path.slice("library/".length),
-      });
+      generated(asset.media_ref, "image", asset.path.slice("library/".length));
     }
     return { ok: true, model: str(a.model, "gemini-image"), status: "generating", count, assets };
   });
@@ -889,7 +1102,7 @@ export function registerStudioStubs(
     const a = (args ?? {}) as Record<string, unknown>;
     const prompt = str(a.prompt, "a video");
     state.generated.push({ media_ref: STUDIO_VIDEO_REF, kind: "video", prompt });
-    generatedHere.set(STUDIO_VIDEO_REF, { kind: "video", filename: `${STUDIO_VIDEO_REF}.mp4` });
+    generated(STUDIO_VIDEO_REF, "video", `${STUDIO_VIDEO_REF}.mp4`);
     return {
       ok: true,
       model: str(a.model, "veo-video"),
@@ -903,10 +1116,7 @@ export function registerStudioStubs(
     const a = (args ?? {}) as Record<string, unknown>;
     const text = str(a.text ?? a.script, "Welcome to the show.");
     state.generated.push({ media_ref: STUDIO_VOICEOVER_REF, kind: "audio", prompt: text });
-    generatedHere.set(STUDIO_VOICEOVER_REF, {
-      kind: "audio",
-      filename: `${STUDIO_VOICEOVER_REF}.mp3`,
-    });
+    generated(STUDIO_VOICEOVER_REF, "audio", `${STUDIO_VOICEOVER_REF}.mp3`);
     return {
       ok: true,
       status: "generating",
@@ -922,7 +1132,7 @@ export function registerStudioStubs(
     const a = (args ?? {}) as Record<string, unknown>;
     const prompt = str(a.prompt, "a music bed");
     state.generated.push({ media_ref: STUDIO_MUSIC_REF, kind: "audio", prompt });
-    generatedHere.set(STUDIO_MUSIC_REF, { kind: "audio", filename: `${STUDIO_MUSIC_REF}.mp3` });
+    generated(STUDIO_MUSIC_REF, "audio", `${STUDIO_MUSIC_REF}.mp3`);
     return {
       ok: true,
       model: str(a.model, "music-1"),
@@ -1016,18 +1226,10 @@ export function registerStudioStubs(
 
   // One library for the whole run, as the app keeps one catalog: a write changes what a later read
   // shows, and an id it does not hold is refused as the real tool refuses it. It used to answer an
-  // unknown id with the first item, and to forget a tag as soon as it had set it.
+  // unknown id with the first item, and to forget a tag as soon as it had set it. These are the plain
+  // studio's own items; a look-up by name that finds none of them asks the run's library (above).
   const library: LibraryRow[] = STUDIO_LIBRARY.map((r) => ({ ...r }));
-  const row = (r: LibraryRow) => ({
-    id: r.id,
-    filename: r.filename,
-    path: `library/${r.filename}`,
-    kind: r.kind,
-    folder: r.folder,
-    size_bytes: 1_000_000,
-    ...(r.tags ? { tags: r.tags } : {}),
-    ...(r.notes !== undefined ? { notes: r.notes } : {}),
-  });
+  const row = libraryRow;
   /** The studio's generations join the catalog as they are made. The studio lands everything at once, so they join as
    *  landed rows; one the person deleted stays deleted, and an id nothing made stays unknown. */
   const cataloged = new Set<string>();
@@ -1068,10 +1270,7 @@ export function registerStudioStubs(
   });
 
   // ── library ───────────────────────────────────────────────────────────────
-  const folderOf = (v: unknown): string =>
-    String(v ?? "")
-      .trim()
-      .replace(/^\/+|\/+$/g, "");
+  const folderOf = folderName;
   const inFolder = (r: LibraryRow, folder: string, deep = true): boolean =>
     r.folder === folder || (deep && r.folder.startsWith(`${folder}/`));
   registry.register("library_op", async (args) => {
@@ -1082,6 +1281,11 @@ export function registerStudioStubs(
     if (!action) return { ok: false, error: "an 'action' is required" };
     catalogGenerated();
     const found = library.find((r) => r.id === id);
+    // An id none of the studio's own items has: what the run filed (its own media, what its tools made).
+    if (!found && ["get", "update", "move", "delete"].includes(action)) {
+      const member = await runMemberOp(run, action, a);
+      if (member) return member;
+    }
     switch (action) {
       case "list": {
         const folder = folderOf(a.folder);
@@ -1097,25 +1301,15 @@ export function registerStudioStubs(
       case "update":
       case "move": {
         if (!found) return { ok: false, error: `update: unknown clip id ${id ?? ""}` };
-        if (action === "update" && typeof a.filename === "string" && a.filename.trim())
-          found.filename = a.filename.trim();
-        if (a.folder !== undefined && a.folder !== null) found.folder = folderOf(a.folder);
-        if (action === "update" && Array.isArray(a.tags))
-          found.tags = a.tags.map((t) => String(t).trim()).filter(Boolean);
-        if (action === "update" && a.notes !== undefined && a.notes !== null)
-          found.notes = String(a.notes);
+        updateRow(found, action, a);
         return { ok: true, clip: row(found) };
       }
       case "delete":
         if (!found) return { ok: false, error: `delete: unknown clip id ${id ?? ""}` };
         library.splice(library.indexOf(found), 1);
-        return {
-          ok: true,
-          id: found.id,
-          removed_clips: 0,
-          removed_file: `library/${found.filename}`,
-          unlinked_external: false,
-        };
+        // Gone for every look-up: the run's library may hold the same media (the case's own, a generation).
+        forget(run, found.id);
+        return deletedReply(found);
       case "create_folder": {
         const folder = folderOf(a.folder);
         if (!folder) return { ok: false, error: "create_folder: name is empty" };
@@ -1159,9 +1353,13 @@ export function registerStudioStubs(
         const hit = library.find(
           (r) => r.id === ref || r.filename === ref || `library/${r.filename}` === ref,
         );
-        return hit
-          ? { ok: true, path: `library/${hit.filename}` }
-          : { ok: false, error: `resolve: unknown library id ${ref}` };
+        if (hit) return { ok: true, path: `library/${hit.filename}` };
+        return (
+          (await runMemberOp(run, action, a)) ?? {
+            ok: false,
+            error: `resolve: unknown library id ${ref}`,
+          }
+        );
       }
       default:
         return { ok: false, error: `library_op: unknown action ${action}` };
@@ -1175,9 +1373,15 @@ export function registerStudioStubs(
     const a = (args ?? {}) as Record<string, unknown>;
     const command = str(a.command ?? a.args, "-i in.mp4 out.mp4");
     state.ffmpegCalls.push({ command });
+    fileMedia(run, {
+      id: STUDIO_FFMPEG_REF,
+      filename: "ffmpeg_out.mp4",
+      kind: "video",
+      folder: "",
+    });
     return {
       ok: true,
-      media_ref: "media_ffmpeg_1",
+      media_ref: STUDIO_FFMPEG_REF,
       filename: "ffmpeg_out.mp4",
       kind: "video",
       duration_s: 6,

@@ -33,7 +33,13 @@ import { exportDestination, unresolvedMediaBlockers } from "../timeline/render";
 import { plainFailure } from "../timeline/exportWords";
 import type { ExportReasonCode } from "../api/exportReason";
 import type { Clip, Timeline } from "../timeline/model";
-import { registerStudioStubs, timelineSeconds, type StudioState } from "./studio";
+import {
+  fileMedia,
+  registerStudioStubs,
+  runLibraryOf,
+  timelineSeconds,
+  type StudioState,
+} from "./studio";
 import { EXPORT_RUNNING, LANDED_SECONDS, STUDIO_PROJECT_NAME } from "./jobWake";
 import type { JobPlan } from "./types";
 
@@ -92,6 +98,8 @@ export function registerJobStubs(
 
   const jobs: Job[] = [];
   let turn = 0;
+  /** Exports delivered so far: each is filed in the library under its own id. */
+  let delivered = 0;
   const counters = new Map<string, number>();
   const nextRef = (stem: string): string => {
     const n = (counters.get(stem) ?? 0) + 1;
@@ -117,6 +125,17 @@ export function registerJobStubs(
     if (job.tool === "export") {
       job.state = plan.fail?.export ? "failed" : "done";
       if (plan.fail?.export) job.failure_code = plan.fail.export as ExportReasonCode;
+      // A delivered export enters the library, linked where it was saved (timeline/exportQueue.ts
+      // registerExportInLibrary); a failed or cancelled one never does.
+      else if (job.filename)
+        fileMedia(runLibraryOf(state), {
+          id: `media_export_${++delivered}`,
+          filename: job.filename,
+          kind: "video",
+          folder: "",
+          path: `${EXPORT_DIR}/${job.filename}`,
+          external: true,
+        });
       return;
     }
     const failure = plan.fail?.[job.tool];
@@ -262,7 +281,8 @@ export function registerJobStubs(
 
   // ── the library: generated media is a row of the REAL catalog, so the app's own library tool answers for it ─────
   // From the moment it is started (status:'generating' until it lands), by its id, as in the app (tools/library.ts):
-  // get, resolve, update, move and delete find it, and list shows it. The studio's library answers for its own items.
+  // get, resolve, update, move and delete find it, and list shows it. The studio's library answers for its own items
+  // and for what else the run filed (the case's own media, what other tools made, a delivered export).
   const appLibrary = new ClientToolRegistry();
   registerLibraryTools(appLibrary, () => ({ store, surface: undefined }) as ClientToolContext);
   const generatedRows = async () =>

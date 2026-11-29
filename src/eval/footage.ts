@@ -37,6 +37,7 @@ import {
 } from "../timeline/helpers";
 import type { Clip, Timeline } from "../timeline/model";
 import { lineWidthIn, planCanvas, resolveRenderPlan, textBox } from "../timeline/renderPlan";
+import { runLibraryOf, runMemberOp, studioStateOf } from "./studio";
 
 /** What the pictures show over [from, to) SOURCE seconds, in words. */
 export interface FootageShot {
@@ -252,6 +253,8 @@ const SEGMENT_CAP = 400;
 const OVERVIEW_TILES = 36;
 /** Library rows get_project_state shows (tools/project.ts LIBRARY_PREVIEW). */
 const LIBRARY_PREVIEW = 60;
+/** library_op's actions that name one item. */
+const BY_NAME: ReadonlySet<string> = new Set(["get", "resolve", "update", "move", "delete"]);
 const DEFAULT_LOUDNESS = { integrated_lufs: -19.6, true_peak_dbtp: -2.8 };
 
 type Args = Record<string, unknown>;
@@ -312,14 +315,23 @@ export function useFootage(
     };
   };
   const timeline = (): Promise<Timeline> => loadTimeline(ctx.store);
+  // What the run filed beyond the footage (what its tools made, other media its timeline holds), in the run's library
+  // (studio.ts): asked for a name the footage does not have at all, so the footage stays the one answer for its files.
+  const studioState = studioStateOf(registry);
+  const run = studioState ? runLibraryOf(studioState) : undefined;
 
   // ── the library ───────────────────────────────────────────────────────────
   registry.register("library_op", async (args) => {
     const a = (args ?? {}) as Args;
     const action = str(a.action);
     if (!action) return { ok: false, error: "an 'action' is required" };
-    const id = str(a.id);
+    // resolve takes its name as `id_or_path`, as the app's does (tools/library.ts); the others take `id`.
+    const id = action === "resolve" ? str(a.id ?? a.id_or_path) : str(a.id);
     const c = known(id);
+    if (run && !footageClip(footage, id) && BY_NAME.has(action)) {
+      const member = await runMemberOp(run, action, a);
+      if (member) return member;
+    }
     switch (action) {
       case "list": {
         const folder = str(a.folder);

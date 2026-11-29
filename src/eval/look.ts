@@ -12,7 +12,7 @@ import { kindOf } from "../media/formats";
 import { clipKind } from "../timeline/helpers";
 import type { Timeline } from "../timeline/model";
 import type { ClientToolRegistry, ToolHandler } from "../tools/registry";
-import { registerStudioStubs, type StudioState } from "./studio";
+import { registerStudioStubs, runLibraryOf, runMemberOp, type StudioState } from "./studio";
 import { HARNESS_UNAVAILABLE, type Scenario } from "./types";
 
 /** The studio stand-ins the look surface reuses as they are. */
@@ -119,17 +119,20 @@ export function registerLookStubs(
     if (!LIBRARY_READS.has(action)) return { ok: false, error: HARNESS_UNAVAILABLE };
     if (action === "list")
       return { ok: true, clips: String(a.folder ?? "").trim() ? [] : items.map(row) };
+    // A name the case's library does not have at all: what the run brought in since (an import), in the run's library.
+    const filed = async (name: string) =>
+      find(name) ? null : runMemberOp(runLibraryOf(state), action, a);
     if (action === "get") {
       const id = String(a.id ?? "").trim();
       const hit = items.find((i) => i.media_ref === id);
-      return hit ? { ok: true, clip: row(hit) } : { ok: false, error: `unknown clip id ${id}` };
+      if (hit) return { ok: true, clip: row(hit) };
+      return (await filed(id)) ?? { ok: false, error: `unknown clip id ${id}` };
     }
     const ref = String(a.id ?? a.id_or_path ?? "").trim();
     if (!ref) return { ok: false, error: "resolve: an id or path is required" };
     const hit = find(ref);
-    return hit
-      ? { ok: true, path: `library/${hit.filename}` }
-      : { ok: false, error: `resolve: unknown library id ${ref}` };
+    if (hit) return { ok: true, path: `library/${hit.filename}` };
+    return (await filed(ref)) ?? { ok: false, error: `resolve: unknown library id ${ref}` };
   });
 
   // The app's import de-duplicates: importing the file the library already holds returns that
