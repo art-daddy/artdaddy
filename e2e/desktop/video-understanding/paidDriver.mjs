@@ -6,6 +6,10 @@
 //     [--mcp-port 19787] [--notes <notes.md>] <hello | setup | run <id...> | free <id...> | state | cleanup>
 //
 // What it keeps to (qa skill rules 4, 5 and 7, and the run's limits):
+// - the money door (the eval harness's): a step or a call that names a paid tool (generate_*, video_ask,
+//   video_find_moment), planned as free or not, refuses before it reads, sends or writes anything unless
+//   ARTDADDY_SPEND_KEYS is exactly "1", which `spend_guard.py run --approval <id> -- <command>` sets while the
+//   owner's recorded approval is live (paidDriver.test.mjs shows it refusing);
 // - nothing is sent unless Windows says the MCP port belongs to the app paidHost.mjs started (app.json);
 // - calls run one at a time, in the plan's order, at least --gap seconds after the previous paid call FINISHED (for a
 //   generation, after its placeholder cleared);
@@ -42,6 +46,20 @@ const MCP_PORT = Number(opt("mcp-port", "19787"));
 const GAP_S = Number(opt("gap", "35"));
 const [command, ...ids] = argv;
 const MCP_URL = `http://127.0.0.1:${MCP_PORT}/mcp`;
+
+// ── the money door: the eval harness's (`driveScenario` in src/eval/harness.ts, and its test, on the spend gates branch) ──
+// A paid tool can reach a vendor whenever it is called, a step planned as free included: on 29 Nov two "free" steps spent
+// when the QA server did not take their injected failure. So every step and every call that names one refuses before this
+// reads the app, contacts anything or writes anything, unless the owner's spend opt-in is set for the run, exactly "1".
+// `spend_guard.py run --approval <id> -- <command>` sets it only while his recorded approval is live; never set it by hand.
+const PAID_TOOL = /^(?:generate_[a-z]+|video_ask|video_find_moment)$/;
+const SPEND_REFUSAL =
+  "This run calls the real model and spends credits. Run it only with the owner's approval and ARTDADDY_SPEND_KEYS=1.";
+class SpendRefused extends Error {}
+function spendDoor(tool) {
+  if (PAID_TOOL.test(String(tool)) && process.env.ARTDADDY_SPEND_KEYS !== "1")
+    throw new SpendRefused(SPEND_REFUSAL);
+}
 const POLICY =
   /(terms of use|in accordance with our|policies|prohibited|safety filter|blocked by|PERMISSION_DENIED|responsible ai)/i;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -61,9 +79,14 @@ process.env.ARTDADDY_TIMING_FILE ??= path.join(RUN, "timing.jsonl");
 
 const readJson = (file, dflt) => (existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : dflt);
 const writeJson = (file, value) => writeFileSync(file, JSON.stringify(value, null, 1));
-const app = readJson(path.join(RUN, "app.json"), null);
-if (!app?.pid)
-  throw new Error("no app.json with a pid in the run folder: start paidHost.mjs first");
+let appCache;
+/** The app paidHost.mjs started (its app.json), read when something is about to be sent to it. */
+function appInfo() {
+  appCache ??= readJson(path.join(RUN, "app.json"), null);
+  if (!appCache?.pid)
+    throw new Error("no app.json with a pid in the run folder: start paidHost.mjs first");
+  return appCache;
+}
 
 function portHolder(port) {
   const out = execFileSync(
@@ -79,10 +102,11 @@ function portHolder(port) {
   return Number.isFinite(pid) && pid > 0 ? pid : null;
 }
 function guard() {
+  const { pid } = appInfo();
   const holder = portHolder(MCP_PORT);
-  if (holder !== app.pid)
+  if (holder !== pid)
     throw new Error(
-      `port ${MCP_PORT} is held by ${holder}, not this run's app ${app.pid}: nothing sent`,
+      `port ${MCP_PORT} is held by ${holder}, not this run's app ${pid}: nothing sent`,
     );
 }
 
@@ -153,6 +177,7 @@ async function initialize() {
   return out;
 }
 async function call(tool, args, timeoutMs = 180_000) {
+  spendDoor(tool); // the one function that sends a tool call: whoever calls it, a paid tool needs the opt-in
   guard(); // checked right before sending; the time below is the app's alone
   const t0 = performance.now();
   const out = await rpc("tools/call", { name: tool, arguments: args }, timeoutMs, {
@@ -256,6 +281,7 @@ const markEnd = () =>
   });
 
 async function runOne(step, { paid }) {
+  spendDoor(step.tool); // before anything is read, set up or sent for this step
   const setup = readJson(setupFile, null);
   const assets = readJson(assetsFile, {});
   const refs = { ...(setup?.refs ?? {}), ...assets };
@@ -340,137 +366,156 @@ async function runOne(step, { paid }) {
 const plan = readJson(PLAN, { steps: [] });
 const stepById = Object.fromEntries((plan.steps ?? []).map((s) => [s.id, s]));
 
-if (command === "hello") {
-  console.log("init", JSON.stringify((await initialize()).json).slice(0, 600));
-  const tools = await rpc("tools/list", {});
-  const list = tools.json?.result?.tools ?? [];
-  writeJson(path.join(RUN, "tools.json"), list);
-  console.log(
-    `tools: ${list.length}; paid present: ${list
-      .filter((t) => /^(generate_|video_ask|video_find_moment)/.test(t.name))
-      .map((t) => t.name)
-      .join(", ")}`,
-  );
-  console.log(
-    "current",
-    JSON.stringify((await call("manage_project", { action: "current" })).payload).slice(0, 600),
-  );
-} else if (command === "setup") {
-  const name = plan.project ?? "sweep_qa_paid_2911";
-  const created = await call("manage_project", { action: "create", name, aspect: "16:9", fps: 30 });
-  console.log("create", created.text.slice(0, 800));
-  const cur = await call("manage_project", { action: "current" });
-  console.log("current", cur.text.slice(0, 800));
-  const pid =
-    cur.payload?.id ??
-    cur.payload?.project?.id ??
-    created.payload?.id ??
-    created.payload?.project?.id;
-  let projectDir = cur.payload?.path ?? cur.payload?.project?.path ?? null;
-  if (!projectDir && pid && existsSync(path.join(projectsRoot(), pid)))
-    projectDir = path.join(projectsRoot(), pid);
-  if (!projectDir) {
-    const mine = readdirSync(projectsRoot())
-      .filter((n) => /^sweep_qa_paid/.test(n))
-      .map((n) => ({ n, t: statSync(path.join(projectsRoot(), n)).mtimeMs }));
-    mine.sort((a, b) => b.t - a.t);
-    projectDir = mine[0] ? path.join(projectsRoot(), mine[0].n) : null;
-  }
-  if (!projectDir || !/sweep_qa_paid/.test(projectDir))
-    throw new Error(`could not find this run's project folder (${projectDir})`);
-  const refs = {};
-  for (const m of plan.media ?? []) {
-    // A plan names its clips relative to the run folder (paidPlan.json), or by an absolute path.
-    const r = await call("import_media", {
-      source: { path: path.resolve(RUN, m.path) },
-      name: m.name,
-    });
-    console.log("import", m.key, r.text.slice(0, 400));
-    refs[m.key] = r.payload?.media_ref;
-  }
-  for (const c of plan.clips ?? []) {
-    const r = await call("add_clips", { entries: [fill(c.entry, refs)] });
-    console.log("add_clips", c.key, r.text.slice(0, 600));
-  }
-  const tl = await call("get_timeline", {});
-  writeFileSync(path.join(RUN, "timeline-after-setup.json"), tl.text);
-  const clips = [];
-  const walk = (v) => {
-    if (Array.isArray(v)) v.forEach(walk);
-    else if (v && typeof v === "object") {
-      if (
-        typeof v.id === "string" &&
-        /clip/.test(v.id) &&
-        (v.media_ref || v.asset_id || v.media_id)
-      )
-        clips.push(v);
-      Object.values(v).forEach(walk);
-    }
-  };
-  walk(tl.payload);
-  for (const c of plan.clips ?? []) {
-    const media = refs[c.entry.media_ref.replace(/[{}]/g, "")];
-    const hit = clips.find(
-      (x) =>
-        (x.media_ref ?? x.asset_id ?? x.media_id) === media &&
-        (x.kind ?? x.type ?? "video") !== "audio" &&
-        !Object.values(refs).includes(x.id) &&
-        !Object.entries(refs).some(([k, v]) => k.startsWith("C") && v === x.id),
+async function main() {
+  if (command === "hello") {
+    console.log("init", JSON.stringify((await initialize()).json).slice(0, 600));
+    const tools = await rpc("tools/list", {});
+    const list = tools.json?.result?.tools ?? [];
+    writeJson(path.join(RUN, "tools.json"), list);
+    console.log(
+      `tools: ${list.length}; paid present: ${list
+        .filter((t) => /^(generate_|video_ask|video_find_moment)/.test(t.name))
+        .map((t) => t.name)
+        .join(", ")}`,
     );
-    if (hit) refs[c.key] = hit.id;
-  }
-  writeJson(setupFile, { project: pid, projectDir, refs, at: now() });
-  console.log("setup", JSON.stringify({ project: pid, projectDir, refs }));
-} else if (command === "run" || command === "free") {
-  for (const id of ids) {
-    const step = stepById[id];
-    if (!step) throw new Error(`no step ${id} in the plan`);
-    await runOne(step, { paid: command === "run" });
-  }
-} else if (command === "call") {
-  // One free, read-only look at the app (get_timeline, library_op list, manage_project current): never a paid tool.
-  const [tool, json] = ids;
-  if (
-    /^(generate_|video_ask$|video_find_moment$|web_search$|download_video$|get_page_image$)/.test(
-      tool,
-    )
-  )
-    throw new Error("call is for free tools only");
-  const r = await call(tool, JSON.parse(json ?? "{}"));
-  console.log(r.text.slice(0, 4000));
-} else if (command === "state") {
-  console.log(
-    JSON.stringify({ server: await serverState(), usage: await usage() }, null, 1).slice(0, 6000),
-  );
-} else if (command === "cleanup") {
-  const { connectPage } = await import("../export/cdp.mjs");
-  const d = await connectPage(app.ports.cdp, 30_000);
-  try {
-    await d.key("Escape");
-    if (await d.eval("location.pathname.startsWith('/p/')")) {
-      await d.clickText("File", { sel: "button" });
-      await d.clickText("Close Project", { sel: "button,[role=menuitem]" });
-      await d.waitFor("!location.pathname.startsWith('/p/')", 20_000).catch(() => {});
+    console.log(
+      "current",
+      JSON.stringify((await call("manage_project", { action: "current" })).payload).slice(0, 600),
+    );
+  } else if (command === "setup") {
+    const name = plan.project ?? "sweep_qa_paid_2911";
+    const created = await call("manage_project", {
+      action: "create",
+      name,
+      aspect: "16:9",
+      fps: 30,
+    });
+    console.log("create", created.text.slice(0, 800));
+    const cur = await call("manage_project", { action: "current" });
+    console.log("current", cur.text.slice(0, 800));
+    const pid =
+      cur.payload?.id ??
+      cur.payload?.project?.id ??
+      created.payload?.id ??
+      created.payload?.project?.id;
+    let projectDir = cur.payload?.path ?? cur.payload?.project?.path ?? null;
+    if (!projectDir && pid && existsSync(path.join(projectsRoot(), pid)))
+      projectDir = path.join(projectsRoot(), pid);
+    if (!projectDir) {
+      const mine = readdirSync(projectsRoot())
+        .filter((n) => /^sweep_qa_paid/.test(n))
+        .map((n) => ({ n, t: statSync(path.join(projectsRoot(), n)).mtimeMs }));
+      mine.sort((a, b) => b.t - a.t);
+      projectDir = mine[0] ? path.join(projectsRoot(), mine[0].n) : null;
     }
-    const mine = await d.eval(`import('/src/store/projects.ts').then(async ({ useProjects }) => {
+    if (!projectDir || !/sweep_qa_paid/.test(projectDir))
+      throw new Error(`could not find this run's project folder (${projectDir})`);
+    const refs = {};
+    for (const m of plan.media ?? []) {
+      // A plan names its clips relative to the run folder (paidPlan.json), or by an absolute path.
+      const r = await call("import_media", {
+        source: { path: path.resolve(RUN, m.path) },
+        name: m.name,
+      });
+      console.log("import", m.key, r.text.slice(0, 400));
+      refs[m.key] = r.payload?.media_ref;
+    }
+    for (const c of plan.clips ?? []) {
+      const r = await call("add_clips", { entries: [fill(c.entry, refs)] });
+      console.log("add_clips", c.key, r.text.slice(0, 600));
+    }
+    const tl = await call("get_timeline", {});
+    writeFileSync(path.join(RUN, "timeline-after-setup.json"), tl.text);
+    const clips = [];
+    const walk = (v) => {
+      if (Array.isArray(v)) v.forEach(walk);
+      else if (v && typeof v === "object") {
+        if (
+          typeof v.id === "string" &&
+          /clip/.test(v.id) &&
+          (v.media_ref || v.asset_id || v.media_id)
+        )
+          clips.push(v);
+        Object.values(v).forEach(walk);
+      }
+    };
+    walk(tl.payload);
+    for (const c of plan.clips ?? []) {
+      const media = refs[c.entry.media_ref.replace(/[{}]/g, "")];
+      const hit = clips.find(
+        (x) =>
+          (x.media_ref ?? x.asset_id ?? x.media_id) === media &&
+          (x.kind ?? x.type ?? "video") !== "audio" &&
+          !Object.values(refs).includes(x.id) &&
+          !Object.entries(refs).some(([k, v]) => k.startsWith("C") && v === x.id),
+      );
+      if (hit) refs[c.key] = hit.id;
+    }
+    writeJson(setupFile, { project: pid, projectDir, refs, at: now() });
+    console.log("setup", JSON.stringify({ project: pid, projectDir, refs }));
+  } else if (command === "run" || command === "free") {
+    const steps = ids.map((id) => {
+      const step = stepById[id];
+      if (!step) throw new Error(`no step ${id} in the plan`);
+      return step;
+    });
+    // The whole list is refused up front: a run is not half done because its paid step comes last.
+    for (const step of steps) spendDoor(step.tool);
+    for (const step of steps) await runOne(step, { paid: command === "run" });
+  } else if (command === "call") {
+    // One free, read-only look at the app (get_timeline, library_op list, manage_project current): never a paid tool.
+    const [tool, json] = ids;
+    if (
+      /^(generate_|video_ask$|video_find_moment$|web_search$|download_video$|get_page_image$)/.test(
+        tool,
+      )
+    )
+      throw new Error("call is for free tools only");
+    const r = await call(tool, JSON.parse(json ?? "{}"));
+    console.log(r.text.slice(0, 4000));
+  } else if (command === "state") {
+    console.log(
+      JSON.stringify({ server: await serverState(), usage: await usage() }, null, 1).slice(0, 6000),
+    );
+  } else if (command === "cleanup") {
+    const { connectPage } = await import("../export/cdp.mjs");
+    const d = await connectPage(appInfo().ports.cdp, 30_000);
+    try {
+      await d.key("Escape");
+      if (await d.eval("location.pathname.startsWith('/p/')")) {
+        await d.clickText("File", { sel: "button" });
+        await d.clickText("Close Project", { sel: "button,[role=menuitem]" });
+        await d.waitFor("!location.pathname.startsWith('/p/')", 20_000).catch(() => {});
+      }
+      const mine = await d.eval(`import('/src/store/projects.ts').then(async ({ useProjects }) => {
         await useProjects.getState().refresh();
         return useProjects.getState().projects.map((p) => p.id).filter((id) => /^sweep_qa_paid/.test(id));
       }, () => [])`);
-    const out = [];
-    for (const id of mine ?? []) {
-      const r = await d.eval(`import('/src/store/projects.ts').then(async ({ useProjects }) => {
+      const out = [];
+      for (const id of mine ?? []) {
+        const r = await d.eval(`import('/src/store/projects.ts').then(async ({ useProjects }) => {
           await useProjects.getState().refresh();
           await useProjects.getState().removePermanently(${JSON.stringify(id)});
           return 'ok';
         }, (e) => 'threw: ' + String(e))`);
-      out.push({ id, result: r, gone: !existsSync(path.join(projectsRoot(), id)) });
+        out.push({ id, result: r, gone: !existsSync(path.join(projectsRoot(), id)) });
+      }
+      console.log("removed", JSON.stringify(out));
+    } finally {
+      d.close();
     }
-    console.log("removed", JSON.stringify(out));
-  } finally {
-    d.close();
+  } else {
+    console.log(
+      "commands: hello | setup | run <id...> | free <id...> | call <tool> <json> | state | cleanup",
+    );
   }
-} else {
-  console.log(
-    "commands: hello | setup | run <id...> | free <id...> | call <tool> <json> | state | cleanup",
-  );
+}
+
+// A refusal at the money door is an answer, not a crash: one line, exit code 2, nothing else done.
+try {
+  await main();
+} catch (e) {
+  if (!(e instanceof SpendRefused)) throw e;
+  process.stderr.write(`${e.message}\n`);
+  process.exitCode = 2;
 }

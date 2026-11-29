@@ -48,6 +48,12 @@ python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experime
 node e2e/desktop/video-understanding/paidDriver.mjs --run <run> --api http://127.0.0.1:<port> --plan e2e/desktop/video-understanding/paidPlan.json --mcp-port <mcp> --notes <notes.md> <command>
 ```
 
+**The money door.** `run` and `free` name paid tools (a free step can spend too, if its injected failure is not taken), so
+the driver refuses them, before it reads, sends or writes anything, unless `ARTDADDY_SPEND_KEYS` is exactly `1` for that
+run: the owner's approval for the run, recorded, sets it (the eval harness's rule); never set it by hand.
+`hello`, `setup`, `state` and `cleanup` name no paid tool and need no opt-in. `node --test
+e2e/desktop/video-understanding/paidDriver.test.mjs` shows the door refusing, with no app or server.
+
 1. **`hello`.** True: the app answers `initialize`; `tools/list` holds `video_ask`, `video_find_moment` and the four
    `generate_*` tools.
 2. **`setup`.** Creates the project `sweep_qa_paid_tools`, imports both clips and places C1 (the colour clip, whole, at
