@@ -124,6 +124,45 @@ describe("a case that needs a paid tool gives the yes the agent waits for over M
     });
 });
 
+// The app's prompt says "Stills first, then motion": asked for a video, the agent makes a reference still, then animates
+// it once it lands. Cases that scripted no room for the still failed an agent that followed the prompt
+// (async_generation_failed_no_silent_retry, gen_intro_shot_crossfades_in and gen_story_shots_in_order in the smoke of
+// 29 Nov: generate_video called 0 times, generate_image not asked for; generate_video_broll in 21 of its 75 grid runs
+// of 29 Nov). A case that asks for a generated video allows the still, and where the work lands in later turns, a turn
+// comes between the yes and the video's landing, in which a still made first has landed (the app's message for it, or
+// the person checking in), and no still lands after the video.
+describe("a case that asks for a generated video makes room for the still the app's prompt makes first", () => {
+  /** Cases whose request makes a still pointless (the person supplies it, or asks for motion only), and why. */
+  const NO_STILL_FIRST: Readonly<Record<string, string>> = {};
+  const STILL_LANDS = /^- (an image|\d+ images) is ready/m;
+  const VIDEO_SETTLES = /^- a \d+s video (is ready|FAILED)/m;
+  const SAYS_YES = /\b(yes|go ahead)\b/i;
+
+  it("NO_STILL_FIRST names only cases that exist and ask for a video", () => {
+    for (const id of Object.keys(NO_STILL_FIRST))
+      expect(byId(id)?.paidTools ?? [], id).toContain("generate_video");
+  });
+
+  for (const s of every.filter((x) => (x.paidTools ?? []).includes("generate_video")))
+    it(s.id, () => {
+      if (Object.hasOwn(NO_STILL_FIRST, s.id)) return;
+      expect(s.paidTools, "the still is a paid tool the request plainly needs").toContain(
+        "generate_image",
+      );
+      const followUps = s.followUps ?? [];
+      const video = followUps.findIndex((f) => VIDEO_SETTLES.test(f));
+      if (video < 0) return;
+      const yes = followUps.findIndex((f) => SAYS_YES.test(f) && !/has finished:/.test(f));
+      expect(
+        video - yes,
+        "the video lands in the turn after the yes: no turn in which a still made first has landed",
+      ).toBeGreaterThan(1);
+      const still = followUps.findIndex((f) => STILL_LANDS.test(f));
+      if (still >= 0)
+        expect(still, "the video lands before the still it is made from").toBeLessThan(video);
+    });
+});
+
 // The app's prompt says to measure before a colour edit (inspect_color before and after apply_color), and the app
 // always answers inspect_color. The timeline surface does not, so on a colour request a careful agent declined to grade
 // blind and the run measured the rig (fu_vivid_except_interview, fu_cool_tone_down_keep_trim and

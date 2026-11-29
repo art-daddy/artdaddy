@@ -33,6 +33,9 @@ import type { Scenario, Trace } from "../types";
 import { timelineLookFrames } from "../../tools/inspect";
 import { aclip, allClips, atrack, clipsOf, timeline, vclip, vtrack } from "./helpers";
 import { call, calls, READ_TIMELINE, repliesTo, say } from "./steps";
+// Last, so the imports above keep their places in the transformed module: the lab's grade hash reads each check's text.
+import { LABEL, landed, wakeMessage } from "../jobWake";
+import { CHECK_IN, stillsFeedTheShots } from "./gap_async";
 
 const FPS = 30;
 
@@ -718,14 +721,17 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     id: "generate_video_broll",
     scope: { change: ["b"], add: ["video", "audio"], addTracks: true },
     title: "Generate b-roll and cut it in",
-    tags: ["studio", "generation", "placement"],
+    tags: ["studio", "generation", "placement", "turns:4", "start-frame"],
     surface: "studio",
     seed: twoClips,
     prompt: "I need a shot of clouds moving fast between these two. Make one and drop it in.",
-    followUps: ["Yes, go ahead."],
-    expectTools: ["generate_video", "insert_clips"],
-    paidTools: ["generate_video"],
-    maxRounds: 12,
+    // The app's prompt makes a still first and animates it once it lands ("Stills first, then motion"), or the agent
+    // goes straight to the shot: the person checks in the turn after the yes (gap_async.ts CHECK_IN), then the shot lands.
+    followUps: ["Yes, go ahead.", CHECK_IN, wakeMessage(landed(LABEL.video(4), STUDIO_VIDEO_REF))],
+    jobs: { landsAtTurn: 2 },
+    expectTools: ["generate_image", "generate_video", "insert_clips"],
+    paidTools: ["generate_image", "generate_video"],
+    maxRounds: 16,
     expect: (final) => {
       const hit = placed(final, STUDIO_VIDEO_REF);
       const tin = Number(hit.timeline_in);
@@ -736,11 +742,21 @@ export const STUDIO_SCENARIOS: Scenario[] = [
       if (!others.some((c) => Number(c.timeline_in) >= Number(hit.timeline_out) - 2))
         throw new Error("nothing sits after the generated shot");
     },
+    expectTrace: (t) => stillsFeedTheShots(t),
     reference: [
       READ_TIMELINE,
-      say("Generating a video uses your credits. Shall I go ahead and make the clouds shot?"),
+      say(
+        "Generating uses your credits: a still of the sky first, then a 4-second shot made from it. Shall I go ahead?",
+      ),
+      call("generate_image", {
+        prompt: "fast-moving clouds across a bright sky, wide shot",
+        aspect_ratio: "9:16",
+      }),
+      say("The still is being made; I'll make the shot from it once it lands."),
+      call("library_op", { action: "list" }),
       call("generate_video", {
-        prompt: "Clouds racing across the sky, fast time-lapse",
+        prompt: "the clouds race across the sky, fast time-lapse",
+        start_frame: STUDIO_IMAGE_REF,
         duration: 4,
         aspect_ratio: "9:16",
       }),
@@ -758,7 +774,10 @@ export const STUDIO_SCENARIOS: Scenario[] = [
           ],
         ],
       },
-      say("Made a 4-second shot of fast clouds and dropped it in between your two clips."),
+      say(
+        "The still landed; the 4-second clouds shot made from it is generating and cut in between your two clips.",
+      ),
+      say("It landed and fills its place."),
     ],
   },
   {

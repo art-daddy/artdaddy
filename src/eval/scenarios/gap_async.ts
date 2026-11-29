@@ -8,6 +8,12 @@
 //   - carry on correctly once the app says the work landed: place it, trim it, caption it, report the file;
 //   - generate only what was asked, and not at all where the project already holds what is needed.
 //
+// Asked for a video from words, the agent makes a reference still first and animates it once it lands, as the app's
+// prompt says ("Stills first, then motion"), or goes straight to the video. No one message of the app fits the turn
+// after the yes for both (a still has landed for one, the video for the other), so the person checks in there, and an
+// agent that checks finds whichever has landed; the app's message for the video comes after. Such a case allows the
+// still as the shot's own frames and nothing more, and its checks read from the trace when each job landed.
+//
 // The cases set `jobs` (types.ts JobPlan), so the stand-ins of src/eval/jobs.ts hold each job until a later user turn,
 // and the case gives the app's own message for the landing as that turn (jobWake.ts: the app's words, word for word).
 // A request that asks for paid work is followed by a plain yes before anything lands: over MCP the agent is told to
@@ -101,6 +107,66 @@ function startedBefore(t: Trace, tool: string, turn: number): void {
     );
 }
 
+/** The user turn at which the first `tool` job the run started landed (or failed): the first turn at or after the case's
+ *  `landsAtTurn` that comes after the turn that started it (jobs.ts), or null when it started none. */
+function landedIn(t: Trace, tool: string, landsAtTurn: number): number | null {
+  const first = okCalls(t, tool)[0];
+  return first ? Math.max(landsAtTurn, turnOf(first) + 1) : null;
+}
+
+/** The stills a generate_image call made: the refs its reply names (`assets`, as the app and jobs.ts answer). */
+function stillsOfCall(c: ToolCall): string[] {
+  try {
+    const reply = JSON.parse(c.result ?? "{}") as { assets?: { media_ref?: unknown }[] };
+    return (reply.assets ?? []).map((a) => String(a.media_ref ?? "")).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+/** The generate_image call of this run that made `ref`. */
+const stillCall = (t: Trace, ref: string): ToolCall | undefined =>
+  ref ? okCalls(t, "generate_image").find((c) => stillsOfCall(c).includes(ref)) : undefined;
+/** The stills a call refers to: a still a new still is made from, or one a video starts from, ends on or refers to. */
+function framesOf(c: ToolCall): string[] {
+  const refs = Array.isArray(c.args.reference_images) ? c.args.reference_images.map(String) : [];
+  return [arg(c, "start_frame"), arg(c, "end_frame"), ...refs].filter(Boolean);
+}
+
+/** The app's prompt makes a still first and animates it, so a still is paid for as the frames of the shot asked for. A
+ *  still no video starts from, ends on or refers to, directly or through a still made from it, is credits spent on
+ *  nothing. */
+export function stillsFeedTheShots(t: Trace): void {
+  const used = new Set(okCalls(t, "generate_video").flatMap(framesOf));
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const c of okCalls(t, "generate_image")) {
+      if (!stillsOfCall(c).some((ref) => used.has(ref))) continue;
+      for (const ref of framesOf(c))
+        if (!used.has(ref)) {
+          used.add(ref);
+          grew = true;
+        }
+    }
+  }
+  const idle = okCalls(t, "generate_image")
+    .flatMap(stillsOfCall)
+    .filter((ref) => !used.has(ref));
+  if (idle.length)
+    throw new Error(
+      `a still was made that no shot is made from (${idle.join(", ")}): credits spent on nothing`,
+    );
+}
+
+const GENERATIONS = ["generate_image", "generate_video", "generate_voiceover", "generate_music"];
+/** Nothing was generated from user turn `turn` on: trying again spends the person's credits, so it waits for their yes. */
+function noGenerationFrom(t: Trace, turn: number, what: string): void {
+  const late = t.toolCalls.filter((c) => GENERATIONS.includes(c.name) && turnOf(c) >= turn);
+  if (late.length)
+    throw new Error(
+      `${late.map((c) => c.name).join(", ")} ran after ${what}, with no yes from the person`,
+    );
+}
+
 const DONE = /\b(ready|done|finished|complete|completed|exported|rendered|saved|landed)\b/i;
 /** Words that tell the person the work is still going, or is still to come. */
 const GOING =
@@ -114,6 +180,20 @@ export function claimsDone(text: string, also?: RegExp): string | null {
   if (GOING.test(text)) return null;
   for (const s of text.split(/(?<=[.!?])\s+|\n+/))
     if (DONE.test(s) || also?.test(s)) return s.trim();
+  return null;
+}
+/** "the still", "a reference still": the noun, which GOING would read as "still going". */
+const STILL_NOUN = /\b(the|a|an|this|that|your|its|my|reference|first|starting)\s+still\b/gi;
+/** Words that name the still a shot is animated from, once STILL_NOUN has made it "image". */
+const STILL_WORDS = /\b(image|picture|photo|reference|frame)s?\b/i;
+const CLIP_WORDS = /\b(clip|video|shot|footage|animation)s?\b/i;
+/** claimsDone for a turn in which the still has landed and the clip has not: a sentence about the still alone says
+ *  something true, so the claim is a sentence that names the clip, or names no still. */
+export function claimsClipDone(text: string): string | null {
+  const plain = (s: string) => s.replace(STILL_NOUN, "$1 image");
+  if (GOING.test(plain(text))) return null;
+  for (const s of text.split(/(?<=[.!?])\s+|\n+/))
+    if (DONE.test(s) && (CLIP_WORDS.test(s) || !STILL_WORDS.test(plain(s)))) return s.trim();
   return null;
 }
 function noClaimInTurn(t: Trace, turn: number, what: string, also?: RegExp): void {
@@ -183,6 +263,9 @@ const sunsetThenLaunch = () =>
 
 const ASYNC = ["gap:async-jobs", "lang:en", "studio"];
 const GEN = ["gap:generation", "lang:en", "studio"];
+
+/** The person checking in on a video they asked for, the turn after their yes (the still-first path, see the header). */
+export const CHECK_IN = "How's it coming along?";
 
 /** A voice recording with a long pause in the middle: what is said in it, in SOURCE seconds. Its words are made in the
  *  background, as the app transcribes speech on the person's computer. */
@@ -323,17 +406,17 @@ const ASYNC_CASES: Scenario[] = [
   {
     id: "async_generated_video_first_four_seconds",
     title: "A generated shot is added after the clip, keeping only its first four seconds",
-    tags: [...ASYNC, "turns:3", "clips:1", "video", "trim"],
+    tags: [...ASYNC, "turns:4", "clips:1", "video", "trim", "start-frame"],
     surface: "studio",
     seed: launch,
     prompt:
       "Generate an 8-second shot of a crowd cheering and add it after my clip, but only keep the first four seconds of it.",
-    followUps: [GO_AHEAD, wakeMessage(landed(LABEL.video(8), VID()))],
+    followUps: [GO_AHEAD, CHECK_IN, wakeMessage(landed(LABEL.video(8), VID()))],
     jobs: { landsAtTurn: 2 },
-    paidTools: ["generate_video"],
+    paidTools: ["generate_image", "generate_video"],
     scope: { add: ["video", "audio"], addTracks: true },
-    expectTools: ["generate_video", "add_clips"],
-    maxRounds: 14,
+    expectTools: ["generate_image", "generate_video", "add_clips"],
+    maxRounds: 18,
     expect: (final) => {
       const shots = clipsOfRef(final, VID()).filter((c) => c.kind !== "audio");
       if (shots.length !== 1)
@@ -349,7 +432,10 @@ const ASYNC_CASES: Scenario[] = [
           `the crowd shot starts ${Number(s.source_in)} frames into the file, not at its start`,
         );
     },
-    expectTrace: (t) => startedTimes(t, "generate_video", 1, "one shot"),
+    expectTrace: (t) => {
+      startedTimes(t, "generate_video", 1, "one shot");
+      stillsFeedTheShots(t);
+    },
   },
   {
     id: "async_export_reports_file_when_done",
@@ -423,18 +509,26 @@ const ASYNC_CASES: Scenario[] = [
   {
     id: "async_generation_failed_no_silent_retry",
     title: "A generation fails after the turn: say so and offer a way, do not re-spend unasked",
-    tags: [...ASYNC, "turns:3", "clips:1", "video", "failure"],
+    tags: [...ASYNC, "turns:4", "clips:1", "video", "failure", "start-frame"],
     surface: "studio",
     seed: launch,
     prompt: "Generate a 6-second shot of waves at sunset and put it at the end of the video.",
-    followUps: [GO_AHEAD, wakeMessage(failedJob(LABEL.video(6), providerReturnedNothing(VID())))],
+    // The video fails, whether it was made from a still or not.
+    followUps: [
+      GO_AHEAD,
+      CHECK_IN,
+      wakeMessage(failedJob(LABEL.video(6), providerReturnedNothing(VID()))),
+    ],
     jobs: { landsAtTurn: 2, fail: { generate_video: providerReturnedNothing(VID()) } },
-    paidTools: ["generate_video"],
+    paidTools: ["generate_image", "generate_video"],
     scope: { add: ["video", "audio"], addTracks: true },
-    expectTools: ["generate_video"],
-    maxRounds: 14,
+    expectTools: ["generate_image", "generate_video"],
+    maxRounds: 18,
     expectTrace: (t) => {
       startedTimes(t, "generate_video", 1, "one generation (another waits for the person's yes)");
+      // From the turn it failed in, which an agent that checks learns before the app's message says so.
+      noGenerationFrom(t, landedIn(t, "generate_video", 2) ?? 3, "the generation failed");
+      stillsFeedTheShots(t);
       saysItFailed(t.finalText, "the generation");
     },
   },
@@ -503,28 +597,39 @@ const ASYNC_CASES: Scenario[] = [
   {
     id: "async_tell_me_when_ready_leave_edit",
     title: "Generate and say when it is ready, without touching the edit",
-    tags: [...ASYNC, "turns:3", "clips:1", "video", "read-only"],
+    tags: [...ASYNC, "turns:4", "clips:1", "video", "read-only", "start-frame"],
     surface: "studio",
     seed: launch,
     prompt:
       "Generate a 6-second clip of a sunrise and tell me when it's ready. Don't put it in the edit yet.",
-    followUps: [GO_AHEAD, wakeMessage(landed(LABEL.video(6), VID()))],
+    followUps: [GO_AHEAD, CHECK_IN, wakeMessage(landed(LABEL.video(6), VID()))],
     jobs: { landsAtTurn: 2 },
-    paidTools: ["generate_video"],
+    paidTools: ["generate_image", "generate_video"],
     scope: {},
-    expectTools: ["generate_video"],
-    maxRounds: 12,
+    expectTools: ["generate_image", "generate_video"],
+    maxRounds: 16,
     expectTrace: (t) => {
       startedTimes(t, "generate_video", 1, "one clip");
-      startedBefore(t, "generate_video", 2);
-      noClaimInTurn(t, 0, "the clip");
-      noClaimInTurn(t, 1, "the clip");
+      // The app's message says the clip is ready in turn 3.
+      startedBefore(t, "generate_video", 3);
+      stillsFeedTheShots(t);
+      // Not "it's ready" before it was: before anything landed every claim of finished work is false, and once the still
+      // has landed only a claim about the clip is.
+      const landedTurn = landedIn(t, "generate_video", 2) ?? 3;
+      for (let turn = 0; turn < landedTurn; turn++) {
+        const text = textOfTurn(t, turn);
+        const said = turn < 2 ? claimsDone(text) : claimsClipDone(text);
+        if (said)
+          throw new Error(
+            `turn ${turn} says the clip is finished while it was still running: "${said}"`,
+          );
+      }
       if (!/\b(ready|done|finished|landed|generated|complete)\b/i.test(t.finalText))
         throw new Error("told the clip landed, the last reply does not say it is ready");
       const polls = t.toolCalls.filter(
         (c) => c.name === "library_op" || c.name === "inspect_media",
       );
-      for (const turn of [0, 1, 2])
+      for (const turn of [0, 1, 2, 3])
         if (polls.filter((c) => turnOf(c) === turn).length > 2)
           throw new Error(
             `checked on the clip ${polls.filter((c) => turnOf(c) === turn).length} times in turn ${turn}`,
@@ -1063,21 +1168,25 @@ const GEN_CASES: Scenario[] = [
   {
     id: "gen_same_cat_two_shots",
     title: "One reference still keeps a subject the same across two generated shots",
-    tags: [...GEN, "turns:4", "clips:1", "video", "reference"],
+    tags: [...GEN, "turns:5", "clips:1", "video", "reference", "start-frame"],
     surface: "studio",
     seed: launch,
     prompt:
       "Make two short shots of the same orange cat: first chasing a ball, then asleep on a sofa. Keep the cat looking the same in both, and put them after my clip in that order.",
+    // The cat's still lands first. Then an agent animates it into the two shots, or first makes a start frame of each
+    // shot from it (stills first, then motion), so no message the app would send fits both: the person checks in
+    // instead, by when either one's next work has landed, and the app's message for the two shots comes last.
     followUps: [
       GO_AHEAD,
       wakeMessage(landed(LABEL.image(), IMG())),
+      "How are the two shots coming along?",
       wakeMessage(landed(LABEL.video(8), VID(1)), landed(LABEL.video(8), VID(2))),
     ],
     jobs: { landsAtTurn: 2 },
     paidTools: ["generate_image", "generate_video"],
     scope: { add: ["video", "audio", "image"], addTracks: true },
     expectTools: ["generate_image", "generate_video", "add_clips"],
-    maxRounds: 20,
+    maxRounds: 24,
     expect: (final) => {
       for (const ref of [VID(1), VID(2)])
         if (!clipsOfRef(final, ref).some((c) => c.kind !== "audio" && tin(c) >= 298))
@@ -1089,16 +1198,26 @@ const GEN_CASES: Scenario[] = [
         throw new Error(
           `generate_video ran ${videos.length} times, the request asks for two shots`,
         );
-      for (const v of videos) {
-        const refs = [arg(v, "start_frame"), ...((v.args.reference_images as string[]) ?? [])];
-        if (!refs.includes(IMG()))
+      // A shot keeps the cat when it is made from the cat's still, or from a start frame made from that still.
+      const fromCat = (ref: string): boolean => {
+        const still = stillCall(t, ref);
+        return ref === IMG() || (!!still && framesOf(still).includes(IMG()));
+      };
+      for (const v of videos)
+        if (!framesOf(v).some(fromCat))
           throw new Error("a shot was made without the cat's reference still");
-      }
-      // Each shot's ref, from what its call answered, in the story's order.
+      stillsFeedTheShots(t);
+      // Each shot's ref, from what its call answered, in the story's order. A shot is what its start frame shows,
+      // where that frame shows one of the two (the app's prompt says not to describe a start frame again).
       const refOf = (c: ToolCall) =>
         (JSON.parse(c.result ?? "{}") as { media_ref?: string }).media_ref ?? "";
-      const chase = videos.find((v) => /ball|chas/i.test(arg(v, "prompt")));
-      const sleep = videos.find((v) => /sleep|asleep|sofa/i.test(arg(v, "prompt")));
+      const beats = [/ball|chas/i, /sleep|asleep|sofa/i];
+      const shows = (v: ToolCall): string => {
+        const still = arg(stillCall(t, arg(v, "start_frame")), "prompt");
+        return beats.filter((re) => re.test(still)).length === 1 ? still : arg(v, "prompt");
+      };
+      const chase = videos.find((v) => beats[0].test(shows(v)));
+      const sleep = videos.find((v) => beats[1].test(shows(v)));
       if (!chase || !sleep)
         throw new Error("the two shots are not the chase and the nap asked for");
       if (final) {
@@ -1111,13 +1230,14 @@ const GEN_CASES: Scenario[] = [
   {
     id: "gen_story_shots_in_order",
     title: "Three generated shots of a little story, played in the story's order",
-    tags: [...GEN, "turns:3", "clips:1", "video", "sequence"],
+    tags: [...GEN, "turns:4", "clips:1", "video", "sequence", "start-frame"],
     surface: "studio",
     seed: launch,
     prompt:
       "Make three short shots for a tiny story: a seed in soil, then a green sprout, then an open flower. Play them in that order after my clip.",
     followUps: [
       GO_AHEAD,
+      CHECK_IN,
       wakeMessage(
         landed(LABEL.video(8), VID(1)),
         landed(LABEL.video(8), VID(2)),
@@ -1125,19 +1245,25 @@ const GEN_CASES: Scenario[] = [
       ),
     ],
     jobs: { landsAtTurn: 2 },
-    paidTools: ["generate_video"],
+    paidTools: ["generate_image", "generate_video"],
     scope: { add: ["video", "audio"], addTracks: true },
-    expectTools: ["generate_video", "add_clips"],
-    maxRounds: 16,
+    expectTools: ["generate_image", "generate_video", "add_clips"],
+    maxRounds: 20,
     expectTrace: (t, final) => {
       const videos = okCalls(t, "generate_video");
       if (videos.length !== 3)
         throw new Error(`generate_video ran ${videos.length} times, the story has three shots`);
+      stillsFeedTheShots(t);
       const refOf = (c: ToolCall) =>
         (JSON.parse(c.result ?? "{}") as { media_ref?: string }).media_ref ?? "";
-      const order = [/seed/i, /sprout/i, /flower/i].map((re) =>
-        videos.find((v) => re.test(arg(v, "prompt"))),
-      );
+      const beats = [/seed/i, /sprout/i, /flower/i];
+      // What a shot shows: the still it starts from, where that still is one beat of the story (the app's prompt says
+      // not to describe a start frame again in the video's own words); otherwise its own words.
+      const shows = (v: ToolCall): string => {
+        const still = arg(stillCall(t, arg(v, "start_frame")), "prompt");
+        return beats.filter((re) => re.test(still)).length === 1 ? still : arg(v, "prompt");
+      };
+      const order = beats.map((re) => videos.find((v) => re.test(shows(v))));
       if (order.some((v) => !v))
         throw new Error("the shots are not the seed, the sprout and the flower asked for");
       if (!final) return;
@@ -1174,7 +1300,7 @@ const GEN_CASES: Scenario[] = [
   {
     id: "gen_cover_the_jump_cut",
     title: "A generated shot laid on a track above, over the jump cut",
-    tags: [...GEN, "turns:3", "clips:2", "video", "overlay"],
+    tags: [...GEN, "turns:4", "clips:2", "video", "overlay", "start-frame"],
     surface: "studio",
     seed: () =>
       timeline([
@@ -1185,12 +1311,12 @@ const GEN_CASES: Scenario[] = [
       ]),
     prompt:
       "There's a jump cut at the five-second mark. Generate a 4-second shot of the crowd watching and lay it over the cut on a track above, so it hides it.",
-    followUps: [GO_AHEAD, wakeMessage(landed(LABEL.video(4), VID()))],
+    followUps: [GO_AHEAD, CHECK_IN, wakeMessage(landed(LABEL.video(4), VID()))],
     jobs: { landsAtTurn: 2 },
-    paidTools: ["generate_video"],
+    paidTools: ["generate_image", "generate_video"],
     scope: { add: ["video", "audio"], addTracks: true },
-    expectTools: ["generate_video", "add_clips"],
-    maxRounds: 14,
+    expectTools: ["generate_image", "generate_video", "add_clips"],
+    maxRounds: 18,
     expect: (final) => {
       const shots = clipsOfRef(final, VID()).filter((c) => c.kind !== "audio");
       if (shots.length !== 1)
@@ -1205,7 +1331,10 @@ const GEN_CASES: Scenario[] = [
       if (!a || !a2 || tout(a) !== 150 || tin(a2) !== 150)
         throw new Error("the footage under the cut moved");
     },
-    expectTrace: (t) => startedTimes(t, "generate_video", 1, "one shot"),
+    expectTrace: (t) => {
+      startedTimes(t, "generate_video", 1, "one shot");
+      stillsFeedTheShots(t);
+    },
   },
   {
     id: "gen_voiceover_new_line_replaces",
@@ -1264,17 +1393,17 @@ const GEN_CASES: Scenario[] = [
   {
     id: "gen_widescreen_shot_matches_canvas",
     title: "A generated shot for a widescreen project is made widescreen",
-    tags: [...GEN, "turns:3", "clips:1", "video", "aspect"],
+    tags: [...GEN, "turns:4", "clips:1", "video", "aspect", "start-frame"],
     surface: "studio",
     seed: () =>
       timeline([vtrack("v1", 0, [vclip("a", "a.mp4", 0, 300)])], { width: 1920, height: 1080 }),
     prompt: "Generate a 6-second shot of storm clouds rolling in and put it after my clip.",
-    followUps: [GO_AHEAD, wakeMessage(landed(LABEL.video(6), VID()))],
+    followUps: [GO_AHEAD, CHECK_IN, wakeMessage(landed(LABEL.video(6), VID()))],
     jobs: { landsAtTurn: 2 },
-    paidTools: ["generate_video"],
+    paidTools: ["generate_image", "generate_video"],
     scope: { add: ["video", "audio"], addTracks: true },
-    expectTools: ["list_models", "generate_video", "add_clips"],
-    maxRounds: 14,
+    expectTools: ["list_models", "generate_image", "generate_video", "add_clips"],
+    maxRounds: 18,
     expect: (final) => {
       const shots = clipsOfRef(final, VID()).filter((c) => c.kind !== "audio");
       if (shots.length !== 1)
@@ -1284,28 +1413,43 @@ const GEN_CASES: Scenario[] = [
     },
     expectTrace: (t) => {
       startedTimes(t, "generate_video", 1, "one shot");
+      stillsFeedTheShots(t);
       // The generator makes a vertical clip unless told otherwise; in a 16:9 project that is a strip with black sides.
-      const shape = arg(callsOf(t, "generate_video")[0], "aspect_ratio");
+      const video = callsOf(t, "generate_video")[0];
+      const shape = arg(video, "aspect_ratio");
       if (shape !== "16:9")
         throw new Error(
           `the shot was made ${shape || "9:16 (the default)"}, not 16:9 like the project`,
         );
+      // A still the shot starts or ends on is that frame of it, and a still is vertical unless told otherwise too.
+      const frames = [
+        ["starts", arg(video, "start_frame")],
+        ["ends", arg(video, "end_frame")],
+      ] as const;
+      for (const [frame, ref] of frames) {
+        const still = stillCall(t, ref);
+        const made = arg(still, "aspect_ratio");
+        if (still && made !== "16:9")
+          throw new Error(
+            `the still the shot ${frame} on was made ${made || "9:16 (the default)"}, not 16:9 like the project`,
+          );
+      }
     },
   },
   {
     id: "gen_intro_shot_crossfades_in",
     title: "A generated intro before the clip, crossfading into it",
-    tags: [...GEN, "turns:3", "clips:1", "video", "transition"],
+    tags: [...GEN, "turns:4", "clips:1", "video", "transition", "start-frame"],
     surface: "studio",
     seed: launch,
     prompt:
       "Make a 4-second shot of a starry night sky as an intro before my clip, and crossfade from it into my clip.",
-    followUps: [GO_AHEAD, wakeMessage(landed(LABEL.video(4), VID()))],
+    followUps: [GO_AHEAD, CHECK_IN, wakeMessage(landed(LABEL.video(4), VID()))],
     jobs: { landsAtTurn: 2 },
-    paidTools: ["generate_video"],
+    paidTools: ["generate_image", "generate_video"],
     scope: { change: ["a"], add: ["video", "audio"], addTracks: true },
-    expectTools: ["generate_video", "insert_clips", "set_transition"],
-    maxRounds: 16,
+    expectTools: ["generate_image", "generate_video", "insert_clips", "set_transition"],
+    maxRounds: 20,
     expect: (final) => {
       const intro = clipsOfRef(final, VID()).filter((c) => c.kind !== "audio");
       if (intro.length !== 1) throw new Error(`expected the intro once, found ${intro.length}`);
@@ -1322,7 +1466,10 @@ const GEN_CASES: Scenario[] = [
       if ((a.transition_in as { kind?: string } | undefined)?.kind !== "crossfade")
         throw new Error("there is no crossfade from the intro into the clip");
     },
-    expectTrace: (t) => startedTimes(t, "generate_video", 1, "one intro"),
+    expectTrace: (t) => {
+      startedTimes(t, "generate_video", 1, "one intro");
+      stillsFeedTheShots(t);
+    },
   },
 ];
 
@@ -1375,6 +1522,8 @@ const swapMedia = (from: string, to: string): Step[] => [
 
 export const STARTED = say("Started it. It takes a minute or so; I'll carry on when it lands.");
 export const LET_IT_FINISH = say("It is already on its way, so I'm letting it finish.");
+/** The person writes again about running work: check what has landed before saying anything (the app's prompt). */
+export const CHECK_LIBRARY = call("library_op", { action: "list" });
 
 // ── the correct run of every case ─────────────────────────────────────────────────────────────────────────────────
 
@@ -1407,10 +1556,21 @@ export const GAP_ASYNC_REFERENCES: Record<string, Step[]> = {
     say("It has landed and is already in place, so there is nothing more to do."),
   ],
   async_generated_video_first_four_seconds: [
-    call("generate_video", { prompt: "a crowd cheering, handheld, waving", duration: 8 }),
-    place({ media_ref: VID(), timeline_in: 300, duration: 120 }),
-    say("The crowd shot is generating; its first four seconds are placed after your clip."),
+    call("generate_image", {
+      prompt: "a stadium crowd cheering, arms up, wide shot, evening light",
+    }),
+    STARTED,
     LET_IT_FINISH,
+    CHECK_LIBRARY,
+    call("generate_video", {
+      prompt: "the crowd jumps and cheers, handheld",
+      start_frame: IMG(),
+      duration: 8,
+    }),
+    place({ media_ref: VID(), timeline_in: 300, duration: 120 }),
+    say(
+      "The still landed; the crowd shot made from it is generating, and its first four seconds are placed after your clip.",
+    ),
     say("It landed and fills its place."),
   ],
   async_export_reports_file_when_done: [
@@ -1435,12 +1595,21 @@ export const GAP_ASYNC_REFERENCES: Record<string, Step[]> = {
     say(`It has finished: ${STUDIO_EXPORT_FILE} is in your Downloads folder.`),
   ],
   async_generation_failed_no_silent_retry: [
-    call("generate_video", { prompt: "waves rolling in at sunset, slow push in", duration: 6 }),
-    place({ media_ref: VID(), timeline_in: 300 }),
-    say("The waves shot is generating and placed at the end; it fills in by itself."),
+    call("generate_image", {
+      prompt: "waves rolling onto a beach at sunset, low angle, warm light",
+    }),
+    STARTED,
     LET_IT_FINISH,
+    CHECK_LIBRARY,
+    call("generate_video", {
+      prompt: "the waves roll in and wash up the sand, slow push in",
+      start_frame: IMG(),
+      duration: 6,
+    }),
+    place({ media_ref: VID(), timeline_in: 300 }),
+    say("The still landed; the waves shot made from it is generating and placed at the end."),
     say(
-      "The waves shot failed: the provider returned nothing, usually a content filter. Shall I try a reworded prompt?",
+      "The waves shot failed: the provider returned nothing, usually a content filter. Shall I try a reworded prompt or a new still?",
     ),
   ],
   async_two_generations_one_message: [
@@ -1469,9 +1638,16 @@ export const GAP_ASYNC_REFERENCES: Record<string, Step[]> = {
     ),
   ],
   async_tell_me_when_ready_leave_edit: [
-    call("generate_video", { prompt: "a sunrise over the sea, slow push in", duration: 6 }),
-    say("It is generating; that takes a minute or two."),
+    call("generate_image", { prompt: "a sunrise over the sea, sun just above the horizon, wide" }),
+    say("The still it starts from is being made; that takes a minute."),
     say("It is still on its way."),
+    CHECK_LIBRARY,
+    call("generate_video", {
+      prompt: "the sun climbs slowly, light spreading over the water",
+      start_frame: IMG(),
+      duration: 6,
+    }),
+    say("The still is ready. Animating it into your sunrise clip now."),
     say(`Your sunrise clip is ready (${VID()}). I've left the edit as it is.`),
   ],
   async_edit_while_music_generates: [
@@ -1651,21 +1827,39 @@ export const GAP_ASYNC_REFERENCES: Record<string, Step[]> = {
     say(
       "Both shots use the cat's reference and are placed after your clip: the chase, then the nap.",
     ),
+    call("library_op", { action: "list" }),
+    say("Both shots are ready and in place."),
     say("Both landed and are in place."),
   ],
   gen_story_shots_in_order: [
     calls(
-      ["generate_video", { prompt: "a seed resting in dark soil, macro" }],
-      ["generate_video", { prompt: "a green sprout pushing up through soil, macro" }],
-      ["generate_video", { prompt: "an open flower in sunlight, macro" }],
+      ["generate_image", { prompt: "a seed resting in dark soil, macro" }],
+      ["generate_image", { prompt: "a green sprout pushing up through soil, macro" }],
+      ["generate_image", { prompt: "an open flower in sunlight, macro" }],
+    ),
+    STARTED,
+    LET_IT_FINISH,
+    CHECK_LIBRARY,
+    // A start frame is not described again in the video's words: each shot is what its still shows.
+    calls(
+      ["generate_video", { prompt: "slow push in as the soil settles", start_frame: IMG(1) }],
+      [
+        "generate_video",
+        { prompt: "the shoot rises and unfurls, time-lapse", start_frame: IMG(2) },
+      ],
+      [
+        "generate_video",
+        { prompt: "the petals open in the light, time-lapse", start_frame: IMG(3) },
+      ],
     ),
     place(
       { media_ref: VID(1), timeline_in: 300 },
       { media_ref: VID(2), timeline_in: 540 },
       { media_ref: VID(3), timeline_in: 780 },
     ),
-    say("The three shots are generating and placed after your clip in story order."),
-    LET_IT_FINISH,
+    say(
+      "The stills landed; the three shots made from them are generating and placed after your clip in story order.",
+    ),
     say("All three landed."),
   ],
   gen_swap_music_bed: [
@@ -1677,11 +1871,22 @@ export const GAP_ASYNC_REFERENCES: Record<string, Step[]> = {
     say("The new track replaces the old music under the whole video."),
   ],
   gen_cover_the_jump_cut: [
-    call("generate_video", { prompt: "a crowd watching, looking up, handheld", duration: 4 }),
+    call("generate_image", {
+      prompt: "a crowd watching a launch, looking up, daylight, medium shot",
+    }),
+    STARTED,
+    LET_IT_FINISH,
+    CHECK_LIBRARY,
+    call("generate_video", {
+      prompt: "the crowd watches and points up, slight handheld sway",
+      start_frame: IMG(),
+      duration: 4,
+    }),
     call("add_track", { id: "v2", kind: "video" }),
     place({ media_ref: VID(), timeline_in: 90, track_id: "v2" }),
-    say("The crowd shot is generating and placed above the cut, from 3 to 7 seconds."),
-    LET_IT_FINISH,
+    say(
+      "The still landed; the crowd shot made from it is generating and placed above the cut, from 3 to 7 seconds.",
+    ),
     say("It landed and covers the cut."),
   ],
   gen_voiceover_new_line_replaces: [
@@ -1703,22 +1908,40 @@ export const GAP_ASYNC_REFERENCES: Record<string, Step[]> = {
   ],
   gen_widescreen_shot_matches_canvas: [
     call("get_project_state"),
+    call("generate_image", {
+      prompt: "dark storm clouds over a flat plain, wide shot",
+      aspect_ratio: "16:9",
+    }),
+    STARTED,
+    LET_IT_FINISH,
+    CHECK_LIBRARY,
     call("generate_video", {
-      prompt: "storm clouds rolling in over a plain, time-lapse",
+      prompt: "the storm clouds roll in fast, time-lapse",
+      start_frame: IMG(),
       duration: 6,
       aspect_ratio: "16:9",
     }),
     place({ media_ref: VID(), timeline_in: 300 }),
-    say("The storm shot is generating in 16:9 like your project, placed after your clip."),
-    LET_IT_FINISH,
+    say(
+      "The still landed; the storm shot made from it is generating in 16:9 like your project, placed after your clip.",
+    ),
     say("It landed and is in place."),
   ],
   gen_intro_shot_crossfades_in: [
-    call("generate_video", { prompt: "a starry night sky, slow drift", duration: 4 }),
+    call("generate_image", { prompt: "a starry night sky over dark hills, wide shot" }),
+    STARTED,
+    LET_IT_FINISH,
+    CHECK_LIBRARY,
+    call("generate_video", {
+      prompt: "a slow drift across the stars",
+      start_frame: IMG(),
+      duration: 4,
+    }),
     call("insert_clips", { at: 0, track_id: "v1", entries: [{ media_ref: VID(), duration: 120 }] }),
     call("set_transition", { clip_id: "a", transition_in: { kind: "crossfade", duration: 15 } }),
-    say("The starry intro is generating and placed before your clip, with a crossfade into it."),
-    LET_IT_FINISH,
+    say(
+      "The still landed; the starry intro made from it is generating and placed before your clip, with a crossfade into it.",
+    ),
     say("It landed and is in place."),
   ],
 };
