@@ -186,21 +186,33 @@ afterEach(async () => {
 });
 
 describe("in the build as shipped", () => {
-  // This test pins the state the build ships in. It fails when UNDO_EVENTS_SHIPPED is turned on, which needs the owner's
-  // yes and both privacy documents (the app's PRIVACY.txt and the website's privacy page) changed in the same commit; that
-  // commit changes this test to say the lit state. Every other test turns the events on through the setter.
-  it("sends nothing when the person undoes, redoes or puts back the agent's edit, by any door", async () => {
+  // This test pins the state the build ships in: the undo events on, since the owner approved the privacy wording and both
+  // privacy documents (the app's PRIVACY.txt and the website's privacy page) say it (art-daddy/backlog#131). It fails when
+  // UNDO_EVENTS_SHIPPED is turned off. It is the one test that does not turn the events on through the setter.
+  it("tells the person's Undo, Redo and putting back of the agent's edit, by every door", async () => {
     await ctxApplyOp(agentCtx(call("move_clips", "c1")), "move_clips", moveTo("a", 90));
     vi.setSystemTime(T0 + 60_000);
     expect((await doUndo(store)).ok).toBe(true);
     expect((await doRedo(store)).ok).toBe(true);
     await applyOp(store, "move_clips", moveTo("a", 0)); // put back by hand
     const takenBack = agentEditsOfCalls(DIR, new Set(["c1"]));
-    expect(takenBack).toEqual([]); // nothing is even read while it is dark
+    expect(takenBack.map((edit) => edit.by.callId)).toEqual(["c1"]); // read, now that the build tells them
     noteChatUndo(takenBack);
     noteChatRedo(new Set(["c1"]));
-    expect(await sent()).toEqual([]);
-    expect(posted).toEqual([]);
+    const told = {
+      name: "move_clips",
+      call_id: "c1",
+      ms: 60_000,
+      model: "gpt-6-luna",
+      surface: "app",
+    };
+    expect(await sent()).toEqual([
+      { kind: "edit_undone", via: "editor", ...told },
+      { kind: "edit_redone", via: "editor", ...told },
+      { kind: "edit_undone", via: "hand", ...told },
+      { kind: "edit_undone", via: "chat", ...told },
+      { kind: "edit_redone", via: "chat", ...told },
+    ]);
   });
 });
 

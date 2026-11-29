@@ -1,6 +1,6 @@
-// The undo events are a new data practice: a build may send them only once both privacy documents say so
-// (art-daddy/backlog#131). The commit that turns UNDO_EVENTS_SHIPPED on must add the disclosure to the app's PRIVACY.txt
-// and to the website's privacy page in the same words; until then this holds the switch off.
+// The undo events are a data practice a build may send only while both privacy documents say so, in the same words
+// (art-daddy/backlog#131). The owner approved the wording on 29 Nov 2026 and this build sends them, so this pins that
+// state: the switch on, and the disclosure in the app's PRIVACY.txt and on the website's privacy page.
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -9,8 +9,12 @@ import { describe, expect, it } from "vitest";
 import { UNDO_EVENTS_SHIPPED } from "./agentEvents";
 
 const APP = path.resolve(__dirname, "..", "..", "src-tauri", "PRIVACY.txt");
-// The landing repository, when it sits beside this one (the lab's worktrees put it there; CI has none).
-const SITE = path.resolve(__dirname, "..", "..", "..", "akaru-landing", "landing", "privacy.html");
+// The landing repository: the checkout ARTDADDY_LANDING_DIR names, else the one beside this repository (the lab's
+// worktrees put the landing's main there). CI has neither, so the site case is skipped there; a named checkout must
+// have the page.
+const NAMED_LANDING = process.env.ARTDADDY_LANDING_DIR;
+const LANDING = NAMED_LANDING || path.resolve(__dirname, "..", "..", "..", "akaru-landing");
+const SITE = path.join(LANDING, "landing", "privacy.html");
 
 /** A clause that discloses it: an undo of an edit the agent made. A clause ends at a full stop or a semicolon. */
 const DISCLOSES = /\bundo\b[^.;]*\bedits?\b[^.;]*\bagent\b/i;
@@ -21,6 +25,14 @@ const words = (html: string): string =>
     .replace(/<[^>]+>/g, " ")
     .replace(/&[a-z]+;|&#\d+;/gi, " ")
     .replace(/\s+/g, " ");
+
+/** The item of PRIVACY.txt that discloses them, without its dash. */
+const disclosureOf = (text: string): string | undefined =>
+  text
+    .split(/\r?\n/)
+    .find((line) => DISCLOSES.test(line))
+    ?.replace(/^-\s*/, "")
+    .trim();
 
 describe("the undo events and the privacy documents", () => {
   it("knows the disclosure when it sees one, and does not take the count of hand actions for one", () => {
@@ -34,16 +46,22 @@ describe("the undo events and the privacy documents", () => {
     ).not.toMatch(DISCLOSES);
   });
 
-  it("are not sent by a build whose PRIVACY.txt does not disclose them", () => {
-    if (!DISCLOSES.test(readFileSync(APP, "utf8")))
-      expect(UNDO_EVENTS_SHIPPED, "turn the undo events on only with the privacy text").toBe(false);
+  it("are sent by this build, whose PRIVACY.txt discloses them", () => {
+    expect(UNDO_EVENTS_SHIPPED, "the build as shipped sends the undo events").toBe(true);
+    expect(readFileSync(APP, "utf8"), "send the undo events only with the privacy text").toMatch(
+      DISCLOSES,
+    );
   });
 
-  it.skipIf(!existsSync(SITE))(
-    "are not sent by a build whose website privacy page does not disclose them",
+  it.skipIf(!NAMED_LANDING && !existsSync(SITE))(
+    "are disclosed by the website's privacy page in the same words as in PRIVACY.txt",
     () => {
-      if (!DISCLOSES.test(words(readFileSync(SITE, "utf8"))))
-        expect(UNDO_EVENTS_SHIPPED, "the website's privacy page must say it too").toBe(false);
+      const said = disclosureOf(readFileSync(APP, "utf8"));
+      expect(said, "PRIVACY.txt discloses them").toBeDefined();
+      expect(
+        words(readFileSync(SITE, "utf8")),
+        "the website's privacy page must say it too, word for word",
+      ).toContain(said);
     },
   );
 });
