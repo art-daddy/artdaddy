@@ -139,6 +139,12 @@ describe("the other lines", () => {
     expect(got.muchLonger).toBeNull();
     expect(got.pcClass).toBe("unknown");
     expect(dialogEstimate(input({ workload: null })).line).toBe("");
+    // Where the new estimate would warn and blame the unchecked speed (no history, no project to read),
+    // 0.27.0 says its own guess and gives no warning.
+    const bare = dialogEstimate(input({ openTimeline: undefined, history: [] }));
+    expect(bare.line.length).toBeGreaterThan(0);
+    expect(bare.line).not.toContain("speed has not been checked");
+    expect(bare.muchLonger).toBeNull();
   });
 
   it("with the new estimate off, Fast with a chip and Full quality's faster setting are each their own line", () => {

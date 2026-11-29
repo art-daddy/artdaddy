@@ -316,8 +316,33 @@ describe("entrance motions", () => {
     expect(caption(moving("slide-up", 0), 1)!.box.y).toBe(0);
   });
 
+  it("runs over the entrance's own length, not a fixed second", () => {
+    expect(caption(moving("pop", 500), 1.2)!.fontPx).toBe(76); // 40% through a half-second pop
+    expect(caption(moving("pop", 500), 1.5)!.fontPx).toBe(100);
+    expect(caption(moving("slide-up", 2000), 2)!.box.y).toBe(60); // halfway through two seconds
+  });
+
   it("a motion is not a fade: the caption is fully opaque while it moves", () => {
     expect(caption(moving("pop"), 1)!.opacity).toBe(1);
+  });
+});
+
+describe("a caption on a track that has no id", () => {
+  it("is drawn with its own look, as on any other track", () => {
+    const timeline = {
+      units: "frames",
+      canvas: { width: 1000, height: 1000, fps: 30 },
+      tracks: [
+        {
+          kind: "text",
+          clips: [
+            { kind: "text", text: "hi", timeline_in: 30, timeline_out: 90, style: { size: 70 } },
+          ],
+        },
+      ],
+    } as Any as Timeline;
+    const layers = buildScene(timeline, 1.5, new Map()).textLayers;
+    expect(layers.map((l) => [l.text, l.fontPx])).toEqual([["hi", 70]]);
   });
 });
 

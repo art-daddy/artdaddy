@@ -90,6 +90,8 @@ describe("exportCell: the face the export sizes a line by", () => {
   it("with no bundled font, is the fallback of the line's script", () => {
     expect(exportCell("Hello", NONE)).toBeCloseTo(1.117, 9);
     expect(exportCell("日本", NONE)).toBeCloseTo(1.3, 9);
+    // Two scripts in equal measure and no font to prefer: one of their two faces, not a failure.
+    expect([1.117, 1.3]).toContain(exportCell("ab日本", NONE));
   });
 
   it("follows most of the letters, digits included, and a tie goes to the font itself", () => {

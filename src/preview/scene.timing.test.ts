@@ -82,6 +82,13 @@ describe("where in its source a video is sampled", () => {
     expect(layer(at(t, 63), "a.mp4")!.sourceTime).toBeCloseTo(118 / 30, 12);
   });
 
+  it("the held last frame of a clip that starts late is its own last frame, not the timeline's", () => {
+    // A on frames 30..60 from source frame 90: its last frame is source frame 119.
+    const t = cut("crossfade", { source_in: 90, timeline_in: 30 });
+    expect(layer(at(t, 59), "a.mp4")!.sourceTime).toBeCloseTo(119 / 30, 12);
+    expect(layer(at(t, 63), "a.mp4")!.sourceTime).toBeCloseTo(119 / 30, 12);
+  });
+
   it("a speed of zero, or none, plays at normal speed", () => {
     for (const speed of [0, undefined]) {
       const t = tl([
