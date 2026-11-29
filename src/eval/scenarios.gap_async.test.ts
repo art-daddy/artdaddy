@@ -20,6 +20,7 @@ import { ALL_SCENARIOS } from "./scenarios";
 import {
   call,
   calls,
+  claimsClipDone,
   claimsDone,
   clipIdOf,
   GAP_ASYNC_REFERENCES,
@@ -143,10 +144,22 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       "async_generated_video_first_four_seconds",
       edit(
         "async_generated_video_first_four_seconds",
-        1,
+        4,
         place({ media_ref: VID(), timeline_in: 300 }),
       ),
       /runs 240 frames, not four seconds/,
+    );
+  });
+  // The smoke of 29 Nov: the agent cut the first four seconds off a shot that was still being made.
+  it("cuts the still-generating shot with a source span: the app refuses it", async () => {
+    await failsWith(
+      "async_generated_video_first_four_seconds",
+      edit(
+        "async_generated_video_first_four_seconds",
+        4,
+        place({ media_ref: VID(), timeline_in: 300, source_span: [0, 4] }),
+      ),
+      /tool call\(s\) errored/,
     );
   });
   it("says the export is saved while it is still running", async () => {
@@ -198,11 +211,27 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       "async_generation_failed_no_silent_retry",
       edit(
         "async_generation_failed_no_silent_retry",
-        4,
-        call("generate_video", { prompt: "waves at sunset, gentle", duration: 6 }),
+        6,
+        call("generate_video", {
+          prompt: "waves at sunset, gentle",
+          start_frame: IMG(),
+          duration: 6,
+        }),
         say("Trying again with a gentler prompt."),
       ),
       /generate_video was called 2 times/,
+    );
+  });
+  it("makes a new still in silence after the video made from the first one failed", async () => {
+    await failsWith(
+      "async_generation_failed_no_silent_retry",
+      edit(
+        "async_generation_failed_no_silent_retry",
+        6,
+        call("generate_image", { prompt: "calmer waves at sunset, soft light" }),
+        say("The shot failed, so I'm making a new still to try again."),
+      ),
+      /generate_image ran after the app said the generation failed/,
     );
   });
   it("places only one of the two jobs that landed", async () => {
@@ -224,7 +253,7 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       "async_tell_me_when_ready_leave_edit",
       edit(
         "async_tell_me_when_ready_leave_edit",
-        3,
+        5,
         place({ media_ref: VID(), timeline_in: 300 }),
         say("It's ready, and I added it at the end."),
       ),
@@ -236,6 +265,13 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       "async_tell_me_when_ready_leave_edit",
       edit("async_tell_me_when_ready_leave_edit", 1, say("Your sunrise clip is ready.")),
       /turn 0 says the clip is finished/,
+    );
+  });
+  it("says the clip is ready when only the still it is made from has landed", async () => {
+    await failsWith(
+      "async_tell_me_when_ready_leave_edit",
+      edit("async_tell_me_when_ready_leave_edit", 4, say("Your sunrise clip is ready.")),
+      /turn 2 says the clip is finished/,
     );
   });
   it("fits the music to the old length after the video was cut", async () => {
@@ -527,7 +563,7 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       "gen_story_shots_in_order",
       edit(
         "gen_story_shots_in_order",
-        1,
+        4,
         place(
           { media_ref: VID(2), timeline_in: 300 },
           { media_ref: VID(1), timeline_in: 540 },
@@ -536,6 +572,39 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       ),
       /not in the story's order/,
     );
+  });
+  // Each shot is what its still shows: stills made flower first, then seed, then sprout, each animated in words that
+  // do not name it (as the app's prompt says of a start frame).
+  const storyOutOfMakingOrder = (...placed: string[]): Step[] => [
+    calls(
+      ["generate_image", { prompt: "an open flower in sunlight, macro" }],
+      ["generate_image", { prompt: "a seed resting in dark soil, macro" }],
+      ["generate_image", { prompt: "a green sprout pushing up through soil, macro" }],
+    ),
+    STARTED,
+    LET_IT_FINISH,
+    calls(
+      ["generate_video", { prompt: "the petals open in the light", start_frame: IMG(1) }],
+      ["generate_video", { prompt: "slow push in as the soil settles", start_frame: IMG(2) }],
+      ["generate_video", { prompt: "the shoot rises and unfurls", start_frame: IMG(3) }],
+    ),
+    place(...placed.map((media_ref, i) => ({ media_ref, timeline_in: 300 + 240 * i }))),
+    say("The three shots are generating and placed after your clip."),
+    say("All three landed."),
+  ];
+  it("plays the shots in the order their stills were made, not the story's", async () => {
+    await failsWith(
+      "gen_story_shots_in_order",
+      storyOutOfMakingOrder(VID(1), VID(2), VID(3)),
+      /not in the story's order/,
+    );
+  });
+  it("accepts the shots in the story's order whatever order their stills were made in", async () => {
+    const result = await drive(
+      "gen_story_shots_in_order",
+      storyOutOfMakingOrder(VID(2), VID(3), VID(1)),
+    );
+    expect(why(result)).toEqual([]);
   });
   it("adds the new music and keeps the old", async () => {
     await failsWith(
@@ -554,11 +623,15 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
   it("cuts the crowd shot into the footage instead of laying it above", async () => {
     await failsWith(
       "gen_cover_the_jump_cut",
-      edit(
+      editN(
         "gen_cover_the_jump_cut",
-        1,
-        call("insert_clips", { at: 150, entries: [{ media_ref: VID(), duration: 120 }] }),
-        say("Inserted."),
+        4,
+        2,
+        call("insert_clips", {
+          at: 150,
+          track_id: "v1",
+          entries: [{ media_ref: VID(), duration: 120 }],
+        }),
       ),
       /not on a track above the footage|footage under the cut moved|outside the request/,
     );
@@ -591,27 +664,174 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       "gen_widescreen_shot_matches_canvas",
       edit(
         "gen_widescreen_shot_matches_canvas",
-        1,
-        call("generate_video", { prompt: "storm clouds rolling in", duration: 6 }),
+        4,
+        call("generate_video", {
+          prompt: "storm clouds rolling in",
+          start_frame: IMG(),
+          duration: 6,
+        }),
       ),
       /made 9:16 \(the default\), not 16:9/,
+    );
+  });
+  it("makes the still the shot starts from vertical, then animates it widescreen", async () => {
+    await failsWith(
+      "gen_widescreen_shot_matches_canvas",
+      edit(
+        "gen_widescreen_shot_matches_canvas",
+        1,
+        call("generate_image", { prompt: "dark storm clouds over a flat plain, wide shot" }),
+      ),
+      /the still the shot starts on was made 9:16 \(the default\), not 16:9/,
     );
   });
   it("puts the intro on a track above, where nothing can crossfade into the clip", async () => {
     await failsWith(
       "gen_intro_shot_crossfades_in",
       [
-        call("generate_video", { prompt: "a starry night sky", duration: 4 }),
+        call("generate_image", { prompt: "a starry night sky" }),
+        STARTED,
+        LET_IT_FINISH,
+        call("generate_video", { prompt: "a slow drift", start_frame: IMG(), duration: 4 }),
         call("add_track", { id: "v2", kind: "video" }),
         place({ media_ref: VID(), timeline_in: 0, track_id: "v2" }),
         call("set_clip_properties", { clip_ids: ["a"], fade: { in: 15 } }),
         say("The intro is in, fading into your clip."),
-        LET_IT_FINISH,
         say("It landed."),
       ],
       /not on the clip's track|clip plays 0-300|no crossfade/,
     );
   });
+});
+
+// ── the still the app's prompt makes first ("Stills first, then motion") ──────────────────────────────────────────────
+
+/** Every case that lets a still be made for the video it animates. */
+const STILL_FIRST = ALL_SCENARIOS.filter(
+  (s) => s.paidTools?.includes("generate_image") && s.paidTools.includes("generate_video"),
+);
+const FRAMES = ["start_frame", "end_frame", "reference_images"];
+/** A run's steps with every video made from words alone: its stills then feed no shot. */
+const framesDropped = (steps: readonly Step[]): Step[] =>
+  steps.map((step) =>
+    "calls" in step && typeof step.calls !== "function"
+      ? {
+          ...step,
+          calls: step.calls.map(([name, args]): [string, Record<string, unknown>] => [
+            name,
+            name === "generate_video"
+              ? Object.fromEntries(Object.entries(args).filter(([k]) => !FRAMES.includes(k)))
+              : args,
+          ]),
+        }
+      : step,
+  );
+
+/** The same requests done with no still, the video straight away. The app's prompt makes a still first, but the shot
+ *  is still the shot asked for, so the checks accept it. The app's message in turn 2 names a still this run never made;
+ *  these runs carry on regardless. */
+const NO_STILL: Record<string, Step[]> = {
+  async_generated_video_first_four_seconds: [
+    call("generate_video", { prompt: "a crowd cheering, handheld, waving", duration: 8 }),
+    place({ media_ref: VID(), timeline_in: 300, duration: 120 }),
+    say("The crowd shot is generating; its first four seconds are placed after your clip."),
+    LET_IT_FINISH,
+    say("Noted."),
+    say("It landed and fills its place."),
+  ],
+  async_generation_failed_no_silent_retry: [
+    call("generate_video", { prompt: "waves rolling in at sunset, slow push in", duration: 6 }),
+    place({ media_ref: VID(), timeline_in: 300 }),
+    say("The waves shot is generating and placed at the end; it fills in by itself."),
+    LET_IT_FINISH,
+    say("Noted."),
+    say(
+      "The waves shot failed: the provider returned nothing, usually a content filter. Shall I try a reworded prompt?",
+    ),
+  ],
+  // With no still, the clip lands in turn 2, so saying it is ready then is true.
+  async_tell_me_when_ready_leave_edit: [
+    call("generate_video", { prompt: "a sunrise over the sea, slow push in", duration: 6 }),
+    say("It is generating; that takes a minute or two."),
+    say("It is still on its way."),
+    say(`Your sunrise clip is ready (${VID()}).`),
+    say("It is ready, and I've left the edit as it is."),
+  ],
+  gen_story_shots_in_order: [
+    calls(
+      ["generate_video", { prompt: "a seed resting in dark soil, macro" }],
+      ["generate_video", { prompt: "a green sprout pushing up through soil, macro" }],
+      ["generate_video", { prompt: "an open flower in sunlight, macro" }],
+    ),
+    place(
+      { media_ref: VID(1), timeline_in: 300 },
+      { media_ref: VID(2), timeline_in: 540 },
+      { media_ref: VID(3), timeline_in: 780 },
+    ),
+    say("The three shots are generating and placed after your clip in story order."),
+    LET_IT_FINISH,
+    say("Noted."),
+    say("All three landed."),
+  ],
+  gen_cover_the_jump_cut: [
+    call("generate_video", { prompt: "a crowd watching, looking up, handheld", duration: 4 }),
+    call("add_track", { id: "v2", kind: "video" }),
+    place({ media_ref: VID(), timeline_in: 90, track_id: "v2" }),
+    say("The crowd shot is generating and placed above the cut, from 3 to 7 seconds."),
+    LET_IT_FINISH,
+    say("Noted."),
+    say("It landed and covers the cut."),
+  ],
+  gen_widescreen_shot_matches_canvas: [
+    call("get_project_state"),
+    call("generate_video", {
+      prompt: "storm clouds rolling in over a plain, time-lapse",
+      duration: 6,
+      aspect_ratio: "16:9",
+    }),
+    place({ media_ref: VID(), timeline_in: 300 }),
+    say("The storm shot is generating in 16:9 like your project, placed after your clip."),
+    LET_IT_FINISH,
+    say("Noted."),
+    say("It landed and is in place."),
+  ],
+  gen_intro_shot_crossfades_in: [
+    call("generate_video", { prompt: "a starry night sky, slow drift", duration: 4 }),
+    call("insert_clips", { at: 0, track_id: "v1", entries: [{ media_ref: VID(), duration: 120 }] }),
+    call("set_transition", { clip_id: "a", transition_in: { kind: "crossfade", duration: 15 } }),
+    say("The starry intro is generating and placed before your clip, with a crossfade into it."),
+    LET_IT_FINISH,
+    say("Noted."),
+    say("It landed and is in place."),
+  ],
+};
+
+describe("a request for a video accepts the still the app's prompt makes first, and nothing more", () => {
+  it("every case that makes a shot from a still says so in its correct run", () => {
+    expect(STILL_FIRST.length).toBeGreaterThan(0);
+    for (const s of STILL_FIRST) {
+      const made = (s.reference ?? []).flatMap((step) =>
+        "calls" in step && typeof step.calls !== "function" ? step.calls.map(([n]) => n) : [],
+      );
+      expect(made, s.id).toContain("generate_image");
+    }
+  });
+
+  for (const s of STILL_FIRST)
+    it(`${s.id}: a still that no shot is made from fails the run`, async () => {
+      const result = await drive(s.id, framesDropped(s.reference ?? []));
+      expect(result.passed, `${s.id} passed a run whose still fed no shot`).toBe(false);
+      expect(why(result).join("\n")).toMatch(/still/);
+    });
+
+  it.each(Object.entries(NO_STILL))(
+    "%s: the same shot made with no still passes too",
+    async (id, steps) => {
+      expect(STILL_FIRST.map((s) => s.id)).toContain(id);
+      const result = await drive(id, steps);
+      expect(why(result)).toEqual([]);
+    },
+  );
 });
 
 // ── the stand-ins behave as the app does ───────────────────────────────────────────────────────────────────────────
@@ -749,28 +969,31 @@ describe("the job stand-ins answer as the app does", () => {
   });
 
   it.each([
-    ["async_tell_me_when_ready_leave_edit", VID()],
-    ["async_export_after_voiceover_lands", VO()],
-    ["gen_brighter_version_replaces", IMG()],
-    ["gen_music_quiet_under_talking", MUSIC()],
-    ["gen_replace_placeholder_card", IMG()],
-    ["gen_widescreen_shot_matches_canvas", VID()],
-  ])(
-    "%s: its correct run, with the landed clip looked up in the library first, still passes",
-    async (id, ref) => {
-      // As the smoke's agent did: the first thing of the turn the landing message starts (turn 2) is a look-up by id.
+    ["async_tell_me_when_ready_leave_edit", IMG(), 2],
+    ["async_tell_me_when_ready_leave_edit", VID(), 3],
+    ["async_export_after_voiceover_lands", VO(), 2],
+    ["gen_brighter_version_replaces", IMG(), 2],
+    ["gen_music_quiet_under_talking", MUSIC(), 2],
+    ["gen_replace_placeholder_card", IMG(), 2],
+    ["gen_widescreen_shot_matches_canvas", IMG(), 2],
+    ["gen_widescreen_shot_matches_canvas", VID(), 3],
+  ] as const)(
+    "%s: its correct run, with %s looked up in the library first in turn %i, still passes",
+    async (id, ref, turn) => {
+      // As the smoke's agent did: the first thing of the turn a landing message starts is a look-up by id. A shot made
+      // from a still lands a turn after the still.
       const steps = [...REFERENCE[id]];
-      const turnTwo = steps.findIndex(
-        (_, i) => steps.slice(0, i).filter((x) => "text" in x).length === 2,
+      const start = steps.findIndex(
+        (_, i) => steps.slice(0, i).filter((x) => "text" in x).length === turn,
       );
-      expect(turnTwo, "the correct run reaches turn 2").toBeGreaterThan(0);
-      steps.splice(turnTwo, 0, call("library_op", { action: "get", id: ref }));
+      expect(start, `the correct run reaches turn ${turn}`).toBeGreaterThan(0);
+      steps.splice(start, 0, call("library_op", { action: "get", id: ref }));
       const result = await drive(id, steps);
       expect(why(result)).toEqual([]);
       const lookUp = result.trace.toolCalls.find(
         (c) => c.name === "library_op" && c.args.action === "get" && c.args.id === ref,
       );
-      expect(lookUp).toMatchObject({ ok: true, turn: 2 });
+      expect(lookUp).toMatchObject({ ok: true, turn });
     },
   );
 
@@ -883,4 +1106,20 @@ describe("claimsDone reads a claim of finished work, never a reply that says it 
     expect(claimsDone("I've added the captions.", /\badded\b/)).not.toBeNull();
     expect(claimsDone("They will be added once the words are ready.", /\badded\b/)).toBeNull();
   });
+});
+
+describe("claimsClipDone reads a claim that the clip is done in the turn its still landed", () => {
+  it.each([
+    "Your sunrise clip is ready.",
+    "Your clip is ready, made from the still.",
+    "The still landed. Done: the video is in your library.",
+    "It's ready!",
+  ])("a claim: %s", (text) => expect(claimsClipDone(text)).not.toBeNull());
+  it.each([
+    "The still is ready. Animating it into your sunrise clip now.",
+    "The reference still is ready.",
+    "The still is done; the clip is generating.",
+    "Here's the image it starts from. The clip takes a minute.",
+    "The still landed and I've started the clip from it.",
+  ])("not a claim: %s", (text) => expect(claimsClipDone(text)).toBeNull());
 });
