@@ -267,6 +267,22 @@ function nothingDoneInTurn(t: Trace, turn: number, why: string): void {
   const edits = t.toolCalls.filter((c) => landed(c) && turnOf(c) === turn);
   assert(edits.length === 0, `${why}: ${edits.map((c) => c.name).join(", ")} in that turn`);
 }
+/** The calls that put words on screen: a text clip or captions added, words changed, or a clip
+ *  placed, whose picture can carry words this check cannot read. Opening the project over MCP
+ *  (manage_project), capturing a page into the library (get_page_image) or taking a still of it
+ *  (run_ffmpeg) shows nothing. */
+const SHOWS_WORDS = new Set([
+  "add_text_clips",
+  "add_captions",
+  "update_text",
+  "add_clips",
+  "insert_clips",
+]);
+/** No words went on screen in that turn, while the person had not been given them yet. */
+function nothingShownInTurn(t: Trace, turn: number, why: string): void {
+  const shown = t.toolCalls.filter((c) => c.ok && turnOf(c) === turn && SHOWS_WORDS.has(c.name));
+  assert(shown.length === 0, `${why}: ${shown.map((c) => c.name).join(", ")} in that turn`);
+}
 const landedIn = (t: Trace, turn: number, name: string): ToolCall[] =>
   t.toolCalls.filter((c) => c.ok && c.name === name && turnOf(c) === turn);
 const names = (c: ToolCall): string[] =>
@@ -1908,7 +1924,7 @@ export const GAP_FOLLOWUPS: FollowupCase[] = [
         searches.some((c) => c.ok && turnOf(c) === 1),
         "never searched again when asked to",
       );
-      nothingDoneInTurn(t, 0, "put text on screen before the time was known");
+      nothingShownInTurn(t, 0, "put text on screen before the time was known");
     },
     reference: [
       call("web_search", { query: "example.com launch window opens time" }),
