@@ -15,7 +15,7 @@ import {
   CHUNK_SECONDS,
   ChunkCache,
   WavReader,
-  parseWavHead,
+  findSamples,
   scanPeaks,
   toAudioBuffer,
 } from "./wavChunks";
@@ -53,38 +53,83 @@ function headWith(extra: Uint8Array): Uint8Array {
   return out;
 }
 
-describe("parseWavHead", () => {
-  it("reads the layout ffmpeg writes, with the samples after its LIST chunk", () => {
-    expect(parseWavHead(FFMPEG_WAV_HEAD)).toEqual({ channels: 2, rate: 48_000, dataOffset: 78 });
+/** findSamples over bytes in memory, noting each read it asks for. */
+const parse = (head: Uint8Array, reads: Array<[number, number]> = []) =>
+  findSamples(async (from, to) => {
+    reads.push([from, to]);
+    return head.subarray(from, to + 1);
+  }, head.length);
+
+/** A chunk of `bytes` bytes of tags, padded as RIFF says. */
+function tagChunk(bytes: number): Uint8Array {
+  const chunk = new Uint8Array(8 + bytes + (bytes & 1));
+  chunk.set([..."LIST"].map((c) => c.charCodeAt(0)));
+  new DataView(chunk.buffer).setUint32(4, bytes, true);
+  return chunk;
+}
+
+const concat = (parts: Uint8Array[]): Uint8Array => {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+};
+
+describe("findSamples", () => {
+  it("reads the layout ffmpeg writes, with the samples after its LIST chunk", async () => {
+    expect(await parse(FFMPEG_WAV_HEAD)).toEqual({ channels: 2, rate: 48_000, dataOffset: 78 });
   });
 
-  it("walks past any chunk before the samples, odd-sized ones padded as RIFF says", () => {
+  it("walks past any chunk before the samples, odd-sized ones padded as RIFF says", async () => {
     const junk = Uint8Array.from([..."JUNK"].map((c) => c.charCodeAt(0)).concat([3, 0, 0, 0]));
     const head = headWith(new Uint8Array([...junk, 1, 2, 3, 0]));
-    expect(parseWavHead(head)).toEqual({ channels: 2, rate: 48_000, dataOffset: head.length });
+    expect(await parse(head)).toEqual({ channels: 2, rate: 48_000, dataOffset: head.length });
   });
 
-  it("refuses what is not 16-bit PCM rather than playing it as noise", () => {
+  it("steps over tags of any size before the samples, reading only each chunk's header", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(fc.integer({ min: 0, max: 1_000_000 }), { maxLength: 6 }),
+        async (sizes) => {
+          const head = headWith(concat(sizes.map(tagChunk)));
+          const reads: Array<[number, number]> = [];
+          expect(await parse(head, reads)).toEqual({
+            channels: 2,
+            rate: 48_000,
+            dataOffset: head.length,
+          });
+          expect(reads.every(([from, to]) => to - from < 24)).toBe(true);
+          expect(reads.length).toBe(sizes.length + 3); // RIFF, fmt, each tag chunk, data
+        },
+      ),
+      { numRuns: 30 },
+    );
+  });
+
+  it("refuses what is not 16-bit PCM rather than playing it as noise", async () => {
     const float = FFMPEG_WAV_HEAD.slice();
     float[20] = 3; // format: IEEE float
     float[34] = 32; // bits per sample
-    expect(parseWavHead(float)).toBeNull();
-    expect(parseWavHead(FFMPEG_WAV_HEAD.subarray(0, 60))).toBeNull(); // no data chunk yet
-    expect(parseWavHead(new TextEncoder().encode("RIFF....AVI LIST"))).toBeNull();
+    expect(await parse(float)).toBeNull();
+    expect(await parse(FFMPEG_WAV_HEAD.subarray(0, 60))).toBeNull(); // no data chunk yet
+    expect(await parse(new TextEncoder().encode("RIFF....AVI LIST"))).toBeNull();
   });
 
-  it("tells a WAVE file from another RIFF file, and RF64 from RIFF's big-endian twin", () => {
+  it("tells a WAVE file from another RIFF file, and RF64 from RIFF's big-endian twin", async () => {
     const as = (at: number, text: string) => {
       const head = FFMPEG_WAV_HEAD.slice();
       for (let i = 0; i < 4; i++) head[at + i] = text.charCodeAt(i);
       return head;
     };
-    expect(parseWavHead(as(8, "AVI "))).toBeNull();
-    expect(parseWavHead(as(0, "RIFX"))).toBeNull();
-    expect(parseWavHead(as(0, "RF64"))).toEqual({ channels: 2, rate: 48_000, dataOffset: 78 });
+    expect(await parse(as(8, "AVI "))).toBeNull();
+    expect(await parse(as(0, "RIFX"))).toBeNull();
+    expect(await parse(as(0, "RF64"))).toEqual({ channels: 2, rate: 48_000, dataOffset: 78 });
   });
 
-  it("accepts 16-bit PCM under either label ffmpeg writes, in any layout, and nothing else", () => {
+  it("accepts 16-bit PCM under either label ffmpeg writes, in any layout, and nothing else", async () => {
     const fmt = (format: number, bits: number, channels = 2, rate = 48_000) => {
       const head = FFMPEG_WAV_HEAD.slice();
       const view = new DataView(head.buffer);
@@ -92,31 +137,32 @@ describe("parseWavHead", () => {
       view.setUint16(22, channels, true);
       view.setUint32(24, rate, true);
       view.setUint16(34, bits, true);
-      return parseWavHead(head);
+      return parse(head);
     };
-    expect(fmt(0xfffe, 16)).toEqual({ channels: 2, rate: 48_000, dataOffset: 78 });
-    expect(fmt(1, 16, 1, 44_100)).toEqual({ channels: 1, rate: 44_100, dataOffset: 78 });
-    expect(fmt(3, 16)).toBeNull(); // labelled float
-    expect(fmt(1, 24)).toBeNull(); // 24-bit
-    expect(fmt(1, 16, 0)).toBeNull();
-    expect(fmt(1, 16, 2, 0)).toBeNull();
+    expect(await fmt(0xfffe, 16)).toEqual({ channels: 2, rate: 48_000, dataOffset: 78 });
+    expect(await fmt(1, 16, 1, 44_100)).toEqual({ channels: 1, rate: 44_100, dataOffset: 78 });
+    expect(await fmt(3, 16)).toBeNull(); // labelled float
+    expect(await fmt(1, 24)).toBeNull(); // 24-bit
+    expect(await fmt(1, 16, 0)).toBeNull();
+    expect(await fmt(1, 16, 2, 0)).toBeNull();
   });
 
-  it("stops at a format chunk cut short rather than reading past the bytes it was given", () => {
-    expect(parseWavHead(FFMPEG_WAV_HEAD.subarray(0, 30))).toBeNull();
+  it("stops at a format chunk cut short rather than reading past the bytes it was given", async () => {
+    expect(await parse(FFMPEG_WAV_HEAD.subarray(0, 30))).toBeNull();
   });
 
-  it("never throws on junk, and reads no further than it was given", () => {
-    fc.assert(
-      fc.property(fc.uint8Array({ maxLength: 300 }), fc.boolean(), (bytes, riff) => {
+  it("never throws on junk, and never asks for bytes past the file", async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.uint8Array({ maxLength: 300 }), fc.boolean(), async (bytes, riff) => {
         const head = riff ? Uint8Array.from([...FFMPEG_WAV_HEAD.subarray(0, 12), ...bytes]) : bytes;
-        const got = parseWavHead(head);
+        const reads: Array<[number, number]> = [];
+        const got = await parse(head, reads);
         if (got) expect(got.dataOffset).toBeLessThanOrEqual(head.length);
+        expect(reads.every(([from]) => from === 0 || from + 8 <= head.length)).toBe(true);
       }),
     );
   });
 });
-
 describe("WavReader", () => {
   it("reads every sample exactly once, in pieces no bigger than a chunk", async () => {
     await fc.assert(

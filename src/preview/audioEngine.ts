@@ -11,10 +11,10 @@ import { useProjectNotice } from "../store/projectNotice";
 import { audibleTracks, clipPlays } from "../timeline/visibility";
 import type { ProjectStoreAccess } from "../tools/store";
 import { conformWindow, previewRunner } from "./conformAudio";
-import { displayName, overPreviewBudget, tooLargeNotice } from "./mediaBudget";
+import { displayName, overPreviewBudget, silentSoundNotice, tooLargeNotice } from "./mediaBudget";
 import { peakOf } from "./meter";
 import { resolveSourceUrl } from "./resolve";
-import { CHUNK_SECONDS, ChunkCache, WavReader, toAudioBuffer } from "./wavChunks";
+import { CHUNK_SECONDS, ChunkCache, type WavReader, openExtract, toAudioBuffer } from "./wavChunks";
 
 export { setPreviewAudioRunner } from "./conformAudio";
 
@@ -432,9 +432,22 @@ export class PreviewAudio {
             if (!wav) return; // no audio in that span — legitimately silent
             const url = await resolveSourceUrl(this.store!, wav);
             if (!url) return;
-            const reader = await WavReader.open(url);
-            if (!reader) return;
-            sound = new ChunkedSound(key, reader, ctx, this.cache, () => this.pump());
+            const extract = await openExtract(
+              url,
+              async () => (await this.store?.byteSize?.(wav)) ?? null,
+            );
+            if (!extract) return;
+            if (extract.kind === "refused") {
+              const abs = await this.store?.resolveRef?.(c.source).catch(() => null);
+              useProjectNotice
+                .getState()
+                .notify(silentSoundNotice(displayName(abs, c.source), extract.size));
+              return;
+            }
+            sound =
+              extract.kind === "chunks"
+                ? new ChunkedSound(key, extract.reader, ctx, this.cache, () => this.pump())
+                : new WholeSound(await ctx.decodeAudioData(extract.bytes));
           } else {
             if (await this.tooBigToDecode(c.source)) return;
             const url = await resolveSourceUrl(this.store!, c.source);

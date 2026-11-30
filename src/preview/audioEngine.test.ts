@@ -3,12 +3,21 @@
 // envelope (it played keyframe[0] flat for the whole clip). Both survived because nothing here
 // was tested at all. These drive the real class through a fake AudioContext and assert what was
 // SCHEDULED, not what the code says it does.
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PreviewAudio, setPreviewAudioRunner } from "./audioEngine";
 import { resolveSourceUrl } from "./resolve";
 import { useProjectNotice } from "../store/projectNotice";
-import { type AssetRead, serveLikeTauri, virtualWav } from "../test/wavAsset";
+import {
+  type AssetRead,
+  ignoringRanges,
+  realFile,
+  serveLikeTauri,
+  virtualWav,
+} from "../test/wavAsset";
 import type { Timeline } from "../timeline/model";
 
 vi.mock("./resolve", () => ({ resolveSourceUrl: vi.fn(async () => "blob:fake") }));
@@ -746,6 +755,80 @@ describe("preview audio — a long clip is read a piece at a time (art-daddy/bac
       pos = (pos + p.dur) % 25;
     }
     expect(when).toBeCloseTo(60.02, 6); // the slot, filled to its end and no further
+  });
+
+  /** A project holding `clip`, whose extract `serve` answers for and a stat puts at `size`. */
+  function placed(
+    serve: (url: string, init?: RequestInit) => Promise<Response>,
+    clip: Record<string, unknown>,
+    size: number | null,
+  ) {
+    const written = new Set<string>();
+    const store = {
+      projectDir: "/p",
+      resolveRef: async (r: string) => (r.startsWith("/p/") ? r : `D:/videos/${r}`),
+      prepareArtifact: async (rel: string) => `/p/internals/cache/${rel}`,
+      exists: async (p: string) => written.has(p),
+      byteSize: async () => size,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any;
+    setPreviewAudioRunner(
+      async () =>
+        ({
+          run: async (_p: string, args: string[]) => {
+            written.add(args[args.length - 1]);
+            return { code: 0, stdout: "", stderr: "" };
+          },
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        }) as any,
+    );
+    vi.stubGlobal("fetch", serve);
+    const audio = new PreviewAudio();
+    engines.push(audio);
+    audio.setStore(store);
+    audio.load(timeline(clip));
+    return audio;
+  }
+
+  it("plays a clip whose extract carries its source's long comment (samples at byte 5,088)", async () => {
+    // Made by the bundled ffmpeg with the conform recipe: see wavChunks.metadata.test.ts.
+    const file = new Uint8Array(
+      readFileSync(path.resolve("src/test/__fixtures__/wav/conform-long-comment.wav")),
+    );
+    const reads: AssetRead[] = [];
+    const short = { kind: "audio", timeline_in: 0, timeline_out: 6, source_in: 0, source_out: 6 };
+    const audio = placed(serveLikeTauri(realFile(file), reads), short, file.length);
+    await vi.waitFor(() => expect(reads.length).toBeGreaterThan(0));
+    audio.play(0);
+    await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
+    const first = new DataView(file.buffer, file.byteOffset).getInt16(5088, true) / 32768;
+    expect((ctx.sources[0].buffer as FakeBuffer).getChannelData(0)[0]).toBe(Math.fround(first));
+  });
+
+  it("where the file server ignores ranges, a 3-hour clip stays silent and says so, its extract never read whole", async () => {
+    const server = ignoringRanges(virtualWav(LONG_SEC * RATE, where));
+    const audio = placed(server.fetch, long, 78 + LONG_SEC * RATE * 4);
+    await vi.waitFor(() => expect(server.seen.requests).toBeGreaterThan(0));
+    await settle();
+    expect(server.seen.consumed).toBe(0); // the bug read all 2.2 GB here
+    expect(server.seen.cancelled).toBeGreaterThan(0);
+    await vi.waitFor(() => expect(useProjectNotice.getState().message).toContain("m.mp3"));
+    expect(useProjectNotice.getState().message).toContain("without sound");
+    audio.play(0);
+    await settle();
+    expect(ctx.sources).toHaveLength(0);
+    expect(server.seen.consumed).toBe(0);
+  });
+
+  it("...and a clip small enough to load whole still plays there, as it did before chunking", async () => {
+    const server = ignoringRanges(virtualWav(10 * RATE, where));
+    const tenSeconds = { ...long, timeline_out: 10 * FPS, source_out: 10 * FPS };
+    const audio = placed(server.fetch, tenSeconds, 78 + 10 * RATE * 4);
+    await vi.waitFor(() => expect(decoded).toBe(true));
+    audio.play(0);
+    expect(ctx.sources.length).toBeGreaterThan(0);
+    expect(server.seen.consumed).toBe(1); // one whole read of a 1.9 MB extract
+    expect(useProjectNotice.getState().message).toBeNull();
   });
 });
 
