@@ -92,11 +92,11 @@ describe("a drop of paths (desktop)", () => {
   });
 
   it("gives a file of another type the general way to a copy, and a folder its own word", () => {
-    acceptDroppedPaths(["/home/me/old/tape.mts"], "p1");
+    acceptDroppedPaths(["E:\\Tapes\\tape.mts"], "p1");
     expect(notice()).toBe(`Couldn't import tape.mts: ${unsupportedTypeText("tape.mts")}`);
     expect(String(notice())).toContain("with the app or device that made it");
     expect(String(notice())).not.toContain("camera maker");
-    acceptDroppedPaths(["C:\\Users\\me\\Shoot day 1\\"], "");
+    acceptDroppedPaths(["D:\\Footage\\Shoot day 1\\"], "");
     expect(String(notice())).toMatch(/^Couldn't import Shoot day 1: Folders and files with no/);
   });
 
