@@ -296,8 +296,9 @@ describe("the invariant, for ANY language the engine could report", () => {
 });
 
 // art-daddy/backlog#278. MUSIC is what the shipped engine printed reading 32.8 s of synthetic music with no voice, greedy:
-// Sinhala at 0.225644, after decoding every stretch again (10 times). Re-run at the default beam for Sinhala, that file took
-// 63 s on the lab PC's graphics chip, and Sinhala then stood as this PC's language for the next file.
+// Sinhala at 0.225644, after decoding every stretch again (10 times). Sinhala then stood as this PC's language, so the next
+// speech file started at beam 5. How sure the engine was decides only that: what is kept of a file, and its run at the width
+// its language needs, never read it, because the engine can be just as unsure of real speech.
 const MUSIC = readFileSync(
   path.join(__dirname, "__fixtures__", "whisper", "music.stderr.txt"),
   "utf8",
@@ -312,31 +313,8 @@ const heard = (code: string, p: number, fallbacks: number, seconds: number): str
   ].join("\r\n");
 const GIBBERISH = "ඇක්හනයිහන් death pestic";
 
-describe("music, read as speech in a language the engine was not sure of", () => {
-  it("is not run again at a wider beam: it is kept with nothing said in it, and its language is not remembered", async () => {
-    rememberSpeechLanguage("en");
-    const r = rig(() => ({ language: "si", text: GIBBERISH, stderr: MUSIC }));
-    const src = freshSrc();
-    const t = await runWhisper(r.ctx, src);
-    expect(r.launches.map(beamOf)).toEqual([GREEDY_BEAM]);
-    expect(t.words).toEqual([]);
-    expect(t.segments).toEqual([]);
-    expect(t.language).toBeNull();
-    expect(lastSpeechLanguage()).toBe("en");
-    // Kept: the next request for it is answered from the cache, with nothing said, and runs nothing.
-    const kept = await peekTranscript(r.ctx, src);
-    expect(kept && { words: kept.words, language: kept.language }).toEqual({
-      words: [],
-      language: null,
-    });
-    await runWhisper(r.ctx, src);
-    expect(r.launches).toHaveLength(1);
-    expect(reportTranscription).toHaveBeenCalledTimes(1);
-    expect(reportTranscription.mock.calls[0][2]).toMatchObject({ beam: GREEDY_BEAM });
-    expect(reportTranscription.mock.calls[0][2].rerun).not.toBe(true);
-  });
-
-  it("leaves the next file planned from the language heard before the music", async () => {
+describe("a language the engine was not sure of is never this PC's language", () => {
+  it("after music, the next speech file starts greedily again", async () => {
     rememberSpeechLanguage("en");
     let playing: "music" | "speech" = "music";
     const r = rig(() =>
@@ -345,82 +323,85 @@ describe("music, read as speech in a language the engine was not sure of", () =>
         : { language: "en", text: "hello", stderr: heard("en", 0.996725, 0, 64.6) },
     );
     await runWhisper(r.ctx, freshSrc());
+    expect(lastSpeechLanguage()).toBe("en");
     playing = "speech";
     const next = await runWhisper(r.ctx, freshSrc());
-    expect(r.launches.map(beamOf)).toEqual([GREEDY_BEAM, GREEDY_BEAM]);
+    // The music is checked and run again as any file is (greedy refused for Sinhala, then the default beam); the speech
+    // after it is greedy, as it was before the music.
+    expect(r.launches.map(beamOf)).toEqual([GREEDY_BEAM, DEFAULT_BEAM, GREEDY_BEAM]);
     expect(words(next)).toEqual(["hello"]);
     expect(lastSpeechLanguage()).toBe("en");
   });
 
-  it("remembers nothing on a machine that had heard nothing, and runs once", async () => {
+  it("on a PC that had heard nothing, music leaves it having heard nothing", async () => {
     const r = rig(() => ({ language: "si", text: GIBBERISH, stderr: MUSIC }));
-    const t = await runWhisper(r.ctx, freshSrc());
-    expect(r.launches).toHaveLength(1);
-    expect(t.words).toEqual([]);
+    await runWhisper(r.ctx, freshSrc());
     expect(lastSpeechLanguage()).toBeNull();
   });
 
-  it("keeps the words of a file whose language was named: the engine is not asked, so its certainty is not read", async () => {
-    const r = rig(() => ({ language: "si", text: "named", stderr: MUSIC }));
-    const t = await runWhisper(r.ctx, freshSrc(), "small", "si");
-    expect(r.launches.map(beamOf)).toEqual([DEFAULT_BEAM]);
-    expect(words(t)).toEqual(["named"]);
-    expect(lastSpeechLanguage()).toBeNull();
-  });
-});
-
-describe("speech in a language the gate did not clear for the faster setting still gets its wider run", () => {
-  it("when the engine was sure of the language: refused, run again at the default beam, kept and remembered", async () => {
+  it("a language the engine was sure of is remembered, and its refused run is run again at the width it needs", async () => {
     rememberSpeechLanguage("en");
     const r = rig((launch) => ({
       language: "ko",
       text: launch === 0 ? "first" : "second",
       stderr: heard("ko", 0.97, 0, 30),
     }));
-    const src = freshSrc();
-    const t = await runWhisper(r.ctx, src);
+    const t = await runWhisper(r.ctx, freshSrc());
     expect(r.launches.map(beamOf)).toEqual([GREEDY_BEAM, DEFAULT_BEAM]);
     expect(words(t)).toEqual(["second"]);
-    expect(words((await peekTranscript(r.ctx, src))!)).toEqual(["second"]);
     expect(lastSpeechLanguage()).toBe("ko");
   });
+});
 
-  it("when the engine was not sure of the language but read it cleanly: run again at that width, and not remembered", async () => {
+describe("what is kept of a file, and its run at the width its language needs, never read the engine's certainty", () => {
+  it("five seconds of speech at p = 0.499999 with one fallback keeps its words and is run again at beam 5", async () => {
     rememberSpeechLanguage("en");
     const r = rig((launch) => ({
       language: "hi",
       text: launch === 0 ? "first" : "second",
-      stderr: heard("hi", 0.45, 0, 30),
+      stderr: heard("hi", 0.499999, 1, 5),
     }));
-    const t = await runWhisper(r.ctx, freshSrc());
+    const src = freshSrc();
+    const t = await runWhisper(r.ctx, src);
     expect(r.launches.map(beamOf)).toEqual([GREEDY_BEAM, DEFAULT_BEAM]);
     expect(words(t)).toEqual(["second"]);
+    expect(t.language).toBe("hi");
+    expect(words((await peekTranscript(r.ctx, src))!)).toEqual(["second"]);
     expect(lastSpeechLanguage()).toBe("en");
   });
 
-  it("property: whatever language and certainty the engine reports, what is kept is wide enough or holds nothing, and only a language it was sure of is remembered", async () => {
+  it("the same speech in a language cleared for greedy is kept as it is, with its words, in one run", async () => {
+    rememberSpeechLanguage("en");
+    const r = rig(() => ({ language: "es", text: "hola", stderr: heard("es", 0.499999, 1, 5) }));
+    const t = await runWhisper(r.ctx, freshSrc());
+    expect(r.launches.map(beamOf)).toEqual([GREEDY_BEAM]);
+    expect(words(t)).toEqual(["hola"]);
+    expect(t.language).toBe("es");
+    expect(lastSpeechLanguage()).toBe("en");
+  });
+
+  it("property: whatever language, certainty and fallbacks the engine reports, what is kept is wide enough and has its words, and only a language it was sure of is remembered", async () => {
     await fc.assert(
       fc.asyncProperty(
         fc.constantFrom(...CODES),
         fc.constantFrom(...CODES, "en", "en"),
         fc.integer({ min: 0, max: 1000 }).map((n) => n / 1000),
         fc.integer({ min: 0, max: 12 }),
-        async (predicted, reported, p, fallbacks) => {
+        fc.constantFrom(5, 32.8, 600),
+        async (predicted, reported, p, fallbacks, seconds) => {
           localStorage.clear();
           __resetWorkGate();
           rememberSpeechLanguage(predicted);
           const r = rig(() => ({
             language: reported,
-            text: "x",
-            stderr: heard(reported, p, fallbacks, 32.8),
+            text: "said",
+            stderr: heard(reported, p, fallbacks, seconds),
           }));
           const t = await runWhisper(r.ctx, freshSrc());
-          const used = beamOf(r.launches.at(-1)!);
-          const label = `${predicted} -> ${reported} p=${p} fallbacks=${fallbacks}`;
-          expect(acceptableBeam(used, "f16", reported) || t.words.length === 0, label).toBe(true);
+          const label = `${predicted} -> ${reported} p=${p} fallbacks=${fallbacks} ${seconds}s`;
+          expect(acceptableBeam(beamOf(r.launches.at(-1)!), "f16", reported), label).toBe(true);
+          expect(words(t), label).toEqual(["said"]);
           expect(r.launches.length, label).toBeLessThanOrEqual(2);
-          // unsure and decoded again at least once a window: never a second run
-          if (p < 0.5 && fallbacks * 30 >= 32.8) expect(r.launches, label).toHaveLength(1);
           expect(lastSpeechLanguage(), label).toBe(p >= 0.5 ? reported : predicted);
         },
       ),

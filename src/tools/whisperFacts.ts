@@ -1,5 +1,5 @@
 // What a whisper-cli run prints about itself on stderr: backend, audio length, time (4i part 4), and the language it
-// detected with how sure it was, and how often it had to decode again (art-daddy/backlog#278).
+// detected for each file with how sure it was (art-daddy/backlog#278).
 // Formats are whisper.cpp's own log lines, pinned by real captures in __fixtures__/whisper.
 
 export interface WhisperRunFacts {
@@ -83,13 +83,6 @@ export function whisperLanguageCalls(stderr: string): LanguageCall[] {
     file = null;
   }
   return calls;
-}
-
-/** How many times the run decoded a stretch of audio again because its reading failed the engine's own checks (whisper's
- *  "fallbacks", both kinds), over every file it read; null when it did not say. */
-export function whisperFallbacks(stderr: string): number | null {
-  const m = /whisper_print_timings:\s+fallbacks =\s+(\d+) p \/\s+(\d+) h/.exec(stderr);
-  return m ? Number(m[1]) + Number(m[2]) : null;
 }
 
 /** "Vulkan0" -> vulkan, "MTL0" -> metal, "CUDA1" -> cuda. */

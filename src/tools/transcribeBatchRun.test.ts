@@ -394,21 +394,27 @@ describe("a clip the run made nothing of", () => {
     ]);
   });
 
-  it("a clip of music the engine was not sure of keeps nothing and is not run again; the others keep the batch's words (art-daddy/backlog#278)", async () => {
-    rememberSpeechLanguage("en");
+  it("music and speech the engine was unsure of, in one run, each keep their words and get their own run at beam 5; neither language is remembered (art-daddy/backlog#278)", async () => {
+    rememberSpeechLanguage("de"); // cleared for greedy, so the batch, asked for no language, decodes greedily
     const clips = fresh(3);
-    const music = clips[1];
-    // The engine's own lines for each file it read, as it prints them: music it heard as Sinhala it was not sure of,
-    // speech it was sure was English, and the run's count of stretches decoded again.
+    const [, hindi, music] = clips;
+    // The engine's own lines for each file it read: English it was sure of, five seconds of Hindi it was not sure of but
+    // read cleanly, and music it heard as Sinhala it was not sure of; the run's ten fallbacks are all the music's.
+    const said = (source: string | undefined): [string, string, string] =>
+      source === music
+        ? ["si", "524800 samples, 32.8", "0.225644"]
+        : source === hindi
+          ? ["hi", "80000 samples, 5.0", "0.450000"]
+          : ["en", "160000 samples, 10.0", "0.996725"];
     const r = rig({
-      file: (_launch, _place, source) => ({ language: source === music ? "si" : "en" }),
+      file: (_launch, _place, source) => ({ language: said(source)[0] }),
       stderr: (_launch, args) =>
         [
           ...flagValues(args, "-f").flatMap((wav) => {
-            const isMusic = r.sourceOf(wav) === music;
+            const [code, length, p] = said(r.sourceOf(wav));
             return [
-              `main: processing '${wav}' (${isMusic ? "524800 samples, 32.8" : "160000 samples, 10.0"} sec), 8 threads, 1 processors, 1 beams + best of 1, lang = auto, task = transcribe, timestamps = 1 ...`,
-              `whisper_full_with_state: auto-detected language: ${isMusic ? "si (p = 0.225644)" : "en (p = 0.996725)"}`,
+              `main: processing '${wav}' (${length} sec), 8 threads, 1 processors, 1 beams + best of 1, lang = auto, task = transcribe, timestamps = 1 ...`,
+              `whisper_full_with_state: auto-detected language: ${code} (p = ${p})`,
             ];
           }),
           "whisper_print_timings:     fallbacks =  10 p /   0 h",
@@ -416,11 +422,14 @@ describe("a clip the run made nothing of", () => {
     });
     const out = await ensureTranscripts(r.ctx, clips, undefined, undefined);
     expect(out.every((o) => o.ok)).toBe(true);
-    expect(r.launches.map(beamOf)).toEqual([GREEDY_BEAM]);
-    expect(flagValues(r.launches[0], "-f")).toHaveLength(3);
-    expect(await r.wordsOf(music, {})).toBe("");
-    for (const c of clips.filter((c) => c !== music))
-      expect(await r.wordsOf(c, {})).toBe(`clip${clipNo(c)}`);
+    // the batch, then the two whose language needs the default beam, each alone at it, as for any language
+    expect(r.launches.map(beamOf)).toEqual([GREEDY_BEAM, DEFAULT_BEAM, DEFAULT_BEAM]);
+    expect(r.launches.map((a) => flagValues(a, "-f").length)).toEqual([3, 1, 1]);
+    expect(new Set(r.launches.slice(1).map((a) => r.sourceOf(flagValues(a, "-f")[0])))).toEqual(
+      new Set([hindi, music]),
+    );
+    for (const c of clips) expect(await r.wordsOf(c, {})).toBe(`clip${clipNo(c)}`);
+    // only the language the engine was sure of is this PC's now
     expect(lastSpeechLanguage()).toBe("en");
   });
 });

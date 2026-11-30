@@ -13,7 +13,6 @@ import {
   GPU_MAKERS,
   backendFamily,
   gpuMakerOf,
-  whisperFallbacks,
   whisperLanguageCalls,
   whisperRunFacts,
   type GpuMaker,
@@ -673,8 +672,8 @@ describe("the maker of the graphics chip a run used", () => {
 
 // art-daddy/backlog#278. music.stderr.txt is the shipped engine (Vulkan, greedy, -l auto) reading 32.8 s of
 // synthetic music with no voice, captured on the lab PC, with only the paths replaced: it heard Sinhala it was not sure
-// of and decoded every stretch again. The other captures are speech it was sure was English.
-describe("what the engine said about the language it detected, and how often it decoded again", () => {
+// of. The other captures are speech it was sure was English.
+describe("what the engine said about the language it detected, for each file", () => {
   const MUSIC_WAV = String.raw`C:\Users\me\AppData\Local\com.artdaddy.app\work\launch-1\transcribe\5e6d7c8b9a0f.wav`;
   const SPEECH_WAV = String.raw`C:\Users\me\AppData\Local\com.artdaddy.app\work\launch-1\transcribe\0f1e2d3c4b5a.wav`;
 
@@ -682,30 +681,26 @@ describe("what the engine said about the language it detected, and how often it 
     ["CRLF", (s: string) => s],
     ["LF", lf],
   ] as const) {
-    it(`reads the music capture: a language it was not sure of, and ten decodes again (${name})`, () => {
+    it(`reads the music capture: a language it was not sure of (${name})`, () => {
       const stderr = read(fixture("music"));
       expect(whisperLanguageCalls(stderr)).toEqual([
         { file: MUSIC_WAV, language: "si", p: 0.225644 },
       ]);
-      expect(whisperFallbacks(stderr)).toBe(10);
       expect(whisperRunFacts(stderr).audioSeconds).toBeCloseTo(32.8, 5);
     });
 
-    it(`reads the speech captures: English it was sure of, read cleanly (${name})`, () => {
+    it(`reads the speech captures: English it was sure of (${name})`, () => {
       for (const capture of ["vulkan", "cpu"]) {
         const stderr = read(fixture(capture));
         expect(whisperLanguageCalls(stderr), capture).toEqual([
           { file: SPEECH_WAV, language: "en", p: 0.999122 },
         ]);
-        expect(whisperFallbacks(stderr), capture).toBe(0);
       }
     });
   }
 
-  it("finds no detection in a run that was told its language, and no count where the run printed none", () => {
+  it("finds no detection in a run that was told its language", () => {
     expect(whisperLanguageCalls(fixture("batch3"))).toEqual([]);
-    expect(whisperFallbacks(fixture("no-prints"))).toBeNull();
-    expect(whisperFallbacks("")).toBeNull();
   });
 
   it("gives each file of a run over several its own detection, and a detection no file was read for to none", () => {
@@ -732,7 +727,6 @@ describe("what the engine said about the language it detected, and how often it 
       { file: SPEECH_WAV, language: "en", p: 0.999122 },
       { file: MUSIC_WAV, language: "si", p: 0.225644 },
     ]);
-    expect(whisperFallbacks(stderr)).toBe(10);
   });
 
   it("does not take a file name that spells a detection for one", () => {

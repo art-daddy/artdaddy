@@ -2,12 +2,12 @@
 // (art-daddy/backlog#278). The unit tests script the engine; this is the engine itself.
 //
 // Synthetic music with no voice, then a spoken clip, are transcribed as the background indexer does (`-l auto`) on a PC
-// whose last language was English. The engine hears the music as a language it is not sure of after decoding every
-// stretch again. That transcript used to be refused for its language and the file run again at beam 5 (63 s for 32.8 s
-// of music on the lab PC's graphics chip), and the language then stood as this PC's, so the spoken clip after it started
-// at beam 5 too. What is checked is what the engine was asked to do and what was kept: one launch for the music, nothing
-// said kept for it, English still this PC's language, and the spoken clip run greedily with its words. Then the same
-// spoken clip on a PC whose last language the gate did not clear for greedy: one run, at beam 5.
+// whose last language was English. The engine hears the music as a language it is not sure of. That language used to
+// stand as this PC's, so the spoken clip after the music started at beam 5 too. What is checked is what the engine was
+// asked to do: the music is checked and run again as any file is (refused at greedy for a language the gate did not
+// clear, then the default beam: what that costs is printed), English is still this PC's language after it, and the
+// spoken clip runs greedily with its words. Then the same spoken clip on a PC whose last language the gate did not
+// clear for greedy: one run, at beam 5.
 //
 // Each launch's time is printed; the lab's timing budgets are read from that output, not asserted here.
 // Inputs: generated (ffmpeg's aevalsrc for the music, the system's own voice for the speech: SAPI on Windows, `say` on
@@ -31,7 +31,8 @@ import {
 } from "./speechDecoding";
 import { joinPath } from "./store";
 import { runWhisper, whisperModelPath } from "./transcribe";
-import { whisperFallbacks, whisperLanguageCalls, whisperRunFacts } from "./whisperFacts";
+import { whisperLanguageCalls, whisperRunFacts } from "./whisperFacts";
+import { whisperCode } from "./whisperLanguages";
 import { mkCtx, nodeRunner } from "./__e2e";
 
 const proj = joinPath(os.tmpdir(), `artdaddy-speech-music-${Date.now()}`);
@@ -116,7 +117,7 @@ function describeLaunch(what: string, l: Launch): string {
   const facts = whisperRunFacts(l.stderr);
   return (
     `[speech music] ${what}: beam ${beamOf(l.args)}, -l ${l.args[l.args.indexOf("-l") + 1]}, ` +
-    `heard ${call ? `${call.language} p=${call.p}` : "(named)"}, fallbacks ${whisperFallbacks(l.stderr)}, ` +
+    `heard ${call ? `${call.language} p=${call.p}` : "(named)"}, fallbacks ${/fallbacks =\s+(\d+ p \/\s+\d+ h)/.exec(l.stderr)?.[1] ?? "?"}, ` +
     `audio ${facts.audioSeconds?.toFixed(1)} s, engine total ${facts.wallSeconds} s, wall ${l.wallS.toFixed(2)} s, ` +
     `backend ${facts.backend}`
   );
@@ -157,7 +158,7 @@ afterAll(async () => {
 
 describe("music through the app's transcription, on the shipped engine", () => {
   it.skipIf(!whisper || !existsSync(model))(
-    "runs the music once and keeps nothing said; the next spoken clip runs as it would have",
+    "checks the music as any file and does not keep its language; the next spoken clip runs as it would have",
     async (t) => {
       const music = await input("ARTDADDY_E2E_MUSIC", "music.m4a", makeMusic);
       const speech = await input("ARTDADDY_E2E_SPEECH", "speech.wav", (out) => speak(SCRIPT, out));
@@ -191,19 +192,23 @@ describe("music through the app's transcription, on the shipped engine", () => {
       expect(copied.status, "the copy of the spoken clip").toBe(0);
       rememberSpeechLanguage("ko");
       const wide = await runWhisper(ctx, again);
-      for (const [i, l] of launches.entries())
-        console.log(
-          describeLaunch(i < musicLaunches ? `music #${i + 1}` : `speech launch ${i + 1}`, l),
-        ); // eslint-disable-line no-console
+      const report = launches.map((l, i) =>
+        describeLaunch(i < musicLaunches ? `music #${i + 1}` : `speech launch ${i + 1}`, l),
+      );
+      // eslint-disable-next-line no-console
+      console.log(report.join("\n"));
 
-      // The input is still what the case needs: music the engine was not sure of, and decoded again.
+      // The input is still what the case needs: music the engine was not sure of.
       const call = whisperLanguageCalls(launches[0].stderr)[0];
       expect(call?.p, "the engine was sure of a language in the music").toBeLessThan(0.5);
-      expect(whisperFallbacks(launches[0].stderr)).toBeGreaterThan(0);
-      // The music: one launch, at the width the prediction gave it, and nothing said kept.
-      expect(launches.slice(0, musicLaunches).map((l) => beamOf(l.args))).toEqual([GREEDY_BEAM]);
-      expect(heard.words.map((w) => w.word)).toEqual([]);
-      expect(heard.language).toBeNull();
+      // The music: checked as any file is. Its language needs the default beam, so the greedy run is refused and the
+      // file run again at it; what is kept is that run's.
+      expect(launches.slice(0, musicLaunches).map((l) => beamOf(l.args))).toEqual([
+        GREEDY_BEAM,
+        DEFAULT_BEAM,
+      ]);
+      expect(heard.language).toBe(whisperCode(call?.language));
+      // ...and its language is not this PC's: English still is.
       expect(afterMusic).toBe("en");
       // The next file: planned from English, as before the music.
       expect(nextLaunches.map((l) => beamOf(l.args))).toEqual([GREEDY_BEAM]);

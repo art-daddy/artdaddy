@@ -27,7 +27,6 @@ import {
   decodeArgs,
   DEFAULT_BEAM,
   lastSpeechLanguage,
-  noClearSpeech,
   rememberSpeechLanguage,
   sureOfLanguage,
   WeakDecodeError,
@@ -85,12 +84,7 @@ import { joinPath } from "./store";
 import { prioritizeTranscript, transcriptQueueStatus, type QueueStatus } from "./transcriptQueue";
 import { runIsGoing } from "./speechJobMatch";
 import { whisperCode } from "./whisperLanguages";
-import {
-  whisperFallbacks,
-  whisperLanguageCalls,
-  whisperRunFacts,
-  type LanguageCall,
-} from "./whisperFacts";
+import { whisperLanguageCalls, whisperRunFacts, type LanguageCall } from "./whisperFacts";
 import { adoptTurn, lookWhisper } from "./workGate";
 import { reportAppError, reportTranscription } from "../api/appEvents";
 import { beginSessionActivity } from "../observability/crashWatch";
@@ -222,12 +216,7 @@ interface WhisperSeg {
   tokens?: WhisperToken[];
 }
 interface WhisperCppJson {
-  /** `unclear`: written by the app in place of `language` for a file that held no clear speech (finishWhisper): what the
-   *  engine said it might be, how sure it was, and how often the run decoded again. Such a file keeps no words. */
-  result?: {
-    language?: string;
-    unclear?: { language: string; p: number; fallbacks: number | null };
-  };
+  result?: { language?: string };
   transcription?: WhisperSeg[];
 }
 
@@ -2295,30 +2284,18 @@ async function finishWhisper(
     // with a file or a setting its language does not allow (speechModel.ts, speechDecoding.ts) is refused
     // here, whoever finishes it, the page that ran it or a page that adopted it. It is never kept.
     const detected = detectedLanguage(data, meta.requested);
-    // How sure the engine said it was of that language, when it detected it for this file.
-    const call =
-      meta.requested === "auto" ? languageCallOf(run.stderr, meta, detected, batch) : null;
     // What this machine hears next is predicted from what it was last told it heard, so the
     // language is remembered even when this transcript is refused: it is still what was heard. Not a language the
-    // engine was unsure of: music read as speech would make the next file start in a language nobody spoke.
-    if (meta.requested === "auto" && detected && sureOfLanguage(call))
-      rememberSpeechLanguage(detected);
-    const fallbacks = whisperFallbacks(run.stderr);
+    // engine said it was unsure of (speechDecoding.ts, sureOfLanguage): music read as speech would make the next file
+    // start in a language nobody spoke. That is all its certainty decides: what is kept, and the refusal below, are as
+    // for any run.
     if (
-      call &&
-      noClearSpeech(call, {
-        fallbacks,
-        audioSeconds: whisperRunFacts(run.stderr, { batch }).audioSeconds,
-      })
+      meta.requested === "auto" &&
+      detected &&
+      sureOfLanguage(languageCallOf(run.stderr, meta, detected, batch))
     )
-      // No clear speech (speechDecoding.ts): kept as a file with nothing said in it, and never run again at a wider
-      // beam for a language the engine was not sure of. Its words were the engine guessing, so none are kept.
-      data = {
-        ...data,
-        result: { unclear: { language: call.language, p: call.p, fallbacks } },
-        transcription: [],
-      };
-    else if (
+      rememberSpeechLanguage(detected);
+    if (
       meta.beam !== undefined &&
       !acceptableRun({ variant: meta.variant ?? MODEL_VARIANT, beam: meta.beam }, detected)
     )
