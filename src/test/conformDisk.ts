@@ -134,10 +134,16 @@ export function ffmpegLike(
     before?: (n: number) => Promise<void>;
     fails?: (n: number) => boolean;
     silent?: boolean;
+    /** Write the sound slowly, as ffmpeg on a weak PC or a slow disk does: `frames` frames in
+     *  `pieces` pieces, `everyMs` apart; with `stopsAfter`, it stops writing after that many pieces
+     *  and never ends. */
+    pace?: { pieces: number; everyMs: number; frames: number; stopsAfter?: number };
   } = {},
 ): CommandRunner & {
   outputs: string[];
   probes: number;
+  /** The abort signal each run was given, by run. */
+  signals: Array<AbortSignal | undefined>;
   reached(n: number, phase: Phase): Promise<void>;
 } {
   const outputs: string[] = [];
@@ -158,8 +164,9 @@ export function ffmpegLike(
   const runner = {
     outputs,
     probes: 0,
+    signals: [] as Array<AbortSignal | undefined>,
     reached: (n: number, phase: Phase) => mark(n, phase).promise,
-    async run(program: string, args: string[]): Promise<CommandResult> {
+    async run(program: string, args: string[], signal?: AbortSignal): Promise<CommandResult> {
       if (program === "ffprobe" && args.includes("-select_streams")) {
         runner.probes += 1;
         return { code: 0, stdout: opts.silent ? "" : "1\n", stderr: "" };
@@ -167,10 +174,27 @@ export function ffmpegLike(
       if (program !== "ffmpeg") return { code: 1, stdout: "", stderr: `${program}: not here` };
       const out = args[args.length - 1];
       outputs.push(out);
+      runner.signals.push(signal);
       const n = outputs.length;
       await opts.before?.(n);
       if (opts.silent)
         return { code: -22, stdout: "", stderr: "Output file does not contain any stream" };
+      if (opts.pace) {
+        const { pieces, everyMs, frames, stopsAfter } = opts.pace;
+        const whole = wavFile(frames);
+        const per = Math.ceil(frames / pieces) * 4;
+        disk.truncate(out);
+        disk.writeAt(out, 0, wavFile(0, false));
+        for (let k = 0; k < pieces; k++) {
+          await new Promise((r) => setTimeout(r, everyMs));
+          if (stopsAfter !== undefined && k >= stopsAfter) await new Promise(() => undefined);
+          const at = DATA_OFFSET + k * per;
+          disk.writeAt(out, at, whole.slice(at, Math.min(whole.length, at + per)));
+        }
+        disk.writeAt(out, 4, whole.slice(4, 8));
+        disk.writeAt(out, DATA_OFFSET - 4, whole.slice(DATA_OFFSET - 4, DATA_OFFSET));
+        return { code: 0, stdout: "", stderr: "" };
+      }
       const whole = wavFile(Math.round(Number(args[args.indexOf("-t") + 1]) * RATE));
       const half = DATA_OFFSET + Math.floor((whole.length - DATA_OFFSET) / 8) * 4;
       disk.truncate(out);

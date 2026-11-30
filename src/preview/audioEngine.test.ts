@@ -1051,8 +1051,9 @@ describe("preview audio — a window whose sound failed to load is tried again (
   });
   const settle = () => new Promise((r) => setTimeout(r, 100));
 
-  /** An engine over a project whose clip plays source seconds 1 to 3 of a file of its own. */
-  function rig(opts?: Parameters<typeof ffmpegLike>[1]) {
+  /** An engine over a project whose clip plays source seconds 1 to 3 of a file of its own (`clip`
+   *  changes that). */
+  function rig(opts?: Parameters<typeof ffmpegLike>[1], clip: Record<string, unknown> = {}) {
     const disk = new MemDisk();
     const source = `C:/footage/retry-${++n}.mp4`;
     disk.put(source, new Uint8Array(64));
@@ -1070,6 +1071,7 @@ describe("preview audio — a window whose sound failed to load is tried again (
       timeline_out: 60,
       source_in: 30,
       source_out: 90,
+      ...clip,
     });
     return { disk, ffmpeg, audio, tl };
   }
@@ -1097,7 +1099,7 @@ describe("preview audio — a window whose sound failed to load is tried again (
     audio.dispose();
   });
 
-  it("a run that hangs is given up at its deadline, and the next load plays the window", async () => {
+  it("a run that never writes is given up, and the next load plays the window", async () => {
     const { ffmpeg, audio, tl } = rig({
       before: (k) => (k === 1 ? new Promise<void>(() => undefined) : Promise.resolve()),
     });
@@ -1110,6 +1112,24 @@ describe("preview audio — a window whose sound failed to load is tried again (
     audio.load(tl);
     await playsWholeWindow(audio);
     expect(ffmpeg.outputs).toHaveLength(2);
+    audio.dispose();
+  });
+
+  // The second review: a run still writing must never count as a failure, or a long window on a slow
+  // PC spends its three tries and stays silent.
+  it("a 10-minute window whose run is slow but keeps writing is not a failure: one run, and it plays", async () => {
+    const { ffmpeg, audio, tl } = rig(
+      { pace: { pieces: 60, everyMs: 10_000, frames: 96_000 } },
+      { timeline_out: 600 * 30, source_out: 30 + 600 * 30 },
+    );
+    vi.useFakeTimers();
+    audio.load(tl);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(700_000); // the run takes 600 s, past the old 360 s cap
+    vi.useRealTimers();
+    await playsWholeWindow(audio);
+    expect(ffmpeg.outputs).toHaveLength(1);
+    expect(ffmpeg.signals[0]?.aborted).toBe(false);
     audio.dispose();
   });
 

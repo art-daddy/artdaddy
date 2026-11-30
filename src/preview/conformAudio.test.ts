@@ -222,7 +222,7 @@ describe("the preview's sound file: a run that hangs or outlives its project (ar
     expect(disk.bytes(wav)).toEqual(WHOLE);
   });
 
-  it("a run that hangs is given up at its deadline: every caller is told, and the next ask runs afresh", async () => {
+  it("a run that writes nothing is given up after a minute: every caller is told, and the next ask runs afresh", async () => {
     vi.useFakeTimers();
     const disk = new MemDisk();
     disk.put(SOURCE, new Uint8Array(64));
@@ -240,6 +240,57 @@ describe("the preview's sound file: a run that hangs or outlives its project (ar
     expect(told).toEqual([]); // a minute is the least a run is given
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect(told).toEqual(["failed", "failed"]);
+    vi.useRealTimers();
+    const healthy = ffmpegLike(disk);
+    const wav = await conformWindow({ store, runner: healthy }, SOURCE, 1, 1.5);
+    expect(disk.bytes(wav!)).toEqual(WHOLE);
+    expect(healthy.outputs).toHaveLength(1);
+  });
+
+  // The second review: a fixed cap of a minute plus half the window cut off healthy long runs (a
+  // 10-minute window extracted at about real time needs 600 s; its cap was 360 s). A run is now taken
+  // for stuck only when its file stops growing.
+  it("a slow run that keeps writing is never cut off: a 10-minute window at about real time, past the old 360 s cap, puts its file in place", async () => {
+    vi.useFakeTimers();
+    const disk = new MemDisk();
+    disk.put(SOURCE, new Uint8Array(64));
+    const store = new ProjectStoreAccess(`C:/projects/p${++projects}`, disk);
+    const slow = ffmpegLike(disk, { pace: { pieces: 60, everyMs: 10_000, frames: 4_800 } });
+    const told: string[] = [];
+    conformWindow({ store, runner: slow }, SOURCE, 1, 601).then(
+      (wav) => told.push(`made ${wav}`),
+      (e: unknown) => told.push(`failed: ${String(e)}`),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(400_000);
+    expect(told).toEqual([]); // still writing, past the old cap: not given up
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(told).toEqual([expect.stringMatching(/^made .*\/preview\/audio_[0-9a-f]+\.wav$/)]);
+    expect(disk.bytes(told[0].slice("made ".length))).toEqual(wavFile(4_800));
+    expect(slow.signals[0]?.aborted).toBe(false);
+  });
+
+  it("a run that stops writing is stopped a minute later, long before any cap: every caller is told, and the next ask runs afresh", async () => {
+    vi.useFakeTimers();
+    const disk = new MemDisk();
+    disk.put(SOURCE, new Uint8Array(64));
+    const store = new ProjectStoreAccess(`C:/projects/p${++projects}`, disk);
+    // A 10-minute window whose run writes for 30 s, then writes no more.
+    const stuck = ffmpegLike(disk, {
+      pace: { pieces: 60, everyMs: 10_000, frames: 4_800, stopsAfter: 3 },
+    });
+    const told: string[] = [];
+    for (let i = 0; i < 2; i++)
+      conformWindow({ store, runner: stuck }, SOURCE, 1, 601).then(
+        () => told.push("resolved"),
+        (e: unknown) => told.push(e instanceof ConformError ? "failed" : String(e)),
+      );
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(80_000);
+    expect(told).toEqual([]); // quiet for under a minute so far
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(told).toEqual(["failed", "failed"]);
+    expect(stuck.signals[0]?.aborted).toBe(true);
     vi.useRealTimers();
     const healthy = ffmpegLike(disk);
     const wav = await conformWindow({ store, runner: healthy }, SOURCE, 1, 1.5);

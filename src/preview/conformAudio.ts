@@ -31,10 +31,18 @@ import { type Extract, HEAD_BYTES, openExtract, wavFinished } from "./wavChunks"
 /** Bump when the extraction arguments change, so stale cached WAVs are not reused. */
 const CONFORM_REV = 1;
 
-/** How long a run may take before it is taken for hung: its callers hear it failed, it is
- *  stopped, and the next caller starts afresh. ffmpeg extracts sound far faster than it plays,
- *  so a minute plus half the window's length is generous. */
-export const conformDeadlineMs = (seconds: number): number => 60_000 + seconds * 500;
+/** A run is taken for stuck only when the file it writes has not grown for this long: its callers
+ *  hear it failed, it is stopped, and the next caller starts afresh. ffmpeg writes this recipe's
+ *  output in 32 KiB pieces, at 192,000 bytes a second of sound (48 kHz, two channels, 16 bits), so a
+ *  run that makes sound even only as fast as it plays grows its file about every 0.17 s. The longest
+ *  quiet stretch of a healthy run is its start (opening, probing and seeking the source, before the
+ *  first piece), which a minute covers on a slow disk. */
+const STALL_MS = 60_000;
+/** How often a run's file is measured. */
+const PROGRESS_POLL_MS = 1_000;
+/** A far backstop on a run's whole length however it progresses, never the measure of a healthy one:
+ *  two minutes plus four times the window's length, so a run at a quarter of real time still ends. */
+export const conformDeadlineMs = (seconds: number): number => 120_000 + seconds * 4_000;
 /** How often a run looks whether the project it was started for is still open. */
 const SESSION_POLL_MS = 250;
 
@@ -99,7 +107,9 @@ export async function conformWindow(
   const id = `${deps.store.projectDir}\u0000${currentProjectSession(deps.store.projectDir)}\u0000${wav}`;
   let job = making.get(id);
   if (!job) {
-    const run = guarded(deps.store, dur, (signal) => extract(deps, abs, from, dur, wav, signal));
+    const run = guarded(deps.store, abs, dur, (signal, writing) =>
+      extract(deps, abs, from, dur, wav, signal, writing),
+    );
     void run
       .catch(() => undefined)
       .finally(() => {
@@ -114,17 +124,21 @@ export async function conformWindow(
 /** False once the project the store was opened for has been closed (or closed and opened again). */
 const live = (store: ProjectStoreAccess): boolean => store.sessionLive?.() !== false;
 
-/** `work` under a deadline and its project's lifecycle. Whichever comes first settles every caller:
- *  its end, its deadline, or its project closing. The last two also stop it: its signal aborts, so
- *  ffmpeg is killed, and a run that finishes anyway renames nothing into place (transcode). */
+/** `work` watched until it ends. Whichever comes first settles every caller: its end; the file it
+ *  writes (`writing` names it) not growing for STALL_MS; its project closing; or the far backstop
+ *  of conformDeadlineMs. All but the first also stop it: its signal aborts, so ffmpeg is killed, and
+ *  a run that finishes anyway renames nothing into place (transcode). Where the platform cannot
+ *  measure a file (no size for the source either), only the backstop judges how long it runs. */
 function guarded<T>(
   store: ProjectStoreAccess,
+  source: string,
   seconds: number,
-  work: (signal: AbortSignal) => Promise<T>,
+  work: (signal: AbortSignal, writing: (path: string) => void) => Promise<T>,
 ): Promise<T> {
   const stop = new AbortController();
   return new Promise<T>((resolve, reject) => {
     const quit = (why: string): void => {
+      if (stop.signal.aborted) return;
       const e = new ConformError(why);
       stop.abort(e);
       done();
@@ -135,11 +149,33 @@ function guarded<T>(
     const watch = setInterval(() => {
       if (!live(store)) quit("the project was closed");
     }, SESSION_POLL_MS);
+    let output: string | null = null;
+    let size = -1;
+    let quietSince = Date.now();
+    let measurable: boolean | null = null;
+    let measuring = false;
+    const measure = async (): Promise<void> => {
+      measurable ??= typeof (await store.byteSize?.(source).catch(() => null)) === "number";
+      if (!measurable) return;
+      const now = output === null ? null : await store.byteSize(output).catch(() => null);
+      if (now !== null && now > size) {
+        size = now;
+        quietSince = Date.now();
+      } else if (Date.now() - quietSince >= STALL_MS) {
+        quit(`its file did not grow for ${STALL_MS / 1000} s`);
+      }
+    };
+    const progress = setInterval(() => {
+      if (measuring || stop.signal.aborted) return;
+      measuring = true;
+      void measure().finally(() => (measuring = false));
+    }, PROGRESS_POLL_MS);
     const done = (): void => {
       clearTimeout(deadline);
       clearInterval(watch);
+      clearInterval(progress);
     };
-    work(stop.signal).then(
+    work(stop.signal, (path) => (output = path)).then(
       (v) => {
         done();
         resolve(v);
@@ -159,15 +195,23 @@ async function extract(
   dur: number,
   wav: string,
   signal: AbortSignal,
+  writing: (path: string) => void,
 ): Promise<string | null> {
   if (await whole(deps.store, wav)) return wav;
   // Written to a temporary file of its own and renamed onto `wav` only on a clean exit that was
   // not stopped (transcode), so the file a reader is handed is never one ffmpeg is still writing,
   // and a run that fails, dies or was given up on leaves nothing a later call would take for a
-  // finished extract.
+  // finished extract. The temporary file is the run's last argument: its growth is the run's
+  // progress.
+  const runner: CommandRunner = {
+    run: (program, args, ...rest) => {
+      writing(args[args.length - 1]);
+      return deps.runner.run(program, args, ...rest);
+    },
+  };
   const made = await transcode(
     deps.store,
-    deps.runner,
+    runner,
     wav,
     [
       // -ss BEFORE -i seeks by index instead of decoding up to the point, so the cost is the
