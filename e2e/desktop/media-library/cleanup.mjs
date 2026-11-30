@@ -619,10 +619,10 @@ async function sweepReports(d, since, ms = 20_000) {
   return got;
 }
 
-function judgeReports(label, list, id) {
+function judgeReports(label, list, id, scopes = ["project.gc.sweep", "project.gc.cache"]) {
   check(
-    `${label}: the cleanup said why it kept everything (a report from each sweep)`,
-    ["project.gc.sweep", "project.gc.cache"].every((s) => list.some((r) => r.extra?.scope === s)),
+    `${label}: the cleanup said why it kept everything (${scopes.length === 2 ? "a report from each sweep" : `a ${scopes.join(", ")} report`})`,
+    scopes.every((s) => list.some((r) => r.extra?.scope === s)),
     list.map((r) => `${r.extra?.scope}: ${r.name}: ${r.message}`).join(" | ") || "no report",
   );
   for (const r of list) {
@@ -668,15 +668,19 @@ function mcpFor(app) {
   };
   return {
     client,
-    /** `library_op` on the open project, only when the app says the open project is `id` (one of this run's). */
-    async library(id, args) {
-      if (!id.startsWith(ID_PREFIX)) throw new Error(`refusing library_op on ${id}`);
+    /** `tool` on the open project, only when the app says the open project is `id` (one of this run's). */
+    async onProject(id, tool, args) {
+      if (!id.startsWith(ID_PREFIX)) throw new Error(`refusing ${tool} on ${id}`);
       const cur = await callTool("manage_project", { action: "current" });
       if (cur.payload?.active_id !== id)
         throw new Error(`the open project is ${cur.payload?.active_id}, not ${id}: nothing sent`);
-      const out = await callTool("library_op", args);
-      report.mcp = [...(report.mcp ?? []), { id, args, reply: out.payload }];
+      const out = await callTool(tool, args);
+      report.mcp = [...(report.mcp ?? []), { id, tool, args, reply: out.payload }];
       return out;
+    },
+    /** `library_op` on the open project `id`. */
+    library(id, args) {
+      return this.onProject(id, "library_op", args);
     },
   };
 }
@@ -785,6 +789,23 @@ async function catalogGroup(app, created, mcp) {
       note(
         `damaged, open 1: the library panel shows ${tiles?.length ?? 0} item(s): ${(tiles ?? []).join(", ")}`,
       );
+      // What the person sees: the whole notice inside the window, none of its words cut off.
+      const fit = await d.eval(`(() => {
+        const s = [...document.querySelectorAll('[role=status]')].find((e) => e.innerText.includes(${JSON.stringify(NOTICE_RE)}));
+        if (!s) return null; const r = s.getBoundingClientRect();
+        return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, w: innerWidth, h: innerHeight,
+          clipped: s.scrollWidth > s.clientWidth + 1 || s.scrollHeight > s.clientHeight + 1 }; })()`);
+      check(
+        "damaged, open 1: the whole notice is inside the window and none of it is cut off",
+        !!fit &&
+          fit.left >= 0 &&
+          fit.top >= 0 &&
+          fit.right <= fit.w &&
+          fit.bottom <= fit.h &&
+          !fit.clipped,
+        JSON.stringify(fit),
+      );
+      await d.screenshot(path.join(runDir, "notice.png")).catch(() => {});
       if (text) {
         await d.clickText("Dismiss", { sel: "[role=status] button" });
         await sleep(400);
@@ -865,11 +886,22 @@ async function catalogGroup(app, created, mcp) {
   report.timing = { opens, closes };
 
   // Another way to close it: switching to another project from Open Project.
-  console.log("\n▶ catalog: switching away from the damaged project");
+  console.log("\n▶ catalog: switching away from the damaged project, and a copy of it");
   {
     const since = new Date().toISOString();
     await openFromPicker(d, D.name, D.id);
     await waitNotice(d);
+    // An outside agent backs the project up (duplicate_project over MCP): the copy carries the damaged file aside too.
+    const dup = await mcp
+      .onProject(D.id, "duplicate_project", { name: `${PREFIX} damaged copy` })
+      .catch((e) => ({ payload: { error: String(e.message ?? e) } }));
+    const copyId = dup.payload?.id;
+    if (typeof copyId === "string" && copyId.startsWith(ID_PREFIX)) created.push(copyId);
+    check(
+      "damaged, copied: duplicate_project makes a copy",
+      typeof copyId === "string" && existsSync(projectDir(copyId)),
+      JSON.stringify(dup.payload),
+    );
     await openMenu(d, "File", "Open Project…");
     await d.waitFor(`document.body.innerText.includes(${JSON.stringify(H.name)})`, 20_000);
     await d.clickText(H.name, { sel: "button" });
@@ -888,6 +920,37 @@ async function catalogGroup(app, created, mcp) {
       gone.join(", "),
     );
     await closeProject(d);
+
+    if (typeof copyId === "string" && existsSync(projectDir(copyId))) {
+      const copyBefore = snapshot("copy: before", copyId);
+      const copySince = new Date().toISOString();
+      await openFromPicker(d, `${PREFIX} damaged copy`, copyId);
+      const said = await waitNotice(d);
+      check(
+        "damaged, copied: opening the copy says its library file was damaged",
+        /kept as internals\/library\.json\.corrupt-\d+/.test(said ?? ""),
+        said ?? "no notice",
+      );
+      await closeProject(d);
+      // A copy carries no cache (Duplicate skips it): the cache sweep reports only when the copy made one since.
+      const hasCache = existsSync(path.join(projectDir(copyId), "internals", "cache"));
+      const copyGot = await sweepReports(d, copySince, hasCache ? 20_000 : 6_000);
+      if (report.sentryWrapped)
+        judgeReports(
+          "damaged, copied",
+          copyGot,
+          copyId,
+          hasCache ? undefined : ["project.gc.sweep"],
+        );
+      else await sleep(5000);
+      const copyGone = removedSince(copyBefore, snapshot("copy: after close", copyId));
+      check(
+        "damaged, copied: the copy's close deletes no media",
+        copyGone.length === 0 && [D.A.path, D.B.path, oRel].every((rel) => copyBefore.has(rel)),
+        copyGone.join(", ") ||
+          [...copyBefore.keys()].filter((k) => k.startsWith("library/")).join(", "),
+      );
+    }
   }
 
   // The person puts the catalog back from a copy of their own and deletes the damaged one by hand.
