@@ -26,11 +26,16 @@ const SYSTEM_INTEGRITY_FIRST = 0xc0e90000 - 2 ** 32;
 const SYSTEM_INTEGRITY_LAST = 0xc0e9ffff - 2 ** 32;
 
 /** The app's own words when it could not create the process at all: the job supervisor's (jobs.rs) and the page's
- *  when it could not hand the job over (runAsJob), "could not start <program>: <the system's reason>". */
-const REFUSED_START = /(?:^|\n)could not start /i;
-/** The loader's words on Linux, where a library the program needs is missing. */
-const LOADER_WORDS = /error while loading shared libraries|cannot open shared object file/i;
-/** What a shell says when it could not run a program: 126, not executable; 127, not found. */
+ *  when it could not hand the job over (runAsJob), "could not start <program>: <the system's reason>". They are all
+ *  such a launch says, so they are read only at the very start of its stderr, never inside a line the engine wrote. */
+const REFUSED_START = /^could not start [^\s:]+: /;
+/** The dynamic loader's own refusal on Linux, as glibc prints it before any of the program's code runs:
+ *  "<program>: error while loading shared libraries: <library>: <reason>". Read only as the loader writes it: the
+ *  first ": " of the stderr opens it. Every line the engine writes opens with its own name and ": " before any path it
+ *  echoes, so a path holding these words is never taken for the loader's (art-daddy/backlog#274, review). */
+const LOADER_REFUSAL = /^(?:(?!: )[^\n])*: error while loading shared libraries: /;
+/** What a shell or the loader exits with when it could not run a program: 126, not executable; 127, not found or a
+ *  library it needs is missing. */
 const SHELL_COULD_NOT_RUN: ReadonlySet<number> = new Set([126, 127]);
 
 const isWindowsError = (code: number | null): code is number =>
@@ -38,8 +43,8 @@ const isWindowsError = (code: number | null): code is number =>
 
 /** Statuses only Windows' loader ends a process with, before a line of its code runs: a DLL it needs is missing
  *  (0xC0000135), lacks an entry point (0xC0000139) or is built for another machine (0xC000007B). One PC without the
- *  runtime whisper-cli imports made 56 of these in a session, identical and empty. Examples of the rule below, which
- *  takes them whatever was printed; turning the GPU off never helps with them (speechBackend.ts). */
+ *  runtime whisper-cli imports made 56 of these in a session, identical and empty. Examples of the rule below (a
+ *  Windows error status with nothing printed); turning the GPU off never helps with them (speechBackend.ts). */
 export const WINDOWS_LOAD_FAILURES: ReadonlySet<number> = new Set([
   -1073741515, // 0xC0000135 STATUS_DLL_NOT_FOUND
   -1073741511, // 0xC0000139 STATUS_ENTRYPOINT_NOT_FOUND
@@ -47,21 +52,18 @@ export const WINDOWS_LOAD_FAILURES: ReadonlySet<number> = new Set([
 ]);
 
 /** The speech engine could not START: none of its own code ran, so no file can be the cause and trying the file
- *  again cannot help.
- *  - the process was never created (the app's own words above): an app control policy refused it, the file is gone;
- *  - the loader or the shell could not run it (exit 126 or 127, the loader's words, the loader's own statuses);
- *  - Windows ended it with an error status before it printed anything at all: it could not load the program or a
- *    file it needs (a DLL that is missing, 0xC0000135; one a policy refused, 0xC0E90002).
- *  The engine prints to stderr before it reads any audio, so a run that printed anything got as far as its own code,
- *  and its failure stays the file's. */
+ *  again cannot help. Only a launch that failed, and only when the engine itself said nothing:
+ *  - the process was never created: the app's own words above (an app control policy refused it, the file is gone);
+ *  - the loader could not run it: its own line above;
+ *  - it ended before it printed anything at all, with a shell's or the loader's exit (126, 127) or a Windows error
+ *    status (a DLL that is missing, 0xC0000135; one a policy refused, 0xC0E90002).
+ *  A launch that ended well, or in which the engine printed anything, got as far as its own code: it never counts, and
+ *  its failure stays the file's. The engine prints to stderr before it reads any audio. */
 export function engineCouldNotStart(run: EngineExit): boolean {
-  if (
-    run.code !== null &&
-    (SHELL_COULD_NOT_RUN.has(run.code) || WINDOWS_LOAD_FAILURES.has(run.code))
-  )
-    return true;
-  if (REFUSED_START.test(run.stderr) || LOADER_WORDS.test(run.stderr)) return true;
-  return isWindowsError(run.code) && (run.stdout ?? "").trim() === "" && run.stderr.trim() === "";
+  if (run.code === 0 || (run.stdout ?? "").trim() !== "") return false;
+  if (REFUSED_START.test(run.stderr) || LOADER_REFUSAL.test(run.stderr)) return true;
+  if (run.stderr.trim() !== "") return false;
+  return (run.code !== null && SHELL_COULD_NOT_RUN.has(run.code)) || isWindowsError(run.code);
 }
 
 /** The system's error number in a refused start ("... (os error 4551)"): read by number, because the words are in
@@ -80,6 +82,8 @@ export function engineBlockedByWindows(run: EngineExit): boolean {
   if (!engineCouldNotStart(run)) return false;
   if (run.code !== null && run.code >= SYSTEM_INTEGRITY_FIRST && run.code <= SYSTEM_INTEGRITY_LAST)
     return true;
+  // Only the app's own words for a start the system refused say why; the loader's line never names a Windows policy.
+  if (!REFUSED_START.test(run.stderr)) return false;
   const os = Number(OS_ERROR.exec(run.stderr)?.[1]);
   return (os >= 4550 && os <= 4599) || os === 1260 || POLICY_WORDS.test(run.stderr);
 }
@@ -111,9 +115,9 @@ export function refusalReport(run: EngineExit): string {
   return `${kind}: ${howEngineEnded(run)}`;
 }
 
-/** Record how a launch of the engine ended: a start it was refused counts, and a start it made clears the count.
- *  Returns the line to report when it was refused in a way not reported since the session began or the person last
- *  asked again, else null. */
+/** Record how a launch of the engine ended: a start it was refused counts, and a start it made (a launch that ended
+ *  well, or one in which the engine printed anything) clears the count. Returns the line to report when it was
+ *  refused in a way not reported since the session began or the person last asked again, else null. */
 export function noteEngineLaunch(run: EngineExit): string | null {
   if (!engineCouldNotStart(run)) {
     refusedInARow = 0;

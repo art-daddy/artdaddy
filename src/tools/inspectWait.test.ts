@@ -644,7 +644,9 @@ describe("an engine that crashes on the GPU", () => {
     await buildTranscript(noGpu.ctx, freshSrc(), look(30));
     expect(onCpu(noGpu.calls), "it never named a GPU").toEqual([false]);
 
-    const cannotStart = rig({ engineExit: -1073741515, engineStderr: GPU_LOG });
+    // A missing DLL: Windows' loader ends the process before it prints anything (with a word printed, the engine had
+    // started, and its failure would be the file's).
+    const cannotStart = rig({ engineExit: -1073741515, engineStderr: "" });
     expect(await buildTranscript(cannotStart.ctx, freshSrc(), look(30))).toMatchObject({
       reason: "engine_unavailable",
     });
