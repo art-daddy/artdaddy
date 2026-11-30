@@ -92,6 +92,7 @@ class FakeSource {
 }
 class FakeCtx {
   currentTime = 0;
+  sampleRate = 48_000;
   destination = {};
   sources: FakeSource[] = [];
   createGain() {
@@ -110,7 +111,7 @@ class FakeCtx {
   }
   decodeAudioData() {
     decoded = true;
-    return Promise.resolve({ duration: 10, sampleRate: 48000 });
+    return Promise.resolve({ duration: 10, sampleRate: 48000, length: 480_000 });
   }
   resume() {
     return Promise.resolve();
