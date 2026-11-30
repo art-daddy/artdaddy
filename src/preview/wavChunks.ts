@@ -8,7 +8,7 @@
 // read by byte range, one chunk at a time: what the preview holds is bounded by the chunk and the
 // cache, never by the clip's length.
 import { overPreviewBudget } from "./mediaBudget";
-import { RangeIgnoredError, readRange } from "./rangeRead";
+import { RangeIgnoredError, readExactRange } from "./rangeRead";
 
 /** Seconds of sound per chunk: 1.92 MB of a conformed WAV, 3.84 MB once decoded to floats. */
 export const CHUNK_SECONDS = 10;
@@ -74,7 +74,7 @@ export class WavReader {
   /** Null when the file holds no samples or is not a 16-bit PCM WAV. Rejects with
    *  RangeIgnoredError where its file server will not serve byte ranges. */
   static async open(url: string): Promise<WavReader | null> {
-    const first = await readRange(url, 0, HEAD_BYTES - 1);
+    const first = await readExactRange(url, 0, HEAD_BYTES - 1);
     const size = Number.isFinite(first.total) ? first.total : first.bytes.length;
     // The header is read through a window of at most HEAD_BYTES, moved only to reach a chunk
     // that lies past it.
@@ -83,7 +83,7 @@ export class WavReader {
     const read: ReadBytes = async (from, to) => {
       const last = Math.min(to, size - 1);
       if (from < windowAt || last >= windowAt + window.length) {
-        window = (await readRange(url, from, Math.min(from + HEAD_BYTES, size) - 1)).bytes;
+        window = (await readExactRange(url, from, Math.min(from + HEAD_BYTES, size) - 1)).bytes;
         windowAt = from;
       }
       return window.subarray(from - windowAt, last + 1 - windowAt);
@@ -114,9 +114,9 @@ export class WavReader {
     const to = Math.min(this.frames, from + this.chunkFrames);
     if (!(to > from)) return new Int16Array(0);
     const at = this.format.dataOffset + from * frameBytes;
-    const { bytes } = await readRange(this.url, at, at + (to - from) * frameBytes - 1);
+    const { bytes } = await readExactRange(this.url, at, at + (to - from) * frameBytes - 1);
     // WAV samples are little-endian, as is every platform the app ships on, so a view needs no
-    // swap; readRange hands back a buffer of its own, starting at offset 0.
+    // swap; readExactRange hands back a buffer of its own, starting at offset 0.
     return new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 1);
   }
 }

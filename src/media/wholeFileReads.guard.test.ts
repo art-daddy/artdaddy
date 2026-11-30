@@ -24,9 +24,10 @@ const SRC = join(__dirname, "..");
 const BOUNDED = new Map<string, string>([
   [
     "preview/rangeRead.ts",
-    "Range requests only: it reads a body only from a 206 whose Content-Range is the span asked " +
-      "for (at most ~1 MB each), and cancels any other answer unread; its callers ask for a bounded " +
-      "span (a GOP's samples in videoSource, one 10 s chunk of sound in wavChunks)",
+    "readRange (video): Range requests, each answered with at most ~1 MB by the asset protocol; a " +
+      "URL that ignores Range answers whole, as before (data: and blob: URLs: the inlined 1.7 KB " +
+      "calibration clip, a web upload already in memory). readExactRange (sound): reads only a 206 " +
+      "whose Content-Range is the span asked for, and cancels any other answer unread",
   ],
   [
     "preview/wavChunks.ts",
