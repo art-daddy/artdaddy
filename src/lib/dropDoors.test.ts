@@ -18,7 +18,7 @@ vi.mock("../api/appEvents", async (orig) => ({
 import { __heldEditorItems, __resetEditorEvents } from "../api/editorEvents";
 import { useAuth } from "../store/auth";
 import { useProjectNotice } from "../store/projectNotice";
-import { unsupportedTypeText, VIDEO_EXTS } from "../media/formats";
+import { isKnownUnsupported, unsupportedTypeText, VIDEO_EXTS } from "../media/formats";
 import { acceptDroppedFiles, acceptDroppedPaths, MEDIA_RE } from "./upload";
 
 const held = () => __heldEditorItems().map((h) => ({ project: h.projectId, ...h.item }));
@@ -91,15 +91,6 @@ describe("a drop of paths (desktop)", () => {
     );
   });
 
-  it("gives a file of another type the general way to a copy, and a folder its own word", () => {
-    acceptDroppedPaths(["E:\\Tapes\\tape.mts"], "p1");
-    expect(notice()).toBe(`Couldn't import tape.mts: ${unsupportedTypeText("tape.mts")}`);
-    expect(String(notice())).toContain("with the app or device that made it");
-    expect(String(notice())).not.toContain("camera maker");
-    acceptDroppedPaths(["D:\\Footage\\Shoot day 1\\"], "");
-    expect(String(notice())).toMatch(/^Couldn't import Shoot day 1: Folders and files with no/);
-  });
-
   it("an empty drop is not a refusal", () => {
     expect(acceptDroppedPaths([], "p1")).toEqual([]);
     expect(held()).toEqual([]);
@@ -141,10 +132,10 @@ describe("a drop of paths (desktop)", () => {
         expect(media).toEqual(paths.filter(isMedia));
         expect(held().length).toBe(paths.filter((p) => !isMedia(p)).length);
         expect(media.length + held().length).toBe(paths.length);
-        // The person hears of a drop exactly when something in it was turned away, starting with the first such file.
-        const refused = paths.filter((p) => !isMedia(p));
-        expect(notice() === null).toBe(refused.length === 0);
-        if (refused.length) expect(String(notice())).toContain(refused[0]);
+        // The person hears of a drop exactly when a type ArtDaddy knows it cannot use was in it, starting with the first.
+        const known = paths.filter((p) => !isMedia(p) && isKnownUnsupported(p));
+        expect(notice() === null).toBe(known.length === 0);
+        if (known.length) expect(String(notice())).toContain(known[0]);
       }),
       { numRuns: 150 },
     );

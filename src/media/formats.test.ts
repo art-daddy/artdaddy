@@ -20,7 +20,6 @@ import {
   filesInWords,
   IMAGE_EXTS,
   isKnownUnsupported,
-  kindFromContent,
   SUBTITLE_EXTS,
   unsupportedMediaMessage,
   unsupportedTypeText,
@@ -327,74 +326,9 @@ describe("what a person is told about a type ArtDaddy does not take", () => {
   });
 });
 
-// A file whose name does not say what it is (`footage`, `clip.mp4.backup`) is judged by its own first bytes, the head the
-// import's probe reads: what a format's signature says it is, and nothing for a file that is no media.
-describe("what a file is by its content", () => {
-  const ascii = (s: string) => [...s].map((c) => c.charCodeAt(0));
-  const head = (...parts: (number | string | number[])[]): Uint8Array =>
-    new Uint8Array(
-      parts.flatMap((p) => (typeof p === "string" ? ascii(p) : typeof p === "number" ? [p] : p)),
-    );
-  const box = (size: number, type: string, ...rest: (number | string)[]) =>
-    head(0, 0, 0, size, type, ...rest);
-  /** A transport stream's packets: a sync byte at the start of each, after `stamp` bytes. */
-  const packets = (stamp: number) => {
-    const b = new Uint8Array(3 * (188 + stamp));
-    for (let k = 0; k < 3; k++) b[stamp + k * (188 + stamp)] = 0x47;
-    return b;
-  };
-
-  it.each([
-    ["an MP4", box(24, "ftypisom", 0, 0, 2, 0, "isomiso2"), "video"],
-    ["a QuickTime movie", box(20, "ftypqt  ", 0, 0, 0, 0, "qt  "), "video"],
-    ["an old QuickTime movie with no ftyp", box(8, "wide"), "video"],
-    ["an iTunes sound file", box(20, "ftypM4A ", 0, 0, 0, 0, "M4A "), "audio"],
-    ["an iPhone photo", box(24, "ftypheic", 0, 0, 0, 0, "mif1heic"), "image"],
-    ["an AVIF picture", box(20, "ftypavif", 0, 0, 0, 0, "avif"), "image"],
-    ["a Matroska or WebM file", head(0x1a, 0x45, 0xdf, 0xa3, 0x01), "video"],
-    ["an AVI", head("RIFF", 0, 0, 0, 0, "AVI LIST"), "video"],
-    ["a WMV", head(0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11), "video"],
-    ["a camcorder's .mts", packets(4), "video"],
-    ["a broadcast transport stream", packets(0), "video"],
-    ["a WAV", head("RIFF", 0, 0, 0, 0, "WAVEfmt "), "audio"],
-    ["an MP3 with a tag", head("ID3", 4, 0), "audio"],
-    ["an MP3 without one", head(0xff, 0xfb, 0x90, 0x44), "audio"],
-    ["an AAC stream", head(0xff, 0xf1, 0x50, 0x80), "audio"],
-    ["a FLAC", head("fLaC"), "audio"],
-    ["an Ogg", head("OggS", 0), "audio"],
-    ["an AIFF", head("FORM", 0, 0, 0, 0, "AIFF"), "audio"],
-    ["a PNG", head(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a), "image"],
-    ["a JPEG", head(0xff, 0xd8, 0xff, 0xe0), "image"],
-    ["a GIF", head("GIF89a"), "image"],
-    ["a WebP", head("RIFF", 0, 0, 0, 0, "WEBPVP8 "), "image"],
-    ["a BMP", head("BM", 0x36, 0, 0, 0, 0, 0, 0, 0), "image"],
-    ["a TIFF", head("II*", 0), "image"],
-    ["WebVTT captions", head("WEBVTT\n\n"), "subtitle"],
-    ["SRT captions", head("1\r\n00:00:01,000 --> 00:00:02,500\r\nHello\r\n"), "subtitle"],
-  ])("%s", (_, bytes, kind) => {
-    expect(kindFromContent(bytes)).toBe(kind);
-  });
-
-  it.each([
-    ["a text file", head("shot list\nwide, then close\n")],
-    ["a UTF-16 text, whose mark looks like a sound frame", head(0xff, 0xfe, 0x48, 0, 0x69, 0)],
-    ["a text that starts with BM", head("BMX notes for the edit")],
-    ["a camera's raw photo in an ISO box", box(24, "ftypcrx ", 0, 0, 0, 1, "crx isom")],
-    ["a RIFF that is neither video, sound nor a picture", head("RIFF", 0, 0, 0, 0, "CDDA")],
-    ["nothing at all", head()],
-  ])("not %s", (_, bytes) => {
-    expect(kindFromContent(bytes)).toBeNull();
-  });
-
-  it("answers a kind or nothing for any bytes at all, and never throws", () => {
-    fc.assert(
-      fc.property(fc.uint8Array({ maxLength: 600 }), (bytes) => {
-        expect([null, "video", "image", "audio", "subtitle"]).toContain(kindFromContent(bytes));
-      }),
-      { numRuns: 500 },
-    );
-  });
-
+// What a door refuses at once, by the name alone: only the types ArtDaddy knows it can never use. Every other name is
+// imported as it was before this check existed (lib/upload.baseParity.test.ts).
+describe("the types refused by name", () => {
   it("knows by name only the types it can never use", () => {
     for (const name of ["A001.braw", "a.R3D", "c.crm", "f.ari", "grade.cube", "notes.pdf"])
       expect(isKnownUnsupported(name), name).toBe(true);
