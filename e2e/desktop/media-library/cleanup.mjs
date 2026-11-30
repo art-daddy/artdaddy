@@ -465,7 +465,12 @@ window.__qaSentryWrapped = true;
     `[...document.querySelectorAll('button')].some(b => (b.innerText ?? '').trim() === 'File')`,
     180_000,
   );
-  return (await d.eval("window.__qaSentryWrapped === true").catch(() => false)) === true;
+  const wrapped = (await d.eval("window.__qaSentryWrapped === true").catch(() => false)) === true;
+  // The module is in the page now: nothing else is held up or uncached for the rest of the run.
+  await cdp.send("Fetch.disable").catch(() => {});
+  await cdp.send("Network.setCacheDisabled", { cacheDisabled: false }).catch(() => {});
+  await cdp.send("Network.disable").catch(() => {});
+  return wrapped;
 }
 
 /** The reports `captureError` was given since the page loaded. */
@@ -918,50 +923,72 @@ async function chatGroup(app, created, mcp) {
   const id = await newProject(d, name);
   created.push(id);
   const dir = projectDir(id);
-  const X = (await importCopies(d, id, [copyOf(MEDIA.X)]))[path.basename(MEDIA.X)];
+  // X stays on the timeline until a library delete takes its clip with it; Y is taken off the timeline first, so its
+  // delete is the unused-item one. A put-away chat's one turn placed both: it can bring both back.
+  const byName = await importCopies(d, id, [copyOf(MEDIA.X), copyOf(MEDIA.O)]);
+  const X = byName[path.basename(MEDIA.X)];
+  const Y = byName[path.basename(MEDIA.O)];
   const tlFile = path.join(dir, "internals", "timeline.json");
   const before = readJson(tlFile, null);
-  await place(d, id, X);
-  const withX = readJson(tlFile, null);
-  const clipId = withX?.tracks
-    ?.flatMap((t) => t.clips ?? [])
-    .find((c) => String(c.media_ref).includes(X.id))?.id;
+  await place(d, id, X, 0);
+  await place(d, id, Y, 200);
+  const withBoth = readJson(tlFile, null);
+  const clipsOf = (tl, row) =>
+    (tl?.tracks ?? [])
+      .flatMap((t) => t.clips ?? [])
+      .filter((c) => String(c.media_ref).includes(row.id))
+      .map((c) => c.id);
   check(
-    "chat: the clip is on the saved timeline (setup)",
-    !!clipId,
-    JSON.stringify(withX?.tracks?.map((t) => t.clips)),
+    "chat: both clips are on the saved timeline (setup)",
+    clipsOf(withBoth, X).length > 0 && clipsOf(withBoth, Y).length > 0,
+    JSON.stringify(withBoth?.tracks?.map((t) => t.clips)),
   );
-  await d.eval(`window.__artdaddyTest.editor.getState().deleteClips([${JSON.stringify(clipId)}])`);
-  await waitThere(() => clipCount(id) === 0, 20_000);
-  // A chat put away with the app's own writer, whose one turn placed the clip: it can bring the clip back.
+  await d.eval(
+    `window.__artdaddyTest.editor.getState().deleteClips(${JSON.stringify(clipsOf(withBoth, Y))})`,
+  );
+  await waitThere(() => clipsOf(readJson(tlFile, null), Y).length === 0, 20_000);
+  // Put away with the app's own writer (transcriptFile.ts archiveSession), in the shape every chat file has.
   const chatId = await d.eval(`(async () => {
     const store = window.__artdaddyTest.editor.getState().store;
     const m = await import('/src/store/transcriptFile.ts');
     const id = crypto.randomUUID();
-    const session = { requests: [{ id: crypto.randomUUID(), message: { text: 'Put my clip at the start' },
-      checkpoint: { timeline: ${JSON.stringify(before)}, timeline_after: ${JSON.stringify(withX)} } }],
+    const session = { requests: [{ id: crypto.randomUUID(), message: { text: 'Put my two clips on the timeline' },
+      checkpoint: { timeline: ${JSON.stringify(before)}, timeline_after: ${JSON.stringify(withBoth)} } }],
       providerSnapshot: null, transcriptId: id };
     return (await m.archiveSession(store, id, session, new Date().toISOString())) ? id : null;
   })()`);
   const chatFile = path.join(dir, "internals", "chat", "sessions", `${chatId}.json`);
+  const chatText = chatId && existsSync(chatFile) ? readFileSync(chatFile, "utf8") : "";
   check(
-    "chat: a chat is put away that names the clip (setup)",
-    !!chatId && existsSync(chatFile) && readFileSync(chatFile, "utf8").includes(X.id),
+    "chat: a chat is put away that names both clips (setup)",
+    chatText.includes(X.id) && chatText.includes(Y.id),
     chatId,
   );
   const xFile = path.join(dir, ...X.path.split("/"));
-  const del = await mcp.library(id, { action: "delete", id: X.id });
+  const yFile = path.join(dir, ...Y.path.split("/"));
+  const delY = await mcp.library(id, { action: "delete", id: Y.id });
   check(
-    "chat: library_op delete of the item takes its row and keeps its bytes (a put-away chat names them)",
-    del.payload?.ok === true &&
-      del.payload?.removed_file === null &&
-      existsSync(xFile) &&
-      !rows(id).some((r) => r.id === X.id),
-    JSON.stringify(del.payload),
+    "chat: library_op delete of an unused item that a put-away chat names takes its row and keeps its bytes",
+    delY.payload?.ok === true &&
+      delY.payload?.removed_file === null &&
+      existsSync(yFile) &&
+      !rows(id).some((r) => r.id === Y.id),
+    JSON.stringify(delY.payload),
+  );
+  const delX = await mcp.library(id, { action: "delete", id: X.id });
+  await waitThere(() => clipCount(id) === 0, 20_000);
+  check(
+    "chat: library_op delete of an item in use takes its clip and row and keeps its bytes (setup)",
+    delX.payload?.ok === true && existsSync(xFile) && clipCount(id) === 0,
+    JSON.stringify(delX.payload),
   );
   await closeProject(d);
   await sleep(4000);
-  check("chat, healthy: the close keeps the file the put-away chat names", existsSync(xFile));
+  check(
+    "chat, healthy: the close keeps the files only the put-away chat names",
+    existsSync(xFile) && existsSync(yFile),
+    `${path.basename(xFile)} ${existsSync(xFile) ? "kept" : "deleted"}, ${path.basename(yFile)} ${existsSync(yFile) ? "kept" : "deleted"}`,
+  );
 
   const cut = cutShort(chatFile);
   rmSync(path.join(dir, "internals", "chat", "sessions", `${chatId}.meta.json`), { force: true });
@@ -1003,8 +1030,8 @@ async function chatGroup(app, created, mcp) {
   const after = snapshot("chat: after close", id);
   const gone = removedSince(snapBefore, after);
   check(
-    "chat, kept aside: the close keeps the file only the damaged chat named",
-    existsSync(xFile) && gone.length === 0,
+    "chat, kept aside: the close keeps the files only the damaged chat named",
+    existsSync(xFile) && existsSync(yFile) && gone.length === 0,
     gone.join(", ") || "nothing removed",
   );
 }
