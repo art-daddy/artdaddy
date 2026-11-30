@@ -2,9 +2,9 @@
 
 These tests do what a person does with captions and speech (ask the assistant for captions, read a
 clip's words, wait for a long transcription, cancel it, retry a failed one, meet the speech model's
-first download) and judge what the person gets: the saved project (`internals/timeline.json`), what
-the app told the model, what it asked the speech engine, and the screen. No test reaches a model, a
-vendor or the internet.
+first download, meet a speech engine Windows will not let run) and judge what the person gets: the
+saved project (`internals/timeline.json`), what the app told the model, what it asked the speech
+engine, and the screen. No test reaches a model, a vendor or the internet.
 
 ```
 npm run e2e:ui -- e2e/ui/captions-and-transcription
@@ -40,9 +40,16 @@ blue, with three spoken sentences, and the engine's real output for it (the ship
 speech model on the lab PC). Run it again only when the recording or the engine changes.
 
 What this lane does not cover: the real engine and model (the speech lane, `npm run smoke:speech`, and
-the real-app run in `e2e/desktop/captions-and-transcription/`), a finished 465 MiB download (the
-by-hand script `e2e/byhand/captions-and-transcription/first-run.md`), and the exported pixels
+the real-app runs in `e2e/desktop/captions-and-transcription/`: `run.mjs`, and `engineBlocked.mjs`,
+which swaps the staged engine for one Windows ends, then allows the real one again and checks music
+before speech), a finished 465 MiB download (the by-hand script
+`e2e/byhand/captions-and-transcription/first-run.md`), and the exported pixels
 (`src/tools/captionsWholePath.e2e.ts` and `src/timeline/caption.smoke.e2e.ts` in the export suite).
+
+`engineBlocked.spec.ts` is the browser half of a blocked engine (art-daddy/backlog#274): the stand-in
+ends each launch as Windows does (exit 0xC0E90002 with nothing printed, or a start refused with os
+error 4551), and the tests count the launches the app asked for (at most 3), read the one notice and
+what the assistant is told, and press Retry once the engine may run.
 
 ## Which engine
 
