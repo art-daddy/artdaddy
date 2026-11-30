@@ -5,9 +5,18 @@
 // any chat checkpoint (the open chat's, and every chat put away beside it, which opens again). A
 // file is kept if its content-hash id appears in ANY of those; everything else
 // under `library/` is a safe orphan. Purely disk-based + conservative (it never removes a file whose id
-// is referenced anywhere). EXTERNAL (referenced-in-place) media lives outside `library/` and is never
+// is referenced anywhere, and removes nothing while one of those sources is damaged, in place or kept
+// aside as `<name>.corrupt-<time>`). EXTERNAL (referenced-in-place) media lives outside `library/` and is never
 // touched here — ArtDaddy never deletes a user's own file (invariant 28/31).
-import { INTERNAL_DIR, joinPath, type LibraryClip, type ProjectStoreAccess } from "./store";
+import {
+  INTERNAL_DIR,
+  joinPath,
+  KeptAsideError,
+  readReferenceSource,
+  setAsideOriginal,
+  type LibraryClip,
+  type ProjectStoreAccess,
+} from "./store";
 import { chatFileId, chatSessionsDir, readChatDir } from "../store/chatFiles";
 import { proxyKey } from "../preview/proxyPaths";
 import { captureError } from "../observability/sentry";
@@ -52,12 +61,14 @@ function collectSessionRefs(session: unknown, into: Set<string>): void {
  *  (a fresh project has no timeline/transcript — proceed, it pins nothing) from a source that EXISTS
  *  but is corrupt/unreadable (THROW — the caller fails the sweep closed). This is the exact distinction
  *  the earlier `readJson`-with-fallback lost: it parsed corrupt to empty, so a torn catalog looked like
- *  "no references" and its media got deleted. Raw read + `exists()` classification, never a parse-to-empty. */
+ *  "no references" and its media got deleted. Raw read + `exists()` classification, never a parse-to-empty.
+ *  A source whose damaged copy was kept aside (`<name>.corrupt-<time>`) is damaged too, even once a
+ *  new file has been written in its place: the copy may name anything (art-daddy/backlog#26). */
 async function collectAuthoritativeRefs(
   store: ProjectStoreAccess,
   refs: Set<string>,
 ): Promise<void> {
-  const catText = await readIfPresent(
+  const catText = await readReferenceSource(
     store,
     joinPath(store.projectDir, INTERNAL_DIR, "library.json"),
   );
@@ -65,12 +76,12 @@ async function collectAuthoritativeRefs(
     const cat = JSON.parse(catText) as { clips?: LibraryClip[] };
     for (const c of cat.clips ?? []) if (typeof c.path === "string") refs.add(c.path);
   }
-  const tlText = await readIfPresent(
+  const tlText = await readReferenceSource(
     store,
     joinPath(store.projectDir, INTERNAL_DIR, "timeline.json"),
   );
   if (tlText !== null) collectRefs(JSON.parse(tlText), refs);
-  const trText = await readIfPresent(
+  const trText = await readReferenceSource(
     store,
     joinPath(store.projectDir, INTERNAL_DIR, "transcript.json"),
   );
@@ -79,8 +90,12 @@ async function collectAuthoritativeRefs(
   // referenced. A folder that is there but cannot be listed throws: the sweep then removes nothing.
   const chatDir = chatSessionsDir(store.projectDir);
   for (const entry of (await readChatDir(store)) ?? []) {
-    if (entry.isDirectory || !chatFileId(entry.name)) continue;
-    const text = await readIfPresent(store, joinPath(chatDir, entry.name));
+    if (entry.isDirectory) continue;
+    const keptAsideFrom = setAsideOriginal(entry.name);
+    if (keptAsideFrom !== null && chatFileId(keptAsideFrom))
+      throw new KeptAsideError(joinPath(chatDir, keptAsideFrom), [entry.name]);
+    if (!chatFileId(entry.name)) continue;
+    const text = await readReferenceSource(store, joinPath(chatDir, entry.name));
     if (text !== null) collectSessionRefs(JSON.parse(text), refs);
   }
 }
@@ -96,18 +111,6 @@ function collectFrameRefs(response: unknown, into: Set<string>): void {
       const path = (f as { path?: unknown } | null)?.path;
       if (typeof path === "string" && path) into.add(path);
     }
-  }
-}
-
-/** Read a file's text, or return null if it is genuinely ABSENT. Throws if the file EXISTS but cannot
- *  be read (permissions / IO / it's a directory) — a real read failure the GC must treat as fail-closed,
- *  NOT as "empty". The `exists()` re-check after a read error is what separates absent from corrupt. */
-async function readIfPresent(store: ProjectStoreAccess, path: string): Promise<string | null> {
-  try {
-    return await store.readText(path);
-  } catch (e) {
-    if (await store.exists(path)) throw e; // exists but unreadable -> corrupt/unreadable -> fail closed
-    return null; // truly absent -> a legitimate empty source
   }
 }
 
@@ -133,10 +136,11 @@ export async function sweepOwnedMedia(store: ProjectStoreAccess): Promise<{ remo
     await collectAuthoritativeRefs(store, refs);
   } catch (e) {
     // FAIL-CLOSED (blocker 2 / owner Q4): an authoritative reference source EXISTS but is corrupt or
-    // unreadable, so we CANNOT prove any owned file is an orphan — remove NOTHING and surface it. A
-    // silent "parsed to empty" fallback is exactly what let the earlier GC delete recoverable media.
-    // Genuinely-absent sources (a fresh project with no timeline/transcript) are NOT errors and never
-    // reach here — they simply contribute no refs.
+    // unreadable, or a damaged copy of one is kept aside, so we CANNOT prove any owned file is an
+    // orphan — remove NOTHING and surface it. A silent "parsed to empty" fallback is exactly what let
+    // the earlier GC delete recoverable media, and a catalog set aside at open read as "no catalog"
+    // did the same (art-daddy/backlog#26). Genuinely-absent sources (a fresh project with no
+    // timeline/transcript) are NOT errors and never reach here — they simply contribute no refs.
     captureError(e, { scope: "project.gc.sweep", projectDir: store.projectDir });
     return { removed: [] };
   }
@@ -211,8 +215,8 @@ export async function sweepArtifactCache(
     await collectAuthoritativeRefs(store, refs);
     clips = await store.listClips();
   } catch (e) {
-    // A reference source EXISTS but is corrupt/unreadable -> we cannot prove anything is an
-    // orphan. Removing on a torn catalog is exactly how a GC eats live data.
+    // A reference source EXISTS but is corrupt/unreadable, or was kept aside damaged -> we cannot
+    // prove anything is an orphan. Removing on a torn catalog is exactly how a GC eats live data.
     captureError(e, { scope: "project.gc.cache", projectDir: store.projectDir });
     return { removed: [] };
   }

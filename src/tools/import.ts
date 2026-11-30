@@ -9,7 +9,13 @@
 import { isWebUrl } from "../../scripts/webUrl.mjs";
 import type { ClientToolContext } from "./context";
 import type { ClientToolRegistry } from "./registry";
-import { INTERNAL_DIR, joinPath, type DirEntry, type ProjectStoreAccess } from "./store";
+import {
+  INTERNAL_DIR,
+  joinPath,
+  readReferenceSource,
+  type DirEntry,
+  type ProjectStoreAccess,
+} from "./store";
 import { isMutationRejected, runProjectMutation } from "./coordinator";
 import { ProjectClosingError, type MutationOrigin } from "../project/MutationGate";
 import { encodeVideoForGemini } from "./geminiEncode";
@@ -505,13 +511,15 @@ async function registerLibraryClipInner(
     // before its rename), so clean the bytes THIS call staged rather than orphan them (owner Q3).
     // Re-check references first so a concurrent import of the SAME content-addressed bytes that DID
     // commit keeps its file; a residual commit landing in that gap is the deferred two-file-atomicity
-    // class (IDEA-CLIENT-PERSIST-001), with the fail-closed close GC as the backstop. Best-effort — a
-    // cleanup failure never masks the original rejection.
+    // class (IDEA-CLIENT-PERSIST-001), with the fail-closed close GC as the backstop. A catalog that is
+    // damaged, in place or kept aside, cannot say the id is unnamed, so the bytes stay for the GC to
+    // judge (art-daddy/backlog#26). Best-effort — a cleanup failure never masks the original rejection.
     if (wroteBytes && dest) {
       try {
-        const cat = await store.readJson<{ clips?: Record<string, unknown>[] }>(catPath, {
-          clips: [],
-        });
+        const text = await readReferenceSource(store, catPath);
+        const cat = (text === null ? {} : JSON.parse(text)) as {
+          clips?: Record<string, unknown>[];
+        };
         if (!(cat.clips ?? []).some((c) => c && c.id === id)) await store.remove(dest);
       } catch {
         /* best-effort cleanup */

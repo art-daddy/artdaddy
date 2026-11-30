@@ -434,7 +434,8 @@ describe("a damaged project file", () => {
   );
 
   // The documents below are set aside (or ignored) on a failed read and the project opens with that
-  // document empty. The bytes survive; nothing tells the person.
+  // document empty. The bytes survive. A damaged library.json is said (art-daddy/backlog#95); for the
+  // others nothing tells the person yet.
   const cut = (doc: Doc) => ORIGINAL[doc].slice(0, Math.floor(ORIGINAL[doc].length / 2));
 
   describe("project.json cut short", () => {
@@ -473,14 +474,26 @@ describe("a damaged project file", () => {
       expect(kept(d, FILES["library.json"], cut("library.json"))).toBe(true);
     });
 
-    it.fails(
-      "BUG: the person is told their media library could not be read (today: set aside with no notice, the library shows empty)",
-      async () => {
-        const d = freshDisk();
-        d.put(FILES["library.json"], cut("library.json"));
-        expect(told(await openLikeTheApp(MAIN.id))).toBe(true);
-      },
-    );
+    it("the person is told their media library could not be read and where the damaged file is kept, on this open and the next (art-daddy/backlog#95)", async () => {
+      freshDisk();
+      const intact = await openLikeTheApp(MAIN.id);
+      expect(intact.notice).toBeNull();
+      reset();
+      const d = freshDisk();
+      d.put(FILES["library.json"], cut("library.json"));
+      const first = await openLikeTheApp(MAIN.id);
+      expect(told(first)).toBe(true);
+      const copies = [...d.files.keys()].filter((k) =>
+        k.startsWith(`${ProjectDisk.key(FILES["library.json"])}.corrupt-`),
+      );
+      expect(copies).toHaveLength(1);
+      const where = `${INTERNAL_DIR}/${copies[0].slice(copies[0].lastIndexOf("/") + 1)}`;
+      expect(first.notice).toMatch(/library file was damaged/);
+      expect(first.notice).toContain(where);
+      reset();
+      disk.current = d; // the same disk, opened again: the copy is still kept aside
+      expect((await openLikeTheApp(MAIN.id)).notice).toContain(where);
+    });
   });
 
   describe("a library.json row that is not an object", () => {
