@@ -707,14 +707,19 @@ async function journey(kept, { standIn, hasModel }) {
           `speech engine: import of ${path.basename(speechSrc)} to its words kept, real engine (dev build)`,
           last - t0,
         );
+      // Greedy once this PC has heard a language it was sure of (phase B's takes); the very first run on a PC that
+      // has heard nothing yet runs at the engine's default beam (speechDecodingRun.test.ts), as before the fix.
+      const beam = report.language.start ? 1 : 5;
+      const how =
+        beam === 1 ? "greedy" : "at the engine's default beam (nothing heard on this PC yet)";
       check(
-        "C: the spoken clip was transcribed, in one greedy run",
-        mine.length === 1 && mine[0].code === 0 && mine[0].beam === 1,
+        `C: the spoken clip was transcribed, in one run, ${how}`,
+        mine.length === 1 && mine[0].code === 0 && mine[0].beam === beam,
         JSON.stringify(report.launches.C),
       );
       if (mine[0]?.totalMs)
         time(
-          `speech engine: the engine's own time on ${path.basename(speechSrc)}, greedy (dev build)`,
+          `speech engine: the engine's own time on ${path.basename(speechSrc)}, beam ${mine[0].beam} (dev build)`,
           Math.round(mine[0].totalMs),
         );
       report.language.afterSpeech = await language(d);
