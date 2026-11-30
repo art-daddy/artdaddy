@@ -73,6 +73,39 @@ describe("parseWavHead", () => {
     expect(parseWavHead(new TextEncoder().encode("RIFF....AVI LIST"))).toBeNull();
   });
 
+  it("tells a WAVE file from another RIFF file, and RF64 from RIFF's big-endian twin", () => {
+    const as = (at: number, text: string) => {
+      const head = FFMPEG_WAV_HEAD.slice();
+      for (let i = 0; i < 4; i++) head[at + i] = text.charCodeAt(i);
+      return head;
+    };
+    expect(parseWavHead(as(8, "AVI "))).toBeNull();
+    expect(parseWavHead(as(0, "RIFX"))).toBeNull();
+    expect(parseWavHead(as(0, "RF64"))).toEqual({ channels: 2, rate: 48_000, dataOffset: 78 });
+  });
+
+  it("accepts 16-bit PCM under either label ffmpeg writes, in any layout, and nothing else", () => {
+    const fmt = (format: number, bits: number, channels = 2, rate = 48_000) => {
+      const head = FFMPEG_WAV_HEAD.slice();
+      const view = new DataView(head.buffer);
+      view.setUint16(20, format, true);
+      view.setUint16(22, channels, true);
+      view.setUint32(24, rate, true);
+      view.setUint16(34, bits, true);
+      return parseWavHead(head);
+    };
+    expect(fmt(0xfffe, 16)).toEqual({ channels: 2, rate: 48_000, dataOffset: 78 });
+    expect(fmt(1, 16, 1, 44_100)).toEqual({ channels: 1, rate: 44_100, dataOffset: 78 });
+    expect(fmt(3, 16)).toBeNull(); // labelled float
+    expect(fmt(1, 24)).toBeNull(); // 24-bit
+    expect(fmt(1, 16, 0)).toBeNull();
+    expect(fmt(1, 16, 2, 0)).toBeNull();
+  });
+
+  it("stops at a format chunk cut short rather than reading past the bytes it was given", () => {
+    expect(parseWavHead(FFMPEG_WAV_HEAD.subarray(0, 30))).toBeNull();
+  });
+
   it("never throws on junk, and reads no further than it was given", () => {
     fc.assert(
       fc.property(fc.uint8Array({ maxLength: 300 }), fc.boolean(), (bytes, riff) => {
@@ -130,6 +163,19 @@ describe("WavReader", () => {
   it("opens nothing for a file with no sample in it yet", async () => {
     serve(0, noise(1));
     expect(await WavReader.open("asset://empty.wav")).toBeNull();
+  });
+
+  it("opens nothing, and throws nothing, for a file that is not a WAV", async () => {
+    const mp3 = new TextEncoder().encode(
+      "ID3\u0004\u0000\u0000\u0000\u0000\u0000\u0021TIT2 a song",
+    );
+    vi.stubGlobal("fetch", async () => ({
+      ok: true,
+      status: 206,
+      headers: { get: () => `bytes 0-${mp3.length - 1}/${mp3.length}` },
+      arrayBuffer: async () => mp3.slice().buffer,
+    }));
+    await expect(WavReader.open("asset://song.mp3")).resolves.toBeNull();
   });
 
   it("reads a chunk from its own offset, in as many ranges as the file server needs", async () => {

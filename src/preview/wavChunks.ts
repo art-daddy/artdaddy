@@ -89,11 +89,9 @@ export class WavReader {
     if (!(to > from)) return new Int16Array(0);
     const at = this.format.dataOffset + from * frameBytes;
     const { bytes } = await readRange(this.url, at, at + (to - from) * frameBytes - 1);
-    const n = bytes.byteLength >> 1;
-    // WAV samples are little-endian, as is every platform the app ships on, so a view needs no swap.
-    return bytes.byteOffset % 2 === 0
-      ? new Int16Array(bytes.buffer, bytes.byteOffset, n)
-      : new Int16Array(bytes.slice(0, n * 2).buffer);
+    // WAV samples are little-endian, as is every platform the app ships on, so a view needs no
+    // swap; readRange hands back a buffer of its own, starting at offset 0.
+    return new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 1);
   }
 }
 
