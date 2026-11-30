@@ -21,6 +21,7 @@ import {
   virtualWav,
 } from "../test/wavAsset";
 import type { Timeline } from "../timeline/model";
+import { clearHasAudioCache } from "../timeline/placement";
 import { ProjectStoreAccess } from "../tools/store";
 
 vi.mock("./resolve", () => ({ resolveSourceUrl: vi.fn(async () => "blob:fake") }));
@@ -163,6 +164,7 @@ let decoded = false;
 beforeEach(() => {
   ctx = new FakeCtx();
   decoded = false;
+  clearHasAudioCache();
   useProjectNotice.getState().clear();
   // Default to "no ffmpeg": these suites test the decode/scheduling maths, and letting
   // platform detection pick the path would make them agree with whatever it returned.
@@ -481,6 +483,7 @@ describe("preview audio — conformed to the clip window", () => {
         byteSize: async () => 1_840_198_666,
         prepareArtifact: async (rel: string) => `/p/internals/cache/${rel}`,
         exists: async (p: string) => written.has(p),
+        remove: async (p: string) => void written.delete(p),
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
       } as any,
       written,
@@ -568,10 +571,13 @@ describe("preview audio — conformed to the clip window", () => {
     setPreviewAudioRunner(
       async () =>
         ({
-          // ffmpeg fails / writes nothing: the source has no audio track.
-          run: async (_p: string, args: string[]) => {
+          // The source has no audio track: ffmpeg writes nothing and fails, and ffprobe lists no
+          // audio stream (what the bundled ones do).
+          run: async (p: string, args: string[]) => {
             ran.push(args);
-            return { code: 1, stdout: "", stderr: "no audio" };
+            return p === "ffprobe"
+              ? { code: 0, stdout: "", stderr: "" }
+              : { code: -22, stdout: "", stderr: "Output file does not contain any stream" };
           },
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
         }) as any,
@@ -579,8 +585,12 @@ describe("preview audio — conformed to the clip window", () => {
     const audio = new PreviewAudio();
     audio.setStore(store);
     audio.load(timeline(clip));
-    await vi.waitFor(() => expect(ran.length).toBe(1));
+    await vi.waitFor(() => expect(ran.length).toBe(2)); // the run, and the probe that says why
+    await new Promise((r) => setTimeout(r, 50));
     audio.play(0);
+    audio.load(timeline(clip));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(ran).toHaveLength(2); // no sound is an answer, not a failure to try again
     expect(ctx.sources.length).toBe(0);
     expect(decoded).toBe(false);
   });
@@ -897,6 +907,26 @@ describe("preview audio — a relinked file", () => {
 // audio" for the rest of the session (only a relink cleared it). A file made in place by an older version
 // can be found that way on disk, and a file can go between its conform and its read. The rule: it plays
 // the window's whole sound, made again where it has to be, and a read that fails is tried again.
+
+/** Play from 1.5 s into a clip of source seconds 1 to 3 until a piece sounds; the piece must be the
+ *  window's own sound at that moment, from an extract of the whole window. */
+async function playsWholeWindow(audio: PreviewAudio): Promise<void> {
+  const RATE = 48_000;
+  await vi.waitFor(
+    () => {
+      audio.play(1.5);
+      expect(ctx.sources.length).toBeGreaterThan(0);
+    },
+    { timeout: 3000 },
+  );
+  const s = ctx.sources[ctx.sources.length - 1];
+  const b = s.buffer as FakeBuffer;
+  expect(b.length).toBe(2 * RATE);
+  const i = Math.round(s.started[0][1] * RATE);
+  expect(i).toBe(1.5 * RATE);
+  expect(b.getChannelData(0)[i]).toBeCloseTo(wavSample(i, 0) / 32768, 9);
+}
+
 describe("preview audio — a clip's sound file found unfinished, torn or gone (art-daddy/backlog#146)", () => {
   const RATE = 48_000;
   const SOURCE = "C:/footage/talk.mp4";
@@ -937,24 +967,6 @@ describe("preview audio — a clip's sound file found unfinished, torn or gone (
     return { audio, ffmpeg, timeline: timeline(clip) };
   }
 
-  /** Play from 1.5 s into the clip until a piece sounds; the piece must be the window's own sound at
-   *  that moment, from an extract of the whole window. */
-  async function playsTheWholeWindow(audio: PreviewAudio): Promise<void> {
-    await vi.waitFor(
-      () => {
-        audio.play(1.5);
-        expect(ctx.sources.length).toBeGreaterThan(0);
-      },
-      { timeout: 3000 },
-    );
-    const s = ctx.sources[ctx.sources.length - 1];
-    const b = s.buffer as FakeBuffer;
-    expect(b.length).toBe(2 * RATE);
-    const i = Math.round(s.started[0][1] * RATE);
-    expect(i).toBe(1.5 * RATE);
-    expect(b.getChannelData(0)[i]).toBeCloseTo(wavSample(i, 0) / 32768, 9);
-  }
-
   it.each<[string, (whole: Uint8Array) => Uint8Array]>([
     [
       "left half-written by a run that died",
@@ -978,7 +990,7 @@ describe("preview audio — a clip's sound file found unfinished, torn or gone (
   ])("a file %s is made again, and the window plays whole", async (_case, found) => {
     const { audio, ffmpeg, timeline: tl } = await foundOnDisk(found);
     audio.load(tl);
-    await playsTheWholeWindow(audio);
+    await playsWholeWindow(audio);
     expect(ffmpeg.outputs).toHaveLength(2);
     audio.dispose();
   });
@@ -999,7 +1011,7 @@ describe("preview audio — a clip's sound file found unfinished, torn or gone (
       },
     );
     audio.load(tl);
-    await playsTheWholeWindow(audio);
+    await playsWholeWindow(audio);
     expect(ffmpeg.outputs).toHaveLength(2);
     audio.dispose();
   });
@@ -1023,7 +1035,113 @@ describe("preview audio — a clip's sound file found unfinished, torn or gone (
     expect(ctx.sources.length).toBe(0); // nothing to play yet: the reads failed
     audio.pause();
     audio.load(tl);
-    await playsTheWholeWindow(audio);
+    await playsWholeWindow(audio);
+    audio.dispose();
+  });
+});
+
+// The review of the fix above (art-daddy/backlog#146): "no sound" is kept only for a source with no sound
+// track. A run that fails, a rename the platform refuses, a read that fails or a run that hangs is a
+// failure: the window is tried again on the next load or Play, a few times at most, never in a loop.
+describe("preview audio — a window whose sound failed to load is tried again (art-daddy/backlog#146)", () => {
+  let n = 0;
+  afterEach(() => {
+    vi.mocked(resolveSourceUrl).mockImplementation(async () => "blob:fake");
+    vi.useRealTimers();
+  });
+  const settle = () => new Promise((r) => setTimeout(r, 100));
+
+  /** An engine over a project whose clip plays source seconds 1 to 3 of a file of its own. */
+  function rig(opts?: Parameters<typeof ffmpegLike>[1]) {
+    const disk = new MemDisk();
+    const source = `C:/footage/retry-${++n}.mp4`;
+    disk.put(source, new Uint8Array(64));
+    const store = new ProjectStoreAccess(`C:/projects/retry${n}`, disk);
+    const ffmpeg = ffmpegLike(disk, opts);
+    setPreviewAudioRunner(async () => ffmpeg);
+    vi.mocked(resolveSourceUrl).mockImplementation(async (_s, ref) => `mem:${ref}`);
+    vi.stubGlobal("fetch", serveDisk(disk));
+    const audio = new PreviewAudio();
+    audio.setStore(store);
+    const tl = timeline({
+      kind: "audio",
+      media_ref: source,
+      timeline_in: 0,
+      timeline_out: 60,
+      source_in: 30,
+      source_out: 90,
+    });
+    return { disk, ffmpeg, audio, tl };
+  }
+
+  it("a rename the platform refuses once: loading the same timeline again makes the file, and the window plays", async () => {
+    const { disk, ffmpeg, audio, tl } = rig();
+    disk.failNextRename = true;
+    audio.load(tl);
+    await vi.waitFor(() => expect(ffmpeg.outputs).toHaveLength(1));
+    await settle();
+    audio.load(tl);
+    await playsWholeWindow(audio);
+    expect(ffmpeg.outputs).toHaveLength(2);
+    audio.dispose();
+  });
+
+  it("a rename the platform refuses once: pressing Play again makes the file, and the window plays", async () => {
+    const { disk, ffmpeg, audio, tl } = rig();
+    disk.failNextRename = true;
+    audio.load(tl);
+    await vi.waitFor(() => expect(ffmpeg.outputs).toHaveLength(1));
+    await settle();
+    await playsWholeWindow(audio);
+    expect(ffmpeg.outputs).toHaveLength(2);
+    audio.dispose();
+  });
+
+  it("a run that hangs is given up at its deadline, and the next load plays the window", async () => {
+    const { ffmpeg, audio, tl } = rig({
+      before: (k) => (k === 1 ? new Promise<void>(() => undefined) : Promise.resolve()),
+    });
+    vi.useFakeTimers();
+    audio.load(tl);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ffmpeg.outputs).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    vi.useRealTimers();
+    audio.load(tl);
+    await playsWholeWindow(audio);
+    expect(ffmpeg.outputs).toHaveLength(2);
+    audio.dispose();
+  });
+
+  it("a window whose every run fails is tried three times in all, however often it is loaded or played", async () => {
+    const { ffmpeg, audio, tl } = rig({ fails: () => true });
+    for (let tries = 1; tries <= 3; tries++) {
+      audio.load(tl);
+      await vi.waitFor(() => expect(ffmpeg.outputs).toHaveLength(tries));
+      await settle();
+    }
+    for (let i = 0; i < 5; i++) {
+      audio.load(tl);
+      audio.play(0);
+      await settle();
+    }
+    expect(ffmpeg.outputs).toHaveLength(3);
+    expect(ctx.sources.length).toBe(0);
+    audio.dispose();
+  });
+
+  it("a source with no sound track is left silent: nothing is run again, whatever is loaded or played", async () => {
+    const { ffmpeg, audio, tl } = rig({ silent: true });
+    audio.load(tl);
+    await vi.waitFor(() => expect(ffmpeg.outputs).toHaveLength(1));
+    await settle();
+    for (let i = 0; i < 3; i++) {
+      audio.load(tl);
+      audio.play(0);
+      await settle();
+    }
+    expect(ffmpeg.outputs).toHaveLength(1);
+    expect(ctx.sources.length).toBe(0);
     audio.dispose();
   });
 });

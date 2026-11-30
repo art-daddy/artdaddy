@@ -17,8 +17,12 @@
 // still writing it, or had just emptied it, and the sound engine then kept that window silent for
 // the session (art-daddy/backlog#146). So one run per file at a time, shared by everyone who asks,
 // writes a temporary file that is renamed into place; and a file is reused only when it is whole.
+// A run that fails, hangs, or outlives its project is an error its callers hear and can retry:
+// "no sound" is kept only for a source with no sound in it.
 import { transcode } from "../media/transcode";
 import type { CommandRunner } from "../tools/command";
+import type { ClientToolContext } from "../tools/context";
+import { currentProjectSession } from "../tools/coordinator";
 import { shortHash } from "../tools/media";
 import type { ProjectStoreAccess } from "../tools/store";
 import { resolveSourceUrl } from "./resolve";
@@ -27,8 +31,24 @@ import { type Extract, HEAD_BYTES, openExtract, wavFinished } from "./wavChunks"
 /** Bump when the extraction arguments change, so stale cached WAVs are not reused. */
 const CONFORM_REV = 1;
 
-/** The run making each extract, by project and file. A second caller waits for it rather than
- *  start a second ffmpeg on the same file. */
+/** How long a run may take before it is taken for hung: its callers hear it failed, it is
+ *  stopped, and the next caller starts afresh. ffmpeg extracts sound far faster than it plays,
+ *  so a minute plus half the window's length is generous. */
+export const conformDeadlineMs = (seconds: number): number => 60_000 + seconds * 500;
+/** How often a run looks whether the project it was started for is still open. */
+const SESSION_POLL_MS = 250;
+
+/** The clip's sound could not be made: a failure to try again later, never "no sound". */
+export class ConformError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConformError";
+  }
+}
+
+/** The run making each extract, by project session and file. A second caller waits for it rather
+ *  than start a second ffmpeg on the same file; a caller after the project was closed and opened
+ *  again is in another session, so it never waits on a run from before. */
 const making = new Map<string, Promise<string | null>>();
 
 /** How the preview gets an ffmpeg it can run. Overridable so tests (and the web build, which
@@ -56,9 +76,11 @@ export interface ConformDeps {
 }
 
 /** Absolute path of the WAV holding `[inSec, outSec)` of `src`'s audio, extracting it once
- *  and reusing it after. Null when the span has no audio (a silent video), which the caller
- *  must treat as "nothing to play" rather than "not ready yet". The path is handed out only once
- *  the file is whole: a caller that asks while the file is being made waits for that run. */
+ *  and reusing it after. Null when the span has no audio (a source with no sound track, or an
+ *  offline file, which a relink retries), which the caller must treat as "nothing to play". The
+ *  path is handed out only once the file is whole: a caller that asks while the file is being made
+ *  waits for that run. A run that fails, or that hangs or outlives its project, rejects with a
+ *  ConformError for every caller, and the next caller starts a fresh run. */
 export async function conformWindow(
   deps: ConformDeps,
   src: string,
@@ -72,14 +94,62 @@ export async function conformWindow(
   if (dur <= 0) return null;
   const key = shortHash(`${abs}|${from.toFixed(3)}|${dur.toFixed(3)}|r${CONFORM_REV}`);
   const wav = await deps.store.prepareArtifact(`preview/audio_${key}.wav`);
+  if (!live(deps.store)) throw new ConformError("the project was closed");
   // Looked up and claimed with no await between, so two callers can never both start a run.
-  const id = `${deps.store.projectDir}\u0000${wav}`;
+  const id = `${deps.store.projectDir}\u0000${currentProjectSession(deps.store.projectDir)}\u0000${wav}`;
   let job = making.get(id);
   if (!job) {
-    job = extract(deps, abs, from, dur, wav).finally(() => making.delete(id));
-    making.set(id, job);
+    const run = guarded(deps.store, dur, (signal) => extract(deps, abs, from, dur, wav, signal));
+    void run
+      .catch(() => undefined)
+      .finally(() => {
+        if (making.get(id) === run) making.delete(id);
+      });
+    making.set(id, run);
+    job = run;
   }
   return job;
+}
+
+/** False once the project the store was opened for has been closed (or closed and opened again). */
+const live = (store: ProjectStoreAccess): boolean => store.sessionLive?.() !== false;
+
+/** `work` under a deadline and its project's lifecycle. Whichever comes first settles every caller:
+ *  its end, its deadline, or its project closing. The last two also stop it: its signal aborts, so
+ *  ffmpeg is killed, and a run that finishes anyway renames nothing into place (transcode). */
+function guarded<T>(
+  store: ProjectStoreAccess,
+  seconds: number,
+  work: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const stop = new AbortController();
+  return new Promise<T>((resolve, reject) => {
+    const quit = (why: string): void => {
+      const e = new ConformError(why);
+      stop.abort(e);
+      done();
+      reject(e);
+    };
+    const limit = conformDeadlineMs(seconds);
+    const deadline = setTimeout(() => quit(`no sound after ${Math.round(limit / 1000)} s`), limit);
+    const watch = setInterval(() => {
+      if (!live(store)) quit("the project was closed");
+    }, SESSION_POLL_MS);
+    const done = (): void => {
+      clearTimeout(deadline);
+      clearInterval(watch);
+    };
+    work(stop.signal).then(
+      (v) => {
+        done();
+        resolve(v);
+      },
+      (e) => {
+        done();
+        reject(e);
+      },
+    );
+  });
 }
 
 async function extract(
@@ -88,31 +158,55 @@ async function extract(
   from: number,
   dur: number,
   wav: string,
+  signal: AbortSignal,
 ): Promise<string | null> {
   if (await whole(deps.store, wav)) return wav;
-  // Written to a temporary file and renamed onto `wav` only on a clean exit (transcode), so the
-  // file a reader is handed is never one ffmpeg is still writing, and a run that fails or dies
-  // leaves nothing a later call would take for a finished extract.
-  const made = await transcode(deps.store, deps.runner, wav, [
-    // -ss BEFORE -i seeks by index instead of decoding up to the point, so the cost is the
-    // window, not the offset into a long recording.
-    "-ss",
-    from.toFixed(3),
-    "-t",
-    dur.toFixed(3),
-    "-i",
-    abs,
-    "-vn",
-    "-ac",
-    "2",
-    "-ar",
-    "48000",
-    "-c:a",
-    "pcm_s16le",
-  ]);
-  // A source with no audio track exits non-zero and writes nothing; that is a legitimate
-  // answer ("silent"), not a failure to retry forever.
-  return made ? wav : null;
+  // Written to a temporary file of its own and renamed onto `wav` only on a clean exit that was
+  // not stopped (transcode), so the file a reader is handed is never one ffmpeg is still writing,
+  // and a run that fails, dies or was given up on leaves nothing a later call would take for a
+  // finished extract.
+  const made = await transcode(
+    deps.store,
+    deps.runner,
+    wav,
+    [
+      // -ss BEFORE -i seeks by index instead of decoding up to the point, so the cost is the
+      // window, not the offset into a long recording.
+      "-ss",
+      from.toFixed(3),
+      "-t",
+      dur.toFixed(3),
+      "-i",
+      abs,
+      "-vn",
+      "-ac",
+      "2",
+      "-ar",
+      "48000",
+      "-c:a",
+      "pcm_s16le",
+    ],
+    signal,
+  );
+  if (made) return wav;
+  if (signal.aborted) throw signal.reason;
+  // Nothing was put in place. A source with no sound track makes ffmpeg exit non-zero with no
+  // output: that is "no sound". Anything else (a failed run, a rename the platform refused, as
+  // Windows does a file another process holds) is a failure the caller tries again later.
+  if (!(await hasSound(deps, abs))) return null;
+  throw new ConformError("the clip's sound could not be extracted");
+}
+
+/** Whether `abs` has a sound track, asked of the probe placement asks (sourceHasAudio). A probe that
+ *  cannot answer counts as yes, so the failure is taken for ffmpeg's, not the media's. */
+async function hasSound(deps: ConformDeps, abs: string): Promise<boolean> {
+  try {
+    const { sourceHasAudio } = await import("../timeline/placement");
+    const ctx = { runner: deps.runner, store: deps.store } as unknown as ClientToolContext;
+    return await sourceHasAudio(ctx, abs);
+  } catch {
+    return true;
+  }
 }
 
 /** Whether `wav` is there and finished. A file an older version wrote in place can be one a run

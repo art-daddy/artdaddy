@@ -11,7 +11,7 @@ vi.mock("./resolve", () => ({
   resolveSourceUrl: vi.fn(async (_store: unknown, path: string) => `mem:${path}`),
 }));
 
-import { conformWindow, openWindowSound } from "./conformAudio";
+import { ConformError, conformWindow, openWindowSound } from "./conformAudio";
 import {
   DATA_OFFSET,
   MemDisk,
@@ -20,6 +20,8 @@ import {
   wavFile,
   wavSample,
 } from "../test/conformDisk";
+import { clearHasAudioCache } from "../timeline/placement";
+import { beginProjectClose } from "../tools/coordinator";
 import { ProjectStoreAccess } from "../tools/store";
 
 const SOURCE = "C:/footage/talk.mp4";
@@ -51,6 +53,7 @@ function project(opts?: Parameters<typeof ffmpegLike>[1]) {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  clearHasAudioCache();
 });
 
 describe("the preview's sound file: one run per file, handed out whole (art-daddy/backlog#146)", () => {
@@ -142,10 +145,10 @@ describe("the preview's sound file: one run per file, handed out whole (art-dadd
     expect(p.ffmpeg.outputs).toHaveLength(1);
   });
 
-  it("a run that fails leaves nothing a later ask could take for finished, and the next ask runs again", async () => {
+  it("a run that fails is an error for every caller, not a window with no sound; it leaves nothing, and the next ask runs again", async () => {
     const p = project({ fails: (n) => n === 1 });
-    const got = await Promise.all([p.conform(), p.conform()]);
-    expect(got.map((g) => g.wav)).toEqual([null, null]); // both hear "no sound", from the one run
+    const got = await Promise.allSettled([p.conform(), p.conform()]);
+    expect(got.map((g) => g.status)).toEqual(["rejected", "rejected"]); // from the one run
     expect(p.ffmpeg.outputs).toHaveLength(1);
     expect(p.disk.list(p.folder)).toEqual([]);
     const next = await p.conform();
@@ -153,13 +156,95 @@ describe("the preview's sound file: one run per file, handed out whole (art-dadd
     expect(p.ffmpeg.outputs).toHaveLength(2);
   });
 
-  it("a rename the platform refuses hands out nothing, leaves nothing, and the next ask makes it again", async () => {
+  it("a rename the platform refuses is an error, not a window with no sound: it leaves nothing, and the next ask makes it again", async () => {
     const p = project();
     p.disk.failNextRename = true;
-    expect((await p.conform()).wav).toBeNull();
+    await expect(p.conform()).rejects.toThrow(ConformError);
     expect(p.disk.list(p.folder)).toEqual([]);
     expect((await p.conform()).bytes).toEqual(WHOLE);
     expect(p.ffmpeg.outputs).toHaveLength(2);
+  });
+
+  it("only a source with no sound track is a window with no sound", async () => {
+    const p = project({ silent: true });
+    expect((await p.conform()).wav).toBeNull();
+    expect(p.ffmpeg.outputs).toHaveLength(1);
+  });
+});
+
+// The review of the fix above (art-daddy/backlog#146): a run that never ends must not hold its file for good.
+describe("the preview's sound file: a run that hangs or outlives its project (art-daddy/backlog#146)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** What a promise has come to within `ms`: its value, its error, or "pending". */
+  const within = <T>(p: Promise<T>, ms: number) =>
+    Promise.race([
+      p.then(
+        (value) => ({ value }),
+        (error: unknown) => ({ error }),
+      ),
+      new Promise<"pending">((r) => setTimeout(() => r("pending"), ms)),
+    ]);
+
+  it("a run left hanging when the project is closed: the reopened project makes the file afresh, the old caller is told, and the old run, finishing late, puts nothing in place", async () => {
+    const disk = new MemDisk();
+    disk.put(SOURCE, new Uint8Array(64));
+    const dir = `C:/projects/p${++projects}`;
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const hung = ffmpegLike(disk, { before: () => held });
+    const first = conformWindow(
+      { store: new ProjectStoreAccess(dir, disk), runner: hung },
+      SOURCE,
+      1,
+      1.5,
+    );
+    await vi.waitFor(() => expect(hung.outputs).toHaveLength(1));
+
+    // The person closes the project and opens it again; this time ffmpeg is healthy.
+    await beginProjectClose(dir);
+    const healthy = ffmpegLike(disk);
+    const store = new ProjectStoreAccess(dir, disk);
+    const again = await within(conformWindow({ store, runner: healthy }, SOURCE, 1, 1.5), 3_000);
+    expect(again).toEqual({ value: expect.stringMatching(/\/preview\/audio_[0-9a-f]+\.wav$/) });
+    const wav = (again as { value: string }).value;
+    expect(disk.bytes(wav)).toEqual(WHOLE);
+    expect(healthy.outputs).toHaveLength(1);
+    expect(await within(first, 3_000)).toEqual({ error: expect.any(ConformError) });
+
+    // The old run ends after all, as a run that ignores being stopped does: its file is not renamed in.
+    release();
+    await hung.reached(1, "done");
+    await vi.waitFor(() => expect(disk.list(store.artifactPath("preview"))).toHaveLength(1));
+    expect(disk.renames.map(([from]) => from)).not.toContain(hung.outputs[0]);
+    expect(disk.bytes(wav)).toEqual(WHOLE);
+  });
+
+  it("a run that hangs is given up at its deadline: every caller is told, and the next ask runs afresh", async () => {
+    vi.useFakeTimers();
+    const disk = new MemDisk();
+    disk.put(SOURCE, new Uint8Array(64));
+    const store = new ProjectStoreAccess(`C:/projects/p${++projects}`, disk);
+    const hung = ffmpegLike(disk, { before: () => new Promise<void>(() => undefined) });
+    const told: string[] = [];
+    for (let i = 0; i < 2; i++)
+      conformWindow({ store, runner: hung }, SOURCE, 1, 1.5).then(
+        () => told.push("resolved"),
+        (e: unknown) => told.push(e instanceof ConformError ? "failed" : String(e)),
+      );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(hung.outputs).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(told).toEqual([]); // a minute is the least a run is given
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(told).toEqual(["failed", "failed"]);
+    vi.useRealTimers();
+    const healthy = ffmpegLike(disk);
+    const wav = await conformWindow({ store, runner: healthy }, SOURCE, 1, 1.5);
+    expect(disk.bytes(wav!)).toEqual(WHOLE);
+    expect(healthy.outputs).toHaveLength(1);
   });
 });
 
@@ -196,7 +281,7 @@ describe("openWindowSound: the readers' one way to a clip's sound (art-daddy/bac
   });
 
   it("a span with no sound in it is null, from one run", async () => {
-    const p = project({ fails: () => true });
+    const p = project({ silent: true });
     expect(await openWindowSound({ store: p.store, runner: p.ffmpeg }, SOURCE, 1, 1.5)).toBeNull();
     expect(p.ffmpeg.outputs).toHaveLength(1);
   });

@@ -44,6 +44,8 @@ export function wavFile(frames: number, finished = true): Uint8Array {
 export class MemDisk implements FsLike {
   readonly files = new Map<string, { bytes: Uint8Array; size?: number }>();
   private readonly folders = new Set<string>();
+  /** Every rename done, as [from, to]. */
+  readonly renames: Array<[string, string]> = [];
   /** Set to make the next rename fail, as a rename the platform refuses does. */
   failNextRename = false;
 
@@ -111,6 +113,7 @@ export class MemDisk implements FsLike {
     }
     this.files.delete(norm(from));
     this.files.set(norm(to), f);
+    this.renames.push([norm(from), norm(to)]);
   }
   async remove(path: string): Promise<void> {
     if (!this.files.delete(norm(path))) throw new Error(`ENOENT: ${path}`);
@@ -122,11 +125,21 @@ type Phase = "opened" | "half" | "samples" | "done";
 /** ffmpeg as the conform runs it, writing into `disk`: run `n` (from 1) empties its output, writes the
  *  header with placeholder sizes and half the samples, then the rest, then the real sizes, with a
  *  pause after each step in which anything else may run. `before(n)` holds a run back before it
- *  opens its output; `fails(n)` makes it stop half way and exit 1, as a run that dies does. */
+ *  opens its output; `fails(n)` makes it stop half way and exit 1, as a run that dies does. With
+ *  `silent`, the source has no sound track: ffmpeg exits as the real one does there (-22, no output)
+ *  and ffprobe lists no audio stream; otherwise ffprobe lists one. */
 export function ffmpegLike(
   disk: MemDisk,
-  opts: { before?: (n: number) => Promise<void>; fails?: (n: number) => boolean } = {},
-): CommandRunner & { outputs: string[]; reached(n: number, phase: Phase): Promise<void> } {
+  opts: {
+    before?: (n: number) => Promise<void>;
+    fails?: (n: number) => boolean;
+    silent?: boolean;
+  } = {},
+): CommandRunner & {
+  outputs: string[];
+  probes: number;
+  reached(n: number, phase: Phase): Promise<void>;
+} {
   const outputs: string[] = [];
   const passed = new Map<string, { promise: Promise<void>; resolve: () => void }>();
   const mark = (n: number, phase: Phase) => {
@@ -142,15 +155,22 @@ export function ffmpegLike(
     await new Promise((r) => setTimeout(r, 0));
     mark(n, phase).resolve();
   };
-  return {
+  const runner = {
     outputs,
+    probes: 0,
     reached: (n: number, phase: Phase) => mark(n, phase).promise,
     async run(program: string, args: string[]): Promise<CommandResult> {
+      if (program === "ffprobe" && args.includes("-select_streams")) {
+        runner.probes += 1;
+        return { code: 0, stdout: opts.silent ? "" : "1\n", stderr: "" };
+      }
       if (program !== "ffmpeg") return { code: 1, stdout: "", stderr: `${program}: not here` };
       const out = args[args.length - 1];
       outputs.push(out);
       const n = outputs.length;
       await opts.before?.(n);
+      if (opts.silent)
+        return { code: -22, stdout: "", stderr: "Output file does not contain any stream" };
       const whole = wavFile(Math.round(Number(args[args.indexOf("-t") + 1]) * RATE));
       const half = DATA_OFFSET + Math.floor((whole.length - DATA_OFFSET) / 8) * 4;
       disk.truncate(out);
@@ -167,6 +187,7 @@ export function ffmpegLike(
       return { code: 0, stdout: "", stderr: "" };
     },
   };
+  return runner;
 }
 
 /** A fetch that serves `disk`'s files at `mem:<path>` as the desktop app's asset protocol does: a
