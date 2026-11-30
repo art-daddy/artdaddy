@@ -17,15 +17,19 @@ vi.mock("../api/appEvents", async (orig) => ({
 
 import { __heldEditorItems, __resetEditorEvents } from "../api/editorEvents";
 import { useAuth } from "../store/auth";
+import { useProjectNotice } from "../store/projectNotice";
+import { unsupportedTypeText, VIDEO_EXTS } from "../media/formats";
 import { acceptDroppedFiles, acceptDroppedPaths, MEDIA_RE } from "./upload";
 
 const held = () => __heldEditorItems().map((h) => ({ project: h.projectId, ...h.item }));
 const file = (name: string): File => new File(["x"], name);
+const notice = () => useProjectNotice.getState().message;
 
 beforeEach(() => {
   __resetEditorEvents();
   marker.calls = [];
   useAuth.setState({ status: "unlocked", profile: null, hasStoredSession: true });
+  useProjectNotice.setState({ message: null });
 });
 afterEach(() => __resetEditorEvents());
 
@@ -66,6 +70,34 @@ describe("a drop of paths (desktop)", () => {
     expect(acceptDroppedPaths(["a.mp4", "b.mov", "c.png"], "p1")).toHaveLength(3);
     expect(held()).toEqual([]);
     expect(marker.calls).toEqual([]);
+    expect(notice()).toBeNull();
+  });
+
+  // art-daddy/backlog#269: a camera's .braw originals were turned away without a word a person could act on.
+  it("tells the person which camera files it turned away, the video ArtDaddy takes, and how to get a copy", () => {
+    const media = acceptDroppedPaths(
+      ["D:\\Card\\A001_C001.braw", "D:\\Card\\A001_C002.braw", "D:\\Card\\sound.wav"],
+      "p1",
+    );
+    expect(media).toEqual(["D:\\Card\\sound.wav"]);
+    expect(notice()).toBe(
+      `Couldn't import 2 files (A001_C001.braw, A001_C002.braw): ${unsupportedTypeText("A001_C001.braw")}`,
+    );
+    const text = String(notice());
+    expect(text).toContain("Blackmagic RAW (.braw) files are not supported yet.");
+    for (const e of VIDEO_EXTS) expect(text).toContain(`.${e}`);
+    expect(text).toContain(
+      "Export a ProRes or H.264 (MP4) copy with your camera maker's free software",
+    );
+  });
+
+  it("gives a file of another type the general way to a copy, and a folder its own word", () => {
+    acceptDroppedPaths(["/home/me/old/tape.mts"], "p1");
+    expect(notice()).toBe(`Couldn't import tape.mts: ${unsupportedTypeText("tape.mts")}`);
+    expect(String(notice())).toContain("with the app or device that made it");
+    expect(String(notice())).not.toContain("camera maker");
+    acceptDroppedPaths(["C:\\Users\\me\\Shoot day 1\\"], "");
+    expect(String(notice())).toMatch(/^Couldn't import Shoot day 1: Folders and files with no/);
   });
 
   it("an empty drop is not a refusal", () => {
@@ -103,11 +135,16 @@ describe("a drop of paths (desktop)", () => {
       fc.property(fc.array(names, { maxLength: 30 }), (paths) => {
         __resetEditorEvents();
         useAuth.setState({ status: "unlocked", profile: null, hasStoredSession: true });
+        useProjectNotice.setState({ message: null });
         const media = acceptDroppedPaths(paths, "p1");
         const isMedia = (p: string) => MEDIA_RE.test(p);
         expect(media).toEqual(paths.filter(isMedia));
         expect(held().length).toBe(paths.filter((p) => !isMedia(p)).length);
         expect(media.length + held().length).toBe(paths.length);
+        // The person hears of a drop exactly when something in it was turned away, starting with the first such file.
+        const refused = paths.filter((p) => !isMedia(p));
+        expect(notice() === null).toBe(refused.length === 0);
+        if (refused.length) expect(String(notice())).toContain(refused[0]);
       }),
       { numRuns: 150 },
     );
@@ -121,6 +158,7 @@ describe("a drop of files (the browser)", () => {
     expect(media).toEqual(keep);
     expect(held()).toMatchObject([{ reason: "unsupported_type", via: "copy", project: "p1" }]);
     expect(marker.calls).toEqual([[false, "p1", "unsupported_type", "copy"]]);
+    expect(notice()).toBe(`Couldn't import notes.txt: ${unsupportedTypeText("notes.txt")}`);
   });
 
   it("carries no file name", () => {

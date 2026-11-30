@@ -44,8 +44,8 @@ The real OLE drag moves the PC's mouse and holds its button: run it only when no
    - True: an audio clip appears on a1 where the line was. On disk: `timeline.json` has a clip on track "a1" whose
      `media_ref` is the new row's `id`.
 7. Drag `shot list.pdf` onto the Library pane and release it.
-   - True today: nothing at all happens and nothing is said (a known bug, art-daddy/backlog#144: "Dropping a file the app does not import
-     shows nothing"). What a person needs: a word that it was not imported and why. Record what you see. On disk:
+   - True: a notice at the bottom says `shot list.pdf` was not imported, that .pdf files are not supported yet, and
+     which video files ArtDaddy takes (art-daddy/backlog#144, art-daddy/backlog#269). Record its words. On disk:
      `library.json` has no row for it.
 8. Drag `wide.mp4` onto the Assistant's message box and release it.
    - True: the message box shows an attachment "wide.mp4". Do not send the message.
