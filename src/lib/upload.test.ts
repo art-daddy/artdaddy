@@ -28,7 +28,14 @@ import {
   pickMediaPaths,
   uploadFiles,
 } from "./upload";
-import { AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS, kindOf, unsupportedTypeText } from "../media/formats";
+import {
+  AUDIO_EXTS,
+  IMAGE_EXTS,
+  SUBTITLE_EXTS,
+  VIDEO_EXTS,
+  kindOf,
+  unsupportedTypeText,
+} from "../media/formats";
 import { importingRows, resetImportBatches } from "../store/importJobs";
 import { useProjectNotice } from "../store/projectNotice";
 
@@ -457,6 +464,80 @@ describe("importFileByReference", () => {
 
   it("throws without a store (no desktop client)", async () => {
     await expect(importFileByReference("proj", "D:/x.mp4", null)).rejects.toThrow(/desktop client/);
+  });
+});
+
+// A name is only a label. Before any type check existed here (b1281cb8), every file a person picked came in, so a valid MP4
+// called `footage` worked; a review of art-daddy/artdaddy#64 caught the name-only check refusing it. Now a name ArtDaddy
+// takes decides as before, a name it knows it cannot use is refused at once, and any other name is decided by the file's
+// own first bytes.
+describe("a picked file whose name does not say what it is", () => {
+  const ascii = (s: string) => [...s].map((c) => c.charCodeAt(0));
+  /** The first bytes of a valid H.264 MP4: ftyp (isom), its index (moov), then the media. */
+  const MP4 = [
+    ...[0, 0, 0, 24, ...ascii("ftypisom"), 0, 0, 2, 0, ...ascii("isomiso2")],
+    ...[0, 0, 0, 8, ...ascii("moov"), 0, 0, 0, 16, ...ascii("mdat"), 1, 2, 3, 4, 5, 6, 7, 8],
+  ];
+  /** A store whose files hold `bytes`, and every catalog it was asked to write. */
+  const holding = (bytes: number[]) => {
+    const store = fakeStore();
+    const catalogs: { clips: { filename: string; kind: string }[] }[] = [];
+    const write = store.writeTextAtomic.bind(store);
+    store.writeTextAtomic = async (p: string, c: string) => {
+      catalogs.push(JSON.parse(c));
+      return write(p, c);
+    };
+    const reads = vi.fn(async (_path: string) => new Uint8Array(bytes));
+    store.readBytes = reads;
+    return { store, catalogs, reads };
+  };
+
+  it.each(["footage", "clip.mp4.backup", ".mp4"])(
+    "a valid MP4 named %s still comes in as video, linked and copied",
+    async (name) => {
+      const { store, catalogs } = holding(MP4);
+      expect((await importFileByReference("proj", `D:/card/${name}`, store)).name).toBe(name);
+      expect((await importFile("proj", fakeFile(name, MP4), store)).name).toBe(name);
+      const filed = catalogs.flatMap((c) => c.clips.map((r) => `${r.filename}: ${r.kind}`));
+      expect(filed.length).toBeGreaterThanOrEqual(2);
+      expect([...new Set(filed)]).toEqual([`${name}: video`]);
+    },
+  );
+
+  it("one whose content is no media either is refused with the words, and nothing is filed", async () => {
+    platformName = "tauri";
+    const { store, catalogs } = holding(ascii("shot list\nwide, then close\n"));
+    currentStore = store;
+    openDialog.mockResolvedValue(["D:/docs/notes", "D:/docs/notes.backup"]);
+    expect(await importViaDialog("proj", "Import media")).toEqual([]);
+    expect(useProjectNotice.getState().message).toBe(
+      `Couldn't import 2 files (notes, notes.backup): ${unsupportedTypeText("notes.backup")}`,
+    );
+    expect(catalogs).toEqual([]);
+  });
+
+  it("a camera's raw file is refused by its name at once, before a byte is read, whatever it holds", async () => {
+    const { store, reads } = holding(MP4);
+    await expect(importFileByReference("proj", "E:/Card/A001_C002.braw", store)).rejects.toThrow(
+      unsupportedTypeText("A001_C002.braw"),
+    );
+    const lut = {
+      name: "grade.cube",
+      arrayBuffer: vi.fn(async () => new Uint8Array(MP4).buffer),
+    } as unknown as File;
+    await expect(importFile("proj", lut, store)).rejects.toThrow(unsupportedTypeText("grade.cube"));
+    expect(reads).not.toHaveBeenCalled();
+    expect(lut.arrayBuffer).not.toHaveBeenCalled();
+  });
+
+  it("each of the 31 extensions ArtDaddy takes still decides by itself, whatever the bytes", async () => {
+    const exts = [...VIDEO_EXTS, ...IMAGE_EXTS, ...AUDIO_EXTS, ...SUBTITLE_EXTS];
+    expect(exts).toHaveLength(31);
+    for (const ext of exts) {
+      const { store, catalogs } = holding([1]);
+      await importFileByReference("proj", `D:/m/a.${ext}`, store);
+      expect(catalogs[0]?.clips[0]?.kind, ext).toBe(kindOf(`a.${ext}`));
+    }
   });
 });
 

@@ -224,3 +224,70 @@ export function unsupportedMediaMessage(filename: string): string {
     `Everything ArtDaddy imports: ${acceptedMediaSummary()}.`
   );
 }
+
+/** A type ArtDaddy knows by its name that it cannot use (camera raw, a document, a LUT), so a door refuses it at once. */
+export function isKnownUnsupported(nameOrPath: string): boolean {
+  const ext = extOf(nameOrPath);
+  return CAMERA_RAW.has(ext) || KNOWN_NOT_IMPORTABLE.has(ext);
+}
+
+/** ISO base media brands that are a still or a run of stills (HEIF, AVIF), sound alone, or a camera's raw photo. */
+const STILL_BRANDS = new Set([
+  "heic",
+  "heix",
+  "heim",
+  "heis",
+  "hevc",
+  "hevx",
+  "mif1",
+  "msf1",
+  "avif",
+  "avis",
+]);
+const SOUND_BRANDS = new Set(["m4a", "m4b", "m4p"]);
+const RAW_PHOTO_BRANDS = new Set(["crx"]);
+/** Top-level boxes a QuickTime movie can open with when it has no ftyp (media/mp4Index.ts reads the same chain). */
+const MOVIE_FIRST_BOX = new Set(["moov", "mdat", "free", "skip", "wide", "pnot"]);
+/** Second bytes of an MP3 (MPEG audio layer III) or ADTS AAC frame, after its 0xFF: never 0xFE, a UTF-16 text's mark. */
+const SOUND_FRAME = new Set([0xfb, 0xfa, 0xf3, 0xf2, 0xe3, 0xe2, 0xf1, 0xf9]);
+
+/** The kind of media a file is by its own first bytes (the head the import's probe reads), or null when they are no
+ *  format ArtDaddy takes. For a file whose name does not say: a name is only a label, and ffmpeg goes by content too. */
+export function kindFromContent(head: Uint8Array): MediaKind | null {
+  const text = (at: number, n: number): string => String.fromCharCode(...head.subarray(at, at + n));
+  const is = (at: number, s: string): boolean => text(at, s.length) === s;
+  const bytes = (at: number, ...v: number[]): boolean => v.every((x, i) => head[at + i] === x);
+  const boxSize =
+    head.length >= 4 ? ((head[0] << 24) | (head[1] << 16) | (head[2] << 8) | head[3]) >>> 0 : -1;
+  if (is(4, "ftyp")) {
+    const brand = text(8, 4).trim().toLowerCase();
+    if (RAW_PHOTO_BRANDS.has(brand)) return null;
+    return STILL_BRANDS.has(brand) ? "image" : SOUND_BRANDS.has(brand) ? "audio" : "video";
+  }
+  if (MOVIE_FIRST_BOX.has(text(4, 4)) && (boxSize === 0 || boxSize === 1 || boxSize >= 8))
+    return "video";
+  if (bytes(0, 0x1a, 0x45, 0xdf, 0xa3)) return "video"; // Matroska, WebM
+  if (is(0, "RIFF")) {
+    const form = text(8, 4);
+    return form === "AVI " ? "video" : form === "WAVE" ? "audio" : form === "WEBP" ? "image" : null;
+  }
+  if (
+    bytes(0, 0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11) || // ASF (WMV)
+    (is(0, "FLV") && head[3] === 1) ||
+    bytes(0, 0x06, 0x0e, 0x2b, 0x34) || // MXF
+    bytes(0, 0x00, 0x00, 0x01, 0xba) // MPEG program stream
+  )
+    return "video";
+  // MPEG transport stream (an .mts or .m2ts): a sync byte every 188 bytes, or every 192 after a 4-byte stamp.
+  if ([0, 4].some((o) => [0, 1, 2].every((k) => head[o + k * (188 + o)] === 0x47))) return "video";
+  if (bytes(0, 0x47, 0x49, 0x46, 0x38) || bytes(0, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a))
+    return "image"; // GIF, PNG
+  if (bytes(0, 0xff, 0xd8, 0xff) || is(0, "II*\0") || is(0, "MM\0*")) return "image"; // JPEG, TIFF
+  if (is(0, "BM") && bytes(6, 0, 0, 0, 0)) return "image"; // BMP, whose reserved bytes are zero
+  if (is(0, "FORM") && (is(8, "AIFF") || is(8, "AIFC"))) return "audio";
+  if (is(0, "caff") || is(0, "fLaC") || is(0, "OggS") || is(0, "ID3")) return "audio";
+  if (head[0] === 0xff && SOUND_FRAME.has(head[1])) return "audio";
+  const lead = text(0, 64).replace(/^(\uFEFF|\xEF\xBB\xBF)/, "");
+  if (/^WEBVTT/.test(lead) || /^\d+\r?\n\d\d:\d\d:\d\d[,.]\d{3} --> /.test(lead)) return "subtitle";
+  return null;
+}

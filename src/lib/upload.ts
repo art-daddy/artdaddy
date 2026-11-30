@@ -14,6 +14,8 @@ import {
   SUBTITLE_EXTS,
   VIDEO_EXTS,
   filesInWords,
+  isKnownUnsupported,
+  kindFromContent,
   kindOf as classify,
   unsupportedTypeText,
   type MediaKind,
@@ -79,12 +81,29 @@ export function filesFromItems(items: DataTransferItemList | null | undefined): 
   return rich.length ? rich : toFiles(media);
 }
 
-/** The kind of a file a person brings in, from its extension. A type ArtDaddy does not take is refused here, before a byte
- *  is read, in the words every door uses: the picker offers only the accepted list, but a name typed into its box still
- *  arrives, and such a file used to come in as a "video" that nothing could play. */
-function kindToImport(name: string, projectId: string, via: ImportDoor): MediaKind {
-  const kind = classify(name);
+/** A type ArtDaddy knows by its name that it cannot use (camera raw, a document, a LUT: media/formats.ts) is refused here,
+ *  before a byte is read, in the words every door uses. */
+function refuseOnSight(name: string, projectId: string, via: ImportDoor): void {
+  if (isKnownUnsupported(name)) refuse(name, projectId, via);
+}
+
+/** The kind of a file a person brings in: its extension's, when ArtDaddy takes that extension, else what its own first bytes
+ *  are (the head the import's probe read). A name is only a label: a valid video called `footage` or `clip.mp4.backup` came
+ *  in before there was any check here, and still does. What is neither is refused in the words every door uses, and a copy
+ *  spooled for it is removed. */
+async function kindToImport(
+  name: string,
+  src: Uint8Array | StagedFile,
+  projectId: string,
+  via: ImportDoor,
+): Promise<MediaKind> {
+  const kind = classify(name) ?? kindFromContent(src instanceof Uint8Array ? src : src.head);
   if (kind) return kind;
+  if (!(src instanceof Uint8Array)) await src.discard();
+  return refuse(name, projectId, via);
+}
+
+function refuse(name: string, projectId: string, via: ImportDoor): never {
   recordRefusals(1, projectId, via);
   throw new ImportRefusal("unsupported_type", unsupportedTypeText(name));
 }
@@ -174,13 +193,14 @@ export async function importFile(
 ): Promise<Uploaded> {
   if (!store) throw new Error("no project store: media import requires the desktop client");
   const name = baseName(file.name);
-  const kind = kindToImport(name, projectId, "copy");
+  refuseOnSight(name, projectId, "copy");
   // `await file.arrayBuffer()` materialises the WHOLE file in the webview's heap, and a
   // 1 GB import took the renderer down with it. Spool it to disk in chunks instead and
   // let the native side hash it; only the header is ever held in JS.
   const src = store.canStreamImport
     ? await stageLargeFile(store, file)
     : new Uint8Array(await file.arrayBuffer());
+  const kind = await kindToImport(name, src, projectId, "copy");
   const entry = await registerLibraryClip(store, src, name, kind);
   return { path: joinPath(store.projectDir, entry.path), name, rel: entry.path, id: entry.id };
 }
@@ -319,12 +339,13 @@ export async function importFileByReference(
 ): Promise<Uploaded> {
   if (!store) throw new Error("no project store: media import requires the desktop client");
   const name = baseName(absPath);
-  const kind = kindToImport(name, projectId, "reference");
+  refuseOnSight(name, projectId, "reference");
   // Referenced in place: the bytes are never copied, so reading the whole file just to
   // hash it was pure cost — and fatal at 1 GB. The native probe streams it.
   const src = store.canStreamImport
     ? await stagedFromPath(store, absPath, false)
     : await store.readBytes(absPath);
+  const kind = await kindToImport(name, src, projectId, "reference");
   const entry = await registerLibraryClip(store, src, name, kind, undefined, absPath);
   return { path: absPath, name, rel: entry.path, id: entry.id };
 }
