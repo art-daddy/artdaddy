@@ -1,17 +1,21 @@
 // Browser-only: draw an audio clip's waveform behind it on the timeline. The peak math +
-// path live in preview/waveform.ts (pure, tested); this component only does the decode + SVG,
-// so it is excluded from coverage. Peaks are cached per (projectDir, source, window).
+// path live in preview/waveform.ts and preview/wavChunks.ts (pure, tested); this component only
+// does the decode + SVG, so it is excluded from coverage. Peaks are cached per (projectDir,
+// source, window).
 //
 // It decodes the CLIP'S WINDOW, via the same ffmpeg conform the preview engine uses — not the
 // source file. Fetching the whole source here is what crashed the app on a 1.84 GB recording
 // (0xE0000008, out of memory in the Rust process that serves the asset): a decorative
 // waveform took the editor down. It also fixes WHAT is drawn — a trimmed clip used to show
-// the whole source's waveform stretched across it, rather than the part it plays.
+// the whole source's waveform stretched across it, rather than the part it plays. The window's
+// extract is itself read a chunk at a time: fetched whole, a 2-hour clip's took the app down too
+// (art-daddy/backlog#268).
 import { useEffect, useState } from "react";
 
 import { conformWindow, previewRunner } from "../preview/conformAudio";
 import { overPreviewBudget } from "../preview/mediaBudget";
 import { resolveSourceUrl } from "../preview/resolve";
+import { WavReader, scanPeaks } from "../preview/wavChunks";
 import { computePeaks, peaksToPath } from "../preview/waveform";
 import type { ProjectStoreAccess } from "../tools/store";
 
@@ -55,24 +59,30 @@ export function ClipWaveform({
     void (async () => {
       try {
         const runner = await previewRunner();
-        let ref: string | null = source;
+        let computed: Float32Array | null;
         if (runner) {
-          ref = await conformWindow({ store, runner }, source, inSec, outSec);
+          const wav = await conformWindow({ store, runner }, source, inSec, outSec);
+          if (!wav || !alive) return;
+          const url = await resolveSourceUrl(store, wav);
+          if (!url || !alive) return;
+          const reader = await WavReader.open(url);
+          if (!reader) return;
+          computed = await scanPeaks(reader, BUCKETS, () => alive);
         } else {
-          // No ffmpeg (web): the source would be read whole, so an oversized one is
-          // refused outright rather than drawn.
+          // No ffmpeg (web): the source is read whole, so an oversized one is refused
+          // outright rather than drawn.
           const abs = await store.resolveRef(source).catch(() => null);
           const size = abs ? await store.byteSize(abs).catch(() => null) : null;
-          if (overPreviewBudget(size)) return;
+          if (overPreviewBudget(size) || !alive) return;
+          const url = await resolveSourceUrl(store, source);
+          if (!url || !alive) return;
+          const bytes = await (await fetch(url)).arrayBuffer();
+          const ctx = new Ctx();
+          const audio = await ctx.decodeAudioData(bytes);
+          void ctx.close?.();
+          computed = computePeaks(audio.getChannelData(0), BUCKETS);
         }
-        if (!ref || !alive) return;
-        const url = await resolveSourceUrl(store, ref);
-        if (!url || !alive) return;
-        const bytes = await (await fetch(url)).arrayBuffer();
-        const ctx = new Ctx();
-        const audio = await ctx.decodeAudioData(bytes);
-        void ctx.close?.();
-        const computed = computePeaks(audio.getChannelData(0), BUCKETS);
+        if (!computed) return;
         cache.set(key, computed);
         if (alive) setPeaks(computed);
       } catch {

@@ -3,11 +3,12 @@
 // envelope (it played keyframe[0] flat for the whole clip). Both survived because nothing here
 // was tested at all. These drive the real class through a fake AudioContext and assert what was
 // SCHEDULED, not what the code says it does.
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PreviewAudio, setPreviewAudioRunner } from "./audioEngine";
 import { resolveSourceUrl } from "./resolve";
 import { useProjectNotice } from "../store/projectNotice";
+import { type AssetRead, serveLikeTauri, virtualWav } from "../test/wavAsset";
 import type { Timeline } from "../timeline/model";
 
 vi.mock("./resolve", () => ({ resolveSourceUrl: vi.fn(async () => "blob:fake") }));
@@ -62,6 +63,8 @@ class FakeSource {
   playbackRate = { value: 1 };
   buffer: unknown = null;
   loop = false;
+  loopStart = 0;
+  loopEnd = 0;
   onended: (() => void) | null = null;
   started: Array<[number, number, number | undefined]> = [];
   connect<T>(next: T): T {
@@ -74,6 +77,24 @@ class FakeSource {
   stop() {}
 }
 
+/** What `createBuffer` hands back: real sample storage, so a test can read what a node plays. */
+class FakeBuffer {
+  readonly data: Float32Array[];
+  constructor(
+    readonly numberOfChannels: number,
+    readonly length: number,
+    readonly sampleRate: number,
+  ) {
+    this.data = Array.from({ length: numberOfChannels }, () => new Float32Array(length));
+  }
+  get duration() {
+    return this.length / this.sampleRate;
+  }
+  getChannelData(c: number) {
+    return this.data[c];
+  }
+}
+
 class FakeCtx {
   currentTime = 0;
   destination = {};
@@ -81,6 +102,7 @@ class FakeCtx {
   sources: FakeSource[] = [];
   analysers: FakeAnalyser[] = [];
   splitters: FakeSplitter[] = [];
+  buffers: FakeBuffer[] = [];
   /** Set false to model a browser (or a test env) with no analyser support. */
   meteringSupported = true;
   createGain() {
@@ -104,6 +126,12 @@ class FakeCtx {
     const s = new FakeSource();
     this.sources.push(s);
     return s;
+  }
+  createBuffer(channels: number, length: number, rate: number) {
+    decoded = true;
+    const b = new FakeBuffer(channels, length, rate);
+    this.buffers.push(b);
+    return b;
   }
   decodeAudioData() {
     decoded = true;
@@ -167,6 +195,14 @@ const schedules = () => ctx.gains.map((g) => g.gain.events).filter((e) => e.leng
 /** Fill an analyser's block with a steady tone so a read reports that peak. */
 const feed = (a: FakeAnalyser, amplitude: number) => {
   a.block = Array.from({ length: a.fftSize }, (_, i) => (i % 2 ? amplitude : -amplitude));
+};
+
+/** Serve every extract as a 48 kHz stereo WAV of `seconds`, the way the desktop app serves it. */
+const serveExtract = (seconds: number): AssetRead[] => {
+  const reads: AssetRead[] = [];
+  const tone = (f: number) => (f % 200) * 100 - 10_000;
+  vi.stubGlobal("fetch", serveLikeTauri(virtualWav(Math.round(seconds * 48_000), tone), reads));
+  return reads;
 };
 
 describe("preview audio — metering", () => {
@@ -456,11 +492,13 @@ describe("preview audio — conformed to the clip window", () => {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
         }) as any,
     );
+    const reads = serveExtract(2);
     const audio = new PreviewAudio();
     audio.setStore(store);
     audio.load(timeline(clip));
-    await vi.waitFor(() => expect(decoded).toBe(true));
+    await vi.waitFor(() => expect(reads.length).toBeGreaterThan(0));
     audio.play(0);
+    await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
 
     // The OUTCOME: it played, and the multi-GB source was never fetched — only the extract.
     expect(ctx.sources.length).toBeGreaterThan(0);
@@ -536,6 +574,181 @@ describe("preview audio — conformed to the clip window", () => {
   });
 });
 
+// art-daddy/backlog#268: placing a 2-hour video took the app down, and so did every reopen of the
+// project. The engine fetched the window's whole extract (about 11.5 MB a minute of clip) and
+// decoded all of it at once; on desktop the app's own process reads such a fetch into one buffer.
+// The rule: however long the clip, its sound is read and held a chunk at a time, and what plays at
+// any moment is the sound that belongs to that moment.
+describe("preview audio — a long clip is read a piece at a time (art-daddy/backlog#268)", () => {
+  const FPS = 30;
+  const RATE = 48_000;
+  const LONG_SEC = 3 * 3600 + 10 * 60; // the 3 h 10 min clip that crashed
+  const CHUNK_BYTES = 10 * RATE * 4;
+  const long = {
+    kind: "audio",
+    timeline_in: 0,
+    timeline_out: LONG_SEC * FPS,
+    source_in: 0,
+    source_out: LONG_SEC * FPS,
+  };
+  /** Each sample says where it came from: left, the second of the extract; right, the frame
+   *  within that second. */
+  const where = (f: number, ch: number) =>
+    ch === 0 ? Math.floor(f / RATE) : (f % RATE) - RATE / 2;
+  /** The extract frame a started node plays first. */
+  const heard = (s: FakeSource): number => {
+    const b = s.buffer as FakeBuffer;
+    const i = Math.round(s.started[0][1] * RATE);
+    const second = Math.round(b.getChannelData(0)[i] * 32768);
+    return second * RATE + Math.round(b.getChannelData(1)[i] * 32768) + RATE / 2;
+  };
+  const settle = () =>
+    vi.isFakeTimers() ? vi.advanceTimersByTimeAsync(0) : new Promise((r) => setTimeout(r, 0));
+  const engines: PreviewAudio[] = [];
+  afterEach(() => {
+    for (const a of engines.splice(0)) a.dispose();
+    vi.useRealTimers();
+  });
+
+  /** What was read must be a few chunks, never the extract (2.2 GB) in one piece. */
+  const expectReadInPieces = (reads: AssetRead[]) => {
+    expect(reads.filter((r) => !r.ranged)).toEqual([]);
+    expect(Math.max(...reads.map((r) => r.to - r.from + 1))).toBeLessThanOrEqual(CHUNK_BYTES);
+    expect(reads.reduce((n, r) => n + r.got, 0)).toBeLessThan(5 * CHUNK_BYTES);
+  };
+
+  /** A project holding `clip`, its extract `reopened` from disk or extracted on placing. Resolves
+   *  once the engine has opened the extract; `gate` holds back the reads of its sound. */
+  async function project(reopened: boolean, clip: Record<string, unknown>, gate?: Promise<void>) {
+    const written = new Set<string>();
+    const ran: string[][] = [];
+    const store = {
+      projectDir: "/p",
+      resolveRef: async (r: string) => (r.startsWith("/p/") ? r : `D:/videos/${r}`),
+      prepareArtifact: async (rel: string) => `/p/internals/cache/${rel}`,
+      exists: async (p: string) => reopened || written.has(p),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any;
+    setPreviewAudioRunner(
+      async () =>
+        ({
+          run: async (_p: string, args: string[]) => {
+            ran.push(args);
+            written.add(args[args.length - 1]);
+            return { code: 0, stdout: "", stderr: "" };
+          },
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        }) as any,
+    );
+    const reads: AssetRead[] = [];
+    const serve = serveLikeTauri(virtualWav(LONG_SEC * RATE, where), reads);
+    let opened = 0;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      const range = (init?.headers as Record<string, string> | undefined)?.Range ?? "";
+      if (!range.startsWith("bytes=0-")) {
+        if (gate) await gate;
+        return serve(url, init);
+      }
+      const head = await serve(url, init);
+      const body = await head.arrayBuffer();
+      return { ...head, arrayBuffer: async () => (opened++, body) };
+    });
+    const audio = new PreviewAudio();
+    engines.push(audio);
+    audio.setStore(store);
+    audio.load(timeline(clip));
+    await vi.waitFor(() => expect(reads.length).toBeGreaterThan(0));
+    expectReadInPieces(reads); // the bug read the whole extract here, before anything played
+    await vi.waitFor(() => expect(opened).toBe(1));
+    await settle();
+    return { audio, ran, reads };
+  }
+
+  /** Every node started so far, in the order they sound. */
+  const pieces = () =>
+    ctx.sources
+      .map((s) => ({ s, when: s.started[0][0], dur: s.started[0][2]! }))
+      .sort((a, b) => a.when - b.when);
+
+  it("places a 3-hour clip and plays it from two hours in, reading a few MB of its 2.2 GB of sound", async () => {
+    const { audio, ran, reads } = await project(false, long);
+    audio.play(7200);
+    await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
+    expect(ran).toHaveLength(1);
+    expectReadInPieces(reads);
+    // ...and what plays at the playhead is the sound at the playhead, to the sample.
+    expect(heard(ctx.sources[0])).toBe(7200 * RATE);
+    expect(ctx.sources[0].started[0][0]).toBeCloseTo(0.02, 9);
+  });
+
+  it("reopens the project on the extract already on disk, and plays three hours in the same way", async () => {
+    const { audio, ran, reads } = await project(true, long);
+    audio.play(10_800);
+    await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
+    expect(ran).toEqual([]); // nothing extracted again
+    expectReadInPieces(reads);
+    expect(heard(ctx.sources[0])).toBe(10_800 * RATE);
+  });
+
+  it("plays on chunk after chunk, each piece where the last ended, holding a few chunks at most", async () => {
+    vi.useFakeTimers();
+    const { audio, reads } = await project(true, long);
+    audio.play(7195); // five seconds before a chunk's edge
+    await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
+    for (let i = 0; i < 100; i++) {
+      ctx.currentTime += 0.25;
+      await vi.advanceTimersByTimeAsync(250);
+    }
+    let when = 0.02;
+    let frame = 7195 * RATE;
+    for (const p of pieces()) {
+      expect(p.when).toBeCloseTo(when, 6); // no gap, no overlap
+      expect(heard(p.s)).toBe(frame); // and the sound carries on from where it was
+      when += p.dur;
+      frame += Math.round(p.dur * RATE);
+    }
+    expect(when).toBeGreaterThan(25); // it kept ahead of 25 s of clock
+    // Sound held: what was played plus what is read ahead, never the clip.
+    expect(ctx.buffers.reduce((n, b) => n + b.duration, 0)).toBeLessThanOrEqual(50);
+    expectReadInPieces(reads);
+  });
+
+  it("a chunk that arrives after its moment starts where the clock is, not behind it", async () => {
+    let release!: () => void;
+    const late = new Promise<void>((r) => (release = r));
+    const { audio } = await project(true, long, late);
+    audio.play(100);
+    ctx.currentTime = 0.5; // half a second passes before the sound arrives
+    release();
+    await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
+    const [when] = ctx.sources[0].started[0];
+    expect(when).toBeGreaterThanOrEqual(0.5);
+    // It plays what belongs at that moment: 100 s plus the time since play() began at 0.02.
+    expect(heard(ctx.sources[0])).toBe(Math.round((100 + when - 0.02) * RATE));
+  });
+
+  it("a long window that loops goes back to its start on time, across chunk edges", async () => {
+    vi.useFakeTimers();
+    const looped = { ...long, source_out: 25 * FPS, timeline_out: 60 * FPS, loop: true };
+    const { audio } = await project(true, looped);
+    audio.play(0);
+    await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
+    for (let i = 0; i < 260; i++) {
+      ctx.currentTime += 0.25;
+      await vi.advanceTimersByTimeAsync(250);
+    }
+    let when = 0.02;
+    let pos = 0;
+    for (const p of pieces()) {
+      expect(p.when).toBeCloseTo(when, 6);
+      expect(heard(p.s)).toBe(Math.round(pos * RATE));
+      when += p.dur;
+      pos = (pos + p.dur) % 25;
+    }
+    expect(when).toBeCloseTo(60.02, 6); // the slot, filled to its end and no further
+  });
+});
+
 // UJ-014: a window tried while its linked file was offline decodes to nothing, and an ordinary
 // reload never retries it (above). A relink is what changes that, and the editor says so.
 describe("preview audio — a relinked file", () => {
@@ -576,11 +789,12 @@ describe("preview audio — a relinked file", () => {
     expect(ctx.sources.length).toBe(0);
 
     linked = true;
+    const reads = serveExtract(2);
     audio.forgetUnresolved();
     audio.load(tl);
-    await vi.waitFor(() => expect(decoded).toBe(true));
+    await vi.waitFor(() => expect(reads.length).toBeGreaterThan(0));
     audio.play(0);
-    expect(ctx.sources.length).toBeGreaterThan(0);
+    await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
     expect(ran).toHaveLength(1);
     expect(ran[0][ran[0].indexOf("-i") + 1]).toBe("E:/moved/m.mp3");
 

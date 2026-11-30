@@ -1,15 +1,18 @@
 // Nothing may pull a media file into the webview heap unbounded.
 //
-// This rule has now been broken FOUR times by four different modules, and every time the
+// This rule has now been broken FIVE times by five different modules, and every time the
 // symptom was the same: the app died with 0xE0000008 (Chromium's out-of-memory code) in
 // app.exe, because on desktop the asset protocol serves a range-less request by reading the
 // whole file into the RUST process first. A 1.84 GB screen recording killed the editor from
 // the video demuxer, then the audio engine, then — after both were fixed — from a decorative
-// timeline WAVEFORM. Fixing them one at a time is what let the next one ship.
+// timeline WAVEFORM. Fixing them one at a time is what let the next one ship. The fifth was the
+// fix for the second and third (art-daddy/backlog#268): both read the ffmpeg extract of the
+// clip's window whole, and a window is as long as the clip — a 2-hour clip's is 1.4 GB.
 //
 // So the list is pinned here. A module that materialises bytes must say which bound keeps it
-// finite; a new one fails this test until it does. The bounds that count are: a Range request,
-// an ffmpeg conform of the clip's window, or a hard size ceiling checked from a stat.
+// finite; a new one fails this test until it does. The bounds that count are: a Range request
+// for a bounded span, or a hard size ceiling checked from a stat. A conform of the clip's window
+// is NOT one on its own: it bounds the bytes by the clip, and a clip can run for hours.
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 
@@ -20,16 +23,20 @@ const SRC = join(__dirname, "..");
 /** file -> why its whole-buffer read cannot grow with the source file. */
 const BOUNDED = new Map<string, string>([
   [
-    "preview/videoSource.ts",
-    "Range requests only: reads the sample table, then one GOP's bytes at a time",
+    "preview/rangeRead.ts",
+    "Range requests only, each answered with at most ~1 MB; its callers ask for a bounded span " +
+      "(a GOP's samples in videoSource, one 10 s chunk of sound in wavChunks)",
   ],
   [
     "preview/audioEngine.ts",
-    "fetches the ffmpeg-conformed extract of the CLIP'S WINDOW, not the source",
+    "desktop reads the conformed extract by range, a 10 s chunk at a time, holding at most " +
+      "CACHED_CHUNKS; only the web build (no ffmpeg) reads the source whole, refused over " +
+      "MAX_PREVIEW_MEDIA_BYTES from a stat",
   ],
   [
     "components/ClipWaveform.tsx",
-    "same conformed window as the audio engine; refuses oversized where no ffmpeg exists",
+    "desktop scans the same extract by range, a chunk at a time (scanPeaks); only the web build " +
+      "reads the source whole, refused over MAX_PREVIEW_MEDIA_BYTES from a stat",
   ],
   [
     "preview/loader.ts",

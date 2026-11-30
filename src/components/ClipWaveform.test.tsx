@@ -16,6 +16,8 @@ vi.mock("../preview/resolve", () => ({
 
 import { ClipWaveform } from "./ClipWaveform";
 import { setPreviewAudioRunner } from "../preview/conformAudio";
+import { computePeaks, peaksToPath } from "../preview/waveform";
+import { type AssetRead, serveLikeTauri, virtualWav } from "../test/wavAsset";
 
 const SOURCE = "media_9a07ca3d8344";
 const HUGE = 1_840_198_666;
@@ -95,5 +97,73 @@ describe("ClipWaveform — bounded by the clip, not the file", () => {
     const { store } = storeOver(4_000_000);
     render(<ClipWaveform store={store} source={SOURCE} inSec={0} outSec={5} />);
     await waitFor(() => expect(h.resolved).toEqual([SOURCE]));
+  });
+});
+
+// art-daddy/backlog#268: the extract of a long window is itself too big to read in one piece (about
+// 11.5 MB a minute; a 3-hour clip's is 2.2 GB, and reading it whole took the app down). The
+// waveform reads it a chunk at a time, and still draws every peak of it.
+describe("ClipWaveform — the window's extract is read a piece at a time (art-daddy/backlog#268)", () => {
+  const RATE = 48_000;
+  const CHUNK_BYTES = 10 * RATE * 4;
+
+  /** Serve the extract as a WAV of `seconds` like the desktop app does; ffmpeg "writes" it. */
+  function extract(seconds: number, sample: (f: number, ch: number) => number) {
+    const reads: AssetRead[] = [];
+    vi.stubGlobal("fetch", serveLikeTauri(virtualWav(seconds * RATE, sample), reads));
+    const { store, written } = storeOver(HUGE);
+    setPreviewAudioRunner(
+      async () =>
+        ({
+          run: async (_p: string, args: string[]) => {
+            written.add(args[args.length - 1]);
+            return { code: 0, stdout: "", stderr: "" };
+          },
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        }) as any,
+    );
+    return { reads, store };
+  }
+
+  it("draws every peak of the window from chunked reads, never reading the extract whole", async () => {
+    // A different level each second, so a waveform drawn from the wrong part of the file, or
+    // from nothing, cannot match.
+    const level = (f: number, ch: number) =>
+      ch === 0 ? ((Math.floor(f / RATE) * 997) % 32768) - 16384 : 0;
+    const { reads, store } = extract(70, level);
+    const { container } = render(
+      <ClipWaveform store={store} source={SOURCE} inSec={0} outSec={70} />,
+    );
+    await waitFor(() => expect(container.querySelector("path")).not.toBeNull(), {
+      timeout: 10_000,
+    });
+    const whole = Float32Array.from({ length: 70 * RATE }, (_, f) => level(f, 0) / 32768);
+    expect(container.querySelector("path")!.getAttribute("d")).toBe(
+      peaksToPath(computePeaks(whole, 400), 100),
+    );
+    expect(reads.filter((r) => !r.ranged)).toEqual([]);
+    expect(Math.max(...reads.map((r) => r.to - r.from + 1))).toBeLessThanOrEqual(CHUNK_BYTES);
+  });
+
+  it("stops reading a 3-hour extract once its clip leaves the timeline", async () => {
+    const { reads, store } = extract(11_400, () => 0);
+    // Each answer comes back in a later task, as the app's own file server's do.
+    const served = fetch;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      await new Promise((r) => setTimeout(r, 0));
+      return served(url, init);
+    });
+    const { unmount } = render(
+      <ClipWaveform store={store} source={SOURCE} inSec={0} outSec={11_400} />,
+    );
+    await waitFor(() => expect(reads.length).toBeGreaterThan(0));
+    expect(reads.filter((r) => !r.ranged)).toEqual([]); // the bug read all 2.2 GB here
+    await waitFor(() => expect(reads.some((r) => r.from > 0)).toBe(true));
+    unmount();
+    const atUnmount = reads.length;
+    await new Promise((r) => setTimeout(r, 100));
+    // The chunk being read when it went may finish; nothing after it is asked for.
+    expect(reads.length - atUnmount).toBeLessThanOrEqual(2);
+    expect(reads.filter((r) => !r.ranged)).toEqual([]);
   });
 });

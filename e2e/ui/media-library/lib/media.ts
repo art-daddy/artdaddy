@@ -69,14 +69,15 @@ const CONTENT_TYPES: Record<string, string> = {
   ".m4a": "audio/mp4",
 };
 
-/** One file the app read through the asset protocol: its page path, the file behind it, when, and how many bytes it got
- *  (a whole read when `ranged` is false). */
+/** One file the app read through the asset protocol: its page path, the file behind it, when, how many bytes it got
+ *  (a whole read when `ranged` is false) and how long the file was at that moment. */
 export interface AssetRead {
   shown: string;
   real: string;
   at: number;
   got: number;
   ranged: boolean;
+  size: number;
 }
 
 const assetReads = new WeakMap<Page, AssetRead[]>();
@@ -112,7 +113,7 @@ export async function serveAssetsLikeTauri(qa: AgentRig): Promise<void> {
     }
     const type = CONTENT_TYPES[path.extname(file).toLowerCase()] ?? "application/octet-stream";
     const m = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers()["range"] ?? "");
-    const read = { shown, real: file, at: Date.now(), ranged: m !== null };
+    const read = { shown, real: file, at: Date.now(), ranged: m !== null, size: bytes.length };
     if (!m) {
       reads.push({ ...read, got: bytes.length });
       await route.fulfill({
@@ -354,16 +355,17 @@ export async function canPlaySound(
 }
 
 /** The preview's sound files (`cache/preview/audio_*.wav`, the clip's sound that ffmpeg extracts for the preview) that
- *  the app read whole while they were still being written: it got fewer bytes than the file holds now. Each is the
- *  known bug PREVIEW_SOUND_TORN, and the conform runs that wrote that file at the same time say how it came about. */
+ *  the app read while they were still being written: the file was shorter when it was read than it is now. The preview
+ *  reads them by range (art-daddy/backlog#268), so a read that learned a short length took the sound to be short. Each is
+ *  the known bug PREVIEW_SOUND_TORN, and the conform runs that wrote that file at the same time say how it came about. */
 export function tornPreviewSound(
   qa: AgentRig,
 ): Array<{ file: string; got: number; now: number; writers: number }> {
   return assetReadsOf(qa.page)
-    .filter((r) => !r.ranged && /\/cache\/preview\/audio_[^/]+\.wav$/.test(r.shown))
+    .filter((r) => /\/cache\/preview\/audio_[^/]+\.wav$/.test(r.shown))
     .map((r) => ({
       file: path.basename(r.shown),
-      got: r.got,
+      got: r.size,
       now: existsSync(r.real) ? statSync(r.real).size : 0,
       writers: qa.shell.sidecarRuns.filter(
         (run) =>

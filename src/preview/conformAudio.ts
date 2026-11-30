@@ -8,6 +8,9 @@
 //
 // It also decouples preview from the container: ffmpeg reads Matroska/Opus (which the file
 // above turned out to be, despite its .mp4 name) and hands back plain PCM.
+//
+// The extract is as long as the clip (about 11.5 MB a minute), so it is never read whole either:
+// wavChunks.ts reads it by range, a chunk at a time (art-daddy/backlog#268).
 import type { CommandRunner } from "../tools/command";
 import { shortHash } from "../tools/media";
 import type { ProjectStoreAccess } from "../tools/store";

@@ -15,7 +15,8 @@
 //
 // Stopgap, honestly: the real remedy is the preview PROXY the app already knows how to point at
 // (resolvePreviewUrl), so large sources are previewed from a small H.264 stand-in instead of
-// being refused.
+// being refused. On desktop no door reads preview media whole any more (the video and the sound
+// are read by range: videoSource.ts, wavChunks.ts), so this ceiling now guards the web build.
 export const MAX_PREVIEW_MEDIA_BYTES = 300 * 1024 * 1024;
 
 /** Unknown size (a platform without stat, a server without content-length) is ALLOWED, not

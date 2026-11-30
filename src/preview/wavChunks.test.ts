@@ -1,0 +1,202 @@
+// The preview reads a clip's extracted sound a chunk at a time (art-daddy/backlog#268). These hold
+// the reader to a file served like the desktop app serves it, with the header the bundled ffmpeg
+// writes, and compare what it returns with the same file decoded in one piece.
+import fc from "fast-check";
+import { describe, expect, it, vi } from "vitest";
+
+import {
+  type AssetRead,
+  FFMPEG_WAV_HEAD,
+  TAURI_RANGE_CAP,
+  serveLikeTauri,
+  virtualWav,
+} from "../test/wavAsset";
+import {
+  CHUNK_SECONDS,
+  ChunkCache,
+  WavReader,
+  parseWavHead,
+  scanPeaks,
+  toAudioBuffer,
+} from "./wavChunks";
+import { computePeaks } from "./waveform";
+
+const RATE = 48_000;
+const CHUNK_FRAMES = CHUNK_SECONDS * RATE;
+const CHUNK_BYTES = CHUNK_FRAMES * 4;
+
+type Sample = (frame: number, channel: number) => number;
+
+function serve(frames: number, sample: Sample): AssetRead[] {
+  const reads: AssetRead[] = [];
+  vi.stubGlobal("fetch", serveLikeTauri(virtualWav(frames, sample), reads));
+  return reads;
+}
+
+/** A sample pattern with no structure a reader could get right by accident. */
+const noise =
+  (seed: number): Sample =>
+  (f, ch) =>
+    (((Math.imul(f * 2 + ch + 1, 2654435761) ^ seed) >>> 0) % 65536) - 32768;
+
+/** Channel 0 of the whole file decoded in one piece: what a chunked read must agree with. */
+const wholeLeft = (frames: number, sample: Sample): Float32Array =>
+  Float32Array.from({ length: frames }, (_, f) => sample(f, 0) / 32768);
+
+/** A header with `extra` inserted between `fmt ` and `data`. */
+function headWith(extra: Uint8Array): Uint8Array {
+  const fmtEnd = 36; // RIFF(12) + fmt (8 + 16)
+  const out = new Uint8Array(fmtEnd + extra.length + 8);
+  out.set(FFMPEG_WAV_HEAD.subarray(0, fmtEnd));
+  out.set(extra, fmtEnd);
+  out.set(FFMPEG_WAV_HEAD.subarray(70, 78), fmtEnd + extra.length);
+  return out;
+}
+
+describe("parseWavHead", () => {
+  it("reads the layout ffmpeg writes, with the samples after its LIST chunk", () => {
+    expect(parseWavHead(FFMPEG_WAV_HEAD)).toEqual({ channels: 2, rate: 48_000, dataOffset: 78 });
+  });
+
+  it("walks past any chunk before the samples, odd-sized ones padded as RIFF says", () => {
+    const junk = Uint8Array.from([..."JUNK"].map((c) => c.charCodeAt(0)).concat([3, 0, 0, 0]));
+    const head = headWith(new Uint8Array([...junk, 1, 2, 3, 0]));
+    expect(parseWavHead(head)).toEqual({ channels: 2, rate: 48_000, dataOffset: head.length });
+  });
+
+  it("refuses what is not 16-bit PCM rather than playing it as noise", () => {
+    const float = FFMPEG_WAV_HEAD.slice();
+    float[20] = 3; // format: IEEE float
+    float[34] = 32; // bits per sample
+    expect(parseWavHead(float)).toBeNull();
+    expect(parseWavHead(FFMPEG_WAV_HEAD.subarray(0, 60))).toBeNull(); // no data chunk yet
+    expect(parseWavHead(new TextEncoder().encode("RIFF....AVI LIST"))).toBeNull();
+  });
+
+  it("never throws on junk, and reads no further than it was given", () => {
+    fc.assert(
+      fc.property(fc.uint8Array({ maxLength: 300 }), fc.boolean(), (bytes, riff) => {
+        const head = riff ? Uint8Array.from([...FFMPEG_WAV_HEAD.subarray(0, 12), ...bytes]) : bytes;
+        const got = parseWavHead(head);
+        if (got) expect(got.dataOffset).toBeLessThanOrEqual(head.length);
+      }),
+    );
+  });
+});
+
+describe("WavReader", () => {
+  it("reads every sample exactly once, in pieces no bigger than a chunk", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 1, max: 2 * CHUNK_FRAMES + 7_919 }),
+        fc.integer({ min: 0, max: 2 ** 31 - 1 }),
+        fc.integer({ min: 1, max: 500 }),
+        async (frames, seed, wanted) => {
+          const buckets = Math.min(wanted, frames);
+          const reads = serve(frames, noise(seed));
+          const reader = await WavReader.open("asset://clip.wav");
+          expect(reader?.frames).toBe(frames);
+          const peaks = await scanPeaks(reader!, buckets);
+          expect(peaks).toEqual(computePeaks(wholeLeft(frames, noise(seed)), buckets));
+          expect(reads.every((r) => r.ranged)).toBe(true);
+          expect(Math.max(...reads.map((r) => r.to - r.from + 1))).toBeLessThanOrEqual(CHUNK_BYTES);
+          const data = reads.filter((r) => r.from >= 78).reduce((n, r) => n + r.got, 0);
+          expect(data).toBe(frames * 4);
+        },
+      ),
+      { numRuns: 25 },
+    );
+  });
+
+  it("takes the length from the file, not from the size the header claims", async () => {
+    // The header says 1,920 bytes of samples (what ffmpeg wrote for a short file): a reader that
+    // trusted it would play 10 ms of a 3-hour clip.
+    serve(547_200_000, noise(7));
+    const reader = await WavReader.open("asset://long.wav");
+    expect(reader?.frames).toBe(547_200_000);
+    expect(reader?.duration).toBe(11_400);
+    expect(reader?.chunks).toBe(1_140);
+  });
+
+  it("reads the last chunk short and nothing past the end", async () => {
+    const reads = serve(CHUNK_FRAMES + 10, noise(3));
+    const reader = (await WavReader.open("asset://clip.wav"))!;
+    expect((await reader.read(1)).length).toBe(20);
+    const before = reads.length;
+    expect((await reader.read(2)).length).toBe(0);
+    expect(reads.length).toBe(before);
+  });
+
+  it("opens nothing for a file with no sample in it yet", async () => {
+    serve(0, noise(1));
+    expect(await WavReader.open("asset://empty.wav")).toBeNull();
+  });
+
+  it("reads a chunk from its own offset, in as many ranges as the file server needs", async () => {
+    const reads = serve(3 * CHUNK_FRAMES, noise(5));
+    const reader = (await WavReader.open("asset://clip.wav"))!;
+    await reader.read(1);
+    const asked = reads.filter((r) => r.from >= 78);
+    expect(asked.map((r) => r.got)).toEqual([TAURI_RANGE_CAP, CHUNK_BYTES - TAURI_RANGE_CAP]);
+    expect(asked[0].from).toBe(78 + CHUNK_BYTES);
+  });
+});
+
+describe("scanPeaks", () => {
+  it("stops reading once nobody wants the waveform", async () => {
+    const reads = serve(4 * CHUNK_FRAMES, noise(9));
+    const reader = (await WavReader.open("asset://clip.wav"))!;
+    let asked = 0;
+    // Wanted for the first chunk only: the component unmounts while it is being read.
+    expect(await scanPeaks(reader, 100, () => ++asked <= 1)).toBeNull();
+    const data = reads.filter((r) => r.from >= 78).reduce((n, r) => n + r.got, 0);
+    expect(data).toBe(CHUNK_BYTES);
+  });
+});
+
+describe("toAudioBuffer", () => {
+  it("splits interleaved samples into channels, full scale at -32768", () => {
+    const made: Array<{ ch: number; length: number; rate: number; data: Float32Array[] }> = [];
+    const ctx = {
+      createBuffer(ch: number, length: number, rate: number) {
+        const data = Array.from({ length: ch }, () => new Float32Array(length));
+        made.push({ ch, length, rate, data });
+        return { getChannelData: (c: number) => data[c] };
+      },
+    } as unknown as BaseAudioContext;
+    const samples = Int16Array.from([-32768, 32767, 16384, -1, 7]);
+    const buffer = toAudioBuffer(ctx, samples, { channels: 2, rate: 44_100, dataOffset: 0 });
+    expect(buffer).not.toBeNull();
+    expect(made[0]).toMatchObject({ ch: 2, length: 2, rate: 44_100 });
+    expect([...made[0].data[0]]).toEqual([-1, 0.5]);
+    expect([...made[0].data[1]]).toEqual([32767 / 32768, -1 / 32768]);
+    expect(toAudioBuffer(ctx, Int16Array.from([5]), { channels: 2, rate: 1, dataOffset: 0 })).toBe(
+      null,
+    );
+  });
+});
+
+describe("ChunkCache", () => {
+  it("never holds more than its cap, and keeps the most recently used", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 6 }),
+        fc.array(fc.tuple(fc.boolean(), fc.integer({ min: 0, max: 9 })), { maxLength: 60 }),
+        (cap, ops) => {
+          const cache = new ChunkCache<number>(cap);
+          const recent: number[] = []; // most recent last
+          for (const [write, key] of ops) {
+            if (write) cache.set(String(key), key);
+            else if (cache.get(String(key)) === undefined) continue;
+            recent.splice(recent.indexOf(key) >>> 0, recent.includes(key) ? 1 : 0);
+            recent.push(key);
+            recent.splice(0, Math.max(0, recent.length - cap));
+            expect(cache.size).toBeLessThanOrEqual(cap);
+          }
+          for (const key of recent) expect(cache.get(String(key))).toBe(key);
+          expect(cache.size).toBe(recent.length);
+        },
+      ),
+    );
+  });
+});

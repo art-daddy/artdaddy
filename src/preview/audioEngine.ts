@@ -14,18 +14,113 @@ import { conformWindow, previewRunner } from "./conformAudio";
 import { displayName, overPreviewBudget, tooLargeNotice } from "./mediaBudget";
 import { peakOf } from "./meter";
 import { resolveSourceUrl } from "./resolve";
+import { CHUNK_SECONDS, ChunkCache, WavReader, toAudioBuffer } from "./wavChunks";
 
 export { setPreviewAudioRunner } from "./conformAudio";
 
 type AudioCtor = { new (): AudioContext };
 
+/** Decoded chunks kept across every clip: 24 of 10 s at 48 kHz stereo is about 92 MB, whatever
+ *  the length of the clips on the timeline. */
+const CACHED_CHUNKS = 24;
+/** Sound scheduled ahead of the clock, and chunks read ahead of it. */
+const AHEAD_SEC = 2;
+const PREFETCH_SEC = 8;
+const PUMP_MS = 250;
+/** A piece whose chunk arrives after its moment starts this far ahead of the clock instead. */
+const LATE_LEAD_SEC = 0.02;
+const MIN_PIECE_SEC = 1e-5;
+
+/** The sound a clip plays, in decoded pieces. A whole decoded file is one piece; a conformed
+ *  window is read a chunk at a time, so a long clip is never held, or read, in one piece. */
+interface ClipSound {
+  /** Seconds of sound. */
+  readonly duration: number;
+  /** The decoded piece holding second `t` and the second it starts at, or null while it is still
+   *  being read (asking starts the read). */
+  at(t: number): { buffer: AudioBuffer; start: number } | null;
+}
+
+class WholeSound implements ClipSound {
+  constructor(private readonly buffer: AudioBuffer) {}
+  get duration(): number {
+    return this.buffer.duration;
+  }
+  at(): { buffer: AudioBuffer; start: number } {
+    return { buffer: this.buffer, start: 0 };
+  }
+}
+
+class ChunkedSound implements ClipSound {
+  private readonly reading = new Set<number>();
+  private readonly failed = new Set<number>();
+
+  constructor(
+    private readonly key: string,
+    private readonly reader: WavReader,
+    private readonly ctx: BaseAudioContext,
+    private readonly cache: ChunkCache<AudioBuffer>,
+    private readonly arrived: () => void,
+  ) {}
+
+  get duration(): number {
+    return this.reader.duration;
+  }
+
+  at(t: number): { buffer: AudioBuffer; start: number } | null {
+    const k = Math.floor(t / CHUNK_SECONDS);
+    if (!(k >= 0 && k < this.reader.chunks)) return null;
+    const id = `${this.key}#${k}`;
+    const buffer = this.cache.get(id);
+    if (buffer) return { buffer, start: k * CHUNK_SECONDS };
+    if (!this.reading.has(k) && !this.failed.has(k)) {
+      this.reading.add(k);
+      void this.reader
+        .read(k)
+        .then((samples) => {
+          const decoded = toAudioBuffer(this.ctx, samples, this.reader.format);
+          if (decoded) this.cache.set(id, decoded);
+          else this.failed.add(k);
+        })
+        .catch(() => this.failed.add(k))
+        .finally(() => {
+          this.reading.delete(k);
+          this.arrived();
+        });
+    }
+    return null;
+  }
+}
+
+/** One clip being played: the pieces of its sound are scheduled a little ahead of the clock. */
+interface Voice {
+  sound: ClipSound;
+  /** The clip's volume envelope: every piece plays into it. */
+  into: AudioNode;
+  rate: number;
+  /** Buffer second a loop returns to; null when the clip plays its window once. */
+  loopFrom: number | null;
+  /** Buffer second it stops at (a loop's end). */
+  until: number;
+  /** Buffer second the next piece starts at, and the context time it sounds. */
+  pos: number;
+  when: number;
+  /** Context time the clip falls silent. */
+  end: number;
+  done: boolean;
+  /** Pieces started and not yet ended. */
+  live: number;
+  /** Disconnect the clip's gains once nothing more plays through them. */
+  release: () => void;
+}
+
 interface Scheduled {
   trackId: string;
   source: string;
-  /** Which decoded buffer this clip plays: the source alone when the whole file was decoded,
+  /** Which decoded sound this clip plays: the source alone when the whole file was decoded,
    *  the source PLUS its window when only that window was extracted. */
   key: string;
-  /** Source second the decoded buffer starts at — 0 for a whole-file decode, srcIn for a
+  /** Source second the decoded sound starts at — 0 for a whole-file decode, srcIn for a
    *  conformed window. Every offset below is in BUFFER time, so it subtracts this. */
   base: number;
   startSec: number; // timeline in-point (s)
@@ -157,11 +252,14 @@ export class PreviewAudio {
   private readonly buses = new Map<string, Bus>();
   /** Reused across every read so metering at 60Hz allocates nothing. */
   private scratch: Float32Array<ArrayBuffer> | null = null;
-  private readonly buffers = new Map<string, AudioBuffer | null>(); // null = in-flight / no audio
-  private nodes: AudioBufferSourceNode[] = [];
+  private readonly sounds = new Map<string, ClipSound | null>(); // null = in-flight / no audio
+  private cache = new ChunkCache<AudioBuffer>(CACHED_CHUNKS);
+  private nodes = new Set<AudioBufferSourceNode>();
+  private voices: Voice[] = [];
+  private pumping: ReturnType<typeof setInterval> | null = null;
   private clips: Scheduled[] = [];
   private store: ProjectStoreAccess | null = null;
-  private project: string | null = null; // whose schedule `clips`/`buffers` belong to
+  private project: string | null = null; // whose schedule `clips`/`sounds` belong to
   private playing = false;
   private fromSec = 0; // playhead when play() was called
   private startedAt = 0; // ctx.currentTime when play() was called
@@ -298,15 +396,16 @@ export class PreviewAudio {
   }
 
   /** Decode what each clip needs. Preview audio is bounded by the clip's WINDOW, not the
-   *  source file: ffmpeg extracts just that span (see conformAudio) and only the extract is
-   *  pulled into memory. Without an ffmpeg (the web build) it falls back to decoding the
-   *  source whole, which is why the size ceiling still guards that path. */
+   *  source file: ffmpeg extracts just that span (see conformAudio), and the extract is read a
+   *  chunk at a time as playback reaches it (see wavChunks), never whole. Without an ffmpeg (the
+   *  web build) it falls back to decoding the source whole, which is why the size ceiling still
+   *  guards that path. */
   private async decode(clips: Scheduled[]): Promise<void> {
     if (!this.store || clips.length === 0) return;
     const ctx = this.ensureCtx();
     if (!ctx) return;
     const runner = await previewRunner();
-    // One decode per distinct window, not per clip: two clips on the same span share a buffer.
+    // One decode per distinct window, not per clip: two clips on the same span share a sound.
     const wanted = new Map<string, Scheduled[]>();
     for (const c of clips) {
       const key = runner
@@ -318,11 +417,11 @@ export class PreviewAudio {
     }
     await Promise.all(
       [...wanted].map(async ([key, group]) => {
-        if (this.buffers.has(key)) return; // decoded or already in-flight
-        this.buffers.set(key, null);
+        if (this.sounds.has(key)) return; // decoded or already in-flight
+        this.sounds.set(key, null);
         const c = group[0];
         try {
-          let ref = c.source;
+          let sound: ClipSound | null;
           if (runner) {
             const wav = await conformWindow(
               { store: this.store!, runner },
@@ -331,15 +430,21 @@ export class PreviewAudio {
               c.srcOutSec,
             );
             if (!wav) return; // no audio in that span — legitimately silent
-            ref = wav;
-          } else if (await this.tooBigToDecode(c.source)) return;
-          const url = await resolveSourceUrl(this.store!, ref);
-          if (!url) return;
-          const bytes = await (await fetch(url)).arrayBuffer();
-          const audio = await ctx.decodeAudioData(bytes);
+            const url = await resolveSourceUrl(this.store!, wav);
+            if (!url) return;
+            const reader = await WavReader.open(url);
+            if (!reader) return;
+            sound = new ChunkedSound(key, reader, ctx, this.cache, () => this.pump());
+          } else {
+            if (await this.tooBigToDecode(c.source)) return;
+            const url = await resolveSourceUrl(this.store!, c.source);
+            if (!url) return;
+            const bytes = await (await fetch(url)).arrayBuffer();
+            sound = new WholeSound(await ctx.decodeAudioData(bytes));
+          }
           // Only keep it if the slot is still present — reset() (project switch)
           // deletes it, which is how we drop a stale in-flight decode.
-          if (this.buffers.has(key)) this.buffers.set(key, audio);
+          if (this.sounds.has(key)) this.sounds.set(key, sound);
         } catch {
           /* video with no audio track / undecodable — stays null and is skipped */
         }
@@ -379,6 +484,8 @@ export class PreviewAudio {
     this.fromSec = fromSec;
     this.startedAt = ctx.currentTime + 0.02; // tiny lead so every source schedules in the future
     for (const c of this.clips) this.scheduleClip(ctx, c, fromSec, this.startedAt);
+    if (this.voices.some((v) => !v.done) && !this.pumping)
+      this.pumping = setInterval(() => this.pump(), PUMP_MS);
   }
 
   pause(): void {
@@ -404,7 +511,8 @@ export class PreviewAudio {
     this.masterBus = null;
     this.buses.clear();
     this.scratch = null;
-    this.buffers.clear();
+    this.sounds.clear();
+    this.cache = new ChunkCache<AudioBuffer>(CACHED_CHUNKS);
     this.clips = [];
     this.project = null; // a disposed engine holds no project, so a rebind reloads
   }
@@ -412,7 +520,7 @@ export class PreviewAudio {
   /** Forget the windows that decoded to nothing, so the next load() tries them again: a file
    *  relinked since was offline when they were tried. Decoded audio is kept. */
   forgetUnresolved(): void {
-    for (const [key, buffer] of this.buffers) if (buffer === null) this.buffers.delete(key);
+    for (const [key, sound] of this.sounds) if (sound === null) this.sounds.delete(key);
   }
 
   /** Drop the schedule + decoded audio; keep the context. Prefer setProject() for a
@@ -420,7 +528,9 @@ export class PreviewAudio {
   reset(): void {
     this.stopNodes();
     this.playing = false;
-    this.buffers.clear();
+    this.sounds.clear();
+    // A chunk still being read for the project that went away lands in the old cache, unseen.
+    this.cache = new ChunkCache<AudioBuffer>(CACHED_CHUNKS);
     this.clips = [];
     // Track ids belong to the project that just went away; keeping their buses would leave
     // meters reading against lanes that no longer exist.
@@ -442,34 +552,28 @@ export class PreviewAudio {
 
   private scheduleClip(ctx: AudioContext, c: Scheduled, fromSec: number, t0: number): void {
     if (c.endSec <= fromSec) return; // already finished before the playhead
-    const buf = this.buffers.get(c.key);
-    if (!buf || !this.master) return; // not decoded yet / no audio track
+    const sound = this.sounds.get(c.key);
+    if (!sound || !this.master) return; // not decoded yet / no audio track
     const clipFrom = Math.max(c.startSec, fromSec);
     const when = t0 + (clipFrom - fromSec); // ctx time this clip should sound
     const wallDur = c.endSec - clipFrom; // seconds it occupies on the timeline
     if (wallDur <= 0) return;
     const into = clipFrom - c.startSec; // timeline seconds already elapsed in the clip
 
-    // Source window within the decoded buffer, in BUFFER time: a conformed extract starts at
+    // Source window within the decoded sound, in BUFFER time: a conformed extract starts at
     // the clip's source in-point, so `base` shifts both edges back to it (0 when whole-file).
     const srcIn = Math.max(0, c.srcInSec - c.base);
     const srcOut =
-      c.srcOutSec > c.srcInSec ? Math.min(c.srcOutSec - c.base, buf.duration) : buf.duration;
+      c.srcOutSec > c.srcInSec ? Math.min(c.srcOutSec - c.base, sound.duration) : sound.duration;
     const srcSpan = Math.max(0, srcOut - srcIn);
-
-    const node = ctx.createBufferSource();
-    node.buffer = buf;
 
     let offset: number;
     let rate: number;
-    let startDur: number | undefined; // start()'s 3rd arg (source secs); undefined = run until stop()
+    let startDur: number | undefined; // source secs to play; undefined = loop until the slot ends
     let looped = false;
     if (c.loop && srcSpan > 1e-4) {
-      // Repeat the source window to fill the slot; stop() bounds it to the clip.
+      // Repeat the source window to fill the slot.
       rate = c.speed;
-      node.loop = true;
-      node.loopStart = srcIn;
-      node.loopEnd = srcOut;
       offset = srcIn + ((((into * rate) % srcSpan) + srcSpan) % srcSpan);
       looped = true;
     } else if (c.stretch && srcSpan > 1e-4) {
@@ -479,14 +583,13 @@ export class PreviewAudio {
       offset = srcIn + into * rate;
       startDur = wallDur * rate; // consumes exactly up to srcOut
     } else {
-      // Play the source once at `speed`, clamped to what's left of the buffer.
+      // Play the source once at `speed`, clamped to what's left of the sound.
       rate = c.speed;
       offset = srcIn + into * c.speed;
-      if (offset >= buf.duration) return;
-      startDur = Math.min(wallDur * c.speed, buf.duration - offset);
+      if (offset >= sound.duration) return;
+      startDur = Math.min(wallDur * c.speed, sound.duration - offset);
       if (startDur <= 0) return;
     }
-    node.playbackRate.value = rate;
 
     // Two gains, in graph order: the volume ENVELOPE then the fade ramps. Interleaving both
     // onto one AudioParam means two independent schedules fighting over the same automation
@@ -494,8 +597,8 @@ export class PreviewAudio {
     // chain does too.
     const envGain = ctx.createGain();
     const gain = ctx.createGain();
-    // When the clip stops sounding: looped nodes run until we stop() them at the
-    // slot end; the others auto-stop after startDur (source secs) at their rate.
+    // When the clip stops sounding: a loop runs until the slot ends; the rest after
+    // startDur (source secs) at their rate.
     const audibleEnd = looped ? when + wallDur : when + (startDur as number) / rate;
     const vol = c.volume;
     if (c.volumeCurve.length) {
@@ -530,32 +633,158 @@ export class PreviewAudio {
       gain.gain.setValueAtTime(1, audibleEnd - fout);
       gain.gain.linearRampToValueAtTime(0, audibleEnd);
     }
-    node
-      .connect(envGain)
-      .connect(gain)
-      .connect(this.busFor(ctx, c.trackId) ?? this.master);
+    envGain.connect(gain).connect(this.busFor(ctx, c.trackId) ?? this.master);
+    const voice: Voice = {
+      sound,
+      into: envGain,
+      rate,
+      loopFrom: looped ? srcIn : null,
+      until: looped ? srcOut : offset + (startDur as number),
+      pos: offset,
+      when,
+      end: audibleEnd,
+      done: false,
+      live: 0,
+      release: () => {
+        try {
+          envGain.disconnect();
+          gain.disconnect();
+        } catch {
+          /* already torn down */
+        }
+      },
+    };
+    this.voices.push(voice);
+    this.pumpVoice(ctx, voice);
+  }
+
+  /** Schedule what is due on every playing clip and read ahead what will be. Runs on a timer
+   *  while anything plays, and as soon as a chunk arrives. */
+  private pump(): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.playing) return;
+    for (const v of this.voices) if (!v.done) this.pumpVoice(ctx, v);
+    this.voices = this.voices.filter((v) => !v.done || v.live > 0);
+    if (!this.voices.some((v) => !v.done) && this.pumping) {
+      clearInterval(this.pumping);
+      this.pumping = null;
+    }
+  }
+
+  /** Start the pieces of `v` that are due, then ask for the chunk it needs next. */
+  private pumpVoice(ctx: AudioContext, v: Voice): void {
+    const now = ctx.currentTime;
+    while (!v.done && v.when < now + (v.sound instanceof WholeSound ? Infinity : AHEAD_SEC)) {
+      // Its moment has passed (its chunk came late): start where the clock is now, so the clip
+      // keeps time with the picture instead of playing behind it.
+      const late = now + LATE_LEAD_SEC - v.when;
+      if (late > 0) this.skip(v, late);
+      if (
+        v.when >= v.end - MIN_PIECE_SEC ||
+        (v.loopFrom === null && v.pos >= v.until - MIN_PIECE_SEC)
+      ) {
+        this.finish(v);
+        break;
+      }
+      const piece = v.sound.at(v.pos);
+      if (!piece) return; // still being read: the pump comes back when it arrives
+      const pieceEnd = piece.start + piece.buffer.duration;
+      if (
+        v.loopFrom !== null &&
+        v.loopFrom >= piece.start &&
+        v.pos >= piece.start &&
+        v.until <= pieceEnd + MIN_PIECE_SEC
+      ) {
+        // The whole loop sits in this piece: one node repeats it seamlessly until the slot ends.
+        this.startPiece(ctx, v, piece);
+        this.finish(v);
+        break;
+      }
+      const avail = Math.min(pieceEnd, v.until) - v.pos;
+      if (avail <= MIN_PIECE_SEC) {
+        // A hair short of the piece's end (rounding, after a skip): the rest is in the next one.
+        if (v.pos < pieceEnd && pieceEnd < Math.min(v.until, v.sound.duration) - MIN_PIECE_SEC) {
+          v.pos = pieceEnd;
+          continue;
+        }
+        // The end of the sound, or of a loop's window.
+        if (v.loopFrom === null || v.until - v.loopFrom <= MIN_PIECE_SEC) {
+          this.finish(v);
+          break;
+        }
+        v.pos = v.loopFrom;
+        continue;
+      }
+      const dur = Math.min(avail, (v.end - v.when) * v.rate);
+      if (dur <= MIN_PIECE_SEC) {
+        this.finish(v);
+        break;
+      }
+      this.startPiece(ctx, v, piece, dur);
+      v.when += dur / v.rate;
+      // Land exactly on the piece's end, so the next lookup finds the next chunk, not this one.
+      v.pos = dur === avail ? Math.min(pieceEnd, v.until) : v.pos + dur;
+      if (v.loopFrom !== null && v.pos >= v.until - MIN_PIECE_SEC) v.pos = v.loopFrom;
+    }
+    if (!v.done && v.when < now + PREFETCH_SEC) v.sound.at(v.pos);
+  }
+
+  /** Move `v` on by `sec` of the clock without playing it. */
+  private skip(v: Voice, sec: number): void {
+    v.when += sec;
+    v.pos += sec * v.rate;
+    if (v.loopFrom !== null && v.pos >= v.until) {
+      const span = v.until - v.loopFrom;
+      v.pos = span > MIN_PIECE_SEC ? v.loopFrom + ((v.pos - v.loopFrom) % span) : v.loopFrom;
+    }
+  }
+
+  private finish(v: Voice): void {
+    v.done = true;
+    if (v.live === 0) v.release();
+  }
+
+  /** Play `piece` from `v`'s position: for `dur` source seconds, or looping `v`'s window until
+   *  the slot ends when no `dur` is given. */
+  private startPiece(
+    ctx: AudioContext,
+    v: Voice,
+    piece: { buffer: AudioBuffer; start: number },
+    dur?: number,
+  ): void {
+    const node = ctx.createBufferSource();
+    node.buffer = piece.buffer;
+    node.playbackRate.value = v.rate;
+    node.connect(v.into);
     try {
-      if (startDur !== undefined) node.start(when, offset, startDur);
-      else node.start(when, offset);
+      if (dur !== undefined) node.start(v.when, v.pos - piece.start, dur);
+      else {
+        node.loop = true;
+        node.loopStart = (v.loopFrom ?? 0) - piece.start;
+        node.loopEnd = v.until - piece.start;
+        node.start(v.when, v.pos - piece.start);
+      }
     } catch {
       return;
     }
-    if (looped) {
+    if (dur === undefined) {
       try {
-        node.stop(audibleEnd);
+        node.stop(v.end);
       } catch {
         /* ignore */
       }
     }
+    v.live++;
+    this.nodes.add(node);
     node.onended = () => {
+      this.nodes.delete(node);
       try {
         node.disconnect();
-        gain.disconnect();
       } catch {
         /* already torn down */
       }
+      if (--v.live === 0 && v.done) v.release();
     };
-    this.nodes.push(node);
   }
 
   private stopNodes(): void {
@@ -568,6 +797,12 @@ export class PreviewAudio {
         /* already stopped */
       }
     }
-    this.nodes = [];
+    this.nodes.clear();
+    for (const v of this.voices) v.release();
+    this.voices = [];
+    if (this.pumping) {
+      clearInterval(this.pumping);
+      this.pumping = null;
+    }
   }
 }
