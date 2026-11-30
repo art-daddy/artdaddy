@@ -1,0 +1,304 @@
+// Every tool that writes media into the project and adds it to the library hands the file over BY
+// PATH: hashed natively, moved into the library, never read whole into the webview
+// (art-daddy/backlog#271). A whole read refuses anything over the 64 MiB ceiling, so a join of
+// rendered parts, a long cut or a long download used to fail after all the work was done. The disk
+// below reports every file a tool wrote at 5 GB, so a whole read meets the store's real ceiling, and
+// it hashes, moves and links files the way the desktop does.
+import { createHash } from "node:crypto";
+
+import { describe, expect, it } from "vitest";
+
+import type { CommandRunner } from "./command";
+import type { ClientToolContext } from "./context";
+import { importMediaTool } from "./import";
+import { clipVideoTool, cropImageTool, runFfmpegTool } from "./media";
+import { downloadVideoTool } from "./net";
+import {
+  INTERNAL_DIR,
+  ProjectStoreAccess,
+  joinPath,
+  type DirEntry,
+  type FsLike,
+  type MediaProbe,
+} from "./store";
+
+type Rec = Record<string, unknown>;
+
+const DIR = "C:/proj";
+const FOOTAGE = "D:/footage";
+const FIVE_GB = 5 * 1024 ** 3;
+
+const PROBE = JSON.stringify({
+  format: { format_name: "mov,mp4,m4a", duration: "600", size: String(FIVE_GB) },
+  streams: [
+    {
+      codec_type: "video",
+      width: 1280,
+      height: 720,
+      r_frame_rate: "30/1",
+      avg_frame_rate: "30/1",
+      codec_name: "h264",
+      pix_fmt: "yuv420p",
+    },
+  ],
+});
+
+const text = (s: string): Uint8Array => new TextEncoder().encode(s);
+const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
+
+class Disk implements FsLike {
+  readonly files = new Map<string, Uint8Array>();
+  readonly texts = new Map<string, string>();
+  /** Files reported at 5 GB. */
+  readonly big = new Set<string>();
+  /** The last file a tool wrote. */
+  produced: { path: string; bytes: Uint8Array } | null = null;
+  /** A move into a path starting with this fails, as a full or locked disk would. */
+  failMovesInto: string | null = null;
+
+  /** `streams: false` is a platform with no native hash: the web build, which reads files whole. */
+  constructor(streams = true) {
+    if (!streams) Object.assign(this, { probeMedia: undefined, appendBytes: undefined });
+  }
+
+  put(path: string, contents: string, big = false): void {
+    const n = joinPath(path);
+    this.files.set(n, text(contents));
+    if (big) this.big.add(n);
+  }
+  private isDir(n: string): boolean {
+    return [...this.files.keys(), ...this.texts.keys()].some((k) => k.startsWith(`${n}/`));
+  }
+  private sizeOf(n: string): number {
+    return this.big.has(n) ? FIVE_GB : this.files.get(n)!.length;
+  }
+  async exists(p: string): Promise<boolean> {
+    const n = joinPath(p);
+    return this.files.has(n) || this.texts.has(n) || this.isDir(n);
+  }
+  async readTextFile(p: string): Promise<string> {
+    const t = this.texts.get(joinPath(p));
+    if (t === undefined) throw new Error("ENOENT");
+    return t;
+  }
+  async writeTextFile(p: string, c: string): Promise<void> {
+    this.texts.set(joinPath(p), c);
+  }
+  async mkdir(): Promise<void> {}
+  async readBytes(p: string): Promise<Uint8Array> {
+    const n = joinPath(p);
+    const b = this.files.get(n);
+    if (b) return b;
+    const t = this.texts.get(n);
+    if (t !== undefined) return text(t);
+    throw new Error("ENOENT");
+  }
+  async writeBytes(p: string, b: Uint8Array): Promise<void> {
+    this.files.set(joinPath(p), b);
+  }
+  async appendBytes(p: string, b: Uint8Array): Promise<void> {
+    const n = joinPath(p);
+    const old = this.files.get(n) ?? new Uint8Array();
+    const out = new Uint8Array(old.length + b.length);
+    out.set(old);
+    out.set(b, old.length);
+    this.files.set(n, out);
+  }
+  async stat(p: string): Promise<{ isDirectory: boolean; size: number }> {
+    const n = joinPath(p);
+    if (this.files.has(n)) return { isDirectory: false, size: this.sizeOf(n) };
+    const t = this.texts.get(n);
+    if (t !== undefined) return { isDirectory: false, size: t.length };
+    if (this.isDir(n)) return { isDirectory: true, size: 0 };
+    throw new Error("ENOENT");
+  }
+  async probeMedia(p: string, headBytes: number): Promise<MediaProbe> {
+    const n = joinPath(p);
+    const b = this.files.get(n);
+    if (!b) throw new Error("ENOENT");
+    const sha = sha256(b);
+    return {
+      id12: sha.slice(0, 12),
+      sha256: sha,
+      size: this.sizeOf(n),
+      head: b.slice(0, headBytes),
+    };
+  }
+  async rename(from: string, to: string): Promise<void> {
+    const [f, t] = [joinPath(from), joinPath(to)];
+    if (this.failMovesInto && t.startsWith(this.failMovesInto))
+      throw new Error(`could not move ${f}: the disk refused`);
+    const b = this.files.get(f);
+    if (b) {
+      this.files.set(t, b);
+      this.files.delete(f);
+      if (this.big.delete(f)) this.big.add(t);
+      return;
+    }
+    const s = this.texts.get(f);
+    if (s === undefined) throw new Error("ENOENT");
+    this.texts.set(t, s);
+    this.texts.delete(f);
+  }
+  async remove(p: string): Promise<void> {
+    const n = joinPath(p);
+    this.files.delete(n);
+    this.texts.delete(n);
+    this.big.delete(n);
+  }
+  async readDir(p: string): Promise<DirEntry[]> {
+    const prefix = `${joinPath(p)}/`;
+    const entries = new Map<string, boolean>();
+    for (const k of [...this.files.keys(), ...this.texts.keys()]) {
+      if (!k.startsWith(prefix)) continue;
+      const [name, ...rest] = k.slice(prefix.length).split("/");
+      entries.set(name, entries.get(name) === true || rest.length > 0);
+    }
+    return [...entries].map(([name, isDirectory]) => ({ name, isDirectory }));
+  }
+}
+
+/** ffprobe describes a 10-minute 720p film; ffmpeg and yt-dlp write where they are told to (yt-dlp
+ *  after `-o`, ffmpeg its last argument), at 5 GB unless `bigOutputs` is false. */
+function ctxOn(disk: Disk, bigOutputs = true): ClientToolContext {
+  const runner: CommandRunner = {
+    async run(program, args) {
+      if (program === "ffprobe") return { code: 0, stdout: PROBE, stderr: "" };
+      const at = args.indexOf("-o");
+      const out = joinPath(program === "yt-dlp" && at >= 0 ? args[at + 1] : args[args.length - 1]);
+      const bytes = text(`${program} wrote ${out}`);
+      disk.files.set(out, bytes);
+      if (bigOutputs) disk.big.add(out);
+      disk.produced = { path: out, bytes };
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  };
+  return { store: new ProjectStoreAccess(DIR, disk), runner };
+}
+
+/** Every whole read the store is asked for of a file over the ceiling: what must never happen. */
+function watchWholeReads(store: ProjectStoreAccess, disk: Disk): string[] {
+  const reads: string[] = [];
+  const read = store.readBytes.bind(store);
+  store.readBytes = (p: string) => {
+    if (disk.big.has(joinPath(p))) reads.push(joinPath(p));
+    return read(p);
+  };
+  return reads;
+}
+
+function catalogRows(disk: Disk): Rec[] {
+  const raw = disk.texts.get(joinPath(DIR, INTERNAL_DIR, "library.json"));
+  return raw ? ((JSON.parse(raw) as { clips?: Rec[] }).clips ?? []) : [];
+}
+
+const JOIN = {
+  inputs: ["part1.mp4", "part2.mp4"],
+  args: ["-i", "{in0}", "-i", "{in1}", "-filter_complex", "concat=n=2:v=1:a=1", "{out}"],
+  output_name: "joined.mp4",
+};
+
+function withParts(disk: Disk): Disk {
+  disk.put(`${DIR}/part1.mp4`, "part one");
+  disk.put(`${DIR}/part2.mp4`, "part two");
+  disk.put(`${DIR}/poster.png`, "poster");
+  return disk;
+}
+
+/** The tools that write a file into the project and add it to the library. */
+const PRODUCERS: [string, (ctx: ClientToolContext) => Promise<Rec>][] = [
+  ["run_ffmpeg, joining parts", (ctx) => runFfmpegTool(JOIN, ctx)],
+  [
+    "clip_video",
+    (ctx) =>
+      clipVideoTool(
+        { media_ref: "part1.mp4", start_s: 0, end_s: 540, output_name: "long-cut.mp4" },
+        ctx,
+      ),
+  ],
+  [
+    "crop_image",
+    (ctx) => cropImageTool({ media_ref: "poster.png", bbox: { x: 0, y: 0, w: 640, h: 360 } }, ctx),
+  ],
+  [
+    "download_video",
+    (ctx) => downloadVideoTool({ url: "https://example.com/talk", output_name: "talk.mp4" }, ctx),
+  ],
+];
+
+describe("media a tool wrote enters the library by path, whatever its size", () => {
+  for (const [name, run] of PRODUCERS) {
+    it(`${name}: a 5 GB output is moved into the library and its media_ref returned, never read whole`, async () => {
+      const disk = withParts(new Disk());
+      const ctx = ctxOn(disk);
+      const reads = watchWholeReads(ctx.store, disk);
+
+      const r = await run(ctx);
+
+      expect(r.ok, JSON.stringify(r)).toBe(true);
+      const { path: out, bytes } = disk.produced!;
+      const id = `media_${sha256(bytes).slice(0, 12)}`;
+      expect(r.media_ref).toBe(id);
+      const row = catalogRows(disk).find((c) => c.id === id);
+      expect(row?.external).toBeUndefined();
+      expect(String(row?.path)).toMatch(new RegExp(`^library/${id}\\.`));
+      expect(row?.size_bytes).toBe(FIVE_GB);
+      // The library holds the very bytes the tool wrote, moved rather than copied: a film of
+      // several GB is not on the disk twice.
+      expect(disk.files.get(joinPath(DIR, String(row?.path)))).toEqual(bytes);
+      expect(disk.files.has(out)).toBe(false);
+      expect(reads).toEqual([]);
+    });
+  }
+
+  it("import_media of a folder links each file over the ceiling in place, never read whole", async () => {
+    const disk = new Disk();
+    disk.put(`${FOOTAGE}/a.mp4`, "first film", true);
+    disk.put(`${FOOTAGE}/b.mov`, "second film", true);
+    const ctx = ctxOn(disk);
+    const reads = watchWholeReads(ctx.store, disk);
+
+    const r = await importMediaTool({ source: { path: FOOTAGE } }, ctx);
+
+    expect(r.ok, JSON.stringify(r)).toBe(true);
+    expect(r.failed).toBeUndefined();
+    const expected = [
+      [`media_${sha256(text("first film")).slice(0, 12)}`, `${FOOTAGE}/a.mp4`],
+      [`media_${sha256(text("second film")).slice(0, 12)}`, `${FOOTAGE}/b.mov`],
+    ];
+    expect((r.imported as Rec[]).map((e) => e.media_ref)).toEqual(expected.map(([id]) => id));
+    for (const [id, file] of expected) {
+      const row = catalogRows(disk).find((c) => c.id === id);
+      expect(row).toMatchObject({ external: true, path: file, size_bytes: FIVE_GB });
+      expect(disk.files.has(file)).toBe(true); // linked: the person's file stays where it is
+    }
+    expect([...disk.files.keys()].some((k) => k.startsWith(`${DIR}/library/`))).toBe(false);
+    expect(reads).toEqual([]);
+  });
+
+  it("a small output gives the same reply, row and library bytes on a platform that reads it whole", async () => {
+    const outcome = async (streams: boolean) => {
+      const disk = withParts(new Disk(streams));
+      const r = await runFfmpegTool(JOIN, ctxOn(disk, false));
+      const row: Rec = { ...catalogRows(disk).find((c) => c.id === r.media_ref) };
+      delete row.added_at;
+      return { r, row, bytes: disk.files.get(joinPath(DIR, String(row.path))) };
+    };
+    const byPath = await outcome(true);
+    expect(byPath.r.ok, JSON.stringify(byPath.r)).toBe(true);
+    expect(byPath.bytes).toBeDefined();
+    expect(byPath).toEqual(await outcome(false));
+  });
+
+  it("when the move into the library fails, run_ffmpeg fails, adds no row and does not fall back to a whole read", async () => {
+    const disk = withParts(new Disk());
+    disk.failMovesInto = `${DIR}/library/`;
+    const ctx = ctxOn(disk);
+    const reads = watchWholeReads(ctx.store, disk);
+
+    await expect(runFfmpegTool(JOIN, ctx)).rejects.toThrow(/could not move/);
+
+    expect(catalogRows(disk)).toEqual([]);
+    expect(reads).toEqual([]);
+  });
+});

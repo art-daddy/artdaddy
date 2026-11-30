@@ -296,6 +296,23 @@ export async function stageByPath(
   };
 }
 
+/** A file already on disk, in the form `registerLibraryClip` takes. Wherever the platform can hash
+ *  a file natively, it is described by path (`stageByPath`), so its bytes never cross into the
+ *  webview and its size does not matter: a joined film of several GB enters the library like a
+ *  short clip. `owned` is a file the caller wrote into the project itself, which is MOVED into the
+ *  library (so the store must be able to rename); otherwise the file is linked in place and never
+ *  moved. Only a platform with no native hash (tests, the web build) reads the file whole, and the
+ *  store's read ceiling still refuses anything media-sized there. Every door that registers a file
+ *  from disk asks this, so none of them reads its file whole on the desktop. */
+export async function fileForLibrary(
+  store: ProjectStoreAccess,
+  path: string,
+  owned: boolean,
+): Promise<Uint8Array | StagedFile> {
+  const byPath = store.canStreamImport && (!owned || store.canRename);
+  return byPath ? stageByPath(store, path, owned) : store.readBytes(path);
+}
+
 /** Tell the UI the library changed. Lives beside the catalog's one write, which announces every
  *  committed change; exported for the UI doors that change the library without writing it. */
 export { notifyLibraryChanged } from "./libraryCatalog";
@@ -786,9 +803,7 @@ async function importFromPath(
     // platforms with no probe, and its own ceiling refuses anything media-sized.
     let src: Uint8Array | StagedFile;
     try {
-      src = store.canStreamImport
-        ? await stageByPath(store, path, false)
-        : await store.readBytes(path);
+      src = await fileForLibrary(store, path, false);
     } catch (e) {
       return { ok: false, error: `could not read '${path}': ${(e as Error)?.message ?? e}` };
     }
@@ -834,13 +849,13 @@ async function importFromPath(
   for (const e of mediaFiles) {
     const child = joinExternal(path, e.name);
     try {
-      const bytes = await store.readBytes(child);
-      if (!bytes.length) {
+      const src = await fileForLibrary(store, child, false);
+      if ((isStaged(src) ? src.size : src.length) === 0) {
         failed.push({ filename: e.name, error: "empty file" });
         continue;
       }
       const kind = kindOf(extOf(e.name))!;
-      const entry = await registerLibraryClip(store, bytes, e.name, kind, provenance, child, opts);
+      const entry = await registerLibraryClip(store, src, e.name, kind, provenance, child, opts);
       libEntries.push(entry);
       imported.push({
         media_ref: entry.id,

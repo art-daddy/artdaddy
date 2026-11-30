@@ -3,7 +3,7 @@
 import { isWebUrl } from "../../scripts/webUrl.mjs";
 import { stderrExcerpt, type CommandResult, type CommandRunner } from "./command";
 import type { ClientToolContext } from "./context";
-import { registerLibraryClip } from "./import";
+import { fileForLibrary, registerLibraryClip } from "./import";
 import { numOrNull, probePath } from "./media";
 import type { ClientToolRegistry } from "./registry";
 
@@ -281,7 +281,7 @@ export async function downloadVideoTool(
   // model gets a portable media_ref instead of an ad-hoc cache path.
   const entry = await registerLibraryClip(
     ctx.store,
-    await ctx.store.readBytes(outPath),
+    await fileForLibrary(ctx.store, outPath, true),
     outputName,
     "video",
     { added_by: "download_video", url },

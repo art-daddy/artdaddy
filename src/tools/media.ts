@@ -5,7 +5,7 @@ import type { ClientToolContext } from "./context";
 import { AAC_SAMPLE_RATE, replacedRates } from "./ffmpegPolicy";
 import { shortHash } from "./hash";
 import { stillPicture } from "../media/stillPicture";
-import { registerLibraryClip } from "./import";
+import { fileForLibrary, registerLibraryClip } from "./import";
 import { unresolvedRefError } from "./refState";
 import type { ClientToolRegistry } from "./registry";
 import { kindOf } from "../media/formats";
@@ -311,10 +311,11 @@ export async function runFfmpegTool(
   const kind = mediaKindOf(outputName);
   if (kind) {
     // Register the output as a library asset so the model gets a portable refid
-    // (media_…) it can place directly — never a cache/system path.
+    // (media_…) it can place directly — never a cache/system path. Handed over by path, never read
+    // whole: a join of rendered parts is routinely several GB.
     const entry = await registerLibraryClip(
       ctx.store,
-      await ctx.store.readBytes(outPath),
+      await fileForLibrary(ctx.store, outPath, true),
       outputName,
       kind,
       {
@@ -395,7 +396,7 @@ export async function clipVideoTool(
   const probe = await probePath(ctx.runner, outPath);
   const entry = await registerLibraryClip(
     ctx.store,
-    await ctx.store.readBytes(outPath),
+    await fileForLibrary(ctx.store, outPath, true),
     outputName,
     mediaKindOf(outputName) ?? "video",
     { added_by: "clip_video" },
@@ -474,7 +475,7 @@ export async function cropImageTool(
   // media_ref every other tool accepts — not an ad-hoc artifact id.
   const entry = await registerLibraryClip(
     ctx.store,
-    await ctx.store.readBytes(outPath),
+    await fileForLibrary(ctx.store, outPath, true),
     `crop_${digest}.png`,
     "image",
     { added_by: "crop_image" },
