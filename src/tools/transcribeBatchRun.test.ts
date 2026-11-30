@@ -23,7 +23,13 @@ vi.mock("@tauri-apps/api/path", () => ({ resolveResource: async () => "C:/res/fo
 import { FakeJobs } from "../test/fakeJobs";
 import type { ClientToolContext } from "./context";
 import { __resetJobSupervisor, __setJobSupervisor } from "./jobSupervisor";
-import { beamFor, DEFAULT_BEAM, GREEDY_BEAM, rememberSpeechLanguage } from "./speechDecoding";
+import {
+  beamFor,
+  DEFAULT_BEAM,
+  GREEDY_BEAM,
+  lastSpeechLanguage,
+  rememberSpeechLanguage,
+} from "./speechDecoding";
 import { TranscriptionFailure } from "./speechFailure";
 import { readPace } from "./speechPace";
 import {
@@ -386,6 +392,36 @@ describe("a clip the run made nothing of", () => {
       expect.objectContaining({ beam: GREEDY_BEAM, files: 2 }),
       expect.objectContaining({ beam: DEFAULT_BEAM, rerun: true }),
     ]);
+  });
+
+  it("a clip of music the engine was not sure of keeps nothing and is not run again; the others keep the batch's words (art-daddy/backlog#278)", async () => {
+    rememberSpeechLanguage("en");
+    const clips = fresh(3);
+    const music = clips[1];
+    // The engine's own lines for each file it read, as it prints them: music it heard as Sinhala it was not sure of,
+    // speech it was sure was English, and the run's count of stretches decoded again.
+    const r = rig({
+      file: (_launch, _place, source) => ({ language: source === music ? "si" : "en" }),
+      stderr: (_launch, args) =>
+        [
+          ...flagValues(args, "-f").flatMap((wav) => {
+            const isMusic = r.sourceOf(wav) === music;
+            return [
+              `main: processing '${wav}' (${isMusic ? "524800 samples, 32.8" : "160000 samples, 10.0"} sec), 8 threads, 1 processors, 1 beams + best of 1, lang = auto, task = transcribe, timestamps = 1 ...`,
+              `whisper_full_with_state: auto-detected language: ${isMusic ? "si (p = 0.225644)" : "en (p = 0.996725)"}`,
+            ];
+          }),
+          "whisper_print_timings:     fallbacks =  10 p /   0 h",
+        ].join("\r\n"),
+    });
+    const out = await ensureTranscripts(r.ctx, clips, undefined, undefined);
+    expect(out.every((o) => o.ok)).toBe(true);
+    expect(r.launches.map(beamOf)).toEqual([GREEDY_BEAM]);
+    expect(flagValues(r.launches[0], "-f")).toHaveLength(3);
+    expect(await r.wordsOf(music, {})).toBe("");
+    for (const c of clips.filter((c) => c !== music))
+      expect(await r.wordsOf(c, {})).toBe(`clip${clipNo(c)}`);
+    expect(lastSpeechLanguage()).toBe("en");
   });
 });
 

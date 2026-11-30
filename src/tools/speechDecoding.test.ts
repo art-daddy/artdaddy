@@ -9,14 +9,18 @@ import {
   clears,
   decodeArgs,
   DEFAULT_BEAM,
+  ENGINE_WINDOW_S,
   GREEDY_BEAM,
   greedyTable,
   lastSpeechLanguage,
   MAX_LOSS_UPPER,
   MAX_POINT_LOSS,
+  noClearSpeech,
   planDecode,
   rememberSpeechLanguage,
   SPEECH_LANGUAGE_KEY,
+  SURE_LANGUAGE_P,
+  sureOfLanguage,
   type GateEvidence,
   type GateResult,
   type GateRow,
@@ -338,5 +342,89 @@ describe("the last detected language", () => {
     expect(lastSpeechLanguage(broken)).toBeNull();
     expect(() => rememberSpeechLanguage("en", broken)).not.toThrow();
     expect(() => rememberSpeechLanguage("en", null)).not.toThrow();
+  });
+});
+
+// art-daddy/backlog#278: music read as speech comes back as a language the engine is not sure of, after decoding every
+// stretch again. What the music capture said (whisperFacts.test.ts): Sinhala at 0.225644, 10 decodes again, 32.8 s.
+describe("a language the engine was not sure of, and a file with no clear speech", () => {
+  const MUSIC = { call: { p: 0.225644 }, run: { fallbacks: 10, audioSeconds: 32.8 } };
+  const p = fc.double({ min: 0, max: 1, noNaN: true });
+  const count = fc.integer({ min: 0, max: 10_000 });
+  const seconds = fc.double({ min: 0.01, max: 36_000, noNaN: true });
+
+  it("reads the music capture as no clear speech, and English the engine was sure of as speech", () => {
+    expect(sureOfLanguage(MUSIC.call)).toBe(false);
+    expect(noClearSpeech(MUSIC.call, MUSIC.run)).toBe(true);
+    expect(sureOfLanguage({ p: 0.999122 })).toBe(true);
+    expect(noClearSpeech({ p: 0.999122 }, MUSIC.run)).toBe(false);
+  });
+
+  it("is sure from one half up, and not below it", () => {
+    expect(SURE_LANGUAGE_P).toBe(0.5);
+    expect(sureOfLanguage({ p: 0.5 })).toBe(true);
+    expect(sureOfLanguage({ p: 0.4999 })).toBe(false);
+    expect(sureOfLanguage({ p: 0 })).toBe(false);
+  });
+
+  it("takes a run that said nothing about its language, or something unreadable, as it always took it", () => {
+    for (const call of [null, undefined, { p: Number.NaN }, { p: Number.POSITIVE_INFINITY }]) {
+      expect(sureOfLanguage(call)).toBe(true);
+      expect(noClearSpeech(call, MUSIC.run)).toBe(false);
+    }
+  });
+
+  it("needs the engine to have decoded again at least once a window, on average", () => {
+    const unsure = { p: 0.2 };
+    expect(ENGINE_WINDOW_S).toBe(30);
+    expect(noClearSpeech(unsure, { fallbacks: 1, audioSeconds: 30 })).toBe(true);
+    expect(noClearSpeech(unsure, { fallbacks: 1, audioSeconds: 30.01 })).toBe(false);
+    expect(noClearSpeech(unsure, { fallbacks: 0, audioSeconds: 32.8 })).toBe(false);
+    // speech whose language a close one shared, read cleanly, is speech: it keeps its words and its wider run
+    expect(noClearSpeech({ p: 0.45 }, { fallbacks: 0, audioSeconds: 600 })).toBe(false);
+    // a long file of speech with a stretch or two read again is not music
+    expect(noClearSpeech({ p: 0.45 }, { fallbacks: 2, audioSeconds: 600 })).toBe(false);
+  });
+
+  it("takes a run whose count or length it cannot read as speech", () => {
+    const unsure = { p: 0.2 };
+    for (const run of [
+      { fallbacks: null, audioSeconds: 32.8 },
+      { fallbacks: 10, audioSeconds: null },
+      { fallbacks: 10, audioSeconds: 0 },
+      { fallbacks: 10, audioSeconds: -1 },
+      { fallbacks: Number.NaN, audioSeconds: 32.8 },
+      { fallbacks: 10, audioSeconds: Number.NaN },
+      { fallbacks: 10, audioSeconds: Number.POSITIVE_INFINITY },
+    ])
+      expect(noClearSpeech(unsure, run), JSON.stringify(run)).toBe(false);
+  });
+
+  it("property: no clear speech only where the engine was unsure of the language", () => {
+    fc.assert(
+      fc.property(p, count, seconds, (prob, fallbacks, audioSeconds) => {
+        if (noClearSpeech({ p: prob }, { fallbacks, audioSeconds }))
+          expect(sureOfLanguage({ p: prob })).toBe(false);
+        if (prob >= SURE_LANGUAGE_P)
+          expect(noClearSpeech({ p: prob }, { fallbacks, audioSeconds })).toBe(false);
+      }),
+    );
+  });
+
+  it("property: more certainty, fewer decodes again or more audio never turn speech into no clear speech", () => {
+    fc.assert(
+      fc.property(p, p, count, count, seconds, seconds, (p1, p2, f1, f2, s1, s2) => {
+        const clear = (prob: number, fallbacks: number, audioSeconds: number): boolean =>
+          !noClearSpeech({ p: prob }, { fallbacks, audioSeconds });
+        const [lowP, highP] = p1 <= p2 ? [p1, p2] : [p2, p1];
+        const [few, many] = f1 <= f2 ? [f1, f2] : [f2, f1];
+        const [short, long] = s1 <= s2 ? [s1, s2] : [s2, s1];
+        if (clear(lowP, many, short)) {
+          expect(clear(highP, many, short)).toBe(true);
+          expect(clear(lowP, few, short)).toBe(true);
+          expect(clear(lowP, many, long)).toBe(true);
+        }
+      }),
+    );
   });
 });

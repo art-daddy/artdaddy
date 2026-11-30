@@ -13,6 +13,8 @@ import {
   GPU_MAKERS,
   backendFamily,
   gpuMakerOf,
+  whisperFallbacks,
+  whisperLanguageCalls,
   whisperRunFacts,
   type GpuMaker,
 } from "./whisperFacts";
@@ -666,5 +668,111 @@ describe("the maker of the graphics chip a run used", () => {
       const [, ms] = timed(() => gpuMakerOf(text));
       expect(ms).toBeLessThan(2000);
     });
+  });
+});
+
+// art-daddy/backlog#278. music.stderr.txt is the shipped engine (Vulkan, greedy, -l auto) reading 32.8 s of
+// synthetic music with no voice, captured on the lab PC, with only the paths replaced: it heard Sinhala it was not sure
+// of and decoded every stretch again. The other captures are speech it was sure was English.
+describe("what the engine said about the language it detected, and how often it decoded again", () => {
+  const MUSIC_WAV = String.raw`C:\Users\me\AppData\Local\com.artdaddy.app\work\launch-1\transcribe\5e6d7c8b9a0f.wav`;
+  const SPEECH_WAV = String.raw`C:\Users\me\AppData\Local\com.artdaddy.app\work\launch-1\transcribe\0f1e2d3c4b5a.wav`;
+
+  for (const [name, read] of [
+    ["CRLF", (s: string) => s],
+    ["LF", lf],
+  ] as const) {
+    it(`reads the music capture: a language it was not sure of, and ten decodes again (${name})`, () => {
+      const stderr = read(fixture("music"));
+      expect(whisperLanguageCalls(stderr)).toEqual([
+        { file: MUSIC_WAV, language: "si", p: 0.225644 },
+      ]);
+      expect(whisperFallbacks(stderr)).toBe(10);
+      expect(whisperRunFacts(stderr).audioSeconds).toBeCloseTo(32.8, 5);
+    });
+
+    it(`reads the speech captures: English it was sure of, read cleanly (${name})`, () => {
+      for (const capture of ["vulkan", "cpu"]) {
+        const stderr = read(fixture(capture));
+        expect(whisperLanguageCalls(stderr), capture).toEqual([
+          { file: SPEECH_WAV, language: "en", p: 0.999122 },
+        ]);
+        expect(whisperFallbacks(stderr), capture).toBe(0);
+      }
+    });
+  }
+
+  it("finds no detection in a run that was told its language, and no count where the run printed none", () => {
+    expect(whisperLanguageCalls(fixture("batch3"))).toEqual([]);
+    expect(whisperFallbacks(fixture("no-prints"))).toBeNull();
+    expect(whisperFallbacks("")).toBeNull();
+  });
+
+  it("gives each file of a run over several its own detection, and a detection no file was read for to none", () => {
+    const music = fixture("music").replace(/\r\n/g, "\n");
+    const speech = fixture("vulkan").replace(/\r\n/g, "\n");
+    const lines = (s: string, re: RegExp): string =>
+      s
+        .split("\n")
+        .filter((l) => re.test(l))
+        .join("\n");
+    const head = lines(music, /^(ggml_vulkan|whisper_model_load|whisper_backend_init_gpu)/);
+    const reading = (s: string): string => lines(s, /^(main: processing|whisper_full_with_state)/);
+    const stderr = [
+      // a detection before any file was read is no file's
+      "whisper_full_with_state: auto-detected language: fr (p = 0.990000)",
+      head,
+      reading(speech),
+      reading(music),
+      // a second detection for one file is not read
+      "whisper_full_with_state: auto-detected language: de (p = 0.990000)",
+      lines(music, /^whisper_print_timings/),
+    ].join("\n");
+    expect(whisperLanguageCalls(stderr)).toEqual([
+      { file: SPEECH_WAV, language: "en", p: 0.999122 },
+      { file: MUSIC_WAV, language: "si", p: 0.225644 },
+    ]);
+    expect(whisperFallbacks(stderr)).toBe(10);
+  });
+
+  it("does not take a file name that spells a detection for one", () => {
+    const named = "C:\\x\\whisper_full_with_state: auto-detected language: en (p = 0.99).wav";
+    const stderr =
+      `main: processing '${named}' (16000 samples, 1.0 sec), 8 threads, 1 processors\n` +
+      `read_audio_data: reading audio data from '${named}' ...\n`;
+    expect(whisperLanguageCalls(stderr)).toEqual([]);
+  });
+
+  it("property: every detection read is one the engine printed, for the file read just before it", () => {
+    const code = fc.stringMatching(/^[a-z]{2,3}$/);
+    const p = fc.integer({ min: 0, max: 1_000_000 }).map((n) => n / 1_000_000);
+    const file = fc.stringMatching(/^[A-Za-z0-9_ .\\:-]{1,30}$/);
+    fc.assert(
+      fc.property(
+        fc.array(fc.record({ file, call: fc.option(fc.record({ code, p })) }), { maxLength: 8 }),
+        fc.boolean(),
+        (files, crlf) => {
+          const out: string[] = ["whisper_model_load: loading model"];
+          for (const f of files) {
+            out.push(
+              `main: processing '${f.file}' (16000 samples, 1.0 sec), 8 threads, 1 processors`,
+            );
+            if (f.call)
+              out.push(
+                `whisper_full_with_state: auto-detected language: ${f.call.code} (p = ${f.call.p.toFixed(6)})`,
+              );
+            out.push(`output_json: saving output to '${f.file}.json'`);
+          }
+          const calls = whisperLanguageCalls(out.join(crlf ? "\r\n" : "\n"));
+          expect(calls).toEqual(
+            files.flatMap((f) =>
+              f.call
+                ? [{ file: f.file, language: f.call.code, p: Number(f.call.p.toFixed(6)) }]
+                : [],
+            ),
+          );
+        },
+      ),
+    );
   });
 });

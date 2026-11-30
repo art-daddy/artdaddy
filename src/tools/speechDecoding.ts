@@ -16,6 +16,11 @@
 // PREDICTS it from what this machine last detected, and the result is CHECKED: a setting narrower
 // than the one the detected language needs is never kept. finishWhisper refuses it and runWhisper
 // runs again at the width that language needs.
+//
+// The engine says how sure it is of the language it detected. Music, read as speech, comes back as some language the
+// engine is not sure of, after decoding every stretch again and again (art-daddy/backlog#278). A language it was not sure
+// of is never remembered, and when it also could not read the audio cleanly the file holds no clear speech: it is kept as
+// a file with nothing said in it, never run again at a wider beam for a language nobody spoke.
 import evidence from "./speechGate.json";
 import type { SpeechBackend } from "./speechPace";
 import { whisperCode } from "./whisperLanguages";
@@ -175,6 +180,36 @@ export class WeakDecodeError extends Error {
     super(`decoded with a beam of ${used}, narrower than "${detected}" needs`);
     this.name = "WeakDecodeError";
   }
+}
+
+/** The engine gives the language it detected a probability. Below one half it rates the other languages together as more
+ *  likely than that one: it is not sure what it heard. */
+export const SURE_LANGUAGE_P = 0.5;
+/** The engine reads audio this many seconds at a time, and decodes a stretch again, hotter, when its reading fails the
+ *  engine's own checks (up to five times). */
+export const ENGINE_WINDOW_S = 30;
+
+/** Whether the language the engine detected may be taken as heard: unless the engine said it was not sure of it (a
+ *  probability below {@link SURE_LANGUAGE_P}). A run that said nothing about it (a language that was named, an output whose
+ *  middle was dropped) is taken as it always was. */
+export function sureOfLanguage(call: { readonly p: number } | null | undefined): boolean {
+  return !(call && Number.isFinite(call.p) && call.p < SURE_LANGUAGE_P);
+}
+
+/** Whether a file whose language the engine detected held no clear speech: the engine was not sure of the language AND it had
+ *  to decode again at least once per window it read, on average (`fallbacks` over `audioSeconds`, both of the whole run).
+ *  Music read as speech does both; speech the engine reads cleanly does neither, whatever share of the probability a close
+ *  language took. When the engine did not say one of them, the file is taken as speech, as it always was. */
+export function noClearSpeech(
+  call: { readonly p: number } | null | undefined,
+  run: { readonly fallbacks: number | null; readonly audioSeconds: number | null },
+): boolean {
+  if (sureOfLanguage(call)) return false;
+  const { fallbacks, audioSeconds } = run;
+  if (fallbacks === null || audioSeconds === null) return false;
+  if (!Number.isFinite(fallbacks) || !(audioSeconds > 0) || !Number.isFinite(audioSeconds))
+    return false;
+  return fallbacks * ENGINE_WINDOW_S >= audioSeconds;
 }
 
 const LAST_KEY = "artdaddy.speech_language";
