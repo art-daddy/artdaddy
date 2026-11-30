@@ -2320,14 +2320,15 @@ describe("ensureTranscript", () => {
     ).catch((e: unknown) => e);
   };
   it("treats every exit of an engine that printed something as per-file", async () => {
+    const LOAD = new Set([-1073741515, -1073741511, -1073741701]); // only the loader ends a process so
     const code = fc.oneof(
       fc.integer({ min: -2147483648, max: 2147483647 }),
       fc.integer({ min: -1073741824, max: -1056964609 }), // every Windows error status
-      fc.constantFrom(-1073741819, -1073741571, -1073741515, -1058471934, 1, 2, -1, 255),
+      fc.constantFrom(-1073741819, -1073741571, -1058471934, -1073740791, 1, 2, -1, 255),
     );
     await fc.assert(
       fc.asyncProperty(code, async (exit) => {
-        fc.pre(exit !== 0 && exit !== 126 && exit !== 127);
+        fc.pre(exit !== 0 && exit !== 126 && exit !== 127 && !LOAD.has(exit));
         const err = await perFile(exit, ENGINE_LOG);
         expect(err, `exit ${exit} should fail the file`).toBeInstanceOf(Error);
         expect(isSpeechEngineUnavailable(err), `exit ${exit}`).toBe(false);

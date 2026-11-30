@@ -11,10 +11,12 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { reportAppError, reportTranscription, sourceDurationSeconds } = vi.hoisted(() => ({
+const { reportAppError, reportTranscription, sourceDurationSeconds, USAGE } = vi.hoisted(() => ({
   reportAppError: vi.fn(),
   reportTranscription: vi.fn(),
   sourceDurationSeconds: vi.fn(async (..._a: unknown[]) => 0),
+  // One object: the status bar reads it through useSyncExternalStore, which re-renders whenever it changes.
+  USAGE: { metered: false },
 }));
 vi.mock("../api/appEvents", async (orig) => ({
   ...(await orig<object>()),
@@ -39,7 +41,7 @@ vi.mock("../timeline/placement", async (orig) => ({
 vi.mock("../api/usage", () => ({
   creditsTitle: () => "",
   formatCredits: (n: number) => String(n),
-  getUsage: () => ({ metered: false }),
+  getUsage: () => USAGE,
   refreshUsage: async () => undefined,
   subscribeUsage: () => () => undefined,
 }));
@@ -47,6 +49,7 @@ vi.mock("../api/usage", () => ({
 import StatusBar from "../components/StatusBar";
 import { FakeJobs } from "../test/fakeJobs";
 import { __resetJobSupervisor, __setJobSupervisor, type JobSpec } from "../tools/jobSupervisor";
+import { allowEngineStarts } from "../tools/speechEngineStart";
 import { WHISPER_MODELS, whisperModelPath } from "../tools/transcribe";
 import { failedTranscript } from "../tools/transcriptWait";
 import { __resetWorkGate } from "../tools/workGate";
@@ -226,6 +229,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   localStorage.clear();
+  allowEngineStarts();
   __resetWorkGate();
   __resetSpeechFailures();
   reportAppError.mockReset();

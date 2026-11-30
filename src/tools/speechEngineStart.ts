@@ -36,16 +36,30 @@ const SHELL_COULD_NOT_RUN: ReadonlySet<number> = new Set([126, 127]);
 const isWindowsError = (code: number | null): code is number =>
   code !== null && code >= NTSTATUS_ERROR_FIRST && code <= NTSTATUS_ERROR_LAST;
 
+/** Statuses only Windows' loader ends a process with, before a line of its code runs: a DLL it needs is missing
+ *  (0xC0000135), lacks an entry point (0xC0000139) or is built for another machine (0xC000007B). One PC without the
+ *  runtime whisper-cli imports made 56 of these in a session, identical and empty. Examples of the rule below, which
+ *  takes them whatever was printed; turning the GPU off never helps with them (speechBackend.ts). */
+export const WINDOWS_LOAD_FAILURES: ReadonlySet<number> = new Set([
+  -1073741515, // 0xC0000135 STATUS_DLL_NOT_FOUND
+  -1073741511, // 0xC0000139 STATUS_ENTRYPOINT_NOT_FOUND
+  -1073741701, // 0xC000007B STATUS_INVALID_IMAGE_FORMAT
+]);
+
 /** The speech engine could not START: none of its own code ran, so no file can be the cause and trying the file
  *  again cannot help.
  *  - the process was never created (the app's own words above): an app control policy refused it, the file is gone;
- *  - the loader or the shell could not run it (exit 126 or 127, the loader's words);
+ *  - the loader or the shell could not run it (exit 126 or 127, the loader's words, the loader's own statuses);
  *  - Windows ended it with an error status before it printed anything at all: it could not load the program or a
  *    file it needs (a DLL that is missing, 0xC0000135; one a policy refused, 0xC0E90002).
  *  The engine prints to stderr before it reads any audio, so a run that printed anything got as far as its own code,
  *  and its failure stays the file's. */
 export function engineCouldNotStart(run: EngineExit): boolean {
-  if (run.code !== null && SHELL_COULD_NOT_RUN.has(run.code)) return true;
+  if (
+    run.code !== null &&
+    (SHELL_COULD_NOT_RUN.has(run.code) || WINDOWS_LOAD_FAILURES.has(run.code))
+  )
+    return true;
   if (REFUSED_START.test(run.stderr) || LOADER_WORDS.test(run.stderr)) return true;
   return isWindowsError(run.code) && (run.stdout ?? "").trim() === "" && run.stderr.trim() === "";
 }

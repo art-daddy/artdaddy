@@ -13,6 +13,7 @@ import {
   howEngineEnded,
   noteEngineLaunch,
   refusalReport,
+  WINDOWS_LOAD_FAILURES,
 } from "./speechEngineStart";
 
 /** Every Windows error status, 0xC0000000 to 0xC0FFFFFF, as the signed number a process reports. */
@@ -53,7 +54,7 @@ describe("an engine that could not start", () => {
     );
   });
 
-  it("is never a run that printed anything, on either stream, unless it is the app's or the loader's own words", () => {
+  it("is never a run that printed anything, on either stream, unless it is the app's or the loader's own words or statuses", () => {
     fc.assert(
       fc.property(
         fc.oneof(
@@ -64,7 +65,9 @@ describe("an engine that could not start", () => {
         printed,
         fc.boolean(),
         (code, text, onStdout) => {
-          fc.pre(code !== 126 && code !== 127);
+          fc.pre(
+            code !== 126 && code !== 127 && !(code !== null && WINDOWS_LOAD_FAILURES.has(code)),
+          );
           const run = onStdout
             ? { code, stdout: text, stderr: "" }
             : { code, stdout: "", stderr: text };
@@ -103,6 +106,14 @@ describe("an engine that could not start", () => {
           "whisper-cli: error while loading shared libraries: libvulkan.so.1: cannot open shared object file",
       }),
     ).toBe(true);
+  });
+
+  it("is every status only Windows' loader ends a process with, whatever was printed", () => {
+    for (const code of WINDOWS_LOAD_FAILURES)
+      for (const stderr of ["", "ggml_vulkan: Found 1 Vulkan devices"]) {
+        expect(engineCouldNotStart({ code, stderr }), `${code} ${stderr}`).toBe(true);
+        expect(engineBlockedByWindows({ code, stderr })).toBe(false);
+      }
   });
 });
 

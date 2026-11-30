@@ -477,7 +477,8 @@ describe("when the engine fails on the smaller file", () => {
       noChip();
       const r = rig({ installed: [SMALL], engine: () => failure });
       const failed = await runWhisper(r.ctx, fresh(), "small", "en").catch((e: unknown) => e);
-      expect((failed as TranscriptionFailure).reason).toBe("engine_failed");
+      // The engine could not start: the PC's state, not this file's (art-daddy/backlog#274).
+      expect((failed as TranscriptionFailure).reason).toBe("engine_unavailable");
       expect(r.launches).toHaveLength(1);
       expect(fetchedUrls).toEqual([]);
     },
