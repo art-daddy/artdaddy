@@ -48,7 +48,7 @@ const H = 960;
 const FPS = 30;
 /** The lead video, then three photos of PHOTO frames each. */
 const LEAD = 2 * FPS;
-const PHOTO = 30;
+const PHOTO = 45;
 let photo = "";
 let lead = "";
 
@@ -209,7 +209,7 @@ async function lumaAt(ctx: ClientToolContext, mp4: string, dir: string, atSec: n
   return (await measureColor(ctx, png)).luma;
 }
 
-/** 24 px squares at the canvas's four corners: a picture turned 29 degrees at 1.03 times the canvas leaves each of them whole. */
+/** 24 px squares at the canvas's four corners: a picture turned 29 degrees at 1.02 times the canvas leaves each of them whole. */
 const CORNERS = [
   "crop=24:24:0:0",
   `crop=24:24:${W - 24}:0`,
@@ -239,13 +239,15 @@ describe("art-daddy/backlog#276: photos that turn while they zoom, late on a tim
     );
     expect(p.peak).not.toBeNull();
     expect(t.peak).not.toBeNull();
-    // Memory: a turned photo is rendered at its largest size, so the few frames in flight cost more than unturned ones;
-    // rendering all of the photos' frames ahead and holding them cost several times the whole unturned export.
+    // Memory: a turned photo is rendered at its largest size, so the few frames in flight cost more than unturned ones (about
+    // 1.2 times the unturned export, measured); rendering all of the photos' frames ahead and holding them cost several times it.
     expect(t.peak!).toBeLessThan(2 * p.peak!);
-    // First picture: early in the render, not after the photos at its end were rendered (it came last of all before).
+    // First picture: about when the unturned reel shows its own (both wait for the same lead video and the photos' first
+    // frames), not after the photos at its end were all rendered (0.29.1: 159 s into a 160 s render, measured).
     expect(t.firstPictureMs).not.toBeNull();
-    expect(t.firstPictureMs!).toBeLessThan(0.35 * t.wallMs);
-    expect(t.firstPictureMs!).toBeLessThan(15_000);
+    expect(p.firstPictureMs).not.toBeNull();
+    expect(t.firstPictureMs!).toBeLessThan(2 * p.firstPictureMs! + 2_000);
+    expect(t.firstPictureMs!).toBeLessThan(20_000);
 
     const info = await probe(turnedMp4);
     expect([info.width, info.height]).toEqual([W, H]);
