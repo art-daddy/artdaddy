@@ -14,13 +14,7 @@ import { openWindowSound, previewRunner } from "./conformAudio";
 import { displayName, overPreviewBudget, silentSoundNotice, tooLargeNotice } from "./mediaBudget";
 import { peakOf } from "./meter";
 import { resolveSourceUrl } from "./resolve";
-import {
-  CHUNK_SECONDS,
-  ChunkCache,
-  type Extract,
-  type WavReader,
-  toAudioBuffer,
-} from "./wavChunks";
+import { ChunkCache, type Extract, type WavReader, toAudioBuffer } from "./wavChunks";
 
 export { setPreviewAudioRunner } from "./conformAudio";
 
@@ -35,24 +29,39 @@ const PREFETCH_SEC = 8;
 const PUMP_MS = 250;
 /** A piece whose chunk arrives after its moment starts this far ahead of the clock instead. */
 const LATE_LEAD_SEC = 0.02;
-const MIN_PIECE_SEC = 1e-5;
 /** Times a window's sound may fail to load in one session before it is left silent. */
 const MAX_TRIES = 3;
 
-/** The sound a clip plays, in decoded pieces. A whole decoded file is one piece; a conformed
- *  window is read a chunk at a time, so a long clip is never held, or read, in one piece. */
+/** The context time at which a source given to start() begins on context sample frame `frame`.
+ *  Chrome starts a source on the frame `ceil(when * sampleRate)`, so `when * sampleRate` must not
+ *  come out above the frame: a hair over it, from floating point, would start it one frame late
+ *  and leave one frame of silence where its piece meets the one before. */
+export function frameTime(frame: number, sampleRate: number): number {
+  let t = frame / sampleRate;
+  while (t * sampleRate > frame) t -= Math.max(Number.MIN_VALUE, t * Number.EPSILON);
+  return t;
+}
+
+/** The sound a clip plays, in decoded pieces, addressed by sample frame. A whole decoded file is
+ *  one piece; a conformed window is read a chunk at a time, so a long clip is never held, or read,
+ *  in one piece. */
 interface ClipSound {
   /** Seconds of sound. */
   readonly duration: number;
-  /** The decoded piece holding second `t` and the second it starts at, or null while it is still
+  /** Sample frames per second. */
+  readonly rate: number;
+  /** The decoded piece holding frame `f` and the frame it starts at, or null while it is still
    *  being read (asking starts the read). */
-  at(t: number): { buffer: AudioBuffer; start: number } | null;
+  at(f: number): { buffer: AudioBuffer; start: number } | null;
 }
 
 class WholeSound implements ClipSound {
   constructor(private readonly buffer: AudioBuffer) {}
   get duration(): number {
     return this.buffer.duration;
+  }
+  get rate(): number {
+    return this.buffer.sampleRate;
   }
   at(): { buffer: AudioBuffer; start: number } {
     return { buffer: this.buffer, start: 0 };
@@ -75,12 +84,16 @@ class ChunkedSound implements ClipSound {
     return this.reader.duration;
   }
 
-  at(t: number): { buffer: AudioBuffer; start: number } | null {
-    const k = Math.floor(t / CHUNK_SECONDS);
+  get rate(): number {
+    return this.reader.format.rate;
+  }
+
+  at(f: number): { buffer: AudioBuffer; start: number } | null {
+    const k = Math.floor(f / this.reader.chunkFrames);
     if (!(k >= 0 && k < this.reader.chunks)) return null;
     const id = `${this.key}#${k}`;
     const buffer = this.cache.get(id);
-    if (buffer) return { buffer, start: k * CHUNK_SECONDS };
+    if (buffer) return { buffer, start: k * this.reader.chunkFrames };
     if (!this.reading.has(k) && !this.failed.has(k)) {
       this.reading.add(k);
       void this.reader
@@ -100,21 +113,27 @@ class ChunkedSound implements ClipSound {
   }
 }
 
-/** One clip being played: the pieces of its sound are scheduled a little ahead of the clock. */
+/** One clip being played: the pieces of its sound are scheduled a little ahead of the clock. Every
+ *  position is a whole sample frame, and every piece's start time is worked out from the frames
+ *  played before it, never added up from rounded times: so each piece begins on exactly the frame
+ *  where the one before it ended, whatever the frame playback started from. */
 interface Voice {
   sound: ClipSound;
   /** The clip's volume envelope: every piece plays into it. */
   into: AudioNode;
   rate: number;
-  /** Buffer second a loop returns to; null when the clip plays its window once. */
-  loopFrom: number | null;
-  /** Buffer second it stops at (a loop's end). */
-  until: number;
-  /** Buffer second the next piece starts at, and the context time it sounds. */
+  /** The sound's frames played per second of the context's clock (its rate times `rate`). */
+  fps: number;
+  /** The context's sample rate, and the context frame the voice's first frame sounds on. */
+  ctxRate: number;
+  origin: number;
+  /** Frames played so far, and how many the clip plays in all (a loop repeats its window). */
+  played: number;
+  total: number;
+  /** The sound's frame the next piece starts at; a loop returns to `loopFrom` at `until`. */
   pos: number;
-  when: number;
-  /** Context time the clip falls silent. */
-  end: number;
+  loopFrom: number | null;
+  until: number;
   done: boolean;
   /** Pieces started and not yet ended. */
   live: number;
@@ -681,15 +700,23 @@ export class PreviewAudio {
       gain.gain.linearRampToValueAtTime(0, audibleEnd);
     }
     envGain.connect(gain).connect(this.busFor(ctx, c.trackId) ?? this.master);
+    // From here on in whole sample frames of the sound: the playhead's position rounds to the
+    // nearest frame, and the first piece starts on a whole context frame.
+    const fs = sound.rate;
+    const first = Math.round(offset * fs);
+    const span = looped ? null : Math.round((startDur as number) * fs);
     const voice: Voice = {
       sound,
       into: envGain,
       rate,
-      loopFrom: looped ? srcIn : null,
-      until: looped ? srcOut : offset + (startDur as number),
-      pos: offset,
-      when,
-      end: audibleEnd,
+      fps: fs * rate,
+      ctxRate: ctx.sampleRate,
+      origin: Math.ceil(when * ctx.sampleRate - 1e-6),
+      played: 0,
+      total: span ?? Math.round(wallDur * rate * fs),
+      pos: first,
+      loopFrom: looped ? Math.round(srcIn * fs) : null,
+      until: span === null ? Math.round(srcOut * fs) : first + span,
       done: false,
       live: 0,
       release: () => {
@@ -718,71 +745,75 @@ export class PreviewAudio {
     }
   }
 
+  /** The context time the frame `played` frames into `v` sounds at, worked out from whole frames:
+   *  at the context's own rate and speed 1 it is a whole context frame, so the next piece starts on
+   *  exactly the frame after the last one the piece before it played. */
+  private timeOf(v: Voice, played: number): number {
+    return frameTime(v.origin + (played * v.ctxRate) / v.fps, v.ctxRate);
+  }
+
   /** Start the pieces of `v` that are due, then ask for the chunk it needs next. */
   private pumpVoice(ctx: AudioContext, v: Voice): void {
     const now = ctx.currentTime;
-    while (!v.done && v.when < now + (v.sound instanceof WholeSound ? Infinity : AHEAD_SEC)) {
-      // Its moment has passed (its chunk came late): start where the clock is now, so the clip
-      // keeps time with the picture instead of playing behind it.
-      const late = now + LATE_LEAD_SEC - v.when;
-      if (late > 0) this.skip(v, late);
-      if (
-        v.when >= v.end - MIN_PIECE_SEC ||
-        (v.loopFrom === null && v.pos >= v.until - MIN_PIECE_SEC)
-      ) {
+    const ahead = v.sound instanceof WholeSound ? Infinity : AHEAD_SEC;
+    while (!v.done) {
+      if (v.played >= v.total) {
         this.finish(v);
         break;
       }
+      const when = this.timeOf(v, v.played);
+      if (when >= now + ahead) break;
+      // Its moment has passed (its chunk came late): move on with the clock, a whole number of
+      // frames, so the clip keeps time with the picture instead of playing behind it.
+      const late = now + LATE_LEAD_SEC - when;
+      if (late > 0) {
+        this.skip(v, Math.ceil(late * v.fps));
+        continue;
+      }
       const piece = v.sound.at(v.pos);
       if (!piece) return; // still being read: the pump comes back when it arrives
-      const pieceEnd = piece.start + piece.buffer.duration;
+      const pieceEnd = piece.start + piece.buffer.length;
       if (
         v.loopFrom !== null &&
         v.loopFrom >= piece.start &&
         v.pos >= piece.start &&
-        v.until <= pieceEnd + MIN_PIECE_SEC
+        v.until <= pieceEnd
       ) {
         // The whole loop sits in this piece: one node repeats it seamlessly until the slot ends.
-        this.startPiece(ctx, v, piece);
+        this.startPiece(ctx, v, piece, when);
         this.finish(v);
         break;
       }
       const avail = Math.min(pieceEnd, v.until) - v.pos;
-      if (avail <= MIN_PIECE_SEC) {
-        // A hair short of the piece's end (rounding, after a skip): the rest is in the next one.
-        if (v.pos < pieceEnd && pieceEnd < Math.min(v.until, v.sound.duration) - MIN_PIECE_SEC) {
-          v.pos = pieceEnd;
-          continue;
-        }
+      if (avail <= 0) {
         // The end of the sound, or of a loop's window.
-        if (v.loopFrom === null || v.until - v.loopFrom <= MIN_PIECE_SEC) {
+        if (v.loopFrom === null || v.until <= v.loopFrom) {
           this.finish(v);
           break;
         }
         v.pos = v.loopFrom;
         continue;
       }
-      const dur = Math.min(avail, (v.end - v.when) * v.rate);
-      if (dur <= MIN_PIECE_SEC) {
-        this.finish(v);
+      const frames = Math.min(avail, v.total - v.played);
+      if (!(frames > 0)) {
+        this.finish(v); // nothing playable here (a buffer that says it holds nothing)
         break;
       }
-      this.startPiece(ctx, v, piece, dur);
-      v.when += dur / v.rate;
-      // Land exactly on the piece's end, so the next lookup finds the next chunk, not this one.
-      v.pos = dur === avail ? Math.min(pieceEnd, v.until) : v.pos + dur;
-      if (v.loopFrom !== null && v.pos >= v.until - MIN_PIECE_SEC) v.pos = v.loopFrom;
+      this.startPiece(ctx, v, piece, when, frames);
+      v.played += frames;
+      v.pos += frames;
+      if (v.loopFrom !== null && v.pos >= v.until) v.pos = v.loopFrom;
     }
-    if (!v.done && v.when < now + PREFETCH_SEC) v.sound.at(v.pos);
+    if (!v.done && this.timeOf(v, v.played) < now + PREFETCH_SEC) v.sound.at(v.pos);
   }
 
-  /** Move `v` on by `sec` of the clock without playing it. */
-  private skip(v: Voice, sec: number): void {
-    v.when += sec;
-    v.pos += sec * v.rate;
+  /** Move `v` on by `frames` without playing them. */
+  private skip(v: Voice, frames: number): void {
+    v.played += frames;
+    v.pos += frames;
     if (v.loopFrom !== null && v.pos >= v.until) {
       const span = v.until - v.loopFrom;
-      v.pos = span > MIN_PIECE_SEC ? v.loopFrom + ((v.pos - v.loopFrom) % span) : v.loopFrom;
+      v.pos = span > 0 ? v.loopFrom + ((v.pos - v.loopFrom) % span) : v.loopFrom;
     }
   }
 
@@ -791,32 +822,35 @@ export class PreviewAudio {
     if (v.live === 0) v.release();
   }
 
-  /** Play `piece` from `v`'s position: for `dur` source seconds, or looping `v`'s window until
-   *  the slot ends when no `dur` is given. */
+  /** Play `piece` at `when` from `v`'s frame: `frames` of it, or looping `v`'s window until the
+   *  slot ends when no count is given. Offsets and lengths are whole frames, so the browser plays
+   *  the samples as they are, with nothing rounded at either edge. */
   private startPiece(
     ctx: AudioContext,
     v: Voice,
     piece: { buffer: AudioBuffer; start: number },
-    dur?: number,
+    when: number,
+    frames?: number,
   ): void {
+    const fs = v.sound.rate;
     const node = ctx.createBufferSource();
     node.buffer = piece.buffer;
     node.playbackRate.value = v.rate;
     node.connect(v.into);
     try {
-      if (dur !== undefined) node.start(v.when, v.pos - piece.start, dur);
+      if (frames !== undefined) node.start(when, (v.pos - piece.start) / fs, frames / fs);
       else {
         node.loop = true;
-        node.loopStart = (v.loopFrom ?? 0) - piece.start;
-        node.loopEnd = v.until - piece.start;
-        node.start(v.when, v.pos - piece.start);
+        node.loopStart = ((v.loopFrom ?? 0) - piece.start) / fs;
+        node.loopEnd = (v.until - piece.start) / fs;
+        node.start(when, (v.pos - piece.start) / fs);
       }
     } catch {
       return;
     }
-    if (dur === undefined) {
+    if (frames === undefined) {
       try {
-        node.stop(v.end);
+        node.stop(this.timeOf(v, v.total));
       } catch {
         /* ignore */
       }

@@ -110,6 +110,7 @@ class FakeBuffer {
 
 class FakeCtx {
   currentTime = 0;
+  sampleRate = 48_000;
   destination = {};
   gains: FakeGain[] = [];
   sources: FakeSource[] = [];
@@ -148,7 +149,7 @@ class FakeCtx {
   }
   decodeAudioData() {
     decoded = true;
-    return Promise.resolve({ duration: 10, sampleRate: 48000 });
+    return Promise.resolve({ duration: 10, sampleRate: 48000, length: 480_000 });
   }
   resume() {
     return Promise.resolve();
@@ -691,6 +692,45 @@ describe("preview audio — a long clip is read a piece at a time (art-daddy/bac
     ctx.sources
       .map((s) => ({ s, when: s.started[0][0], dur: s.started[0][2]! }))
       .sort((a, b) => a.when - b.when);
+
+  /** What Chrome plays for a started piece (audio_buffer_source_handler.cc): from the context frame
+   *  `ceil(when * rate)`, the buffer's frames from `round(offset * rate)` up to
+   *  `round((offset + duration) * rate)`, the grain's offset and end going through TimeToSampleFrame
+   *  rounded to the nearest frame. `sound` is the extract frame its first sample is. */
+  const played = (s: FakeSource) => {
+    const [when, offset, duration] = s.started[0];
+    const from = Math.round(offset * RATE);
+    return {
+      at: Math.ceil(when * RATE),
+      frames: Math.round((offset + duration!) * RATE) - from,
+      sound: heard(s),
+    };
+  };
+
+  // QA of art-daddy/artdaddy#67: resumed between two samples (2.4666 s, where a pause had left the
+  // playhead), one frame of silence sounded where the second 10 s piece began. Each piece's start
+  // was added up in seconds; Chrome then rounded its offset to a frame and its start time up, and
+  // the two roundings left a frame that no piece played.
+  it.each([2.4666, 2.4666 + 0.5 / RATE, 9.999_99, 7195.000_01, 12.345_678_9])(
+    "resumed from %f s, each piece sounds on the frame after the one before ends, with the next sample",
+    async (from) => {
+      vi.useFakeTimers();
+      const { audio } = await project(true, long);
+      audio.play(from);
+      await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
+      for (let i = 0; i < 60; i++) {
+        ctx.currentTime += 0.25;
+        await vi.advanceTimersByTimeAsync(250);
+      }
+      const parts = pieces().map((p) => played(p.s));
+      expect(parts.length).toBeGreaterThan(1); // it crossed a chunk's edge
+      expect(parts[0].sound).toBe(Math.round(from * RATE));
+      for (let i = 1; i < parts.length; i++) {
+        expect(parts[i].at).toBe(parts[i - 1].at + parts[i - 1].frames); // no frame left silent
+        expect(parts[i].sound).toBe(parts[i - 1].sound + parts[i - 1].frames); // none repeated
+      }
+    },
+  );
 
   it("places a 3-hour clip and plays it from two hours in, reading a few MB of its 2.2 GB of sound", async () => {
     const { audio, ran, reads } = await project(false, long);
