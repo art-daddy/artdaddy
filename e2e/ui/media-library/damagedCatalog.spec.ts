@@ -125,6 +125,13 @@ test.describe("a damaged library file", () => {
       timeout: 30_000,
     });
     await expect.poll(async () => (await savedRows(qa, id)).length).toBe(2);
+    // The library makes the video's picture in the background: wait for it, so the damaged close has one to keep.
+    await expect
+      .poll(() => cacheFiles(dir).filter((f) => f.startsWith("posters/")).length, {
+        timeout: 60_000,
+        message: "the library made the video's picture",
+      })
+      .toBeGreaterThan(0);
     await sidecarsDone(qa);
     const owned = (await ownedFiles(qa, id)).sort();
     expect(owned).toHaveLength(2);
