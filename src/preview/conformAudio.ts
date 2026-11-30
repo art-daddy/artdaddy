@@ -22,7 +22,7 @@ import type { CommandRunner } from "../tools/command";
 import { shortHash } from "../tools/media";
 import type { ProjectStoreAccess } from "../tools/store";
 import { resolveSourceUrl } from "./resolve";
-import { HEAD_BYTES, WavReader, wavFinished } from "./wavChunks";
+import { type Extract, HEAD_BYTES, openExtract, wavFinished } from "./wavChunks";
 
 /** Bump when the extraction arguments change, so stale cached WAVs are not reused. */
 const CONFORM_REV = 1;
@@ -126,24 +126,24 @@ async function whole(store: ProjectStoreAccess, wav: string): Promise<boolean> {
   return wavFinished(head, size);
 }
 
-/** The sound of `[inSec, outSec)` of `src`, opened for reading a chunk at a time: the one way the
- *  preview's readers (the sound engine, the timeline's waveform) get a clip's sound. Null when the
- *  span has no sound. A read that fails, because the file went away after it was made or could
- *  not be read, is tried once more on a fresh conform; a second failure is thrown, so the caller
- *  can try again later instead of keeping the clip silent. */
+/** The sound of `[inSec, outSec)` of `src`, opened for reading: the one way the preview's readers
+ *  (the sound engine, the timeline's waveform) get a clip's sound (see openExtract for how it may be
+ *  read). Null when the span has no sound. A read that fails, because the file went away after it
+ *  was made or could not be read, is tried once more on a fresh conform; a second failure is
+ *  thrown, so the caller can try again later instead of keeping the clip silent. */
 export async function openWindowSound(
   deps: ConformDeps,
   src: string,
   inSec: number,
   outSec: number,
-): Promise<WavReader | null> {
+): Promise<Extract | null> {
   for (let attempt = 0; ; attempt++) {
     const wav = await conformWindow(deps, src, inSec, outSec);
     if (!wav) return null;
     const url = await resolveSourceUrl(deps.store, wav);
     if (!url) return null;
     try {
-      return await WavReader.open(url);
+      return await openExtract(url, async () => (await deps.store.byteSize?.(wav)) ?? null);
     } catch (e) {
       if (attempt > 0) throw e;
     }

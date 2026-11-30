@@ -7,12 +7,15 @@
 // several GB and the app died out of memory, again on every reopen of the project. Here the file is
 // read by byte range, one chunk at a time: what the preview holds is bounded by the chunk and the
 // cache, never by the clip's length.
-import { readRange } from "./rangeRead";
+import { overPreviewBudget } from "./mediaBudget";
+import { RangeIgnoredError, readExactRange } from "./rangeRead";
 
 /** Seconds of sound per chunk: 1.92 MB of a conformed WAV, 3.84 MB once decoded to floats. */
 export const CHUNK_SECONDS = 10;
-/** Enough of a file's start to hold its WAV header. */
+/** The most of a file's header read at once. */
 export const HEAD_BYTES = 4096;
+/** Chunks stepped over before the samples. ffmpeg writes a format chunk and a LIST of tags. */
+const MAX_HEAD_CHUNKS = 64;
 
 export interface WavFormat {
   channels: number;
@@ -21,30 +24,40 @@ export interface WavFormat {
   dataOffset: number;
 }
 
+/** Reads bytes [from, to] of a file: fewer at its end. */
+export type ReadBytes = (from: number, to: number) => Promise<Uint8Array>;
+
 const tag = (b: Uint8Array, at: number): string =>
   String.fromCharCode(b[at], b[at + 1], b[at + 2], b[at + 3]);
 
-/** Where the samples of a 16-bit PCM WAV start, and their layout; null for anything else. Only the
- *  header's layout is trusted, never its size fields: they are wrong while ffmpeg is still writing
- *  and wrap past 4 GB, so the length comes from the file itself. */
-export function parseWavHead(head: Uint8Array): WavFormat | null {
-  if (head.length < 12 || !["RIFF", "RF64"].includes(tag(head, 0)) || tag(head, 8) !== "WAVE")
+/** Where the samples of a 16-bit PCM WAV of `size` bytes start, and their layout; null for anything
+ *  else. It walks the chunks one header at a time and steps over the rest, so metadata before the
+ *  samples (ffmpeg copies a source's tags, a comment of any length) costs a read per chunk, never
+ *  its size. Only the header's layout is trusted, never the samples' size field: it is wrong while
+ *  ffmpeg is still writing and wraps past 4 GB, so the length comes from the file itself. */
+export async function findSamples(read: ReadBytes, size: number): Promise<WavFormat | null> {
+  const riff = await read(0, 11);
+  if (riff.length < 12 || !["RIFF", "RF64"].includes(tag(riff, 0)) || tag(riff, 8) !== "WAVE")
     return null;
-  const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
   let fmt: Omit<WavFormat, "dataOffset"> | null = null;
-  for (let at = 12; at + 8 <= head.length;) {
-    const id = tag(head, at);
-    const size = view.getUint32(at + 4, true);
-    if (id === "fmt " && at + 24 <= head.length) {
-      const format = view.getUint16(at + 8, true);
-      const bits = view.getUint16(at + 22, true);
+  for (let at = 12, n = 0; at + 8 <= size && n < MAX_HEAD_CHUNKS; n++) {
+    // The chunk's id and size, and the fields of a format chunk.
+    const head = await read(at, at + 23);
+    if (head.length < 8) return null;
+    const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
+    const id = tag(head, 0);
+    const bytes = view.getUint32(4, true);
+    if (id === "fmt ") {
+      if (head.length < 24) return null;
+      const format = view.getUint16(8, true);
+      const bits = view.getUint16(22, true);
       // 1 is PCM; 0xFFFE (extensible) is how ffmpeg labels some PCM layouts.
       if ((format !== 1 && format !== 0xfffe) || bits !== 16) return null;
-      fmt = { channels: view.getUint16(at + 10, true), rate: view.getUint32(at + 12, true) };
+      fmt = { channels: view.getUint16(10, true), rate: view.getUint32(12, true) };
       if (fmt.channels < 1 || fmt.rate < 1) return null;
     }
     if (id === "data") return fmt ? { ...fmt, dataOffset: at + 8 } : null;
-    at += 8 + size + (size & 1);
+    at += 8 + bytes + (bytes & 1);
   }
   return null;
 }
@@ -53,10 +66,13 @@ export function parseWavHead(head: Uint8Array): WavFormat | null {
  *  (art-daddy/backlog#146). ffmpeg writes a placeholder RIFF size first and the real one in its
  *  trailer, after the last sample, so a file it is still writing, or one a run died in, still holds
  *  the placeholder, and one torn by a second run writing the same file has lost its header. Past
- *  4 GiB the field cannot hold the length and ffmpeg leaves it as it was, so there it cannot tell. */
+ *  4 GiB the field cannot hold the length and ffmpeg leaves it as it was, and RF64 keeps its sizes
+ *  elsewhere, so there it cannot tell. The rest of the header is findSamples' to judge. */
 export function wavFinished(head: Uint8Array, size: number): boolean {
-  if (!parseWavHead(head)) return false;
-  if (tag(head, 0) !== "RIFF" || size - 8 > 0xffffffff) return true;
+  if (head.length < 12 || tag(head, 8) !== "WAVE") return false;
+  if (tag(head, 0) === "RF64") return true;
+  if (tag(head, 0) !== "RIFF") return false;
+  if (size - 8 > 0xffffffff) return true;
   return new DataView(head.buffer, head.byteOffset, 8).getUint32(4, true) === size - 8;
 }
 
@@ -69,12 +85,25 @@ export class WavReader {
     readonly frames: number,
   ) {}
 
-  /** Null when the file holds no samples or is not a 16-bit PCM WAV. */
+  /** Null when the file holds no samples or is not a 16-bit PCM WAV. Rejects with
+   *  RangeIgnoredError where its file server will not serve byte ranges. */
   static async open(url: string): Promise<WavReader | null> {
-    const { bytes, total } = await readRange(url, 0, HEAD_BYTES - 1);
-    const format = parseWavHead(bytes);
+    const first = await readExactRange(url, 0, HEAD_BYTES - 1);
+    const size = Number.isFinite(first.total) ? first.total : first.bytes.length;
+    // The header is read through a window of at most HEAD_BYTES, moved only to reach a chunk
+    // that lies past it.
+    let window = first.bytes;
+    let windowAt = 0;
+    const read: ReadBytes = async (from, to) => {
+      const last = Math.min(to, size - 1);
+      if (from < windowAt || last >= windowAt + window.length) {
+        window = (await readExactRange(url, from, Math.min(from + HEAD_BYTES, size) - 1)).bytes;
+        windowAt = from;
+      }
+      return window.subarray(from - windowAt, last + 1 - windowAt);
+    };
+    const format = await findSamples(read, size);
     if (!format) return null;
-    const size = Number.isFinite(total) ? total : bytes.length;
     const frames = Math.floor(Math.max(0, size - format.dataOffset) / (2 * format.channels));
     return frames > 0 ? new WavReader(url, format, frames) : null;
   }
@@ -99,11 +128,36 @@ export class WavReader {
     const to = Math.min(this.frames, from + this.chunkFrames);
     if (!(to > from)) return new Int16Array(0);
     const at = this.format.dataOffset + from * frameBytes;
-    const { bytes } = await readRange(this.url, at, at + (to - from) * frameBytes - 1);
+    const { bytes } = await readExactRange(this.url, at, at + (to - from) * frameBytes - 1);
     // WAV samples are little-endian, as is every platform the app ships on, so a view needs no
-    // swap; readRange hands back a buffer of its own, starting at offset 0.
+    // swap; readExactRange hands back a buffer of its own, starting at offset 0.
     return new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 1);
   }
+}
+
+/** How the preview may read a clip's extract: a chunk at a time; or, where its file server will
+ *  not serve byte ranges, whole (the path from before chunking) only when a stat puts it within
+ *  MAX_PREVIEW_MEDIA_BYTES; or not at all, so a long clip stays silent instead of being read in one
+ *  piece. Null when the file holds no sound. */
+export type Extract =
+  | { kind: "chunks"; reader: WavReader }
+  | { kind: "whole"; bytes: ArrayBuffer }
+  | { kind: "refused"; size: number | null };
+
+export async function openExtract(
+  url: string,
+  byteSize: () => Promise<number | null>,
+): Promise<Extract | null> {
+  try {
+    const reader = await WavReader.open(url);
+    return reader ? { kind: "chunks", reader } : null;
+  } catch (e) {
+    if (!(e instanceof RangeIgnoredError)) throw e;
+  }
+  const size = await byteSize().catch(() => null);
+  // Unknown counts as too big here: the one thing known is that this server reads whole files.
+  if (size === null || overPreviewBudget(size)) return { kind: "refused", size };
+  return { kind: "whole", bytes: await (await fetch(url)).arrayBuffer() };
 }
 
 /** One chunk's samples as a Web Audio buffer (null when it holds no whole frame). */

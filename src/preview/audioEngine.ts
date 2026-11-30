@@ -11,10 +11,16 @@ import { useProjectNotice } from "../store/projectNotice";
 import { audibleTracks, clipPlays } from "../timeline/visibility";
 import type { ProjectStoreAccess } from "../tools/store";
 import { openWindowSound, previewRunner } from "./conformAudio";
-import { displayName, overPreviewBudget, tooLargeNotice } from "./mediaBudget";
+import { displayName, overPreviewBudget, silentSoundNotice, tooLargeNotice } from "./mediaBudget";
 import { peakOf } from "./meter";
 import { resolveSourceUrl } from "./resolve";
-import { CHUNK_SECONDS, ChunkCache, type WavReader, toAudioBuffer } from "./wavChunks";
+import {
+  CHUNK_SECONDS,
+  ChunkCache,
+  type Extract,
+  type WavReader,
+  toAudioBuffer,
+} from "./wavChunks";
 
 export { setPreviewAudioRunner } from "./conformAudio";
 
@@ -424,14 +430,32 @@ export class PreviewAudio {
           let sound: ClipSound | null;
           if (runner) {
             // Waits for a conform another reader started, and opens only a whole extract.
-            const reader = await openWindowSound(
-              { store: this.store!, runner },
-              c.source,
-              c.srcInSec,
-              c.srcOutSec,
-            );
-            if (!reader) return; // no audio in that span — legitimately silent
-            sound = new ChunkedSound(key, reader, ctx, this.cache, () => this.pump());
+            let extract: Extract | null;
+            try {
+              extract = await openWindowSound(
+                { store: this.store!, runner },
+                c.source,
+                c.srcInSec,
+                c.srcOutSec,
+              );
+            } catch {
+              // A read that failed even on a fresh conform: forget it, so the next load tries
+              // again rather than the clip staying silent for the session (art-daddy/backlog#146).
+              if (this.sounds.get(key) === null) this.sounds.delete(key);
+              return;
+            }
+            if (!extract) return; // no audio in that span — legitimately silent
+            if (extract.kind === "refused") {
+              const abs = await this.store?.resolveRef?.(c.source).catch(() => null);
+              useProjectNotice
+                .getState()
+                .notify(silentSoundNotice(displayName(abs, c.source), extract.size));
+              return;
+            }
+            sound =
+              extract.kind === "chunks"
+                ? new ChunkedSound(key, extract.reader, ctx, this.cache, () => this.pump())
+                : new WholeSound(await ctx.decodeAudioData(extract.bytes));
           } else {
             if (await this.tooBigToDecode(c.source)) return;
             const url = await resolveSourceUrl(this.store!, c.source);
@@ -443,11 +467,7 @@ export class PreviewAudio {
           // deletes it, which is how we drop a stale in-flight decode.
           if (this.sounds.has(key)) this.sounds.set(key, sound);
         } catch {
-          // Without ffmpeg: a video with no audio track / undecodable — stays null and is skipped.
-          // With it, a span with no audio answered null above, so this is a read that failed even on
-          // a fresh conform: forget it, so the next load tries again rather than the clip staying
-          // silent for the session (art-daddy/backlog#146).
-          if (runner && this.sounds.get(key) === null) this.sounds.delete(key);
+          /* video with no audio track / undecodable — stays null and is skipped */
         }
       }),
     );

@@ -56,15 +56,26 @@ export function ClipWaveform({
       (window as any).AudioContext ?? (window as any).webkitAudioContext;
     if (!Ctx) return;
     let alive = true;
+    /** Channel 0's peaks of a file decoded whole. */
+    const decoded = async (bytes: ArrayBuffer): Promise<Float32Array> => {
+      const ctx = new Ctx();
+      const audio = await ctx.decodeAudioData(bytes);
+      void ctx.close?.();
+      return computePeaks(audio.getChannelData(0), BUCKETS);
+    };
     void (async () => {
       try {
         const runner = await previewRunner();
         let computed: Float32Array | null;
         if (runner) {
           // The same conform the sound engine waits on: one ffmpeg run, a whole extract.
-          const reader = await openWindowSound({ store, runner }, source, inSec, outSec);
-          if (!reader || !alive) return;
-          computed = await scanPeaks(reader, BUCKETS, () => alive);
+          const extract = await openWindowSound({ store, runner }, source, inSec, outSec);
+          // Refused: a server that will not read in pieces, and an extract too big to read whole.
+          if (!extract || extract.kind === "refused" || !alive) return;
+          computed =
+            extract.kind === "chunks"
+              ? await scanPeaks(extract.reader, BUCKETS, () => alive)
+              : await decoded(extract.bytes);
         } else {
           // No ffmpeg (web): the source is read whole, so an oversized one is refused
           // outright rather than drawn.
@@ -73,11 +84,7 @@ export function ClipWaveform({
           if (overPreviewBudget(size) || !alive) return;
           const url = await resolveSourceUrl(store, source);
           if (!url || !alive) return;
-          const bytes = await (await fetch(url)).arrayBuffer();
-          const ctx = new Ctx();
-          const audio = await ctx.decodeAudioData(bytes);
-          void ctx.close?.();
-          computed = computePeaks(audio.getChannelData(0), BUCKETS);
+          computed = await decoded(await (await fetch(url)).arrayBuffer());
         }
         if (!computed) return;
         cache.set(key, computed);

@@ -54,6 +54,39 @@ export function virtualWav(
   };
 }
 
+/** A real file's bytes, in the shape `serveLikeTauri` serves. */
+export function realFile(data: Uint8Array): ReturnType<typeof virtualWav> {
+  return { size: data.length, bytes: (from, to) => data.slice(from, to + 1) };
+}
+
+/** A server that ignores Range: every answer is 200 with the whole file's length. `seen.consumed`
+ *  counts the answers whose body was read anyway (one over 64 MB then fails rather than being
+ *  built) and `seen.cancelled` the ones dropped unread. */
+export function ignoringRanges(file: ReturnType<typeof virtualWav>) {
+  const seen = { requests: 0, consumed: 0, cancelled: 0 };
+  const fetch = async (): Promise<Response> => {
+    seen.requests += 1;
+    return {
+      ok: true,
+      status: 200,
+      headers: {
+        get: (name: string) => (name.toLowerCase() === "content-length" ? String(file.size) : null),
+      },
+      body: {
+        cancel: async () => {
+          seen.cancelled += 1;
+        },
+      },
+      arrayBuffer: async () => {
+        seen.consumed += 1;
+        if (file.size > 64 * 2 ** 20) throw new Error(`built a ${file.size}-byte answer`);
+        return file.bytes(0, file.size - 1).slice().buffer;
+      },
+    } as unknown as Response;
+  };
+  return { fetch, seen };
+}
+
 /** A fetch that serves `file` at any URL like the asset protocol does, noting each read in
  *  `reads`. An unranged read of a file over 64 MB is noted and then fails rather than being
  *  built: that read is the bug under test, and building it would take the test down with it. */

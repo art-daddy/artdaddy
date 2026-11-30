@@ -18,7 +18,7 @@ import { ClipWaveform } from "./ClipWaveform";
 import { conformWindow, setPreviewAudioRunner } from "../preview/conformAudio";
 import { computePeaks, peaksToPath } from "../preview/waveform";
 import { DATA_OFFSET, MemDisk, ffmpegLike, serveDisk, wavSample } from "../test/conformDisk";
-import { type AssetRead, serveLikeTauri, virtualWav } from "../test/wavAsset";
+import { type AssetRead, ignoringRanges, serveLikeTauri, virtualWav } from "../test/wavAsset";
 import { ProjectStoreAccess } from "../tools/store";
 
 const SOURCE = "media_9a07ca3d8344";
@@ -175,6 +175,20 @@ describe("ClipWaveform — the window's extract is read a piece at a time (art-d
     // The chunk being read when it went may finish; nothing after it is asked for.
     expect(reads.length - atUnmount).toBeLessThanOrEqual(2);
     expect(reads.filter((r) => !r.ranged)).toEqual([]);
+  });
+
+  it("draws nothing for a 3-hour extract where the file server ignores ranges, and never reads it whole", async () => {
+    const { store } = extract(1, () => 0);
+    const server = ignoringRanges(virtualWav(11_400 * RATE, () => 0));
+    vi.stubGlobal("fetch", server.fetch);
+    const { container } = render(
+      <ClipWaveform store={store} source={SOURCE} inSec={0} outSec={11_400} />,
+    );
+    await waitFor(() => expect(server.seen.requests).toBeGreaterThan(0));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(server.seen.consumed).toBe(0); // the bug read all 2.2 GB here
+    expect(server.seen.cancelled).toBeGreaterThan(0);
+    expect(container.querySelector("path")).toBeNull();
   });
 });
 

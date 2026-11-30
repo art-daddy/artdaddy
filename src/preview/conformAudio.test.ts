@@ -176,8 +176,9 @@ describe("openWindowSound: the readers' one way to a clip's sound (art-daddy/bac
         }
       }),
     );
-    const reader = await openWindowSound({ store: p.store, runner: p.ffmpeg }, SOURCE, 1, 1.5);
+    const got = await openWindowSound({ store: p.store, runner: p.ffmpeg }, SOURCE, 1, 1.5);
     expect(p.ffmpeg.outputs).toHaveLength(2);
+    const reader = got?.kind === "chunks" ? got.reader : null;
     expect(reader?.frames).toBe(FRAMES);
     const samples = await reader!.read(0);
     expect([samples[2 * 20_000], samples[2 * 20_000 + 1]]).toEqual([
