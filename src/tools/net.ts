@@ -3,7 +3,7 @@
 import { isWebUrl } from "../../scripts/webUrl.mjs";
 import { stderrExcerpt, type CommandResult, type CommandRunner } from "./command";
 import type { ClientToolContext } from "./context";
-import { fileForLibrary, registerLibraryClip } from "./import";
+import { dropOwnedOutput, prepareOwnedOutput, registerOwnedOutput } from "./import";
 import { numOrNull, probePath } from "./media";
 import type { ClientToolRegistry } from "./registry";
 
@@ -221,7 +221,8 @@ export async function downloadVideoTool(
     }
   }
 
-  const outPath = await ctx.store.prepareArtifact(`downloads/${outputName}`);
+  const out = await prepareOwnedOutput(ctx.store, "downloads", outputName);
+  const outPath = out.path;
   // Cap on yt-dlp's `res` (the LOWER of width/height) so the limit means the same thing
   // in both orientations: `height<=720` is the LONG edge on 9:16 media, so every vertical
   // source quietly came down at 360x640.
@@ -244,6 +245,7 @@ export async function downloadVideoTool(
   const r = await runYtdlp(ctx.runner, cmd, false);
   const exists = await ctx.store.exists(outPath);
   if (r.code !== 0 || !exists) {
+    await dropOwnedOutput(ctx.store, out);
     // A bare "cancelled" reads as "the user stopped it", and nobody had. The only thing that
     // aborts this is the caller's own signal — for an MCP client, its request timeout — and a
     // `--download-sections` seek deep into a long source is exactly what outruns one. Say which
@@ -266,6 +268,7 @@ export async function downloadVideoTool(
   if (!fullVideo && outDur !== null && startS !== null && endS !== null) {
     const requested = endS - startS;
     if (outDur < Math.min(0.5, requested * 0.25)) {
+      await dropOwnedOutput(ctx.store, out);
       return {
         ok: false,
         error:
@@ -279,13 +282,12 @@ export async function downloadVideoTool(
   const vmeta = okMeta ? (meta.video as Result | null) : null;
   // Register the download as a first-class library asset (like import_media) so the
   // model gets a portable media_ref instead of an ad-hoc cache path.
-  const entry = await registerLibraryClip(
+  const entry = await registerOwnedOutput(
     ctx.store,
-    await fileForLibrary(ctx.store, outPath, true),
+    out,
     outputName,
     "video",
     { added_by: "download_video", url },
-    undefined,
     { origin: ctx.origin, signal: ctx.signal },
   );
   return {

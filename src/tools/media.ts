@@ -5,7 +5,7 @@ import type { ClientToolContext } from "./context";
 import { AAC_SAMPLE_RATE, replacedRates } from "./ffmpegPolicy";
 import { shortHash } from "./hash";
 import { stillPicture } from "../media/stillPicture";
-import { fileForLibrary, registerLibraryClip } from "./import";
+import { dropOwnedOutput, prepareOwnedOutput, registerOwnedOutput } from "./import";
 import { unresolvedRefError } from "./refState";
 import type { ClientToolRegistry } from "./registry";
 import { kindOf } from "../media/formats";
@@ -260,7 +260,10 @@ export async function runFfmpegTool(
     inPaths.push(picture.path);
   }
 
-  const outPath = await ctx.store.prepareArtifact(`ffmpeg/${outputName}`);
+  // A folder of this execution's own: a file found there afterwards can only be what this command
+  // wrote, and no other call can replace it before it is in the library.
+  const out = await prepareOwnedOutput(ctx.store, "ffmpeg", outputName);
+  const outPath = out.path;
   const subs: Record<string, string> = { out: outPath };
   inPaths.forEach((p, i) => {
     subs[`in${i}`] = p;
@@ -277,12 +280,14 @@ export async function runFfmpegTool(
     }),
   );
   if (bad.length) {
+    await dropOwnedOutput(ctx.store, out);
     return {
       ok: false,
       error: `unknown placeholder(s) ${JSON.stringify([...new Set(bad)].sort())}; available: ${JSON.stringify(Object.keys(subs).sort())}.`,
     };
   }
   if (!(rawArgs as string[]).some((a) => a.includes("{out}"))) {
+    await dropOwnedOutput(ctx.store, out);
     return { ok: false, error: "args must reference the output via {out} at least once." };
   }
 
@@ -300,6 +305,7 @@ export async function runFfmpegTool(
   const stderrTail = stderrExcerpt(r.stderr);
   const exists = await ctx.store.exists(outPath);
   if (r.code !== 0 || !exists) {
+    await dropOwnedOutput(ctx.store, out);
     return {
       ok: false,
       error: `ffmpeg failed (code=${r.code}). Read stderr_tail and fix your args.`,
@@ -313,15 +319,12 @@ export async function runFfmpegTool(
     // Register the output as a library asset so the model gets a portable refid
     // (media_…) it can place directly — never a cache/system path. Handed over by path, never read
     // whole: a join of rendered parts is routinely several GB.
-    const entry = await registerLibraryClip(
+    const entry = await registerOwnedOutput(
       ctx.store,
-      await fileForLibrary(ctx.store, outPath, true),
+      out,
       outputName,
       kind,
-      {
-        added_by: "run_ffmpeg",
-      },
-      undefined,
+      { added_by: "run_ffmpeg" },
       { origin: ctx.origin, signal: ctx.signal },
     );
     return {
@@ -382,7 +385,8 @@ export async function clipVideoTool(
   if ("error" in picture) return { ok: false, error: picture.error };
   const src = picture.path;
 
-  const outPath = await ctx.store.prepareArtifact(`cuts/${outputName}`);
+  const out = await prepareOwnedOutput(ctx.store, "cuts", outputName);
+  const outPath = out.path;
   const cmd = ["-y", "-ss", startS.toFixed(3), "-to", endS.toFixed(3), "-i", src];
   if (reencode) cmd.push("-c:v", "libx264", "-preset", "fast", "-c:a", "aac");
   else cmd.push("-c", "copy");
@@ -391,12 +395,13 @@ export async function clipVideoTool(
   const r = await ctx.runner.run("ffmpeg", cmd);
   const exists = await ctx.store.exists(outPath);
   if (r.code !== 0 || !exists) {
+    await dropOwnedOutput(ctx.store, out);
     return { ok: false, error: stderrExcerpt(r.stderr || r.stdout || "ffmpeg failed", 500) };
   }
   const probe = await probePath(ctx.runner, outPath);
-  const entry = await registerLibraryClip(
+  const entry = await registerOwnedOutput(
     ctx.store,
-    await fileForLibrary(ctx.store, outPath, true),
+    out,
     outputName,
     mediaKindOf(outputName) ?? "video",
     { added_by: "clip_video" },
@@ -455,7 +460,8 @@ export async function cropImageTool(
   if (cw <= 0 || ch <= 0) return { ok: false, error: "bbox does not overlap the image" };
 
   const digest = shortHash(`${pic}|${x0},${y0},${x1},${y1}`);
-  const outPath = await ctx.store.prepareArtifact(`crops/${digest}.png`);
+  const out = await prepareOwnedOutput(ctx.store, "crops", `${digest}.png`);
+  const outPath = out.path;
   const r = await ctx.runner.run("ffmpeg", [
     "-y",
     "-nostdin",
@@ -469,17 +475,14 @@ export async function cropImageTool(
   ]);
   const exists = await ctx.store.exists(outPath);
   if (r.code !== 0 || !exists) {
+    await dropOwnedOutput(ctx.store, out);
     return { ok: false, error: stderrExcerpt(r.stderr || r.stdout || "ffmpeg crop failed", 500) };
   }
   // The crop is a first-class library asset (like clip_video), addressed by a
   // media_ref every other tool accepts — not an ad-hoc artifact id.
-  const entry = await registerLibraryClip(
-    ctx.store,
-    await fileForLibrary(ctx.store, outPath, true),
-    `crop_${digest}.png`,
-    "image",
-    { added_by: "crop_image" },
-  );
+  const entry = await registerOwnedOutput(ctx.store, out, `crop_${digest}.png`, "image", {
+    added_by: "crop_image",
+  });
   return {
     ok: true,
     media_ref: entry.id,

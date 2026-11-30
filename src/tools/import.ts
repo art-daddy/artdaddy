@@ -296,21 +296,109 @@ export async function stageByPath(
   };
 }
 
-/** A file already on disk, in the form `registerLibraryClip` takes. Wherever the platform can hash
- *  a file natively, it is described by path (`stageByPath`), so its bytes never cross into the
- *  webview and its size does not matter: a joined film of several GB enters the library like a
- *  short clip. `owned` is a file the caller wrote into the project itself, which is MOVED into the
- *  library (so the store must be able to rename); otherwise the file is linked in place and never
- *  moved. Only a platform with no native hash (tests, the web build) reads the file whole, and the
- *  store's read ceiling still refuses anything media-sized there. Every door that registers a file
- *  from disk asks this, so none of them reads its file whole on the desktop. */
+/** A file LINKED in place, in the form `registerLibraryClip` takes. Wherever the platform can hash a
+ *  file natively, it is described by path (`stageByPath`), so its bytes never cross into the webview
+ *  and its size does not matter. Only a platform with no native hash (tests, the web build) reads
+ *  the file whole, and the store's read ceiling still refuses anything media-sized there. Never moved
+ *  or copied: the library records where the file already is. A file a tool wrote goes through
+ *  `registerOwnedOutput` instead. */
 export async function fileForLibrary(
   store: ProjectStoreAccess,
   path: string,
-  owned: boolean,
 ): Promise<Uint8Array | StagedFile> {
-  const byPath = store.canStreamImport && (!owned || store.canRename);
-  return byPath ? stageByPath(store, path, owned) : store.readBytes(path);
+  return store.canStreamImport ? stageByPath(store, path, false) : store.readBytes(path);
+}
+
+/** Where ONE execution of a tool writes its output: a folder of its own in the project's cache, made
+ *  new for that execution. No other call knows the folder and nothing was in it before, so a file
+ *  found there afterwards was written by this execution, and no other call can replace it while it
+ *  is hashed and handed to the library. Only an output made here can be given to
+ *  `registerOwnedOutput`, and only once. */
+export interface OwnedOutput {
+  readonly path: string;
+  readonly folder: string;
+}
+const ownedOutputs = new WeakSet<OwnedOutput>();
+
+function runId(): string {
+  const c = globalThis.crypto;
+  return c && typeof c.randomUUID === "function"
+    ? c.randomUUID().replace(/-/g, "")
+    : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+}
+
+export async function prepareOwnedOutput(
+  store: ProjectStoreAccess,
+  tool: string,
+  filename: string,
+): Promise<OwnedOutput> {
+  const folder = `${tool}/run-${runId()}`;
+  const path = await store.prepareArtifact(`${folder}/${filename}`);
+  if (await store.exists(path)) throw new Error(`the output folder for ${filename} is not new`);
+  const out: OwnedOutput = { path, folder: store.artifactPath(folder) };
+  ownedOutputs.add(out);
+  return out;
+}
+
+/** Remove an execution's output folder when its command failed or wrote nothing to keep. */
+export async function dropOwnedOutput(store: ProjectStoreAccess, out: OwnedOutput): Promise<void> {
+  ownedOutputs.delete(out);
+  await store.remove(out.folder).catch(() => undefined);
+}
+
+/** A native copy of an execution's output, made beside it and hashed: the id is the hash of the very
+ *  bytes that will be moved into the library, and the output itself is not touched. Null where the
+ *  platform cannot copy, hash and rename natively. */
+async function stageOwnedCopy(store: ProjectStoreAccess, path: string): Promise<StagedFile | null> {
+  if (!store.canStreamImport || !store.canRename || !store.canCopyFile) return null;
+  const copy = `${path}.library`;
+  const drop = () => store.remove(copy).catch(() => undefined);
+  try {
+    await store.copyFile(path, copy);
+    const probe = await store.probeMedia(copy, HEAD_BYTES);
+    const size = await store.byteSize(path);
+    if (!probe || (size !== null && probe.size !== size))
+      throw new Error("the copy of the output for the library is incomplete");
+    return {
+      id12: probe.id12,
+      size: probe.size,
+      head: probe.head,
+      commit: (dest) => store.rename(copy, dest),
+      discard: drop,
+    };
+  } catch (e) {
+    await drop();
+    throw e;
+  }
+}
+
+/** Add the media file one execution wrote (`prepareOwnedOutput`) to the library and return its entry.
+ *  Where the platform can copy and hash natively, its bytes never cross into the webview, whatever
+ *  its size: a copy is hashed and moved into the library. The output stays where it is until the
+ *  catalog row is written, so a failed or interrupted publication never loses the only copy of what
+ *  the tool made; its folder goes once the row is in. Elsewhere (tests, the web build) the output is
+ *  read whole, under the store's read ceiling. */
+export async function registerOwnedOutput(
+  store: ProjectStoreAccess,
+  out: OwnedOutput,
+  filename: string,
+  kind: string,
+  source?: Record<string, unknown>,
+  opts?: { origin?: MutationOrigin; signal?: AbortSignal },
+): Promise<LibEntry> {
+  if (!ownedOutputs.delete(out))
+    throw new Error("only an output this execution created can be added to the library");
+  const staged = await stageOwnedCopy(store, out.path);
+  let entry: LibEntry;
+  try {
+    const src = staged ?? (await store.readBytes(out.path));
+    entry = await registerLibraryClip(store, src, filename, kind, source, undefined, opts);
+  } catch (e) {
+    await staged?.discard();
+    throw e;
+  }
+  await store.remove(out.folder).catch(() => undefined);
+  return entry;
 }
 
 /** Tell the UI the library changed. Lives beside the catalog's one write, which announces every
@@ -803,7 +891,7 @@ async function importFromPath(
     // platforms with no probe, and its own ceiling refuses anything media-sized.
     let src: Uint8Array | StagedFile;
     try {
-      src = await fileForLibrary(store, path, false);
+      src = await fileForLibrary(store, path);
     } catch (e) {
       return { ok: false, error: `could not read '${path}': ${(e as Error)?.message ?? e}` };
     }
@@ -849,7 +937,7 @@ async function importFromPath(
   for (const e of mediaFiles) {
     const child = joinExternal(path, e.name);
     try {
-      const src = await fileForLibrary(store, child, false);
+      const src = await fileForLibrary(store, child);
       if ((isStaged(src) ? src.size : src.length) === 0) {
         failed.push({ filename: e.name, error: "empty file" });
         continue;

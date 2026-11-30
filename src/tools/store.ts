@@ -719,6 +719,10 @@ export class ProjectStoreAccess {
   get canRename(): boolean {
     return typeof this.fs.rename === "function";
   }
+  /** True when the fs can copy a file natively (the bytes never pass through the webview). */
+  get canCopyFile(): boolean {
+    return typeof this.fs.copyFile === "function";
+  }
   /** True when the fs supports the directory listing + binary read a library rescan needs. */
   get canRescanLibrary(): boolean {
     return !!(this.fs.readDir && this.fs.readBytes);

@@ -55,6 +55,10 @@ class Disk implements FsLike {
   produced: { path: string; bytes: Uint8Array } | null = null;
   /** A move into a path starting with this fails, as a full or locked disk would. */
   failMovesInto: string | null = null;
+  /** When set, writing the library catalog fails, after this has looked at the disk. */
+  failCatalogWrite: (() => void) | null = null;
+  /** Runs once, after the first native hash of a file, before it is returned. */
+  afterFirstProbe: (() => Promise<void>) | null = null;
 
   /** `streams: false` is a platform with no native hash: the web build, which reads files whole. */
   constructor(streams = true) {
@@ -65,6 +69,10 @@ class Disk implements FsLike {
     const n = joinPath(path);
     this.files.set(n, text(contents));
     if (big) this.big.add(n);
+  }
+  /** Every file on the disk that holds exactly these bytes. */
+  copiesOf(bytes: Uint8Array): string[] {
+    return [...this.files].filter(([, b]) => sha256(b) === sha256(bytes)).map(([k]) => k);
   }
   private isDir(n: string): boolean {
     return [...this.files.keys(), ...this.texts.keys()].some((k) => k.startsWith(`${n}/`));
@@ -82,7 +90,12 @@ class Disk implements FsLike {
     return t;
   }
   async writeTextFile(p: string, c: string): Promise<void> {
-    this.texts.set(joinPath(p), c);
+    const n = joinPath(p);
+    if (this.failCatalogWrite && n.startsWith(`${DIR}/${INTERNAL_DIR}/library`)) {
+      this.failCatalogWrite();
+      throw new Error("catalog write refused");
+    }
+    this.texts.set(n, c);
   }
   async mkdir(): Promise<void> {}
   async readBytes(p: string): Promise<Uint8Array> {
@@ -117,12 +130,23 @@ class Disk implements FsLike {
     const b = this.files.get(n);
     if (!b) throw new Error("ENOENT");
     const sha = sha256(b);
-    return {
+    const probe = {
       id12: sha.slice(0, 12),
       sha256: sha,
       size: this.sizeOf(n),
       head: b.slice(0, headBytes),
     };
+    const hook = this.afterFirstProbe;
+    this.afterFirstProbe = null;
+    await hook?.();
+    return probe;
+  }
+  async copyFile(src: string, dst: string): Promise<void> {
+    const [s, d] = [joinPath(src), joinPath(dst)];
+    const b = this.files.get(s);
+    if (!b) throw new Error("ENOENT");
+    this.files.set(d, b.slice());
+    if (this.big.has(s)) this.big.add(d);
   }
   async rename(from: string, to: string): Promise<void> {
     const [f, t] = [joinPath(from), joinPath(to)];
@@ -142,9 +166,9 @@ class Disk implements FsLike {
   }
   async remove(p: string): Promise<void> {
     const n = joinPath(p);
-    this.files.delete(n);
-    this.texts.delete(n);
-    this.big.delete(n);
+    for (const map of [this.files, this.texts])
+      for (const k of [...map.keys()]) if (k === n || k.startsWith(`${n}/`)) map.delete(k);
+    for (const k of [...this.big]) if (k === n || k.startsWith(`${n}/`)) this.big.delete(k);
   }
   async readDir(p: string): Promise<DirEntry[]> {
     const prefix = `${joinPath(p)}/`;
@@ -158,18 +182,32 @@ class Disk implements FsLike {
   }
 }
 
+interface RunOptions {
+  /** Reported at 5 GB (default). */
+  big?: boolean;
+  /** What the command writes; by default a line naming the program and the path. */
+  content?: string;
+  /** Awaited before the command writes, and after it has written. */
+  beforeWrite?: () => Promise<void>;
+  afterWrite?: () => Promise<void>;
+}
+
 /** ffprobe describes a 10-minute 720p film; ffmpeg and yt-dlp write where they are told to (yt-dlp
- *  after `-o`, ffmpeg its last argument), at 5 GB unless `bigOutputs` is false. */
-function ctxOn(disk: Disk, bigOutputs = true): ClientToolContext {
+ *  after `-o`, ffmpeg its last argument, nothing for `-`, which is stdout). */
+function ctxOn(disk: Disk, o: RunOptions = {}): ClientToolContext {
   const runner: CommandRunner = {
     async run(program, args) {
       if (program === "ffprobe") return { code: 0, stdout: PROBE, stderr: "" };
       const at = args.indexOf("-o");
-      const out = joinPath(program === "yt-dlp" && at >= 0 ? args[at + 1] : args[args.length - 1]);
-      const bytes = text(`${program} wrote ${out}`);
+      const target = program === "yt-dlp" && at >= 0 ? args[at + 1] : args[args.length - 1];
+      if (target === "-") return { code: 0, stdout: "", stderr: "" };
+      const out = joinPath(target);
+      await o.beforeWrite?.();
+      const bytes = text(o.content ?? `${program} wrote ${out}`);
       disk.files.set(out, bytes);
-      if (bigOutputs) disk.big.add(out);
+      if (o.big ?? true) disk.big.add(out);
       disk.produced = { path: out, bytes };
+      await o.afterWrite?.();
       return { code: 0, stdout: "", stderr: "" };
     },
   };
@@ -243,10 +281,11 @@ describe("media a tool wrote enters the library by path, whatever its size", () 
       expect(row?.external).toBeUndefined();
       expect(String(row?.path)).toMatch(new RegExp(`^library/${id}\\.`));
       expect(row?.size_bytes).toBe(FIVE_GB);
-      // The library holds the very bytes the tool wrote, moved rather than copied: a film of
-      // several GB is not on the disk twice.
+      // The library holds the very bytes the tool wrote, and once their row is in, the tool's own
+      // folder is gone: a film of several GB is not left on the disk twice.
       expect(disk.files.get(joinPath(DIR, String(row?.path)))).toEqual(bytes);
       expect(disk.files.has(out)).toBe(false);
+      expect(cacheFiles(disk)).toEqual([]);
       expect(reads).toEqual([]);
     });
   }
@@ -279,7 +318,7 @@ describe("media a tool wrote enters the library by path, whatever its size", () 
   it("a small output gives the same reply, row and library bytes on a platform that reads it whole", async () => {
     const outcome = async (streams: boolean) => {
       const disk = withParts(new Disk(streams));
-      const r = await runFfmpegTool(JOIN, ctxOn(disk, false));
+      const r = await runFfmpegTool(JOIN, ctxOn(disk, { big: false, content: "small render" }));
       const row: Rec = { ...catalogRows(disk).find((c) => c.id === r.media_ref) };
       delete row.added_at;
       return { r, row, bytes: disk.files.get(joinPath(DIR, String(row.path))) };
@@ -300,5 +339,94 @@ describe("media a tool wrote enters the library by path, whatever its size", () 
 
     expect(catalogRows(disk)).toEqual([]);
     expect(reads).toEqual([]);
+    expect(disk.copiesOf(disk.produced!.bytes)).not.toEqual([]); // what ffmpeg made is still there
+  });
+});
+
+/** Files left in the project's cache. */
+function cacheFiles(disk: Disk): string[] {
+  return [...disk.files.keys()].filter((k) => k.startsWith(`${DIR}/${INTERNAL_DIR}/cache/`));
+}
+
+// The library never loses the only copy of what a tool made, a media id is always the hash of its
+// file's bytes, and a tool takes over only a file it wrote itself, where no other call can reach it.
+describe("a tool's output is handed to the library safely", () => {
+  for (const [name, run] of PRODUCERS) {
+    it(`${name}: when the catalog cannot be written, what the tool made is kept outside the library`, async () => {
+      const disk = withParts(new Disk());
+      let outsideAtPublication: string[] = [];
+      disk.failCatalogWrite = () => {
+        outsideAtPublication = disk
+          .copiesOf(disk.produced!.bytes)
+          .filter((k) => !k.startsWith(`${DIR}/library/`));
+      };
+
+      await expect(run(ctxOn(disk))).rejects.toThrow();
+
+      expect(catalogRows(disk)).toEqual([]);
+      // While the row was being written, a copy sat where the library's clean-up never looks
+      // (a crash there loses nothing), and after the failure the bytes are still on the disk.
+      expect(outsideAtPublication).not.toEqual([]);
+      expect(disk.copiesOf(disk.produced!.bytes)).not.toEqual([]);
+    });
+  }
+
+  it("two runs with the same output name at once each publish their own bytes under their own hash", async () => {
+    const disk = withParts(new Disk());
+    const signal = () => {
+      let open!: () => void;
+      const opened = new Promise<void>((resolve) => (open = resolve));
+      return { open, opened };
+    };
+    const [bMayWrite, bWrote, bMayFinish] = [signal(), signal(), signal()];
+    // A has hashed what it found; B writes its render now, before A hands its file over.
+    disk.afterFirstProbe = async () => {
+      bMayWrite.open();
+      await bWrote.opened;
+    };
+    const a = runFfmpegTool(JOIN, ctxOn(disk, { content: "render A" }));
+    const b = runFfmpegTool(
+      JOIN,
+      ctxOn(disk, {
+        content: "render B",
+        beforeWrite: () => bMayWrite.opened,
+        afterWrite: async () => {
+          bWrote.open();
+          await bMayFinish.opened;
+        },
+      }),
+    );
+    const ra = await a;
+    bMayFinish.open();
+    const rb = await b;
+
+    for (const [r, render] of [
+      [ra, "render A"],
+      [rb, "render B"],
+    ] as const) {
+      expect(r.ok, JSON.stringify(r)).toBe(true);
+      const file = disk.files.get(`${DIR}/library/${String(r.media_ref)}.mp4`);
+      expect(file, render).toEqual(text(render));
+      expect(r.media_ref).toBe(`media_${sha256(file!).slice(0, 12)}`);
+    }
+  });
+
+  it("run_ffmpeg never takes over a file it did not write, even one named like its output", async () => {
+    const disk = withParts(new Disk());
+    const kept = `${DIR}/${INTERNAL_DIR}/cache/ffmpeg/kept.mp4`;
+    disk.put(kept, "a film already in the library");
+    const ctx = ctxOn(disk);
+    const imported = await importMediaTool({ source: { path: kept } }, ctx);
+    expect(imported.ok, JSON.stringify(imported)).toBe(true);
+
+    // The command reads `{out}` and writes nothing: it made no output, so there is nothing to keep.
+    const r = await runFfmpegTool(
+      { inputs: [], args: ["-i", "{out}", "-f", "null", "-"], output_name: "kept.mp4" },
+      ctx,
+    );
+
+    expect(r.ok).toBe(false);
+    expect(await ctx.store.resolveMediaRef(String(imported.media_ref))).toBe(kept);
+    expect(disk.files.get(kept)).toEqual(text("a film already in the library"));
   });
 });

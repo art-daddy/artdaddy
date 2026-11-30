@@ -156,14 +156,12 @@ describe("run_ffmpeg output over the read ceiling (real ffmpeg)", () => {
       kind: "video",
       size_bytes: size,
     });
-    // Moved, not copied: the film is on the disk once.
-    expect(await nodeFs.exists(joinPath(dir, INTERNAL_DIR, "cache", "ffmpeg", "joined.mov"))).toBe(
-      false,
-    );
+    // Once its row is in, the execution's own folder is gone: the film is on the disk once.
+    expect(await fsp.readdir(joinPath(dir, INTERNAL_DIR, "cache", "ffmpeg"))).toEqual([]);
 
     // Never read whole: no whole read of the output or of its library copy, and memory growth while
     // it was registered stays far below the size a whole read would hold at once.
-    expect(wholeReads.filter((p) => /joined\.mov$|\/library\//.test(p))).toEqual([]);
+    expect(wholeReads.filter((p) => /joined\.mov|\/library\//.test(p))).toEqual([]);
     console.info(
       `joined film ${mb(size)}: rss ${mb(before.rss)} before, ${mb(peakRss)} peak, ${mb(after.rss)} after; ` +
         `external ${mb(before.external)} before, ${mb(peakExternal)} peak, ${mb(after.external)} after`,
