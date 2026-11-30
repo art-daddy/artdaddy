@@ -114,6 +114,26 @@ describe("an engine that could not start", () => {
         expect(engineCouldNotStart({ code, stderr }), `${code} ${stderr}`).toBe(true);
         expect(engineBlockedByWindows({ code, stderr })).toBe(false);
       }
+    // By their numbers: 0xC0000135, 0xC0000139 and 0xC000007B.
+    for (const status of [0xc0000135, 0xc0000139, 0xc000007b])
+      expect(
+        engineCouldNotStart({
+          code: status - 2 ** 32,
+          stderr: "ggml_vulkan: Found 1 Vulkan devices",
+        }),
+        status.toString(16),
+      ).toBe(true);
+  });
+});
+
+describe("how a start that could not be made is named", () => {
+  it("names a Windows status in hex, any other exit by its number, and a refused start by its os error", () => {
+    expect(howEngineEnded({ code: -1073741515, stderr: "" })).toBe("exit 0xC0000135");
+    expect(howEngineEnded({ code: 127, stderr: "" })).toBe("exit 127");
+    expect(howEngineEnded({ code: null, stderr: refused("gone") })).toBe("start refused");
+    expect(howEngineEnded({ code: -1, stderr: refused("x (os error 5)") })).toBe(
+      "start refused, os error 5",
+    );
   });
 });
 
@@ -156,6 +176,48 @@ describe("an engine Windows would not let run", () => {
     expect(refusalReport({ code: -1073741515, stderr: "" })).toBe(
       "speech_engine_not_started: exit 0xC0000135",
     );
+  });
+
+  it("is drawn at the edges of Windows' own ranges, and never for an engine that got as far as printing", () => {
+    const signed = (status: number): number => status - 2 ** 32;
+    for (const [status, blocked] of [
+      [0xc0e90000, true],
+      [0xc0e9ffff, true],
+      [0xc0e8ffff, false],
+      [0xc0ea0000, false],
+    ] as const)
+      expect(
+        engineBlockedByWindows({ code: signed(status), stderr: "" }),
+        status.toString(16),
+      ).toBe(blocked);
+    // The system's words in another language: only the number names the policy.
+    const refusedWith = (os: number) => ({
+      code: -1,
+      stderr: refused(`Der Vorgang wurde verweigert. (os error ${os})`),
+    });
+    for (const [os, blocked] of [
+      [4550, true],
+      [4599, true],
+      [1260, true],
+      [4549, false],
+      [4600, false],
+      [1259, false],
+      [1261, false],
+    ] as const)
+      expect(engineBlockedByWindows(refusedWith(os)), String(os)).toBe(blocked);
+    // A status or words of a policy from an engine that had printed: it started, so Windows did not block it.
+    expect(
+      engineBlockedByWindows({
+        code: signed(0xc0e90002),
+        stderr: "whisper_init_from_file: loading",
+      }),
+    ).toBe(false);
+    expect(
+      engineBlockedByWindows({
+        code: 1,
+        stderr: "error: An Application Control policy has blocked this file. (os error 4551)",
+      }),
+    ).toBe(false);
   });
 
   it("is said in words that carry no path and no file name", () => {
