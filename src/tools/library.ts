@@ -28,6 +28,7 @@ import type { Timeline } from "../timeline/model";
 import type { ProjectDocument } from "../project/ProjectDocument";
 import { VIDEO_EXTS } from "../media/formats";
 import { writeLibraryCatalog } from "./libraryCatalog";
+import { projectReferences, type ProjectReferences } from "./mediaGc";
 
 type Result = Record<string, unknown>;
 type Args = Record<string, unknown>;
@@ -87,6 +88,17 @@ async function writeCatalog(store: ProjectStoreAccess, cat: Catalog): Promise<vo
   // a project the user left. Inside a gate lease sessionLive is always true, so this only bites the
   // no-document fallback + bare-store cascade paths — the SAME guard saveTimeline uses for timeline.json.
   await writeLibraryCatalog(store, cat);
+}
+
+/** The last segment of a catalog path (`library/<id><ext>` -> `<id><ext>`). */
+const fileName = (p: string): string => p.slice(p.replace(/\\/g, "/").lastIndexOf("/") + 1);
+
+/** True when nothing the project keeps names the library file at `rel` any more, by the one answer
+ *  the close sweeps use (mediaGc.ts projectReferences); false when something does, or when one of
+ *  the project's files cannot say. */
+async function unnamedNow(store: ProjectStoreAccess, rel: string): Promise<boolean> {
+  const refs = await projectReferences(store).catch(() => null);
+  return refs !== null && !refs.names(fileName(rel));
 }
 
 /** Cascade delete (Phase 7): removing a library item ALSO removes every clip that uses it, across the
@@ -196,13 +208,17 @@ async function cascadeDelete(
     await overwriteTimeline(store, timeline);
   }
 
-  // Unused item (or the bare-store cascade above): remove the catalog row + owned bytes eagerly —
-  // nothing is left to restore. External unlinks only (its source file is the user's, never deleted).
-  const removedFile = external ? null : joinPath(store.projectDir, row.path);
-  if (removedFile) await store.remove(removedFile).catch(() => undefined);
-  await store.remove(thumb).catch(() => undefined);
+  // Unused item (or the bare-store cascade above): drop the catalog row, then remove its owned bytes
+  // only when nothing else the project keeps names them (the timeline, any chat's checkpoints, and
+  // none of them damaged or kept aside: the one answer the close sweeps use); otherwise the close
+  // sweep collects them once nothing does. External unlinks only (its source file is the user's,
+  // never deleted).
   dropRow();
   await writeCatalog(store, cat);
+  const removedFile =
+    !external && (await unnamedNow(store, row.path)) ? joinPath(store.projectDir, row.path) : null;
+  if (removedFile) await store.remove(removedFile).catch(() => undefined);
+  await store.remove(thumb).catch(() => undefined);
   return {
     ok: true,
     id,
@@ -399,21 +415,22 @@ async function runLibraryOp(
           error: `delete_folder: ${folder} contains ${members.length} clip(s); move them out first or pass force=true.`,
         };
       }
-      const removedIds: string[] = [];
-      for (const m of members) {
-        // External members unlink only; never touch the user's original file.
-        if (!m.external) {
-          await store.remove(joinPath(store.projectDir, m.path)).catch(() => undefined);
-        }
-        await store
-          .remove(joinPath(store.projectDir, INTERNAL_DIR, "cache", "thumbnails", `${m.id}.jpg`))
-          .catch(() => undefined);
-        removedIds.push(m.id);
-      }
+      const removedIds = members.map((m) => m.id);
       const removed = new Set(removedIds);
       cat.clips = cat.clips.filter((c) => !removed.has(c.id));
       cat.folders = cat.folders.filter((f) => f !== folder && !f.startsWith(prefix));
       await writeCatalog(store, cat);
+      // The rows are gone first; an owned member's bytes then go only when nothing else the project
+      // keeps names them (the close sweep collects the rest once nothing does). External members
+      // unlink only; never touch the user's original file.
+      const refs = await projectReferences(store).catch(() => null);
+      for (const m of members) {
+        if (!m.external && refs && !refs.names(fileName(m.path)))
+          await store.remove(joinPath(store.projectDir, m.path)).catch(() => undefined);
+        await store
+          .remove(joinPath(store.projectDir, INTERNAL_DIR, "cache", "thumbnails", `${m.id}.jpg`))
+          .catch(() => undefined);
+      }
       return { ok: true, folder, removed_clip_ids: removedIds };
     }
 
@@ -422,6 +439,7 @@ async function runLibraryOp(
       const added: string[] = [];
       const removedDups: string[] = [];
       const existing = new Set(cat.clips.map((c) => c.id));
+      let refs: ProjectReferences | null | undefined;
       if (store.canRescanLibrary) {
         let entries: { name: string; isDirectory: boolean }[] = [];
         try {
@@ -445,8 +463,13 @@ async function runLibraryOp(
           if (e.name !== canonical) {
             const canonAbs = joinPath(dir, canonical);
             if (await store.exists(canonAbs)) {
-              await store.remove(abs).catch(() => undefined);
-              removedDups.push(e.name);
+              // The same bytes under another name: this copy goes only when nothing the project
+              // keeps names it (a clip or a chat may point at the name it has).
+              if (refs === undefined) refs = await projectReferences(store).catch(() => null);
+              if (refs && !refs.names(e.name)) {
+                await store.remove(abs).catch(() => undefined);
+                removedDups.push(e.name);
+              }
               continue;
             } else if (store.canRename) {
               try {

@@ -14,12 +14,14 @@ import {
   KeptAsideError,
   readReferenceSource,
   setAsideOriginal,
+  type DirEntry,
   type LibraryClip,
   type ProjectStoreAccess,
 } from "./store";
 import { chatFileId, chatSessionsDir, readChatDir } from "../store/chatFiles";
 import { proxyKey } from "../preview/proxyPaths";
 import { captureError } from "../observability/sentry";
+import { projectIdOfDir } from "./dataRoot";
 import { isTempName } from "./tempNames";
 
 /** Add every clip `media_ref` string in a timeline-shaped value to `into`. Tolerant of `unknown`
@@ -55,51 +57,131 @@ function collectSessionRefs(session: unknown, into: Set<string>): void {
   collectRefs(chat.restore?.before, into);
 }
 
-/** Collect every media_ref from the authoritative reference sources — the catalog, the current
- *  on-disk timeline, and every chat's checkpoints (before/after): the open chat and each chat put
- *  away beside it. Distinguishes a genuinely-ABSENT source
- *  (a fresh project has no timeline/transcript — proceed, it pins nothing) from a source that EXISTS
- *  but is corrupt/unreadable (THROW — the caller fails the sweep closed). This is the exact distinction
- *  the earlier `readJson`-with-fallback lost: it parsed corrupt to empty, so a torn catalog looked like
- *  "no references" and its media got deleted. Raw read + `exists()` classification, never a parse-to-empty.
- *  A source whose damaged copy was kept aside (`<name>.corrupt-<time>`) is damaged too, even once a
- *  new file has been written in its place: the copy may name anything (art-daddy/backlog#26). */
-async function collectAuthoritativeRefs(
-  store: ProjectStoreAccess,
-  refs: Set<string>,
-): Promise<LibraryClip[]> {
-  const catText = await readReferenceSource(
-    store,
-    joinPath(store.projectDir, INTERNAL_DIR, "library.json"),
-  );
-  let clips: LibraryClip[] = [];
-  if (catText !== null) {
-    clips = (JSON.parse(catText) as { clips?: LibraryClip[] }).clips ?? [];
-    for (const c of clips) if (typeof c.path === "string") refs.add(c.path);
+/** Why the project's files cannot say what they name, in words that carry no path: the file's own
+ *  name and what is wrong with it. A filesystem error can quote the full path, and the JSON parser
+ *  quotes the text it choked on (a catalog holds the absolute paths of linked media), so neither is
+ *  passed on to a report. */
+export class UnusableSource extends Error {
+  constructor(file: string, what: string) {
+    super(`${file} ${what}`);
+    this.name = "UnusableSource";
   }
-  const tlText = await readReferenceSource(
-    store,
-    joinPath(store.projectDir, INTERNAL_DIR, "timeline.json"),
-  );
-  if (tlText !== null) collectRefs(JSON.parse(tlText), refs);
-  const trText = await readReferenceSource(
-    store,
-    joinPath(store.projectDir, INTERNAL_DIR, "transcript.json"),
-  );
-  if (trText !== null) collectSessionRefs(JSON.parse(trText), refs);
+}
+
+const fileOf = (path: string): string => path.slice(path.lastIndexOf("/") + 1);
+
+/** A reference source's parsed JSON, or undefined when it is genuinely absent. Throws a path-free
+ *  error when it cannot say what it names: unreadable, damaged, or a damaged copy kept aside. */
+async function readSource(store: ProjectStoreAccess, path: string): Promise<unknown> {
+  let text: string | null;
+  try {
+    text = await readReferenceSource(store, path);
+  } catch (e) {
+    if (e instanceof KeptAsideError) throw e; // its message holds file names only
+    throw new UnusableSource(fileOf(path), "could not be read");
+  }
+  if (text === null) return undefined;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new UnusableSource(fileOf(path), "is damaged");
+  }
+}
+
+/** Add what a saved chat can bring back, or throw when its shape cannot be read. */
+function collectChatRefs(chat: unknown, file: string, refs: Set<string>): void {
+  try {
+    collectSessionRefs(chat, refs);
+  } catch {
+    throw new UnusableSource(file, "is damaged");
+  }
+}
+
+/** What the project's persisted files name. */
+export interface ProjectReferences {
+  /** The catalog's rows, as read: the assets that are live. */
+  readonly clips: LibraryClip[];
+  /** True when any reference mentions `text` (a cache file's name). */
+  mentions(text: string): boolean;
+  /** True when the library file `name` is named: a content id (`media_<hash>`) appears anywhere in a
+   *  reference; any other name is the last segment of a reference, with or without its extension. */
+  names(name: string): boolean;
+}
+
+/** Every reference the project's persisted files hold — the catalog, the current on-disk timeline,
+ *  and every chat's checkpoints (before/after): the open chat and each chat put away beside it.
+ *  THE one answer for every delete that relies on "nothing names this file" (the close-time sweeps,
+ *  an abandoned import's own bytes, a library delete, a rescan's duplicate): a delete that read
+ *  fewer of them could remove what another still names (mediaGc.deleteSites.conformance.test.ts).
+ *  A genuinely-ABSENT source (a fresh project has no timeline/transcript) names nothing. A source
+ *  that EXISTS but is unreadable or damaged, or whose damaged copy is kept aside
+ *  (`<name>.corrupt-<time>`, even once a new file was written in its place), THROWS: it may name
+ *  anything, so the caller keeps everything. The earlier `readJson`-with-fallback parsed corrupt to
+ *  empty, so a torn catalog looked like "no references" and its media got deleted
+ *  (art-daddy/backlog#26). */
+export async function projectReferences(store: ProjectStoreAccess): Promise<ProjectReferences> {
+  const refs = new Set<string>();
+  const internals = joinPath(store.projectDir, INTERNAL_DIR);
+  const cat = await readSource(store, joinPath(internals, "library.json"));
+  let clips: LibraryClip[] = [];
+  if (cat !== undefined) {
+    try {
+      clips = (cat as { clips?: LibraryClip[] }).clips ?? [];
+      for (const c of clips) if (typeof c.path === "string") refs.add(c.path);
+    } catch {
+      throw new UnusableSource("library.json", "is damaged");
+    }
+  }
+  const tl = await readSource(store, joinPath(internals, "timeline.json"));
+  if (tl !== undefined) collectRefs(tl, refs);
+  const tr = await readSource(store, joinPath(internals, "transcript.json"));
+  if (tr !== undefined) collectChatRefs(tr, "transcript.json", refs);
   // A chat put away is still restorable once it is opened again, so what it can bring back stays
-  // referenced. A folder that is there but cannot be listed throws: the sweep then removes nothing.
+  // referenced. A folder that is there but cannot be listed throws: nothing is then unnamed.
   const chatDir = chatSessionsDir(store.projectDir);
-  for (const entry of (await readChatDir(store)) ?? []) {
+  let entries: DirEntry[] | null;
+  try {
+    entries = await readChatDir(store);
+  } catch {
+    throw new UnusableSource("the chats folder", "could not be listed");
+  }
+  for (const entry of entries ?? []) {
     if (entry.isDirectory) continue;
     const keptAsideFrom = setAsideOriginal(entry.name);
     if (keptAsideFrom !== null && chatFileId(keptAsideFrom))
       throw new KeptAsideError(joinPath(chatDir, keptAsideFrom), [entry.name]);
     if (!chatFileId(entry.name)) continue;
-    const text = await readReferenceSource(store, joinPath(chatDir, entry.name));
-    if (text !== null) collectSessionRefs(JSON.parse(text), refs);
+    const chat = await readSource(store, joinPath(chatDir, entry.name));
+    if (chat !== undefined) collectChatRefs(chat, entry.name, refs);
   }
-  return clips;
+  // One blob, so a content-hash id substring-match keeps its file. Over-keeping (a coincidental id
+  // match) is harmless; under-keeping would delete live media. A name that is not a content id
+  // (`take.mp4`) is too short for a substring match: a reference names it only by that name, as
+  // the last segment of its path or without its extension.
+  const blob = [...refs].join("\n");
+  const lastSegments = new Set(
+    [...refs].map((r) => r.slice(r.replace(/\\/g, "/").lastIndexOf("/") + 1)),
+  );
+  return {
+    clips,
+    mentions: (text) => blob.includes(text),
+    names: (name) => {
+      const id = name.replace(/\.[a-z0-9]+$/i, "");
+      return name.startsWith("media_")
+        ? blob.includes(id)
+        : lastSegments.has(name) || lastSegments.has(id);
+    },
+  };
+}
+
+/** Report why a sweep kept everything: path-free (an UnusableSource or a KeptAsideError names
+ *  files only) and keyed by the project's id, never its folder, which holds the person's name. */
+function reportKeptEverything(e: unknown, scope: string, store: ProjectStoreAccess): void {
+  const why =
+    e instanceof UnusableSource || e instanceof KeptAsideError
+      ? e
+      : new UnusableSource("a project file", "could not be read");
+  captureError(why, { scope, projectId: projectIdOfDir(store.projectDir) });
 }
 
 /** Add the frame files a transcript's tool results showed the model: the client-owned history
@@ -131,22 +213,18 @@ export async function sweepOwnedMedia(store: ProjectStoreAccess): Promise<{ remo
   }
   if (!entries.length) return { removed: [] };
 
-  // Every PERSISTED reference, joined into one blob so a content-hash id substring-match keeps its
-  // file. Over-keeping (a coincidental id match) is harmless; under-keeping would delete live media.
-  const refs = new Set<string>();
+  // Every PERSISTED reference. FAIL-CLOSED (blocker 2 / owner Q4): when a reference source EXISTS but
+  // is corrupt or unreadable, or a damaged copy of one is kept aside, no owned file can be proven an
+  // orphan — remove NOTHING and surface it. A silent "parsed to empty" fallback is exactly what let
+  // the earlier GC delete recoverable media, and a catalog set aside at open read as "no catalog" did
+  // the same (art-daddy/backlog#26). Genuinely-absent sources simply contribute no refs.
+  let refs: ProjectReferences;
   try {
-    await collectAuthoritativeRefs(store, refs);
+    refs = await projectReferences(store);
   } catch (e) {
-    // FAIL-CLOSED (blocker 2 / owner Q4): an authoritative reference source EXISTS but is corrupt or
-    // unreadable, or a damaged copy of one is kept aside, so we CANNOT prove any owned file is an
-    // orphan — remove NOTHING and surface it. A silent "parsed to empty" fallback is exactly what let
-    // the earlier GC delete recoverable media, and a catalog set aside at open read as "no catalog"
-    // did the same (art-daddy/backlog#26). Genuinely-absent sources (a fresh project with no
-    // timeline/transcript) are NOT errors and never reach here — they simply contribute no refs.
-    captureError(e, { scope: "project.gc.sweep", projectDir: store.projectDir });
+    reportKeptEverything(e, "project.gc.sweep", store);
     return { removed: [] };
   }
-  const blob = [...refs].join("\n");
 
   const removed: string[] = [];
   for (const e of entries) {
@@ -154,8 +232,8 @@ export async function sweepOwnedMedia(store: ProjectStoreAccess): Promise<{ remo
     // A file still being written, or left by a writer that died: the temp sweep's (projectTemps.ts),
     // which waits until nothing can still finish it.
     if (isTempName(e.name)) continue;
-    const id = e.name.replace(/\.[a-z0-9]+$/i, ""); // a library file is `<id><ext>`; the id is `media_<hash>`
-    if (!id.startsWith("media_") || blob.includes(id)) continue; // non-owned, or still referenced -> keep
+    // A library file is `<id><ext>`; an owned one's id is `media_<hash>`.
+    if (!e.name.startsWith("media_") || refs.names(e.name)) continue; // non-owned, or still named -> keep
     try {
       await store.remove(joinPath(libDir, e.name));
       removed.push(e.name);
@@ -211,20 +289,17 @@ export async function sweepArtifactCache(
   }
   if (!subs.length) return { removed: [] };
 
-  const refs = new Set<string>();
-  let clips: LibraryClip[] = [];
+  // The live assets come from the same read of the catalog as the references: a second read could
+  // find it set aside meanwhile and call every asset dead. A reference source that EXISTS but is
+  // corrupt/unreadable, or was kept aside damaged, proves nothing an orphan: remove nothing.
+  let refs: ProjectReferences;
   try {
-    // The live assets come from the same read of the catalog as the references: a second read
-    // could find it set aside meanwhile and call every asset dead.
-    clips = await collectAuthoritativeRefs(store, refs);
+    refs = await projectReferences(store);
   } catch (e) {
-    // A reference source EXISTS but is corrupt/unreadable, or was kept aside damaged -> we cannot
-    // prove anything is an orphan. Removing on a torn catalog is exactly how a GC eats live data.
-    captureError(e, { scope: "project.gc.cache", projectDir: store.projectDir });
+    reportKeptEverything(e, "project.gc.cache", store);
     return { removed: [] };
   }
-  const refBlob = [...refs].join("\n");
-  const liveKeys = liveArtifactKeys(clips);
+  const liveKeys = liveArtifactKeys(refs.clips);
 
   const removed: string[] = [];
   for (const sub of subs) {
@@ -243,7 +318,7 @@ export async function sweepArtifactCache(
       // for as long as the asset lived. The temp sweep (projectTemps.ts) removes it once stale.
       if (isTempName(e.name)) continue;
       const rel = `${sub.name}/${e.name}`;
-      if (refBlob.includes(e.name)) continue; // a checkpoint/timeline/catalog can still reach it
+      if (refs.mentions(e.name)) continue; // a checkpoint/timeline/catalog can still reach it
       if (assetDerived && liveKeys.some((k) => e.name.includes(k))) continue; // still-live asset
       try {
         await store.remove(joinPath(cacheDir, rel));
