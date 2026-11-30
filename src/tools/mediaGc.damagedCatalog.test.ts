@@ -155,7 +155,7 @@ describe("closing a project after opening it", () => {
 
 // ── the rule, over any mix of damaged and readable sources ──────────────────────────────────────
 
-const P = "C:/Users/prop/AppData/Roaming/ArtDaddy/projects/prop";
+const P = "D:/ArtDaddy/projects/prop";
 const IDS = [
   "media_00000000000a",
   "media_00000000000b",
