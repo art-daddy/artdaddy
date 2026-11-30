@@ -36,7 +36,7 @@
 //     change to the audio the engine hears, any telemetry or privacy text, and the pace model (a run with the
 //     alignment is about a tenth slower and the pace is measured from runs).
 import { exportFlag } from "../api/exportFlags";
-import { WINDOWS_LOAD_FAILURES } from "./speechBackend";
+import { engineCouldNotStart } from "./speechEngineStart";
 import { voiceStartsLate, type VoiceStart } from "./speechLeadingQuiet";
 
 /** Whether this build uses the alignment on the processor path. Off in every commit but the one that turns it on. */
@@ -122,13 +122,14 @@ export function retryWithoutWordTimes(input: {
   carried: boolean;
   stopped: boolean;
   code: number | null;
+  stdout?: string;
   stderr: string;
   output: AlignmentOutput;
 }): boolean {
   if (!input.carried || input.stopped) return false;
   if (input.stderr === "cancelled") return false; // how the runner answers a process it was told to kill
   if (input.code === 0 && input.output === "readable") return false;
-  if (input.code !== null && WINDOWS_LOAD_FAILURES.has(input.code)) return false;
+  if (engineCouldNotStart(input)) return false;
   return !UNKNOWN_LANGUAGE.test(input.stderr);
 }
 

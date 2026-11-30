@@ -26,6 +26,9 @@ export interface SpeechFailure {
   attempts: number;
   /** The indexer tries it again by itself the next time the project opens or changes. */
   willRetry: boolean;
+  /** The engine's own failure only: Windows would not let it run (Smart App Control or another app control policy).
+   *  Present only when true. */
+  blocked?: boolean;
 }
 
 interface SpeechFailuresState {

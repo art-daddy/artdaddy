@@ -275,7 +275,10 @@ describe("a speech engine that cannot start", () => {
     ensureTranscript.mockRejectedValue(new FakeEngineDown("0xC0000135"));
     const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
     for (const f of files) c.indexSource(f);
-    await settle(() => failures().some((f) => f.id === ENGINE_FAILURE_ID));
+    // The person is told at the first refusal (art-daddy/backlog#274); the queue is given up on at the third.
+    await settle(() =>
+      reportAppError.mock.calls.some((call) => /speech engine unavailable/i.test(String(call[0]))),
+    );
     return c;
   }
 

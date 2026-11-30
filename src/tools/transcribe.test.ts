@@ -26,6 +26,7 @@ import { useModelDownload } from "../store/modelDownload";
 import { resetLiveWait, useLiveWait } from "../store/liveWait";
 import { isExpected } from "../lib/errors";
 import { lastSpeechLanguage, rememberSpeechLanguage } from "./speechDecoding";
+import { allowEngineStarts } from "./speechEngineStart";
 import { recordSpeechRun } from "./speechPace";
 import {
   __setDownloadPolicy,
@@ -293,6 +294,8 @@ interface RunnerOpts {
   json?: string;
   /** Simulate a process that never started (Windows resolves imports before any code runs). */
   whisperExit?: number;
+  /** What that process printed to stderr before it ended (nothing, by default). */
+  whisperStderr?: string;
 }
 function transcribeRunner(fs: MockFs, opts: RunnerOpts = {}): CommandRunner {
   return {
@@ -304,7 +307,7 @@ function transcribeRunner(fs: MockFs, opts: RunnerOpts = {}): CommandRunner {
       }
       if (program === "whisper-cli") {
         if (opts.whisperExit !== undefined)
-          return { code: opts.whisperExit, stdout: "", stderr: "" };
+          return { code: opts.whisperExit, stdout: "", stderr: opts.whisperStderr ?? "" };
         if (opts.failWhisper) return { code: 1, stdout: "", stderr: "whisper boom" };
         const outBase = args[args.indexOf("-of") + 1];
         await fs.writeTextFile(`${outBase}.json`, opts.json ?? WHISPER_JSON);
@@ -2300,27 +2303,52 @@ describe("ensureTranscript", () => {
   });
 
   // Engine-down switches transcription off for the session, so the classification must be
-  // exact: ANY other exit code — access violations, stack overflows, ordinary whisper errors,
-  // the positive twins of the three load failures — stays a per-file failure. A code that
-  // slipped into the set would let one unrelated crash disable transcription entirely.
-  it("treats every exit code outside the three loader failures as per-file", async () => {
-    const LOAD = new Set([-1073741515, -1073741511, -1073741701]);
+  // exact. The rule (art-daddy/backlog#274): the engine could not start when Windows ended it with an
+  // error status before it printed a word, or the start itself was refused. A run that printed anything
+  // got as far as its own code, so whatever its exit code (access violations, stack overflows, the load
+  // statuses, a policy status) it stays a per-file failure: one unrelated crash never disables
+  // transcription entirely.
+  const ENGINE_LOG = "whisper_init_from_file_with_params_no_state: loading model from 'x'\n";
+  const perFile = async (exit: number, stderr: string): Promise<unknown> => {
+    allowEngineStarts(); // each case is a session of its own
+    const fs = new MockFs();
+    fs.touch(joinPath(DIR, "audio.mp4"));
+    fs.putModel();
+    return ensureTranscript(
+      ctxWith(transcribeRunner(fs, { whisperExit: exit, whisperStderr: stderr }), fs),
+      "audio.mp4",
+    ).catch((e: unknown) => e);
+  };
+  it("treats every exit of an engine that printed something as per-file", async () => {
     const code = fc.oneof(
       fc.integer({ min: -2147483648, max: 2147483647 }),
-      fc.constantFrom(-1073741819, -1073741571, -1073741510, 3221225781, 1, 2, -1, 255),
+      fc.integer({ min: -1073741824, max: -1056964609 }), // every Windows error status
+      fc.constantFrom(-1073741819, -1073741571, -1073741515, -1058471934, 1, 2, -1, 255),
     );
     await fc.assert(
       fc.asyncProperty(code, async (exit) => {
-        fc.pre(exit !== 0 && !LOAD.has(exit));
-        const fs = new MockFs();
-        fs.touch(joinPath(DIR, "audio.mp4"));
-        fs.putModel();
-        const err = await ensureTranscript(
-          ctxWith(transcribeRunner(fs, { whisperExit: exit }), fs),
-          "audio.mp4",
-        ).catch((e: unknown) => e);
+        fc.pre(exit !== 0 && exit !== 126 && exit !== 127);
+        const err = await perFile(exit, ENGINE_LOG);
         expect(err, `exit ${exit} should fail the file`).toBeInstanceOf(Error);
         expect(isSpeechEngineUnavailable(err), `exit ${exit}`).toBe(false);
+      }),
+      { numRuns: 150 },
+    );
+  });
+
+  it("with no output at all, treats only a Windows error status as an engine that could not start", async () => {
+    const code = fc.oneof(
+      fc.integer({ min: -2147483648, max: 2147483647 }),
+      fc.integer({ min: -1073741824, max: -1056964609 }),
+      fc.constantFrom(-1073741825, -1056964608, 3221225781, 1, 2, -1, 255),
+    );
+    await fc.assert(
+      fc.asyncProperty(code, async (exit) => {
+        fc.pre(exit !== 0 && exit !== 126 && exit !== 127);
+        const windowsError = exit >= -1073741824 && exit <= -1056964609;
+        const err = await perFile(exit, "");
+        expect(err, `exit ${exit} should fail the file`).toBeInstanceOf(Error);
+        expect(isSpeechEngineUnavailable(err), `exit ${exit}`).toBe(windowsError);
       }),
       { numRuns: 150 },
     );
@@ -2706,6 +2734,68 @@ describe("getTranscriptTool (timeline transcript)", () => {
     expect(r.failed).toHaveLength(1);
     // The give-away of the old behaviour: a successful, empty transcript.
     expect(r.word_count).toBeUndefined();
+  });
+
+  // art-daddy/backlog#274: Windows' code integrity refused the engine, as the two field rows show. The assistant is
+  // told the engine cannot start on this PC and not to retry, and asking again does not start it again and again.
+  it.each([
+    ["exit 0xC0E90002 with no output", { whisperExit: -1058471934 }],
+    [
+      "a refused start, os error 4551",
+      {
+        whisperExit: -1,
+        whisperStderr:
+          "could not start whisper-cli: An Application Control policy has blocked this file. (os error 4551)",
+      },
+    ],
+  ])(
+    "tells the assistant the engine cannot start and not to retry when Windows blocks it (%s)",
+    async (_name, opts) => {
+      const fs = new MockFs();
+      for (const id of ["c1", "c2", "c3", "c4"]) fs.touch(joinPath(DIR, `${id}.mp4`));
+      fs.putModel();
+      await fs.writeTextFile(
+        joinPath(DIR, "internals", "timeline.json"),
+        timelineWith(["c1", "c2", "c3", "c4"]),
+      );
+      const runner = transcribeRunner(fs, opts);
+      const starts = (): number =>
+        (runner.run as Any).mock.calls.filter((c: Any[]) => c[0] === "whisper-cli").length;
+
+      const r = (await getTranscriptTool({}, ctxWith(runner, fs))) as Any;
+      expect(r).toMatchObject({ ok: false, reason: "engine_unavailable" });
+      expect(String(r.error)).toMatch(/NOT an absence of speech/);
+      expect(String(r.error)).toMatch(/Windows blocked the speech engine/);
+      expect(String(r.note)).toMatch(/Do not retry/);
+      expect(String(r.note)).not.toMatch(/may work/);
+      expect(r.failed).toHaveLength(4);
+      expect(starts(), "one call starts the engine once, not once per clip").toBe(1);
+
+      // The assistant asks again anyway: at most three refused starts in all, then none.
+      for (let i = 0; i < 4; i++) {
+        const again = (await getTranscriptTool({}, ctxWith(runner, fs))) as Any;
+        expect(again).toMatchObject({ ok: false, reason: "engine_unavailable" });
+      }
+      expect(starts()).toBe(3);
+    },
+  );
+
+  it("still tries every clip when the engine ran and failed on one: that is the file's failure", async () => {
+    const fs = new MockFs();
+    for (const id of ["c1", "c2", "c3"]) fs.touch(joinPath(DIR, `${id}.mp4`));
+    fs.putModel();
+    await fs.writeTextFile(
+      joinPath(DIR, "internals", "timeline.json"),
+      timelineWith(["c1", "c2", "c3"]),
+    );
+    const runner = transcribeRunner(fs, { failWhisper: true });
+    const r = (await getTranscriptTool({}, ctxWith(runner, fs))) as Any;
+    expect(r.ok).toBe(false);
+    expect(r.reason).toBeUndefined();
+    expect(r.note).toBeUndefined();
+    expect(
+      (runner.run as Any).mock.calls.filter((c: Any[]) => c[0] === "whisper-cli"),
+    ).toHaveLength(3);
   });
 
   it("still returns the clips it COULD transcribe, and names the ones it could not", async () => {

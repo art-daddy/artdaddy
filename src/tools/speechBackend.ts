@@ -11,9 +11,9 @@ import { exportFlag } from "../api/exportFlags";
 /** Windows kills a process that cannot resolve its imports BEFORE a line of its code runs, so
  *  there is no stderr to read and no exit status from whisper itself — only an NTSTATUS. One
  *  user's machine lacked the Visual C++ runtime whisper-cli imports and produced 56 of these in
- *  a single session: identical, empty, and indistinguishable from a broken media file. These say
- *  the engine cannot start AT ALL: turning the GPU off does not help, so they are not crashes of
- *  the GPU path. */
+ *  a single session: identical, empty, and indistinguishable from a broken media file. Turning the
+ *  GPU off does not help, so they are never crashes of the GPU path. Whether the engine could start
+ *  at all is decided by a rule these are examples of (speechEngineStart.ts, engineCouldNotStart). */
 export const WINDOWS_LOAD_FAILURES: ReadonlySet<number> = new Set([
   -1073741515, // 0xC0000135 STATUS_DLL_NOT_FOUND
   -1073741511, // 0xC0000139 STATUS_ENTRYPOINT_NOT_FOUND

@@ -219,7 +219,14 @@ describe("which launches that carried word times are made once more without them
     expect(retryWithoutWordTimes({ ...failed, code: null })).toBe(true);
     expect(retryWithoutWordTimes({ ...failed, code: 0, output: "missing" })).toBe(true);
     expect(retryWithoutWordTimes({ ...failed, code: 0, output: "unreadable" })).toBe(true);
-    expect(retryWithoutWordTimes({ ...failed, code: -1073740791 })).toBe(true);
+    // A crash after the engine began: it had printed its loading lines.
+    expect(
+      retryWithoutWordTimes({
+        ...failed,
+        code: -1073740791,
+        stderr: "whisper_init_from_file_with_params_no_state: loading model",
+      }),
+    ).toBe(true);
     expect(retryWithoutWordTimes({ ...failed, code: 1, output: "readable" })).toBe(true);
   });
 
@@ -230,10 +237,18 @@ describe("which launches that carried word times are made once more without them
     expect(retryWithoutWordTimes({ ...failed, stderr: "cancelled" })).toBe(false);
   });
 
-  it("never retries what a launch without them would end in the same way: an engine that cannot start (every load failure the app knows), a language it does not know", () => {
+  it("never retries what a launch without them would end in the same way: an engine that cannot start (every load failure the app knows, a policy block, a refused start), a language it does not know", () => {
     expect(WINDOWS_LOAD_FAILURES.size).toBeGreaterThan(0);
-    for (const code of WINDOWS_LOAD_FAILURES)
+    for (const code of [...WINDOWS_LOAD_FAILURES, -1058471934])
       expect(retryWithoutWordTimes({ ...failed, code }), String(code)).toBe(false);
+    expect(
+      retryWithoutWordTimes({
+        ...failed,
+        code: null,
+        stderr:
+          "could not start whisper-cli: An Application Control policy has blocked this file. (os error 4551)",
+      }),
+    ).toBe(false);
     expect(
       retryWithoutWordTimes({
         ...failed,
