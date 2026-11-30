@@ -4,6 +4,7 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 
+import { wavFile } from "../test/conformDisk";
 import {
   type AssetRead,
   FFMPEG_WAV_HEAD,
@@ -18,6 +19,7 @@ import {
   parseWavHead,
   scanPeaks,
   toAudioBuffer,
+  wavFinished,
 } from "./wavChunks";
 import { computePeaks } from "./waveform";
 
@@ -114,6 +116,61 @@ describe("parseWavHead", () => {
         if (got) expect(got.dataOffset).toBeLessThanOrEqual(head.length);
       }),
     );
+  });
+});
+
+// art-daddy/backlog#146: a sound file is reused only when ffmpeg finished it. ffmpeg writes the RIFF size
+// last, so a file cut short, one still holding the placeholders, or one whose start a second run emptied
+// (CI run 46235291514: the whole length, zeros but for the two sizes) is not finished.
+describe("wavFinished", () => {
+  const head = (file: Uint8Array) => file.subarray(0, 4096);
+
+  it("a file ffmpeg finished is finished, however many frames it holds", () => {
+    fc.assert(
+      fc.property(fc.integer({ min: 0, max: 30_000 }), (frames) => {
+        const file = wavFile(frames);
+        expect(wavFinished(head(file), file.length)).toBe(true);
+      }),
+    );
+  });
+
+  it("one cut short, still holding ffmpeg's placeholders, or with its start emptied is not", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 30_000 }),
+        fc.double({ min: 0, max: 1, noNaN: true, maxExcluded: true }),
+        (frames, at) => {
+          const file = wavFile(frames);
+          const cut = Math.floor(at * file.length);
+          expect(wavFinished(head(file.subarray(0, cut)), cut)).toBe(false);
+          expect(wavFinished(head(wavFile(frames, false)), file.length)).toBe(false);
+          const emptied = file.slice();
+          emptied.fill(0, 0, Math.max(1, cut));
+          emptied.set(file.subarray(4, 8), 4);
+          emptied.set(file.subarray(74, 78), 74);
+          expect(wavFinished(head(emptied), file.length)).toBe(false);
+        },
+      ),
+    );
+  });
+
+  it("past 4 GiB, where ffmpeg leaves the placeholders, it cannot tell and takes the file as finished", () => {
+    fc.assert(
+      fc.property(fc.integer({ min: 2 ** 32 + 8, max: 2 ** 40 }), (size) => {
+        expect(wavFinished(head(wavFile(0, false)), size)).toBe(true);
+      }),
+    );
+  });
+
+  it("up to 4 GiB the size is checked, at the very limit too; RF64 keeps its sizes elsewhere", () => {
+    const unfinished = head(wavFile(0, false));
+    expect(wavFinished(unfinished, 2 ** 32)).toBe(false);
+    const other = wavFile(0);
+    other.set([100, 0, 0, 0], 4);
+    expect(wavFinished(head(other), 2 ** 32 + 7)).toBe(false);
+    const rf64 = wavFile(0, false);
+    rf64.set([0x52, 0x46, 0x36, 0x34], 0);
+    expect(wavFinished(head(rf64), 1_000)).toBe(true);
   });
 });
 

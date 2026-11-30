@@ -10,11 +10,11 @@ import type { Animatable, Timeline } from "../timeline/model";
 import { useProjectNotice } from "../store/projectNotice";
 import { audibleTracks, clipPlays } from "../timeline/visibility";
 import type { ProjectStoreAccess } from "../tools/store";
-import { conformWindow, previewRunner } from "./conformAudio";
+import { openWindowSound, previewRunner } from "./conformAudio";
 import { displayName, overPreviewBudget, tooLargeNotice } from "./mediaBudget";
 import { peakOf } from "./meter";
 import { resolveSourceUrl } from "./resolve";
-import { CHUNK_SECONDS, ChunkCache, WavReader, toAudioBuffer } from "./wavChunks";
+import { CHUNK_SECONDS, ChunkCache, type WavReader, toAudioBuffer } from "./wavChunks";
 
 export { setPreviewAudioRunner } from "./conformAudio";
 
@@ -423,17 +423,14 @@ export class PreviewAudio {
         try {
           let sound: ClipSound | null;
           if (runner) {
-            const wav = await conformWindow(
+            // Waits for a conform another reader started, and opens only a whole extract.
+            const reader = await openWindowSound(
               { store: this.store!, runner },
               c.source,
               c.srcInSec,
               c.srcOutSec,
             );
-            if (!wav) return; // no audio in that span — legitimately silent
-            const url = await resolveSourceUrl(this.store!, wav);
-            if (!url) return;
-            const reader = await WavReader.open(url);
-            if (!reader) return;
+            if (!reader) return; // no audio in that span — legitimately silent
             sound = new ChunkedSound(key, reader, ctx, this.cache, () => this.pump());
           } else {
             if (await this.tooBigToDecode(c.source)) return;
@@ -446,7 +443,11 @@ export class PreviewAudio {
           // deletes it, which is how we drop a stale in-flight decode.
           if (this.sounds.has(key)) this.sounds.set(key, sound);
         } catch {
-          /* video with no audio track / undecodable — stays null and is skipped */
+          // Without ffmpeg: a video with no audio track / undecodable — stays null and is skipped.
+          // With it, a span with no audio answered null above, so this is a read that failed even on
+          // a fresh conform: forget it, so the next load tries again rather than the clip staying
+          // silent for the session (art-daddy/backlog#146).
+          if (runner && this.sounds.get(key) === null) this.sounds.delete(key);
         }
       }),
     );

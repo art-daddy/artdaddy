@@ -11,12 +11,25 @@
 //
 // The extract is as long as the clip (about 11.5 MB a minute), so it is never read whole either:
 // wavChunks.ts reads it by range, a chunk at a time (art-daddy/backlog#268).
+//
+// The sound engine and the timeline's waveform ask for the same window at the same moment. Each
+// used to run `ffmpeg -y` straight into the cached file, so one could read it while another was
+// still writing it, or had just emptied it, and the sound engine then kept that window silent for
+// the session (art-daddy/backlog#146). So one run per file at a time, shared by everyone who asks,
+// writes a temporary file that is renamed into place; and a file is reused only when it is whole.
+import { transcode } from "../media/transcode";
 import type { CommandRunner } from "../tools/command";
 import { shortHash } from "../tools/media";
 import type { ProjectStoreAccess } from "../tools/store";
+import { resolveSourceUrl } from "./resolve";
+import { HEAD_BYTES, WavReader, wavFinished } from "./wavChunks";
 
 /** Bump when the extraction arguments change, so stale cached WAVs are not reused. */
 const CONFORM_REV = 1;
+
+/** The run making each extract, by project and file. A second caller waits for it rather than
+ *  start a second ffmpeg on the same file. */
+const making = new Map<string, Promise<string | null>>();
 
 /** How the preview gets an ffmpeg it can run. Overridable so tests (and the web build, which
  *  has no sidecar) can decline without reaching for Tauri. */
@@ -44,7 +57,8 @@ export interface ConformDeps {
 
 /** Absolute path of the WAV holding `[inSec, outSec)` of `src`'s audio, extracting it once
  *  and reusing it after. Null when the span has no audio (a silent video), which the caller
- *  must treat as "nothing to play" rather than "not ready yet". */
+ *  must treat as "nothing to play" rather than "not ready yet". The path is handed out only once
+ *  the file is whole: a caller that asks while the file is being made waits for that run. */
 export async function conformWindow(
   deps: ConformDeps,
   src: string,
@@ -58,12 +72,28 @@ export async function conformWindow(
   if (dur <= 0) return null;
   const key = shortHash(`${abs}|${from.toFixed(3)}|${dur.toFixed(3)}|r${CONFORM_REV}`);
   const wav = await deps.store.prepareArtifact(`preview/audio_${key}.wav`);
-  if (await deps.store.exists(wav)) return wav;
-  const r = await deps.runner.run("ffmpeg", [
-    "-y",
-    "-hide_banner",
-    "-loglevel",
-    "error",
+  // Looked up and claimed with no await between, so two callers can never both start a run.
+  const id = `${deps.store.projectDir}\u0000${wav}`;
+  let job = making.get(id);
+  if (!job) {
+    job = extract(deps, abs, from, dur, wav).finally(() => making.delete(id));
+    making.set(id, job);
+  }
+  return job;
+}
+
+async function extract(
+  deps: ConformDeps,
+  abs: string,
+  from: number,
+  dur: number,
+  wav: string,
+): Promise<string | null> {
+  if (await whole(deps.store, wav)) return wav;
+  // Written to a temporary file and renamed onto `wav` only on a clean exit (transcode), so the
+  // file a reader is handed is never one ffmpeg is still writing, and a run that fails or dies
+  // leaves nothing a later call would take for a finished extract.
+  const made = await transcode(deps.store, deps.runner, wav, [
     // -ss BEFORE -i seeks by index instead of decoding up to the point, so the cost is the
     // window, not the offset into a long recording.
     "-ss",
@@ -79,10 +109,43 @@ export async function conformWindow(
     "48000",
     "-c:a",
     "pcm_s16le",
-    wav,
   ]);
   // A source with no audio track exits non-zero and writes nothing; that is a legitimate
   // answer ("silent"), not a failure to retry forever.
-  if (r.code !== 0 || !(await deps.store.exists(wav))) return null;
-  return wav;
+  return made ? wav : null;
+}
+
+/** Whether `wav` is there and finished. A file an older version wrote in place can be one a run
+ *  died in, or one a second run tore; it is made again rather than reused. Where the platform
+ *  cannot read a file's head or size, a file that is there is taken as it is. */
+async function whole(store: ProjectStoreAccess, wav: string): Promise<boolean> {
+  if (!(await store.exists(wav))) return false;
+  const size = await store.byteSize?.(wav).catch(() => null);
+  const head = await store.readHead?.(wav, HEAD_BYTES).catch(() => null);
+  if (typeof size !== "number" || !head) return true;
+  return wavFinished(head, size);
+}
+
+/** The sound of `[inSec, outSec)` of `src`, opened for reading a chunk at a time: the one way the
+ *  preview's readers (the sound engine, the timeline's waveform) get a clip's sound. Null when the
+ *  span has no sound. A read that fails, because the file went away after it was made or could
+ *  not be read, is tried once more on a fresh conform; a second failure is thrown, so the caller
+ *  can try again later instead of keeping the clip silent. */
+export async function openWindowSound(
+  deps: ConformDeps,
+  src: string,
+  inSec: number,
+  outSec: number,
+): Promise<WavReader | null> {
+  for (let attempt = 0; ; attempt++) {
+    const wav = await conformWindow(deps, src, inSec, outSec);
+    if (!wav) return null;
+    const url = await resolveSourceUrl(deps.store, wav);
+    if (!url) return null;
+    try {
+      return await WavReader.open(url);
+    } catch (e) {
+      if (attempt > 0) throw e;
+    }
+  }
 }

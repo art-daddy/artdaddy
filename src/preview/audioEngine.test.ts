@@ -6,10 +6,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PreviewAudio, setPreviewAudioRunner } from "./audioEngine";
+import { conformWindow } from "./conformAudio";
 import { resolveSourceUrl } from "./resolve";
 import { useProjectNotice } from "../store/projectNotice";
+import { DATA_OFFSET, MemDisk, ffmpegLike, serveDisk, wavSample } from "../test/conformDisk";
 import { type AssetRead, serveLikeTauri, virtualWav } from "../test/wavAsset";
 import type { Timeline } from "../timeline/model";
+import { ProjectStoreAccess } from "../tools/store";
 
 vi.mock("./resolve", () => ({ resolveSourceUrl: vi.fn(async () => "blob:fake") }));
 
@@ -804,6 +807,141 @@ describe("preview audio — a relinked file", () => {
     await tick();
     expect(ran).toHaveLength(1);
     expect(vi.mocked(resolveSourceUrl).mock.calls.length).toBe(fetched);
+  });
+});
+
+// art-daddy/backlog#146: the engine kept a window whose sound file it met unfinished, torn or gone as "no
+// audio" for the rest of the session (only a relink cleared it). A file made in place by an older version
+// can be found that way on disk, and a file can go between its conform and its read. The rule: it plays
+// the window's whole sound, made again where it has to be, and a read that fails is tried again.
+describe("preview audio — a clip's sound file found unfinished, torn or gone (art-daddy/backlog#146)", () => {
+  const RATE = 48_000;
+  const SOURCE = "C:/footage/talk.mp4";
+  /** Plays source seconds 1 to 3 from the start of the timeline. */
+  const clip = {
+    kind: "audio",
+    media_ref: SOURCE,
+    timeline_in: 0,
+    timeline_out: 60,
+    source_in: 30,
+    source_out: 90,
+  };
+  let projects = 0;
+  afterEach(() => {
+    vi.mocked(resolveSourceUrl).mockImplementation(async () => "blob:fake");
+  });
+
+  /** A project whose extract of the clip's window was made once and is then found as `found` makes
+   *  it; `onRead` sees each read of the app's files first. */
+  async function foundOnDisk(
+    found: (whole: Uint8Array) => Uint8Array,
+    onRead?: (path: string, disk: MemDisk) => void,
+  ) {
+    const disk = new MemDisk();
+    disk.put(SOURCE, new Uint8Array(64));
+    const store = new ProjectStoreAccess(`C:/projects/engine${++projects}`, disk);
+    const ffmpeg = ffmpegLike(disk);
+    const wav = (await conformWindow({ store, runner: ffmpeg }, SOURCE, 1, 3))!;
+    disk.put(wav, found(disk.bytes(wav)!));
+    setPreviewAudioRunner(async () => ffmpeg);
+    vi.mocked(resolveSourceUrl).mockImplementation(async (_s, ref) => `mem:${ref}`);
+    vi.stubGlobal(
+      "fetch",
+      serveDisk(disk, (path) => onRead?.(path, disk)),
+    );
+    const audio = new PreviewAudio();
+    audio.setStore(store);
+    return { audio, ffmpeg, timeline: timeline(clip) };
+  }
+
+  /** Play from 1.5 s into the clip until a piece sounds; the piece must be the window's own sound at
+   *  that moment, from an extract of the whole window. */
+  async function playsTheWholeWindow(audio: PreviewAudio): Promise<void> {
+    await vi.waitFor(
+      () => {
+        audio.play(1.5);
+        expect(ctx.sources.length).toBeGreaterThan(0);
+      },
+      { timeout: 3000 },
+    );
+    const s = ctx.sources[ctx.sources.length - 1];
+    const b = s.buffer as FakeBuffer;
+    expect(b.length).toBe(2 * RATE);
+    const i = Math.round(s.started[0][1] * RATE);
+    expect(i).toBe(1.5 * RATE);
+    expect(b.getChannelData(0)[i]).toBeCloseTo(wavSample(i, 0) / 32768, 9);
+  }
+
+  it.each<[string, (whole: Uint8Array) => Uint8Array]>([
+    [
+      "left half-written by a run that died",
+      (whole) => {
+        const half = whole.slice(0, DATA_OFFSET + RATE * 4);
+        half.fill(0xff, 4, 8);
+        half.fill(0xff, DATA_OFFSET - 4, DATA_OFFSET);
+        return half;
+      },
+    ],
+    [
+      "torn by a second run: its whole length, zeros up to 1 s in but for the sizes (CI run 46235291514)",
+      (whole) => {
+        const torn = whole.slice();
+        torn.fill(0, 0, DATA_OFFSET + RATE * 4);
+        torn.set(whole.slice(4, 8), 4);
+        torn.set(whole.slice(DATA_OFFSET - 4, DATA_OFFSET), DATA_OFFSET - 4);
+        return torn;
+      },
+    ],
+  ])("a file %s is made again, and the window plays whole", async (_case, found) => {
+    const { audio, ffmpeg, timeline: tl } = await foundOnDisk(found);
+    audio.load(tl);
+    await playsTheWholeWindow(audio);
+    expect(ffmpeg.outputs).toHaveLength(2);
+    audio.dispose();
+  });
+
+  it("a file gone by the time the engine reads it is made again, and the window plays whole", async () => {
+    let gone = false;
+    const {
+      audio,
+      ffmpeg,
+      timeline: tl,
+    } = await foundOnDisk(
+      (whole) => whole,
+      (path, disk) => {
+        if (!gone && path.endsWith(".wav")) {
+          gone = true;
+          disk.files.delete(path);
+        }
+      },
+    );
+    audio.load(tl);
+    await playsTheWholeWindow(audio);
+    expect(ffmpeg.outputs).toHaveLength(2);
+    audio.dispose();
+  });
+
+  it("a read that fails even on a fresh conform is not kept as silence: the next load plays", async () => {
+    let failing = 2;
+    const { audio, timeline: tl } = await foundOnDisk(
+      (whole) => whole,
+      (path) => {
+        if (failing > 0 && path.endsWith(".wav")) {
+          failing--;
+          throw new Error("the read failed");
+        }
+      },
+    );
+    audio.load(tl);
+    // Let the first load settle: its reads fail (two here; the old engine read once and gave up).
+    await vi.waitFor(() => expect(failing).toBeLessThan(2));
+    await new Promise((r) => setTimeout(r, 50));
+    audio.play(1.5);
+    expect(ctx.sources.length).toBe(0); // nothing to play yet: the reads failed
+    audio.pause();
+    audio.load(tl);
+    await playsTheWholeWindow(audio);
+    audio.dispose();
   });
 });
 

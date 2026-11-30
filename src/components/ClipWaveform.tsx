@@ -12,10 +12,10 @@
 // (art-daddy/backlog#268).
 import { useEffect, useState } from "react";
 
-import { conformWindow, previewRunner } from "../preview/conformAudio";
+import { openWindowSound, previewRunner } from "../preview/conformAudio";
 import { overPreviewBudget } from "../preview/mediaBudget";
 import { resolveSourceUrl } from "../preview/resolve";
-import { WavReader, scanPeaks } from "../preview/wavChunks";
+import { scanPeaks } from "../preview/wavChunks";
 import { computePeaks, peaksToPath } from "../preview/waveform";
 import type { ProjectStoreAccess } from "../tools/store";
 
@@ -61,12 +61,9 @@ export function ClipWaveform({
         const runner = await previewRunner();
         let computed: Float32Array | null;
         if (runner) {
-          const wav = await conformWindow({ store, runner }, source, inSec, outSec);
-          if (!wav || !alive) return;
-          const url = await resolveSourceUrl(store, wav);
-          if (!url || !alive) return;
-          const reader = await WavReader.open(url);
-          if (!reader) return;
+          // The same conform the sound engine waits on: one ffmpeg run, a whole extract.
+          const reader = await openWindowSound({ store, runner }, source, inSec, outSec);
+          if (!reader || !alive) return;
           computed = await scanPeaks(reader, BUCKETS, () => alive);
         } else {
           // No ffmpeg (web): the source is read whole, so an oversized one is refused

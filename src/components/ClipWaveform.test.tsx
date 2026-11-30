@@ -10,14 +10,16 @@ const h = vi.hoisted(() => ({ resolved: [] as string[] }));
 vi.mock("../preview/resolve", () => ({
   resolveSourceUrl: vi.fn(async (_s: unknown, ref: string) => {
     h.resolved.push(ref);
-    return "blob:fake";
+    return `mem:${ref}`;
   }),
 }));
 
 import { ClipWaveform } from "./ClipWaveform";
-import { setPreviewAudioRunner } from "../preview/conformAudio";
+import { conformWindow, setPreviewAudioRunner } from "../preview/conformAudio";
 import { computePeaks, peaksToPath } from "../preview/waveform";
+import { DATA_OFFSET, MemDisk, ffmpegLike, serveDisk, wavSample } from "../test/conformDisk";
 import { type AssetRead, serveLikeTauri, virtualWav } from "../test/wavAsset";
+import { ProjectStoreAccess } from "../tools/store";
 
 const SOURCE = "media_9a07ca3d8344";
 const HUGE = 1_840_198_666;
@@ -67,6 +69,14 @@ describe("ClipWaveform — bounded by the clip, not the file", () => {
           },
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
         }) as any,
+    );
+    // The extract reads as the desktop app serves it, so the one read is not failed and tried again.
+    vi.stubGlobal(
+      "fetch",
+      serveLikeTauri(
+        virtualWav(3 * 48_000, () => 0),
+        [],
+      ),
     );
 
     render(<ClipWaveform store={store} source={SOURCE} inSec={2} outSec={5} />);
@@ -165,5 +175,39 @@ describe("ClipWaveform — the window's extract is read a piece at a time (art-d
     // The chunk being read when it went may finish; nothing after it is asked for.
     expect(reads.length - atUnmount).toBeLessThanOrEqual(2);
     expect(reads.filter((r) => !r.ranged)).toEqual([]);
+  });
+});
+
+// art-daddy/backlog#146: the waveform reads the same extract the sound engine plays, and met it torn the
+// same way. An extract found torn on disk (left by an older version, which wrote it in place) is made
+// again, and the waveform drawn is the whole window's.
+describe("ClipWaveform — a window's extract found torn on disk (art-daddy/backlog#146)", () => {
+  it("is made again, and the waveform drawn is the whole window's", async () => {
+    const RATE = 48_000;
+    const source = "C:/footage/talk.mp4";
+    const disk = new MemDisk();
+    disk.put(source, new Uint8Array(64));
+    const store = new ProjectStoreAccess("C:/projects/waveform", disk);
+    const ffmpeg = ffmpegLike(disk);
+    const wav = (await conformWindow({ store, runner: ffmpeg }, source, 0, 2))!;
+    // As a second run leaves it: the whole length, zeros up to 1 s in but for the two sizes.
+    const torn = disk.bytes(wav)!;
+    const sizes = [torn.slice(4, 8), torn.slice(DATA_OFFSET - 4, DATA_OFFSET)];
+    torn.fill(0, 0, DATA_OFFSET + RATE * 4);
+    torn.set(sizes[0], 4);
+    torn.set(sizes[1], DATA_OFFSET - 4);
+    disk.put(wav, torn);
+    setPreviewAudioRunner(async () => ffmpeg);
+    vi.stubGlobal("fetch", serveDisk(disk));
+
+    const { container } = render(
+      <ClipWaveform store={store} source={source} inSec={0} outSec={2} />,
+    );
+    await waitFor(() => expect(container.querySelector("path")).not.toBeNull());
+    const whole = Float32Array.from({ length: 2 * RATE }, (_, f) => wavSample(f, 0) / 32768);
+    expect(container.querySelector("path")!.getAttribute("d")).toBe(
+      peaksToPath(computePeaks(whole, 400), 100),
+    );
+    expect(ffmpeg.outputs).toHaveLength(2);
   });
 });

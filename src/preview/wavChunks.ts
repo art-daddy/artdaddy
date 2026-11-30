@@ -12,7 +12,7 @@ import { readRange } from "./rangeRead";
 /** Seconds of sound per chunk: 1.92 MB of a conformed WAV, 3.84 MB once decoded to floats. */
 export const CHUNK_SECONDS = 10;
 /** Enough of a file's start to hold its WAV header. */
-const HEAD_BYTES = 4096;
+export const HEAD_BYTES = 4096;
 
 export interface WavFormat {
   channels: number;
@@ -47,6 +47,17 @@ export function parseWavHead(head: Uint8Array): WavFormat | null {
     at += 8 + size + (size & 1);
   }
   return null;
+}
+
+/** Whether the WAV whose first bytes are `head` and whose length is `size` is one ffmpeg finished
+ *  (art-daddy/backlog#146). ffmpeg writes a placeholder RIFF size first and the real one in its
+ *  trailer, after the last sample, so a file it is still writing, or one a run died in, still holds
+ *  the placeholder, and one torn by a second run writing the same file has lost its header. Past
+ *  4 GiB the field cannot hold the length and ffmpeg leaves it as it was, so there it cannot tell. */
+export function wavFinished(head: Uint8Array, size: number): boolean {
+  if (!parseWavHead(head)) return false;
+  if (tag(head, 0) !== "RIFF" || size - 8 > 0xffffffff) return true;
+  return new DataView(head.buffer, head.byteOffset, 8).getUint32(4, true) === size - 8;
 }
 
 /** A conformed WAV opened for reading, a chunk at a time. Opening it reads only its header. */
