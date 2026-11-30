@@ -2031,12 +2031,14 @@ function buildSingleRenderCommand(
     // is configured), then scale shrinks the turned picture, frame by frame, to the diagonal of the picture the zoom makes, which it
     // reads through its `ref` input. Its predecessor, scale2ref, had to pass those reference frames on to a `nullsink`, and with it
     // ffmpeg rendered all of such a clip's frames long before they were shown and held them all, for a held photo before the export's
-    // first picture (art-daddy/backlog#276).
+    // first picture (art-daddy/backlog#276). `0*n`: with a ref input, scale works its size out again only when a reference frame's
+    // size differs from its link's, and the zoom moves its link with every size it makes, so without a per-frame variable the turned
+    // picture kept its first size (measured on the bundled ffmpeg; rotatedPhotos.smoke.e2e.ts checks the size frame by frame).
     const turnAndFit =
       rotationFilter && zoom
         ? `split=2[rotationSource${i}][fitSource${i}];` +
           `[rotationSource${i}]${rotationFilter}[rotated${i}];[fitSource${i}]${zoom}[fitted${i}];` +
-          `[rotated${i}][fitted${i}]scale=w='ceil(hypot(rw,rh)/2)*2':h=ow:eval=frame[v${i}]`
+          `[rotated${i}][fitted${i}]scale=w='ceil(hypot(rw,rh)/2)*2+0*n':h=ow:eval=frame[v${i}]`
         : null;
     /** The end of the clip's chain: `filters` after `lead` (a pad label when `fromPad`, else a chain that ends in a filter), then its output [v]. */
     const finish = (lead: string, fromPad: boolean, filters: readonly string[]): string => {

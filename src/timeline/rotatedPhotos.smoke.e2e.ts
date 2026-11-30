@@ -272,8 +272,15 @@ describe("art-daddy/backlog#276: photos that turn while they zoom, late on a tim
   }, 240_000);
 });
 
-/** A timeline in seconds with one cover photo that zooms, turns and fades in: the shape the faster route now takes. */
-function turningZoom(file: string): Timeline {
+/** A timeline in seconds with one cover photo that zooms and turns over 1.5 s (and fades in): the shape the faster route now takes. */
+function turningZoom(
+  file: string,
+  o: { scale: [number, number]; rotate: [number, number]; fade: boolean } = {
+    scale: [1, 1.2],
+    rotate: [4, -6],
+    fade: true,
+  },
+): Timeline {
   return {
     canvas: { width: W, height: H, fps: FPS },
     tracks: [
@@ -289,16 +296,16 @@ function turningZoom(file: string): Timeline {
             timeline_in: 0,
             timeline_out: 1.5,
             fit: "cover",
-            fade: { in: 0.4 },
+            ...(o.fade ? { fade: { in: 0.4 } } : {}),
             rotate: [
-              { t: 0, v: 4 },
-              { t: 1.5, v: -6 },
+              { t: 0, v: o.rotate[0] },
+              { t: 1.5, v: o.rotate[1] },
             ],
             transform: {
               position: { x: 0.5, y: 0.5 },
               scale: [
-                { t: 0, v: 1 },
-                { t: 1.5, v: 1.2 },
+                { t: 0, v: o.scale[0] },
+                { t: 1.5, v: o.scale[1] },
               ],
             },
           },
@@ -342,4 +349,50 @@ describe("art-daddy/backlog#276: the faster route of a turning zoom leaves its p
     // ...and the frames move: the turn and the zoom are in them.
     expect(new Set(a.map((line) => line.split(",").pop())).size).toBeGreaterThan(30);
   }, 180_000);
+
+  // The preview draws a cover photo as its box, turned about its centre: the box covers s*s of the canvas whatever the turn,
+  // and spans w*cos(a) + h*sin(a) across. A turned picture that kept its first size (the zoom read through scale's `ref`
+  // input, frozen) or lost its turn fails one of the two, frame by frame.
+  it("the turned picture has its zoom's size and its turn's span on every frame", async () => {
+    const file = joinPath(ROOT, "box.mp4");
+    const timeline = turningZoom(photo, { scale: [0.8, 0.5], rotate: [0, 30], fade: false });
+    const plan = buildRenderCommand(timeline, file, {});
+    const raw = joinPath(ROOT, "box.gray");
+    const graph = plan.args.indexOf("-filter_complex");
+    const map = plan.args.indexOf("-map", graph);
+    await ff([
+      ...plan.args.slice(0, graph + 2),
+      "-map",
+      plan.args[map + 1],
+      "-pix_fmt",
+      "gray",
+      "-f",
+      "rawvideo",
+      raw,
+    ]);
+    const bytes = await fsp.readFile(raw);
+    const frames = Math.floor(bytes.length / (W * H));
+    expect(frames).toBeGreaterThanOrEqual(1.5 * FPS - 1);
+    for (const k of [0, 11, 22, 33, 44]) {
+      const t = k / FPS;
+      const s = 0.8 - (0.3 * t) / 1.5;
+      const a = (30 * t * Math.PI) / (1.5 * 180);
+      const [bw, bh] = [s * W, s * H];
+      let lit = 0;
+      let [x0, x1, y0, y1] = [W, -1, H, -1];
+      for (let y = 0; y < H; y++)
+        for (let x = 0; x < W; x++)
+          if (bytes[k * W * H + y * W + x] > 64) {
+            lit++;
+            x0 = Math.min(x0, x);
+            x1 = Math.max(x1, x);
+            y0 = Math.min(y0, y);
+            y1 = Math.max(y1, y);
+          }
+      const at = `frame ${k}`;
+      expect(Math.abs(lit / (W * H) - s * s), at).toBeLessThan(0.015);
+      expect(Math.abs(x1 - x0 + 1 - (bw * Math.cos(a) + bh * Math.sin(a))), at).toBeLessThan(8);
+      expect(Math.abs(y1 - y0 + 1 - (bw * Math.sin(a) + bh * Math.cos(a))), at).toBeLessThan(8);
+    }
+  }, 120_000);
 });
