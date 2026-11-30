@@ -67,14 +67,15 @@ function collectSessionRefs(session: unknown, into: Set<string>): void {
 async function collectAuthoritativeRefs(
   store: ProjectStoreAccess,
   refs: Set<string>,
-): Promise<void> {
+): Promise<LibraryClip[]> {
   const catText = await readReferenceSource(
     store,
     joinPath(store.projectDir, INTERNAL_DIR, "library.json"),
   );
+  let clips: LibraryClip[] = [];
   if (catText !== null) {
-    const cat = JSON.parse(catText) as { clips?: LibraryClip[] };
-    for (const c of cat.clips ?? []) if (typeof c.path === "string") refs.add(c.path);
+    clips = (JSON.parse(catText) as { clips?: LibraryClip[] }).clips ?? [];
+    for (const c of clips) if (typeof c.path === "string") refs.add(c.path);
   }
   const tlText = await readReferenceSource(
     store,
@@ -98,6 +99,7 @@ async function collectAuthoritativeRefs(
     const text = await readReferenceSource(store, joinPath(chatDir, entry.name));
     if (text !== null) collectSessionRefs(JSON.parse(text), refs);
   }
+  return clips;
 }
 
 /** Add the frame files a transcript's tool results showed the model: the client-owned history
@@ -212,8 +214,9 @@ export async function sweepArtifactCache(
   const refs = new Set<string>();
   let clips: LibraryClip[] = [];
   try {
-    await collectAuthoritativeRefs(store, refs);
-    clips = await store.listClips();
+    // The live assets come from the same read of the catalog as the references: a second read
+    // could find it set aside meanwhile and call every asset dead.
+    clips = await collectAuthoritativeRefs(store, refs);
   } catch (e) {
     // A reference source EXISTS but is corrupt/unreadable, or was kept aside damaged -> we cannot
     // prove anything is an orphan. Removing on a torn catalog is exactly how a GC eats live data.
