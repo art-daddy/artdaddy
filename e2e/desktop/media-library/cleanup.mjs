@@ -785,9 +785,11 @@ async function catalogGroup(app, created, mcp) {
       note(
         `damaged, open 1: the library panel shows ${tiles?.length ?? 0} item(s): ${(tiles ?? []).join(", ")}`,
       );
-      await d.clickText("Dismiss", { sel: "[role=status] button" });
-      await sleep(400);
-      check("damaged, open 1: Dismiss takes the notice away", !(await noticeText(d)));
+      if (text) {
+        await d.clickText("Dismiss", { sel: "[role=status] button" });
+        await sleep(400);
+        check("damaged, open 1: Dismiss takes the notice away", !(await noticeText(d)));
+      } else check("damaged, open 1: Dismiss takes the notice away", false, "no notice to dismiss");
     }
     const cms = await closeProject(d);
     closes.damaged.push(cms);
