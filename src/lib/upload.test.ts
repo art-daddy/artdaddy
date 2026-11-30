@@ -192,7 +192,7 @@ describe("importViaDialog", () => {
     currentStore = store;
     openDialog.mockResolvedValue(["D:/card/A001_C001.braw", "D:/card/wide.mp4"]);
     const out = await importViaDialog("proj", "Import media");
-    expect(out.map((u) => u.name)).toEqual(["wide.mp4"]);
+    expect(out?.map((u) => u.name)).toEqual(["wide.mp4"]);
     expect(useProjectNotice.getState().message).toBe(
       `Couldn't import A001_C001.braw: ${unsupportedTypeText("A001_C001.braw")}`,
     );
