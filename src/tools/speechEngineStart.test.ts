@@ -54,20 +54,18 @@ describe("an engine that could not start", () => {
     );
   });
 
-  it("is never a run that printed anything, on either stream, unless it is the app's or the loader's own words or statuses", () => {
+  it("is never a run that printed anything of its own, on either stream, whatever its exit", () => {
     fc.assert(
       fc.property(
         fc.oneof(
           windowsError,
           fc.integer({ min: -2147483648, max: 2147483647 }),
+          fc.constantFrom(126, 127, ...WINDOWS_LOAD_FAILURES),
           fc.constant(null),
         ),
         printed,
         fc.boolean(),
         (code, text, onStdout) => {
-          fc.pre(
-            code !== 126 && code !== 127 && !(code !== null && WINDOWS_LOAD_FAILURES.has(code)),
-          );
           const run = onStdout
             ? { code, stdout: text, stderr: "" }
             : { code, stdout: "", stderr: text };
@@ -108,21 +106,104 @@ describe("an engine that could not start", () => {
     ).toBe(true);
   });
 
-  it("is every status only Windows' loader ends a process with, whatever was printed", () => {
-    for (const code of WINDOWS_LOAD_FAILURES)
-      for (const stderr of ["", "ggml_vulkan: Found 1 Vulkan devices"]) {
-        expect(engineCouldNotStart({ code, stderr }), `${code} ${stderr}`).toBe(true);
-        expect(engineBlockedByWindows({ code, stderr })).toBe(false);
-      }
+  it("is every status only Windows' loader ends a process with, when nothing was printed", () => {
+    for (const code of WINDOWS_LOAD_FAILURES) {
+      expect(engineCouldNotStart({ code, stderr: "" }), String(code)).toBe(true);
+      expect(engineBlockedByWindows({ code, stderr: "" })).toBe(false);
+      // The engine printed: it got as far as its own code, so it started.
+      expect(
+        engineCouldNotStart({ code, stderr: "ggml_vulkan: Found 1 Vulkan devices" }),
+        String(code),
+      ).toBe(false);
+    }
     // By their numbers: 0xC0000135, 0xC0000139 and 0xC000007B.
     for (const status of [0xc0000135, 0xc0000139, 0xc000007b])
-      expect(
-        engineCouldNotStart({
-          code: status - 2 ** 32,
-          stderr: "ggml_vulkan: Found 1 Vulkan devices",
-        }),
-        status.toString(16),
-      ).toBe(true);
+      expect(engineCouldNotStart({ code: status - 2 ** 32, stderr: "" }), status.toString(16)).toBe(
+        true,
+      );
+  });
+});
+
+// The review of art-daddy/backlog#274: a healthy engine echoes paths in its own log ("loading model from '...'"), and a
+// folder name can hold any words at all. Read anywhere, the loader's words made three healthy runs count as three
+// refusals, and the fourth healthy start was refused. Every phrase the rules read is put in such a path here.
+describe("a path the engine echoes, holding the words the rules read", () => {
+  const PHRASES = [
+    "cannot open shared object file",
+    "error while loading shared libraries",
+    "x: error while loading shared libraries: y",
+    "could not start whisper-cli: nothing",
+    "\ncould not start whisper-cli: nothing", // a Linux folder name may hold a newline
+    "An Application Control policy has blocked this file. (os error 4551)",
+    "Smart App Control",
+    "blocked by group policy (os error 1260)",
+  ];
+  const log = (folder: string): string =>
+    `whisper_init_from_file_with_params_no_state: loading model from '/home/u/.local/share/${folder}/models/ggml-small.bin'\n`;
+  const healthy = (folder: string) => ({
+    code: 0,
+    stdout: " [00:00:00.000 --> 00:00:01.000]  Hello\n",
+    stderr: `${log(folder)}whisper_print_timings:    total time =  1000.00 ms\n`,
+  });
+
+  it.each(PHRASES)(
+    "never makes a launch that ended well one that could not start: %j",
+    (phrase) => {
+      for (const run of [healthy(phrase), { ...healthy(phrase), stdout: "" }]) {
+        expect(engineCouldNotStart(run)).toBe(false);
+        expect(engineBlockedByWindows(run)).toBe(false);
+      }
+    },
+  );
+
+  it.each(PHRASES)("nor a launch that failed after the engine printed it: %j", (phrase) => {
+    for (const code of [1, 3, 126, 127, -1, null, -1073741819, -1073741515, -1058471934])
+      expect(engineCouldNotStart({ code, stdout: "", stderr: log(phrase) }), String(code)).toBe(
+        false,
+      );
+  });
+
+  it("never, for any folder name at all", () => {
+    fc.assert(
+      fc.property(
+        fc.oneof(fc.string(), fc.constantFrom(...PHRASES)),
+        fc.oneof(
+          fc.constant(0),
+          fc.integer({ min: -2147483648, max: 2147483647 }),
+          fc.constant(null),
+        ),
+        (folder, code) => {
+          expect(engineCouldNotStart({ code, stdout: "", stderr: log(folder) })).toBe(false);
+        },
+      ),
+    );
+  });
+
+  it.each(PHRASES)(
+    "lets the engine start a fourth time and a fifth after healthy runs that echoed it, and clears what was counted before them: %j",
+    (phrase) => {
+      allowEngineStarts();
+      for (let i = 0; i < 5; i++) {
+        expect(noteEngineLaunch(healthy(phrase))).toBeNull();
+        expect(engineRefusedNow(), `after healthy run ${i + 1}`).toBeNull();
+      }
+      noteEngineLaunch(EXIT_0XC0E90002);
+      noteEngineLaunch(EXIT_0XC0E90002);
+      noteEngineLaunch(healthy(phrase)); // a start the engine made: the count begins again
+      noteEngineLaunch(EXIT_0XC0E90002);
+      noteEngineLaunch(EXIT_0XC0E90002);
+      expect(engineRefusedNow()).toBeNull();
+    },
+  );
+
+  it("still reads the loader's own line, and the app's own words, on a launch that failed", () => {
+    const loader =
+      "/opt/artdaddy/artdaddy-whisper-cli: error while loading shared libraries: libgomp.so.1: cannot open shared object file: No such file or directory\n";
+    for (const code of [127, 1]) expect(engineCouldNotStart({ code, stderr: loader })).toBe(true);
+    expect(engineCouldNotStart({ code: 0, stderr: loader })).toBe(false);
+    expect(engineCouldNotStart({ code: -1, stderr: refused("gone (os error 2)") })).toBe(true);
+    expect(engineCouldNotStart({ code: 0, stderr: refused("gone (os error 2)") })).toBe(false);
+    expect(engineBlockedByWindows({ code: 127, stderr: loader })).toBe(false);
   });
 });
 

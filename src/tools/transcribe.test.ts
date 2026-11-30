@@ -296,6 +296,8 @@ interface RunnerOpts {
   whisperExit?: number;
   /** What that process printed to stderr before it ended (nothing, by default). */
   whisperStderr?: string;
+  /** What a run that works prints to stderr (nothing, by default). */
+  okStderr?: string;
 }
 function transcribeRunner(fs: MockFs, opts: RunnerOpts = {}): CommandRunner {
   return {
@@ -311,7 +313,7 @@ function transcribeRunner(fs: MockFs, opts: RunnerOpts = {}): CommandRunner {
         if (opts.failWhisper) return { code: 1, stdout: "", stderr: "whisper boom" };
         const outBase = args[args.indexOf("-of") + 1];
         await fs.writeTextFile(`${outBase}.json`, opts.json ?? WHISPER_JSON);
-        return { code: 0, stdout: "", stderr: "" };
+        return { code: 0, stdout: "", stderr: opts.okStderr ?? "" };
       }
       return { code: 0, stdout: "", stderr: "" };
     }),
@@ -2320,15 +2322,16 @@ describe("ensureTranscript", () => {
     ).catch((e: unknown) => e);
   };
   it("treats every exit of an engine that printed something as per-file", async () => {
-    const LOAD = new Set([-1073741515, -1073741511, -1073741701]); // only the loader ends a process so
     const code = fc.oneof(
       fc.integer({ min: -2147483648, max: 2147483647 }),
       fc.integer({ min: -1073741824, max: -1056964609 }), // every Windows error status
       fc.constantFrom(-1073741819, -1073741571, -1058471934, -1073740791, 1, 2, -1, 255),
+      // The shell's and the loader's exits and statuses too: the engine printed, so it started.
+      fc.constantFrom(126, 127, -1073741515, -1073741511, -1073741701),
     );
     await fc.assert(
       fc.asyncProperty(code, async (exit) => {
-        fc.pre(exit !== 0 && exit !== 126 && exit !== 127 && !LOAD.has(exit));
+        fc.pre(exit !== 0);
         const err = await perFile(exit, ENGINE_LOG);
         expect(err, `exit ${exit} should fail the file`).toBeInstanceOf(Error);
         expect(isSpeechEngineUnavailable(err), `exit ${exit}`).toBe(false);
@@ -2353,6 +2356,35 @@ describe("ensureTranscript", () => {
       }),
       { numRuns: 150 },
     );
+  });
+
+  // The review of art-daddy/backlog#274: a healthy engine echoes the model's path in its own log, and a folder name can
+  // hold the very words the rule reads. Three healthy runs were counted as refused starts, and the fourth was refused.
+  it.each([
+    "cannot open shared object file",
+    "error while loading shared libraries",
+    "x: error while loading shared libraries: y",
+    "\ncould not start whisper-cli: nothing",
+    "An Application Control policy has blocked this file. (os error 4551)",
+  ])("keeps starting a healthy engine whose log echoes a folder holding %j", async (folder) => {
+    allowEngineStarts();
+    const fs = new MockFs();
+    fs.putModel();
+    const files = ["a", "b", "c", "d", "e"].map((n) => `${n}.mp4`);
+    for (const f of files) fs.touch(joinPath(DIR, f));
+    const runner = transcribeRunner(fs, {
+      okStderr:
+        `whisper_init_from_file_with_params_no_state: loading model from 'C:/Users/u/AppData/Roaming/${folder}/models/ggml-small.bin'\n` +
+        "whisper_print_timings:    total time =  1000.00 ms\n",
+    });
+    for (const f of files) {
+      const got = await ensureTranscript(ctxWith(runner, fs), f).catch((e: unknown) => e);
+      expect(isSpeechEngineUnavailable(got), f).toBe(false);
+      expect(got, f).not.toBeInstanceOf(Error);
+    }
+    expect(
+      (runner.run as ReturnType<typeof vi.fn>).mock.calls.filter((c) => c[0] === "whisper-cli"),
+    ).toHaveLength(files.length);
   });
 
   // Gaps mutation testing found (2026-09-27): each of these survived a mutant.

@@ -463,7 +463,11 @@ describe("when the engine fails on the smaller file", () => {
     ["the shell cannot run the program", { code: 126, stderr: "" }],
     [
       "the loader says so under another exit code",
-      { code: 1, stderr: "cannot open shared object file" },
+      {
+        code: 1,
+        stderr:
+          "whisper-cli: error while loading shared libraries: libgomp.so.1: cannot open shared object file: No such file or directory",
+      },
     ],
     [
       "the supervisor cannot spawn the program",
