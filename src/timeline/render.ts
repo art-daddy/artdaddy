@@ -2004,8 +2004,8 @@ function buildSingleRenderCommand(
           fps,
           from: rng ? Math.max(visible.first, rng.from) : visible.first,
           to: rng ? Math.min(visible.end, rng.to) : visible.end,
+          // A turn runs after the alpha stage, on the masked picture (turnAndFit), so it does not keep a clip off the mask.
           unproven:
-            hasRotate ||
             dimConst ||
             !preAlphaIsLeanSafe(r.preAlpha) ||
             parseGlow(r.glow) !== null ||
@@ -2027,13 +2027,23 @@ function buildSingleRenderCommand(
     }
     if (rotationFilter && !zoom) alpha.push(rotationFilter);
     if (zoom && !rotationFilter) alpha.push(zoom);
-    const rotatedZoom =
+    // A clip that turns AND zooms ends in a branch: rotate turns the picture at its largest size (its output size is fixed when it
+    // is configured), then scale shrinks the turned picture, frame by frame, to the diagonal of the picture the zoom makes, which it
+    // reads through its `ref` input. Its predecessor, scale2ref, had to pass those reference frames on to a `nullsink`, and with it
+    // ffmpeg rendered all of such a clip's frames long before they were shown and held them all, for a held photo before the export's
+    // first picture (art-daddy/backlog#276).
+    const turnAndFit =
       rotationFilter && zoom
-        ? `${alpha.join(",")}${alpha.length ? "," : ""}split=2[rotationSource${i}][fitSource${i}];` +
+        ? `split=2[rotationSource${i}][fitSource${i}];` +
           `[rotationSource${i}]${rotationFilter}[rotated${i}];[fitSource${i}]${zoom}[fitted${i}];` +
-          `[rotated${i}][fitted${i}]scale2ref=w='ceil(hypot(iw,ih)/2)*2':h=ow:eval=frame[v${i}][fitSink${i}];` +
-          `[fitSink${i}]nullsink`
+          `[rotated${i}][fitted${i}]scale=w='ceil(hypot(rw,rh)/2)*2':h=ow:eval=frame[v${i}]`
         : null;
+    /** The end of the clip's chain: `filters` after `lead` (a pad label when `fromPad`, else a chain that ends in a filter), then its output [v]. */
+    const finish = (lead: string, fromPad: boolean, filters: readonly string[]): string => {
+      const steps = turnAndFit ? [...filters, turnAndFit] : filters;
+      if (steps.length === 0) return `${lead}${fromPad ? "null" : ""}[v${i}]`;
+      return `${lead}${fromPad ? "" : ","}${steps.join(",")}${turnAndFit ? "" : `[v${i}]`}`;
+    };
     // Glow (soft bloom) is spliced between the texture stage and the alpha stage:
     // brighten highlights, blur, screen-blend back, then apply rotate/opacity.
     const glow = parseGlow(r.glow);
@@ -2044,29 +2054,15 @@ function buildSingleRenderCommand(
         `[g${i}b]lutyuv=y='if(gt(val,200),val,16)':u=128:v=128,gblur=sigma=${glow.sig.toFixed(4)}[g${i}bl]`,
       );
       chains.push(`[g${i}a][g${i}bl]blend=c0_mode=screen:c0_opacity=${glow.op.toFixed(4)}[g${i}o]`);
-      chains.push(
-        rotatedZoom
-          ? `[g${i}o]${rotatedZoom}`
-          : alpha.length
-            ? `[g${i}o]${alpha.join(",")}[v${i}]`
-            : `[g${i}o]null[v${i}]`,
-      );
+      chains.push(finish(`[g${i}o]`, true, alpha));
     } else if (leanMask) {
       // The picture, then its mask stream, merged at the very START of the alpha stage: alphamerge replaces the alpha plane, so anything that touches alpha
-      // (opacity, crossfade, fade) must come after it, where it multiplies the aperture exactly as it multiplied the geq's 0 or 1.
+      // (opacity, crossfade, fade) must come after it, where it multiplies the aperture exactly as it multiplied the geq's 0 or 1. A turn comes after them all.
       chains.push(`${parts.join(",")},${alpha[0]}[leanpic${i}]`);
       chains.push(`${leanMask.text}[leanmask${i}]`);
-      chains.push(
-        `[leanpic${i}][leanmask${i}]alphamerge${alpha.length > 1 ? `,${alpha.slice(1).join(",")}` : ""}[v${i}]`,
-      );
+      chains.push(finish(`[leanpic${i}][leanmask${i}]alphamerge`, false, alpha.slice(1)));
     } else {
-      chains.push(
-        rotatedZoom
-          ? `${parts.join(",")},${rotatedZoom}`
-          : alpha.length
-            ? `${parts.join(",")},${alpha.join(",")}[v${i}]`
-            : `${parts.join(",")}[v${i}]`,
-      );
+      chains.push(finish(parts.join(","), false, alpha));
     }
     // Overlay position is integer-only in ffmpeg; round the animated expression
     // (and the WebGL box) so both snap to the same pixel. When the box size
