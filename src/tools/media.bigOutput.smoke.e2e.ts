@@ -1,8 +1,9 @@
 // A join of rendered parts far over the 64 MiB read ceiling enters the library by reference
 // (art-daddy/backlog#271). Real ffmpeg writes a few hundred MB; run_ffmpeg must return a media_ref
 // for it with the bytes never read whole, and this process's memory must stay flat while it does.
-// The store is the app's (ProjectStoreAccess over a disk that hashes by streaming and renames, as
-// the desktop does), so a whole read would meet the real ceiling.
+// The store is the app's (ProjectStoreAccess over a disk that copies, hashes by streaming and renames
+// natively, as the desktop does), so a whole read would meet the real ceiling. Filing copies the
+// film, so the project holds it twice until its row is written, and once after.
 import { createHash } from "node:crypto";
 import { createReadStream, promises as fsp } from "node:fs";
 import os from "node:os";
@@ -58,6 +59,21 @@ async function sha256(file: string): Promise<string> {
 
 const mb = (n: number): string => `${(n / 1024 / 1024).toFixed(1)} MB`;
 
+/** Bytes of every file under `dir`. */
+async function folderBytes(dir: string): Promise<number> {
+  let total = 0;
+  for (const e of await fsp.readdir(dir, { withFileTypes: true }).catch(() => [])) {
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) total += await folderBytes(full);
+    else
+      total += await fsp.stat(full).then(
+        (s) => s.size,
+        () => 0,
+      );
+  }
+  return total;
+}
+
 describe("run_ffmpeg output over the read ceiling (real ffmpeg)", () => {
   it("joins parts into a film of a few hundred MB that lands in the library by reference, never read whole", async () => {
     expect(await have("ffmpeg")).toBe(true);
@@ -66,11 +82,24 @@ describe("run_ffmpeg output over the read ceiling (real ffmpeg)", () => {
     await nodeFs.mkdir(dir);
     await openE2EDoc(dir);
     const wholeReads: string[] = [];
+    // The project's size is sampled right after each copy and move: the moments it can peak.
+    let peakDisk = 0;
+    const sampleDisk = async () => {
+      peakDisk = Math.max(peakDisk, await folderBytes(dir));
+    };
     const disk: FsLike = {
       ...nodeFs,
       readBytes: (p) => {
         wholeReads.push(p);
         return nodeFs.readBytes!(p);
+      },
+      copyFile: async (from, to) => {
+        await nodeFs.copyFile!(from, to);
+        await sampleDisk();
+      },
+      rename: async (from, to) => {
+        await nodeFs.rename!(from, to);
+        await sampleDisk();
       },
     };
     const ctx: ClientToolContext = { store: new ProjectStoreAccess(dir, disk), runner: nodeRunner };
@@ -120,6 +149,8 @@ describe("run_ffmpeg output over the read ceiling (real ffmpeg)", () => {
     ];
 
     const before = process.memoryUsage();
+    const diskBefore = await folderBytes(dir);
+    peakDisk = diskBefore;
     let peakRss = before.rss;
     let peakExternal = before.external;
     const sample = setInterval(() => {
@@ -134,6 +165,7 @@ describe("run_ffmpeg output over the read ceiling (real ffmpeg)", () => {
       clearInterval(sample);
     }
     const after = process.memoryUsage();
+    const diskAfter = await folderBytes(dir);
 
     expect(r.ok, JSON.stringify(r)).toBe(true);
     const ref = String(r.media_ref);
@@ -158,13 +190,20 @@ describe("run_ffmpeg output over the read ceiling (real ffmpeg)", () => {
     });
     // Once its row is in, the execution's own folder is gone: the film is on the disk once.
     expect(await fsp.readdir(joinPath(dir, INTERNAL_DIR, "cache", "ffmpeg"))).toEqual([]);
+    // While it was filed the project held it twice (what ffmpeg wrote, and its copy for the library),
+    // never more; now it holds it once.
+    const slack = 1024 * 1024;
+    expect(peakDisk - diskBefore).toBeLessThanOrEqual(2 * size + slack);
+    expect(diskAfter - diskBefore).toBeGreaterThanOrEqual(size);
+    expect(diskAfter - diskBefore).toBeLessThan(size + slack);
 
     // Never read whole: no whole read of the output or of its library copy, and memory growth while
     // it was registered stays far below the size a whole read would hold at once.
     expect(wholeReads.filter((p) => /joined\.mov|\/library\//.test(p))).toEqual([]);
     console.info(
       `joined film ${mb(size)}: rss ${mb(before.rss)} before, ${mb(peakRss)} peak, ${mb(after.rss)} after; ` +
-        `external ${mb(before.external)} before, ${mb(peakExternal)} peak, ${mb(after.external)} after`,
+        `external ${mb(before.external)} before, ${mb(peakExternal)} peak, ${mb(after.external)} after; ` +
+        `project on disk +${mb(peakDisk - diskBefore)} at the peak, +${mb(diskAfter - diskBefore)} after`,
     );
     expect(peakExternal - before.external).toBeLessThan(size / 2);
     expect(peakRss - before.rss).toBeLessThan(size / 2);
