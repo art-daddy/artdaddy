@@ -13,7 +13,7 @@ import {
   type ExportTraceValue,
   type TraceEvent,
 } from "../api/exportVocabulary";
-import { ActivityRing, parseActivityMarks } from "./exportActivity";
+import { ActivityRing, BUSY_WINDOW_SECONDS, parseActivityMarks } from "./exportActivity";
 import { createProgressReader, type RenderProgress } from "./ffmpegProgress";
 
 /** Slots kept back for the end of the story, so a long run cannot crowd out how it ended. Enough for
@@ -163,12 +163,15 @@ export class ExportStory {
   }
 }
 
-/** A run that has not moved for this long is logged as a stall. Log only: nothing is stopped. */
+/** A run that has not moved for this long, while nothing at all is happening (its processes idle: no processor time,
+ *  reads, paging or output), is logged as a stall. Log only: nothing is stopped. A quiet run that is working is not. */
 export const STALL_LOG_SECONDS = 60;
-/** A render that has moved before and then makes no progress for this long, while its processors and disk are idle,
- *  is stopped (when the switch is on). The lab saw a frozen export sit at zero CPU for over three minutes and a
- *  spinning one go past a hundred seconds of CPU with no result; no heavy frame in the lab took anywhere near this
- *  long. Without a reading of the activity (`idle_rule` off) this long is the whole rule, as in 0.27.0. */
+/** A render that has moved before and then makes no progress for this long, while its processes are idle (no processor
+ *  time to speak of, nothing read, nothing paged and nothing written), is stopped (when the switch is on): that export
+ *  is truly hung. The lab saw a frozen export sit at zero CPU for over three minutes and a spinning one go past a
+ *  hundred seconds of CPU with no result; no heavy frame in the lab took anywhere near this long. An export that is slow,
+ *  or starved for memory or disk, is not idle and is given the ceilings below. Without a reading of the activity
+ *  (`idle_rule` off) this long is the whole rule, as in 0.27.0. */
 export const STALL_STOP_SECONDS = 180;
 /** An export that has not made its first progress by this long after its turn began, and is idle, is stopped:
  *  opening hundreds of inputs is slow, but not this slow. */
@@ -207,14 +210,15 @@ export interface StallPolicy {
 
 /** Watches one running export for movement.
  *
- *  Feed it the progress the process prints (`chunk`) and call `tick` every few seconds. Movement is a
- *  change in the frame count or the output time: ffmpeg prints a progress block every half second even
- *  when it is stuck, and a stuck one repeats the same numbers, so a block arriving is NOT a sign of
- *  life, a block that differs from the last is. Records the longest gap between movements, and a
- *  `stall_detected` event once per gap of STALL_LOG_SECONDS.
+ *  Feed it the progress the process prints (`chunk`) and call `tick` every few seconds. Movement is what ffmpeg really
+ *  writes: a change in the frame count, the output time or the output's size (`total_size`), or bytes the app wrote to
+ *  the output file for it (the activity mark's last counter). ffmpeg prints a progress block every half second even
+ *  when it is stuck, and a stuck one repeats the same numbers, so a block arriving is NOT a sign of life, a block that
+ *  differs from the last is. Records the longest gap between movements, and a `stall_detected` event once per gap of
+ *  STALL_LOG_SECONDS in which nothing at all happened (the processes idle over that stretch).
  *
- *  What the processors and the disk are doing arrives as marks in the same stream and is kept in a ring: it never
- *  counts as progress (a spinning export must reach its ceiling), it only says whether a silent export is idle. A
+ *  What the processors, the disk and the memory are doing arrives as marks in the same stream and is kept in a ring: it
+ *  never counts as progress (a spinning export must reach its ceiling), it only says whether a silent export is idle. A
  *  silent export is stopped when it has been quiet for the idle limit AND the ring shows it idle for the whole of that
  *  time, or when it has been quiet for a ceiling whatever the ring says. No reading, or one that cannot be trusted, is
  *  never idle: only the ceilings can stop it. Each time a step starts (a part of a streamed render, a step of a
@@ -222,6 +226,8 @@ export interface StallPolicy {
 export class RunWatch {
   private lastFrame = -1;
   private lastOutMs = -1;
+  private lastBytes = 0;
+  private lastWritten = -1;
   private lastMove: number;
   private lastTick: number;
   private longestGapMs = 0;
@@ -267,9 +273,15 @@ export class RunWatch {
       this.alive();
     }
     // What the processors and the disk have done is not life: it is kept for the one question of whether a silent
-    // export is idle.
+    // export is idle. What the app wrote to the output file for the export is: ffmpeg made those bytes, even when its
+    // own progress lines stand still because the file cannot be written as fast as it is made.
     const seconds = this.clock() / 1000;
-    for (const reading of parseActivityMarks(text)) this.ring.push(seconds, reading);
+    for (const reading of parseActivityMarks(text)) {
+      this.ring.push(seconds, reading);
+      if (reading.outBytes === undefined) continue;
+      if (this.lastWritten >= 0 && reading.outBytes > this.lastWritten) this.alive();
+      this.lastWritten = Math.max(this.lastWritten, reading.outBytes);
+    }
     this.reader(text);
   }
 
@@ -280,16 +292,22 @@ export class RunWatch {
     this.loggedThisGap = false;
   }
 
-  progress(record: Pick<RenderProgress, "frame" | "outMs">): void {
+  progress(record: Pick<RenderProgress, "frame" | "outMs"> & { bytes?: number }): void {
     const now = this.clock();
     // The output time can move with no picture made (an audio stream, an extra output), so only a counted frame ends
     // the wait for a first picture.
     if (record.frame >= 1) this.pictured = true;
-    if (record.frame !== this.lastFrame || record.outMs !== this.lastOutMs) {
+    const bytes = record.bytes !== undefined && record.bytes > 0 ? record.bytes : this.lastBytes;
+    if (
+      record.frame !== this.lastFrame ||
+      record.outMs !== this.lastOutMs ||
+      bytes !== this.lastBytes
+    ) {
       this.longestGapMs = Math.max(this.longestGapMs, now - this.lastMove);
       this.lastMove = now;
       this.lastFrame = record.frame;
       this.lastOutMs = record.outMs;
+      this.lastBytes = bytes;
       this.loggedThisGap = false;
       if (this.totalMs > 0)
         this.percent = Math.min(100, Math.max(0, Math.round((record.outMs / this.totalMs) * 100)));
@@ -306,12 +324,19 @@ export class RunWatch {
     this.observe(true);
   }
 
-  /** Whether the export's processors or disk were busy over the last stretch: true when they were, false when the
-   *  export was idle for all of it, null when that cannot be told (no reading, a reading too old, a window not yet
-   *  covered). The card says "still working" on true. */
+  /** Whether the export's processes are working now (the last BUSY_WINDOW_SECONDS): true when they used the processor,
+   *  read, paged or wrote, false when they were idle for all of it, null when that cannot be told (no reading, a
+   *  reading too old, a window not yet covered). The card says "Still working" on true and "No progress" only on false;
+   *  the assistant is told `working` on true and `stalled_for_s` only on false. */
   busy(): boolean | null {
-    const verdict = this.ring.verdict(this.clock() / 1000);
+    const verdict = this.ring.verdict(this.clock() / 1000, BUSY_WINDOW_SECONDS);
     return verdict === "busy" ? true : verdict === "idle" ? false : null;
+  }
+
+  /** When the run last moved (ms on the watch's clock), by every measure it reads: the card counts its quiet from the
+   *  same moment. */
+  movedAt(): number {
+    return this.lastMove;
   }
 
   private observe(mayStop: boolean): void {
@@ -327,7 +352,13 @@ export class RunWatch {
     this.lastTick = now;
     const gap = now - this.lastMove;
     this.longestGapMs = Math.max(this.longestGapMs, gap);
-    if (!this.loggedThisGap && gap >= STALL_LOG_SECONDS * 1000) {
+    // The stall signal: quiet for a minute AND nothing at all happening over that minute. A quiet export that is
+    // working (or one whose activity cannot be read) is not said to have stalled.
+    if (
+      !this.loggedThisGap &&
+      gap >= STALL_LOG_SECONDS * 1000 &&
+      this.ring.verdict(now / 1000, STALL_LOG_SECONDS) === "idle"
+    ) {
       this.loggedThisGap = true;
       if (this.stallsLogged < MAX_STALLS_LOGGED) {
         this.stallsLogged++;

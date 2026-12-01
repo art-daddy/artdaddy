@@ -2,17 +2,21 @@
 // reporter hands it each report of one run (when it arrived and the share of the whole render made) and publishes the
 // answer; the card, the Export dialog and the assistant's export list (`time_left_s`) only read that answer, so they can
 // never disagree. The slow banner and the assistant's `projected_total_s` do not read it: they need the render's raw,
-// unrounded pace and keep reading that on purpose. It works on the share made, never on ffmpeg's own `speed=` (a
-// whole-run average that counts start-up).
+// unrounded pace and keep reading that on purpose. It works on the share made (the frames written against the frames the
+// file will have, the end card included), never on ffmpeg's own `speed=` (a whole-run average that counts start-up).
 //
 // The rule, in the order it is applied to every report:
 //  - from 90 % done the answer is "finishing", for good: the last tenth is the end of the render and the file's write, and
 //    a number there is the least reliable one;
-//  - until a pace can be read there is no answer at all. The pace is read from the pictures of the feed itself: the first
+//  - until a pace can be read the answer is "estimating". The pace is read from the pictures of the feed itself: the first
 //    picture starts a span, and once 5 s of pictures with some progress in them are behind it the first figure is said, however
 //    little is made by then and however long the render has been running. That first figure is rough; it is allowed to change;
-//  - once it has been said there is always an answer, a figure from the pace of the last 20 s, kept on a rounding grid
-//    (under a minute, whole minutes to 10, 5 minutes to an hour, quarter hours after) so it moves by steps and not by seconds;
+//  - once it has been said there is always an answer, a figure kept on a rounding grid (under a minute, whole minutes to 10,
+//    5 minutes to an hour, quarter hours after) so it moves by steps and not by seconds. The figure is the work left at a pace
+//    that is mostly the whole run's (the share made since the first picture over the time since it) and a third the pace of
+//    the last 20 s, which may pull it at most 3 times either way. A render that crawls or stands still for a few seconds
+//    therefore moves the figure by at most about 1.4 times at once, and then only as fast as the whole run's own pace falls:
+//    the last 20 s alone once turned "about 2 min" into "1 h 15 min" between two looks, and a working export was cancelled;
 //  - when the average pace since the render began implies a total over 1.5 times the one it implied at the alarm's reference
 //    point, the answer is "longer", for good. The reference point is the first moment the render has run 20 s and either made
 //    15 % or run 60 s, with a pace that can be read. It is not the first figure: one said a few seconds in is on average a
@@ -25,11 +29,13 @@
 /** What may be said about the time left of a running export. */
 export type TimeLeft =
   | { readonly kind: "none" }
+  | { readonly kind: "estimating" }
   | { readonly kind: "left"; readonly seconds: number }
   | { readonly kind: "finishing" }
   | { readonly kind: "longer" };
 
 export const NO_TIME_LEFT: TimeLeft = Object.freeze({ kind: "none" as const });
+const ESTIMATING: TimeLeft = Object.freeze({ kind: "estimating" as const });
 const FINISHING: TimeLeft = Object.freeze({ kind: "finishing" as const });
 const LONGER: TimeLeft = Object.freeze({ kind: "longer" as const });
 
@@ -37,6 +43,11 @@ const LONGER: TimeLeft = Object.freeze({ kind: "longer" as const });
 export const PACE_WINDOW_SECONDS = 20;
 /** A pace is not read from less than this much of the feed's pictures, counted from the first picture: this is how long the first figure waits. Less is noise. */
 export const PACE_MIN_SPAN_SECONDS = 5;
+/** The share of the pace that is the last window's; the rest is the whole run's since its first picture. */
+export const RECENT_PACE_WEIGHT = 1 / 3;
+/** The last window's pace counts for at most this many times the whole run's pace, and at least this share of it: a
+ *  window that made nothing (a short stall) or raced (a run of easy frames) moves the figure by a bounded step. */
+export const RECENT_PACE_PULL = 3;
 /** The reference point of the "taking longer" alarm is the first moment the render has run this long ... */
 export const LONGER_REFERENCE_RENDERED_SECONDS = 20;
 /** ... and has made this share of the video ... */
@@ -118,6 +129,9 @@ export interface PaceState {
   readonly origin: number | null;
   /** The share made at that first report: 0 for a run seen from its start, more for one joined late. */
   readonly floor: number;
+  /** When the segment's first picture arrived (its first report with a share made), and the share it carried; null before it. */
+  readonly pictureAt: number | null;
+  readonly pictureFraction: number;
   /** The highest share seen: a feed that goes backwards stands still. */
   readonly best: number;
   /** The newest report's time. */
@@ -137,6 +151,8 @@ const START: PaceState = Object.freeze({
   part: null,
   origin: null,
   floor: 0,
+  pictureAt: null,
+  pictureFraction: 0,
   best: 0,
   last: null,
   samples: Object.freeze([]) as readonly Sample[],
@@ -182,10 +198,10 @@ function withSample(samples: readonly Sample[], at: number, fraction: number): r
   return kept.length > MAX_SAMPLES ? kept.slice(kept.length - MAX_SAMPLES) : kept;
 }
 
-/** The time left at the pace of the last window: what is left of the share, over the share made per second between the
- *  window's start (taken from the report on either side of it, or the first picture when the feed began inside it) and
- *  now. Null when that cannot be read: too little feed, nothing made in it, or a time that cannot be real. */
-function leftFromPace(samples: readonly Sample[], at: number, fraction: number): number | null {
+/** The share made per second over the last window: what was gained between the window's start (taken from the report
+ *  on either side of it, or the first picture when the feed began inside it) and now, over that span. Zero when nothing
+ *  was made in it; null when that cannot be read (too little feed). */
+function recentPace(samples: readonly Sample[], at: number, fraction: number): number | null {
   const oldest = samples[0];
   if (!oldest) return null;
   const start = at - PACE_WINDOW_SECONDS * 1000;
@@ -199,9 +215,34 @@ function leftFromPace(samples: readonly Sample[], at: number, fraction: number):
       ((next.fraction - oldest.fraction) * (start - oldest.at)) / (next.at - oldest.at);
   }
   const span = (at - from) / 1000;
-  const gained = fraction - made;
-  if (!(span >= PACE_MIN_SPAN_SECONDS) || !(gained > 0)) return null;
-  const left = ((1 - fraction) * span) / gained;
+  if (!(span >= PACE_MIN_SPAN_SECONDS)) return null;
+  const pace = (fraction - made) / span;
+  return Number.isFinite(pace) ? Math.max(0, pace) : null;
+}
+
+/** The time left at the run's pace: what is left of the share, over the share made per second since the first picture
+ *  (the whole run), drawn a third of the way (in proportion) towards the pace of the last window, which counts for at
+ *  most RECENT_PACE_PULL times that and at least its share of it. Null when that cannot be read: under 5 s of pictures,
+ *  nothing made since the first picture, or a time that cannot be real. */
+function leftFromPace(
+  state: Pick<PaceState, "pictureAt" | "pictureFraction">,
+  samples: readonly Sample[],
+  at: number,
+  fraction: number,
+): number | null {
+  if (state.pictureAt === null) return null;
+  const span = (at - state.pictureAt) / 1000;
+  const made = fraction - state.pictureFraction;
+  if (!(span >= PACE_MIN_SPAN_SECONDS) || !(made > 0)) return null;
+  const whole = made / span;
+  const recent = recentPace(samples, at, fraction);
+  const pace =
+    recent === null
+      ? whole
+      : whole ** (1 - RECENT_PACE_WEIGHT) *
+        Math.min(whole * RECENT_PACE_PULL, Math.max(whole / RECENT_PACE_PULL, recent)) **
+          RECENT_PACE_WEIGHT;
+  const left = (1 - fraction) / pace;
   return Number.isFinite(left) && left >= 0 && left <= IMPLAUSIBLE_SECONDS ? left : null;
 }
 
@@ -220,6 +261,10 @@ function advance(state: PaceState, report: PaceReport): PaceState {
   const origin = run.origin ?? at;
   const floor = run.origin === null ? fraction : run.floor;
   const samples = fraction > 0 ? withSample(run.samples, at, fraction) : run.samples;
+  // The first picture: the first report with a share made. A run joined late takes its first report as its first picture.
+  const pictured = run.pictureAt === null && fraction > 0;
+  const pictureAt = pictured ? at : run.pictureAt;
+  const pictureFraction = pictured ? fraction : run.pictureFraction;
   const parts = inParts(part);
   const finishing = run.finishing || (!parts && fraction >= FINISHING_FROM);
   const seen: PaceState = {
@@ -227,6 +272,8 @@ function advance(state: PaceState, report: PaceReport): PaceState {
     part,
     origin,
     floor,
+    pictureAt,
+    pictureFraction,
     best: fraction,
     last: at,
     samples,
@@ -239,7 +286,7 @@ function advance(state: PaceState, report: PaceReport): PaceState {
   const rendered = (at - origin) / 1000;
   const made = fraction - floor;
   const total = made > 0 && rendered > 0 ? rendered / made : null;
-  const raw = leftFromPace(samples, at, fraction);
+  const raw = leftFromPace(seen, samples, at, fraction);
 
   const shown =
     raw === null ? seen.shown : seen.shown === null ? roundTimeLeft(raw) : held(seen.shown, raw);
@@ -257,7 +304,7 @@ function advance(state: PaceState, report: PaceReport): PaceState {
     shown,
     base: reference ? total : seen.base,
     longer,
-    value: longer ? LONGER : shown === null ? NO_TIME_LEFT : figureOf(seen.value, shown),
+    value: longer ? LONGER : shown === null ? ESTIMATING : figureOf(seen.value, shown),
   };
 }
 

@@ -29,6 +29,7 @@ import {
   createSequenceProgressReader,
   etaSeconds,
   progressFraction,
+  type RenderProgress,
 } from "./ffmpegProgress";
 import { canvasFps, isNum, toSecondsView } from "./frames";
 import {
@@ -2936,7 +2937,7 @@ export async function runRenderPlan(
       args,
       ctx.signal,
       cwd,
-      plan.frame ? undefined : progressReporter(plan.duration),
+      plan.frame ? undefined : progressReporter(plan.duration, plan.output?.fps),
     );
   });
   return explainRenderExit(ctx, plan.sources, res, commandLength(args) > ARG_BUDGET);
@@ -3028,16 +3029,31 @@ export async function undecodableStill(
   return null;
 }
 
+/** How far a one-pass render is, 0..1: the frames written against the frames the file will have (its whole length, the
+ *  end card included, at its frame rate), which is the work done. The output time is what is left when the frame rate
+ *  or the frame count is not known: it can run ahead of the pictures (it follows the stream furthest on, the sound
+ *  included). */
+export function workFraction(
+  report: Pick<RenderProgress, "frame" | "outMs">,
+  durationSec: number,
+  fps: number | undefined,
+): number {
+  const frames = fps !== undefined && fps > 0 && durationSec > 0 ? Math.round(durationSec * fps) : 0;
+  if (frames > 0 && report.frame > 0) return Math.min(1, report.frame / frames);
+  return progressFraction(report.outMs, Math.max(0, durationSec * 1000));
+}
+
 /** Feed ffmpeg's `-progress` stream into the export job the UI is watching. */
-function progressReporter(durationSec: number): (chunk: string) => void {
+function progressReporter(durationSec: number, fps?: number): (chunk: string) => void {
   const totalMs = Math.max(0, durationSec * 1000);
   return createProgressReader((r) => {
     useExportJob.getState().update({
       phase: "rendering",
-      fraction: progressFraction(r.outMs, totalMs),
+      fraction: workFraction(r, durationSec, fps),
       etaSec: etaSeconds(r.outMs, totalMs, r.speed),
       speed: r.speed,
       frame: r.frame,
+      bytes: r.bytes,
     });
   });
 }
@@ -3051,6 +3067,7 @@ function sequenceProgressReporter(durations: readonly number[]): (chunk: string)
       etaSec: etaSeconds(report.outMs, totalMs, report.speed),
       speed: report.speed,
       frame: report.frame,
+      bytes: report.bytes,
       step: report.step ?? null,
       steps: report.steps ?? null,
     });
@@ -3058,11 +3075,13 @@ function sequenceProgressReporter(durations: readonly number[]): (chunk: string)
 }
 
 export function exportProgressReporter(
-  plan: Pick<ExportJobPlan, "duration" | "stepDurations">,
+  plan: Pick<ExportJobPlan, "duration" | "stepDurations"> & {
+    output?: Pick<ExportJobPlan["output"], "fps">;
+  },
 ): (chunk: string) => void {
   return plan.stepDurations
     ? sequenceProgressReporter(plan.stepDurations)
-    : progressReporter(plan.duration);
+    : progressReporter(plan.duration, plan.output?.fps);
 }
 
 /** Clips whose media is still being generated, or whose generation failed. A render cannot

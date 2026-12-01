@@ -99,13 +99,14 @@ export function timeLeftSeconds(live: LiveFacts, now: number): number | null {
 /** What a person is told about the time left, in each of the rule's answers (the rule itself is exportTimeLeft.ts). Written here and nowhere else. */
 export const FINISHING_WORDS = "Finishing";
 export const LONGER_WORDS = "taking longer than expected";
+export const ESTIMATING_WORDS = "Estimating time left";
 
-/** A stored answer, read as one of the four the rule gives. Anything else (not an object, a kind the rule does not have, a figure that is not on the
+/** A stored answer, read as one of the five the rule gives. Anything else (not an object, a kind the rule does not have, a figure that is not on the
  *  rounding grid or cannot be a time) reads as none: what the rule would not show is never said. */
 function readTimeLeft(value: unknown): TimeLeft {
   if (typeof value !== "object" || value === null) return NO_TIME_LEFT;
   const { kind, seconds } = value as { kind?: unknown; seconds?: unknown };
-  if (kind === "finishing" || kind === "longer") return { kind };
+  if (kind === "finishing" || kind === "longer" || kind === "estimating") return { kind };
   if (
     kind === "left" &&
     typeof seconds === "number" &&
@@ -150,13 +151,15 @@ export function shownTimeLeftSeconds(live: LiveFacts, now: number): number | nul
   return said.kind === "left" ? said.seconds : null;
 }
 
-/** An answer of the rule in words: "about 4 min left", "under a minute left", "Finishing", "taking longer than expected", or nothing. */
+/** An answer of the rule in words: "about 4 min left", "under a minute left", "Estimating time left", "Finishing", "taking longer than expected", or nothing. */
 export function describeTimeLeft(timeLeft: TimeLeft): string {
   switch (timeLeft.kind) {
     case "left": {
       const time = describeExportTime(timeLeft.seconds);
       return time ? `${time} left` : "";
     }
+    case "estimating":
+      return ESTIMATING_WORDS;
     case "finishing":
       return FINISHING_WORDS;
     case "longer":
@@ -176,9 +179,11 @@ export function describeStageLine(live: LiveFacts, now: number): string {
   const parts: string[] = [];
   if (quiet >= QUIET_SECONDS) {
     const length = quiet < 120 ? `${quiet} s` : `${Math.floor(quiet / 60)} min`;
-    // A quiet render whose processors are busy is working on something heavy, and is not said to have made no progress.
+    // A quiet render whose processes are working is working on something heavy, and one whose activity cannot be read
+    // is only said to be quiet: "No progress" is said only when nothing at all moves.
     if (live.busy === true) parts.push("Still working", `no new picture for ${length}`);
-    else parts.push(`No progress for ${length}`);
+    else if (live.busy === false) parts.push(`No progress for ${length}`);
+    else parts.push(`No new picture for ${length}`);
   } else {
     // Checking the file and saving go on for minutes on a long export, and a line that never changed
     // would look as stuck as one that is.
@@ -213,6 +218,18 @@ export function describeQuietNote(live: LiveFacts, now: number): string | null {
 export function busyNoteForAssistant(quietForSeconds: number): string {
   const minutes = Math.max(1, Math.round(quietForSeconds / 60));
   return `Still working: the processor is busy, it just has not finished a new picture for ${minutes} min. That is normal for a heavy project; do not cancel it for that alone.`;
+}
+
+/** What the assistant is told about a running export that has made no new picture for `quietForSeconds`: busy (its
+ *  processes are working) is {@link busyNoteForAssistant}; idle (nothing at all moves) and unknown (the app cannot read
+ *  its processes) say how it stands. Every one of them tells the assistant not to cancel: the app stops an export that
+ *  is really hung by itself, and the row then says so (`failure`). Model-facing. */
+export function quietNoteForAssistant(quietForSeconds: number, busy: boolean | null): string {
+  if (busy === true) return busyNoteForAssistant(quietForSeconds);
+  const minutes = Math.max(1, Math.round(quietForSeconds / 60));
+  if (busy === false)
+    return `Nothing has moved for ${minutes} min. Do not cancel it: if it stays stuck the app stops it by itself and the row says so in \`failure\`.`;
+  return `No new picture for ${minutes} min; the app cannot tell from here whether the processor is busy. Do not cancel it for that: the app stops an export that is really stuck by itself and the row says so in \`failure\`.`;
 }
 
 /** What an export is expected to take: one sentence for the Export dialog before the click and for the chat card while it runs (the card leaves a guess out).

@@ -1,7 +1,9 @@
 // What an export's processes have used so far, printed on the job's output so the page can tell an export that is
 // busy from one that has stopped (src/timeline/exportActivity.ts reads the line). One mark at once and then one every
-// few seconds: `artdaddy_cpu=<processor ms>,<bytes read>`, both counted from the first process's start and never
-// going down.
+// few seconds: `artdaddy_cpu=<processor ms>,<bytes read>,<page faults>,<bytes written to the output>`, all counted from
+// the first process's start and never going down. The page faults show an export the PC is starving of memory (it
+// pages while its processor time stays low); the bytes written show one whose output cannot be written as fast as it is
+// made (ffmpeg waits on the writer, and its own progress lines stand still while the file still grows).
 //
 // It runs on a thread of its own, beside `Control::watch` and never inside it: `watch` is the memory guard, the PC
 // floor and the execution deadline, and a reader that blocks or panics here must not be able to delay any of them.
@@ -26,11 +28,16 @@ pub(super) struct Used {
   pub cpu_ms: u64,
   /// Bytes the processes have read.
   pub read_bytes: u64,
+  /// Page faults the processes have taken.
+  pub faults: u64,
+  /// Bytes written to the export's output file. Not summed over the workers: it is the file's, read at each look.
+  pub written: u64,
 }
 
 /// The line the page reads, newline included.
 pub(super) fn mark_line(used: Used) -> String {
-  format!("artdaddy_cpu={},{}\n", used.cpu_ms.min(COUNTER_MAX), used.read_bytes.min(COUNTER_MAX))
+  format!("artdaddy_cpu={},{},{},{}\n", used.cpu_ms.min(COUNTER_MAX), used.read_bytes.min(COUNTER_MAX),
+    used.faults.min(COUNTER_MAX), used.written.min(COUNTER_MAX))
 }
 
 /// Whether this job prints marks: an export (the page reads them nowhere else) that the page has not switched off
@@ -57,6 +64,7 @@ impl Tally {
       let before = self.seen.insert(*id, *now).unwrap_or_default();
       self.total.cpu_ms = self.total.cpu_ms.saturating_add(rise(before.cpu_ms, now.cpu_ms));
       self.total.read_bytes = self.total.read_bytes.saturating_add(rise(before.read_bytes, now.read_bytes));
+      self.total.faults = self.total.faults.saturating_add(rise(before.faults, now.faults));
     }
     let live: HashSet<u32> = live.iter().map(|(id, _)| *id).collect();
     self.seen.retain(|id, _| live.contains(id));
@@ -74,6 +82,15 @@ fn parse_stat(text: &str) -> Option<u64> {
   user.checked_add(system)?.checked_mul(MS_PER_TICK)
 }
 
+/// Page faults, minor and major, from the text of `/proc/<pid>/stat`: fields 10 and 12, counted after the command name.
+fn parse_faults(text: &str) -> Option<u64> {
+  let after_name = &text[text.rfind(')')? + 1..];
+  let mut fields = after_name.split_whitespace();
+  let minor: u64 = fields.nth(7)?.parse().ok()?;
+  let major: u64 = fields.nth(1)?.parse().ok()?;
+  minor.checked_add(major)
+}
+
 /// Bytes read, from the text of `/proc/<pid>/io`: `rchar`, every byte the process asked to read, the ones the page cache
 /// served included (the Windows counter counts the same).
 fn parse_io(text: &str) -> Option<u64> {
@@ -85,7 +102,7 @@ fn worker_use(pid: u32) -> Option<Used> {
   if !cfg!(target_os = "linux") { return None; }
   let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
   let io = std::fs::read_to_string(format!("/proc/{pid}/io")).ok()?;
-  Some(Used { cpu_ms: parse_stat(&stat)?, read_bytes: parse_io(&io)? })
+  Some(Used { cpu_ms: parse_stat(&stat)?, read_bytes: parse_io(&io)?, faults: parse_faults(&stat)?, written: 0 })
 }
 
 /// Every live worker, looked at one by one. One that cannot be read spoils the look: half a total would read as idle.
@@ -101,15 +118,17 @@ fn per_worker(control: &Control, tally: &mut Tally) -> Option<Used> {
   Some(tally.fold(&live))
 }
 
-/// What the export's processes have used so far, or nothing when it cannot be read.
+/// What the export's processes have used so far, and what has been written to its output, or nothing when it cannot be
+/// read.
 fn read_use(control: &Control, tally: &mut Tally) -> Option<Used> {
-  match control.budget.accounting() {
-    Ok((cpu_ms, read_bytes)) => Some(Used { cpu_ms, read_bytes }),
+  let used = match control.budget.accounting() {
+    Ok((cpu_ms, read_bytes, faults)) => Some(Used { cpu_ms, read_bytes, faults, written: 0 }),
     // The job object counts the processes that have exited too; a failed query there is a failed look, not a reason to
     // count the workers by hand.
     Err(_) if cfg!(windows) => None,
     Err(_) => per_worker(control, tally),
-  }
+  }?;
+  Some(Used { written: control.output_written(), ..used })
 }
 
 /// One look now, then one every `every`, until the export settles. `read` runs without the control's lock, and `say`
@@ -178,6 +197,15 @@ mod tests {
       "burst" => spin_for(Duration::from_millis(1500)),
       "pause" => std::thread::sleep(Duration::from_millis(1200)),
       "sleep" => { let _ = std::io::stdin().read(&mut [0u8; 1]); }
+      // Touches fresh memory page by page, as an encoder the PC is paging in and out does: every page is a fault.
+      "touch" => {
+        let end = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < end {
+          let mut block = vec![0u8; 32 << 20];
+          for page in block.chunks_mut(4096) { page[0] = 1; }
+          std::hint::black_box(&block);
+        }
+      }
       "read" => {
         let end = Instant::now() + Duration::from_secs(30);
         let mut buffer = vec![0u8; 1 << 20];
@@ -241,8 +269,14 @@ mod tests {
   }
 
   fn parse(line: &str) -> Option<(u64, u64)> {
-    let (cpu, read) = line.strip_prefix("artdaddy_cpu=")?.strip_suffix('\n')?.split_once(',')?;
-    Some((cpu.parse().ok()?, read.parse().ok()?))
+    parse_all(line).map(|used| (used.cpu_ms, used.read_bytes))
+  }
+
+  fn parse_all(line: &str) -> Option<Used> {
+    let numbers = line.strip_prefix("artdaddy_cpu=")?.strip_suffix('\n')?.split(',')
+      .map(|number| number.parse::<u64>().ok()).collect::<Option<Vec<_>>>()?;
+    let [cpu_ms, read_bytes, faults, written] = numbers[..] else { return None };
+    Some(Used { cpu_ms, read_bytes, faults, written })
   }
 
   /// Waits until `done` says yes, looking every 5 ms for at most `limit`; whether it did. A sampler on a busy PC looks
@@ -265,15 +299,18 @@ mod tests {
   }
 
   #[test]
-  fn the_mark_is_one_line_of_two_whole_numbers_and_never_passes_what_the_page_takes_as_real() {
-    assert_eq!(mark_line(Used { cpu_ms: 1500, read_bytes: 42 }), "artdaddy_cpu=1500,42\n");
-    assert_eq!(mark_line(Used::default()), "artdaddy_cpu=0,0\n");
-    assert_eq!(mark_line(Used { cpu_ms: u64::MAX, read_bytes: COUNTER_MAX + 1 }), "artdaddy_cpu=9007199254740992,9007199254740992\n");
+  fn the_mark_is_one_line_of_four_whole_numbers_and_never_passes_what_the_page_takes_as_real() {
+    assert_eq!(mark_line(Used { cpu_ms: 1500, read_bytes: 42, faults: 7, written: 9000 }), "artdaddy_cpu=1500,42,7,9000\n");
+    assert_eq!(mark_line(Used::default()), "artdaddy_cpu=0,0,0,0\n");
+    assert_eq!(mark_line(Used { cpu_ms: u64::MAX, read_bytes: COUNTER_MAX + 1, faults: u64::MAX, written: COUNTER_MAX + 2 }),
+      "artdaddy_cpu=9007199254740992,9007199254740992,9007199254740992,9007199254740992\n");
     let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let wide = |seed: &mut u64| xorshift(seed) >> (xorshift(seed) % 64);
     for _ in 0..2000 {
-      let used = Used { cpu_ms: xorshift(&mut seed) >> (xorshift(&mut seed) % 64), read_bytes: xorshift(&mut seed) >> (xorshift(&mut seed) % 64) };
+      let used = Used { cpu_ms: wide(&mut seed), read_bytes: wide(&mut seed), faults: wide(&mut seed), written: wide(&mut seed) };
       let line = mark_line(used);
-      assert_eq!(parse(&line), Some((used.cpu_ms.min(COUNTER_MAX), used.read_bytes.min(COUNTER_MAX))), "{line:?}");
+      assert_eq!(parse_all(&line), Some(Used { cpu_ms: used.cpu_ms.min(COUNTER_MAX), read_bytes: used.read_bytes.min(COUNTER_MAX),
+        faults: used.faults.min(COUNTER_MAX), written: used.written.min(COUNTER_MAX) }), "{line:?}");
       assert_eq!(line.matches('\n').count(), 1, "one line: {line:?}");
     }
   }
@@ -281,10 +318,10 @@ mod tests {
   #[test]
   fn a_tally_counts_a_worker_it_first_sees_at_what_it_has_already_used_and_never_falls_whatever_the_workers_do() {
     let mut tally = Tally::default();
-    assert_eq!(tally.fold(&[(7, Used { cpu_ms: 400, read_bytes: 9 })]), Used { cpu_ms: 400, read_bytes: 9 });
-    assert_eq!(tally.fold(&[(7, Used { cpu_ms: 900, read_bytes: 9 })]), Used { cpu_ms: 900, read_bytes: 9 });
+    assert_eq!(tally.fold(&[(7, Used { cpu_ms: 400, read_bytes: 9, ..Used::default() })]), Used { cpu_ms: 400, read_bytes: 9, ..Used::default() });
+    assert_eq!(tally.fold(&[(7, Used { cpu_ms: 900, read_bytes: 9, ..Used::default() })]), Used { cpu_ms: 900, read_bytes: 9, ..Used::default() });
     // The worker is gone: what it used stays.
-    assert_eq!(tally.fold(&[]), Used { cpu_ms: 900, read_bytes: 9 });
+    assert_eq!(tally.fold(&[]), Used { cpu_ms: 900, read_bytes: 9, ..Used::default() });
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     for _ in 0..400 {
       let mut tally = Tally::default();
@@ -295,14 +332,14 @@ mod tests {
           0 if live.len() < 3 => {
             let id = (xorshift(&mut seed) % 6) as u32;
             if live.iter().all(|(other, _)| *other != id) {
-              live.push((id, Used { cpu_ms: xorshift(&mut seed) % 50, read_bytes: xorshift(&mut seed) % 50 }));
+              live.push((id, Used { cpu_ms: xorshift(&mut seed) % 50, read_bytes: xorshift(&mut seed) % 50, ..Used::default() }));
             }
           }
           1 if !live.is_empty() => { let index = xorshift(&mut seed) as usize % live.len(); live.remove(index); }
           // An id reused by a new process: its counters start again from a small number.
           2 if !live.is_empty() => {
             let index = xorshift(&mut seed) as usize % live.len();
-            live[index].1 = Used { cpu_ms: xorshift(&mut seed) % 20, read_bytes: xorshift(&mut seed) % 20 };
+            live[index].1 = Used { cpu_ms: xorshift(&mut seed) % 20, read_bytes: xorshift(&mut seed) % 20, ..Used::default() };
           }
           _ => for (_, used) in live.iter_mut() {
             used.cpu_ms += xorshift(&mut seed) % 100;
@@ -321,8 +358,26 @@ mod tests {
     let stat = "4242 (a b) c) S 1 4242 4242 0 -1 4194304 1000 0 0 0 150 50 0 0 20 0 1 0 12345 123456 789 18446744073709551615";
     assert_eq!(parse_stat(stat), Some(2000));
     assert_eq!(parse_stat("1 (x) R 0 0 0 0 0 0 0 0 0 0 0 0 0 0"), Some(0));
+    // Minor faults are field 10 and major ones field 12; the children's (11 and 13) are not this process's.
+    assert_eq!(parse_faults("4242 (a b) c) S 1 4242 4242 0 -1 4194304 1000 77 25 99 150 50"), Some(1025));
     let io = "rchar: 1234\nwchar: 5\nsyscr: 1\nsyscw: 1\nread_bytes: 77\nwrite_bytes: 0\ncancelled_write_bytes: 0\n";
     assert_eq!(parse_io(io), Some(1234));
+  }
+
+  #[test]
+  fn a_tally_counts_page_faults_like_processor_time_and_leaves_the_written_bytes_to_the_look() {
+    let mut tally = Tally::default();
+    let one = |faults| Used { cpu_ms: 1, read_bytes: 1, faults, written: 123 };
+    assert_eq!(tally.fold(&[(7, one(500)), (8, one(20))]).faults, 520);
+    // A worker that is gone keeps its faults in the total; one that reuses an id counts from zero again.
+    assert_eq!(tally.fold(&[(8, one(30))]).faults, 530);
+    assert_eq!(tally.fold(&[(8, one(5))]).faults, 535);
+    assert_eq!(tally.fold(&[(8, one(5))]).written, 0, "the bytes written are the file's, not a sum over workers");
+  }
+
+  #[test]
+  fn an_export_with_no_output_of_its_own_has_written_nothing() {
+    assert_eq!(control().output_written(), 0);
   }
 
   #[test]
@@ -345,7 +400,7 @@ mod tests {
     let sampler = {
       let control = control.clone();
       std::thread::spawn(move || run(&control, Duration::from_secs(60),
-        || { let n = counted.fetch_add(1, Ordering::SeqCst); Some(Used { cpu_ms: n, read_bytes: n }) },
+        || { let n = counted.fetch_add(1, Ordering::SeqCst); Some(Used { cpu_ms: n, read_bytes: n, ..Used::default() }) },
         |text| kept.lock().unwrap().push(text)))
     };
     // The interval is a minute: a first mark that waited for it does not come within half of one.
@@ -375,7 +430,7 @@ mod tests {
         || {
           when.lock().unwrap().push(Instant::now());
           let n = counted.fetch_add(1, Ordering::SeqCst);
-          (n % 2 == 0).then_some(Used { cpu_ms: n * 10, read_bytes: n })
+          (n % 2 == 0).then_some(Used { cpu_ms: n * 10, read_bytes: n, ..Used::default() })
         },
         |text| kept.lock().unwrap().push(text)))
     };
@@ -432,6 +487,32 @@ mod tests {
     let (after, read) = wait_for(&control, &mut tally, |used| used.read_bytes >= before.read_bytes + (8 << 20));
     assert!(read, "a worker that reads a file over and over never showed 8 MiB read: {before:?} then {after:?}");
     control.stop();
+  }
+
+  // The evidence that tells an export the PC is starving of memory from a hung one: it pages. A sleeping worker, the
+  // hung one's stand-in, takes next to no faults over the same time.
+  #[test]
+  fn a_worker_that_touches_memory_is_counted_in_page_faults_and_a_sleeping_one_is_not() {
+    if !readable() { return; }
+    let dir = directory("touch");
+    let control = control();
+    let _worker = worker(&control, dir.path(), WorkerRole::Single);
+    let mut tally = Tally::default();
+    let before = sample(&control, &mut tally);
+    let (after, faulted) = wait_for(&control, &mut tally, |used| used.faults >= before.faults + 8192);
+    assert!(faulted, "a worker that touches 32 MiB of fresh memory again and again never showed 8192 faults: {before:?} then {after:?}");
+    control.stop();
+
+    let sleep_dir = directory("sleep");
+    let sleeping = control();
+    let _sleeper = worker(&sleeping, sleep_dir.path(), WorkerRole::Single);
+    let mut tally = Tally::default();
+    let before = sample(&sleeping, &mut tally);
+    std::thread::sleep(Duration::from_millis(1500));
+    let after = sample(&sleeping, &mut tally);
+    let faults = rose(after.faults, before.faults);
+    assert!(faults < 100, "a worker that slept for 1.5 s took {faults} page faults");
+    sleeping.stop();
   }
 
   #[test]
@@ -537,7 +618,7 @@ mod tests {
       let marks = text.lines().filter(|line| line.starts_with("artdaddy_cpu=")).count();
       assert_eq!(marks > 0, marked, "{text}");
       for line in text.lines().filter(|line| line.starts_with("artdaddy_cpu=")) {
-        assert!(parse(&format!("{line}\n")).is_some(), "not a mark the page can read: {line:?}");
+        assert!(parse_all(&format!("{line}\n")).is_some(), "not a four-number mark the page can read: {line:?}");
       }
     }
   }

@@ -187,6 +187,8 @@ export interface ExportLive extends LiveFacts {
   readonly jobId: string;
   readonly speed: number;
   readonly frame: number;
+  /** The output's size as ffmpeg last said it (`total_size`), when it has said it. */
+  readonly bytes?: number;
   /** What may be said about the time left of THIS attempt: the rule's answer after the last report (exportTimeLeft.ts). */
   readonly timeLeft: TimeLeft;
   /** The rule's memory of this attempt. A new attempt is a new object (`beginLive`), so nothing of an earlier one's latches is carried into it. */
@@ -195,8 +197,9 @@ export interface ExportLive extends LiveFacts {
 
 /** What a caller may change of the job: everything but the time-left rule's answer and memory, which only a progress report moves. */
 type JobPatch = Partial<Omit<ExportJob, "timeLeft" | "pace">>;
-/** A progress report: the job's fields it names, and for a render made in parts which part (0-based) of how many. */
-type ProgressPatch = JobPatch & { step?: number | null; steps?: number | null };
+/** A progress report: the job's fields it names, for a render made in parts which part (0-based) of how many, and the
+ *  bytes ffmpeg says the output has grown to (`total_size`): output that grows is movement as much as a new frame is. */
+type ProgressPatch = JobPatch & { step?: number | null; steps?: number | null; bytes?: number };
 
 interface ExportState extends ExportJob {
   /** The export that is rendering right now: progress reports are about this one. */
@@ -227,8 +230,9 @@ interface ExportState extends ExportJob {
   beginLive: (jobId: string) => void;
   setLiveStage: (jobId: string, stage: LiveStageName) => void;
   /** What the export's processors are doing, as the watch reads it (true busy, false idle, null unknown): the card's line
-   *  says "Still working" for a quiet but busy render. Only a change is a change. */
-  setLiveBusy: (jobId: string, busy: boolean | null) => void;
+   *  says "Still working" for a quiet but busy render. `movedAt` is when the watch last saw the run move (ms since the
+   *  epoch), by every measure it reads. Only a change is a change. */
+  setLiveBusy: (jobId: string, busy: boolean | null, movedAt?: number) => void;
   endLive: (jobId: string) => void;
 }
 
@@ -265,7 +269,7 @@ export const useExportJob = create<ExportState>((set, get) => ({
   // after the process exits, and a bar that jumps back to 90% after saying "done" reads as a bug.
   update: (patch) =>
     set((s) => {
-      const { step, steps, ...job } = patch;
+      const { step, steps, bytes, ...job } = patch;
       const now = Date.now();
       const moved =
         s.phase === "preparing" || s.phase === "rendering"
@@ -341,13 +345,25 @@ export const useExportJob = create<ExportState>((set, get) => ({
         ...(ending ? { timeLeft: NO_TIME_LEFT, pace: startPace() } : {}),
       };
     }),
-  setLiveBusy: (jobId, busy) =>
+  setLiveBusy: (jobId, busy, movedAt) =>
     set((s) => {
-      if (s.live && s.live.jobId === jobId)
-        return s.live.busy === busy ? s : { live: { ...s.live, busy } };
+      // The watch reads movement the feed cannot see (bytes written to the file while ffmpeg's own lines stand still):
+      // the card counts its quiet from the later of the two.
+      const at = (feed: ExportLive): number =>
+        movedAt !== undefined && Number.isFinite(movedAt) && movedAt > feed.lastMoveAt
+          ? movedAt
+          : feed.lastMoveAt;
+      if (s.live && s.live.jobId === jobId) {
+        const lastMoveAt = at(s.live);
+        return s.live.busy === busy && s.live.lastMoveAt === lastMoveAt
+          ? s
+          : { live: { ...s.live, busy, lastMoveAt } };
+      }
       const other = s.finishing[jobId];
-      return other && other.busy !== busy
-        ? { finishing: { ...s.finishing, [jobId]: { ...other, busy } } }
+      if (!other) return s;
+      const lastMoveAt = at(other);
+      return other.busy !== busy || other.lastMoveAt !== lastMoveAt
+        ? { finishing: { ...s.finishing, [jobId]: { ...other, busy, lastMoveAt } } }
         : s;
     }),
 }));
@@ -363,12 +379,13 @@ export function liveFeedOf(
   return state.finishing[id] ?? null;
 }
 
-/** The live feed after a progress report. Movement is a change in the frame count, the output position
- *  or the part being made: ffmpeg prints a block every half second even when it is stuck, and a stuck
- *  one repeats the same numbers, so a block arriving is not a sign of life, a block that differs is.
+/** The live feed after a progress report. Movement is a change in the frame count, the output position, the output's
+ *  size or the part being made: ffmpeg prints a block every half second even when it is stuck, and a stuck one repeats
+ *  the same numbers, so a block arriving is not a sign of life, a block that differs is.
  *  The time-left rule (exportTimeLeft.ts) takes every report, moved or not, at the moment it landed: a report that
  *  says nothing new is the rule's evidence that the pace has dropped. */
 function advanced(live: ExportLive, patch: ProgressPatch, now: number): ExportLive {
+  const bytes = patch.bytes !== undefined && patch.bytes > 0 ? patch.bytes : live.bytes;
   const next: ExportLive = {
     ...live,
     fraction: patch.fraction !== undefined ? patch.fraction : live.fraction,
@@ -377,9 +394,13 @@ function advanced(live: ExportLive, patch: ProgressPatch, now: number): ExportLi
     frame: patch.frame !== undefined ? patch.frame : live.frame,
     step: patch.step !== undefined ? patch.step : live.step,
     steps: patch.steps !== undefined ? patch.steps : live.steps,
+    ...(bytes !== undefined ? { bytes } : {}),
   };
   const moved =
-    next.frame !== live.frame || next.fraction !== live.fraction || next.step !== live.step;
+    next.frame !== live.frame ||
+    next.fraction !== live.fraction ||
+    next.step !== live.step ||
+    next.bytes !== live.bytes;
   const pace = notePace(live.pace ?? startPace(), {
     at: now,
     fraction: next.fraction ?? Number.NaN,
