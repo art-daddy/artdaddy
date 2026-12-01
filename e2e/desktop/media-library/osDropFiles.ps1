@@ -76,7 +76,8 @@ public class QaShellDrag {
     IntPtr h = p.MainWindowHandle;
     if (h == IntPtr.Zero) return "0,0,nowindow";
     ShowWindow(h, 9);
-    SetWindowPos(h, new IntPtr(-1), 60, 60, 1500, 1000, 0x0040);
+    // Right of the drag source's corner (the source form sits at 4,4, 200x120), so the source is never under it.
+    SetWindowPos(h, new IntPtr(-1), 260, 40, 1600, 1100, 0x0040);
     IntPtr fg = GetForegroundWindow();
     uint ignored;
     uint fgThread = GetWindowThreadProcessId(fg, out ignored);
@@ -143,15 +144,23 @@ public class QaShellDrag {
         Thread.Sleep(600);
         SetForegroundWindow(form.Handle);
         Thread.Sleep(250);
-        // A click on an inactive window can be spent activating it: press until the handler runs.
+        // A click on an inactive window can be spent activating it: press until the handler runs. Press only
+        // when the point is this helper's own form: anything else there would take the click.
+        int own = Process.GetCurrentProcess().Id;
         for (int i = 0; i < 3 && !dragStarted; i++) {
-          SetCursorPos(form.Left + form.Width / 2, form.Top + form.Height / 2);
+          int cx = form.Left + form.Width / 2, cy = form.Top + form.Height / 2;
+          SetCursorPos(cx, cy);
           Thread.Sleep(150);
+          uint under = ProcessAt(cx, cy);
+          if (under != (uint)own) { Log("the drag source is covered by process " + under); break; }
           mouse_event(LEFTDOWN, 0, 0, 0, 0);
           Thread.Sleep(400);
           if (!dragStarted) mouse_event(LEFTUP, 0, 0, 0, 0);
         }
-        if (!dragStarted) Log("no mousedown reached the form");
+        if (!dragStarted) {
+          Log("no mousedown reached the form");
+          try { form.BeginInvoke((MethodInvoker)delegate() { form.Close(); }); } catch { }
+        }
       });
       clicker.IsBackground = true;
       clicker.Start();

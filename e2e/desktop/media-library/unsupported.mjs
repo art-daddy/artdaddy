@@ -6,7 +6,9 @@
 // (internals/library.json, every file under the project folder), the app's own native calls (its IPC, seen over CDP:
 // nothing may read a refused file) and the MCP reply's words.
 //
-//   python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/media-library/unsupported.mjs
+//   python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/media-library/unsupported.mjs [filter]
+//
+// `filter` picks scenarios by name, comma-separated (drop, plus, menu, regressions, mcp).
 //
 // It MOVES THE PC'S MOUSE and holds its button for about two seconds per drop: run it only inside the real-app slot,
 // with nobody at the PC. The drop helper lets go only over this run's own window (by process id).
@@ -58,6 +60,10 @@ import {
 import { doorAnswers, mcpClient, NotOurPort } from "../mcp/client.mjs";
 
 const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+const wanted = (process.argv[2] ?? "")
+  .split(",")
+  .map((f) => f.trim())
+  .filter(Boolean);
 const runDir = path.join(root, "reports", "qa", "unsupported", `run-${stamp}`);
 const footage = path.join(runDir, "footage");
 mkdirSync(footage, { recursive: true });
@@ -235,21 +241,41 @@ const noticesSeen = (d) => d.eval("window.__qaNotices ?? []");
 
 const READING =
   /^(probe_media_file|read_file_head|read_file_range|plugin:fs\|read_file|plugin:fs\|read|plugin:fs\|read_text_file)$/;
+/** Every IPC request the page makes, with when it was sent and when its answer came, on the wall clock (CDP's own
+ *  times: this process may read the events late, after a blocking helper returns). */
 function watchIpc(d) {
   const calls = [];
+  const byId = new Map();
   d.onEvent = (m) => {
-    if (m.method !== "Network.requestWillBeSent") return;
-    const url = m.params?.request?.url ?? "";
-    if (!url.startsWith("http://ipc.localhost/")) return;
-    calls.push({
-      cmd: decodeURIComponent(url.slice("http://ipc.localhost/".length).split("?")[0]),
-      body: String(m.params.request.postData ?? "").slice(0, 2000),
-      headers: JSON.stringify(m.params.request.headers ?? {}).slice(0, 2000),
-      at: Date.now(),
-    });
+    if (m.method === "Network.requestWillBeSent") {
+      const url = m.params?.request?.url ?? "";
+      if (!url.startsWith("http://ipc.localhost/")) return;
+      const call = {
+        cmd: decodeURIComponent(url.slice("http://ipc.localhost/".length).split("?")[0]),
+        body: String(m.params.request.postData ?? "").slice(0, 2000),
+        headers: JSON.stringify(m.params.request.headers ?? {}).slice(0, 2000),
+        at: Number.isFinite(m.params.wallTime) ? Math.round(m.params.wallTime * 1000) : Date.now(),
+        mono: m.params.timestamp,
+        answeredAt: null,
+      };
+      calls.push(call);
+      byId.set(m.params.requestId, call);
+    } else if (m.method === "Network.loadingFinished" || m.method === "Network.loadingFailed") {
+      const call = byId.get(m.params?.requestId);
+      if (call && call.answeredAt === null && Number.isFinite(call.mono))
+        call.answeredAt = Math.round(call.at + (m.params.timestamp - call.mono) * 1000);
+    }
   };
   return calls;
 }
+/** When the Open dialog opened since `from` gave its answer (the person pressed Open), on the wall clock. */
+const dialogAnsweredAt = (calls, from) =>
+  calls
+    .slice(from)
+    .filter((c) => c.cmd === "plugin:dialog|open" && c.answeredAt !== null)
+    .map((c) => c.answeredAt)
+    .sort((a, b) => a - b)
+    .pop() ?? null;
 /** The reading calls since `from` that name `fileName`. */
 const readsOf = (calls, from, fileName) =>
   calls
@@ -561,7 +587,8 @@ const scenarios = [
           "-TimeoutMs",
           "60000",
         ]);
-        const pressed = Date.now();
+        // The helper blocked this process: let the page's queued events in before judging.
+        await sleep(300);
         t.check(
           `the Open dialog took ${label} typed into its name box`,
           answered.ok,
@@ -575,12 +602,15 @@ const scenarios = [
           )
           .catch(() => null);
         t.check(`${label}: refused in the same words, exactly`, shown?.text === words, shown?.text);
-        if (shown)
+        await sleep(1500);
+        // From the moment the dialog gave the app its answer (Open pressed) to the words on screen.
+        const pressed = dialogAnsweredAt(t.state.ipc, from);
+        if (shown && pressed !== null && shown.at >= pressed)
           t.time(
             "import: a refused file's message after the Open dialog (dev build)",
             shown.at - pressed,
           );
-        await sleep(1500);
+        else t.note(`${label}: not timed (notice at ${shown?.at}, dialog answered at ${pressed})`);
         const read = readsOf(t.state.ipc, from, label);
         t.check(`${label}: no native call read the file`, read.length === 0, read.join(", "));
         t.check(
@@ -669,6 +699,8 @@ const scenarios = [
           );
           continue;
         }
+        // The helper blocked this process: let the page's queued events in before judging.
+        await sleep(500);
         const end = Date.now() + 60_000;
         while (rows(t.state.id).length === count && Date.now() < end) await sleep(200);
         const row = rows(t.state.id).find(
@@ -1021,6 +1053,7 @@ async function main() {
     } else report.mcpNotOurs = port;
 
     for (const s of scenarios) {
+      if (wanted.length && !wanted.some((f) => s.name.includes(f))) continue;
       if (s.name.startsWith("mcp") && !port.ours) {
         report.scenarios.push({
           name: s.name,
