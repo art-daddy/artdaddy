@@ -25,6 +25,7 @@ import type { ClientToolContext } from "./context";
 import type { ClientToolRegistry } from "./registry";
 import { unresolvedRefError } from "./refState";
 import { captionWords, pendingCaptionsResult } from "./captionTranscript";
+import { clipNoSpeech, noSpeechCaptionsAnswer, type UncaptionedClip } from "./noSpeechReply";
 import { playedSpan, spanWindows } from "./speechSpans";
 import { FAILURE_ADVICE } from "./speechFailure";
 import { TRANSCRIPT_WAIT_MS } from "./transcribe";
@@ -213,6 +214,8 @@ export async function addCaptionsTool(args: Args, ctx: ClientToolContext | null)
    *  is the PC's state, not a file's), and the clips not reached are answered the same way. */
   let cannotStartText: string | null = null;
   let engineCannotStart = 0;
+  /** The clips whose words gave no caption, with what the voice filter heard where they play. */
+  const uncaptioned: UncaptionedClip[] = [];
   for (const trackId of candidates) {
     const cues: Cue[] = [];
     for (const clip of byTrack.get(trackId) ?? []) {
@@ -267,6 +270,7 @@ export async function addCaptionsTool(args: Args, ctx: ClientToolContext | null)
           segment: w.segment_id,
         }))
         .filter((w) => w.text.length > 0);
+      const cuesBefore = cues.length;
       for (const phrase of chunkWords(timed, { fits, maxWords, maxCharacters })) {
         // clipSpanToFrames owns source-seconds -> project-frames (trim + speed + position)
         // and drops anything outside the clip's visible span.
@@ -293,6 +297,12 @@ export async function addCaptionsTool(args: Args, ctx: ClientToolContext | null)
           words,
         });
       }
+      if (cues.length === cuesBefore)
+        uncaptioned.push({
+          clip_id: String(clip.id),
+          track_id: trackId,
+          ...clipNoSpeech(got.transcript.voice, use.span, clip, fps, 0),
+        });
     }
     if (cues.length) cuesByTrack.set(trackId, cues);
   }
@@ -327,7 +337,11 @@ export async function addCaptionsTool(args: Args, ctx: ClientToolContext | null)
         failed: failures,
       };
     }
-    return { ok: false, error: "no speech detected to caption" };
+    // The voice filter's record says where these clips have no voice: the answer names them and their stretches,
+    // so "nothing to caption" is not mistaken for a fault. A transcript made without the filter says nothing.
+    return (
+      noSpeechCaptionsAnswer(uncaptioned) ?? { ok: false, error: "no speech detected to caption" }
+    );
   }
 
   // Most speech wins: a music bed shouldn't beat the dialogue track just by being longer.
