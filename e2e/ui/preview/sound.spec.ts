@@ -608,18 +608,33 @@ test.describe("the preview's sound", () => {
         description: `the page plays at ${rec.rate} Hz and the file is ${wav.rate} Hz: judged by level and clicks`,
       });
       const d = dropouts(rec, start, end);
-      // Each click with how far it is from the nearest piece's start, and what was played around it.
+      // Each click with how far it is from the nearest piece's start, whether the second tap heard the same samples
+      // there, and what was played around it.
       const clicks = d.jumps.map((j) => {
         const i = Math.round((j.t - rec.t0) * rec.rate);
         return {
           ...j,
           fromPieceStart: r3(Math.min(...rec.pieces.map((pc) => Math.abs(pc.when - j.t)))),
+          twinAgrees: [-3, -2, -1, 0, 1, 2, 3].every((k) => rec.twin[i + k] === rec.samples[i + k]),
           around: Array.from(rec.samples.subarray(i - 4, i + 4), (v) => Math.round(v * 1e4) / 1e4),
         };
       });
+      // art-daddy/backlog#321 in Chromium: inside a piece, away from where any piece starts, one block of 128 frames
+      // a few frames off (its two edges click within 3 ms of each other), both taps hearing it. One or two such
+      // blocks are noted, not judged; a click where a piece starts (the 10 s mark among them) still fails.
+      const inPiece = clicks.filter(
+        (c) => browserName === "chromium" && c.fromPieceStart > 0.005 && c.twinAgrees,
+      );
+      const blocks = inPiece.filter((c, i) => i === 0 || c.t - inPiece[i - 1].t > 0.004).length;
+      const judgedClicks = blocks <= 2 ? clicks.filter((c) => !inPiece.includes(c)) : clicks;
+      if (inPiece.length && blocks <= 2)
+        test.info().annotations.push({
+          type: "known bug",
+          description: `art-daddy/backlog#321: a block a few frames off inside a piece, away from every piece's start: ${JSON.stringify(inPiece)}`,
+        });
       expect(d.gaps, "the sound dropped out").toEqual([]);
       expect(
-        clicks,
+        judgedClicks,
         `the sound clicked (its pieces started at ${rec.pieces.map((pc) => r3(pc.when))})`,
       ).toEqual([]);
       return;
@@ -650,12 +665,14 @@ test.describe("the preview's sound", () => {
     ).toBe(true);
     // art-daddy/backlog#321: now and then, in Chromium, one render quantum (128 frames) of a playing clip comes out a
     // few frames off the file, away from any seam, both taps hearing it. One or two such blocks are noted and left out
-    // of the judgement below; any other mismatch, and any within 5 ms of the 10 s mark, is still judged.
+    // of the judgement below; any other mismatch, any within 5 ms of the 10 s mark, and any in another browser, is
+    // still judged.
     const glitches = glitchesIn(rec, wav.left, line.lag, line.gain, start, end);
     const frame0 = Math.round(rec.t0 * rec.rate);
     const quantum = (i: number): number => Math.floor((frame0 + i) / 128);
     const knownBlocks = glitches.filter(
       (g) =>
+        browserName === "chromium" &&
         g.samples <= 128 &&
         quantum(g.index) === quantum(g.index + g.samples - 1) &&
         !g.silent &&
