@@ -57,7 +57,7 @@ import {
   SpeechDeferredError,
   wasRunCancelledByPerson,
 } from "./speechAdmission";
-import { backendNow, backendOfRun, decodedSeconds, readPace, recordSpeechRun } from "./speechPace";
+import { backendNow, backendOfRun, readPace, recordSpeechRun } from "./speechPace";
 import { padded, playedSpan, spanWindows } from "./speechSpans";
 import { CAP_S } from "./speechPlan";
 import { showAdoptedRun, watchSpeechRun, type RunInfo, type StopReason } from "./speechRun";
@@ -82,12 +82,14 @@ import {
 import { exportFlag, speechModelSources } from "../api/exportFlags";
 import {
   isPinnedVoiceModel,
+  paceSeconds,
   readSpeechRecord,
-  spanTotal,
   VOICE_FILTER_RESOURCE,
   voiceFilterArgs,
   voiceFilterCacheKey,
   voiceHeardOf,
+  wordsInVoice,
+  type Span,
   type SpeechRecord,
   type VoiceHeard,
 } from "./speechVoiceFilter";
@@ -387,12 +389,40 @@ function parseWhisperCpp(
   return onSound ? settleTranscript(parseStoredTimes(onSound)) : parseStoredTimes(data);
 }
 
-/** The transcript of a JSON the voice filter heard (see {@link parseWhisperCpp}). */
+/** The transcript of a JSON the voice filter heard (see {@link parseWhisperCpp}): the words its mode keeps
+ *  (speechVoiceFilter.ts, `wordsInVoice`), each sentence bounded by its own words, and what the filter heard. */
 function parseHeard(data: WhisperCppJson, heard: SpeechRecord): ParsedTranscript {
-  const parsed = settleTranscript(parseStoredTimes(data), "own");
-  parsed.voice = voiceHeardOf(heard);
+  const voice = voiceHeardOf(heard);
+  const parsed = settleTranscript(keepWordsInVoice(parseStoredTimes(data), voice), "own");
+  parsed.voice = voice;
   if (!heard.found) parsed.language = null;
   return parsed;
+}
+
+/** `parsed` with only the words the filter's mode keeps, numbered again, and without a sentence that lost every word it
+ *  had. While every word is kept (the filter cutting the audio keeps them all), `parsed` itself. */
+function keepWordsInVoice(parsed: ParsedTranscript, voice: VoiceHeard): ParsedTranscript {
+  const keep = wordsInVoice(
+    parsed.words.map((w): Span => [w.start_seconds, w.end_seconds]),
+    voice,
+  );
+  if (keep.every(Boolean)) return parsed;
+  const kept = new Set(parsed.words.filter((_, i) => keep[i]));
+  const words: WordPayload[] = [];
+  const segments = parsed.segments.filter(
+    (s) => s.words.length === 0 || s.words.some((w) => kept.has(w)),
+  );
+  segments.forEach((s, i) => {
+    s.segment_id = i + 1;
+    s.words = s.words.filter((w) => kept.has(w));
+    s.words.forEach((w, j) => {
+      w.word_id = words.length + 1;
+      w.segment_id = i + 1;
+      w.index_in_segment = j;
+      words.push(w);
+    });
+  });
+  return { ...parsed, segments, words };
 }
 
 /** `data` with every token that has a usable sound time moved onto it, or null when none has. A copy: the JSON is
@@ -2532,14 +2562,15 @@ async function finishWhisper(
         rerun: meta.rerun,
         ...notesOf(meta),
       });
-      // The pace counts the audio the engine decoded: with the filter, only the voice it kept (speechPace.ts).
+      // The pace counts the audio the engine decoded; with the filter, as its mode decides (speechVoiceFilter.ts).
       recordSpeechRun(
-        decodedSeconds(
-          facts.audioSeconds,
-          heard
-            ? { reducedS: whisperVoicedSeconds(run.stderr), spansS: spanTotal(heard.spans) / 1000 }
-            : null,
-        ),
+        heard
+          ? paceSeconds({
+              audioS: facts.audioSeconds,
+              reducedS: whisperVoicedSeconds(run.stderr),
+              record: heard,
+            })
+          : facts.audioSeconds,
         facts.wallSeconds,
         backendOfRun(facts.backend),
         undefined,

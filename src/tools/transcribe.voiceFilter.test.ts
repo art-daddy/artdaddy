@@ -14,6 +14,18 @@ vi.mock("../api/appEvents", async (orig) => ({
   reportTranscription,
 }));
 vi.mock("@tauri-apps/api/path", () => ({ resolveResource: async (r: string) => `C:/app/${r}` }));
+// How the app uses what the filter heard is decided in speechVoiceFilter.ts alone (its mode): a test can switch it for the
+// whole path through the two functions that carry it.
+const mode = vi.hoisted(() => ({ value: "cut" as "cut" | "mask" }));
+vi.mock("./speechVoiceFilter", async (orig) => {
+  const real = await orig<typeof import("./speechVoiceFilter")>();
+  return {
+    ...real,
+    wordsInVoice: (...a: Parameters<typeof real.wordsInVoice>) =>
+      real.wordsInVoice(a[0], a[1], mode.value),
+    paceSeconds: (...a: Parameters<typeof real.paceSeconds>) => real.paceSeconds(a[0], mode.value),
+  };
+});
 
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import type { ClientToolContext } from "./context";
@@ -224,6 +236,7 @@ beforeEach(() => {
   __resetExportFlags();
   reportAppError.mockClear();
   reportTranscription.mockClear();
+  mode.value = "cut";
 });
 afterEach(() => __resetExportFlags());
 
@@ -474,6 +487,55 @@ describe("the pace counts the audio the engine decoded", () => {
     __setExportFlag("speech_voice_filter", false);
     const r = rig(patched(SPOKEN, undefined, stderrOf({ language: "en", voiced: 320_000 })));
     await runWhisper(r.ctx, freshSrc());
+    expect(readPace()).toEqual([[64.6, 12, "cpu"]]);
+  });
+});
+
+describe("the mode is decided in speechVoiceFilter.ts alone", () => {
+  /** A file decoded whole (the candidate that masks): the voice from 3.02 s to 9.84 s, and words written over the music
+   *  after it. */
+  const OVER_MUSIC = {
+    result: { language: "en" },
+    speech: { filter: FILTER_NAME, found: true, spans: [[3020, 9840]] },
+    transcription: [
+      {
+        offsets: { from: 3020, to: 4000 },
+        text: " Welcome back.",
+        tokens: [
+          { text: " Welcome", offsets: { from: 3040, to: 3300 }, p: 0.98 },
+          { text: " back.", offsets: { from: 3300, to: 3600 }, p: 0.97 },
+        ],
+      },
+      {
+        offsets: { from: 20000, to: 21000 },
+        text: " la la",
+        tokens: [
+          { text: " la", offsets: { from: 20000, to: 20400 }, p: 0.3 },
+          { text: " la", offsets: { from: 20400, to: 21000 }, p: 0.3 },
+        ],
+      },
+    ],
+  };
+
+  it("cutting, keeps every word the engine wrote and counts the voice it decoded", async () => {
+    const r = rig(patched(OVER_MUSIC, undefined, stderrOf({ language: "en", voiced: 320_000 })));
+    const t = await runWhisper(r.ctx, freshSrc());
+    expect(words(t)).toEqual(["Welcome", "back.", "la", "la"]);
+    expect(readPace()).toEqual([[20, 12, "cpu"]]);
+  });
+
+  it("masking, keeps only the words in the voice, numbered again, drops a sentence of none, and counts all the audio", async () => {
+    mode.value = "mask";
+    const r = rig(patched(OVER_MUSIC, undefined, stderrOf({ language: "en", voiced: 320_000 })));
+    const t = await runWhisper(r.ctx, freshSrc());
+    expect(words(t)).toEqual(["Welcome", "back."]);
+    expect(t.segments.map((s) => [s.segment_id, s.text, s.start_seconds, s.end_seconds])).toEqual([
+      [1, "Welcome back.", 3.04, 3.6],
+    ]);
+    expect(t.words.map((w) => [w.word_id, w.segment_id, w.index_in_segment])).toEqual([
+      [1, 1, 0],
+      [2, 1, 1],
+    ]);
     expect(readPace()).toEqual([[64.6, 12, "cpu"]]);
   });
 });

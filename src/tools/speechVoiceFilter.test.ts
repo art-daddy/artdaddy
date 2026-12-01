@@ -7,6 +7,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
+import { readPace, recordSpeechRun, type SpeechBackend } from "./speechPace";
 import type { Clip } from "../timeline/model";
 import {
   complementSpans,
@@ -17,10 +18,12 @@ import {
   noSpeechFrames,
   noSpeechStretches,
   normalizeSpans,
+  paceSeconds,
   readSpeechRecord,
   shiftSpans,
   type Span,
   spanTotal,
+  VOICE_FILTER_MODE,
   VOICE_FILTER_MODEL,
   VOICE_FILTER_RESOURCE,
   VOICE_FILTER_SETTINGS,
@@ -30,6 +33,7 @@ import {
   type VoiceFilterSettings,
   voiceHeardOf,
   voiceWithin,
+  wordsInVoice,
 } from "./speechVoiceFilter";
 
 /** The file the design pins: Silero v6.2.0 converted for whisper.cpp (ggml-org/whisper-vad), as measured on the lab's
@@ -1389,6 +1393,110 @@ describe("the cache key of a transcript made with the filter", () => {
           fc.pre(a !== b);
           expect(voiceFilterCacheKey(a)).not.toBe(voiceFilterCacheKey(b));
           expect(voiceFilterCacheKey(a)).not.toBe(a);
+        },
+      ),
+    );
+  });
+});
+
+describe("how the app uses what the filter heard (the mode)", () => {
+  /** A list of words, each [start, end] in seconds with end >= start. */
+  const wordsArb = fc.array(
+    fc
+      .tuple(fc.integer({ min: 0, max: 6000 }), fc.integer({ min: 0, max: 300 }))
+      .map(([a, d]): Span => [a / 100, (a + d) / 100]),
+    { maxLength: 30 },
+  );
+  const voiceArb = fc
+    .array(
+      fc
+        .tuple(fc.integer({ min: 0, max: 6000 }), fc.integer({ min: 1, max: 900 }))
+        .map(([a, d]): Span => [a / 100, (a + d) / 100]),
+      { maxLength: 6 },
+    )
+    .map((spans) => ({ found: spans.length > 0, spans: normalizeSpans(spans) }));
+
+  it("is cutting the audio, in this build", () => {
+    expect(VOICE_FILTER_MODE).toBe("cut");
+  });
+
+  it("keeps every word when cutting, and none of a file with no voice in either mode", () => {
+    fc.assert(
+      fc.property(wordsArb, voiceArb, (words, voice) => {
+        const cut = wordsInVoice(words, voice, "cut");
+        expect(cut).toHaveLength(words.length);
+        expect(cut.every((k) => k === voice.found)).toBe(true);
+        if (!voice.found) expect(wordsInVoice(words, voice, "mask").some(Boolean)).toBe(false);
+      }),
+    );
+  });
+
+  it("keeps, when masking, exactly the words that overlap the voice, or that have no length and sit inside it", () => {
+    fc.assert(
+      fc.property(wordsArb, voiceArb, (words, voice) => {
+        const mask = wordsInVoice(words, voice, "mask");
+        words.forEach(([a, b], i) => {
+          // Measured without the module: a point a hundredth of a second inside the word, or the word itself if it has
+          // no length, inside some span of voice.
+          const inVoice = (t: number): boolean =>
+            voice.spans.some(([lo, hi]) => t >= lo && t <= hi);
+          const steps = Math.round((b - a) * 100);
+          const overlaps =
+            steps === 0
+              ? inVoice(a)
+              : Array.from({ length: steps }, (_, k) => a + (k + 0.5) / 100).some((t) =>
+                  voice.spans.some(([lo, hi]) => t > lo && t < hi),
+                );
+          expect(mask[i], `[${a}, ${b}] in ${JSON.stringify(voice.spans)}`).toBe(overlaps);
+        });
+      }),
+    );
+    // Over music: a word that only touches the voice's edge is not in it.
+    expect(
+      wordsInVoice(
+        [
+          [1, 2],
+          [2, 3],
+          [2.5, 2.5],
+          [9, 9.5],
+        ],
+        { found: true, spans: [[2, 2.6]] },
+        "mask",
+      ),
+    ).toEqual([false, true, true, false]);
+  });
+
+  it("counts in the pace no second of a file with no voice, the voice it kept when cutting, all the audio when masking", () => {
+    const none = { found: false, spans: [] };
+    const some = { found: true, spans: [[3020, 9840] as const, [12100, 30550] as const] };
+    for (const mode of ["cut", "mask"] as const)
+      expect(paceSeconds({ audioS: 64.6, reducedS: null, record: none }, mode), mode).toBe(0);
+    // Cutting: the engine's own count of what it decoded first, the spans it reported when that is not known.
+    expect(paceSeconds({ audioS: 64.6, reducedS: 20, record: some }, "cut")).toBe(20);
+    expect(paceSeconds({ audioS: 64.6, reducedS: null, record: some }, "cut")).toBeCloseTo(
+      25.27,
+      9,
+    );
+    // Masking: the whole audio, decoded as before the filter.
+    expect(paceSeconds({ audioS: 64.6, reducedS: 20, record: some }, "mask")).toBe(64.6);
+  });
+
+  it("never lets a file with no voice teach this PC a speed, however long it was and however fast it ran", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 10, max: 7200 }),
+        fc.integer({ min: 1, max: 600 }),
+        fc.constantFrom<SpeechBackend>("gpu", "cpu"),
+        fc.constantFrom("cut" as const, "mask" as const),
+        (audio, wall, where, mode) => {
+          const kept = new Map<string, string>();
+          const store = {
+            getItem: (k: string) => kept.get(k) ?? null,
+            setItem: (k: string, v: string) => void kept.set(k, v),
+          };
+          const silent = { audioS: audio, reducedS: null, record: { found: false, spans: [] } };
+          recordSpeechRun(paceSeconds(silent, mode), wall, where, store);
+          expect(readPace(store)).toEqual([]);
         },
       ),
     );

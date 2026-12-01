@@ -6,6 +6,8 @@
 //   * the model file the app bundles, pinned by name, size and SHA-256 (`VOICE_FILTER_MODEL`);
 //   * the rules a launch must keep (`voiceFilterArgvProblem`, which the launch guard in speechModel.ts applies);
 //   * the record the patched engine writes in its JSON, read strictly (`readSpeechRecord`);
+//   * how the app uses what the filter heard (`VOICE_FILTER_MODE`): which words of a transcript are kept
+//     (`wordsInVoice`) and which seconds a run counts in this PC's pace (`paceSeconds`);
 //   * the arithmetic on the spans it reports: the no-speech stretches (the complement, 1 s or more), the shift of a window
 //     cut out on its own, the seconds of voice, and the mapping onto a clip's project frames.
 // Everything else imports it and never restates a setting. Pure: no engine, no storage, no clock, no switch.
@@ -22,6 +24,18 @@ import type { Clip } from "../timeline/model";
 /** A stretch of time, `[start, end]` with `start <= end`, in the unit its caller names: milliseconds in the engine's JSON,
  *  SOURCE seconds in a transcript. */
 export type Span = readonly [start: number, end: number];
+
+/** How the app uses what the filter heard. The one place the choice lives; nothing outside this module assumes either.
+ *  - "cut", whisper.cpp's own `--vad`: the engine decodes only the voice the filter kept, packed together, and our patch
+ *    maps each word's time back onto the file's clock. A file with no voice is not decoded.
+ *  - "mask", a candidate the lab is scoring (1 Dec 2026): the engine decodes the file's own audio, as before the filter;
+ *    the filter only skips the decode of a file with no voice, and the words outside the voice it heard are dropped. It
+ *    needs a launch that reports the spans alone, which the engine does not have yet: switching to it is this constant,
+ *    the arguments of that launch, and that launch in transcribe.ts.
+ *  What both share is decided the same way for both: the record of the filter in the engine's JSON, a file with no voice
+ *  kept as no speech with no language, the no-speech stretches, the cache key and the remote switch. */
+export type VoiceFilterMode = "cut" | "mask";
+export const VOICE_FILTER_MODE: VoiceFilterMode = "cut";
 
 /** The model file the filter runs: Silero v6.2.0 converted for whisper.cpp (ggml-org/whisper-vad on Hugging Face, MIT).
  *  Bundled in the installer, never downloaded; a copy whose size or SHA-256 differs is never used. Plain literals on
@@ -260,6 +274,43 @@ export interface VoiceHeard {
 /** A record read from the engine's JSON (ms) as a transcript carries it (seconds). */
 export function voiceHeardOf(record: SpeechRecord): VoiceHeard {
   return { found: record.found, spans: msToSeconds(record.spans) };
+}
+
+/** Which words of a transcript the filter heard are kept, one answer per word (`[start, end]` in the unit of
+ *  `voice.spans`, SOURCE seconds), by {@link VOICE_FILTER_MODE}:
+ *  - cutting, every word: the engine heard nothing but the voice, and a word's time is where our patch put it, at the
+ *    edge of the voice at worst;
+ *  - masking, a word that overlaps the voice by more than nothing, or a word of no length inside it: the engine heard
+ *    the whole file, so a word it wrote over music, noise or silence is dropped.
+ *  A file with no voice keeps no word in either mode. */
+export function wordsInVoice(
+  words: readonly Span[],
+  voice: VoiceHeard,
+  mode: VoiceFilterMode = VOICE_FILTER_MODE,
+): boolean[] {
+  if (!voice.found) return words.map(() => false);
+  if (mode === "cut") return words.map(() => true);
+  const spans = normalizeSpans(voice.spans);
+  return words.map(([a, b]) =>
+    spans.some(([lo, hi]) => (b > a ? a < hi && b > lo : a >= lo && a <= hi)),
+  );
+}
+
+/** The seconds of audio a finished run with the filter counts in this PC's pace (speechPace.ts, `recordSpeechRun`): the
+ *  audio the engine decoded, by {@link VOICE_FILTER_MODE}. A file in which the filter heard no voice decoded none,
+ *  whatever its length, so a skipped music file (done in seconds) never makes this PC look faster than it is, and the
+ *  cap never lets a weak PC start a file that takes hours. With voice:
+ *  - cutting, only the voice the filter kept: the engine's own count of what it left (`reducedS`, whisperFacts.ts
+ *    `whisperVoicedSeconds`), else the length of the spans it reported;
+ *  - masking, all the audio the run was handed (`audioS`), decoded as before the filter.
+ *  Planning still costs every second of a file as if it were voice, so estimates stay cautious. */
+export function paceSeconds(
+  run: { audioS: number | null; reducedS: number | null; record: SpeechRecord },
+  mode: VoiceFilterMode = VOICE_FILTER_MODE,
+): number | null {
+  if (!run.record.found) return 0;
+  if (mode === "mask") return run.audioS;
+  return run.reducedS ?? spanTotal(run.record.spans) / 1000;
 }
 
 const isFiniteNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
