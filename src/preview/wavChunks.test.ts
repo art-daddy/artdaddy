@@ -18,7 +18,6 @@ import {
   WavReader,
   findSamples,
   scanPeaks,
-  toAudioBuffer,
   wavFinished,
 } from "./wavChunks";
 import { computePeaks } from "./waveform";
@@ -273,6 +272,23 @@ describe("WavReader", () => {
     expect(reads.length).toBe(before);
   });
 
+  it("reads a chunk with the frames after it it is asked for, where the file has them", async () => {
+    const sample = noise(11);
+    serve(2 * CHUNK_FRAMES + 3, sample);
+    const reader = (await WavReader.open("asset://clip.wav"))!;
+    const frame = (k: number, f: number) => [
+      sample(k * CHUNK_FRAMES + f, 0),
+      sample(k * CHUNK_FRAMES + f, 1),
+    ];
+    const first = await reader.read(0, 1);
+    expect(first.length).toBe((CHUNK_FRAMES + 1) * 2);
+    // Its last frame is the next chunk's first, as that chunk reads it.
+    expect([...first.subarray(-2)]).toEqual(frame(1, 0));
+    expect([...(await reader.read(1)).subarray(0, 2)]).toEqual(frame(1, 0));
+    // The last chunk has nothing after it.
+    expect((await reader.read(2, 1)).length).toBe(3 * 2);
+  });
+
   it("opens nothing for a file with no sample in it yet", async () => {
     serve(0, noise(1));
     expect(await WavReader.open("asset://empty.wav")).toBeNull();
@@ -310,28 +326,6 @@ describe("scanPeaks", () => {
     expect(await scanPeaks(reader, 100, () => ++asked <= 1)).toBeNull();
     const data = reads.filter((r) => r.from >= 78).reduce((n, r) => n + r.got, 0);
     expect(data).toBe(CHUNK_BYTES);
-  });
-});
-
-describe("toAudioBuffer", () => {
-  it("splits interleaved samples into channels, full scale at -32768", () => {
-    const made: Array<{ ch: number; length: number; rate: number; data: Float32Array[] }> = [];
-    const ctx = {
-      createBuffer(ch: number, length: number, rate: number) {
-        const data = Array.from({ length: ch }, () => new Float32Array(length));
-        made.push({ ch, length, rate, data });
-        return { getChannelData: (c: number) => data[c] };
-      },
-    } as unknown as BaseAudioContext;
-    const samples = Int16Array.from([-32768, 32767, 16384, -1, 7]);
-    const buffer = toAudioBuffer(ctx, samples, { channels: 2, rate: 44_100, dataOffset: 0 });
-    expect(buffer).not.toBeNull();
-    expect(made[0]).toMatchObject({ ch: 2, length: 2, rate: 44_100 });
-    expect([...made[0].data[0]]).toEqual([-1, 0.5]);
-    expect([...made[0].data[1]]).toEqual([32767 / 32768, -1 / 32768]);
-    expect(toAudioBuffer(ctx, Int16Array.from([5]), { channels: 2, rate: 1, dataOffset: 0 })).toBe(
-      null,
-    );
   });
 });
 

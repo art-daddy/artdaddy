@@ -10,7 +10,7 @@
 import { overPreviewBudget } from "./mediaBudget";
 import { RangeIgnoredError, readExactRange } from "./rangeRead";
 
-/** Seconds of sound per chunk: 1.92 MB of a conformed WAV, 3.84 MB once decoded to floats. */
+/** Seconds of sound per chunk: 1.92 MB of a conformed WAV, kept as it is read. */
 export const CHUNK_SECONDS = 10;
 /** The most of a file's header read at once. */
 export const HEAD_BYTES = 4096;
@@ -121,11 +121,12 @@ export class WavReader {
     return this.frames / this.format.rate;
   }
 
-  /** Chunk `k`'s samples, interleaved by channel (empty past the end). */
-  async read(k: number): Promise<Int16Array> {
+  /** Chunk `k`'s samples, interleaved by channel (empty past the end), and `overlap` frames after
+   *  it where the file has them. */
+  async read(k: number, overlap = 0): Promise<Int16Array> {
     const frameBytes = 2 * this.format.channels;
     const from = k * this.chunkFrames;
-    const to = Math.min(this.frames, from + this.chunkFrames);
+    const to = Math.min(this.frames, from + this.chunkFrames + overlap);
     if (!(to > from)) return new Int16Array(0);
     const at = this.format.dataOffset + from * frameBytes;
     const { bytes } = await readExactRange(this.url, at, at + (to - from) * frameBytes - 1);
@@ -160,23 +161,6 @@ export async function openExtract(
   return { kind: "whole", bytes: await (await fetch(url)).arrayBuffer() };
 }
 
-/** One chunk's samples as a Web Audio buffer (null when it holds no whole frame). */
-export function toAudioBuffer(
-  ctx: BaseAudioContext,
-  samples: Int16Array,
-  format: WavFormat,
-): AudioBuffer | null {
-  const ch = format.channels;
-  const frames = Math.floor(samples.length / ch);
-  if (frames <= 0) return null;
-  const buffer = ctx.createBuffer(ch, frames, format.rate);
-  for (let c = 0; c < ch; c++) {
-    const out = buffer.getChannelData(c);
-    for (let i = 0, j = c; i < frames; i++, j += ch) out[i] = samples[j] / 32768;
-  }
-  return buffer;
-}
-
 /** The first channel's peak level, in [0,1], in each of `buckets` equal parts of the file, read a
  *  chunk at a time (the parts `computePeaks` would cut the whole channel into). Null as soon as
  *  `alive()` turns false, so a waveform nobody shows stops reading. */
@@ -205,7 +189,7 @@ export async function scanPeaks(
   return alive() ? out : null;
 }
 
-/** Decoded chunks, least recently used first, capped by count: the sound held stays the same size
+/** Read chunks, least recently used first, capped by count: the sound held stays the same size
  *  however long the clips on the timeline are. */
 export class ChunkCache<T> {
   private readonly entries = new Map<string, T>();
