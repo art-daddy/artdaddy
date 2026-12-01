@@ -11,8 +11,10 @@
 // Every stub mirrors the REAL tool's result shape (notably get_transcript's
 // `word_format` rows in PROJECT FRAMES) so the model is never taught a fiction.
 import type { ClientToolRegistry } from "../tools/registry";
+import { clipNoSpeech } from "../tools/noSpeechReply";
 import { extOf, kindOf, unsupportedMediaMessage } from "../media/formats";
 import { exportDestination } from "../timeline/render";
+import { heardVoice, noSpeechRecordOf } from "./voice";
 
 /** One queued export, as the real tool reports it. */
 export interface JourneyExport {
@@ -48,6 +50,25 @@ export const JOURNEY_WORDS: [number, string, number, number][] = [
 
 /** The frame the last spoken word starts on (the "dead air starts here" mark). */
 export const JOURNEY_LAST_WORD_FRAME = JOURNEY_WORDS[JOURNEY_WORDS.length - 1][2];
+
+/** How long the narration clip runs where a journey seeds it: placed whole from frame 0 (journeys.ts,
+ *  gap_languages.ts). */
+export const JOURNEY_NARRATION_FRAMES = 300;
+
+/** The narration's entry in get_transcript's answer at `fps`: its words, and where the voice filter heard no voice in
+ *  it (the silence after the last word), as the app's reply says it (voice.ts). */
+function narrationEntry(fps: number): Record<string, unknown> {
+  const seconds = JOURNEY_NARRATION_FRAMES / fps;
+  const spoken = JOURNEY_WORDS.map(([, text, s, e]) => [text, s / fps, e / fps] as const);
+  const record = noSpeechRecordOf(heardVoice(spoken, seconds), 0, seconds);
+  const placed = { timeline_in: 0, timeline_out: JOURNEY_NARRATION_FRAMES, source_in: 0 };
+  return {
+    clip_id: "narration",
+    track_id: "v1",
+    words: JOURNEY_WORDS,
+    ...clipNoSpeech(record, placed, fps, JOURNEY_WORDS.length),
+  };
+}
 
 /** The media_ref the narration clip in a journey seed points at. */
 export const JOURNEY_NARRATION_REF = "media_narration";
@@ -100,7 +121,7 @@ export function registerJourneyStubs(
     fps,
     timing: "project_frames",
     word_format: ["index", "text", "start_frame", "end_frame"],
-    clips: [{ clip_id: "narration", track_id: "v1", words: JOURNEY_WORDS }],
+    clips: [narrationEntry(fps)],
     word_count: JOURNEY_WORDS.length,
     truncated: false,
     script_preview: JOURNEY_WORDS.map((w) => w[1]).join(" "),

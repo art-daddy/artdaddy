@@ -17,11 +17,13 @@
 //     that holds one, answer with the app's own refusals (tools/refState.ts, timeline/render.ts).
 //   - Speech a case names (`words`) is transcribed in the background as the app does on the person's computer: until its
 //     job lands, get_transcript lists it `in_progress` and add_captions refuses with the app's own reply
-//     (tools/captionTranscript.ts); after, both answer from the case's words.
+//     (tools/captionTranscript.ts); after, both answer from the case's words, and get_transcript says where the voice
+//     filter heard no voice as the app does (voice.ts).
 //   - The clock is the conversation: a job lands at the first user turn at or after `landsAtTurn` that comes after the
 //     turn that started it. A runner says when a turn begins (JobBoard.atTurn) before any call of that turn runs.
 import { failPendingClip, reconcilePendingMedia, registerPendingClip } from "../tools/import";
 import { pendingCaptionsResult } from "../tools/captionTranscript";
+import { clipNoSpeech } from "../tools/noSpeechReply";
 import type { ClientToolContext } from "../tools/context";
 import { registerLibraryTools } from "../tools/library";
 import { ClientToolRegistry } from "../tools/registry";
@@ -42,6 +44,7 @@ import {
 } from "./studio";
 import { EXPORT_RUNNING, LANDED_SECONDS, STUDIO_PROJECT_NAME } from "./jobWake";
 import type { JobPlan } from "./types";
+import { heardVoice, noSpeechRecordOf } from "./voice";
 
 export { EXPORT_RUNNING, LANDED_SECONDS } from "./jobWake";
 
@@ -557,14 +560,20 @@ function registerWordStubs(
     const to = typeof a.end_frame === "number" ? a.end_frame : Infinity;
     let index = 0;
     const clips = hosts
-      .map((h) => ({
-        clip_id: String(h.clip.id),
-        track_id: h.track,
-        words: heard(h.clip, rate)
+      .map((h) => {
+        const words = heard(h.clip, rate)
           .filter(([, s]) => s >= from && s < to)
-          .map(([text, s, e]) => [index++, text, s, e]),
-      }))
-      .filter((c) => c.words.length);
+          .map(([text, s, e]) => [index++, text, s, e]);
+        // Where the voice filter heard no voice in what the clip plays, as the app's reply says it (voice.ts).
+        const [s0, s1] = clipSourceSpanSeconds(h.clip, rate);
+        const record = noSpeechRecordOf(heardVoice(speech.words), s0, s1);
+        const voice = clipNoSpeech(record, h.clip, rate, words.length, {
+          fromFrame: from,
+          toFrame: to,
+        });
+        return { clip_id: String(h.clip.id), track_id: h.track, words, ...voice };
+      })
+      .filter((c) => c.words.length || c.speech);
     const script = clips.flatMap((c) => c.words.map((w) => String(w[1]))).join(" ");
     return {
       ...empty,

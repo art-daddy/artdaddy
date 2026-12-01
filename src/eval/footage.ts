@@ -10,7 +10,8 @@
 //   - a look: inspect_media (the length, the size, what the pictures show IN WORDS, the loudness and
 //     the speech), video_ask and video_find_moment (the paid looks, with their 30-minute limits);
 //   - speech: get_transcript (the timeline's words, through each clip's trim, speed and position) and
-//     add_captions (caption clips from those words, chunked and timed by the app's own code);
+//     add_captions (caption clips from those words, chunked and timed by the app's own code), with where the voice
+//     filter hears no voice, as the app's own reply rows say it (voice.ts);
 //   - the probe: each file's length, size and sound track, so a clip placed whole runs its real length
 //     and a video with sound gets its linked audio clip, as in the app.
 // What stands in is only what needs pixels, sound or a disk: placement, the caption chunking, the
@@ -24,6 +25,16 @@ import type { ClientToolContext } from "../tools/context";
 import { mediaLookTimes, planTimelineLook, visibleClips } from "../tools/inspect";
 import { GRID_NOTE } from "../tools/inspectOverlay";
 import type { ClientToolRegistry } from "../tools/registry";
+import {
+  clipNoSpeech,
+  lookNoSpeech,
+  noSpeechCaptionsAnswer,
+  noSpeechFrameRows,
+  type FrameScope,
+  type NoSpeechFields,
+  type UncaptionedClip,
+} from "../tools/noSpeechReply";
+import { voiceWithin, type Span } from "../tools/speechVoiceFilter";
 import { isUnsafeAgentRef } from "../tools/store";
 import { clipWordFrames } from "../tools/transcribe";
 import { applyCase, chunkWords, fitSpans, type CaptionWord } from "../timeline/captionChunk";
@@ -38,6 +49,7 @@ import {
 import type { Clip, Timeline } from "../timeline/model";
 import { lineWidthIn, planCanvas, resolveRenderPlan, textBox } from "../timeline/renderPlan";
 import { runLibraryOf, runMemberOp, studioStateOf } from "./studio";
+import { heardVoice, noSpeechRecordOf } from "./voice";
 
 /** What the pictures show over [from, to) SOURCE seconds, in words. */
 export interface FootageShot {
@@ -143,6 +155,12 @@ export function footageShotAt(c: FootageClip, t: number): string {
   const hit = shots.find((s) => t >= s.from && t < s.to);
   if (hit) return hit.shows;
   return t < shots[0].from ? shots[0].shows : shots[shots.length - 1].shows;
+}
+
+/** Where the voice filter hears a voice in a footage file, in SOURCE seconds (voice.ts): nowhere in a file whose
+ *  `words` are empty, whatever its `sound` is. */
+export function footageVoice(c: FootageClip): Span[] {
+  return heardVoice(c.words ?? [], c.duration_s);
 }
 
 // ── the probe ───────────────────────────────────────────────────────────────
@@ -517,9 +535,11 @@ export function useFootage(
     const segs = (c.words ?? []).filter(inWin).map(project).filter(keep);
     const truncated = segs.length > SEGMENT_CAP;
     const next = truncated ? segs[SEGMENT_CAP][1] : null;
+    // The filter's record of the stretch looked at: no voice there means no language (the engine writes none).
+    const voice = footageVoice(c);
     return {
       format: fmt,
-      language: c.language ?? "en",
+      language: voiceWithin(voice, [start, end]) ? (c.language ?? "en") : null,
       segments: segs.slice(0, SEGMENT_CAP),
       truncated,
       ...(clip ? { next_start_frame: next } : { next_start_s: next }),
@@ -530,6 +550,7 @@ export function useFootage(
             words_truncated: false,
           }
         : {}),
+      ...lookNoSpeech(noSpeechRecordOf(voice, start, end), { start, end, clip, fps }, segs.length),
     };
   }
 
@@ -818,6 +839,17 @@ export function useFootage(
       ? footageWordRows(c).map(([word, s, e]) => ({ word, start_seconds: s, end_seconds: e }))
       : [];
   };
+  /** The filter's record of what a placed clip plays, in SOURCE seconds; null for a file the footage does not hold
+   *  or one with no sound to filter, of which nothing is known. */
+  const recordOf = (clip: Clip, fps: number): Span[] | null => {
+    const c = footageClip(footage, clip.media_ref);
+    if (!c || !hasSound(c)) return null;
+    const [from, to] = clipSourceSpanSeconds(clip, fps);
+    return noSpeechRecordOf(footageVoice(c), from, to);
+  };
+  /** What a clip's entry says about voice, as the app's replies say it (noSpeechReply.ts). */
+  const clipVoice = (clip: Clip, fps: number, words: number, scope?: FrameScope): NoSpeechFields =>
+    clipNoSpeech(recordOf(clip, fps), clip, fps, words, scope);
 
   registry.register("get_transcript", async (args) => {
     const a = (args ?? {}) as Args;
@@ -846,7 +878,10 @@ export function useFootage(
         if (tf < from || tf >= to || tf >= Number(clip.timeline_out)) continue;
         rows.push([idx++, text, tf, te]);
       }
-      if (rows.length) clips.push({ clip_id: clip.id, track_id: track, words: rows });
+      // A clip the filter heard no voice in is listed as no speech; one with words carries where it heard none.
+      const voice = clipVoice(clip, fps, rows.length, { fromFrame: from, toFrame: to });
+      if (rows.length || voice.speech)
+        clips.push({ clip_id: clip.id, track_id: track, words: rows, ...voice });
     }
     const preview = clips
       .flatMap((x) => (x.words as [number, string, number, number][]).map((r) => r[1]))
@@ -948,7 +983,18 @@ export function useFootage(
       }
       if (cues.length) cuesByTrack.set(trackId, cues);
     }
-    if (!cuesByTrack.size) return { ok: false, error: "no speech detected to caption" };
+    if (!cuesByTrack.size) {
+      // No words in any clip read: the app's own answer names them and where the filter heard no voice.
+      const read: UncaptionedClip[] = [];
+      for (const trackId of wantTrack ? [wantTrack] : [...byTrack.keys()])
+        for (const clip of byTrack.get(trackId) ?? [])
+          read.push({
+            clip_id: String(clip.id),
+            track_id: trackId,
+            no_speech: noSpeechFrameRows(recordOf(clip, fps), clip, fps) ?? [],
+          });
+      return noSpeechCaptionsAnswer(read) ?? { ok: false, error: "no speech detected to caption" };
+    }
     const [sourceTrack, raw] = [...cuesByTrack.entries()].sort(
       (x, y) => y[1].length - x[1].length,
     )[0];
