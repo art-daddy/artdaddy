@@ -63,7 +63,7 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
   "src/tools/mediaFrames.ts": { calls: 4, why: "its own temporary frames" },
   "src/tools/storyboard.ts": { calls: 1, why: "an overview sheet's own work folder" },
   "src/tools/transcribe.ts": {
-    calls: 9,
+    calls: 10,
     why: "transcription's own outputs, markers and scratch (the voice filter's own output among them)",
   },
   "src/timeline/exportQueue.ts": { calls: 4, why: "an export's own scratch and stage" },

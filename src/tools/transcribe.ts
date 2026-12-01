@@ -1245,10 +1245,10 @@ function joinable<T>(key: string, running: Promise<T>): void {
 }
 
 /** The key a request for a transcript joins a run by ({@link once}): the transcript's own key (or, for a file with no
- *  identity, its scratch name), and whether the voice filter may hear it, as the remote switch stood when it was asked
- *  (speechVoiceFilter.ts). A request made with the switch off never joins a run that hears with the filter, nor one made
- *  with it on a run that does not. A run's meta carries the key it was asked by, so one adopted after a crash of the
- *  page is joined the same way. */
+ *  identity, its scratch name), and whether the voice filter may hear it when it was asked (the remote switch, the
+ *  installer's model, the engine: `filterMayHear`). A request made with the switch off never joins a run that hears
+ *  with the filter, nor one made with it on a run that does not. A run's meta carries the key it was asked by, so one
+ *  adopted after a crash of the page is joined the same way. */
 function joinKeyOf(base: string, filterOn: boolean): string {
   return filterOn ? `${base}\u0000voice-filter` : base;
 }
@@ -1540,7 +1540,7 @@ export async function transcriptRunning(
   window?: TranscribeWindow | null,
 ): Promise<boolean> {
   const { out } = await transcriptKeys(ctx, src, size, language, window);
-  return out !== null && inflight.has(joinKeyOf(out, exportFlag("speech_voice_filter")));
+  return out !== null && inflight.has(joinKeyOf(out, await filterMayHear(ctx)));
 }
 
 /** A transcription, kept for the file and language it was asked for. What it is made with follows speechModel.ts
@@ -1770,9 +1770,10 @@ async function runWhisperOnce(
   // whisper's own output is scratch, written in the app's work folder like the audio it reads, so
   // a run still going when its project closes finishes without writing into the project (4i).
   const scratchBase = await scratchBaseFor(ctx, src, size, lang, win.key);
-  // Whether the voice filter may hear this file, as the switch stands now: the run goes by it, and so does every request
-  // that joins it, so a request made with the switch off never gets the words of a run that heard with the filter.
-  const filterOn = exportFlag("speech_voice_filter");
+  // Whether the voice filter may hear this file, as things stand now (the switch, the model, the engine): the run goes by
+  // it, and so does every request that joins it, so a request made with the switch off never gets the words of a run
+  // that heard with the filter.
+  const filterOn = await filterMayHear(ctx);
   const joinKey = joinKeyOf(out ?? scratchBase, filterOn);
   const run = async (): Promise<ParsedTranscript> => {
     // The one place every whole-file start passes (S2-02): the background's own runs, and the ones a
@@ -2193,6 +2194,12 @@ async function voiceFilterLaunchArgs(ctx: ClientToolContext): Promise<string[]> 
   return model ? voiceFilterArgs(model) : [];
 }
 
+/** Whether the voice filter may hear a file asked for now: the switch is on, the installer's copy of its model is the
+ *  pinned file and this session has met no engine that cannot run it. What a request's join key and its run go by. */
+async function filterMayHear(ctx: ClientToolContext): Promise<boolean> {
+  return (await voiceFilterModelNow(ctx)) !== null;
+}
+
 /** Tests only: a session that has not looked for the filter's model, met no unpatched engine and reported nothing. */
 export function __resetVoiceFilter(): void {
   engineUnpatched = false;
@@ -2326,8 +2333,8 @@ async function engineFor(
   /** The manifest key of the model file the run is made with: the engine's word times are measured for particular files
    *  only (speechWordTimes.ts, WORD_TIMES_MODELS). */
   size: string,
-  /** Whether the voice filter may hear this run, as the remote switch stood when it was asked (see `joinKeyOf`): never
-   *  when it was off, whatever the switch says by the time the engine starts. */
+  /** Whether the voice filter may hear this run, as things stood when it was asked (see `joinKeyOf`): never when the
+   *  switch was off, whatever it says by the time the engine starts. */
   filterOn: boolean,
 ): Promise<{ engine: () => Promise<EngineRun>; release: () => Promise<void> }> {
   const sup = await jobSupervisor();
@@ -3212,8 +3219,8 @@ async function transcribeTogether(
   language: string | undefined,
   outcomes: Array<BatchOutcome | undefined>,
 ): Promise<void> {
-  // Whether the voice filter may hear these files, as the switch stands now: the run and every join go by it.
-  const filterOn = exportFlag("speech_voice_filter");
+  // Whether the voice filter may hear these files, as things stand now: the run and every join go by it.
+  const filterOn = await filterMayHear(ctx);
   const keyed: Keyed[] = await Promise.all(
     wanted.map(async (w) => {
       const keys = await transcriptKeys(ctx, w.src, size, language, null);
