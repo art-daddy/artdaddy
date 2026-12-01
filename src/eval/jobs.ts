@@ -37,6 +37,7 @@ import {
   fileMedia,
   registerStudioStubs,
   runLibraryOf,
+  studioImageCall,
   timelineSeconds,
   type StudioState,
 } from "./studio";
@@ -202,12 +203,15 @@ export function registerJobStubs(
   // ── generation ──────────────────────────────────────────────────────────────────────────────────────────────────
   registry.register("generate_image", async (args) => {
     const a = args ?? {};
-    const count = Math.max(1, Math.min(4, Math.trunc(Number(a.count ?? 1)) || 1));
+    // What the app refuses before it spends anything is refused here too, in its words (studio.ts studioImageCall).
+    const made = studioImageCall(a);
+    if (!made.ok) return made;
+    const count = made.count;
     const refs = Array.from({ length: count }, () => nextRef("image"));
     await start("generate_image", refs, "image", str(a.prompt, "an image"));
     return {
       ok: true,
-      model: str(a.model, "gemini-image"),
+      model: made.model,
       status: "generating",
       count,
       assets: refs.map((media_ref) => ({ media_ref, kind: "image" })),
