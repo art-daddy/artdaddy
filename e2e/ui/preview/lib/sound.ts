@@ -651,8 +651,21 @@ export interface Piece {
 /** Record, from inside the page, what the preview's sound engine sends to the speakers: an AudioWorklet hung off every
  *  gain node the app connects to an AudioContext's output (the engine's master), so it hears exactly what is scheduled,
  *  at the context time it plays, sample for sample. While recording, the editor's playhead is noted on every frame
- *  against the same clock. Must be called before the app's page loads. */
+ *  against the same clock. Must be called before the app's page loads.
+ *
+ *  With ARTDADDY_QA_CONTEXT_RATE set (44100, say), the page's sound runs at that rate, as on a PC or a Mac whose output
+ *  runs at it: the lab PC's runs at 48 kHz, CI's Windows and Linux runners at 44.1 kHz. */
 export async function installSoundTap(page: Page): Promise<void> {
+  const rate = Number(process.env.ARTDADDY_QA_CONTEXT_RATE) || 0;
+  if (rate > 0)
+    await page.addInitScript((r: number) => {
+      const Base = window.AudioContext;
+      window.AudioContext = class extends Base {
+        constructor(options?: AudioContextOptions) {
+          super({ sampleRate: r, ...options });
+        }
+      };
+    }, rate);
   await page.addInitScript(() => {
     const PROCESSOR = `
       class QaTap extends AudioWorkletProcessor {
@@ -994,7 +1007,7 @@ export function clicksIn(
 /** Each stretch, between context times [from, to], where what was played is not the source's samples (lined up by
  *  `lag` and `gain`): when, how many samples, how far off, whether it was silence, the shift of the source that
  *  explains it (samples played early or late, within ±1024), whether the twin tap heard the same, and the first
- *  samples played and expected. */
+ *  samples played and expected. `index` is where the stretch begins in the recording, sample-exact (`at` is rounded). */
 export function glitchesIn(
   rec: Recording,
   source: Float32Array,
@@ -1004,6 +1017,7 @@ export function glitchesIn(
   to: number,
 ): Array<{
   at: number;
+  index: number;
   samples: number;
   by: number;
   silent: boolean;
@@ -1052,6 +1066,7 @@ export function glitchesIn(
     const span = Array.from({ length: Math.min(12, e - s + 3) }, (_, i) => s - 2 + i);
     return {
       at: Math.round((rec.t0 + s / rec.rate) * 1e4) / 1e4,
+      index: s,
       samples: e - s + 1,
       by: r4(by),
       silent,

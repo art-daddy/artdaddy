@@ -648,9 +648,53 @@ test.describe("the preview's sound", () => {
       line.gain > 0.9 && line.gain < 1.1 && line.residual * 100 < line.runnerUp,
       `the line-up is not unique, so this run proves nothing: ${JSON.stringify(line)}`,
     ).toBe(true);
-    const before = largestMismatch(rec, wav.left, line.lag, line.gain, edge - 0.25, edge - 0.001);
-    const atEdge = largestMismatch(rec, wav.left, line.lag, line.gain, edge - 0.001, edge + 0.25);
-    const all = largestMismatch(rec, wav.left, line.lag, line.gain, start, end);
+    // art-daddy/backlog#321: now and then, in Chromium, one render quantum (128 frames) of a playing clip comes out a
+    // few frames off the file, away from any seam, both taps hearing it. One or two such blocks are noted and left out
+    // of the judgement below; any other mismatch, and any within 5 ms of the 10 s mark, is still judged.
+    const glitches = glitchesIn(rec, wav.left, line.lag, line.gain, start, end);
+    const frame0 = Math.round(rec.t0 * rec.rate);
+    const quantum = (i: number): number => Math.floor((frame0 + i) / 128);
+    const knownBlocks = glitches.filter(
+      (g) =>
+        g.samples <= 128 &&
+        quantum(g.index) === quantum(g.index + g.samples - 1) &&
+        !g.silent &&
+        g.twinAgrees &&
+        g.shiftedBy !== null &&
+        Math.abs(g.shiftedBy) <= 16 &&
+        Math.abs(rec.t0 + g.index / rec.rate - edge) > 0.005,
+    );
+    const scored: Recording =
+      knownBlocks.length > 0 && knownBlocks.length <= 2
+        ? { ...rec, samples: rec.samples.slice() }
+        : rec;
+    if (scored !== rec) {
+      for (const g of knownBlocks) {
+        const q = quantum(g.index) * 128 - frame0;
+        scored.samples.fill(NaN, Math.max(0, q), q + 128);
+      }
+      test.info().annotations.push({
+        type: "known bug",
+        description: `art-daddy/backlog#321: one 128-frame block a few frames off the file, away from the 10 s mark: ${JSON.stringify(knownBlocks.map((g) => ({ at: g.at, fromMark: r3(g.at - edge), samples: g.samples, shiftedBy: g.shiftedBy, by: g.by })))}`,
+      });
+    }
+    const before = largestMismatch(
+      scored,
+      wav.left,
+      line.lag,
+      line.gain,
+      edge - 0.25,
+      edge - 0.001,
+    );
+    const atEdge = largestMismatch(
+      scored,
+      wav.left,
+      line.lag,
+      line.gain,
+      edge - 0.001,
+      edge + 0.25,
+    );
+    const all = largestMismatch(scored, wav.left, line.lag, line.gain, start, end);
     // Silence where there should be sound, near the mark: runs of exact zeros.
     const silent: Array<[number, number]> = [];
     const a = Math.round((edge - 0.25 - rec.t0) * rec.rate);
@@ -676,7 +720,7 @@ test.describe("the preview's sound", () => {
       jumpAtMark: after.lag - line.lag,
       silentNearMark: silent,
       holdsNearMark: evidence.holds.filter(([x, y]) => y >= edge - 0.5 && x <= edge + 0.5),
-      glitches: glitchesIn(rec, wav.left, line.lag, line.gain, start, end),
+      glitches,
       twinDiffers: rec.samples.reduce(
         (n, v, i) =>
           n + (!Number.isNaN(v) && !Number.isNaN(rec.twin[i]) && v !== rec.twin[i] ? 1 : 0),
@@ -729,7 +773,7 @@ test.describe("the preview's sound", () => {
     qa,
   }) => {
     knownBug(
-      "Closing a project deletes every clip's preview sound file (the close-time cache sweep keeps proxies, posters and thumbnails, not internals/cache/preview), so every reopen extracts each clip's whole sound again: about 2.2 GB and a minute before the waveform for a 3-hour clip",
+      "art-daddy/backlog#295: Closing a project deletes every clip's preview sound file (the close-time cache sweep keeps proxies, posters and thumbnails, not internals/cache/preview), so every reopen extracts each clip's whole sound again: about 2.2 GB and a minute before the waveform for a 3-hour clip",
       /the sound file was made again/,
     );
     await logFileCalls(qa.page, /\/cache\/preview\/audio_/);
@@ -811,7 +855,7 @@ test.describe("the preview's sound", () => {
     qa,
   }) => {
     knownBug(
-      "In a release build the H.264 check always fails, so every H.264 video waits for a preview copy: the check clip is a data: URL, which answers a byte range with the whole file, and the video reader takes it for the range",
+      "art-daddy/backlog#294: In a release build the H.264 check always fails, so every H.264 video waits for a preview copy: the check clip is a data: URL, which answers a byte range with the whole file, and the video reader takes it for the range",
       /a preview copy was made of H\.264/,
     );
     // A release build inlines the four-colour check clip (1,666 bytes) as a data: URL. Decoded straight from one, and
