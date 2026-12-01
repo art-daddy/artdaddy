@@ -234,7 +234,8 @@ describe("Q7: every colour knob of the registry keeps fix 4b's allow-list satisf
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------
-// F-C. heldFrameOf (and the probe it asks) ignore the clip's crop: a cover zoom of a CROPPED picture is pre-scaled from the cropped picture, whose size ffmpeg was not asked about.
+// F-C. The held picture's budget (heldFrameOf, removed by art-daddy/backlog#315) and the probe it asked ignored the clip's crop: a cover zoom of a CROPPED picture is
+// pre-scaled from the cropped picture, whose size ffmpeg was not asked about. Holding a picture now asks ffmpeg nothing.
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------
 describe("F-C: a cover-zoom picture with a crop", () => {
   const cropped = (left: number) =>
