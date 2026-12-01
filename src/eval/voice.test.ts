@@ -1,0 +1,125 @@
+// The voice record the speech stand-ins make (voice.ts): the rules the app's voice filter keeps, held over any words a
+// case could say. A stand-in that broke one would tell the agent there is no speech where a word is said, or hide a
+// silence it reports.
+import fc from "fast-check";
+import { describe, expect, it } from "vitest";
+
+import { NO_SPEECH_MIN_S, VOICE_FILTER_SETTINGS, type Span } from "../tools/speechVoiceFilter";
+import { heardVoice, noSpeechRecordOf, type SpokenRows } from "./voice";
+
+const PAD = VOICE_FILTER_SETTINGS.padMs / 1000;
+const PAUSE = VOICE_FILTER_SETTINGS.minSilenceMs / 1000;
+const EPS = 1e-9;
+
+/** Spoken rows inside a file of `duration` seconds, in any order, overlapping or not. */
+const rowsIn = (duration: number) =>
+  fc.array(
+    fc
+      .tuple(
+        fc.double({ min: 0, max: duration, noNaN: true }),
+        fc.double({ min: 0.05, max: 6, noNaN: true }),
+      )
+      .map(([s, len]): [string, number, number] => ["word", s, Math.min(duration, s + len)]),
+    { maxLength: 12 },
+  );
+const file = fc
+  .double({ min: 1, max: 120, noNaN: true })
+  .chain((duration) => fc.tuple(fc.constant(duration), rowsIn(duration)));
+
+const covered = (spans: readonly Span[], a: number, b: number): boolean =>
+  spans.some(([x, y]) => x <= a + EPS && b <= y + EPS);
+const overlaps = (spans: readonly Span[], a: number, b: number): boolean =>
+  spans.some(([x, y]) => x < b - EPS && a < y - EPS);
+const sortedApart = (spans: readonly Span[]): boolean =>
+  spans.every(([a, b], i) => b > a && (i === 0 || a > spans[i - 1][1]));
+
+describe("the voice the stand-ins hear", () => {
+  it("covers every spoken row, inside the file", () => {
+    fc.assert(
+      fc.property(file, ([duration, rows]) => {
+        const voice = heardVoice(rows, duration);
+        expect(sortedApart(voice)).toBe(true);
+        for (const [, s, e] of rows) if (e > s) expect(covered(voice, s, e)).toBe(true);
+        for (const [a, b] of voice) {
+          expect(a).toBeGreaterThanOrEqual(0);
+          expect(b).toBeLessThanOrEqual(duration + EPS);
+        }
+      }),
+    );
+  });
+
+  it("reaches the filter's padding either side of a row, unless the file ends first", () => {
+    fc.assert(
+      fc.property(file, ([duration, rows]) => {
+        const voice = heardVoice(rows, duration);
+        for (const [, s, e] of rows)
+          if (e > s)
+            expect(covered(voice, Math.max(0, s - PAD), Math.min(duration, e + PAD))).toBe(true);
+      }),
+    );
+  });
+
+  it("joins two rows a shorter pause than the filter's apart, and leaves a longer one open", () => {
+    fc.assert(
+      fc.property(
+        fc.double({ min: 0, max: 10, noNaN: true }),
+        fc.double({ min: 0, max: 3, noNaN: true }),
+        (start, pause) => {
+          const rows: SpokenRows = [
+            ["one", start, start + 1],
+            ["two", start + 1 + pause, start + 2 + pause],
+          ];
+          const voice = heardVoice(rows, null);
+          if (pause < PAUSE) expect(voice).toHaveLength(1);
+          if (pause > PAUSE + 2 * PAD + EPS) expect(voice).toHaveLength(2);
+        },
+      ),
+    );
+  });
+
+  it("is nowhere in a file with no words", () => {
+    expect(heardVoice([], 30)).toEqual([]);
+  });
+});
+
+describe("the no-speech record the stand-ins answer from", () => {
+  it("never holds a word, is a second or longer, and stays inside the stretch asked about", () => {
+    fc.assert(
+      fc.property(
+        file,
+        fc.double({ min: 0, max: 1, noNaN: true }),
+        fc.double({ min: 0, max: 1, noNaN: true }),
+        ([duration, rows], p, q) => {
+          const [from, to] = [Math.min(p, q) * duration, Math.max(p, q) * duration];
+          const record = noSpeechRecordOf(heardVoice(rows, duration), from, to);
+          expect(sortedApart(record)).toBe(true);
+          for (const [a, b] of record) {
+            expect(b - a).toBeGreaterThanOrEqual(NO_SPEECH_MIN_S - EPS);
+            expect(a).toBeGreaterThanOrEqual(from - EPS);
+            expect(b).toBeLessThanOrEqual(to + EPS);
+          }
+          for (const [, s, e] of rows) if (e > s) expect(overlaps(record, s, e)).toBe(false);
+        },
+      ),
+    );
+  });
+
+  it("reports every stretch between the voice that lasts a second or more", () => {
+    fc.assert(
+      fc.property(file, ([duration, rows]) => {
+        const voice = heardVoice(rows, duration);
+        const record = noSpeechRecordOf(voice, 0, duration);
+        const edges = [0, ...voice.flat(), duration];
+        for (let i = 0; i + 1 < edges.length; i += 2) {
+          const [a, b] = [edges[i], edges[i + 1]];
+          if (b - a >= NO_SPEECH_MIN_S) expect(covered(record, a, b)).toBe(true);
+        }
+      }),
+    );
+  });
+
+  it("is the whole stretch when nothing is said there, and nothing when that is under a second", () => {
+    expect(noSpeechRecordOf([], 2, 9)).toEqual([[2, 9]]);
+    expect(noSpeechRecordOf([], 2, 2 + NO_SPEECH_MIN_S / 2)).toEqual([]);
+  });
+});

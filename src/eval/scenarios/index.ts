@@ -13,6 +13,7 @@ import { GAP_LANGUAGES } from "./gap_languages";
 import { JOURNEYS } from "./journeys";
 import { REGRESSIONS } from "./regressions";
 import { STUDIO_SCENARIOS } from "./studio";
+import { VOICE_SCENARIOS } from "./voice";
 
 /** The main lane's corpus: canonical capability coverage (one verb, one assertion),
  *  known-bug regressions, end-to-end journeys (a whole job, graded on sequencing +
@@ -39,6 +40,7 @@ const scenarios: Scenario[] = [
   ...GAP_MEDIA_SCENARIOS,
   ...GAP_ASYNC_SCENARIOS,
   ...GAP_LANGUAGES,
+  ...VOICE_SCENARIOS,
 ];
 
 const withdrawn = new Set(WITHDRAWN_TOOLS);
