@@ -8,7 +8,8 @@
       "resources/node_modules/**/*",
       "resources/fonts/*",
       "resources/brand/*",
-      "resources/whisper/*"
+      "resources/whisper/*",
+      "resources/speech/*"
     ]
   }
 }
