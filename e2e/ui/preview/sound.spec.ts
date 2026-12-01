@@ -190,10 +190,14 @@ function mainStep(rec: Recording, tone: { base: number; step: number }): number 
   return steps.reduce((a, b) => (b.to - b.from > a.to - a.from ? b : a)).k;
 }
 
-/** The long tests make a 345 MB sound file and play in real time for minutes: they run where the desktop app runs
- *  Chromium (WebView2, on Windows), not on every engine of every system CI has. */
+/** The engine the desktop app is built on, on this system: WebView2 (Chromium) on Windows, WKWebView and WebKitGTK
+ *  (WebKit) on macOS and Linux. */
+const appEngine = (): string => (process.platform === "win32" ? "chromium" : "webkit");
+
+/** The long tests make a 345 MB sound file and play in real time for minutes: each system runs them once, on the engine
+ *  its desktop app is built on. */
 function longHere(browserName: string): boolean {
-  return process.platform === "win32" && browserName === "chromium";
+  return browserName === appEngine();
 }
 
 /** Play the clip on v1 (placed at 0, its sound file starting with it) from the playhead, `from`, past 11 s, recording
@@ -881,7 +885,10 @@ test.describe("the preview's sound", () => {
 
 test.describe("the preview's sound, long and slow", () => {
   test.beforeEach(({ browserName }) => {
-    test.skip(!longHere(browserName), "a long test: it runs on Windows' engine, Chromium");
+    test.skip(
+      !longHere(browserName),
+      `a long test: on this system it runs once, in the ${appEngine()} project (the engine the desktop app is built on here)`,
+    );
   });
 
   test("a 30-minute clip: its waveform comes in time, Play sounds the minute under the playhead after a click, a drag and a jump while playing; closed and opened, it comes back from the same sound file (art-daddy/backlog#268)", async ({
