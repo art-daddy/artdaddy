@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import {
   backendNow,
+  decodedSeconds,
   DEFAULT_PACE,
   estimateTranscribeSeconds,
   MIN_SPAN_S,
@@ -34,6 +35,34 @@ const sample = fc.tuple(
   fc.integer({ min: 1, max: 7200 }),
   backend,
 );
+
+describe("the audio a run is measured by: what the engine decoded", () => {
+  it("is all the audio of a run without the voice filter, and only the voice it kept with it", () => {
+    expect(decodedSeconds(64.6, null)).toBe(64.6);
+    expect(decodedSeconds(null, null)).toBeNull();
+    // The engine's own count first; the spans it reported when the count is not in its output.
+    expect(decodedSeconds(64.6, { reducedS: 20, spansS: 25.27 })).toBe(20);
+    expect(decodedSeconds(64.6, { reducedS: null, spansS: 25.27 })).toBe(25.27);
+  });
+
+  it("keeps a file the filter heard no voice in out of the pace, however long and however fast it was", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 10, max: 7200 }),
+        fc.integer({ min: 1, max: 600 }),
+        backend,
+        (audio, wall, where) => {
+          const store = memory();
+          recordSpeechRun(decodedSeconds(audio, { reducedS: null, spansS: 0 }), wall, where, store);
+          expect(readPace(store)).toEqual([]);
+          // The same run without the filter would have taught this PC a speed of `audio` seconds in `wall`.
+          recordSpeechRun(decodedSeconds(audio, null), wall, where, store);
+          expect(readPace(store)).toEqual([[audio, wall, where]]);
+        },
+      ),
+    );
+  });
+});
 
 describe("what a machine remembers of its own transcriptions", () => {
   it("keeps the runs it is told of, oldest first, the last eight of EACH backend", () => {

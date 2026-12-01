@@ -57,7 +57,7 @@ import {
   SpeechDeferredError,
   wasRunCancelledByPerson,
 } from "./speechAdmission";
-import { backendNow, backendOfRun, readPace, recordSpeechRun } from "./speechPace";
+import { backendNow, backendOfRun, decodedSeconds, readPace, recordSpeechRun } from "./speechPace";
 import { padded, playedSpan, spanWindows } from "./speechSpans";
 import { CAP_S } from "./speechPlan";
 import { showAdoptedRun, watchSpeechRun, type RunInfo, type StopReason } from "./speechRun";
@@ -80,12 +80,27 @@ import {
   wordTimesPossible,
 } from "./speechWordTimes";
 import { exportFlag, speechModelSources } from "../api/exportFlags";
-import type { VoiceHeard } from "./speechVoiceFilter";
+import {
+  isPinnedVoiceModel,
+  readSpeechRecord,
+  spanTotal,
+  VOICE_FILTER_RESOURCE,
+  voiceFilterArgs,
+  voiceFilterCacheKey,
+  voiceHeardOf,
+  type SpeechRecord,
+  type VoiceHeard,
+} from "./speechVoiceFilter";
 import { joinPath } from "./store";
 import { prioritizeTranscript, transcriptQueueStatus, type QueueStatus } from "./transcriptQueue";
 import { runIsGoing } from "./speechJobMatch";
 import { whisperCode } from "./whisperLanguages";
-import { whisperLanguageCalls, whisperRunFacts, type LanguageCall } from "./whisperFacts";
+import {
+  whisperLanguageCalls,
+  whisperRunFacts,
+  whisperVoicedSeconds,
+  type LanguageCall,
+} from "./whisperFacts";
 import { adoptTurn, lookWhisper } from "./workGate";
 import { reportAppError, reportTranscription } from "../api/appEvents";
 import { beginSessionActivity } from "../observability/crashWatch";
@@ -217,7 +232,10 @@ interface WhisperSeg {
   tokens?: WhisperToken[];
 }
 interface WhisperCppJson {
-  result?: { language?: string };
+  result?: { language?: string | null };
+  /** What the voice filter heard, written by our patch of the engine only for a launch with the filter
+   *  (speechVoiceFilter.ts, `readSpeechRecord`): its spans in ms on the clock of the audio it was handed. */
+  speech?: { filter?: string; found?: boolean; spans?: unknown[] };
   transcription?: WhisperSeg[];
 }
 
@@ -352,13 +370,29 @@ export function parseWhisperCppJson(
  *  With `wordTimes` the words are on the engine's own times for their sounds (speechWordTimes.ts), when the
  *  JSON holds any: a token with a usable `t_dtw` is moved onto it, and the words are then put in order. Without it,
  *  or for a JSON with no usable time (a run made without `-dtw`), this is exactly what 0.27.0 made of the JSON,
- *  for any JSON: that is what makes turning the behaviour off a way back for transcripts already kept. */
+ *  for any JSON: that is what makes turning the behaviour off a way back for transcripts already kept.
+ *
+ *  A JSON the voice filter heard (it carries the patched engine's `speech` record, speechVoiceFilter.ts) is read its own
+ *  way, whatever `wordTimes` says (a launch with the filter never carries `-dtw`): its word times are the ones the patch
+ *  mapped back onto the file's clock, each sentence's bounds are taken from its own words (the engine's are interpolated
+ *  across the stretches the filter cut), it carries what the filter heard (`voice`), and a file in which the filter heard
+ *  no voice has no language. */
 function parseWhisperCpp(
   data: WhisperCppJson,
   wordTimes: boolean = wordTimesOn(),
 ): ParsedTranscript {
+  const heard = readSpeechRecord(data);
+  if (heard) return parseHeard(data, heard);
   const onSound = wordTimes ? onSoundClock(data) : null;
   return onSound ? settleTranscript(parseStoredTimes(onSound)) : parseStoredTimes(data);
+}
+
+/** The transcript of a JSON the voice filter heard (see {@link parseWhisperCpp}). */
+function parseHeard(data: WhisperCppJson, heard: SpeechRecord): ParsedTranscript {
+  const parsed = settleTranscript(parseStoredTimes(data), "own");
+  parsed.voice = voiceHeardOf(heard);
+  if (!heard.found) parsed.language = null;
+  return parsed;
 }
 
 /** `data` with every token that has a usable sound time moved onto it, or null when none has. A copy: the JSON is
@@ -382,8 +416,17 @@ function onSoundClock(data: WhisperCppJson): WhisperCppJson | null {
 }
 
 /** The words of a transcript parsed from times that moved with the sound, put in order and given their segments'
- *  bounds (the rules are in speechWordTimes.ts). Changes `parsed`, which the caller has just made. */
-function settleTranscript(parsed: ParsedTranscript): ParsedTranscript {
+ *  bounds (the rules are in speechWordTimes.ts). Changes `parsed`, which the caller has just made.
+ *
+ *  `bounds` says how a segment follows its words: "follow" (the engine's own word times, `-dtw`) only ever moves a
+ *  segment's start later and its end later, onto its words (`segmentFollowsWords`); "own" (a transcript the voice filter
+ *  heard) makes them exactly its first word's start and its last word's end, because the engine's own segment times are
+ *  interpolated across the stretches the filter cut and can run tens of seconds past the voice. A segment with no word
+ *  keeps the times it was stored with either way. */
+function settleTranscript(
+  parsed: ParsedTranscript,
+  bounds: "follow" | "own" = "follow",
+): ParsedTranscript {
   const spans = settleWords(
     parsed.words.map((w) => ({ start: w.start_seconds, end: w.end_seconds })),
   );
@@ -393,12 +436,14 @@ function settleTranscript(parsed: ParsedTranscript): ParsedTranscript {
     w.start_timestamp = fmtTimestampPrecise(w.start_seconds);
     w.end_timestamp = fmtTimestampPrecise(w.end_seconds);
   });
-  let duration = parsed.duration_seconds;
+  let duration = bounds === "own" ? 0 : parsed.duration_seconds;
   for (const seg of parsed.segments) {
-    const at = segmentFollowsWords(
-      { start: seg.start_seconds, end: seg.end_seconds },
-      seg.words.map((w) => ({ start: w.start_seconds, end: w.end_seconds })),
-    );
+    const stored = { start: seg.start_seconds, end: seg.end_seconds };
+    const words = seg.words.map((w) => ({ start: w.start_seconds, end: w.end_seconds }));
+    const at =
+      bounds === "own" && words.length
+        ? { start: words[0].start, end: words.reduce((end, w) => Math.max(end, w.end), 0) }
+        : segmentFollowsWords(stored, words);
     seg.start_seconds = at.start;
     seg.end_seconds = at.end;
     seg.start_timestamp = fmtTimestamp(at.start);
@@ -1270,7 +1315,9 @@ function scratchToken(): string {
  *  SOURCE timeline, where `-ot` on the whole file would have put it. The engine's own word times
  *  (`t_dtw`, units of 10 ms, -1 where none was made) are on the window's clock too and move with them:
  *  left behind, every one of a window that starts 30 s in or later would be a whisper window away from its
- *  token, and an earlier one would be wrong by the window's start. */
+ *  token, and an earlier one would be wrong by the window's start. So are the spans the voice filter heard voice in
+ *  (speechVoiceFilter.ts), in ms: left behind, a window's stretches with no voice would be reported where its words
+ *  are not. */
 function shiftWhisperJson(data: WhisperCppJson, shiftMs: number): void {
   const move = (o?: { from?: number; to?: number }): void => {
     if (!o) return;
@@ -1284,6 +1331,12 @@ function shiftWhisperJson(data: WhisperCppJson, shiftMs: number): void {
       if (typeof tok.t_dtw === "number" && tok.t_dtw >= 0) tok.t_dtw += shiftMs / 10;
     }
   }
+  const spans = data.speech?.spans;
+  if (Array.isArray(spans))
+    for (const span of spans)
+      if (Array.isArray(span))
+        for (let i = 0; i < span.length; i++)
+          if (typeof span[i] === "number") span[i] = (span[i] as number) + shiftMs;
 }
 
 /** The speech engine cannot run on this machine AT ALL (speechEngineStart.ts, engineCouldNotStart). Distinct from
@@ -1380,6 +1433,29 @@ async function cachedWhisper(
   return data && typeof data === "object" ? data : null;
 }
 
+/** The keys a request reads, in the order it reads them: this window's own transcript before the whole file's (which
+ *  answers every window). While the voice filter's switch is on, the ones made with the filter come first
+ *  (speechVoiceFilter.ts, `voiceFilterCacheKey`), then the ones made without it, which are kept and still served (the
+ *  owner's answer 5 of 1 Dec 2026). With the switch off only the ones made without it are read: that is what makes
+ *  the switch a way back for transcripts already made. */
+function readKeys(k: { out: string | null; full: string | null }): string[] {
+  const plain = [k.out, k.full].filter((key): key is string => key !== null);
+  const filtered = exportFlag("speech_voice_filter") ? plain.map(voiceFilterCacheKey) : [];
+  return [...new Set([...filtered, ...plain])];
+}
+
+/** The first transcript kept under one of `keys`, as whisper wrote it, or null. */
+async function firstCached(
+  ctx: ClientToolContext,
+  keys: readonly string[],
+): Promise<WhisperCppJson | null> {
+  for (const key of keys) {
+    const data = await cachedWhisper(ctx, key);
+    if (data) return data;
+  }
+  return null;
+}
+
 /** The transcript {@link runWhisper} would return for this request, WITHOUT running anything:
  *  this window's own, or the whole file's (which answers every window), or null. */
 export async function peekTranscript(
@@ -1389,12 +1465,11 @@ export async function peekTranscript(
   language?: string,
   window?: TranscribeWindow | null,
 ): Promise<ParsedTranscript | null> {
-  const k = await transcriptKeys(ctx, src, size, language, window);
-  for (const key of new Set([k.out, k.full])) {
-    const data = await cachedWhisper(ctx, key);
-    if (data) return parseWhisperCpp(data);
-  }
-  return null;
+  const data = await firstCached(
+    ctx,
+    readKeys(await transcriptKeys(ctx, src, size, language, window)),
+  );
+  return data ? parseWhisperCpp(data) : null;
 }
 
 /** Is a run for exactly this request going right now, started by anything (a look, captions, the
@@ -1436,6 +1511,9 @@ export async function runWhisper(
   let refused = redoWith !== undefined;
   /** The engine failed on the smaller file and this request went on with the full-size one. */
   let wentOn = false;
+  /** A run made with the voice filter was refused for coming from an engine without our patch, and this request was run
+   *  again without it (speechVoiceFilter.ts). Once: the launches after it no longer carry the filter. */
+  let filterRefused = false;
   for (let attempt = 0; ; attempt++) {
     try {
       const done = await runWhisperOnce(
@@ -1453,6 +1531,12 @@ export async function runWhisper(
       if (wentOn) smallerFileFailed = true;
       return done;
     } catch (e) {
+      if (e instanceof VoiceFilterRefused && !filterRefused) {
+        // The same request again, as it was asked, without the filter. It costs none of the runs its language may need.
+        filterRefused = true;
+        attempt--;
+        continue;
+      }
       if (e instanceof EngineFailedOnSmallerFile) {
         // The engine failed on the smaller file, which may be the cause: once more with the full-size file, which
         // every language accepts. If that fails too, or the runs are spent, the failure is the engine's own.
@@ -1510,6 +1594,8 @@ export function __resetSmallerFileFailure(): void {
  *  does not know and not a transcript the commit point refused. */
 function engineFailedOnSmallerFile(e: unknown, plan: ModelPlan, run: EngineRun): boolean {
   if (plan.key === DEFAULT_MODEL_KEY || engineCouldNotStart(run)) return false;
+  // A run the commit point refused for the voice filter is the engine's build, not the model file's.
+  if (e instanceof VoiceFilterRefused) return false;
   if (e instanceof TranscriptionFailure) return e.reason === "engine_failed";
   // The engine exited cleanly and left an output that is not a transcript (cut short).
   return e instanceof SyntaxError;
@@ -1619,7 +1705,7 @@ async function runWhisperOnce(
   // over one we have — the indexer builds these in the background for exactly this reason.
   // A window's OWN transcript answers first: whisper hears that stretch with less around it, and
   // on the 12-minute QA file it had words and times the whole file's lacked (4h2).
-  const done = (await cachedWhisper(ctx, out)) ?? (await cachedWhisper(ctx, full));
+  const done = await firstCached(ctx, readKeys({ out, full }));
   if (done) return parseWhisperCpp(done);
   // Not before this page has taken over what a crashed page left running: a transcription of this
   // file still at work there is joined below, never run a second time (4i).
@@ -1908,6 +1994,101 @@ function noteWordTimes(meta: JobMeta, on: boolean): void {
   }
 }
 
+/** Say on each transcription's meta whether this launch carries the voice filter (speechVoiceFilter.ts), before the job is
+ *  made from it: the commit point reads it, for the page that ran it and for one that takes it over after a crash. Written
+ *  at every launch of the run, so it describes the launch whose output is read, and only when true, so a launch without
+ *  the filter leaves the meta as it was. */
+function noteVoiceFilter(meta: JobMeta, on: boolean): void {
+  for (const m of meta.kind === "transcripts" ? meta.items : [meta]) {
+    if (on) m.voiceFilter = true;
+    else delete m.voiceFilter;
+  }
+}
+
+/** A run made with the voice filter by an engine without our patch (speechVoiceFilter.ts): its JSON has no record of what
+ *  the filter heard, and its word times are on the clock of the audio the filter shortened. The commit point refuses it
+ *  and nothing of it is kept; the request is run again without the filter, which no launch of this session carries any
+ *  more. An engine failure by its reason, should it ever reach a caller. */
+class VoiceFilterRefused extends TranscriptionFailure {
+  constructor() {
+    super(
+      "engine_failed",
+      "the speech engine ran its voice filter without the patch that keeps word times on the file's clock",
+    );
+    this.name = "VoiceFilterRefused";
+  }
+}
+
+/** This session met an engine without our patch: no launch carries the filter any more. An update brings a new engine
+ *  and a new session. */
+let engineUnpatched = false;
+
+/** Where the installer's copy of the voice filter's model is, once this session has looked: its path when it is the
+ *  pinned file, null when it is missing or another file. Looked at once a session (the installer's files do not change
+ *  while the app runs). */
+let voiceModel: Promise<string | null> | null = null;
+
+/** What about the voice filter was already reported this session: each kind once. */
+const reportedVoiceFilter = new Set<string>();
+
+/** Tell the app's error reports, once a session for each kind, why a launch goes without the voice filter. Only the kind
+ *  leaves the machine: never a path. */
+function reportVoiceFilter(kind: "model_missing" | "model_wrong" | "engine_unpatched"): void {
+  if (reportedVoiceFilter.has(kind)) return;
+  reportedVoiceFilter.add(kind);
+  const why = {
+    model_missing: "its model file is not in the app, so transcription runs without it",
+    model_wrong: "its model file is not the pinned one, so transcription runs without it",
+    engine_unpatched:
+      "the speech engine wrote no record of it (an engine without the patch), so the run was refused and transcription runs without it",
+  }[kind];
+  reportAppError(`speech_voice_filter_${kind}: ${why}`);
+}
+
+/** A path of the install as Tauri can name it on Windows (`\\?\C:\…`), without its verbatim prefix. */
+function withoutVerbatim(path: string): string {
+  return path.startsWith("\\\\?\\") ? path.slice(4) : path;
+}
+
+async function lookForVoiceModel(ctx: ClientToolContext): Promise<string | null> {
+  let path: string;
+  try {
+    const { resolveResource } = await import("@tauri-apps/api/path");
+    path = withoutVerbatim(await resolveResource(VOICE_FILTER_RESOURCE));
+  } catch {
+    reportVoiceFilter("model_missing");
+    return null;
+  }
+  const probe = await ctx.store.probeMedia(path, 0).catch(() => null);
+  if (!probe) {
+    reportVoiceFilter("model_missing");
+    return null;
+  }
+  if (!isPinnedVoiceModel(probe)) {
+    reportVoiceFilter("model_wrong");
+    return null;
+  }
+  return path;
+}
+
+/** The arguments that turn the voice filter on for a launch now (speechVoiceFilter.ts, `voiceFilterArgs`), or none: while
+ *  the remote switch `speech_voice_filter` is on, the installer's copy of the model is the pinned one and this session has
+ *  not met an engine without our patch. Never throws: anything that keeps the filter off is a launch as before it
+ *  existed. */
+async function voiceFilterLaunchArgs(ctx: ClientToolContext): Promise<string[]> {
+  if (!exportFlag("speech_voice_filter") || engineUnpatched) return [];
+  voiceModel ??= lookForVoiceModel(ctx).catch(() => null);
+  const model = await voiceModel;
+  return model ? voiceFilterArgs(model) : [];
+}
+
+/** Tests only: a session that has not looked for the filter's model, met no unpatched engine and reported nothing. */
+export function __resetVoiceFilter(): void {
+  engineUnpatched = false;
+  voiceModel = null;
+  reportedVoiceFilter.clear();
+}
+
 /** Say on each transcription's meta how this launch was made, for the speech sample (speechFacts.ts), before the job is made
  *  from it, so that a page that takes the run over after a crash reports it as the page that ran it would have. Written at
  *  every launch of the run, so it describes the one whose words are kept; a fact that does not apply is left out, and the
@@ -2056,18 +2237,24 @@ async function engineFor(
     const refused = engineRefusedNow();
     if (refused) throw new SpeechEngineUnavailableError(refused);
     const onProcessor = enginePath(args, cpuOnly);
+    // The voice filter (speechVoiceFilter.ts), decided here so that every launch of every run carries it while it may run:
+    // the first, the one after a crash of the graphics chip (`-ng`) and the one made again without the alignment.
+    const filter = await voiceFilterLaunchArgs(ctx);
     const id = `whisper-${scratchToken()}`;
     jobs.push(id);
     // Decided here, at the spawn, from the path this launch takes and the audio it will be handed (speechWordTimes.ts).
-    // While the rule cannot apply nothing is awaited, so such a launch is started exactly as it was.
+    // While the rule cannot apply nothing is awaited, so such a launch is started exactly as it was. Never with the voice
+    // filter: the alignment's own times stay on the clock of the audio the filter shortened (the launch guard refuses the
+    // two together), and the filter runs on every launch while the alignment is in no build.
     const alignment = { size, cpuOnly: onProcessor };
     const aligned: { args: string[]; voice: VoiceStart | null } =
-      alignmentFailed || !wordTimesPossible(alignment)
+      filter.length > 0 || alignmentFailed || !wordTimesPossible(alignment)
         ? { args: [], voice: null }
         : await alignmentFor(ctx, meta.kind === "transcript" ? heardBy(args) : [], alignment);
     const wordTimes = aligned.args;
     if (aligned.voice) lead = leadOf(aligned.voice);
     noteWordTimes(meta, wordTimes.length > 0);
+    noteVoiceFilter(meta, filter.length > 0);
     noteLaunch(meta, {
       ng: onProcessor,
       held: chipHeld,
@@ -2075,7 +2262,9 @@ async function engineFor(
       dtw: alignmentFailed ? "r" : wordTimes.length > 0 ? "1" : undefined,
       lead,
     });
-    const run = onProcessor ? [...args, "-ng", ...wordTimes] : [...args, ...wordTimes];
+    const run = onProcessor
+      ? [...args, "-ng", ...wordTimes, ...filter]
+      : [...args, ...wordTimes, ...filter];
     checkLaunch(run);
     const own = new AbortController();
     const both = eitherSignal(ctx.signal, own.signal);
@@ -2228,6 +2417,10 @@ interface TranscriptJobMeta {
    *  off, the model file, the first-word arguments, where the voice started) and whether it is the net run. LOCAL, like the
    *  fields above, and written only by a build that tells these facts. */
   notes?: SpeechRunNotes;
+  /** True when the engine was launched with the voice filter (speechVoiceFilter.ts): the commit point then needs the
+   *  patched engine's record of what the filter heard, and the transcript is kept under the filter's own key. LOCAL like
+   *  the fields above, written only when true. */
+  voiceFilter?: boolean;
 }
 
 /** A run of whisper made into its transcript and kept: the one finish, for the page that ran it
@@ -2288,19 +2481,37 @@ async function finishWhisper(
     // The commit point, before anything reaches the cache and once the language is known: a run made
     // with a file or a setting its language does not allow (speechModel.ts, speechDecoding.ts) is refused
     // here, whoever finishes it, the page that ran it or a page that adopted it. It is never kept.
-    const detected = detectedLanguage(data, meta.requested);
+    //
+    // The voice filter first (speechVoiceFilter.ts). A launch with it whose JSON holds no record of what it heard came
+    // from an engine without our patch: its word times are on the clock of the audio the filter shortened, so it is
+    // refused here and never kept, the caller runs the request again, and no launch of this session carries the filter
+    // any more. A launch without the filter has nothing of it read or kept.
+    const heard = meta.voiceFilter === true ? readSpeechRecord(data) : null;
+    if (meta.voiceFilter === true && heard === null) {
+      engineUnpatched = true;
+      reportVoiceFilter("engine_unpatched");
+      throw new VoiceFilterRefused();
+    }
+    if (meta.voiceFilter !== true) delete data.speech;
+    // The filter heard no voice in the file: it has no language, so nothing is remembered and no width is asked of the
+    // run (one that decoded nothing cannot be too narrow, and an unknown language is acceptable only at the widest beam).
+    // It is kept as no speech, and the launch it took is the only one.
+    const noVoice = heard !== null && !heard.found;
+    const detected = noVoice ? "" : detectedLanguage(data, meta.requested);
     // What this machine hears next is predicted from what it was last told it heard, so the
     // language is remembered even when this transcript is refused: it is still what was heard. Not a language the
     // engine said it was unsure of (speechDecoding.ts, sureOfLanguage): music read as speech would make the next file
     // start in a language nobody spoke. That is all its certainty decides: what is kept, and the refusal below, are as
     // for any run.
     if (
+      !noVoice &&
       meta.requested === "auto" &&
       detected &&
       sureOfLanguage(languageCallOf(run.stderr, meta, detected, batch))
     )
       rememberSpeechLanguage(detected);
     if (
+      !noVoice &&
       meta.beam !== undefined &&
       !acceptableRun({ variant: meta.variant ?? MODEL_VARIANT, beam: meta.beam }, detected)
     )
@@ -2308,8 +2519,12 @@ async function finishWhisper(
     shiftWhisperJson(data, meta.shiftMs);
     // Read the way the run was made, and as 0.27.0 read it when the behaviour has been switched off since.
     const parsed = parseWhisperCpp(data, meta.wordTimes === true && wordTimesOn());
-    // Kept outside the project, so it is kept even when the project closed while whisper ran.
-    if (meta.key) await (await io.appCache())?.put(TRANSCRIPTS, meta.key, data);
+    // Kept outside the project, so it is kept even when the project closed while whisper ran. A transcript the filter
+    // heard is kept under its own key, which is read only while the switch is on.
+    if (meta.key)
+      await (
+        await io.appCache()
+      )?.put(TRANSCRIPTS, heard ? voiceFilterCacheKey(meta.key) : meta.key, data);
     if (!batch) {
       const facts = whisperRunFacts(run.stderr);
       reportTranscription(facts, undefined, {
@@ -2317,8 +2532,14 @@ async function finishWhisper(
         rerun: meta.rerun,
         ...notesOf(meta),
       });
+      // The pace counts the audio the engine decoded: with the filter, only the voice it kept (speechPace.ts).
       recordSpeechRun(
-        facts.audioSeconds,
+        decodedSeconds(
+          facts.audioSeconds,
+          heard
+            ? { reducedS: whisperVoicedSeconds(run.stderr), spansS: spanTotal(heard.spans) / 1000 }
+            : null,
+        ),
         facts.wallSeconds,
         backendOfRun(facts.backend),
         undefined,
@@ -2687,10 +2908,14 @@ async function transcribeTogether(
     } catch (error) {
       try {
         // The run this one joined ended for a reason that is the loop of runWhisper's to settle, not a result: it
-        // goes on by itself, and asking again joins what it goes on with (or finds its words).
-        const again = await planAfter(ctx, error);
-        if (again === undefined) throw error;
-        await runWhisper(ctx, k.src, size, language, null, false, again);
+        // goes on by itself, and asking again joins what it goes on with (or finds its words). A run the commit point
+        // refused for the voice filter goes on as it was asked, without the filter.
+        if (error instanceof VoiceFilterRefused) await runWhisper(ctx, k.src, size, language);
+        else {
+          const again = await planAfter(ctx, error);
+          if (again === undefined) throw error;
+          await runWhisper(ctx, k.src, size, language, null, false, again);
+        }
         outcomes[k.at] = { ok: true, existed: false };
       } catch (e) {
         outcomes[k.at] = { ok: false, error: e };

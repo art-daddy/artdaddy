@@ -130,7 +130,8 @@ export function readPace(storage: Store | null = browserStorage()): PaceSample[]
 
 /** Remember a finished run and the backend it ran on. A run with no timing, no backend (the engine
  *  did not say what it ran on, so it belongs to neither model), or too little audio to say anything,
- *  is not kept. Never throws: where nothing can be stored, the defaults stand. */
+ *  is not kept. Never throws: where nothing can be stored, the defaults stand. `audioSeconds` is the audio the engine
+ *  DECODED ({@link decodedSeconds}). */
 export function recordSpeechRun(
   audioSeconds: number | null,
   wallSeconds: number | null,
@@ -157,6 +158,21 @@ export function recordSpeechRun(
 export function backendOfRun(reported: string | null): SpeechBackend | null {
   if (!reported) return null;
   return reported === "cpu" ? "cpu" : "gpu";
+}
+
+/** The seconds of audio a finished run is measured by: the audio the engine DECODED (the design of art-daddy/backlog#318,
+ *  step 6). A run without the voice filter (`filter` null) decoded all the audio it was handed, `audioSeconds`. A run with
+ *  it decoded only the voice the filter kept: the engine's own count (`reducedS`, whisperFacts.ts `whisperVoicedSeconds`)
+ *  when it printed one, else the length of the spans it reported (`spansS`). So a file with no voice, which finishes in
+ *  seconds, counts the nothing it decoded and is not kept (under {@link MIN_AUDIO_S}): skipped music never makes this PC
+ *  look faster than it is, and the cap never lets a weak PC start a file that takes hours. Planning still costs every
+ *  second of a file as speech, so estimates stay cautious. */
+export function decodedSeconds(
+  audioSeconds: number | null,
+  filter: { reducedS: number | null; spansS: number } | null,
+): number | null {
+  if (filter === null) return audioSeconds;
+  return filter.reducedS ?? filter.spansS;
 }
 
 const median = (xs: readonly number[]): number => {

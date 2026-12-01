@@ -18,8 +18,9 @@ vi.mock("../api/appEvents", async (orig) => ({
   reportAppError,
   reportTranscription,
 }));
-vi.mock("@tauri-apps/api/path", () => ({ resolveResource: async () => "C:/res/fonts" }));
+vi.mock("@tauri-apps/api/path", () => ({ resolveResource: async (r: string) => `C:/res/${r}` }));
 
+import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import type { ClientToolContext } from "./context";
 import { MODEL_MANIFEST } from "./modelManifest";
 import {
@@ -39,6 +40,15 @@ const WORK = "C:/Users/u/AppData/Local/com.artdaddy.app/work/launch-1-1";
 const MODEL = whisperModelPath(DIR, "small");
 const TINY = whisperModelPath(DIR, "tiny");
 const CODES = Object.keys(WHISPER_LANGUAGES);
+/** The voice filter's model as the installer puts it (speechVoiceFilter.ts), and what it is: written out, so this file
+ *  reads the same on a commit that has no filter. */
+const FILTER = "C:/res/resources/speech/ggml-silero-v6.2.0.bin";
+const FILTER_PROBE = {
+  id12: "2aa269b785ee",
+  sha256: "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
+  size: 885_098,
+  head: new Uint8Array(),
+};
 
 const spoken = (language: string, text: string): string =>
   JSON.stringify({
@@ -52,8 +62,9 @@ const spoken = (language: string, text: string): string =>
     ],
   });
 
-/** What one launch of the engine is told to say: its transcript and, when given, what it prints on stderr. */
-type Say = { language: string; text: string; stderr?: string };
+/** What one launch of the engine is told to say: its transcript and, when given, what it prints on stderr. `json` replaces
+ *  the transcript with exactly what the engine writes (the patched engine's output for a launch with the voice filter). */
+type Say = { language: string; text: string; stderr?: string; json?: unknown };
 
 /** The beam an engine launch was asked for: the default when its arguments name none. */
 const beamOf = (args: string[]): number =>
@@ -82,12 +93,15 @@ function rig(say: (launch: number, args: string[]) => Say, onLaunched?: (launch:
     rename: async (from: string, to: string) => (files.delete(from), void files.add(to)),
     remove: async (p: string) => void files.delete(p),
     byteSize: async (p: string) => (p === MODEL || p === TINY ? WHISPER_MODELS.small.bytes : 0),
-    probeMedia: async () => ({
-      id12: WHISPER_MODELS.small.sha256.slice(0, 12),
-      sha256: WHISPER_MODELS.small.sha256,
-      size: WHISPER_MODELS.small.bytes,
-      head: new Uint8Array(),
-    }),
+    probeMedia: async (p: string) =>
+      p === FILTER
+        ? FILTER_PROBE
+        : {
+            id12: WHISPER_MODELS.small.sha256.slice(0, 12),
+            sha256: WHISPER_MODELS.small.sha256,
+            size: WHISPER_MODELS.small.bytes,
+            head: new Uint8Array(),
+          },
     canStreamDownload: true,
     appendBytes: async () => true,
     resolveRef: async (r: string) => r,
@@ -103,7 +117,10 @@ function rig(say: (launch: number, args: string[]) => Say, onLaunched?: (launch:
       const said = say(launch, args);
       const out = `${args[args.indexOf("-of") + 1]}.json`;
       files.add(out);
-      texts.set(out, spoken(said.language, said.text));
+      texts.set(
+        out,
+        said.json === undefined ? spoken(said.language, said.text) : JSON.stringify(said.json),
+      );
       onLaunched?.(launch);
       return { code: 0, stdout: "", stderr: said.stderr ?? "" };
     },
@@ -123,6 +140,10 @@ beforeEach(() => {
   __resetWorkGate();
   reportAppError.mockClear();
   reportTranscription.mockClear();
+  // The decoding rules below are the ones of a launch without the voice filter: its remote switch is off for them. The
+  // music of art-daddy/backlog#278 at the end runs with it, as every transcription does.
+  __resetExportFlags();
+  __setExportFlag("speech_voice_filter" as never, false);
 });
 
 describe("which arguments the engine is given", () => {
@@ -407,5 +428,85 @@ describe("what is kept of a file, and its run at the width its language needs, n
       ),
       { numRuns: 80 },
     );
+  });
+});
+
+// art-daddy/backlog#278's regression test (the design of #318, section 4): a music-only file must not cost a beam-5 re-run.
+// The engine is scripted as the one the app ships with our patch: with the voice filter (`--vad`) it writes what the patched
+// engine writes for the #278 music, in the design's schema ("The JSON after the patch": no voice found, no language, no
+// sentence); without it, what the shipped engine printed for that music (Sinhala at p = 0.23, gibberish). On a build without
+// the filter the music is launched twice (greedy refused for Sinhala, then beam 5) and its gibberish is kept.
+// The JSON and stderr here are made by hand in the design's schema until the lab's capture of the real engine's output lands
+// beside music.stderr.txt (__fixtures__/whisper/vad/).
+const MUSIC_HEARD = {
+  result: { language: null },
+  speech: { filter: "ggml-silero-v6.2.0.bin", found: false, spans: [] },
+  transcription: [],
+};
+const MUSIC_HEARD_STDERR = [
+  "main: processing 'C:\\w\\a.wav' (524800 samples, 32.8 sec), 8 threads, 1 processors, 1 beams + best of 1, lang = auto, task = transcribe, timestamps = 1 ...",
+  "whisper_full: VAD is enabled, processing speech segments only",
+  "whisper_vad: VAD is enabled, processing speech segments only",
+  "whisper_vad_segments_from_samples: detecting speech timestamps using 1025 probabilities",
+  "whisper_print_timings:    total time =  1210.00 ms",
+].join("\r\n");
+/** The same patched engine on 64.6 s of speech: its voice found, its language English, its words on the file's clock. */
+const SPEECH_HEARD = {
+  result: { language: "en" },
+  speech: { filter: "ggml-silero-v6.2.0.bin", found: true, spans: [[0, 1250]] },
+  transcription: [
+    {
+      offsets: { from: 0, to: 1000 },
+      text: " hello",
+      tokens: [{ text: " hello", offsets: { from: 0, to: 1000 }, p: 0.9 }],
+    },
+  ],
+};
+
+describe("music with no voice, with the voice filter (art-daddy/backlog#278)", () => {
+  const engine =
+    (speech: boolean) =>
+    (_: number, args: string[]): Say =>
+      args.includes("--vad")
+        ? speech
+          ? {
+              language: "en",
+              text: "hello",
+              json: SPEECH_HEARD,
+              stderr: heard("en", 0.996725, 0, 64.6),
+            }
+          : { language: "", text: "", json: MUSIC_HEARD, stderr: MUSIC_HEARD_STDERR }
+        : speech
+          ? { language: "en", text: "hello", stderr: heard("en", 0.996725, 0, 64.6) }
+          : { language: "si", text: GIBBERISH, stderr: MUSIC };
+
+  it("costs one launch, remembers no language, and is kept as no speech", async () => {
+    __setExportFlag("speech_voice_filter" as never, true);
+    const r = rig(engine(false));
+    const src = freshSrc();
+    const t = await runWhisper(r.ctx, src);
+    expect(r.launches).toHaveLength(1);
+    expect(lastSpeechLanguage()).toBeNull();
+    expect(t.words).toEqual([]);
+    expect(t.language).toBeNull();
+    expect(t.voice).toEqual({ found: false, spans: [] });
+    // Kept as that: read again, the same no speech, and nothing runs.
+    expect((await peekTranscript(r.ctx, src))?.voice).toEqual({ found: false, spans: [] });
+    expect(await runWhisper(r.ctx, src)).toMatchObject({ words: [], language: null });
+    expect(r.launches).toHaveLength(1);
+  });
+
+  it("on a PC whose language is English: one greedy launch for the music, English still its language, the next speech greedy", async () => {
+    __setExportFlag("speech_voice_filter" as never, true);
+    rememberSpeechLanguage("en");
+    let speech = false;
+    const r = rig((launch, args) => engine(speech)(launch, args));
+    await runWhisper(r.ctx, freshSrc());
+    expect(lastSpeechLanguage()).toBe("en");
+    speech = true;
+    const next = await runWhisper(r.ctx, freshSrc());
+    expect(r.launches.map(beamOf)).toEqual([GREEDY_BEAM, GREEDY_BEAM]);
+    expect(words(next)).toEqual(["hello"]);
+    expect(lastSpeechLanguage()).toBe("en");
   });
 });
