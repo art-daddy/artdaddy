@@ -45,10 +45,42 @@ describe("the audio the proof makes", () => {
       write(bad, offset);
       return bad;
     };
+    expect(() => readPcm16Wav(at(20, (b, o) => b.writeUInt16LE(3, o)))).toThrow(/PCM/);
     expect(() => readPcm16Wav(at(22, (b, o) => b.writeUInt16LE(2, o)))).toThrow(/mono/);
     expect(() => readPcm16Wav(at(24, (b, o) => b.writeUInt32LE(44100, o)))).toThrow(/16000/);
     expect(() => readPcm16Wav(at(34, (b, o) => b.writeUInt16LE(8, o)))).toThrow(/16-bit/);
+    expect(() => readPcm16Wav(at(12, (b, o) => b.write("junk", o, "ascii")))).toThrow(/16-bit PCM mono/);
+    expect(() => readPcm16Wav(at(0, (b, o) => b.write("RIFX", o, "ascii")))).toThrow(/RIFF/);
+    expect(() => readPcm16Wav(at(8, (b, o) => b.write("AVI ", o, "ascii")))).toThrow(/RIFF/);
+    expect(() => readPcm16Wav(wav.subarray(0, 11))).toThrow(/RIFF/);
+    expect(() => readPcm16Wav(wav.subarray(0, 40))).toThrow(/no data chunk/);
     expect(() => readPcm16Wav(Buffer.from("not a wav file at all"))).toThrow(/RIFF/);
+  });
+
+  // jfk.wav itself carries a LIST chunk before its samples; a chunk of odd size is followed by a pad byte.
+  it("finds the samples after other chunks, and keeps to the bytes the file has", () => {
+    const wav = pcm16Wav(Int16Array.from([1, -2, 3, -4]));
+    const list = Buffer.concat([Buffer.from("LIST"), Buffer.from([5, 0, 0, 0]), Buffer.from("INFOx"), Buffer.from([0])]);
+    const withList = Buffer.concat([wav.subarray(0, 36), list, wav.subarray(36)]);
+    expect(Array.from(readPcm16Wav(withList))).toEqual([1, -2, 3, -4]);
+    expect(Array.from(readPcm16Wav(wav.subarray(0, wav.length - 2)))).toEqual([1, -2, 3]);
+  });
+
+  it("writes a canonical header: what the sizes and rates say agrees with the samples", () => {
+    fc.assert(
+      fc.property(fc.nat({ max: 3000 }), (n) => {
+        const wav = pcm16Wav(new Int16Array(n));
+        expect([wav.toString("ascii", 0, 4), wav.toString("ascii", 8, 16), wav.toString("ascii", 36, 40)]).toEqual(["RIFF", "WAVEfmt ", "data"]);
+        expect(wav.readUInt32LE(4)).toBe(wav.length - 8);
+        expect(wav.readUInt32LE(16)).toBe(16);
+        const [channels, rate, byteRate, blockAlign, bits] = [wav.readUInt16LE(22), wav.readUInt32LE(24), wav.readUInt32LE(28), wav.readUInt16LE(32), wav.readUInt16LE(34)];
+        expect(blockAlign).toBe((channels * bits) / 8);
+        expect(byteRate).toBe(rate * blockAlign);
+        expect(wav.readUInt32LE(40)).toBe(wav.length - 44);
+        expect(wav.readUInt32LE(40)).toBe(n * blockAlign);
+      }),
+      { numRuns: 30 },
+    );
   });
 
   it("puts exactly the asked silence in front and leaves the speech as it was", () => {
@@ -62,12 +94,16 @@ describe("the audio the proof makes", () => {
     );
   });
 
-  it("makes the same audible music every time", () => {
+  it("makes the same audible music every time, with a kick on every half second", () => {
     const music = syntheticMusic(10);
     expect(music.length).toBe(10 * RATE);
     expect(syntheticMusic(10)).toEqual(music);
-    const rms = Math.sqrt(music.reduce((sum, v) => sum + (v / 32768) ** 2, 0) / music.length);
-    expect(rms).toBeGreaterThan(0.1);
+    const rms = (from, to) => {
+      const part = music.subarray(Math.round(from * RATE), Math.round(to * RATE));
+      return Math.sqrt(part.reduce((sum, v) => sum + (v / 32768) ** 2, 0) / part.length);
+    };
+    expect(rms(0, 10)).toBeGreaterThan(0.1);
+    for (let beat = 0; beat < 20; beat++) expect(rms(beat / 2, beat / 2 + 0.05)).toBeGreaterThan(1.25 * rms(beat / 2 + 0.4, beat / 2 + 0.5));
   });
 });
 
@@ -121,17 +157,50 @@ describe("proof 1: speech after 20 s of silence, with the filter", () => {
   it("fails a speech block the app would not read", () => {
     const broken = [
       (j) => (j.speech.found = false),
+      (j) => (j.speech.found = "yes"),
       (j) => (j.speech.spans = []),
+      (j) => (j.speech.spans = "20320-22270"),
+      (j) => (j.speech = [j.speech]),
       (j) => (j.speech.spans[1] = [j.speech.spans[1][1], j.speech.spans[1][0]]),
       (j) => (j.speech.spans[1] = [1000, 2000]),
+      (j) => (j.speech.spans[1] = [23270, 24410, 25000]),
+      (j) => (j.speech.spans[1] = [23270.5, 24410]),
+      (j) => (j.speech.spans[0] = [-10, 22270]),
+      (j) => (j.speech.spans[1] = "23270"),
       (j) => (j.speech.filter = "ggml-silero-v5.1.2.bin"),
       (j) => (j.result.language = null),
+      (j) => (j.result.language = ""),
+      (j) => delete j.result,
+      (j) => (j.transcription = []),
+      (j) => (j.transcription[0].text = " And so my fellow citizens"),
+      (j) => j.transcription.forEach((s) => s.tokens.forEach((t) => delete t.offsets)),
+      (j) => {
+        const first = j.transcription[0].tokens.find((t) => wordsOf({ transcription: [{ tokens: [t] }] }).length);
+        first.offsets = { from: first.offsets.to + 1, to: first.offsets.to };
+      },
     ];
     for (const breakIt of broken) {
       const json = copy(patched);
       breakIt(json);
       expect(checkFiltered(json, opts), String(breakIt)).not.toEqual([]);
     }
+  });
+
+  it("accepts the edges: a first word exactly at the voice, a word exactly at a stretch's start, an empty stretch, stretches that touch", () => {
+    const json = copy(patched);
+    const words = json.transcription.flatMap((s) => s.tokens).filter((t) => wordsOf({ transcription: [{ tokens: [t] }] }).length);
+    json.speech.spans[0][0] = leadMs;
+    words[0].offsets = { from: leadMs, to: words[0].offsets.to };
+    const third = json.speech.spans[2];
+    const word = words.find((w) => w.offsets.from >= third[0] && w.offsets.from <= third[1]);
+    word.offsets = { from: third[0], to: Math.max(word.offsets.to, third[0]) };
+    json.speech.spans[1][0] = json.speech.spans[0][1];
+    json.speech.spans.push([40000, 40000]);
+    expect(checkFiltered(json, opts)).toEqual([]);
+    expect(checkFiltered(json, { ...opts, leadMs: leadMs + 1 })).toEqual([expect.stringMatching(/first word/)]);
+    const fromZero = copy(patched);
+    fromZero.speech.spans[0][0] = 0;
+    expect(checkFiltered(fromZero, opts)).toEqual([]);
   });
 });
 
@@ -154,9 +223,20 @@ describe("proof 2: music after the speech in the same run, with the filter", () 
   it("fails sentences, a language or a missing speech block", () => {
     const music = fixture("filtered-music.json");
     expect(checkNoSpeech({ ...music, transcription: [{ text: " la la" }] }, { filter: FILTER })).not.toEqual([]);
+    expect(checkNoSpeech({ ...music, transcription: undefined }, { filter: FILTER })).not.toEqual([]);
     expect(checkNoSpeech({ ...music, result: { language: "si" } }, { filter: FILTER })).not.toEqual([]);
+    expect(checkNoSpeech({ ...music, result: undefined }, { filter: FILTER })).not.toEqual([]);
     const { speech: _gone, ...unpatched } = music;
     expect(checkNoSpeech(unpatched, { filter: FILTER })).toEqual([expect.stringMatching(/no speech block/)]);
+  });
+});
+
+describe("the words a JSON holds", () => {
+  it("are the timed tokens without the engine's markers, and nothing for JSON missing its parts", () => {
+    const token = (text, from) => ({ text, offsets: { from, to: from + 10 } });
+    const json = { transcription: [{ tokens: [token("[_BEG_]", 0), token(" Hi", 10), { text: " untimed" }, token(" ", 20), token("[_TT_150]", 30)] }, {}, { tokens: [{ offsets: { from: 5, to: 6 } }, token(" there", 40)] }] };
+    expect(wordsOf(json).map((w) => [w.text, w.from])).toEqual([[" Hi", 10], [" there", 40]]);
+    for (const empty of [undefined, null, {}, { transcription: [] }, { transcription: [{ tokens: [] }] }]) expect(wordsOf(empty)).toEqual([]);
   });
 });
 
@@ -166,5 +246,8 @@ describe("the control: the unpatched engine must show the bug", () => {
     expect(checkControl(fixture("filtered-speech.json"), { leadMs })).toEqual(
       expect.arrayContaining([expect.stringMatching(/speech block/), expect.stringMatching(/cannot tell/)]),
     );
+    const first = wordsOf(fixture("control-speech.json"))[0].from;
+    expect(checkControl(fixture("control-speech.json"), { leadMs: first })).toEqual([expect.stringMatching(/cannot tell/)]);
+    expect(checkControl({ transcription: [] }, { leadMs })).toEqual([expect.stringMatching(/no timed word/)]);
   });
 });
