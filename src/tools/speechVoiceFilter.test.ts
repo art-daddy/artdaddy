@@ -1682,6 +1682,29 @@ describe("how the app uses what the filter heard (the mode)", () => {
     expect(voiceFilterArgvProblem([...ENGINE_ARGS, ...args])).toBeNull();
   });
 
+  it("keeps a one-word answer and hears no voice in the #278 music, at the shortest speech the launch asks for (captured)", () => {
+    // The patched engine's own records (__fixtures__/whisper/vad/short), each captured at the shortest speech its name
+    // says: SAPI's fast "No." and "Hi." (about 220 ms of voice each) and vad-lab's M1.
+    const record = (name: string) =>
+      readSpeechRecord(
+        JSON.parse(
+          readFileSync(
+            path.join(__dirname, "__fixtures__", "whisper", "vad", "short", `${name}.json`),
+            "utf8",
+          ),
+        ),
+      );
+    const at = VOICE_FILTER_SETTINGS.minSpeechMs;
+    expect(record(`spans-no.vspd${at}`)?.found).toBe(true);
+    expect(record(`spans-hi.vspd${at}`)?.found).toBe(true);
+    expect(record(`spans-music.vspd${at}`)?.found).toBe(false);
+    expect(voiceFilterArgs(PINNED_PATH)).toEqual(expect.arrayContaining(["-vspd", String(at)]));
+    // The design's 250 ms lost both answers; 50 ms heard voice in the music.
+    expect(record("spans-no.vspd250")?.found).toBe(false);
+    expect(record("spans-hi.vspd250")?.found).toBe(false);
+    expect(record("spans-music.vspd50")?.found).toBe(true);
+  });
+
   it("gives the filter's own launch a time far past what it takes, growing with the audio, and never a short one", () => {
     // Measured: on one thread the filter takes about 5 ms a second of audio, and 0.46 s a second at the worst seen (a
     // saturated PC, with the four threads whisper.cpp gave it).

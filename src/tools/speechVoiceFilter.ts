@@ -75,10 +75,15 @@ export interface VoiceFilterSettings {
 }
 
 /** The settings every transcription runs with (the design, step 1; the owner's yes of 1 Dec 2026 to its defaults). The
- *  lab sweep may move `minSpeechMs`, `minSilenceMs` and `padMs` within the design's ranges, here and nowhere else. */
+ *  lab sweep may move `minSpeechMs`, `minSilenceMs` and `padMs` within the design's ranges, here and nowhere else.
+ *  `minSpeechMs` is 160, not the design's 250 (review round 2, 2 Dec 2026): Silero drops a burst of voice shorter than it
+ *  before any padding, and at 250 a fast one-word answer ("No.", "Hi.", about 220 ms of voice) was no voice at all, so a
+ *  clip of it was kept as no speech and never decoded; at 160 every answer captured was heard, and the #278 music, the
+ *  other music and the noise still had none (__fixtures__/whisper/vad/short; at 50 the #278 music had voice). vad-lab's
+ *  sweep found the same spans at 160 as at 250 on every one of its clips. */
 export const VOICE_FILTER_SETTINGS: VoiceFilterSettings = Object.freeze({
   threshold: 0.5,
-  minSpeechMs: 250,
+  minSpeechMs: 160,
   minSilenceMs: 500,
   padMs: 250,
   maxSpeechS: null,
