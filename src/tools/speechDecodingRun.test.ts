@@ -433,35 +433,17 @@ describe("what is kept of a file, and its run at the width its language needs, n
 
 // art-daddy/backlog#278's regression test (the design of #318, section 4): a music-only file must not cost a beam-5 re-run.
 // The engine is scripted as the one the app ships with our patch: with the voice filter (`--vad`) it writes what the patched
-// engine writes for the #278 music, in the design's schema ("The JSON after the patch": no voice found, no language, no
-// sentence); without it, what the shipped engine printed for that music (Sinhala at p = 0.23, gibberish). On a build without
-// the filter the music is launched twice (greedy refused for Sinhala, then beam 5) and its gibberish is kept.
-// The JSON and stderr here are made by hand in the design's schema until the lab's capture of the real engine's output lands
-// beside music.stderr.txt (__fixtures__/whisper/vad/).
-const MUSIC_HEARD = {
-  result: { language: null },
-  speech: { filter: "ggml-silero-v6.2.0.bin", found: false, spans: [] },
-  transcription: [],
-};
-const MUSIC_HEARD_STDERR = [
-  "main: processing 'C:\\w\\a.wav' (524800 samples, 32.8 sec), 8 threads, 1 processors, 1 beams + best of 1, lang = auto, task = transcribe, timestamps = 1 ...",
-  "whisper_full: VAD is enabled, processing speech segments only",
-  "whisper_vad: VAD is enabled, processing speech segments only",
-  "whisper_vad_segments_from_samples: detecting speech timestamps using 1025 probabilities",
-  "whisper_print_timings:    total time =  1210.00 ms",
-].join("\r\n");
-/** The same patched engine on 64.6 s of speech: its voice found, its language English, its words on the file's clock. */
-const SPEECH_HEARD = {
-  result: { language: "en" },
-  speech: { filter: "ggml-silero-v6.2.0.bin", found: true, spans: [[0, 1250]] },
-  transcription: [
-    {
-      offsets: { from: 0, to: 1000 },
-      text: " hello",
-      tokens: [{ text: " hello", offsets: { from: 0, to: 1000 }, p: 0.9 }],
-    },
-  ],
-};
+// engine wrote for the #278 music ("The JSON after the patch": no voice found, no language, no sentence); without it, what
+// the shipped engine printed for that music (Sinhala at p = 0.23, gibberish). On a build without the filter the music is
+// launched twice on a PC whose language is English (greedy refused for Sinhala, then beam 5) and its gibberish is kept.
+// The engine's output with the filter is the patched engine's own, captured once in the lab on the #278 music recipe and on
+// 64.6 s of English speech (__fixtures__/whisper/vad/, README.md there says how).
+const VAD = (name: string): string =>
+  readFileSync(path.join(__dirname, "__fixtures__", "whisper", "vad", name), "utf8");
+const MUSIC_HEARD: unknown = JSON.parse(VAD("music.json"));
+const MUSIC_HEARD_STDERR = VAD("music.stderr.txt");
+const SPEECH_HEARD: unknown = JSON.parse(VAD("speech.json"));
+const SPEECH_HEARD_STDERR = VAD("speech.stderr.txt");
 
 describe("music with no voice, with the voice filter (art-daddy/backlog#278)", () => {
   const engine =
@@ -469,12 +451,7 @@ describe("music with no voice, with the voice filter (art-daddy/backlog#278)", (
     (_: number, args: string[]): Say =>
       args.includes("--vad")
         ? speech
-          ? {
-              language: "en",
-              text: "hello",
-              json: SPEECH_HEARD,
-              stderr: heard("en", 0.996725, 0, 64.6),
-            }
+          ? { language: "en", text: "", json: SPEECH_HEARD, stderr: SPEECH_HEARD_STDERR }
           : { language: "", text: "", json: MUSIC_HEARD, stderr: MUSIC_HEARD_STDERR }
         : speech
           ? { language: "en", text: "hello", stderr: heard("en", 0.996725, 0, 64.6) }
@@ -506,7 +483,8 @@ describe("music with no voice, with the voice filter (art-daddy/backlog#278)", (
     speech = true;
     const next = await runWhisper(r.ctx, freshSrc());
     expect(r.launches.map(beamOf)).toEqual([GREEDY_BEAM, GREEDY_BEAM]);
-    expect(words(next)).toEqual(["hello"]);
+    expect(words(next).join(" ")).toContain("vegetables");
+    expect(next.language).toBe("en");
     expect(lastSpeechLanguage()).toBe("en");
   });
 });

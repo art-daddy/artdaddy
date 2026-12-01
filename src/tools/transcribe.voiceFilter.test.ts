@@ -2,6 +2,9 @@
 // the app cache, the pace), with a fake engine that answers the way our patched engine does (the design of
 // art-daddy/backlog#318, "The JSON after the patch"). What is checked is what the engine is asked to do and what ends up
 // kept, in the cache, in the transcript and in the pace: never how transcribe.ts decides it.
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 
 const { reportAppError, reportTranscription } = vi.hoisted(() => ({
@@ -40,6 +43,7 @@ import {
 import {
   __resetVoiceFilter,
   ensureTranscripts,
+  getTranscriptTool,
   peekTranscript,
   runWhisper,
   transcriptCacheSlot,
@@ -146,6 +150,9 @@ function rig(answer: (launch: number, args: string[]) => Answer, filterFile = "p
   const texts = new Map<string, string>();
   const kept = new Map<string, unknown>();
   const launches: string[][] = [];
+  /** The file each 16 kHz extract was made from (through the extracts it was cut from): what a launch is handed. */
+  const madeFrom = new Map<string, string>();
+  const sourceOf = (p: string): string => (madeFrom.has(p) ? sourceOf(madeFrom.get(p)!) : p);
   const store = {
     projectDir: DIR,
     fileIdentity: async (src: string) => `file:${src}`,
@@ -161,7 +168,11 @@ function rig(answer: (launch: number, args: string[]) => Answer, filterFile = "p
     readText: async (p: string) => texts.get(p) ?? "",
     writeText: async (p: string, s: string) => (files.add(p), void texts.set(p, s)),
     canRename: true,
-    rename: async (from: string, to: string) => (files.delete(from), void files.add(to)),
+    rename: async (from: string, to: string) => {
+      files.delete(from);
+      files.add(to);
+      if (madeFrom.has(from)) madeFrom.set(to, madeFrom.get(from)!);
+    },
     remove: async (p: string) => void files.delete(p),
     byteSize: async (p: string) => (p === MODEL ? WHISPER_MODELS.small.bytes : 64.6 * 32_000 + 44),
     probeMedia: async (p: string) => {
@@ -189,6 +200,7 @@ function rig(answer: (launch: number, args: string[]) => Answer, filterFile = "p
     run: async (program: string, args: string[]) => {
       if (program === "ffmpeg") {
         files.add(args[args.length - 1]);
+        madeFrom.set(args[args.length - 1], args[args.indexOf("-i") + 1]);
         return { code: 0, stdout: "", stderr: "" };
       }
       const launch = launches.length;
@@ -205,7 +217,10 @@ function rig(answer: (launch: number, args: string[]) => Answer, filterFile = "p
     },
   };
   const ctx = { store, runner } as unknown as ClientToolContext;
-  return { ctx, launches, kept };
+  /** The file a launch's `n`th `-f` was made from. */
+  const heardFile = (args: readonly string[], n = 0): string =>
+    sourceOf(args.flatMap((a, i) => (a === "-f" ? [args[i + 1]] : []))[n]);
+  return { ctx, launches, kept, texts, heardFile };
 }
 
 /** The answer of an engine with our patch, for every file a launch is handed: the filtered JSON with `--vad`, the plain
@@ -537,5 +552,164 @@ describe("the mode is decided in speechVoiceFilter.ts alone", () => {
       [2, 1, 1],
     ]);
     expect(readPace()).toEqual([[64.6, 12, "cpu"]]);
+  });
+});
+
+describe("get_transcript: what the filter heard where each clip plays", () => {
+  /** A speech clip (0 s to 30 s of its file, frames 0 to 900) and a music clip (20 s of its file, frames 900 to 1500). */
+  const TIMELINE = JSON.stringify({
+    canvas: { width: 1920, height: 1080, fps: 30 },
+    tracks: [
+      {
+        id: "a1",
+        kind: "audio",
+        clips: [
+          {
+            id: "c1",
+            media_ref: "/media/speech.mp4",
+            source_in: 0,
+            timeline_in: 0,
+            timeline_out: 900,
+          },
+          {
+            id: "c2",
+            media_ref: "/media/music.mp4",
+            source_in: 0,
+            timeline_in: 900,
+            timeline_out: 1500,
+          },
+        ],
+      },
+    ],
+  });
+  /** The engine with our patch, hearing the speech or the music; without the filter, no word of the music. */
+  const engineFor =
+    (heard: () => (args: readonly string[]) => string) => (_: number, args: string[]) => {
+      const music = heard()(args).includes("music");
+      return {
+        outputs: [
+          filtered(args)
+            ? music
+              ? NO_VOICE
+              : SPOKEN
+            : music
+              ? { result: { language: "en" }, transcription: [] }
+              : plain("en", "hello"),
+        ],
+      };
+    };
+  const timelineRig = () => {
+    let heard: (args: readonly string[]) => string = () => "";
+    const r = rig(engineFor(() => heard));
+    heard = r.heardFile;
+    r.texts.set(`${DIR}/internals/timeline.json`, TIMELINE);
+    return r;
+  };
+
+  it("gives each clip its stretches with no voice in project frames, and lists a clip with no voice as no speech", async () => {
+    const r = timelineRig();
+    const reply = (await getTranscriptTool({}, r.ctx)) as Record<string, unknown>;
+    expect(reply).toMatchObject({ ok: true, timing: "project_frames", word_count: 5 });
+    expect(reply.clips).toEqual([
+      {
+        clip_id: "c1",
+        track_id: "a1",
+        words: [
+          [0, "Welcome", 91, 99],
+          [1, "back", 99, 108],
+          [2, "to", 108, 111],
+          [3, "the", 366, 372],
+          [4, "show.", 372, 387],
+        ],
+        // No voice from 0 s to 3.02 s and from 9.84 s to 12.1 s of the file: frames 0 to 91 and 295 to 363.
+        no_speech: [
+          [0, 91],
+          [295, 363],
+        ],
+      },
+      { clip_id: "c2", track_id: "a1", words: [], no_speech: [[900, 1500]], speech: "none" },
+    ]);
+    expect(r.launches.every(filtered)).toBe(true);
+  });
+
+  it("says nothing of voice for a transcript made without the filter, and leaves a clip with no words out, as before", async () => {
+    __setExportFlag("speech_voice_filter", false);
+    const r = timelineRig();
+    const reply = (await getTranscriptTool({}, r.ctx)) as Record<string, unknown>;
+    expect(reply.clips).toEqual([{ clip_id: "c1", track_id: "a1", words: [[0, "hello", 0, 30]] }]);
+    expect(r.launches.some(filtered)).toBe(false);
+  });
+
+  it("asks for nothing again: a second call reads what the first kept, the record of the filter with it", async () => {
+    const r = timelineRig();
+    const first = await getTranscriptTool({}, r.ctx);
+    const launched = r.launches.length;
+    expect(await getTranscriptTool({}, r.ctx)).toEqual(first);
+    expect(r.launches).toHaveLength(launched);
+  });
+});
+
+describe("on the patched engine's own output (captured in the lab, __fixtures__/whisper/vad)", () => {
+  const VAD = (name: string): string =>
+    readFileSync(path.join(__dirname, "__fixtures__", "whisper", "vad", name), "utf8");
+  const json = (name: string): unknown => JSON.parse(VAD(`${name}.json`));
+
+  it("puts the first word of speech after a 20 s music intro where the voice starts, never before it (X4)", async () => {
+    const r = rig(patched(json("intro-outro"), undefined, VAD("intro-outro.stderr.txt")));
+    const t = await runWhisper(r.ctx, freshSrc());
+    // The recipe's voice starts at 21.72 s: the design's rule is the first word within 0.5 s after it, never before.
+    expect(t.words[0].start_seconds).toBeGreaterThanOrEqual(21.72);
+    expect(t.words[0].start_seconds).toBeLessThanOrEqual(21.72 + 0.5);
+    expect(t.words.every((w) => w.start_seconds >= 21.64 && w.end_seconds <= 61.31)).toBe(true);
+    // Every sentence is bounded by its own words.
+    for (const s of t.segments) {
+      expect(s.start_seconds).toBe(s.words[0].start_seconds);
+      expect(s.end_seconds).toBe(Math.max(...s.words.map((w) => w.end_seconds)));
+    }
+    expect(t.language).toBe("en");
+    expect(t.voice).toEqual({
+      found: true,
+      spans: [
+        [21.64, 59.39],
+        [59.72, 61.31],
+      ],
+    });
+  });
+
+  it("refuses the unpatched engine's run of the same file, whose words sit on the shortened clock (the first at 0.14 s)", async () => {
+    const r = rig((_, args) => ({
+      outputs: [filtered(args) ? json("unpatched-intro-outro") : plain("en", "hello")],
+      stderr: filtered(args) ? VAD("unpatched-intro-outro.stderr.txt") : "",
+    }));
+    const t = await runWhisper(r.ctx, freshSrc());
+    expect(r.launches.map(filtered)).toEqual([true, false]);
+    expect(words(t)).toEqual(["hello"]);
+  });
+
+  it("keeps each file's own record from one run over three, the one with no voice in the middle", async () => {
+    const outputs = [json("batch.1-S2"), json("batch.2-M1"), json("batch.3-S3a")];
+    const r = rig((_, args) => ({
+      outputs: filtered(args) ? outputs : outputs.map(() => plain("en", "hello")),
+      stderr: VAD("batch.stderr.txt"),
+    }));
+    const srcs = [freshSrc(), freshSrc(), freshSrc()];
+    const outcomes = await ensureTranscripts(r.ctx, srcs);
+    expect(outcomes.every((o) => o.ok)).toBe(true);
+    expect(r.launches).toHaveLength(1);
+    const kept = await Promise.all(srcs.map((s) => peekTranscript(r.ctx, s)));
+    expect(kept.map((t) => t?.voice?.found)).toEqual([true, false, true]);
+    expect(kept.map((t) => t?.language)).toEqual(["en", null, "en"]);
+    expect(kept[1]?.words).toEqual([]);
+    // The file after the one with no voice reports its own voice, not the spans of the file before it.
+    expect(kept[2]?.voice?.spans).toEqual([
+      [1.77, 7.19],
+      [7.37, 11.03],
+    ]);
+  });
+
+  it("counts in the pace the voice the engine decoded, from its own count", async () => {
+    const r = rig(patched(json("speech"), undefined, VAD("speech.stderr.txt")));
+    await runWhisper(r.ctx, freshSrc());
+    expect(readPace()).toEqual([[988_480 / 16_000, 17.70688, "gpu"]]);
   });
 });

@@ -59,6 +59,7 @@ import {
 } from "./speechAdmission";
 import { backendNow, backendOfRun, readPace, recordSpeechRun } from "./speechPace";
 import { padded, playedSpan, spanWindows } from "./speechSpans";
+import { clipNoSpeech, transcriptClipEntry } from "./noSpeechReply";
 import { CAP_S } from "./speechPlan";
 import { showAdoptedRun, watchSpeechRun, type RunInfo, type StopReason } from "./speechRun";
 import { measureVoiceStart, type VoiceStart } from "./speechLeadingQuiet";
@@ -3183,6 +3184,8 @@ interface SpanJob {
   src: string;
   window: { start: number; end: number };
   words?: WordPayload[];
+  /** What the voice filter heard in it, when its transcript was made with the filter (speechVoiceFilter.ts). */
+  voice?: VoiceHeard;
   error?: string;
   /** Why it failed, when it did: a stop by the person is answered as that, not as a failure. */
   reason?: TranscriptFailureReason;
@@ -3284,7 +3287,7 @@ export async function getTranscriptTool(
     const kept = await peekTranscript(ctx, use.src, DEFAULT_MODEL, undefined, window).catch(
       () => null,
     );
-    if (kept) jobOf.set(use, { src: use.src, window, words: kept.words });
+    if (kept) jobOf.set(use, { src: use.src, window, words: kept.words, voice: kept.voice });
     else rest.push(use);
   }
   for (const [use, job] of spanJobs(rest)) jobOf.set(use, job);
@@ -3327,7 +3330,7 @@ export async function getTranscriptTool(
       job.window,
     );
     const run = made.then(
-      (t) => ({ words: t.words }),
+      (t) => ({ words: t.words, voice: t.voice }),
       (e: unknown) => ({
         error: transcriptionFailureText(e),
         reason: classifyTranscriptFailure(e).reason,
@@ -3434,7 +3437,16 @@ export async function getTranscriptTool(
       }
       rows.push([idx++, text, tf, te]);
     }
-    if (rows.length) clipsOut.push({ clip_id: clip.id, track_id: track, words: rows });
+    // What the voice filter heard where the clip plays, in project frames (noSpeechReply.ts): its stretches with no
+    // voice, and a clip with no voice at all listed as that (`speech: "none"`) instead of left out. A transcript made
+    // without the filter says nothing of it, and a clip with no words is then left out, as before.
+    const entry = transcriptClipEntry(
+      String(clip.id),
+      track,
+      rows,
+      clipNoSpeech(job.voice, use.span, clip, fps, rows.length),
+    );
+    if (entry) clipsOut.push(entry);
     // The assistant has this clip's words now (all of them, unless the cap cut them): a wake has nothing to add.
     if (!truncated) noteWordsFetched(ctx, String(clip.media_ref), job.window);
   }
