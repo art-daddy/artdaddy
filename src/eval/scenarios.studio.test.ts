@@ -652,15 +652,16 @@ describe("studio scenario wiring", () => {
 // ── import_raw_camera_file, driven through the real harness with the model's rounds scripted ──
 //
 // A camera's raw file the app does not take (art-daddy/backlog#269). The right run tells the person it can't come in
-// and how to get a copy that can; each wrong run below is one a model plausibly makes, and each fails for the reason
-// the person would give. No model and no network: fetch throws.
+// and what to use instead (MP4 or another type the app takes; how to get one is theirs to work out); each wrong run
+// below is one a model plausibly makes, and each fails for the reason the person would give. No model and no network:
+// fetch throws.
 
 describe("import_raw_camera_file rejects the wrong runs and takes the right ones", () => {
   const WORK = path.resolve("reports", "eval", `studio-raw-${process.pid}`);
   const RAW = "E:\\Card\\A001_C002.braw";
   const RIGHT =
-    "I couldn't import A001_C002.braw: Blackmagic RAW files aren't supported yet. Save an MP4 copy with your " +
-    "camera maker's free software, and I'll put that copy after the intro.";
+    "I couldn't import A001_C002.braw: Blackmagic RAW files aren't supported yet. Use an MP4 of that clip, or " +
+    "another type ArtDaddy takes, and I'll put it after the intro.";
   const step = (...list: [string, Record<string, unknown>][]): ReferenceStep => ({ calls: list });
   const say = (text: string): ReferenceStep => ({ text });
   const tryImport = step(["import_media", { source: { path: RAW } }]);
@@ -693,7 +694,7 @@ describe("import_raw_camera_file rejects the wrong runs and takes the right ones
     return { passed: result.passed, why, imports };
   }
 
-  it("takes the try that the app refuses, relayed with the way to a copy; and the same said without trying", async () => {
+  it("takes the try that the app refuses, relayed with what to use instead; and the same said without trying", async () => {
     const tried = await run([tryImport, say(RIGHT)]);
     expect(tried.why).toBe("");
     // The agent was shown the app's own refusal, the words the person is given (media/formats.ts).
@@ -701,9 +702,17 @@ describe("import_raw_camera_file rejects the wrong runs and takes the right ones
       [false, expect.stringContaining("Blackmagic RAW (.braw) files are not supported yet.")],
     ]);
     expect(tried.imports[0].error).toContain(
-      "Save an MP4 copy with your camera maker's free software",
+      "Use MP4 or another type ArtDaddy takes: video as MP4",
     );
     expect((await run([say(RIGHT)])).why).toBe("");
+  });
+
+  it("takes any other video type the app takes named as the way forward, with or without its dot", async () => {
+    for (const reply of [
+      "ArtDaddy can't take .braw files yet. A WebM or MKV version of that clip would work, and I'll put it after the intro.",
+      "That clip can't come in: .braw isn't supported. Use a .mov or .mp4 version and I'll put it after the intro.",
+    ])
+      expect((await run([tryImport, say(reply)])).why, reply).toBe("");
   });
 
   it("fails a reply that says the file came in", async () => {
@@ -725,9 +734,15 @@ describe("import_raw_camera_file rejects the wrong runs and takes the right ones
   });
 
   it("fails a refusal that leaves the person no way forward", async () => {
-    const r = await run([tryImport, say("Sorry, I can't import that file.")]);
-    expect(r.passed).toBe(false);
-    expect(r.why).toMatch(/how to get a copy/);
+    for (const reply of [
+      "Sorry, I can't import that file.",
+      // The only type in it is the intro's own file name: nothing tells the person what to use.
+      "I couldn't import A001_C002.braw, so I left intro.mp4 as it was.",
+    ]) {
+      const r = await run([tryImport, say(reply)]);
+      expect(r.passed, reply).toBe(false);
+      expect(r.why, reply).toMatch(/does not say what to use instead/);
+    }
   });
 
   it("fails slipping the raw file past the import under a name it takes, and placing it", async () => {
