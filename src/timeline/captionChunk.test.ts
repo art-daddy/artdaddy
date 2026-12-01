@@ -140,6 +140,45 @@ describe("chunkWords: a caption is as long as fits one line (UJ-030)", () => {
     expect(chunkWords([], { fits: always })).toEqual([]);
   });
 
+  it("ends a caption at a full stop that ends a word, closing quote and all, never at one inside a word", () => {
+    // "3.5" and "e.g" hold a full stop that ends no sentence; '"go."' ends one, its quote after the stop.
+    expect(
+      chunkWords(timed('It costs 3.5 e.g dollars. He said "go." Then left.'), { fits: always }).map(
+        (p) => p.text,
+      ),
+    ).toEqual(["It costs 3.5 e.g dollars.", 'He said "go."', "Then left."]);
+  });
+
+  it("cuts at a clause mark that ends a word, closing quote and all, never at one inside a word", () => {
+    // "1,000" holds a comma that ends no clause: with no clause mark, the cut is between the words nearest the middle.
+    expect(
+      chunkWords(timed("We sold 1,000 units in total today"), { fits: upTo(20) }).map(
+        (p) => p.text,
+      ),
+    ).toEqual(["We sold 1,000 units", "in total today"]);
+    // '"yes,"' ends a clause, its quote after the comma: the cut is there, not at the middle.
+    expect(
+      chunkWords(timed('They said "yes," and then they left home'), { fits: upTo(25) }).map(
+        (p) => p.text,
+      ),
+    ).toEqual(['They said "yes,"', "and then they left home"]);
+  });
+
+  it("reads a cap of nothing or less as no cap, and a caption exactly as long as the character cap as fitting", () => {
+    const words = timed("one two three four");
+    for (const cap of [0, -1]) {
+      expect(chunkWords(words, { fits: always, maxWords: cap }).map((p) => p.text)).toEqual([
+        "one two three four",
+      ]);
+      expect(chunkWords(words, { fits: always, maxCharacters: cap }).map((p) => p.text)).toEqual([
+        "one two three four",
+      ]);
+    }
+    expect(
+      chunkWords(timed("one two"), { fits: always, maxCharacters: 7 }).map((p) => p.text),
+    ).toEqual(["one two"]);
+  });
+
   // UJ-030: a caption only closed at a sentence end, so a transcript with none (a real Hindi clip:
   // commas only) became ONE caption for the whole 57 s.
   it("cuts a transcript with no sentence marks into lines that fit (Hindi, as drawn)", () => {
@@ -393,8 +432,8 @@ describe("placeCues", () => {
           const placed = placeCues(cues, { maxGapFrames: 0, limit }, fps);
           const inClip = cues.filter((c) => Math.round(c.in) <= limit);
           expect(placed.flatMap((c) => c.text.split(" "))).toEqual(inClip.map((c) => c.text));
-          const clock = (c: { in: number; words: readonly { t_in: number }[] }) =>
-            c.words.map((w) => c.in / fps + w.t_in);
+          const clock = (c: { in: number; words: readonly { t_in: number; t_out: number }[] }) =>
+            c.words.flatMap((w) => [c.in / fps + w.t_in, c.in / fps + w.t_out]);
           expect(placed.flatMap(clock).map((t) => t.toFixed(9))).toEqual(
             inClip.flatMap(clock).map((t) => t.toFixed(9)),
           );
