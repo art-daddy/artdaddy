@@ -13,16 +13,23 @@ import type { ProjectStoreAccess } from "../tools/store";
 import { openWindowSound, previewRunner } from "./conformAudio";
 import { displayName, overPreviewBudget, silentSoundNotice, tooLargeNotice } from "./mediaBudget";
 import { peakOf } from "./meter";
+import { type Pcm, type VoicePath, chunksFor, renderSpan, sourceFrame } from "./resample";
 import { resolveSourceUrl } from "./resolve";
-import { ChunkCache, type Extract, type WavReader, toAudioBuffer } from "./wavChunks";
+import { ChunkCache, type Extract, type WavReader } from "./wavChunks";
 
 export { setPreviewAudioRunner } from "./conformAudio";
 
 type AudioCtor = { new (): AudioContext };
 
-/** Decoded chunks kept across every clip: 24 of 10 s at 48 kHz stereo is about 92 MB, whatever
- *  the length of the clips on the timeline. */
+/** Chunks read and kept across every clip, as the file holds them (16-bit): 24 of 10 s at 48 kHz
+ *  stereo is about 46 MB, whatever the length of the clips on the timeline. */
 const CACHED_CHUNKS = 24;
+/** The most frames in one piece of a clip's sound, at the context's rate: 10 s at 48 kHz, 3.84 MB
+ *  of stereo floats. A playing clip holds the piece that plays and the one scheduled after it. */
+const PIECE_FRAMES = 480_000;
+/** A piece due within this of the clock holds at most this much sound, so that building it (a
+ *  millisecond or less) cannot take it past its moment; a later one may hold PIECE_FRAMES. */
+const SOON_SEC = 0.25;
 /** Sound scheduled ahead of the clock, and chunks read ahead of it. */
 const AHEAD_SEC = 2;
 const PREFETCH_SEC = 8;
@@ -31,6 +38,9 @@ const PUMP_MS = 250;
 const LATE_LEAD_SEC = 0.02;
 /** Times a window's sound may fail to load in one session before it is left silent. */
 const MAX_TRIES = 3;
+/** How long before its moment a piece must be started, or the browser may be past it already (it
+ *  renders 128 frames at a time) and starts it late, from its first frame, over the next piece. */
+const START_LEAD_SEC = 0.005;
 
 /** The context time at which a source given to start() begins on context sample frame `frame`.
  *  Chrome starts a source on the frame `ceil(when * sampleRate)`, so `when * sampleRate` must not
@@ -42,41 +52,29 @@ export function frameTime(frame: number, sampleRate: number): number {
   return t;
 }
 
-/** The sound a clip plays, in decoded pieces, addressed by sample frame. A whole decoded file is
- *  one piece; a conformed window is read a chunk at a time, so a long clip is never held, or read,
- *  in one piece. */
-interface ClipSound {
-  /** Seconds of sound. */
-  readonly duration: number;
-  /** Sample frames per second. */
-  readonly rate: number;
-  /** The decoded piece holding frame `f` and the frame it starts at, or null while it is still
-   *  being read (asking starts the read). */
-  at(f: number): { buffer: AudioBuffer; start: number } | null;
-}
+/** The sound a clip plays: a whole decoded file, played by one node; or a conformed window read a
+ *  chunk at a time, played in pieces built at the context's rate (resample.ts), so a long clip is
+ *  never held, or read, in one piece. */
+type ClipSound = WholeSound | ChunkedSound;
 
-class WholeSound implements ClipSound {
-  constructor(private readonly buffer: AudioBuffer) {}
+class WholeSound {
+  constructor(readonly buffer: AudioBuffer) {}
   get duration(): number {
     return this.buffer.duration;
   }
   get rate(): number {
     return this.buffer.sampleRate;
   }
-  at(): { buffer: AudioBuffer; start: number } {
-    return { buffer: this.buffer, start: 0 };
-  }
 }
 
-class ChunkedSound implements ClipSound {
+class ChunkedSound {
   private readonly reading = new Set<number>();
   private readonly failed = new Set<number>();
 
   constructor(
     private readonly key: string,
     private readonly reader: WavReader,
-    private readonly ctx: BaseAudioContext,
-    private readonly cache: ChunkCache<AudioBuffer>,
+    private readonly cache: ChunkCache<Int16Array>,
     private readonly arrived: () => void,
   ) {}
 
@@ -88,19 +86,33 @@ class ChunkedSound implements ClipSound {
     return this.reader.format.rate;
   }
 
-  at(f: number): { buffer: AudioBuffer; start: number } | null {
+  get frames(): number {
+    return this.reader.frames;
+  }
+
+  get channels(): number {
+    return this.reader.format.channels;
+  }
+
+  get chunkFrames(): number {
+    return this.reader.chunkFrames;
+  }
+
+  /** The samples of the chunk holding frame `f`, read with the frame after its end (the first of
+   *  the next chunk), so a frame between the two is worked out from both; null while it is still
+   *  being read (asking starts the read). */
+  pcmAt(f: number): Pcm | null {
     const k = Math.floor(f / this.reader.chunkFrames);
     if (!(k >= 0 && k < this.reader.chunks)) return null;
     const id = `${this.key}#${k}`;
-    const buffer = this.cache.get(id);
-    if (buffer) return { buffer, start: k * this.reader.chunkFrames };
+    const samples = this.cache.get(id);
+    if (samples) return { start: k * this.reader.chunkFrames, samples };
     if (!this.reading.has(k) && !this.failed.has(k)) {
       this.reading.add(k);
       void this.reader
-        .read(k)
-        .then((samples) => {
-          const decoded = toAudioBuffer(this.ctx, samples, this.reader.format);
-          if (decoded) this.cache.set(id, decoded);
+        .read(k, 1)
+        .then((read) => {
+          if (read.length >= this.channels) this.cache.set(id, read);
           else this.failed.add(k);
         })
         .catch(() => this.failed.add(k))
@@ -113,33 +125,35 @@ class ChunkedSound implements ClipSound {
   }
 }
 
-/** One clip being played: the pieces of its sound are scheduled a little ahead of the clock. Every
- *  position is a whole sample frame, and every piece's start time is worked out from the frames
- *  played before it, never added up from rounded times: so each piece begins on exactly the frame
- *  where the one before it ended, whatever the frame playback started from. */
-interface Voice {
-  sound: ClipSound;
-  /** The clip's volume envelope: every piece plays into it. */
+/** A clip being played: its gains are let go once nothing more plays through them. */
+interface Playing {
+  /** The clip's volume envelope: everything it plays goes into it. */
   into: AudioNode;
-  rate: number;
-  /** The sound's frames played per second of the context's clock (its rate times `rate`). */
-  fps: number;
-  /** The context's sample rate, and the context frame the voice's first frame sounds on. */
-  ctxRate: number;
-  origin: number;
-  /** Frames played so far, and how many the clip plays in all (a loop repeats its window). */
-  played: number;
-  total: number;
-  /** The sound's frame the next piece starts at; a loop returns to `loopFrom` at `until`. */
-  pos: number;
-  loopFrom: number | null;
-  until: number;
   done: boolean;
   /** Pieces started and not yet ended. */
   live: number;
-  /** Disconnect the clip's gains once nothing more plays through them. */
   release: () => void;
 }
+
+/** A clip whose sound is read in chunks, played in pieces a little ahead of the clock. The browser
+ *  never resamples a piece: each is built at the context's rate (renderSpan) and plays from a whole
+ *  context frame at playbackRate 1, which every engine plays as a straight copy. Its frame k sounds
+ *  on context frame `origin + k` and is its sound at k * step frames past where it started, so a
+ *  piece begins on exactly the frame after the one before it ended, with the next sample, whatever
+ *  the context's rate, the clip's speed, or where playback started. */
+interface Voice extends Playing {
+  sound: ChunkedSound;
+  path: VoicePath;
+  /** The sound's frames per context frame: its rate times the clip's speed over the context's. */
+  step: number;
+  ctxRate: number;
+  origin: number;
+  /** Frames scheduled so far, and how many the clip plays in all. */
+  k: number;
+  total: number;
+}
+
+const isVoice = (v: Playing): v is Voice => "step" in v;
 
 interface Scheduled {
   trackId: string;
@@ -287,9 +301,9 @@ export class PreviewAudio {
   /** Bumped when the decoded sounds are dropped, so a load still running from before cannot touch
    *  what came after. */
   private epoch = 0;
-  private cache = new ChunkCache<AudioBuffer>(CACHED_CHUNKS);
+  private cache = new ChunkCache<Int16Array>(CACHED_CHUNKS);
   private nodes = new Set<AudioBufferSourceNode>();
-  private voices: Voice[] = [];
+  private voices: Playing[] = [];
   private pumping: ReturnType<typeof setInterval> | null = null;
   private clips: Scheduled[] = [];
   private store: ProjectStoreAccess | null = null;
@@ -488,7 +502,7 @@ export class PreviewAudio {
             }
             sound =
               extract.kind === "chunks"
-                ? new ChunkedSound(key, extract.reader, ctx, this.cache, () => this.pump())
+                ? new ChunkedSound(key, extract.reader, this.cache, () => this.pump())
                 : new WholeSound(await ctx.decodeAudioData(extract.bytes));
           } else {
             if (await this.tooBigToDecode(c.source)) return;
@@ -544,7 +558,10 @@ export class PreviewAudio {
     this.playing = true;
     this.fromSec = fromSec;
     this.startedAt = ctx.currentTime + 0.02; // tiny lead so every source schedules in the future
+    // Every clip's first piece is started here, and what follows them in pump(): one clip's later
+    // pieces take time to build, which must not make another clip's first one late.
     for (const c of this.clips) this.scheduleClip(ctx, c, fromSec, this.startedAt);
+    this.pump();
     if (this.voices.some((v) => !v.done) && !this.pumping)
       this.pumping = setInterval(() => this.pump(), PUMP_MS);
   }
@@ -575,7 +592,7 @@ export class PreviewAudio {
     this.sounds.clear();
     this.failures.clear();
     this.epoch += 1;
-    this.cache = new ChunkCache<AudioBuffer>(CACHED_CHUNKS);
+    this.cache = new ChunkCache<Int16Array>(CACHED_CHUNKS);
     this.clips = [];
     this.project = null; // a disposed engine holds no project, so a rebind reloads
   }
@@ -596,7 +613,7 @@ export class PreviewAudio {
     this.failures.clear();
     this.epoch += 1;
     // A chunk still being read for the project that went away lands in the old cache, unseen.
-    this.cache = new ChunkCache<AudioBuffer>(CACHED_CHUNKS);
+    this.cache = new ChunkCache<Int16Array>(CACHED_CHUNKS);
     this.clips = [];
     // Track ids belong to the project that just went away; keeping their buses would leave
     // meters reading against lanes that no longer exist.
@@ -700,23 +717,14 @@ export class PreviewAudio {
       gain.gain.linearRampToValueAtTime(0, audibleEnd);
     }
     envGain.connect(gain).connect(this.busFor(ctx, c.trackId) ?? this.master);
-    // From here on in whole sample frames of the sound: the playhead's position rounds to the
-    // nearest frame, and the first piece starts on a whole context frame.
+    // From here on in whole frames: the playhead's position rounds to the nearest frame of the
+    // sound, and the clip's first frame sounds on a whole context frame.
     const fs = sound.rate;
     const first = Math.round(offset * fs);
     const span = looped ? null : Math.round((startDur as number) * fs);
-    const voice: Voice = {
-      sound,
+    const origin = Math.ceil(when * ctx.sampleRate - 1e-6);
+    const playing: Playing = {
       into: envGain,
-      rate,
-      fps: fs * rate,
-      ctxRate: ctx.sampleRate,
-      origin: Math.ceil(when * ctx.sampleRate - 1e-6),
-      played: 0,
-      total: span ?? Math.round(wallDur * rate * fs),
-      pos: first,
-      loopFrom: looped ? Math.round(srcIn * fs) : null,
-      until: span === null ? Math.round(srcOut * fs) : first + span,
       done: false,
       live: 0,
       release: () => {
@@ -728,16 +736,90 @@ export class PreviewAudio {
         }
       },
     };
-    this.voices.push(voice);
-    this.pumpVoice(ctx, voice);
+    this.voices.push(playing);
+    if (sound instanceof WholeSound) {
+      this.startWhole(ctx, playing, sound, { origin, first, span, rate, srcIn, srcOut, wallDur });
+      return;
+    }
+    const step = (fs * rate) / ctx.sampleRate;
+    const voice: Voice = Object.assign(playing, {
+      sound,
+      step,
+      ctxRate: ctx.sampleRate,
+      origin,
+      k: 0,
+      // A loop fills its slot; the rest play their span.
+      total: Math.round(span === null ? wallDur * ctx.sampleRate : span / step),
+      path: {
+        first,
+        frames: sound.frames,
+        until: span === null ? Math.round(srcOut * fs) : first + span,
+        loopFrom: looped ? Math.round(srcIn * fs) : null,
+      },
+    });
+    this.pumpVoice(ctx, voice, SOON_SEC);
+  }
+
+  /** A sound decoded whole plays as one node, the browser keeping its own pace through it: no
+   *  piece meets another there. A loop repeats its window until the slot ends. */
+  private startWhole(
+    ctx: AudioContext,
+    p: Playing,
+    sound: WholeSound,
+    at: {
+      origin: number;
+      first: number;
+      span: number | null;
+      rate: number;
+      srcIn: number;
+      srcOut: number;
+      wallDur: number;
+    },
+  ): void {
+    const fs = sound.rate;
+    const fps = fs * at.rate;
+    const timeOf = (played: number): number =>
+      frameTime(at.origin + (played * ctx.sampleRate) / fps, ctx.sampleRate);
+    const frames = at.span === null ? Infinity : Math.min(sound.buffer.length - at.first, at.span);
+    if (!(frames > 0)) {
+      this.finish(p);
+      return;
+    }
+    const node = ctx.createBufferSource();
+    node.buffer = sound.buffer;
+    node.playbackRate.value = at.rate;
+    node.connect(p.into);
+    try {
+      if (at.span !== null) node.start(timeOf(0), at.first / fs, frames / fs);
+      else {
+        node.loop = true;
+        node.loopStart = Math.round(at.srcIn * fs) / fs;
+        node.loopEnd = Math.round(at.srcOut * fs) / fs;
+        node.start(timeOf(0), at.first / fs);
+      }
+    } catch {
+      this.finish(p);
+      return;
+    }
+    if (at.span === null) {
+      try {
+        node.stop(timeOf(Math.round(at.wallDur * fps)));
+      } catch {
+        /* ignore */
+      }
+    }
+    this.track(p, node);
+    this.finish(p);
   }
 
   /** Schedule what is due on every playing clip and read ahead what will be. Runs on a timer
-   *  while anything plays, and as soon as a chunk arrives. */
+   *  while anything plays, and as soon as a chunk arrives. What is due soon on any clip is started
+   *  before anything later on another: building a piece takes time. */
   private pump(): void {
     const ctx = this.ctx;
     if (!ctx || !this.playing) return;
-    for (const v of this.voices) if (!v.done) this.pumpVoice(ctx, v);
+    for (const horizon of [SOON_SEC, AHEAD_SEC])
+      for (const v of this.voices) if (!v.done && isVoice(v)) this.pumpVoice(ctx, v, horizon);
     this.voices = this.voices.filter((v) => !v.done || v.live > 0);
     if (!this.voices.some((v) => !v.done) && this.pumping) {
       clearInterval(this.pumping);
@@ -745,116 +827,81 @@ export class PreviewAudio {
     }
   }
 
-  /** The context time the frame `played` frames into `v` sounds at, worked out from whole frames:
-   *  at the context's own rate and speed 1 it is a whole context frame, so the next piece starts on
-   *  exactly the frame after the last one the piece before it played. */
-  private timeOf(v: Voice, played: number): number {
-    return frameTime(v.origin + (played * v.ctxRate) / v.fps, v.ctxRate);
-  }
-
-  /** Start the pieces of `v` that are due, then ask for the chunk it needs next. */
-  private pumpVoice(ctx: AudioContext, v: Voice): void {
-    const now = ctx.currentTime;
-    const ahead = v.sound instanceof WholeSound ? Infinity : AHEAD_SEC;
+  /** Start the pieces of `v` due within `horizon` seconds, then ask for the chunks it will read
+   *  next. The clock is read again for every piece: building one takes time. */
+  private pumpVoice(ctx: AudioContext, v: Voice, horizon: number): void {
+    let dropped = 0;
     while (!v.done) {
-      if (v.played >= v.total) {
+      if (v.k >= v.total) {
         this.finish(v);
         break;
       }
-      const when = this.timeOf(v, v.played);
-      if (when >= now + ahead) break;
-      // Its moment has passed (its chunk came late): move on with the clock, a whole number of
-      // frames, so the clip keeps time with the picture instead of playing behind it.
-      const late = now + LATE_LEAD_SEC - when;
-      if (late > 0) {
-        this.skip(v, Math.ceil(late * v.fps));
+      const now = ctx.currentTime;
+      const when = frameTime(v.origin + v.k, v.ctxRate);
+      if (when >= now + horizon) break;
+      // Too near to start on (its chunk came late, or it was built too slowly): move on with the
+      // clock, a whole number of frames, so the clip keeps time with the picture instead of
+      // playing behind it.
+      if (when < now + START_LEAD_SEC) {
+        v.k = Math.min(v.total, v.k + Math.ceil((now + LATE_LEAD_SEC - when) * v.ctxRate));
         continue;
       }
-      const piece = v.sound.at(v.pos);
-      if (!piece) return; // still being read: the pump comes back when it arrives
-      const pieceEnd = piece.start + piece.buffer.length;
-      if (
-        v.loopFrom !== null &&
-        v.loopFrom >= piece.start &&
-        v.pos >= piece.start &&
-        v.until <= pieceEnd
-      ) {
-        // The whole loop sits in this piece: one node repeats it seamlessly until the slot ends.
-        this.startPiece(ctx, v, piece, when);
-        this.finish(v);
-        break;
-      }
-      const avail = Math.min(pieceEnd, v.until) - v.pos;
-      if (avail <= 0) {
-        // The end of the sound, or of a loop's window.
-        if (v.loopFrom === null || v.until <= v.loopFrom) {
-          this.finish(v);
-          break;
-        }
-        v.pos = v.loopFrom;
+      const most = when < now + SOON_SEC ? Math.ceil(SOON_SEC * v.ctxRate) : PIECE_FRAMES;
+      const buffer = this.piece(ctx, v, most);
+      if (!buffer) return; // still being read: the pump comes back when it arrives
+      // Building it took time. Started after its moment, a piece plays late from its first frame,
+      // over the next one (QA of art-daddy/artdaddy#67): one built too slowly is dropped and the
+      // clock decides again, once; twice, and the next pump tries again rather than spin here.
+      if (when < ctx.currentTime + START_LEAD_SEC) {
+        if (++dropped > 1) break;
         continue;
       }
-      const frames = Math.min(avail, v.total - v.played);
-      if (!(frames > 0)) {
-        this.finish(v); // nothing playable here (a buffer that says it holds nothing)
-        break;
+      const node = ctx.createBufferSource();
+      node.buffer = buffer;
+      node.connect(v.into);
+      v.k += buffer.length;
+      try {
+        node.start(when);
+      } catch {
+        continue;
       }
-      this.startPiece(ctx, v, piece, when, frames);
-      v.played += frames;
-      v.pos += frames;
-      if (v.loopFrom !== null && v.pos >= v.until) v.pos = v.loopFrom;
+      this.track(v, node);
     }
-    if (!v.done && this.timeOf(v, v.played) < now + PREFETCH_SEC) v.sound.at(v.pos);
+    if (v.done) return;
+    const ahead = Math.min(
+      v.total,
+      Math.ceil((ctx.currentTime + PREFETCH_SEC) * v.ctxRate) - v.origin,
+    );
+    const each = v.sound.chunkFrames;
+    for (const c of chunksFor(v.path, v.step, v.k, ahead, each)) v.sound.pcmAt(c * each);
   }
 
-  /** Move `v` on by `frames` without playing them. */
-  private skip(v: Voice, frames: number): void {
-    v.played += frames;
-    v.pos += frames;
-    if (v.loopFrom !== null && v.pos >= v.until) {
-      const span = v.until - v.loopFrom;
-      v.pos = span > 0 ? v.loopFrom + ((v.pos - v.loopFrom) % span) : v.loopFrom;
-    }
+  /** The next piece of `v`, from its frame `k`, at the context's rate: as many frames as have been
+   *  read, up to `most`; null while the first of them is still being read. */
+  private piece(ctx: AudioContext, v: Voice, most: number): AudioBuffer | null {
+    if (!v.sound.pcmAt(sourceFrame(v.path, Math.floor(v.k * v.step)))) return null;
+    const ch = v.sound.channels;
+    const n = Math.min(most, v.total - v.k);
+    const buffer = ctx.createBuffer(ch, n, v.ctxRate);
+    const out = Array.from({ length: ch }, (_, c) => buffer.getChannelData(c));
+    const got = renderSpan((f) => v.sound.pcmAt(f), v.path, ch, v.step, v.k, n, out);
+    if (got === n) return buffer;
+    if (got === 0) return null;
+    // It ends at the first frame not read yet, and the next piece starts there. What was built is
+    // copied, not built again.
+    const part = ctx.createBuffer(ch, got, v.ctxRate);
+    for (let c = 0; c < ch; c++) part.getChannelData(c).set(out[c].subarray(0, got));
+    return part;
   }
 
-  private finish(v: Voice): void {
+  private finish(v: Playing): void {
     v.done = true;
     if (v.live === 0) v.release();
   }
 
-  /** Play `piece` at `when` from `v`'s frame: `frames` of it, or looping `v`'s window until the
-   *  slot ends when no count is given. Offsets and lengths are whole frames, so the browser plays
-   *  the samples as they are, with nothing rounded at either edge. */
-  private startPiece(
-    ctx: AudioContext,
-    v: Voice,
-    piece: { buffer: AudioBuffer; start: number },
-    when: number,
-    frames?: number,
-  ): void {
-    const fs = v.sound.rate;
-    const node = ctx.createBufferSource();
-    node.buffer = piece.buffer;
-    node.playbackRate.value = v.rate;
-    node.connect(v.into);
-    try {
-      if (frames !== undefined) node.start(when, (v.pos - piece.start) / fs, frames / fs);
-      else {
-        node.loop = true;
-        node.loopStart = ((v.loopFrom ?? 0) - piece.start) / fs;
-        node.loopEnd = (v.until - piece.start) / fs;
-        node.start(when, (v.pos - piece.start) / fs);
-      }
-    } catch {
-      return;
-    }
-    if (frames === undefined) {
-      try {
-        node.stop(this.timeOf(v, v.total));
-      } catch {
-        /* ignore */
-      }
-    }
+  /** Count `node` as playing for `v` until it ends; then let it go, and `v`'s gains once `v` is
+   *  done and nothing of it plays. */
+  private track(v: Playing, node: AudioBufferSourceNode): void {
     v.live++;
     this.nodes.add(node);
     node.onended = () => {
