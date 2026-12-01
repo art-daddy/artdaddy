@@ -49,14 +49,16 @@ export function noSpeechSeconds(
   voice: VoiceHeard | undefined,
   within: Span,
 ): NoSpeechRow[] | undefined {
-  if (!voice) return undefined;
-  const rows: NoSpeechRow[] = [];
-  for (const [a, b] of noSpeechStretches(voice.spans, within, NO_SPEECH_MIN_S)) {
-    const from = round3(a);
-    const to = round3(b);
-    if (to > from) rows.push([from, to]);
-  }
-  return rows;
+  return voice ? secondsRows(voice.spans, within) : undefined;
+}
+
+/** The stretches with no voice inside `within`, rounded to the millisecond. Each lasts {@link NO_SPEECH_MIN_S} or more,
+ *  so none is empty once rounded. */
+function secondsRows(spans: readonly Span[], within: Span): NoSpeechRow[] {
+  return noSpeechStretches(spans, within, NO_SPEECH_MIN_S).map(([a, b]): NoSpeechRow => [
+    round3(a),
+    round3(b),
+  ]);
 }
 
 /** What one clip's entry says in a reply in project frames (get_transcript, add_captions). `played` is the stretch of
@@ -70,11 +72,17 @@ export function clipNoSpeech(
   fps: number,
   words: number,
 ): NoSpeechFields {
-  if (!voice || !played || !(played[1] > played[0]) || !(fps > 0)) return {};
+  if (!voice || !played || !(played[1] > played[0])) return {};
   const rows = noSpeechFrames(voice.spans, played, clip, fps);
   return words === 0 && !voiceWithin(voice.spans, played)
     ? { no_speech: rows, speech: SPEECH_NONE }
     : { no_speech: rows };
+}
+
+/** A placed clip and the frame rate of its timeline. */
+export interface ClipAt {
+  placed: PlacedClip;
+  fps: number;
 }
 
 /** What inspect_media's transcript says over the stretch `[start, end]` of the file it looked at (source seconds),
@@ -84,22 +92,21 @@ export function clipNoSpeech(
  *  record. */
 export function lookNoSpeech(
   voice: VoiceHeard | undefined,
-  look: { start: number; end: number | null; clip?: PlacedClip | null; fps?: number },
+  look: { start: number; end: number | null; clip?: ClipAt | null },
   sentences: number,
 ): NoSpeechFields {
   if (!voice) return {};
-  const start = Math.max(0, Number.isFinite(look.start) ? look.start : 0);
-  const end = typeof look.end === "number" && Number.isFinite(look.end) ? look.end : null;
+  const start = Math.max(0, look.start);
+  const end = Number.isFinite(look.end) ? Number(look.end) : null;
   if (end === null) return !voice.found && sentences === 0 ? { speech: SPEECH_NONE } : {};
   if (look.clip) {
-    const fps = look.fps && look.fps > 0 ? look.fps : 30;
-    const [shownFrom, shownTo] = clipSourceSpanSeconds(look.clip, fps);
-    const from = Math.max(start, shownFrom);
-    const to = Math.min(end, shownTo);
-    return to > from ? clipNoSpeech(voice, [from, to], look.clip, fps, sentences) : {};
+    const { placed, fps } = look.clip;
+    const [shownFrom, shownTo] = clipSourceSpanSeconds(placed, fps);
+    const played: Span = [Math.max(start, shownFrom), Math.min(end, shownTo)];
+    return clipNoSpeech(voice, played, placed, fps, sentences);
   }
   if (!(end > start)) return {};
-  const rows = noSpeechSeconds(voice, [start, end]) ?? [];
+  const rows = secondsRows(voice.spans, [start, end]);
   return sentences === 0 && !voiceWithin(voice.spans, [start, end])
     ? { no_speech: rows, speech: SPEECH_NONE }
     : { no_speech: rows };
