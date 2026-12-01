@@ -97,7 +97,9 @@ describe("a transcript made without the voice filter", () => {
         expect(noSpeechSeconds(undefined, w)).toBeUndefined();
         expect(clipNoSpeech(undefined, w, clip, fps, n)).toEqual({});
         expect(lookNoSpeech(undefined, { start: w[0], end: w[1] }, n)).toEqual({});
-        expect(lookNoSpeech(undefined, { start: w[0], end: w[1], clip, fps }, n)).toEqual({});
+        expect(
+          lookNoSpeech(undefined, { start: w[0], end: w[1], clip: { placed: clip, fps } }, n),
+        ).toEqual({});
         expect(transcriptClipEntry("c1", "a1", [], {})).toBeNull();
       }),
     );
@@ -226,6 +228,8 @@ describe("speech: none, an entry with no voice at all", () => {
   it("is said of a file the filter heard no voice in, even when how long it is was not known", () => {
     expect(lookNoSpeech(heard([]), { start: 0, end: null }, 0)).toEqual({ speech: SPEECH_NONE });
     expect(lookNoSpeech(heard([[1, 2]]), { start: 0, end: null }, 0)).toEqual({});
+    // A sentence where the record says no voice: the words win, nothing is said.
+    expect(lookNoSpeech(heard([]), { start: 0, end: null }, 2)).toEqual({});
   });
 
   it("says nothing of a stretch that plays nothing", () => {
@@ -234,7 +238,9 @@ describe("speech: none, an entry with no voice at all", () => {
     expect(clipNoSpeech(heard([]), [4, 4], clip, 30, 0)).toEqual({});
     expect(lookNoSpeech(heard([]), { start: 4, end: 4 }, 0)).toEqual({});
     // A look whose window misses the clip's span entirely.
-    expect(lookNoSpeech(heard([]), { start: 20, end: 30, clip, fps: 30 }, 0)).toEqual({});
+    expect(
+      lookNoSpeech(heard([]), { start: 20, end: 30, clip: { placed: clip, fps: 30 } }, 0),
+    ).toEqual({});
   });
 });
 
@@ -247,22 +253,34 @@ describe("inspect_media's transcript", () => {
         [60, 80],
       ],
     });
+    expect(lookNoSpeech(voice, { start: 30, end: 80 }, 2)).toEqual({ no_speech: [[60, 80]] });
     expect(lookNoSpeech(voice, { start: 0, end: 15 }, 0)).toEqual({
       no_speech: [[0, 15]],
       speech: SPEECH_NONE,
+    });
+    // Nothing before the file's first second is ever reported.
+    expect(lookNoSpeech(heard([[3, 8]]), { start: -5, end: 10 }, 1)).toEqual({
+      no_speech: [
+        [0, 3],
+        [8, 10],
+      ],
     });
   });
 
   it("gives a clip_id's rows in project frames, over what the clip plays inside the window", () => {
     // The clip plays 10 s to 30 s of the file from frame 900 at 30 fps; the window asked for is wider than the clip.
-    const clip: PlacedClip = { timeline_in: 900, timeline_out: 1500, source_in: 300, speed: 1 };
-    expect(lookNoSpeech(voice, { start: 0, end: 80, clip, fps: 30 }, 1)).toEqual({
+    const placed: PlacedClip = { timeline_in: 900, timeline_out: 1500, source_in: 300, speed: 1 };
+    expect(lookNoSpeech(voice, { start: 0, end: 80, clip: { placed, fps: 30 } }, 1)).toEqual({
       no_speech: [[900, 1200]],
     });
     // Its first 8 seconds only: all music.
-    expect(lookNoSpeech(voice, { start: 10, end: 18, clip, fps: 30 }, 0)).toEqual({
+    expect(lookNoSpeech(voice, { start: 10, end: 18, clip: { placed, fps: 30 } }, 0)).toEqual({
       no_speech: [[900, 1140]],
       speech: SPEECH_NONE,
+    });
+    // The same clip on a 25 fps timeline: its source_in of 300 frames is 12 s there, so it plays 12 s to 36 s.
+    expect(lookNoSpeech(voice, { start: 0, end: 80, clip: { placed, fps: 25 } }, 1)).toEqual({
+      no_speech: [[900, 1100]],
     });
   });
 });
@@ -271,12 +289,13 @@ describe("get_transcript's entry for a clip", () => {
   const clip: PlacedClip = { timeline_in: 0, timeline_out: 900, source_in: 0, speed: 1 };
   it("lists a clip with no voice at all, with no words, instead of leaving it out", () => {
     const fields = clipNoSpeech(heard([]), [0, 30], clip, 30, 0);
+    // The words the assistant reads, as the catalog names them: speech "none".
     expect(transcriptClipEntry("clip_music", "a2", [], fields)).toEqual({
       clip_id: "clip_music",
       track_id: "a2",
       words: [],
       no_speech: [[0, 900]],
-      speech: SPEECH_NONE,
+      speech: "none",
     });
   });
 
@@ -332,10 +351,16 @@ describe("add_captions on clips with no speech", () => {
   });
 
   it("names a short clip the filter heard no voice in, though no stretch of it lasts a second", () => {
-    const answer = noSpeechCaptionsAnswer([
+    for (const short of [
       { clip_id: "c", track_id: "a", no_speech: [], speech: SPEECH_NONE },
-    ])!;
-    expect(answer.error).toContain("c (all it plays)");
+      { clip_id: "c", track_id: "a", speech: SPEECH_NONE },
+    ]) {
+      const answer = noSpeechCaptionsAnswer([short])!;
+      expect(answer.error).toContain("c (all it plays)");
+      expect(answer.no_speech).toEqual([
+        { clip_id: "c", track_id: "a", no_speech: [], speech: SPEECH_NONE },
+      ]);
+    }
   });
 
   it("names the first twelve stretches of a clip in words and keeps them all as data", () => {
@@ -344,6 +369,11 @@ describe("add_captions on clips with no speech", () => {
     expect(answer.error).toContain("1100-1150 and 3 more)");
     expect(answer.error).not.toContain("1200-1250");
     expect((answer.no_speech as Array<{ no_speech: NoSpeechRow[] }>)[0].no_speech).toEqual(rows);
+    const twelve = noSpeechCaptionsAnswer([
+      { clip_id: "c", track_id: "a", no_speech: rows.slice(0, 12) },
+    ])!;
+    expect(twelve.error).toContain("1100-1150).");
+    expect(twelve.error).not.toContain("more");
   });
 
   it("leaves out a clip with no record, and gives way to the caller's answer when none is left", () => {
