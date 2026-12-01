@@ -29,9 +29,12 @@ import { indexImportedSource, transcriptQueueStatus, type QueueStatus } from "./
 import {
   acceptedMediaSummary,
   AUDIO_EXTS,
+  extOf as typeExtOf,
+  filesInWords,
   IMAGE_EXTS,
   SUBTITLE_EXTS,
   unsupportedMediaMessage,
+  unsupportedTypeText,
   VIDEO_EXTS,
   type MediaKind,
 } from "../media/formats";
@@ -977,11 +980,17 @@ async function importFromPath(
   } catch (e) {
     return { ok: false, error: `couldn't read '${path}' as a file or directory: ${String(e)}` };
   }
-  const mediaFiles = entries.filter((e) => !e.isDirectory && kindOf(extOf(e.name)) !== null);
+  const files = entries.filter((e) => !e.isDirectory);
+  const mediaFiles = files.filter((e) => kindOf(extOf(e.name)) !== null);
+  // What it skips is said in the words every door uses, so a folder of camera raw is not just "nothing supported".
+  const skipped = files
+    .filter((e) => kindOf(extOf(e.name)) === null && typeExtOf(e.name) !== "")
+    .map((e) => e.name);
+  const skippedText = skipped.length ? unsupportedTypeText(skipped) : "";
   if (!mediaFiles.length) {
     return {
       ok: false,
-      error: `no supported media files in directory '${path}' (only the files directly inside it are looked at, not its subfolders). ArtDaddy imports ${acceptedMediaSummary()}.`,
+      error: `no supported media files in directory '${path}' (only the files directly inside it are looked at, not its subfolders).${skippedText ? ` ${skippedText}` : ""} ArtDaddy imports ${acceptedMediaSummary()}.`,
     };
   }
   const imported: Result[] = [];
@@ -1015,13 +1024,19 @@ async function importFromPath(
       ...(failed.length ? { failed } : {}),
     };
   }
+  const notes = [
+    note,
+    skipped.length ? `Not imported from this folder: ${filesInWords(skipped)}. ${skippedText}` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
   return {
     ok: true,
     imported,
     count: imported.length,
     external: true,
     ...(failed.length ? { failed } : {}),
-    ...(note ? { note } : {}),
+    ...(notes ? { note: notes } : {}),
     ...(await transcriptionField(store, libEntries)),
   };
 }

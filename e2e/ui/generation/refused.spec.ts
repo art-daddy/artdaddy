@@ -6,7 +6,8 @@ import { imageAnswer, videoAnswer } from "./lib/genDesk";
 import { askImage, askVideo } from "./fixtures/replies/generate";
 import { plainText } from "../agent-and-models/fixtures/replies/plainText";
 import type { Round } from "../agent-and-models/lib/reply";
-import { expect, knownBug, test } from "./lib/gen";
+import { startTimer } from "../../lib/timing";
+import { expect, knownBug, test, waitName } from "./lib/gen";
 
 const OUT_OF_CREDITS = { metered: true, used: 500, limit: 500, remaining: 0, over: true };
 
@@ -157,10 +158,6 @@ test.describe("a paid generation that is refused", () => {
       qa,
       gen,
     }) => {
-      knownBug(
-        "art-daddy/backlog#151: A generation the vendor refused as busy stays 'Generating…' and the agent is never told",
-        /an? (image|video) the vendor refused as busy is failed, not left generating/,
-      );
       const proxy = kind === "image" ? "generate_image" : "generate_video";
       gen.desk.next(proxy, {
         kind: "order",
@@ -178,6 +175,7 @@ test.describe("a paid generation that is refused", () => {
       const ref = String((await gen.placeholder(id)).id);
       qa.server.script(plainText(`The ${kind} service is busy; I can try another model.`));
       // The server's verdict on the order: the vendor answered 429 (closed at zero, never charged).
+      const failed = startTimer(waitName("generation", `the vendor busy to a failed ${kind}`));
       gen.desk.fail("The model is busy right now (rate limited).", {
         code: "rate_limited",
         retryable: true,
@@ -188,6 +186,11 @@ test.describe("a paid generation that is refused", () => {
           timeout: 12_000,
         })
         .toBe("failed");
+      failed.stop();
+      // The chat says it failed (what it says after the dash is art-daddy/backlog#155's).
+      await expect(
+        qa.pane.getByText(new RegExp(`^${kind === "image" ? "an image" : "a 4s video"} failed — `)),
+      ).toBeVisible();
       await expect(qa.reply(`The ${kind} service is busy; I can try another model.`)).toBeVisible({
         timeout: 20_000,
       });

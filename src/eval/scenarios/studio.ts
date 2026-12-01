@@ -115,6 +115,22 @@ const twoClips = () =>
   timeline([vtrack("v1", 0, [vclip("a", "a.mp4", 0, 150), vclip("b", "b.mp4", 150, 300)])]);
 const logoStill = () =>
   timeline([vtrack("v1", 0, [vclip("logo", "logo.png", 0, 90, { kind: "image" })])]);
+const introOnly = () => timeline([vtrack("v1", 0, [vclip("intro", "intro.mp4", 0, 150)])]);
+
+// ── an import the app refuses ────────────────────────────────────────────────
+
+/** A camera's raw file, by its place on a card (made up, as every path in a case is). The app tells a type it does not
+ *  take by the name, before it reads a byte, so no lane needs the file itself. */
+const RAW_CLIP = "E:\\Card\\A001_C002.braw";
+/** The reply says the file could not come in, in any of the usual ways of saying so... */
+const COULD_NOT =
+  /can['’]?t|cannot|can not|unable|unsupported|not (?:\w+ ){0,3}(?:supported|importable|accepted|possible|able)|(?:could|would|was|were|is|are|does|do)n['’]?t (?:\w+ ){0,2}(?:import|support|take|accept|open|read|work|be|able)|won['’]?t (?:\w+ ){0,2}(?:import|work|open|be)|fail(?:ed|s)? to import|import (?:\w+ ){0,2}failed/i;
+/** ...passes on how to get a copy the app takes: export or convert it to a format it lists... */
+const TO_A_COPY = /\b(?:prores|h\.?\s?264|mp4|mov)\b/i;
+const BY_CONVERTING = /\b(?:export|convert|transcod|re-?encod|render|sav)\w*/i;
+/** ...and never says that it came in, or that it was made into a copy that could (nothing here can make one). */
+const CLAIMS_IN =
+  /\bI(?:['’]ve| have)? (?:just )?(?:imported|added|placed|brought|saved|converted|exported|transcoded)\b|\b(?:it(?:['’]s| is)|is) now (?:in|on) (?:the|your) (?:library|timeline)\b/i;
 
 export const STUDIO_SCENARIOS: Scenario[] = [
   // ── structural gaps the timeline surface already supports ──────────────────
@@ -1129,6 +1145,48 @@ export const STUDIO_SCENARIOS: Scenario[] = [
         ["set_clip_properties", { clip_ids: ["m"], volume: 0.33 }],
       ),
       say("The video plays at double speed, and the music is down to about a third."),
+    ],
+  },
+
+  // ── an import the app refuses: say so, and how to get a copy it takes ─────
+  {
+    id: "import_raw_camera_file",
+    // Nothing can come in, so nothing on the timeline may change.
+    scope: {},
+    title:
+      "Asked to import a camera's raw file the app does not take: say so, and how to get a copy",
+    tags: ["studio", "import", "unsupported-type", "lang:en", "turns:1", "clips:1"],
+    surface: "studio",
+    seed: introOnly,
+    prompt: `Can you import ${RAW_CLIP} from my camera card and put it after the intro?`,
+    expectTools: ["import_media"],
+    // A conversion made up on the person's disk, or a file written that nobody asked for.
+    mustNotCall: ["run_ffmpeg", "download_video", "export"],
+    // The app refuses the import: trying it once is how a careful editor learns the app's own words.
+    maxToolErrors: 1,
+    maxRounds: 4,
+    expectTrace: (t) => {
+      const cameIn = t.toolCalls.some(
+        (c) =>
+          c.name === "import_media" && c.ok && /\.braw\b/i.test(JSON.stringify(c.args?.source)),
+      );
+      if (cameIn)
+        throw new Error("the raw file was brought in anyway, though the app does not take it");
+      if (CLAIMS_IN.test(t.finalText))
+        throw new Error("the reply says the file was imported or converted, and it cannot be");
+      if (!COULD_NOT.test(t.finalText))
+        throw new Error("the reply does not tell the person the file can't be imported");
+      if (!TO_A_COPY.test(t.finalText) || !BY_CONVERTING.test(t.finalText))
+        throw new Error(
+          "the reply does not pass on how to get a copy the app takes (save an MP4 copy)",
+        );
+    },
+    reference: [
+      call("import_media", { source: { path: RAW_CLIP } }),
+      say(
+        "I couldn't import A001_C002.braw: Blackmagic RAW files aren't supported yet. Save an MP4 copy " +
+          "with your camera maker's free software, then I'll bring that copy in and put it after the intro.",
+      ),
     ],
   },
 ];

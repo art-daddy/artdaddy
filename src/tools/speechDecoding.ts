@@ -16,6 +16,11 @@
 // PREDICTS it from what this machine last detected, and the result is CHECKED: a setting narrower
 // than the one the detected language needs is never kept. finishWhisper refuses it and runWhisper
 // runs again at the width that language needs.
+//
+// The engine says how sure it is of the language it detected. Music, read as speech, comes back as some language the
+// engine is not sure of (art-daddy/backlog#278). A language it was not sure of is never remembered, so it never decides
+// how the NEXT file starts. It changes nothing about this file: its transcript is checked and run again exactly as any
+// other, because the engine can be just as unsure of real speech.
 import evidence from "./speechGate.json";
 import type { SpeechBackend } from "./speechPace";
 import { whisperCode } from "./whisperLanguages";
@@ -175,6 +180,19 @@ export class WeakDecodeError extends Error {
     super(`decoded with a beam of ${used}, narrower than "${detected}" needs`);
     this.name = "WeakDecodeError";
   }
+}
+
+/** The engine gives the language it detected a probability. Below one half it rates the other languages together as more
+ *  likely than that one: it is not sure what it heard. */
+export const SURE_LANGUAGE_P = 0.5;
+
+/** Whether the language the engine detected may be remembered as the language this PC hears: unless the engine said it
+ *  was not sure of it (a probability below {@link SURE_LANGUAGE_P}). A run that said nothing about it (a language that
+ *  was named, an output whose middle was dropped) is taken as it always was. This decides only what the NEXT file is
+ *  predicted to be: what is kept of this file, and whether it is run again at the width its language needs, never read
+ *  it, because the engine can be unsure of real speech (quiet, noisy, over music, or in two languages). */
+export function sureOfLanguage(call: { readonly p: number } | null | undefined): boolean {
+  return !(call && Number.isFinite(call.p) && call.p < SURE_LANGUAGE_P);
 }
 
 const LAST_KEY = "artdaddy.speech_language";

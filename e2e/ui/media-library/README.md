@@ -21,6 +21,19 @@ ways out (ffmpeg failing, a cancel, a close, a catalog another program holds, th
 npm run e2e:ui -- e2e/ui/media-library e2e/ui/preview
 ```
 
+## A file of a type ArtDaddy does not take
+
+`unsupported.spec.ts` (art-daddy/backlog#269, art-daddy/artdaddy#64) brings in what the app refuses: a camera's raw
+file, a PDF, a LUT and a text file dropped on the library, a track, the chat and the start screen; a raw file typed into
+the + button's and the paperclip's Open dialog, handed to the library's upload, picked with File > Import Media and with
+the start screen's Add footage; the agent's `import_media` on an AVCHD file and two folders. It reads the notice's exact
+words, the saved catalog, every file under the project and the shell's reads (a refusal reads no byte), and checks that
+files that came in before still do (an MP4 called `footage` led by a `uuid` box, `clip.mp4.backup`, `.mp4`). Two
+expected failures:
+File > Import Media says only "Linked 0 file(s)" (art-daddy/backlog#143), and a refusal in a drop is replaced by a
+later failure in the same drop (one notice at a time). The real-app half (a drag from the shell, the Windows Open
+dialog's name box, `import_media` over MCP) is `e2e/desktop/media-library/unsupported.mjs`.
+
 ## How it works
 
 They run on the agent lane's rig (`../agent-and-models/lib/qa.ts`: a fake ArtDaddy server and a QA shell standing in
@@ -60,5 +73,5 @@ Two known bugs come and go with timing, so they cannot be expected failures:
 
 Recorded with the shared helper (`e2e/lib/timing`): `import: one video linked to its library tile`, `import: a dropped
 video to its library tile`, `preview: open a project to its first picture`, `preview: seek to a new picture`,
-`preview: an HEVC clip to its first true picture` and `run_ffmpeg: ffmpeg's end to the model's next round, a 90 MB join`,
-each with the browser in its name.
+`preview: an HEVC clip to its first true picture`, `run_ffmpeg: ffmpeg's end to the model's next round, a 90 MB join` and
+`import: a refused file's message after a drop`, each with the browser in its name.

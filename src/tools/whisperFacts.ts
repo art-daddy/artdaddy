@@ -1,4 +1,5 @@
-// What a whisper-cli run prints about itself on stderr: backend, audio length, time (4i part 4).
+// What a whisper-cli run prints about itself on stderr: backend, audio length, time (4i part 4), and the language it
+// detected for each file with how sure it was (art-daddy/backlog#278).
 // Formats are whisper.cpp's own log lines, pinned by real captures in __fixtures__/whisper.
 
 export interface WhisperRunFacts {
@@ -50,6 +51,38 @@ export function whisperRunFacts(stderr: string, opts: { batch?: boolean } = {}):
   const maker = backend !== null && backend !== "cpu" ? gpuMakerOf(stderr) : null;
   if (maker !== null) facts.gpu = maker;
   return facts;
+}
+
+/** The language the engine detected for one file it read with `-l auto`: the file as it named it, the language's code and
+ *  the probability it gave that language, from 0 to 1. */
+export interface LanguageCall {
+  file: string;
+  language: string;
+  p: number;
+}
+
+const READING = /^main: processing '(.*)' \(\d+ samples/;
+const DETECTED = /^whisper_full_with_state: auto-detected language: (\S+) \(p = (\d+(?:\.\d+)?)\)/;
+
+/** Every language the engine detected, one for each file it read with `-l auto`, in the order it read them. A detection
+ *  belongs to the file of the `main: processing` line before it; one with no such line before it, or a second one for the
+ *  same file, is not read. A line is read only from its first character, so a file name that spells one is not one. */
+export function whisperLanguageCalls(stderr: string): LanguageCall[] {
+  const calls: LanguageCall[] = [];
+  let file: string | null = null;
+  for (const raw of stderr.split("\n")) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    const reading = READING.exec(line);
+    if (reading) {
+      file = reading[1];
+      continue;
+    }
+    const detected = file === null ? null : DETECTED.exec(line);
+    if (!detected || file === null) continue;
+    calls.push({ file, language: detected[1], p: Number(detected[2]) });
+    file = null;
+  }
+  return calls;
 }
 
 /** "Vulkan0" -> vulkan, "MTL0" -> metal, "CUDA1" -> cuda. */

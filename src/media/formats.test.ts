@@ -17,10 +17,14 @@ import fc from "fast-check";
 import {
   acceptedMediaSummary,
   AUDIO_EXTS,
+  filesInWords,
   IMAGE_EXTS,
+  isKnownUnsupported,
   SUBTITLE_EXTS,
   unsupportedMediaMessage,
+  unsupportedTypeText,
   VIDEO_EXTS,
+  VIDEO_FORMAT_NAMES,
   extOf,
   kindOf,
   needsPreviewProxy,
@@ -224,5 +228,147 @@ describe("what import_media says about a file it cannot import", () => {
       }),
       { numRuns: 200 },
     );
+  });
+
+  it("gives an agent the very words a person is given about the same file (art-daddy/backlog#269)", () => {
+    for (const name of ["A001_C002.braw", "take.R3D", "clip.mts", "grade.cube", "notes.pdf"])
+      expect(unsupportedMediaMessage(name), name).toContain(unsupportedTypeText(name));
+  });
+});
+
+// A camera's raw originals (.braw) were refused at import with nothing a person could act on, and they left
+// (art-daddy/backlog#269). Every refusal of a type ArtDaddy does not take must say that the type is not supported yet,
+// which video it does take (from the one list, never a typed copy) and how to get a copy it takes, in words a person
+// knows: the types by name (MP4, WebM), never a codec (art-daddy/artdaddy#64).
+describe("what a person is told about a type ArtDaddy does not take", () => {
+  const unsupportedExt = fc
+    .stringMatching(/^[a-z0-9]{1,6}$/)
+    .filter((e) => kindOf(`x.${e}`) === null);
+  /** The video list as the text gives it, read back: "MP4, M4V, ... or AVI". */
+  const videoListOf = (text: string): string[] => {
+    const m = /takes video as (.+?) files/.exec(text);
+    return m ? m[1].split(/, | or /) : [];
+  };
+  /** The type of copy the text asks for ("MP4" in "Save an MP4 copy"), or "" when it asks for none. */
+  const copyAskedFor = (text: string): string => /\bSave an? (\S+) copy\b/.exec(text)?.[1] ?? "";
+  /** Codec names, which a person bringing in a file need not know. */
+  const CODEC = /prores|h\.?\s?26[45]|hevc|\bav1\b|codec/i;
+  /** What the text says once it has named the refused types: the video taken and the way to a copy. */
+  const toldAfterNaming = (text: string): string => text.slice(text.indexOf("ArtDaddy takes"));
+
+  it("has a name for every video type the importer takes: its own extension, in plain capitals", () => {
+    expect(Object.keys(VIDEO_FORMAT_NAMES).sort()).toEqual([...VIDEO_EXTS].sort());
+    for (const e of VIDEO_EXTS) {
+      expect(VIDEO_FORMAT_NAMES[e]?.toLowerCase(), e).toBe(e);
+      expect(VIDEO_FORMAT_NAMES[e], e).toMatch(/^[A-Z][A-Za-z0-9]*$/);
+    }
+  });
+
+  it("says it in full, with no codec names: the camera maker's way for camera raw, the general way for the rest", () => {
+    expect(unsupportedTypeText("A001_C002.braw")).toBe(
+      "Blackmagic RAW (.braw) files are not supported yet. ArtDaddy takes video as MP4, M4V, MOV, WebM, MKV or AVI " +
+        "files, plus the usual picture, sound and subtitle files. Save an MP4 copy with your camera maker's free " +
+        "software, then import that copy.",
+    );
+    expect(unsupportedTypeText("00001.mts")).toBe(
+      ".mts files are not supported yet. ArtDaddy takes video as MP4, M4V, MOV, WebM, MKV or AVI files, plus the " +
+        "usual picture, sound and subtitle files. Save an MP4 copy with the app or device that made it, then import " +
+        "that copy.",
+    );
+  });
+
+  it("says the type is not supported yet and lists exactly the video the importer takes, read from its list", () => {
+    fc.assert(
+      fc.property(unsupportedExt, (ext) => {
+        const text = unsupportedTypeText(`clip.${ext}`);
+        expect(text).toContain("not supported yet");
+        expect(videoListOf(text).map((n) => n.toLowerCase())).toEqual([...VIDEO_EXTS]);
+        // ...never names a codec, and any copy it asks for is one the importer takes as video.
+        expect(toldAfterNaming(text)).not.toMatch(CODEC);
+        const copy = copyAskedFor(text);
+        if (copy) expect(kindOf(`x.${copy.toLowerCase()}`), text).toBe("video");
+      }),
+      { numRuns: 200 },
+    );
+    // ...and every format it offers is one the importer takes as video.
+    for (const n of videoListOf(unsupportedTypeText("A001.braw")))
+      expect(kindOf(`x.${n.toLowerCase()}`), n).toBe("video");
+  });
+
+  it("tells someone with a camera's raw files to save an MP4 copy with the camera maker's software", () => {
+    for (const [name, label] of [
+      ["A001_C002.braw", "Blackmagic RAW (.braw)"],
+      ["D:\\Card\\CLIP.BRAW", "Blackmagic RAW (.braw)"],
+      ["A001_C002_0101AB.R3D", "REDCODE RAW (.r3d)"],
+      ["clip.crm", "Canon Cinema RAW Light (.crm)"],
+    ]) {
+      const text = unsupportedTypeText(name);
+      expect(text, name).toContain(`${label} files are not supported yet.`);
+      expect(text, name).toContain(
+        "Save an MP4 copy with your camera maker's free software, then import that copy.",
+      );
+      expect(toldAfterNaming(text), name).not.toMatch(CODEC);
+    }
+  });
+
+  it("gives any other type the general way to a copy, never the camera maker's", () => {
+    for (const name of ["clip.mts", "broadcast.MXF", "old.wmv", "song.wma"]) {
+      const text = unsupportedTypeText(name);
+      expect(text, name).toContain(`.${extOf(name)} files are not supported yet.`);
+      expect(text, name).toContain(
+        "Save an MP4 copy with the app or device that made it, then import that copy.",
+      );
+      expect(text, name).not.toContain("camera maker");
+    }
+    fc.assert(
+      fc.property(unsupportedExt, (ext) => {
+        const text = unsupportedTypeText(`clip.${ext}`);
+        expect(text.includes("camera maker")).toBe(["braw", "r3d", "crm", "ari"].includes(ext));
+      }),
+      { numRuns: 200 },
+    );
+  });
+
+  it("names every type of a mixed refusal, and the camera's way when one of them is camera raw", () => {
+    const text = unsupportedTypeText(["A001.braw", "A001.xml", "A002.braw"]);
+    expect(text).toContain("Blackmagic RAW (.braw) and .xml files are not supported yet.");
+    expect(text).toContain("camera maker's free software");
+    // A folder of many kinds names four and counts the rest, so the notice stays readable.
+    const many = unsupportedTypeText(["a.aa", "b.bb", "c.cc", "d.dd", "e.ee", "f.ff"]);
+    expect(many).toContain(".aa, .bb, .cc, .dd and 2 other file types are not supported yet.");
+  });
+
+  it("says a folder or a name with no extension is not taken this way, and still lists the video it takes", () => {
+    const text = unsupportedTypeText(["Shoot day 1"]);
+    expect(text).toContain("Folders and files with no extension can't be brought in this way");
+    expect(text).not.toContain("not supported yet");
+    expect(videoListOf(text).map((n) => n.toLowerCase())).toEqual([...VIDEO_EXTS]);
+  });
+
+  it("gives a file named after one of JavaScript's own object members the plain words", () => {
+    for (const name of ["x.constructor", "x.__proto__"]) {
+      for (const text of [unsupportedTypeText(name), unsupportedMediaMessage(name)]) {
+        expect(text, name).not.toMatch(/function|native code|\[object/);
+        expect(text, name).toContain(`.${extOf(name)} files are not supported yet.`);
+        expect(text, name).toContain("with the app or device that made it");
+      }
+    }
+  });
+
+  it("names up to three files and counts the rest", () => {
+    expect(filesInWords(["a.braw"])).toBe("a.braw");
+    expect(filesInWords(["a.braw", "b.braw"])).toBe("2 files (a.braw, b.braw)");
+    expect(filesInWords(["a", "b", "c", "d", "e"])).toBe("5 files (a, b, c and 2 more)");
+  });
+});
+
+// What a door refuses at once, by the name alone: only the types ArtDaddy knows it can never use. Every other name is
+// imported as it was before this check existed (lib/upload.baseParity.test.ts).
+describe("the types refused by name", () => {
+  it("knows by name only the types it can never use", () => {
+    for (const name of ["A001.braw", "a.R3D", "c.crm", "f.ari", "grade.cube", "notes.pdf"])
+      expect(isKnownUnsupported(name), name).toBe(true);
+    for (const name of ["footage", "clip.mp4.backup", ".mp4", "tape.mts", "clip.mp4"])
+      expect(isKnownUnsupported(name), name).toBe(false);
   });
 });

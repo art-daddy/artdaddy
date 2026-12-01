@@ -33,10 +33,19 @@ const TIP_ROWS = 4;
 
 const times = (n: number): string => (n === 1 ? "once" : `${n} times`);
 
+/** What the person is told when Windows would not let the speech engine run, and what they can do about it. No
+ *  "try again": the same start would be refused the same way until the PC allows it. */
+const BLOCKED_WORDS =
+  "Windows blocked the speech engine on this PC (Smart App Control or another app control policy).";
+const BLOCKED_NEXT =
+  "Nothing is transcribed while Windows blocks it; the rest of the app works. On a work or school PC, ask whoever manages it to allow ArtDaddy.";
+
 /** What happens next for one failure, so that the person knows whether Retry is the way. */
 function nextNote(f: SpeechFailure): string {
   if (f.id === ENGINE_FAILURE_ID)
-    return "Nothing is transcribed on this PC until the engine starts. Retry tries it again.";
+    return f.blocked
+      ? BLOCKED_NEXT
+      : "Nothing is transcribed on this PC until the engine starts. Retry tries it again.";
   return f.willRetry
     ? `Tried ${times(f.attempts)}. It is tried again by itself when the project next opens or changes; Retry does it now.`
     : `Tried ${times(f.attempts)}, and then stopped. Retry tries it again now.`;
@@ -45,9 +54,10 @@ function nextNote(f: SpeechFailure): string {
 function headlineOf(failures: readonly SpeechFailure[]): string {
   if (failures.length > 1) return `Transcription failed (${failures.length})`;
   const [only] = failures;
-  return only.id === ENGINE_FAILURE_ID
-    ? "Transcription is off: the speech engine cannot start"
-    : `Transcription failed: ${only.label ?? "a file"}`;
+  if (only.id !== ENGINE_FAILURE_ID) return `Transcription failed: ${only.label ?? "a file"}`;
+  return only.blocked
+    ? "Transcription is off: Windows blocked the speech engine"
+    : "Transcription is off: the speech engine cannot start";
 }
 
 /** A background transcription that failed: the headline, the exact errors on hover or focus (or pinned open with a
@@ -130,7 +140,9 @@ function SpeechFailureItem(): JSX.Element | null {
           {shown.map((f) => (
             <div key={f.id}>
               <div className="font-medium">{f.label ?? "The speech engine"}</div>
-              <div className="text-ink-dim">{REASON_WORDS[f.reason]}</div>
+              <div className="text-ink-dim">
+                {f.id === ENGINE_FAILURE_ID && f.blocked ? BLOCKED_WORDS : REASON_WORDS[f.reason]}
+              </div>
               <div className="mt-0.5 max-h-24 overflow-hidden break-words font-mono text-[10px] text-neutral-400">
                 {f.message}
               </div>

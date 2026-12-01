@@ -41,6 +41,7 @@ import {
 } from "../tools/speechAdmission";
 import { classifyTranscriptFailure, isSpeechCancelled } from "../tools/speechFailure";
 import { cpuOnlyNow } from "../tools/speechBackend";
+import { allowEngineStarts } from "../tools/speechEngineStart";
 import { readPace } from "../tools/speechPace";
 import type { ProjectStoreAccess } from "../tools/store";
 import type { BatchOutcome, TranscribeWindow } from "../tools/transcribe";
@@ -506,21 +507,28 @@ export class IndexCoordinator {
     }
   }
 
-  /** The speech engine could not start three times, and the queue was dropped: give it another chance. What was
-   *  dropped is put back, and a sweep finds the files that were never queued because the engine was down. */
+  /** The speech engine could not start three times, and the queue was dropped, or it could not start for a file and
+   *  the person was told: give it another chance. The engine may be started again (speechEngineStart.ts), what it
+   *  kept from running is put back, and once it was down a sweep finds the files that were never queued. */
   private retryEngine(): void {
     useSpeechFailures.getState().clear(this.owner, ENGINE_FAILURE_ID);
-    if (!this.engineDown) return;
+    allowEngineStarts();
+    const wasDown = this.engineDown;
     this.engineDown = false;
     this.engineAttempts = 0;
+    this.requeueDroppedByEngine();
+    if (wasDown) void this.sweep(this.lastTimeline, this.lastPlayhead);
+    if (this.txQ.length > 0 && !this.txRunning) void this.drainTranscripts();
+  }
+
+  /** Put back what the failure to start the speech engine kept from running, behind what is queued. */
+  private requeueDroppedByEngine(): void {
     const queued = new Set(this.txQ.map(txKey));
     for (const job of this.droppedByEngine.splice(0)) {
       if (queued.has(txKey(job))) continue;
       queued.add(txKey(job));
       this.txQ.push(job);
     }
-    void this.sweep(this.lastTimeline, this.lastPlayhead);
-    if (this.txQ.length > 0 && !this.txRunning) void this.drainTranscripts();
   }
 
   /** A linked file the user moved or deleted is OFFLINE, not failing (UJ-014): the library panel
@@ -937,6 +945,7 @@ export class IndexCoordinator {
       const outcome = outcomes[i] ?? { ok: false, error: new Error("transcription did not run") };
       if (outcome.ok) {
         this.clearFailure(txKey(job)); // it failed before, and is done now
+        this.engineStarted();
         continue;
       }
       // Not a failure of the file or of the engine, and nothing to report: a file left for the parts a
@@ -1044,17 +1053,30 @@ export class IndexCoordinator {
   }
 
   /** The engine could not START. That is the machine's state, not this asset's, so retrying the
-   *  next file repeats it exactly — stop the pass and say so ONCE instead of once per asset. The files it
-   *  kept from running are remembered, so that Retry on the status bar can put them back. */
+   *  next file repeats it exactly — stop the pass and say so ONCE instead of once per asset. The person is told at the
+   *  first refusal, so that one clip is never a silent failure; after {@link MAX_ENGINE_ATTEMPTS} the queue is dropped.
+   *  The files it kept from running are remembered, so that Retry on the status bar can put them back. */
   private onEngineUnavailable(err: unknown, hit: readonly TxJob[]): void {
     if (this.disposed || this.engineDown) return;
     this.droppedByEngine.push(...hit);
     this.engineAttempts += 1;
-    if (this.engineAttempts < MAX_ENGINE_ATTEMPTS) return;
-    this.engineDown = true;
-    this.droppedByEngine.push(...this.txQ.splice(0));
-    reportAppError(`speech engine unavailable, transcription disabled: ${String(err).slice(-160)}`);
+    if (this.engineAttempts >= MAX_ENGINE_ATTEMPTS) {
+      this.engineDown = true;
+      this.droppedByEngine.push(...this.txQ.splice(0));
+      reportAppError(
+        `speech engine unavailable, transcription disabled: ${String(err).slice(-160)}`,
+      );
+    }
     this.showEngineFailure(err);
+  }
+
+  /** A transcription made it through the engine: whatever kept it from starting before has passed, so its notice
+   *  goes, and what it kept from running is put back. */
+  private engineStarted(): void {
+    if (this.engineAttempts === 0 || this.engineDown) return;
+    this.engineAttempts = 0;
+    useSpeechFailures.getState().clear(this.owner, ENGINE_FAILURE_ID);
+    this.requeueDroppedByEngine();
   }
 
   private showEngineFailure(err: unknown): void {
@@ -1069,6 +1091,8 @@ export class IndexCoordinator {
         at: Date.now(),
         attempts: this.engineAttempts,
         willRetry: false,
+        // Windows would not let the engine run: the notice names that, and what the person can do about it.
+        ...((err as { blocked?: unknown } | null)?.blocked === true ? { blocked: true } : {}),
       });
     } catch {
       /* the status bar's list: nothing in the queue depends on it */

@@ -22,6 +22,7 @@ import {
   AUDIO_EXTS,
   IMAGE_EXTS,
   SUBTITLE_EXTS,
+  unsupportedTypeText,
   VIDEO_EXTS,
 } from "../media/formats";
 import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
@@ -555,6 +556,62 @@ describe("import_media", () => {
       expect(r.ok).toBe(false);
       expect(r.error).toContain("not its subfolders");
       expect(r.error).toContain(acceptedMediaSummary());
+    });
+
+    // art-daddy/backlog#269: an agent asked to bring in a camera's .braw originals must be able to tell the person what
+    // the person would be told: not supported yet, the video ArtDaddy takes, and how to get a copy it takes.
+    it.each([
+      ["a camera's raw file", "A001_C002.braw", "camera maker's free software"],
+      ["a file of any other type", "tape.mts", "with the app or device that made it"],
+    ])("refuses %s with the words the person is given, and adds nothing", async (_, name, how) => {
+      const { fs, abs } = fileAt(name);
+      const r = (await importMediaTool({ source: { path: abs } }, ctxWith(fs))) as Any;
+      expect(r.ok).toBe(false);
+      expect(r.error).toContain(unsupportedTypeText(name));
+      expect(r.error).toContain(how);
+      expect(r.error).toContain(acceptedMediaSummary());
+      expect(tele.items).toEqual([]); // refused before any import began
+      expect([...fs.files.keys()].some((k) => k.endsWith("library.json"))).toBe(false);
+    });
+
+    it("says the same for a raw file sent as bytes under its own name", async () => {
+      const r = (await importMediaTool(
+        { source: { bytes: btoa("raw") }, name: "A001_C002_0101AB.R3D" },
+        ctxWith(),
+      )) as Any;
+      expect(r.ok).toBe(false);
+      expect(r.error).toContain(unsupportedTypeText("A001_C002_0101AB.R3D"));
+    });
+
+    it("says why a folder of a camera's raw files brought nothing in", async () => {
+      const fs = new MockFs();
+      fs.bytes.set(joinPath("D:/card/A001_C001.braw"), new Uint8Array([1]));
+      fs.bytes.set(joinPath("D:/card/A001_C002.braw"), new Uint8Array([2]));
+      const r = (await importMediaTool({ source: { path: "D:/card" } }, ctxWith(fs))) as Any;
+      expect(r.ok).toBe(false);
+      expect(r.error).toContain(unsupportedTypeText(["A001_C001.braw", "A001_C002.braw"]));
+      expect(r.error).toContain("camera maker's free software");
+    });
+
+    it("imports the media of a folder and says which files it left, and why", async () => {
+      const fs = new MockFs();
+      fs.bytes.set(joinPath("D:/card/A001_C001.braw"), new Uint8Array([1]));
+      fs.bytes.set(joinPath("D:/card/sound.wav"), new Uint8Array([2]));
+      const r = (await importMediaTool({ source: { path: "D:/card" } }, ctxWith(fs))) as Any;
+      expect(r.ok).toBe(true);
+      expect(r.imported.map((i: Any) => i.filename)).toEqual(["sound.wav"]);
+      expect(r.note).toContain("Not imported from this folder: A001_C001.braw.");
+      expect(r.note).toContain(unsupportedTypeText("A001_C001.braw"));
+    });
+
+    it("still links a file of a type it takes, and a folder holding only those says nothing of skipping", async () => {
+      const { fs, abs } = fileAt("wide.mov");
+      const r = (await importMediaTool({ source: { path: abs } }, ctxWith(fs))) as Any;
+      expect(r).toMatchObject({ ok: true, filename: "wide.mov", kind: "video", external: true });
+      expect(String(r.note ?? "")).not.toContain("not supported");
+      const folder = (await importMediaTool({ source: { path: "D:/stuff" } }, ctxWith(fs))) as Any;
+      expect(folder.ok).toBe(true);
+      expect(folder.note).toBeUndefined();
     });
 
     it("never refuses, as an unsupported type, a name whose extension the app accepts", async () => {

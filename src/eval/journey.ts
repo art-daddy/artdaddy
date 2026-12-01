@@ -11,7 +11,7 @@
 // Every stub mirrors the REAL tool's result shape (notably get_transcript's
 // `word_format` rows in PROJECT FRAMES) so the model is never taught a fiction.
 import type { ClientToolRegistry } from "../tools/registry";
-import { kindOf } from "../media/formats";
+import { extOf, kindOf, unsupportedMediaMessage } from "../media/formats";
 import { exportDestination } from "../timeline/render";
 
 /** One queued export, as the real tool reports it. */
@@ -52,6 +52,26 @@ export const JOURNEY_LAST_WORD_FRAME = JOURNEY_WORDS[JOURNEY_WORDS.length - 1][2
 /** The media_ref the narration clip in a journey seed points at. */
 export const JOURNEY_NARRATION_REF = "media_narration";
 
+/** The real import's refusal of a file whose type the app does not take (tools/import.ts importMediaTool), word for word,
+ *  or "" when it takes it. The file is filed under the name given, else the last part of its path or link, and a path's own
+ *  type counts too, as in the app. Only a name with an extension is judged: a nameless import was always taken here. */
+function refusedImport(a: Record<string, unknown>, src: Record<string, unknown>): string {
+  const leaf = (s: string): string => s.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? "";
+  const path = typeof src.path === "string" ? src.path.trim() : "";
+  const url = typeof src.url === "string" ? src.url.trim() : "";
+  let filename = typeof a.name === "string" ? a.name.trim() : "";
+  if (!filename && path) filename = leaf(path);
+  else if (!filename && url) {
+    try {
+      filename = leaf(new URL(url).pathname);
+    } catch {
+      filename = leaf(url);
+    }
+  }
+  if (!extOf(filename) || kindOf(filename) || (path && kindOf(path))) return "";
+  return unsupportedMediaMessage(filename);
+}
+
 /** Register the workflow stand-ins. Timeline tools are registered separately and
  *  are the REAL implementations — only these three are stood in for. */
 export function registerJourneyStubs(
@@ -61,9 +81,11 @@ export function registerJourneyStubs(
 ): void {
   registry.register("import_media", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
+    const src = (a.source ?? {}) as Record<string, unknown>;
+    const refused = refusedImport(a, src);
+    if (refused) return { ok: false, error: refused };
     const name =
       typeof a.name === "string" && a.name ? a.name : `asset_${state.imported.length + 1}`;
-    const src = (a.source ?? {}) as Record<string, unknown>;
     const from = String(src.path ?? src.url ?? "bytes");
     const kind = kindOf(from) === "audio" ? "audio" : "video";
     const media_ref = `media_${String(name)

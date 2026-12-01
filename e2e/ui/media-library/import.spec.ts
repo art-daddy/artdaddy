@@ -280,10 +280,6 @@ test.describe("importing media", () => {
   test("a file the app does not open, dropped with a video, is turned away with a word to the person", async ({
     qa,
   }) => {
-    knownBug(
-      "art-daddy/backlog#144: Dropping a file the app does not import (a PDF) shows nothing at all: no import and no message",
-      /the person is told/,
-    );
     const id = await openProject(qa, PROJECT);
     const [pdf, clip] = await onDisk(qa, {
       "shot list.pdf": "notes.pdf",
@@ -298,5 +294,20 @@ test.describe("importing media", () => {
       qa.page.getByText(/shot list\.pdf|not imported|can't import|cannot import|not supported/i),
       "the person is told",
     ).toBeVisible({ timeout: 5_000 });
+  });
+
+  // art-daddy/backlog#269: a camera's raw originals were turned away with nothing a person could act on.
+  test("a camera's raw file dropped on the library is turned away with the video ArtDaddy takes and how to get a copy", async ({
+    qa,
+  }) => {
+    const id = await openProject(qa, PROJECT);
+    // The bytes do not matter: a file is told apart by its name before anything reads it.
+    const [raw] = await onDisk(qa, { "A001_C002.braw": "notes.pdf" });
+    await osDrop(qa.page, [raw], libraryPane(qa.page));
+    await expect(notice(qa.page)).toContainText(
+      /Couldn't import A001_C002\.braw: Blackmagic RAW \(\.braw\) files are not supported yet\..*MP4.*MOV.*Save an MP4 copy with your camera maker's free software/,
+      { timeout: 10_000 },
+    );
+    expect(await savedRows(qa, id)).toEqual([]);
   });
 });
