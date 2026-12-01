@@ -828,8 +828,8 @@ const GUARD_FRAMES = 30;
 
 /** Budgets, from the measurements of the pull request (1 Dec 2026, the Windows lab PC, 16 logical processors, busy with other workers' jobs; the dialog's
  *  engine, each ffmpeg alone under a 12 GB cap) with a margin:
- *    one photo:   this change 1628-1629 MiB, its first frame 4.4-7.7 s after the build began (three runs); the code before 2106 MiB, 6.1 s.
- *    20 photos:   this change 5868-5869 MiB (the first part opens 5 of them), 21.2-28.2 s (three runs); the code before 11095 MiB, 50.6-72.4 s (two).
+ *    one photo:   this change 1628-1629 MiB, its first frame 3.7-7.7 s after the build began (four runs); the code before 2106-2107 MiB, 6.1 and 7.6 s.
+ *    20 photos:   this change 5868-5869 MiB (the first part opens 5 of them), 21.2-28.2 s (four runs); the code before 11095 MiB, 50.6 and 65.7 s (two runs).
  *  The memory budgets sit between the two. One photo's first frame was not faster by more than this PC's noise, so its time budget only catches a first frame
  *  that waits for frames made ahead (#68's bug: minutes); twenty photos' is between the two. The streamed engine runs its graph on one thread and decodes
  *  each picture on one, so the memory does not grow with the machine; the times are given more on a machine with fewer processors (TIME_SCALE). Per-runner
