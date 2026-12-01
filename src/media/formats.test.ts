@@ -24,6 +24,7 @@ import {
   unsupportedMediaMessage,
   unsupportedTypeText,
   VIDEO_EXTS,
+  VIDEO_FORMAT_NAMES,
   extOf,
   kindOf,
   needsPreviewProxy,
@@ -237,32 +238,64 @@ describe("what import_media says about a file it cannot import", () => {
 
 // A camera's raw originals (.braw) were refused at import with nothing a person could act on, and they left
 // (art-daddy/backlog#269). Every refusal of a type ArtDaddy does not take must say that the type is not supported yet,
-// which video it does take (from the one list, never a typed copy) and how to get a copy it takes.
+// which video it does take (from the one list, never a typed copy) and how to get a copy it takes, in words a person
+// knows: the types by name (MP4, WebM), never a codec (art-daddy/artdaddy#64).
 describe("what a person is told about a type ArtDaddy does not take", () => {
   const unsupportedExt = fc
     .stringMatching(/^[a-z0-9]{1,6}$/)
     .filter((e) => kindOf(`x.${e}`) === null);
-  /** The video list as the text gives it, read back: ".mp4, .m4v, ... or .avi". */
+  /** The video list as the text gives it, read back: "MP4, M4V, ... or AVI". */
   const videoListOf = (text: string): string[] => {
-    const m = /takes video in (.+?) files/.exec(text);
+    const m = /takes video as (.+?) files/.exec(text);
     return m ? m[1].split(/, | or /) : [];
   };
+  /** The type of copy the text asks for ("MP4" in "Save an MP4 copy"), or "" when it asks for none. */
+  const copyAskedFor = (text: string): string => /\bSave an? (\S+) copy\b/.exec(text)?.[1] ?? "";
+  /** Codec names, which a person bringing in a file need not know. */
+  const CODEC = /prores|h\.?\s?26[45]|hevc|\bav1\b|codec/i;
+  /** What the text says once it has named the refused types: the video taken and the way to a copy. */
+  const toldAfterNaming = (text: string): string => text.slice(text.indexOf("ArtDaddy takes"));
+
+  it("has a name for every video type the importer takes: its own extension, in plain capitals", () => {
+    expect(Object.keys(VIDEO_FORMAT_NAMES).sort()).toEqual([...VIDEO_EXTS].sort());
+    for (const e of VIDEO_EXTS) {
+      expect(VIDEO_FORMAT_NAMES[e]?.toLowerCase(), e).toBe(e);
+      expect(VIDEO_FORMAT_NAMES[e], e).toMatch(/^[A-Z][A-Za-z0-9]*$/);
+    }
+  });
+
+  it("says it in full, with no codec names: the camera maker's way for camera raw, the general way for the rest", () => {
+    expect(unsupportedTypeText("A001_C002.braw")).toBe(
+      "Blackmagic RAW (.braw) files are not supported yet. ArtDaddy takes video as MP4, M4V, MOV, WebM, MKV or AVI " +
+        "files, plus the usual picture, sound and subtitle files. Save an MP4 copy with your camera maker's free " +
+        "software, then import that copy.",
+    );
+    expect(unsupportedTypeText("00001.mts")).toBe(
+      ".mts files are not supported yet. ArtDaddy takes video as MP4, M4V, MOV, WebM, MKV or AVI files, plus the " +
+        "usual picture, sound and subtitle files. Save an MP4 copy with the app or device that made it, then import " +
+        "that copy.",
+    );
+  });
 
   it("says the type is not supported yet and lists exactly the video the importer takes, read from its list", () => {
     fc.assert(
       fc.property(unsupportedExt, (ext) => {
         const text = unsupportedTypeText(`clip.${ext}`);
         expect(text).toContain("not supported yet");
-        expect(videoListOf(text)).toEqual(VIDEO_EXTS.map((e) => `.${e}`));
+        expect(videoListOf(text).map((n) => n.toLowerCase())).toEqual([...VIDEO_EXTS]);
+        // ...never names a codec, and any copy it asks for is one the importer takes as video.
+        expect(toldAfterNaming(text)).not.toMatch(CODEC);
+        const copy = copyAskedFor(text);
+        if (copy) expect(kindOf(`x.${copy.toLowerCase()}`), text).toBe("video");
       }),
       { numRuns: 200 },
     );
     // ...and every format it offers is one the importer takes as video.
-    for (const e of videoListOf(unsupportedTypeText("A001.braw")))
-      expect(kindOf(`x${e}`), e).toBe("video");
+    for (const n of videoListOf(unsupportedTypeText("A001.braw")))
+      expect(kindOf(`x.${n.toLowerCase()}`), n).toBe("video");
   });
 
-  it("tells someone with a camera's raw files to export a ProRes or H.264 copy with the camera maker's software", () => {
+  it("tells someone with a camera's raw files to save an MP4 copy with the camera maker's software", () => {
     for (const [name, label] of [
       ["A001_C002.braw", "Blackmagic RAW (.braw)"],
       ["D:\\Card\\CLIP.BRAW", "Blackmagic RAW (.braw)"],
@@ -272,8 +305,9 @@ describe("what a person is told about a type ArtDaddy does not take", () => {
       const text = unsupportedTypeText(name);
       expect(text, name).toContain(`${label} files are not supported yet.`);
       expect(text, name).toContain(
-        "Export a ProRes or H.264 (MP4) copy with your camera maker's free software",
+        "Save an MP4 copy with your camera maker's free software, then import that copy.",
       );
+      expect(toldAfterNaming(text), name).not.toMatch(CODEC);
     }
   });
 
@@ -281,7 +315,9 @@ describe("what a person is told about a type ArtDaddy does not take", () => {
     for (const name of ["clip.mts", "broadcast.MXF", "old.wmv", "song.wma"]) {
       const text = unsupportedTypeText(name);
       expect(text, name).toContain(`.${extOf(name)} files are not supported yet.`);
-      expect(text, name).toContain("with the app or device that made it");
+      expect(text, name).toContain(
+        "Save an MP4 copy with the app or device that made it, then import that copy.",
+      );
       expect(text, name).not.toContain("camera maker");
     }
     fc.assert(
@@ -306,7 +342,7 @@ describe("what a person is told about a type ArtDaddy does not take", () => {
     const text = unsupportedTypeText(["Shoot day 1"]);
     expect(text).toContain("Folders and files with no extension can't be brought in this way");
     expect(text).not.toContain("not supported yet");
-    expect(videoListOf(text)).toEqual(VIDEO_EXTS.map((e) => `.${e}`));
+    expect(videoListOf(text).map((n) => n.toLowerCase())).toEqual([...VIDEO_EXTS]);
   });
 
   it("gives a file named after one of JavaScript's own object members the plain words", () => {

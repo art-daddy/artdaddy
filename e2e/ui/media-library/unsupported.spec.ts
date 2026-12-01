@@ -36,11 +36,10 @@ const PROJECT = "sweep_qa_media_refused";
 
 // The words a person reads, written out in full: what ArtDaddy takes, and the two ways to a copy it takes.
 const TAKES =
-  "ArtDaddy takes video in .mp4, .m4v, .mov, .webm, .mkv or .avi files, plus the usual picture, sound and subtitle files.";
+  "ArtDaddy takes video as MP4, M4V, MOV, WebM, MKV or AVI files, plus the usual picture, sound and subtitle files.";
 const CAMERA_WAY =
-  "Export a ProRes or H.264 (MP4) copy with your camera maker's free software, then import that copy.";
-const OTHER_WAY =
-  "Save or export a copy in one of those formats with the app or device that made it, then import that copy.";
+  "Save an MP4 copy with your camera maker's free software, then import that copy.";
+const OTHER_WAY = "Save an MP4 copy with the app or device that made it, then import that copy.";
 const BRAW = `Couldn't import A001_C002.braw: Blackmagic RAW (.braw) files are not supported yet. ${TAKES} ${CAMERA_WAY}`;
 const R3D = `Couldn't import C001_C003.r3d: REDCODE RAW (.r3d) files are not supported yet. ${TAKES} ${CAMERA_WAY}`;
 const PDF = `Couldn't import shot list.pdf: .pdf files are not supported yet. It is a document, not media; export the pages you need as images. ${TAKES}`;
@@ -159,8 +158,9 @@ test.describe("a file of a type ArtDaddy does not take", () => {
     wait.stop();
 
     expect(await noticeWords(qa.page)).toBe(BRAW);
-    // Every video extension the importer takes is named (the list the message is read from, walked whole).
-    for (const ext of VIDEO_EXTS) expect(await noticeWords(qa.page)).toContain(`.${ext}`);
+    // Every video type the importer takes is named, in capitals (the list the message is read from, walked whole).
+    const listed = /takes video as (.+?) files/.exec(await noticeWords(qa.page))?.[1] ?? "";
+    expect(listed.split(/, | or /).map((n) => n.toLowerCase())).toEqual([...VIDEO_EXTS]);
     // Refused by its name: not one byte of it read, no ffprobe, nothing written into the project.
     expect(reads(qa) - readsBefore, "bytes read of the refused file").toBe(0);
     expect(qa.shell.sidecarRuns.length).toBe(sidecarsBefore);

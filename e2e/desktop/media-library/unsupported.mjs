@@ -74,11 +74,10 @@ const DROP_HELPER = path.join(root, "e2e", "desktop", "media-library", "osDropFi
 
 // The words a person (and an agent) reads, written out in full.
 const TAKES =
-  "ArtDaddy takes video in .mp4, .m4v, .mov, .webm, .mkv or .avi files, plus the usual picture, sound and subtitle files.";
+  "ArtDaddy takes video as MP4, M4V, MOV, WebM, MKV or AVI files, plus the usual picture, sound and subtitle files.";
 const CAMERA_WAY =
-  "Export a ProRes or H.264 (MP4) copy with your camera maker's free software, then import that copy.";
-const OTHER_WAY =
-  "Save or export a copy in one of those formats with the app or device that made it, then import that copy.";
+  "Save an MP4 copy with your camera maker's free software, then import that copy.";
+const OTHER_WAY = "Save an MP4 copy with the app or device that made it, then import that copy.";
 const ACCEPTED =
   "video: mp4, m4v, mov, webm, mkv, avi; images: png, jpg, jpeg, gif, webp, bmp, avif, tif, tiff, heic, heif; " +
   "audio: mp3, wav, m4a, aac, flac, ogg, oga, opus, aiff, aif, aifc, caf; subtitles: srt, vtt";

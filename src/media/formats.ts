@@ -151,10 +151,20 @@ const CAMERA_RAW: ReadonlyMap<string, string> = new Map([
   ["ari", "ARRIRAW"],
 ]);
 
+/** Each video type the importer takes, named the way a person knows it: its extension in plain capitals. Typed over
+ *  VIDEO_EXTS, so a video type cannot be added without its name. */
+export const VIDEO_FORMAT_NAMES: Readonly<Record<(typeof VIDEO_EXTS)[number], string>> = {
+  mp4: "MP4",
+  m4v: "M4V",
+  mov: "MOV",
+  webm: "WebM",
+  mkv: "MKV",
+  avi: "AVI",
+};
+
 const CAMERA_RAW_HINT =
-  "Export a ProRes or H.264 (MP4) copy with your camera maker's free software, then import that copy.";
-const OTHER_HINT =
-  "Save or export a copy in one of those formats with the app or device that made it, then import that copy.";
+  "Save an MP4 copy with your camera maker's free software, then import that copy.";
+const OTHER_HINT = "Save an MP4 copy with the app or device that made it, then import that copy.";
 const NO_EXTENSION =
   "Folders and files with no extension can't be brought in this way: pick or drop the media files themselves.";
 /** How many file types a refusal names before it counts the rest. */
@@ -168,9 +178,10 @@ function inWords(items: readonly string[], last: "and" | "or"): string {
 }
 
 /** What a person or an agent is told about files of a type ArtDaddy does not import: that the type is not supported yet,
- *  which video it does take (read from VIDEO_EXTS, so the words cannot drift from the list) and how to get a copy it
- *  takes. Camera raw it can tell by the extension gets the camera maker's way; any other type the general one. The
- *  person who dropped or picked the files and the agent that called import_media read these same words. */
+ *  which video it does take (read from VIDEO_EXTS by their names in VIDEO_FORMAT_NAMES, so the words cannot drift from
+ *  the list; no codec names) and how to get a copy it takes. Camera raw it can tell by the extension gets the camera
+ *  maker's way; any other type the general one. The person who dropped or picked the files and the agent that called
+ *  import_media read these same words. */
 export function unsupportedTypeText(names: string | readonly string[]): string {
   const exts = [...new Set((typeof names === "string" ? [names] : names).map(extOf))];
   const typed = exts.filter((e) => e !== "");
@@ -192,8 +203,8 @@ export function unsupportedTypeText(names: string | readonly string[]): string {
     notYet,
     typed.length === 1 ? KNOWN_NOT_IMPORTABLE.get(typed[0]) : "",
     typed.length < exts.length ? NO_EXTENSION : "",
-    `ArtDaddy takes video in ${inWords(
-      VIDEO_EXTS.map((e) => `.${e}`),
+    `ArtDaddy takes video as ${inWords(
+      VIDEO_EXTS.map((e) => VIDEO_FORMAT_NAMES[e]),
       "or",
     )} files, plus the usual picture, sound and subtitle files.`,
     how,

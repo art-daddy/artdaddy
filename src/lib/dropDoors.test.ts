@@ -18,7 +18,7 @@ vi.mock("../api/appEvents", async (orig) => ({
 import { __heldEditorItems, __resetEditorEvents } from "../api/editorEvents";
 import { useAuth } from "../store/auth";
 import { useProjectNotice } from "../store/projectNotice";
-import { isKnownUnsupported, unsupportedTypeText, VIDEO_EXTS } from "../media/formats";
+import { isKnownUnsupported, unsupportedTypeText } from "../media/formats";
 import { acceptDroppedFiles, acceptDroppedPaths, MEDIA_RE } from "./upload";
 
 const held = () => __heldEditorItems().map((h) => ({ project: h.projectId, ...h.item }));
@@ -85,9 +85,9 @@ describe("a drop of paths (desktop)", () => {
     );
     const text = String(notice());
     expect(text).toContain("Blackmagic RAW (.braw) files are not supported yet.");
-    for (const e of VIDEO_EXTS) expect(text).toContain(`.${e}`);
+    expect(text).toContain("ArtDaddy takes video as MP4, M4V, MOV, WebM, MKV or AVI files");
     expect(text).toContain(
-      "Export a ProRes or H.264 (MP4) copy with your camera maker's free software",
+      "Save an MP4 copy with your camera maker's free software, then import that copy.",
     );
   });
 
