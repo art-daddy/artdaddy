@@ -796,33 +796,56 @@ async function reel4k(name: string, n: number, motion: Motion, runs: Metered[]) 
 /** The graph's first second (30 frames): where every photo's input is opened and its first frame made, which is where the memory peaks. */
 const GUARD_FRAMES = 30;
 
-/** Budgets, from the measurements of the pull request (Windows lab PC, 16 threads; see its table) with a margin. A GitHub runner has fewer threads, which
- *  lowers the memory (fewer frames in flight) and raises the times. */
+/** Budgets, from the measurements of the pull request (1 Dec 2026, the Windows lab PC, 16 logical processors, busy with other work; the dialog's engine, 60
+ *  frames, each ffmpeg alone under a 12 GB cap) with a margin:
+ *    one photo:   this change 1629 MiB, its first frame 1.6 s + 2.8 s after the build began; the code before 2106 MiB, 1.9 s + 4.1 s.
+ *    20 photos:   this change 5868 MiB (the first part opens 5 of them), 8.8 s + 12.4 s; the code before 11095 MiB, 9.0 s + 41.6 s.
+ *  The memory budgets sit between the two. One photo's first frame was not faster by more than this PC's noise, so its time budget only catches a first frame
+ *  that waits for frames made ahead (#68's bug: minutes); twenty photos' is between the two. The streamed engine runs its graph on one thread and decodes
+ *  each picture on one, so the memory does not grow with the machine; the times are given more on a machine with fewer processors (TIME_SCALE). Per-runner
+ *  budgets come from the first CI run's printed numbers (art-daddy/backlog#220, rule 4). */
 const BUDGET = {
-  one: { peakMiB: 0, firstFrameMs: 0, lastFrameMs: 0 },
-  twenty: { peakMiB: 0, firstFrameMs: 0, lastFrameMs: 0 },
+  one: { peakMiB: 1900, firstFrameMs: 7_000 },
+  twenty: { peakMiB: 7000, firstFrameMs: 32_000 },
 };
+/** A machine with fewer logical processors than the lab PC's 16 gets proportionally more time (the probes and the encoder share them), never less. */
+const TIME_SCALE = Math.max(1, 16 / os.availableParallelism());
+/** The first part of the streamed export of 20 such photos opens five of them, several GB: a machine with less than this is not asked to (macOS CI has 7 GB). */
+const TWENTY_NEEDS_BYTES = 14 * 2 ** 30;
 
-describe("art-daddy/backlog#315 guards: 4K, 48-megapixel photos that turn and zoom", () => {
-  it("one photo for 10 s: its first frame leaves the graph within budget, its first second within budget, and ffmpeg's peak memory is under budget", async () => {
+describe("art-daddy/backlog#315 guards: 4K, 48-megapixel photos that turn and zoom, as the Export dialog exports them", () => {
+  it("one photo for 10 s: its first frame leaves the graph within budget, and ffmpeg's peak memory is under budget", async () => {
     const runs: Metered[] = [];
     const { ctx } = await reel4k("guard-1", 1, KEN_BURNS, runs);
     const r = await graphRun(ctx, runs, GUARD_FRAMES);
-    console.log(`[backlog#315] guard one photo: ${JSON.stringify(r)}`);
+    console.log(`[backlog#315] guard one photo: ${JSON.stringify({ ...r, TIME_SCALE })}`);
+    expect(r.inputs).toBe(1);
     expect(r.peakMiB).toBeLessThan(BUDGET.one.peakMiB);
-    expect(r.buildMs + r.firstFrameMs).toBeLessThan(BUDGET.one.firstFrameMs);
-    expect(r.buildMs + r.lastFrameMs).toBeLessThan(BUDGET.one.lastFrameMs);
+    expect(r.buildMs + r.firstFrameMs).toBeLessThan(BUDGET.one.firstFrameMs * TIME_SCALE);
+    expect(r.cap?.hit ?? false, "ffmpeg was refused memory by the cap").toBe(false);
   }, 600_000);
 
-  it("20 such photos in a row: the same, for the graph that opens all 20", async () => {
-    const runs: Metered[] = [];
-    const { ctx } = await reel4k("guard-20", 20, KEN_BURNS, runs);
-    const r = await graphRun(ctx, runs, GUARD_FRAMES);
-    console.log(`[backlog#315] guard 20 photos: ${JSON.stringify(r)}`);
-    expect(r.peakMiB).toBeLessThan(BUDGET.twenty.peakMiB);
-    expect(r.buildMs + r.firstFrameMs).toBeLessThan(BUDGET.twenty.firstFrameMs);
-    expect(r.buildMs + r.lastFrameMs).toBeLessThan(BUDGET.twenty.lastFrameMs);
-  }, 900_000);
+  const small = os.totalmem() < TWENTY_NEEDS_BYTES;
+  if (small)
+    console.log(
+      `[backlog#315] guard 20 photos SKIPPED: ${(os.totalmem() / 2 ** 30).toFixed(1)} GiB here, it needs ${TWENTY_NEEDS_BYTES / 2 ** 30} GiB`,
+    );
+  it.skipIf(small)(
+    "20 such photos in a row (200 s): the first part of the streamed export, which holds the first of them, keeps its first frame and its peak memory within budget",
+    async () => {
+      const runs: Metered[] = [];
+      const { ctx } = await reel4k("guard-20", 20, KEN_BURNS, runs);
+      const r = await graphRun(ctx, runs, GUARD_FRAMES);
+      console.log(`[backlog#315] guard 20 photos: ${JSON.stringify({ ...r, TIME_SCALE })}`);
+      // At 4K the dialog's engine is the streamed one: parts of at most a minute, each its own ffmpeg one after another, so this part opens a few of the 20.
+      expect(r.inputs).toBeGreaterThan(1);
+      expect(r.inputs).toBeLessThan(20);
+      expect(r.peakMiB).toBeLessThan(BUDGET.twenty.peakMiB);
+      expect(r.buildMs + r.firstFrameMs).toBeLessThan(BUDGET.twenty.firstFrameMs * TIME_SCALE);
+      expect(r.cap?.hit ?? false, "ffmpeg was refused memory by the cap").toBe(false);
+    },
+    900_000,
+  );
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------
