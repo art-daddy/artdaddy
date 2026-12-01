@@ -781,6 +781,32 @@ describe("masking: the filter runs alone first, and only the files it heard voic
     expect(kept.map((t) => t?.words.length)).toEqual([5, 0, 5]);
   });
 
+  it("on the engine's own output (captured): of S2, the #278 music and S3a in one run, the music is never decoded", async () => {
+    mode.value = "mask";
+    const MASK = (name: string): string =>
+      readFileSync(path.join(__dirname, "__fixtures__", "whisper", "vad", "mask", name), "utf8");
+    const spans = ["spans-batch.1-S2", "spans-batch.2-M1", "spans-batch.3-S3a"].map(
+      (n) => JSON.parse(MASK(`${n}.json`)) as unknown,
+    );
+    const decoded = ["plain-batch.1-S2", "plain-batch.2-S3a"].map(
+      (n) => JSON.parse(MASK(`${n}.json`)) as unknown,
+    );
+    const r = rig((_, args) =>
+      spansOnly(args)
+        ? { outputs: spans, stderr: MASK("spans-batch.stderr.txt") }
+        : { outputs: decoded, stderr: MASK("plain-batch.stderr.txt") },
+    );
+    const srcs = [freshSrc(), freshSrc(), freshSrc()];
+    const outcomes = await ensureTranscripts(r.ctx, srcs);
+    expect(outcomes.every((o) => o.ok)).toBe(true);
+    expect(r.launches.map((a) => a.filter((x) => x === "-f").length)).toEqual([3, 2]);
+    const kept = await Promise.all(srcs.map((s) => peekTranscript(r.ctx, s)));
+    expect(kept.map((t) => t?.language)).toEqual(["en", null, "en"]);
+    expect(kept.map((t) => t?.voice?.found)).toEqual([true, false, true]);
+    expect(kept[0]?.words.map((w) => w.word).join(" ")).toMatch(/Captions should follow the voice/);
+    expect(kept[1]?.words).toEqual([]);
+    expect(kept[2]?.words.map((w) => w.word).join(" ")).toMatch(/ticket/);
+  });
   it("decodes as before the filter when the engine writes no record (one without the patch), and says so once", async () => {
     mode.value = "mask";
     const r = rig((_, args) => ({
