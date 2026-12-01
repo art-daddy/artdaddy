@@ -24,12 +24,13 @@ type AudioCtor = { new (): AudioContext };
 /** Chunks read and kept across every clip, as the file holds them (16-bit): 24 of 10 s at 48 kHz
  *  stereo is about 46 MB, whatever the length of the clips on the timeline. */
 const CACHED_CHUNKS = 24;
-/** The most frames in one piece of a clip's sound, at the context's rate: 10 s at 48 kHz, 3.84 MB
- *  of stereo floats. A playing clip holds the piece that plays and the one scheduled after it. */
-const PIECE_FRAMES = 480_000;
-/** A piece due within this of the clock holds at most this much sound, so that building it (a
- *  millisecond or less) cannot take it past its moment; a later one may hold PIECE_FRAMES. */
+/** How much sound one piece of a clip holds. Pieces are built on the page's main thread, so a
+ *  piece due within SOON_SEC of the clock holds at most that much and is built at once (all a
+ *  restart builds); any later one holds at most SLICE_SEC and the pump builds one a task, so no
+ *  task builds more than half a second of sound (QA of art-daddy/artdaddy#67: a restart built the
+ *  next 10 s inside the frame that asked for it, 125 ms on a busy PC, and the picture held more). */
 const SOON_SEC = 0.25;
+const SLICE_SEC = 0.5;
 /** Sound scheduled ahead of the clock, and chunks read ahead of it. */
 const AHEAD_SEC = 2;
 const PREFETCH_SEC = 8;
@@ -296,6 +297,8 @@ export class PreviewAudio {
   private nodes = new Set<AudioBufferSourceNode>();
   private voices: Playing[] = [];
   private pumping: ReturnType<typeof setInterval> | null = null;
+  /** The pump's next run in a task of its own, while a slice is due (pumpSoon). */
+  private soon: ReturnType<typeof setTimeout> | null = null;
   private clips: Scheduled[] = [];
   private store: ProjectStoreAccess | null = null;
   private project: string | null = null; // whose schedule `clips`/`sounds` belong to
@@ -535,12 +538,13 @@ export class PreviewAudio {
     this.playing = true;
     this.fromSec = fromSec;
     this.startedAt = ctx.currentTime + 0.02; // tiny lead so every source schedules in the future
-    // Every clip's first piece is started here, and what follows them in pump(): one clip's later
-    // pieces take time to build, which must not make another clip's first one late.
+    // Every clip's first piece is started here; what follows is built by the pump, a slice a task,
+    // after the frame that asked for sound: a restart happens inside a frame of the stage.
     for (const c of this.clips) this.scheduleClip(ctx, c, fromSec, this.startedAt);
-    this.pump();
-    if (this.voices.some((v) => !v.done) && !this.pumping)
-      this.pumping = setInterval(() => this.pump(), PUMP_MS);
+    if (this.voices.some((v) => !v.done)) {
+      this.pumpSoon();
+      if (!this.pumping) this.pumping = setInterval(() => this.pump(), PUMP_MS);
+    }
   }
 
   pause(): void {
@@ -729,7 +733,7 @@ export class PreviewAudio {
         loopFrom: looped ? Math.round(srcIn * fs) : null,
       },
     });
-    this.pumpVoice(ctx, voice, SOON_SEC);
+    this.pumpVoice(ctx, voice, SOON_SEC, Infinity);
   }
 
   /** A sound decoded whole plays as one node, the browser keeping its own pace through it: no
@@ -785,13 +789,26 @@ export class PreviewAudio {
   }
 
   /** Schedule what is due on every playing clip and read ahead what will be. Runs on a timer
-   *  while anything plays, and as soon as a chunk arrives. What is due soon on any clip is started
-   *  before anything later on another: building a piece takes time. */
+   *  while anything plays, as soon as a chunk arrives, and again in a task of its own while a
+   *  slice is due. What is due soon on any clip is built and started first, at once; then one
+   *  slice of what follows, for the clip whose sound runs out first. */
   private pump(): void {
     const ctx = this.ctx;
     if (!ctx || !this.playing) return;
-    for (const horizon of [SOON_SEC, AHEAD_SEC])
-      for (const v of this.voices) if (!v.done && isVoice(v)) this.pumpVoice(ctx, v, horizon);
+    const live = this.voices.filter((v): v is Voice => !v.done && isVoice(v));
+    for (const v of live) this.pumpVoice(ctx, v, SOON_SEC, Infinity);
+    const next = (v: Voice): number => frameTime(v.origin + v.k, v.ctxRate);
+    let builds = 1;
+    let started = 0;
+    for (const v of live.filter((x) => !x.done).sort((a, b) => next(a) - next(b))) {
+      if (builds <= 0) break;
+      const did = this.pumpVoice(ctx, v, AHEAD_SEC, builds);
+      builds -= did.built;
+      started += did.started;
+    }
+    // A slice was started and there may be more due: the next one in a task of its own. (One built
+    // too slowly and dropped waits for the timer, so a machine that cannot keep up never spins.)
+    if (builds <= 0 && started > 0) this.pumpSoon();
     this.voices = this.voices.filter((v) => !v.done || v.live > 0);
     if (!this.voices.some((v) => !v.done) && this.pumping) {
       clearInterval(this.pumping);
@@ -799,11 +816,28 @@ export class PreviewAudio {
     }
   }
 
-  /** Start the pieces of `v` due within `horizon` seconds, then ask for the chunks it will read
-   *  next. The clock is read again for every piece: building one takes time. */
-  private pumpVoice(ctx: AudioContext, v: Voice, horizon: number): void {
+  /** Pump again soon, in a task of its own, never inside the frame or task that asked for sound. */
+  private pumpSoon(): void {
+    if (this.soon !== null) return;
+    this.soon = setTimeout(() => {
+      this.soon = null;
+      this.pump();
+    }, 0);
+  }
+
+  /** Start the pieces of `v` due within `horizon` seconds, building at most `builds` of them, then
+   *  ask for the chunks it will read next. The clock is read again for every piece: building one
+   *  takes time. Says how many pieces it built, and how many of them it started. */
+  private pumpVoice(
+    ctx: AudioContext,
+    v: Voice,
+    horizon: number,
+    builds: number,
+  ): { built: number; started: number } {
+    let built = 0;
+    let started = 0;
     let dropped = 0;
-    while (!v.done) {
+    while (!v.done && built < builds) {
       if (v.k >= v.total) {
         this.finish(v);
         break;
@@ -818,9 +852,10 @@ export class PreviewAudio {
         v.k = Math.min(v.total, v.k + Math.ceil((now + LATE_LEAD_SEC - when) * v.ctxRate));
         continue;
       }
-      const most = when < now + SOON_SEC ? Math.ceil(SOON_SEC * v.ctxRate) : PIECE_FRAMES;
+      const most = Math.ceil((when < now + SOON_SEC ? SOON_SEC : SLICE_SEC) * v.ctxRate);
       const buffer = this.piece(ctx, v, most);
-      if (!buffer) return; // still being read: the pump comes back when it arrives
+      if (!buffer) return { built, started }; // still being read: the pump comes back when it arrives
+      built++;
       // Building it took time. Started after its moment, a piece plays late from its first frame,
       // over the next one (QA of art-daddy/artdaddy#67): one built too slowly is dropped and the
       // clock decides again, once; twice, and the next pump tries again rather than spin here.
@@ -837,15 +872,17 @@ export class PreviewAudio {
       } catch {
         continue;
       }
+      started++;
       this.track(v, node);
     }
-    if (v.done) return;
+    if (v.done) return { built, started };
     const ahead = Math.min(
       v.total,
       Math.ceil((ctx.currentTime + PREFETCH_SEC) * v.ctxRate) - v.origin,
     );
     const each = v.sound.chunkFrames;
     for (const c of chunksFor(v.path, v.step, v.k, ahead, each)) v.sound.pcmAt(c * each);
+    return { built, started };
   }
 
   /** The next piece of `v`, from its frame `k`, at the context's rate: as many frames as have been
@@ -903,6 +940,10 @@ export class PreviewAudio {
     if (this.pumping) {
       clearInterval(this.pumping);
       this.pumping = null;
+    }
+    if (this.soon !== null) {
+      clearTimeout(this.soon);
+      this.soon = null;
     }
   }
 }
