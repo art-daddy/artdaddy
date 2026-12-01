@@ -169,6 +169,27 @@ export class App {
     return { d, ms };
   }
 
+  /** The page driver, connected again when the CDP transport has closed itself: scripts/cdp.mjs closes the connection
+   *  when one call takes over 30 s, which a busy PC can make a project list or removal take. */
+  async alive() {
+    try {
+      await this.d.eval("1");
+      return this.d;
+    } catch {
+      /* closed: connect again below */
+    }
+    if (!this.running()) throw new Error("the app is not running");
+    try {
+      this.d?.close();
+    } catch {
+      /* already closed */
+    }
+    const { connectPage } = await import("./cdp.mjs");
+    this.d = await connectPage(CDP_PORT, 60_000, () => !this.running());
+    this.reconnects = (this.reconnects ?? 0) + 1;
+    return this.d;
+  }
+
   /** Wait for the process to end on its own (after a quit). */
   async waitExit(ms = 30_000) {
     const end = Date.now() + ms;

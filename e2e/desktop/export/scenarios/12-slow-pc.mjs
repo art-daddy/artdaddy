@@ -93,7 +93,8 @@ async function startExport(t, label, file) {
   const out = path.join(outDir(t), name);
   await openExportDialog(t.d);
   await pressInDialog(t.d, "Export");
-  const answer = saveAs(t.pid, out);
+  // Two minutes: on this busy PC the Save As dialog has taken over a minute to appear.
+  const answer = saveAs(t.pid, out, { timeoutMs: 120_000 });
   if (!answer.ok) throw new Error(`Save As: ${answer.reason ?? JSON.stringify(answer)}`);
   const savedAt = performance.now();
   const notice = await waitNotice(t.d, 6000);
