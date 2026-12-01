@@ -7,7 +7,14 @@
 // detector (tornPreviewSound) keep working with the file server here.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, promises as fsp, renameSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  promises as fsp,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 
@@ -22,7 +29,14 @@ import { assetReadsOf, stage } from "../../media-library/lib/media";
  *  The 30-minute clip takes a while to make. */
 export const MADE_MEDIA = path.resolve("reports/qa-preview-media");
 
+/** The ffmpeg the app ships, src-tauri/binaries/<sidecarPrefix>-ffmpeg-<triple>, the name src/test/sidecars.ts gives the
+ *  export suite (its prefix read from src/brand.json as a file: this lane's loader cannot import JSON). The QA shell runs
+ *  it for the app, and CI's browser job stages it (`node scripts/fetch-sidecars.mjs --only ffmpeg,ffprobe`). Never an
+ *  unprefixed ffmpeg-<triple>: an older build may have left one here, CI has none, and it is another binary. */
 function ffmpeg(): string {
+  const { identity } = JSON.parse(readFileSync(path.resolve("src/brand.json"), "utf8")) as {
+    identity: { sidecarPrefix: string };
+  };
   const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
   const triple =
     process.platform === "win32"
@@ -32,9 +46,12 @@ function ffmpeg(): string {
         : `${arch}-unknown-linux-gnu`;
   const bin = path.resolve(
     "src-tauri/binaries",
-    `ffmpeg-${triple}${process.platform === "win32" ? ".exe" : ""}`,
+    `${identity.sidecarPrefix}-ffmpeg-${triple}${process.platform === "win32" ? ".exe" : ""}`,
   );
-  if (!existsSync(bin)) throw new Error(`no ffmpeg at ${bin}: stage the sidecars first`);
+  if (!existsSync(bin))
+    throw new Error(
+      `no shipped ffmpeg at ${bin}: stage it with node scripts/fetch-sidecars.mjs --only ffmpeg,ffprobe`,
+    );
   return bin;
 }
 
