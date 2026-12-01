@@ -640,7 +640,7 @@ async function exportOnce(
   );
   const read = exportProgressReporter(plan);
   const mainFrames = Math.round(
-    Math.max(...timeline.tracks.flatMap((t) => t.clips.map((c) => c.timeline_out))) * FPS,
+    Math.max(...timeline.tracks.flatMap((t) => (t.clips ?? []).map((c) => c.timeline_out))) * FPS,
   );
   const allFrames = Math.round(plan.duration * FPS);
   let stdoutText = "";

@@ -405,7 +405,7 @@ mod tests {
     };
     // The interval is a minute: a first mark that waited for it does not come within half of one.
     assert!(until(Duration::from_secs(30), || !lines.lock().unwrap().is_empty()), "the first mark is left waiting for the interval");
-    assert_eq!(lines.lock().unwrap().clone(), vec!["artdaddy_cpu=0,0\n".to_owned()], "one mark, and the second look waits for the interval");
+    assert_eq!(lines.lock().unwrap().clone(), vec!["artdaddy_cpu=0,0,0,0\n".to_owned()], "one mark, and the second look waits for the interval");
     let settled = Instant::now();
     control.settle().unwrap();
     sampler.join().unwrap();
@@ -495,13 +495,13 @@ mod tests {
   fn a_worker_that_touches_memory_is_counted_in_page_faults_and_a_sleeping_one_is_not() {
     if !readable() { return; }
     let dir = directory("touch");
-    let control = control();
-    let _worker = worker(&control, dir.path(), WorkerRole::Single);
+    let touching = control();
+    let _worker = worker(&touching, dir.path(), WorkerRole::Single);
     let mut tally = Tally::default();
-    let before = sample(&control, &mut tally);
-    let (after, faulted) = wait_for(&control, &mut tally, |used| used.faults >= before.faults + 8192);
+    let before = sample(&touching, &mut tally);
+    let (after, faulted) = wait_for(&touching, &mut tally, |used| used.faults >= before.faults + 8192);
     assert!(faulted, "a worker that touches 32 MiB of fresh memory again and again never showed 8192 faults: {before:?} then {after:?}");
-    control.stop();
+    touching.stop();
 
     let sleep_dir = directory("sleep");
     let sleeping = control();
