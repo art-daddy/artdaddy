@@ -586,7 +586,8 @@ async function kept(before, n, ms = 900_000) {
   }
 }
 const entryFacts = (e) => ({
-  vad: e.key.endsWith("|vad1"),
+  // Kept with the voice filter: its own key, whatever the filter's revision (speechVoiceFilter.ts VOICE_FILTER_REVISION).
+  vad: /\|vad\d+$/.test(e.key),
   language: e.value?.result?.language ?? null,
   speech: e.value?.speech ?? null,
   sentences: e.value?.transcription?.length ?? null,

@@ -1360,9 +1360,21 @@ const plainKeyArb = fc
       // A file whose name holds what a filtered key adds: a macOS or Linux name may hold "|".
       fc
         .tuple(
-          fc.array(fc.constantFrom("|vad1", "|vad", "|w0-", ":en", ":small", "1", "/"), {
-            maxLength: 6,
-          }),
+          fc.array(
+            fc.constantFrom(
+              "|vad1",
+              voiceFilterCacheKey(""),
+              "|vad",
+              "|w0-",
+              ":en",
+              ":small",
+              "1",
+              "/",
+            ),
+            {
+              maxLength: 6,
+            },
+          ),
           fc.nat(),
         )
         .map(([bits, at]) => `file:/home/a${bits.join("")}:${at}:${at}`),
