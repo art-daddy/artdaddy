@@ -142,8 +142,7 @@ const KNOWN_NOT_IMPORTABLE: ReadonlyMap<string, string> = new Map([
   ["pdf", "It is a document, not media; export the pages you need as images."],
 ]);
 
-/** Camera raw video that can be told by its extension, by the name its maker gives it. Only the maker's own software
- *  develops it, so the way in is a copy exported from there. */
+/** Camera raw video that can be told by its extension, by the name its maker gives it. */
 const CAMERA_RAW: ReadonlyMap<string, string> = new Map([
   ["braw", "Blackmagic RAW"],
   ["r3d", "REDCODE RAW"],
@@ -162,9 +161,6 @@ export const VIDEO_FORMAT_NAMES: Readonly<Record<(typeof VIDEO_EXTS)[number], st
   avi: "AVI",
 };
 
-const CAMERA_RAW_HINT =
-  "Save an MP4 copy with your camera maker's free software, then import that copy.";
-const OTHER_HINT = "Save an MP4 copy with the app or device that made it, then import that copy.";
 const NO_EXTENSION =
   "Folders and files with no extension can't be brought in this way: pick or drop the media files themselves.";
 /** How many file types a refusal names before it counts the rest. */
@@ -177,11 +173,12 @@ function inWords(items: readonly string[], last: "and" | "or"): string {
     : `${items.slice(0, -1).join(", ")} ${last} ${items[items.length - 1]}`;
 }
 
-/** What a person or an agent is told about files of a type ArtDaddy does not import: that the type is not supported yet,
- *  which video it does take (read from VIDEO_EXTS by their names in VIDEO_FORMAT_NAMES, so the words cannot drift from
- *  the list; no codec names) and how to get a copy it takes. Camera raw it can tell by the extension gets the camera
- *  maker's way; any other type the general one. The person who dropped or picked the files and the agent that called
- *  import_media read these same words. */
+/** What a person or an agent is told about files of a type ArtDaddy does not import: that the type is not supported yet
+ *  (camera raw by its maker's name), then what ArtDaddy takes, read from VIDEO_EXTS by their names in VIDEO_FORMAT_NAMES
+ *  so the words cannot drift from the list. Where the files may be footage (camera raw, or a type it does not know) that
+ *  list is the way forward, MP4 first; how to get a file of those types is the person's own business, so no codec,
+ *  app or tool is named. The person who dropped or picked the files and the agent that called import_media read these
+ *  same words. */
 export function unsupportedTypeText(names: string | readonly string[]): string {
   const exts = [...new Set((typeof names === "string" ? [names] : names).map(extOf))];
   const typed = exts.filter((e) => e !== "");
@@ -194,20 +191,17 @@ export function unsupportedTypeText(names: string | readonly string[]): string {
     : others
       ? `${named.join(", ")} and ${others} other file type${others === 1 ? "" : "s"} are not supported yet.`
       : `${inWords(named, "and")} files are not supported yet.`;
-  const how = typed.some((e) => CAMERA_RAW.has(e))
-    ? CAMERA_RAW_HINT
-    : typed.some((e) => !KNOWN_NOT_IMPORTABLE.has(e))
-      ? OTHER_HINT
-      : "";
+  const takes = `video as ${inWords(
+    VIDEO_EXTS.map((e) => VIDEO_FORMAT_NAMES[e]),
+    "or",
+  )} files, plus the usual picture, sound and subtitle files.`;
+  // A document, a LUT or a vector image is not footage: "use MP4" would be no answer for it.
+  const footage = typed.some((e) => !KNOWN_NOT_IMPORTABLE.has(e));
   return [
     notYet,
     typed.length === 1 ? KNOWN_NOT_IMPORTABLE.get(typed[0]) : "",
     typed.length < exts.length ? NO_EXTENSION : "",
-    `ArtDaddy takes video as ${inWords(
-      VIDEO_EXTS.map((e) => VIDEO_FORMAT_NAMES[e]),
-      "or",
-    )} files, plus the usual picture, sound and subtitle files.`,
-    how,
+    footage ? `Use MP4 or another type ArtDaddy takes: ${takes}` : `ArtDaddy takes ${takes}`,
   ]
     .filter(Boolean)
     .join(" ");

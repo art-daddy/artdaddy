@@ -72,22 +72,22 @@ const API_PORT = Number(process.env.ARTDADDY_QA_UNSUPPORTED_API_PORT || 8394);
 const PROJECT = "sweep_qa-unsupported";
 const DROP_HELPER = path.join(root, "e2e", "desktop", "media-library", "osDropFiles.ps1");
 
-// The words a person (and an agent) reads, written out in full.
+// The words a person (and an agent) reads, written out in full: what ArtDaddy takes, and, for footage, that list as
+// what to use instead.
 const TAKES =
   "ArtDaddy takes video as MP4, M4V, MOV, WebM, MKV or AVI files, plus the usual picture, sound and subtitle files.";
-const CAMERA_WAY =
-  "Save an MP4 copy with your camera maker's free software, then import that copy.";
-const OTHER_WAY = "Save an MP4 copy with the app or device that made it, then import that copy.";
+const USE =
+  "Use MP4 or another type ArtDaddy takes: video as MP4, M4V, MOV, WebM, MKV or AVI files, plus the usual picture, sound and subtitle files.";
 const ACCEPTED =
   "video: mp4, m4v, mov, webm, mkv, avi; images: png, jpg, jpeg, gif, webp, bmp, avif, tif, tiff, heic, heif; " +
   "audio: mp3, wav, m4a, aac, flac, ogg, oga, opus, aiff, aif, aifc, caf; subtitles: srt, vtt";
 const WORDS = {
-  braw: `Couldn't import A001_C002.braw: Blackmagic RAW (.braw) files are not supported yet. ${TAKES} ${CAMERA_WAY}`,
+  braw: `Couldn't import A001_C002.braw: Blackmagic RAW (.braw) files are not supported yet. ${USE}`,
   pdf: `Couldn't import shot list.pdf: .pdf files are not supported yet. It is a document, not media; export the pages you need as images. ${TAKES}`,
   cube: `Couldn't import look.cube: .cube files are not supported yet. It is a colour lookup table (LUT), not footage, and LUTs cannot be imported yet. ${TAKES}`,
-  mixed: `Couldn't import 2 files (A001_C002.braw, notes.txt): Blackmagic RAW (.braw) and .txt files are not supported yet. ${TAKES} ${CAMERA_WAY}`,
-  r3d: `Couldn't import C001_C003.r3d: REDCODE RAW (.r3d) files are not supported yet. ${TAKES} ${CAMERA_WAY}`,
-  bigR3d: `Couldn't import B002_C007.r3d: REDCODE RAW (.r3d) files are not supported yet. ${TAKES} ${CAMERA_WAY}`,
+  mixed: `Couldn't import 2 files (A001_C002.braw, notes.txt): Blackmagic RAW (.braw) and .txt files are not supported yet. ${USE}`,
+  r3d: `Couldn't import C001_C003.r3d: REDCODE RAW (.r3d) files are not supported yet. ${USE}`,
+  bigR3d: `Couldn't import B002_C007.r3d: REDCODE RAW (.r3d) files are not supported yet. ${USE}`,
 };
 /** Found by the browser lane (1 Dec 2026), for the scrum master to file; art-daddy/backlog#143 has its card. */
 const BUG_143 =
@@ -517,7 +517,7 @@ const scenarios = [
       });
       const { shown, drop } = await dropAndRead(t, Object.values(f));
       // The shell hands the paths over in the order it likes; either order of the two names is the same message.
-      const otherOrder = `Couldn't import 2 files (notes.txt, A001_C002.braw): .txt and Blackmagic RAW (.braw) files are not supported yet. ${TAKES} ${CAMERA_WAY}`;
+      const otherOrder = `Couldn't import 2 files (notes.txt, A001_C002.braw): .txt and Blackmagic RAW (.braw) files are not supported yet. ${USE}`;
       t.check(
         "the raw file and the text file are named, exactly",
         shown?.text === WORDS.mixed || shown?.text === otherOrder,
@@ -800,14 +800,14 @@ const scenarios = [
       t.check(
         "the .mts file: the words, exactly",
         a.out.payload?.error ===
-          `'00001.mts' can't be imported. .mts files are not supported yet. ${TAKES} ${OTHER_WAY} Everything ArtDaddy imports: ${ACCEPTED}.`,
+          `'00001.mts' can't be imported. .mts files are not supported yet. ${USE} Everything ArtDaddy imports: ${ACCEPTED}.`,
         a.out.payload?.error ?? a.out.text,
       );
       const b = await call({ source: { path: path.join(footage, "mcp", "raw_only") } });
       t.check(
-        "the folder with nothing ArtDaddy takes: an error that names its types and the camera maker's way, exactly",
+        "the folder with nothing ArtDaddy takes: an error that names its types and what to use instead, exactly",
         b.out.payload?.error ===
-          `no supported media files in directory 'raw_only' (only the files directly inside it are looked at, not its subfolders). Blackmagic RAW (.braw), .cube and .txt files are not supported yet. ${TAKES} ${CAMERA_WAY} ArtDaddy imports ${ACCEPTED}.`,
+          `no supported media files in directory 'raw_only' (only the files directly inside it are looked at, not its subfolders). Blackmagic RAW (.braw), .cube and .txt files are not supported yet. ${USE} ArtDaddy imports ${ACCEPTED}.`,
         b.out.payload?.error ?? b.out.text,
       );
       const c = await call({ source: { path: path.join(footage, "mcp", "card") } });
@@ -823,7 +823,7 @@ const scenarios = [
       t.check(
         "its note names the .braw in the same words, exactly",
         p.note ===
-          `Not imported from this folder: A001_C002.braw. Blackmagic RAW (.braw) files are not supported yet. ${TAKES} ${CAMERA_WAY}`,
+          `Not imported from this folder: A001_C002.braw. Blackmagic RAW (.braw) files are not supported yet. ${USE}`,
         p.note,
       );
       t.check(
@@ -872,7 +872,7 @@ const scenarios = [
       t.check(
         "clip.mp4.backup is refused, in the new words",
         results["clip.mp4.backup"].payload?.error ===
-          `'clip.mp4.backup' can't be imported. .backup files are not supported yet. ${TAKES} ${OTHER_WAY} Everything ArtDaddy imports: ${ACCEPTED}.`,
+          `'clip.mp4.backup' can't be imported. .backup files are not supported yet. ${USE} Everything ArtDaddy imports: ${ACCEPTED}.`,
         results["clip.mp4.backup"].payload?.error ?? results["clip.mp4.backup"].text,
       );
       t.state.rowsBefore = rows(t.state.id).length;
