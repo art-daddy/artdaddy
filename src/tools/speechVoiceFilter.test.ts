@@ -4,6 +4,9 @@
 // checked for any input (fast-check) against something outside the module: the engine's own way of reading its
 // arguments, the model file the design pins, an independent measure of a union of spans, and a clip's frames mapped
 // back onto its file.
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
@@ -24,6 +27,8 @@ import {
   readSpeechRecord,
   shiftSpans,
   type Span,
+  spansFirst,
+  spansOnlyArgs,
   spanTotal,
   VOICE_FILTER_MODE,
   VOICE_FILTER_MODEL,
@@ -1463,11 +1468,15 @@ describe("how the app uses what the filter heard (the mode)", () => {
           { word: [1, 2], sentence: [1, 2] },
           { word: [2.5, 2.5], sentence: [2.5, 2.5] },
           { word: [9, 9.5], sentence: [9, 9.5] },
+          // At the voice's edges: a sentence with no length is in it at either edge; one that starts where it ends is not.
+          { word: [2, 2], sentence: [2, 2] },
+          { word: [2.6, 2.6], sentence: [2.6, 2.6] },
+          { word: [2.6, 3], sentence: [2.6, 3] },
         ],
         voice,
         "mask",
       ),
-    ).toEqual([true, true, false, true, false]);
+    ).toEqual([true, true, false, true, false, true, true, false]);
   });
 
   /** The stretch of `sentence` that has voice in it, measured without the module: from the first hundredth of a second
@@ -1582,6 +1591,23 @@ describe("how the app uses what the filter heard (the mode)", () => {
     // vad-lab's clips: X6 (32.8 s of music first) from its voice; S1 (voice from 1.48 s) from the start.
     expect(decodeFrom({ found: true, spans: [[34.47, 72.19]] }, "mask")).toBe(34.47);
     expect(decodeFrom({ found: true, spans: [[1.48, 63.26]] }, "mask")).toBe(0);
+  });
+
+  it("runs the filter alone first only when masking, in a launch the patched engine reads as the filter and nothing else", () => {
+    expect(spansFirst("mask")).toBe(true);
+    expect(spansFirst("cut")).toBe(false);
+    const args = spansOnlyArgs(PINNED_PATH);
+    // The flag our engine patch adds to whisper-cli's own argument reader (scripts/smoke-whisper.mjs): with it the
+    // engine writes where it heard voice, loads no model and decodes nothing.
+    const patch = readFileSync(
+      path.join(__dirname, "..", "..", "scripts", "smoke-whisper.mjs"),
+      "utf8",
+    );
+    expect(patch).toContain(`arg == "${args[0]}"`);
+    // The very settings the filter cuts by, so its spans are the ones a cut would use; and a launch made of them keeps
+    // the rules the launch guard applies.
+    expect(args.slice(1)).toEqual(pinnedFilter());
+    expect(voiceFilterArgvProblem([...ENGINE_ARGS, ...args])).toBeNull();
   });
   it("counts in the pace no second of a file with no voice, the voice it kept when cutting, all the audio when masking", () => {
     const none = { found: false, spans: [] };
