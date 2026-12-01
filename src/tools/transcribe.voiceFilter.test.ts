@@ -1211,3 +1211,98 @@ describe("round 2 of the review (art-daddy/artdaddy#84): the filter's own launch
     expect(reportAppError.mock.calls.map((c) => String(c[0]))).toEqual([]);
   });
 });
+
+describe("a request made with the switch off never joins a run that hears with the filter (round 2, item 4)", () => {
+  const spansOnly = (args: readonly string[]): boolean => args.includes("--vad-spans-only");
+  async function until(pred: () => boolean): Promise<void> {
+    for (let i = 0; i < 500 && !pred(); i++) await new Promise((r) => setTimeout(r, 1));
+    expect(pred()).toBe(true);
+  }
+  /** An engine whose filter-alone launch waits until `heard()` is called; the decode answers at once. */
+  const heldFilter = () => {
+    let heard!: () => void;
+    const held = new Promise<void>((resolve) => (heard = resolve));
+    const answer = async (_: number, args: string[]): Promise<Answer> => {
+      if (!spansOnly(args))
+        return { outputs: args.filter((a) => a === "-of").map(() => plain("en", "hello")) };
+      await held;
+      return { outputs: args.filter((a) => a === "-of").map(() => ({ speech: NO_VOICE.speech })) };
+    };
+    return { answer, heard: () => heard() };
+  };
+
+  it("runs a file again without the filter for a request made after the switch went off while a filtered run was going", async () => {
+    const engine = heldFilter();
+    const r = rig(engine.answer);
+    const src = freshSrc();
+    const filtered = runWhisper(r.ctx, src);
+    await until(() => r.launches.length === 1);
+    __setExportFlag("speech_voice_filter", false);
+    // Asked while the filtered run is still going (one look runs at a time, so it waits its turn, never joining it).
+    const plainRun = runWhisper(r.ctx, src);
+    engine.heard();
+    expect(await filtered).toMatchObject({ words: [], voice: { found: false, spans: [] } });
+    const t = await plainRun;
+    expect(words(t)).toEqual(["hello"]);
+    expect(t.voice).toBeUndefined();
+    expect(r.launches.map(spansOnly)).toEqual([true, false]);
+  });
+
+  it("and so does a run over several files", async () => {
+    const engine = heldFilter();
+    const r = rig(engine.answer);
+    const srcs = [freshSrc(), freshSrc()];
+    const filtered = ensureTranscripts(r.ctx, srcs);
+    await until(() => r.launches.length === 1);
+    __setExportFlag("speech_voice_filter", false);
+    const plainRuns = ensureTranscripts(r.ctx, srcs);
+    engine.heard();
+    await filtered;
+    const outcomes = await plainRuns;
+    expect(outcomes.every((o) => o.ok)).toBe(true);
+    const kept = await Promise.all(srcs.map((s) => peekTranscript(r.ctx, s)));
+    expect(kept.map((t) => t && words(t))).toEqual([["hello"], ["hello"]]);
+    expect(kept.map((t) => t?.voice)).toEqual([undefined, undefined]);
+    expect(r.launches.map(spansOnly)).toEqual([true, false]);
+  });
+
+  it("and so does a run a page took over after a crash", async () => {
+    const r = rig(patched(SPOKEN, DECODED));
+    const jobs = new FakeJobs();
+    __setJobSupervisor(jobs);
+    r.asJobs(jobs, (args) => !spansOnly(args));
+    const src = freshSrc();
+    void runWhisper(r.ctx, src).catch(() => undefined);
+    await until(() => jobs.started.length === 2);
+    const decode = jobs.started[1];
+    jobs.pageDied();
+    vi.resetModules();
+    const [transcribe, supervisor, flags] = await Promise.all([
+      import("./transcribe"),
+      import("./jobSupervisor"),
+      import("../api/exportFlags"),
+    ]);
+    supervisor.__setJobSupervisor(jobs);
+    r.asJobs(jobs);
+    const s = r.ctx.store as unknown as {
+      exists(p: string): Promise<boolean>;
+      readText(p: string): Promise<string>;
+      remove(p: string): Promise<void>;
+      appCache(): Promise<never>;
+    };
+    const io = {
+      exists: (p: string) => s.exists(p),
+      readText: (p: string) => s.readText(p),
+      remove: (p: string) => s.remove(p),
+      appCache: () => s.appCache(),
+    };
+    flags.__setExportFlag("speech_voice_filter", false);
+    expect(await transcribe.adoptTranscriptions(io)).toBe(1);
+    const t = await transcribe.runWhisper(r.ctx, src);
+    expect(t.voice).toBeUndefined();
+    expect(jobs.submitted.map((x) => spansOnly(x.args))).toEqual([true, false, false]);
+    await r.answered(jobs.submitted.find((x) => x.id === decode)!.args);
+    jobs.exit(decode, 0);
+    await until(() => jobs.forgotten.includes(decode));
+  });
+});

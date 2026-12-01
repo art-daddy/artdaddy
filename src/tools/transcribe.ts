@@ -1244,6 +1244,15 @@ function joinable<T>(key: string, running: Promise<T>): void {
   inflight.set(key, tracked);
 }
 
+/** The key a request for a transcript joins a run by ({@link once}): the transcript's own key (or, for a file with no
+ *  identity, its scratch name), and whether the voice filter may hear it, as the remote switch stood when it was asked
+ *  (speechVoiceFilter.ts). A request made with the switch off never joins a run that hears with the filter, nor one made
+ *  with it on a run that does not. A run's meta carries the key it was asked by, so one adopted after a crash of the
+ *  page is joined the same way. */
+function joinKeyOf(base: string, filterOn: boolean): string {
+  return filterOn ? `${base}\u0000voice-filter` : base;
+}
+
 // whisper.cpp wants 16 kHz mono PCM WAV. Bump the rev when the extract recipe changes.
 const TRANSCODE_WAV_REV = 1;
 
@@ -1531,7 +1540,7 @@ export async function transcriptRunning(
   window?: TranscribeWindow | null,
 ): Promise<boolean> {
   const { out } = await transcriptKeys(ctx, src, size, language, window);
-  return out !== null && inflight.has(out);
+  return out !== null && inflight.has(joinKeyOf(out, exportFlag("speech_voice_filter")));
 }
 
 /** A transcription, kept for the file and language it was asked for. What it is made with follows speechModel.ts
@@ -1761,6 +1770,10 @@ async function runWhisperOnce(
   // whisper's own output is scratch, written in the app's work folder like the audio it reads, so
   // a run still going when its project closes finishes without writing into the project (4i).
   const scratchBase = await scratchBaseFor(ctx, src, size, lang, win.key);
+  // Whether the voice filter may hear this file, as the switch stands now: the run goes by it, and so does every request
+  // that joins it, so a request made with the switch off never gets the words of a run that heard with the filter.
+  const filterOn = exportFlag("speech_voice_filter");
+  const joinKey = joinKeyOf(out ?? scratchBase, filterOn);
   const run = async (): Promise<ParsedTranscript> => {
     // The one place every whole-file start passes (S2-02): the background's own runs, and the ones a
     // batch runs alone after missing them, before any audio is read or any engine is started. A file this
@@ -1817,7 +1830,7 @@ async function runWhisperOnce(
       const meta: TranscriptJobMeta = {
         kind: "transcript",
         key: out,
-        once: out ?? scratchBase,
+        once: joinKey,
         scratch: `${scratchBase}.${scratchToken()}.tmp`,
         // A window's own audio starts where the window does (only the whole file starts at 0).
         shiftMs: Math.floor(start * 1000),
@@ -1886,6 +1899,7 @@ async function runWhisperOnce(
           several: false,
         },
         plan.key,
+        filterOn,
       );
       try {
         // A look's whisper runs at once, one look at a time; the indexer's took its turn already.
@@ -1909,11 +1923,11 @@ async function runWhisperOnce(
   };
   if (joined) return run();
   try {
-    return await once(out ?? scratchBase, run);
+    return await once(joinKey, run);
   } catch (e) {
     // The run this request joined was the background's, and it was left undone for the cap before it
     // began. A request is never planned away: it makes its own run.
-    if (!ctx.background && isSpeechDeferred(e)) return once(out ?? scratchBase, run);
+    if (!ctx.background && isSpeechDeferred(e)) return once(joinKey, run);
     throw e;
   }
 }
@@ -2312,6 +2326,9 @@ async function engineFor(
   /** The manifest key of the model file the run is made with: the engine's word times are measured for particular files
    *  only (speechWordTimes.ts, WORD_TIMES_MODELS). */
   size: string,
+  /** Whether the voice filter may hear this run, as the remote switch stood when it was asked (see `joinKeyOf`): never
+   *  when it was off, whatever the switch says by the time the engine starts. */
+  filterOn: boolean,
 ): Promise<{ engine: () => Promise<EngineRun>; release: () => Promise<void> }> {
   const sup = await jobSupervisor();
   const jobs: string[] = [];
@@ -2355,7 +2372,9 @@ async function engineFor(
     // the filter runs alone first (masking), that launch is the filter's and the decode carries none of it.
     const filter =
       filterAlone === undefined
-        ? await voiceFilterLaunchArgs(ctx)
+        ? filterOn
+          ? await voiceFilterLaunchArgs(ctx)
+          : []
         : spansOnlyArgs(filterAlone.model);
     const id = `whisper-${scratchToken()}`;
     jobs.push(id);
@@ -2479,7 +2498,7 @@ async function engineFor(
    *  is decoded as before the filter, the session's launches go without it, and that is reported once. A person's Cancel
    *  is the run's end, as for any launch. Null when the filter does not run first. */
   const filterFirst = async (): Promise<{ done: EngineRun | null } | null> => {
-    if (!spansFirst()) return null;
+    if (!filterOn || !spansFirst()) return null;
     const model = await voiceFilterModelNow(ctx);
     if (!model) return null;
     const items = meta.kind === "transcripts" ? meta.items : [meta];
@@ -3193,11 +3212,13 @@ async function transcribeTogether(
   language: string | undefined,
   outcomes: Array<BatchOutcome | undefined>,
 ): Promise<void> {
+  // Whether the voice filter may hear these files, as the switch stands now: the run and every join go by it.
+  const filterOn = exportFlag("speech_voice_filter");
   const keyed: Keyed[] = await Promise.all(
     wanted.map(async (w) => {
       const keys = await transcriptKeys(ctx, w.src, size, language, null);
       const scratchBase = await scratchBaseFor(ctx, w.src, size, keys.lang, keys.win.key);
-      return { ...w, keys, scratchBase, onceKey: keys.out ?? scratchBase };
+      return { ...w, keys, scratchBase, onceKey: joinKeyOf(keys.out ?? scratchBase, filterOn) };
     }),
   );
   // A whole file this PC would take longer than the cap for is not started by itself (S2-02): it is left
@@ -3253,7 +3274,7 @@ async function transcribeTogether(
       }
     }
   } else {
-    await runTogether(ctx, ours, size, language, outcomes);
+    await runTogether(ctx, ours, size, language, outcomes, filterOn);
   }
   await Promise.all(waiting);
 }
@@ -3265,6 +3286,8 @@ async function runTogether(
   size: string,
   language: string | undefined,
   outcomes: Array<BatchOutcome | undefined>,
+  /** Whether the voice filter may hear these files, as the switch stood when they were asked (`joinKeyOf`). */
+  filterOn: boolean,
 ): Promise<void> {
   const lang = ours[0].keys.lang;
   const held = ours.map(() => deferred<ParsedTranscript>());
@@ -3380,6 +3403,7 @@ async function runTogether(
           several: true,
         },
         plan.key,
+        filterOn,
       );
       const missed: number[] = [];
       try {
