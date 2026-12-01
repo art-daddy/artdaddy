@@ -197,6 +197,25 @@ export function voiceFilterArgs(
   ];
 }
 
+/** The engine option (our patch) that runs the filter alone: for each `-f` it writes `{"speech": {...}}` (the shape
+ *  {@link readSpeechRecord} reads) at its `-of`, and decodes nothing, detects no language and never opens the `-m` model. */
+export const SPANS_ONLY_FLAG = "--vad-spans-only";
+
+/** Whether a run asks the filter first, in a launch of its own, and then decodes only the files it heard voice in, with
+ *  no filter on that launch (masking); or decodes with the filter on (cutting). By {@link VOICE_FILTER_MODE}. */
+export function spansFirst(mode: VoiceFilterMode = VOICE_FILTER_MODE): boolean {
+  return mode === "mask";
+}
+
+/** The arguments of the launch that runs the filter alone ({@link SPANS_ONLY_FLAG}), with the same settings as
+ *  {@link voiceFilterArgs}, so its spans are the ones the filter would cut by. */
+export function spansOnlyArgs(
+  modelPath: string,
+  settings: VoiceFilterSettings = VOICE_FILTER_SETTINGS,
+): string[] {
+  return [SPANS_ONLY_FLAG, ...voiceFilterArgs(modelPath, settings)];
+}
+
 /** The file name a path ends with, by either separator. */
 function baseName(path: string): string {
   return path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);

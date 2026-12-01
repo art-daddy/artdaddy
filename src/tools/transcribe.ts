@@ -85,6 +85,8 @@ import {
   isPinnedVoiceModel,
   paceSeconds,
   readSpeechRecord,
+  spansFirst,
+  spansOnlyArgs,
   VOICE_FILTER_RESOURCE,
   voiceFilterArgs,
   voiceFilterCacheKey,
@@ -2110,14 +2112,21 @@ async function lookForVoiceModel(ctx: ClientToolContext): Promise<string | null>
   return path;
 }
 
-/** The arguments that turn the voice filter on for a launch now (speechVoiceFilter.ts, `voiceFilterArgs`), or none: while
- *  the remote switch `speech_voice_filter` is on, the installer's copy of the model is the pinned one and this session has
- *  not met an engine without our patch. Never throws: anything that keeps the filter off is a launch as before it
- *  existed. */
-async function voiceFilterLaunchArgs(ctx: ClientToolContext): Promise<string[]> {
-  if (!exportFlag("speech_voice_filter") || engineUnpatched) return [];
+/** The installer's copy of the voice filter's model when the filter may run for a launch now, or null: while the remote
+ *  switch `speech_voice_filter` is on, the copy is the pinned file and this session has not met an engine without our
+ *  patch. Never throws: anything that keeps the filter off is a launch as before it existed. */
+async function voiceFilterModelNow(ctx: ClientToolContext): Promise<string | null> {
+  if (!exportFlag("speech_voice_filter") || engineUnpatched) return null;
   voiceModel ??= lookForVoiceModel(ctx).catch(() => null);
-  const model = await voiceModel;
+  return voiceModel;
+}
+
+/** The arguments that turn the voice filter on for a decoding launch now (speechVoiceFilter.ts, `voiceFilterArgs`): when
+ *  it may run and the mode decodes with it (cutting). Masking, the filter runs in a launch of its own before the decode
+ *  ({@link engineFor}), and the decode carries none of it. */
+async function voiceFilterLaunchArgs(ctx: ClientToolContext): Promise<string[]> {
+  if (spansFirst()) return [];
+  const model = await voiceFilterModelNow(ctx);
   return model ? voiceFilterArgs(model) : [];
 }
 
@@ -2266,7 +2275,18 @@ async function engineFor(
   let lead: LeadClass | undefined;
   /** The graphics chip was being kept off when this run began (the hold after a crash): read once, at the first launch. */
   let chipHeld = false;
-  const launch = async (cpuOnly: boolean, afterCrash: boolean): Promise<EngineRun> => {
+  /** The arguments the decoding launches are made from: `args`, less the files the filter heard no voice in when it ran
+   *  first in a launch of its own (masking). */
+  let decoding: string[] = args;
+  /** The filter ran first and heard each file of the run (masking): the decode carries none of it, and what it heard
+   *  is what the commit point reads. */
+  let heardFirst = false;
+  const launch = async (
+    cpuOnly: boolean,
+    afterCrash: boolean,
+    /** The filter's model, for the launch that runs the filter alone over the run's files (masking). */
+    filterAlone?: string,
+  ): Promise<EngineRun> => {
     // THE place whisper-cli is started (the test "where the engine is started" in speechModelRun.test.ts walks the
     // sources for any other). The model file `args` name says which path it may take: a file the manifest restricts
     // to the processor is launched with `-ng` whatever was asked, so it can never run on the graphics chip, and the
@@ -2275,10 +2295,13 @@ async function engineFor(
     // (speechEngineStart.ts): every caller is answered with that refusal, and nothing is launched.
     const refused = engineRefusedNow();
     if (refused) throw new SpeechEngineUnavailableError(refused);
-    const onProcessor = enginePath(args, cpuOnly);
+    const base = filterAlone === undefined ? decoding : filesOf(decoding);
+    const onProcessor = enginePath(base, cpuOnly);
     // The voice filter (speechVoiceFilter.ts), decided here so that every launch of every run carries it while it may run:
-    // the first, the one after a crash of the graphics chip (`-ng`) and the one made again without the alignment.
-    const filter = await voiceFilterLaunchArgs(ctx);
+    // the first, the one after a crash of the graphics chip (`-ng`) and the one made again without the alignment. When
+    // the filter runs alone first (masking), that launch is the filter's and the decode carries none of it.
+    const filter =
+      filterAlone === undefined ? await voiceFilterLaunchArgs(ctx) : spansOnlyArgs(filterAlone);
     const id = `whisper-${scratchToken()}`;
     jobs.push(id);
     // Decided here, at the spawn, from the path this launch takes and the audio it will be handed (speechWordTimes.ts).
@@ -2289,11 +2312,11 @@ async function engineFor(
     const aligned: { args: string[]; voice: VoiceStart | null } =
       filter.length > 0 || alignmentFailed || !wordTimesPossible(alignment)
         ? { args: [], voice: null }
-        : await alignmentFor(ctx, meta.kind === "transcript" ? heardBy(args) : [], alignment);
+        : await alignmentFor(ctx, meta.kind === "transcript" ? heardBy(base) : [], alignment);
     const wordTimes = aligned.args;
     if (aligned.voice) lead = leadOf(aligned.voice);
     noteWordTimes(meta, wordTimes.length > 0);
-    noteVoiceFilter(meta, filter.length > 0);
+    noteVoiceFilter(meta, filter.length > 0 || heardFirst);
     noteLaunch(meta, {
       ng: onProcessor,
       held: chipHeld,
@@ -2302,8 +2325,8 @@ async function engineFor(
       lead,
     });
     const run = onProcessor
-      ? [...args, "-ng", ...wordTimes, ...filter]
-      : [...args, ...wordTimes, ...filter];
+      ? [...base, "-ng", ...wordTimes, ...filter]
+      : [...base, ...wordTimes, ...filter];
     checkLaunch(run);
     const own = new AbortController();
     const both = eitherSignal(ctx.signal, own.signal);
@@ -2377,11 +2400,49 @@ async function engineFor(
     if (failed) await sup?.forget(failed).catch(() => undefined);
     return launch(cpuOnly, afterCrash);
   };
+  /** Masking (speechVoiceFilter.ts, `spansFirst`): the filter alone, in a launch of its own over the run's files, before
+   *  the decode. A file it heard no voice in gets its no-speech output at once and leaves the decode; when no file had
+   *  voice nothing is decoded, and that launch is the run (`done`). An engine that wrote no record of any file is one
+   *  without our patch: the run is decoded as before the filter, the session's launches go without it, and that is
+   *  reported once. Null when the filter does not run first. */
+  const filterFirst = async (): Promise<{ done: EngineRun | null } | null> => {
+    if (!spansFirst()) return null;
+    const model = await voiceFilterModelNow(ctx);
+    if (!model) return null;
+    const run = await launch(true, false, model);
+    if (stopped.by || ctx.signal?.aborted || run.code !== 0) return { done: run };
+    const items = meta.kind === "transcripts" ? meta.items : [meta];
+    const heard: Array<{ speech: unknown; record: SpeechRecord } | null> = [];
+    for (const m of items) heard.push(await filterOutput(ctx.store, m));
+    if (heard.every((h) => h === null)) {
+      engineUnpatched = true;
+      reportVoiceFilter("engine_unpatched");
+      return null;
+    }
+    // A file the engine could not read has no record: it is decoded as before the filter, like a run without it.
+    if (heard.some((h) => h === null)) return null;
+    heardFirst = true;
+    const silent = new Set<number>();
+    for (const [i, m] of items.entries()) {
+      const h = heard[i]!;
+      if (h.record.found) continue;
+      silent.add(i);
+      await ctx.store.writeText(
+        `${m.scratch}.json`,
+        JSON.stringify({ result: { language: null }, speech: h.speech, transcription: [] }),
+      );
+    }
+    if (silent.size === items.length) return { done: run };
+    decoding = withoutFiles(decoding, silent);
+    return { done: null };
+  };
   const engine = async (): Promise<EngineRun> => {
     // A file that may only run on the processor makes this a processor run from its first launch: no chip is tried,
     // so a crash is never taken for the chip's and no hold is kept for it.
     chipHeld = cpuOnlyNow();
-    const cpuOnly = chipHeld || enginePath(args, false);
+    const asked = await filterFirst();
+    if (asked?.done) return asked.done;
+    const cpuOnly = chipHeld || enginePath(decoding, false);
     const first = await launchWithFallback(cpuOnly, false);
     if (stopped.by || cpuOnly || ctx.signal?.aborted || !isGpuCrash(first)) return first;
     const second = await launchWithFallback(true, true);
@@ -2404,6 +2465,53 @@ interface ScratchIO {
   readText(path: string): Promise<string>;
   remove(path: string): Promise<void>;
   appCache(): Promise<AppCache | null>;
+}
+
+/** Where the launch that runs the voice filter alone writes what it heard in one file (masking): beside the file's own
+ *  output, under the run's scratch name. */
+const filterOutputOf = (scratch: string): string => `${scratch}.voice`;
+
+/** What the launch that ran the voice filter alone wrote for one file of the run: the `speech` block as the engine wrote
+ *  it and as read (speechVoiceFilter.ts, `readSpeechRecord`), or null when it wrote none that can be read. */
+async function filterOutput(
+  io: Pick<ScratchIO, "exists" | "readText">,
+  meta: TranscriptJobMeta,
+): Promise<{ speech: unknown; record: SpeechRecord } | null> {
+  const json = `${filterOutputOf(meta.scratch)}.json`;
+  try {
+    if (!(await io.exists(json))) return null;
+    const data = JSON.parse(await io.readText(json)) as { speech?: unknown };
+    const record = readSpeechRecord(data);
+    return record ? { speech: data.speech, record } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The arguments of the launch that runs the voice filter alone, from a decoding launch's: its model and each `-f`, and
+ *  each `-of` under the filter's own name ({@link filterOutputOf}), so the nth output is still the nth file's. */
+function filesOf(args: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i + 1 < args.length; i++) {
+    if (args[i] === "-m" || args[i] === "-f") out.push(args[i], args[++i]);
+    else if (args[i] === "-of") out.push("-of", filterOutputOf(args[++i]));
+  }
+  return out;
+}
+
+/** A decoding launch's arguments without the files at the places `drop` names (counting from 0 by `-f`, with the `-of`
+ *  at the same place). */
+function withoutFiles(args: readonly string[], drop: ReadonlySet<number>): string[] {
+  const out: string[] = [];
+  const seen = { "-f": 0, "-of": 0 };
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if ((a === "-f" || a === "-of") && i + 1 < args.length) {
+      if (!drop.has(seen[a]++)) out.push(a, args[i + 1]);
+      i++;
+    } else out.push(a);
+  }
+  return out;
 }
 
 /** One app_error per outcome per session: a GPU that crashes does so on every file, and the telling
@@ -2524,7 +2632,12 @@ async function finishWhisper(
     // The voice filter first (speechVoiceFilter.ts). A launch with it whose JSON holds no record of what it heard came
     // from an engine without our patch: its word times are on the clock of the audio the filter shortened, so it is
     // refused here and never kept, the caller runs the request again, and no launch of this session carries the filter
-    // any more. A launch without the filter has nothing of it read or kept.
+    // any more. A launch without the filter has nothing of it read or kept. When the filter ran alone first (masking),
+    // its record of this file is beside the decode's output, and is read from there.
+    if (meta.voiceFilter === true && data.speech === undefined) {
+      const first = await filterOutput(io, meta);
+      if (first) data.speech = first.speech as WhisperCppJson["speech"];
+    }
     const heard = meta.voiceFilter === true ? readSpeechRecord(data) : null;
     if (meta.voiceFilter === true && heard === null) {
       engineUnpatched = true;
@@ -2589,6 +2702,7 @@ async function finishWhisper(
     return parsed;
   } finally {
     await io.remove(json).catch(() => undefined);
+    await io.remove(`${filterOutputOf(meta.scratch)}.json`).catch(() => undefined);
   }
 }
 

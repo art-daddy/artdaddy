@@ -858,13 +858,13 @@ describe("where the engine is started", () => {
       "tools/transcribe.ts",
     ]);
     const text = readFileSync(spawners[0], "utf8");
-    const start = text.indexOf("const launch = async (cpuOnly: boolean");
+    const start = text.indexOf("const launch = async (");
     expect(start).toBeGreaterThan(0);
     const body = text.slice(start, text.indexOf("const engine = async", start));
     const spawn = body.indexOf("runAsJob(");
-    // The plan, the added `-ng` and the last check all come before the process is started.
-    expect(body.indexOf("enginePath(args, cpuOnly)")).toBeGreaterThan(-1);
-    expect(body.indexOf("enginePath(args, cpuOnly)")).toBeLessThan(spawn);
+    // The plan, the added `-ng` and the last check all come before the process is started (the plan is made from the arguments that launch is handed: the run's own, or the voice filter's launch over the same files).
+    expect(body.indexOf("enginePath(")).toBeGreaterThan(-1);
+    expect(body.indexOf("enginePath(")).toBeLessThan(spawn);
     expect(body.indexOf("checkLaunch(run)")).toBeGreaterThan(-1);
     expect(body.indexOf("checkLaunch(run)")).toBeLessThan(spawn);
     expect(body.match(/"whisper-cli"/g)).toHaveLength(2);

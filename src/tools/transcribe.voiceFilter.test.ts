@@ -27,6 +27,7 @@ vi.mock("./speechVoiceFilter", async (orig) => {
     wordsInVoice: (...a: Parameters<typeof real.wordsInVoice>) =>
       real.wordsInVoice(a[0], a[1], mode.value),
     paceSeconds: (...a: Parameters<typeof real.paceSeconds>) => real.paceSeconds(a[0], mode.value),
+    spansFirst: () => real.spansFirst(mode.value),
   };
 });
 
@@ -224,13 +225,19 @@ function rig(answer: (launch: number, args: string[]) => Answer, filterFile = "p
 }
 
 /** The answer of an engine with our patch, for every file a launch is handed: the filtered JSON with `--vad`, the plain
- *  one without. */
+ *  one without, and with `--vad-spans-only` (the filter alone) the filtered JSON's `speech` block and nothing else. */
 const patched =
   (filtered: unknown, unfiltered: unknown = plain("en", "hello"), stderr?: string) =>
   (_: number, args: string[]): Answer => ({
     outputs: args
       .filter((a) => a === "-of")
-      .map(() => (args.includes("--vad") ? filtered : unfiltered)),
+      .map(() =>
+        args.includes("--vad-spans-only")
+          ? { speech: (filtered as { speech?: unknown }).speech }
+          : args.includes("--vad")
+            ? filtered
+            : unfiltered,
+      ),
     ...(stderr === undefined ? {} : { stderr }),
   });
 
@@ -541,7 +548,9 @@ describe("the mode is decided in speechVoiceFilter.ts alone", () => {
 
   it("masking, keeps only the words in the voice, numbered again, drops a sentence of none, and counts all the audio", async () => {
     mode.value = "mask";
-    const r = rig(patched(OVER_MUSIC, undefined, stderrOf({ language: "en", voiced: 320_000 })));
+    // Masking, the engine decodes the original audio without the filter: the same sentences, with no record of it.
+    const decoded = { result: OVER_MUSIC.result, transcription: OVER_MUSIC.transcription };
+    const r = rig(patched(OVER_MUSIC, decoded, stderrOf({ language: "en", voiced: 320_000 })));
     const t = await runWhisper(r.ctx, freshSrc());
     expect(words(t)).toEqual(["Welcome", "back."]);
     expect(t.segments.map((s) => [s.segment_id, s.text, s.start_seconds, s.end_seconds])).toEqual([
@@ -711,5 +720,82 @@ describe("on the patched engine's own output (captured in the lab, __fixtures__/
     const r = rig(patched(json("speech"), undefined, VAD("speech.stderr.txt")));
     await runWhisper(r.ctx, freshSrc());
     expect(readPace()).toEqual([[988_480 / 16_000, 17.70688, "gpu"]]);
+  });
+});
+
+describe("masking: the filter runs alone first, and only the files it heard voice in are decoded, without it", () => {
+  const spansOnly = (args: readonly string[]): boolean => args.includes("--vad-spans-only");
+  /** The decode of the original audio over the speech file (no filter): what the engine wrote before the filter. */
+  const DECODED = {
+    result: { language: "en" },
+    transcription: SPOKEN.transcription.map((s) => ({ ...s, offsets: { from: 3020, to: 12900 } })),
+  };
+
+  it("costs a file with no voice the filter's own launch and nothing else, kept as no speech", async () => {
+    mode.value = "mask";
+    const r = rig(patched(NO_VOICE, plain("si", "gibberish")));
+    const src = freshSrc();
+    const t = await runWhisper(r.ctx, src);
+    expect(r.launches).toHaveLength(1);
+    expect(spansOnly(r.launches[0])).toBe(true);
+    // The filter's launch: the pinned model, the filter's settings, no decoding argument it does not need.
+    expect(r.launches[0].slice(-FILTER_ARGS.length - 1)).toEqual([
+      "--vad-spans-only",
+      ...FILTER_ARGS,
+    ]);
+    expect(t).toMatchObject({ words: [], language: null, voice: { found: false, spans: [] } });
+    expect(lastSpeechLanguage()).toBeNull();
+    expect((await peekTranscript(r.ctx, src))?.voice).toEqual({ found: false, spans: [] });
+  });
+
+  it("decodes a file with voice as before the filter and keeps it with what the filter heard", async () => {
+    mode.value = "mask";
+    const r = rig(patched(SPOKEN, DECODED));
+    const t = await runWhisper(r.ctx, freshSrc());
+    expect(r.launches.map(spansOnly)).toEqual([true, false]);
+    expect(r.launches[1]).not.toContain("--vad");
+    expect(words(t)).toEqual(["Welcome", "back", "to", "the", "show."]);
+    expect(t.voice?.spans).toEqual([
+      [3.02, 9.84],
+      [12.1, 30.55],
+    ]);
+    expect(t.language).toBe("en");
+  });
+
+  it("decodes, of a run over three files, only the two the filter heard voice in", async () => {
+    mode.value = "mask";
+    const r = rig((_, args) => {
+      const ofs = args.filter((a) => a === "-of").length;
+      if (spansOnly(args))
+        return { outputs: [SPOKEN, NO_VOICE, SPOKEN].map((j) => ({ speech: j.speech })) };
+      return { outputs: Array.from({ length: ofs }, () => DECODED) };
+    });
+    const srcs = [freshSrc(), freshSrc(), freshSrc()];
+    const outcomes = await ensureTranscripts(r.ctx, srcs);
+    expect(outcomes.every((o) => o.ok)).toBe(true);
+    expect(r.launches.map(spansOnly)).toEqual([true, false]);
+    expect(r.launches[0].filter((a) => a === "-f")).toHaveLength(3);
+    expect(r.launches[1].filter((a) => a === "-f")).toHaveLength(2);
+    const kept = await Promise.all(srcs.map((s) => peekTranscript(r.ctx, s)));
+    expect(kept.map((t) => t?.voice?.found)).toEqual([true, false, true]);
+    expect(kept.map((t) => t?.words.length)).toEqual([5, 0, 5]);
+  });
+
+  it("decodes as before the filter when the engine writes no record (one without the patch), and says so once", async () => {
+    mode.value = "mask";
+    const r = rig((_, args) => ({
+      outputs: args
+        .filter((a) => a === "-of")
+        .map(() => (spansOnly(args) ? null : plain("en", "hello"))),
+    }));
+    const t = await runWhisper(r.ctx, freshSrc());
+    expect(r.launches.map(spansOnly)).toEqual([true, false]);
+    expect(words(t)).toEqual(["hello"]);
+    expect(t.voice).toBeUndefined();
+    await runWhisper(r.ctx, freshSrc());
+    expect(r.launches.map(spansOnly)).toEqual([true, false, false]);
+    expect(reportAppError.mock.calls.map((c) => String(c[0]))).toEqual([
+      expect.stringMatching(/^speech_voice_filter_engine_unpatched/),
+    ]);
   });
 });
