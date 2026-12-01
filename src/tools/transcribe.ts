@@ -28,6 +28,7 @@ import {
   DEFAULT_BEAM,
   lastSpeechLanguage,
   rememberSpeechLanguage,
+  sureOfLanguage,
   WeakDecodeError,
   type ModelVariant,
 } from "./speechDecoding";
@@ -83,7 +84,7 @@ import { joinPath } from "./store";
 import { prioritizeTranscript, transcriptQueueStatus, type QueueStatus } from "./transcriptQueue";
 import { runIsGoing } from "./speechJobMatch";
 import { whisperCode } from "./whisperLanguages";
-import { whisperRunFacts } from "./whisperFacts";
+import { whisperLanguageCalls, whisperRunFacts, type LanguageCall } from "./whisperFacts";
 import { adoptTurn, lookWhisper } from "./workGate";
 import { reportAppError, reportTranscription } from "../api/appEvents";
 import { beginSessionActivity } from "../observability/crashWatch";
@@ -2284,8 +2285,16 @@ async function finishWhisper(
     // here, whoever finishes it, the page that ran it or a page that adopted it. It is never kept.
     const detected = detectedLanguage(data, meta.requested);
     // What this machine hears next is predicted from what it was last told it heard, so the
-    // language is remembered even when this transcript is refused: it is still what was heard.
-    if (meta.requested === "auto" && detected) rememberSpeechLanguage(detected);
+    // language is remembered even when this transcript is refused: it is still what was heard. Not a language the
+    // engine said it was unsure of (speechDecoding.ts, sureOfLanguage): music read as speech would make the next file
+    // start in a language nobody spoke. That is all its certainty decides: what is kept, and the refusal below, are as
+    // for any run.
+    if (
+      meta.requested === "auto" &&
+      detected &&
+      sureOfLanguage(languageCallOf(run.stderr, meta, detected, batch))
+    )
+      rememberSpeechLanguage(detected);
     if (
       meta.beam !== undefined &&
       !acceptableRun({ variant: meta.variant ?? MODEL_VARIANT, beam: meta.beam }, detected)
@@ -2321,6 +2330,24 @@ async function finishWhisper(
 function detectedLanguage(data: WhisperCppJson, requested: string | undefined): string {
   const said = whisperCode(data.result?.language);
   return said || (requested && requested !== "auto" ? whisperCode(requested) : "");
+}
+
+/** What the engine said, on stderr, about the language it detected for this run's file: the file's own detection, found by
+ *  the `-f` it was given (one run reads one file; a run over several names each), or null when it said nothing that can be
+ *  told to be this file's. One for another language than the output's is not this file's either. */
+function languageCallOf(
+  stderr: string,
+  meta: TranscriptJobMeta,
+  detected: string,
+  batch: boolean,
+): LanguageCall | null {
+  const calls = whisperLanguageCalls(stderr);
+  const same = (a: string, b: string): boolean => a.replace(/\\/g, "/") === b.replace(/\\/g, "/");
+  const mine =
+    !batch && calls.length === 1
+      ? calls[0]
+      : calls.find((c) => meta.wavs.some((w) => same(w, c.file)));
+  return mine && whisperCode(mine.language) === detected ? mine : null;
 }
 
 /** The transcription a job of the app process is running, or null for any other job. Its meta is

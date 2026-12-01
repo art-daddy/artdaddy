@@ -3,6 +3,9 @@
 // what the engine is asked to do and what ends up kept, not how speechDecoding.ts decides: a
 // language the accuracy gate cleared is decoded greedily, every other language with the arguments
 // it always had, and a transcript made narrower than its detected language needs is never kept.
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
 import fc from "fast-check";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -49,8 +52,8 @@ const spoken = (language: string, text: string): string =>
     ],
   });
 
-/** What one launch of the engine is told to say. */
-type Say = { language: string; text: string };
+/** What one launch of the engine is told to say: its transcript and, when given, what it prints on stderr. */
+type Say = { language: string; text: string; stderr?: string };
 
 /** The beam an engine launch was asked for: the default when its arguments name none. */
 const beamOf = (args: string[]): number =>
@@ -102,7 +105,7 @@ function rig(say: (launch: number, args: string[]) => Say, onLaunched?: (launch:
       files.add(out);
       texts.set(out, spoken(said.language, said.text));
       onLaunched?.(launch);
-      return { code: 0, stdout: "", stderr: "" };
+      return { code: 0, stdout: "", stderr: said.stderr ?? "" };
     },
   };
   const stop = new AbortController();
@@ -289,5 +292,120 @@ describe("the invariant, for ANY language the engine could report", () => {
     const r = rig((launch) => ({ language: launch === 0 ? "ko" : "hi", text: String(launch) }));
     await runWhisper(r.ctx, freshSrc());
     expect(r.launches.map(beamOf)).toEqual([GREEDY_BEAM, DEFAULT_BEAM]);
+  });
+});
+
+// art-daddy/backlog#278. MUSIC is what the shipped engine printed reading 32.8 s of synthetic music with no voice, greedy:
+// Sinhala at 0.225644, after decoding every stretch again (10 times). Sinhala then stood as this PC's language, so the next
+// speech file started at beam 5. How sure the engine was decides only that: what is kept of a file, and its run at the width
+// its language needs, never read it, because the engine can be just as unsure of real speech.
+const MUSIC = readFileSync(
+  path.join(__dirname, "__fixtures__", "whisper", "music.stderr.txt"),
+  "utf8",
+);
+/** What the engine prints about a run of one file of `seconds` in which it detected `code` at `p` and decoded again
+ *  `fallbacks` times, in its own words. */
+const heard = (code: string, p: number, fallbacks: number, seconds: number): string =>
+  [
+    `main: processing 'C:\\w\\a.wav' (${Math.round(seconds * 16000)} samples, ${seconds.toFixed(1)} sec), 8 threads, 1 processors, 1 beams + best of 1, lang = auto, task = transcribe, timestamps = 1 ...`,
+    `whisper_full_with_state: auto-detected language: ${code} (p = ${p.toFixed(6)})`,
+    `whisper_print_timings:     fallbacks = ${String(fallbacks).padStart(3)} p /   0 h`,
+  ].join("\r\n");
+const GIBBERISH = "ඇක්හනයිහන් death pestic";
+
+describe("a language the engine was not sure of is never this PC's language", () => {
+  it("after music, the next speech file starts greedily again", async () => {
+    rememberSpeechLanguage("en");
+    let playing: "music" | "speech" = "music";
+    const r = rig(() =>
+      playing === "music"
+        ? { language: "si", text: GIBBERISH, stderr: MUSIC }
+        : { language: "en", text: "hello", stderr: heard("en", 0.996725, 0, 64.6) },
+    );
+    await runWhisper(r.ctx, freshSrc());
+    expect(lastSpeechLanguage()).toBe("en");
+    playing = "speech";
+    const next = await runWhisper(r.ctx, freshSrc());
+    // The music is checked and run again as any file is (greedy refused for Sinhala, then the default beam); the speech
+    // after it is greedy, as it was before the music.
+    expect(r.launches.map(beamOf)).toEqual([GREEDY_BEAM, DEFAULT_BEAM, GREEDY_BEAM]);
+    expect(words(next)).toEqual(["hello"]);
+    expect(lastSpeechLanguage()).toBe("en");
+  });
+
+  it("on a PC that had heard nothing, music leaves it having heard nothing", async () => {
+    const r = rig(() => ({ language: "si", text: GIBBERISH, stderr: MUSIC }));
+    await runWhisper(r.ctx, freshSrc());
+    expect(lastSpeechLanguage()).toBeNull();
+  });
+
+  it("a language the engine was sure of is remembered, and its refused run is run again at the width it needs", async () => {
+    rememberSpeechLanguage("en");
+    const r = rig((launch) => ({
+      language: "ko",
+      text: launch === 0 ? "first" : "second",
+      stderr: heard("ko", 0.97, 0, 30),
+    }));
+    const t = await runWhisper(r.ctx, freshSrc());
+    expect(r.launches.map(beamOf)).toEqual([GREEDY_BEAM, DEFAULT_BEAM]);
+    expect(words(t)).toEqual(["second"]);
+    expect(lastSpeechLanguage()).toBe("ko");
+  });
+});
+
+describe("what is kept of a file, and its run at the width its language needs, never read the engine's certainty", () => {
+  it("five seconds of speech at p = 0.499999 with one fallback keeps its words and is run again at beam 5", async () => {
+    rememberSpeechLanguage("en");
+    const r = rig((launch) => ({
+      language: "hi",
+      text: launch === 0 ? "first" : "second",
+      stderr: heard("hi", 0.499999, 1, 5),
+    }));
+    const src = freshSrc();
+    const t = await runWhisper(r.ctx, src);
+    expect(r.launches.map(beamOf)).toEqual([GREEDY_BEAM, DEFAULT_BEAM]);
+    expect(words(t)).toEqual(["second"]);
+    expect(t.language).toBe("hi");
+    expect(words((await peekTranscript(r.ctx, src))!)).toEqual(["second"]);
+    expect(lastSpeechLanguage()).toBe("en");
+  });
+
+  it("the same speech in a language cleared for greedy is kept as it is, with its words, in one run", async () => {
+    rememberSpeechLanguage("en");
+    const r = rig(() => ({ language: "es", text: "hola", stderr: heard("es", 0.499999, 1, 5) }));
+    const t = await runWhisper(r.ctx, freshSrc());
+    expect(r.launches.map(beamOf)).toEqual([GREEDY_BEAM]);
+    expect(words(t)).toEqual(["hola"]);
+    expect(t.language).toBe("es");
+    expect(lastSpeechLanguage()).toBe("en");
+  });
+
+  it("property: whatever language, certainty and fallbacks the engine reports, what is kept is wide enough and has its words, and only a language it was sure of is remembered", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom(...CODES),
+        fc.constantFrom(...CODES, "en", "en"),
+        fc.integer({ min: 0, max: 1000 }).map((n) => n / 1000),
+        fc.integer({ min: 0, max: 12 }),
+        fc.constantFrom(5, 32.8, 600),
+        async (predicted, reported, p, fallbacks, seconds) => {
+          localStorage.clear();
+          __resetWorkGate();
+          rememberSpeechLanguage(predicted);
+          const r = rig(() => ({
+            language: reported,
+            text: "said",
+            stderr: heard(reported, p, fallbacks, seconds),
+          }));
+          const t = await runWhisper(r.ctx, freshSrc());
+          const label = `${predicted} -> ${reported} p=${p} fallbacks=${fallbacks} ${seconds}s`;
+          expect(acceptableBeam(beamOf(r.launches.at(-1)!), "f16", reported), label).toBe(true);
+          expect(words(t), label).toEqual(["said"]);
+          expect(r.launches.length, label).toBeLessThanOrEqual(2);
+          expect(lastSpeechLanguage(), label).toBe(p >= 0.5 ? reported : predicted);
+        },
+      ),
+      { numRuns: 80 },
+    );
   });
 });

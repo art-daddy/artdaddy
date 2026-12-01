@@ -17,6 +17,8 @@ import {
   planDecode,
   rememberSpeechLanguage,
   SPEECH_LANGUAGE_KEY,
+  SURE_LANGUAGE_P,
+  sureOfLanguage,
   type GateEvidence,
   type GateResult,
   type GateRow,
@@ -338,5 +340,37 @@ describe("the last detected language", () => {
     expect(lastSpeechLanguage(broken)).toBeNull();
     expect(() => rememberSpeechLanguage("en", broken)).not.toThrow();
     expect(() => rememberSpeechLanguage("en", null)).not.toThrow();
+  });
+});
+
+// art-daddy/backlog#278: music read as speech comes back as a language the engine is not sure of (the music capture in
+// whisperFacts.test.ts: Sinhala at 0.225644). Such a language is never remembered for the next file; nothing else reads it.
+describe("a language the engine was not sure of", () => {
+  it("is the music capture's, and not English the engine was sure of", () => {
+    expect(sureOfLanguage({ p: 0.225644 })).toBe(false);
+    expect(sureOfLanguage({ p: 0.999122 })).toBe(true);
+  });
+
+  it("is one below one half, and not one at it", () => {
+    expect(SURE_LANGUAGE_P).toBe(0.5);
+    expect(sureOfLanguage({ p: 0.5 })).toBe(true);
+    expect(sureOfLanguage({ p: 0.499999 })).toBe(false);
+    expect(sureOfLanguage({ p: 0 })).toBe(false);
+  });
+
+  it("is never one the run said nothing about, or something unreadable", () => {
+    for (const call of [null, undefined, { p: Number.NaN }, { p: Number.POSITIVE_INFINITY }])
+      expect(sureOfLanguage(call)).toBe(true);
+  });
+
+  it("property: more certainty never makes the engine less sure", () => {
+    const p = fc.double({ min: 0, max: 1, noNaN: true });
+    fc.assert(
+      fc.property(p, p, (a, b) => {
+        const [low, high] = a <= b ? [a, b] : [b, a];
+        if (sureOfLanguage({ p: low })) expect(sureOfLanguage({ p: high })).toBe(true);
+        expect(sureOfLanguage({ p: high })).toBe(high >= SURE_LANGUAGE_P);
+      }),
+    );
   });
 });
