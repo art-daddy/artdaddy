@@ -31,12 +31,13 @@
 // the delivered files of the last run kept for inspection). Exit code 1 when a check failed that is not a
 // known bug.
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 
-import { App, buildShell, clearJournal, IDENTIFIER, LINK_SCHEME, otherAppsRunning, root, signInLinkTarget, startPage } from "./app.mjs";
+import { App, buildShell, clearJournal, IDENTIFIER, LINK_SCHEME, otherAppsRunning, PAGE_ROOT, root, signInLinkTarget, STAGED_EXE, startPage } from "./app.mjs";
 import { startBackend } from "./backend.mjs";
 import { nativeDialog, newProject, openMenu, removeProjects, sleep } from "./journey.mjs";
 import { cpuSampler, describeLoad, machineLoad, otherHeavyWork } from "./machine.mjs";
@@ -48,8 +49,25 @@ const runDir = path.join(root, "reports", "qa", "export", `run-${stamp}`);
 mkdirSync(runDir, { recursive: true });
 const LOCK = process.env.ARTDADDY_LAB_DIR ? path.join(process.env.ARTDADDY_LAB_DIR, "locks", "real-app.lock") : null;
 
-function git(...args) {
-  return spawnSync("git", ["-C", root, ...args], { encoding: "utf8" }).stdout.trim();
+function gitAt(dir, ...args) {
+  return spawnSync("git", ["-C", dir, ...args], { encoding: "utf8" }).stdout.trim();
+}
+
+/** Does the app at `dir` (its source and shell, as they are on disk now) differ from commit `head`? The lane's own files
+ *  may move on without changing the app. */
+function appDiffers(dir, head) {
+  const r = spawnSync("git", ["-C", dir, "diff", "--quiet", head, "--", "src", "src-tauri", "index.html", "vite.config.ts", "package.json"], { encoding: "utf8" });
+  return r.status !== 0;
+}
+
+/** A shell staged by slowpc/stage.mjs (ARTDADDY_QA_EXPORT_EXE): not built here; what it is comes from its build.json,
+ *  checked against the file itself. */
+function stagedShell() {
+  const info = JSON.parse(readFileSync(path.join(path.dirname(STAGED_EXE), "build.json"), "utf8"));
+  const hash = createHash("sha256").update(readFileSync(STAGED_EXE)).digest("hex");
+  if (hash !== info.exeSha256) throw new Error(`${STAGED_EXE} is not the shell its build.json names`);
+  if (info.identifier !== IDENTIFIER) throw new Error(`${STAGED_EXE} was built as ${info.identifier}, this run is ${IDENTIFIER}`);
+  return { ms: info.buildMs, exe: STAGED_EXE, builtAt: info.builtAt, staged: info };
 }
 
 function processCommandLine(pid) {
@@ -139,11 +157,11 @@ async function main() {
   const others = otherAppsRunning();
   report.othersAtStart = others;
 
-  const shell = buildShell(path.join(runDir, "cargo.log"));
-  const status = git("status", "--short").split(/\r?\n/).filter(Boolean);
+  const shell = STAGED_EXE ? stagedShell() : buildShell(path.join(runDir, "cargo.log"));
+  const status = gitAt(PAGE_ROOT, "status", "--short").split(/\r?\n/).filter(Boolean);
   report.build = {
-    worktree: root,
-    head: git("rev-parse", "HEAD"),
+    worktree: PAGE_ROOT,
+    head: gitAt(PAGE_ROOT, "rev-parse", "HEAD"),
     clean: status.length === 0,
     // Untracked or changed files, so a reader can tell a dirty app from this lane's own files being new.
     status,
@@ -152,7 +170,10 @@ async function main() {
     exe: shell.exe,
     exeBuiltAt: shell.builtAt,
     shellBuildMs: shell.ms,
+    ...(shell.staged ? { staged: shell.staged } : {}),
   };
+  if (shell.staged && appDiffers(PAGE_ROOT, shell.staged.head))
+    throw new Error(`the staged shell was built from ${shell.staged.head}, and the app the page is served from (${PAGE_ROOT}) differs from it`);
 
   const backend = await startBackend();
   const page = await startPage(backend.url);
