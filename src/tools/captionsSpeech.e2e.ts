@@ -31,6 +31,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { addCaptionsTool } from "./captions";
 import type { ClientToolContext } from "./context";
+import { VOICE_FILTER_RESOURCE } from "./speechVoiceFilter";
 import { ensureTranscript, getTranscriptTool, whisperModelPath } from "./transcribe";
 import {
   have,
@@ -46,6 +47,15 @@ import { addClipsTool } from "../timeline/placement";
 import { ensureTimeline, loadTimeline } from "../timeline/engine";
 import type { Clip } from "../timeline/model";
 import { clipText } from "../timeline/shape";
+
+// The app's bundled resources where the installer puts them, the voice filter's model among them (resources/speech,
+// staged by fetch-sidecars): the lane transcribes as the app does, with the filter on.
+vi.mock("@tauri-apps/api/path", async () => {
+  const p = await import("node:path");
+  return { resolveResource: async (r: string) => p.resolve(process.cwd(), "src-tauri", r) };
+});
+/** The voice filter's model as the installer ships it. */
+const FILTER_MODEL = path.resolve(process.cwd(), "src-tauri", VOICE_FILTER_RESOURCE);
 
 type Rec = Record<string, unknown>;
 
@@ -96,6 +106,10 @@ describe.skipIf(!enabled)(
       expect(
         existsSync(model),
         `the speech model is not at ${model}; this lane never downloads it`,
+      ).toBe(true);
+      expect(
+        existsSync(FILTER_MODEL),
+        `the voice filter's model is not at ${FILTER_MODEL} (npm run fetch:sidecars)`,
       ).toBe(true);
     });
   },
@@ -253,6 +267,10 @@ describe.skipIf(!spoken)("captions say what was spoken, in order and on time", (
   let said: Array<{ word: string; at: number }> = [];
   let shown: Shown[] = [];
   let pairs: Array<[number, number]> = [];
+  /** The engine's launches, by their arguments. */
+  const launches: string[][] = [];
+  /** get_transcript's reply once the captions are made. */
+  let transcript: Rec = {};
   /** Each word said and matched, with when it was said and when its caption is on screen. */
   const timing = () =>
     pairs.map(([i, j]) => ({
@@ -268,7 +286,16 @@ describe.skipIf(!spoken)("captions say what was spoken, in order and on time", (
     expect(await have("ffmpeg"), "the shipped ffmpeg").toBe(true);
     const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "artdaddy-speech-"));
     dirs.push(dir);
-    const ctx = mkCtx(dir);
+    const made = mkCtx(dir);
+    const ctx: ClientToolContext = {
+      ...made,
+      runner: {
+        run: (program, args, ...rest) => {
+          if (program === "whisper-cli") launches.push(args);
+          return made.runner.run(program, args, ...rest);
+        },
+      },
+    };
     await ensureTimeline(ctx.store);
     await openE2EDoc(dir);
     // The whole recording on the timeline, captioned the way a person asks for captions: defaults.
@@ -281,6 +308,7 @@ describe.skipIf(!spoken)("captions say what was spoken, in order and on time", (
     const caps = (await addCaptionsTool({}, ctx)) as Rec;
     expect(caps.ok, JSON.stringify(caps).slice(0, 300)).toBe(true);
 
+    transcript = (await getTranscriptTool({}, ctx)) as Rec;
     const tl = await loadTimeline(ctx.store);
     const fps = Number(tl.canvas.fps);
     cards = tl.tracks
@@ -310,6 +338,18 @@ describe.skipIf(!spoken)("captions say what was spoken, in order and on time", (
       );
   }, 900_000);
 
+  it("transcribed with the voice filter, whose record the captions' transcript keeps (art-daddy/backlog#318)", () => {
+    const clips = (transcript.clips ?? []) as Rec[];
+    expect(clips).toHaveLength(1);
+    expect(Array.isArray(clips[0].no_speech), "the transcript carries what the filter heard").toBe(
+      true,
+    );
+    // A launch made here (none when an earlier describe kept the file's words) carried the filter, once: an engine
+    // without our patch would have its filtered run refused and run again without it.
+    expect(launches.length).toBeLessThanOrEqual(1);
+    for (const a of launches) expect(a).toContain("--vad");
+  });
+
   it("the captions read the words said, closely enough that a viewer reads the script", () => {
     const wer = wordErrorRate(
       said.map((w) => w.word),
@@ -335,8 +375,10 @@ describe.skipIf(!spoken)("captions say what was spoken, in order and on time", (
   // a pause has its words spread over that pause by the engine's word times (its segment runs on into
   // the quiet), so the captions run late, up to 1.7 s by the end of the sentence. The captions hub's
   // known issues "word ends can hide a pause" (IDEA-SPEECH-SILENCE-001) and the first-word alignment,
-  // built but off. Goes red the day the captions keep time with the voice; then it becomes a plain it.
-  it.fails(`each word is said while its caption is on screen, give or take ${ON_TIME_S} s`, () => {
+  // built but off. Measured again 1 Dec 2026 with the voice filter (art-daddy/backlog#318): every word is on screen while
+  // it is said, within that half second: the engine decodes the voice without the pause, and each sentence ends with
+  // its last word.
+  it(`each word is said while its caption is on screen, give or take ${ON_TIME_S} s`, () => {
     expect(offBy(ON_TIME_S), "words said while their caption was not on screen").toEqual([]);
   });
 });

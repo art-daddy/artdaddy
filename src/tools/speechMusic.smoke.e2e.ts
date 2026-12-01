@@ -1,25 +1,30 @@
 // Music through the app's own transcription path, on the SHIPPED speech engine and the real model
-// (art-daddy/backlog#278). The unit tests script the engine; this is the engine itself.
+// (art-daddy/backlog#278, #318). The unit tests script the engine; this is the engine itself.
 //
 // Synthetic music with no voice, then a spoken clip, are transcribed as the background indexer does (`-l auto`) on a PC
-// whose last language was English. The engine hears the music as a language it is not sure of. That language used to
-// stand as this PC's, so the spoken clip after the music started at beam 5 too. What is checked is what the engine was
-// asked to do: the music is checked and run again as any file is (refused at greedy for a language the gate did not
-// clear, then the default beam: what that costs is printed), English is still this PC's language after it, and the
-// spoken clip runs greedily with its words. Then the same spoken clip on a PC whose last language the gate did not
-// clear for greedy: one run, at beam 5.
+// whose last language was English. The voice filter runs before the engine hears anything (speechVoiceFilter.ts): it
+// hears no voice in the music, so the music costs ONE launch, keeps no word and no language, and leaves English as this
+// PC's language (before the filter the engine heard Sinhala at p = 0.23, the greedy run was refused for it and the music
+// was run again at beam 5: two launches, gibberish kept). The spoken clip after it runs greedily with its words. Then the
+// same spoken clip on a PC whose last language the gate did not clear for greedy: one run, at beam 5.
 //
 // Each launch's time is printed; the lab's timing budgets are read from that output, not asserted here.
 // Inputs: generated (ffmpeg's aevalsrc for the music, the system's own voice for the speech: SAPI on Windows, `say` on
-// macOS), or files named by ARTDADDY_E2E_MUSIC and ARTDADDY_E2E_SPEECH. Needs the model (small) where the app keeps it;
-// elsewhere it skips.
+// macOS), or files named by ARTDADDY_E2E_MUSIC and ARTDADDY_E2E_SPEECH. Needs the model (small) where the app keeps it
+// and the voice filter's model where the installer puts it (src-tauri/resources/speech, staged by fetch-sidecars);
+// elsewhere it skips, except that under CI a missing filter model fails it, as a missing sidecar does.
 // Run: npx vitest run --config vitest.smoke.config.ts src/tools/speechMusic.smoke.e2e.ts
 import { spawnSync } from "node:child_process";
 import { existsSync, promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+vi.mock("@tauri-apps/api/path", async () => {
+  const p = await import("node:path");
+  return { resolveResource: async (r: string) => p.resolve(process.cwd(), "src-tauri", r) };
+});
 
 import { shippedSidecar } from "../test/sidecars";
 import type { CommandResult, CommandRunner } from "./command";
@@ -29,16 +34,22 @@ import {
   lastSpeechLanguage,
   rememberSpeechLanguage,
 } from "./speechDecoding";
+import { VOICE_FILTER_RESOURCE } from "./speechVoiceFilter";
 import { joinPath } from "./store";
 import { runWhisper, whisperModelPath } from "./transcribe";
 import { whisperLanguageCalls, whisperRunFacts } from "./whisperFacts";
-import { whisperCode } from "./whisperLanguages";
 import { mkCtx, nodeRunner } from "./__e2e";
 
 const proj = joinPath(os.tmpdir(), `artdaddy-speech-music-${Date.now()}`);
 const model = whisperModelPath(proj, "small");
 const whisper = shippedSidecar("whisper-cli");
 const ffmpeg = shippedSidecar("ffmpeg");
+/** The voice filter's model as the installer ships it. */
+const filterModel = path.resolve(process.cwd(), "src-tauri", VOICE_FILTER_RESOURCE);
+if (whisper && !existsSync(filterModel) && process.env.CI)
+  throw new Error(
+    `the voice filter's model is not staged at ${filterModel} (run npm run fetch:sidecars)`,
+  );
 
 /** 32.8 s of music with no voice: an arpeggio, a bass line, a kick and hats. */
 const MUSIC =
@@ -157,8 +168,8 @@ afterAll(async () => {
 });
 
 describe("music through the app's transcription, on the shipped engine", () => {
-  it.skipIf(!whisper || !existsSync(model))(
-    "checks the music as any file and does not keep its language; the next spoken clip runs as it would have",
+  it.skipIf(!whisper || !existsSync(model) || !existsSync(filterModel))(
+    "costs the music one launch, keeps no word or language of it, and the next spoken clip runs as it would have",
     async (t) => {
       const music = await input("ARTDADDY_E2E_MUSIC", "music.m4a", makeMusic);
       const speech = await input("ARTDADDY_E2E_SPEECH", "speech.wav", (out) => speak(SCRIPT, out));
@@ -198,20 +209,21 @@ describe("music through the app's transcription, on the shipped engine", () => {
       // eslint-disable-next-line no-console
       console.log(report.join("\n"));
 
-      // The input is still what the case needs: music the engine was not sure of.
-      const call = whisperLanguageCalls(launches[0].stderr)[0];
-      expect(call?.p, "the engine was sure of a language in the music").toBeLessThan(0.5);
-      // The music: checked as any file is. Its language needs the default beam, so the greedy run is refused and the
-      // file run again at it; what is kept is that run's.
-      expect(launches.slice(0, musicLaunches).map((l) => beamOf(l.args))).toEqual([
-        GREEDY_BEAM,
-        DEFAULT_BEAM,
-      ]);
-      expect(heard.language).toBe(whisperCode(call?.language));
+      // The input is still what the case needs: music in which the filter hears no voice. The engine said so itself, and
+      // detected no language in it.
+      expect(launches[0].args, "the launch ran the voice filter").toContain("--vad");
+      expect(launches[0].stderr).toMatch(/Final speech segments after filtering: 0/);
+      expect(whisperLanguageCalls(launches[0].stderr)).toEqual([]);
+      // The music: one launch (#278: it was two, the second at beam 5), and kept as no speech: no word, no language.
+      expect(launches.slice(0, musicLaunches).map((l) => beamOf(l.args))).toEqual([GREEDY_BEAM]);
+      expect(heard.words).toEqual([]);
+      expect(heard.language).toBeNull();
+      expect(heard.voice).toEqual({ found: false, spans: [] });
       // ...and its language is not this PC's: English still is.
       expect(afterMusic).toBe("en");
-      // The next file: planned from English, as before the music.
+      // The next file: planned from English, as before the music, with the filter on and its voice found.
       expect(nextLaunches.map((l) => beamOf(l.args))).toEqual([GREEDY_BEAM]);
+      expect(next.voice?.found).toBe(true);
       const said = next.words.map((w) => w.word.toLowerCase()).join(" ");
       expect(said).toContain("vegetable");
       // Korean last: one run at beam 5, kept, and English is this PC's language again.
@@ -219,6 +231,8 @@ describe("music through the app's transcription, on the shipped engine", () => {
       expect(wide.words.map((w) => w.word.toLowerCase()).join(" ")).toContain("vegetable");
       expect(lastSpeechLanguage()).toBe("en");
     },
-    600_000,
+    // macOS CI runs on three virtual cores and a virtual graphics chip: before the filter this case timed out there at
+    // 600 s (macos-release run 46659928116, 1 Dec 2026), so the Mac gets a longer wait. Nothing about speed is asserted.
+    process.platform === "darwin" ? 1_800_000 : 600_000,
   );
 });

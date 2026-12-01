@@ -54,6 +54,8 @@ const TALK: FootageClip = {
   duration_s: 10,
   audio: true,
   shots: shot("a person talking to the camera in a bright studio", 10),
+  // Talking throughout, though no case here needs the words.
+  voice: [[0, 10]],
 };
 const BEACH: FootageClip = {
   media_ref: "media_8a41f2c6d0e9",
@@ -154,6 +156,7 @@ const OLD_TAKE: FootageClip = {
   duration_s: 5,
   audio: true,
   shots: shot("a person talking to the camera, slightly out of focus", 5),
+  voice: [[0, 5]],
 };
 const POSTER: FootageClip = {
   media_ref: "media_a8e2c6f4b017.jpg",

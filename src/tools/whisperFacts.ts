@@ -53,6 +53,25 @@ export function whisperRunFacts(stderr: string, opts: { batch?: boolean } = {}):
   return facts;
 }
 
+/** The voice filter's own count, `whisper_vad: Reduced audio from <N> to <M> samples (...)`: what it left of a file's
+ *  audio for Whisper to decode (the voice it kept, with the engine's own overlap and the short silences it puts between
+ *  stretches). Printed only for a file in which it heard voice. */
+const REDUCED = /^[A-Za-z_]+: Reduced audio from (\d+) to (\d+) samples/;
+
+/** How many seconds of audio the engine decoded after its voice filter (speechVoiceFilter.ts) took out what was not
+ *  voice: the `M` of its "Reduced audio from N to M samples" lines, summed over the files of the run, at 16 kHz. Null
+ *  when the run printed no such line: it ran without the filter, the filter heard no voice, or the line was among what
+ *  the job supervisor dropped from the middle of a long output. A line is read only from its first character, so a file
+ *  name that spells one is not one. */
+export function whisperVoicedSeconds(stderr: string): number | null {
+  let samples: number | null = null;
+  for (const raw of stderr.split("\n")) {
+    const reduced = REDUCED.exec(raw);
+    if (reduced) samples = (samples ?? 0) + Number(reduced[2]);
+  }
+  return samples === null ? null : samples / SAMPLE_RATE;
+}
+
 /** The language the engine detected for one file it read with `-l auto`: the file as it named it, the language's code and
  *  the probability it gave that language, from 0 to 1. */
 export interface LanguageCall {
