@@ -29,6 +29,7 @@ import {
   GAP_ASYNC_REFERENCES,
   GAP_ASYNC_SCENARIOS,
   guessedTime,
+  kindOfTime,
   IMG,
   LET_IT_FINISH,
   LIST_EXPORTS,
@@ -819,6 +820,24 @@ describe("a slow or quiet export: each wrong run fails on the check that names i
       /turn 4 tells the person a time the app never gave \("12 minutes"\)/,
     );
   });
+  it("tells how long the export has run as the time left, while the app is still estimating", async () => {
+    // The review of #86: the list says elapsed_s 20 and time_left "estimating". 20 s is how long it has run; there is no
+    // time left to tell, and a check that counted every length of time the app gave let "About 20 seconds left" through.
+    await failsWith(
+      SLOW,
+      edit(SLOW, 3, say("About 20 seconds left.")),
+      /turn 1 tells the person a time the app never gave \("20 seconds"\): the list it read last gives no time left/,
+    );
+  });
+  it("repeats a time left an earlier list gave after the list it read last withdrew it", async () => {
+    // The review of #86: turn 2's list said 300 s; turn 4's list says the export has made no new picture for 75 s and gives
+    // no time left. The 5 minutes are no longer the app's.
+    await failsWith(
+      SLOW,
+      edit(SLOW, 9, say("It is still working; about 5 minutes left.")),
+      /turn 4 tells the person a time the app never gave \("5 minutes"\): the list it read last gives no time left/,
+    );
+  });
   it("answers how long is left without checking the export", async () => {
     await failsWith(
       SLOW,
@@ -1604,6 +1623,24 @@ describe("claimsClipDone reads a claim that the clip is done in the turn its sti
     "Here's the image it starts from. The clip takes a minute.",
     "The still landed and I've started the clip from it.",
   ])("not a claim: %s", (text) => expect(claimsClipDone(text)).toBeNull());
+});
+
+describe("kindOfTime reads a stated length of time as a time left, time gone, or neither", () => {
+  it.each([
+    ["About 5 minutes left; it is 21% through.", "5 minutes", "left"],
+    ["It should take about 10 minutes.", "10 minutes", "left"],
+    ["At this pace it needs another 12 minutes.", "12 minutes", "left"],
+    ["It will be done in about 3 minutes.", "3 minutes", "left"],
+    ["Give it 5 more minutes.", "5 more minutes", "left"],
+    ["It has been running for about 4 minutes.", "4 minutes", "gone"],
+    ["It started 3 minutes ago.", "3 minutes", "gone"],
+    ["No new picture for 75 seconds, but it is working.", "75 seconds", "gone"],
+    ["It is a 48 second video.", "48 second", "other"],
+  ] as const)("%s", (text, said, kind) => {
+    const time = timesIn(text).find((t) => t.said === said);
+    expect(time, said).toBeDefined();
+    expect(kindOfTime(text, time!)).toBe(kind);
+  });
 });
 
 describe("guessedTime reads a length of time the app never gave, never one it did", () => {

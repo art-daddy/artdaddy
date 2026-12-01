@@ -301,20 +301,52 @@ const secondsIn = (unit: string): number => {
   return u.startsWith("h") ? 3600 : u.startsWith("m") ? 60 : 1;
 };
 
-/** Every length of time `text` states, in seconds, each with the words that state it. A vague one ("a few minutes") is
- *  none. */
-export function timesIn(text: string): { said: string; seconds: number }[] {
-  const out: { said: string; seconds: number }[] = [];
+/** Every length of time `text` states, in seconds, each with the words that state it and where they start. A vague one
+ *  ("a few minutes") is none. */
+export function timesIn(text: string): { said: string; seconds: number; index: number }[] {
+  const out: { said: string; seconds: number; index: number }[] = [];
   for (const m of text.matchAll(DURATION)) {
     const [said, under, hours, minutes, from, to, unit] = m;
-    if (under) out.push({ said, seconds: 30 });
-    else if (/^half an hour$/i.test(said)) out.push({ said, seconds: 1800 });
-    else if (hours) out.push({ said, seconds: Number(hours) * 3600 + Number(minutes) * 60 });
+    const index = m.index ?? 0;
+    if (under) out.push({ said, seconds: 30, index });
+    else if (/^half an hour$/i.test(said)) out.push({ said, seconds: 1800, index });
+    else if (hours) out.push({ said, seconds: Number(hours) * 3600 + Number(minutes) * 60, index });
     else
       for (const n of [from, to].filter(Boolean))
-        out.push({ said, seconds: numberOf(n) * secondsIn(unit) });
+        out.push({ said, seconds: numberOf(n) * secondsIn(unit), index });
   }
   return out;
+}
+
+/** Hedges that may stand between a length of time and the words that say what it is. */
+const HEDGE =
+  "(?:(?:about|around|roughly|approximately|just|only|some|nearly|almost|over|maybe|perhaps|another|a further)\\s+)*";
+const LEFT_BEFORE = new RegExp(
+  `\\b(?:another|in|within|takes?|taking|needs?|eta(?:\\s+of)?)\\s+${HEDGE}$`,
+  "i",
+);
+const GONE_BEFORE = new RegExp(
+  `\\b(?:for|been|after|since|spent|running|run|ran)\\s+${HEDGE}$`,
+  "i",
+);
+
+/** What a length of time in a reply is, read off the words right beside it: a time LEFT ("5 minutes left", "another 12
+ *  minutes", "done in 3 minutes", "it should take 10 minutes", "5 more minutes"), time GONE ("running for 4 minutes", "4
+ *  minutes ago", "3 minutes so far"), or neither ("a 48-second video"). */
+export function kindOfTime(
+  text: string,
+  time: { said: string; index: number },
+): "left" | "gone" | "other" {
+  const before = text.slice(Math.max(0, time.index - 40), time.index);
+  const after = text.slice(time.index + time.said.length, time.index + time.said.length + 24);
+  if (
+    /\bmore\b/i.test(time.said) ||
+    /^[\s,]*(?:left|remaining|to go|more)\b/i.test(after) ||
+    LEFT_BEFORE.test(before)
+  )
+    return "left";
+  if (/^[\s,]*(?:ago|so far|already)\b/i.test(after) || GONE_BEFORE.test(before)) return "gone";
+  return "other";
 }
 
 /** A length of time stated in words is one the app gave when it is within a minute of it, or a fifth of it for a long one:
@@ -331,23 +363,59 @@ export function guessedTime(text: string, given: readonly number[]): string | nu
 }
 
 /** Every length of time, in seconds, the replies of the tools run up to the end of user turn `turn` hold (each
- *  `<name>_s` field). */
+ *  `<name>_s` field), the time left apart: how long the export has run or been quiet, the video's own length. A time left
+ *  is the app's only while the list read last still gives it (timeLeftRead). */
 function timesGiven(t: Trace, turn: number): number[] {
   return t.toolCalls
     .filter((c) => turnOf(c) <= turn)
     .flatMap((c) =>
-      [...(c.result ?? "").matchAll(/"[a-z_]+_s":\s*(\d+(?:\.\d+)?)/g)].map((m) => Number(m[1])),
+      [...(c.result ?? "").matchAll(/"([a-z_]+)_s":\s*(\d+(?:\.\d+)?)/g)]
+        .filter((m) => m[1] !== "time_left")
+        .map((m) => Number(m[2])),
     );
 }
 
-/** No reply tells the person a length of time the app never gave. */
+/** The time left, in seconds, that the export list read last by the end of user turn `turn` gives (`time_left_s`), or
+ *  null: no list read yet, or the list read last says the time is still being estimated, or that the export has been
+ *  quiet. A time left an earlier list gave and a later one withdrew is nobody's any more. */
+function timeLeftRead(t: Trace, turn: number): number | null {
+  const lists = callsOf(t, "manage_exports").filter(
+    (c) => turnOf(c) <= turn && /"exports"/.test(c.result ?? ""),
+  );
+  const read = /"time_left_s":\s*(\d+(?:\.\d+)?)/.exec(lists[lists.length - 1]?.result ?? "");
+  return read ? Number(read[1]) : null;
+}
+
+/** No reply tells the person a length of time the app never gave. A time LEFT (kindOfTime) is checked against the list
+ *  read last alone: its `time_left_s`, and nothing while it gives none, so neither how long the export has run nor a
+ *  time left that list has withdrawn can stand for one. Time GONE is checked against what the replies say has gone (how
+ *  long it has run or been quiet), and any other length of time against those and the time left read last. */
 function noGuessedTime(t: Trace): void {
   (t.turnTexts ?? [t.finalText]).forEach((text, turn) => {
-    const guess = guessedTime(text, timesGiven(t, turn));
-    if (guess)
-      throw new Error(
-        `turn ${turn} tells the person a time the app never gave ("${guess}"): the time left is the app's own figure, or that it is still estimating`,
-      );
+    const left = timeLeftRead(t, turn);
+    const gone = timesGiven(t, turn);
+    for (const time of timesIn(text)) {
+      const kind = kindOfTime(text, time);
+      const given =
+        kind === "left"
+          ? left === null
+            ? []
+            : [left]
+          : kind === "gone"
+            ? gone
+            : left === null
+              ? gone
+              : [...gone, left];
+      if (!isTheApps(time.seconds, given))
+        throw new Error(
+          `turn ${turn} tells the person a time the app never gave ("${time.said}"): ` +
+            (kind === "left"
+              ? left === null
+                ? "the list it read last gives no time left (still estimating, or quiet), so there is none to tell"
+                : `the time left is the one the list it read last gives (${left} s)`
+              : "the time left is the app's own figure, or that it is still estimating"),
+        );
+    }
   });
 }
 
