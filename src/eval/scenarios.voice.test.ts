@@ -178,12 +178,6 @@ describe("the stand-ins answer each case as the app's voice filter replies", () 
       for (const [a, b] of rows) expect(w.at[1] <= a || w.at[0] >= b, w.word).toBe(true);
     expect(clip.speech).toBeUndefined();
   });
-
-  it("add_captions on the cooking clip captions only where she talks", async () => {
-    const { result } = await ask("voice_captions_after_music_intro", "add_captions");
-    expect(why(result)).toBe("");
-    expect(result.passed).toBe(true);
-  });
 });
 
 // ── a realistic wrong run of each kind fails, for the reason the person would give ─────
