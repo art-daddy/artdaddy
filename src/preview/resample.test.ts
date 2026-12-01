@@ -14,8 +14,10 @@ type Sample = (frame: number, channel: number) => number;
  *  engine reads them. `missing` chunks are not read yet; `asked` notes each chunk asked for. */
 function chunked(frames: number, chunk: number, sample: Sample, missing = new Set<number>()) {
   const asked = new Set<number>();
+  const lookups = { count: 0 };
   const pcmAt = (f: number): Pcm | null => {
     const k = Math.floor(f / chunk);
+    lookups.count += 1;
     asked.add(k);
     if (missing.has(k)) return null;
     const start = k * chunk;
@@ -25,7 +27,7 @@ function chunked(frames: number, chunk: number, sample: Sample, missing = new Se
       for (let c = 0; c < CH; c++) samples[(i - start) * CH + c] = sample(i, c);
     return { start, samples };
   };
-  return { pcmAt, asked };
+  return { pcmAt, asked, lookups };
 }
 
 /** Samples with no structure a wrong index could match by accident. */
@@ -66,7 +68,15 @@ const voices = fc
     loop: fc.boolean(),
   })
   .map(({ chunk, frames, a, b, c, loop }): { chunk: number; path: VoicePath } => {
-    if (!loop) return { chunk, path: { first: a % frames, frames, until: frames, loopFrom: null } };
+    if (!loop) {
+      // Played once from `first` for a span ending at `until`: its last frames are worked out
+      // from the frame after the span, where the sound has one.
+      const first = a % frames;
+      return {
+        chunk,
+        path: { first, frames, until: first + 1 + (b % (frames - first)), loopFrom: null },
+      };
+    }
     const loopFrom = a % (frames - 1);
     const until = loopFrom + 1 + (b % (frames - loopFrom));
     return { chunk, path: { first: loopFrom + (c % (until - loopFrom)), frames, until, loopFrom } };
@@ -120,16 +130,27 @@ describe("renderSpan", () => {
 
   it("sounds each frame at its own moment: a ramp comes out as the ramp, at any rate and speed", () => {
     fc.assert(
-      fc.property(steps, fc.integer({ min: 0, max: 5000 }), (step, first) => {
+      fc.property(steps, fc.integer({ min: 0, max: 2000 }), (step, first) => {
         const frames = first + Math.ceil(400 * step) + 2;
-        const ramp: Sample = (f, c) => (c ? -f : f) % 32768;
+        const ramp: Sample = (f, c) => (c ? -4 : 3) * f;
         const path = { first, frames, until: frames, loopFrom: null };
         const { out } = render(chunked(frames, 64, ramp).pcmAt, path, step, 0, 400);
         for (let k = 0; k < 400; k++) {
           const at = first + k * step;
-          expect(out[0][k]).toBeCloseTo(at / 32768, 6);
-          expect(out[1][k]).toBeCloseTo(-at / 32768, 6);
+          expect(out[0][k]).toBeCloseTo((3 * at) / 32768, 6);
+          expect(out[1][k]).toBeCloseTo((-4 * at) / 32768, 6);
         }
+      }),
+    );
+  });
+
+  it("looks each chunk up once as a voice plays through it, not once a frame", () => {
+    fc.assert(
+      fc.property(voices, steps, fc.integer({ min: 1, max: 400 }), ({ chunk, path }, step, n) => {
+        fc.pre(path.loopFrom === null);
+        const read = chunked(path.frames, chunk, noise(2));
+        render(read.pcmAt, path, step, 0, n);
+        expect(read.lookups.count).toBe(read.asked.size);
       }),
     );
   });

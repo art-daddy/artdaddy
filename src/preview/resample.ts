@@ -54,10 +54,11 @@ export function renderSpan(
   let held: Pcm | null = null;
   let from = 0;
   let to = 0;
+  // The chunk last read from, so a frame within it is not looked up again.
   const find = (f: number): Pcm | null => {
     if (held && f >= from && f < to) return held;
     const p = pcmAt(f);
-    if (!p || f < p.start || f >= p.start + Math.floor(p.samples.length / channels)) return null;
+    if (!p) return null;
     held = p;
     from = p.start;
     to = p.start + Math.floor(p.samples.length / channels);
@@ -71,10 +72,6 @@ export function renderSpan(
     const a = find(fa);
     if (!a) return m;
     const ia = (fa - a.start) * channels;
-    if (t === 0) {
-      for (let c = 0; c < channels; c++) out[c][m] = a.samples[ia + c] / 32768;
-      continue;
-    }
     const fb = sourceFrame(path, w + 1);
     const b = find(fb);
     if (!b) return m;
