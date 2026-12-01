@@ -34,7 +34,7 @@ import {
   type NoSpeechFields,
   type UncaptionedClip,
 } from "../tools/noSpeechReply";
-import { voiceWithin, type Span } from "../tools/speechVoiceFilter";
+import { normalizeSpans, voiceWithin, type Span } from "../tools/speechVoiceFilter";
 import { isUnsafeAgentRef } from "../tools/store";
 import { clipWordFrames } from "../tools/transcribe";
 import { applyCase, chunkWords, fitSpans, type CaptionWord } from "../timeline/captionChunk";
@@ -83,6 +83,10 @@ export interface FootageClip {
   sound?: string;
   shots?: readonly FootageShot[];
   words?: FootageWords;
+  /** Where someone speaks in the file, [from, to) in SOURCE seconds, when `words` lists only some of what is said (a
+   *  long talk whose words are given only where a case needs them): the voice filter hears a voice there whether a
+   *  word is listed or not. Absent: the voice is where the words are (voice.ts), and a file with no words has none. */
+  voice?: readonly (readonly [number, number])[];
   /** The spoken language, as a short code. Default "en". */
   language?: string;
   loudness?: { integrated_lufs: number; true_peak_dbtp: number };
@@ -157,10 +161,11 @@ export function footageShotAt(c: FootageClip, t: number): string {
   return t < shots[0].from ? shots[0].shows : shots[shots.length - 1].shows;
 }
 
-/** Where the voice filter hears a voice in a footage file, in SOURCE seconds (voice.ts): nowhere in a file whose
- *  `words` are empty, whatever its `sound` is. */
+/** Where the voice filter hears a voice in a footage file, in SOURCE seconds (voice.ts): where its words are, and
+ *  where its `voice` says someone speaks; nowhere in a file with neither, whatever its `sound` is. */
 export function footageVoice(c: FootageClip): Span[] {
-  return heardVoice(c.words ?? [], c.duration_s);
+  const heard = heardVoice(c.words ?? [], c.duration_s);
+  return c.voice ? normalizeSpans([...heard, ...c.voice]) : heard;
 }
 
 // ── the probe ───────────────────────────────────────────────────────────────

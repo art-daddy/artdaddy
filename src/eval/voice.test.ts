@@ -80,6 +80,13 @@ describe("the voice the stand-ins hear", () => {
   it("is nowhere in a file with no words", () => {
     expect(heardVoice([], 30)).toEqual([]);
   });
+
+  it("is not cut off by a length that is not known", () => {
+    const rows: SpokenRows = [["hello", 1, 2]];
+    for (const unknown of [undefined, null, 0, -5, Number.NaN])
+      expect(heardVoice(rows, unknown), String(unknown)).toEqual([[1 - PAD, 2 + PAD]]);
+    expect(heardVoice(rows, 2)).toEqual([[1 - PAD, 2]]);
+  });
 });
 
 describe("the no-speech record the stand-ins answer from", () => {

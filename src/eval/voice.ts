@@ -23,8 +23,8 @@ export type SpokenRows = readonly (readonly [string, number, number])[];
 export function heardVoice(rows: SpokenRows, duration?: number | null): Span[] {
   const pause = VOICE_FILTER_SETTINGS.minSilenceMs / 1000;
   const pad = VOICE_FILTER_SETTINGS.padMs / 1000;
-  const end =
-    typeof duration === "number" && Number.isFinite(duration) && duration > 0 ? duration : Infinity;
+  // A length that is not known (none, zero, not a number) cuts nothing off.
+  const end = (duration ?? 0) > 0 ? Number(duration) : Infinity;
   const joined: [number, number][] = [];
   for (const [a, b] of normalizeSpans(rows.map(([, s, e]) => [s, e]))) {
     const last = joined[joined.length - 1];

@@ -10,6 +10,7 @@ import path from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { noSpeechCaptionsAnswer, SPEECH_NONE } from "../tools/noSpeechReply";
+import { footageVoice, type FootageClip } from "./footage";
 import type { InferenceRequest } from "./harness";
 import { Budget } from "./pricing";
 import { driveScripted, type ReferenceStep } from "./reference";
@@ -25,6 +26,7 @@ import {
   VOICE_SCENARIOS,
 } from "./scenarios/voice";
 import type { Scenario } from "./types";
+import { noSpeechRecordOf } from "./voice";
 
 type Step = ReferenceStep;
 type Reply = Record<string, unknown>;
@@ -177,6 +179,31 @@ describe("the stand-ins answer each case as the app's voice filter replies", () 
     for (const w of words)
       for (const [a, b] of rows) expect(w.at[1] <= a || w.at[0] >= b, w.word).toBe(true);
     expect(clip.speech).toBeUndefined();
+  });
+
+  it("a file whose words are only a sample of what is said is heard as voice where it says someone speaks", () => {
+    const talk: FootageClip = {
+      media_ref: "media_0123456789ab",
+      filename: "talk.mp4",
+      kind: "video",
+      duration_s: 60,
+      audio: true,
+      words: [
+        ["Hello and welcome.", 5, 6.5],
+        ["See you next time.", 50, 51.5],
+      ],
+    };
+    // Its words alone leave the stretch between them as no speech...
+    expect(noSpeechRecordOf(footageVoice(talk), 0, 60)).toEqual([
+      [0, 4.75],
+      [6.75, 49.75],
+      [51.75, 60],
+    ]);
+    // ...and where it says someone speaks there is none, while every word it lists stays voice.
+    expect(noSpeechRecordOf(footageVoice({ ...talk, voice: [[0, 40]] }), 0, 60)).toEqual([
+      [40, 49.75],
+      [51.75, 60],
+    ]);
   });
 });
 
