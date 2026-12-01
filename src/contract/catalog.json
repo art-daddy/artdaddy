@@ -1555,7 +1555,7 @@
     },
     {
       "name": "generate_image",
-      "description": "Generate one or more AI images from a text prompt — optionally guided by reference images (image editing / character & style consistency). Results are saved to the project asset library; YOU place them with add_clips (a full-frame still, an overlay, a title card, or a `start_frame` for generate_video).\n\nFor on-screen TEXT or strong layout control prefer 'nano-banana-pro' or a 'gpt-image' model. Pass `reference_images` (library asset ids) to edit an existing image or hold a look across generations.\n\n`model` (default 'nano-banana-pro'): nano-banana | nano-banana-pro | nano-banana-2 | gpt-image-1.5 | gpt-image-2 | mai-image-2.5 — see list_models. `aspect_ratio` default '9:16' (vertical). `count` 1-4.\n\nReturns IMMEDIATELY with {ok, model, count, status:'generating', assets:[{media_ref, kind:'image'}]} — the picture does NOT exist yet. Each `media_ref` is a real library handle you can pass straight to add_clips (a still takes 5 s unless you give a length); the clip shows a placeholder until the image lands and then fills in by itself. To use one as a `reference_images` entry here, or as a generate_video `start_frame`/`end_frame`, wait until it has landed.\n\nAn export refuses while any generated media is still pending. Costs real money.",
+      "description": "Generate one or more AI images from a text prompt — optionally guided by reference images (image editing / character & style consistency). Results are saved to the project asset library; YOU place them with add_clips (a full-frame still, an overlay, a title card, or a `start_frame` for generate_video).\n\nFor on-screen TEXT or strong layout control prefer 'nano-banana-pro' or a 'gpt-image' model. Pass `reference_images` (library asset ids) to edit an existing image or hold a look across generations.\n\n`model` (default 'nano-banana-pro'): nano-banana | nano-banana-pro | nano-banana-2 | gpt-image-1.5 | gpt-image-2 | mai-image-2.7 | mai-image-2.7-flash — see list_models. `aspect_ratio` default '9:16' (vertical). `count` 1-4.\n\nReturns IMMEDIATELY with {ok, model, count, status:'generating', assets:[{media_ref, kind:'image'}]} — the picture does NOT exist yet. Each `media_ref` is a real library handle you can pass straight to add_clips (a still takes 5 s unless you give a length); the clip shows a placeholder until the image lands and then fills in by itself. To use one as a `reference_images` entry here, or as a generate_video `start_frame`/`end_frame`, wait until it has landed.\n\nAn export refuses while any generated media is still pending. Costs real money.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1572,7 +1572,8 @@
               "nano-banana-2-lite",
               "gpt-image-1.5",
               "gpt-image-2",
-              "mai-image-2.5"
+              "mai-image-2.7",
+              "mai-image-2.7-flash"
             ],
             "description": "Optional. Image model id (default nano-banana-pro); see list_models."
           },
@@ -1588,7 +1589,7 @@
           },
           "resolution": {
             "type": "string",
-            "description": "Optional. Output resolution '1K' | '2K' | '4K' for models that list 'resolutions' (nano-banana-pro / nano-banana-2 / gpt-image-2 — gpt-image-2 reaches true 4K); omit for the model default. Ignored by other models (they size from aspect_ratio)."
+            "description": "Optional. Output resolution '1K' | '2K' | '4K' for models that list 'resolutions' (nano-banana-pro / nano-banana-2 / gpt-image-2 / mai-image-2.7 / mai-image-2.7-flash — gpt-image-2 reaches true 4K; the MAI 2.7 models take '1K' | '2K' only); omit for the model default. Ignored by other models (they size from aspect_ratio)."
           },
           "reference_images": {
             "type": "array",

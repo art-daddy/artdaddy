@@ -301,6 +301,26 @@ describe("what the bar quotes is what the tool sends", () => {
   }
 });
 
+describe("a call that names a retired model is quoted as the model that makes it", () => {
+  // MAI Image 2.5 is retired and MAI Image 2.7 makes its pictures (genModels.ts, RETIRED_IMAGE_MODELS): the person is
+  // shown the price of 2.7, the model the call is sent to, never no price and never 2.5's.
+  it.each(["mai-image-2.5", "MAI-Image-2.5", "MAI Image 2.5"])(
+    "%j: the quote and the call both name MAI Image 2.7",
+    async (model) => {
+      for (const resolution of [undefined, "2K"]) {
+        const args = { prompt: "a red car", model, ...(resolution ? { resolution } : {}) };
+        const sent = await paidCall("generate_image", args);
+        expect(sent?.args.backend_id, "the call is sent to the replacement").toBe("MAI-Image-2.7");
+        expect(holdInputs("generate_image", args)).toEqual({
+          proxy: "generate_image",
+          args: { backend_id: "MAI-Image-2.7", count: 1, resolution: resolution ?? "1K" },
+        });
+        expect(sent?.args.resolution).toBe(resolution ?? "1K");
+      }
+    },
+  );
+});
+
 describe("the quote follows what the registry does to the arguments before a tool runs", () => {
   it("honours a range the served contract narrows, the way the tool does", async () => {
     narrowed.imageCountMax = 2;
