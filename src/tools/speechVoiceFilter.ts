@@ -95,8 +95,11 @@ export const VOICE_FILTER_SETTINGS: VoiceFilterSettings = Object.freeze({
 });
 
 /** Bumped when a setting changes what a transcript made with the filter holds: it is part of that transcript's cache key
- *  ({@link voiceFilterCacheKey}), so transcripts made with other settings are not served as these. */
-export const VOICE_FILTER_REVISION = 1;
+ *  ({@link voiceFilterCacheKey}), so transcripts made with other settings are not served as these. Only the filter's own
+ *  key carries it: a transcript made without the filter is kept and served as before.
+ *  - 2 (2 Dec 2026, review round 3): the shortest speech went from the design's 250 ms, through 160, to 144, and masking
+ *    replaced cutting. Review builds kept a quick one-word answer as no speech under revision 1, and 144 hears it. */
+export const VOICE_FILTER_REVISION = 2;
 
 /** The engine option that turns the filter on, and the options that name its model file. */
 export const VOICE_FILTER_FLAG = "--vad";
@@ -352,8 +355,9 @@ export function wordsInVoice(
 
 /** The shortest a word is made, and the least its start is moved past the word before it, when masking moves the words of
  *  a sentence into its voice ({@link wordTimesInVoice}): a tenth of a second, a frame or more at any frame rate from 10
- *  fps up. Moved words that shared one time were squeezed out of a one-word-a-caption track (captionChunk.ts `fitSpans`
- *  drops a caption its successor starts on): vad-lab's S1 lost "morning" and "and", 219 words kept, 217 captioned. */
+ *  fps up at the clip's own speed, so a moved word reads as a word of its own rather than one flash among several.
+ *  Keeping every word is not this spacing's job but caption placement's (captionChunk.ts `fitSpans`: words that come
+ *  to start on one project frame, at any speed, share one caption). */
 export const MOVED_WORD_S = 0.1;
 
 /** Each word's time as kept, by {@link VOICE_FILTER_MODE}:

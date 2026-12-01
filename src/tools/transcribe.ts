@@ -2975,12 +2975,22 @@ async function adoptOrphans(io?: ScratchIO): Promise<number> {
           stop: () => void sup.kill(v.id).catch(() => undefined),
         });
   let adopted = 0;
-  for (const v of await sup.list()) {
+  const listed = await sup.list();
+  /** The scratch names of the decodes still listed. Each reads the filter's record of its files and removes it as it
+   *  finishes, so a launch of the filter alone that is still listed beside it (its page's jobs_forget was refused, or
+   *  its page died before it could let it go) lets the record be. */
+  const decodes = new Set(
+    listed.flatMap((v) =>
+      (transcriptsMeta(v) ?? [transcriptMeta(v)]).flatMap((m) => (m ? [m.scratch] : [])),
+    ),
+  );
+  for (const v of listed) {
     const prepass = prepassMetaOfJob(v);
     if (prepass) {
       // The filter alone, whose page died before its decode (masking): nothing of it is a transcript. It is stopped, what
       // it wrote and the extracts it read are let go (held as any run holds them, so a run still reading one keeps it),
-      // and so is its job; whoever needs the transcript asks for it again, and it runs from the start.
+      // and so is its job; whoever needs the transcript asks for it again, and it runs from the start. A record a
+      // listed decode reads is that decode's.
       void holdingWavs(
         scratchIo,
         prepass.items.flatMap((m) => m.wavs),
@@ -2988,7 +2998,8 @@ async function adoptOrphans(io?: ScratchIO): Promise<number> {
           await sup.kill(v.id).catch(() => false);
           await whenJobEnds(sup, v.id);
           for (const m of prepass.items)
-            await scratchIo.remove(`${filterOutputOf(m.scratch)}.json`).catch(() => undefined);
+            if (!decodes.has(m.scratch))
+              await scratchIo.remove(`${filterOutputOf(m.scratch)}.json`).catch(() => undefined);
         },
       )
         .catch(() => undefined)

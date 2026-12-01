@@ -37,7 +37,7 @@ import { playedSpan } from "../tools/speechSpans";
 import type { VoiceHeard } from "../tools/speechVoiceFilter";
 import { isUnsafeAgentRef } from "../tools/store";
 import { clipWordFrames } from "../tools/transcribe";
-import { applyCase, chunkWords, fitSpans, type CaptionWord } from "../timeline/captionChunk";
+import { applyCase, chunkWords, placeCues, type CaptionWord } from "../timeline/captionChunk";
 import { ctxApplyOp, loadTimeline } from "../timeline/engine";
 import { canvasFps, newId } from "../timeline/frames";
 import {
@@ -1018,18 +1018,8 @@ export function useFootage(
     const limit = Math.max(
       ...(byTrack.get(sourceTrack) ?? []).map((x) => Number(x.timeline_out) || 0),
     );
-    const fitted = fitSpans(
-      raw.map((x) => ({ in: x.in, out: x.out })),
-      { maxGapFrames: Math.round(maxGap * fps), limit },
-    );
-    const placed: { in: number; out: number; text: string; words: Run[] }[] = [];
-    let cursor = 0;
-    for (const span of fitted) {
-      while (cursor < raw.length && raw[cursor].in < span.in) cursor++;
-      const src = raw[Math.min(cursor, raw.length - 1)];
-      placed.push({ ...src, in: span.in, out: span.out });
-      cursor++;
-    }
+    // Every cue is placed, as the app places them: cues whose words came to start on one frame share one caption.
+    const placed = placeCues(raw, { maxGapFrames: Math.round(maxGap * fps), limit }, fps);
     if (!placed.length) return { ok: false, error: "no speech detected to caption" };
     const group = newId("cap");
     return ctxApplyOp(ctx, "add_captions", (draft) => {

@@ -6,7 +6,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
-import { applyCase, chunkWords, fitSpans, type CaptionWord } from "./captionChunk";
+import { applyCase, chunkWords, fitSpans, placeCues, type CaptionWord } from "./captionChunk";
 import { lineWidthPx } from "./fontMetrics";
 
 const w = (text: string, start: number, end: number, segment?: number): CaptionWord => ({
@@ -140,6 +140,45 @@ describe("chunkWords: a caption is as long as fits one line (UJ-030)", () => {
     expect(chunkWords([], { fits: always })).toEqual([]);
   });
 
+  it("ends a caption at a full stop that ends a word, closing quote and all, never at one inside a word", () => {
+    // "3.5" and "e.g" hold a full stop that ends no sentence; '"go."' ends one, its quote after the stop.
+    expect(
+      chunkWords(timed('It costs 3.5 e.g dollars. He said "go." Then left.'), { fits: always }).map(
+        (p) => p.text,
+      ),
+    ).toEqual(["It costs 3.5 e.g dollars.", 'He said "go."', "Then left."]);
+  });
+
+  it("cuts at a clause mark that ends a word, closing quote and all, never at one inside a word", () => {
+    // "1,000" holds a comma that ends no clause: with no clause mark, the cut is between the words nearest the middle.
+    expect(
+      chunkWords(timed("We sold 1,000 units in total today"), { fits: upTo(20) }).map(
+        (p) => p.text,
+      ),
+    ).toEqual(["We sold 1,000 units", "in total today"]);
+    // '"yes,"' ends a clause, its quote after the comma: the cut is there, not at the middle.
+    expect(
+      chunkWords(timed('They said "yes," and then they left home'), { fits: upTo(25) }).map(
+        (p) => p.text,
+      ),
+    ).toEqual(['They said "yes,"', "and then they left home"]);
+  });
+
+  it("reads a cap of nothing or less as no cap, and a caption exactly as long as the character cap as fitting", () => {
+    const words = timed("one two three four");
+    for (const cap of [0, -1]) {
+      expect(chunkWords(words, { fits: always, maxWords: cap }).map((p) => p.text)).toEqual([
+        "one two three four",
+      ]);
+      expect(chunkWords(words, { fits: always, maxCharacters: cap }).map((p) => p.text)).toEqual([
+        "one two three four",
+      ]);
+    }
+    expect(
+      chunkWords(timed("one two"), { fits: always, maxCharacters: 7 }).map((p) => p.text),
+    ).toEqual(["one two"]);
+  });
+
   // UJ-030: a caption only closed at a sentence end, so a transcript with none (a real Hindi clip:
   // commas only) became ONE caption for the whole 57 s.
   it("cuts a transcript with no sentence marks into lines that fit (Hindi, as drawn)", () => {
@@ -202,6 +241,25 @@ describe("fitSpans", () => {
       [0, 36],
       [36, 70],
     ]);
+    // A gap exactly as long as the hold allows is held too, and one a frame longer is not.
+    expect(
+      fit(
+        [
+          [0, 30],
+          [40, 60],
+        ],
+        10,
+      )[0],
+    ).toEqual([0, 40]);
+    expect(
+      fit(
+        [
+          [0, 30],
+          [41, 60],
+        ],
+        10,
+      )[0],
+    ).toEqual([0, 30]);
   });
 
   it("leaves a long gap alone", () => {
@@ -234,13 +292,16 @@ describe("fitSpans", () => {
     expect(fit([[0, 30]], 15, 40)).toEqual([[0, 40]]);
   });
 
-  it("drops a caption squeezed out of existence rather than emitting a zero-length clip", () => {
-    expect(
-      fit([
-        [10, 20],
-        [10, 40],
-      ]),
-    ).toEqual([[10, 40]]);
+  it("shows two captions that start on one frame in one, for as long as either, rather than dropping one", () => {
+    const out = fitSpans(
+      [
+        { in: 10, out: 20 },
+        { in: 10, out: 40 },
+        { in: 10.4, out: 12 },
+      ],
+      { maxGapFrames: 0, limit: 10_000 },
+    );
+    expect(out).toEqual([{ in: 10, out: 40, from: [0, 1, 2] }]);
   });
 
   it("drops spans that start past the limit", () => {
@@ -254,6 +315,131 @@ describe("fitSpans", () => {
         100,
       ),
     ).toEqual([[0, 30]]);
+  });
+
+  it("starts a span that rounds onto the end of its clip on the clip's last frame", () => {
+    // A word said in the last half frame of a clip is in the clip: rounding put it on the clip's end.
+    expect(
+      fitSpans(
+        [
+          { in: 0, out: 30 },
+          { in: 99.6, out: 100 },
+        ],
+        { maxGapFrames: 0, limit: 100 },
+      ),
+    ).toEqual([
+      { in: 0, out: 30, from: [0] },
+      { in: 99, out: 100, from: [1] },
+    ]);
+    // ...and with a caption already on that frame, that caption shows it too.
+    expect(
+      fitSpans(
+        [
+          { in: 99, out: 100 },
+          { in: 100, out: 100 },
+        ],
+        { maxGapFrames: 0, limit: 100 },
+      ),
+    ).toEqual([{ in: 99, out: 100, from: [0, 1] }]);
+  });
+
+  it("never loses a span that starts in its clip: each is shown by one placed caption, in order (#326)", () => {
+    fc.assert(
+      fc.property(
+        fc
+          .array(
+            fc.tuple(
+              fc.double({ min: 0, max: 300, noNaN: true }),
+              fc.double({ min: 0, max: 40, noNaN: true }),
+            ),
+            { maxLength: 40 },
+          )
+          .map((rows) =>
+            rows
+              .map(([start, len]) => ({ in: start, out: start + len }))
+              .sort((a, b) => a.in - b.in),
+          ),
+        fc.integer({ min: 0, max: 20 }),
+        fc.integer({ min: 1, max: 400 }),
+        (spans, maxGapFrames, limit) => {
+          const out = fitSpans(spans, { maxGapFrames, limit });
+          const inClip = spans.flatMap((s, i) => (Math.round(s.in) <= limit ? [i] : []));
+          expect(out.flatMap((s) => s.from)).toEqual(inClip);
+          // Each caption starts where the first span it shows starts, or on the clip's last frame.
+          for (const s of out)
+            expect(s.in).toBe(Math.min(Math.round(spans[s.from[0]].in), limit - 1));
+        },
+      ),
+    );
+  });
+
+  it("places nothing in a clip with no frame", () => {
+    expect(fitSpans([{ in: 0, out: 0 }], { maxGapFrames: 0, limit: 0 })).toEqual([]);
+  });
+});
+
+describe("placeCues", () => {
+  it("keeps every cue's text and words, each word at its own time, when cues share a frame", () => {
+    // Two one-word cues a quarter frame apart at 4x on a 30 fps project: one caption shows both.
+    const fps = 30;
+    const cue = (at: number, text: string) => ({
+      in: at,
+      out: at + 1,
+      text,
+      words: [{ text, t_in: 0.01, t_out: 0.03 }],
+    });
+    const placed = placeCues(
+      [cue(13, "and"), cue(13, "welcome"), cue(15, "back")],
+      {
+        maxGapFrames: 0,
+        limit: 100,
+      },
+      fps,
+    );
+    expect(placed.map((c) => [c.in, c.out, c.text])).toEqual([
+      [13, 14, "and welcome"],
+      [15, 16, "back"],
+    ]);
+    expect(placed[0].words.map((w) => w.text)).toEqual(["and", "welcome"]);
+  });
+
+  it("never loses a cue's text or word, and keeps each word's time on the project's clock", () => {
+    const fps = 24;
+    fc.assert(
+      fc.property(
+        fc
+          .array(
+            fc.tuple(
+              // Where a cue is asked to start need not be a whole frame: a caption starts on the frame it rounds to.
+              fc.double({ min: 0, max: 200, noNaN: true }),
+              fc.integer({ min: 0, max: 30 }),
+              fc.array(fc.double({ min: 0, max: 2, noNaN: true }), { minLength: 1, maxLength: 3 }),
+            ),
+            { maxLength: 30 },
+          )
+          .map((rows) =>
+            rows
+              .map(([at, len, times], i) => ({
+                in: at,
+                out: at + len,
+                text: `w${i}`,
+                words: times.map((t, k) => ({ text: `w${i}.${k}`, t_in: t, t_out: t + 0.1 })),
+              }))
+              .sort((a, b) => a.in - b.in),
+          ),
+        fc.integer({ min: 1, max: 250 }),
+        (cues, limit) => {
+          const placed = placeCues(cues, { maxGapFrames: 0, limit }, fps);
+          const inClip = cues.filter((c) => Math.round(c.in) <= limit);
+          expect(placed.flatMap((c) => c.text.split(" "))).toEqual(inClip.map((c) => c.text));
+          const clock = (c: { in: number; words: readonly { t_in: number; t_out: number }[] }) =>
+            c.words.flatMap((w) => [c.in / fps + w.t_in, c.in / fps + w.t_out]);
+          expect(placed.flatMap(clock).map((t) => t.toFixed(9))).toEqual(
+            inClip.flatMap(clock).map((t) => t.toFixed(9)),
+          );
+        },
+      ),
+    );
   });
 });
 

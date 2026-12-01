@@ -586,6 +586,21 @@ describe("the cache", () => {
     __setExportFlag("speech_voice_filter", false);
     expect(words((await peekTranscript(r.ctx, src))!)).toEqual(["before"]);
   });
+
+  it("never serves what an earlier revision of the filter kept: a file an earlier build heard as no speech runs again", async () => {
+    // Round 3: review builds kept a quick one-word answer as no speech under the filter's revision-1 key (its shortest
+    // speech was 250 ms, then 160); 144 hears it. That entry is never read again, and a run hears the file afresh.
+    const r = rig(patched(SPOKEN, DECODED));
+    const src = freshSrc();
+    const { key } = await transcriptCacheSlot(r.ctx, src);
+    const cache = (await r.ctx.store.appCache())!;
+    await cache.put("transcripts", `${key!}|vad1`, NO_VOICE);
+    expect(await peekTranscript(r.ctx, src)).toBeNull();
+    const t = await runWhisper(r.ctx, src);
+    expect(words(t)).toEqual(["Welcome", "back", "to", "the", "show."]);
+    expect(t.voice?.found).toBe(true);
+    expect(r.launches.map(filtered)).toEqual([true, false]);
+  });
 });
 
 describe("the pace counts the audio the engine decoded", () => {
@@ -1139,6 +1154,51 @@ describe("round 2 of the review (art-daddy/artdaddy#84): the filter's own launch
     });
     expect(jobs.submitted).toHaveLength(2);
     expect(reportAppError.mock.calls.map((c) => String(c[0]))).toEqual([]);
+  });
+
+  it("finishes the decode the page died during with what the filter heard, when its own launch could not be let go", async () => {
+    // Round 3: the app process refused to let the filter's launch go (a rejected jobs_forget), so the decode began with it
+    // still listed. The page that takes over after a crash lets that launch go without taking the record the decode reads.
+    const r = rig(patched(SPOKEN, DECODED));
+    const jobs = new FakeJobs();
+    __setJobSupervisor(jobs);
+    const forget = jobs.forget.bind(jobs);
+    let refuse = true;
+    const isPrepass = (id: string): boolean =>
+      jobs.submitted.some((s) => s.id === id && spansOnly(s.args));
+    jobs.forget = async (id: string) => {
+      if (refuse && isPrepass(id)) throw new Error("jobs_forget: refused");
+      return forget(id);
+    };
+    r.asJobs(jobs, (args) => !spansOnly(args));
+    const src = freshSrc();
+    void runWhisper(r.ctx, src).catch(() => undefined);
+    await until(() => jobs.started.length === 2);
+    const [prepass, decode] = jobs.started;
+    expect(jobs.forgotten).toEqual([]);
+    expect(jobs.view(prepass)?.state).toBe("exited");
+    refuse = false;
+    const next = await nextPage(r, jobs);
+    expect(await next.transcribe.adoptTranscriptions(next.io)).toBe(1);
+    await until(() => jobs.forgotten.includes(prepass));
+    expect(await r.ctx.store.exists(voiceOutputOf(jobs, prepass))).toBe(true);
+    const joined = next.transcribe.runWhisper(r.ctx, src);
+    await r.answered(jobs.submitted.find((s) => s.id === decode)!.args);
+    jobs.exit(decode, 0);
+    const t = await joined;
+    expect(words(t)).toEqual(["Welcome", "back", "to", "the", "show."]);
+    expect(t.voice).toEqual({
+      found: true,
+      spans: [
+        [3.02, 9.84],
+        [12.1, 30.55],
+      ],
+    });
+    expect(jobs.submitted).toHaveLength(2);
+    expect(reportAppError.mock.calls.map((c) => String(c[0]))).toEqual([]);
+    // The decode's finish removes the record it read, as any finish does.
+    await until(() => jobs.forgotten.includes(decode));
+    expect(await r.ctx.store.exists(voiceOutputOf(jobs, prepass))).toBe(false);
   });
 
   it("keeps the filter's decision for every file of a run over several when it wrote no record of one", async () => {
