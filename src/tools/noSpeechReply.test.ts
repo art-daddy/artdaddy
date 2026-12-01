@@ -16,6 +16,7 @@ import {
   transcriptClipEntry,
   type NoSpeechRow,
   type PlacedClip,
+  type UncaptionedClip,
 } from "./noSpeechReply";
 import { NO_SPEECH_MIN_S, type Span, type VoiceHeard } from "./speechVoiceFilter";
 
@@ -351,10 +352,11 @@ describe("add_captions on clips with no speech", () => {
   });
 
   it("names a short clip the filter heard no voice in, though no stretch of it lasts a second", () => {
-    for (const short of [
+    const shorts: UncaptionedClip[] = [
       { clip_id: "c", track_id: "a", no_speech: [], speech: SPEECH_NONE },
       { clip_id: "c", track_id: "a", speech: SPEECH_NONE },
-    ]) {
+    ];
+    for (const short of shorts) {
       const answer = noSpeechCaptionsAnswer([short])!;
       expect(answer.error).toContain("c (all it plays)");
       expect(answer.no_speech).toEqual([
