@@ -49,6 +49,7 @@
 //   in its own language" is reported "not run". Everything else is generated here: the music by ffmpeg's aevalsrc (the
 //   #278 recipe), the speech by the system's own voice (System.Speech), the room tone by anoisesrc.
 // - ARTDADDY_QA_GATE: optional command whose first line of output is kept beside each time (a busy-PC check).
+// - ARTDADDY_QA_VAD_ONLY=V11b: only the reload during the filter's own launch, in a fresh session.
 // - One real-app run at a time on a shared PC: run it inside the PC's real-app slot or lock. It refuses to start
 //   while another ArtDaddy runs.
 // - Projects are named `sweep_qa-export vad84 …` and removed through the app at the end.
@@ -841,6 +842,45 @@ async function importAndKeep(d, project, files, n = files.length) {
   return { lib, fresh, t0, tLib, launches: all.slice(launchesBefore) };
 }
 
+/** One reload row: the page reloads during `when` of `key`'s run; then the transcript kept for it and the next file. */
+async function reloadRow(d, project, inputs, row, key, when, next) {
+  const r = await reloadDuring(d, project, inputs[key], when);
+  report[`reload_${when}`] = r;
+  if (!r.reloaded) report.notRun.push(`${row}: ${r.why}`);
+  else
+    info(`${row}: reloaded the page during the ${when}`, {
+      at: r.at,
+      hit: r.hitLaunch,
+      before: r.pre,
+    });
+  check(
+    `${row}: after a reload during the ${when}, the transcript is kept with the filter's record and its words`,
+    r.fresh.length >= 1 &&
+      r.fresh[0].vad &&
+      r.fresh[0].speech?.found === true &&
+      r.fresh[0].sentences > 0,
+    JSON.stringify({
+      kept: r.fresh.map((x) => ({ ...x, text: x.text.slice(0, 60) })),
+      after: r.after,
+    }),
+  );
+  check(
+    `${row}: no transcription failure card after the reload`,
+    !(await failureCard(d)),
+    await failureCard(d),
+  );
+  const n = await importAndKeep(d, project, [inputs[next].file]);
+  report.launches[next] = n.launches.map(brief);
+  check(
+    `${row}: the next file is still heard by the filter first (the session did not turn the filter off)`,
+    n.launches.length >= 1 &&
+      filterAlone(n.launches[0]) &&
+      n.fresh[0] &&
+      entryFacts(n.fresh[0]).vad === true,
+    JSON.stringify({ launches: report.launches[next], kept: n.fresh.map(entryFacts) }),
+  );
+}
+
 /** Import `input` and reload the page (as a crash of the page does: the job supervisor keeps the engine running) while
  *  its decode runs (`decode`) or while the filter's own launch runs (`prepass`). The next page takes the run over.
  *  Returns what was kept for it and what was launched after the reload. */
@@ -957,6 +997,10 @@ async function main() {
     main = await newProject(d, "vad84 main");
     const fps = Number(savedTimeline(main)?.canvas?.fps) || 30;
     report.fps = fps;
+    if (process.env.ARTDADDY_QA_VAD_ONLY === "V11b") {
+      await reloadRow(d, main, inputs, "V11b", "reloadPrepass", "prepass", "afterReload2");
+      return;
+    }
 
     // ── T2: a 60 s speech file, the first transcription of the run ──
     {
@@ -1691,42 +1735,14 @@ async function main() {
       check("V8b: the switch is back on", on === true, String(on));
     }
 
-    // ── V11, V11b: the page reloads during the decode, then during the filter's own launch (review finding 2) ──
+    // ── V11, V11b: the page reloads during the decode, then during the filter's own launch (review finding 2). When the
+    // first leaves the session without the filter, the second is judged in that session: run it alone in a fresh one
+    // with ARTDADDY_QA_VAD_ONLY=V11b ──
     for (const [row, key, when, next] of [
       ["V11", "reloadDecode", "decode", "afterReload1"],
       ["V11b", "reloadPrepass", "prepass", "afterReload2"],
-    ]) {
-      const r = await reloadDuring(d, main, inputs[key], when);
-      report[`reload_${when}`] = r;
-      if (!r.reloaded) report.notRun.push(`${row}: ${r.why}`);
-      else info(`${row}: reloaded the page during the ${when}`, { at: r.at, before: r.pre });
-      check(
-        `${row}: after a reload during the ${when}, the transcript is kept with the filter's record and its words`,
-        r.fresh.length >= 1 &&
-          r.fresh[0].vad &&
-          r.fresh[0].speech?.found === true &&
-          r.fresh[0].sentences > 0,
-        JSON.stringify({
-          kept: r.fresh.map((x) => ({ ...x, text: x.text.slice(0, 60) })),
-          after: r.after,
-        }),
-      );
-      check(
-        `${row}: no transcription failure card after the reload`,
-        !(await failureCard(d)),
-        await failureCard(d),
-      );
-      const n = await importAndKeep(d, main, [inputs[next].file]);
-      report.launches[next] = n.launches.map(brief);
-      check(
-        `${row}: the next file is still heard by the filter first (the session did not turn the filter off)`,
-        n.launches.length >= 1 &&
-          filterAlone(n.launches[0]) &&
-          n.fresh[0] &&
-          entryFacts(n.fresh[0]).vad === true,
-        JSON.stringify({ launches: report.launches[next], kept: n.fresh.map(entryFacts) }),
-      );
-    }
+    ])
+      await reloadRow(d, main, inputs, row, key, when, next);
 
     // ── V10: close and reopen ──
     {
