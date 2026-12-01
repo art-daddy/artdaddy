@@ -9,14 +9,16 @@
 // what the REAL engine wrote for this clip's sound (fixtures/speech/spoken.whisper.json, made by
 // fixtures/make-fixtures.mjs with the shipped whisper-cli and the speech model), cut to the stretch
 // of the sound the app handed it, with times from that stretch's start as the engine writes them.
+// A run over several files (the background's batch, src/tools/transcribe.ts runTogether) is answered
+// as one launch: by the purpose its files share, and with each file's output at its own `-of`.
 // The speech model is "on disk" as the app checks it: the file exists, its size is the manifest's
 // (the QA shell's stat answers it) and its checksum marker matches.
 //
 //   const speech = SpeechStandIn.install(qa);       // before qa.openProject()
 //   speech.answer({ kind: "fail", stderr: "..." });  // the next launch fails; then words again
 //
-// Each launch is recorded (`launches`): its arguments (the language, the model file), the stretch
-// it was handed and how it ended, so a test can check what the app ASKED the engine.
+// Each launch is recorded (`launches`): its arguments (the language, the model file), the files and
+// the stretch of each it was handed and how it ended, so a test can check what the app ASKED the engine.
 import { existsSync, promises as fsp, readFileSync } from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -124,12 +126,28 @@ export type EngineAnswer =
   /** It keeps running, its first segment printed, until `release()` (then words) or a Cancel. */
   | { kind: "hold" };
 
+/** One file a launch was handed, from the job's own record of it. */
+export interface LaunchFile {
+  /** The file's name as the app labels its run (the name the library keeps it under). */
+  label: string;
+  /** The stretch of its sound the launch was handed (seconds). */
+  window: { start: number; end: number };
+  /** whisper's output base for it (`-of`): the engine writes `<out>.json`. */
+  out: string | null;
+}
+
 export interface Launch {
   id: string;
   args: string[];
+  /** The job's own record, as the app sent it. */
   meta: Record<string, unknown>;
+  /** What it was for ("index", "captions", "look", "transcript"): the job's own purpose, or for a run over several
+   *  files the one they share. It picks the answer ({@link SpeechStandIn.answerFor}). */
+  purpose: string;
+  /** The files it was handed, in the order of their `-f`: one, or every file of a run over several. */
+  files: LaunchFile[];
   answer: EngineAnswer;
-  /** The stretch of the clip's sound it was handed (seconds), from the job's own record. */
+  /** The stretch of the (first) file's sound it was handed (seconds), from the job's own record. */
   window: { start: number; end: number };
   state: "running" | "exited";
   code: number | null;
@@ -167,11 +185,6 @@ const hms = (ms: number): string => {
   const r = t % 1000;
   const two = (n: number) => String(n).padStart(2, "0");
   return `${two(h)}:${two(m)}:${two(s)}.${String(r).padStart(3, "0")}`;
-};
-
-const argAfter = (args: string[], flag: string): string | null => {
-  const i = args.indexOf(flag);
-  return i >= 0 && i + 1 < args.length ? args[i + 1] : null;
 };
 
 export class SpeechStandIn {
@@ -332,15 +345,40 @@ export class SpeechStandIn {
       );
       return 0;
     }
-    const start = Number(view.meta.shiftMs ?? 0) / 1000;
-    const spanS = Number(view.meta.spanS);
+    // A run over several files carries a record per file (`{ kind: "transcripts", items }`, src/tools/transcribe.ts
+    // runTogether), and its nth `-of` is the nth `-f`'s output; a run over one file is its own record.
+    const items =
+      view.meta.kind === "transcripts" && Array.isArray(view.meta.items)
+        ? (view.meta.items as Array<Record<string, unknown>>)
+        : [view.meta];
+    const outs = args.flatMap((a, i) => (a === "-of" && i + 1 < args.length ? [args[i + 1]] : []));
+    const files: LaunchFile[] = items.map((item, i) => {
+      const start = Number(item.shiftMs ?? 0) / 1000;
+      const spanS = Number(item.spanS);
+      return {
+        label: String(item.label ?? ""),
+        window: { start, end: Number.isFinite(spanS) ? start + spanS : Infinity },
+        out: outs[i] ?? null,
+      };
+    });
+    const purposes = [...new Set(items.map((item) => String(item.purpose)))];
+    // The app runs together only files of one purpose: for a run that mixed them there is no answer to pick.
+    const mixed: EngineAnswer | undefined =
+      purposes.length === 1
+        ? undefined
+        : {
+            kind: "fail",
+            code: 1,
+            stderr: `the QA speech stand-in answers a run by the one purpose its files share, not ${purposes.join(" + ")}`,
+          };
     const launch: Launch = {
       id,
       args,
       meta: view.meta,
-      answer: this.byPurpose.get(String(view.meta.purpose)) ??
-        this.queued.shift() ?? { kind: "words" },
-      window: { start, end: Number.isFinite(spanS) ? start + spanS : Infinity },
+      purpose: purposes.join("+"),
+      files,
+      answer: mixed ?? this.byPurpose.get(purposes[0]) ?? this.queued.shift() ?? { kind: "words" },
+      window: files[0]?.window ?? { start: 0, end: Infinity },
       state: "running",
       code: null,
       killed: false,
@@ -362,17 +400,15 @@ export class SpeechStandIn {
       );
       return;
     }
-    const heard =
+    // What the engine hears in each file it was handed, in the order of their `-f`.
+    const heard = launch.files.map((f) =>
       answer.kind === "silence"
         ? { ...RECORDED, result: { language: "en" }, transcription: [] }
-        : heardIn(
-            launch.window.start,
-            launch.window.end,
-            answer.kind === "words" ? answer.language : "en",
-          );
-    // What the engine prints as it decodes: a line per segment, which is how the chip tells progress.
-    const lines = heard.transcription.map(
-      (s) => `[${hms(s.offsets.from)} --> ${hms(s.offsets.to)}]  ${s.text}\n`,
+        : heardIn(f.window.start, f.window.end, answer.kind === "words" ? answer.language : "en"),
+    );
+    // What the engine prints as it decodes: a line per segment, file after file, which is how the chip tells progress.
+    const lines = heard.flatMap((h) =>
+      h.transcription.map((s) => `[${hms(s.offsets.from)} --> ${hms(s.offsets.to)}]  ${s.text}\n`),
     );
     if (answer.kind === "hold") {
       if (lines[0]) await this.emit("jobs:stdout", { id: view.id, chunk: lines[0] });
@@ -383,14 +419,15 @@ export class SpeechStandIn {
       if (!released) return; // killed: kill() has ended it
     }
     for (const chunk of lines) await this.emit("jobs:stdout", { id: view.id, chunk });
-    const out = argAfter(launch.args, "-of");
-    if (!out) {
+    if (launch.files.some((f) => !f.out)) {
       await this.end(view, 1, "whisper-cli: no -of given");
       return;
     }
-    const file = this.shell.real(`${out}.json`);
-    await fsp.mkdir(path.dirname(file), { recursive: true });
-    await fsp.writeFile(file, JSON.stringify(heard));
+    for (const [i, f] of launch.files.entries()) {
+      const file = this.shell.real(`${f.out}.json`);
+      await fsp.mkdir(path.dirname(file), { recursive: true });
+      await fsp.writeFile(file, JSON.stringify(heard[i]));
+    }
     await this.end(view, 0, "whisper_print_timings:    total time =  1000.00 ms\n");
   }
 

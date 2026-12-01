@@ -25,11 +25,14 @@ model replies, and the QA shell that stands in for the desktop side) plus one st
 - **What the engine says.** A whisper-cli job writes, at the path its `-of` names, what the REAL engine
   wrote for this clip (`fixtures/speech/spoken.whisper.json`), cut to the stretch of sound the app
   handed it, with times from that stretch's start, as the engine writes them. So a trim, a window or a
-  clip placed later is mapped by the app, not by the test.
+  clip placed later is mapped by the app, not by the test. A run over several files (the background
+  takes short clips together when this PC is fast enough: `src/tools/transcribeBatch.ts`) is one launch,
+  answered by the purpose its files share, with each file's output at its own `-of`.
 - **How a launch ends** is queued per test: `words` (the default), `silence`, `fail` (an exit code and
-  stderr) or `hold` (it keeps running until `release()` or a Cancel). Every launch is recorded
-  (`speech.launches`: arguments, the stretch, how it ended), so a test checks what the app ASKED the
-  engine (the language, the window), not only what it showed.
+  stderr) or `hold` (it keeps running until `release()` or a Cancel), or set per purpose
+  (`answerFor("index", ...)`). Every launch is recorded (`speech.launches`: arguments, the files and the
+  stretch of each, how it ended), so a test checks what the app ASKED the engine (the language, the
+  window), not only what it showed.
 - **The speech model** is "on disk" as the app checks it: an empty file per manifest entry, the size
   the manifest says (the shell's `stat` answers it) and a checksum marker that matches. `model: false`
   leaves it off, for the download scenarios, whose two download places are answered by `page.route`.
@@ -48,8 +51,10 @@ before speech), a finished 465 MiB download (the by-hand script
 
 `engineBlocked.spec.ts` is the browser half of a blocked engine (art-daddy/backlog#274): the stand-in
 ends each launch as Windows does (exit 0xC0E90002 with nothing printed, or a start refused with os
-error 4551), and the tests count the launches the app asked for (at most 3), read the one notice and
-what the assistant is told, and press Retry once the engine may run.
+error 4551), and the tests count the launches the app asked for (at most 3, and no take handed twice),
+read the one notice and what the assistant is told, and press Retry once the engine may run. With no
+run of its own, a Mac host runs the four takes together and a Windows or Linux host one by one, so one
+case gives the PC a fast chip's record and runs them together on every host.
 
 ## Which engine
 

@@ -7,6 +7,12 @@
 // cannot start and not to retry. The speech stand-in (lib/speech.ts) ends each launch the way Windows
 // does; everything else is the page's own. Judged on the launches the app asked for, the screen, what
 // the assistant was told and the saved timeline.
+//
+// How many takes go to the engine at once is the app's own call, from this PC's pace
+// (src/tools/transcribeBatch.ts): with no run of its own, a Windows or Linux PC runs these 12 s takes
+// one by one, a Mac runs all four together, and so does any PC whose chip did one fast enough. The
+// rules above hold either way. The first cases run the way their host decides; "four takes this PC
+// runs together" runs them together on every host.
 import { promises as fsp } from "node:fs";
 import path from "node:path";
 
@@ -20,8 +26,15 @@ import {
   clipsOf,
   placeSpoken,
   resultOf,
+  wordsOf,
 } from "./lib/rig";
-import { SPOKEN_CLIP, SpeechStandIn, type EngineAnswer, type Launch } from "./lib/speech";
+import {
+  RECORDED_WORDS,
+  SPOKEN_CLIP,
+  SpeechStandIn,
+  type EngineAnswer,
+  type Launch,
+} from "./lib/speech";
 
 const inBrowser = (what: string): string => `captions: ${what} [${test.info().project.name}]`;
 
@@ -110,6 +123,47 @@ async function noticeText(qa: AgentRig): Promise<{ headline: string; tip: string
 
 const ended = (l: Launch): boolean => l.state === "exited";
 
+/** The takes handed to more than one launch of the engine. While Windows refuses it, none may be: a refused start
+ *  is the PC's, so no take is tried again by itself. */
+function handedTwice(launches: readonly Launch[]): string[] {
+  const seen = new Set<string>();
+  const twice = new Set<string>();
+  for (const f of launches.flatMap((l) => l.files)) (seen.has(f.label) ? twice : seen).add(f.label);
+  return [...twice];
+}
+
+const whoGotWhat = (launches: readonly Launch[]): string =>
+  JSON.stringify(launches.map((l) => [l.files.map((f) => f.label), l.code]));
+
+/** This PC's own record of its speech runs (src/tools/speechPace.ts, SPEECH_PACE_KEY): one run on the graphics chip
+ *  that did a minute of audio in 9 s, 3 s of it to begin, so 0.1 s of work per second of audio (what a Mac's chip is
+ *  taken to do before it has run). One run then holds about 90 s of audio (src/tools/transcribeBatch.ts): the four
+ *  12 s takes go to the engine together. */
+const FAST_CHIP_RUNS = JSON.stringify([[60, 9, "gpu", 3]]);
+
+/** Give the PC that record before the app's first line reads it. */
+async function fastChip(qa: AgentRig): Promise<void> {
+  await qa.page.addInitScript(
+    (runs) => localStorage.setItem("artdaddy.speech_pace.v2", runs),
+    FAST_CHIP_RUNS,
+  );
+}
+
+/** The words the app kept for each of `refs`, as a person reads them, from its transcript cache (where every
+ *  transcription it finished is kept, keyed by the file); null for one it kept none for. */
+async function keptWords(qa: AgentRig, refs: readonly string[]): Promise<Array<string[] | null>> {
+  const dir = path.join(qa.shell.root, "appcache", "cache", "transcripts");
+  const kept: Array<{ key?: unknown; value?: { transcription?: Array<{ text?: unknown }> } }> = [];
+  for (const name of await fsp.readdir(dir).catch(() => [] as string[]))
+    if (name.endsWith(".json"))
+      kept.push(JSON.parse(await fsp.readFile(path.join(dir, name), "utf8")));
+  return refs.map((ref) => {
+    const hit = kept.find((k) => String(k.key).includes(`:${ref}:`));
+    if (!hit) return null;
+    return wordsOf((hit.value?.transcription ?? []).map((s) => String(s.text ?? "")).join(" "));
+  });
+}
+
 test.describe("the speech engine blocked by Windows", () => {
   test.setTimeout(240_000);
 
@@ -154,6 +208,7 @@ test.describe("the speech engine blocked by Windows", () => {
       .toBe(4);
     const afterPlacing = await settled(speech);
     expect(afterPlacing, "engine starts after placing the clips").toBeLessThanOrEqual(MOST_STARTS);
+    expect(handedTwice(speech.launches), whoGotWhat(speech.launches)).toEqual([]);
     expect(speech.launches.every((l) => ended(l) && l.code === BLOCKED_EXIT)).toBe(true);
 
     // One notice, about the engine and what to do, never about a file, and no "try again" anywhere on it.
@@ -296,11 +351,65 @@ test.describe("the speech engine blocked by Windows", () => {
     await settled(speech);
     const [first] = speech.launches;
     expect(first.code).toBe(BLOCKED_EXIT);
-    const refused = String(first.meta.label);
+    const refused = first.files.map((f) => f.label);
     expect(
-      speech.launches.some((l) => l !== first && String(l.meta.label) === refused && l.code === 0),
-      JSON.stringify(speech.launches.map((l) => [l.meta.label, l.code])),
+      refused.every((take) =>
+        speech.launches.some(
+          (l) => l !== first && l.code === 0 && l.files.some((f) => f.label === take),
+        ),
+      ),
+      whoGotWhat(speech.launches),
     ).toBe(true);
     expect(speech.launches.slice(1).every((l) => ended(l) && l.code === 0)).toBe(true);
+  });
+
+  test("four takes this PC runs together, refused by Windows: one start for all of them and the same one notice, no take tried again by itself; Retry runs them and keeps every take's words", async ({
+    qa,
+  }) => {
+    chromiumCovers();
+    const speech = await SpeechStandIn.install(qa);
+    speech.answerFor("index", WINDOWS_ENDED_IT);
+    await fastChip(qa);
+    await qa.openProject("sweep_qa_engine_blocked_together");
+    const refs = await attachTakes(qa, [1, 2, 3, 4]);
+    const notice = qa.page.getByTestId("speech-failure");
+    await expect(notice).toBeVisible({ timeout: 90_000 });
+    const starts = await settled(speech);
+    // What this case is about: takes went to the engine together. Which run takes them depends on when each import
+    // lands (the first can be taken before the others are in), so it is any run, not the first.
+    expect(
+      speech.launches.some((l) => l.files.length > 1),
+      whoGotWhat(speech.launches),
+    ).toBe(true);
+    expect(starts, whoGotWhat(speech.launches)).toBeLessThanOrEqual(MOST_STARTS);
+    expect(handedTwice(speech.launches), whoGotWhat(speech.launches)).toEqual([]);
+    expect(
+      speech.launches.every((l) => ended(l) && l.code === BLOCKED_EXIT),
+      whoGotWhat(speech.launches),
+    ).toBe(true);
+    await expect(notice).toHaveCount(1);
+    const said = await noticeText(qa);
+    expect(said.headline).toBe(HEADLINE);
+    expect(said.rows, said.tip).toBe(1);
+    expect(said.tip).not.toMatch(/take_\d\.mp4/);
+    expect(`${said.headline}\n${said.tip}`).not.toMatch(TRY_AGAIN);
+    expect(await keptWords(qa, refs), "words kept while the engine is refused").toEqual(
+      refs.map(() => null),
+    );
+
+    // Windows lets the engine run again; the person presses Retry.
+    speech.answerFor("index", { kind: "words" });
+    const before = speech.launches.length;
+    await qa.page.getByRole("button", { name: "Retry transcription" }).click();
+    await expect(notice).toHaveCount(0, { timeout: 60_000 });
+    await settled(speech);
+    const retried = speech.launches.slice(before);
+    expect(
+      retried.length > 0 && retried.every((l) => ended(l) && l.code === 0),
+      whoGotWhat(retried),
+    ).toBe(true);
+    await expect
+      .poll(() => keptWords(qa, refs), { timeout: 30_000 })
+      .toEqual(refs.map(() => RECORDED_WORDS));
   });
 });
