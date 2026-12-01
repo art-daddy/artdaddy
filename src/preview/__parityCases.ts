@@ -149,6 +149,9 @@ const lookCase = (
  *  the two frames, and held here as expected failures like the table's rows. */
 const FOUND = "found 26 Nov, not in the hub table";
 
+/** Found on 1 Dec 2026 by the QA of art-daddy/artdaddy#68 (a turning, zooming photo), reported the same way. */
+const FOUND_1_DEC = "found 1 Dec, the hub table says otherwise";
+
 /** The caption add_captions writes for one spoken line: a run per word, timed in seconds from the
  *  card's start, centred 90% down the frame, in the default look. */
 function caption(id: string, words: string[], at: [number, number], extra: Extra = {}): Clip {
@@ -506,6 +509,37 @@ export const KNOWN_MISMATCH_CASES: readonly ParityCase[] = [
             text: "你好世界，欢迎回来",
             style: { size: 44, color: "#FFFFFF" },
             transform: { position: { x: 0.5, y: 0.5 } },
+          }),
+        ]),
+      ),
+  },
+  // art-daddy/backlog#276: a photo that turns while it zooms (Rotate and Scale keyframes, Fit cover) and fades in, over a
+  // clip, late in the fade and after it. Its references were written from the export of the code before that fix
+  // (client staging b1281cb8, the turn's scale2ref route), so the export half also holds that the fix left the picture as
+  // it was. Inside the picture's unturned box the two painters agree (e2e/ui/export/turningPhoto.spec.ts holds that).
+  {
+    name: "turning-zoom",
+    what: "a photo that turns and zooms while it fades in, over a clip (Rotate and Scale keyframes, Fit cover)",
+    frames: [16, 24],
+    known: `${FOUND_1_DEC}: the preview cuts a turned picture off at its unturned box (a scissor, for ffmpeg's rotate ow=iw:oh=ih), while the export keeps the turned corners (its rotate is the diagonal's size); the hub's row 15 says both painters cut it`,
+    timeline: (ref) =>
+      timeline(
+        track("v1", "video", 0, [video("a", "clipA", ref, [0, 30])]),
+        track("v2", "video", 1, [
+          image("s", "still", ref, [0, 30], {
+            fit: "cover",
+            fade: { in: 20 },
+            rotate: [
+              { t: 0, v: 0 },
+              { t: 29, v: 24 },
+            ],
+            transform: {
+              position: { x: 0.5, y: 0.5 },
+              scale: [
+                { t: 0, v: 0.5 },
+                { t: 29, v: 0.8 },
+              ],
+            },
           }),
         ]),
       ),
