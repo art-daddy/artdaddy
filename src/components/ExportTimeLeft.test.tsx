@@ -223,13 +223,13 @@ function expectSaid(words: string, seconds?: number) {
 }
 
 describe("the speed on the Export dialog's right side", () => {
-  it("is printed alone, exactly as 0.28.0 printed it, until the rule has a time to say, and is followed by the time when it has", async () => {
+  it("is followed by 'Estimating time' until the rule has a time to say, and by the time when it has", async () => {
     const run = await watched();
     toStage(run.sub.job_id, "rendering");
     // A render of 200 s in all, a report every second. Until 5 s of pictures are behind it (the first picture is second 1: second 6 here) there is no time to say: just the speed.
     for (let t = 1; t <= 5; t++) {
       reportAt(t, t / 200);
-      expect(dialogPace()).toBe("2.0×");
+      expect(dialogPace()).toBe("2.0× · Estimating time");
     }
     // Second 6: 3 % made, 194 s left at the pace of those 5 s: the nearest minute is 3.
     reportAt(6, 6 / 200);
@@ -248,13 +248,13 @@ describe("the speed on the Export dialog's right side", () => {
     [3.26, "3.3×"],
     [12.34, "12.3×"],
   ] as const)(
-    "prints a speed of %s as %s, with nothing after it before a time is said",
+    "prints a speed of %s as %s, with only 'Estimating time' after it before a time is said",
     async (speed, text) => {
       const run = await watched();
       toStage(run.sub.job_id, "rendering");
       reportAt(1, 0.005, { speed });
-      expect(dialogPace()).toBe(text);
-      expect(dialogPace()).not.toMatch(/left|Calculating|·/);
+      expect(dialogPace()).toBe(`${text} · Estimating time`);
+      expect(dialogPace()).not.toMatch(/left|Calculating/);
     },
   );
 
@@ -264,12 +264,12 @@ describe("the speed on the Export dialog's right side", () => {
     reportAt(1, 0.005);
     expect(dialogPace()).toBe("");
     toStage(run.sub.job_id, "rendering");
-    expect(dialogPace()).toBe("2.0×");
-    // A render with no speed (0) prints no multiple, and the figure is not held back for it.
+    expect(dialogPace()).toBe("2.0× · Estimating time");
+    // A render with no speed (0) prints no multiple, and the words about the time are not held back for it.
     reportAt(2, 0.01, { speed: 0 });
-    expect(dialogPace()).toBe("");
+    expect(dialogPace()).toBe("Estimating time");
     reportAt(3, 0.015, { speed: 2 });
-    expect(dialogPace()).toBe("2.0×");
+    expect(dialogPace()).toBe("2.0× · Estimating time");
     // The render is over: the file is checked, then saved. No speed, and no time, in either.
     for (let t = 4; t <= 30; t++) reportAt(t, t / 200);
     expect(dialogPace()).toBe("2.0× · about 3 min left");
@@ -289,11 +289,13 @@ describe("the same words on the card, in the dialog and in the assistant's list"
     toStage(run.sub.job_id, "rendering");
     for (let t = 1; t <= 100; t++) {
       reportAt(t, fractionAt(t));
-      if (t === 3 || t === 5) expectSaid(""); // 2 and 4 s of pictures: no pace to read yet
+      if (t === 3 || t === 5) expectSaid("Estimating time"); // 2 and 4 s of pictures: no pace to read yet
       // 6 s in: 3 % made, 194 s left at the pace of the 5 s of pictures (the nearest minute: 3 min). 30 s in: 170 s left; 45 s in: 155 s left, still inside the figure's cell widened by a quarter.
       if (t === 6 || t === 30 || t === 45) expectSaid("about 3 min left", 180);
-      // 80 s in: the last 20 s made 0.01 of the render, so 0.69 / 0.0005 = 1,380 s are left: the nearest 5 minutes is 25 min. 90 s in: 1,370 s, inside that cell's margin.
-      if (t === 80 || t === 90) expectSaid("about 25 min left", 1500);
+      // 80 s in: the last 20 s made 0.01 of the render, so 0.69 / 0.0005 = 1,380 s would be left at that pace alone; the whole run since its first picture (1 s in)
+      // made 0.305 in 79 s, 179 s left at its pace, and the figure stays within 1.5 times of that: 268 s, 4 min. 90 s in: 197 s at the whole run's pace, so 295 s: 5 min.
+      if (t === 80) expectSaid("about 4 min left", 240);
+      if (t === 90) expectSaid("about 5 min left", 300);
       // 100 s in: 99 s rendered for 0.315 made implies a total of 314 s, over one and a half times the 200 s at the alarm's reference point (30 s in): from second 95 on.
       if (t === 100) expectSaid("taking longer than expected");
     }
@@ -315,7 +317,7 @@ describe("the same words on the card, in the dialog and in the assistant's list"
       seen.add(cardWords());
     }
     // The feed went through every kind of answer, so the check above was made on each of them.
-    expect(seen).toContain("");
+    expect(seen).toContain("Estimating time");
     expect(seen).toContain("about 3 min left");
     expect(seen).toContain("taking longer than expected");
     expect(seen).toContain("Finishing");
@@ -358,8 +360,8 @@ describe("a render that makes no report", () => {
     // 62 s of silence is: the card says so, and neither says a time.
     idleTo(222);
     expectSaid("");
-    expect(cardLine()).toBe("No progress for 62 s · Rendering and encoding · 16%");
-    expect(dialogStatus()).toBe("No progress for 62 s · Rendering and encoding · 16%");
+    expect(cardLine()).toBe("No new picture for 62 s · Rendering and encoding · 16%");
+    expect(dialogStatus()).toBe("No new picture for 62 s · Rendering and encoding · 16%");
     expect(dialogPace()).toBe("2.0×");
     // It moves again, at the pace it had. The pace is read over the last 20 s of its own reports, so it takes that long to be read again (the first reports after the
     // silence are not asserted); 40 s on, 0.2 made, 800 s left: the nearest 5 minutes is 15 min.
@@ -377,7 +379,7 @@ describe("a render that makes no report", () => {
     for (let t = 165; t <= 225; t += 5) reportAt(t, 0.16);
     idleTo(226);
     expectSaid("");
-    expect(cardLine()).toMatch(/^No progress for 6\d s · Rendering and encoding · 16%$/);
+    expect(cardLine()).toMatch(/^No new picture for 6\d s · Rendering and encoding · 16%$/);
     for (let u = 1; u <= 40; u++) reportAt(226 + u, 0.16 + u / 1000);
     expectSaid("about 15 min left", 900);
   });
@@ -461,8 +463,8 @@ describe("an export the app starts again", () => {
     // never Finishing; then its own figure (194 s left: the nearest minute is 3).
     for (let u = 1; u <= 5; u++) {
       reportAt(100 + u, u / 200);
-      expect(dialogWords(), `dialog ${u} s into attempt 2`).toBe("");
-      expect(cardWords(), `card ${u} s into attempt 2`).toBe("");
+      expect(dialogWords(), `dialog ${u} s into attempt 2`).toBe("Estimating time");
+      expect(cardWords(), `card ${u} s into attempt 2`).toBe("Estimating time");
     }
     reportAt(106, 6 / 200);
     expect(cardWords()).toBe("about 3 min left");
@@ -486,8 +488,9 @@ describe("a render made in parts", () => {
     toStage(run.sub.job_id, "rendering");
     for (let t = 1; t <= 125; t++) {
       reportAt(t, fractionAt(t), { step: stepAt(t), steps: STEPS });
-      // 60 s of the first part at a pace that would have said a figure, then a whole second part: nothing; and nothing in the first 4 s of the encode either.
-      expectSaid("");
+      // 60 s of the first part at a pace that would have said a figure, then a whole second part: nothing; and in the first 4 s of the encode, only
+      // that the time is being estimated.
+      expectSaid(stepAt(t) === STEPS - 1 ? "Estimating time" : "");
       if (t === 60) {
         expect(cardLine()).toMatch(/Rendering part 1 of 2 · 30%$/);
         expect(dialogStatus()).toMatch(/Rendering part 1 of 2 · 30%$/);

@@ -163,8 +163,8 @@ export class ExportStory {
   }
 }
 
-/** A run that has not moved for this long, while nothing at all is happening (its processes idle: no processor time,
- *  reads, paging or output), is logged as a stall. Log only: nothing is stopped. A quiet run that is working is not. */
+/** A run that has not moved for this long, and is not working (its processes not busy over that time), is logged as a
+ *  stall. Log only: nothing is stopped. A quiet run that is working is not. */
 export const STALL_LOG_SECONDS = 60;
 /** A render that has moved before and then makes no progress for this long, while its processes are idle (no processor
  *  time to speak of, nothing read, nothing paged and nothing written), is stopped (when the switch is on): that export
@@ -215,7 +215,7 @@ export interface StallPolicy {
  *  the output file for it (the activity mark's last counter). ffmpeg prints a progress block every half second even
  *  when it is stuck, and a stuck one repeats the same numbers, so a block arriving is NOT a sign of life, a block that
  *  differs from the last is. Records the longest gap between movements, and a `stall_detected` event once per gap of
- *  STALL_LOG_SECONDS in which nothing at all happened (the processes idle over that stretch).
+ *  STALL_LOG_SECONDS in which the processes were not busy.
  *
  *  What the processors, the disk and the memory are doing arrives as marks in the same stream and is kept in a ring: it
  *  never counts as progress (a spinning export must reach its ceiling), it only says whether a silent export is idle. A
@@ -333,12 +333,6 @@ export class RunWatch {
     return verdict === "busy" ? true : verdict === "idle" ? false : null;
   }
 
-  /** When the run last moved (ms on the watch's clock), by every measure it reads: the card counts its quiet from the
-   *  same moment. */
-  movedAt(): number {
-    return this.lastMove;
-  }
-
   private observe(mayStop: boolean): void {
     const now = this.clock();
     // With a policy the watch counts only the time it was watching: a gap between two ticks far longer
@@ -352,12 +346,13 @@ export class RunWatch {
     this.lastTick = now;
     const gap = now - this.lastMove;
     this.longestGapMs = Math.max(this.longestGapMs, gap);
-    // The stall signal: quiet for a minute AND nothing at all happening over that minute. A quiet export that is
-    // working (or one whose activity cannot be read) is not said to have stalled.
+    // The stall signal: quiet for a minute, and not working over that minute. A quiet export whose processes are busy
+    // (heavy frames, a starved encoder still paging or writing) has not stalled and is not logged as one; where the
+    // activity cannot be read the quiet is logged as it always was.
     if (
       !this.loggedThisGap &&
       gap >= STALL_LOG_SECONDS * 1000 &&
-      this.ring.verdict(now / 1000, STALL_LOG_SECONDS) === "idle"
+      this.ring.verdict(now / 1000, STALL_LOG_SECONDS) !== "busy"
     ) {
       this.loggedThisGap = true;
       if (this.stallsLogged < MAX_STALLS_LOGGED) {

@@ -119,10 +119,16 @@ describe("when a running export first has a time left to say", () => {
   const expectFigures = (seen: Awaited<ReturnType<typeof played>>, total: number) => {
     for (const { t, left, keys } of seen) {
       const present = mayHaveFigure(t, t / total);
+      // before the first figure (and before 90 %) the row says the time is being estimated
+      const estimating = !present && t - 1 < 5 && t / total < FINISHING_FROM;
       expect(left !== undefined, `${t} s into a render of ${total} s`).toBe(present);
-      // the rule adds `time_left_s` and nothing else: the row has the frozen key set, with that one field exactly when there is a figure
+      // the rule adds `time_left_s` (or `time_left` while it estimates) and nothing else: the row has the frozen key set, with that one field
       expect(keys, `${t} s`).toEqual(
-        present ? [...RENDERING_KEYS, "time_left_s"].sort() : RENDERING_KEYS,
+        present
+          ? [...RENDERING_KEYS, "time_left_s"].sort()
+          : estimating
+            ? [...RENDERING_KEYS, "time_left"].sort()
+            : RENDERING_KEYS,
       );
     }
   };

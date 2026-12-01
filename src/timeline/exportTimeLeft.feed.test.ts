@@ -30,6 +30,7 @@ useKit(__resetFacts3c);
 function wordsOf(value: TimeLeft): string {
   if (value.kind === "finishing") return "Finishing";
   if (value.kind === "longer") return "taking longer than expected";
+  if (value.kind === "estimating") return "Estimating time";
   if (value.kind !== "left") return "";
   const s = value.seconds;
   if (s < 45) return "under a minute left";

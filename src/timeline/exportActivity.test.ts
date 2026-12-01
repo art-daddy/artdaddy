@@ -82,11 +82,11 @@ describe("ActivityRing on a scripted process", () => {
   });
 
   it("calls a disk-bound process busy although its processor is nearly quiet", () => {
-    // 5 ms of processor a second, 100 KiB a second from a slow drive: 18 MiB in a window.
+    // 2 ms of processor a second, 100 KiB a second from a slow drive: 18 MiB in a window.
     const { at } = asked(
       rhythm(
         400,
-        (t) => 5 * t,
+        (t) => 2 * t,
         (t) => 100 * 1024 * t,
       ),
       false,
@@ -96,12 +96,28 @@ describe("ActivityRing on a scripted process", () => {
     const slow = asked(
       rhythm(
         400,
-        (t) => 5 * t,
+        (t) => 2 * t,
         (t) => 5 * t,
       ),
       false,
     );
     expect(slow.at.get(400)).toBe("idle");
+  });
+
+  it("calls a process the PC is paging busy, and one whose output still grows busy, although its processor is nearly quiet", () => {
+    // 2 ms of processor a second and nothing read, as a starved encoder shows: 50 page faults a second, or 4 KiB a second
+    // reaching the output file while ffmpeg waits on the writer. Either is a process that is not hung.
+    const paged = new ActivityRing();
+    const written = new ActivityRing();
+    const hung = new ActivityRing();
+    for (let t = 0; t <= 400; t += 5) {
+      paged.push(t, { cpuMs: 2 * t, readBytes: 0, faults: 50 * t, outBytes: 1000 });
+      written.push(t, { cpuMs: 2 * t, readBytes: 0, faults: 0, outBytes: 1000 + 4096 * t });
+      hung.push(t, { cpuMs: 2 * t, readBytes: 0, faults: 3 * t, outBytes: 1000 });
+    }
+    expect(paged.verdict(400)).toBe("busy");
+    expect(written.verdict(400)).toBe("busy");
+    expect(hung.verdict(400)).toBe("idle");
   });
 
   it("goes unknown when the marks stop coming, however quiet the process was", () => {
@@ -188,25 +204,54 @@ describe("the edges of the rule", () => {
     );
 
   it("is idle one unit under each threshold and busy at it", () => {
-    // 20 ms of processor for each of the 180 seconds, and 1 MiB read
-    expect(usedAt(5, 3599, 0).verdict(180)).toBe("idle");
-    expect(usedAt(5, 3600, 0).verdict(180)).toBe("busy");
+    // 5 ms of processor for each of the 180 seconds, and 1 MiB read
+    expect(usedAt(5, 899, 0).verdict(180)).toBe("idle");
+    expect(usedAt(5, 900, 0).verdict(180)).toBe("busy");
     expect(usedAt(5, 0, 1_048_575).verdict(180)).toBe("idle");
     expect(usedAt(5, 0, 1_048_576).verdict(180)).toBe("busy");
   });
 
   it("needs both counters under their thresholds", () => {
-    expect(usedAt(5, 3599, 1_048_575).verdict(180)).toBe("idle");
-    expect(usedAt(5, 3600, 1_048_575).verdict(180)).toBe("busy");
-    expect(usedAt(5, 3599, 1_048_576).verdict(180)).toBe("busy");
+    expect(usedAt(5, 899, 1_048_575).verdict(180)).toBe("idle");
+    expect(usedAt(5, 900, 1_048_575).verdict(180)).toBe("busy");
+    expect(usedAt(5, 899, 1_048_576).verdict(180)).toBe("busy");
   });
 
   it("scales the processor threshold with the window, not the read threshold, and ignores use before the window", () => {
-    expect(usedAt(125, 1199, 0).verdict(180, 60)).toBe("idle"); // 20 ms x 60 s
-    expect(usedAt(125, 1200, 0).verdict(180, 60)).toBe("busy");
+    expect(usedAt(125, 299, 0).verdict(180, 60)).toBe("idle"); // 5 ms x 60 s
+    expect(usedAt(125, 300, 0).verdict(180, 60)).toBe("busy");
     expect(usedAt(125, 0, 1_048_575).verdict(180, 60)).toBe("idle");
     expect(usedAt(125, 0, 1_048_576).verdict(180, 60)).toBe("busy");
     expect(usedAt(5, 5_000_000, 5_000_000_000).verdict(180, 60)).toBe("idle");
+  });
+
+  /** As usedAt, with the page faults and the output bytes the newer marks carry. */
+  const countedAt = (step: number, faults: number, outBytes: number) => {
+    const ring = new ActivityRing();
+    for (let t = 0; t <= 180; t += 5)
+      ring.push(t, {
+        cpuMs: 0,
+        readBytes: 0,
+        faults: t >= step ? faults : 0,
+        outBytes: t >= step ? outBytes : 0,
+      });
+    return ring;
+  };
+
+  it("is idle one fault under the paging threshold and busy at it, and busy at a single byte written", () => {
+    // 5 faults for each of the 180 seconds; not one byte may reach the output
+    expect(countedAt(5, 899, 0).verdict(180)).toBe("idle");
+    expect(countedAt(5, 900, 0).verdict(180)).toBe("busy");
+    expect(countedAt(5, 0, 1).verdict(180)).toBe("busy");
+    expect(countedAt(125, 299, 0).verdict(180, 60)).toBe("idle");
+    expect(countedAt(125, 300, 0).verdict(180, 60)).toBe("busy");
+  });
+
+  it("reads a mark with no page faults or output bytes by the processor and the reads alone", () => {
+    const ring = new ActivityRing();
+    for (let t = 0; t <= 180; t += 5) ring.push(t, { cpuMs: 0, readBytes: 0 });
+    expect(ring.verdict(180)).toBe("idle");
+    expect(ring.newestOutBytes()).toBeNull();
   });
 
   it("is unknown until the readings reach the window's start", () => {

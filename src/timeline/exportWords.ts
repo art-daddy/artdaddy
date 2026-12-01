@@ -99,7 +99,7 @@ export function timeLeftSeconds(live: LiveFacts, now: number): number | null {
 /** What a person is told about the time left, in each of the rule's answers (the rule itself is exportTimeLeft.ts). Written here and nowhere else. */
 export const FINISHING_WORDS = "Finishing";
 export const LONGER_WORDS = "taking longer than expected";
-export const ESTIMATING_WORDS = "Estimating time left";
+export const ESTIMATING_WORDS = "Estimating time";
 
 /** A stored answer, read as one of the five the rule gives. Anything else (not an object, a kind the rule does not have, a figure that is not on the
  *  rounding grid or cannot be a time) reads as none: what the rule would not show is never said. */
@@ -151,7 +151,7 @@ export function shownTimeLeftSeconds(live: LiveFacts, now: number): number | nul
   return said.kind === "left" ? said.seconds : null;
 }
 
-/** An answer of the rule in words: "about 4 min left", "under a minute left", "Estimating time left", "Finishing", "taking longer than expected", or nothing. */
+/** An answer of the rule in words: "about 4 min left", "under a minute left", "Estimating time", "Finishing", "taking longer than expected", or nothing. */
 export function describeTimeLeft(timeLeft: TimeLeft): string {
   switch (timeLeft.kind) {
     case "left": {

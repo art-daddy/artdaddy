@@ -230,9 +230,11 @@ interface ExportState extends ExportJob {
   beginLive: (jobId: string) => void;
   setLiveStage: (jobId: string, stage: LiveStageName) => void;
   /** What the export's processors are doing, as the watch reads it (true busy, false idle, null unknown): the card's line
-   *  says "Still working" for a quiet but busy render. `movedAt` is when the watch last saw the run move (ms since the
-   *  epoch), by every measure it reads. Only a change is a change. */
-  setLiveBusy: (jobId: string, busy: boolean | null, movedAt?: number) => void;
+   *  says "Still working" for a quiet but busy render. Only a change is a change. The quiet itself is ffmpeg's own (no
+   *  new picture, position or size): bytes that still reach the file while its lines stand still make the processes
+   *  busy here, and keep the watch from stopping the export, but they are not a new picture and do not keep a time
+   *  left on screen. */
+  setLiveBusy: (jobId: string, busy: boolean | null) => void;
   endLive: (jobId: string) => void;
 }
 
@@ -345,25 +347,13 @@ export const useExportJob = create<ExportState>((set, get) => ({
         ...(ending ? { timeLeft: NO_TIME_LEFT, pace: startPace() } : {}),
       };
     }),
-  setLiveBusy: (jobId, busy, movedAt) =>
+  setLiveBusy: (jobId, busy) =>
     set((s) => {
-      // The watch reads movement the feed cannot see (bytes written to the file while ffmpeg's own lines stand still):
-      // the card counts its quiet from the later of the two.
-      const at = (feed: ExportLive): number =>
-        movedAt !== undefined && Number.isFinite(movedAt) && movedAt > feed.lastMoveAt
-          ? movedAt
-          : feed.lastMoveAt;
-      if (s.live && s.live.jobId === jobId) {
-        const lastMoveAt = at(s.live);
-        return s.live.busy === busy && s.live.lastMoveAt === lastMoveAt
-          ? s
-          : { live: { ...s.live, busy, lastMoveAt } };
-      }
+      if (s.live && s.live.jobId === jobId)
+        return s.live.busy === busy ? s : { live: { ...s.live, busy } };
       const other = s.finishing[jobId];
-      if (!other) return s;
-      const lastMoveAt = at(other);
-      return other.busy !== busy || other.lastMoveAt !== lastMoveAt
-        ? { finishing: { ...s.finishing, [jobId]: { ...other, busy, lastMoveAt } } }
+      return other && other.busy !== busy
+        ? { finishing: { ...s.finishing, [jobId]: { ...other, busy } } }
         : s;
     }),
 }));

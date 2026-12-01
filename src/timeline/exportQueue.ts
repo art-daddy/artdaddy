@@ -2225,8 +2225,8 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
     watchTimer = setInterval(() => {
       story.watch?.tick();
       noteWatchTick3c(jobId);
-      // What the processors are doing, and when the run last moved by every measure the watch reads, for the card's line.
-      useExportJob.getState().setLiveBusy(jobId, story.watch?.busy() ?? null, story.watch?.movedAt());
+      // What the processors are doing, for the card's line.
+      useExportJob.getState().setLiveBusy(jobId, story.watch?.busy() ?? null);
       // The slow banner reads the feed as it is now, including what the line above just said about the processors.
       noteHelpTick3c(jobId, {
         record: records.find((r) => r.job_id === jobId),

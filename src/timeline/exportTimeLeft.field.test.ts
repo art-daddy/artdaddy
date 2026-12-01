@@ -1,0 +1,111 @@
+// The time left on the two feeds whose figure the assistant read jump, on 24 and 25 Nov 2026 (art-daddy/backlog#284): a 136.6 s
+// section it cancelled at 56 % after its figure went from 2 min to 1 h 15 min between two looks, and a 13:42 film whose figure went
+// from 8 min to 22 h before the app stopped it.
+//
+// The rows hold what the assistant was told at each look (elapsed_s, progress_percent, time_left_s) and when the export last moved
+// (its stall_detected event: how long it had stood still, and when). Between those points the feed here is a report a second along
+// straight lines, with the one shape the old figure itself gives away: 4,500 s left at 56 % is 0.2 % made in the 20 s the pace was
+// last read from (0.44 x 20 / 4,500), and 79,200 s left at 20 % is 0.02 %. So each run makes that much in its last second of
+// movement, and then stands still. Fed to the rule as it was before this change, these feeds give at the looks exactly the figures
+// the rows hold: 120 then 4,500, and 900, 480 then 79,200 (run this file on that rule to see it). A figure must not step by more than
+// 2 times between two looks a minute apart.
+import { describe, expect, it } from "vitest";
+
+import { notePace, startPace, type TimeLeft } from "./exportTimeLeft";
+
+/** A feed: [seconds since the render's first report, share made] at the points the rows give; straight lines between them. */
+type Points = readonly (readonly [number, number])[];
+
+function shareAt(points: Points, t: number): number {
+  for (let i = 1; i < points.length; i++) {
+    const [t0, f0] = points[i - 1];
+    const [t1, f1] = points[i];
+    if (t <= t1) return f0 + ((f1 - f0) * (t - t0)) / (t1 - t0);
+  }
+  return points[points.length - 1][1];
+}
+
+/** What the rule says after each report of a report-a-second feed, from second 1 to `until`. */
+function replay(points: Points, until: number): Map<number, TimeLeft> {
+  const said = new Map<number, TimeLeft>();
+  let state = startPace();
+  for (let t = 1; t <= until; t++) {
+    state = notePace(state, { at: t * 1000, fraction: shareAt(points, t) });
+    said.set(t, state.value);
+  }
+  return said;
+}
+
+const figure = (value: TimeLeft | undefined): number | null =>
+  value?.kind === "left" ? value.seconds : null;
+
+/** Every pair of looks a minute apart that both have a figure, and the larger over the smaller. */
+function steps(
+  said: Map<number, TimeLeft>,
+): { at: number; from: number; to: number; ratio: number }[] {
+  const out = [];
+  for (const [t, value] of said) {
+    const from = figure(value);
+    const to = figure(said.get(t + 60));
+    if (from !== null && to !== null)
+      out.push({ at: t, from, to, ratio: Math.max(from, to) / Math.min(from, to) });
+  }
+  return out;
+}
+
+// Export 323004e6 (job b05833c5), a 136.6 s section: rendering 54.1 s after it was asked for; the assistant looked at 72 s (14 %,
+// 120 s left) and 129 s (56 %, 4,500 s left) and cancelled it at 173.9 s; it had last moved at 96.3 s (stall_detected at 157.3 s
+// after 61 s). Seconds here are since rendering began.
+const SECTION: Points = [
+  [0, 0],
+  [17.9, 0.14],
+  [41, 0.558],
+  [42, 0.56],
+  [119.8, 0.56],
+];
+
+// Export 0d296fa0, the 13:42 film's second attempt: rendering 4.5 s in; the assistant looked at 31 s (3 %, 900 s left), 103 s
+// (16 %, 480 s), 174 s (20 %, 79,200 s), 248 s and 319 s (20 %, no figure); it had last moved at 139.3 s (stall_detected at
+// 201.3 s after 62 s), and the app stopped it at 326.3 s.
+const FILM: Points = [
+  [0, 0],
+  [26.5, 0.03],
+  [98.5, 0.16],
+  [133, 0.199798],
+  [134, 0.2],
+  [321.8, 0.2],
+];
+
+describe("the time left on the feeds the assistant read on 24 and 25 Nov", () => {
+  it.each([
+    ["the 136.6 s section", SECTION, 120],
+    ["the 13:42 film", FILM, 322],
+  ] as const)(
+    "never steps by more than 2 times between two looks a minute apart on %s",
+    (_name, points, until) => {
+      const all = steps(replay(points, until));
+      // The feed has figures to compare: a rule that said nothing would pass.
+      expect(all.length).toBeGreaterThan(20);
+      expect(all.filter((step) => step.ratio > 2)).toEqual([]);
+    },
+  );
+
+  it("gives the section's two looks figures of the same order: no 1 h 15 min at 56 % made in 43 s", () => {
+    const said = replay(SECTION, 120);
+    // 17 s in, 14 % made: 2 min, as the assistant was told.
+    expect(said.get(17)).toEqual({ kind: "left", seconds: 120 });
+    // 74 s in, 56 % made in the 42 s it moved (it had stood still for 32 s): at most twice the figure of the look before.
+    const second = figure(said.get(74));
+    expect(second).not.toBeNull();
+    expect(second!).toBeLessThanOrEqual(240);
+  });
+
+  it("gives the film's third look a figure at most twice its second: no 22 h at 20 % made in 135 s", () => {
+    const said = replay(FILM, 322);
+    expect(said.get(26)).toEqual({ kind: "left", seconds: 900 });
+    expect(said.get(98)).toEqual({ kind: "left", seconds: 480 });
+    const third = figure(said.get(169));
+    expect(third).not.toBeNull();
+    expect(third!).toBeLessThanOrEqual(960);
+  });
+});

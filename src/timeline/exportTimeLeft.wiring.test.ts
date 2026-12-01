@@ -36,6 +36,8 @@ import {
 
 const FINISHING_WORDS = "Finishing";
 const LONGER_WORDS = "taking longer than expected";
+/** Said from the first report of a render until a pace can be read: never silence while it runs, never a figure yet. */
+const ESTIMATING_WORDS = "Estimating time";
 /** "under a minute left", "about 4 min left", "about 1 h 15 min left". */
 const FIGURE_WORDS = /^(under a minute|about \d+ min|about \d+ h(?: \d+ min)?) left$/;
 const isFigureWords = (words: string): boolean => FIGURE_WORDS.test(words);
@@ -270,14 +272,16 @@ function gridRank(seconds: number): number {
   return 20 + (seconds - 3600) / 900;
 }
 
-const kindOf = (words: string): "none" | "figure" | "finishing" | "longer" =>
+const kindOf = (words: string): "none" | "estimating" | "figure" | "finishing" | "longer" =>
   words === ""
     ? "none"
-    : words === FINISHING_WORDS
-      ? "finishing"
-      : words === LONGER_WORDS
-        ? "longer"
-        : "figure";
+    : words === ESTIMATING_WORDS
+      ? "estimating"
+      : words === FINISHING_WORDS
+        ? "finishing"
+        : words === LONGER_WORDS
+          ? "longer"
+          : "figure";
 
 const median = (xs: readonly number[]): number | null => {
   if (xs.length === 0) return null;
@@ -305,17 +309,24 @@ function agreementViolations(run: { readonly id: string }, beats: readonly Beat[
   return out;
 }
 
-/** Nothing before a pace can be read (except "Finishing" from 90 %), and the first thing said is a figure or "Finishing", never "taking longer". */
+/** Only "Estimating time" before a pace can be read (and "Finishing" from 90 %), and the first thing said after it is a figure or "Finishing",
+ *  never "taking longer". */
 function earlyViolations(run: { readonly id: string }, beats: readonly Beat[]): string[] {
   const out: string[] = [];
+  const silentOrEstimating = (words: string): boolean => words === "" || words === ESTIMATING_WORDS;
   for (const b of beats) {
     if (paceReadable(b) || b.share >= FINISHING_SHARE) continue;
-    if (b.said !== "" || b.shown !== null || b.panel.timeLeft !== "" || b.jobSaid !== "")
+    if (
+      !silentOrEstimating(b.said) ||
+      b.shown !== null ||
+      !silentOrEstimating(b.panel.timeLeft) ||
+      !silentOrEstimating(b.jobSaid)
+    )
       out.push(
         `${label(run, b)}: "${b.said}" said before a pace could be read (${b.pictured.toFixed(1)} s of pictures)`,
       );
   }
-  const first = beats.find((b) => b.said !== "");
+  const first = beats.find((b) => !silentOrEstimating(b.said));
   if (first && !(isFigureWords(first.said) || first.said === FINISHING_WORDS))
     out.push(`${label(run, first)}: the first thing said is "${first.said}"`);
   return out;
@@ -474,7 +485,7 @@ describe("the words the card and the dialog say, at every report of 88 real runs
     for (const { run, beats } of played) {
       const pastSpan = beats.some((b) => paceReadable(b) && b.share < FINISHING_SHARE);
       const figureAt = beats.findIndex((b) => isFigureWords(b.said));
-      const first = beats.find((b) => b.said !== "");
+      const first = beats.find((b) => b.said !== "" && b.said !== ESTIMATING_WORDS);
       startsWith[first ? (kindOf(first.said) === "figure" ? "figure" : "finishing") : "nothing"]++;
       if (pastSpan && figureAt < 0)
         noFigure.push(`${run.id}: 5 s of pictures before 90 % and never a figure`);
@@ -554,7 +565,7 @@ describe("the words the card and the dialog say, at every report of 88 real runs
         if (b.oldSaid !== b.said) {
           differing++;
           runsThatDiffer.add(run.id);
-          if (b.oldSaid !== "" && b.said === "") before++;
+          if (b.oldSaid !== "" && (b.said === "" || b.said === ESTIMATING_WORDS)) before++;
         }
     OBSERVED.oldWordsDiffer = {
       reports: differing,
@@ -645,7 +656,12 @@ describe("a render made in 4 parts, the last being the final encode (a real run'
           );
         // From the raw reports: the final encode has its own clock and span of pictures, and its share is far past 0: 5 s of it are enough for a pace.
         const own = finalStart ? (b.atMs - finalStart.atMs) / 1000 : 0;
-        if (own < PICTURE_SPAN_SECONDS && b.share < FINISHING_SHARE && b.said !== "")
+        if (
+          own < PICTURE_SPAN_SECONDS &&
+          b.share < FINISHING_SHARE &&
+          b.said !== "" &&
+          b.said !== ESTIMATING_WORDS
+        )
           bad.push(`${label(run, b)}: "${b.said}" ${own.toFixed(1)} s into the final encode`);
         if (b.share >= FINISHING_SHARE && b.said !== FINISHING_WORDS)
           bad.push(`${label(run, b)}: "${b.said}" at ${Math.round(b.share * 100)} % made`);
@@ -658,7 +674,7 @@ describe("a render made in 4 parts, the last being the final encode (a real run'
         final.some((b) => (b.atMs - finalStart.atMs) / 1000 >= PICTURE_SPAN_SECONDS + 5)
       ) {
         longEnough++;
-        const said = final.find((b) => b.said !== "");
+        const said = final.find((b) => b.said !== "" && b.said !== ESTIMATING_WORDS);
         if (said) {
           runsWithFigureInFinalEncode++;
           kinds[kindOf(said.said) === "longer" ? "longer" : "figure"]++;
@@ -753,7 +769,7 @@ function playFrozen(source: ReplayRun, pivot: number, silenceMs: number) {
 }
 
 describe("a frozen export: every report stops for 70 s while a figure is on screen", () => {
-  it("10 the card and the dialog carry no time left once 60 s have passed and say 'No progress for N s'; when the reports resume the words are back", () => {
+  it("10 the card and the dialog carry no time left once 60 s have passed and say 'No new picture for N s' (nothing here reads the processes); when the reports resume the words are back", () => {
     const bad: string[] = [];
     const frozenRuns = [0, 0];
     let silentTicks = 0;
@@ -775,9 +791,9 @@ describe("a frozen export: every report stops for 70 s while a figure is on scre
           const at = `${run.id} ${silence / 1000} s after the last report`;
           if (quiet >= QUIET_SECONDS) {
             silentTicks++;
-            if (!reading.line.startsWith(`No progress for ${quiet} s · `))
+            if (!reading.line.startsWith(`No new picture for ${quiet} s · `))
               bad.push(
-                `${at}: the card says "${reading.line}", expected No progress for ${quiet} s`,
+                `${at}: the card says "${reading.line}", expected No new picture for ${quiet} s`,
               );
             if (
               reading.said !== "" ||
@@ -808,7 +824,7 @@ describe("a frozen export: every report stops for 70 s while a figure is on scre
             bad.push(`${label(run, b)}: after the stop the dialog says "${b.panel.timeLeft}"`);
           if (!quiet && b.said === "")
             bad.push(`${label(run, b)}: nothing said after the reports resumed`);
-          if (!quiet && b.line.includes("No progress"))
+          if (!quiet && (b.line.includes("No progress") || b.line.includes("No new picture")))
             bad.push(`${label(run, b)}: still "No progress": ${b.line}`);
         }
         const back = all[pivot + 1];
@@ -1173,7 +1189,7 @@ describe("random feeds: shares that go backwards or repeat, random gaps, garbage
               }
               if (b.said === FINISHING_WORDS) seen.finishing++;
               if (b.said === LONGER_WORDS) seen.longer++;
-              if (b.line.includes("No progress")) seen.quiet++;
+              if (b.line.includes("No progress") || b.line.includes("No new picture")) seen.quiet++;
             }
           } finally {
             end("run");

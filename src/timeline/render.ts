@@ -3038,7 +3038,8 @@ export function workFraction(
   durationSec: number,
   fps: number | undefined,
 ): number {
-  const frames = fps !== undefined && fps > 0 && durationSec > 0 ? Math.round(durationSec * fps) : 0;
+  const frames =
+    fps !== undefined && fps > 0 && durationSec > 0 ? Math.round(durationSec * fps) : 0;
   if (frames > 0 && report.frame > 0) return Math.min(1, report.frame / frames);
   return progressFraction(report.outMs, Math.max(0, durationSec * 1000));
 }

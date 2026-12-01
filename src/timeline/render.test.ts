@@ -518,6 +518,33 @@ describe("the progress an export publishes", () => {
     }
   });
 
+  it("counts the share made in pictures against the file's own, the end card included, not in the furthest stream's time", () => {
+    // A 48 s section and its 2.033 s end card at 30 fps: 1,501 pictures in all. At the timeline's last picture (1,440) the sound has run
+    // on to 49 s: the share is 1,440 of 1,501, and the end card's 61 pictures are what is left of it.
+    const store = useExportJob.getState();
+    store.reset();
+    store.beginLive("j5");
+    try {
+      const read = exportProgressReporter({ duration: 1501 / 30, output: { fps: 30 } });
+      read("frame=1440\nfps=30\nout_time_us=49000000\nspeed=1.0x\nprogress=continue\n");
+      expect(useExportJob.getState().live!.fraction).toBeCloseTo(1440 / 1501, 6);
+      read("frame=1501\nfps=30\nout_time_us=50033333\nspeed=1.0x\nprogress=continue\n");
+      expect(useExportJob.getState().live!.fraction).toBe(1);
+    } finally {
+      store.endLive("j5");
+    }
+    // Without the frame rate the output time is all there is.
+    store.beginLive("j6");
+    try {
+      exportProgressReporter({ duration: 1501 / 30 })(
+        "frame=1440\nfps=30\nout_time_us=49000000\nspeed=1.0x\nprogress=continue\n",
+      );
+      expect(useExportJob.getState().live!.fraction).toBeCloseTo(49 / (1501 / 30), 6);
+    } finally {
+      store.endLive("j6");
+    }
+  });
+
   it("leaves the part out for a render made in one process", () => {
     const store = useExportJob.getState();
     store.reset();
