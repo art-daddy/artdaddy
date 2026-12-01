@@ -16,6 +16,7 @@ import {
   complementSpans,
   decodeFrom,
   isPinnedVoiceModel,
+  MOVED_WORD_S,
   msToSeconds,
   namesPinnedVoiceModel,
   NO_SPEECH_MIN_S,
@@ -23,6 +24,7 @@ import {
   noSpeechStretches,
   normalizeSpans,
   paceSeconds,
+  prepassTimeoutMs,
   readSpeechRecord,
   shiftSpans,
   type Span,
@@ -410,7 +412,7 @@ describe("the engine arguments that run the filter", () => {
     );
   });
 
-  it("run the design's settings: threshold 0.5, no limit on a stretch of voice, the engine's own overlap, and the three the lab sweep may move at one of the values it tries", () => {
+  it("run the design's settings: threshold 0.5, no limit on a stretch of voice, the engine's own overlap, and the shortest pause and padding at one of the values the lab sweep tries", () => {
     const read = readLikeTheEngine(voiceFilterArgs(PINNED_PATH));
     expect(read.vad).toBe(true);
     expect(read.model).toBe(PINNED_PATH);
@@ -418,9 +420,9 @@ describe("the engine arguments that run the filter", () => {
     // Splitting inside speech puts a silence inside a sentence (whisper.cpp #3278).
     expect(read).not.toHaveProperty("maxSpeechS");
     expect(read.overlapS).toBe(0.1);
-    // The design, section 4: shortest speech 160 or 250 ms; shortest pause 300, 500 or 1,000 ms; padding 100, 250 or
-    // 400 ms.
-    expect([160, 250]).toContain(read.minSpeechMs);
+    // The design, section 4: shortest pause 300, 500 or 1,000 ms; padding 100, 250 or 400 ms. The shortest speech left
+    // the design's 160 or 250 in review (QA's finding 5): the captured records decide it (the case "keeps a quick
+    // one-word answer ... (captured)" below).
     expect([300, 500, 1000]).toContain(read.minSilenceMs);
     expect([100, 250, 400]).toContain(read.padMs);
     expect(voiceFilterArgs(PINNED_PATH)).toEqual(
@@ -1471,11 +1473,13 @@ describe("how the app uses what the filter heard (the mode)", () => {
           { word: [2, 2], sentence: [2, 2] },
           { word: [2.6, 2.6], sentence: [2.6, 2.6] },
           { word: [2.6, 3], sentence: [2.6, 3] },
+          // Past them, a sentence with no length is not in it.
+          { word: [3, 3], sentence: [3, 3] },
         ],
         voice,
         "mask",
       ),
-    ).toEqual([true, true, false, true, false, true, true, false]);
+    ).toEqual([true, true, false, true, false, true, true, false, false]);
   });
 
   /** The stretch of `sentence` that has voice in it, measured without the module: from the first hundredth of a second
@@ -1509,27 +1513,136 @@ describe("how the app uses what the filter heard (the mode)", () => {
     );
   });
 
-  it("puts, when masking, each word of a sentence in the voice inside the voiced part of that sentence, and moves no other", () => {
+  /** Sentences of several words each, in order: every word given its sentence's time, as a transcript gives them. */
+  const sentencesArb = fc
+    .array(fc.tuple(stretchArb(1500), fc.array(stretchArb(300), { minLength: 1, maxLength: 8 })), {
+      maxLength: 6,
+    })
+    .map((sentences) =>
+      sentences.flatMap(([sentence, spoken]) =>
+        [...spoken].sort((x, y) => x[0] - y[0]).map((word) => ({ word, sentence })),
+      ),
+    );
+  /** The runs of consecutive words given the same sentence time, as [first, end) places. */
+  const runsOf = (words: readonly { sentence: Span }[]): Array<[number, number]> => {
+    const runs: Array<[number, number]> = [];
+    words.forEach(({ sentence }, i) => {
+      const last = runs[runs.length - 1];
+      const same =
+        last &&
+        words[i - 1].sentence[0] === sentence[0] &&
+        words[i - 1].sentence[1] === sentence[1];
+      if (same) last[1] = i + 1;
+      else runs.push([i, i + 1]);
+    });
+    return runs;
+  };
+
+  it("puts, when masking, every word of a sentence that strays out of its voice inside it, in order, none sharing a time or without length", () => {
     fc.assert(
-      fc.property(wordsArb, voiceArb, (words, voice) => {
+      fc.property(sentencesArb, voiceArb, (words, voice) => {
         const times = wordTimesInVoice(words, voice, "mask");
         expect(times).toHaveLength(words.length);
-        words.forEach(({ word, sentence }, i) => {
-          const [start, end] = times[i];
-          const part = voicedPart(sentence, voice.spans);
-          const at = `${JSON.stringify(word)} in ${JSON.stringify(sentence)}, voice ${JSON.stringify(voice.spans)}`;
-          if (!part) {
-            expect(times[i], at).toEqual(word);
-            return;
+        for (const [first, end] of runsOf(words)) {
+          const engine = words.slice(first, end).map(({ word }) => word);
+          const got = times.slice(first, end);
+          const part = voicedPart(words[first].sentence, voice.spans);
+          const at = `${JSON.stringify(engine)} in ${JSON.stringify(words[first].sentence)}, voice ${JSON.stringify(voice.spans)}`;
+          const inside = part && engine.every(([a, b]) => a >= part[0] && b <= part[1]);
+          // Kept as the engine wrote it: no voice in the sentence, all of it already in the voice, or too little voice
+          // to give every word its own time.
+          if (!part || inside || part[1] - part[0] < engine.length * MOVED_WORD_S) {
+            expect(got, at).toEqual(engine);
+            continue;
           }
-          expect(start, at).toBeGreaterThanOrEqual(part[0]);
-          expect(end, at).toBeGreaterThanOrEqual(start);
-          expect(end, at).toBeLessThanOrEqual(part[1]);
-          // A word already inside it keeps its time.
-          if (word[0] >= part[0] && word[1] <= part[1]) expect(times[i], at).toEqual(word);
-        });
+          got.forEach(([start, stop], k) => {
+            expect(start, at).toBeGreaterThanOrEqual(part[0] - 1e-9);
+            expect(stop, at).toBeLessThanOrEqual(part[1] + 1e-9);
+            expect(stop - start, at).toBeGreaterThanOrEqual(MOVED_WORD_S - 1e-9);
+            if (k > 0)
+              expect(start - got[k - 1][0], at).toBeGreaterThanOrEqual(MOVED_WORD_S - 1e-9);
+          });
+        }
       }),
     );
+  });
+
+  it("gives, when masking, the words today's decode stamps before the voice their own times after it starts (vad-lab's S1)", () => {
+    // "Good morning and" stamped from 0 s while the voice starts at 1.48 s: put on one time, two of them were lost from a
+    // track of one-word captions.
+    const sentence: Span = [0, 10];
+    const voice = { found: true, spans: [[1.48, 63.26]] as Span[] };
+    const words = (
+      [
+        [0, 0.44],
+        [0.44, 1.22],
+        [1.22, 1.55],
+        [1.55, 2.1],
+        [2.1, 2.3],
+      ] as Span[]
+    ).map((word) => ({ word, sentence }));
+    const times = wordTimesInVoice(words, voice, "mask");
+    expect(times[0][0]).toBe(1.48);
+    for (let k = 1; k < times.length; k++)
+      expect(times[k][0] - times[k - 1][0]).toBeGreaterThanOrEqual(MOVED_WORD_S - 1e-9);
+    // The word after them keeps its own end, the one after that its time.
+    expect(times[3][1]).toBe(2.1);
+    expect(times[4]).toEqual([2.1, 2.3]);
+  });
+
+  it("moves, when masking, only the sentences that stray out of their voice, and only when each word can have its step", () => {
+    const voice = { found: true, spans: [[1, 2] as Span, [5, 6.5] as Span] };
+    const words: { word: Span; sentence: Span }[] = [
+      // Inside its voice, words shorter than a step and on the voice's very edges: kept as the engine wrote them.
+      { word: [1, 1.05], sentence: [1, 2] },
+      { word: [1.5, 1.52], sentence: [1, 2] },
+      { word: [1.97, 2], sentence: [1, 2] },
+      // Five words stamped before the voice, with exactly five steps of voice (5 s to 5.5 s): one step each.
+      ...[0, 0.1, 0.2, 0.3, 0.4].map((s) => ({
+        word: [4 + s, 4.05 + s] as Span,
+        sentence: [4, 5.5] as Span,
+      })),
+      // Another sentence ending where that one ends, starting elsewhere, already inside: not moved with it.
+      { word: [5.3, 5.32], sentence: [5.25, 5.5] },
+    ];
+    const expected: Span[] = [
+      [1, 1.05],
+      [1.5, 1.52],
+      [1.97, 2],
+      [5, 5.1],
+      [5.1, 5.2],
+      [5.2, 5.3],
+      [5.3, 5.4],
+      [5.4, 5.5],
+      [5.3, 5.32],
+    ];
+    const times = wordTimesInVoice(words, voice, "mask");
+    expect(times).toHaveLength(expected.length);
+    times.forEach(([a, b], k) => {
+      expect(a, `word ${k}`).toBeCloseTo(expected[k][0], 9);
+      expect(b, `word ${k}`).toBeCloseTo(expected[k][1], 9);
+    });
+  });
+
+  it("moves, when masking, a sentence apart from the one before it that starts at the same time", () => {
+    // whisper.cpp can stamp a sentence's first word at the time the sentence before it starts.
+    const voice = { found: true, spans: [[4.8, 6] as Span] };
+    const words: { word: Span; sentence: Span }[] = [
+      { word: [5, 5.3], sentence: [5, 5.3] }, // "Yes." inside its voice: kept as written
+      { word: [5, 5.6], sentence: [5, 6.4] }, // "We"
+      { word: [5.6, 6.4], sentence: [5, 6.4] }, // "go." over the voice's end: put inside
+    ];
+    const expected: Span[] = [
+      [5, 5.3],
+      [5, 5.6],
+      [5.6, 6],
+    ];
+    const times = wordTimesInVoice(words, voice, "mask");
+    expect(times).toHaveLength(expected.length);
+    times.forEach(([a, b], k) => {
+      expect(a, `word ${k}`).toBeCloseTo(expected[k][0], 9);
+      expect(b, `word ${k}`).toBeCloseTo(expected[k][1], 9);
+    });
   });
 
   it("never puts, when masking, a word of a sentence before one that started earlier", () => {
@@ -1624,6 +1737,57 @@ describe("how the app uses what the filter heard (the mode)", () => {
     // the rules the launch guard applies.
     expect(args.slice(1)).toEqual(pinnedFilter());
     expect(voiceFilterArgvProblem([...ENGINE_ARGS, ...args])).toBeNull();
+  });
+
+  it("keeps a quick one-word answer and hears no voice in the #278 music, at the shortest speech the launch asks for (captured)", () => {
+    // The patched engine's own records (__fixtures__/whisper/vad/short), each captured at the shortest speech its name
+    // says: the #278 music as vad-lab made it (M1) and as speechMusic.smoke.e2e.ts makes it (48 kHz stereo AAC, read as
+    // the app reads it), SAPI's fast "No." and "Hi." (about 0.22 s of voice each), the quick "No." and "Okay." (0.154 s
+    // and 0.164 s) and QA's quick "Yes." (0.158 s, the clip of QA's finding 5).
+    const record = (name: string) =>
+      readSpeechRecord(
+        JSON.parse(
+          readFileSync(
+            path.join(__dirname, "__fixtures__", "whisper", "vad", "short", `${name}.json`),
+            "utf8",
+          ),
+        ),
+      );
+    const at = VOICE_FILTER_SETTINGS.minSpeechMs;
+    expect(voiceFilterArgs(PINNED_PATH)).toEqual(expect.arrayContaining(["-vspd", String(at)]));
+    expect(record(`spans-music-aac.vspd${at}`)?.found, "the smoke's #278 music").toBe(false);
+    expect(record(`spans-music.vspd${at}`)?.found, "vad-lab's M1").toBe(false);
+    for (const answer of ["no", "hi", "no-quick", "okay-quick", "yes-qa"]) {
+      expect(record(`spans-${answer}.vspd${at}`)?.found, `"${answer}" at -vspd ${at}`).toBe(true);
+    }
+    // The design's 250 lost the answers and round 2's 160 lost the quick ones; 100, a 32 ms window lower, heard the
+    // smoke's music as voice (a burst of four windows), and decoded it twice (#278).
+    expect(record("spans-no.vspd250")?.found).toBe(false);
+    expect(record("spans-hi.vspd250")?.found).toBe(false);
+    expect(record("spans-yes-qa.vspd250")?.found).toBe(false);
+    expect(record("spans-no-quick.vspd160")?.found).toBe(false);
+    expect(record("spans-okay-quick.vspd160")?.found).toBe(false);
+    expect(record("spans-music-aac.vspd100")?.found).toBe(true);
+  });
+
+  it("gives the filter's own launch a time far past what it takes, growing with the audio, and never a short one", () => {
+    // Measured: on one thread the filter takes about 5 ms a second of audio, and 0.46 s a second at the worst seen (a
+    // saturated PC, with the four threads whisper.cpp gave it).
+    fc.assert(
+      fc.property(
+        fc.double({ min: 0, max: 36_000, noNaN: true }),
+        fc.double({ min: 0, max: 36_000, noNaN: true }),
+        (a, b) => {
+          const [short, long] = a <= b ? [a, b] : [b, a];
+          expect(prepassTimeoutMs(short)).toBeLessThanOrEqual(prepassTimeoutMs(long));
+          expect(prepassTimeoutMs(long)).toBeGreaterThanOrEqual(1000 * Math.max(30, 0.46 * long));
+        },
+      ),
+    );
+    for (const unknown of [null, Number.NaN, -1, Number.POSITIVE_INFINITY]) {
+      expect(prepassTimeoutMs(unknown)).toBeGreaterThanOrEqual(30_000);
+      expect(Number.isFinite(prepassTimeoutMs(unknown))).toBe(true);
+    }
   });
   it("counts in the pace no second of a file with no voice, the voice it kept when cutting, all the audio when masking", () => {
     const none = { found: false, spans: [] };

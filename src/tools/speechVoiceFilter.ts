@@ -75,10 +75,19 @@ export interface VoiceFilterSettings {
 }
 
 /** The settings every transcription runs with (the design, step 1; the owner's yes of 1 Dec 2026 to its defaults). The
- *  lab sweep may move `minSpeechMs`, `minSilenceMs` and `padMs` within the design's ranges, here and nowhere else. */
+ *  lab sweep may move `minSpeechMs`, `minSilenceMs` and `padMs` within the design's ranges, here and nowhere else.
+ *  `minSpeechMs` is 144, under the design's 160 or 250 (review round 2 and QA's finding 5, 2 Dec 2026). The detector
+ *  drops a burst of voice no longer than it before any padding, and a burst is a whole number of its 32 ms windows: 250
+ *  keeps 8 windows or more, 160 keeps 6, anything from 128 to 159 keeps 5 (160 ms) and 100 keeps 4. 144 sits inside
+ *  that band, so the engine's two checks (longer than, at the first pass; not shorter than, at the last) agree on it.
+ *  At 250 a fast one-word answer ("No.", about 0.22 s of voice) was no voice at all, so its clip was kept as no speech
+ *  and never decoded; at 160 a quick one (0.154 s) still was. At 144 every answer captured with 0.14 s of voice or more
+ *  was heard, while the #278 music, the other music and the noise still had none. At 100 the #278 music as
+ *  speechMusic.smoke.e2e.ts makes it (48 kHz stereo AAC) had a burst of 4 windows heard as voice, and was decoded twice
+ *  (__fixtures__/whisper/vad/short). On vad-lab's clips the spans at 144 equal those at 160. */
 export const VOICE_FILTER_SETTINGS: VoiceFilterSettings = Object.freeze({
   threshold: 0.5,
-  minSpeechMs: 250,
+  minSpeechMs: 144,
   minSilenceMs: 500,
   padMs: 250,
   maxSpeechS: null,
@@ -222,6 +231,16 @@ export function spansOnlyArgs(
   return [SPANS_ONLY_FLAG, ...voiceFilterArgs(modelPath, settings)];
 }
 
+/** How long the launch that runs the filter alone may go before it is stopped and its run decoded without the filter
+ *  (transcribe.ts): it prints no progress, so the live check that stops a slow decode never sees it. 30 s, and half a
+ *  second more for every second of audio it is handed: on one thread the filter takes about 5 ms a second of audio (0.18 s
+ *  for 41 s on the CI runner), and the slowest seen, on a saturated PC with the four threads whisper.cpp gave it, was 0.46
+ *  s a second (vad-lab, 1 Dec 2026). Audio of a length not known: 2 minutes. */
+export function prepassTimeoutMs(audioS: number | null): number {
+  const known = audioS !== null && Number.isFinite(audioS) && audioS >= 0;
+  return Math.round(1000 * (known ? 30 + 0.5 * audioS : 120));
+}
+
 /** The file name a path ends with, by either separator. */
 function baseName(path: string): string {
   return path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
@@ -331,28 +350,68 @@ export function wordsInVoice(
   return words.map(({ sentence }) => inVoice(spans, sentence));
 }
 
+/** The shortest a word is made, and the least its start is moved past the word before it, when masking moves the words of
+ *  a sentence into its voice ({@link wordTimesInVoice}): a tenth of a second, a frame or more at any frame rate from 10
+ *  fps up. Moved words that shared one time were squeezed out of a one-word-a-caption track (captionChunk.ts `fitSpans`
+ *  drops a caption its successor starts on): vad-lab's S1 lost "morning" and "and", 219 words kept, 217 captioned. */
+export const MOVED_WORD_S = 0.1;
+
 /** Each word's time as kept, by {@link VOICE_FILTER_MODE}:
  *  - cutting, as the engine wrote it: our patch already put it on the file's clock, inside the voice;
  *  - masking, inside the voiced part of its sentence (from where the first voice that overlaps the sentence starts to
  *    where the last one ends, within the sentence): the engine stamps the first word of a window at the window's start
  *    and can stretch a last word to the end of the audio, so after a music intro "Good" ran from 0 s to 21.8 s and the
- *    full stop of the last sentence over the 20 s outro (vad-lab's capture, X4). A word of a sentence that does not
- *    overlap the voice, or of a file with no voice, is left as it was (it is not kept).
- *  The end is never before the start. */
+ *    full stop of the last sentence over the 20 s outro (vad-lab's capture, X4).
+ *  A sentence is the run of consecutive words given the same sentence time. One whose words are all inside its voiced
+ *  part keeps the engine's times. Of one that is not, every word is put inside, in the engine's order, each starting
+ *  {@link MOVED_WORD_S} or more after the one before and lasting that long or more, so no two share a time and none has
+ *  no length; when its voiced part is too short for that, the sentence keeps the engine's times. A word of a sentence
+ *  that does not overlap the voice, or of a file with no voice, is left as it was (it is not kept). */
 export function wordTimesInVoice(
   words: readonly HeardWord[],
   voice: VoiceHeard,
   mode: VoiceFilterMode = VOICE_FILTER_MODE,
 ): Span[] {
-  if (mode === "cut" || !voice.found) return words.map(({ word }) => word);
+  const times: Span[] = words.map(({ word }) => word);
+  if (mode === "cut" || !voice.found) return times;
   const spans = normalizeSpans(voice.spans);
-  return words.map(({ word, sentence: [s0, s1] }) => {
-    const over = spans.filter(([lo, hi]) => inVoice([[lo, hi]], [s0, s1]));
-    if (!over.length) return word;
-    const lo = Math.max(s0, over[0][0]);
-    const hi = Math.max(lo, Math.min(s1, over[over.length - 1][1]));
-    const start = Math.min(Math.max(word[0], lo), hi);
-    return [start, Math.min(Math.max(word[1], start), hi)] as const;
+  for (let first = 0; first < words.length;) {
+    const [s0, s1] = words[first].sentence;
+    let end = first + 1;
+    while (end < words.length && words[end].sentence[0] === s0 && words[end].sentence[1] === s1)
+      end++;
+    const over = spans.filter((span) => inVoice([span], [s0, s1]));
+    if (over.length) {
+      const lo = Math.max(s0, over[0][0]);
+      const hi = Math.min(s1, over[over.length - 1][1]);
+      placeInside(times, first, end, lo, hi);
+    }
+    first = end;
+  }
+  return times;
+}
+
+/** {@link wordTimesInVoice} for the words `first` to `end` (not included) of one sentence, whose voiced part is
+ *  `[lo, hi]`: in place. */
+function placeInside(times: Span[], first: number, end: number, lo: number, hi: number): void {
+  if (times.slice(first, end).every(([a, b]) => a >= lo && b <= hi)) return;
+  if (!(hi - lo >= (end - first) * MOVED_WORD_S)) return;
+  // Starts: into the voice, each a step after the one before; then back from the end of the voice, for the ones the steps
+  // pushed past it (there is room for every step).
+  const starts: number[] = [];
+  let before = -Infinity;
+  for (let i = first; i < end; i++) {
+    before = Math.max(Math.min(Math.max(times[i][0], lo), hi), before + MOVED_WORD_S);
+    starts.push(before);
+  }
+  let after = hi;
+  for (let k = starts.length - 1; k >= 0; k--) {
+    starts[k] = Math.min(starts[k], after - MOVED_WORD_S);
+    after = starts[k];
+  }
+  // Ends: a step after the start at least, and inside the voice.
+  starts.forEach((a, k) => {
+    times[first + k] = [a, Math.min(Math.max(times[first + k][1], a + MOVED_WORD_S), hi)];
   });
 }
 

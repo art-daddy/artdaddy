@@ -29,7 +29,9 @@ a span.
 | `mask/plain-speech.json`, `mask/plain-intro-outro.json`, `mask/plain-batch.{1-S2,2-S3a}.json` (+ `.stderr.txt`) | S1, X4, S2 and S3a | today's decode of the same files (no filter), to be masked with the spans above |
 
 Made with the engine of `whisper-windows.yml` run 46689647623 (branch `work/vad-engine` at d4784e14: the filter on
-one thread and `--vad-spans-only`), the same filter settings, and the app's own arguments for the decode.
+one thread and `--vad-spans-only`), the same filter settings, and the app's own arguments for the decode. They were
+captured with the design's `-vspd 250`; the same launches at the app's `-vspd 144` (and at 160 and 100) give the very
+same spans for S1, X4, S2, M1 and S3a (checked 2 Dec 2026), so they hold for the setting the app ships.
 
 ## How they were made
 
