@@ -82,6 +82,33 @@ describe("the voice the stand-ins hear", () => {
     );
   });
 
+  // Settings whose shortest pause is longer than the padding on both sides together, which the lab's sweep may choose:
+  // only the pause rule can join two rows then.
+  const WIDE = { minSilenceMs: 1000, padMs: 100 };
+  it("with any settings, joins rows the shortest pause apart into one stretch that holds both", () => {
+    fc.assert(
+      fc.property(
+        fc.double({ min: 0.2, max: 10, noNaN: true }),
+        fc.double({ min: 0, max: 0.99, noNaN: true }),
+        (start, pause) => {
+          const rows: SpokenRows = [
+            ["one", start, start + 1],
+            ["two", start + 1 + pause, start + 2 + pause],
+          ];
+          expect(heardVoice(rows, null, WIDE)).toEqual([[start - 0.1, start + 2 + pause + 0.1]]);
+        },
+      ),
+    );
+    const apart: SpokenRows = [
+      ["one", 1, 2],
+      ["two", 3, 4],
+    ];
+    expect(heardVoice(apart, null, WIDE)).toEqual([
+      [0.9, 2.1],
+      [2.9, 4.1],
+    ]);
+  });
+
   it("is nowhere in a file with no words, and then nothing is found", () => {
     expect(heardVoice([], 30)).toEqual([]);
     expect(voiceHeardOf(heardVoice([], 30))).toEqual({ found: false, spans: [] });

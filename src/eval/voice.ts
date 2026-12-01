@@ -10,6 +10,7 @@ import {
   normalizeSpans,
   VOICE_FILTER_SETTINGS,
   type Span,
+  type VoiceFilterSettings,
   type VoiceHeard,
 } from "../tools/speechVoiceFilter";
 
@@ -18,10 +19,14 @@ export type SpokenRows = readonly (readonly [string, number, number])[];
 
 /** Where the filter hears a voice in a source, in SOURCE seconds: each spoken row, rows closer together than the
  *  filter's shortest pause made one, then padded either side by its padding, never before 0 nor past `duration` when
- *  that is known. */
-export function heardVoice(rows: SpokenRows, duration?: number | null): Span[] {
-  const pause = VOICE_FILTER_SETTINGS.minSilenceMs / 1000;
-  const pad = VOICE_FILTER_SETTINGS.padMs / 1000;
+ *  that is known. `settings` are the app's own unless a test says otherwise. */
+export function heardVoice(
+  rows: SpokenRows,
+  duration?: number | null,
+  settings: Pick<VoiceFilterSettings, "minSilenceMs" | "padMs"> = VOICE_FILTER_SETTINGS,
+): Span[] {
+  const pause = settings.minSilenceMs / 1000;
+  const pad = settings.padMs / 1000;
   // A length that is not known (none, zero, not a number) cuts nothing off.
   const end = (duration ?? 0) > 0 ? Number(duration) : Infinity;
   const joined: [number, number][] = [];
