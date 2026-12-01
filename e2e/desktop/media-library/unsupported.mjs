@@ -784,13 +784,15 @@ const scenarios = [
       });
       put(path.join("mcp", "card"), { "clip.mp4": mp4With(42), "A001_C002.braw": pdfBytes() });
       const call = async (args) => {
-        const t0 = performance.now();
         const out = await t.state.call("import_media", args);
-        return { out, ms: performance.now() - t0 };
+        return { out, ms: out.ms };
       };
       const before = rows(t.state.id).length;
       const a = await call({ source: { path: mts } });
       t.time("mcp: import_media's refusal answered over MCP (dev build)", a.ms);
+      t.note(
+        `the manage_project current asked just before it took ${Math.round(t.state.currentMs)} ms`,
+      );
       t.check(
         "the .mts file: an error",
         a.out.isError || a.out.payload?.ok === false,
@@ -1034,12 +1036,19 @@ async function main() {
     state.call = async (tool, args) => {
       if (!verifyPort(app).ours)
         throw new NotOurPort(`port ${MCP_PORT} is not held by this run's app (pid ${app.pid})`);
+      const c0 = performance.now();
       const cur = await client.call("manage_project", { action: "current" });
+      state.currentMs = performance.now() - c0;
       if (cur.payload?.active_id !== state.id)
         throw new Error(
           `the open project is not this run's (${cur.payload?.active_id ? "another" : "none"}): nothing sent`,
         );
-      const out = await client.call(tool, args);
+      // Timed on the tool call alone, not the lane's own check of which project is open before it.
+      const out = await (async () => {
+        const t0 = performance.now();
+        const answer = await client.call(tool, args);
+        return { ...answer, ms: performance.now() - t0 };
+      })();
       if (out.timedOut || out.status !== 200)
         throw new Error(`${tool}: ${out.error ?? `HTTP ${out.status}`}`);
       return out;
