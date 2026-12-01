@@ -1310,7 +1310,7 @@ describe("a request made with the switch off never joins a run that hears with t
 describe("a one-word answer, through the filter as the app runs it (round 2, item 5; QA's finding 5)", () => {
   const spansOnly = (args: readonly string[]): boolean => args.includes("--vad-spans-only");
   /** The patched engine's capture (__fixtures__/whisper/vad/short): the quick "No." (0.154 s of voice, which -vspd 160
-   *  lost) and the #278 music. */
+   *  lost) and the #278 music as speechMusic.smoke.e2e.ts makes it (48 kHz stereo AAC, read as the app reads it). */
   const SHORT = (name: string): unknown =>
     JSON.parse(
       readFileSync(
@@ -1320,7 +1320,7 @@ describe("a one-word answer, through the filter as the app runs it (round 2, ite
     );
   /** The engine as captured, at the shortest speech the launch asks the filter for; today's decode of the answer. */
   const engine =
-    (clip: "no-quick" | "music") =>
+    (clip: "no-quick" | "music-aac") =>
     (_: number, args: string[]): Answer =>
       spansOnly(args)
         ? { outputs: [SHORT(`spans-${clip}.vspd${args[args.indexOf("-vspd") + 1]}`)] }
@@ -1339,7 +1339,7 @@ describe("a one-word answer, through the filter as the app runs it (round 2, ite
   });
 
   it("while the #278 music still costs the filter's launch alone, and is kept as no speech", async () => {
-    const r = rig(engine("music"));
+    const r = rig(engine("music-aac"));
     const t = await runWhisper(r.ctx, freshSrc());
     expect(r.launches.map(spansOnly)).toEqual([true]);
     expect(t).toMatchObject({ words: [], language: null, voice: { found: false, spans: [] } });

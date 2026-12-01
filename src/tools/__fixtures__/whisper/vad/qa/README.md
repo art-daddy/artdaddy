@@ -14,7 +14,7 @@ extracts audio. QA built them from Windows' voice (Zira), ffmpeg's `aevalsrc` mu
 
 | File | Launch | What it shows |
 | --- | --- | --- |
-| `spans-x4.json`, `spans-pauses.json` | `--vad-spans-only --vad -vm <model> -vt 0.5 -vspd 100 -vsd 500 -vp 250 -vo 0.1` (the app's filter launch) | where the filter heard voice: x4 from 19.94 s to 59.93 s, pauses in eight spans |
+| `spans-x4.json`, `spans-pauses.json` | `--vad-spans-only --vad -vm <model> -vt 0.5 -vspd 144 -vsd 500 -vp 250 -vo 0.1` (the app's filter launch; `-vspd 100` gives the same spans) | where the filter heard voice: x4 from 19.94 s to 59.93 s, pauses in eight spans |
 | `plain-x4.json`, `plain-pauses.json` | `-m ggml-small.bin -f <in> -ojf -of <out> -t 8 -l auto -mc 0 -bs 1 -bo 1` (the app's decode, no filter) | today's decode, which masking keeps: x4's last sentence "everything to a gentle boil." runs from 58.12 s to 80.32 s, over the outro; stderr said `auto-detected language: en` (p 0.990922 and 0.998172) |
 
 The model path is rewritten to `C:\Users\me\...`.

@@ -30,8 +30,8 @@ a span.
 
 Made with the engine of `whisper-windows.yml` run 46689647623 (branch `work/vad-engine` at d4784e14: the filter on
 one thread and `--vad-spans-only`), the same filter settings, and the app's own arguments for the decode. They were
-captured with the design's `-vspd 250`; the same launches at the app's `-vspd 100` (and at 160) give the very same
-spans for S1, X4, S2, M1 and S3a (checked 2 Dec 2026), so they hold for the setting the app ships.
+captured with the design's `-vspd 250`; the same launches at the app's `-vspd 144` (and at 160 and 100) give the very
+same spans for S1, X4, S2, M1 and S3a (checked 2 Dec 2026), so they hold for the setting the app ships.
 
 ## How they were made
 

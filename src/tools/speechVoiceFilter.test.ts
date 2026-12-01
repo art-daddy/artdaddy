@@ -1741,8 +1741,9 @@ describe("how the app uses what the filter heard (the mode)", () => {
 
   it("keeps a quick one-word answer and hears no voice in the #278 music, at the shortest speech the launch asks for (captured)", () => {
     // The patched engine's own records (__fixtures__/whisper/vad/short), each captured at the shortest speech its name
-    // says: SAPI's fast "No." and "Hi." (about 0.22 s of voice each), the quick "No." and "Okay." (0.154 s and 0.164 s),
-    // QA's quick "Yes." (0.158 s, the clip of QA's finding 5) and vad-lab's M1.
+    // says: the #278 music as vad-lab made it (M1) and as speechMusic.smoke.e2e.ts makes it (48 kHz stereo AAC, read as
+    // the app reads it), SAPI's fast "No." and "Hi." (about 0.22 s of voice each), the quick "No." and "Okay." (0.154 s
+    // and 0.164 s) and QA's quick "Yes." (0.158 s, the clip of QA's finding 5).
     const record = (name: string) =>
       readSpeechRecord(
         JSON.parse(
@@ -1754,18 +1755,19 @@ describe("how the app uses what the filter heard (the mode)", () => {
       );
     const at = VOICE_FILTER_SETTINGS.minSpeechMs;
     expect(voiceFilterArgs(PINNED_PATH)).toEqual(expect.arrayContaining(["-vspd", String(at)]));
+    expect(record(`spans-music-aac.vspd${at}`)?.found, "the smoke's #278 music").toBe(false);
+    expect(record(`spans-music.vspd${at}`)?.found, "vad-lab's M1").toBe(false);
     for (const answer of ["no", "hi", "no-quick", "okay-quick", "yes-qa"]) {
       expect(record(`spans-${answer}.vspd${at}`)?.found, `"${answer}" at -vspd ${at}`).toBe(true);
     }
-    expect(record(`spans-music.vspd${at}`)?.found).toBe(false);
-    // The design's 250 lost the answers and round 2's 160 lost the quick ones; one step under the app's setting (90: a
-    // burst of three 32 ms windows) hears voice in the music.
+    // The design's 250 lost the answers and round 2's 160 lost the quick ones; 100, a 32 ms window lower, heard the
+    // smoke's music as voice (a burst of four windows), and decoded it twice (#278).
     expect(record("spans-no.vspd250")?.found).toBe(false);
     expect(record("spans-hi.vspd250")?.found).toBe(false);
     expect(record("spans-yes-qa.vspd250")?.found).toBe(false);
     expect(record("spans-no-quick.vspd160")?.found).toBe(false);
     expect(record("spans-okay-quick.vspd160")?.found).toBe(false);
-    expect(record("spans-music.vspd90")?.found).toBe(true);
+    expect(record("spans-music-aac.vspd100")?.found).toBe(true);
   });
 
   it("gives the filter's own launch a time far past what it takes, growing with the audio, and never a short one", () => {

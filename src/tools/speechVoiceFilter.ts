@@ -76,17 +76,18 @@ export interface VoiceFilterSettings {
 
 /** The settings every transcription runs with (the design, step 1; the owner's yes of 1 Dec 2026 to its defaults). The
  *  lab sweep may move `minSpeechMs`, `minSilenceMs` and `padMs` within the design's ranges, here and nowhere else.
- *  `minSpeechMs` is 100, under the design's 160 or 250 (review round 2 and QA's finding 5, 2 Dec 2026). The detector
+ *  `minSpeechMs` is 144, under the design's 160 or 250 (review round 2 and QA's finding 5, 2 Dec 2026). The detector
  *  drops a burst of voice no longer than it before any padding, and a burst is a whole number of its 32 ms windows: 250
- *  keeps 8 windows or more, 160 keeps 6 and 100 keeps 4 (128 ms). At 250 a fast one-word answer ("No.", about 0.22 s
- *  of voice) was no voice at all, so its clip was kept as no speech and never decoded; at 160 a quick one (0.154 s)
- *  still was. At 100 every answer captured with 0.11 s of voice or more was heard, while the #278 music, the other music
- *  and the noise still had none; the #278 music's longest burst is 3 windows, heard from 90 down
- *  (__fixtures__/whisper/vad/short). On vad-lab's clips the spans at 100 equal those at 160 and 250 but for one burst
- *  in a song. */
+ *  keeps 8 windows or more, 160 keeps 6, anything from 128 to 159 keeps 5 (160 ms) and 100 keeps 4. 144 sits inside
+ *  that band, so the engine's two checks (longer than, at the first pass; not shorter than, at the last) agree on it.
+ *  At 250 a fast one-word answer ("No.", about 0.22 s of voice) was no voice at all, so its clip was kept as no speech
+ *  and never decoded; at 160 a quick one (0.154 s) still was. At 144 every answer captured with 0.14 s of voice or more
+ *  was heard, while the #278 music, the other music and the noise still had none. At 100 the #278 music as
+ *  speechMusic.smoke.e2e.ts makes it (48 kHz stereo AAC) had a burst of 4 windows heard as voice, and was decoded twice
+ *  (__fixtures__/whisper/vad/short). On vad-lab's clips the spans at 144 equal those at 160. */
 export const VOICE_FILTER_SETTINGS: VoiceFilterSettings = Object.freeze({
   threshold: 0.5,
-  minSpeechMs: 100,
+  minSpeechMs: 144,
   minSilenceMs: 500,
   padMs: 250,
   maxSpeechS: null,
