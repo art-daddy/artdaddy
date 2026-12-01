@@ -4,6 +4,7 @@ import fc from "fast-check";
 import { afterEach, beforeEach } from "vitest";
 
 import { _resetAppCaches } from "../tools/appCache";
+import { allowEngineStarts } from "../tools/speechEngineStart";
 import { __resetWorkGate } from "../tools/workGate";
 import { __setExportConfirmationForTests } from "../lib/confirm";
 import { clearOutbox } from "../api/exportOutbox";
@@ -27,6 +28,9 @@ afterEach(() => __setExportConfirmationForTests(null));
 afterEach(() => _resetAppCaches());
 // So is the work gate, one per page: a case that ends holding a turn would stall the next case's.
 afterEach(() => __resetWorkGate());
+// So is the count of the speech engine's refused starts, one per page: one case's refusals would keep the next
+// case's engine from starting.
+afterEach(() => allowEngineStarts());
 // Export reports that could not be sent wait in localStorage, which outlives a test: one case's
 // unsent report would otherwise be sent by the next case's.
 afterEach(() => clearOutbox());

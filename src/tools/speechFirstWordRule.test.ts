@@ -689,7 +689,15 @@ describe("a launch that carried the arguments and failed is made once more witho
     ["an exit 0 and an output that is not JSON", { code: 0, output: "garbage" }],
     ["an exit 0 and an output cut short", { code: 0, output: "partial" }],
     ["a non-zero exit with a partial output left behind", { code: 1, output: "partial" }],
-    ["an access violation", { code: -1073741819, output: "none" }],
+    // A crash after the engine began: it had printed its loading lines (with nothing printed it never started).
+    [
+      "an access violation",
+      {
+        code: -1073741819,
+        stderr: "whisper_init_from_file_with_params_no_state: loading model from 'x'\n",
+        output: "none",
+      },
+    ],
     [
       "the chip's crash status on a launch that was never on the chip",
       { code: CRASH, stderr: GPU_LOG, output: "none" },

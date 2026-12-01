@@ -14,7 +14,15 @@ import { jobResult, jobSupervisor, runAsJob, whenJobEnds, type JobView } from ".
 import { shortHash } from "./media";
 import type { ClientToolRegistry } from "./registry";
 import { MediaOfflineError } from "./refState";
-import { cpuOnlyNow, holdCpuOnly, isGpuCrash, WINDOWS_LOAD_FAILURES } from "./speechBackend";
+import { cpuOnlyNow, holdCpuOnly, isGpuCrash } from "./speechBackend";
+import {
+  engineBlockedByWindows,
+  engineCouldNotStart,
+  engineRefusedNow,
+  howEngineEnded,
+  noteEngineLaunch,
+  type EngineExit,
+} from "./speechEngineStart";
 import {
   decodeArgs,
   DEFAULT_BEAM,
@@ -33,6 +41,7 @@ import {
 } from "./speechModel";
 import {
   classifyTranscriptFailure,
+  FAILURE_ADVICE,
   failureText,
   isSpeechCancelled,
   SpeechCancelledError,
@@ -1271,16 +1280,25 @@ function shiftWhisperJson(data: WhisperCppJson, shiftMs: number): void {
   }
 }
 
-/** The speech engine cannot run on this machine AT ALL. Distinct from "this file failed":
- *  retrying it per asset just repeats the same load failure, so the caller must stop asking. */
+/** The speech engine cannot run on this machine AT ALL (speechEngineStart.ts, engineCouldNotStart). Distinct from
+ *  "this file failed": retrying it per asset just repeats the same refusal, so the caller must stop asking.
+ *  `blocked`: Windows would not let it run (Smart App Control or another app control policy), which the person is
+ *  told by name, because what they can do about it is not what they can do about a broken install. */
 export class SpeechEngineUnavailableError extends TranscriptionFailure {
-  constructor(readonly exitCode: number) {
+  readonly exitCode: number | null;
+  readonly blocked: boolean;
+  constructor(run: EngineExit) {
+    const blocked = engineBlockedByWindows(run);
     super(
       "engine_unavailable",
-      "The speech engine could not start on this machine, so audio cannot be transcribed.",
+      blocked
+        ? `Windows blocked the speech engine (Smart App Control or another app control policy; ${howEngineEnded(run)}), so audio cannot be transcribed on this computer.`
+        : `The speech engine could not start on this machine (${howEngineEnded(run)}), so audio cannot be transcribed.`,
       { expected: true },
     );
     this.name = "SpeechEngineUnavailableError";
+    this.exitCode = run.code;
+    this.blocked = blocked;
   }
 }
 
@@ -1457,11 +1475,11 @@ function universalPlan(): ModelPlan {
 }
 
 /** The engine ran and failed on a run made with the smaller model file: it crashed, could not load the file, or left
- *  no output (not an engine that could not be started at all: {@link engineDidNotStart}). The file may be the cause
- *  (it was never run on a PC like this one), so the loop of {@link runWhisper} runs the request once more with the
- *  full-size file; `failure` is what the caller is told when that cannot be done. The run's shared promise carries it
- *  to whoever joined that run, which is why a joiner that is not that loop asks for what the run goes on with
- *  ({@link planAfter}). */
+ *  no output (not an engine that could not be started at all: speechEngineStart.ts, engineCouldNotStart). The file may
+ *  be the cause (it was never run on a PC like this one), so the loop of {@link runWhisper} runs the request once more
+ *  with the full-size file; `failure` is what the caller is told when that cannot be done. The run's shared promise
+ *  carries it to whoever joined that run, which is why a joiner that is not that loop asks for what the run goes on
+ *  with ({@link planAfter}). */
 class EngineFailedOnSmallerFile extends Error {
   constructor(readonly failure: unknown) {
     super("the speech engine failed on the smaller model file");
@@ -1481,11 +1499,11 @@ export function __resetSmallerFileFailure(): void {
 }
 
 /** Whether `e`, thrown for a run made with `plan` that ended as `run`, is the ENGINE failing on a file other than the
- *  baseline. Not the person stopping it, not a run deferred for the cap, not an engine that could not start (see
- *  {@link engineDidNotStart}: no file can cause that), not a language it does not know and not a transcript the commit
- *  point refused. */
+ *  baseline. Not the person stopping it, not a run deferred for the cap, not an engine that could not start (no file
+ *  can cause that, so running the request again with another file would only fetch it for nothing), not a language it
+ *  does not know and not a transcript the commit point refused. */
 function engineFailedOnSmallerFile(e: unknown, plan: ModelPlan, run: EngineRun): boolean {
-  if (plan.key === DEFAULT_MODEL_KEY || engineDidNotStart(run)) return false;
+  if (plan.key === DEFAULT_MODEL_KEY || engineCouldNotStart(run)) return false;
   if (e instanceof TranscriptionFailure) return e.reason === "engine_failed";
   // The engine exited cleanly and left an output that is not a transcript (cut short).
   return e instanceof SyntaxError;
@@ -1498,22 +1516,6 @@ async function planAfter(ctx: ClientToolContext, error: unknown): Promise<ModelP
   if (error instanceof EngineFailedOnSmallerFile) return universalPlan();
   if (error instanceof WeakDecodeError) return replanFor(ctx, error.detected);
   return undefined;
-}
-
-/** The engine could not be started at all, and said so before a line of it ran: the loader or the shell (exit 126, not
- *  executable, or 127, not found or a shared library it needs is missing, and the dynamic loader's own words), or the
- *  app's own job supervisor, which could not spawn it (its words are "could not start <program>: <os error>"). Windows
- *  says it with the statuses of {@link WINDOWS_LOAD_FAILURES}, which `finishWhisper` already makes
- *  `engine_unavailable`. A model file cannot cause any of these, so running the request again with another file would
- *  only fetch it for nothing. */
-const SHELL_COULD_NOT_RUN: ReadonlySet<number> = new Set([126, 127]);
-const COULD_NOT_START_WORDS =
-  /error while loading shared libraries|cannot open shared object file|(?:^|\n)could not start /i;
-function engineDidNotStart(run: EngineRun): boolean {
-  return (
-    (run.code !== null && SHELL_COULD_NOT_RUN.has(run.code)) ||
-    COULD_NOT_START_WORDS.test(run.stderr)
-  );
 }
 
 /** The manifest keys whose file is whole on this PC right now (its size and checksum were verified when it landed).
@@ -2043,6 +2045,10 @@ async function engineFor(
     // sources for any other). The model file `args` name says which path it may take: a file the manifest restricts
     // to the processor is launched with `-ng` whatever was asked, so it can never run on the graphics chip, and the
     // final arguments are checked once more just before the spawn.
+    // An engine this PC refused to start often enough this session is not started again until the person asks
+    // (speechEngineStart.ts): every caller is answered with that refusal, and nothing is launched.
+    const refused = engineRefusedNow();
+    if (refused) throw new SpeechEngineUnavailableError(refused);
     const onProcessor = enginePath(args, cpuOnly);
     const id = `whisper-${scratchToken()}`;
     jobs.push(id);
@@ -2095,6 +2101,9 @@ async function engineFor(
             watch.onStdout,
           )
         : await ctx.runner.run("whisper-cli", run, both.signal, undefined, watch.onStdout);
+      // A start the engine was refused is counted, and reported once per kind (speechEngineStart.ts).
+      const refusal = noteEngineLaunch(result);
+      if (refusal) reportAppError(refusal);
       const end = watch.finish(result.code, stopped.by);
       return {
         ...result,
@@ -2121,6 +2130,7 @@ async function engineFor(
       carried: true,
       stopped: stopped.by !== null || ctx.signal?.aborted === true,
       code: run.code,
+      stdout: run.stdout,
       stderr: run.stderr,
       output: run.code === 0 ? await outputState(ctx, meta) : "missing",
     });
@@ -2242,8 +2252,9 @@ async function finishWhisper(
           { stopped: true },
         );
       if (run.stderr === "cancelled") throw new Error("transcription cancelled");
-      if (run.code !== null && WINDOWS_LOAD_FAILURES.has(run.code))
-        throw new SpeechEngineUnavailableError(run.code);
+      // The engine could not start at all (a refused start, or Windows ending it before it printed a word): the PC's
+      // state, never this file's (speechEngineStart.ts).
+      if (engineCouldNotStart(run)) throw new SpeechEngineUnavailableError(run);
       // whisper-cli prints its usage and exits 0 for a language it does not know, so the cause is
       // in the output, not in the exit status.
       const rejected = /error: unknown language '([^'\r\n]*)'/.exec(run.stderr);
@@ -2959,6 +2970,8 @@ export async function getTranscriptTool(
   const failures: Array<{ clip_id: string; error: string }> = [];
   /** How many of those the person stopped in the app (Cancel on the chip), not failed. */
   let stoppedByPerson = 0;
+  /** How many of those failed because the speech engine cannot start on this PC. */
+  let engineCannotStart = 0;
   const uses: ClipUse[] = [];
   for (const [track, clip] of audio) {
     const span = playedSpan(clip, fps, startFrame, endFrame);
@@ -2996,6 +3009,9 @@ export async function getTranscriptTool(
   /** The answer the person's Cancel left, once a run was stopped: the windows after it are not started (F6a)
    *  and are answered the same way. */
   let stopped: { error: string } | null = null;
+  /** The answer a run left that found the speech engine cannot start on this PC: the windows after it are not
+   *  started either (it is the PC's state, not a file's) and are answered the same way. */
+  let cannotStart: { error: string } | null = null;
   /** How the run of the job still going when the time ran out ends: what the wake for its words waits on. */
   let overdueEnds: Promise<Settled> | null = null;
   const queued: SpanJob[] = [];
@@ -3004,6 +3020,11 @@ export async function getTranscriptTool(
     if (stopped) {
       job.error = stopped.error;
       job.reason = "cancelled";
+      continue;
+    }
+    if (cannotStart) {
+      job.error = cannotStart.error;
+      job.reason = "engine_unavailable";
       continue;
     }
     if (overdue) {
@@ -3031,6 +3052,8 @@ export async function getTranscriptTool(
     if (got) {
       Object.assign(job, got);
       if (job.reason === "cancelled" && job.error !== undefined) stopped = { error: job.error };
+      if (job.reason === "engine_unavailable" && job.error !== undefined)
+        cannotStart = { error: job.error };
     } else {
       overdue = job;
       overdueEnds = made.then(
@@ -3101,6 +3124,7 @@ export async function getTranscriptTool(
     if (job.error !== undefined) {
       failures.push({ clip_id: String(clip.id), error: job.error });
       if (job.reason === "cancelled") stoppedByPerson++;
+      if (job.reason === "engine_unavailable") engineCannotStart++;
       continue;
     }
     if (!job.words) {
@@ -3134,13 +3158,19 @@ export async function getTranscriptTool(
     // The person stopped it in the app: nothing failed, and the assistant is told not to start it again.
     if (stoppedByPerson === failures.length)
       return { ok: false, reason: "cancelled", error: failures[0].error, failed: failures };
-    return {
-      ok: false,
-      error:
-        `transcription failed for all ${failures.length} audio clip(s) — this is a tool ` +
-        `failure, NOT an absence of speech: ${failures[0].error}`,
-      failed: failures,
-    };
+    const error =
+      `transcription failed for all ${failures.length} audio clip(s) — this is a tool ` +
+      `failure, NOT an absence of speech: ${failures[0].error}`;
+    // The engine cannot start on this PC: no clip and no second call can change that, and the assistant is told so.
+    if (engineCannotStart === failures.length)
+      return {
+        ok: false,
+        reason: "engine_unavailable",
+        error,
+        note: FAILURE_ADVICE.engine_unavailable,
+        failed: failures,
+      };
+    return { ok: false, error, failed: failures };
   }
   const waiting = handed
     ? "they are being transcribed in the background, only the parts the clips play"

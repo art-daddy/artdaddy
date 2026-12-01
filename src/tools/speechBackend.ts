@@ -7,18 +7,12 @@
 // remembered as CPU-only for a while, so nothing after it has to crash first; when it crashes too,
 // the GPU was not the cause and nothing is remembered.
 import { exportFlag } from "../api/exportFlags";
+import { WINDOWS_LOAD_FAILURES } from "./speechEngineStart";
 
-/** Windows kills a process that cannot resolve its imports BEFORE a line of its code runs, so
- *  there is no stderr to read and no exit status from whisper itself — only an NTSTATUS. One
- *  user's machine lacked the Visual C++ runtime whisper-cli imports and produced 56 of these in
- *  a single session: identical, empty, and indistinguishable from a broken media file. These say
- *  the engine cannot start AT ALL: turning the GPU off does not help, so they are not crashes of
- *  the GPU path. */
-export const WINDOWS_LOAD_FAILURES: ReadonlySet<number> = new Set([
-  -1073741515, // 0xC0000135 STATUS_DLL_NOT_FOUND
-  -1073741511, // 0xC0000139 STATUS_ENTRYPOINT_NOT_FOUND
-  -1073741701, // 0xC000007B STATUS_INVALID_IMAGE_FORMAT
-]);
+/** The statuses Windows' loader ends a process with before a line of its code runs (a missing DLL, a missing entry
+ *  point, an image for another machine). Kept with the rule that decides the engine could not start
+ *  (speechEngineStart.ts); here they are never a crash of the GPU path, since turning the GPU off does not help. */
+export { WINDOWS_LOAD_FAILURES };
 
 /** A Windows NTSTATUS error, 0xC0000000 to 0xC0FFFFFF, as the signed number a process reports. */
 const NTSTATUS_ERROR_FIRST = -1_073_741_824;

@@ -463,7 +463,11 @@ describe("when the engine fails on the smaller file", () => {
     ["the shell cannot run the program", { code: 126, stderr: "" }],
     [
       "the loader says so under another exit code",
-      { code: 1, stderr: "cannot open shared object file" },
+      {
+        code: 1,
+        stderr:
+          "whisper-cli: error while loading shared libraries: libgomp.so.1: cannot open shared object file: No such file or directory",
+      },
     ],
     [
       "the supervisor cannot spawn the program",
@@ -477,7 +481,8 @@ describe("when the engine fails on the smaller file", () => {
       noChip();
       const r = rig({ installed: [SMALL], engine: () => failure });
       const failed = await runWhisper(r.ctx, fresh(), "small", "en").catch((e: unknown) => e);
-      expect((failed as TranscriptionFailure).reason).toBe("engine_failed");
+      // The engine could not start: the PC's state, not this file's (art-daddy/backlog#274).
+      expect((failed as TranscriptionFailure).reason).toBe("engine_unavailable");
       expect(r.launches).toHaveLength(1);
       expect(fetchedUrls).toEqual([]);
     },

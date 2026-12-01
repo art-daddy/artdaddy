@@ -26,6 +26,7 @@ import type { ClientToolRegistry } from "./registry";
 import { unresolvedRefError } from "./refState";
 import { captionWords, pendingCaptionsResult } from "./captionTranscript";
 import { playedSpan, spanWindows } from "./speechSpans";
+import { FAILURE_ADVICE } from "./speechFailure";
 import { TRANSCRIPT_WAIT_MS } from "./transcribe";
 import type { InProgressTranscript } from "./transcriptWait";
 import { stoppedAnswer } from "../lib/stopped";
@@ -208,6 +209,10 @@ export async function addCaptionsTool(args: Args, ctx: ClientToolContext | null)
   /** What the person's Cancel left as the answer, once a run was stopped: no other window is started after it
    *  (F6a), and the clips not reached are answered the same way. */
   let cancelledText: string | null = null;
+  /** What a run left that found the speech engine cannot start on this PC: no other window is started after it (it
+   *  is the PC's state, not a file's), and the clips not reached are answered the same way. */
+  let cannotStartText: string | null = null;
+  let engineCannotStart = 0;
   for (const trackId of candidates) {
     const cues: Cue[] = [];
     for (const clip of byTrack.get(trackId) ?? []) {
@@ -216,6 +221,11 @@ export async function addCaptionsTool(args: Args, ctx: ClientToolContext | null)
       if (cancelledText !== null) {
         failures.push({ clip_id: String(clip.id), error: cancelledText });
         stoppedByPerson++;
+        continue;
+      }
+      if (cannotStartText !== null) {
+        failures.push({ clip_id: String(clip.id), error: cannotStartText });
+        engineCannotStart++;
         continue;
       }
       const window = windowOf.get(use)!;
@@ -240,6 +250,10 @@ export async function addCaptionsTool(args: Args, ctx: ClientToolContext | null)
         if (got.reason === "cancelled") {
           stoppedByPerson++;
           cancelledText = got.error;
+        }
+        if (got.reason === "engine_unavailable") {
+          engineCannotStart++;
+          cannotStartText = got.error;
         }
         continue;
       }
@@ -296,6 +310,15 @@ export async function addCaptionsTool(args: Args, ctx: ClientToolContext | null)
           ok: false,
           reason: "cancelled",
           error: `Captions were NOT added. ${failures[0].error}`,
+          failed: failures,
+        };
+      // The speech engine cannot start on this PC: no clip and no second call can change that.
+      if (engineCannotStart === failures.length)
+        return {
+          ok: false,
+          reason: "engine_unavailable",
+          error: `Captions were NOT added. ${failures[0].error}`,
+          note: FAILURE_ADVICE.engine_unavailable,
           failed: failures,
         };
       return {
