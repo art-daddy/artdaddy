@@ -796,31 +796,33 @@ interface Budget {
   peakMiB: number;
   firstFrameMs: number;
 }
-/** Budgets with a margin over what was measured on 1 Dec 2026 (art-daddy/backlog#220, rule 4: a CI runner's from its own first run, PR #85). The dialog's
- *  engine runs each part's graph on one thread and decodes each picture on one, so ffmpeg's memory is nearly the same on every machine; the times are not.
- *    lab PC (Windows, 16 logical processors, busy with other workers' jobs; each ffmpeg alone under a 12 GB cap):
- *      one photo: this change 1628-1629 MiB, its first frame 3.7-7.7 s after the build began (four runs); the code before 2106-2107 MiB, 6.1 and 7.6 s.
- *      20 photos: this change 5868-5869 MiB (the first part opens 5 of them), 21.2-28.2 s (four runs); the code before 11095 MiB, 50.6 and 65.7 s.
- *    CI, ubuntu-22.04: one 1656 MiB, 2.6 s; twenty 5885 MiB, 15.2 s.  windows-latest: one 1627 MiB, 3.4 s; twenty 5866 MiB, 18.1 s.
- *    CI, macos-15 (arm64, 3 processors, 7 GB: twenty skipped): one 1548 MiB, 4.2 s.
- *  The memory budgets sit between this change and the code before. One photo's first frame was not faster by more than the lab PC's noise, so its time budget
- *  only catches a first frame that waits for frames made ahead (#68's bug: minutes); twenty photos' sits between the two (the code before took about 2.4
- *  times as long). Any other machine gets the lab PC's, the slowest measured. */
+/** Budgets with a margin over what was measured (art-daddy/backlog#220, rule 4: a CI runner's from its own runs, PR #85). The dialog's engine runs each part's
+ *  graph on one thread and decodes each picture on one, so ffmpeg's memory is nearly the same on every machine; the times are not.
+ *    lab PC (Windows, 16 logical processors, busy with other workers' jobs; each ffmpeg alone under a 12 GB cap), 1 Dec 2026:
+ *      one photo: this change 1628-1629 MiB, its first frame 3.2-7.7 s after the build began (five runs); the code before 2106-2107 MiB, 6.1 and 7.6 s.
+ *      20 photos: this change 5868-5869 MiB (the first part opens 5 of them), 21.2-28.2 s (five runs); the code before 11095 MiB, 50.6 and 65.7 s.
+ *    CI, two runs each: ubuntu-22.04 one 1639-1656 MiB, 2.6 and 3.4 s; twenty 5871-5885 MiB, 15.2 and 27.6 s.
+ *                       windows-latest one 1627-1629 MiB, 3.4 and 2.6 s; twenty 5866-5869 MiB, 18.1 and 15.2 s.
+ *                       macos-15 (arm64, 3 processors, 7 GB: twenty skipped), one run: one 1548 MiB, 4.2 s.
+ *  The memory budgets sit between this change and the code before, on every machine: they are what fails the code before. The time budgets allow a CI
+ *  runner's noise (another test file shares its four processors: twenty photos took 15 s and 28 s on the same Linux runner), so they catch a first frame that
+ *  waits for frames made ahead (#68's bug: minutes), not the shrink's own gain (the code before took about 2.4 times as long). Any other machine gets the lab
+ *  PC's. */
 const BUDGETS: Record<"lab" | "linux" | "win32" | "darwin", { one: Budget; twenty: Budget }> = {
   lab: {
     one: { peakMiB: 1900, firstFrameMs: 15_000 },
     twenty: { peakMiB: 7000, firstFrameMs: 40_000 },
   },
   linux: {
-    one: { peakMiB: 1900, firstFrameMs: 6_000 },
-    twenty: { peakMiB: 7000, firstFrameMs: 30_000 },
+    one: { peakMiB: 1900, firstFrameMs: 10_000 },
+    twenty: { peakMiB: 7000, firstFrameMs: 55_000 },
   },
   win32: {
-    one: { peakMiB: 1900, firstFrameMs: 8_000 },
-    twenty: { peakMiB: 7000, firstFrameMs: 36_000 },
+    one: { peakMiB: 1900, firstFrameMs: 10_000 },
+    twenty: { peakMiB: 7000, firstFrameMs: 45_000 },
   },
   darwin: {
-    one: { peakMiB: 1900, firstFrameMs: 9_000 },
+    one: { peakMiB: 1900, firstFrameMs: 12_000 },
     twenty: { peakMiB: 7000, firstFrameMs: 40_000 },
   },
 };
