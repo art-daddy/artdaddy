@@ -522,6 +522,8 @@ export const KNOWN_MISMATCH_CASES: readonly ParityCase[] = [
     what: "a photo that turns and zooms while it fades in, over a clip (Rotate and Scale keyframes, Fit cover)",
     frames: [16, 24],
     known: `${FOUND_1_DEC}: the preview cuts a turned picture off at its unturned box (a scissor, for ffmpeg's rotate ow=iw:oh=ih), while the export keeps the turned corners (its rotate is the diagonal's size); the hub's row 15 says both painters cut it`,
+    // macos-15 (arm64) exported frame 16 1.91 levels apart from the x64 reference, max 28 at a turned edge (1 Dec).
+    exportArch: "x64",
     timeline: (ref) =>
       timeline(
         track("v1", "video", 0, [video("a", "clipA", ref, [0, 30])]),
