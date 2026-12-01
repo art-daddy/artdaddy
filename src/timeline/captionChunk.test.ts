@@ -202,6 +202,25 @@ describe("fitSpans", () => {
       [0, 36],
       [36, 70],
     ]);
+    // A gap exactly as long as the hold allows is held too, and one a frame longer is not.
+    expect(
+      fit(
+        [
+          [0, 30],
+          [40, 60],
+        ],
+        10,
+      )[0],
+    ).toEqual([0, 40]);
+    expect(
+      fit(
+        [
+          [0, 30],
+          [41, 60],
+        ],
+        10,
+      )[0],
+    ).toEqual([0, 30]);
   });
 
   it("leaves a long gap alone", () => {
@@ -352,7 +371,8 @@ describe("placeCues", () => {
         fc
           .array(
             fc.tuple(
-              fc.integer({ min: 0, max: 200 }),
+              // Where a cue is asked to start need not be a whole frame: a caption starts on the frame it rounds to.
+              fc.double({ min: 0, max: 200, noNaN: true }),
               fc.integer({ min: 0, max: 30 }),
               fc.array(fc.double({ min: 0, max: 2, noNaN: true }), { minLength: 1, maxLength: 3 }),
             ),
@@ -368,14 +388,15 @@ describe("placeCues", () => {
               }))
               .sort((a, b) => a.in - b.in),
           ),
-        fc.integer({ min: 201, max: 400 }),
+        fc.integer({ min: 1, max: 250 }),
         (cues, limit) => {
           const placed = placeCues(cues, { maxGapFrames: 0, limit }, fps);
-          expect(placed.flatMap((c) => c.text.split(" "))).toEqual(cues.map((c) => c.text));
+          const inClip = cues.filter((c) => Math.round(c.in) <= limit);
+          expect(placed.flatMap((c) => c.text.split(" "))).toEqual(inClip.map((c) => c.text));
           const clock = (c: { in: number; words: readonly { t_in: number }[] }) =>
             c.words.map((w) => c.in / fps + w.t_in);
           expect(placed.flatMap(clock).map((t) => t.toFixed(9))).toEqual(
-            cues.flatMap(clock).map((t) => t.toFixed(9)),
+            inClip.flatMap(clock).map((t) => t.toFixed(9)),
           );
         },
       ),

@@ -150,10 +150,9 @@ export function fitSpans(spans: readonly CaptionSpan[], opts: FitOptions): Fitte
 
   spans.forEach((s, i) => {
     const span: FittedSpan = { in: Math.round(s.in), out: Math.round(s.out), from: [i] };
-    if (span.in > opts.limit) return; // starts after the speech's clip ends
     if (span.in === opts.limit) span.in = opts.limit - 1; // rounded onto the clip's end: its last frame
     span.out = Math.min(Math.max(span.out, span.in + 1), opts.limit);
-    if (span.out <= span.in) return; // no frame to show it on (a clip that ends where it starts)
+    if (span.out <= span.in) return; // starts after the speech's clip ends: no frame of it to show on
     const prev = out[out.length - 1];
     if (prev && span.in <= prev.in) {
       // It starts where its predecessor starts: one caption shows both, for as long as either.
@@ -161,17 +160,15 @@ export function fitSpans(spans: readonly CaptionSpan[], opts: FitOptions): Fitte
       prev.from.push(i);
       return;
     }
-    if (prev) {
-      // A caption that would start before its predecessor ends shortens it; the predecessor still has its first
-      // frame, and shortening it is less wrong than moving spoken words.
-      if (span.in < prev.out) prev.out = span.in;
-      else if (span.in - prev.out <= gap) prev.out = span.in; // hold across the silence instead of blinking
-    }
+    // A caption that would start before its predecessor ends shortens it (the predecessor still has its first frame,
+    // and shortening it is less wrong than moving spoken words), and one a short gap after it holds it across the
+    // silence instead of blinking off and on.
+    if (prev && span.in - prev.out <= gap) prev.out = span.in;
     out.push(span);
   });
 
   const last = out[out.length - 1];
-  if (last && gap > 0) last.out = Math.min(last.out + gap, opts.limit);
+  if (last) last.out = Math.min(last.out + gap, opts.limit);
   return out;
 }
 
@@ -198,12 +195,10 @@ export function placeCues<R extends { t_in: number; t_out: number }>(
     return {
       in: span.in,
       out: span.out,
-      text: shown.length === 1 ? shown[0].text : join(shown.map((c) => c.text)),
+      text: join(shown.map((c) => c.text)),
       words: shown.flatMap((c) => {
         const by = (c.in - span.in) / fps;
-        return c.words.map((w) =>
-          by === 0 ? w : { ...w, t_in: w.t_in + by, t_out: w.t_out + by },
-        );
+        return c.words.map((w) => ({ ...w, t_in: w.t_in + by, t_out: w.t_out + by }));
       }),
     };
   });
