@@ -218,7 +218,8 @@ function longHere(browserName: string): boolean {
 
 /** Play the clip on v1 (placed at 0, its sound file starting with it) from the playhead, `from`, past 11 s, recording
  *  what the engine plays, and judge it across the 10 s mark, where the file's first 10 s piece hands over to the
- *  second: no click (a sample dropped or doubled) anywhere but where a held picture restarts the sound. */
+ *  second: no click there (a sample dropped or doubled). A click anywhere else is noted, not judged: where the sound is
+ *  started or stopped (Play, or the stage stopping it and starting it again to keep with the picture), or elsewhere. */
 async function judgeAcrossTheMark(qa: AgentRig, from: number): Promise<void> {
   await tapStart(qa.page);
   await playButton(qa.page).click();
@@ -236,6 +237,21 @@ async function judgeAcrossTheMark(qa: AgentRig, from: number): Promise<void> {
       ? p[i - 1][0] + ((10 - p[i - 1][1]) * (p[i][0] - p[i - 1][0])) / (p[i][1] - p[i - 1][1])
       : NaN;
   const holds = holdsIn(rec, 0.015);
+  // A piece that starts as one before it ends takes the sound over from it (the 10 s mark). Any other piece starts the
+  // sound, as a stop ends it: Play and Pause, or the stage stopping it and starting it again to keep with the picture.
+  const handOvers = rec.pieces
+    .filter((pc) =>
+      rec.pieces.some(
+        (pr) =>
+          pr !== pc && pr.duration !== null && Math.abs(pr.when + pr.duration - pc.when) < 0.05,
+      ),
+    )
+    .map((pc) => pc.when);
+  const startsAndStops = rec.pieces
+    .map((pc) => pc.when)
+    .filter((w) => !handOvers.includes(w))
+    .concat(rec.stops.map((s) => Math.max(s.at, s.when)));
+  const near = (t: number, times: number[]) => times.some((x) => Math.abs(x - t) < 0.002);
   const clicks = clicksIn(rec, steps[0].from + 0.05, steps[steps.length - 1].to - 0.05).map((c) => {
     const at = Math.round((c.t - rec.t0) * rec.rate);
     return {
@@ -244,7 +260,8 @@ async function judgeAcrossTheMark(qa: AgentRig, from: number): Promise<void> {
       // The second tap heard the same samples there: it is what was played, not a tap's slip.
       twinAgrees: [-3, -2, -1, 0, 1, 2, 3].every((d) => rec.twin[at + d] === rec.samples[at + d]),
       atHold: holds.some(([a, b]) => c.t >= a - 0.03 && c.t <= b + 0.3),
-      atPieceStart: rec.pieces.some((pc) => Math.abs(pc.when - c.t) < 0.002),
+      atHandOver: near(c.t, handOvers),
+      atStartOrStop: near(c.t, startsAndStops),
     };
   });
   test.info().annotations.push({
@@ -262,13 +279,14 @@ async function judgeAcrossTheMark(qa: AgentRig, from: number): Promise<void> {
         duration: pc.duration,
         late: pc.at - pc.when,
       })),
+      stops: rec.stops,
     }),
   });
   // A held picture pauses the sound and starts it again (the stage's stall gate): not what is judged here. What is
   // judged is the moment the file's first 10 s piece hands over to the second, where the sound is pieced together
   // (art-daddy/backlog#268); a click anywhere else is noted, for whoever reads the run.
   const atTheMark = clicks.filter(
-    (c) => !c.atHold && (c.atPieceStart || Math.abs(c.fromMark) < 0.005),
+    (c) => !c.atHold && (c.atHandOver || Math.abs(c.fromMark) < 0.005),
   );
   const elsewhere = clicks.filter((c) => !atTheMark.includes(c) && !c.atHold);
   if (elsewhere.length)
