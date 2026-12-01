@@ -1478,9 +1478,13 @@ describe("how the app uses what the filter heard (the mode)", () => {
     );
     if (!inside.length) return null;
     // The voice that overlaps the sentence runs on to the end of its span, whose start or end may fall inside it.
-    const first = spans.find(([lo, hi]) => a + (inside[0] + 0.5) / 100 > lo && a + (inside[0] + 0.5) / 100 < hi)!;
+    const first = spans.find(
+      ([lo, hi]) => a + (inside[0] + 0.5) / 100 > lo && a + (inside[0] + 0.5) / 100 < hi,
+    )!;
     const last = spans.find(
-      ([lo, hi]) => a + (inside[inside.length - 1] + 0.5) / 100 > lo && a + (inside[inside.length - 1] + 0.5) / 100 < hi,
+      ([lo, hi]) =>
+        a + (inside[inside.length - 1] + 0.5) / 100 > lo &&
+        a + (inside[inside.length - 1] + 0.5) / 100 < hi,
     )!;
     return [Math.max(a, first[0]), Math.min(b, last[1])];
   };
@@ -1504,7 +1508,10 @@ describe("how the app uses what the filter heard (the mode)", () => {
           const [start, end] = times[i];
           const part = voicedPart(sentence, voice.spans);
           const at = `${JSON.stringify(word)} in ${JSON.stringify(sentence)}, voice ${JSON.stringify(voice.spans)}`;
-          if (!part) return expect(times[i], at).toEqual(word);
+          if (!part) {
+            expect(times[i], at).toEqual(word);
+            return;
+          }
           expect(start, at).toBeGreaterThanOrEqual(part[0]);
           expect(end, at).toBeGreaterThanOrEqual(start);
           expect(end, at).toBeLessThanOrEqual(part[1]);
@@ -1532,7 +1539,13 @@ describe("how the app uses what the filter heard (the mode)", () => {
 
   it("moves, when masking, the first word off a music intro and the last off the outro (vad-lab's X4 decode)", () => {
     // The engine's own decode of 20 s of music, 40 s of speech and 20 s of music, and the filter's spans for it.
-    const voice = { found: true, spans: [[21.64, 59.39], [59.72, 61.31]] as Span[] };
+    const voice = {
+      found: true,
+      spans: [
+        [21.64, 59.39],
+        [59.72, 61.31],
+      ] as Span[],
+    };
     const words: { word: Span; sentence: Span }[] = [
       { word: [0, 21.84], sentence: [0, 24.36] }, // "Good"
       { word: [21.84, 22.44], sentence: [0, 24.36] }, // "morning"

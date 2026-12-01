@@ -815,8 +815,14 @@ describe("masking: the filter runs alone first, and only the files it heard voic
     mode.value = "mask";
     const r = rig((_, args) =>
       spansOnly(args)
-        ? { outputs: [JSON.parse(MASK("spans-intro-outro.json"))], stderr: MASK("spans-intro-outro.stderr.txt") }
-        : { outputs: [JSON.parse(MASK("plain-intro-outro.json"))], stderr: MASK("plain-intro-outro.stderr.txt") },
+        ? {
+            outputs: [JSON.parse(MASK("spans-intro-outro.json"))],
+            stderr: MASK("spans-intro-outro.stderr.txt"),
+          }
+        : {
+            outputs: [JSON.parse(MASK("plain-intro-outro.json"))],
+            stderr: MASK("plain-intro-outro.stderr.txt"),
+          },
     );
     const t = await runWhisper(r.ctx, freshSrc());
     expect(r.launches.map(spansOnly)).toEqual([true, false]);
