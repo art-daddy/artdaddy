@@ -28,7 +28,7 @@ import {
   pickMediaPaths,
   uploadFiles,
 } from "./upload";
-import { AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS, kindOf } from "../media/formats";
+import { AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS, kindOf, unsupportedTypeText } from "../media/formats";
 import { importingRows, resetImportBatches } from "../store/importJobs";
 import { useProjectNotice } from "../store/projectNotice";
 
@@ -176,6 +176,29 @@ describe("importViaDialog", () => {
     const out = await importViaDialog("proj", "Attach media");
     expect(out).toEqual([]);
     expect(useProjectNotice.getState().message).toMatch(/couldn't import a\.mp4/i);
+  });
+
+  // The dialog offers only the accepted list, but a name typed into its box still comes back. Such a file used to be
+  // filed as a "video" nothing could play; it is refused in the words every door uses (art-daddy/backlog#269).
+  it("refuses a camera's raw file picked anyway, in the words every door uses, and still brings in the rest", async () => {
+    platformName = "tauri";
+    const store = fakeStore();
+    const catalogs: string[] = [];
+    const write = store.writeTextAtomic.bind(store);
+    store.writeTextAtomic = async (p: string, c: string) => {
+      catalogs.push(c);
+      return write(p, c);
+    };
+    currentStore = store;
+    openDialog.mockResolvedValue(["D:/card/A001_C001.braw", "D:/card/wide.mp4"]);
+    const out = await importViaDialog("proj", "Import media");
+    expect(out?.map((u) => u.name)).toEqual(["wide.mp4"]);
+    expect(useProjectNotice.getState().message).toBe(
+      `Couldn't import A001_C001.braw: ${unsupportedTypeText("A001_C001.braw")}`,
+    );
+    // Only the video got a row: nothing was ever filed under the raw file's name.
+    expect(catalogs.join("\n")).toContain("wide.mp4");
+    expect(catalogs.join("\n")).not.toContain("braw");
   });
 });
 

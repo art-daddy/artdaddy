@@ -131,28 +131,113 @@ export function acceptedMediaSummary(): string {
   );
 }
 
-/** Files that were asked for by name often enough to deserve one sentence on why they are not accepted. */
-const KNOWN_NOT_IMPORTABLE: Readonly<Record<string, string>> = {
-  cube: "It is a colour lookup table (LUT), not footage, and LUTs cannot be imported yet.",
-  svg: "SVG vector images are not supported; convert it to PNG first.",
-  lottie: "Lottie animations are not supported.",
-  md: "It is a text document, not media.",
-  txt: "It is a text document, not media.",
-  pdf: "It is a document, not media; export the pages you need as images.",
+/** Files that were asked for by name often enough to deserve one sentence on why they are not accepted. A Map, so a file
+ *  named `x.constructor` is not given one of Object's own members as its reason. */
+const KNOWN_NOT_IMPORTABLE: ReadonlyMap<string, string> = new Map([
+  ["cube", "It is a colour lookup table (LUT), not footage, and LUTs cannot be imported yet."],
+  ["svg", "SVG vector images are not supported; convert it to PNG first."],
+  ["lottie", "Lottie animations are not supported."],
+  ["md", "It is a text document, not media."],
+  ["txt", "It is a text document, not media."],
+  ["pdf", "It is a document, not media; export the pages you need as images."],
+]);
+
+/** Camera raw video that can be told by its extension, by the name its maker gives it. Only the maker's own software
+ *  develops it, so the way in is a copy exported from there. */
+const CAMERA_RAW: ReadonlyMap<string, string> = new Map([
+  ["braw", "Blackmagic RAW"],
+  ["r3d", "REDCODE RAW"],
+  ["crm", "Canon Cinema RAW Light"],
+  ["ari", "ARRIRAW"],
+]);
+
+/** Each video type the importer takes, named the way a person knows it: its extension in plain capitals. Typed over
+ *  VIDEO_EXTS, so a video type cannot be added without its name. */
+export const VIDEO_FORMAT_NAMES: Readonly<Record<(typeof VIDEO_EXTS)[number], string>> = {
+  mp4: "MP4",
+  m4v: "M4V",
+  mov: "MOV",
+  webm: "WebM",
+  mkv: "MKV",
+  avi: "AVI",
 };
 
-/** What import_media says when it cannot tell what a file is: why, and what IS accepted, from the same lists the
- *  importer checks. "couldn't infer a supported media type" left an agent to guess both. */
+const CAMERA_RAW_HINT =
+  "Save an MP4 copy with your camera maker's free software, then import that copy.";
+const OTHER_HINT = "Save an MP4 copy with the app or device that made it, then import that copy.";
+const NO_EXTENSION =
+  "Folders and files with no extension can't be brought in this way: pick or drop the media files themselves.";
+/** How many file types a refusal names before it counts the rest. */
+const TYPES_NAMED = 4;
+
+/** "a", "a or b", "a, b or c". */
+function inWords(items: readonly string[], last: "and" | "or"): string {
+  return items.length < 2
+    ? (items[0] ?? "")
+    : `${items.slice(0, -1).join(", ")} ${last} ${items[items.length - 1]}`;
+}
+
+/** What a person or an agent is told about files of a type ArtDaddy does not import: that the type is not supported yet,
+ *  which video it does take (read from VIDEO_EXTS by their names in VIDEO_FORMAT_NAMES, so the words cannot drift from
+ *  the list; no codec names) and how to get a copy it takes. Camera raw it can tell by the extension gets the camera
+ *  maker's way; any other type the general one. The person who dropped or picked the files and the agent that called
+ *  import_media read these same words. */
+export function unsupportedTypeText(names: string | readonly string[]): string {
+  const exts = [...new Set((typeof names === "string" ? [names] : names).map(extOf))];
+  const typed = exts.filter((e) => e !== "");
+  const named = typed
+    .slice(0, TYPES_NAMED)
+    .map((e) => (CAMERA_RAW.has(e) ? `${CAMERA_RAW.get(e)} (.${e})` : `.${e}`));
+  const others = typed.length - named.length;
+  const notYet = !typed.length
+    ? ""
+    : others
+      ? `${named.join(", ")} and ${others} other file type${others === 1 ? "" : "s"} are not supported yet.`
+      : `${inWords(named, "and")} files are not supported yet.`;
+  const how = typed.some((e) => CAMERA_RAW.has(e))
+    ? CAMERA_RAW_HINT
+    : typed.some((e) => !KNOWN_NOT_IMPORTABLE.has(e))
+      ? OTHER_HINT
+      : "";
+  return [
+    notYet,
+    typed.length === 1 ? KNOWN_NOT_IMPORTABLE.get(typed[0]) : "",
+    typed.length < exts.length ? NO_EXTENSION : "",
+    `ArtDaddy takes video as ${inWords(
+      VIDEO_EXTS.map((e) => VIDEO_FORMAT_NAMES[e]),
+      "or",
+    )} files, plus the usual picture, sound and subtitle files.`,
+    how,
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+/** "a.braw", "2 files (a.braw, b.braw)", "5 files (a, b, c and 2 more)": which files a refusal is about, kept short. */
+export function filesInWords(names: readonly string[]): string {
+  if (names.length === 1) return names[0];
+  const shown = names.slice(0, 3);
+  const more = names.length - shown.length;
+  return `${names.length} files (${shown.join(", ")}${more ? ` and ${more} more` : ""})`;
+}
+
+/** What import_media says when it cannot import a file: the words a person is given (unsupportedTypeText), then
+ *  everything that IS accepted, from the same lists the importer checks. "couldn't infer a supported media type" left
+ *  an agent to guess both. */
 export function unsupportedMediaMessage(filename: string): string {
-  const ext = extOf(filename);
-  if (!ext)
+  if (!extOf(filename))
     return (
       `'${filename}' has no file extension, so its type can't be told. Give it one (for example clip.mp4) ` +
       `or set source.mimeType. ArtDaddy imports ${acceptedMediaSummary()}.`
     );
-  const why = KNOWN_NOT_IMPORTABLE[ext];
   return (
-    `'${filename}' is a .${ext} file, which ArtDaddy can't import${why ? `. ${why}` : ""}` +
-    `${why ? " " : ". "}ArtDaddy imports ${acceptedMediaSummary()}.`
+    `'${filename}' can't be imported. ${unsupportedTypeText(filename)} ` +
+    `Everything ArtDaddy imports: ${acceptedMediaSummary()}.`
   );
+}
+
+/** A type ArtDaddy knows by its name that it cannot use (camera raw, a document, a LUT), so a door refuses it at once. */
+export function isKnownUnsupported(nameOrPath: string): boolean {
+  const ext = extOf(nameOrPath);
+  return CAMERA_RAW.has(ext) || KNOWN_NOT_IMPORTABLE.has(ext);
 }

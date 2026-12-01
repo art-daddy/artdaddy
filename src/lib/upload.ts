@@ -7,12 +7,16 @@ import { joinPath, type ProjectStoreAccess } from "../tools/store";
 import { useProjectNotice } from "../store/projectNotice";
 import type { Footage } from "../store/firstPrompt";
 import { withImportBatch, withImportJob } from "../store/importJobs";
+import { ImportRefusal } from "../media/importReasons";
 import {
   AUDIO_EXTS,
   IMAGE_EXTS,
   SUBTITLE_EXTS,
   VIDEO_EXTS,
+  filesInWords,
+  isKnownUnsupported,
   kindOf as classify,
+  unsupportedTypeText,
   type MediaKind,
 } from "../media/formats";
 
@@ -76,9 +80,14 @@ export function filesFromItems(items: DataTransferItemList | null | undefined): 
   return rich.length ? rich : toFiles(media);
 }
 
-/** Coarse media kind from a filename extension (library entries carry it). Falls back to video
- *  for an unrecognised name, which is only reached for clipboard pastes that MEDIA_RE let in. */
-function kindOf(name: string): MediaKind {
+/** The kind of a file a person brings in, from its name. A type ArtDaddy knows it cannot use (camera raw, a document, a LUT:
+ *  media/formats.ts) is refused here, before a byte is read, in the words every door uses. Any other name is filed as it
+ *  always was: by its extension, else as a video, which ffmpeg then opens by what it holds (a valid MP4 called `footage`). */
+function kindToImport(name: string, projectId: string, via: ImportDoor): MediaKind {
+  if (isKnownUnsupported(name)) {
+    recordRefusals(1, projectId, via);
+    throw new ImportRefusal("unsupported_type", unsupportedTypeText(name));
+  }
   return classify(name) ?? "video";
 }
 
@@ -88,27 +97,52 @@ function kindOf(name: string): MediaKind {
 export { notifyLibraryChanged as notifyFilesChanged } from "../tools/import";
 
 /** The ONE place a drop is told apart: the files that are media, which the caller goes on to import, and a record of each that
- *  is not. A file the app does not open used to be dropped without a word, indistinguishable from a dead window; it is now
- *  reported (one item per file, and one marker for the whole drop) as `unsupported_type`, with no name and no path. Every door
- *  a person can drop files on goes through one of these two (a test fails on one that filters by itself), so a new door cannot
- *  forget to say what it turned away. `projectId` is the project the drop was for, "" on the start screen. */
+ *  is not, reported (one item per file, and one marker for the whole drop) as `unsupported_type`, with no name and no path.
+ *  A type ArtDaddy knows it cannot use (camera raw, a document, a LUT) is also named to the person, in the words every door
+ *  uses (media/formats.ts); anything else is turned away as it always was. Every door a person can drop files on goes through
+ *  one of these two (a test fails on one that filters by itself), so a new door cannot forget what it turned away.
+ *  `projectId` is the project the drop was for, "" on the start screen. */
 export function acceptDroppedPaths(paths: readonly string[], projectId: string): string[] {
   const media = paths.filter((p) => MEDIA_RE.test(p));
-  refuseUnsupported(paths.length - media.length, projectId, "reference");
+  refuseUnsupported(paths.filter((p) => !MEDIA_RE.test(p)).map(shownName), projectId, "reference");
   return media;
 }
 export function acceptDroppedFiles(files: readonly File[], projectId: string): File[] {
   const media = files.filter((f) => MEDIA_RE.test(f.name));
-  refuseUnsupported(files.length - media.length, projectId, "copy");
+  refuseUnsupported(
+    files.filter((f) => !MEDIA_RE.test(f.name)).map((f) => shownName(f.name)),
+    projectId,
+    "copy",
+  );
   return media;
 }
 
 /** `via` is how the file WOULD have come in: linked in place for a dropped path, copied for a file the browser handed over. */
-function refuseUnsupported(count: number, projectId: string, via: ImportDoor): void {
-  if (count <= 0) return;
+function refuseUnsupported(names: readonly string[], projectId: string, via: ImportDoor): void {
+  if (!names.length) return;
+  recordRefusals(names.length, projectId, via);
+  const known = names.filter((n) => isKnownUnsupported(n));
+  if (known.length)
+    useProjectNotice
+      .getState()
+      .notify(`Couldn't import ${filesInWords(known)}: ${unsupportedTypeText(known)}`);
+}
+
+/** One item per refused file and one marker for the whole refusal, as the word `unsupported_type`: never a name or a path. */
+function recordRefusals(count: number, projectId: string, via: ImportDoor): void {
   for (let i = 0; i < count; i++)
     recordImport({ ok: false, reason: "unsupported_type", media: "unknown", via }, projectId);
   reportMediaImport(false, projectId, "unsupported_type", via);
+}
+
+/** The last part of a dropped path, as the person knows it (a folder's own name, not "" for a trailing separator). */
+function shownName(path: string): string {
+  return (
+    path
+      .replace(/[\\/]+$/, "")
+      .split(/[\\/]/)
+      .pop() || path
+  );
 }
 
 export interface Uploaded {
@@ -144,13 +178,14 @@ export async function importFile(
 ): Promise<Uploaded> {
   if (!store) throw new Error("no project store: media import requires the desktop client");
   const name = baseName(file.name);
+  const kind = kindToImport(name, projectId, "copy");
   // `await file.arrayBuffer()` materialises the WHOLE file in the webview's heap, and a
   // 1 GB import took the renderer down with it. Spool it to disk in chunks instead and
   // let the native side hash it; only the header is ever held in JS.
   const src = store.canStreamImport
     ? await stageLargeFile(store, file)
     : new Uint8Array(await file.arrayBuffer());
-  const entry = await registerLibraryClip(store, src, name, kindOf(name));
+  const entry = await registerLibraryClip(store, src, name, kind);
   return { path: joinPath(store.projectDir, entry.path), name, rel: entry.path, id: entry.id };
 }
 
@@ -288,12 +323,13 @@ export async function importFileByReference(
 ): Promise<Uploaded> {
   if (!store) throw new Error("no project store: media import requires the desktop client");
   const name = baseName(absPath);
+  const kind = kindToImport(name, projectId, "reference");
   // Referenced in place: the bytes are never copied, so reading the whole file just to
   // hash it was pure cost — and fatal at 1 GB. The native probe streams it.
   const src = store.canStreamImport
     ? await stagedFromPath(store, absPath, false)
     : await store.readBytes(absPath);
-  const entry = await registerLibraryClip(store, src, name, kindOf(name), undefined, absPath);
+  const entry = await registerLibraryClip(store, src, name, kind, undefined, absPath);
   return { path: absPath, name, rel: entry.path, id: entry.id };
 }
 
