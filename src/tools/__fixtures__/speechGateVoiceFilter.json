@@ -1,5 +1,5 @@
 {
- "what": "The accuracy gate of speechGate.json (FLEURS 20 languages + GigaSpeech English; the gate's own clips, references, scorer and 2-point rule against its stored baseline B: small f16, 5 beams, graphics chip, no filter) run for the voice filter (art-daddy/backlog#318, the design's M6) and the candidates around it. Each cell is the setting the app decodes with today (G, B on the chip; ZC, ZBC on the processor) run the candidate's way. Written by the run's own scripts from its transcripts; never edited by hand.",
+ "what": "The accuracy gate of speechGate.json (FLEURS 20 languages + GigaSpeech English; the gate's own clips, references, scorer and 2-point rule against its stored baseline B: small f16, 5 beams, graphics chip, no filter) run for the voice filter (art-daddy/backlog#318, the design's M6) and the candidates around it. Each cell is the setting the app decodes with today (G, B on the chip; ZC, ZBC and, for Arabic, Bcpu on the processor) run the candidate's way, with the filter arguments in measured_with. Written by the run's own scripts from its transcripts; never edited by hand.",
  "rule": {
   "pass_if": "diff_points <= 2.0 and ci_high <= 4.0",
   "fail_if": "diff_points > 2.0",
@@ -16,58 +16,170 @@
  },
  "candidates": {
   "today": "today: no filter (speechGate.json as shipped)",
-  "cutter": "VOICE_FILTER_MODE 'cut', the design's filter decode: --vad with -vt 0.5 -vspd 250 -vsd 500 -vp 250 -vo 0.1 (voiceFilterArgs, speechVoiceFilter.ts)",
+  "cutter": "VOICE_FILTER_MODE 'cut': the decode runs with the filter on (--vad), at the design's settings -vt 0.5 -vspd 250 -vsd 500 -vp 250 -vo 0.1 (measured_with); not re-run at -vspd 160, as the cutter does not ship",
   "cutter_vsd2000_vp400": "a sweep candidate of the filter decode: -vsd 2000 -vp 400, the rest as the design (not chosen: the lab kept the design's settings)",
   "mask_word_pad250": "MASK by word: today's decode, a word kept when its first token's start is inside a filter span (the design's spans, -vp 250 included, no extra)",
   "mask_word_pad650": "MASK by word, spans widened by an extra 400 ms",
-  "mask_segment": "VOICE_FILTER_MODE 'mask' (wordsInVoice): today's decode, an engine sentence kept when it overlaps a filter span; a file with no span is not decoded. On these sets the rule drops 4 of 5,132 sentences, all bracketed sound annotations before speech that the scorer strips, so every scored transcript is today's",
+  "mask_segment_vspd250": "VOICE_FILTER_MODE 'mask' (wordsInVoice, decodeFrom): today's decode, an engine sentence kept when it overlaps a span of the filter's own launch (--vad-spans-only), at the design's settings (measured_with); a file with no span is not decoded. No clip of these sets is without voice or starts its voice 30 s in, so every decode starts where today's does. The rule drops 4 of the 5,187 sentences of the stored decodes, all bracketed sound annotations before speech that the scorer strips, so every scored transcript is today's",
+  "mask_segment_vspd160": "the same mask with the spans at -vspd 160 (vad-app's setting, so a short answer such as \"No.\" is heard): the spans differ from 250's on 1 clip of 1,070 and the same sentences are kept, so every cell is the 250 one",
   "level": "levelling only: ffmpeg -af dynaudnorm in front (the app's ffmpeg sidecar), no filter",
   "level_cutter": "levelling and the design's filter decode"
  },
  "engine": "whisper.cpp v1.9.2. Each cell names the build it came from in 'engines' below; the builds give the same words and spans (controls), so cells from different builds are one measurement",
  "engines": {
   "b3": "the app's shipped Vulkan build whisper-vulkan-v1.9.2-sdk1.4.357.0-b3 (whisper.dll and every ggml library byte-identical to the build that made the stored gate outputs): cutter G and B rows on the chip, the -vsd 2000 -vp 400 candidate, levelling G rows",
-  "b4ci2": "the voice-filter patched build from CI (art-daddy/artdaddy run 46689647623, zip SHA-256 c9b5ef9ca598896f89fc07f9fb9b1deff74434640e5c660e69fc9efa0aeac8e4, one-thread filter): cutter processor rows, levelling B rows, and today's small f16 at 5 beams on the processor for Arabic (the one processor pairing the shipped gate never measured)",
-  "stored": "today's cells and the MASK rows: the gate's stored decodes (the gate's own run of 2 Nov 2026 and the processor run of 15 Nov 2026), masked by the filter's spans from the b3 runs (equal to b4ci2's speech blocks)"
+  "b4ci2": "the voice-filter patched build from CI (art-daddy/artdaddy run 46689647623, zip SHA-256 c9b5ef9ca598896f89fc07f9fb9b1deff74434640e5c660e69fc9efa0aeac8e4, one-thread filter): cutter processor rows, levelling B rows, today's small f16 at 5 beams on the processor for Arabic (the one processor pairing the shipped gate never measured), and the spans-only launches (--vad-spans-only) the shipped mask's spans come from",
+  "stored": "today's cells and the MASK rows: the gate's stored decodes (the gate's own run of 2 Nov 2026 and the processor run of 15 Nov 2026), masked by the filter's spans: the MASK by word rows by the spans read from the b3 runs' engine lines (the design's settings), the app's mask rows by b4ci2's spans-only speech blocks (at -vspd 250 and at 160)"
  },
  "controls": [
   "b3 without the filter = the stored gate outputs: G on de+ja 80/80 transcripts identical; ZC (processor) on de 40/40",
   "b4ci (CI run 46659844150, the first patched build) without the filter = stored G on de 40/40; with the filter = b3 with the filter on es+id 80/80",
   "b4ci2 (CI run 46689647623) without the filter = stored G on de 40/40 and stored ZC (processor) on de 40/40; with the filter = b3 with the filter on es+id+nl 120/120; its speech blocks = the spans read from b3's engine lines, 120/120 clips; levelled B on ko = b3's 40/40",
+  "b4ci2's spans-only launches at the design's settings (-vspd 250) = the spans read from b3's engine lines on all 1,070 clips of the 21 sets; at -vspd 160 the spans differ on 1 clip (vi 10169179696365895477: a 730 ms span added), every clip has voice at both, and the mask keeps the same sentences, all 5,187",
   "16-bit conversion alone (no levelling) = G on 212 of 230 transcripts (en, de, zh), so the levelling rows measure dynaudnorm"
  ],
  "filter": {
-  "name": "app",
-  "from": "src/tools/speechVoiceFilter.ts at 44048845981ff99c7992564684e6c8d636377619 (blob accb168ea96221a1292e8d0590c9eea4489a4c32)",
   "model": {
    "file": "ggml-silero-v6.2.0.bin",
    "bytes": 885098,
    "sha256": "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987"
+  }
+ },
+ "measured_with": {
+  "today": {
+   "mode": null,
+   "args": null
   },
-  "settings": {
-   "threshold": 0.5,
-   "minSpeechMs": 250,
-   "minSilenceMs": 500,
-   "padMs": 250,
-   "maxSpeechS": null,
-   "overlapS": 0.1
+  "cutter": {
+   "mode": "cut",
+   "args": [
+    "--vad",
+    "-vm",
+    "ggml-silero-v6.2.0.bin",
+    "-vt",
+    "0.5",
+    "-vspd",
+    "250",
+    "-vsd",
+    "500",
+    "-vp",
+    "250",
+    "-vo",
+    "0.1"
+   ]
   },
-  "overrides": null,
-  "args": [
-   "--vad",
-   "-vm",
-   "ggml-silero-v6.2.0.bin",
-   "-vt",
-   "0.5",
-   "-vspd",
-   "250",
-   "-vsd",
-   "500",
-   "-vp",
-   "250",
-   "-vo",
-   "0.1"
-  ]
+  "cutter_vsd2000_vp400": {
+   "mode": "cut",
+   "args": [
+    "--vad",
+    "-vm",
+    "ggml-silero-v6.2.0.bin",
+    "-vt",
+    "0.5",
+    "-vspd",
+    "250",
+    "-vsd",
+    "2000",
+    "-vp",
+    "400",
+    "-vo",
+    "0.1"
+   ]
+  },
+  "mask_word_pad250": {
+   "mode": null,
+   "args": [
+    "--vad",
+    "-vm",
+    "ggml-silero-v6.2.0.bin",
+    "-vt",
+    "0.5",
+    "-vspd",
+    "250",
+    "-vsd",
+    "500",
+    "-vp",
+    "250",
+    "-vo",
+    "0.1"
+   ]
+  },
+  "mask_word_pad650": {
+   "mode": null,
+   "args": [
+    "--vad",
+    "-vm",
+    "ggml-silero-v6.2.0.bin",
+    "-vt",
+    "0.5",
+    "-vspd",
+    "250",
+    "-vsd",
+    "500",
+    "-vp",
+    "250",
+    "-vo",
+    "0.1"
+   ]
+  },
+  "mask_segment_vspd250": {
+   "mode": "mask",
+   "args": [
+    "--vad",
+    "-vm",
+    "ggml-silero-v6.2.0.bin",
+    "-vt",
+    "0.5",
+    "-vspd",
+    "250",
+    "-vsd",
+    "500",
+    "-vp",
+    "250",
+    "-vo",
+    "0.1"
+   ]
+  },
+  "mask_segment_vspd160": {
+   "mode": "mask",
+   "args": [
+    "--vad",
+    "-vm",
+    "ggml-silero-v6.2.0.bin",
+    "-vt",
+    "0.5",
+    "-vspd",
+    "160",
+    "-vsd",
+    "500",
+    "-vp",
+    "250",
+    "-vo",
+    "0.1"
+   ]
+  },
+  "level": {
+   "mode": null,
+   "args": null
+  },
+  "level_cutter": {
+   "mode": null,
+   "args": [
+    "--vad",
+    "-vm",
+    "ggml-silero-v6.2.0.bin",
+    "-vt",
+    "0.5",
+    "-vspd",
+    "250",
+    "-vsd",
+    "500",
+    "-vp",
+    "250",
+    "-vo",
+    "0.1"
+   ]
+  }
  },
  "sets": [
   {
@@ -186,7 +298,32 @@
      },
      "ZBC": null
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 6.56,
+      "diff_points": 0.54,
+      "ci_low": 0.09,
+      "ci_high": 1.02,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 6.02,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 6.44,
+      "diff_points": 0.42,
+      "ci_low": -0.1,
+      "ci_high": 0.94,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 6.56,
       "diff_points": 0.54,
@@ -347,7 +484,32 @@
      },
      "ZBC": null
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 5.32,
+      "diff_points": 0.7,
+      "ci_low": 0.0,
+      "ci_high": 1.58,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 4.62,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 5.32,
+      "diff_points": 0.7,
+      "ci_low": -0.1,
+      "ci_high": 1.56,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 5.32,
       "diff_points": 0.7,
@@ -508,7 +670,32 @@
      },
      "ZBC": null
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 11.7,
+      "diff_points": 0.12,
+      "ci_low": -1.27,
+      "ci_high": 1.55,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 11.58,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 11.94,
+      "diff_points": 0.36,
+      "ci_low": -0.94,
+      "ci_high": 1.85,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 11.7,
       "diff_points": 0.12,
@@ -669,7 +856,32 @@
       "verdict": "fail"
      }
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 8.16,
+      "diff_points": 2.4,
+      "ci_low": 0.4,
+      "ci_high": 5.85,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 5.76,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 6.54,
+      "diff_points": 0.78,
+      "ci_low": 0.0,
+      "ci_high": 1.62,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 8.16,
       "diff_points": 2.4,
@@ -836,7 +1048,32 @@
      },
      "ZBC": null
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 6.96,
+      "diff_points": 0.29,
+      "ci_low": -0.82,
+      "ci_high": 1.38,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 6.67,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 7.25,
+      "diff_points": 0.58,
+      "ci_low": -0.49,
+      "ci_high": 1.58,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 6.96,
       "diff_points": 0.29,
@@ -1003,7 +1240,32 @@
       "verdict": "pass"
      }
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 59.13,
+      "diff_points": 4.28,
+      "ci_low": 0.19,
+      "ci_high": 9.6,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 54.85,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 53.99,
+      "diff_points": -0.86,
+      "ci_low": -2.71,
+      "ci_high": 1.19,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 59.13,
       "diff_points": 4.28,
@@ -1170,7 +1432,32 @@
      },
      "ZBC": null
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 34.47,
+      "diff_points": 0.49,
+      "ci_low": -0.9,
+      "ci_high": 2.0,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 33.98,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 34.37,
+      "diff_points": 0.39,
+      "ci_low": -1.01,
+      "ci_high": 1.72,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 34.47,
       "diff_points": 0.49,
@@ -1325,7 +1612,32 @@
      },
      "ZBC": null
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 8.35,
+      "diff_points": -1.18,
+      "ci_low": -2.44,
+      "ci_high": 0.09,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 9.53,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 8.35,
+      "diff_points": -1.18,
+      "ci_low": -2.57,
+      "ci_high": 0.09,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 8.35,
       "diff_points": -1.18,
@@ -1480,7 +1792,32 @@
       "verdict": "fail"
      }
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 16.74,
+      "diff_points": 1.73,
+      "ci_low": 0.0,
+      "ci_high": 3.74,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 15.01,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 14.29,
+      "diff_points": -0.72,
+      "ci_low": -2.18,
+      "ci_high": 0.84,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 16.74,
       "diff_points": 1.73,
@@ -1671,7 +2008,38 @@
       "verdict": "fail"
      }
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 19.43,
+      "diff_points": 1.75,
+      "ci_low": 0.11,
+      "ci_high": 3.39,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 17.69,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 20.52,
+      "diff_points": 2.84,
+      "ci_low": 0.6,
+      "ci_high": 5.22,
+      "verdict": "fail"
+     },
+     "ZBC": {
+      "error_pct": 18.78,
+      "diff_points": 1.09,
+      "ci_low": -0.68,
+      "ci_high": 3.04,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 19.43,
       "diff_points": 1.75,
@@ -1850,7 +2218,32 @@
       "verdict": "fail"
      }
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 20.12,
+      "diff_points": 1.75,
+      "ci_low": -0.64,
+      "ci_high": 4.57,
+      "verdict": "weak"
+     },
+     "B": {
+      "error_pct": 18.37,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 19.24,
+      "diff_points": 0.87,
+      "ci_low": -0.89,
+      "ci_high": 2.81,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 20.12,
       "diff_points": 1.75,
@@ -2035,7 +2428,38 @@
       "verdict": "fail"
      }
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 23.09,
+      "diff_points": 2.46,
+      "ci_low": 1.31,
+      "ci_high": 3.65,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 20.63,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 22.68,
+      "diff_points": 2.05,
+      "ci_low": 0.0,
+      "ci_high": 4.18,
+      "verdict": "fail"
+     },
+     "Bcpu": {
+      "error_pct": 22.27,
+      "diff_points": 1.64,
+      "ci_low": 0.3,
+      "ci_high": 2.98,
+      "verdict": "pass"
+     }
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 23.09,
       "diff_points": 2.46,
@@ -2220,7 +2644,32 @@
       "verdict": "fail"
      }
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 56.97,
+      "diff_points": 2.39,
+      "ci_low": 0.49,
+      "ci_high": 4.38,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 54.58,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 55.88,
+      "diff_points": 1.29,
+      "ci_low": -1.0,
+      "ci_high": 3.91,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 56.97,
       "diff_points": 2.39,
@@ -2387,7 +2836,32 @@
      },
      "ZBC": null
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 13.98,
+      "diff_points": -0.05,
+      "ci_low": -1.53,
+      "ci_high": 1.33,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 14.03,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 14.03,
+      "diff_points": 0.0,
+      "ci_low": -1.39,
+      "ci_high": 1.43,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 13.98,
       "diff_points": -0.05,
@@ -2542,7 +3016,32 @@
      },
      "ZBC": null
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 9.41,
+      "diff_points": 0.94,
+      "ci_low": -0.1,
+      "ci_high": 1.94,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 8.47,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 9.52,
+      "diff_points": 1.05,
+      "ci_low": 0.1,
+      "ci_high": 2.13,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 9.41,
       "diff_points": 0.94,
@@ -2703,7 +3202,32 @@
      },
      "ZBC": null
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 15.34,
+      "diff_points": -0.09,
+      "ci_low": -1.45,
+      "ci_high": 1.07,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 15.43,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 15.25,
+      "diff_points": -0.18,
+      "ci_low": -1.63,
+      "ci_high": 1.19,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 15.34,
       "diff_points": -0.09,
@@ -2870,7 +3394,32 @@
       "verdict": "fail"
      }
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 21.85,
+      "diff_points": 1.8,
+      "ci_low": -1.38,
+      "ci_high": 5.87,
+      "verdict": "weak"
+     },
+     "B": {
+      "error_pct": 20.04,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 18.96,
+      "diff_points": -1.08,
+      "ci_low": -3.78,
+      "ci_high": 1.86,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 21.85,
       "diff_points": 1.8,
@@ -3049,7 +3598,32 @@
       "verdict": "fail"
      }
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 21.57,
+      "diff_points": 1.96,
+      "ci_low": 0.44,
+      "ci_high": 3.62,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 19.61,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 20.72,
+      "diff_points": 1.11,
+      "ci_low": -0.52,
+      "ci_high": 2.96,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 21.57,
       "diff_points": 1.96,
@@ -3216,7 +3790,32 @@
      },
      "ZBC": null
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 18.53,
+      "diff_points": 1.11,
+      "ci_low": -0.95,
+      "ci_high": 3.69,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 17.43,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 18.4,
+      "diff_points": 0.97,
+      "ci_low": -1.06,
+      "ci_high": 3.29,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 18.53,
       "diff_points": 1.11,
@@ -3377,7 +3976,32 @@
       "verdict": "fail"
      }
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 25.67,
+      "diff_points": 2.95,
+      "ci_low": 0.94,
+      "ci_high": 5.08,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 22.72,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 24.65,
+      "diff_points": 1.93,
+      "ci_low": 0.24,
+      "ci_high": 3.76,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 25.67,
       "diff_points": 2.95,
@@ -3544,7 +4168,32 @@
      },
      "ZBC": null
     },
-    "mask_segment": {
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 9.36,
+      "diff_points": -0.05,
+      "ci_low": -0.5,
+      "ci_high": 0.38,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 9.42,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 9.47,
+      "diff_points": 0.05,
+      "ci_low": -0.47,
+      "ci_high": 0.59,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
      "G": {
       "error_pct": 9.36,
       "diff_points": -0.05,
@@ -3610,8 +4259,10 @@
    "mask_word_pad250/processor": "FAIL",
    "mask_word_pad650/chip": "FAIL",
    "mask_word_pad650/processor": "FAIL",
-   "mask_segment/chip": "pass",
-   "mask_segment/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
    "level/chip": "pass",
    "level/processor": "not gated",
    "level_cutter/chip": "pass",
@@ -3630,8 +4281,10 @@
    "mask_word_pad250/processor": "FAIL",
    "mask_word_pad650/chip": "FAIL",
    "mask_word_pad650/processor": "FAIL",
-   "mask_segment/chip": "pass",
-   "mask_segment/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
    "level/chip": "pass",
    "level/processor": "not gated",
    "level_cutter/chip": "pass",
@@ -3650,8 +4303,10 @@
    "mask_word_pad250/processor": "FAIL",
    "mask_word_pad650/chip": "FAIL",
    "mask_word_pad650/processor": "FAIL",
-   "mask_segment/chip": "pass",
-   "mask_segment/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
    "level/chip": "pass",
    "level/processor": "not gated",
    "level_cutter/chip": "pass",
@@ -3670,8 +4325,10 @@
    "mask_word_pad250/processor": "FAIL",
    "mask_word_pad650/chip": "FAIL",
    "mask_word_pad650/processor": "FAIL",
-   "mask_segment/chip": "pass",
-   "mask_segment/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
    "level/chip": "pass",
    "level/processor": "not gated",
    "level_cutter/chip": "pass",
@@ -3690,8 +4347,10 @@
    "mask_word_pad250/processor": "FAIL",
    "mask_word_pad650/chip": "FAIL",
    "mask_word_pad650/processor": "FAIL",
-   "mask_segment/chip": "pass",
-   "mask_segment/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
    "level/chip": "pass",
    "level/processor": "not gated",
    "level_cutter/chip": "pass",
@@ -3710,8 +4369,10 @@
    "mask_word_pad250/processor": "pass",
    "mask_word_pad650/chip": "pass",
    "mask_word_pad650/processor": "pass",
-   "mask_segment/chip": "pass",
-   "mask_segment/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
    "level/chip": "pass",
    "level/processor": "not gated",
    "level_cutter/chip": "pass",
@@ -3730,8 +4391,10 @@
    "mask_word_pad250/processor": "FAIL",
    "mask_word_pad650/chip": "FAIL",
    "mask_word_pad650/processor": "FAIL",
-   "mask_segment/chip": "pass",
-   "mask_segment/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
    "level/chip": "pass",
    "level/processor": "not gated",
    "level_cutter/chip": "pass",
@@ -3750,8 +4413,10 @@
    "mask_word_pad250/processor": "FAIL",
    "mask_word_pad650/chip": "FAIL",
    "mask_word_pad650/processor": "FAIL",
-   "mask_segment/chip": "pass",
-   "mask_segment/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
    "level/chip": "pass",
    "level/processor": "not gated",
    "level_cutter/chip": "pass",
@@ -3770,8 +4435,10 @@
    "mask_word_pad250/processor": "FAIL",
    "mask_word_pad650/chip": "FAIL",
    "mask_word_pad650/processor": "FAIL",
-   "mask_segment/chip": "pass",
-   "mask_segment/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
    "level/chip": "pass",
    "level/processor": "not gated",
    "level_cutter/chip": "pass",
@@ -3790,8 +4457,10 @@
    "mask_word_pad250/processor": "FAIL",
    "mask_word_pad650/chip": "FAIL",
    "mask_word_pad650/processor": "FAIL",
-   "mask_segment/chip": "pass",
-   "mask_segment/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
    "level/chip": "FAIL",
    "level/processor": "not gated",
    "level_cutter/chip": "FAIL",
@@ -3810,8 +4479,10 @@
    "mask_word_pad250/processor": "FAIL",
    "mask_word_pad650/chip": "FAIL",
    "mask_word_pad650/processor": "FAIL",
-   "mask_segment/chip": "pass",
-   "mask_segment/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
    "level/chip": "pass",
    "level/processor": "not gated",
    "level_cutter/chip": "pass",
@@ -3830,8 +4501,10 @@
    "mask_word_pad250/processor": "not gated",
    "mask_word_pad650/chip": "FAIL",
    "mask_word_pad650/processor": "not gated",
-   "mask_segment/chip": "pass",
-   "mask_segment/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
    "level/chip": "pass",
    "level/processor": "not gated",
    "level_cutter/chip": "FAIL",
@@ -3850,8 +4523,10 @@
    "mask_word_pad250/processor": "FAIL",
    "mask_word_pad650/chip": "FAIL",
    "mask_word_pad650/processor": "FAIL",
-   "mask_segment/chip": "pass",
-   "mask_segment/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
    "level/chip": "pass",
    "level/processor": "not gated",
    "level_cutter/chip": "pass",
@@ -3870,8 +4545,10 @@
    "mask_word_pad250/processor": "FAIL",
    "mask_word_pad650/chip": "FAIL",
    "mask_word_pad650/processor": "FAIL",
-   "mask_segment/chip": "pass",
-   "mask_segment/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
    "level/chip": "pass",
    "level/processor": "not gated",
    "level_cutter/chip": "pass",
@@ -3890,8 +4567,10 @@
    "mask_word_pad250/processor": "FAIL",
    "mask_word_pad650/chip": "FAIL",
    "mask_word_pad650/processor": "FAIL",
-   "mask_segment/chip": "pass",
-   "mask_segment/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
    "level/chip": "pass",
    "level/processor": "not gated",
    "level_cutter/chip": "pass",
@@ -3910,8 +4589,10 @@
    "mask_word_pad250/processor": "FAIL",
    "mask_word_pad650/chip": "FAIL",
    "mask_word_pad650/processor": "FAIL",
-   "mask_segment/chip": "pass",
-   "mask_segment/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
    "level/chip": "pass",
    "level/processor": "not gated",
    "level_cutter/chip": "pass",
@@ -3930,8 +4611,10 @@
    "mask_word_pad250/processor": "FAIL",
    "mask_word_pad650/chip": "FAIL",
    "mask_word_pad650/processor": "FAIL",
-   "mask_segment/chip": "pass",
-   "mask_segment/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
    "level/chip": "pass",
    "level/processor": "not gated",
    "level_cutter/chip": "FAIL",
@@ -3950,8 +4633,10 @@
    "mask_word_pad250/processor": "FAIL",
    "mask_word_pad650/chip": "FAIL",
    "mask_word_pad650/processor": "FAIL",
-   "mask_segment/chip": "pass",
-   "mask_segment/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
    "level/chip": "FAIL",
    "level/processor": "not gated",
    "level_cutter/chip": "FAIL",
@@ -3970,8 +4655,10 @@
    "mask_word_pad250/processor": "FAIL",
    "mask_word_pad650/chip": "FAIL",
    "mask_word_pad650/processor": "FAIL",
-   "mask_segment/chip": "pass",
-   "mask_segment/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
    "level/chip": "pass",
    "level/processor": "not gated",
    "level_cutter/chip": "pass",
@@ -3990,8 +4677,10 @@
    "mask_word_pad250/processor": "FAIL",
    "mask_word_pad650/chip": "FAIL",
    "mask_word_pad650/processor": "FAIL",
-   "mask_segment/chip": "pass",
-   "mask_segment/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
    "level/chip": "pass",
    "level/processor": "not gated",
    "level_cutter/chip": "pass",
@@ -4003,6 +4692,8 @@
   "chip_hours": 5.32,
   "processor_hours": 2.45,
   "audio_hours_decoded": 22.41,
+  "spans_only_set_runs": 42,
+  "spans_only_minutes": 2.4,
   "note": "measured on a shared, often saturated PC; no speed is read from these runs"
  }
 }

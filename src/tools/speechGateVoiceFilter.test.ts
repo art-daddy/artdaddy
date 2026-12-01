@@ -1,9 +1,10 @@
 // The accuracy gate with the voice filter on (art-daddy/backlog#318, the design's M6). __fixtures__/speechGateVoiceFilter.json
 // is the run's own record (written by its script from its transcripts, never by hand): the gate's 21 sets, scored by the
-// gate's tools against speechGate.json's stored baseline and rule, for each way the app can use the filter. These tests
-// hold the app to it:
-//   * the filter the gate measured is the one the app runs, model file and every argument: a changed setting changes the
-//     voice it hears, so it cannot ship on these measurements;
+// gate's tools against speechGate.json's stored baseline and rule, for each way the app can use the filter, each with the
+// filter arguments it was measured with (measured_with). These tests hold the app to it:
+//   * the filter the gate measured is the one the app runs: the same model file, and the shipped mode measured with
+//     every argument the app passes; a changed setting changes the voice it hears, so it cannot ship on measurements
+//     made with another (the cutter was measured at the design's -vspd 250 only, the mask at 250 and at 160);
 //   * the mode the app ships keeps every measured language inside the gate's rule, on the chip and on the processor, at
 //     the setting the app decodes it with;
 //   * every recorded verdict is what the rule in code gives.
@@ -28,14 +29,23 @@ interface Cell extends GateResult {
 }
 type SettingCells = Partial<Record<"G" | "B" | "ZC" | "ZBC" | "Bcpu", Cell | null>>;
 interface Witness {
-  filter: { model: { file: string; bytes: number; sha256: string }; args: string[] };
+  filter: { model: { file: string; bytes: number; sha256: string } };
+  /** Each candidate's mode of the app (null: none of the app's) and the filter arguments its cells were measured with. */
+  measured_with: Record<string, { mode: VoiceFilterMode | null; args: string[] | null }>;
   sets: Array<{ set: string; language: string; cells: Record<string, SettingCells> }>;
 }
 const WITNESS = witnessData as unknown as Witness;
 const GATE = gateData as unknown as { rows: Array<{ set: string; language: string }> };
 
-/** The run's name for each way the app can use the filter (VOICE_FILTER_MODE). */
-const MEASURED_AS: Record<VoiceFilterMode, string> = { cut: "cutter", mask: "mask_segment" };
+/** The candidates of the record that are the shipped mode run with the filter arguments the app passes. */
+const shippedAsMeasured = (): string[] => {
+  const args = voiceFilterArgs(VOICE_FILTER_MODEL.file);
+  return Object.entries(WITNESS.measured_with)
+    .filter(
+      ([, m]) => m.mode === VOICE_FILTER_MODE && JSON.stringify(m.args) === JSON.stringify(args),
+    )
+    .map(([name]) => name);
+};
 
 /** The setting a language decodes with on the graphics chip: the full-size file at the beam the gate gives it. */
 const onChip = (language: string): "G" | "B" =>
@@ -52,15 +62,18 @@ const onProcessor = (language: string): string => {
 };
 
 describe("the voice filter the accuracy gate measured", () => {
-  it("is the one the app runs: the same model file and the same arguments", () => {
+  it("is the one the app runs: the same model file, and the shipped mode measured with the same arguments", () => {
     expect(WITNESS.filter.model).toEqual({ ...VOICE_FILTER_MODEL });
-    expect(WITNESS.filter.args).toEqual(voiceFilterArgs(VOICE_FILTER_MODEL.file));
+    expect(
+      shippedAsMeasured(),
+      `mode ${VOICE_FILTER_MODE} with ${voiceFilterArgs(VOICE_FILTER_MODEL.file).join(" ")}`,
+    ).toHaveLength(1);
   });
 });
 
 describe("the shipped mode keeps every measured language inside the gate's rule", () => {
   it("on the chip and on the processor, at the setting the app decodes each language with", () => {
-    const measured = MEASURED_AS[VOICE_FILTER_MODE];
+    const [measured] = shippedAsMeasured();
     expect(measured).toBeDefined();
     expect(GATE.rows.length).toBeGreaterThan(15);
     const notKept: string[] = [];
