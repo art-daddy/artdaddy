@@ -16,6 +16,7 @@ import { encodeImageForGemini, encodeVideoForGemini } from "./geminiEncode";
 import type { ClientToolRegistry } from "./registry";
 import { unresolvedRefError, unresolvedRefMessage } from "./refState";
 import { normLanguage, peekTranscript, runWhisper, transcriptRunning } from "./transcribe";
+import { lookNoSpeech, SPEECH_NONE } from "./noSpeechReply";
 import { languageProblem } from "./whisperLanguages";
 import type { TranscriptFailureReason } from "./speechFailure";
 import { failedTranscript, waitBoundMs, waitForRun } from "./transcriptWait";
@@ -391,12 +392,20 @@ async function lookTranscript(
       .filter(keepRow);
     const segTrunc = segRows.length > TRANSCRIPT_SEG_CAP;
     const nextStart = segTrunc ? segRows[TRANSCRIPT_SEG_CAP][1] : null;
+    // Where the voice filter heard no voice over the span looked at, in the unit of the sentence rows; a span with no
+    // voice at all and no sentence has no language to report.
+    const voice = lookNoSpeech(
+      t.voice,
+      { start: from, end: to, clip: clip ? { placed: clip, fps } : null },
+      segRows.length,
+    );
     const out: Result = {
       format: fmt,
-      language: t.language,
+      language: voice.speech === SPEECH_NONE ? null : t.language,
       segments: segRows.slice(0, TRANSCRIPT_SEG_CAP),
       truncated: segTrunc,
       ...(clip ? { next_start_frame: nextStart } : { next_start_s: nextStart }),
+      ...voice,
     };
     if (opts.wordTimestamps) {
       const wordRows = t.words
