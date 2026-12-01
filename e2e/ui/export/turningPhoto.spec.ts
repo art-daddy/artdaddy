@@ -1,11 +1,12 @@
 // A photo that turns while it zooms and fades in (art-daddy/backlog#276; its export fix is art-daddy/artdaddy#68): the
 // preview draws the turn, the zoom and the fade as the exported file shows them.
 //
-// The whole frame is a known mismatch (the parity case "turning-zoom" in src/preview/__parityCases.ts): the preview cuts
-// the turned corners off at the picture's unturned box, the export keeps them. So this holds what both painters draw, the
-// blocks inside that box, against the SAME frozen reference the export half holds (src/preview/parity.smoke.e2e.ts): a
-// frame of the real export, never drawn by hand. The picture is drawn by preview-probe-parity.html with the preview's own
-// client and runtime (real decode, the real WebGL2 compositor).
+// The whole frame is a known bug, art-daddy/backlog#300: The preview cuts a turned picture off at its unturned box, while
+// the export keeps the whole turned picture (held as an expected failure by the parity case "turning-zoom" in
+// src/preview/__parityCases.ts, through e2e/ui/parity.spec.ts). So this holds what both painters draw, the blocks
+// inside that box, against the SAME frozen reference the export half holds (src/preview/parity.smoke.e2e.ts): a frame of
+// the real export, never drawn by hand. The picture is drawn by preview-probe-parity.html with the preview's own client
+// and runtime (real decode, the real WebGL2 compositor).
 import { readFileSync } from "node:fs";
 import path from "node:path";
 

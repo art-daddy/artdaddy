@@ -12,7 +12,7 @@
 // - the delivered file: its size and length, every frame decodes, and at frames of the late photos the picture covers
 //   s*s of the canvas and spans w*cos(a) + h*sin(a) across, as the keyframes say (the twin's spans have no turn in them),
 //   and inside the photo's unturned box it is what the app's own stage shows at the same frame (outside it the stage cuts
-//   the turned corners off: a known bug, held as one);
+//   the turned corners off: a known bug, art-daddy/backlog#300, held as one);
 // - Cancel, while it still says Preparing and midway: ffmpeg stops, its memory comes back, the dialog names no file, no
 //   partial is left, and the file already at that name is untouched.
 //
@@ -68,9 +68,10 @@ const MiB = 1024 * 1024;
 
 const fixturesDir = () => path.join(root, "reports", "qa", "export", "fixtures");
 
-/** Found by this scenario's QA on 1 Dec 2026 (the same mismatch is the parity case "turning-zoom"). */
+/** Found by this scenario's QA on 1 Dec 2026, the QA of art-daddy/artdaddy#68 (the same mismatch is the parity case
+ *  "turning-zoom"). */
 const TURNED_CORNERS =
-  "The preview cuts a turned picture off at its unturned box, while the export shows the whole turned picture (QA of art-daddy/artdaddy#68, 1 Dec)";
+  "art-daddy/backlog#300: The preview cuts a turned picture off at its unturned box, while the export keeps the whole turned picture";
 
 /** A 12-megapixel phone-sized photo (3024x4032): one bright colour under a darker grid. Made once and reused. */
 function photoFile(i) {
@@ -550,7 +551,8 @@ function judgeTurned(t, file, stage) {
   t.check("turned: every frame decodes without an error", decoded.ok, decoded.errors);
   checkPictures(t, "turned", file, true);
   // The stage against the file at the same frame. Inside the photo's unturned box both painters draw the same picture;
-  // outside it the preview cuts the turned corners off, which the export keeps (a known bug, not this fix's).
+  // outside it the preview cuts the turned corners off, which the export keeps (a known bug, art-daddy/backlog#300, not
+  // this fix's).
   const scaleAt = (f) => SCALE[0] + ((SCALE[1] - SCALE[0]) * ((f - LEAD) % PHOTO)) / (PHOTO - 1);
   for (const f of STAGE_FRAMES) {
     const d = blockDifference(blocksOfPng(stage[f]), exportBlocks(t, file, f, `turned@${f}`), scaleAt(f));

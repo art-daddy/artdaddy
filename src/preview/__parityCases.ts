@@ -149,9 +149,6 @@ const lookCase = (
  *  the two frames, and held here as expected failures like the table's rows. */
 const FOUND = "found 26 Nov, not in the hub table";
 
-/** Found on 1 Dec 2026 by the QA of art-daddy/artdaddy#68 (a turning, zooming photo), reported the same way. */
-const FOUND_1_DEC = "found 1 Dec, the hub table says otherwise";
-
 /** The caption add_captions writes for one spoken line: a run per word, timed in seconds from the
  *  card's start, centred 90% down the frame, in the default look. */
 function caption(id: string, words: string[], at: [number, number], extra: Extra = {}): Clip {
@@ -517,11 +514,15 @@ export const KNOWN_MISMATCH_CASES: readonly ParityCase[] = [
   // clip, late in the fade and after it. Its references were written from the export of the code before that fix
   // (client staging b1281cb8, the turn's scale2ref route), so the export half also holds that the fix left the picture as
   // it was. Inside the picture's unturned box the two painters agree (e2e/ui/export/turningPhoto.spec.ts holds that).
+  // Outside it they differ (found 1 Dec 2026 by the QA of art-daddy/artdaddy#68): the preview's scissor, made for ffmpeg's
+  // rotate ow=iw:oh=ih, cuts the turned corners off, while the export's rotate is the diagonal's size and keeps them; the
+  // hub's row 15 says both painters cut it.
   {
     name: "turning-zoom",
     what: "a photo that turns and zooms while it fades in, over a clip (Rotate and Scale keyframes, Fit cover)",
     frames: [16, 24],
-    known: `${FOUND_1_DEC}: the preview cuts a turned picture off at its unturned box (a scissor, for ffmpeg's rotate ow=iw:oh=ih), while the export keeps the turned corners (its rotate is the diagonal's size); the hub's row 15 says both painters cut it`,
+    known:
+      "art-daddy/backlog#300: The preview cuts a turned picture off at its unturned box, while the export keeps the whole turned picture",
     // macos-15 (arm64) exported frame 16 1.91 levels apart from the x64 reference, max 28 at a turned edge (1 Dec).
     exportArch: "x64",
     timeline: (ref) =>
