@@ -125,8 +125,14 @@ const beamOf = (args: string[]): number =>
 
 /** One line per engine launch: what it was asked, what it said, and how long it took. */
 function describeLaunch(what: string, l: Launch): string {
-  const call = whisperLanguageCalls(l.stderr)[0];
   const facts = whisperRunFacts(l.stderr);
+  // The filter alone (masking) decodes nothing: it has no beam, no language and no fallbacks to show.
+  if (l.args.includes("--vad-spans-only"))
+    return (
+      `[speech music] ${what}: filter only, audio ${facts.audioSeconds?.toFixed(1)} s, ` +
+      `engine total ${facts.wallSeconds} s, wall ${l.wallS.toFixed(2)} s`
+    );
+  const call = whisperLanguageCalls(l.stderr)[0];
   return (
     `[speech music] ${what}: beam ${beamOf(l.args)}, -l ${l.args[l.args.indexOf("-l") + 1]}, ` +
     `heard ${call ? `${call.language} p=${call.p}` : "(named)"}, fallbacks ${/fallbacks =\s+(\d+ p \/\s+\d+ h)/.exec(l.stderr)?.[1] ?? "?"}, ` +
