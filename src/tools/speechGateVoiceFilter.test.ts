@@ -4,7 +4,7 @@
 // filter arguments it was measured with (measured_with). These tests hold the app to it:
 //   * the filter the gate measured is the one the app runs: the same model file, and the shipped mode measured with
 //     every argument the app passes; a changed setting changes the voice it hears, so it cannot ship on measurements
-//     made with another (the cutter was measured at the design's -vspd 250 only, the mask at 250 and at 160);
+//     made with another (the cutter was measured at the design's -vspd 250 only, the mask at 250, 160 and 100);
 //   * the mode the app ships keeps every measured language inside the gate's rule, on the chip and on the processor, at
 //     the setting the app decodes it with;
 //   * every recorded verdict is what the rule in code gives.
