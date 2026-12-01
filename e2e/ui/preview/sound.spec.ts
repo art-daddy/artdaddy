@@ -165,9 +165,14 @@ async function toStart(qa: AgentRig): Promise<void> {
   await expect.poll(() => playhead(qa.page)).toBe(0);
 }
 
-/** Pause if the stage is playing. */
+/** Pause if the stage is playing. A short clip can reach its end and stop by itself between the look and the click (a 3 s
+ *  clip watched for 3 s): then there is nothing left to pause, and it has stopped all the same. */
 async function stopPlaying(qa: AgentRig): Promise<void> {
-  if (await pauseButton(qa.page).isVisible()) await pauseButton(qa.page).click();
+  const pause = pauseButton(qa.page);
+  if (await pause.isVisible())
+    await pause.click({ timeout: 5_000 }).catch(async (e: unknown) => {
+      if (await pause.isVisible()) throw e;
+    });
   await expect(playButton(qa.page)).toBeVisible({ timeout: 10_000 });
 }
 
@@ -193,6 +198,17 @@ function mainStep(rec: Recording, tone: { base: number; step: number }): number 
 /** The engine the desktop app is built on, on this system: WebView2 (Chromium) on Windows, WKWebView and WebKitGTK
  *  (WebKit) on macOS and Linux. */
 const appEngine = (): string => (process.platform === "win32" ? "chromium" : "webkit");
+
+/** Every file under `dir` bigger than `bytes`. */
+async function bigFiles(dir: string, bytes: number): Promise<string[]> {
+  const found: string[] = [];
+  for (const e of await fsp.readdir(dir, { withFileTypes: true }).catch(() => [])) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) found.push(...(await bigFiles(p, bytes)));
+    else if (e.isFile() && (await fsp.stat(p)).size > bytes) found.push(p);
+  }
+  return found;
+}
 
 /** The long tests make a 345 MB sound file and play in real time for minutes: each system runs them once, on the engine
  *  its desktop app is built on. */
@@ -569,8 +585,20 @@ test.describe("the preview's sound", () => {
         description: `the page plays at ${rec.rate} Hz and the file is ${wav.rate} Hz: judged by level and clicks`,
       });
       const d = dropouts(rec, start, end);
+      // Each click with how far it is from the nearest piece's start, and what was played around it.
+      const clicks = d.jumps.map((j) => {
+        const i = Math.round((j.t - rec.t0) * rec.rate);
+        return {
+          ...j,
+          fromPieceStart: r3(Math.min(...rec.pieces.map((pc) => Math.abs(pc.when - j.t)))),
+          around: Array.from(rec.samples.subarray(i - 4, i + 4), (v) => Math.round(v * 1e4) / 1e4),
+        };
+      });
       expect(d.gaps, "the sound dropped out").toEqual([]);
-      expect(d.jumps, "the sound clicked").toEqual([]);
+      expect(
+        clicks,
+        `the sound clicked (its pieces started at ${rec.pieces.map((pc) => r3(pc.when))})`,
+      ).toEqual([]);
       return;
     }
     // Lined up on a step between two tones (the moment second 5 begins), where only one lag fits.
@@ -889,6 +917,13 @@ test.describe("the preview's sound, long and slow", () => {
       !longHere(browserName),
       `a long test: on this system it runs once, in the ${appEngine()} project (the engine the desktop app is built on here)`,
     );
+  });
+
+  // A 30-minute clip's sound file is 345 MB. Once the test has judged it, it is not kept with the test's other files,
+  // which CI uploads.
+  test.afterEach(async ({}, info) => {
+    for (const f of await bigFiles(info.outputPath("qa-home"), 50 * 1024 * 1024))
+      await fsp.rm(f, { force: true }).catch(() => undefined);
   });
 
   test("a 30-minute clip: its waveform comes in time, Play sounds the minute under the playhead after a click, a drag and a jump while playing; closed and opened, it comes back from the same sound file (art-daddy/backlog#268)", async ({
