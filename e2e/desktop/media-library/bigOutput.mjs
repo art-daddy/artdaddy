@@ -28,7 +28,6 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
-  copyFileSync,
   createReadStream,
   existsSync,
   mkdirSync,
@@ -179,10 +178,17 @@ function makeFootage() {
     ...["-f", "lavfi", "-i", "color=c=lime:s=320x180:r=30:d=2"],
     ...["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", short],
   ]);
-  // The same long take on a web server of this PC, for download_video.
+  // Another camera-like file on a web server of this PC, for download_video: its own bytes (another tone), so the
+  // download is a new film and not the long take the folder import already linked.
   const web = path.join(footage, "web");
   mkdirSync(web, { recursive: true });
-  copyFileSync(longTake, path.join(web, "long-take.mp4"));
+  const webFile = path.join(web, "long-take.mp4");
+  ff([
+    ...["-f", "lavfi", "-i", "color=c=blue:s=640x360:r=30:d=9"],
+    ...["-f", "lavfi", "-i", "sine=frequency=550:duration=9"],
+    ...CBR,
+    ...["-c:a", "aac", "-shortest", "-movflags", "+faststart", webFile],
+  ]);
   // A recording cut off part way: its index is at the front (faststart), its picture stops at 40 % of the file.
   const full = path.join(footage, "full take.mp4");
   ff([
@@ -218,12 +224,12 @@ function makeFootage() {
   ]);
   rmSync(raw);
   const sizes = Object.fromEntries(
-    [...parts, longTake, short, cutOff, noise].map((f) => [
+    [...parts, longTake, short, webFile, cutOff, noise].map((f) => [
       path.relative(footage, f),
       statSync(f).size,
     ]),
   );
-  return { parts, folder, longTake, short, cutOff, noise, web, sizes };
+  return { parts, folder, longTake, short, webFile, cutOff, noise, web, sizes };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -413,6 +419,7 @@ const clipsOf = (tl) => (tl?.tracks ?? []).flatMap((t) => t.clips ?? []);
 
 function startFileServer(dir) {
   const seen = [];
+  const streams = new Set();
   const server = http.createServer((req, res) => {
     seen.push(`${req.method} ${req.url} ${req.socket.remoteAddress}`);
     const file = path.join(
@@ -434,8 +441,15 @@ function startFileServer(dir) {
       "Content-Length": end - start + 1,
       ...(m ? { "Content-Range": `bytes ${start}-${end}/${size}` } : {}),
     });
-    if (req.method === "HEAD") res.end();
-    else createReadStream(file, { start, end }).pipe(res);
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    const stream = createReadStream(file, { start, end });
+    streams.add(stream);
+    stream.on("close", () => streams.delete(stream));
+    res.on("close", () => stream.destroy());
+    stream.pipe(res);
   });
   return new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -443,7 +457,12 @@ function startFileServer(dir) {
       resolve({
         url: `http://127.0.0.1:${FILE_PORT}`,
         seen,
-        close: () => new Promise((r) => server.close(() => r())),
+        close: () =>
+          new Promise((r) => {
+            for (const s of streams) s.destroy();
+            server.closeAllConnections?.();
+            server.close(() => r());
+          }),
       }),
     );
   });
@@ -1025,15 +1044,16 @@ const scenarios = [
         out.payload?.size?.w === 6900 && out.payload?.size?.h === 3900,
         brief(out.payload?.size),
       );
+      const exe = ffmpegExe();
       const probe = spawnSync(
-        ffmpegExe().replace("ffmpeg", "ffprobe"),
+        path.join(path.dirname(exe), path.basename(exe).replace("ffmpeg", "ffprobe")),
         ["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", filed.file],
         { encoding: "utf8" },
       );
       t.check(
         "the delivered PNG decodes at 6900x3900",
-        probe.stdout.trim() === "6900,3900",
-        probe.stdout.trim() || probe.stderr,
+        String(probe.stdout ?? "").trim() === "6900,3900",
+        String(probe.stdout ?? "").trim() || String(probe.stderr ?? probe.error ?? ""),
       );
     },
   },
@@ -1092,11 +1112,17 @@ const scenarios = [
         minBytes: MIB64,
         tool: "download_video",
       });
+      const served = t.state.footage.webFile;
       t.check(
         "the download is the served file, byte for byte",
-        filed.size === statSync(t.state.footage.longTake).size &&
-          (await sha256(t.state.footage.longTake)).slice(0, 12) === filed.ref.slice(6),
+        filed.size === statSync(served).size &&
+          (await sha256(served)).slice(0, 12) === filed.ref.slice(6),
         mb(filed.size),
+      );
+      t.check(
+        "its row is the downloaded take, a new film",
+        filed.row?.filename === "downloaded take.mp4" && !filed.row?.external,
+        brief(filed.row),
       );
       t.check(
         "only this PC's file server was asked",
