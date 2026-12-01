@@ -65,8 +65,8 @@ class Disk implements FsLike {
   atCatalogWrite: (() => void) | null = null;
   /** Writing the library catalog fails: its temporary file cannot be written, as on a full drive. */
   failCatalogWrite = false;
-  /** Runs before a file is copied, with the file being copied. */
-  beforeCopy: ((src: string) => void) | null = null;
+  /** Runs before a file is copied, moved or hashed, with the file and what is done to it. */
+  beforeTouch: ((path: string, op: "copy" | "move" | "hash") => void) | null = null;
   /** Runs once, after the first native hash of a file, before it is returned. */
   afterFirstProbe: (() => Promise<void>) | null = null;
 
@@ -141,6 +141,7 @@ class Disk implements FsLike {
   }
   async probeMedia(p: string, headBytes: number): Promise<MediaProbe> {
     const n = joinPath(p);
+    this.beforeTouch?.(n, "hash");
     const b = this.files.get(n);
     if (!b) throw new Error("ENOENT");
     const sha = sha256(b);
@@ -157,7 +158,7 @@ class Disk implements FsLike {
   }
   async copyFile(src: string, dst: string): Promise<void> {
     const [s, d] = [joinPath(src), joinPath(dst)];
-    this.beforeCopy?.(s);
+    this.beforeTouch?.(s, "copy");
     const b = this.files.get(s);
     if (!b) throw new Error("ENOENT");
     this.files.set(d, b.slice());
@@ -165,6 +166,7 @@ class Disk implements FsLike {
   }
   async rename(from: string, to: string): Promise<void> {
     const [f, t] = [joinPath(from), joinPath(to)];
+    this.beforeTouch?.(f, "move");
     if (this.failMovesInto && t.startsWith(this.failMovesInto))
       throw new Error(`could not move ${f}: the disk refused`);
     const b = this.files.get(f);
@@ -379,14 +381,14 @@ describe("media a tool wrote enters the library by path, whatever its size", () 
     const r = await call(ctx, "run_ffmpeg", JOIN);
 
     expect(r.ok, JSON.stringify(r)).toBe(false);
+    expect(catalogRows(disk)).toEqual([]);
+    expect(reads).toEqual([]);
+    // What ffmpeg made survives once, in its run folder.
+    expect(disk.copiesOf(disk.produced!.bytes)).toEqual([disk.produced!.path]);
     expect(String(r.error)).toMatch(
       /^run_ffmpeg: 'joined\.mp4' was made, but adding it to the library failed: the library could not be updated\./,
     );
     expectNoPath(r);
-    expect(catalogRows(disk)).toEqual([]);
-    expect(reads).toEqual([]);
-    expect(outsideLibrary(disk)).toEqual([disk.produced!.path]); // what ffmpeg made, in its run folder
-    expect(disk.copiesOf(disk.produced!.bytes)).toEqual([disk.produced!.path]);
   });
 });
 
@@ -410,6 +412,12 @@ describe("a tool's output is handed to the library safely", () => {
       const r = await call(ctxOn(disk), tool, args);
 
       expect(r.ok, JSON.stringify(r)).toBe(false);
+      expect(catalogRows(disk)).toEqual([]);
+      const { path: out, bytes } = disk.produced!;
+      // While the row was written, what the tool made was still in its run folder, and it survives there,
+      // once: the library's copy, which no row names, is gone.
+      expect(outsideAtPublication).toEqual([out]);
+      expect(disk.copiesOf(bytes)).toEqual([out]);
       expect(String(r.error)).toMatch(
         new RegExp(
           `^${tool}: '[^']+' was made, but adding it to the library failed: the drive is full\\. ` +
@@ -417,10 +425,6 @@ describe("a tool's output is handed to the library safely", () => {
         ),
       );
       expectNoPath(r);
-      expect(catalogRows(disk)).toEqual([]);
-      const { path: out, bytes } = disk.produced!;
-      expect(outsideAtPublication).toEqual([out]);
-      expect(disk.copiesOf(bytes)).toEqual([out]);
     });
   }
 
@@ -491,65 +495,71 @@ const STOPPABLE = PRODUCERS.filter(
   ([, tool]) => tool === "run_ffmpeg" || tool === "download_video",
 );
 
+/** Runs `then` once, the first time the filing touches what the tool wrote (to copy, move or hash it). */
+function whenFiling(disk: Disk, then: () => void): void {
+  let done = false;
+  disk.beforeTouch = (path) => {
+    if (done || path !== disk.produced?.path) return;
+    done = true;
+    then();
+  };
+}
+
 // What the person stopped is not kept (QA of art-daddy/artdaddy#62): a Stop or a cancel, or the project closing,
 // while a finished output is filed removes its run folder and any copy of it in the library that no row names.
 describe("the person stops a tool while its output is filed: nothing of it is left", () => {
   afterEach(resetTestDocuments);
 
   for (const [name, tool, args] of STOPPABLE) {
-    it(`${name}: Stop as the output is copied for the library`, async () => {
+    it(`${name}: Stop as the output is filed`, async () => {
       registerTestDocument(DIR); // the open project: its gate refuses a commit the person stopped
       const disk = withParts(new Disk());
       const stop = new AbortController();
-      disk.beforeCopy = (src) => {
-        if (src === disk.produced?.path) stop.abort();
-      };
+      whenFiling(disk, () => stop.abort());
 
       const r = await call(ctxOn(disk, { signal: stop.signal }), tool, args);
 
       expect(stop.signal.aborted, "Stop arrived while the output was filed").toBe(true);
       expect(r.ok, JSON.stringify(r)).toBe(false);
-      expectNoPath(r);
       expect(catalogRows(disk)).toEqual([]);
       expect(disk.copiesOf(disk.produced!.bytes)).toEqual([]);
       expect(cacheFiles(disk)).toEqual([]);
+      expectNoPath(r);
     });
   }
 
   it("download_video: a cancel lands as the copy fails, which nothing else refuses", async () => {
     const disk = withParts(new Disk());
     const cancel = new AbortController();
-    disk.beforeCopy = (src) => {
-      if (src !== disk.produced?.path) return;
+    disk.beforeTouch = (path, op) => {
+      if (op !== "copy" || path !== disk.produced?.path) return;
       cancel.abort();
-      throw new Error(`could not copy ${src}: The process cannot access the file. (os error 32)`);
+      throw new Error(`could not copy ${path}: The process cannot access the file. (os error 32)`);
     };
     const [, tool, args] = PRODUCERS.find(([, t]) => t === "download_video")!;
 
     const r = await call(ctxOn(disk, { signal: cancel.signal }), tool, args);
 
     expect(r.ok, JSON.stringify(r)).toBe(false);
-    expectNoPath(r);
     expect(catalogRows(disk)).toEqual([]);
     expect(disk.copiesOf(disk.produced!.bytes)).toEqual([]);
+    expectNoPath(r);
   });
 
-  it("crop_image: the project closes as the crop is copied for the library", async () => {
+  it("crop_image: the project closes as the crop is filed", async () => {
     const disk = withParts(new Disk());
     let closed: Promise<void> | null = null;
-    disk.beforeCopy = (src) => {
-      if (src === disk.produced?.path) closed = beginProjectClose(DIR);
-    };
+    whenFiling(disk, () => (closed = beginProjectClose(DIR)));
 
     const r = await call(ctxOn(disk), CROP[1], CROP[2]);
     await closed;
 
     expect(closed, "the project closed while the crop was filed").not.toBeNull();
     expect(r.ok, JSON.stringify(r)).toBe(false);
-    expectNoPath(r);
     expect(catalogRows(disk)).toEqual([]);
     expect(disk.copiesOf(disk.produced!.bytes)).toEqual([]);
     expect(cacheFiles(disk)).toEqual([]);
+    expectNoPath(r);
   });
 });
 
@@ -571,6 +581,8 @@ describe("while the catalog is damaged, filing deletes no copy the catalog might
     const r = await call(ctxOn(disk), "run_ffmpeg", JOIN);
 
     expect(r.ok, JSON.stringify(r)).toBe(false);
+    expect(catalogRows(disk)).toEqual([]);
+    // The library's copy stays (the catalog kept aside may name it), and so does the output, in its run folder.
     expect(inLibrary(disk)).toHaveLength(1);
     expect(outsideLibrary(disk)).toEqual([disk.produced!.path]);
   });
@@ -579,14 +591,14 @@ describe("while the catalog is damaged, filing deletes no copy the catalog might
     const disk = withParts(new Disk());
     damaged(disk);
     let closed: Promise<void> | null = null;
-    disk.beforeCopy = (src) => {
-      if (src === disk.produced?.path) closed = beginProjectClose(DIR);
-    };
+    whenFiling(disk, () => (closed = beginProjectClose(DIR)));
 
     const r = await call(ctxOn(disk), "run_ffmpeg", JOIN);
     await closed;
 
+    expect(closed, "the project closed while the output was filed").not.toBeNull();
     expect(r.ok, JSON.stringify(r)).toBe(false);
+    // The library's copy stays (the damaged catalog may name it); the run folder goes with the close.
     expect(inLibrary(disk)).toHaveLength(1);
     expect(disk.copiesOf(disk.produced!.bytes)).toEqual(inLibrary(disk));
   });
