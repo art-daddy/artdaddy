@@ -292,8 +292,8 @@ describe("check 5: --vad-spans-only", () => {
   const filtered = { speech: fixture("filtered-speech.json"), music: fixture("filtered-music.json") };
   const run = (change = (r) => r) =>
     change({
-      speech: { speech: structuredClone(filtered.speech.speech) },
-      music: { speech: structuredClone(filtered.music.speech) },
+      speech: fixture("spans-only-speech.json"),
+      music: fixture("spans-only-music.json"),
       log: "whisper_vad_init_from_file_with_params: loading VAD model from 'ggml-silero-v6.2.0.bin'\nrun_vad_spans_only: saving output to 'spans-speech.json'",
     });
   const check = (r) => checkSpansOnly(r, { filter: FILTER, filtered });

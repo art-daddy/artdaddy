@@ -21,3 +21,4 @@ whisper.cpp is under the MIT License, Copyright (c) 2023-2026 The ggml authors (
 | `filtered-music.json` | patched | 10 s of synthetic music, after that speech in the same run |
 | `control-speech.json` | not patched | jfk.wav after 20 s of silence |
 | `no-batch-clear-music.json` | patched without the reset of the filter's spans (the third edit) | the music, after the speech in the same run |
+| `spans-only-speech.json`, `spans-only-music.json` | patched, `--vad-spans-only` (no `-m`, no `-t`) | the same two files in one run |
