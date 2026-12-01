@@ -214,6 +214,44 @@ test.describe("a file of a type ArtDaddy does not take", () => {
     expect(rows.map((r) => r.filename)).not.toContain("00001.mts");
   });
 
+  // art-daddy/artdaddy#80: footage is told to use MP4 or another type ArtDaddy takes; a document is not footage.
+  test("a text file dropped alone is told what it is and what ArtDaddy takes, and is not told to use an MP4", async ({
+    qa,
+  }) => {
+    const id = await openProject(qa, PROJECT);
+    const [txt] = await writeOnDisk(qa, { "notes.txt": "wide, then close\n" }, "docs");
+    await osDrop(qa.page, [txt], libraryPane(qa.page));
+    const words = await told(qa.page);
+    expect(words).toBe(
+      `Couldn't import notes.txt: .txt files are not supported yet. It is a text document, not media. ${TAKES}`,
+    );
+    expect(words).not.toContain("Use MP4");
+    expect(await savedRows(qa, id)).toEqual([]);
+    expect(await libraryFolder(qa, id)).toEqual([]);
+  });
+
+  test("two types ArtDaddy does not know (.mts and .wmv) dropped with a video: the video comes in, the two are turned away without a word, as before", async ({
+    qa,
+  }) => {
+    const id = await openProject(qa, PROJECT);
+    const dropped = await writeOnDisk(
+      qa,
+      { "take 2.mp4": mp4With(5), "00001.mts": mp4With(6), "clip.wmv": mp4With(7) },
+      "unknown",
+    );
+    await osDrop(qa.page, dropped, libraryPane(qa.page));
+    await expect(libraryItem(qa.page, "take 2.mp4")).toBeVisible({ timeout: 30_000 });
+    await expect(qa.page.getByRole("status", { name: "importing media" })).toHaveCount(0, {
+      timeout: 30_000,
+    });
+    expect((await savedRows(qa, id)).map((r) => [r.filename, r.kind, r.external, r.path])).toEqual([
+      ["take 2.mp4", "video", true, dropped[0]],
+    ]);
+    // A drop names only the types ArtDaddy knows it cannot use (art-daddy/artdaddy#64, unchanged by #80); the agent's
+    // import_media names these two (below).
+    await expect(notice(qa.page)).toHaveCount(0);
+  });
+
   test("the same raw file dropped on a track, on the chat and on the start screen is named in the same words, and nothing is placed or attached", async ({
     qa,
   }) => {
@@ -506,5 +544,77 @@ test.describe("the agent's import_media carries the same words", () => {
     expect((await savedRows(qa, id)).map((r) => [r.filename, r.kind, r.external])).toEqual([
       ["clip.mp4", "video", true],
     ]);
+  });
+
+  // art-daddy/artdaddy#80: the agent reads what the person would; footage is told to use MP4 or another type, never how
+  // to make a copy, and a text file is told what it is.
+  test("a camera's raw file, a RED file and a text file, each alone, and a folder holding two types it does not know", async ({
+    qa,
+  }) => {
+    const id = await openProject(qa, PROJECT);
+    const [braw, r3d, txt] = await writeOnDisk(
+      qa,
+      {
+        "A001_C002.braw": readFileSync(fixture("notes.pdf")),
+        "C001_C003.r3d": readFileSync(fixture("notes.pdf")),
+        "notes.txt": "wide, then close\n",
+      },
+      "singles",
+    );
+    await writeOnDisk(qa, { "00001.mts": mp4With(8), "clip.wmv": mp4With(9) }, "two_unknown");
+    let results: Round["toolResults"] = [];
+    qa.server.script(
+      callTools(
+        [
+          { name: "import_media", arguments: { source: { path: braw } } },
+          { name: "import_media", arguments: { source: { path: r3d } } },
+          { name: "import_media", arguments: { source: { path: txt } } },
+          {
+            name: "import_media",
+            arguments: { source: { path: qa.shell.virtual("media/two_unknown") } },
+          },
+        ],
+        "Bringing them in.",
+      ),
+      (round: Round) => {
+        results = round.toolResults;
+        return plainText("Done.");
+      },
+    );
+    await qa.send("Import these");
+    await expect(qa.reply("Done.")).toBeVisible({ timeout: 60_000 });
+    await qa.idle();
+
+    expect(results.map((r) => [r.name, r.result.ok])).toEqual([
+      ["import_media", false],
+      ["import_media", false],
+      ["import_media", false],
+      ["import_media", false],
+    ]);
+    expect(results[0].result.error).toBe(
+      `'A001_C002.braw' can't be imported. Blackmagic RAW (.braw) files are not supported yet. ${USE} Everything ArtDaddy imports: ${ACCEPTED}.`,
+    );
+    expect(results[1].result.error).toBe(
+      `'C001_C003.r3d' can't be imported. REDCODE RAW (.r3d) files are not supported yet. ${USE} Everything ArtDaddy imports: ${ACCEPTED}.`,
+    );
+    expect(results[2].result.error).toBe(
+      `'notes.txt' can't be imported. .txt files are not supported yet. It is a text document, not media. ${TAKES} Everything ArtDaddy imports: ${ACCEPTED}.`,
+    );
+    const folderError = String(results[3].result.error);
+    expect(folderError).toMatch(/^no supported media files in directory /);
+    // Named in the order the folder lists its files (the file system's): either order is the same message.
+    const named =
+      /\(only the files directly inside it are looked at, not its subfolders\)\. (.+) and (.+) files are not supported yet\. /.exec(
+        folderError,
+      );
+    expect(named?.slice(1).sort()).toEqual([".mts", ".wmv"]);
+    expect(folderError).toContain(
+      ` files are not supported yet. ${USE} ArtDaddy imports ${ACCEPTED}.`,
+    );
+    for (const r of results)
+      expect(String(r.result.error)).not.toMatch(
+        /Save an? \w+ copy|camera maker|app or device that made it|then import that copy/,
+      );
+    expect(await savedRows(qa, id)).toEqual([]);
   });
 });
