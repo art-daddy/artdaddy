@@ -132,6 +132,8 @@ test.describe("the agent's ffmpeg output over 64 MiB", () => {
     ).toHaveCount(1, { timeout: 30_000 });
     const clips = ((await qa.savedTimeline(id))?.tracks ?? []).flatMap((t) => t.clips ?? []);
     expect(clips.some((c) => c.media_ref === film)).toBe(true);
-    if (!previewCannotDrawHere(browserName)) await expectStage(qa.page, "red", 60_000);
+    // The picture, where this lane's preview draws (the real app's WebView2 is the MCP lane's).
+    if (browserName === "chromium" && !previewCannotDrawHere(browserName))
+      await expectStage(qa.page, "red", 60_000);
   });
 });
