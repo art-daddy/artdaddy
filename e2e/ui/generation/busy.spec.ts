@@ -269,7 +269,7 @@ test.describe("a generation the vendor refused as busy, and what is around it", 
       description: `while being made: ${whileMade}; after it failed: ${afterFail}`,
     });
     knownBug(
-      "A clip on a picture still being made, or whose making failed, shows its name and 'Generating…' or 'Generation failed' drawn over each other",
+      "art-daddy/backlog#299: A clip on a picture still being made, or whose making failed, draws its name and its state over each other",
       /the clip's name and its state are drawn apart/,
     );
     expect(
