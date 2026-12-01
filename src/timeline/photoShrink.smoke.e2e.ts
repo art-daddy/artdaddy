@@ -105,7 +105,15 @@ interface Metered {
   peakKiB: number | null;
   code: number | null;
   startedAt: number;
+  /** Under a memory cap (CAP below): the job's own peak, and whether ffmpeg was refused memory at the cap. */
+  cap?: { peakMiB: number; hit: boolean };
 }
+
+/** A measurement on the lab PC can be put under a memory cap, so that it cannot take the PC down (20 photos at 4K in one graph took 22 GB and
+ *  more, 1 Dec 2026): ARTDADDY_SHRINK_CAP_MB=<cap> with ARTDADDY_SHRINK_CAPMEM=<a capmem.py, which runs a command in a Windows Job Object with
+ *  that per-process limit and says its peak and whether the limit refused it memory>. Never set in CI. */
+const CAP_MB = Number(process.env.ARTDADDY_SHRINK_CAP_MB ?? "");
+const CAPMEM = process.env.ARTDADDY_SHRINK_CAPMEM ?? "";
 
 /** nodeRunner, except that every ffmpeg reports its peak memory (`-benchmark`), and a render (it reports progress and runs a graph) reports its progress every
  *  50 ms, so its first picture is timed to a few frames. */
@@ -128,6 +136,8 @@ function meteredRunner(runs: Metered[]): CommandRunner {
           ? ["-benchmark", "-stats_period", "0.05", ...told]
           : ["-benchmark", ...args],
       );
+      const binary = shippedSidecar("ffmpeg") ?? "ffmpeg";
+      const capped = CAP_MB > 0 && CAPMEM !== "";
       return new Promise((resolve) => {
         const started = performance.now();
         const run: Metered = {
@@ -140,7 +150,12 @@ function meteredRunner(runs: Metered[]): CommandRunner {
           startedAt: started,
         };
         runs.push(run);
-        const child = spawn(shippedSidecar("ffmpeg") ?? "ffmpeg", argv, { cwd, windowsHide: true });
+        const child = capped
+          ? spawn("python", [CAPMEM, "--limit-mb", String(CAP_MB), "--", binary, ...argv], {
+              cwd,
+              windowsHide: true,
+            })
+          : spawn(binary, argv, { cwd, windowsHide: true });
         let stdout = "";
         let stderr = "";
         const onAbort = () => child.kill("SIGKILL");
@@ -160,6 +175,8 @@ function meteredRunner(runs: Metered[]): CommandRunner {
           run.code = code;
           const bench = /maxrss=(\d+)\s*(?:KiB|kB)/.exec(stderr);
           run.peakKiB = bench ? Number(bench[1]) : null;
+          const job = /capmem: peak_mib=(\d+) limit_mib=\d+ hit=(yes|no)/.exec(stderr);
+          if (job) run.cap = { peakMiB: Number(job[1]), hit: job[2] === "yes" };
           resolve({ code, stdout, stderr });
         });
       });
@@ -694,16 +711,23 @@ interface GraphRun {
   /** From ffmpeg's start to the first and to the last frame out of the graph. */
   firstFrameMs: number;
   lastFrameMs: number;
+  /** How many photos the measured ffmpeg opened. */
+  inputs: number;
+  /** Under a memory cap (CAP_MB): the job's peak, and whether the cap refused ffmpeg memory (then the run is cut short and `frames` says how far it got). */
+  cap?: { peakMiB: number; hit: boolean };
+  frames: number;
 }
 
-/** The plan the Export dialog builds for the whole timeline (the lean paths and their probes, on Standard: one ffmpeg for every photo, the shape a 1080p
- *  project and every Standard export take), run by ffmpeg with the graph's picture going to a null sink instead of the encoder, for its first `frames`
- *  frames. The encoder is left out on purpose: it is the same whatever the graph does, and its look-ahead would hide when the graph's first frame came. */
+/** What the Export dialog builds for the whole timeline (the lean paths and their probes) and runs first, by ffmpeg with the graph's picture going to a null
+ *  sink instead of the encoder, for its first `frames` frames. `auto` is the engine the dialog picks by itself: for a picture over 2560 x 1440 the streamed
+ *  one, whose first part (at most a minute of the timeline, its own ffmpeg) is what is run. `standard` is one ffmpeg for every photo (the shape a 1080p
+ *  project and every Standard export take). `clip` is a clip on its own (exportItems.ts: its span, the photo switch without the other lean paths). The
+ *  encoder is left out on purpose: it is the same whatever the graph does, and its look-ahead would hide when the graph's first frame came. */
 async function graphRun(
   ctx: ClientToolContext,
   runs: Metered[],
   frames: number,
-  door: "whole" | "clip" = "whole",
+  door: "auto" | "standard" | "clip" = "auto",
 ): Promise<GraphRun> {
   const started = performance.now();
   const loaded = await loadForRender(ctx, "working");
@@ -712,32 +736,48 @@ async function graphRun(
   const cwd = joinPath(ROOT, `graph-${Math.random().toString(36).slice(2)}`);
   await fsp.mkdir(cwd, { recursive: true });
   const out = joinPath(cwd, "out.mp4");
-  // The clip door's own options (exportItems.ts): the clip's span, and the photo switch without the other lean paths.
   const plan =
-    door === "whole"
-      ? await buildLeanRenderCommand(ctx, loaded.seconds, out, { engine: "file-sequence-v1" })
-      : buildRenderCommand(loaded.seconds, out, {
+    door === "clip"
+      ? buildRenderCommand(loaded.seconds, out, {
           engine: "file-sequence-v1",
           range: { from: 0, to: frames },
           holdPictures: true,
+        })
+      : await buildLeanRenderCommand(ctx, loaded.seconds, out, {
+          engine: door === "auto" ? "auto" : "file-sequence-v1",
         });
-  const staged = graphFromFile(plan.args, plan.assFiles, "graph.ffgraph", true);
-  for (const file of staged.files) await fsp.writeFile(path.join(cwd, file.name), file.content);
-  const map = staged.args.indexOf("-map");
-  const args = [...staged.args.slice(0, map + 2), "-frames:v", String(frames), "-f", "null", "-"];
+  let args: string[];
+  if (plan.transport) {
+    // The streamed engine: its parts' graphs are already staged files of the plan, and the first part is the ffmpeg that renders the first frames.
+    for (const file of plan.assFiles) await fsp.writeFile(path.join(cwd, file.name), file.content);
+    args = [...(plan.steps?.[0]?.args ?? [])];
+  } else {
+    const staged = graphFromFile(plan.args, plan.assFiles, "graph.ffgraph", true);
+    for (const file of staged.files) await fsp.writeFile(path.join(cwd, file.name), file.content);
+    args = staged.args;
+  }
+  const map = args.indexOf("-map");
+  expect(map).toBeGreaterThan(0);
+  args = [...args.slice(0, map + 2), "-frames:v", String(frames), "-f", "null", "-"];
+  const inputs = args.filter((a) => a === "-i").length;
   const buildMs = performance.now() - started;
   const before = runs.length;
   const r = await ctx.runner.run("ffmpeg", args, undefined, cwd);
-  expect(r.code, r.stderr.slice(-1500)).toBe(0);
   const run = runs[before];
   expect(run?.role).toBe("render");
-  const frameAt = [...r.stdout.matchAll(/^frame=(\d+)/gm)].map((m) => Number(m[1]));
-  expect(Math.max(0, ...frameAt), "the frames asked for left the graph").toBe(frames);
+  const reached = Math.max(0, ...[...r.stdout.matchAll(/^frame=(\d+)/gm)].map((m) => Number(m[1])));
+  if (!run.cap?.hit) {
+    expect(r.code, r.stderr.slice(-1500)).toBe(0);
+    expect(reached, "the frames asked for left the graph").toBe(frames);
+  }
   return {
     buildMs,
     peakMiB: Math.round((run.peakKiB ?? NaN) / 1024),
     firstFrameMs: run.firstPictureMs ?? NaN,
     lastFrameMs: run.wallMs,
+    inputs,
+    ...(run.cap ? { cap: run.cap } : {}),
+    frames: reached,
   };
 }
 
@@ -788,11 +828,13 @@ describe("art-daddy/backlog#315 guards: 4K, 48-megapixel photos that turn and zo
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------
 // 4. The measurements of the pull request (opt in: ARTDADDY_SHRINK_MEASURE=<scenario>,...). A scenario is <shape>-<door>-<zoom>:
 //    shape  s<n>: n photos, exported in full;  g<n>: n photos, the graph's first 60 frames to a null sink (graphRun)
-//    door   whole: the Export dialog's whole timeline on Standard (one ffmpeg);  clip: one clip on its own;  stream: the streamed engine's parts run one
-//           after another into files, then its final encode (what Automatic picks over 2560 x 1440; the app pipes them instead)
+//    door   for s: whole: the Export dialog's whole timeline on Standard (one ffmpeg);  clip: one clip on its own;  stream: the streamed engine's parts
+//           run one after another into files, then its final encode (what Automatic picks over 2560 x 1440; the app pipes them instead)
+//           for g: auto: the dialog's own engine (at 4K the streamed one: its first part);  standard: one ffmpeg for every photo;  clip: a clip on its own
 //    zoom   z20: 2 -> 1 (KEN_BURNS);  z14: 1 -> 1.4;  c20: KEN_BURNS with Fit contain (no per-pixel aperture: a cover zoom's clip on its own pays
 //           0.27.0's per-pixel aperture on every frame, art-daddy/backlog#293, which this change does not touch).  Every photo also turns 0 -> 12 degrees.
-// Rows go to REPORT/measurements.jsonl (ARTDADDY_SHRINK_REPORT moves it), with ARTDADDY_SHRINK_HEAD naming the code that ran.
+// Rows go to REPORT/measurements.jsonl (ARTDADDY_SHRINK_REPORT moves it), with ARTDADDY_SHRINK_HEAD naming the code that ran. Run one at a time, on a
+// quiet PC, under ARTDADDY_SHRINK_CAP_MB: twenty such photos in one graph took 22 GB and more on 1 Dec 2026.
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 /** The node process's own resident size, sampled while `work` runs: the app's side of an export in this lane. */
@@ -847,7 +889,7 @@ describe.skipIf(MEASURE.length === 0)("art-daddy/backlog#315 measurements", () =
         const t0 = performance.now();
         const { peakRss, value } = await sampledRss(async (): Promise<unknown> => {
           if (shape.startsWith("g"))
-            return graphRun(ctx, runs, 60, door === "clip" ? "clip" : "whole");
+            return graphRun(ctx, runs, 60, door as "auto" | "standard" | "clip");
           if (door === "whole") return exportWhole(ctx, scenario);
           if (door === "stream") return exportStreamed(ctx, scenario);
           return exportClip(ctx, ids[0]);
@@ -867,6 +909,7 @@ describe.skipIf(MEASURE.length === 0)("art-daddy/backlog#315 measurements", () =
             wallMs: Math.round(r.wallMs),
             peakMiB: r.peakKiB === null ? null : Math.round(r.peakKiB / 1024),
             code: r.code,
+            ...(r.cap ? { cap: r.cap } : {}),
           })),
           probes: {
             count: probes.length,
