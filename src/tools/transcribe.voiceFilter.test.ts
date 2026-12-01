@@ -855,7 +855,7 @@ describe("masking: the filter runs alone first, and only the files it heard voic
   const filesOfLaunch = (a: readonly string[]): string[] =>
     a.flatMap((x, i) => (x === "-f" ? [a[i + 1]] : []));
 
-  it("decodes a file whose voice starts 20 s in or later from where it starts, so its intro never decides its language (X6)", async () => {
+  it("decodes a file whose voice starts 30 s in or later from where it starts, so its intro never decides its language (X6)", async () => {
     mode.value = "mask";
     const r = rig((_, args) => ({
       outputs: args

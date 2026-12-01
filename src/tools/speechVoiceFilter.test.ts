@@ -16,7 +16,6 @@ import {
   complementSpans,
   decodeFrom,
   isPinnedVoiceModel,
-  LATE_VOICE_S,
   msToSeconds,
   namesPinnedVoiceModel,
   NO_SPEECH_MIN_S,
@@ -1572,6 +1571,8 @@ describe("how the app uses what the filter heard (the mode)", () => {
   });
 
   it("decodes from the start, except, when masking, a file whose voice starts late, from where its voice starts", () => {
+    /** whisper.cpp guesses a run's language from the first 30 s of the audio it is handed. */
+    const LANGUAGE_WINDOW_S = 30;
     fc.assert(
       fc.property(voiceArb, (voice) => {
         expect(decodeFrom(voice, "cut")).toBe(0);
@@ -1583,13 +1584,25 @@ describe("how the app uses what the filter heard (the mode)", () => {
         const first = Math.min(...voice.spans.map(([a]) => a));
         // Never after the voice starts, so no voice is left out of the decode.
         expect(from).toBeLessThanOrEqual(first);
-        // Voice that starts early is decoded as today, from the start; a late one from its start, so the first 30 s the
-        // engine guesses the language from begin with voice.
-        expect(from).toBe(first < LATE_VOICE_S ? 0 : first);
+        // While the 30 s the engine guesses the language from hold some voice, decoded from the start as today (moving the
+        // start moves the engine's windows); when they hold none, from the voice.
+        expect(from).toBe(first < LANGUAGE_WINDOW_S ? 0 : first);
       }),
     );
-    // vad-lab's clips: X6 (32.8 s of music first) from its voice; S1 (voice from 1.48 s) from the start.
+    // vad-lab's clips: X6 (32.8 s of music first) from its voice; X4 (voice from 21.64 s) and S1 (1.48 s) from the start.
     expect(decodeFrom({ found: true, spans: [[34.47, 72.19]] }, "mask")).toBe(34.47);
+    expect(
+      decodeFrom(
+        {
+          found: true,
+          spans: [
+            [21.64, 59.39],
+            [59.72, 61.31],
+          ],
+        },
+        "mask",
+      ),
+    ).toBe(0);
     expect(decodeFrom({ found: true, spans: [[1.48, 63.26]] }, "mask")).toBe(0);
   });
 

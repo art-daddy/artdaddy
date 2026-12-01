@@ -353,13 +353,14 @@ export function wordTimesInVoice(
   });
 }
 
-/** When masking, a file whose voice starts this many seconds in or later is decoded from where its voice starts.
- *  whisper.cpp guesses a run's language from the first 30 s of the audio it is handed (from its start, whatever `-ot`
- *  says), so a long music intro decided the language of the speech after it: vad-lab's X6 (32.8 s of the #278 music,
- *  then 40 s of English) was heard as Javanese at p 0.21 and its speech written as nonsense (59% of the words wrong),
- *  then refused at greedy and decoded at beam 5 as Javanese (69% wrong). Voice that starts earlier leaves the decode as
- *  it is today: the first 30 s then hold 10 s of it or more (X4, 20 s of music then English, is heard as English). */
-export const LATE_VOICE_S = 20;
+/** When masking, a file whose voice starts this many seconds in or later is decoded from where its voice starts: whisper.cpp
+ *  guesses a run's language from the first 30 s of the audio it is handed (from its start, whatever `-ot` says), and here
+ *  those 30 s hold no voice at all. vad-lab's X6 (32.8 s of the #278 music, then 40 s of English) was heard as Javanese
+ *  at p 0.21 and its speech written as nonsense (69% of the words wrong after the beam-5 re-run); decoded from its voice,
+ *  English, 6.2% wrong. Voice that starts earlier is decoded from the start, as today: moving the start moves Whisper's
+ *  30 s windows, and on vad-lab's X4 (voice from 21.64 s, heard right as it is) that lost a sentence at a seam (0.90 of
+ *  the words kept). */
+export const LATE_VOICE_S = 30;
 
 /** Where the decode of a file starts, in SOURCE seconds of the audio the run was handed, by {@link VOICE_FILTER_MODE}: at
  *  the start, as before the filter, unless masking a file whose voice starts {@link LATE_VOICE_S} or later, which is
