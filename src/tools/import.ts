@@ -20,6 +20,7 @@ import { reportMediaImport } from "../api/appEvents";
 import { recordImport } from "../api/editorEvents";
 import { projectIdOfDir } from "./dataRoot";
 import { writeLibraryCatalog } from "./libraryCatalog";
+import { projectReferences } from "./mediaGc";
 import { indexImportedSource, transcriptQueueStatus, type QueueStatus } from "./transcriptQueue";
 import {
   acceptedMediaSummary,
@@ -610,16 +611,19 @@ async function registerLibraryClipInner(
     // before its rename), so clean the bytes THIS call staged rather than orphan them (owner Q3).
     // Re-check references first so a concurrent import of the SAME content-addressed bytes that DID
     // commit keeps its file; a residual commit landing in that gap is the deferred two-file-atomicity
-    // class (IDEA-CLIENT-PERSIST-001), with the fail-closed close GC as the backstop. Best-effort — a
-    // cleanup failure never masks the original rejection.
+    // class (IDEA-CLIENT-PERSIST-001), with the fail-closed close GC as the backstop. The bytes go only
+    // when nothing the project keeps names them, by the one answer the close sweeps use: the catalog,
+    // the timeline and every chat, and none of them damaged or kept aside (art-daddy/backlog#26).
+    // Best-effort — a cleanup failure never masks the original rejection.
     if (wroteBytes && dest) {
       try {
-        const cat = await store.readJson<{ clips?: Record<string, unknown>[] }>(catPath, {
-          clips: [],
-        });
-        if (!(cat.clips ?? []).some((c) => c && c.id === id)) await store.remove(dest);
+        const refs = await projectReferences(store);
+        const named =
+          refs.names(dest.slice(dest.lastIndexOf("/") + 1)) ||
+          refs.clips.some((c) => c && c.id === id);
+        if (!named) await store.remove(dest);
       } catch {
-        /* best-effort cleanup */
+        /* a project file cannot say what it names: the bytes stay for the close sweep */
       }
     }
     throw e;

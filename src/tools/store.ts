@@ -136,12 +136,85 @@ export const MAX_HEAP_READ_BYTES = 64 * 1024 * 1024;
 
 const mb = (n: number): string => `${(n / (1024 * 1024)).toFixed(1)} MB`;
 
+const SET_ASIDE = ".corrupt-";
+
+/** Where {@link readJsonOrRecover} keeps a damaged file: `<path>.corrupt-<time>`. Only it makes
+ *  this name, and {@link setAsideOriginal} is the one reader of it. */
+export function setAsidePath(path: string, now: number = Date.now()): string {
+  return `${path}${SET_ASIDE}${now}`;
+}
+
+/** The name of the file whose damaged copy `name` is (`library.json` for
+ *  `library.json.corrupt-1764500000000`), or null when `name` is not a copy kept aside. */
+export function setAsideOriginal(name: string): string | null {
+  const at = name.lastIndexOf(SET_ASIDE);
+  return at > 0 ? name.slice(0, at) : null;
+}
+
+/** The damaged copies of `path` kept aside beside it, oldest first. A damaged file that was set
+ *  aside still says what the project held, so a decision to delete must see it. A folder that is
+ *  not there holds none; one that is there but cannot be listed throws, so such a decision fails
+ *  closed rather than reading it as "no copies". */
+export async function setAsideCopies(store: ProjectStoreAccess, path: string): Promise<string[]> {
+  const p = joinPath(path);
+  const dir = p.slice(0, p.lastIndexOf("/"));
+  const file = p.slice(p.lastIndexOf("/") + 1);
+  let entries: DirEntry[];
+  try {
+    entries = await store.readDir(dir);
+  } catch (e) {
+    if (await store.exists(dir)) throw e;
+    return [];
+  }
+  const made = (name: string) => Number(name.slice(name.lastIndexOf(SET_ASIDE) + SET_ASIDE.length));
+  return entries
+    .filter((e) => !e.isDirectory && setAsideOriginal(e.name) === file)
+    .map((e) => e.name)
+    .sort((a, b) => made(a) - made(b) || a.localeCompare(b));
+}
+
+/** A damaged file kept aside: what it named cannot be known, so nothing may be judged unnamed by
+ *  the project while its copy is there. */
+export class KeptAsideError extends Error {
+  constructor(path: string, copies: string[]) {
+    super(
+      `${path.slice(path.lastIndexOf("/") + 1)} was damaged and is kept aside as ${copies.join(", ")}`,
+    );
+    this.name = "KeptAsideError";
+  }
+}
+
+/** The one read behind a decision to DELETE something because a project file does not name it
+ *  (the close-time cleanup, an abandoned import's own bytes). {@link readJsonOrRecover} is for
+ *  showing a project: it reads a damaged file as empty. This returns the file's text, or null only
+ *  when it is genuinely ABSENT, and throws when it EXISTS but cannot be read, or when a damaged copy
+ *  of it is kept aside ({@link KeptAsideError}): either way it cannot say what the project names,
+ *  so the caller keeps everything. The kept-aside check comes AFTER the read, so a copy made while
+ *  this runs is still seen: the rename happened either before the read (the copy is found) or
+ *  after it (the damaged text was read and fails to parse). */
+export async function readReferenceSource(
+  store: ProjectStoreAccess,
+  path: string,
+): Promise<string | null> {
+  let text: string | null;
+  try {
+    text = await store.readText(path);
+  } catch (e) {
+    if (await store.exists(path)) throw e; // there but unreadable: fail closed
+    text = null; // truly absent: a legitimate empty source
+  }
+  const copies = await setAsideCopies(store, path);
+  if (copies.length) throw new KeptAsideError(path, copies);
+  return text;
+}
+
 /** Read + JSON-parse a file, PRESERVING the bytes on corruption instead of
  *  silently clobbering them on the next write. Missing (or unreadable) -> the
  *  `fallback` (missing != corrupt). Corrupt JSON -> the raw bytes are moved
  *  aside to a `<path>.corrupt-<ts>` sibling (best-effort) so a newer build or
  *  the user can recover them, then `fallback` is returned so the app still
- *  opens (graceful degrade). */
+ *  opens (graceful degrade). Never the read behind a decision to delete: that is
+ *  {@link readReferenceSource}, which sees the damage this hides. */
 export async function readJsonOrRecover<T>(fs: FsLike, path: string, fallback: T): Promise<T> {
   let raw: string;
   try {
@@ -153,7 +226,7 @@ export async function readJsonOrRecover<T>(fs: FsLike, path: string, fallback: T
   try {
     return JSON.parse(raw) as T;
   } catch {
-    const backup = `${path}.corrupt-${Date.now()}`;
+    const backup = setAsidePath(path);
     try {
       if (fs.rename) await fs.rename(path, backup);
       else await fs.writeTextFile(backup, raw);

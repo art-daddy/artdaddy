@@ -533,15 +533,22 @@ describe("sweepOwnedMedia with chats put away", () => {
     expect((await sweep(fs)).removed).toEqual(["media_orphan009.mp4"]);
   });
 
-  it("is not stopped by what is only kept aside: a corrupt copy, a temp, a summary", async () => {
+  it("is not stopped by what is only beside a chat: a temp, a summary", async () => {
     const fs = new MockFs();
     base(fs, ["media_orphan010.mp4"]);
-    for (const stray of [
-      `${CHAT_A}.json.corrupt-1700000000000`,
-      `${CHAT_A}.tmp-ab12cd.json`,
-      `${CHAT_A}.meta.json`,
-    ])
+    for (const stray of [`${CHAT_A}.tmp-ab12cd.json`, `${CHAT_A}.meta.json`])
       fs.files.set(joinPath(DIR, `${SESSIONS}/${stray}`), "{not json at all");
     expect((await sweep(fs)).removed).toEqual(["media_orphan010.mp4"]);
+  });
+
+  it("FAILS CLOSED on a damaged chat kept aside: what it named cannot be known (art-daddy/backlog#26)", async () => {
+    const fs = new MockFs();
+    base(fs, ["media_recover010.mp4"]);
+    fs.files.set(
+      joinPath(DIR, `${SESSIONS}/${CHAT_A}.json.corrupt-1700000000000`),
+      '{"requests":[{"checkpoint":{"timeline":{"tracks":[{"clips":[{"media_ref":"media_recover0',
+    );
+    expect((await sweep(fs)).removed).toEqual([]);
+    expect(await has(fs, "media_recover010.mp4")).toBe(true);
   });
 });
