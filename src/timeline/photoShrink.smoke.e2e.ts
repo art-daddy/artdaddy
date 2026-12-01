@@ -536,7 +536,8 @@ describe("art-daddy/backlog#315: a photo's frames are the frames the code before
         }
         expect(failed, `allowed mean ${TOLERANCE.mean}, max ${TOLERANCE.max}`).toEqual([]);
       },
-      240_000,
+      // The slowest case took 69 s on the busy lab PC (a turn at its 1920 x 1440 box, as before the change); a CI runner has a quarter of its processors.
+      600_000,
     );
   }
 
