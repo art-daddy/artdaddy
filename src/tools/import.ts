@@ -11,13 +11,17 @@ import type { ClientToolContext } from "./context";
 import type { ClientToolRegistry } from "./registry";
 import { INTERNAL_DIR, joinPath, type DirEntry, type ProjectStoreAccess } from "./store";
 import { isMutationRejected, runProjectMutation } from "./coordinator";
-import { ProjectClosingError, type MutationOrigin } from "../project/MutationGate";
+import {
+  MutationAbortedError,
+  ProjectClosingError,
+  type MutationOrigin,
+} from "../project/MutationGate";
 import { encodeVideoForGemini } from "./geminiEncode";
 import { undecodableImageReason } from "./imageDims";
 import { missingIndexReason } from "../media/mp4Index";
 import { ImportRefusal, importDoor, importReasonOf } from "../media/importReasons";
 import { reportMediaImport } from "../api/appEvents";
-import { recordImport } from "../api/editorEvents";
+import { recordImport, type ImportReason } from "../api/editorEvents";
 import { projectIdOfDir } from "./dataRoot";
 import { writeLibraryCatalog } from "./libraryCatalog";
 import { projectReferences } from "./mediaGc";
@@ -343,23 +347,76 @@ export async function prepareOwnedOutput(
   return out;
 }
 
-/** Remove an execution's output folder: its command failed or wrote nothing to keep. Only the execution
- *  itself removes its folder, and only on a way it ends: no sweep judges run folders, because a text
- *  output's folder is what its `output_ref` reads (a chat, or an MCP client's own history, may still
- *  hold it) and a run in progress may be another machine's. */
+/** Remove an execution's run folder, on one of the ways the execution ends: its command failed or wrote
+ *  nothing to keep, its output's row is in the library, or the person stopped it. Only the execution
+ *  itself removes its folder: no sweep judges run folders, because a text output's folder is what its
+ *  `output_ref` reads (a chat, or an MCP client's own history, may still hold it), a run in progress
+ *  may be another machine's, and an output whose filing failed is kept there. */
 export async function dropOwnedOutput(store: ProjectStoreAccess, out: OwnedOutput): Promise<void> {
   ownedOutputs.delete(out);
   await store.remove(out.folder).catch(() => undefined);
 }
 
+/** A native copy of an execution's output, made beside it and hashed: the id is the hash of the very
+ *  bytes that will be moved into the library, and the output itself is not touched. Null where the
+ *  platform cannot copy, hash and rename natively. */
+async function stageOwnedCopy(store: ProjectStoreAccess, path: string): Promise<StagedFile | null> {
+  if (!store.canStreamImport || !store.canRename || !store.canCopyFile) return null;
+  const copy = `${path}.library`;
+  const drop = () => store.remove(copy).catch(() => undefined);
+  try {
+    await store.copyFile(path, copy);
+    const probe = await store.probeMedia(copy, HEAD_BYTES);
+    const size = await store.byteSize(path);
+    if (!probe || (size !== null && probe.size !== size))
+      throw new Error("the copy of the output for the library is incomplete");
+    return {
+      id12: probe.id12,
+      size: probe.size,
+      head: probe.head,
+      commit: (dest) => store.rename(copy, dest),
+      discard: drop,
+    };
+  } catch (e) {
+    await drop();
+    throw e;
+  }
+}
+
+/** Why filing failed, in our words for what the operating system said. */
+const FILING_WHY: Partial<Record<ImportReason, string>> = {
+  disk_full: "the drive is full. Free some space on it, then run the tool again",
+  permission: "the system refused access to the project's folder",
+  file_in_use: "another program was using a file in the project's folder. Run the tool again",
+  file_missing: "a file it needed went missing. Run the tool again",
+};
+
+/** What the caller is told when a finished output could not be filed: that, and why, never the error's
+ *  own text, which names files and folders (a tool reply never carries a path). A refusal (an output
+ *  that cannot be used as media) already says why, in words that name only the file. */
+function filingFailed(filename: string, copied: boolean, e: unknown): Error {
+  if (e instanceof ImportRefusal) return e;
+  const why =
+    FILING_WHY[importReasonOf(e)] ??
+    (copied
+      ? "the library could not be updated. Run the tool again"
+      : "its copy for the library could not be made. Run the tool again");
+  return new Error(
+    `'${filename}' was made, but adding it to the library failed: ${why}. It has no media_ref.`,
+  );
+}
+
 /** Add the media file one execution wrote (`prepareOwnedOutput`) to the library and return its entry.
- *  Where the platform can hash and rename natively, the file is hashed where it is and MOVED into the
- *  library: a rename, since the run folder and `library/` are in the same project, so its bytes never
- *  cross into the webview and are never on the disk twice. Nothing can replace the file between the
- *  hash and the move: the folder is this execution's own and its command has ended. Elsewhere (tests,
- *  the web build) the file is read whole, under the store's read ceiling, and copied. Whether its row
- *  is written or not, the execution's folder goes: an output that does not reach the library leaves
- *  nothing in the project (registration removes what it moved into `library/` unless a row names it). */
+ *  Filing COPIES it. Where the platform can copy and hash natively, a copy is made beside the output,
+ *  hashed by streaming and moved into the library, so the bytes never cross into the webview, whatever
+ *  their size; elsewhere (tests, the web build) the output is read whole, under the store's read
+ *  ceiling. The output stays in its run folder until its catalog row is written, and the folder goes
+ *  only then: while it is filed, the output is on the disk twice.
+ *  - The person stops it (a Stop or a cancel, the project closing, a newer message): nothing of it is
+ *    kept. Its folder goes, and registration removes any library copy no row names.
+ *  - Any other failure (the copy, the move, the catalog write, a full drive): the run folder is kept,
+ *    so what the tool made survives, and the caller is told why, with no path.
+ *  A crash in between leaves the run folder: nothing sweeps run folders. */
 export async function registerOwnedOutput(
   store: ProjectStoreAccess,
   out: OwnedOutput,
@@ -370,15 +427,28 @@ export async function registerOwnedOutput(
 ): Promise<LibEntry> {
   if (!ownedOutputs.delete(out))
     throw new Error("only an output this execution created can be added to the library");
+  let staged: StagedFile | null = null;
+  let copied = false;
+  let entry: LibEntry;
   try {
-    const src =
-      store.canStreamImport && store.canRename
-        ? await stageByPath(store, out.path, true)
-        : await store.readBytes(out.path);
-    return await registerLibraryClip(store, src, filename, kind, source, undefined, opts);
-  } finally {
-    await store.remove(out.folder).catch(() => undefined);
+    staged = await stageOwnedCopy(store, out.path);
+    const src = staged ?? (await store.readBytes(out.path));
+    copied = true;
+    entry = await registerLibraryClip(store, src, filename, kind, source, undefined, opts);
+  } catch (e) {
+    await staged?.discard();
+    // The gate refuses a commit the person stopped (Stop, the project closing, a newer message); a
+    // Stop or a cancel can also land while the copy is made, which nothing refuses.
+    if (opts?.signal?.aborted === true || isMutationRejected(e)) {
+      await dropOwnedOutput(store, out);
+      throw isMutationRejected(e)
+        ? e
+        : new MutationAbortedError(`stopped before '${filename}' was added to the library`);
+    }
+    throw filingFailed(filename, copied, e);
   }
+  await dropOwnedOutput(store, out);
+  return entry;
 }
 
 /** Tell the UI the library changed. Lives beside the catalog's one write, which announces every

@@ -34,7 +34,7 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
   "src/tools/import.ts": {
     calls: 6,
     names: true,
-    why: "an abandoned import's own bytes; also a download's own temp file (2), a spooled copy the import did not need, and a tool execution's own run folder once its output is filed or has failed (2)",
+    why: "an abandoned import's own bytes; also a download's own temp file (2), a spooled copy the import did not need, a tool execution's own run folder (its output filed, its command failed, or the person stopped it) and that execution's copy for the library when it was not filed",
   },
   "src/tools/library.ts": {
     calls: 6,
