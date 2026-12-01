@@ -21,20 +21,22 @@ import {
 } from "./genModels";
 import { encodeImageForGemini } from "./geminiEncode";
 import { submitGeneration } from "./genJobs";
-import { decodeImages, decodeVideo } from "./generationResults";
+import { decodeImages, decodeVideo, GeneratedResultError } from "./generationResults";
 import type { ClientToolRegistry } from "./registry";
 import { unresolvedRefError } from "./refState";
 
 type Result = Record<string, unknown>;
 const NOT_READY: Result = { ok: false, error: "client tool runtime not ready" };
 
-/** Hybrid rate-limit guidance for the model: switch model, or ask the user. */
-function rateLimited(id: string, kind: "image" | "video"): Result {
-  return {
-    ok: false,
-    reason: "rate_limited",
-    error: `${id} is rate-limited / out of quota right now (429). Do NOT retry the same model — either switch to a DIFFERENT ${kind} model (call list_models for options), or if none is available, tell the user it's rate-limited and to try again shortly.`,
-  };
+/** The vendor is too busy for this model: hybrid guidance for the model (switch model, or ask the user), in the tool's own words.
+ *
+ *  Still a `RateLimitError`, never a plain Error: once the server has taken the order, the job ends only on an error it can tell is
+ *  the server's verdict (`isOrderVerdict`). Reworded into a plain Error, the busy verdict left the placeholder "generating" for the
+ *  rest of the session and the agent was never told (art-daddy/backlog#151). */
+function rateLimited(id: string, kind: "image" | "video"): RateLimitError {
+  return new RateLimitError(
+    `${id} is rate-limited / out of quota right now (429). Do NOT retry the same model — either switch to a DIFFERENT ${kind} model (call list_models for options), or if none is available, tell the user it's rate-limited and to try again shortly.`,
+  );
 }
 
 /** Name the reference image as a suspect when a generation is refused while one is attached.
@@ -200,13 +202,15 @@ async function generateImage(
           { onOrder: order.orderAccepted },
         );
       } catch (e) {
-        if (e instanceof RateLimitError) throw new Error(String(rateLimited(m.id, "image").error));
+        if (e instanceof RateLimitError) throw rateLimited(m.id, "image");
         throw e;
       }
       const r = dto.result ?? {};
+      // An answer that says the generation failed is a fact about what the provider returned, as a result with no file is: it
+      // ends the job (as it does for voice-over and music, and for this tool after a restart) instead of leaving it running.
       if (r.ok === false) {
-        if (r.reason === "rate_limited") throw new Error(String(rateLimited(m.id, "image").error));
-        throw new Error(String(r.error ?? "image generation failed"));
+        if (r.reason === "rate_limited") throw rateLimited(m.id, "image");
+        throw new GeneratedResultError(String(r.error ?? "image generation failed"));
       }
       return decodeImages(dto, m.id);
     },
@@ -336,13 +340,15 @@ async function generateVideo(
           onOrder: order.orderAccepted,
         });
       } catch (e) {
-        if (e instanceof RateLimitError) throw new Error(String(rateLimited(m.id, "video").error));
+        if (e instanceof RateLimitError) throw rateLimited(m.id, "video");
         throw e;
       }
       const r = dto.result ?? {};
       if (r.ok === false) {
-        if (r.reason === "rate_limited") throw new Error(String(rateLimited(m.id, "video").error));
-        throw new Error(withReferenceHint(String(r.error ?? "video generation failed"), provArgs));
+        if (r.reason === "rate_limited") throw rateLimited(m.id, "video");
+        throw new GeneratedResultError(
+          withReferenceHint(String(r.error ?? "video generation failed"), provArgs),
+        );
       }
       return decodeVideo(dto, m.id);
     },
