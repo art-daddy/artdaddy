@@ -1591,6 +1591,9 @@ describe("how the app uses what the filter heard (the mode)", () => {
     );
     // vad-lab's clips: X6 (32.8 s of music first) from its voice; X4 (voice from 21.64 s) and S1 (1.48 s) from the start.
     expect(decodeFrom({ found: true, spans: [[34.47, 72.19]] }, "mask")).toBe(34.47);
+    // Voice from exactly 30 s: the first 30 s hold none of it. A record that says voice with no span decodes from the start.
+    expect(decodeFrom({ found: true, spans: [[30, 40]] }, "mask")).toBe(30);
+    expect(decodeFrom({ found: true, spans: [] }, "mask")).toBe(0);
     expect(
       decodeFrom(
         {
