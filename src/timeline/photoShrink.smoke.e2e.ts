@@ -1,9 +1,9 @@
 // art-daddy/backlog#315: before an export renders, each photo is decoded ONCE and shrunk ONCE to the largest size the export draws it at, and that one copy
 // feeds every frame (leanStills.ts; render.ts preScaleText). Judged on what ffmpeg itself makes, never on the graph's text:
-//   - the PICTURE: every frame compared is the frame the code before the change exported (frozen references written from client staging 22d29892, block means,
-//     within the export tolerance of the parity lane), through the whole-timeline door and the clip door, for a photo that zooms, turns, both or neither, and
-//     for the failure directions (a photo shown smaller than the frame, one zoomed past its own pixels, a 0 and a 360 degree turn, a 10x zoom, a tiny photo, a
-//     portrait photo in a landscape frame);
+//   - the PICTURE: every frame compared is the frame the export made before the change, made on the same machine (the photo switch off: 0.27.0's recipe, the
+//     one staging used for these photos), in block means within the export tolerance of the parity lane, through the whole-timeline door and the clip door,
+//     for a photo that zooms, turns, both or neither, and for the failure directions (a photo shown smaller than the frame, one zoomed past its own pixels, a 0
+//     and a 360 degree turn, a 10x zoom, a tiny photo, a portrait photo in a landscape frame);
 //   - the COPY: the one frame a held photo keeps, measured by ffmpeg running the plan's own chain up to its repeat: never bigger than the photo, and for a photo
 //     shown smaller than the frame the size it is shown at, never the frame's;
 //   - the GUARDS: a 4K project with a 48-megapixel photo that turns and zooms, and 20 of them in a row, under a peak-memory budget and with their first frame
@@ -11,8 +11,7 @@
 //
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/photoShrink.smoke.e2e.ts
 //
-// ARTDADDY_SHRINK_WRITE=1 writes the references instead: run it ONLY on the code before the change (it says so and stops otherwise), never to make this test
-// pass. ARTDADDY_SHRINK_MEASURE=<scenarios> runs the long measurements of the pull request (s1-whole-z20, s20-whole-z14, ...: see `scenarioOf`), opt in.
+// ARTDADDY_SHRINK_MEASURE=<scenarios> runs the long measurements of the pull request (s1-whole-z20, g20-auto-z20, ...: see the measurements below), opt in.
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, promises as fsp, readFileSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -21,6 +20,7 @@ import { performance } from "node:perf_hooks";
 
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
+import { __setExportFlag } from "../api/exportFlags";
 import { useExportJob } from "../store/exportJob";
 import {
   EXPORT_TOLERANCE,
@@ -30,7 +30,7 @@ import {
   pool,
   within,
 } from "../test/frameParity";
-import { decodePng, encodePng } from "../test/png";
+import { encodePng } from "../test/png";
 import { shippedSidecar } from "../test/sidecars";
 import type { CommandResult, CommandRunner } from "../tools/command";
 import type { ClientToolContext } from "../tools/context";
@@ -65,19 +65,17 @@ import {
 
 type Rec = Record<string, unknown>;
 
-const WRITE = process.env.ARTDADDY_SHRINK_WRITE === "1";
 /** A folder: every compared frame is also kept there at full size, to look at. */
 const KEEP = process.env.ARTDADDY_SHRINK_FRAMES ?? "";
 const MEASURE = (process.env.ARTDADDY_SHRINK_MEASURE ?? "").split(",").filter(Boolean);
 const ROOT = joinPath(os.tmpdir(), `artdaddy-photo-shrink-${Date.now()}`);
 /** Big generated photos, made once per machine (a 48-megapixel JPEG takes seconds to make). */
 const FIXTURES = joinPath(os.tmpdir(), "artdaddy-photo-shrink-fixtures");
-const REFERENCES = path.resolve(process.cwd(), "src/timeline/__fixtures__/photoShrink");
 const REPORT =
   process.env.ARTDADDY_SHRINK_REPORT ??
   path.resolve(process.cwd(), "reports/qa/exporter/photo-shrink");
 const TOLERANCE = process.arch === "arm64" ? EXPORT_TOLERANCE.arm64 : EXPORT_TOLERANCE.x64;
-/** The block of the parity lane's references (frameParity.ts): 4 x 4 pixels. */
+/** The block of the parity lane's comparisons (frameParity.ts): 4 x 4 pixels. */
 const BLOCK = 4;
 
 beforeAll(async () => {
@@ -108,6 +106,10 @@ interface Metered {
   /** Under a memory cap (CAP below): the job's own peak, and whether ffmpeg was refused memory at the cap. */
   cap?: { peakMiB: number; hit: boolean };
 }
+
+/** ffmpeg prints its peak as `maxrss=<n>KiB` from getrusage, whose ru_maxrss is KiB on Linux and BYTES on macOS (rotatedPhotos.smoke.e2e.ts saw the same):
+ *  there the number it prints is bytes. */
+const MAXRSS_PER_KIB = process.platform === "darwin" ? 1024 : 1;
 
 /** A measurement on the lab PC can be put under a memory cap, so that it cannot take the PC down (20 photos at 4K in one graph took 22 GB and
  *  more, 1 Dec 2026): ARTDADDY_SHRINK_CAP_MB=<cap> with ARTDADDY_SHRINK_CAPMEM=<a capmem.py, which runs a command in a Windows Job Object with
@@ -187,7 +189,7 @@ function meteredRunner(runs: Metered[]): CommandRunner {
           run.wallMs = performance.now() - started;
           run.code = code;
           const bench = /maxrss=(\d+)\s*(?:KiB|kB)/.exec(stderr);
-          run.peakKiB = bench ? Number(bench[1]) : null;
+          run.peakKiB = bench ? Number(bench[1]) / MAXRSS_PER_KIB : null;
           const job = /capmem: peak_mib=(\d+) limit_mib=\d+ hit=(yes|no)/.exec(stderr);
           if (job) run.cap = { peakMiB: Number(job[1]), hit: job[2] === "yes" };
           resolve({ code, stdout, stderr });
@@ -428,95 +430,60 @@ function sharpness(p: Picture): number {
     }
   return sum / n;
 }
-const SHARPNESS_FILE = path.join(REFERENCES, "sharpness.json");
 
-const referenceFile = (name: string, n: number): string =>
-  path.join(REFERENCES, `${name}@${n}.png`);
+/** One pixel case: the slowest took 69 s on the busy lab PC with the change alone, and the frames before add 0.27.0's recipe (a 10x zoom pre-scaled to
+ *  6400 x 4800 for every frame). */
+const PIXEL_CASE_MS = 900_000;
 
-describe("art-daddy/backlog#315: a photo's frames are the frames the code before the shrink exported", () => {
+describe("art-daddy/backlog#315: a photo's frames are the frames the export made before the shrink", () => {
+  // The frames before the shrink are made on the same machine, by this build with the photo switch off: 0.27.0's recipe (the picture read for every frame, a zoom
+  // pre-scaled to its largest box), which is what staging exported for every case here (with the switch off no plan moved: exportFullGuard.test.ts). Frozen
+  // references from the lab PC did not travel: the first CI run (PR #85, 1 Dec 2026) found the Windows runner a few levels off them on five cases with the
+  // lab PC's own ffmpeg, while the Linux runner matched them to the bit.
+  // The encoder is held the same for both: the dialog picks x264's faster preset, a chip or a gentler rung from its estimate, which learns from the exports
+  // this file has already run (on 2 Dec a slow 0.27.0 render of the 10x zoom put the next export of it on the faster preset, 3% less detail).
+  const ENCODER_FLAGS = ["faster_x264", "chip_default", "plan_rung"] as const;
   beforeAll(() => {
-    // The references are written from the code before the change, and only there: that code read a cover zoom's photo for every frame until ffmpeg had told it
-    // the size of its pre-scale; the change holds it without asking.
-    if (!WRITE) return;
-    const zooming = {
-      canvas: { width: 64, height: 36, fps: 30 },
-      tracks: [
-        {
-          id: "v",
-          kind: "video",
-          z: 0,
-          clips: [
-            {
-              id: "p",
-              kind: "image",
-              media_ref: "/p.jpg",
-              timeline_in: 0,
-              timeline_out: 1,
-              fit: "cover",
-              transform: {
-                position: { x: 0.5, y: 0.5 },
-                scale: [
-                  { t: 0, v: 1 },
-                  { t: 1, v: 2 },
-                ],
-              },
-            },
-          ],
-        },
-      ],
-    } as unknown as Parameters<typeof buildRenderCommand>[0];
-    const before = buildRenderCommand(zooming, "/o.mp4", { lean: { stills: true } });
-    expect(
-      before.args.join(" "),
-      "ARTDADDY_SHRINK_WRITE runs only on the code before the shrink",
-    ).toContain("-loop 1");
+    for (const flag of ENCODER_FLAGS) __setExportFlag(flag, false);
   });
-
-  it("every case has a reference for every frame it compares, and nothing else is kept", () => {
-    if (WRITE) return;
-    const wanted = new Set(PIXEL_CASES.flatMap((c) => c.frames.map((n) => `${c.name}@${n}.png`)));
-    for (const name of wanted) expect(existsSync(path.join(REFERENCES, name)), name).toBe(true);
-  });
-
-  const seen = new Map<string, Picture>();
-  const sharp: Record<string, number> = WRITE
-    ? {}
-    : existsSync(SHARPNESS_FILE)
-      ? (JSON.parse(readFileSync(SHARPNESS_FILE, "utf8")) as Record<string, number>)
-      : {};
   afterAll(() => {
-    if (WRITE) writeFileSync(SHARPNESS_FILE, `${JSON.stringify(sharp, null, 2)}\n`);
+    for (const flag of ENCODER_FLAGS) __setExportFlag(flag, true);
   });
+  afterEach(() => __setExportFlag("lean_stills", true));
+  const seen = new Map<string, Picture>();
   for (const c of PIXEL_CASES) {
-    // A capped photo's frames are judged against the Windows (x64) export they were measured on; on arm64 the copy test below still holds the cap.
-    it.skipIf(!!c.capped && !WRITE && process.arch !== "x64")(
+    it(
       `${c.name}: ${c.what}`,
       async () => {
         useExportJob.setState({ engine: "auto" });
         const ctx = await project(`pix-${c.name}`, SMALL);
         const id = await placePhoto(ctx, await photoOf(...c.photo), 0, CLIP_FRAMES, c.motion);
-        const doors: [string, string][] = [["whole timeline", await exportWhole(ctx, c.name)]];
-        if (!WRITE) doors.push(["clip on its own", await exportClip(ctx, id)]);
+        __setExportFlag("lean_stills", false);
+        const before = await exportWhole(ctx, `${c.name}-before`);
+        __setExportFlag("lean_stills", true);
+        const doors: [string, string][] = [
+          ["whole timeline", await exportWhole(ctx, c.name)],
+          ["clip on its own", await exportClip(ctx, id)],
+        ];
         const failed: string[] = [];
-        for (const [door, file] of doors) {
-          const size = await probe(file);
-          expect([size.width, size.height], door).toEqual([SMALL.width, SMALL.height]);
-          for (const n of c.frames) {
+        for (const n of c.frames) {
+          const was = await frame(before, n, SMALL.width, SMALL.height);
+          const wasBlocks = pool(was, BLOCK);
+          for (const [door, file] of doors) {
+            const size = await probe(file);
+            expect([size.width, size.height], door).toEqual([SMALL.width, SMALL.height]);
             const full = await frame(file, n, SMALL.width, SMALL.height);
             if (KEEP) {
               await fsp.mkdir(KEEP, { recursive: true });
-              const kept = `${c.name}@${n}.${door.split(" ")[0]}.png`;
-              writeFileSync(path.join(KEEP, kept), encodePng(full));
+              writeFileSync(path.join(KEEP, `${c.name}@${n}.before.png`), encodePng(was));
+              writeFileSync(
+                path.join(KEEP, `${c.name}@${n}.${door.split(" ")[0]}.png`),
+                encodePng(full),
+              );
             }
             const blocks = pool(full, BLOCK);
-            if (WRITE) {
-              await fsp.mkdir(REFERENCES, { recursive: true });
-              writeFileSync(referenceFile(c.name, n), encodePng(blocks));
-              if (c.capped) sharp[`${c.name}@${n}`] = sharpness(full);
-              continue;
-            }
-            seen.set(`${c.name}@${n}`, blocks);
-            const d = difference(blocks, decodePng(readFileSync(referenceFile(c.name, n))));
+            if (door === "whole timeline") seen.set(`${c.name}@${n}`, blocks);
+            const d = difference(blocks, wasBlocks);
             const label = `${c.name}@${n} through the ${door}`;
             if (!c.capped) {
               console.log(`[backlog#315] ${label}: ${told(d)}`);
@@ -524,25 +491,24 @@ describe("art-daddy/backlog#315: a photo's frames are the frames the code before
               continue;
             }
             // Scaled once instead of twice: the same picture (no region moved or changed colour beyond the parity lane's own cross-platform level) and
-            // never softer than the frame the code before made (measured 1 Dec 2026 on this card: -1.1% to +8.3% of its detail; a 2% loss fails).
-            const was = sharp[`${c.name}@${n}`];
-            const now = sharpness(full);
+            // never softer than the frame before (measured 1 Dec 2026: -1.1% to +8.3% of its detail; a 2% loss fails).
+            const detailWas = sharpness(was);
+            const detail = sharpness(full);
             console.log(
-              `[backlog#315] ${label}: ${told(d)}; detail ${now.toFixed(3)} (was ${was})`,
+              `[backlog#315] ${label}: ${told(d)}; detail ${detail.toFixed(3)} (was ${detailWas.toFixed(3)})`,
             );
             if (d.mean > EXPORT_TOLERANCE.arm64.mean) failed.push(`${label}: ${told(d)}`);
-            if (!(now >= was * 0.98)) failed.push(`${label}: softer, detail ${now} < ${was}`);
+            if (!(detail >= detailWas * 0.98))
+              failed.push(`${label}: softer, detail ${detail} < ${detailWas}`);
           }
         }
         expect(failed, `allowed mean ${TOLERANCE.mean}, max ${TOLERANCE.max}`).toEqual([]);
       },
-      // The slowest case took 69 s on the busy lab PC (a turn at its 1920 x 1440 box, as before the change); a CI runner has a quarter of its processors.
-      600_000,
+      PIXEL_CASE_MS,
     );
   }
 
   it("a photo that moves is exported at its own moment: its first and last frames differ", () => {
-    if (WRITE) return;
     for (const c of PIXEL_CASES.filter(
       (p) => p.motion.zoom[0] !== p.motion.zoom[1] || p.motion.turn?.[1],
     )) {
@@ -826,20 +792,43 @@ async function reel4k(name: string, n: number, motion: Motion, runs: Metered[]) 
 /** The graph's first second (30 frames): where every photo's input is opened and its first frame made, which is where the memory peaks. */
 const GUARD_FRAMES = 30;
 
-/** Budgets, from the measurements of the pull request (1 Dec 2026, the Windows lab PC, 16 logical processors, busy with other workers' jobs; the dialog's
- *  engine, each ffmpeg alone under a 12 GB cap) with a margin:
- *    one photo:   this change 1628-1629 MiB, its first frame 3.7-7.7 s after the build began (four runs); the code before 2106-2107 MiB, 6.1 and 7.6 s.
- *    20 photos:   this change 5868-5869 MiB (the first part opens 5 of them), 21.2-28.2 s (four runs); the code before 11095 MiB, 50.6 and 65.7 s (two runs).
- *  The memory budgets sit between the two. One photo's first frame was not faster by more than this PC's noise, so its time budget only catches a first frame
- *  that waits for frames made ahead (#68's bug: minutes); twenty photos' is between the two. The streamed engine runs its graph on one thread and decodes
- *  each picture on one, so the memory does not grow with the machine; the times are given more on a machine with fewer processors (TIME_SCALE). Per-runner
- *  budgets come from the first CI run's printed numbers (art-daddy/backlog#220, rule 4). */
-const BUDGET = {
-  one: { peakMiB: 1900, firstFrameMs: 15_000 },
-  twenty: { peakMiB: 7000, firstFrameMs: 40_000 },
+interface Budget {
+  peakMiB: number;
+  firstFrameMs: number;
+}
+/** Budgets with a margin over what was measured on 1 Dec 2026 (art-daddy/backlog#220, rule 4: a CI runner's from its own first run, PR #85). The dialog's
+ *  engine runs each part's graph on one thread and decodes each picture on one, so ffmpeg's memory is nearly the same on every machine; the times are not.
+ *    lab PC (Windows, 16 logical processors, busy with other workers' jobs; each ffmpeg alone under a 12 GB cap):
+ *      one photo: this change 1628-1629 MiB, its first frame 3.7-7.7 s after the build began (four runs); the code before 2106-2107 MiB, 6.1 and 7.6 s.
+ *      20 photos: this change 5868-5869 MiB (the first part opens 5 of them), 21.2-28.2 s (four runs); the code before 11095 MiB, 50.6 and 65.7 s.
+ *    CI, ubuntu-22.04: one 1656 MiB, 2.6 s; twenty 5885 MiB, 15.2 s.  windows-latest: one 1627 MiB, 3.4 s; twenty 5866 MiB, 18.1 s.
+ *    CI, macos-15 (arm64, 3 processors, 7 GB: twenty skipped): one 1548 MiB, 4.2 s.
+ *  The memory budgets sit between this change and the code before. One photo's first frame was not faster by more than the lab PC's noise, so its time budget
+ *  only catches a first frame that waits for frames made ahead (#68's bug: minutes); twenty photos' sits between the two (the code before took about 2.4
+ *  times as long). Any other machine gets the lab PC's, the slowest measured. */
+const BUDGETS: Record<"lab" | "linux" | "win32" | "darwin", { one: Budget; twenty: Budget }> = {
+  lab: {
+    one: { peakMiB: 1900, firstFrameMs: 15_000 },
+    twenty: { peakMiB: 7000, firstFrameMs: 40_000 },
+  },
+  linux: {
+    one: { peakMiB: 1900, firstFrameMs: 6_000 },
+    twenty: { peakMiB: 7000, firstFrameMs: 30_000 },
+  },
+  win32: {
+    one: { peakMiB: 1900, firstFrameMs: 8_000 },
+    twenty: { peakMiB: 7000, firstFrameMs: 36_000 },
+  },
+  darwin: {
+    one: { peakMiB: 1900, firstFrameMs: 9_000 },
+    twenty: { peakMiB: 7000, firstFrameMs: 40_000 },
+  },
 };
-/** A machine with fewer logical processors than the lab PC's 16 gets proportionally more time (the probes and the encoder share them), never less. */
-const TIME_SCALE = Math.max(1, 16 / os.availableParallelism());
+const RUNNER =
+  process.env.CI && process.platform in BUDGETS
+    ? (process.platform as keyof typeof BUDGETS)
+    : "lab";
+const BUDGET = BUDGETS[RUNNER];
 /** The first part of the streamed export of 20 such photos opens five of them, several GB: a machine with less than this is not asked to (macOS CI has 7 GB). */
 const TWENTY_NEEDS_BYTES = 14 * 2 ** 30;
 
@@ -848,10 +837,10 @@ describe("art-daddy/backlog#315 guards: 4K, 48-megapixel photos that turn and zo
     const runs: Metered[] = [];
     const { ctx } = await reel4k("guard-1", 1, KEN_BURNS, runs);
     const r = await graphRun(ctx, runs, GUARD_FRAMES);
-    console.log(`[backlog#315] guard one photo: ${JSON.stringify({ ...r, TIME_SCALE })}`);
+    console.log(`[backlog#315] guard one photo: ${JSON.stringify({ ...r, RUNNER })}`);
     expect(r.inputs).toBe(1);
     expect(r.peakMiB).toBeLessThan(BUDGET.one.peakMiB);
-    expect(r.buildMs + r.firstFrameMs).toBeLessThan(BUDGET.one.firstFrameMs * TIME_SCALE);
+    expect(r.buildMs + r.firstFrameMs).toBeLessThan(BUDGET.one.firstFrameMs);
     expect(r.cap?.hit ?? false, "ffmpeg was refused memory by the cap").toBe(false);
   }, 1_200_000);
 
@@ -866,12 +855,12 @@ describe("art-daddy/backlog#315 guards: 4K, 48-megapixel photos that turn and zo
       const runs: Metered[] = [];
       const { ctx } = await reel4k("guard-20", 20, KEN_BURNS, runs);
       const r = await graphRun(ctx, runs, GUARD_FRAMES);
-      console.log(`[backlog#315] guard 20 photos: ${JSON.stringify({ ...r, TIME_SCALE })}`);
+      console.log(`[backlog#315] guard 20 photos: ${JSON.stringify({ ...r, RUNNER })}`);
       // At 4K the dialog's engine is the streamed one: parts of at most a minute, each its own ffmpeg one after another, so this part opens a few of the 20.
       expect(r.inputs).toBeGreaterThan(1);
       expect(r.inputs).toBeLessThan(20);
       expect(r.peakMiB).toBeLessThan(BUDGET.twenty.peakMiB);
-      expect(r.buildMs + r.firstFrameMs).toBeLessThan(BUDGET.twenty.firstFrameMs * TIME_SCALE);
+      expect(r.buildMs + r.firstFrameMs).toBeLessThan(BUDGET.twenty.firstFrameMs);
       expect(r.cap?.hit ?? false, "ffmpeg was refused memory by the cap").toBe(false);
     },
     1_500_000,
