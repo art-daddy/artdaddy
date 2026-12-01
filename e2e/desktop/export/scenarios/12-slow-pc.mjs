@@ -130,8 +130,9 @@ async function rowOf(mcp, name) {
   return { row, ms: Math.round(performance.now() - t0) };
 }
 
-/** Look at the export every `every` ms until the dialog says how it ended: the dialog's lines, the card's line, and
- *  every `mcpEvery`-th look the assistant's row, read between two looks at the card so the two can be compared. */
+/** Look at the export every `every` ms (a number, or a function asked before each wait) until the dialog says how it
+ *  ended: the dialog's lines, the card's line, and every `mcpEvery`-th look the assistant's row, read between two looks at
+ *  the card so the two can be compared. */
 async function watch(t, { name, savedAt, mcp, every = 2000, mcpEvery = 3, ms = 1_800_000, onLook }) {
   const looks = [];
   const end = Date.now() + ms;
@@ -151,7 +152,7 @@ async function watch(t, { name, savedAt, mcp, every = 2000, mcpEvery = 3, ms = 1
     await onLook?.(look);
     if (s.open && ["Done", "Failed", "Cancelled"].includes(s.status)) return { looks, end: s };
     if (Date.now() > end) return { looks, end: s, timedOut: true };
-    await sleep(every);
+    await sleep(typeof every === "function" ? every() : every);
   }
 }
 
@@ -219,9 +220,18 @@ function fileChecks(t, out, seconds, w, h) {
   t.check("every frame decodes without an error", decoded.ok, decoded.errors);
 }
 
-/** An export that will be quiet or stopped part-way: a vertical section like the field's, slowed by the shim. */
+/** The processor, not the graphics chip: the Graphics chip switch (Advanced settings) at Off, as this PC remembers it
+ *  (chipPref.ts; the setup 11-turning-photos.mjs uses). The field's frozen exports ran on the processor, and a stop on the
+ *  chip is followed by the app's own restart on the processor (a stall cannot be told from a chip fault). */
+async function onTheProcessor(t) {
+  await t.d.eval(`localStorage.setItem('artdaddy.chipPref.v1', 'off')`);
+}
+
+/** An export that will be quiet or stopped part-way: a vertical section like the field's, slowed by the shim. Looks
+ *  every 250 ms until the slowdown starts (a short export passes 80 % within seconds), then every `every` ms. */
 async function slowRun(t, { label, seconds, at, mode, holdS = null, ms = 1_800_000, every = 2000 }) {
   slowPc(t, "open");
+  await onTheProcessor(t);
   const file = busyClip(FIXTURES, { seconds, width: 1080, height: 1920 });
   const started = await startExport(t, label, file);
   const mcp = await mcpClient();
@@ -232,7 +242,7 @@ async function slowRun(t, { label, seconds, at, mode, holdS = null, ms = 1_800_0
     name: started.name,
     savedAt: started.savedAt,
     mcp,
-    every,
+    every: () => (phase === "before" ? 250 : every),
     ms,
     onLook: (l) => {
       const p = percentOf(l.status);
@@ -249,8 +259,11 @@ async function slowRun(t, { label, seconds, at, mode, holdS = null, ms = 1_800_0
   });
   slowPc(t, "open");
   const doneAt = run.looks.at(-1).at;
+  // How the assistant's row reads once the export ended (the last look's row may be from before the end).
+  await sleep(1500);
+  const after = await rowOf(mcp, started.name);
   writeFileSync(path.join(t.dir, "looks.json"), JSON.stringify(run.looks, null, 1));
-  return { ...started, ...run, from, to, doneAt, mcp };
+  return { ...started, ...run, from, to, doneAt, mcp, after: after.row };
 }
 
 /** What a person saw, by stage (numbers left out), in order. */
@@ -279,7 +292,9 @@ function stopChecks(t, run, kind) {
     stages(held, "card").join(" | "));
   const q = quietRows(held);
   t.check("the assistant's row said stalled_for_s while nothing moved", q.stalled.length > 0, JSON.stringify(q.stalled.at(-1) ?? q.quietOnly.at(-1) ?? null));
-  const last = looks.filter((l) => l.row).at(-1)?.row;
+  t.check("it never said working once nothing moved for a minute", !q.working.some((r) => r.quiet_for_s > 70), JSON.stringify(q.working.find((r) => r.quiet_for_s > 70) ?? ""));
+  const last = run.after;
+  t.check("afterwards the assistant's row is failed and says why (failure, failure_code)", last?.state === "failed" && !!last.failure && !!last.failure_code, JSON.stringify(last ?? null));
   return { stoppedAt, after, last };
 }
 
@@ -330,8 +345,7 @@ export const scenarios = [
       if (!shimmed()) return t.notRun("needs a build staged with the slow-PC shim (ARTDADDY_QA_EXPORT_EXE)");
       const run = await slowRun(t, { label: "hung", seconds: 30, at: 30, mode: "suspend", ms: 900_000 });
       t.note(`card, by stage: ${JSON.stringify(stages(run.looks, "card"))}`);
-      const { last } = stopChecks(t, run, "hung");
-      t.check("afterwards the assistant's row is failed and says why (failure, failure_code)", last?.state === "failed" && !!last.failure, JSON.stringify(last ?? null));
+      stopChecks(t, run, "hung");
       const card = await cardState(t.d);
       t.note(`the card afterwards: ${card?.text ?? "no card"}`);
       writeFileSync(path.join(t.dir, "shim.log"), shimLog().lines.join("\n"));
@@ -347,8 +361,8 @@ export const scenarios = [
       if (!shimmed()) return t.notRun("needs a build staged with the slow-PC shim (ARTDADDY_QA_EXPORT_EXE)");
       const run = await slowRun(t, { label: "disk takes nothing", seconds: 30, at: 30, mode: "blocked", ms: 900_000 });
       t.note(`card, by stage: ${JSON.stringify(stages(run.looks, "card"))}`);
-      const { last } = stopChecks(t, run, "blocked-disk");
-      t.check("afterwards the assistant's row is failed and says why (failure, failure_code)", last?.state === "failed" && !!last.failure, JSON.stringify(last ?? null));
+      stopChecks(t, run, "blocked-disk");
+      t.note(`the card afterwards: ${(await cardState(t.d))?.text ?? "no card"}`);
       const log = shimLog();
       writeFileSync(path.join(t.dir, "shim.log"), log.lines.join("\n"));
       t.note(`shim: ${log.lines.filter((l) => /mode|exited/.test(l)).map((l) => l.slice(11, 19) + " " + l.slice(29)).join(" / ")}`);
@@ -362,10 +376,10 @@ export const scenarios = [
     needsMcp: true,
     async run(t) {
       if (!shimmed()) return t.notRun("needs a build staged with the slow-PC shim (ARTDADDY_QA_EXPORT_EXE)");
-      // 8 s of timeline and the 2.033 s end card: 240 + 61 pictures, the card from 80 %. From there the encoder runs a
-      // quarter second of every four: about a picture every 4 s, the reviewer's case (240 in 80 s, then one per 4 s).
+      // 8 s of timeline and the 2.033 s end card: 240 + 61 pictures, the card from 80 %. From there the encoder runs 50 ms
+      // of every 4 s: a picture or two every 4 s, the reviewer's case (240 in 80 s, then one per 4 s).
       const seconds = 8;
-      const run = await slowRun(t, { label: "slow end", seconds, at: 80, mode: "duty 250 4000", ms: 1_200_000, every: 2000 });
+      const run = await slowRun(t, { label: "slow end", seconds, at: 80, mode: "duty 50 4000", ms: 1_200_000, every: 2000 });
       const { looks, end, from } = run;
       t.time("export.slowpc.slow-end.save-to-done", run.doneAt * 1000, { timelineSeconds: seconds });
       t.note(`dialog pace, by stage: ${JSON.stringify(stages(looks, "pace"))}`);
@@ -386,7 +400,12 @@ export const scenarios = [
     needsMcp: true,
     async run(t) {
       // art-daddy/backlog#320, outside #86: an export asked for over MCP when the app wants to say "this will take a
-      // while" first. Noted, not judged: what the window shows, how long the MCP call waits and what it answers.
+      // while" first (an MCP export is asked about a slow or long estimate; the Export menu is not). Noted, not judged:
+      // what the window shows, how long the MCP call waits and what it answers. The project has the shape of the slow-disk
+      // export earlier in the run, so this PC's own history makes the estimate slow.
+      if (shimmed()) slowPc(t, "open");
+      await onTheProcessor(t);
+      await projectWith(t, "over mcp", [{ file: busyClip(FIXTURES, { seconds: 30, width: 1080, height: 1920 }), at: 0 }]);
       const mcp = await mcpClient();
       const out = path.join(outDir(t), "over-mcp.mp4");
       const t0 = performance.now();
