@@ -41,7 +41,7 @@
 //               the dip's colour layer is only as long as its gate (off: the dip's colour layer is as long as the
 //               whole project (or partition) as in 0.27.0)
 //   lean_stills
-//               each picture is read once and shrunk once, also in a clip exported on its own (art-daddy/backlog#315)
+//               each picture is read once and fitted once, also in a clip exported on its own (art-daddy/backlog#315)
 //               (off: each picture is read again for every frame as in 0.27.0; it also switches lean_zoom off, because
 //               the held pictures pay for the zoom mask's memory)
 //   lean_grade

@@ -24,10 +24,10 @@
 // the tree after that change (UHD60_COMBINED), also kept untouched. Then the export tool's reply stopped telling an assistant how long
 // the export is expected to take when that time is a guess from the size of the export (a time worked out from this PC's own earlier
 // exports is told as before): only the words of the reply's note differ, so only section C moves, and `exportFullGuard.noguess.sha256.json`
-// was printed from the tree after that change (NOGUESS_COMBINED), also kept untouched. Last, each photo became decoded once and shrunk once
-// (art-daddy/backlog#315): a picture is held whenever the photo switch is on, without first asking ffmpeg its size, and a held zoom that
-// does not turn is never pre-scaled above the photo's own size, so only the Ken Burns shape's plans with the switch on move (section A), and
-// `exportFullGuard.shrink.sha256.json` was printed from the tree after that change: it is the one the four sections below compare with.
+// was printed from the tree after that change (NOGUESS_COMBINED), also kept untouched. Last, each photo became decoded once and fitted once
+// (art-daddy/backlog#315): a picture is held whenever the photo switch is on, without first asking ffmpeg its size, at the export's own pre-scale,
+// so only the Ken Burns plans whose picture the code before did not hold move (section A), and `exportFullGuard.shrink.sha256.json` was printed
+// from the tree after that change: it is the one the four sections below compare with.
 // The last four describes read the files from disk and check that what differs between neighbours is what that change can reach and
 // nothing else.
 //
@@ -108,8 +108,8 @@ const ALWAYS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.always.sha256.
 const OLD_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.sha256.json";
 const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
-/** The combined hash of the fixture printed after each photo became decoded once and shrunk once (set once, when the fixture was made; see the header). */
-const PINNED_COMBINED = "260f62d77227d926fe09acc37cd249915bafc6a179574eb8ef7852cd06c42a26";
+/** The combined hash of the fixture printed after each photo became decoded once and fitted once (set once, when the fixture was made; see the header). */
+const PINNED_COMBINED = "160d3aa9e3d12d1f3efe833a731a3f36dd20f6ce49c942b80051444aad961919";
 /** The combined hash of the fixture printed after an assistant stopped being told a guessed time, before the photo shrink (kept as the record; see the header). */
 const NOGUESS_COMBINED = "50880e6bc0b76e27a5e78ef83f394e1cbf926d4e2eb8a36f6866cfa2e3aab36e";
 /** The combined hash of the fixture printed after the chip test got its third size class, before that change (kept as the record; see the header). */
@@ -2069,12 +2069,21 @@ describe("what the rule for a guessed time moved: the fixture before it against 
 // What the photo shrink moved (art-daddy/backlog#315): the fixture before it against the one printed after it (both read from disk)
 // ---------------------------------------------------------------------------------------------------------------------
 
-/** How many keys of each section differ between the two fixtures. A picture is held, and a held zoom that does not turn is pre-scaled to at most its own size, only
- *  in a plan built with the photo switch on: of the ten shapes only the Ken Burns one has a zooming picture, and sections B, C and D build none. A later change of the
- *  rule shows up as a change of these numbers. */
-const MOVED_BY_THE_SHRINK: Record<SectionName, number> = { A: 41, B: 0, C: 0, D: 0 };
+/** How many keys of each section differ between the two fixtures. A picture is held whenever the photo switch is on, at the export's own pre-scale, so a plan moves
+ *  only where the code before did NOT hold its picture: of the ten shapes only the Ken Burns one has a picture that could be refused (a cover zoom), and sections B, C
+ *  and D build none. A later change of the rule shows up as a change of these numbers. */
+const MOVED_BY_THE_SHRINK: Record<SectionName, number> = { A: 32, B: 0, C: 0, D: 0 };
 /** The lean option ids of section A whose switches hold pictures (`leanOf`: on, probed and mixed carry `stills: true`; `-` builds none and plain asks for 0.27.0). */
 const HOLDS_PICTURES = ["on", "probed", "mixed"];
+/** Whether the code before held the Ken Burns picture of a key: a cover zoom only with ffmpeg's answer about its pre-scale (`probed`; on and mixed ask nothing the
+ *  build answers), and only while the held frame fitted the 15 Nov budget of 256 MiB at 8 bytes a pixel (the answer `pretendProbe` gives for the key's canvas). */
+function heldBefore(key: string): boolean {
+  if (field(key, "lean") !== "probed") return false;
+  const canvas = CANVASES.find((c) => canvasId(c) === key.split("|")[1]);
+  expect(canvas, key).toBeDefined();
+  const [w, h] = pretendProbe(canvas!).scaled;
+  return w * h * 8 <= 256 * 2 ** 20;
+}
 
 describe("what the photo shrink moved: the fixture before it against the one printed after it", () => {
   const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
@@ -2096,7 +2105,7 @@ describe("what the photo shrink moved: the fixture before it against the one pri
       combined: NOGUESS_COMBINED,
     });
     expect(now.about, "the new fixture says why it exists").toMatch(
-      /each photo became decoded once and shrunk once/,
+      /each photo became decoded once and fitted once/,
     );
   });
 
@@ -2109,13 +2118,15 @@ describe("what the photo shrink moved: the fixture before it against the one pri
     );
   });
 
-  it("moved every plan of a zooming picture built with the photo switch on, and nothing else; the new fixture lists them", () => {
+  it("moved every Ken Burns plan built with the photo switch on whose picture the code before did not hold, and nothing else; the new fixture lists them", () => {
     const { now, moved } = both();
-    const reach = Object.keys(now.hashes)
+    const switchedOn = Object.keys(now.hashes)
       .filter((key) => key.startsWith("A|") && shapeOf(key) === "kenburns")
-      .filter((key) => HOLDS_PICTURES.includes(field(key, "lean") ?? ""))
-      .sort();
+      .filter((key) => HOLDS_PICTURES.includes(field(key, "lean") ?? ""));
+    const reach = switchedOn.filter((key) => !heldBefore(key)).sort();
     expect(reach.length).toBeGreaterThan(0);
+    // the code before held some of them already, at the same pre-scale: those did not move
+    expect(reach.length).toBeLessThan(switchedOn.length);
     expect(moved).toEqual(reach);
     expect([...(now.reachedKeys ?? [])].sort()).toEqual(reach);
   });

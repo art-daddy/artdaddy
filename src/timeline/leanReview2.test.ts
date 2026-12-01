@@ -248,7 +248,7 @@ describe("F-C: a cover-zoom picture with a crop", () => {
       ]),
     ]);
 
-  it("the answer to the finding, revised by art-daddy/backlog#315: a cover zoom of a cropped picture is held, because holding it asks ffmpeg nothing (the 15 Nov size budget is gone); the crop stays in front of the capped pre-scale and the repeat", () => {
+  it("the answer to the finding, revised by art-daddy/backlog#315: a cover zoom of a cropped picture is held, because holding it asks ffmpeg nothing (the 15 Nov size budget is gone); the crop stays in front of the export's own pre-scale and the repeat", () => {
     const asked: LeanOptions = { stills: true, requests: [] };
     const first = buildRenderCommand(cropped(0.45), OUT, { lean: asked });
     expect(asked.requests).toHaveLength(0);
@@ -256,9 +256,11 @@ describe("F-C: a cover-zoom picture with a crop", () => {
     expect(first.lean?.kept ?? []).not.toContain("not_proven");
     expect(argsOf(first)).not.toContain("-loop 1 -framerate");
     const chain = first.filterComplex.split(";").find((c) => c.startsWith("[0:v]")) ?? "";
+    const preScale = chain.search(/scale=w=\d+:h=\d+:force_original_aspect_ratio=increase/);
     expect(chain.indexOf("crop=iw*")).toBeGreaterThan(-1);
-    expect(chain.indexOf("crop=iw*")).toBeLessThan(chain.indexOf("min(trunc(iw/2)*2"));
-    expect(chain.indexOf("min(trunc(iw/2)*2")).toBeLessThan(chain.indexOf("loop=loop"));
+    expect(chain.indexOf("crop=iw*")).toBeLessThan(preScale);
+    expect(preScale).toBeLessThan(chain.indexOf("loop=loop"));
+    expect(chain).not.toContain("min(trunc(iw");
   });
 
   it("(control) a cropped picture in a fixed box is fitted to exactly its box whatever the crop, so it is held, with the crop in front of the repeat in the graph", () => {
@@ -651,13 +653,9 @@ const ALL_OFF: LeanOptions = {
 const stripWindows = (s: string): string =>
   s.replace(/(a='alpha\(X,Y\)\*[^']*')(:enable='[^']*')/g, "$1");
 const TAIL = /loop=loop=-1:size=1:start=0,settb=1\/\d+,setpts=N,trim=duration=[\d.]+,/g;
-/** A held picture's zoom pre-scale asks for at most its own size (art-daddy/backlog#315): back to the plain request it replaces. */
-const CAPPED =
-  /scale=w='max\(2,min\(trunc\(iw\/2\)\*2,(\d+)\)\)':h='max\(2,min\(trunc\(ih\/2\)\*2,(\d+)\)\)'/g;
-function canon(
-  plan: Plan,
-  strip: { windows?: boolean; caps?: boolean; loops?: boolean; held?: boolean },
-): string {
+/** The pre-scale art-daddy/backlog#315 first gave a held zoom (at most the picture's own size), withdrawn on review (2 Dec 2026): it changed the picture. */
+const CAPPED = /min\(trunc\(iw\/2\)\*2,|min\(trunc\(ih\/2\)\*2,/g;
+function canon(plan: Plan, strip: { windows?: boolean; caps?: boolean; loops?: boolean }): string {
   let removedLoops = 0;
   const args = (list: readonly string[]): string[] => {
     const out: string[] = [];
@@ -683,7 +681,6 @@ function canon(
   const text = (s: string): string => {
     let t = strip.windows ? stripWindows(s) : s;
     if (strip.loops) t = t.replace(TAIL, "");
-    if (strip.held) t = t.replace(CAPPED, "scale=w=$1:h=$2");
     return t;
   };
   const { lean: _lean, args: a, steps, assFiles, filterComplex, ...rest } = plan;
@@ -911,7 +908,7 @@ describe("composition: each switch alone is the reference plus its own edit (ran
     expect(windowed).toBeGreaterThan(40);
   }, 120_000);
 
-  it("fix 3 alone replaces each held picture's `-loop 1 -framerate` by exactly one repeat in the graph and caps a held zoom's pre-scale at the picture's own size, and nothing else (no probe answers: since art-daddy/backlog#315 a cover zoom is held too)", () => {
+  it("fix 3 alone replaces each held picture's `-loop 1 -framerate` by exactly one repeat in the graph, and nothing else: a held zoom keeps the export's own pre-scale (no probe answers: since art-daddy/backlog#315 a cover zoom is held too)", () => {
     let held = 0;
     let capped = 0;
     fc.assert(
@@ -924,9 +921,9 @@ describe("composition: each switch alone is the reference plus its own edit (ran
         if (!ref.ok) return;
         expect(lean.ok).toBe(true);
         if (!lean.ok) return;
-        expect(
-          canon(lean.value, { loops: true, held: true }).replace(/"removedLoops":\d+/, ""),
-        ).toBe(canon(ref.value, { loops: true }).replace(/"removedLoops":\d+/, ""));
+        expect(canon(lean.value, { loops: true }).replace(/"removedLoops":\d+/, "")).toBe(
+          canon(ref.value, { loops: true }).replace(/"removedLoops":\d+/, ""),
+        );
         // every `-loop 1 -framerate` that is gone has its repeat in a graph, and no repeat appears without one gone
         expect(loopsOf(ref.value) - loopsOf(lean.value)).toBe(tailsOf(lean.value));
         held += tailsOf(lean.value);
@@ -935,7 +932,7 @@ describe("composition: each switch alone is the reference plus its own edit (ran
       { numRuns: 250, seed: 20261117 },
     );
     expect(held).toBeGreaterThan(40);
-    expect(capped).toBeGreaterThan(5);
+    expect(capped, "a held pre-scale capped at the picture's own size").toBe(0);
   }, 120_000);
 });
 

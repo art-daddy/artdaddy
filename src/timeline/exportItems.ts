@@ -313,7 +313,7 @@ async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promi
       fps: typeof args.fps === "number" ? args.fps : undefined,
       branding,
       range: { from: c.from, to: c.to },
-      // Each picture is decoded once and shrunk once here too (art-daddy/backlog#315), under the same switch as the whole timeline's.
+      // Each picture is decoded once and fitted once here too (art-daddy/backlog#315), under the same switch as the whole timeline's.
       ...(readLeanFlags().stills ? { holdPictures: true } : {}),
     };
     // The same rule as the whole timeline's, decided for this clip's own length and picture. A clip on its own keeps 0.27.0's recipe (Phase 3a) apart from its

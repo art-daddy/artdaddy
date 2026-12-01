@@ -1,6 +1,7 @@
 ﻿import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { LeanOptions, LeanProbed } from "./leanOptions";
+import { typesFor } from "./effectRegistry";
 import { LeanTally } from "./leanRecord";
 import { heldPictureLoop, leanPictureLoop, type PictureLoopRequest } from "./leanStills";
 import type { Timeline } from "./model";
@@ -205,45 +206,47 @@ describe("the builder: a picture is read once and its fitted frame is repeated",
       { lean: { stills: true } } as Any,
     );
     expect(cropped.lean?.ran).toEqual(["stills"]);
-    expect(cropped.filterComplex).toMatch(/\[0:v\]setsar=1,crop=[^,]+,scale=w='max\(2,min\(/);
-    expect(cropped.filterComplex).toContain("loop=loop=-1:size=1:start=0");
+    expect(cropped.filterComplex).toMatch(
+      /\[0:v\]setsar=1,crop=[^,]+,scale=w=\d+:h=\d+:force_original_aspect_ratio=increase:force_divisible_by=2,loop=loop=-1:size=1:start=0/,
+    );
   });
 
-  it("the pre-scale of a held zoom never asks for more than the picture's own size unless the picture turns; a video's, and a picture's with the switch off, is 0.27.0's", () => {
+  it("a held picture keeps the export's own pre-scale, whatever it shows: zoom past its pixels, turn, every effect of the registry, a grade; the copy is the size every filter after it always ran at (the review of 2 Dec 2026)", () => {
     // 1.2 times a 108 x 192 canvas: the largest box is 130 x 230 (made even).
-    const capped =
-      "scale=w='max(2,min(trunc(iw/2)*2,130))':h='max(2,min(trunc(ih/2)*2,230))':force_original_aspect_ratio=increase:force_divisible_by=2";
     const old = "scale=w=130:h=230:force_original_aspect_ratio=increase:force_divisible_by=2";
-    const held = buildRenderCommand(project([zooming("cover")]), OUT, {
-      lean: { stills: true },
-    } as Any);
-    expect(held.filterComplex).toContain(capped);
-    expect(held.filterComplex).not.toContain(old);
-    for (const lean of [{ stills: false }, { stills: true, plain: true }] as const) {
-      const plan = buildRenderCommand(project([zooming("cover")]), OUT, { lean } as Any);
-      expect(plan.filterComplex).toContain(old);
-      expect(plan.filterComplex).not.toContain("min(trunc(iw");
+    const looks: [string, Record<string, unknown>][] = [
+      ["plain", {}],
+      ["rotate 12", { rotate: 12 }],
+      ["rotate 0", { rotate: 0 }],
+      [
+        "rotate keyframed",
+        {
+          rotate: [
+            { t: 0, v: 0 },
+            { t: 2, v: 30 },
+          ],
+        },
+      ],
+      ["grade", { color: { contrast: 1.3, saturation: 1.4 } }],
+      ...typesFor("video").map((type): [string, Record<string, unknown>] => [
+        `effect ${type}`,
+        { effects: [{ type, params: type === "custom" ? { expr: "boxblur=2" } : {} }] },
+      ]),
+    ];
+    for (const [name, extra] of looks) {
+      const t = project([zooming("cover", 2, extra)]);
+      const base = buildRenderCommand(t, OUT, { lean: { stills: false } } as Any);
+      expect(base.filterComplex, name).toContain(old);
+      for (const options of [{ lean: { stills: true } }, { holdPictures: true }]) {
+        const held = buildRenderCommand(t, OUT, options as Any);
+        expect(held.filterComplex, name).toContain("loop=loop=-1:size=1:start=0");
+        expect(held.filterComplex, name).toContain(old);
+        expect(held.filterComplex, name).not.toContain("min(trunc(iw");
+      }
     }
     const video = { ...zooming("cover"), media_ref: "/v.mp4" };
     const moving = buildRenderCommand(project([video]), OUT, { lean: { stills: true } } as Any);
     expect(moving.filterComplex).toContain(old);
-    expect(moving.filterComplex).not.toContain("min(trunc(iw");
-    // A picture that turns keeps its largest box: its turn is made from the copy, at the size it is shown.
-    for (const rotate of [
-      12,
-      0,
-      [
-        { t: 0, v: 0 },
-        { t: 2, v: 30 },
-      ],
-    ]) {
-      const turning = buildRenderCommand(project([zooming("cover", 2, { rotate })]), OUT, {
-        lean: { stills: true },
-      } as Any);
-      expect(turning.lean?.ran, JSON.stringify(rotate)).toEqual(["stills"]);
-      expect(turning.filterComplex, JSON.stringify(rotate)).toContain(old);
-      expect(turning.filterComplex, JSON.stringify(rotate)).not.toContain("min(trunc(iw");
-    }
   });
 
   it("zoom and stills together: the mask still takes the zoomed picture (a picture's own repeat is not an animated reader's loop), asks ffmpeg about the held pre-scale, and both are on the record", () => {
@@ -254,8 +257,10 @@ describe("the builder: a picture is read once and its fitted frame is repeated",
     expect(first.lean?.ran).toEqual(["stills"]);
     expect(first.lean?.kept).toContain("unknown_source");
     expect(asked.requests).toHaveLength(1);
-    // The mask is asked about the pre-scale the chain really runs: the capped one.
-    expect(asked.requests?.[0].filters).toContain("min(trunc(iw/2)*2,130)");
+    // The mask is asked about the pre-scale the chain really runs: the export's own.
+    expect(asked.requests?.[0].filters).toContain(
+      "scale=w=130:h=230:force_original_aspect_ratio=increase:force_divisible_by=2",
+    );
     const probed = new Map<string, LeanProbed>(
       (asked.requests ?? []).map((r) => [
         r.key,
@@ -282,7 +287,7 @@ describe("the builder: a picture is read once and its fitted frame is repeated",
     const held = buildRenderCommand(t, OUT, { range: { from: 0, to: 120 }, holdPictures: true });
     expect(argsOf(held)).not.toContain("-loop");
     expect(held.filterComplex.match(/loop=loop=-1:size=1:start=0/g)).toHaveLength(2);
-    expect(held.filterComplex).toContain("min(trunc(iw/2)*2,130)");
+    expect(held.filterComplex).not.toContain("min(trunc(iw");
     // no lean record, and the fade keeps its per-frame mask on every frame of the clip (lean_fades would window it)
     expect(held.lean).toBeUndefined();
     expect(
@@ -290,12 +295,7 @@ describe("the builder: a picture is read once and its fitted frame is repeated",
         /loop=loop=-1:size=1:start=0,settb=1\/30,setpts=N,trim=duration=[\d.]+,/g,
         "",
       ),
-    ).toBe(
-      base.filterComplex.replace(
-        "scale=w=130:h=230:force_original_aspect_ratio=increase:force_divisible_by=2",
-        "scale=w='max(2,min(trunc(iw/2)*2,130))':h='max(2,min(trunc(ih/2)*2,230))':force_original_aspect_ratio=increase:force_divisible_by=2",
-      ),
-    );
+    ).toBe(base.filterComplex);
     const look = buildRenderCommand(t, "/look.png", { holdPictures: true }, { frame: 10 });
     const lookBase = buildRenderCommand(t, "/look.png", {}, { frame: 10 });
     expect(look.args).toEqual(lookBase.args);

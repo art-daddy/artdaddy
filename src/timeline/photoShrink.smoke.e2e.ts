@@ -47,13 +47,14 @@ import {
   resetE2EDocuments,
 } from "../tools/__e2e";
 import { joinPath } from "../tools/store";
+import { typesFor } from "./effectRegistry";
 import { ensureTimeline } from "./engine";
 import { exportTool } from "./exportItems";
 import { whenExportEnds } from "./exportQueue";
 import { parseShowinfo } from "./leanProbe";
 import { setCanvasTool } from "./ops";
 import { addClipsTool } from "./placement";
-import { setClipPropertiesTool, setKeyframesTool } from "./props";
+import { applyColorTool, applyEffectsTool, setClipPropertiesTool, setKeyframesTool } from "./props";
 import {
   buildLeanRenderCommand,
   buildRenderCommand,
@@ -222,6 +223,12 @@ interface Motion {
   /** Degrees, first and last frame; no Rotate keyframes when absent. */
   turn?: readonly [number, number];
   fit?: "cover" | "contain";
+  /** Effects of the registry, as apply_effects adds them (its defaults where no params are given). */
+  effects?: readonly { type: string; params?: Record<string, unknown> }[];
+  /** A colour grade, as apply_color sets it. */
+  grade?: Record<string, number>;
+  /** A crop of the picture, fractions of each side, as the Inspector sets it. */
+  crop?: { left?: number; right?: number; top?: number; bottom?: number };
 }
 
 /** A photo placed at `at` for `frames` frames with `motion`; its clip id. */
@@ -260,6 +267,19 @@ async function placePhoto(
       ctx,
     )) as Rec;
     expect(set.ok, JSON.stringify(set)).toBe(true);
+  }
+  if (motion.crop) {
+    const crop = { left: 0, right: 0, top: 0, bottom: 0, ...motion.crop };
+    const r2 = (await setClipPropertiesTool({ clip_ids: [id], crop }, ctx)) as Rec;
+    expect(r2.ok, JSON.stringify(r2)).toBe(true);
+  }
+  if (motion.effects) {
+    const r2 = (await applyEffectsTool({ clip_ids: [id], add: [...motion.effects] }, ctx)) as Rec;
+    expect(r2.ok, JSON.stringify(r2)).toBe(true);
+  }
+  if (motion.grade) {
+    const r2 = (await applyColorTool({ clip_ids: [id], ...motion.grade }, ctx)) as Rec;
+    expect(r2.ok, JSON.stringify(r2)).toBe(true);
   }
   return id;
 }
@@ -308,6 +328,17 @@ async function photoOf(w: number, h: number, hue = 0): Promise<string> {
   return file;
 }
 
+/** The same test card as a PNG (RGB, so any size, odd ones too: a JPEG's colour is stored at half size). Made once per machine. */
+async function pngOf(w: number, h: number): Promise<string> {
+  const file = joinPath(FIXTURES, `card-${w}x${h}.png`);
+  if (existsSync(file) && statSync(file).size > 0) return file;
+  await ff(["-y", "-f", "lavfi", "-i", `testsrc2=s=${w}x${h}:d=1`, "-frames:v", "1", file]);
+  return file;
+}
+
+const pictureOf = (c: { photo: readonly [number, number]; png?: true }): Promise<string> =>
+  c.png ? pngOf(...c.photo) : photoOf(...c.photo);
+
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------
 // 1. The picture: the frames the code before the change exported
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -320,11 +351,10 @@ interface PixelCase {
   name: string;
   what: string;
   photo: readonly [number, number];
+  /** The picture is a PNG (RGB: any size), not a JPEG. */
+  png?: true;
   motion: Motion;
   frames: readonly number[];
-  /** The photo does not turn and its largest box is bigger than it: the copy stays at the photo's own size and each frame is scaled from it once, where the
-   *  code before scaled it up to the largest box and then down again. Its frames are the same picture and never softer, not the same pixels (see the test). */
-  capped?: true;
 }
 
 const PIXEL_CASES: readonly PixelCase[] = [
@@ -365,15 +395,14 @@ const PIXEL_CASES: readonly PixelCase[] = [
   },
   {
     name: "past-original",
-    what: "a small photo (400 x 300) zoomed past its own pixels, 1 to 3: the copy stays at the photo's size and each frame is scaled from it once",
+    what: "a small photo (400 x 300) zoomed past its own pixels, 1 to 3: held at its largest box, as the export always drew it",
     photo: [400, 300],
     motion: { zoom: [1, 3] },
     frames: [0, 15, 29],
-    capped: true,
   },
   {
     name: "past-original-turned",
-    what: "the same photo zoomed past its own pixels while it turns: its copy is its largest box, as before, because the turn is made from the copy",
+    what: "the same photo zoomed past its own pixels while it turns",
     photo: [400, 300],
     motion: { zoom: [1, 3], turn: [0, 10] },
     frames: [0, 15, 29],
@@ -394,11 +423,10 @@ const PIXEL_CASES: readonly PixelCase[] = [
   },
   {
     name: "zoom-x10",
-    what: "an extreme zoom, 1 to 10: the copy stays at the photo's own size",
+    what: "an extreme zoom, 1 to 10",
     photo: [1600, 1200],
     motion: { zoom: [1, 10] },
     frames: [0, 15, 29],
-    capped: true,
   },
   {
     name: "tiny",
@@ -414,22 +442,42 @@ const PIXEL_CASES: readonly PixelCase[] = [
     motion: { zoom: [1, 1.4], turn: [0, 12] },
     frames: [0, 29],
   },
+  {
+    name: "odd-png",
+    what: "an odd-sized PNG (31 x 23) zoomed 1 to 1.5: its shape is kept (rounded down to 30 x 22, it covered the frame 4 rows shorter)",
+    photo: [31, 23],
+    png: true,
+    motion: { zoom: [1, 1.5] },
+    frames: [0, 29],
+  },
+  {
+    name: "odd-crop",
+    what: "a PNG cropped to an odd width (399 of its 400 columns) zoomed 1 to 3: its shape is kept",
+    photo: [400, 300],
+    png: true,
+    motion: { zoom: [1, 3], crop: { left: 0.0025 } },
+    frames: [0, 29],
+  },
+  {
+    name: "grade",
+    what: "a colour grade on a 400 x 300 photo zoomed 1 to 3 (its box 1920 x 1440): the grade runs on the copy at the size it always ran at",
+    photo: [400, 300],
+    motion: { zoom: [1, 3], grade: { contrast: 1.3, saturation: 1.4 } },
+    frames: [0, 15, 29],
+  },
+  // Every video effect of the registry (effectRegistry.ts, from the bundled contract), on the photo the review of 2 Dec 2026 found blurred 4.8 times too much
+  // when its copy stopped at the photo's own size: an effect runs on the copy, so its result depends on the copy's size (a blur's radius is in pixels).
+  ...typesFor("video").map((type): PixelCase => ({
+    name: `effect-${type}`,
+    what: `${type} on a 400 x 300 photo zoomed 1 to 3 (its box 1920 x 1440): the effect runs on the copy at the size it always ran at`,
+    photo: [400, 300],
+    motion: {
+      zoom: [1, 3],
+      effects: [{ type, ...(type === "custom" ? { params: { expr: "boxblur=2" } } : {}) }],
+    },
+    frames: [0, 15, 29],
+  })),
 ];
-
-/** How much detail a frame shows: the mean luma step between neighbouring pixels, across and down. A softer picture has smaller steps. */
-function sharpness(p: Picture): number {
-  const luma = (i: number): number =>
-    0.299 * p.rgb[i * 3] + 0.587 * p.rgb[i * 3 + 1] + 0.114 * p.rgb[i * 3 + 2];
-  let sum = 0;
-  let n = 0;
-  for (let y = 0; y < p.h - 1; y++)
-    for (let x = 0; x < p.w - 1; x++) {
-      const i = y * p.w + x;
-      sum += Math.abs(luma(i) - luma(i + 1)) + Math.abs(luma(i) - luma(i + p.w));
-      n += 2;
-    }
-  return sum / n;
-}
 
 /** One pixel case: the slowest took 69 s on the busy lab PC with the change alone, and the frames before add 0.27.0's recipe (a 10x zoom pre-scaled to
  *  6400 x 4800 for every frame). */
@@ -457,7 +505,7 @@ describe("art-daddy/backlog#315: a photo's frames are the frames the export made
       async () => {
         useExportJob.setState({ engine: "auto" });
         const ctx = await project(`pix-${c.name}`, SMALL);
-        const id = await placePhoto(ctx, await photoOf(...c.photo), 0, CLIP_FRAMES, c.motion);
+        const id = await placePhoto(ctx, await pictureOf(c), 0, CLIP_FRAMES, c.motion);
         __setExportFlag("lean_stills", false);
         const before = await exportWhole(ctx, `${c.name}-before`);
         __setExportFlag("lean_stills", true);
@@ -485,21 +533,8 @@ describe("art-daddy/backlog#315: a photo's frames are the frames the export made
             if (door === "whole timeline") seen.set(`${c.name}@${n}`, blocks);
             const d = difference(blocks, wasBlocks);
             const label = `${c.name}@${n} through the ${door}`;
-            if (!c.capped) {
-              console.log(`[backlog#315] ${label}: ${told(d)}`);
-              if (!within(d, TOLERANCE)) failed.push(`${label}: ${told(d)}`);
-              continue;
-            }
-            // Scaled once instead of twice: the same picture (no region moved or changed colour beyond the parity lane's own cross-platform level) and
-            // never softer than the frame before (measured 1 Dec 2026: -1.1% to +8.3% of its detail; a 2% loss fails).
-            const detailWas = sharpness(was);
-            const detail = sharpness(full);
-            console.log(
-              `[backlog#315] ${label}: ${told(d)}; detail ${detail.toFixed(3)} (was ${detailWas.toFixed(3)})`,
-            );
-            if (d.mean > EXPORT_TOLERANCE.arm64.mean) failed.push(`${label}: ${told(d)}`);
-            if (!(detail >= detailWas * 0.98))
-              failed.push(`${label}: softer, detail ${detail} < ${detailWas}`);
+            console.log(`[backlog#315] ${label}: ${told(d)}`);
+            if (!within(d, TOLERANCE)) failed.push(`${label}: ${told(d)}`);
           }
         }
         expect(failed, `allowed mean ${TOLERANCE.mean}, max ${TOLERANCE.max}`).toEqual([]);
@@ -551,59 +586,98 @@ async function heldCopy(plan: RenderPlan, input: number): Promise<[number, numbe
   return [shown[0].width, shown[0].height];
 }
 
+/** The size the export makes of the same picture when it reads it for every frame (0.27.0's recipe, `plan` built without holding it): its chain from the file
+ *  through the zoom's pre-scale, run the same way. A held picture's copy must be exactly this: the size every effect, grade and turn after it has always run at. */
+async function readEveryFrame(plan: RenderPlan, input: number): Promise<[number, number]> {
+  const head = `[${input}:v]`;
+  const chain = plan.filterComplex.split(";").find((c) => c.startsWith(head));
+  expect(chain, `the chain of input ${input}`).toBeDefined();
+  expect(chain!.includes("loop=loop=-1"), "the picture is read for every frame").toBe(false);
+  const preScale = /scale=w=\d+:h=\d+:force_original_aspect_ratio=\w+:force_divisible_by=2/.exec(
+    chain!,
+  );
+  expect(preScale, "its chain pre-scales the picture for its zoom").not.toBeNull();
+  const inputs = plan.args.flatMap((a, i) => (a === "-i" ? [plan.args[i + 1]] : []));
+  const r = await nodeRunner.run("ffmpeg", [
+    ...["-hide_banner", "-nostdin", "-v", "info", "-i", inputs[input]],
+    ...["-vf", `${chain!.slice(head.length, preScale!.index + preScale![0].length)},showinfo`],
+    ...["-frames:v", "1", "-f", "null", "-"],
+  ]);
+  expect(r.code, r.stderr.slice(-1500)).toBe(0);
+  const shown = parseShowinfo(r.stderr);
+  expect(shown.length).toBeGreaterThan(0);
+  return [shown[0].width, shown[0].height];
+}
+
 describe("art-daddy/backlog#315: the copy a held photo keeps", () => {
+  // The copy is the size the export always drew the picture from (its fit, or its zoom's largest box): shrunk once when the photo is bigger, and never
+  // capped at the photo's own size when it is smaller, because every effect, grade and turn after it runs at that size (the review of 2 Dec 2026: a blur on
+  // a 400 x 300 photo zoomed 1 to 3 came out 4.8 times as wide with the copy stopped at 400 x 300). Each case is also checked against the size the same
+  // export makes when it reads the picture for every frame.
   const cases: {
     name: string;
     photo: [number, number];
-    zoom: [number, number];
-    turn?: [number, number];
+    png?: true;
+    motion: Motion;
     copy: (c: [number, number]) => void;
   }[] = [
     {
       // 1.6 times a 640 x 360 frame is a 1024 x 576 box; covered by a 4:3 photo, 1024 x 768. Smaller than the photo: shrunk to exactly that.
       name: "a photo bigger than its largest box is shrunk to it",
       photo: [1600, 1200],
-      zoom: [1, 1.6],
+      motion: { zoom: [1, 1.6] },
       copy: (c) => expect(c).toEqual([1024, 768]),
     },
     {
-      // The same with a turn: a turning photo is shrunk to its largest box too.
       name: "a turning photo bigger than its largest box is shrunk to it",
       photo: [1600, 1200],
-      zoom: [1, 1.6],
-      turn: [0, 10],
+      motion: { zoom: [1, 1.6], turn: [0, 10] },
       copy: (c) => expect(c).toEqual([1024, 768]),
     },
     {
       // Its largest box is 0.35 of the frame (224 x 126, covered at 224 x 168): never the frame's 640 x 480.
       name: "a photo shown smaller than the frame is shrunk to its own box, not the frame",
       photo: [1600, 1200],
-      zoom: [0.25, 0.35],
+      motion: { zoom: [0.25, 0.35] },
       copy: (c) => expect(c).toEqual([224, 168]),
     },
     {
-      name: "a photo zoomed past its own pixels keeps its own size",
+      // 3 times the frame is a 1920 x 1080 box, covered at 1920 x 1440.
+      name: "a photo zoomed past its own pixels is held at its largest box, where the export always drew it from",
       photo: [400, 300],
-      zoom: [1, 3],
-      copy: (c) => expect(c).toEqual([400, 300]),
+      motion: { zoom: [1, 3] },
+      copy: (c) => expect(c).toEqual([1920, 1440]),
     },
     {
-      name: "an extreme zoom (10x) keeps the photo's own size, where it used to make a 6400 x 4800 copy",
+      name: "the same photo with a blur is held at that box too: the blur runs at the size it always ran at",
+      photo: [400, 300],
+      motion: { zoom: [1, 3], effects: [{ type: "blur" }] },
+      copy: (c) => expect(c).toEqual([1920, 1440]),
+    },
+    {
+      name: "a turning photo zoomed past its own pixels is held at its largest box",
+      photo: [400, 300],
+      motion: { zoom: [1, 3], turn: [0, 10] },
+      copy: (c) => expect(c).toEqual([1920, 1440]),
+    },
+    {
+      name: "an extreme zoom (10x) is held at its largest box",
       photo: [1600, 1200],
-      zoom: [1, 10],
-      copy: (c) => expect(c).toEqual([1600, 1200]),
+      motion: { zoom: [1, 10] },
+      copy: (c) => expect(c).toEqual([6400, 4800]),
     },
     {
-      name: "a tiny photo is never enlarged",
+      // The box the export gives this tiny photo at the zoom's peak, as staging 22d29892 made it (192 x 144; the code with the cap kept 32 x 24).
+      name: "a tiny photo is held at its largest box",
       photo: [32, 24],
-      zoom: [1, 1.5],
-      copy: (c) => expect(c).toEqual([32, 24]),
+      motion: { zoom: [1, 1.5] },
+      copy: (c) => expect(c).toEqual([192, 144]),
     },
     {
       // 1.4 times the frame is 896 x 504; a 9:16 photo covers it at 896 x 1593 (made even: 896 x 1594), under its own 900 x 1600.
       name: "a portrait photo in a landscape frame is shrunk to the box it covers",
       photo: [900, 1600],
-      zoom: [1, 1.4],
+      motion: { zoom: [1, 1.4] },
       copy: (c) => {
         expect(c[0]).toBe(896);
         expect(c[1]).toBeGreaterThanOrEqual(1592);
@@ -611,13 +685,19 @@ describe("art-daddy/backlog#315: the copy a held photo keeps", () => {
       },
     },
     {
-      // The one exception, pinned: a TURNING photo zoomed past its own pixels keeps its largest box (3 times the frame, covered at 1920 x 1440), as before,
-      // because its turn is made from the copy and turned at 400 x 300 then enlarged it is visibly softer ("past-original-turned" above).
-      name: "a turning photo zoomed past its own pixels keeps its largest box, as the code before did",
+      // Odd sides keep their shape: rounded down to 30 x 22 first, the copy came out 1.2% wider than the picture.
+      name: "an odd-sized PNG (31 x 23) keeps its shape",
+      photo: [31, 23],
+      png: true,
+      motion: { zoom: [1, 1.5] },
+      copy: (c) => expect(Math.abs(c[0] / c[1] - 31 / 23)).toBeLessThan(0.01),
+    },
+    {
+      name: "a PNG cropped to an odd width (399 x 300) keeps its shape",
       photo: [400, 300],
-      zoom: [1, 3],
-      turn: [0, 10],
-      copy: (c) => expect(c).toEqual([1920, 1440]),
+      png: true,
+      motion: { zoom: [1, 3], crop: { left: 0.0025 } },
+      copy: (c) => expect(Math.abs(c[0] / c[1] - 399 / 300)).toBeLessThan(0.002),
     },
   ];
   for (const c of cases) {
@@ -625,23 +705,23 @@ describe("art-daddy/backlog#315: the copy a held photo keeps", () => {
       c.name,
       async () => {
         const ctx = await project(`copy-${c.name.slice(0, 24).replace(/\W+/g, "-")}`, SMALL);
-        await placePhoto(ctx, await photoOf(...c.photo), 0, CLIP_FRAMES, {
-          zoom: c.zoom,
-          ...(c.turn ? { turn: c.turn } : {}),
-        });
+        await placePhoto(ctx, await pictureOf(c), 0, CLIP_FRAMES, c.motion);
         const loaded = await loadForRender(ctx, "working");
         expect(loaded.ok).toBe(true);
         if (!loaded.ok) return;
         const out = joinPath(ROOT, "copy.mp4");
-        // Both doors: the whole timeline's lean build and a clip on its own.
+        const range = { from: 0, to: CLIP_FRAMES };
+        // Both doors: the whole timeline's lean build and a clip on its own; and the same clip read for every frame, as before.
         const whole = await buildLeanRenderCommand(ctx, loaded.seconds, out, {
           engine: "file-sequence-v1",
         });
-        const clip = buildRenderCommand(loaded.seconds, out, {
-          range: { from: 0, to: CLIP_FRAMES },
-          holdPictures: true,
-        });
-        for (const plan of [whole, clip]) c.copy(await heldCopy(plan, 0));
+        const clip = buildRenderCommand(loaded.seconds, out, { range, holdPictures: true });
+        const before = await readEveryFrame(buildRenderCommand(loaded.seconds, out, { range }), 0);
+        for (const plan of [whole, clip]) {
+          const copy = await heldCopy(plan, 0);
+          expect(copy, "the copy is the size the export made before it was held").toEqual(before);
+          c.copy(copy);
+        }
       },
       120_000,
     );

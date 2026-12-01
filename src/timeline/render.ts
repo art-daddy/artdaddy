@@ -274,23 +274,17 @@ function fittedPixels(
 /** The pre-scale of a clip whose box animates: its picture at the box's LARGEST size, which the zoom then only shrinks. One text for the chain and for what the lean paths ask ffmpeg
  *  about it (leanProbe.ts: the same key serves the zoom mask).
  *
- *  `held`: the pre-scale of a picture decoded once (leanStills.ts, art-daddy/backlog#315) is its one copy, so it is never made bigger than the picture itself: each side asks
- *  for the box's largest size or the picture's own (made even), whichever is smaller, and ffmpeg's aspect rule then works from those two. A picture at least as big as its
- *  largest box asks for exactly what it asked before (the same size, so the same pixels); a smaller one stays at its own size and the zoom scales it up frame by frame, once,
- *  where it was scaled up here and then down again. Never below 2 pixels a side. The caller passes false for a picture that turns (see its call). */
+ *  A picture decoded once (leanStills.ts, art-daddy/backlog#315) is held right after this, at exactly this size, even when that is bigger than the picture: every
+ *  effect, grade and turn after it runs at this size, so a copy capped at the picture's own size changed the picture (a blur on a 400 x 300 photo zoomed 1 to 3 came
+ *  out 4.8 times as wide, and odd sides lost their shape: the review of 2 Dec 2026). */
 function preScaleText(
   sizeW: Animatable | undefined,
   sizeH: Animatable | undefined,
   w: number,
   h: number,
   fit: FitKind,
-  held = false,
 ): string {
-  const width = evenPx(peak(sizeW, w));
-  const height = evenPx(peak(sizeH, h));
-  if (!held)
-    return `scale=w=${width}:h=${height}:force_original_aspect_ratio=${fitAspect(fit)}:force_divisible_by=2`;
-  return `scale=w='max(2,min(trunc(iw/2)*2,${width}))':h='max(2,min(trunc(ih/2)*2,${height}))':force_original_aspect_ratio=${fitAspect(fit)}:force_divisible_by=2`;
+  return `scale=w=${evenPx(peak(sizeW, w))}:h=${evenPx(peak(sizeH, h))}:force_original_aspect_ratio=${fitAspect(fit)}:force_divisible_by=2`;
 }
 
 /** Per-frame px anims for the ffmpeg overlay/scale, derived from the normalized
@@ -885,8 +879,8 @@ interface Input {
   reader?: StillReader;
   /** How the export reads and loops the still (media/stillReader.ts stillLoop). */
   loop?: StillLoop;
-  /** The picture is decoded once, shrunk once and its frame repeated in the graph (fix 3 and the shrink of art-daddy/backlog#315, leanStills.ts): its `loop.graph` is that
-   *  repeat, not an animated reader's loop, and a zoom's pre-scale never makes it bigger than it is. */
+  /** The picture is decoded once, fitted or pre-scaled once and its frame repeated in the graph (fix 3 and art-daddy/backlog#315, leanStills.ts): its `loop.graph` is that
+   *  repeat, not an animated reader's loop. */
   leanStill?: true;
   /** Frame window: an animated still shown as this ONE decoded frame of a single pass (the frame the
    *  export shows there), repeated like a picture, instead of replaying every pass before it. */
@@ -1518,9 +1512,9 @@ function buildSingleRenderCommand(
       const visible = onCanvasFrames(pc, fps);
       if (visible.first >= rng.to || visible.end <= rng.from) continue;
     }
-    // Fix 3 and the shrink (leanStills.ts, art-daddy/backlog#315): a picture decoded once, shrunk once to the largest size this export draws it at (its fit, or a zoom's
-    // pre-scale capped at its own size) and that one frame repeated in the graph, or null: today's read of the file for every frame. Decided here, for a picture that is
-    // an input of THIS command (a clip outside the exported range counts nothing; a look's window never holds one).
+    // Fix 3 and art-daddy/backlog#315 (leanStills.ts): a picture decoded once, fitted or pre-scaled once to the size this export draws it from (its fit, or its zoom's
+    // largest box) and that one frame repeated in the graph, or null: today's read of the file for every frame. Decided here, for a picture that is an input of THIS
+    // command (a clip outside the exported range counts nothing; a look's window never holds one).
     if ((lean || holdPictures) && isImg && input.reader !== undefined && input.loop !== undefined) {
       const held = lean
         ? leanPictureLoop({ lean, tally: leanTally, reader: input.reader, fps })
@@ -1760,16 +1754,7 @@ function buildSingleRenderCommand(
       // (scene.ts fitRects). Everything before it runs at the box's LARGEST size,
       // so the zoom only ever shrinks what was rendered and keeps the detail.
       const foar = fitAspect(fit);
-      // A picture that turns keeps its largest box even above its own size: the turn resamples the copy, and turned at the photo's own size and enlarged
-      // afterwards it comes out visibly softer (art-daddy/backlog#315, photoShrink.smoke.e2e.ts "past-original-turned").
-      preScale = preScaleText(
-        r.sizeW,
-        r.sizeH,
-        w,
-        h,
-        fit,
-        inp.isImage && inp.leanStill === true && r.rotate === undefined,
-      );
+      preScale = preScaleText(r.sizeW, r.sizeH, w, h, fit);
       parts.push(preScale);
       sizeAnim = {
         wBox: r.sizeW !== undefined ? compileAnim(r.sizeW, "t", r.tin) : String(w),
