@@ -4,6 +4,9 @@
 // Transcription is stubbed by putting whisper's output where the app cache keeps it for the file,
 // which is the same door a real second run comes through. That keeps whisper out of the test
 // without faking the module boundary.
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { addCaptionsTool } from "./captions";
@@ -327,6 +330,38 @@ describe("add_captions", () => {
     await addCaptionsTool({ max_words: 1, max_gap_seconds: 0.5 }, ctx);
     const caps = captions(await loadTimeline(store));
     expect(Number(caps[0].timeline_out)).toBe(Number(caps[1].timeline_in));
+  });
+
+  it("captions every word the voice filter kept, one a caption, of the engine's own run over 64.6 s of speech (S1)", async () => {
+    // The patched engine's capture (__fixtures__/whisper/vad/mask, art-daddy/backlog#318): today's decode of the file,
+    // which stamps "Good morning and" from 0 s while the voice starts at 1.48 s, and the filter's record of it. Kept as
+    // the app keeps it, then read, chunked one word a caption and placed: no word the transcript keeps may be lost on the
+    // way (moved words that shared a frame were squeezed out of the track).
+    const { ctx, store } = await seededCtx();
+    await applyOp(store, "canvas", (tl) => {
+      tl.canvas = { ...tl.canvas, fps: FPS };
+    });
+    const ref = "library/s1.wav";
+    await withAudio(ctx, ref, Math.ceil(64.6 * FPS));
+    const mask = (name: string): unknown =>
+      JSON.parse(
+        readFileSync(
+          path.join(__dirname, "__fixtures__", "whisper", "vad", "mask", `${name}.json`),
+          "utf8",
+        ),
+      );
+    const decoded = mask("plain-speech") as Any;
+    const { speech } = mask("spans-speech") as Any;
+    const { transcriptCacheSlot, peekTranscript } = await import("./transcribe");
+    const src = String(await ctx.store.resolveRef(ref));
+    const slot = await transcriptCacheSlot(ctx, src);
+    await (await ctx.store.appCache())!.put(slot.namespace, slot.key!, { ...decoded, speech });
+    const kept = (await peekTranscript(ctx, src))!.words.map((w) => w.word);
+    expect(kept.slice(0, 3)).toEqual(["Good", "morning", "and"]);
+
+    const r = (await addCaptionsTool({ max_words: 1, max_gap_seconds: 0 }, ctx)) as Any;
+    expect(r.ok, JSON.stringify(r)).toBe(true);
+    expect(captions(await loadTimeline(store)).map(textOf)).toEqual(kept);
   });
 
   it("applies casing to what the viewer reads", async () => {

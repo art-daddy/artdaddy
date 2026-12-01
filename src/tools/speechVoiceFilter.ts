@@ -331,29 +331,68 @@ export function wordsInVoice(
   return words.map(({ sentence }) => inVoice(spans, sentence));
 }
 
+/** The shortest a word is made, and the least its start is moved past the word before it, when masking moves the words of
+ *  a sentence into its voice ({@link wordTimesInVoice}): a tenth of a second, a frame or more at any frame rate from 10
+ *  fps up. Moved words that shared one time were squeezed out of a one-word-a-caption track (captionChunk.ts `fitSpans`
+ *  drops a caption its successor starts on): vad-lab's S1 lost "morning" and "and", 219 words kept, 217 captioned. */
+export const MOVED_WORD_S = 0.1;
+
 /** Each word's time as kept, by {@link VOICE_FILTER_MODE}:
  *  - cutting, as the engine wrote it: our patch already put it on the file's clock, inside the voice;
  *  - masking, inside the voiced part of its sentence (from where the first voice that overlaps the sentence starts to
  *    where the last one ends, within the sentence): the engine stamps the first word of a window at the window's start
  *    and can stretch a last word to the end of the audio, so after a music intro "Good" ran from 0 s to 21.8 s and the
- *    full stop of the last sentence over the 20 s outro (vad-lab's capture, X4). A word of a sentence that does not
- *    overlap the voice, or of a file with no voice, is left as it was (it is not kept).
- *  The end is never before the start. */
+ *    full stop of the last sentence over the 20 s outro (vad-lab's capture, X4).
+ *  A sentence is the run of consecutive words given the same sentence time. One whose words are all inside its voiced
+ *  part keeps the engine's times. Of one that is not, every word is put inside, in the engine's order, each starting
+ *  {@link MOVED_WORD_S} or more after the one before and lasting that long or more, so no two share a time and none has
+ *  no length; when its voiced part is too short for that, the sentence keeps the engine's times. A word of a sentence
+ *  that does not overlap the voice, or of a file with no voice, is left as it was (it is not kept). */
 export function wordTimesInVoice(
   words: readonly HeardWord[],
   voice: VoiceHeard,
   mode: VoiceFilterMode = VOICE_FILTER_MODE,
 ): Span[] {
-  if (mode === "cut" || !voice.found) return words.map(({ word }) => word);
+  const times: Span[] = words.map(({ word }) => word);
+  if (mode === "cut" || !voice.found) return times;
   const spans = normalizeSpans(voice.spans);
-  return words.map(({ word, sentence: [s0, s1] }) => {
-    const over = spans.filter(([lo, hi]) => inVoice([[lo, hi]], [s0, s1]));
-    if (!over.length) return word;
-    const lo = Math.max(s0, over[0][0]);
-    const hi = Math.max(lo, Math.min(s1, over[over.length - 1][1]));
-    const start = Math.min(Math.max(word[0], lo), hi);
-    return [start, Math.min(Math.max(word[1], start), hi)] as const;
-  });
+  for (let first = 0; first < words.length;) {
+    const [s0, s1] = words[first].sentence;
+    let end = first + 1;
+    while (end < words.length && words[end].sentence[0] === s0 && words[end].sentence[1] === s1)
+      end++;
+    const over = spans.filter((span) => inVoice([span], [s0, s1]));
+    if (over.length) {
+      const lo = Math.max(s0, over[0][0]);
+      const hi = Math.min(s1, over[over.length - 1][1]);
+      placeInside(times, first, end, lo, hi);
+    }
+    first = end;
+  }
+  return times;
+}
+
+/** {@link wordTimesInVoice} for the words `first` to `end` (not included) of one sentence, whose voiced part is
+ *  `[lo, hi]`: in place. */
+function placeInside(times: Span[], first: number, end: number, lo: number, hi: number): void {
+  const own = times.slice(first, end);
+  if (own.every(([a, b]) => a >= lo && b <= hi)) return;
+  if (!(hi - lo >= (end - first) * MOVED_WORD_S)) return;
+  // Forward: into the voice, each start a step after the last, each word a step long at least.
+  let before = -Infinity;
+  for (let i = first; i < end; i++) {
+    const a = Math.max(Math.min(Math.max(times[i][0], lo), hi), before + MOVED_WORD_S);
+    const b = Math.max(Math.min(Math.max(times[i][1], a), hi), a + MOVED_WORD_S);
+    times[i] = [a, b];
+    before = a;
+  }
+  // Back from the end of the voice, for the words the steps pushed past it: there is room for every step.
+  let after = hi;
+  for (let i = end - 1; i >= first; i--) {
+    const a = Math.min(times[i][0], after - MOVED_WORD_S);
+    times[i] = [a, Math.min(Math.max(times[i][1], a + MOVED_WORD_S), hi)];
+    after = a;
+  }
 }
 
 /** When masking, a file whose voice starts this many seconds in or later is decoded from where its voice starts: whisper.cpp

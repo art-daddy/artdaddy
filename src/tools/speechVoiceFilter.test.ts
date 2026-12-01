@@ -16,6 +16,7 @@ import {
   complementSpans,
   decodeFrom,
   isPinnedVoiceModel,
+  MOVED_WORD_S,
   msToSeconds,
   namesPinnedVoiceModel,
   NO_SPEECH_MIN_S,
@@ -1509,27 +1510,81 @@ describe("how the app uses what the filter heard (the mode)", () => {
     );
   });
 
-  it("puts, when masking, each word of a sentence in the voice inside the voiced part of that sentence, and moves no other", () => {
+  /** Sentences of several words each, in order: every word given its sentence's time, as a transcript gives them. */
+  const sentencesArb = fc
+    .array(fc.tuple(stretchArb(1500), fc.array(stretchArb(300), { minLength: 1, maxLength: 8 })), {
+      maxLength: 6,
+    })
+    .map((sentences) =>
+      sentences.flatMap(([sentence, spoken]) =>
+        [...spoken].sort((x, y) => x[0] - y[0]).map((word) => ({ word, sentence })),
+      ),
+    );
+  /** The runs of consecutive words given the same sentence time, as [first, end) places. */
+  const runsOf = (words: readonly { sentence: Span }[]): Array<[number, number]> => {
+    const runs: Array<[number, number]> = [];
+    words.forEach(({ sentence }, i) => {
+      const last = runs[runs.length - 1];
+      const same =
+        last &&
+        words[i - 1].sentence[0] === sentence[0] &&
+        words[i - 1].sentence[1] === sentence[1];
+      if (same) last[1] = i + 1;
+      else runs.push([i, i + 1]);
+    });
+    return runs;
+  };
+
+  it("puts, when masking, every word of a sentence that strays out of its voice inside it, in order, none sharing a time or without length", () => {
     fc.assert(
-      fc.property(wordsArb, voiceArb, (words, voice) => {
+      fc.property(sentencesArb, voiceArb, (words, voice) => {
         const times = wordTimesInVoice(words, voice, "mask");
         expect(times).toHaveLength(words.length);
-        words.forEach(({ word, sentence }, i) => {
-          const [start, end] = times[i];
-          const part = voicedPart(sentence, voice.spans);
-          const at = `${JSON.stringify(word)} in ${JSON.stringify(sentence)}, voice ${JSON.stringify(voice.spans)}`;
-          if (!part) {
-            expect(times[i], at).toEqual(word);
-            return;
+        for (const [first, end] of runsOf(words)) {
+          const engine = words.slice(first, end).map(({ word }) => word);
+          const got = times.slice(first, end);
+          const part = voicedPart(words[first].sentence, voice.spans);
+          const at = `${JSON.stringify(engine)} in ${JSON.stringify(words[first].sentence)}, voice ${JSON.stringify(voice.spans)}`;
+          const inside = part && engine.every(([a, b]) => a >= part[0] && b <= part[1]);
+          // Kept as the engine wrote it: no voice in the sentence, all of it already in the voice, or too little voice
+          // to give every word its own time.
+          if (!part || inside || part[1] - part[0] < engine.length * MOVED_WORD_S) {
+            expect(got, at).toEqual(engine);
+            continue;
           }
-          expect(start, at).toBeGreaterThanOrEqual(part[0]);
-          expect(end, at).toBeGreaterThanOrEqual(start);
-          expect(end, at).toBeLessThanOrEqual(part[1]);
-          // A word already inside it keeps its time.
-          if (word[0] >= part[0] && word[1] <= part[1]) expect(times[i], at).toEqual(word);
-        });
+          got.forEach(([start, stop], k) => {
+            expect(start, at).toBeGreaterThanOrEqual(part[0] - 1e-9);
+            expect(stop, at).toBeLessThanOrEqual(part[1] + 1e-9);
+            expect(stop - start, at).toBeGreaterThanOrEqual(MOVED_WORD_S - 1e-9);
+            if (k > 0)
+              expect(start - got[k - 1][0], at).toBeGreaterThanOrEqual(MOVED_WORD_S - 1e-9);
+          });
+        }
       }),
     );
+  });
+
+  it("gives, when masking, the words today's decode stamps before the voice their own times after it starts (vad-lab's S1)", () => {
+    // "Good morning and" stamped from 0 s while the voice starts at 1.48 s: put on one time, two of them were lost from a
+    // track of one-word captions.
+    const sentence: Span = [0, 10];
+    const voice = { found: true, spans: [[1.48, 63.26]] as Span[] };
+    const words = (
+      [
+        [0, 0.44],
+        [0.44, 1.22],
+        [1.22, 1.55],
+        [1.55, 2.1],
+        [2.1, 2.3],
+      ] as Span[]
+    ).map((word) => ({ word, sentence }));
+    const times = wordTimesInVoice(words, voice, "mask");
+    expect(times[0][0]).toBe(1.48);
+    for (let k = 1; k < times.length; k++)
+      expect(times[k][0] - times[k - 1][0]).toBeGreaterThanOrEqual(MOVED_WORD_S - 1e-9);
+    // The word after them keeps its own end, the one after that its time.
+    expect(times[3][1]).toBe(2.1);
+    expect(times[4]).toEqual([2.1, 2.3]);
   });
 
   it("never puts, when masking, a word of a sentence before one that started earlier", () => {
