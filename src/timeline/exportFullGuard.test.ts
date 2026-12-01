@@ -21,11 +21,15 @@
 // `exportFullGuard.always.sha256.json` was printed from the tree after that change (ALWAYS_COMBINED), also kept untouched. The chip test
 // then got a third size class (`uhd60`: 3840 x 2160 and smaller pictures of 31 to 60 frames a second, which had no class and so always
 // ran on the processor), so the chip lookup is now made for such a picture, and `exportFullGuard.uhd60.sha256.json` was printed from
-// the tree after that change (UHD60_COMBINED), also kept untouched. Last, the export tool's reply stopped telling an assistant how long
+// the tree after that change (UHD60_COMBINED), also kept untouched. Then the export tool's reply stopped telling an assistant how long
 // the export is expected to take when that time is a guess from the size of the export (a time worked out from this PC's own earlier
 // exports is told as before): only the words of the reply's note differ, so only section C moves, and `exportFullGuard.noguess.sha256.json`
-// was printed from the tree after that change: it is the one the four sections below compare with. The last three describes read the files
-// from disk and check that what differs between neighbours is what that change can reach and nothing else.
+// was printed from the tree after that change (NOGUESS_COMBINED), also kept untouched. Last, each photo became decoded once and shrunk once
+// (art-daddy/backlog#315): a picture is held whenever the photo switch is on, without first asking ffmpeg its size, and a held zoom that
+// does not turn is never pre-scaled above the photo's own size, so only the Ken Burns shape's plans with the switch on move (section A), and
+// `exportFullGuard.shrink.sha256.json` was printed from the tree after that change: it is the one the four sections below compare with.
+// The last four describes read the files from disk and check that what differs between neighbours is what that change can reach and
+// nothing else.
 //
 //   check mode (the default): every hash is recomputed and compared with the fixture: every key present and equal, no key extra.
 //   print mode: EXPORT_GUARD_PRINT=<absolute path of a NEW file> writes the hashes there (UTF-8, LF, keys sorted) and compares
@@ -97,14 +101,17 @@ import { buildRenderCommand, encoderOptions, type RenderPlan } from "./render";
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.noguess.sha256.json";
+const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.shrink.sha256.json";
+const NOGUESS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.noguess.sha256.json";
 const UHD60_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.uhd60.sha256.json";
 const ALWAYS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.always.sha256.json";
 const OLD_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.sha256.json";
 const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
-/** The combined hash of the fixture printed after an assistant stopped being told a guessed time (set once, when the fixture was made; see the header). */
-const PINNED_COMBINED = "50880e6bc0b76e27a5e78ef83f394e1cbf926d4e2eb8a36f6866cfa2e3aab36e";
+/** The combined hash of the fixture printed after each photo became decoded once and shrunk once (set once, when the fixture was made; see the header). */
+const PINNED_COMBINED = "260f62d77227d926fe09acc37cd249915bafc6a179574eb8ef7852cd06c42a26";
+/** The combined hash of the fixture printed after an assistant stopped being told a guessed time, before the photo shrink (kept as the record; see the header). */
+const NOGUESS_COMBINED = "50880e6bc0b76e27a5e78ef83f394e1cbf926d4e2eb8a36f6866cfa2e3aab36e";
 /** The combined hash of the fixture printed after the chip test got its third size class, before that change (kept as the record; see the header). */
 const UHD60_COMBINED = "bc08c42d43115dfe367f62b03cd2fbdd6f2777701cfbe369ed911b9ef6203715";
 /** The combined hash of the fixture printed after the chip became the rule, before the third size class (kept as the record; see the header). */
@@ -1999,7 +2006,7 @@ const MOVED_BY_THE_NO_GUESS_RULE: Record<SectionName, number> = { A: 0, B: 0, C:
 describe("what the rule for a guessed time moved: the fixture before it against the one printed after it", () => {
   const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
     const before = readFixture(UHD60_FIXTURE);
-    const now = readFixture();
+    const now = readFixture(NOGUESS_FIXTURE);
     const moved = Object.keys(now.hashes)
       .filter((key) => now.hashes[key] !== before.hashes[key])
       .sort();
@@ -2055,5 +2062,61 @@ describe("what the rule for a guessed time moved: the fixture before it against 
     expect(calls(now).filter((key) => !movedSet.has(key))).toEqual(
       measured.filter((key) => !movedSet.has(key)),
     );
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What the photo shrink moved (art-daddy/backlog#315): the fixture before it against the one printed after it (both read from disk)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures. A picture is held, and a held zoom that does not turn is pre-scaled to at most its own size, only
+ *  in a plan built with the photo switch on: of the ten shapes only the Ken Burns one has a zooming picture, and sections B, C and D build none. A later change of the
+ *  rule shows up as a change of these numbers. */
+const MOVED_BY_THE_SHRINK: Record<SectionName, number> = { A: 41, B: 0, C: 0, D: 0 };
+/** The lean option ids of section A whose switches hold pictures (`leanOf`: on, probed and mixed carry `stills: true`; `-` builds none and plain asks for 0.27.0). */
+const HOLDS_PICTURES = ["on", "probed", "mixed"];
+
+describe("what the photo shrink moved: the fixture before it against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(NOGUESS_FIXTURE);
+    const now = readFixture();
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+  const shapeOf = (key: string): string => key.split("|")[2];
+
+  it("keeps the fixture before the shrink as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the earlier fixture's own lines").toBe(NOGUESS_COMBINED);
+    expect(before.combined).toBe(NOGUESS_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.noguess.sha256.json",
+      combined: NOGUESS_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /each photo became decoded once and shrunk once/,
+    );
+  });
+
+  it("has the same keys in both, and only the command builder (section A) moved", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    for (const name of ["B", "C", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_SHRINK,
+    );
+  });
+
+  it("moved every plan of a zooming picture built with the photo switch on, and nothing else; the new fixture lists them", () => {
+    const { now, moved } = both();
+    const reach = Object.keys(now.hashes)
+      .filter((key) => key.startsWith("A|") && shapeOf(key) === "kenburns")
+      .filter((key) => HOLDS_PICTURES.includes(field(key, "lean") ?? ""))
+      .sort();
+    expect(reach.length).toBeGreaterThan(0);
+    expect(moved).toEqual(reach);
+    expect([...(now.reachedKeys ?? [])].sort()).toEqual(reach);
   });
 });

@@ -183,12 +183,13 @@ async function project(
   return ctx;
 }
 
-/** What a person gives one photo in the Inspector: Fit cover, and Scale and Rotate keyframes on its first and last frame (in frames of the clip). */
+/** What a person gives one photo in the Inspector: Fit cover (or `fit`), and Scale and Rotate keyframes on its first and last frame (in frames of the clip). */
 interface Motion {
   /** The box's scale of the canvas, first and last frame; a fixed box when both are the same. */
   zoom: readonly [number, number];
   /** Degrees, first and last frame; no Rotate keyframes when absent. */
   turn?: readonly [number, number];
+  fit?: "cover" | "contain";
 }
 
 /** A photo placed at `at` for `frames` frames with `motion`; its clip id. */
@@ -206,7 +207,10 @@ async function placePhoto(
   )) as Rec;
   expect(r.ok, JSON.stringify(r)).toBe(true);
   const id = String((r.created as Rec[])[0].clip_id);
-  const fit = (await setClipPropertiesTool({ clip_ids: [id], fit: "cover" }, ctx)) as Rec;
+  const fit = (await setClipPropertiesTool(
+    { clip_ids: [id], fit: motion.fit ?? "cover" },
+    ctx,
+  )) as Rec;
   expect(fit.ok, JSON.stringify(fit)).toBe(true);
   const last = frames - 1;
   const keyed: [string, readonly [number, number]][] = [["scale", motion.zoom]];
@@ -786,7 +790,8 @@ describe("art-daddy/backlog#315 guards: 4K, 48-megapixel photos that turn and zo
 //    shape  s<n>: n photos, exported in full;  g<n>: n photos, the graph's first 60 frames to a null sink (graphRun)
 //    door   whole: the Export dialog's whole timeline on Standard (one ffmpeg);  clip: one clip on its own;  stream: the streamed engine's parts run one
 //           after another into files, then its final encode (what Automatic picks over 2560 x 1440; the app pipes them instead)
-//    zoom   z20: 2 -> 1 (KEN_BURNS);  z14: 1 -> 1.4.  Every photo also turns 0 -> 12 degrees.
+//    zoom   z20: 2 -> 1 (KEN_BURNS);  z14: 1 -> 1.4;  c20: KEN_BURNS with Fit contain (no per-pixel aperture: a cover zoom's clip on its own pays
+//           0.27.0's per-pixel aperture on every frame, art-daddy/backlog#293, which this change does not touch).  Every photo also turns 0 -> 12 degrees.
 // Rows go to REPORT/measurements.jsonl (ARTDADDY_SHRINK_REPORT moves it), with ARTDADDY_SHRINK_HEAD naming the code that ran.
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -830,7 +835,12 @@ describe.skipIf(MEASURE.length === 0)("art-daddy/backlog#315 measurements", () =
       async () => {
         const [shape, door, zoomName] = scenario.split("-");
         const n = Number(shape.slice(1));
-        const motion: Motion = zoomName === "z14" ? { zoom: [1, 1.4], turn: [0, 12] } : KEN_BURNS;
+        const motion: Motion =
+          zoomName === "z14"
+            ? { zoom: [1, 1.4], turn: [0, 12] }
+            : zoomName === "c20"
+              ? { ...KEN_BURNS, fit: "contain" }
+              : KEN_BURNS;
         const runs: Metered[] = [];
         const { ctx, ids } = await reel4k(scenario, n, motion, runs);
         useExportJob.setState({ engine: "file-sequence-v1" });
