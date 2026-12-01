@@ -1,0 +1,4699 @@
+{
+ "what": "The accuracy gate of speechGate.json (FLEURS 20 languages + GigaSpeech English; the gate's own clips, references, scorer and 2-point rule against its stored baseline B: small f16, 5 beams, graphics chip, no filter) run for the voice filter (art-daddy/backlog#318, the design's M6) and the candidates around it. Each cell is the setting the app decodes with today (G, B on the chip; ZC, ZBC and, for Arabic, Bcpu on the processor) run the candidate's way, with the filter arguments in measured_with. Written by the run's own scripts from its transcripts; never edited by hand.",
+ "rule": {
+  "pass_if": "diff_points <= 2.0 and ci_high <= 4.0",
+  "fail_if": "diff_points > 2.0",
+  "otherwise": "weak",
+  "bootstrap_draws": 2000,
+  "ci": "95% paired bootstrap over utterances, seeded per set and setting"
+ },
+ "baseline": {
+  "id": "B",
+  "variant": "f16",
+  "beam": 5,
+  "model": "ggml-small.bin",
+  "flags": []
+ },
+ "candidates": {
+  "today": "today: no filter (speechGate.json as shipped)",
+  "cutter": "VOICE_FILTER_MODE 'cut': the decode runs with the filter on (--vad), at the design's settings -vt 0.5 -vspd 250 -vsd 500 -vp 250 -vo 0.1 (measured_with); not re-run at -vspd 160, as the cutter does not ship",
+  "cutter_vsd2000_vp400": "a sweep candidate of the filter decode: -vsd 2000 -vp 400, the rest as the design (not chosen: the lab kept the design's settings)",
+  "mask_word_pad250": "MASK by word: today's decode, a word kept when its first token's start is inside a filter span (the design's spans, -vp 250 included, no extra)",
+  "mask_word_pad650": "MASK by word, spans widened by an extra 400 ms",
+  "mask_segment_vspd250": "VOICE_FILTER_MODE 'mask' (wordsInVoice, decodeFrom): today's decode, an engine sentence kept when it overlaps a span of the filter's own launch (--vad-spans-only), at the design's settings (measured_with); a file with no span is not decoded. No clip of these sets is without voice or starts its voice 30 s in, so every decode starts where today's does. The rule drops 4 of the 5,187 sentences of the stored decodes, all bracketed sound annotations before speech that the scorer strips, so every scored transcript is today's",
+  "mask_segment_vspd160": "the same mask with the spans at -vspd 160 (vad-app's setting, so a short answer such as \"No.\" is heard): the spans differ from 250's on 1 clip of 1,070 and the same sentences are kept, so every cell is the 250 one",
+  "level": "levelling only: ffmpeg -af dynaudnorm in front (the app's ffmpeg sidecar), no filter",
+  "level_cutter": "levelling and the design's filter decode"
+ },
+ "engine": "whisper.cpp v1.9.2. Each cell names the build it came from in 'engines' below; the builds give the same words and spans (controls), so cells from different builds are one measurement",
+ "engines": {
+  "b3": "the app's shipped Vulkan build whisper-vulkan-v1.9.2-sdk1.4.357.0-b3 (whisper.dll and every ggml library byte-identical to the build that made the stored gate outputs): cutter G and B rows on the chip, the -vsd 2000 -vp 400 candidate, levelling G rows",
+  "b4ci2": "the voice-filter patched build from CI (art-daddy/artdaddy run 46689647623, zip SHA-256 c9b5ef9ca598896f89fc07f9fb9b1deff74434640e5c660e69fc9efa0aeac8e4, one-thread filter): cutter processor rows, levelling B rows, today's small f16 at 5 beams on the processor for Arabic (the one processor pairing the shipped gate never measured), and the spans-only launches (--vad-spans-only) the shipped mask's spans come from",
+  "stored": "today's cells and the MASK rows: the gate's stored decodes (the gate's own run of 2 Nov 2026 and the processor run of 15 Nov 2026), masked by the filter's spans: the MASK by word rows by the spans read from the b3 runs' engine lines (the design's settings), the app's mask rows by b4ci2's spans-only speech blocks (at -vspd 250 and at 160)"
+ },
+ "controls": [
+  "b3 without the filter = the stored gate outputs: G on de+ja 80/80 transcripts identical; ZC (processor) on de 40/40",
+  "b4ci (CI run 46659844150, the first patched build) without the filter = stored G on de 40/40; with the filter = b3 with the filter on es+id 80/80",
+  "b4ci2 (CI run 46689647623) without the filter = stored G on de 40/40 and stored ZC (processor) on de 40/40; with the filter = b3 with the filter on es+id+nl 120/120; its speech blocks = the spans read from b3's engine lines, 120/120 clips; levelled B on ko = b3's 40/40",
+  "b4ci2's spans-only launches at the design's settings (-vspd 250) = the spans read from b3's engine lines on all 1,070 clips of the 21 sets; at -vspd 160 the spans differ on 1 clip (vi 10169179696365895477: a 730 ms span added), every clip has voice at both, and the mask keeps the same sentences, all 5,187",
+  "16-bit conversion alone (no levelling) = G on 212 of 230 transcripts (en, de, zh), so the levelling rows measure dynaudnorm"
+ ],
+ "filter": {
+  "model": {
+   "file": "ggml-silero-v6.2.0.bin",
+   "bytes": 885098,
+   "sha256": "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987"
+  }
+ },
+ "measured_with": {
+  "today": {
+   "mode": null,
+   "args": null
+  },
+  "cutter": {
+   "mode": "cut",
+   "args": [
+    "--vad",
+    "-vm",
+    "ggml-silero-v6.2.0.bin",
+    "-vt",
+    "0.5",
+    "-vspd",
+    "250",
+    "-vsd",
+    "500",
+    "-vp",
+    "250",
+    "-vo",
+    "0.1"
+   ]
+  },
+  "cutter_vsd2000_vp400": {
+   "mode": "cut",
+   "args": [
+    "--vad",
+    "-vm",
+    "ggml-silero-v6.2.0.bin",
+    "-vt",
+    "0.5",
+    "-vspd",
+    "250",
+    "-vsd",
+    "2000",
+    "-vp",
+    "400",
+    "-vo",
+    "0.1"
+   ]
+  },
+  "mask_word_pad250": {
+   "mode": null,
+   "args": [
+    "--vad",
+    "-vm",
+    "ggml-silero-v6.2.0.bin",
+    "-vt",
+    "0.5",
+    "-vspd",
+    "250",
+    "-vsd",
+    "500",
+    "-vp",
+    "250",
+    "-vo",
+    "0.1"
+   ]
+  },
+  "mask_word_pad650": {
+   "mode": null,
+   "args": [
+    "--vad",
+    "-vm",
+    "ggml-silero-v6.2.0.bin",
+    "-vt",
+    "0.5",
+    "-vspd",
+    "250",
+    "-vsd",
+    "500",
+    "-vp",
+    "250",
+    "-vo",
+    "0.1"
+   ]
+  },
+  "mask_segment_vspd250": {
+   "mode": "mask",
+   "args": [
+    "--vad",
+    "-vm",
+    "ggml-silero-v6.2.0.bin",
+    "-vt",
+    "0.5",
+    "-vspd",
+    "250",
+    "-vsd",
+    "500",
+    "-vp",
+    "250",
+    "-vo",
+    "0.1"
+   ]
+  },
+  "mask_segment_vspd160": {
+   "mode": "mask",
+   "args": [
+    "--vad",
+    "-vm",
+    "ggml-silero-v6.2.0.bin",
+    "-vt",
+    "0.5",
+    "-vspd",
+    "160",
+    "-vsd",
+    "500",
+    "-vp",
+    "250",
+    "-vo",
+    "0.1"
+   ]
+  },
+  "level": {
+   "mode": null,
+   "args": null
+  },
+  "level_cutter": {
+   "mode": null,
+   "args": [
+    "--vad",
+    "-vm",
+    "ggml-silero-v6.2.0.bin",
+    "-vt",
+    "0.5",
+    "-vspd",
+    "250",
+    "-vsd",
+    "500",
+    "-vp",
+    "250",
+    "-vo",
+    "0.1"
+   ]
+  }
+ },
+ "sets": [
+  {
+   "set": "en",
+   "language": "en",
+   "utterances": 150,
+   "baseline_error_pct": 6.02,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 6.56,
+      "diff_points": 0.54,
+      "ci_low": 0.06,
+      "ci_high": 1.03,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 6.02,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 6.44,
+      "diff_points": 0.42,
+      "ci_low": -0.1,
+      "ci_high": 0.92,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 7.52,
+      "diff_points": 1.5,
+      "ci_low": 0.72,
+      "ci_high": 2.4,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 7.46,
+      "diff_points": 1.44,
+      "ci_low": 0.55,
+      "ci_high": 2.39,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 7.62,
+      "diff_points": 1.6,
+      "ci_low": 0.81,
+      "ci_high": 2.43,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter_vsd2000_vp400": {
+     "G": {
+      "error_pct": 6.44,
+      "diff_points": 0.42,
+      "ci_low": -0.13,
+      "ci_high": 0.95,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 15.47,
+      "diff_points": 9.45,
+      "ci_low": 8.47,
+      "ci_high": 10.43,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 14.99,
+      "diff_points": 8.97,
+      "ci_low": 8.05,
+      "ci_high": 9.92,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 15.31,
+      "diff_points": 9.29,
+      "ci_low": 8.33,
+      "ci_high": 10.3,
+      "verdict": "fail"
+     },
+     "ZBC": null
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 11.82,
+      "diff_points": 5.8,
+      "ci_low": 4.91,
+      "ci_high": 6.64,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 11.27,
+      "diff_points": 5.25,
+      "ci_low": 4.47,
+      "ci_high": 6.03,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 11.66,
+      "diff_points": 5.64,
+      "ci_low": 4.7,
+      "ci_high": 6.54,
+      "verdict": "fail"
+     },
+     "ZBC": null
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 6.56,
+      "diff_points": 0.54,
+      "ci_low": 0.09,
+      "ci_high": 1.02,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 6.02,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 6.44,
+      "diff_points": 0.42,
+      "ci_low": -0.1,
+      "ci_high": 0.94,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 6.56,
+      "diff_points": 0.54,
+      "ci_low": 0.09,
+      "ci_high": 1.02,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 6.02,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 6.44,
+      "diff_points": 0.42,
+      "ci_low": -0.1,
+      "ci_high": 0.94,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "level": {
+     "G": {
+      "error_pct": 6.47,
+      "diff_points": 0.45,
+      "ci_low": -0.07,
+      "ci_high": 0.99,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 7.72,
+      "diff_points": 1.7,
+      "ci_low": 0.88,
+      "ci_high": 2.6,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  },
+  {
+   "set": "es",
+   "language": "es",
+   "utterances": 40,
+   "baseline_error_pct": 4.62,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 5.32,
+      "diff_points": 0.7,
+      "ci_low": 0.0,
+      "ci_high": 1.64,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 4.62,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 5.32,
+      "diff_points": 0.7,
+      "ci_low": -0.1,
+      "ci_high": 1.54,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 5.42,
+      "diff_points": 0.8,
+      "ci_low": 0.09,
+      "ci_high": 1.74,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 5.42,
+      "diff_points": 0.8,
+      "ci_low": -0.11,
+      "ci_high": 1.83,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 5.62,
+      "diff_points": 1.0,
+      "ci_low": 0.27,
+      "ci_high": 1.88,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter_vsd2000_vp400": {
+     "G": null,
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 15.46,
+      "diff_points": 10.84,
+      "ci_low": 8.98,
+      "ci_high": 12.96,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 14.86,
+      "diff_points": 10.24,
+      "ci_low": 8.53,
+      "ci_high": 12.25,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 15.46,
+      "diff_points": 10.84,
+      "ci_low": 8.96,
+      "ci_high": 13.01,
+      "verdict": "fail"
+     },
+     "ZBC": null
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 12.85,
+      "diff_points": 8.23,
+      "ci_low": 6.58,
+      "ci_high": 10.02,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 12.35,
+      "diff_points": 7.73,
+      "ci_low": 6.27,
+      "ci_high": 9.28,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 12.75,
+      "diff_points": 8.13,
+      "ci_low": 6.49,
+      "ci_high": 9.86,
+      "verdict": "fail"
+     },
+     "ZBC": null
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 5.32,
+      "diff_points": 0.7,
+      "ci_low": 0.0,
+      "ci_high": 1.58,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 4.62,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 5.32,
+      "diff_points": 0.7,
+      "ci_low": -0.1,
+      "ci_high": 1.56,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 5.32,
+      "diff_points": 0.7,
+      "ci_low": 0.0,
+      "ci_high": 1.58,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 4.62,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 5.32,
+      "diff_points": 0.7,
+      "ci_low": -0.1,
+      "ci_high": 1.56,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "level": {
+     "G": {
+      "error_pct": 5.42,
+      "diff_points": 0.8,
+      "ci_low": 0.1,
+      "ci_high": 1.68,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 5.42,
+      "diff_points": 0.8,
+      "ci_low": 0.09,
+      "ci_high": 1.74,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  },
+  {
+   "set": "ru",
+   "language": "ru",
+   "utterances": 40,
+   "baseline_error_pct": 11.58,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 11.7,
+      "diff_points": 0.12,
+      "ci_low": -1.42,
+      "ci_high": 1.59,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 11.58,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 11.94,
+      "diff_points": 0.36,
+      "ci_low": -0.94,
+      "ci_high": 1.76,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 11.34,
+      "diff_points": -0.24,
+      "ci_low": -1.76,
+      "ci_high": 1.11,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 12.91,
+      "diff_points": 1.33,
+      "ci_low": -0.14,
+      "ci_high": 2.91,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 11.7,
+      "diff_points": 0.12,
+      "ci_low": -0.97,
+      "ci_high": 1.3,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter_vsd2000_vp400": {
+     "G": null,
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 19.66,
+      "diff_points": 8.08,
+      "ci_low": 5.88,
+      "ci_high": 10.48,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 19.42,
+      "diff_points": 7.84,
+      "ci_low": 6.19,
+      "ci_high": 9.76,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 19.78,
+      "diff_points": 8.2,
+      "ci_low": 6.11,
+      "ci_high": 10.37,
+      "verdict": "fail"
+     },
+     "ZBC": null
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 17.37,
+      "diff_points": 5.79,
+      "ci_low": 3.54,
+      "ci_high": 8.16,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 17.01,
+      "diff_points": 5.43,
+      "ci_low": 3.9,
+      "ci_high": 7.17,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 17.37,
+      "diff_points": 5.79,
+      "ci_low": 3.68,
+      "ci_high": 8.21,
+      "verdict": "fail"
+     },
+     "ZBC": null
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 11.7,
+      "diff_points": 0.12,
+      "ci_low": -1.27,
+      "ci_high": 1.55,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 11.58,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 11.94,
+      "diff_points": 0.36,
+      "ci_low": -0.94,
+      "ci_high": 1.85,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 11.7,
+      "diff_points": 0.12,
+      "ci_low": -1.27,
+      "ci_high": 1.55,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 11.58,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 11.94,
+      "diff_points": 0.36,
+      "ci_low": -0.94,
+      "ci_high": 1.85,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "level": {
+     "G": {
+      "error_pct": 12.06,
+      "diff_points": 0.48,
+      "ci_low": -0.81,
+      "ci_high": 1.84,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 11.7,
+      "diff_points": 0.12,
+      "ci_low": -0.87,
+      "ci_high": 1.12,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  },
+  {
+   "set": "ko",
+   "language": "ko",
+   "utterances": 40,
+   "baseline_error_pct": 5.76,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 8.16,
+      "diff_points": 2.4,
+      "ci_low": 0.38,
+      "ci_high": 5.73,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 5.76,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 6.54,
+      "diff_points": 0.78,
+      "ci_low": 0.0,
+      "ci_high": 1.6,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 6.43,
+      "diff_points": 0.67,
+      "ci_low": 0.0,
+      "ci_high": 1.37,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 5.7,
+      "diff_points": -0.06,
+      "ci_low": -1.14,
+      "ci_high": 0.89,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 6.76,
+      "diff_points": 1.01,
+      "ci_low": -0.66,
+      "ci_high": 3.35,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "cutter_vsd2000_vp400": {
+     "G": null,
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 23.03,
+      "diff_points": 17.27,
+      "ci_low": 14.35,
+      "ci_high": 20.84,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 21.63,
+      "diff_points": 15.87,
+      "ci_low": 13.59,
+      "ci_high": 18.18,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 21.41,
+      "diff_points": 15.65,
+      "ci_low": 13.03,
+      "ci_high": 18.25,
+      "verdict": "fail"
+     }
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 19.17,
+      "diff_points": 13.42,
+      "ci_low": 10.64,
+      "ci_high": 16.74,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 18.22,
+      "diff_points": 12.47,
+      "ci_low": 10.49,
+      "ci_high": 14.41,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 18.61,
+      "diff_points": 12.86,
+      "ci_low": 10.59,
+      "ci_high": 15.33,
+      "verdict": "fail"
+     }
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 8.16,
+      "diff_points": 2.4,
+      "ci_low": 0.4,
+      "ci_high": 5.85,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 5.76,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 6.54,
+      "diff_points": 0.78,
+      "ci_low": 0.0,
+      "ci_high": 1.62,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 8.16,
+      "diff_points": 2.4,
+      "ci_low": 0.4,
+      "ci_high": 5.85,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 5.76,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 6.54,
+      "diff_points": 0.78,
+      "ci_low": 0.0,
+      "ci_high": 1.62,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "level": {
+     "G": {
+      "error_pct": 7.77,
+      "diff_points": 2.01,
+      "ci_low": 0.19,
+      "ci_high": 5.31,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 6.76,
+      "diff_points": 1.01,
+      "ci_low": -0.34,
+      "ci_high": 3.23,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 6.43,
+      "diff_points": 0.67,
+      "ci_low": 0.05,
+      "ci_high": 1.33,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 5.81,
+      "diff_points": 0.06,
+      "ci_low": -0.83,
+      "ci_high": 0.97,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  },
+  {
+   "set": "pt",
+   "language": "pt",
+   "utterances": 40,
+   "baseline_error_pct": 6.67,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 6.96,
+      "diff_points": 0.29,
+      "ci_low": -0.9,
+      "ci_high": 1.46,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 6.67,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 7.25,
+      "diff_points": 0.58,
+      "ci_low": -0.47,
+      "ci_high": 1.64,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 7.05,
+      "diff_points": 0.39,
+      "ci_low": -0.84,
+      "ci_high": 1.62,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": {
+      "error_pct": 7.05,
+      "diff_points": 0.39,
+      "ci_low": -0.92,
+      "ci_high": 1.77,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter_vsd2000_vp400": {
+     "G": null,
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 12.75,
+      "diff_points": 6.09,
+      "ci_low": 4.62,
+      "ci_high": 7.66,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 13.04,
+      "diff_points": 6.38,
+      "ci_low": 4.99,
+      "ci_high": 7.98,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 13.04,
+      "diff_points": 6.38,
+      "ci_low": 4.94,
+      "ci_high": 8.08,
+      "verdict": "fail"
+     },
+     "ZBC": null
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 10.53,
+      "diff_points": 3.86,
+      "ci_low": 2.54,
+      "ci_high": 5.24,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 10.53,
+      "diff_points": 3.86,
+      "ci_low": 2.7,
+      "ci_high": 5.2,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 11.01,
+      "diff_points": 4.35,
+      "ci_low": 2.97,
+      "ci_high": 5.77,
+      "verdict": "fail"
+     },
+     "ZBC": null
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 6.96,
+      "diff_points": 0.29,
+      "ci_low": -0.82,
+      "ci_high": 1.38,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 6.67,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 7.25,
+      "diff_points": 0.58,
+      "ci_low": -0.49,
+      "ci_high": 1.58,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 6.96,
+      "diff_points": 0.29,
+      "ci_low": -0.82,
+      "ci_high": 1.38,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 6.67,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 7.25,
+      "diff_points": 0.58,
+      "ci_low": -0.49,
+      "ci_high": 1.58,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "level": {
+     "G": {
+      "error_pct": 7.05,
+      "diff_points": 0.39,
+      "ci_low": -0.71,
+      "ci_high": 1.55,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 7.05,
+      "diff_points": 0.39,
+      "ci_low": -0.84,
+      "ci_high": 1.62,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  },
+  {
+   "set": "hi",
+   "language": "hi",
+   "utterances": 40,
+   "baseline_error_pct": 54.85,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 59.13,
+      "diff_points": 4.28,
+      "ci_low": 0.0,
+      "ci_high": 9.44,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 54.85,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 53.99,
+      "diff_points": -0.86,
+      "ci_low": -2.85,
+      "ci_high": 1.3,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 60.08,
+      "diff_points": 5.23,
+      "ci_low": 1.06,
+      "ci_high": 10.17,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 54.85,
+      "diff_points": 0.0,
+      "ci_low": -2.09,
+      "ci_high": 1.95,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 56.37,
+      "diff_points": 1.52,
+      "ci_low": -2.38,
+      "ci_high": 6.54,
+      "verdict": "weak"
+     },
+     "Bcpu": null
+    },
+    "cutter_vsd2000_vp400": {
+     "G": {
+      "error_pct": 58.65,
+      "diff_points": 3.8,
+      "ci_low": 0.69,
+      "ci_high": 7.93,
+      "verdict": "fail"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 60.27,
+      "diff_points": 5.42,
+      "ci_low": 1.11,
+      "ci_high": 10.65,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 55.99,
+      "diff_points": 1.14,
+      "ci_low": -0.29,
+      "ci_high": 2.57,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 55.8,
+      "diff_points": 0.95,
+      "ci_low": -1.2,
+      "ci_high": 3.14,
+      "verdict": "pass"
+     }
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 59.13,
+      "diff_points": 4.28,
+      "ci_low": 0.2,
+      "ci_high": 9.82,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 54.94,
+      "diff_points": 0.1,
+      "ci_low": -0.72,
+      "ci_high": 0.91,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 54.37,
+      "diff_points": -0.48,
+      "ci_low": -2.65,
+      "ci_high": 1.82,
+      "verdict": "pass"
+     }
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 59.13,
+      "diff_points": 4.28,
+      "ci_low": 0.19,
+      "ci_high": 9.6,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 54.85,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 53.99,
+      "diff_points": -0.86,
+      "ci_low": -2.71,
+      "ci_high": 1.19,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 59.13,
+      "diff_points": 4.28,
+      "ci_low": 0.19,
+      "ci_high": 9.6,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 54.85,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 53.99,
+      "diff_points": -0.86,
+      "ci_low": -2.71,
+      "ci_high": 1.19,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "level": {
+     "G": {
+      "error_pct": 61.41,
+      "diff_points": 6.56,
+      "ci_low": 2.06,
+      "ci_high": 11.54,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 53.42,
+      "diff_points": -1.43,
+      "ci_low": -3.48,
+      "ci_high": 0.58,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 61.31,
+      "diff_points": 6.46,
+      "ci_low": 1.69,
+      "ci_high": 12.18,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 53.14,
+      "diff_points": -1.71,
+      "ci_low": -4.51,
+      "ci_high": 0.98,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  },
+  {
+   "set": "id",
+   "language": "id",
+   "utterances": 40,
+   "baseline_error_pct": 33.98,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 34.47,
+      "diff_points": 0.49,
+      "ci_low": -0.87,
+      "ci_high": 1.98,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 33.98,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 34.37,
+      "diff_points": 0.39,
+      "ci_low": -1.02,
+      "ci_high": 1.76,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 34.17,
+      "diff_points": 0.19,
+      "ci_low": -1.27,
+      "ci_high": 1.72,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": {
+      "error_pct": 34.56,
+      "diff_points": 0.58,
+      "ci_low": -0.93,
+      "ci_high": 2.2,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter_vsd2000_vp400": {
+     "G": null,
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 39.61,
+      "diff_points": 5.63,
+      "ci_low": 3.08,
+      "ci_high": 9.53,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 39.03,
+      "diff_points": 5.05,
+      "ci_low": 2.77,
+      "ci_high": 8.36,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 39.51,
+      "diff_points": 5.53,
+      "ci_low": 3.09,
+      "ci_high": 9.31,
+      "verdict": "fail"
+     },
+     "ZBC": null
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 37.48,
+      "diff_points": 3.5,
+      "ci_low": 1.37,
+      "ci_high": 6.67,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 37.18,
+      "diff_points": 3.2,
+      "ci_low": 1.52,
+      "ci_high": 5.69,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 37.38,
+      "diff_points": 3.4,
+      "ci_low": 1.39,
+      "ci_high": 6.46,
+      "verdict": "fail"
+     },
+     "ZBC": null
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 34.47,
+      "diff_points": 0.49,
+      "ci_low": -0.9,
+      "ci_high": 2.0,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 33.98,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 34.37,
+      "diff_points": 0.39,
+      "ci_low": -1.01,
+      "ci_high": 1.72,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 34.47,
+      "diff_points": 0.49,
+      "ci_low": -0.9,
+      "ci_high": 2.0,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 33.98,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 34.37,
+      "diff_points": 0.39,
+      "ci_low": -1.01,
+      "ci_high": 1.72,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "level": {
+     "G": {
+      "error_pct": 34.47,
+      "diff_points": 0.49,
+      "ci_low": -0.9,
+      "ci_high": 1.97,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 34.27,
+      "diff_points": 0.29,
+      "ci_low": -1.16,
+      "ci_high": 1.85,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  },
+  {
+   "set": "it",
+   "language": "it",
+   "utterances": 40,
+   "baseline_error_pct": 9.53,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 8.35,
+      "diff_points": -1.18,
+      "ci_low": -2.45,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 9.53,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 8.35,
+      "diff_points": -1.18,
+      "ci_low": -2.49,
+      "ci_high": 0.09,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 8.45,
+      "diff_points": -1.08,
+      "ci_low": -2.93,
+      "ci_high": 0.73,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": {
+      "error_pct": 8.35,
+      "diff_points": -1.18,
+      "ci_low": -3.04,
+      "ci_high": 0.6,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter_vsd2000_vp400": {
+     "G": null,
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 16.11,
+      "diff_points": 6.58,
+      "ci_low": 4.41,
+      "ci_high": 8.8,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 17.09,
+      "diff_points": 7.56,
+      "ci_low": 5.97,
+      "ci_high": 9.43,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 16.11,
+      "diff_points": 6.58,
+      "ci_low": 4.57,
+      "ci_high": 8.78,
+      "verdict": "fail"
+     },
+     "ZBC": null
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 14.34,
+      "diff_points": 4.81,
+      "ci_low": 3.07,
+      "ci_high": 6.64,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 15.62,
+      "diff_points": 6.09,
+      "ci_low": 4.85,
+      "ci_high": 7.68,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 14.34,
+      "diff_points": 4.81,
+      "ci_low": 2.94,
+      "ci_high": 6.77,
+      "verdict": "fail"
+     },
+     "ZBC": null
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 8.35,
+      "diff_points": -1.18,
+      "ci_low": -2.44,
+      "ci_high": 0.09,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 9.53,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 8.35,
+      "diff_points": -1.18,
+      "ci_low": -2.57,
+      "ci_high": 0.09,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 8.35,
+      "diff_points": -1.18,
+      "ci_low": -2.44,
+      "ci_high": 0.09,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 9.53,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 8.35,
+      "diff_points": -1.18,
+      "ci_low": -2.57,
+      "ci_high": 0.09,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "level": {
+     "G": {
+      "error_pct": 8.45,
+      "diff_points": -1.08,
+      "ci_low": -2.49,
+      "ci_high": 0.29,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 8.06,
+      "diff_points": -1.47,
+      "ci_low": -3.18,
+      "ci_high": 0.3,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  },
+  {
+   "set": "tr",
+   "language": "tr",
+   "utterances": 40,
+   "baseline_error_pct": 15.01,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 16.74,
+      "diff_points": 1.73,
+      "ci_low": -0.14,
+      "ci_high": 3.78,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 15.01,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 14.29,
+      "diff_points": -0.72,
+      "ci_low": -2.17,
+      "ci_high": 0.93,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 14.72,
+      "diff_points": -0.29,
+      "ci_low": -2.3,
+      "ci_high": 1.76,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 13.85,
+      "diff_points": -1.15,
+      "ci_low": -3.32,
+      "ci_high": 0.98,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "cutter_vsd2000_vp400": {
+     "G": null,
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 24.82,
+      "diff_points": 9.81,
+      "ci_low": 7.1,
+      "ci_high": 13.0,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 23.52,
+      "diff_points": 8.51,
+      "ci_low": 6.3,
+      "ci_high": 10.87,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 22.94,
+      "diff_points": 7.94,
+      "ci_low": 4.92,
+      "ci_high": 11.31,
+      "verdict": "fail"
+     }
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 23.52,
+      "diff_points": 8.51,
+      "ci_low": 5.86,
+      "ci_high": 11.68,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 22.51,
+      "diff_points": 7.5,
+      "ci_low": 5.58,
+      "ci_high": 9.7,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 21.5,
+      "diff_points": 6.49,
+      "ci_low": 3.66,
+      "ci_high": 9.59,
+      "verdict": "fail"
+     }
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 16.74,
+      "diff_points": 1.73,
+      "ci_low": 0.0,
+      "ci_high": 3.74,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 15.01,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 14.29,
+      "diff_points": -0.72,
+      "ci_low": -2.18,
+      "ci_high": 0.84,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 16.74,
+      "diff_points": 1.73,
+      "ci_low": 0.0,
+      "ci_high": 3.74,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 15.01,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 14.29,
+      "diff_points": -0.72,
+      "ci_low": -2.18,
+      "ci_high": 0.84,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "level": {
+     "G": {
+      "error_pct": 16.45,
+      "diff_points": 1.44,
+      "ci_low": -0.42,
+      "ci_high": 3.58,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 14.57,
+      "diff_points": -0.43,
+      "ci_low": -2.25,
+      "ci_high": 1.37,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  },
+  {
+   "set": "nl",
+   "language": "nl",
+   "utterances": 40,
+   "baseline_error_pct": 17.69,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 19.43,
+      "diff_points": 1.75,
+      "ci_low": 0.11,
+      "ci_high": 3.35,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 17.69,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 20.52,
+      "diff_points": 2.84,
+      "ci_low": 0.7,
+      "ci_high": 5.22,
+      "verdict": "fail"
+     },
+     "ZBC": {
+      "error_pct": 18.78,
+      "diff_points": 1.09,
+      "ci_low": -0.63,
+      "ci_high": 3.07,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 19.76,
+      "diff_points": 2.07,
+      "ci_low": -0.23,
+      "ci_high": 4.38,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 19.32,
+      "diff_points": 1.64,
+      "ci_low": -0.88,
+      "ci_high": 4.04,
+      "verdict": "weak"
+     },
+     "ZC": {
+      "error_pct": 20.31,
+      "diff_points": 2.62,
+      "ci_low": 0.42,
+      "ci_high": 5.09,
+      "verdict": "fail"
+     },
+     "ZBC": {
+      "error_pct": 17.9,
+      "diff_points": 0.22,
+      "ci_low": -1.59,
+      "ci_high": 2.09,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "cutter_vsd2000_vp400": {
+     "G": {
+      "error_pct": 19.32,
+      "diff_points": 1.64,
+      "ci_low": -0.11,
+      "ci_high": 3.6,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 25.11,
+      "diff_points": 7.42,
+      "ci_low": 5.15,
+      "ci_high": 9.9,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 23.91,
+      "diff_points": 6.22,
+      "ci_low": 4.28,
+      "ci_high": 8.4,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 26.2,
+      "diff_points": 8.52,
+      "ci_low": 5.88,
+      "ci_high": 11.6,
+      "verdict": "fail"
+     },
+     "ZBC": {
+      "error_pct": 24.89,
+      "diff_points": 7.21,
+      "ci_low": 4.73,
+      "ci_high": 10.02,
+      "verdict": "fail"
+     }
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 22.16,
+      "diff_points": 4.48,
+      "ci_low": 1.98,
+      "ci_high": 7.03,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 20.41,
+      "diff_points": 2.73,
+      "ci_low": 1.18,
+      "ci_high": 4.69,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 23.25,
+      "diff_points": 5.57,
+      "ci_low": 2.68,
+      "ci_high": 8.67,
+      "verdict": "fail"
+     },
+     "ZBC": {
+      "error_pct": 21.51,
+      "diff_points": 3.82,
+      "ci_low": 1.34,
+      "ci_high": 6.4,
+      "verdict": "fail"
+     }
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 19.43,
+      "diff_points": 1.75,
+      "ci_low": 0.11,
+      "ci_high": 3.39,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 17.69,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 20.52,
+      "diff_points": 2.84,
+      "ci_low": 0.6,
+      "ci_high": 5.22,
+      "verdict": "fail"
+     },
+     "ZBC": {
+      "error_pct": 18.78,
+      "diff_points": 1.09,
+      "ci_low": -0.68,
+      "ci_high": 3.04,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 19.43,
+      "diff_points": 1.75,
+      "ci_low": 0.11,
+      "ci_high": 3.39,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 17.69,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 20.52,
+      "diff_points": 2.84,
+      "ci_low": 0.6,
+      "ci_high": 5.22,
+      "verdict": "fail"
+     },
+     "ZBC": {
+      "error_pct": 18.78,
+      "diff_points": 1.09,
+      "ci_low": -0.68,
+      "ci_high": 3.04,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "level": {
+     "G": {
+      "error_pct": 20.52,
+      "diff_points": 2.84,
+      "ci_low": 0.6,
+      "ci_high": 5.18,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 17.9,
+      "diff_points": 0.22,
+      "ci_low": -0.88,
+      "ci_high": 1.44,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 20.41,
+      "diff_points": 2.73,
+      "ci_low": 0.44,
+      "ci_high": 5.11,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 17.36,
+      "diff_points": -0.33,
+      "ci_low": -2.24,
+      "ci_high": 1.45,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  },
+  {
+   "set": "pl",
+   "language": "pl",
+   "utterances": 40,
+   "baseline_error_pct": 18.37,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 20.12,
+      "diff_points": 1.75,
+      "ci_low": -0.6,
+      "ci_high": 4.55,
+      "verdict": "weak"
+     },
+     "B": {
+      "error_pct": 18.37,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 19.24,
+      "diff_points": 0.87,
+      "ci_low": -1.01,
+      "ci_high": 2.83,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 18.8,
+      "diff_points": 0.44,
+      "ci_low": -2.38,
+      "ci_high": 3.36,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 18.08,
+      "diff_points": -0.29,
+      "ci_low": -3.04,
+      "ci_high": 2.66,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 17.49,
+      "diff_points": -0.87,
+      "ci_low": -3.44,
+      "ci_high": 1.7,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "cutter_vsd2000_vp400": {
+     "G": null,
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 29.01,
+      "diff_points": 10.64,
+      "ci_low": 7.71,
+      "ci_high": 13.7,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 27.84,
+      "diff_points": 9.48,
+      "ci_low": 7.39,
+      "ci_high": 11.72,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 29.15,
+      "diff_points": 10.79,
+      "ci_low": 8.22,
+      "ci_high": 13.77,
+      "verdict": "fail"
+     }
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 25.8,
+      "diff_points": 7.43,
+      "ci_low": 4.37,
+      "ci_high": 10.7,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 24.34,
+      "diff_points": 5.98,
+      "ci_low": 3.98,
+      "ci_high": 8.16,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 25.36,
+      "diff_points": 7.0,
+      "ci_low": 4.4,
+      "ci_high": 9.82,
+      "verdict": "fail"
+     }
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 20.12,
+      "diff_points": 1.75,
+      "ci_low": -0.64,
+      "ci_high": 4.57,
+      "verdict": "weak"
+     },
+     "B": {
+      "error_pct": 18.37,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 19.24,
+      "diff_points": 0.87,
+      "ci_low": -0.89,
+      "ci_high": 2.81,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 20.12,
+      "diff_points": 1.75,
+      "ci_low": -0.64,
+      "ci_high": 4.57,
+      "verdict": "weak"
+     },
+     "B": {
+      "error_pct": 18.37,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 19.24,
+      "diff_points": 0.87,
+      "ci_low": -0.89,
+      "ci_high": 2.81,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "level": {
+     "G": {
+      "error_pct": 19.97,
+      "diff_points": 1.6,
+      "ci_low": -0.73,
+      "ci_high": 4.28,
+      "verdict": "weak"
+     },
+     "B": {
+      "error_pct": 18.22,
+      "diff_points": -0.15,
+      "ci_low": -2.44,
+      "ci_high": 2.26,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 19.1,
+      "diff_points": 0.73,
+      "ci_low": -2.16,
+      "ci_high": 3.81,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 18.22,
+      "diff_points": -0.15,
+      "ci_low": -2.9,
+      "ci_high": 2.77,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  },
+  {
+   "set": "ar",
+   "language": "ar",
+   "utterances": 40,
+   "baseline_error_pct": 20.63,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 23.09,
+      "diff_points": 2.46,
+      "ci_low": 1.29,
+      "ci_high": 3.7,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 20.63,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 22.68,
+      "diff_points": 2.05,
+      "ci_low": 0.0,
+      "ci_high": 4.13,
+      "verdict": "fail"
+     },
+     "Bcpu": {
+      "error_pct": 22.27,
+      "diff_points": 1.64,
+      "ci_low": 0.3,
+      "ci_high": 2.93,
+      "verdict": "pass"
+     }
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 23.5,
+      "diff_points": 2.87,
+      "ci_low": 1.1,
+      "ci_high": 4.85,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 21.86,
+      "diff_points": 1.23,
+      "ci_low": -0.73,
+      "ci_high": 3.15,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 23.09,
+      "diff_points": 2.46,
+      "ci_low": 0.13,
+      "ci_high": 4.92,
+      "verdict": "fail"
+     },
+     "Bcpu": {
+      "error_pct": 21.72,
+      "diff_points": 1.09,
+      "ci_low": -0.72,
+      "ci_high": 2.94,
+      "verdict": "pass"
+     }
+    },
+    "cutter_vsd2000_vp400": {
+     "G": null,
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 29.37,
+      "diff_points": 8.74,
+      "ci_low": 6.67,
+      "ci_high": 10.81,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 26.37,
+      "diff_points": 5.74,
+      "ci_low": 4.15,
+      "ci_high": 7.48,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 29.1,
+      "diff_points": 8.47,
+      "ci_low": 5.96,
+      "ci_high": 11.18,
+      "verdict": "fail"
+     }
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 26.91,
+      "diff_points": 6.28,
+      "ci_low": 4.43,
+      "ci_high": 8.37,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 24.18,
+      "diff_points": 3.55,
+      "ci_low": 2.19,
+      "ci_high": 5.07,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 26.5,
+      "diff_points": 5.87,
+      "ci_low": 3.55,
+      "ci_high": 8.56,
+      "verdict": "fail"
+     }
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 23.09,
+      "diff_points": 2.46,
+      "ci_low": 1.31,
+      "ci_high": 3.65,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 20.63,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 22.68,
+      "diff_points": 2.05,
+      "ci_low": 0.0,
+      "ci_high": 4.18,
+      "verdict": "fail"
+     },
+     "Bcpu": {
+      "error_pct": 22.27,
+      "diff_points": 1.64,
+      "ci_low": 0.3,
+      "ci_high": 2.98,
+      "verdict": "pass"
+     }
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 23.09,
+      "diff_points": 2.46,
+      "ci_low": 1.31,
+      "ci_high": 3.65,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 20.63,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 22.68,
+      "diff_points": 2.05,
+      "ci_low": 0.0,
+      "ci_high": 4.18,
+      "verdict": "fail"
+     },
+     "Bcpu": {
+      "error_pct": 22.27,
+      "diff_points": 1.64,
+      "ci_low": 0.3,
+      "ci_high": 2.98,
+      "verdict": "pass"
+     }
+    },
+    "level": {
+     "G": {
+      "error_pct": 23.09,
+      "diff_points": 2.46,
+      "ci_low": 1.31,
+      "ci_high": 3.68,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 21.72,
+      "diff_points": 1.09,
+      "ci_low": 0.13,
+      "ci_high": 2.18,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 23.5,
+      "diff_points": 2.87,
+      "ci_low": 1.1,
+      "ci_high": 4.85,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 23.22,
+      "diff_points": 2.6,
+      "ci_low": 0.37,
+      "ci_high": 4.91,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  },
+  {
+   "set": "fa",
+   "language": "fa",
+   "utterances": 40,
+   "baseline_error_pct": 54.58,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 56.97,
+      "diff_points": 2.39,
+      "ci_low": 0.31,
+      "ci_high": 4.34,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 54.58,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 55.88,
+      "diff_points": 1.29,
+      "ci_low": -1.07,
+      "ci_high": 3.86,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 58.86,
+      "diff_points": 4.28,
+      "ci_low": 1.66,
+      "ci_high": 6.88,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 56.27,
+      "diff_points": 1.69,
+      "ci_low": -0.95,
+      "ci_high": 4.54,
+      "verdict": "weak"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 56.47,
+      "diff_points": 1.89,
+      "ci_low": -0.55,
+      "ci_high": 4.52,
+      "verdict": "weak"
+     },
+     "Bcpu": null
+    },
+    "cutter_vsd2000_vp400": {
+     "G": {
+      "error_pct": 58.96,
+      "diff_points": 4.38,
+      "ci_low": 1.96,
+      "ci_high": 6.85,
+      "verdict": "fail"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 61.75,
+      "diff_points": 7.17,
+      "ci_low": 3.96,
+      "ci_high": 10.42,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 59.06,
+      "diff_points": 4.48,
+      "ci_low": 2.08,
+      "ci_high": 6.91,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 60.86,
+      "diff_points": 6.27,
+      "ci_low": 3.07,
+      "ci_high": 9.52,
+      "verdict": "fail"
+     }
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 60.16,
+      "diff_points": 5.58,
+      "ci_low": 2.57,
+      "ci_high": 8.83,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 58.07,
+      "diff_points": 3.49,
+      "ci_low": 1.32,
+      "ci_high": 5.62,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 58.86,
+      "diff_points": 4.28,
+      "ci_low": 1.34,
+      "ci_high": 7.33,
+      "verdict": "fail"
+     }
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 56.97,
+      "diff_points": 2.39,
+      "ci_low": 0.49,
+      "ci_high": 4.38,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 54.58,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 55.88,
+      "diff_points": 1.29,
+      "ci_low": -1.0,
+      "ci_high": 3.91,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 56.97,
+      "diff_points": 2.39,
+      "ci_low": 0.49,
+      "ci_high": 4.38,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 54.58,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 55.88,
+      "diff_points": 1.29,
+      "ci_low": -1.0,
+      "ci_high": 3.91,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "level": {
+     "G": {
+      "error_pct": 56.97,
+      "diff_points": 2.39,
+      "ci_low": 0.42,
+      "ci_high": 4.24,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 55.58,
+      "diff_points": 1.0,
+      "ci_low": -1.25,
+      "ci_high": 3.3,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 59.86,
+      "diff_points": 5.28,
+      "ci_low": 2.76,
+      "ci_high": 7.65,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 56.37,
+      "diff_points": 1.79,
+      "ci_low": -0.3,
+      "ci_high": 3.83,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  },
+  {
+   "set": "ja",
+   "language": "ja",
+   "utterances": 40,
+   "baseline_error_pct": 14.03,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 13.98,
+      "diff_points": -0.05,
+      "ci_low": -1.48,
+      "ci_high": 1.38,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 14.03,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 14.03,
+      "diff_points": 0.0,
+      "ci_low": -1.33,
+      "ci_high": 1.45,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 14.23,
+      "diff_points": 0.2,
+      "ci_low": -0.99,
+      "ci_high": 1.47,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": {
+      "error_pct": 14.54,
+      "diff_points": 0.51,
+      "ci_low": -0.72,
+      "ci_high": 1.76,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter_vsd2000_vp400": {
+     "G": null,
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 29.28,
+      "diff_points": 15.25,
+      "ci_low": 12.63,
+      "ci_high": 17.99,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 27.86,
+      "diff_points": 13.83,
+      "ci_low": 11.69,
+      "ci_high": 16.18,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 29.23,
+      "diff_points": 15.2,
+      "ci_low": 12.82,
+      "ci_high": 17.87,
+      "verdict": "fail"
+     },
+     "ZBC": null
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 25.17,
+      "diff_points": 11.13,
+      "ci_low": 8.98,
+      "ci_high": 13.59,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 24.71,
+      "diff_points": 10.68,
+      "ci_low": 8.86,
+      "ci_high": 12.55,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 25.17,
+      "diff_points": 11.13,
+      "ci_low": 9.17,
+      "ci_high": 13.3,
+      "verdict": "fail"
+     },
+     "ZBC": null
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 13.98,
+      "diff_points": -0.05,
+      "ci_low": -1.53,
+      "ci_high": 1.33,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 14.03,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 14.03,
+      "diff_points": 0.0,
+      "ci_low": -1.39,
+      "ci_high": 1.43,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 13.98,
+      "diff_points": -0.05,
+      "ci_low": -1.53,
+      "ci_high": 1.33,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 14.03,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 14.03,
+      "diff_points": 0.0,
+      "ci_low": -1.39,
+      "ci_high": 1.43,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "level": {
+     "G": {
+      "error_pct": 13.78,
+      "diff_points": -0.25,
+      "ci_low": -1.73,
+      "ci_high": 1.32,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 14.29,
+      "diff_points": 0.25,
+      "ci_low": -0.95,
+      "ci_high": 1.5,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  },
+  {
+   "set": "de",
+   "language": "de",
+   "utterances": 40,
+   "baseline_error_pct": 8.47,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 9.41,
+      "diff_points": 0.94,
+      "ci_low": -0.11,
+      "ci_high": 1.98,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 8.47,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 9.52,
+      "diff_points": 1.05,
+      "ci_low": 0.09,
+      "ci_high": 2.09,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 9.0,
+      "diff_points": 0.52,
+      "ci_low": -0.52,
+      "ci_high": 1.69,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": {
+      "error_pct": 8.89,
+      "diff_points": 0.42,
+      "ci_low": -0.67,
+      "ci_high": 1.74,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter_vsd2000_vp400": {
+     "G": null,
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 19.25,
+      "diff_points": 10.77,
+      "ci_low": 8.54,
+      "ci_high": 13.3,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 18.62,
+      "diff_points": 10.15,
+      "ci_low": 8.15,
+      "ci_high": 12.61,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 19.14,
+      "diff_points": 10.67,
+      "ci_low": 8.47,
+      "ci_high": 13.33,
+      "verdict": "fail"
+     },
+     "ZBC": null
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 16.84,
+      "diff_points": 8.37,
+      "ci_low": 6.34,
+      "ci_high": 10.84,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 15.9,
+      "diff_points": 7.43,
+      "ci_low": 5.36,
+      "ci_high": 9.74,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 16.74,
+      "diff_points": 8.26,
+      "ci_low": 6.12,
+      "ci_high": 10.62,
+      "verdict": "fail"
+     },
+     "ZBC": null
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 9.41,
+      "diff_points": 0.94,
+      "ci_low": -0.1,
+      "ci_high": 1.94,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 8.47,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 9.52,
+      "diff_points": 1.05,
+      "ci_low": 0.1,
+      "ci_high": 2.13,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 9.41,
+      "diff_points": 0.94,
+      "ci_low": -0.1,
+      "ci_high": 1.94,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 8.47,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 9.52,
+      "diff_points": 1.05,
+      "ci_low": 0.1,
+      "ci_high": 2.13,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "level": {
+     "G": {
+      "error_pct": 8.79,
+      "diff_points": 0.31,
+      "ci_low": -0.71,
+      "ci_high": 1.43,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 9.21,
+      "diff_points": 0.73,
+      "ci_low": -0.33,
+      "ci_high": 1.86,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  },
+  {
+   "set": "fr",
+   "language": "fr",
+   "utterances": 40,
+   "baseline_error_pct": 15.43,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 15.34,
+      "diff_points": -0.09,
+      "ci_low": -1.37,
+      "ci_high": 1.07,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 15.43,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 15.25,
+      "diff_points": -0.18,
+      "ci_low": -1.63,
+      "ci_high": 1.16,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 16.27,
+      "diff_points": 0.83,
+      "ci_low": -0.7,
+      "ci_high": 2.36,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": {
+      "error_pct": 15.99,
+      "diff_points": 0.55,
+      "ci_low": -0.95,
+      "ci_high": 2.11,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter_vsd2000_vp400": {
+     "G": {
+      "error_pct": 14.97,
+      "diff_points": -0.46,
+      "ci_low": -1.99,
+      "ci_high": 0.92,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 22.64,
+      "diff_points": 7.21,
+      "ci_low": 5.24,
+      "ci_high": 9.16,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 23.2,
+      "diff_points": 7.76,
+      "ci_low": 5.99,
+      "ci_high": 9.75,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 22.46,
+      "diff_points": 7.02,
+      "ci_low": 4.88,
+      "ci_high": 9.15,
+      "verdict": "fail"
+     },
+     "ZBC": null
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 21.63,
+      "diff_points": 6.19,
+      "ci_low": 4.25,
+      "ci_high": 8.06,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 22.0,
+      "diff_points": 6.56,
+      "ci_low": 4.86,
+      "ci_high": 8.34,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 21.44,
+      "diff_points": 6.01,
+      "ci_low": 3.76,
+      "ci_high": 8.1,
+      "verdict": "fail"
+     },
+     "ZBC": null
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 15.34,
+      "diff_points": -0.09,
+      "ci_low": -1.45,
+      "ci_high": 1.07,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 15.43,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 15.25,
+      "diff_points": -0.18,
+      "ci_low": -1.63,
+      "ci_high": 1.19,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 15.34,
+      "diff_points": -0.09,
+      "ci_low": -1.45,
+      "ci_high": 1.07,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 15.43,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 15.25,
+      "diff_points": -0.18,
+      "ci_low": -1.63,
+      "ci_high": 1.19,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "level": {
+     "G": {
+      "error_pct": 15.06,
+      "diff_points": -0.37,
+      "ci_low": -1.56,
+      "ci_high": 0.71,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 16.17,
+      "diff_points": 0.74,
+      "ci_low": -0.82,
+      "ci_high": 2.26,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  },
+  {
+   "set": "zh",
+   "language": "zh",
+   "utterances": 40,
+   "baseline_error_pct": 20.04,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 21.85,
+      "diff_points": 1.8,
+      "ci_low": -1.53,
+      "ci_high": 5.81,
+      "verdict": "weak"
+     },
+     "B": {
+      "error_pct": 20.04,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 18.96,
+      "diff_points": -1.08,
+      "ci_low": -3.95,
+      "ci_high": 1.7,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 25.16,
+      "diff_points": 5.12,
+      "ci_low": 1.08,
+      "ci_high": 9.83,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 24.8,
+      "diff_points": 4.76,
+      "ci_low": 0.39,
+      "ci_high": 9.54,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 24.44,
+      "diff_points": 4.4,
+      "ci_low": 0.33,
+      "ci_high": 8.98,
+      "verdict": "fail"
+     },
+     "Bcpu": null
+    },
+    "cutter_vsd2000_vp400": {
+     "G": {
+      "error_pct": 24.22,
+      "diff_points": 4.18,
+      "ci_low": 0.13,
+      "ci_high": 8.89,
+      "verdict": "fail"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 32.08,
+      "diff_points": 12.04,
+      "ci_low": 8.05,
+      "ci_high": 16.6,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 29.63,
+      "diff_points": 9.59,
+      "ci_low": 7.41,
+      "ci_high": 11.86,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 29.2,
+      "diff_points": 9.16,
+      "ci_low": 6.27,
+      "ci_high": 12.42,
+      "verdict": "fail"
+     }
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 28.84,
+      "diff_points": 8.8,
+      "ci_low": 5.15,
+      "ci_high": 13.23,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 26.96,
+      "diff_points": 6.92,
+      "ci_low": 5.13,
+      "ci_high": 9.14,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 26.68,
+      "diff_points": 6.63,
+      "ci_low": 3.83,
+      "ci_high": 9.9,
+      "verdict": "fail"
+     }
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 21.85,
+      "diff_points": 1.8,
+      "ci_low": -1.38,
+      "ci_high": 5.87,
+      "verdict": "weak"
+     },
+     "B": {
+      "error_pct": 20.04,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 18.96,
+      "diff_points": -1.08,
+      "ci_low": -3.78,
+      "ci_high": 1.86,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 21.85,
+      "diff_points": 1.8,
+      "ci_low": -1.38,
+      "ci_high": 5.87,
+      "verdict": "weak"
+     },
+     "B": {
+      "error_pct": 20.04,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 18.96,
+      "diff_points": -1.08,
+      "ci_low": -3.78,
+      "ci_high": 1.86,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "level": {
+     "G": {
+      "error_pct": 21.92,
+      "diff_points": 1.87,
+      "ci_low": -1.31,
+      "ci_high": 5.89,
+      "verdict": "weak"
+     },
+     "B": {
+      "error_pct": 19.25,
+      "diff_points": -0.79,
+      "ci_low": -2.35,
+      "ci_high": 0.85,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 24.59,
+      "diff_points": 4.54,
+      "ci_low": 0.67,
+      "ci_high": 9.26,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 23.43,
+      "diff_points": 3.39,
+      "ci_low": -0.98,
+      "ci_high": 8.18,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  },
+  {
+   "set": "vi",
+   "language": "vi",
+   "utterances": 40,
+   "baseline_error_pct": 19.61,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 21.57,
+      "diff_points": 1.96,
+      "ci_low": 0.43,
+      "ci_high": 3.61,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 19.61,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 20.72,
+      "diff_points": 1.11,
+      "ci_low": -0.59,
+      "ci_high": 2.94,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 22.93,
+      "diff_points": 3.32,
+      "ci_low": 1.3,
+      "ci_high": 5.4,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 21.74,
+      "diff_points": 2.13,
+      "ci_low": 0.33,
+      "ci_high": 4.0,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 21.48,
+      "diff_points": 1.88,
+      "ci_low": 0.25,
+      "ci_high": 3.61,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "cutter_vsd2000_vp400": {
+     "G": {
+      "error_pct": 22.68,
+      "diff_points": 3.07,
+      "ci_low": 1.16,
+      "ci_high": 4.9,
+      "verdict": "fail"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 30.43,
+      "diff_points": 10.83,
+      "ci_low": 8.67,
+      "ci_high": 12.97,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 28.82,
+      "diff_points": 9.21,
+      "ci_low": 7.5,
+      "ci_high": 10.89,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 30.09,
+      "diff_points": 10.49,
+      "ci_low": 8.45,
+      "ci_high": 12.61,
+      "verdict": "fail"
+     }
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 25.92,
+      "diff_points": 6.31,
+      "ci_low": 4.75,
+      "ci_high": 8.08,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 24.04,
+      "diff_points": 4.43,
+      "ci_low": 3.29,
+      "ci_high": 5.79,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 25.15,
+      "diff_points": 5.54,
+      "ci_low": 3.91,
+      "ci_high": 7.41,
+      "verdict": "fail"
+     }
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 21.57,
+      "diff_points": 1.96,
+      "ci_low": 0.44,
+      "ci_high": 3.62,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 19.61,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 20.72,
+      "diff_points": 1.11,
+      "ci_low": -0.52,
+      "ci_high": 2.96,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 21.57,
+      "diff_points": 1.96,
+      "ci_low": 0.44,
+      "ci_high": 3.62,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 19.61,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 20.72,
+      "diff_points": 1.11,
+      "ci_low": -0.52,
+      "ci_high": 2.96,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "level": {
+     "G": {
+      "error_pct": 21.74,
+      "diff_points": 2.13,
+      "ci_low": 0.68,
+      "ci_high": 3.75,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 20.63,
+      "diff_points": 1.02,
+      "ci_low": -0.17,
+      "ci_high": 2.29,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 23.1,
+      "diff_points": 3.5,
+      "ci_low": 1.43,
+      "ci_high": 5.66,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 21.91,
+      "diff_points": 2.3,
+      "ci_low": 0.49,
+      "ci_high": 4.2,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  },
+  {
+   "set": "uk",
+   "language": "uk",
+   "utterances": 40,
+   "baseline_error_pct": 17.43,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 18.53,
+      "diff_points": 1.11,
+      "ci_low": -0.97,
+      "ci_high": 3.8,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 17.43,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 18.4,
+      "diff_points": 0.97,
+      "ci_low": -1.08,
+      "ci_high": 3.33,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 16.04,
+      "diff_points": -1.38,
+      "ci_low": -3.58,
+      "ci_high": 0.98,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": {
+      "error_pct": 16.6,
+      "diff_points": -0.83,
+      "ci_low": -3.22,
+      "ci_high": 1.68,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter_vsd2000_vp400": {
+     "G": null,
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 23.79,
+      "diff_points": 6.36,
+      "ci_low": 4.19,
+      "ci_high": 9.17,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 22.96,
+      "diff_points": 5.53,
+      "ci_low": 4.18,
+      "ci_high": 6.99,
+      "verdict": "fail"
+     },
+     "ZC": {
+      "error_pct": 23.65,
+      "diff_points": 6.22,
+      "ci_low": 4.05,
+      "ci_high": 8.67,
+      "verdict": "fail"
+     },
+     "ZBC": null
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 19.64,
+      "diff_points": 2.21,
+      "ci_low": 0.0,
+      "ci_high": 4.66,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 18.81,
+      "diff_points": 1.38,
+      "ci_low": 0.65,
+      "ci_high": 2.3,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 19.5,
+      "diff_points": 2.07,
+      "ci_low": 0.0,
+      "ci_high": 4.51,
+      "verdict": "fail"
+     },
+     "ZBC": null
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 18.53,
+      "diff_points": 1.11,
+      "ci_low": -0.95,
+      "ci_high": 3.69,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 17.43,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 18.4,
+      "diff_points": 0.97,
+      "ci_low": -1.06,
+      "ci_high": 3.29,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 18.53,
+      "diff_points": 1.11,
+      "ci_low": -0.95,
+      "ci_high": 3.69,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 17.43,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 18.4,
+      "diff_points": 0.97,
+      "ci_low": -1.06,
+      "ci_high": 3.29,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "level": {
+     "G": {
+      "error_pct": 18.67,
+      "diff_points": 1.24,
+      "ci_low": -0.64,
+      "ci_high": 3.56,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 16.18,
+      "diff_points": -1.24,
+      "ci_low": -3.5,
+      "ci_high": 1.16,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  },
+  {
+   "set": "sv",
+   "language": "sv",
+   "utterances": 40,
+   "baseline_error_pct": 22.72,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 25.67,
+      "diff_points": 2.95,
+      "ci_low": 1.09,
+      "ci_high": 4.92,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 22.72,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 24.65,
+      "diff_points": 1.93,
+      "ci_low": 0.3,
+      "ci_high": 3.83,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 25.42,
+      "diff_points": 2.7,
+      "ci_low": 0.14,
+      "ci_high": 5.45,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 23.49,
+      "diff_points": 0.77,
+      "ci_low": -1.11,
+      "ci_high": 2.71,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 21.69,
+      "diff_points": -1.03,
+      "ci_low": -3.39,
+      "ci_high": 1.38,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "cutter_vsd2000_vp400": {
+     "G": null,
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 30.81,
+      "diff_points": 8.09,
+      "ci_low": 5.68,
+      "ci_high": 10.7,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 28.11,
+      "diff_points": 5.39,
+      "ci_low": 3.64,
+      "ci_high": 7.33,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 29.65,
+      "diff_points": 6.93,
+      "ci_low": 4.9,
+      "ci_high": 9.21,
+      "verdict": "fail"
+     }
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 28.63,
+      "diff_points": 5.91,
+      "ci_low": 3.64,
+      "ci_high": 8.36,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 25.93,
+      "diff_points": 3.21,
+      "ci_low": 1.88,
+      "ci_high": 4.75,
+      "verdict": "fail"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 27.98,
+      "diff_points": 5.26,
+      "ci_low": 3.4,
+      "ci_high": 7.37,
+      "verdict": "fail"
+     }
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 25.67,
+      "diff_points": 2.95,
+      "ci_low": 0.94,
+      "ci_high": 5.08,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 22.72,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 24.65,
+      "diff_points": 1.93,
+      "ci_low": 0.24,
+      "ci_high": 3.76,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 25.67,
+      "diff_points": 2.95,
+      "ci_low": 0.94,
+      "ci_high": 5.08,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 22.72,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": {
+      "error_pct": 24.65,
+      "diff_points": 1.93,
+      "ci_low": 0.24,
+      "ci_high": 3.76,
+      "verdict": "pass"
+     },
+     "Bcpu": null
+    },
+    "level": {
+     "G": {
+      "error_pct": 25.67,
+      "diff_points": 2.95,
+      "ci_low": 0.91,
+      "ci_high": 5.01,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 23.88,
+      "diff_points": 1.16,
+      "ci_low": -0.41,
+      "ci_high": 2.86,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 25.93,
+      "diff_points": 3.21,
+      "ci_low": 0.8,
+      "ci_high": 5.83,
+      "verdict": "fail"
+     },
+     "B": {
+      "error_pct": 24.13,
+      "diff_points": 1.41,
+      "ci_low": -0.48,
+      "ci_high": 3.44,
+      "verdict": "pass"
+     },
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  },
+  {
+   "set": "en_gs",
+   "language": "en",
+   "utterances": 160,
+   "baseline_error_pct": 9.42,
+   "cells": {
+    "today": {
+     "G": {
+      "error_pct": 9.36,
+      "diff_points": -0.05,
+      "ci_low": -0.47,
+      "ci_high": 0.39,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 9.42,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 9.47,
+      "diff_points": 0.05,
+      "ci_low": -0.48,
+      "ci_high": 0.6,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter": {
+     "G": {
+      "error_pct": 9.23,
+      "diff_points": -0.19,
+      "ci_low": -0.63,
+      "ci_high": 0.3,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": {
+      "error_pct": 9.2,
+      "diff_points": -0.21,
+      "ci_low": -0.72,
+      "ci_high": 0.26,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "cutter_vsd2000_vp400": {
+     "G": null,
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "mask_word_pad250": {
+     "G": {
+      "error_pct": 10.74,
+      "diff_points": 1.33,
+      "ci_low": 0.76,
+      "ci_high": 1.93,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 10.77,
+      "diff_points": 1.35,
+      "ci_low": 1.0,
+      "ci_high": 1.74,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 10.77,
+      "diff_points": 1.35,
+      "ci_low": 0.75,
+      "ci_high": 1.97,
+      "verdict": "pass"
+     },
+     "ZBC": null
+    },
+    "mask_word_pad650": {
+     "G": {
+      "error_pct": 9.58,
+      "diff_points": 0.16,
+      "ci_low": -0.3,
+      "ci_high": 0.64,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 9.6,
+      "diff_points": 0.19,
+      "ci_low": 0.06,
+      "ci_high": 0.33,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 9.6,
+      "diff_points": 0.19,
+      "ci_low": -0.3,
+      "ci_high": 0.68,
+      "verdict": "pass"
+     },
+     "ZBC": null
+    },
+    "mask_segment_vspd250": {
+     "G": {
+      "error_pct": 9.36,
+      "diff_points": -0.05,
+      "ci_low": -0.5,
+      "ci_high": 0.38,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 9.42,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 9.47,
+      "diff_points": 0.05,
+      "ci_low": -0.47,
+      "ci_high": 0.59,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "mask_segment_vspd160": {
+     "G": {
+      "error_pct": 9.36,
+      "diff_points": -0.05,
+      "ci_low": -0.5,
+      "ci_high": 0.38,
+      "verdict": "pass"
+     },
+     "B": {
+      "error_pct": 9.42,
+      "diff_points": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "verdict": "pass"
+     },
+     "ZC": {
+      "error_pct": 9.47,
+      "diff_points": 0.05,
+      "ci_low": -0.47,
+      "ci_high": 0.59,
+      "verdict": "pass"
+     },
+     "ZBC": null,
+     "Bcpu": null
+    },
+    "level": {
+     "G": {
+      "error_pct": 9.34,
+      "diff_points": -0.08,
+      "ci_low": -0.52,
+      "ci_high": 0.34,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    },
+    "level_cutter": {
+     "G": {
+      "error_pct": 9.23,
+      "diff_points": -0.19,
+      "ci_low": -0.63,
+      "ci_high": 0.3,
+      "verdict": "pass"
+     },
+     "B": null,
+     "ZC": null,
+     "ZBC": null
+    }
+   }
+  }
+ ],
+ "decision": {
+  "en": {
+   "chip_setting": "G",
+   "processor_setting": "ZC",
+   "today/chip": "pass",
+   "today/processor": "pass",
+   "cutter/chip": "pass",
+   "cutter/processor": "pass",
+   "cutter_vsd2000_vp400/chip": "not gated",
+   "cutter_vsd2000_vp400/processor": "not gated",
+   "mask_word_pad250/chip": "FAIL",
+   "mask_word_pad250/processor": "FAIL",
+   "mask_word_pad650/chip": "FAIL",
+   "mask_word_pad650/processor": "FAIL",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
+   "level/chip": "pass",
+   "level/processor": "not gated",
+   "level_cutter/chip": "pass",
+   "level_cutter/processor": "not gated"
+  },
+  "es": {
+   "chip_setting": "G",
+   "processor_setting": "ZC",
+   "today/chip": "pass",
+   "today/processor": "pass",
+   "cutter/chip": "pass",
+   "cutter/processor": "pass",
+   "cutter_vsd2000_vp400/chip": "not gated",
+   "cutter_vsd2000_vp400/processor": "not gated",
+   "mask_word_pad250/chip": "FAIL",
+   "mask_word_pad250/processor": "FAIL",
+   "mask_word_pad650/chip": "FAIL",
+   "mask_word_pad650/processor": "FAIL",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
+   "level/chip": "pass",
+   "level/processor": "not gated",
+   "level_cutter/chip": "pass",
+   "level_cutter/processor": "not gated"
+  },
+  "ru": {
+   "chip_setting": "G",
+   "processor_setting": "ZC",
+   "today/chip": "pass",
+   "today/processor": "pass",
+   "cutter/chip": "pass",
+   "cutter/processor": "pass",
+   "cutter_vsd2000_vp400/chip": "not gated",
+   "cutter_vsd2000_vp400/processor": "not gated",
+   "mask_word_pad250/chip": "FAIL",
+   "mask_word_pad250/processor": "FAIL",
+   "mask_word_pad650/chip": "FAIL",
+   "mask_word_pad650/processor": "FAIL",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
+   "level/chip": "pass",
+   "level/processor": "not gated",
+   "level_cutter/chip": "pass",
+   "level_cutter/processor": "not gated"
+  },
+  "ko": {
+   "chip_setting": "B",
+   "processor_setting": "ZBC",
+   "today/chip": "pass",
+   "today/processor": "pass",
+   "cutter/chip": "pass",
+   "cutter/processor": "pass",
+   "cutter_vsd2000_vp400/chip": "not gated",
+   "cutter_vsd2000_vp400/processor": "not gated",
+   "mask_word_pad250/chip": "FAIL",
+   "mask_word_pad250/processor": "FAIL",
+   "mask_word_pad650/chip": "FAIL",
+   "mask_word_pad650/processor": "FAIL",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
+   "level/chip": "pass",
+   "level/processor": "not gated",
+   "level_cutter/chip": "pass",
+   "level_cutter/processor": "not gated"
+  },
+  "pt": {
+   "chip_setting": "G",
+   "processor_setting": "ZC",
+   "today/chip": "pass",
+   "today/processor": "pass",
+   "cutter/chip": "pass",
+   "cutter/processor": "pass",
+   "cutter_vsd2000_vp400/chip": "not gated",
+   "cutter_vsd2000_vp400/processor": "not gated",
+   "mask_word_pad250/chip": "FAIL",
+   "mask_word_pad250/processor": "FAIL",
+   "mask_word_pad650/chip": "FAIL",
+   "mask_word_pad650/processor": "FAIL",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
+   "level/chip": "pass",
+   "level/processor": "not gated",
+   "level_cutter/chip": "pass",
+   "level_cutter/processor": "not gated"
+  },
+  "hi": {
+   "chip_setting": "B",
+   "processor_setting": "ZBC",
+   "today/chip": "pass",
+   "today/processor": "pass",
+   "cutter/chip": "pass",
+   "cutter/processor": "WEAK",
+   "cutter_vsd2000_vp400/chip": "not gated",
+   "cutter_vsd2000_vp400/processor": "not gated",
+   "mask_word_pad250/chip": "pass",
+   "mask_word_pad250/processor": "pass",
+   "mask_word_pad650/chip": "pass",
+   "mask_word_pad650/processor": "pass",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
+   "level/chip": "pass",
+   "level/processor": "not gated",
+   "level_cutter/chip": "pass",
+   "level_cutter/processor": "not gated"
+  },
+  "id": {
+   "chip_setting": "G",
+   "processor_setting": "ZC",
+   "today/chip": "pass",
+   "today/processor": "pass",
+   "cutter/chip": "pass",
+   "cutter/processor": "pass",
+   "cutter_vsd2000_vp400/chip": "not gated",
+   "cutter_vsd2000_vp400/processor": "not gated",
+   "mask_word_pad250/chip": "FAIL",
+   "mask_word_pad250/processor": "FAIL",
+   "mask_word_pad650/chip": "FAIL",
+   "mask_word_pad650/processor": "FAIL",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
+   "level/chip": "pass",
+   "level/processor": "not gated",
+   "level_cutter/chip": "pass",
+   "level_cutter/processor": "not gated"
+  },
+  "it": {
+   "chip_setting": "G",
+   "processor_setting": "ZC",
+   "today/chip": "pass",
+   "today/processor": "pass",
+   "cutter/chip": "pass",
+   "cutter/processor": "pass",
+   "cutter_vsd2000_vp400/chip": "not gated",
+   "cutter_vsd2000_vp400/processor": "not gated",
+   "mask_word_pad250/chip": "FAIL",
+   "mask_word_pad250/processor": "FAIL",
+   "mask_word_pad650/chip": "FAIL",
+   "mask_word_pad650/processor": "FAIL",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
+   "level/chip": "pass",
+   "level/processor": "not gated",
+   "level_cutter/chip": "pass",
+   "level_cutter/processor": "not gated"
+  },
+  "tr": {
+   "chip_setting": "G",
+   "processor_setting": "ZBC",
+   "today/chip": "pass",
+   "today/processor": "pass",
+   "cutter/chip": "pass",
+   "cutter/processor": "pass",
+   "cutter_vsd2000_vp400/chip": "not gated",
+   "cutter_vsd2000_vp400/processor": "not gated",
+   "mask_word_pad250/chip": "FAIL",
+   "mask_word_pad250/processor": "FAIL",
+   "mask_word_pad650/chip": "FAIL",
+   "mask_word_pad650/processor": "FAIL",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
+   "level/chip": "pass",
+   "level/processor": "not gated",
+   "level_cutter/chip": "pass",
+   "level_cutter/processor": "not gated"
+  },
+  "nl": {
+   "chip_setting": "G",
+   "processor_setting": "ZBC",
+   "today/chip": "pass",
+   "today/processor": "pass",
+   "cutter/chip": "FAIL",
+   "cutter/processor": "pass",
+   "cutter_vsd2000_vp400/chip": "pass",
+   "cutter_vsd2000_vp400/processor": "not gated",
+   "mask_word_pad250/chip": "FAIL",
+   "mask_word_pad250/processor": "FAIL",
+   "mask_word_pad650/chip": "FAIL",
+   "mask_word_pad650/processor": "FAIL",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
+   "level/chip": "FAIL",
+   "level/processor": "not gated",
+   "level_cutter/chip": "FAIL",
+   "level_cutter/processor": "not gated"
+  },
+  "pl": {
+   "chip_setting": "B",
+   "processor_setting": "ZBC",
+   "today/chip": "pass",
+   "today/processor": "pass",
+   "cutter/chip": "pass",
+   "cutter/processor": "pass",
+   "cutter_vsd2000_vp400/chip": "not gated",
+   "cutter_vsd2000_vp400/processor": "not gated",
+   "mask_word_pad250/chip": "FAIL",
+   "mask_word_pad250/processor": "FAIL",
+   "mask_word_pad650/chip": "FAIL",
+   "mask_word_pad650/processor": "FAIL",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
+   "level/chip": "pass",
+   "level/processor": "not gated",
+   "level_cutter/chip": "pass",
+   "level_cutter/processor": "not gated"
+  },
+  "ar": {
+   "chip_setting": "B",
+   "processor_setting": "Bcpu",
+   "today/chip": "pass",
+   "today/processor": "pass",
+   "cutter/chip": "pass",
+   "cutter/processor": "pass",
+   "cutter_vsd2000_vp400/chip": "not gated",
+   "cutter_vsd2000_vp400/processor": "not gated",
+   "mask_word_pad250/chip": "FAIL",
+   "mask_word_pad250/processor": "not gated",
+   "mask_word_pad650/chip": "FAIL",
+   "mask_word_pad650/processor": "not gated",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
+   "level/chip": "pass",
+   "level/processor": "not gated",
+   "level_cutter/chip": "FAIL",
+   "level_cutter/processor": "not gated"
+  },
+  "fa": {
+   "chip_setting": "B",
+   "processor_setting": "ZBC",
+   "today/chip": "pass",
+   "today/processor": "pass",
+   "cutter/chip": "WEAK",
+   "cutter/processor": "WEAK",
+   "cutter_vsd2000_vp400/chip": "not gated",
+   "cutter_vsd2000_vp400/processor": "not gated",
+   "mask_word_pad250/chip": "FAIL",
+   "mask_word_pad250/processor": "FAIL",
+   "mask_word_pad650/chip": "FAIL",
+   "mask_word_pad650/processor": "FAIL",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
+   "level/chip": "pass",
+   "level/processor": "not gated",
+   "level_cutter/chip": "pass",
+   "level_cutter/processor": "not gated"
+  },
+  "ja": {
+   "chip_setting": "G",
+   "processor_setting": "ZC",
+   "today/chip": "pass",
+   "today/processor": "pass",
+   "cutter/chip": "pass",
+   "cutter/processor": "pass",
+   "cutter_vsd2000_vp400/chip": "not gated",
+   "cutter_vsd2000_vp400/processor": "not gated",
+   "mask_word_pad250/chip": "FAIL",
+   "mask_word_pad250/processor": "FAIL",
+   "mask_word_pad650/chip": "FAIL",
+   "mask_word_pad650/processor": "FAIL",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
+   "level/chip": "pass",
+   "level/processor": "not gated",
+   "level_cutter/chip": "pass",
+   "level_cutter/processor": "not gated"
+  },
+  "de": {
+   "chip_setting": "G",
+   "processor_setting": "ZC",
+   "today/chip": "pass",
+   "today/processor": "pass",
+   "cutter/chip": "pass",
+   "cutter/processor": "pass",
+   "cutter_vsd2000_vp400/chip": "not gated",
+   "cutter_vsd2000_vp400/processor": "not gated",
+   "mask_word_pad250/chip": "FAIL",
+   "mask_word_pad250/processor": "FAIL",
+   "mask_word_pad650/chip": "FAIL",
+   "mask_word_pad650/processor": "FAIL",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
+   "level/chip": "pass",
+   "level/processor": "not gated",
+   "level_cutter/chip": "pass",
+   "level_cutter/processor": "not gated"
+  },
+  "fr": {
+   "chip_setting": "G",
+   "processor_setting": "ZC",
+   "today/chip": "pass",
+   "today/processor": "pass",
+   "cutter/chip": "pass",
+   "cutter/processor": "pass",
+   "cutter_vsd2000_vp400/chip": "pass",
+   "cutter_vsd2000_vp400/processor": "not gated",
+   "mask_word_pad250/chip": "FAIL",
+   "mask_word_pad250/processor": "FAIL",
+   "mask_word_pad650/chip": "FAIL",
+   "mask_word_pad650/processor": "FAIL",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
+   "level/chip": "pass",
+   "level/processor": "not gated",
+   "level_cutter/chip": "pass",
+   "level_cutter/processor": "not gated"
+  },
+  "zh": {
+   "chip_setting": "B",
+   "processor_setting": "ZBC",
+   "today/chip": "pass",
+   "today/processor": "pass",
+   "cutter/chip": "FAIL",
+   "cutter/processor": "FAIL",
+   "cutter_vsd2000_vp400/chip": "not gated",
+   "cutter_vsd2000_vp400/processor": "not gated",
+   "mask_word_pad250/chip": "FAIL",
+   "mask_word_pad250/processor": "FAIL",
+   "mask_word_pad650/chip": "FAIL",
+   "mask_word_pad650/processor": "FAIL",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
+   "level/chip": "pass",
+   "level/processor": "not gated",
+   "level_cutter/chip": "FAIL",
+   "level_cutter/processor": "not gated"
+  },
+  "vi": {
+   "chip_setting": "G",
+   "processor_setting": "ZBC",
+   "today/chip": "pass",
+   "today/processor": "pass",
+   "cutter/chip": "FAIL",
+   "cutter/processor": "pass",
+   "cutter_vsd2000_vp400/chip": "FAIL",
+   "cutter_vsd2000_vp400/processor": "not gated",
+   "mask_word_pad250/chip": "FAIL",
+   "mask_word_pad250/processor": "FAIL",
+   "mask_word_pad650/chip": "FAIL",
+   "mask_word_pad650/processor": "FAIL",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
+   "level/chip": "FAIL",
+   "level/processor": "not gated",
+   "level_cutter/chip": "FAIL",
+   "level_cutter/processor": "not gated"
+  },
+  "uk": {
+   "chip_setting": "G",
+   "processor_setting": "ZC",
+   "today/chip": "pass",
+   "today/processor": "pass",
+   "cutter/chip": "pass",
+   "cutter/processor": "pass",
+   "cutter_vsd2000_vp400/chip": "not gated",
+   "cutter_vsd2000_vp400/processor": "not gated",
+   "mask_word_pad250/chip": "FAIL",
+   "mask_word_pad250/processor": "FAIL",
+   "mask_word_pad650/chip": "FAIL",
+   "mask_word_pad650/processor": "FAIL",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
+   "level/chip": "pass",
+   "level/processor": "not gated",
+   "level_cutter/chip": "pass",
+   "level_cutter/processor": "not gated"
+  },
+  "sv": {
+   "chip_setting": "B",
+   "processor_setting": "ZBC",
+   "today/chip": "pass",
+   "today/processor": "pass",
+   "cutter/chip": "pass",
+   "cutter/processor": "pass",
+   "cutter_vsd2000_vp400/chip": "not gated",
+   "cutter_vsd2000_vp400/processor": "not gated",
+   "mask_word_pad250/chip": "FAIL",
+   "mask_word_pad250/processor": "FAIL",
+   "mask_word_pad650/chip": "FAIL",
+   "mask_word_pad650/processor": "FAIL",
+   "mask_segment_vspd250/chip": "pass",
+   "mask_segment_vspd250/processor": "pass",
+   "mask_segment_vspd160/chip": "pass",
+   "mask_segment_vspd160/processor": "pass",
+   "level/chip": "pass",
+   "level/processor": "not gated",
+   "level_cutter/chip": "pass",
+   "level_cutter/processor": "not gated"
+  }
+ },
+ "machine": {
+  "set_runs": 144,
+  "chip_hours": 5.32,
+  "processor_hours": 2.45,
+  "audio_hours_decoded": 22.41,
+  "spans_only_set_runs": 42,
+  "spans_only_minutes": 2.4,
+  "note": "measured on a shared, often saturated PC; no speed is read from these runs"
+ }
+}
