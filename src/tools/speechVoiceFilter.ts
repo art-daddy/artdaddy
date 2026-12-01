@@ -24,16 +24,18 @@ import type { Clip } from "../timeline/model";
 export type Span = readonly [start: number, end: number];
 
 /** The model file the filter runs: Silero v6.2.0 converted for whisper.cpp (ggml-org/whisper-vad on Hugging Face, MIT).
- *  Bundled in the installer, never downloaded; a copy whose size or SHA-256 differs is never used. */
-export const VOICE_FILTER_MODEL = Object.freeze({
+ *  Bundled in the installer, never downloaded; a copy whose size or SHA-256 differs is never used. Plain literals on
+ *  purpose: scripts/fetch-sidecars.mjs runs on plain Node and reads them from this file's text (its test compares what it
+ *  reads with these exports). */
+export const VOICE_FILTER_MODEL = {
   file: "ggml-silero-v6.2.0.bin",
   bytes: 885_098,
   sha256: "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
-});
+} as const;
 
 /** Where the installer puts it, as Tauri's `resolveResource` names it. Its own folder: scripts/fetch-sidecars.mjs prunes
- *  anything in `resources/whisper/` that did not come from the engine's zip. */
-export const VOICE_FILTER_RESOURCE = `resources/speech/${VOICE_FILTER_MODEL.file}`;
+ *  anything in `resources/whisper/` that did not come from the engine's zip. A plain literal, read the same way. */
+export const VOICE_FILTER_RESOURCE = "resources/speech/ggml-silero-v6.2.0.bin";
 
 /** What the filter is told. */
 export interface VoiceFilterSettings {
@@ -67,12 +69,70 @@ export const VOICE_FILTER_SETTINGS: VoiceFilterSettings = Object.freeze({
  *  ({@link voiceFilterCacheKey}), so transcripts made with other settings are not served as these. */
 export const VOICE_FILTER_REVISION = 1;
 
-/** The engine options that turn the filter on, the options that name its model file, and those of its settings. */
+/** The engine option that turns the filter on, and the options that name its model file. */
 export const VOICE_FILTER_FLAG = "--vad";
-const MODEL_OPTIONS = ["-vm", "--vad-model"] as const;
-/** Every option the engine reads a value after, for the filter (its model file and settings). */
-const VALUE_OPTIONS: ReadonlySet<string> = new Set([
-  ...MODEL_OPTIONS,
+const MODEL_OPTIONS: readonly string[] = ["-vm", "--vad-model"];
+
+/** Every option whisper-cli v1.9.2 reads a value after (examples/cli/cli.cpp, `whisper_params_parse`: each option read
+ *  with `ARGV_NEXT`). The launch rules read the arguments as the engine does, so a value is never taken for an option
+ *  and an option is never taken for a value, whatever either is spelled like. An option a later engine adds is read as a
+ *  flag until it is listed here. */
+export const ENGINE_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  "-t",
+  "--threads",
+  "-p",
+  "--processors",
+  "-ot",
+  "--offset-t",
+  "-on",
+  "--offset-n",
+  "-d",
+  "--duration",
+  "-mc",
+  "--max-context",
+  "-ml",
+  "--max-len",
+  "-bo",
+  "--best-of",
+  "-bs",
+  "--beam-size",
+  "-ac",
+  "--audio-ctx",
+  "-wt",
+  "--word-thold",
+  "-et",
+  "--entropy-thold",
+  "-lpt",
+  "--logprob-thold",
+  "-nth",
+  "--no-speech-thold",
+  "-tp",
+  "--temperature",
+  "-tpi",
+  "--temperature-inc",
+  "-fp",
+  "--font-path",
+  "-of",
+  "--output-file",
+  "-l",
+  "--language",
+  "--prompt",
+  "-m",
+  "--model",
+  "-f",
+  "--file",
+  "-oved",
+  "--ov-e-device",
+  "-dtw",
+  "--dtw",
+  "-dev",
+  "--device",
+  "--suppress-regex",
+  "--grammar",
+  "--grammar-rule",
+  "--grammar-penalty",
+  "-vm",
+  "--vad-model",
   "-vt",
   "--vad-threshold",
   "-vspd",
@@ -153,9 +213,10 @@ export function isPinnedVoiceModel(
  *  - with `--vad`, exactly one `-vm` names the pinned model file, and no option of {@link NEVER_WITH_VOICE_FILTER} is
  *    there;
  *  - a model file for the filter is never named without `--vad` (it would mean a launch that thinks it filters and does
- *    not).
- *  Read as whisper-cli reads them: an option the filter knows takes the next argument as its value, whatever it looks
- *  like. The message names no path. */
+ *    not);
+ *  - an option that takes a value has one.
+ *  Read as whisper-cli reads them: every option of {@link ENGINE_VALUE_OPTIONS} takes the next argument as its value,
+ *  whatever it looks like, and anything else is a flag or a file. The message names no path. */
 export function voiceFilterArgvProblem(argv: readonly string[]): string | null {
   if (!Array.isArray(argv)) return "the engine's arguments are not a list";
   let filter = false;
@@ -163,12 +224,12 @@ export function voiceFilterArgvProblem(argv: readonly string[]): string | null {
   const never = new Set<string>();
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    if (NEVER_SENT.includes(a)) return `the engine is never given ${a}`;
     if (a === VOICE_FILTER_FLAG) filter = true;
-    else if (NEVER_SENT.includes(a)) return `the engine is never given ${a}`;
     else if (NEVER_WITH_VOICE_FILTER.includes(a)) never.add(a);
-    if (VALUE_OPTIONS.has(a)) {
+    if (ENGINE_VALUE_OPTIONS.has(a)) {
       if (i + 1 >= argv.length) return `${a} has no value after it`;
-      if ((MODEL_OPTIONS as readonly string[]).includes(a)) models.push(argv[i + 1]);
+      if (MODEL_OPTIONS.includes(a)) models.push(argv[i + 1]);
       i++;
     }
   }
@@ -230,7 +291,7 @@ export function readSpeechRecord(json: unknown): SpeechRecord | null {
 export function normalizeSpans(spans: Iterable<unknown>): Span[] {
   const valid: Array<[number, number]> = [];
   for (const s of spans) {
-    if (!Array.isArray(s) || s.length < 2) continue;
+    if (!Array.isArray(s) || s.length !== 2) continue;
     const [a, b] = s as unknown[];
     if (isFiniteNumber(a) && isFiniteNumber(b) && b > a) valid.push([a, b]);
   }
