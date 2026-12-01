@@ -3,8 +3,8 @@
 // whole read refuses anything over the 64 MiB ceiling, so a join of rendered parts, a long cut or a
 // long download used to fail after all the work was done. The disk below reports every file a tool
 // wrote at 5 GB, so a whole read meets the store's real ceiling, and it hashes, copies, moves and
-// links files the way the desktop does. The calls go through the registry, the door every agent's
-// call passes, so what is checked is the reply the agent gets.
+// links files the way the desktop does. The producers are called through the registry, the door
+// every agent's call passes, so what is checked is the reply the agent gets.
 import { createHash } from "node:crypto";
 
 import { afterEach, describe, expect, it } from "vitest";
