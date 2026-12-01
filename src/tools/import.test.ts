@@ -319,6 +319,25 @@ describe("registerLibraryClip (close / session fence — reviewer blocker 1)", (
     expect(tele.calls).toEqual([]);
   });
 
+  it.each([
+    ["kept aside", "internals/library.json.corrupt-1700000000000"],
+    ["damaged in place", "internals/library.json"],
+  ])(
+    "KEEPS the staged bytes of an abandoned publish while the catalog is damaged (%s): it cannot say they are unnamed (art-daddy/backlog#26)",
+    async (_how, damaged) => {
+      const fs = new MockFs();
+      fs.files.set(joinPath(DIR, damaged), '{"version":1,"clips":[{"id":"media_');
+      const store = new ProjectStoreAccess(DIR, fs);
+      endProjectSession(DIR);
+      await expect(
+        registerLibraryClip(store, new Uint8Array([1, 2, 3, 4]), "clip.mp4", "video"),
+      ).rejects.toBeInstanceOf(ProjectClosingError);
+      expect((await fs.readDir(joinPath(DIR, "library"))).map((e) => e.name)).toEqual([
+        expect.stringMatching(/^media_[0-9a-f]{12}\.mp4$/),
+      ]);
+    },
+  );
+
   it("REJECTS a catalog publish whose Stop signal aborted (open document) + cleans its staged bytes", async () => {
     // Full fence: an agent import Stopped mid-flight must not publish. With an OPEN document the gate's
     // signal fence rejects it before the write, and the staged bytes are cleaned.

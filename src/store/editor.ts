@@ -25,7 +25,8 @@ import type { Clip, Timeline } from "../timeline/model";
 import type { CommandRunner } from "../tools/command";
 import { setEditorContextSnapshot } from "../tools/editorContext";
 import { projectDirFor } from "../tools/dataRoot";
-import { ProjectStoreAccess } from "../tools/store";
+import { INTERNAL_DIR, ProjectStoreAccess, setAsideCopies } from "../tools/store";
+import { libraryCatalogPath } from "../tools/libraryCatalog";
 import { useProjectNotice } from "./projectNotice";
 import { IndexCoordinator } from "./indexCoordinator";
 import { countHandEdits, makeEditorCommands } from "./editorCommands";
@@ -312,6 +313,25 @@ async function refreshMediaNames(
 const offlineNotice = (n: number): string =>
   `${n} media ${n === 1 ? "file is" : "files are"} offline — the source moved or was deleted. Relink from the library panel.`;
 
+/** What the person is told while the project's damaged library file is kept aside (`copy` is its
+ *  name in the project's internals folder): the library opened without what it listed, and no
+ *  media file is cleaned up meanwhile (tools/mediaGc.ts). art-daddy/backlog#95. */
+export const damagedLibraryNotice = (copy: string): string =>
+  `This project's library file was damaged, so media it listed may be missing from the library. The damaged file is kept as ${INTERNAL_DIR}/${copy}, and your media files stay on disk.`;
+
+/** The newest damaged copy of the project's library file kept aside, or null. The catalog is read
+ *  first, the way every reader reads it, so a damaged one is set aside by this open and the person
+ *  is told now rather than on the next open. */
+async function keptAsideLibrary(store: ProjectStoreAccess): Promise<string | null> {
+  try {
+    const catalog = libraryCatalogPath(store);
+    await store.readJson<unknown>(catalog, null);
+    return (await setAsideCopies(store, catalog)).pop() ?? null;
+  } catch {
+    return null; // the folder cannot be listed: the cleanup keeps everything anyway
+  }
+}
+
 // The store body, extracted so it can be instantiated per project (getEditorStore
 // registry below) as well as via the current singleton. zustand binds set/get to
 // EACH instance, so an op bound to project A's store can never mutate project B's.
@@ -491,9 +511,14 @@ const editorCreator: StateCreator<EditorState> = (set, get) => {
         // Say it ONCE, on open. Referenced media can walk away between sessions with nothing
         // to notice: the library panel does show it, but only to someone who thinks to look
         // there, and a user who does not hits a clip that plays as black and reads it as the
-        // app losing their work.
-        void refreshMediaNames(store, () => loadSeq === seq, set).then((offline) => {
-          if (offline > 0 && loadSeq === seq) {
+        // app losing their work. A damaged library file comes first: it is why media is missing,
+        // and it is said on every open while its copy is kept aside.
+        void refreshMediaNames(store, () => loadSeq === seq, set).then(async (offline) => {
+          if (loadSeq !== seq) return;
+          const damaged = await keptAsideLibrary(store);
+          if (loadSeq !== seq) return;
+          if (damaged) useProjectNotice.getState().notify(damagedLibraryNotice(damaged));
+          else if (offline > 0) {
             offlineNoticeShown = offlineNotice(offline);
             useProjectNotice.getState().notify(offlineNoticeShown);
           }
