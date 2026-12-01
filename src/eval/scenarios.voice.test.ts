@@ -12,6 +12,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import { noSpeechCaptionsAnswer, noSpeechSeconds, SPEECH_NONE } from "../tools/noSpeechReply";
 import { footageVoice, type FootageClip } from "./footage";
 import type { InferenceRequest } from "./harness";
+import { JOURNEY_NARRATION_FRAMES, JOURNEY_WORDS } from "./journey";
 import { Budget } from "./pricing";
 import { driveScripted, type ReferenceStep } from "./reference";
 import { ALL_SCENARIOS } from "./scenarios";
@@ -205,6 +206,39 @@ describe("the stand-ins answer each case as the app's voice filter replies", () 
       [40, 49.75],
       [51.75, 60],
     ]);
+  });
+
+  /** The get_transcript replies a case's own correct run was given, in order. */
+  async function transcriptsIn(id: string): Promise<Reply[]> {
+    const s = ALL_SCENARIOS.find((x) => x.id === id)!;
+    const { requests } = await drive(s, s.reference ?? []);
+    return requests.flatMap((q) =>
+      (q.round_input.tool_results ?? [])
+        .filter((r) => r.name === "get_transcript")
+        .map((r) => r.result),
+    );
+  }
+
+  it("speech transcribed in the background gives its pause as no speech once the words land", async () => {
+    const [waiting, landed] = await transcriptsIn("async_cut_the_pause_once_words_land");
+    expect(waiting.in_progress).toBeDefined();
+    const [clip] = landed.clips as Reply[];
+    const words = clip.words as [number, string, number, number][];
+    const rows = clip.no_speech as [number, number][];
+    // The pause between "site." and "The": one row inside it, and none over a word.
+    const site = words.find((w) => w[1] === "site.")!;
+    const next = words[words.indexOf(site) + 1];
+    expect(rows.some(([a, b]) => a >= site[3] && b <= next[2] && b - a >= 30)).toBe(true);
+    for (const [, , s, e] of words) for (const [a, b] of rows) expect(e <= a || s >= b).toBe(true);
+  });
+
+  it("the journey's narration gives the silence after its last word as no speech", async () => {
+    const [reply] = await transcriptsIn("journey_transcript_captions");
+    const [clip] = reply.clips as Reply[];
+    const rows = clip.no_speech as [number, number][];
+    expect(rows).toHaveLength(1);
+    expect(rows[0][1]).toBe(JOURNEY_NARRATION_FRAMES);
+    expect(rows[0][0]).toBeGreaterThan(JOURNEY_WORDS[JOURNEY_WORDS.length - 1][3]);
   });
 });
 
