@@ -10,9 +10,13 @@ import { describe, expect, it } from "vitest";
 
 import {
   checkControl,
+  checkFilterTime,
   checkFiltered,
   checkNoSpeech,
+  checkSpansOnly,
+  filterTimeMs,
   LEAD_S,
+  MAX_FILTER_SHARE,
   pcm16Wav,
   RATE,
   readPcm16Wav,
@@ -249,5 +253,71 @@ describe("the control: the unpatched engine must show the bug", () => {
     const first = wordsOf(fixture("control-speech.json"))[0].from;
     expect(checkControl(fixture("control-speech.json"), { leadMs: first })).toEqual([expect.stringMatching(/cannot tell/)]);
     expect(checkControl({ transcription: [] }, { leadMs })).toEqual([expect.stringMatching(/no timed word/)]);
+  });
+});
+
+describe("check 4: the filter's own time", () => {
+  // Lines as whisper.cpp v1.9.2 printed them in CI: the same two files, the Windows runner (4 vCPUs) and the macOS
+  // runner (3 vCPUs) with the engine's own 4 filter threads. The time adds up over a run.
+  const windows = [
+    "whisper_vad_detect_speech_no_reset: vad time = 87.65 ms processing 496000 samples",
+    "whisper_vad_segments_from_probs: Final speech segments after filtering: 4",
+    "whisper_vad_detect_speech_no_reset: vad time = 137.62 ms processing 160000 samples",
+  ].join("\n");
+  const mac = [
+    "whisper_vad_detect_speech_no_reset: vad time = 169134.52 ms processing 496000 samples",
+    "whisper_vad_detect_speech_no_reset: vad time = 224098.94 ms processing 160000 samples",
+  ].join("\n");
+
+  it("reads the run's total, the last time printed", () => {
+    expect(filterTimeMs(windows)).toBe(137.62);
+    expect(filterTimeMs(mac)).toBe(224098.94);
+    expect(filterTimeMs("whisper_full: VAD is enabled, processing speech segments only")).toBeNull();
+  });
+
+  it("passes the Windows run and fails the macOS one, for the 41 s of audio both were given", () => {
+    expect(checkFilterTime(windows, 41)).toEqual([]);
+    expect(checkFilterTime(mac, 41)).toEqual([expect.stringMatching(/filter alone took 224\.1 s for 41\.0 s/)]);
+    expect(checkFilterTime("no filter here", 41)).toEqual([expect.stringMatching(/says nothing/)]);
+  });
+
+  it("allows exactly the share and nothing over it", () => {
+    const at = (ms) => `vad time = ${ms} ms processing 16000 samples`;
+    expect(checkFilterTime(at(MAX_FILTER_SHARE * 10_000), 10)).toEqual([]);
+    expect(checkFilterTime(at(MAX_FILTER_SHARE * 10_000 + 0.01), 10)).not.toEqual([]);
+  });
+});
+
+describe("check 5: --vad-spans-only", () => {
+  const filtered = { speech: fixture("filtered-speech.json"), music: fixture("filtered-music.json") };
+  const run = (change = (r) => r) =>
+    change({
+      speech: { speech: structuredClone(filtered.speech.speech) },
+      music: { speech: structuredClone(filtered.music.speech) },
+      log: "whisper_vad_init_from_file_with_params: loading VAD model from 'ggml-silero-v6.2.0.bin'\nrun_vad_spans_only: saving output to 'spans-speech.json'",
+    });
+  const check = (r) => checkSpansOnly(r, { filter: FILTER, filtered });
+
+  it("passes the very speech blocks --vad wrote, with nothing decoded", () => {
+    expect(check(run())).toEqual([]);
+  });
+
+  it("fails other spans, a decode, the whisper model loaded, or no JSON at all", () => {
+    expect(check(run((r) => ((r.speech.speech.spans[2][1] += 10), r)))).toEqual([expect.stringMatching(/speech: the spans differ/)]);
+    expect(check(run((r) => ((r.music.speech = { ...r.speech.speech }), r)))).toEqual([expect.stringMatching(/music: the spans differ/)]);
+    expect(check(run((r) => ((r.speech.transcription = []), r)))).toEqual([expect.stringMatching(/speech: it decoded/)]);
+    expect(check(run((r) => ((r.music.result = { language: null }), r)))).toEqual([expect.stringMatching(/music: it decoded/)]);
+    expect(check(run((r) => ((r.log += "\nwhisper_init_from_file_with_params_no_state: loading model from 'ggml-tiny.bin'"), r)))).toEqual([
+      expect.stringMatching(/loaded the whisper model/),
+    ]);
+    expect(check(run((r) => ({ ...r, speech: undefined })))).toEqual(
+      expect.arrayContaining([expect.stringMatching(/speech: no speech block/), expect.stringMatching(/heard no voice/)]),
+    );
+  });
+
+  it("fails a speech block the app would not read, even one equal to what --vad wrote", () => {
+    const broken = run((r) => ((r.speech.speech.found = "yes"), r));
+    const alike = { speech: { speech: broken.speech.speech }, music: filtered.music };
+    expect(checkSpansOnly(broken, { filter: FILTER, filtered: alike })).toEqual(expect.arrayContaining([expect.stringMatching(/found is not true or false/)]));
   });
 });
