@@ -10,3 +10,14 @@
 They are excerpts, so they cannot show that an anchor occurs only once in the whole file. The workflows that build the engine apply the same patch to the whole files, and it refuses there unless every anchor occurs exactly once.
 
 whisper.cpp is under the MIT License, Copyright (c) 2023-2026 The ggml authors (https://github.com/ggml-org/whisper.cpp/blob/v1.9.2/LICENSE).
+
+## `vad/`: what real engines wrote
+
+`scripts/whisperVadProof.test.mjs` checks the proof's checks against these. Each is the JSON a CPU build of v1.9.2 (Windows x64, MSVC, static) wrote with `ggml-tiny.bin` and `-t 4 -l auto -ojf`, the voice filter `ggml-silero-v6.2.0.bin` at its defaults (`--vad -vm`), on the audio `scripts/whisperVadProof.mjs` makes from whisper.cpp's `samples/jfk.wav`. Only `params.model` was changed, to `models/ggml-tiny.bin`; nothing else names a person, a PC or a path.
+
+| file | engine | audio |
+| --- | --- | --- |
+| `filtered-speech.json` | patched | jfk.wav after 20 s of silence |
+| `filtered-music.json` | patched | 10 s of synthetic music, after that speech in the same run |
+| `control-speech.json` | not patched | jfk.wav after 20 s of silence |
+| `no-batch-clear-music.json` | patched without the reset of the filter's spans (the third edit) | the music, after the speech in the same run |
