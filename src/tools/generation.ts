@@ -6,7 +6,9 @@ import { RateLimitError } from "../api/http";
 import type { ClientToolContext } from "./context";
 import {
   audioModelsInfo,
+  callAspect,
   callPrompt,
+  callQuality,
   callResolution,
   DEFAULTS,
   IMAGE_IDS,
@@ -115,10 +117,10 @@ async function generateImage(
       ok: false,
       error: `${m.id} supports at most ${m.max_reference_images ?? 0} reference image(s) per ArtDaddy request; got ${refRefs.length}. Choose another model from list_models or use fewer reference_images.`,
     };
-  let quality = args.quality != null ? String(args.quality) : undefined;
-  const aspect = String(args.aspect_ratio ?? "9:16");
-  if (quality && !m.qualities?.length) quality = undefined;
-  else if (quality && !m.qualities?.includes(quality))
+  // The approval bar's quote reads the same functions (holdInputs.ts), so the price shown is about the quality and size sent.
+  const quality = callQuality(m, args.quality);
+  const aspect = callAspect(args.aspect_ratio);
+  if (quality === null)
     return { ok: false, error: `${m.id} quality must be one of ${JSON.stringify(m.qualities)}` };
   // Defaults to the model's first resolution when it HAS a resolution lever and none was given, so the server always sets
   // Gemini's ImageConfig and the requested aspect_ratio is enforced at the API level, not merely as a prompt hint (R11-1).

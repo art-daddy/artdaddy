@@ -171,6 +171,17 @@ describe("it asks again only when the price would change", () => {
     expect(screen.queryByText(/Up to 96/)).not.toBeInTheDocument();
   });
 
+  it("is a new question when the quality changes (it sizes a GPT Image picture)", async () => {
+    quoteHold.mockResolvedValueOnce({ credits: 96 }).mockReturnValueOnce(new Promise(() => {}));
+    const asked = { prompt: "a car", model: "gpt-image-2" };
+    const { rerender } = render(bar(pending("generate_image", { ...asked, quality: "low" })));
+    await screen.findByText(/Up to 96/);
+    rerender(bar(pending("generate_image", { ...asked, quality: "high" })));
+    await settle();
+    expect(quoteHold).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(/Up to 96/)).not.toBeInTheDocument();
+  });
+
   it("is a new question when the count changes, and the old price is not shown meanwhile", async () => {
     quoteHold.mockResolvedValueOnce({ credits: 96 }).mockReturnValueOnce(new Promise(() => {}));
     const { rerender } = render(bar(pending("generate_image", { prompt: "a car", count: 2 })));

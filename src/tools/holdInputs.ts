@@ -1,8 +1,8 @@
 // What a generation will HOLD is decided on the server from a few of the arguments of the paid call (model, how many
-// images, the resolution of an image or a video, how long an image's prompt is and how many reference images it has, how
-// many seconds and whether there is sound, how long a script is). The approval bar shows "Up to N credits" beforehand by
-// asking the server to price those same arguments (POST /ai/{name}/quote, api/quote.ts). A video's hold is exactly its price;
-// an image's is an estimate above it.
+// images, the resolution, quality and aspect ratio of an image or the resolution of a video, how long an image's prompt is
+// and how many reference images it has, how many seconds and whether there is sound, how long a script is). The approval
+// bar shows "Up to N credits" beforehand by asking the server to price those same arguments (POST /ai/{name}/quote,
+// api/quote.ts). A video's hold is exactly its price; an image's is an estimate above it.
 //
 // The quote is only honest if it is about the SAME call, so every input here comes from the code the tools themselves use
 // (genModels.ts) after the same two normalisations the registry applies before a handler runs. tools/holdInputs.test.ts
@@ -15,7 +15,9 @@
 // placeholder of the same length (the price depends on its length alone).
 import { clampArgs, dropStrictNulls } from "../contract/clamp";
 import {
+  callAspect,
   callPrompt,
+  callQuality,
   callResolution,
   DEFAULTS,
   imageCount,
@@ -37,7 +39,15 @@ import {
  *  longer changes. */
 export const QUOTE_CONTRACT = {
   args: {
-    generate_image: ["backend_id", "count", "resolution", "prompt", "reference_images"],
+    generate_image: [
+      "backend_id",
+      "count",
+      "resolution",
+      "aspect_ratio",
+      "quality",
+      "prompt",
+      "reference_images",
+    ],
     generate_video: ["backend_id", "duration", "resolution", "generate_audio"],
     voiceover: ["model", "text"],
     music: ["backend_id"],
@@ -93,12 +103,18 @@ export function holdInputs(tool: string, raw: Record<string, unknown>): HoldInpu
           references.length > (m.max_reference_images ?? 0)
         )
           return null;
+        // And a quality or an aspect ratio the model does not offer.
+        const quality = callQuality(m, args.quality);
+        const aspect = callAspect(args.aspect_ratio);
+        if (quality === null || (aspect && !m.aspect_ratios.includes(aspect))) return null;
         return {
           proxy: "generate_image",
           args: {
             backend_id: m.backend_id,
             count: imageCount(m, args.count),
             resolution,
+            aspect_ratio: aspect,
+            quality,
             prompt_bytes: utf8Length(callPrompt(args.prompt)),
             reference_count: references.length,
           },

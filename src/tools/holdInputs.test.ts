@@ -216,6 +216,26 @@ function rows(): Row[] {
       );
     for (const [name, prompt] of PROMPTS)
       add(`image ${m.id} prompt ${name}`, "generate_image", { prompt, model: m.id });
+    // The quality and the aspect ratio size a GPT Image picture, so they are quoted as the call sends them: each the model
+    // offers, none (the vendor's default), and one it does not offer, which the tool refuses.
+    for (const quality of [undefined, ...(m.qualities ?? []), "ultra"])
+      add(
+        `image ${m.id} quality=${JSON.stringify(quality)}`,
+        "generate_image",
+        { prompt: "a red car", model: m.id, ...(quality === undefined ? {} : { quality }) },
+        quality !== "ultra" || !m.qualities?.length,
+      );
+    for (const aspect_ratio of [undefined, ...m.aspect_ratios, "21:9"])
+      add(
+        `image ${m.id} aspect_ratio=${JSON.stringify(aspect_ratio)}`,
+        "generate_image",
+        {
+          prompt: "a red car",
+          model: m.id,
+          ...(aspect_ratio === undefined ? {} : { aspect_ratio }),
+        },
+        aspect_ratio !== "21:9",
+      );
   }
   add("video: the default model, nothing else", "generate_video", { prompt: "a van" });
   for (const m of VIDEO_MODELS) {
@@ -364,6 +384,20 @@ describe("what an image's quote measures is what the server measures", () => {
       }
     }
   });
+
+  it("quotes a quality or an aspect ratio the model does not offer as nothing", async () => {
+    for (const m of IMAGE_MODELS) {
+      const refused = [
+        { aspect_ratio: "21:9" },
+        ...(m.qualities?.length ? [{ quality: "ultra" }] : []),
+      ];
+      for (const asked of refused) {
+        const args = { prompt: "a red car", model: m.id, ...asked };
+        expect(await paidCall("generate_image", args), `${m.id}: the tool refused`).toBeNull();
+        expect(holdInputs("generate_image", args), `${m.id} ${JSON.stringify(asked)}`).toBeNull();
+      }
+    }
+  });
 });
 
 describe("a call that names a retired model is quoted as the model that makes it", () => {
@@ -382,6 +416,8 @@ describe("a call that names a retired model is quoted as the model that makes it
             backend_id: "MAI-Image-2.7",
             count: 1,
             resolution: resolution ?? "1K",
+            aspect_ratio: "9:16",
+            quality: undefined,
             prompt_bytes: 9,
             reference_count: 0,
           },

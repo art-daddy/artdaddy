@@ -498,6 +498,20 @@ export function callResolution(
   return asked || undefined;
 }
 
+/** The quality a call sends for a model, from what was asked: a string to send, `undefined` to send none (the model has no
+ *  quality lever, or none was asked and the vendor's own default applies), or `null` when the model does not offer the quality
+ *  asked for, which the tool refuses. */
+export function callQuality(m: GenModel, requested: unknown): string | undefined | null {
+  const asked = requested != null ? String(requested) : undefined;
+  if (!asked || !m.qualities?.length) return undefined;
+  return m.qualities.includes(asked) ? asked : null;
+}
+
+/** The aspect ratio an image call sends: what was asked, else vertical. */
+export function callAspect(requested: unknown): string {
+  return String(requested ?? "9:16");
+}
+
 /** Whether a video call asks for sound: yes, unless it says no. Sound is a dearer rate, so the price follows it. */
 export function videoAudio(requested: unknown): boolean {
   return requested !== false;

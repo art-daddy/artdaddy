@@ -39,6 +39,7 @@ test.describe("generating an image", () => {
       backend_id: "gemini-3-pro-image",
       count: 1,
       resolution: "1K",
+      aspect_ratio: "16:9",
       prompt_bytes: Buffer.byteLength(IMAGE_PROMPT, "utf8"),
       reference_count: 0,
     });

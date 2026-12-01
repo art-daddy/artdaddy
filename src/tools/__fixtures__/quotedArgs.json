@@ -1,6 +1,6 @@
 {
   "args": {
-    "generate_image": ["backend_id", "count", "resolution", "prompt", "reference_images"],
+    "generate_image": ["backend_id", "count", "resolution", "aspect_ratio", "quality", "prompt", "reference_images"],
     "generate_video": ["backend_id", "duration", "resolution", "generate_audio"],
     "voiceover": ["model", "text"],
     "music": ["backend_id"]
