@@ -277,7 +277,7 @@ function fittedPixels(
  *  `held`: the pre-scale of a picture decoded once (leanStills.ts, art-daddy/backlog#315) is its one copy, so it is never made bigger than the picture itself: each side asks
  *  for the box's largest size or the picture's own (made even), whichever is smaller, and ffmpeg's aspect rule then works from those two. A picture at least as big as its
  *  largest box asks for exactly what it asked before (the same size, so the same pixels); a smaller one stays at its own size and the zoom scales it up frame by frame, once,
- *  where it was scaled up here and then down again. Never below 2 pixels a side. */
+ *  where it was scaled up here and then down again. Never below 2 pixels a side. The caller passes false for a picture that turns (see its call). */
 function preScaleText(
   sizeW: Animatable | undefined,
   sizeH: Animatable | undefined,
@@ -1760,7 +1760,16 @@ function buildSingleRenderCommand(
       // (scene.ts fitRects). Everything before it runs at the box's LARGEST size,
       // so the zoom only ever shrinks what was rendered and keeps the detail.
       const foar = fitAspect(fit);
-      preScale = preScaleText(r.sizeW, r.sizeH, w, h, fit, inp.isImage && inp.leanStill === true);
+      // A picture that turns keeps its largest box even above its own size: the turn resamples the copy, and turned at the photo's own size and enlarged
+      // afterwards it comes out visibly softer (art-daddy/backlog#315, photoShrink.smoke.e2e.ts "past-original-turned").
+      preScale = preScaleText(
+        r.sizeW,
+        r.sizeH,
+        w,
+        h,
+        fit,
+        inp.isImage && inp.leanStill === true && r.rotate === undefined,
+      );
       parts.push(preScale);
       sizeAnim = {
         wBox: r.sizeW !== undefined ? compileAnim(r.sizeW, "t", r.tin) : String(w),

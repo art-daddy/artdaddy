@@ -209,7 +209,7 @@ describe("the builder: a picture is read once and its fitted frame is repeated",
     expect(cropped.filterComplex).toContain("loop=loop=-1:size=1:start=0");
   });
 
-  it("the pre-scale of a held zoom never asks for more than the picture's own size; a video's, and a picture's with the switch off, is 0.27.0's", () => {
+  it("the pre-scale of a held zoom never asks for more than the picture's own size unless the picture turns; a video's, and a picture's with the switch off, is 0.27.0's", () => {
     // 1.2 times a 108 x 192 canvas: the largest box is 130 x 230 (made even).
     const capped =
       "scale=w='max(2,min(trunc(iw/2)*2,130))':h='max(2,min(trunc(ih/2)*2,230))':force_original_aspect_ratio=increase:force_divisible_by=2";
@@ -228,6 +228,22 @@ describe("the builder: a picture is read once and its fitted frame is repeated",
     const moving = buildRenderCommand(project([video]), OUT, { lean: { stills: true } } as Any);
     expect(moving.filterComplex).toContain(old);
     expect(moving.filterComplex).not.toContain("min(trunc(iw");
+    // A picture that turns keeps its largest box: its turn is made from the copy, at the size it is shown.
+    for (const rotate of [
+      12,
+      0,
+      [
+        { t: 0, v: 0 },
+        { t: 2, v: 30 },
+      ],
+    ]) {
+      const turning = buildRenderCommand(project([zooming("cover", 2, { rotate })]), OUT, {
+        lean: { stills: true },
+      } as Any);
+      expect(turning.lean?.ran, JSON.stringify(rotate)).toEqual(["stills"]);
+      expect(turning.filterComplex, JSON.stringify(rotate)).toContain(old);
+      expect(turning.filterComplex, JSON.stringify(rotate)).not.toContain("min(trunc(iw");
+    }
   });
 
   it("zoom and stills together: the mask still takes the zoomed picture (a picture's own repeat is not an animated reader's loop), asks ffmpeg about the held pre-scale, and both are on the record", () => {

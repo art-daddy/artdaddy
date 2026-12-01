@@ -66,6 +66,8 @@ import {
 type Rec = Record<string, unknown>;
 
 const WRITE = process.env.ARTDADDY_SHRINK_WRITE === "1";
+/** A folder: every compared frame is also kept there at full size, to look at. */
+const KEEP = process.env.ARTDADDY_SHRINK_FRAMES ?? "";
 const MEASURE = (process.env.ARTDADDY_SHRINK_MEASURE ?? "").split(",").filter(Boolean);
 const ROOT = joinPath(os.tmpdir(), `artdaddy-photo-shrink-${Date.now()}`);
 /** Big generated photos, made once per machine (a 48-megapixel JPEG takes seconds to make). */
@@ -284,6 +286,9 @@ interface PixelCase {
   photo: readonly [number, number];
   motion: Motion;
   frames: readonly number[];
+  /** The photo does not turn and its largest box is bigger than it: the copy stays at the photo's own size and each frame is scaled from it once, where the
+   *  code before scaled it up to the largest box and then down again. Its frames are the same picture and never softer, not the same pixels (see the test). */
+  capped?: true;
 }
 
 const PIXEL_CASES: readonly PixelCase[] = [
@@ -324,10 +329,18 @@ const PIXEL_CASES: readonly PixelCase[] = [
   },
   {
     name: "past-original",
-    what: "a small photo (400 x 300) zoomed past its own pixels, 1 to 3: the copy stays at the photo's size and the zoom enlarges it frame by frame",
+    what: "a small photo (400 x 300) zoomed past its own pixels, 1 to 3: the copy stays at the photo's size and each frame is scaled from it once",
+    photo: [400, 300],
+    motion: { zoom: [1, 3] },
+    frames: [0, 15, 29],
+    capped: true,
+  },
+  {
+    name: "past-original-turned",
+    what: "the same photo zoomed past its own pixels while it turns: its copy is its largest box, as before, because the turn is made from the copy",
     photo: [400, 300],
     motion: { zoom: [1, 3], turn: [0, 10] },
-    frames: [0, 29],
+    frames: [0, 15, 29],
   },
   {
     name: "zero-turn",
@@ -345,17 +358,18 @@ const PIXEL_CASES: readonly PixelCase[] = [
   },
   {
     name: "zoom-x10",
-    what: "an extreme zoom, 1 to 10",
+    what: "an extreme zoom, 1 to 10: the copy stays at the photo's own size",
     photo: [1600, 1200],
     motion: { zoom: [1, 10] },
-    frames: [0, 29],
+    frames: [0, 15, 29],
+    capped: true,
   },
   {
     name: "tiny",
     what: "a tiny photo (32 x 24) that zooms and turns",
     photo: [32, 24],
     motion: { zoom: [1, 1.5], turn: [0, 15] },
-    frames: [0, 29],
+    frames: [0, 15, 29],
   },
   {
     name: "portrait",
@@ -365,6 +379,22 @@ const PIXEL_CASES: readonly PixelCase[] = [
     frames: [0, 29],
   },
 ];
+
+/** How much detail a frame shows: the mean luma step between neighbouring pixels, across and down. A softer picture has smaller steps. */
+function sharpness(p: Picture): number {
+  const luma = (i: number): number =>
+    0.299 * p.rgb[i * 3] + 0.587 * p.rgb[i * 3 + 1] + 0.114 * p.rgb[i * 3 + 2];
+  let sum = 0;
+  let n = 0;
+  for (let y = 0; y < p.h - 1; y++)
+    for (let x = 0; x < p.w - 1; x++) {
+      const i = y * p.w + x;
+      sum += Math.abs(luma(i) - luma(i + 1)) + Math.abs(luma(i) - luma(i + p.w));
+      n += 2;
+    }
+  return sum / n;
+}
+const SHARPNESS_FILE = path.join(REFERENCES, "sharpness.json");
 
 const referenceFile = (name: string, n: number): string =>
   path.join(REFERENCES, `${name}@${n}.png`);
@@ -415,33 +445,65 @@ describe("art-daddy/backlog#315: a photo's frames are the frames the code before
   });
 
   const seen = new Map<string, Picture>();
+  const sharp: Record<string, number> = WRITE
+    ? {}
+    : existsSync(SHARPNESS_FILE)
+      ? (JSON.parse(readFileSync(SHARPNESS_FILE, "utf8")) as Record<string, number>)
+      : {};
+  afterAll(() => {
+    if (WRITE) writeFileSync(SHARPNESS_FILE, `${JSON.stringify(sharp, null, 2)}\n`);
+  });
   for (const c of PIXEL_CASES) {
-    it(`${c.name}: ${c.what}`, async () => {
-      useExportJob.setState({ engine: "auto" });
-      const ctx = await project(`pix-${c.name}`, SMALL);
-      const id = await placePhoto(ctx, await photoOf(...c.photo), 0, CLIP_FRAMES, c.motion);
-      const doors: [string, string][] = [["whole timeline", await exportWhole(ctx, c.name)]];
-      if (!WRITE) doors.push(["clip on its own", await exportClip(ctx, id)]);
-      for (const [door, file] of doors) {
-        const size = await probe(file);
-        expect([size.width, size.height], door).toEqual([SMALL.width, SMALL.height]);
-        for (const n of c.frames) {
-          const blocks = pool(await frame(file, n, SMALL.width, SMALL.height), BLOCK);
-          if (WRITE) {
-            await fsp.mkdir(REFERENCES, { recursive: true });
-            writeFileSync(referenceFile(c.name, n), encodePng(blocks));
-            continue;
+    // A capped photo's frames are judged against the Windows (x64) export they were measured on; on arm64 the copy test below still holds the cap.
+    it.skipIf(!!c.capped && !WRITE && process.arch !== "x64")(
+      `${c.name}: ${c.what}`,
+      async () => {
+        useExportJob.setState({ engine: "auto" });
+        const ctx = await project(`pix-${c.name}`, SMALL);
+        const id = await placePhoto(ctx, await photoOf(...c.photo), 0, CLIP_FRAMES, c.motion);
+        const doors: [string, string][] = [["whole timeline", await exportWhole(ctx, c.name)]];
+        if (!WRITE) doors.push(["clip on its own", await exportClip(ctx, id)]);
+        const failed: string[] = [];
+        for (const [door, file] of doors) {
+          const size = await probe(file);
+          expect([size.width, size.height], door).toEqual([SMALL.width, SMALL.height]);
+          for (const n of c.frames) {
+            const full = await frame(file, n, SMALL.width, SMALL.height);
+            if (KEEP) {
+              await fsp.mkdir(KEEP, { recursive: true });
+              const kept = `${c.name}@${n}.${door.split(" ")[0]}.png`;
+              writeFileSync(path.join(KEEP, kept), encodePng(full));
+            }
+            const blocks = pool(full, BLOCK);
+            if (WRITE) {
+              await fsp.mkdir(REFERENCES, { recursive: true });
+              writeFileSync(referenceFile(c.name, n), encodePng(blocks));
+              if (c.capped) sharp[`${c.name}@${n}`] = sharpness(full);
+              continue;
+            }
+            seen.set(`${c.name}@${n}`, blocks);
+            const d = difference(blocks, decodePng(readFileSync(referenceFile(c.name, n))));
+            const label = `${c.name}@${n} through the ${door}`;
+            if (!c.capped) {
+              console.log(`[backlog#315] ${label}: ${told(d)}`);
+              if (!within(d, TOLERANCE)) failed.push(`${label}: ${told(d)}`);
+              continue;
+            }
+            // Scaled once instead of twice: the same picture (no region moved or changed colour beyond the parity lane's own cross-platform level) and
+            // never softer than the frame the code before made (measured 1 Dec 2026 on this card: -1.1% to +8.3% of its detail; a 2% loss fails).
+            const was = sharp[`${c.name}@${n}`];
+            const now = sharpness(full);
+            console.log(
+              `[backlog#315] ${label}: ${told(d)}; detail ${now.toFixed(3)} (was ${was})`,
+            );
+            if (d.mean > EXPORT_TOLERANCE.arm64.mean) failed.push(`${label}: ${told(d)}`);
+            if (!(now >= was * 0.98)) failed.push(`${label}: softer, detail ${now} < ${was}`);
           }
-          seen.set(`${c.name}@${n}`, blocks);
-          const d = difference(blocks, decodePng(readFileSync(referenceFile(c.name, n))));
-          console.log(`[backlog#315] ${c.name}@${n} (${door}): ${told(d)}`);
-          expect(
-            within(d, TOLERANCE),
-            `${c.name}@${n} through the ${door}: ${told(d)} (allowed mean ${TOLERANCE.mean}, max ${TOLERANCE.max})`,
-          ).toBe(true);
         }
-      }
-    }, 240_000);
+        expect(failed, `allowed mean ${TOLERANCE.mean}, max ${TOLERANCE.max}`).toEqual([]);
+      },
+      240_000,
+    );
   }
 
   it("a photo that moves is exported at its own moment: its first and last frames differ", () => {
@@ -493,6 +555,7 @@ describe("art-daddy/backlog#315: the copy a held photo keeps", () => {
     name: string;
     photo: [number, number];
     zoom: [number, number];
+    turn?: [number, number];
     copy: (c: [number, number]) => void;
   }[] = [
     {
@@ -500,6 +563,14 @@ describe("art-daddy/backlog#315: the copy a held photo keeps", () => {
       name: "a photo bigger than its largest box is shrunk to it",
       photo: [1600, 1200],
       zoom: [1, 1.6],
+      copy: (c) => expect(c).toEqual([1024, 768]),
+    },
+    {
+      // The same with a turn: a turning photo is shrunk to its largest box too.
+      name: "a turning photo bigger than its largest box is shrunk to it",
+      photo: [1600, 1200],
+      zoom: [1, 1.6],
+      turn: [0, 10],
       copy: (c) => expect(c).toEqual([1024, 768]),
     },
     {
@@ -538,15 +609,24 @@ describe("art-daddy/backlog#315: the copy a held photo keeps", () => {
         expect(c[1]).toBeLessThanOrEqual(1600);
       },
     },
+    {
+      // The one exception, pinned: a TURNING photo zoomed past its own pixels keeps its largest box (3 times the frame, covered at 1920 x 1440), as before,
+      // because its turn is made from the copy and turned at 400 x 300 then enlarged it is visibly softer ("past-original-turned" above).
+      name: "a turning photo zoomed past its own pixels keeps its largest box, as the code before did",
+      photo: [400, 300],
+      zoom: [1, 3],
+      turn: [0, 10],
+      copy: (c) => expect(c).toEqual([1920, 1440]),
+    },
   ];
   for (const c of cases) {
     it(
       c.name,
       async () => {
         const ctx = await project(`copy-${c.name.slice(0, 24).replace(/\W+/g, "-")}`, SMALL);
-        const id = await placePhoto(ctx, await photoOf(...c.photo), 0, CLIP_FRAMES, {
+        await placePhoto(ctx, await photoOf(...c.photo), 0, CLIP_FRAMES, {
           zoom: c.zoom,
-          turn: [0, 10],
+          ...(c.turn ? { turn: c.turn } : {}),
         });
         const loaded = await loadForRender(ctx, "working");
         expect(loaded.ok).toBe(true);
@@ -560,13 +640,7 @@ describe("art-daddy/backlog#315: the copy a held photo keeps", () => {
           range: { from: 0, to: CLIP_FRAMES },
           holdPictures: true,
         });
-        for (const plan of [whole, clip]) {
-          const copy = await heldCopy(plan, 0);
-          expect(copy[0]).toBeLessThanOrEqual(c.photo[0]);
-          expect(copy[1]).toBeLessThanOrEqual(c.photo[1]);
-          c.copy(copy);
-        }
-        void id;
+        for (const plan of [whole, clip]) c.copy(await heldCopy(plan, 0));
       },
       120_000,
     );
