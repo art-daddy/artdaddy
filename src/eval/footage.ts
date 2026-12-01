@@ -29,11 +29,12 @@ import {
   clipNoSpeech,
   lookNoSpeech,
   noSpeechCaptionsAnswer,
+  SPEECH_NONE,
   transcriptClipEntry,
   type UncaptionedClip,
 } from "../tools/noSpeechReply";
 import { playedSpan } from "../tools/speechSpans";
-import { voiceWithin, type VoiceHeard } from "../tools/speechVoiceFilter";
+import type { VoiceHeard } from "../tools/speechVoiceFilter";
 import { isUnsafeAgentRef } from "../tools/store";
 import { clipWordFrames } from "../tools/transcribe";
 import { applyCase, chunkWords, fitSpans, type CaptionWord } from "../timeline/captionChunk";
@@ -538,14 +539,20 @@ export function useFootage(
     const segs = (c.words ?? []).filter(inWin).map(project).filter(keep);
     const truncated = segs.length > SEGMENT_CAP;
     const next = truncated ? segs[SEGMENT_CAP][1] : null;
-    // What the filter heard over the stretch looked at: no voice there means no language (the engine writes none).
-    const voice = footageVoice(c);
+    // Where the filter heard no voice over the stretch looked at, as tools/inspect.ts says it: a stretch with no voice
+    // and no sentence has no language.
+    const voice = lookNoSpeech(
+      footageVoice(c),
+      { start, end, clip: clip ? { placed: clip, fps } : null },
+      segs.length,
+    );
     return {
       format: fmt,
-      language: voiceWithin(voice.spans, [start, end]) ? (c.language ?? "en") : null,
+      language: voice.speech === SPEECH_NONE ? null : (c.language ?? "en"),
       segments: segs.slice(0, SEGMENT_CAP),
       truncated,
       ...(clip ? { next_start_frame: next } : { next_start_s: next }),
+      ...voice,
       ...(words
         ? {
             words_format: fmt,
@@ -553,7 +560,6 @@ export function useFootage(
             words_truncated: false,
           }
         : {}),
-      ...lookNoSpeech(voice, { start, end, clip, fps }, segs.length),
     };
   }
 
