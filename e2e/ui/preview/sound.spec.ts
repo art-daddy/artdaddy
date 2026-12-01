@@ -675,13 +675,23 @@ test.describe("the preview's sound", () => {
       line.gain > 0.9 && line.gain < 1.1 && line.residual * 100 < line.runnerUp,
       `the line-up is not unique, so this run proves nothing: ${JSON.stringify(line)}`,
     ).toBe(true);
-    // art-daddy/backlog#321: now and then, in Chromium, one render quantum (128 frames) of a playing clip comes out a
-    // few frames off the file, away from any seam, both taps hearing it. One or two such blocks are noted and left out
-    // of the judgement below; any other mismatch, any within 5 ms of the 10 s mark, and any in another browser, is
-    // still judged.
+    // art-daddy/backlog#321: now and then, in Chromium, one render quantum (128 frames) of a playing clip comes out
+    // off the file inside a piece, by a few frames up to a whole quantum, both taps hearing it. One or two such blocks
+    // are noted and left out of the judgement below. Still judged: any other mismatch, any in another browser, and any
+    // whose quantum is within 5 ms of a piece's start or of the 10 s mark: pieces meet there (every half second since
+    // #67's b58f623f), and a block wrong there is the seam's (2 Dec: on the lab PC one at a slice's start, 39 frames
+    // off; in CI run 46724355091 on Linux, at 44.1 kHz, two clicks 1 to 2 ms before slices' starts).
     const glitches = glitchesIn(rec, wav.left, line.lag, line.gain, start, end);
     const frame0 = Math.round(rec.t0 * rec.rate);
     const quantum = (i: number): number => Math.floor((frame0 + i) / 128);
+    const atASeam = (g: { index: number }): boolean => {
+      const from = (quantum(g.index) * 128) / rec.rate;
+      const to = from + 128 / rec.rate;
+      return (
+        rec.pieces.some((pc) => pc.when > from - 0.005 && pc.when < to + 0.005) ||
+        (edge > from - 0.005 && edge < to + 0.005)
+      );
+    };
     const knownBlocks = glitches.filter(
       (g) =>
         browserName === "chromium" &&
@@ -690,8 +700,8 @@ test.describe("the preview's sound", () => {
         !g.silent &&
         g.twinAgrees &&
         g.shiftedBy !== null &&
-        Math.abs(g.shiftedBy) <= 16 &&
-        Math.abs(rec.t0 + g.index / rec.rate - edge) > 0.005,
+        Math.abs(g.shiftedBy) <= 128 &&
+        !atASeam(g),
     );
     const scored: Recording =
       knownBlocks.length > 0 && knownBlocks.length <= 2
@@ -704,7 +714,7 @@ test.describe("the preview's sound", () => {
       }
       test.info().annotations.push({
         type: "known bug",
-        description: `art-daddy/backlog#321: one 128-frame block a few frames off the file, away from the 10 s mark: ${JSON.stringify(knownBlocks.map((g) => ({ at: g.at, fromMark: r3(g.at - edge), samples: g.samples, shiftedBy: g.shiftedBy, by: g.by })))}`,
+        description: `art-daddy/backlog#321: one 128-frame block off the file inside a piece, away from where pieces meet: ${JSON.stringify(knownBlocks.map((g) => ({ at: g.at, fromMark: r3(g.at - edge), samples: g.samples, shiftedBy: g.shiftedBy, by: g.by })))}`,
       });
     }
     const before = largestMismatch(
