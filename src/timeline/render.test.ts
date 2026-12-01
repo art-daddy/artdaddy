@@ -1670,7 +1670,10 @@ describe("buildRenderCommand", () => {
     const perFrame = [...g.matchAll(/eval=frame/g)].map((m) => m.index!);
     expect(perFrame).toHaveLength(2);
     expect(g.slice(perFrame[0])).toMatch(/^eval=frame\[fitted0\];/);
-    expect(g.slice(perFrame[1])).toMatch(/^eval=frame\[v0\]\[fitSink0\];\[fitSink0\]nullsink;/);
+    expect(g.slice(perFrame[1])).toMatch(/^eval=frame\[v0\];/);
+    // art-daddy/backlog#276: no branch of the graph ends in a sink of its own (scale2ref's reference output went to a nullsink,
+    // and ffmpeg rendered the clip's frames ahead of time for it).
+    expect(g).not.toMatch(/nullsink|scale2ref/);
     const looks = ["eq=", "vignette", "unsharp", "hqdn3d", "gblur", "noise=", "tmix", "chromakey"];
     for (const f of [...looks, "split=2[g0a]", "rotate=", "geq="]) {
       expect(g.indexOf(f), f).toBeGreaterThan(-1);

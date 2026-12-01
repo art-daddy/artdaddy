@@ -156,17 +156,45 @@ describe("fix 1: the builder", () => {
   });
 
   it("shapes the proof does not cover keep today's graph, counted as not_proven", () => {
-    for (const extra of [
-      { speed: 2 },
-      { rotate: 10 },
-      { flip: { h: true } },
-      { glow: { amount: 0.5 } },
-    ]) {
+    for (const extra of [{ speed: 2 }, { flip: { h: true } }, { glow: { amount: 0.5 } }]) {
       const t = oneClip(2, extra);
       const base = buildRenderCommand(t, OUT);
       const plan = buildRenderCommand(t, OUT, { lean: withProbe() });
       expect(plan.filterComplex, JSON.stringify(extra)).toBe(base.filterComplex);
       expect(plan.lean?.ran, JSON.stringify(extra)).toEqual([]);
+    }
+  });
+
+  // art-daddy/backlog#276: a photo that turns while it zooms kept the per-pixel geq on every frame. The turn runs after the alpha stage, on the
+  // masked picture, so it takes the mask like any zoom; its pixels are proved against today's geq in rotatedPhotos.smoke.e2e.ts.
+  it("a clip that turns while it zooms takes the mask, and the turn runs on the masked picture: nothing else in the graph moved", () => {
+    for (const rotate of [
+      10,
+      [
+        { t: 0, v: 4 },
+        { t: 2, v: -2 },
+      ],
+    ]) {
+      const t = oneClip(2, { rotate });
+      const base = buildRenderCommand(t, OUT);
+      const plan = buildRenderCommand(t, OUT, { lean: withProbe() });
+      const fc = plan.filterComplex;
+      expect(plan.lean, JSON.stringify(rotate)).toEqual({ ran: ["zoom"], kept: [] });
+      expect(fc).not.toContain("gte(X,(W-");
+      expect(fc).toMatch(
+        /\[leanpic0\]\[leanmask0\]alphamerge,split=2\[rotationSource0\]\[fitSource0\];/,
+      );
+      const aperture =
+        /geq=lum='lum\(X,Y\)':cb='cb\(X,Y\)':cr='cr\(X,Y\)':a='alpha\(X,Y\)\*gte\(X,\(W-[^']*'/.exec(
+          base.filterComplex,
+        )![0];
+      const rebuilt = fc
+        .replace(
+          /;color=c=white:[^[]*\[leanmask0\];\[leanpic0\]\[leanmask0\]alphamerge,/,
+          `,${aperture},`,
+        )
+        .replace("[leanpic0]", "");
+      expect(rebuilt).toBe(base.filterComplex);
     }
   });
 

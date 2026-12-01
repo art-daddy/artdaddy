@@ -860,10 +860,12 @@ describe("rotation geometry", () => {
   });
 });
 
-// The preview hub's known mismatch 15 (art-daddy/backlog#83), deliberate: the overlay outlines the
-// whole turned rectangle of a rotated clip so a person sees what they turn, while both painters clip
-// the turned picture to its unrotated box (the compositor's scissor, ffmpeg's rotate ow=iw:oh=ih).
-// Goes red the day the outline follows the drawn picture.
+// The preview hub's known mismatch 15 (art-daddy/backlog#83): the overlay outlines the whole turned
+// rectangle of a rotated clip, deliberately, so a person sees what they turn, while the preview clips
+// the turned picture to its unrotated box (the compositor's scissor, made for ffmpeg's rotate
+// ow=iw:oh=ih). The export keeps the turned corners (its rotate is the diagonal's size), so the
+// outline is the picture the export draws and only the preview cuts it: art-daddy/backlog#300 (the
+// hub's row 15 says both painters clip it). Goes red the day the outline follows the drawn picture.
 describe("the outline of a rotated clip against the picture drawn (row 15)", () => {
   const W = 1000;
   const H = 1000;
@@ -900,13 +902,14 @@ describe("the outline of a rotated clip against the picture drawn (row 15)", () 
   const inside = (p: { x: number; y: number }, r: { x: number; y: number; w: number; h: number }) =>
     p.x >= r.x - 1e-6 && p.x <= r.x + r.w + 1e-6 && p.y >= r.y - 1e-6 && p.y <= r.y + r.h + 1e-6;
 
-  it("the painters draw the turned picture only inside its unrotated box", () => {
+  it("the preview draws the turned picture only inside its unrotated box", () => {
     const layer = drawn();
     expect(layer.rotate).toBeCloseTo(Math.PI / 6, 9);
     expect(layer.clipBox).toEqual({ x: 250, y: 250, w: 500, h: 500 });
   });
 
-  it.fails("row 15: the outline of a turned clip stays on the picture the painters draw", () => {
+  // Known gap, art-daddy/backlog#300.
+  it.fails("row 15: the outline of a turned clip stays on the picture the preview draws", () => {
     const box = drawn().clipBox;
     for (const corner of outline()) expect(inside(corner, box)).toBe(true);
   });
