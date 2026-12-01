@@ -10,10 +10,11 @@ import { describe, expect, it } from "vitest";
 
 import type { CommandRunner } from "./command";
 import type { ClientToolContext } from "./context";
-import { dropOwnedOutput, importMediaTool, prepareOwnedOutput } from "./import";
+import { importMediaTool } from "./import";
 import { clipVideoTool, cropImageTool, runFfmpegTool } from "./media";
 import { sweepArtifactCache } from "./mediaGc";
 import { downloadVideoTool } from "./net";
+import { sweepProjectTemps } from "./projectTemps";
 import {
   INTERNAL_DIR,
   ProjectStoreAccess,
@@ -427,42 +428,32 @@ describe("a tool's output is handed to the library safely", () => {
   });
 });
 
-// A crash ends no execution properly, so the close-time cleanup removes the run folders nothing holds,
-// under the same guard as every delete that relies on "nothing names this".
-describe("the close-time cleanup removes what no execution finished, and nothing else", () => {
-  const leftBehind = (disk: Disk, name: string): string => {
-    const folder = `${DIR}/${INTERNAL_DIR}/cache/ffmpeg/${name}`;
-    disk.put(`${folder}/joined.mp4`, `a partial film in ${name}`, true);
-    return folder;
-  };
-
-  it("a run folder a crash left goes; one still being written, or one a row names, stays", async () => {
+// Only an execution removes its own run folder, on a way it ends. The close-time clean-ups never judge one: a text
+// output's folder is what its output_ref reads, which a chat or an MCP client's own history may still hold, and a
+// run in progress may be another machine's, whose lock this app can have replaced on open.
+describe("the close-time clean-ups never remove a run folder", () => {
+  it("a text output a chat may still read, and another machine's run in progress, survive the close", async () => {
     const disk = withParts(new Disk());
-    const ctx = ctxOn(disk);
-    const crashed = leftBehind(disk, "run-crashed");
-    const running = await prepareOwnedOutput(ctx.store, "ffmpeg", "joined.mp4");
-    disk.put(running.path, "a film still being written", true);
-    const named = leftBehind(disk, "run-named");
-    const linked = await importMediaTool({ source: { path: `${named}/joined.mp4` } }, ctx);
-    expect(linked.ok, JSON.stringify(linked)).toBe(true);
+    const ctx = ctxOn(disk, { big: false, content: "0, 0, 0, 1, 460800, 1d0f3a9b" });
+    const frames = await runFfmpegTool(
+      {
+        inputs: ["part1.mp4"],
+        args: ["-i", "{in0}", "-f", "framemd5", "{out}"],
+        output_name: "frames.txt",
+      },
+      ctx,
+    );
+    expect(frames.ok, JSON.stringify(frames)).toBe(true);
+    const elsewhere = `${DIR}/${INTERNAL_DIR}/cache/ffmpeg/run-onanothermachine/joined.mp4`;
+    disk.put(elsewhere, "a join another machine is still writing", true);
 
-    const { removed } = await sweepArtifactCache(ctx.store);
+    // The project closes: the clean-ups the app runs then, with the clock past their "still being written" wait.
+    await sweepArtifactCache(ctx.store);
+    await sweepProjectTemps(ctx.store, () => Date.now() + 24 * 60 * 60 * 1000);
 
-    expect(removed).toEqual(["ffmpeg/run-crashed"]);
-    expect(cacheFiles(disk).filter((k) => k.startsWith(`${crashed}/`))).toEqual([]);
-    expect(disk.files.has(running.path)).toBe(true);
-    expect(disk.files.has(`${named}/joined.mp4`)).toBe(true);
-    await dropOwnedOutput(ctx.store, running);
-  });
-
-  it("removes nothing while the catalog is damaged", async () => {
-    const disk = withParts(new Disk());
-    const crashed = leftBehind(disk, "run-crashed");
-    disk.texts.set(`${DIR}/${INTERNAL_DIR}/library.json`, '{"version": 1, "clips": [');
-
-    const { removed } = await sweepArtifactCache(ctxOn(disk).store);
-
-    expect(removed).toEqual([]);
-    expect(disk.files.has(`${crashed}/joined.mp4`)).toBe(true);
+    expect(disk.files.get(joinPath(DIR, String(frames.output_ref)))).toEqual(
+      text("0, 0, 0, 1, 460800, 1d0f3a9b"),
+    );
+    expect(disk.files.has(elsewhere)).toBe(true);
   });
 });

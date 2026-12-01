@@ -20,7 +20,7 @@ import { isProjectScratch, isScratchDirName, isStale, isTempName } from "./tempN
 
 /** Every path a job of the app process names (its scratch folder, its partial file), or null when
  *  the jobs cannot be listed. No supervisor (tests, the web build) means no jobs. */
-export async function pathsJobsHold(): Promise<Set<string> | null> {
+async function pathsJobsHold(): Promise<Set<string> | null> {
   const sup = await jobSupervisor();
   if (!sup) return new Set();
   try {

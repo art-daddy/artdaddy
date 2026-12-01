@@ -5,12 +5,7 @@ import type { ClientToolContext } from "./context";
 import { AAC_SAMPLE_RATE, replacedRates } from "./ffmpegPolicy";
 import { shortHash } from "./hash";
 import { stillPicture } from "../media/stillPicture";
-import {
-  dropOwnedOutput,
-  keepOwnedOutput,
-  prepareOwnedOutput,
-  registerOwnedOutput,
-} from "./import";
+import { dropOwnedOutput, prepareOwnedOutput, registerOwnedOutput } from "./import";
 import { unresolvedRefError } from "./refState";
 import type { ClientToolRegistry } from "./registry";
 import { kindOf } from "../media/formats";
@@ -343,8 +338,8 @@ export async function runFfmpegTool(
       ...(note ? { note } : {}),
     };
   }
-  // Non-media output (e.g. a text artifact): a project-relative ref, no system path.
-  keepOwnedOutput(out);
+  // Non-media output (e.g. a text artifact): a project-relative ref, no system path. Its run folder
+  // stays: the ref reads it.
   return {
     ok: true,
     output_ref: ctx.store.toRef(outPath),

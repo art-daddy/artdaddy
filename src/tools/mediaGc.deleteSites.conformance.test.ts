@@ -30,11 +30,7 @@ import { INTERNAL_DIR, joinPath, ProjectStoreAccess, setAsidePath } from "./stor
  *  otherwise say why it may go without asking (its own temp, scratch or output, a delete the person
  *  asked for, or something outside a project's library and cache). */
 const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
-  "src/tools/mediaGc.ts": {
-    calls: 2,
-    names: true,
-    why: "the close-time media and cache sweeps (the cache's files, and the run folders of tool executions nothing holds)",
-  },
+  "src/tools/mediaGc.ts": { calls: 2, names: true, why: "the close-time media and cache sweeps" },
   "src/tools/import.ts": {
     calls: 6,
     names: true,

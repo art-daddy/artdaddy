@@ -21,7 +21,6 @@ import { recordImport } from "../api/editorEvents";
 import { projectIdOfDir } from "./dataRoot";
 import { writeLibraryCatalog } from "./libraryCatalog";
 import { projectReferences } from "./mediaGc";
-import { holdRunFolder, releaseRunFolder } from "./runFolders";
 import { indexImportedSource, transcriptQueueStatus, type QueueStatus } from "./transcriptQueue";
 import {
   acceptedMediaSummary,
@@ -336,32 +335,21 @@ export async function prepareOwnedOutput(
 ): Promise<OwnedOutput> {
   const rel = `${tool}/run-${runId()}`;
   const out: OwnedOutput = {
-    path: store.artifactPath(`${rel}/${filename}`),
+    path: await store.prepareArtifact(`${rel}/${filename}`),
     folder: store.artifactPath(rel),
   };
-  // Held before the folder exists, so a close-time sweep never takes it from under this execution.
-  holdRunFolder(out.folder);
-  await store.prepareArtifact(`${rel}/${filename}`);
-  if (await store.exists(out.path)) {
-    releaseRunFolder(out.folder);
-    throw new Error(`the output folder for ${filename} is not new`);
-  }
+  if (await store.exists(out.path)) throw new Error(`the output folder for ${filename} is not new`);
   ownedOutputs.add(out);
   return out;
 }
 
-/** Remove an execution's output folder: its command failed or wrote nothing to keep. */
+/** Remove an execution's output folder: its command failed or wrote nothing to keep. Only the execution
+ *  itself removes its folder, and only on a way it ends: no sweep judges run folders, because a text
+ *  output's folder is what its `output_ref` reads (a chat, or an MCP client's own history, may still
+ *  hold it) and a run in progress may be another machine's. */
 export async function dropOwnedOutput(store: ProjectStoreAccess, out: OwnedOutput): Promise<void> {
   ownedOutputs.delete(out);
   await store.remove(out.folder).catch(() => undefined);
-  releaseRunFolder(out.folder);
-}
-
-/** Keep an execution's output where it is (a text output, read by its `output_ref`). From now on the
- *  close-time cache sweep judges its folder like any cached file: it goes once nothing names it. */
-export function keepOwnedOutput(out: OwnedOutput): void {
-  ownedOutputs.delete(out);
-  releaseRunFolder(out.folder);
 }
 
 /** Add the media file one execution wrote (`prepareOwnedOutput`) to the library and return its entry.
@@ -390,7 +378,6 @@ export async function registerOwnedOutput(
     return await registerLibraryClip(store, src, filename, kind, source, undefined, opts);
   } finally {
     await store.remove(out.folder).catch(() => undefined);
-    releaseRunFolder(out.folder);
   }
 }
 
