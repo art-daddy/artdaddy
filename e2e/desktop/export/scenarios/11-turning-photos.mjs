@@ -267,10 +267,28 @@ const freeNow = () => {
 };
 const gib = (b) => `${(b / 1024 ** 3).toFixed(2)} GiB`;
 
-/** Export the open project to `file` from the Export dialog, timing what a person waits for and watching ffmpeg. */
+/** The encoder the app's newest finished export used, from this PC's export history (what the time estimates are made of). */
+async function lastEncoder(d) {
+  return d.eval(`(() => { try { const all = JSON.parse(localStorage.getItem('artdaddy-export-calibration-v4') ?? '[]');
+    const last = all[all.length - 1]; return last ? String(last.encoder ?? 'unknown') : 'none'; } catch (e) { return 'unreadable: ' + e; } })()`);
+}
+
+/** Export the open project to `file` from the Export dialog, timing what a person waits for and watching ffmpeg. Graphics
+ *  chip is set to Off under Advanced settings first: both reels then run on the processor (the PCs the bug stopped had no
+ *  working chip), and the first export of a fresh app, which runs on the processor while the chip is still untested, cannot
+ *  be weighed against a later one on the chip (the first run of this scenario did exactly that: 1.55 GB on x264 against
+ *  0.67 GB on the chip). */
 async function timedExport(t, label, file) {
   t.note(`PC before the ${label} export: ${await t.machine()}`);
   await openExportDialog(t.d);
+  const off = '[aria-label="export video"] input[name="chip-pref"][value="off"]';
+  const shown = `(() => { const e = document.querySelector('${off}'); return !!e && e.getBoundingClientRect().width > 0; })()`;
+  if (!(await t.d.eval(shown))) await pressInDialog(t.d, "Advanced settings");
+  const row = await t.d.waitFor(shown, 15_000).catch(() => false);
+  if (row) {
+    await t.d.click(off);
+    await t.d.waitFor(`document.querySelector('${off}')?.checked === true`, 5000);
+  } else t.note(`${label}: no Graphics chip row in the dialog; the export runs on what the app picks`);
   const watch = ffmpegWatch(t.pid);
   const { savedAt } = await startExport(t.d, t.pid, file);
   const said = [];
@@ -328,6 +346,7 @@ async function timedExport(t, label, file) {
     flat,
     wsAtFirstPicture: beforePicture.length ? Math.max(...beforePicture) : 0,
     processes: new Set(samples.flatMap((s) => s.pids)).size,
+    encoder: end.status === "Done" ? await lastEncoder(t.d) : null,
   };
 }
 
@@ -609,7 +628,7 @@ export const scenarios = [
 
       for (const [label, r] of [["turned", a], ["twin", b]]) {
         if (!r) continue;
-        t.time(`turning.${label}.save-to-done`, r.total, { peakWorkingSet: r.peakWs, peakPrivate: r.peakPriv, peakOs: r.peakOs, processes: r.processes });
+        t.time(`turning.${label}.save-to-done`, r.total, { peakWorkingSet: r.peakWs, peakPrivate: r.peakPriv, peakOs: r.peakOs, processes: r.processes, encoder: r.encoder });
         if (r.rendering !== null) t.time(`turning.${label}.save-to-rendering`, r.rendering);
         if (r.firstPicture !== null) t.time(`turning.${label}.save-to-first-picture`, r.firstPicture);
         t.note(`${label}: first picture ${r.firstPicture === null ? "never" : `${(r.firstPicture / 1000).toFixed(1)} s`} after Save, done at ${(r.total / 1000).toFixed(1)} s; ffmpeg peak working set ${gib(r.peakWs)} (Windows' own peak ${gib(r.peakOs)}), private ${gib(r.peakPriv)}, ${r.processes} process(es); ${r.flat ? `working set early ${gib(r.flat.early)}, late ${gib(r.flat.late)}` : "no flat reading"}`);
@@ -620,6 +639,7 @@ export const scenarios = [
         }
       }
       if (!a || !b) return;
+      t.check("both reels ran on the same encoder, so their memory can be weighed against each other", a.encoder === b.encoder, `turned ${a.encoder}, twin ${b.encoder}`);
       t.check("the turned reel shows its first picture about when the unturned twin does (within twice its time plus 2 s)", a.firstPicture !== null && b.firstPicture !== null && a.firstPicture < 2 * b.firstPicture + 2000, `turned ${a.firstPicture} ms, twin ${b.firstPicture} ms`);
       t.check("the turned reel's ffmpeg working set stays under twice the twin's peak", a.peakWs > 0 && b.peakWs > 0 && a.peakWs < 2 * b.peakWs && a.peakOs < 2 * Math.max(b.peakOs, b.peakWs), `turned ${gib(a.peakWs)} (OS peak ${gib(a.peakOs)}), twin ${gib(b.peakWs)} (OS peak ${gib(b.peakOs)})`);
       t.check("the turned reel's ffmpeg working set is flat once pictures come (the render's second half within a quarter and 256 MiB of its start)", !!a.flat && a.flat.late <= a.flat.early * 1.25 + 256 * MiB, a.flat ? `${gib(a.flat.early)} then ${gib(a.flat.late)}` : "no reading");
