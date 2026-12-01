@@ -1,11 +1,16 @@
-// The voice record the speech stand-ins make (voice.ts): the rules the app's voice filter keeps, held over any words a
-// case could say. A stand-in that broke one would tell the agent there is no speech where a word is said, or hide a
-// silence it reports.
+// The voice the speech stand-ins hear (voice.ts): the rules the app's voice filter keeps, held over any words a case
+// could say. A stand-in that broke one would tell the agent there is no speech where a word is said, or hide a silence
+// the app reports. The no-speech stretches are the app's own arithmetic on that voice (speechVoiceFilter.ts).
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
-import { NO_SPEECH_MIN_S, VOICE_FILTER_SETTINGS, type Span } from "../tools/speechVoiceFilter";
-import { heardVoice, noSpeechRecordOf, type SpokenRows } from "./voice";
+import {
+  NO_SPEECH_MIN_S,
+  noSpeechStretches,
+  VOICE_FILTER_SETTINGS,
+  type Span,
+} from "../tools/speechVoiceFilter";
+import { heardVoice, voiceHeardOf, type SpokenRows } from "./voice";
 
 const PAD = VOICE_FILTER_SETTINGS.padMs / 1000;
 const PAUSE = VOICE_FILTER_SETTINGS.minSilenceMs / 1000;
@@ -77,8 +82,19 @@ describe("the voice the stand-ins hear", () => {
     );
   });
 
-  it("is nowhere in a file with no words", () => {
+  it("is nowhere in a file with no words, and then nothing is found", () => {
     expect(heardVoice([], 30)).toEqual([]);
+    expect(voiceHeardOf(heardVoice([], 30))).toEqual({ found: false, spans: [] });
+  });
+
+  it("is found exactly where it was heard", () => {
+    expect(voiceHeardOf([[3, 4], [1, 2], [2, 2.5]])).toEqual({
+      found: true,
+      spans: [
+        [1, 2.5],
+        [3, 4],
+      ],
+    });
   });
 
   it("is not cut off by a length that is not known", () => {
@@ -89,8 +105,8 @@ describe("the voice the stand-ins hear", () => {
   });
 });
 
-describe("the no-speech record the stand-ins answer from", () => {
-  it("never holds a word, is a second or longer, and stays inside the stretch asked about", () => {
+describe("the no-speech stretches the app makes of that voice", () => {
+  it("never hold a word, last a second or longer, and stay inside the stretch asked about", () => {
     fc.assert(
       fc.property(
         file,
@@ -98,7 +114,7 @@ describe("the no-speech record the stand-ins answer from", () => {
         fc.double({ min: 0, max: 1, noNaN: true }),
         ([duration, rows], p, q) => {
           const [from, to] = [Math.min(p, q) * duration, Math.max(p, q) * duration];
-          const record = noSpeechRecordOf(heardVoice(rows, duration), from, to);
+          const record = noSpeechStretches(heardVoice(rows, duration), [from, to], NO_SPEECH_MIN_S);
           expect(sortedApart(record)).toBe(true);
           for (const [a, b] of record) {
             expect(b - a).toBeGreaterThanOrEqual(NO_SPEECH_MIN_S - EPS);
@@ -111,11 +127,11 @@ describe("the no-speech record the stand-ins answer from", () => {
     );
   });
 
-  it("reports every stretch between the voice that lasts a second or more", () => {
+  it("cover every stretch between the voice that lasts a second or more", () => {
     fc.assert(
       fc.property(file, ([duration, rows]) => {
         const voice = heardVoice(rows, duration);
-        const record = noSpeechRecordOf(voice, 0, duration);
+        const record = noSpeechStretches(voice, [0, duration], NO_SPEECH_MIN_S);
         const edges = [0, ...voice.flat(), duration];
         for (let i = 0; i + 1 < edges.length; i += 2) {
           const [a, b] = [edges[i], edges[i + 1]];
@@ -123,10 +139,5 @@ describe("the no-speech record the stand-ins answer from", () => {
         }
       }),
     );
-  });
-
-  it("is the whole stretch when nothing is said there, and nothing when that is under a second", () => {
-    expect(noSpeechRecordOf([], 2, 9)).toEqual([[2, 9]]);
-    expect(noSpeechRecordOf([], 2, 2 + NO_SPEECH_MIN_S / 2)).toEqual([]);
   });
 });

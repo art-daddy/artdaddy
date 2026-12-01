@@ -9,7 +9,7 @@ import path from "node:path";
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { noSpeechCaptionsAnswer, SPEECH_NONE } from "../tools/noSpeechReply";
+import { noSpeechCaptionsAnswer, noSpeechSeconds, SPEECH_NONE } from "../tools/noSpeechReply";
 import { footageVoice, type FootageClip } from "./footage";
 import type { InferenceRequest } from "./harness";
 import { Budget } from "./pricing";
@@ -26,7 +26,6 @@ import {
   VOICE_SCENARIOS,
 } from "./scenarios/voice";
 import type { Scenario } from "./types";
-import { noSpeechRecordOf } from "./voice";
 
 type Step = ReferenceStep;
 type Reply = Record<string, unknown>;
@@ -157,7 +156,9 @@ describe("the stand-ins answer each case as the app's voice filter replies", () 
   it("add_captions on the music-only video refuses with the app's own answer and adds nothing", async () => {
     const { reply, result } = await ask("voice_caption_music_only", "add_captions");
     expect(reply).toEqual(
-      noSpeechCaptionsAnswer([{ clip_id: "s01", track_id: "a1", no_speech: [[0, 300]] }]),
+      noSpeechCaptionsAnswer([
+        { clip_id: "s01", track_id: "a1", no_speech: [[0, 300]], speech: SPEECH_NONE },
+      ]),
     );
     expect(reply.ok).toBe(false);
     expect(String(reply.error)).toMatch(/^No speech in these clips .*s01 \(frames 0-300\)/);
@@ -194,13 +195,13 @@ describe("the stand-ins answer each case as the app's voice filter replies", () 
       ],
     };
     // Its words alone leave the stretch between them as no speech...
-    expect(noSpeechRecordOf(footageVoice(talk), 0, 60)).toEqual([
+    expect(noSpeechSeconds(footageVoice(talk), [0, 60])).toEqual([
       [0, 4.75],
       [6.75, 49.75],
       [51.75, 60],
     ]);
     // ...and where it says someone speaks there is none, while every word it lists stays voice.
-    expect(noSpeechRecordOf(footageVoice({ ...talk, voice: [[0, 40]] }), 0, 60)).toEqual([
+    expect(noSpeechSeconds(footageVoice({ ...talk, voice: [[0, 40]] }), [0, 60])).toEqual([
       [40, 49.75],
       [51.75, 60],
     ]);

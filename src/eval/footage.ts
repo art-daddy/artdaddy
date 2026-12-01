@@ -29,12 +29,11 @@ import {
   clipNoSpeech,
   lookNoSpeech,
   noSpeechCaptionsAnswer,
-  noSpeechFrameRows,
-  type FrameScope,
-  type NoSpeechFields,
+  transcriptClipEntry,
   type UncaptionedClip,
 } from "../tools/noSpeechReply";
-import { normalizeSpans, voiceWithin, type Span } from "../tools/speechVoiceFilter";
+import { playedSpan } from "../tools/speechSpans";
+import { voiceWithin, type VoiceHeard } from "../tools/speechVoiceFilter";
 import { isUnsafeAgentRef } from "../tools/store";
 import { clipWordFrames } from "../tools/transcribe";
 import { applyCase, chunkWords, fitSpans, type CaptionWord } from "../timeline/captionChunk";
@@ -49,7 +48,7 @@ import {
 import type { Clip, Timeline } from "../timeline/model";
 import { lineWidthIn, planCanvas, resolveRenderPlan, textBox } from "../timeline/renderPlan";
 import { runLibraryOf, runMemberOp, studioStateOf } from "./studio";
-import { heardVoice, noSpeechRecordOf } from "./voice";
+import { heardVoice, voiceHeardOf } from "./voice";
 
 /** What the pictures show over [from, to) SOURCE seconds, in words. */
 export interface FootageShot {
@@ -161,11 +160,10 @@ export function footageShotAt(c: FootageClip, t: number): string {
   return t < shots[0].from ? shots[0].shows : shots[shots.length - 1].shows;
 }
 
-/** Where the voice filter hears a voice in a footage file, in SOURCE seconds (voice.ts): where its words are, and
- *  where its `voice` says someone speaks; nowhere in a file with neither, whatever its `sound` is. */
-export function footageVoice(c: FootageClip): Span[] {
-  const heard = heardVoice(c.words ?? [], c.duration_s);
-  return c.voice ? normalizeSpans([...heard, ...c.voice]) : heard;
+/** What the voice filter hears in a footage file, as a transcript made with it carries it (voice.ts): a voice where its
+ *  words are, and where its `voice` says someone speaks; none in a file with neither, whatever its `sound` is. */
+export function footageVoice(c: FootageClip): VoiceHeard {
+  return voiceHeardOf([...heardVoice(c.words ?? [], c.duration_s), ...(c.voice ?? [])]);
 }
 
 // ── the probe ───────────────────────────────────────────────────────────────
@@ -540,11 +538,11 @@ export function useFootage(
     const segs = (c.words ?? []).filter(inWin).map(project).filter(keep);
     const truncated = segs.length > SEGMENT_CAP;
     const next = truncated ? segs[SEGMENT_CAP][1] : null;
-    // The filter's record of the stretch looked at: no voice there means no language (the engine writes none).
+    // What the filter heard over the stretch looked at: no voice there means no language (the engine writes none).
     const voice = footageVoice(c);
     return {
       format: fmt,
-      language: voiceWithin(voice, [start, end]) ? (c.language ?? "en") : null,
+      language: voiceWithin(voice.spans, [start, end]) ? (c.language ?? "en") : null,
       segments: segs.slice(0, SEGMENT_CAP),
       truncated,
       ...(clip ? { next_start_frame: next } : { next_start_s: next }),
@@ -555,7 +553,7 @@ export function useFootage(
             words_truncated: false,
           }
         : {}),
-      ...lookNoSpeech(noSpeechRecordOf(voice, start, end), { start, end, clip, fps }, segs.length),
+      ...lookNoSpeech(voice, { start, end, clip, fps }, segs.length),
     };
   }
 
@@ -844,17 +842,12 @@ export function useFootage(
       ? footageWordRows(c).map(([word, s, e]) => ({ word, start_seconds: s, end_seconds: e }))
       : [];
   };
-  /** The filter's record of what a placed clip plays, in SOURCE seconds; null for a file the footage does not hold
-   *  or one with no sound to filter, of which nothing is known. */
-  const recordOf = (clip: Clip, fps: number): Span[] | null => {
+  /** What the filter heard in a placed clip's file; undefined for a file the footage does not hold or one with no
+   *  sound to filter, of which nothing is known. */
+  const voiceOf = (clip: Clip): VoiceHeard | undefined => {
     const c = footageClip(footage, clip.media_ref);
-    if (!c || !hasSound(c)) return null;
-    const [from, to] = clipSourceSpanSeconds(clip, fps);
-    return noSpeechRecordOf(footageVoice(c), from, to);
+    return c && hasSound(c) ? footageVoice(c) : undefined;
   };
-  /** What a clip's entry says about voice, as the app's replies say it (noSpeechReply.ts). */
-  const clipVoice = (clip: Clip, fps: number, words: number, scope?: FrameScope): NoSpeechFields =>
-    clipNoSpeech(recordOf(clip, fps), clip, fps, words, scope);
 
   registry.register("get_transcript", async (args) => {
     const a = (args ?? {}) as Args;
@@ -883,10 +876,16 @@ export function useFootage(
         if (tf < from || tf >= to || tf >= Number(clip.timeline_out)) continue;
         rows.push([idx++, text, tf, te]);
       }
-      // A clip the filter heard no voice in is listed as no speech; one with words carries where it heard none.
-      const voice = clipVoice(clip, fps, rows.length, { fromFrame: from, toFrame: to });
-      if (rows.length || voice.speech)
-        clips.push({ clip_id: clip.id, track_id: track, words: rows, ...voice });
+      // A clip the filter heard no voice in is listed as no speech; one with words carries where it heard none (the
+      // app's own entry, noSpeechReply.ts).
+      const played = playedSpan(clip, fps, from, to);
+      const entry = transcriptClipEntry(
+        String(clip.id),
+        track,
+        rows,
+        clipNoSpeech(voiceOf(clip), played, clip, fps, rows.length),
+      );
+      if (entry) clips.push(entry);
     }
     const preview = clips
       .flatMap((x) => (x.words as [number, string, number, number][]).map((r) => r[1]))
@@ -996,7 +995,13 @@ export function useFootage(
           read.push({
             clip_id: String(clip.id),
             track_id: trackId,
-            no_speech: noSpeechFrameRows(recordOf(clip, fps), clip, fps) ?? [],
+            ...clipNoSpeech(
+              voiceOf(clip),
+              playedSpan(clip, fps, -Infinity, Infinity),
+              clip,
+              fps,
+              0,
+            ),
           });
       return noSpeechCaptionsAnswer(read) ?? { ok: false, error: "no speech detected to caption" };
     }

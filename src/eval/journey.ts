@@ -14,7 +14,7 @@ import type { ClientToolRegistry } from "../tools/registry";
 import { clipNoSpeech } from "../tools/noSpeechReply";
 import { extOf, kindOf, unsupportedMediaMessage } from "../media/formats";
 import { exportDestination } from "../timeline/render";
-import { heardVoice, noSpeechRecordOf } from "./voice";
+import { heardVoice, voiceHeardOf } from "./voice";
 
 /** One queued export, as the real tool reports it. */
 export interface JourneyExport {
@@ -56,18 +56,14 @@ export const JOURNEY_LAST_WORD_FRAME = JOURNEY_WORDS[JOURNEY_WORDS.length - 1][2
 export const JOURNEY_NARRATION_FRAMES = 300;
 
 /** The narration's entry in get_transcript's answer at `fps`: its words, and where the voice filter heard no voice in
- *  it (the silence after the last word), as the app's reply says it (voice.ts). */
+ *  it (the silence after the last word), as the app's reply gives it (voice.ts). */
 function narrationEntry(fps: number): Record<string, unknown> {
   const seconds = JOURNEY_NARRATION_FRAMES / fps;
   const spoken = JOURNEY_WORDS.map(([, text, s, e]) => [text, s / fps, e / fps] as const);
-  const record = noSpeechRecordOf(heardVoice(spoken, seconds), 0, seconds);
+  const voice = voiceHeardOf(heardVoice(spoken, seconds));
   const placed = { timeline_in: 0, timeline_out: JOURNEY_NARRATION_FRAMES, source_in: 0 };
-  return {
-    clip_id: "narration",
-    track_id: "v1",
-    words: JOURNEY_WORDS,
-    ...clipNoSpeech(record, placed, fps, JOURNEY_WORDS.length),
-  };
+  const fields = clipNoSpeech(voice, [0, seconds], placed, fps, JOURNEY_WORDS.length);
+  return { clip_id: "narration", track_id: "v1", words: JOURNEY_WORDS, ...fields };
 }
 
 /** The media_ref the narration clip in a journey seed points at. */
