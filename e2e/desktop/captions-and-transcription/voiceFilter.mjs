@@ -78,6 +78,7 @@ import {
 import path from "node:path";
 
 import { record } from "../../lib/timing.mjs";
+import { projectsRoot } from "../webdriver.mjs";
 import {
   App,
   buildShell,
@@ -878,6 +879,16 @@ async function launchApp(app, label, standIn) {
     ),
     standIn: standIn.url,
   });
+  // The app keeps the last answer about its switches; a run that killed the app can leave an older one on disk (the
+  // stand-in's file says on). Every session starts with the switch as the server says it, before anything is imported.
+  const launched = report.build.launches.at(-1);
+  if (launched.switchOn !== true) {
+    launched.switchOnAfterAsking = await serveSwitch(d, true);
+    info(`${label}: the app started with the switch it last stored off; asked the stand-in again`, {
+      stored: launched.switchOn,
+      now: launched.switchOnAfterAsking,
+    });
+  }
   return d;
 }
 
@@ -942,11 +953,16 @@ async function reloadDuring(d, project, input, when) {
   await importInto(d, project, [input.file]);
   let hit = null;
   for (const end = Date.now() + 300_000; Date.now() < end && !hit; await sleep(60)) {
-    const ls = forFile((await launchesNow(d)).slice(lb), input.name);
-    hit = when === "prepass" ? ls.find((l) => filterAlone(l)) : ls.find((l) => !filterAlone(l));
+    const since = (await launchesNow(d)).slice(lb);
+    // The filter's own launch is a job of its own kind with no file label (it names each file's scratch only): it is the
+    // first one after this import, which is the only file being transcribed. A decode names its file.
+    hit =
+      when === "prepass"
+        ? since.find((l) => filterAlone(l))
+        : forFile(since, input.name).find((l) => !filterAlone(l));
     if (!hit && cacheNow().size !== before.size) break;
   }
-  const pre = forFile((await launchesNow(d)).slice(lb), input.name).map((l) => ({
+  const pre = (await launchesNow(d)).slice(lb).map((l) => ({
     ...brief(l),
     submittedAt: l.at,
     endedAt: l.end?.ended_at ?? null,
@@ -980,7 +996,8 @@ async function reloadDuring(d, project, input, when) {
     hitLaunch: { ...brief(hit), submittedAt: hit.at, supervisor: hitJob },
     pre,
     fresh,
-    after: forFile(await launchesNow(d), input.name).map(brief),
+    // The page after the reload has its own probe: everything it launched is this file's (nothing else is imported).
+    after: (await launchesNow(d)).map(brief),
   };
 }
 
@@ -1280,10 +1297,12 @@ async function main() {
       const r = await importAndKeep(d, main, [inputs.music.file]);
       const e = r.fresh.map(entryFacts);
       report.launches.music = r.launches.map(brief);
-      const ls = forFile(r.launches, inputs.music.name);
+      // Only this file is being transcribed: every launch since its import is its own (the filter's own launch carries
+      // no file label).
+      const ls = r.launches;
       check(
         "V1: the music cost ONE launch, the filter alone (no decode)",
-        r.launches.length === 1 && ls.length === 1 && filterAlone(ls[0]),
+        ls.length === 1 && filterAlone(ls[0]),
         JSON.stringify(report.launches.music),
       );
       check(
@@ -1437,67 +1456,63 @@ async function main() {
       const soupWords = words(SOUP);
       const score = (f) => inOrder(soupWords, words(f.text)) / soupWords.length;
       const x6 = facts.filter((f) => f.speech?.found).sort((a, b) => score(b) - score(a))[0];
-      const x6Launches = forFile(ls, inputs.x6.name);
+      // The filter's own launches carry no file label (a job of their own kind): X6, imported alone and first, has the one
+      // over one file; the batch has the one over three. A decode names its files.
+      const prepasses = ls.filter((l) => filterAlone(l));
+      const x6Prepass = prepasses.find((l) => filesOf(l).length === 1) ?? null;
+      const x6Decodes = forFile(ls, inputs.x6.name).filter((l) => !filterAlone(l));
       check(
         "V4: the long intro: the filter, then one decode",
-        JSON.stringify(x6Launches.map(filterAlone)) === "[true,false]",
-        JSON.stringify(x6Launches.map(brief)),
+        !!x6Prepass && x6Decodes.length === 1 && x6Prepass.at < x6Decodes[0].at,
+        JSON.stringify({ prepass: x6Prepass && brief(x6Prepass), decodes: x6Decodes.map(brief) }),
       );
       check(
-        "V4: the long intro is heard as English",
-        x6?.language === "en",
-        JSON.stringify({ language: x6?.language, heard: x6Launches.map((l) => brief(l).heard) }),
+        "V4: the long intro is heard as English, decoded greedily",
+        x6?.language === "en" && x6Decodes.every((l) => argOf(l, "-bs") === "1"),
+        JSON.stringify({ language: x6?.language, heard: x6Decodes.map((l) => brief(l).heard) }),
       );
       if (x6 && facts.length) info("V4: X6 import to kept (ms)", Math.round(x6.mtime - t0));
       const own = (n) => libraryNames.get(n) ?? n;
       const batchNames = [inputs.batchEn.name, inputs.batchMusic.name, inputs.batchOther.name].map(
         own,
       );
-      const batch = ls.filter((l) =>
-        labelsOf(l).some((x) => batchNames.some((n) => x.includes(n))),
+      const batchPrepass = prepasses.find((l) => filesOf(l).length === 3) ?? null;
+      const batchDecodes = ls.filter(
+        (l) => !filterAlone(l) && labelsOf(l).some((x) => batchNames.some((n) => x.includes(n))),
       );
-      info("V6: how the batch ran (a run over several files lists them all)", batch.map(brief));
-      // Which files a launch really handed the engine: a run's record lists every file it was made for, but a file the
-      // filter heard no voice in leaves the decode's -f list. The filter's launch lists them in the record's order.
-      const handed = (l, filterL) => {
-        const labels = labelsOf(l);
-        if (labels.length === 1) return labels;
-        const all = filesOf(filterL ?? l);
-        const mine = new Set(filesOf(l));
-        return labels.filter((_, i) => mine.has(all[i]));
-      };
-      const sharedFilter = batch.find((l) => filterAlone(l) && labelsOf(l).length > 1) ?? null;
-      const decodedNames = batch
-        .filter((l) => !filterAlone(l))
-        .flatMap((l) => handed(l, labelsOf(l).length > 1 ? sharedFilter : null));
-      const shared =
-        !!sharedFilter &&
-        labelsOf(sharedFilter).some((x) => x.includes(own(inputs.batchMusic.name)));
-      if (shared)
-        check(
-          "V6: the music shared a run with the speech files (one filter launch over the three)",
-          true,
-          JSON.stringify(
-            batch.map((l) => ({ labels: labelsOf(l), handed: handed(l, sharedFilter) })),
-          ),
-        );
-      else
+      const handed = new Set(batchDecodes.flatMap(filesOf));
+      const dropped = batchPrepass ? filesOf(batchPrepass).filter((w) => !handed.has(w)) : [];
+      info("V6: how the batch ran", {
+        prepass: batchPrepass && brief(batchPrepass),
+        decodes: batchDecodes.map(brief),
+        leftOutOfTheDecode: dropped.length,
+      });
+      if (!batchPrepass)
         report.notRun.push(
-          `V6 batch path: the three files did not share a run (${JSON.stringify(batch.map((l) => labelsOf(l)))}); the outcomes below are each file's own`,
+          `V6 batch path: no filter launch over the three files (${JSON.stringify(prepasses.map(brief))})`,
         );
       check(
-        "V6: the music in the middle is never decoded",
-        !decodedNames.some((x) => x.includes(own(inputs.batchMusic.name))),
-        JSON.stringify({ decoded: decodedNames }),
+        "V6: one filter launch over the three files (they shared a run)",
+        !!batchPrepass,
+        JSON.stringify(prepasses.map(brief)),
       );
       check(
-        "V6: both speech files are decoded",
-        [inputs.batchEn.name, inputs.batchOther.name].every((n) =>
-          decodedNames.some((x) => x.includes(own(n))),
-        ),
-        JSON.stringify({ decoded: decodedNames }),
+        "V6: one decode, handed only two of the three files (the music left out)",
+        batchDecodes.length === 1 && filesOf(batchDecodes[0]).length === 2 && dropped.length === 1,
+        JSON.stringify({ decodes: batchDecodes.map(brief), leftOut: dropped.length }),
       );
       const langs = facts.filter((f) => f !== x6).map((f) => f.language);
+      check(
+        "V6: both speech files are decoded, with their words",
+        facts.filter((f) => f !== x6 && f.speech?.found === true && f.sentences > 0).length === 2,
+        JSON.stringify(
+          facts.map((f) => ({
+            language: f.language,
+            found: f.speech?.found,
+            sentences: f.sentences,
+          })),
+        ),
+      );
       check(
         "V6: the music is kept as no speech (language null)",
         facts.some((f) => f.speech?.found === false && f.language === null),
@@ -1929,8 +1944,12 @@ async function main() {
       d = await launchApp(app, "the filter's model missing", standIn);
       check(
         "V9: the switch is on in this session (only the model is missing)",
-        report.build.launches.at(-1).switchOn === true,
-        String(report.build.launches.at(-1).switchOn),
+        (report.build.launches.at(-1).switchOnAfterAsking ??
+          report.build.launches.at(-1).switchOn) === true,
+        JSON.stringify({
+          stored: report.build.launches.at(-1).switchOn,
+          now: report.build.launches.at(-1).switchOnAfterAsking,
+        }),
       );
       nofilter = await newProject(d, "vad84 nofilter");
       const r1 = await importAndKeep(d, nofilter, [inputs.nfMusic.file]);
@@ -2010,7 +2029,12 @@ async function main() {
           }, () => [])`,
             )
             .catch(() => [])) ?? [];
-        report.projectsRemoved = await removeProjects(app.d, mine);
+        // And any this lane's earlier runs left on disk (a run that ended badly): through the app as well.
+        const onDisk = existsSync(projectsRoot())
+          ? readdirSync(projectsRoot()).filter((n) => /^sweep_qa_export_vad84/.test(n))
+          : [];
+        report.projectsFound = { byTheApp: mine, onDisk };
+        report.projectsRemoved = await removeProjects(app.d, [...new Set([...mine, ...onDisk])]);
       } catch (e) {
         report.cleanupError = String(e?.message ?? e);
       }
