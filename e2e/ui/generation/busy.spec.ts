@@ -9,7 +9,7 @@
 import { readdir } from "node:fs/promises";
 import path from "node:path";
 
-import type { Route } from "@playwright/test";
+import type { Locator, Route } from "@playwright/test";
 
 import { imageAnswer, type Answer } from "./lib/genDesk";
 import { askImage, askVideo } from "./fixtures/replies/generate";
@@ -18,7 +18,7 @@ import { plainText } from "../agent-and-models/fixtures/replies/plainText";
 import { callTools, type Round } from "../agent-and-models/lib/reply";
 import type { AgentRig, SavedTimeline } from "../agent-and-models/lib/qa";
 import { startTimer } from "../../lib/timing";
-import { expect, test, waitName, type GenRig } from "./lib/gen";
+import { expect, knownBug, test, waitName, type GenRig } from "./lib/gen";
 
 const BUSY = "The model is busy right now (rate limited).";
 const OUT_OF_CREDITS = { metered: true, used: 500, limit: 500, remaining: 0, over: true };
@@ -40,6 +40,27 @@ const refFrom = (round: Round): string =>
     (round.toolResults[0]?.result?.assets as Array<{ media_ref?: string }> | undefined)?.[0]
       ?.media_ref ?? "",
   );
+
+interface Box {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** Where the words of an element are drawn on screen: the box of its text, not of the element (the clip's
+ *  "Generating…" layer covers the whole clip by design, so element boxes would always meet). */
+function wordsBox(locator: Locator): Promise<Box> {
+  return locator.evaluate((el) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const b = range.getBoundingClientRect();
+    return { x: b.x, y: b.y, w: b.width, h: b.height };
+  });
+}
+
+const drawnOver = (a: Box, b: Box): boolean =>
+  a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
 
 /** The job ledger as saved (`internals/jobs.json`). */
 async function savedJobs(qa: AgentRig, id: string): Promise<Array<Record<string, unknown>>> {
@@ -204,6 +225,57 @@ test.describe("a generation the vendor refused as busy, and what is around it", 
     expect(await readdir(path.join(qa.shell.root, "downloads"))).toEqual([]);
     expect(gen.desk.calls()).toHaveLength(1);
     expect(gen.desk.order().acks).toBe(0);
+  });
+
+  test("a clip on a picture being made, and then refused as busy, shows its name and its state apart", async ({
+    qa,
+    gen,
+  }) => {
+    gen.desk.next("generate_image", { kind: "order", answer: imageAnswer() });
+    let ref = "";
+    qa.server.script(
+      askImage(),
+      (round: Round) => {
+        ref = refFrom(round);
+        return addClips(ref, 90);
+      },
+      plainText("The picture is placed at the start."),
+    );
+    const id = await qa.openProject("sweep_qa_busy_tile");
+    await qa.send("Make an opening picture and put it at the start");
+    await gen.allowButton.click();
+    await expect(qa.reply("The picture is placed at the start.")).toBeVisible({ timeout: 20_000 });
+    await qa.idle();
+    await expect.poll(async () => clipsOf(await qa.savedTimeline(id)).length).toBe(1);
+    const [clip] = clipsOf(await qa.savedTimeline(id));
+    const onTimeline = qa.timelineClip(String(clip.id));
+    const name = onTimeline.getByText("generated-1.png", { exact: true });
+    const generating = onTimeline.getByText("Generating…");
+    await expect(generating).toBeVisible({ timeout: 10_000 });
+    await expect(name).toBeVisible();
+    const whileMade = drawnOver(await wordsBox(name), await wordsBox(generating));
+
+    qa.server.script(plainText("The picture service is busy; I can try another model."));
+    gen.desk.fail(BUSY, { code: "rate_limited", retryable: true });
+    const failed = onTimeline.getByText("Generation failed");
+    await expect(failed).toBeVisible({ timeout: 15_000 });
+    const afterFail = drawnOver(await wordsBox(name), await wordsBox(failed));
+    await expect(qa.reply("The picture service is busy; I can try another model.")).toBeVisible({
+      timeout: 20_000,
+    });
+    await qa.idle();
+    test.info().annotations.push({
+      type: "the clip's name and its state drawn over each other",
+      description: `while being made: ${whileMade}; after it failed: ${afterFail}`,
+    });
+    knownBug(
+      "A clip on a picture still being made, or whose making failed, shows its name and 'Generating…' or 'Generation failed' drawn over each other",
+      /the clip's name and its state are drawn apart/,
+    );
+    expect(
+      [whileMade, afterFail],
+      "the clip's name and its state are drawn apart, while being made and after it failed",
+    ).toEqual([false, false]);
   });
 
   test("two pictures in one call refused as busy: both fail, the chat says so once, the agent is told once, nothing is paid for twice", async ({
