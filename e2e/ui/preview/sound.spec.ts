@@ -463,7 +463,12 @@ test.describe("the preview's sound", () => {
 
   test("a trimmed clip plays the part it was trimmed to, in step with the picture, unbroken across the 10 s mark where its sound is read in pieces (art-daddy/backlog#268)", async ({
     qa,
+    browserName,
   }) => {
+    test.skip(
+      process.platform === "darwin" && browserName === "chromium",
+      "on a Mac the desktop app is WebKit, and this runs in the webkit project there (Chromium runs it on Windows and Linux): Chromium on a Mac CI runner draws the picture in software (SwiftShader), and there kept picture and sound up to 0.57 s apart in 3 tries of 3 (CI run 46552827572)",
+    );
     await installSoundTap(qa.page);
     const { id, doc } = await placed(qa, { "counting.mp4": steppedTone() });
     const fps = fpsOf(doc);
