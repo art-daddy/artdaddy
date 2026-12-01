@@ -641,10 +641,12 @@ const scenarios = [
         row = rows(t.state.id).find((r) => r.filename === "take 2.mp4") ?? null;
         if (!row) await sleep(100);
       }
+      // Timed by the row's own stamp (the app's clock, as is the helper's release): this process reads the disk and
+      // the page late while a helper or a slow debugging connection holds it.
       if (row)
         t.time(
           "import: a dropped video's library row beside refused files (dev build)",
-          Date.now() - drop.released,
+          Number(row.added_at) * 1000 - drop.released,
         );
       t.check(
         "the video comes in, linked where it lies",
@@ -743,7 +745,7 @@ const scenarios = [
       if (got.length === 3)
         t.time(
           "import: three supported files linked after a mixed drop from the shell (dev build)",
-          Date.now() - drop.released,
+          Math.max(...got.map((r) => Number(r.added_at) * 1000)) - drop.released,
         );
       t.check(
         "the video, the sound and the picture come in, each linked where it lies as its kind",
@@ -1322,8 +1324,9 @@ async function main() {
     console.log(
       `build ${report.build.head.slice(0, 10)}${report.build.clean ? "" : report.build.appSourceChanged ? " (app source changed!)" : " (only test files are new)"} · v${report.build.version} · ${shell.exe} · up in ${boot.ms} ms (pid ${app.pid}); run folder ${runDir}`,
     );
-    await app.d.cdp.send("Network.enable");
-    state.ipc = watchIpc(app.d);
+    // The IPC watch starts once the project is open: listing and making projects asks the shell about every project
+    // on the PC (hundreds of calls), and on 1 Dec 2026 the debugging connection stalled, then the page died, once a
+    // run had sent some 2,500 of them through it.
 
     // An earlier run of this lane whose page died before its clean-up leaves its project and its entry in the shared
     // project list: remove them through the app, as that clean-up would have. Only this lane's own project ids.
@@ -1348,6 +1351,8 @@ async function main() {
       throw new Error(`the project was made as ${state.id}, not a sweep_ project`);
     report.project = state.id;
     console.log(`project ${state.id} open`);
+    await app.d.cdp.send("Network.enable");
+    state.ipc = watchIpc(app.d);
 
     // MCP: only once Windows says this run's app holds the port.
     let door = null;
@@ -1406,6 +1411,8 @@ async function main() {
     }
   } finally {
     const closeAndRemove = async () => {
+      // Removing a project lists every project on the PC again: no IPC watch through the debugging connection then.
+      await app.d.cdp.send("Network.disable").catch(() => {});
       await app.d.key("Escape");
       if (await app.d.eval("location.pathname.startsWith('/p/')")) {
         await openMenu(app.d, "File", "Close Project");
