@@ -18,6 +18,9 @@
 //   - Speech a case names (`words`) is transcribed in the background as the app does on the person's computer: until its
 //     job lands, get_transcript lists it `in_progress` and add_captions refuses with the app's own reply
 //     (tools/captionTranscript.ts); after, both answer from the case's words.
+//   - A running export reads in `manage_exports` as a row of the app's own list, look by look as the case scripts it
+//     (`exportLooks`: estimating, a time left that grows, a render that has gone quiet), with the app's own note for a
+//     quiet one (timeline/exportWords.ts quietNoteForAssistant).
 //   - The clock is the conversation: a job lands at the first user turn at or after `landsAtTurn` that comes after the
 //     turn that started it. A runner says when a turn begins (JobBoard.atTurn) before any call of that turn runs.
 import { failPendingClip, reconcilePendingMedia, registerPendingClip } from "../tools/import";
@@ -30,7 +33,7 @@ import { joinPath, type LibraryClip, type ProjectStoreAccess } from "../tools/st
 import { videoSeconds } from "../tools/genModels";
 import { clipSourceSpanSeconds, clipSpanToFrames } from "../timeline/helpers";
 import { exportDestination, unresolvedMediaBlockers } from "../timeline/render";
-import { plainFailure } from "../timeline/exportWords";
+import { QUIET_SECONDS, quietNoteForAssistant } from "../timeline/exportWords";
 import type { ExportReasonCode } from "../api/exportReason";
 import type { Clip, Timeline } from "../timeline/model";
 import {
@@ -40,8 +43,8 @@ import {
   timelineSeconds,
   type StudioState,
 } from "./studio";
-import { EXPORT_RUNNING, LANDED_SECONDS, STUDIO_PROJECT_NAME } from "./jobWake";
-import type { JobPlan } from "./types";
+import { EXPORT_RUNNING, exportFailure, LANDED_SECONDS, STUDIO_PROJECT_NAME } from "./jobWake";
+import type { ExportLook, JobPlan } from "./types";
 
 export { EXPORT_RUNNING, LANDED_SECONDS } from "./jobWake";
 
@@ -63,6 +66,8 @@ interface Job {
   /** An export's file. */
   filename?: string;
   failure_code?: ExportReasonCode;
+  /** How many `manage_exports` lists have found this export running (its looks, JobPlan.exportLooks). */
+  looks?: number;
 }
 
 /** What a runner holds for a case with `jobs`. */
@@ -73,6 +78,34 @@ export interface JobBoard {
 }
 
 const str = (v: unknown, fallback = ""): string => (typeof v === "string" && v ? v : fallback);
+
+/** How a running export reads when its case scripts nothing else: the same at every look. */
+const STEADY_LOOK: ExportLook = {
+  elapsed_s: EXPORT_RUNNING.elapsed_s,
+  progress_percent: EXPORT_RUNNING.progress_percent,
+  time_left: EXPORT_RUNNING.time_left_s,
+};
+
+/** A running export's own fields in the app's list (timeline/exportQueue.ts listExportOutcomes), at one look: its stage, how
+ *  far it is and what may be said of the time left; once it has made no new picture for a minute, how long, what the app
+ *  reads of its processes and the app's own note. A quiet render says no time left (timeline/exportWords.ts timeLeftNow). */
+function runningFields(look: ExportLook): Record<string, unknown> {
+  const quiet = look.quiet && look.quiet.seconds >= QUIET_SECONDS ? look.quiet : null;
+  return {
+    stage: "rendering",
+    progress_percent: look.progress_percent,
+    ...(!quiet && typeof look.time_left === "number" ? { time_left_s: look.time_left } : {}),
+    ...(!quiet && look.time_left === "estimating" ? { time_left: "estimating" } : {}),
+    ...(quiet
+      ? quiet.busy === true
+        ? { working: true, quiet_for_s: quiet.seconds }
+        : quiet.busy === false
+          ? { stalled_for_s: quiet.seconds }
+          : { quiet_for_s: quiet.seconds }
+      : {}),
+    ...(quiet ? { note: quietNoteForAssistant(quiet.seconds, quiet.busy) } : {}),
+  };
+}
 
 /** Register the job-aware stand-ins over the studio ones. Call it AFTER registerStudioStubs: each tool registered here
  *  replaces the studio one, and answers through it once nothing is pending. */
@@ -345,14 +378,27 @@ export function registerJobStubs(
     readJson: async <T>(): Promise<T> => ({ name: STUDIO_PROJECT_NAME }) as T,
     exportPath: async (filename: string) => `${EXPORT_DIR}/${filename}`,
     isDirectory: async (p: string) => p === EXPORT_DIR,
+    // A cancelled or failed export wrote nothing where it was to be saved (the app discards the partly written file), so
+    // its name is free again.
     exists: async (p: string) =>
       jobs.some(
         (j) =>
-          j.tool === "export" && j.state !== "cancelled" && `${EXPORT_DIR}/${j.filename}` === p,
+          j.tool === "export" &&
+          j.state !== "cancelled" &&
+          j.state !== "failed" &&
+          `${EXPORT_DIR}/${j.filename}` === p,
       ),
   };
   const exportsOf = () => jobs.filter((j) => j.tool === "export");
   const open = (j: Job) => j.state === "running" || j.state === "queued";
+  /** The look a list takes now at a running export: the case's next one, the last holding after (JobPlan.exportLooks). */
+  const lookAt = (j: Job): ExportLook => {
+    const looks = plan.exportLooks ?? [];
+    if (!looks.length) return STEADY_LOOK;
+    const seen = j.looks ?? 0;
+    j.looks = seen + 1;
+    return looks[Math.min(seen, looks.length - 1)];
+  };
 
   registry.register("export", async (args) => {
     const a = args ?? {};
@@ -415,24 +461,21 @@ export function registerJobStubs(
           error: `no export with job_id '${only}' in this session; manage_exports action='list' shows them`,
         };
       const waiting = exportsOf().filter((j) => j.state === "queued");
-      const exports = rows.map((j) => ({
-        job_id: j.id,
-        filename: j.filename,
-        state: j.state,
-        ...(j.state === "done" ? { duration_s: 12.5 } : {}),
-        ...(open(j) ? { elapsed_s: EXPORT_RUNNING.elapsed_s } : {}),
-        ...(j.state === "running"
-          ? {
-              stage: "rendering",
-              progress_percent: EXPORT_RUNNING.progress_percent,
-              time_left_s: EXPORT_RUNNING.time_left_s,
-            }
-          : {}),
-        ...(j.state === "queued" ? { queue_position: waiting.indexOf(j) + 1 } : {}),
-        ...(j.state === "failed" && j.failure_code
-          ? { failure_code: j.failure_code, failure: plainFailure(j.failure_code) }
-          : {}),
-      }));
+      const exports = rows.map((j) => {
+        const look = j.state === "running" ? lookAt(j) : null;
+        return {
+          job_id: j.id,
+          filename: j.filename,
+          state: j.state,
+          ...(j.state === "done" ? { duration_s: 12.5 } : {}),
+          ...(open(j) ? { elapsed_s: look ? look.elapsed_s : EXPORT_RUNNING.elapsed_s } : {}),
+          ...(look ? runningFields(look) : {}),
+          ...(j.state === "queued" ? { queue_position: waiting.indexOf(j) + 1 } : {}),
+          ...(j.state === "failed" && j.failure_code
+            ? { failure_code: j.failure_code, failure: exportFailure(j.failure_code) }
+            : {}),
+        };
+      });
       const unfinished = rows.filter(open).length;
       const waited = typeof a.wait_seconds === "number" && a.wait_seconds > 0;
       const what = unfinished === 1 ? "1 export is" : `${unfinished} exports are`;
