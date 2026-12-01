@@ -80,6 +80,7 @@ import {
   wordTimesPossible,
 } from "./speechWordTimes";
 import { exportFlag, speechModelSources } from "../api/exportFlags";
+import type { VoiceHeard } from "./speechVoiceFilter";
 import { joinPath } from "./store";
 import { prioritizeTranscript, transcriptQueueStatus, type QueueStatus } from "./transcriptQueue";
 import { runIsGoing } from "./speechJobMatch";
@@ -245,6 +246,10 @@ export interface ParsedTranscript {
   duration_seconds: number;
   segments: SegPayload[];
   words: WordPayload[];
+  /** What the voice filter heard, for a transcript made with it (speechVoiceFilter.ts): whether it heard any voice and
+   *  where, in SOURCE seconds on the file's own clock. Absent for a transcript made without the filter: then nothing is
+   *  known about where there is no voice, and nothing may be said about it. */
+  voice?: VoiceHeard;
 }
 
 // whisper.cpp special tokens look like [_BEG_], [_TT_123]; drop them + blanks.

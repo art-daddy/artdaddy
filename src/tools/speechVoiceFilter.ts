@@ -1,0 +1,331 @@
+// The voice filter: whisper.cpp's own voice detector (Silero), run before Whisper hears the audio, so stretches with no
+// voice (music, silence, noise) are never transcribed and never guessed as a language (art-daddy/backlog#318, #278).
+//
+// This module is the ONE authority for:
+//   * the settings and the engine arguments they make (`voiceFilterArgs`);
+//   * the model file the app bundles, pinned by name, size and SHA-256 (`VOICE_FILTER_MODEL`);
+//   * the rules a launch must keep (`voiceFilterArgvProblem`, which the launch guard in speechModel.ts applies);
+//   * the record the patched engine writes in its JSON, read strictly (`readSpeechRecord`);
+//   * the arithmetic on the spans it reports: the no-speech stretches (the complement, 1 s or more), the shift of a window
+//     cut out on its own, the seconds of voice, and the mapping onto a clip's project frames.
+// Everything else imports it and never restates a setting. Pure: no engine, no storage, no clock, no switch.
+//
+// The engine's JSON after our patch (scripts/smoke-whisper.mjs, `patchWhisperVadJson`) carries a `speech` block only
+// when the filter ran: `{ "filter": "<model file>", "found": <bool>, "spans": [[from_ms, to_ms], ...] }`, the spans on
+// the clock of the audio the engine was handed, padding included, and every token's time mapped back onto that clock.
+// When the filter heard no voice: `found` is false, `spans` is empty, `result.language` is null and there is no
+// sentence. A run with the filter whose JSON has no such block came from an engine without the patch: its word times
+// are on the shortened clock, so it is never kept (transcribe.ts, the commit point).
+import { clipSpanToFrames } from "../timeline/helpers";
+import type { Clip } from "../timeline/model";
+
+/** A stretch of time, `[start, end]` with `start <= end`, in the unit its caller names: milliseconds in the engine's JSON,
+ *  SOURCE seconds in a transcript. */
+export type Span = readonly [start: number, end: number];
+
+/** The model file the filter runs: Silero v6.2.0 converted for whisper.cpp (ggml-org/whisper-vad on Hugging Face, MIT).
+ *  Bundled in the installer, never downloaded; a copy whose size or SHA-256 differs is never used. */
+export const VOICE_FILTER_MODEL = Object.freeze({
+  file: "ggml-silero-v6.2.0.bin",
+  bytes: 885_098,
+  sha256: "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
+});
+
+/** Where the installer puts it, as Tauri's `resolveResource` names it. Its own folder: scripts/fetch-sidecars.mjs prunes
+ *  anything in `resources/whisper/` that did not come from the engine's zip. */
+export const VOICE_FILTER_RESOURCE = `resources/speech/${VOICE_FILTER_MODEL.file}`;
+
+/** What the filter is told. */
+export interface VoiceFilterSettings {
+  /** `-vt`: how sure the detector must be, from 0 to 1, that a frame of about 32 ms is voice. */
+  readonly threshold: number;
+  /** `-vspd`: the shortest stretch of voice kept, in ms (a click is dropped). */
+  readonly minSpeechMs: number;
+  /** `-vsd`: the shortest pause that splits voice in two, in ms. Each split is a place where times are mapped back. */
+  readonly minSilenceMs: number;
+  /** `-vp`: what is kept either side of a stretch of voice, in ms, so a soft first or last sound is not cut. */
+  readonly padMs: number;
+  /** `-vmsd`: the longest stretch of voice before the engine splits it, in seconds; null for no limit (the engine's own
+   *  default). Splitting inside speech puts a silence inside a sentence (whisper.cpp #3278). */
+  readonly maxSpeechS: number | null;
+  /** `-vo`: the audio kept after each stretch of voice but the last, in seconds (the engine's own default, pinned). */
+  readonly overlapS: number;
+}
+
+/** The settings every transcription runs with (the design, step 1; the owner's yes of 1 Dec 2026 to its defaults). The
+ *  lab sweep may move `minSpeechMs`, `minSilenceMs` and `padMs` within the design's ranges, here and nowhere else. */
+export const VOICE_FILTER_SETTINGS: VoiceFilterSettings = Object.freeze({
+  threshold: 0.5,
+  minSpeechMs: 250,
+  minSilenceMs: 500,
+  padMs: 250,
+  maxSpeechS: null,
+  overlapS: 0.1,
+});
+
+/** Bumped when a setting changes what a transcript made with the filter holds: it is part of that transcript's cache key
+ *  ({@link voiceFilterCacheKey}), so transcripts made with other settings are not served as these. */
+export const VOICE_FILTER_REVISION = 1;
+
+/** The engine options that turn the filter on, the options that name its model file, and those of its settings. */
+export const VOICE_FILTER_FLAG = "--vad";
+const MODEL_OPTIONS = ["-vm", "--vad-model"] as const;
+/** Every option the engine reads a value after, for the filter (its model file and settings). */
+const VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  ...MODEL_OPTIONS,
+  "-vt",
+  "--vad-threshold",
+  "-vspd",
+  "--vad-min-speech-duration-ms",
+  "-vsd",
+  "--vad-min-silence-duration-ms",
+  "-vmsd",
+  "--vad-max-speech-duration-s",
+  "-vp",
+  "--vad-speech-pad-ms",
+  "-vo",
+  "--vad-samples-overlap",
+]);
+
+/** Options never sent together with the filter: the alignment's own word times (`t_dtw`) stay on the shortened clock. */
+export const NEVER_WITH_VOICE_FILTER: readonly string[] = Object.freeze(["-dtw", "--dtw"]);
+
+/** Options never sent at all: with `-p` the engine runs `whisper_full_parallel`, which keeps the previous file's results
+ *  when it finds no voice (whisper.cpp v1.9.2, src/whisper.cpp:7813-7815). */
+export const NEVER_SENT: readonly string[] = Object.freeze(["-p", "--processors"]);
+
+/** A number as the engine reads it: the shortest decimal that is exactly this number. */
+const arg = (n: number): string => String(n);
+
+/** The engine arguments that run the filter with `settings`, its model file at `modelPath` (absolute; the launch guard
+ *  checks that it names {@link VOICE_FILTER_MODEL}). Throws for a path that is not a non-empty string. */
+export function voiceFilterArgs(
+  modelPath: string,
+  settings: VoiceFilterSettings = VOICE_FILTER_SETTINGS,
+): string[] {
+  if (typeof modelPath !== "string" || modelPath.trim() === "")
+    throw new Error("the voice filter needs its model file");
+  return [
+    VOICE_FILTER_FLAG,
+    "-vm",
+    modelPath,
+    "-vt",
+    arg(settings.threshold),
+    "-vspd",
+    arg(settings.minSpeechMs),
+    "-vsd",
+    arg(settings.minSilenceMs),
+    "-vp",
+    arg(settings.padMs),
+    ...(settings.maxSpeechS === null ? [] : ["-vmsd", arg(settings.maxSpeechS)]),
+    "-vo",
+    arg(settings.overlapS),
+  ];
+}
+
+/** The file name a path ends with, by either separator. */
+function baseName(path: string): string {
+  return path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
+}
+
+/** Whether `path` names the pinned model file: its whole file name, in any letter case. */
+export function namesPinnedVoiceModel(path: unknown): boolean {
+  return (
+    typeof path === "string" &&
+    baseName(path).toLowerCase() === VOICE_FILTER_MODEL.file.toLowerCase()
+  );
+}
+
+/** Whether a file, as `probe_media_file` measured it, is the pinned model: its size and its SHA-256 (any letter case). */
+export function isPinnedVoiceModel(
+  probe: { size?: unknown; sha256?: unknown } | null | undefined,
+): boolean {
+  return (
+    !!probe &&
+    probe.size === VOICE_FILTER_MODEL.bytes &&
+    typeof probe.sha256 === "string" &&
+    probe.sha256.toLowerCase() === VOICE_FILTER_MODEL.sha256
+  );
+}
+
+/** Why the engine arguments `argv` break the filter's rules, or null when they keep them:
+ *  - `-p` is never sent ({@link NEVER_SENT});
+ *  - with `--vad`, exactly one `-vm` names the pinned model file, and no option of {@link NEVER_WITH_VOICE_FILTER} is
+ *    there;
+ *  - a model file for the filter is never named without `--vad` (it would mean a launch that thinks it filters and does
+ *    not).
+ *  Read as whisper-cli reads them: an option the filter knows takes the next argument as its value, whatever it looks
+ *  like. The message names no path. */
+export function voiceFilterArgvProblem(argv: readonly string[]): string | null {
+  if (!Array.isArray(argv)) return "the engine's arguments are not a list";
+  let filter = false;
+  const models: unknown[] = [];
+  const never = new Set<string>();
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === VOICE_FILTER_FLAG) filter = true;
+    else if (NEVER_SENT.includes(a)) return `the engine is never given ${a}`;
+    else if (NEVER_WITH_VOICE_FILTER.includes(a)) never.add(a);
+    if (VALUE_OPTIONS.has(a)) {
+      if (i + 1 >= argv.length) return `${a} has no value after it`;
+      if ((MODEL_OPTIONS as readonly string[]).includes(a)) models.push(argv[i + 1]);
+      i++;
+    }
+  }
+  if (!filter) return models.length ? "a voice filter model is named without --vad" : null;
+  if (models.length !== 1) return "the voice filter needs exactly one model file (-vm)";
+  if (!namesPinnedVoiceModel(models[0]))
+    return `the voice filter's model file is not ${VOICE_FILTER_MODEL.file}`;
+  if (never.size) return `the voice filter is never sent with ${[...never].join(", ")}`;
+  return null;
+}
+
+/** What the filter reported for one file: whether it heard any voice, and where, in ms on the clock of the audio the
+ *  engine was handed (padding included), in order and never overlapping. `spans` is empty exactly when `found` is
+ *  false. */
+export interface SpeechRecord {
+  readonly found: boolean;
+  readonly spans: readonly Span[];
+}
+
+/** What a transcript says the filter heard (transcribe.ts, `ParsedTranscript.voice`): a {@link SpeechRecord} in SOURCE
+ *  seconds, on the file's own clock (a window's spans are moved with its words). A transcript made without the filter
+ *  has none, and then nothing is known about where there is no voice. */
+export interface VoiceHeard {
+  readonly found: boolean;
+  readonly spans: readonly Span[];
+}
+
+/** A record read from the engine's JSON (ms) as a transcript carries it (seconds). */
+export function voiceHeardOf(record: SpeechRecord): VoiceHeard {
+  return { found: record.found, spans: msToSeconds(record.spans) };
+}
+
+const isFiniteNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+/** The `speech` block of the engine's JSON, read strictly, or null when there is none or it is not one the patch writes:
+ *  not an object, `found` not a boolean, `spans` not a list of `[from, to]` pairs of finite numbers with
+ *  `0 <= from <= to`, or `found` saying the opposite of the spans (voice found and no span of it, or none found and a
+ *  span). Spans that overlap or touch are joined. A null is read as an engine without the patch. */
+export function readSpeechRecord(json: unknown): SpeechRecord | null {
+  if (!json || typeof json !== "object") return null;
+  const block = (json as { speech?: unknown }).speech;
+  if (!block || typeof block !== "object" || Array.isArray(block)) return null;
+  const { found, spans } = block as { found?: unknown; spans?: unknown };
+  if (typeof found !== "boolean" || !Array.isArray(spans)) return null;
+  const read: Span[] = [];
+  for (const s of spans) {
+    if (!Array.isArray(s) || s.length !== 2) return null;
+    const [from, to] = s as unknown[];
+    if (!isFiniteNumber(from) || !isFiniteNumber(to) || from < 0 || to < from) return null;
+    read.push([from, to]);
+  }
+  const merged = normalizeSpans(read);
+  if (found !== merged.length > 0) return null;
+  return { found, spans: merged };
+}
+
+/** `spans` in order, with the ones that overlap or touch made one. An entry that is not two finite numbers with its end
+ *  after its start is no span (an empty one says nothing about voice). */
+export function normalizeSpans(spans: Iterable<unknown>): Span[] {
+  const valid: Array<[number, number]> = [];
+  for (const s of spans) {
+    if (!Array.isArray(s) || s.length < 2) continue;
+    const [a, b] = s as unknown[];
+    if (isFiniteNumber(a) && isFiniteNumber(b) && b > a) valid.push([a, b]);
+  }
+  valid.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  const out: Array<[number, number]> = [];
+  for (const [a, b] of valid) {
+    const last = out[out.length - 1];
+    if (last && a <= last[1]) last[1] = Math.max(last[1], b);
+    else out.push([a, b]);
+  }
+  return out;
+}
+
+/** The parts of `within` that none of `spans` covers, in order. Empty when `within` is not a finite stretch with its end
+ *  after its start. */
+export function complementSpans(spans: readonly Span[], within: Span): Span[] {
+  const [lo, hi] = within;
+  if (!isFiniteNumber(lo) || !isFiniteNumber(hi) || !(hi > lo)) return [];
+  const out: Span[] = [];
+  let at = lo;
+  for (const [a, b] of normalizeSpans(spans)) {
+    if (b <= at) continue;
+    if (a >= hi) break;
+    if (a > at) out.push([at, a]);
+    at = Math.max(at, b);
+    if (at >= hi) break;
+  }
+  if (at < hi) out.push([at, hi]);
+  return out;
+}
+
+/** The shortest stretch with no voice that is reported, in seconds: the owner's "the quiet that counts is 1 second"
+ *  (16 Nov 2026). */
+export const NO_SPEECH_MIN_S = 1;
+
+/** Where the filter heard no voice inside `within`, in stretches of `minLength` or longer: the complement of the voice it
+ *  heard, in the unit of the spans. */
+export function noSpeechStretches(
+  speech: readonly Span[],
+  within: Span,
+  minLength: number,
+): Span[] {
+  return complementSpans(speech, within).filter(([a, b]) => b - a >= minLength);
+}
+
+/** Whether the filter heard any voice inside `within`: a span of it overlaps `within` by more than nothing. */
+export function voiceWithin(speech: readonly Span[], within: Span): boolean {
+  const [lo, hi] = within;
+  if (!isFiniteNumber(lo) || !isFiniteNumber(hi) || !(hi > lo)) return false;
+  return normalizeSpans(speech).some(([a, b]) => a < hi && b > lo);
+}
+
+/** `spans` moved by `by`, in their unit: a window cut out of a file on its own starts at its own 0, and its spans move
+ *  onto the file's clock with its words. A shift that is not a finite number moves nothing. */
+export function shiftSpans(spans: readonly Span[], by: number): Span[] {
+  const d = isFiniteNumber(by) ? by : 0;
+  return normalizeSpans(spans).map(([a, b]) => [a + d, b + d] as const);
+}
+
+/** How long `spans` last together, overlaps counted once. */
+export function spanTotal(spans: readonly Span[]): number {
+  return normalizeSpans(spans).reduce((n, [a, b]) => n + (b - a), 0);
+}
+
+/** Spans in ms as spans in seconds. */
+export function msToSeconds(spans: readonly Span[]): Span[] {
+  return normalizeSpans(spans).map(([a, b]) => [a / 1000, b / 1000] as const);
+}
+
+/** A clip's no-speech stretches in PROJECT FRAMES, as its words are given (transcribe.ts, `clipWordFrames`):
+ *  - `speech` is the voice the filter heard, in SOURCE seconds;
+ *  - `played` is the stretch of the source the clip plays that is asked about, in SOURCE seconds (speechSpans.ts,
+ *    `playedSpan`);
+ *  - each stretch with no voice inside `played` that lasts {@link NO_SPEECH_MIN_S} or more on the source's clock is
+ *    mapped through the clip's trim, speed and position (timeline/helpers.ts, `clipSpanToFrames`), clipped to what the
+ *    clip plays, and kept when it still spans a frame or more.
+ *  In order, `[start_frame, end_frame]`. */
+export function noSpeechFrames(
+  speech: readonly Span[],
+  played: Span,
+  clip: Pick<Clip, "source_in" | "timeline_in" | "timeline_out" | "speed">,
+  fps: number,
+  minS: number = NO_SPEECH_MIN_S,
+): Array<[number, number]> {
+  const out: Array<[number, number]> = [];
+  if (!(fps > 0)) return out;
+  for (const [a, b] of noSpeechStretches(speech, played, minS)) {
+    const frames = clipSpanToFrames(clip, a, b, fps);
+    if (frames && frames[1] > frames[0]) out.push(frames);
+  }
+  return out;
+}
+
+/** The cache key under which a transcript made with the filter is kept, from the key a transcript made without it is kept
+ *  under (transcribe.ts): its own, so turning the remote switch off stops every one of them being read. */
+export function voiceFilterCacheKey(key: string): string {
+  return `${key}|vad${VOICE_FILTER_REVISION}`;
+}
