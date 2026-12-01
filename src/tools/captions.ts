@@ -9,7 +9,7 @@
 // the same footage costs nothing.
 import {
   chunkWords,
-  fitSpans,
+  placeCues,
   applyCase,
   type CaptionSpan,
   type CaptionWord,
@@ -350,19 +350,12 @@ export async function addCaptionsTool(args: Args, ctx: ClientToolContext | null)
   rawCues.sort((a, b) => a.span.in - b.span.in);
 
   const limit = Math.max(...(byTrack.get(sourceTrack) ?? []).map((c) => num(c.timeline_out)));
-  const fitted = fitSpans(
-    rawCues.map((c) => c.span),
+  // Every cue is placed: cues whose words came to start on one frame share one caption (placeCues).
+  const placed: Cue[] = placeCues(
+    rawCues.map((c) => ({ in: c.span.in, out: c.span.out, text: c.text, words: c.words ?? [] })),
     { maxGapFrames: Math.round(maxGapSeconds * fps), limit },
-  );
-  // fitSpans may drop a squeezed-out cue, so pair by position rather than assuming 1:1.
-  const placed: Cue[] = [];
-  let cursor = 0;
-  for (const span of fitted) {
-    while (cursor < rawCues.length && rawCues[cursor].span.in < span.in) cursor++;
-    const src = rawCues[Math.min(cursor, rawCues.length - 1)];
-    placed.push({ span, text: src.text, words: src.words });
-    cursor++;
-  }
+    fps,
+  ).map((c) => ({ span: { in: c.in, out: c.out }, text: c.text, words: [...c.words] }));
   if (!placed.length) return { ok: false, error: "no speech detected to caption" };
 
   const group = newId("cap");
@@ -446,17 +439,14 @@ async function placeSubtitleCues(
   }));
   // Authored cues overlap more often than you would think; the timeline refuses that.
   const limit = Math.max(...raw.map((c) => c.span.out));
-  const fitted = fitSpans(
-    raw.map((c) => c.span),
+  // Every cue is placed: cues an author put on one frame are lines of their own, so one caption shows them one under
+  // the other (placeCues).
+  const placed: Cue[] = placeCues(
+    raw.map((c) => ({ in: c.span.in, out: c.span.out, text: c.text, words: [] as CaptionRun[] })),
     { maxGapFrames: 0, limit },
-  );
-  const placed: Cue[] = [];
-  let cursor = 0;
-  for (const span of fitted) {
-    while (cursor < raw.length && raw[cursor].span.in < span.in) cursor++;
-    placed.push({ span, text: raw[Math.min(cursor, raw.length - 1)].text });
-    cursor++;
-  }
+    fps,
+    (texts) => texts.join("\n"),
+  ).map((c) => ({ span: { in: c.in, out: c.out }, text: c.text }));
 
   const group = newId("cap");
   return ctxApplyOp(ctx, "add_captions", (tl) => {

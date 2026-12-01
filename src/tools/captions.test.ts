@@ -365,12 +365,15 @@ describe("add_captions", () => {
     expect(captions(await loadTimeline(store)).map(textOf)).toEqual(kept);
   });
 
-  describe("loses no word to the voice filter that the captions without it show (QA's finding 1 on #84)", () => {
-    // The engine's own runs (__fixtures__/whisper/vad): vad-lab's S1, X4, S2 and S3a, and QA's x4 (music, speech, music)
-    // and pauses (speech with long pauses) of 1 Dec, each decoded as today and heard by the filter alone. Captioned with
-    // the filter's record and without it (the switch off), one word a caption and by default: no word may be lost with
-    // the filter more often than without it. Words whisper stamps at one time can be lost without the filter (a shipped
-    // loss, filed apart); the filter may not add to it, as moving words onto one time at the end of the voice did.
+  describe("captions every word of the transcript, with the voice filter or without, at any speed and frame rate", () => {
+    // The invariant is placement's, not the filter's: a caption track never drops a word its transcript holds where
+    // the clip plays. Words whisper stamps at one time, words the filter moved, and words a clip's speed puts on one
+    // project frame used to squeeze each other out of a one-word-a-caption track (art-daddy/backlog#326; QA's finding
+    // 1 on #84; the reviewer's S1 at 4x: 209 of 219 captioned without the filter, 208 with it).
+    // The engine's own runs (__fixtures__/whisper/vad): vad-lab's S1, X4, S2 and S3a, and QA's own x4 (music, speech,
+    // music) and pauses (speech with long pauses) of 1 Dec, each decoded as today and heard by the filter alone.
+    // Captioned with the filter's record and without it (the switch off), one word a caption and by default, at the
+    // clip's own speed on a 30 fps project and at four times its speed on 24 and 30 fps projects.
     const CAPTURED: ReadonlyArray<readonly [string, string, string, number]> = [
       ["S1", "mask/plain-speech", "mask/spans-speech", 64.6],
       ["X4", "mask/plain-intro-outro", "mask/spans-intro-outro", 80],
@@ -379,6 +382,11 @@ describe("add_captions", () => {
       ["QA's x4", "qa/plain-x4", "qa/spans-x4", 80.4],
       ["QA's pauses", "qa/plain-pauses", "qa/spans-pauses", 77],
     ];
+    const PLAYBACK: ReadonlyArray<readonly [speed: number, fps: number]> = [
+      [1, 30],
+      [4, 24],
+      [4, 30],
+    ];
     const vad = (name: string): Any =>
       JSON.parse(
         readFileSync(
@@ -386,21 +394,43 @@ describe("add_captions", () => {
           "utf8",
         ),
       ) as Any;
-    /** The words of the file's transcript its captions do not show, each with how many times it is missing. */
-    async function lostWords(
+    /** The words of the file's transcript, and the words its captions show, in order. */
+    async function captioned(
       [name, plain, spans, seconds]: readonly [string, string, string, number],
       args: Any,
       filter: boolean,
-    ): Promise<Map<string, number>> {
+      [speed, fps]: readonly [number, number],
+    ): Promise<{ said: string[]; shown: string[] }> {
       await resetTestDocuments();
       __setExportFlag("speech_voice_filter", filter);
       try {
         const { ctx, store } = await seededCtx();
         await applyOp(store, "canvas", (tl) => {
-          tl.canvas = { ...tl.canvas, fps: FPS };
+          tl.canvas = { ...tl.canvas, fps };
         });
         const ref = `library/${name.replace(/\W+/g, "-")}-${filter ? "on" : "off"}.wav`;
-        await withAudio(ctx, ref, Math.ceil(seconds * FPS));
+        await ctx.store.writeText(joinPath(DIR, ref), "fake-media");
+        // The whole file, played at `speed`: its source frames at the project's rate, its length on the timeline
+        // divided by the speed.
+        await applyOp(store, "seed", (tl) => {
+          tl.tracks.push({
+            id: "a1",
+            kind: "audio",
+            z: tl.tracks.length,
+            clips: [
+              {
+                id: "au-a1",
+                kind: "audio",
+                media_ref: ref,
+                timeline_in: 0,
+                timeline_out: Math.ceil((seconds * fps) / speed),
+                source_in: 0,
+                source_out: Math.ceil(seconds * fps),
+                ...(speed === 1 ? {} : { speed }),
+              } as Clip,
+            ],
+          });
+        });
         const { transcriptCacheSlot, peekTranscript } = await import("./transcribe");
         const src = String(await ctx.store.resolveRef(ref));
         const slot = await transcriptCacheSlot(ctx, src);
@@ -417,29 +447,34 @@ describe("add_captions", () => {
         );
         const r = (await addCaptionsTool({ max_gap_seconds: 0, ...args }, ctx)) as Any;
         expect(r.ok, JSON.stringify(r)).toBe(true);
-        const missing = new Map<string, number>();
-        for (const w of t.words) missing.set(w.word, (missing.get(w.word) ?? 0) + 1);
-        for (const c of captions(await loadTimeline(store)))
-          for (const w of textOf(c).split(/\s+/).filter(Boolean))
-            missing.set(w, (missing.get(w) ?? 0) - 1);
-        return new Map([...missing].filter(([, n]) => n > 0));
+        const caps = captions(await loadTimeline(store));
+        // Placeable as it is: one track, no caption over another, none without a frame.
+        caps.forEach((c, i) => {
+          expect(Number(c.timeline_out)).toBeGreaterThan(Number(c.timeline_in));
+          if (i)
+            expect(Number(c.timeline_in)).toBeGreaterThanOrEqual(Number(caps[i - 1].timeline_out));
+        });
+        return {
+          said: t.words.map((w) => w.word.trim()).filter(Boolean),
+          shown: caps.flatMap((c) => textOf(c).split(/\s+/).filter(Boolean)),
+        };
       } finally {
         __setExportFlag("speech_voice_filter", true);
       }
     }
     for (const clip of CAPTURED)
-      for (const [how, args] of [
-        ["one word a caption", { max_words: 1 }],
-        ["the default captions", {}],
-      ] as const)
-        it(`${clip[0]}, ${how}`, async () => {
-          const without = await lostWords(clip, args, false);
-          const withFilter = await lostWords(clip, args, true);
-          for (const [word, n] of withFilter)
-            expect(n, `"${word}" lost with the filter`).toBeLessThanOrEqual(without.get(word) ?? 0);
-        });
+      for (const playback of PLAYBACK)
+        for (const [how, args] of [
+          ["one word a caption", { max_words: 1 }],
+          ["the default captions", {}],
+        ] as const)
+          it(`${clip[0]} at ${playback[0]}x on a ${playback[1]} fps project, ${how}`, async () => {
+            for (const filter of [false, true]) {
+              const { said, shown } = await captioned(clip, args, filter, playback);
+              expect(shown, `captioned ${filter ? "with" : "without"} the filter`).toEqual(said);
+            }
+          });
   });
-
   it("applies casing to what the viewer reads", async () => {
     const { ctx, store } = await seededCtx();
     await withAudio(ctx);
