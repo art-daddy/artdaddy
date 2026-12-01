@@ -152,13 +152,23 @@ describe("it only asks about a call that holds credits", () => {
 });
 
 describe("it asks again only when the price would change", () => {
-  it("is the same question when only the prompt differs", async () => {
+  it("is the same question when only the prompt's words differ, not its length", async () => {
+    const { rerender } = render(bar(pending("generate_image", { prompt: "a car", count: 2 })));
+    await screen.findByText(/Up to 96/);
+    rerender(bar(pending("generate_image", { prompt: "a bus", count: 2 })));
+    await settle();
+    expect(quoteHold).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/Up to 96/)).toBeInTheDocument();
+  });
+
+  it("is a new question when the prompt's length changes (a longer prompt can cost more)", async () => {
+    quoteHold.mockResolvedValueOnce({ credits: 96 }).mockReturnValueOnce(new Promise(() => {}));
     const { rerender } = render(bar(pending("generate_image", { prompt: "a car", count: 2 })));
     await screen.findByText(/Up to 96/);
     rerender(bar(pending("generate_image", { prompt: "a completely different prompt", count: 2 })));
     await settle();
-    expect(quoteHold).toHaveBeenCalledTimes(1);
-    expect(screen.getByText(/Up to 96/)).toBeInTheDocument();
+    expect(quoteHold).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(/Up to 96/)).not.toBeInTheDocument();
   });
 
   it("is a new question when the count changes, and the old price is not shown meanwhile", async () => {

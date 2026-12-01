@@ -32,12 +32,15 @@ test.describe("generating an image", () => {
     asked.stop();
 
     // The price was asked about the call that will be sent (the default model, one picture, its first
-    // resolution), and nothing of the person's travelled with it: not the prompt.
+    // resolution, how long the prompt is and how many references it has), and nothing of the person's
+    // travelled with it: not the prompt.
     expect(gen.desk.quotes).toHaveLength(1);
     expect(gen.desk.quotes[0].args).toEqual({
       backend_id: "gemini-3-pro-image",
       count: 1,
       resolution: "1K",
+      prompt_bytes: Buffer.byteLength(IMAGE_PROMPT, "utf8"),
+      reference_count: 0,
     });
     expect(JSON.stringify(gen.desk.quotes[0])).not.toContain("paper boat");
     // Waiting for the person spends nothing.

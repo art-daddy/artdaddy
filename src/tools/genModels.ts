@@ -446,6 +446,26 @@ export function resolveGenModel(
   return m && m.kind === kind ? m : null;
 }
 
+/** The prompt a generation call sends: what was asked, without the space around it. */
+export function callPrompt(raw: unknown): string {
+  return String(raw ?? "").trim();
+}
+
+/** The reference images an image call names, each without the space around it, or null when the list is not one the tool
+ *  takes (not a list, or an entry that is not a non-empty media_ref). */
+export function imageReferences(raw: unknown): string[] | null {
+  const supplied = raw ?? [];
+  if (!Array.isArray(supplied) || supplied.some((ref) => typeof ref !== "string" || !ref.trim()))
+    return null;
+  return supplied.map((ref: string) => ref.trim());
+}
+
+/** How long a text is in UTF-8 bytes, as the server measures a prompt for its hold: no token stands for less than one byte,
+ *  so in any language or script a prompt is at most this many tokens. */
+export function utf8Length(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
 /** How many images a call asks for: at least one, never more than the model allows. */
 export function imageCount(m: GenModel, requested: unknown): number {
   return Math.max(1, Math.min(m.max_images ?? 1, Math.trunc(Number(requested ?? 1)) || 1));

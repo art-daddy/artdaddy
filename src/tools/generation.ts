@@ -6,11 +6,13 @@ import { RateLimitError } from "../api/http";
 import type { ClientToolContext } from "./context";
 import {
   audioModelsInfo,
+  callPrompt,
   callResolution,
   DEFAULTS,
   IMAGE_IDS,
   IMAGE_MODELS,
   imageCount,
+  imageReferences,
   modelInfo,
   resolveGenModel,
   videoAudio,
@@ -93,7 +95,7 @@ async function generateImage(
   args: Record<string, unknown>,
 ): Promise<Result> {
   if (!ctx) return NOT_READY;
-  const prompt = String(args.prompt ?? "").trim();
+  const prompt = callPrompt(args.prompt);
   if (!prompt) return { ok: false, error: "prompt is required" };
   const m = resolveGenModel(String(args.model ?? ""), "image", DEFAULTS.image);
   if (!m)
@@ -102,13 +104,10 @@ async function generateImage(
       error: `unknown image model ${JSON.stringify(args.model)}; call list_models (options: ${IMAGE_IDS.join(", ")})`,
     };
   const count = imageCount(m, args.count);
-  const suppliedRefs = args.reference_images ?? [];
-  if (
-    !Array.isArray(suppliedRefs) ||
-    suppliedRefs.some((ref) => typeof ref !== "string" || !ref.trim())
-  )
+  // The approval bar's quote counts the same list (holdInputs.ts), so the price shown is about the references sent.
+  const refRefs = imageReferences(args.reference_images);
+  if (!refRefs)
     return { ok: false, error: "reference_images must be an array of non-empty media_ref strings" };
-  const refRefs = suppliedRefs.map((ref: string) => ref.trim());
   if (refRefs.length && !m.supports_reference_images)
     return { ok: false, error: `${m.id} does not support reference images` };
   if (refRefs.length > (m.max_reference_images ?? 0))
