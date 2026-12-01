@@ -1624,6 +1624,27 @@ describe("how the app uses what the filter heard (the mode)", () => {
     });
   });
 
+  it("moves, when masking, a sentence apart from the one before it that starts at the same time", () => {
+    // whisper.cpp can stamp a sentence's first word at the time the sentence before it starts.
+    const voice = { found: true, spans: [[4.8, 6] as Span] };
+    const words: { word: Span; sentence: Span }[] = [
+      { word: [5, 5.3], sentence: [5, 5.3] }, // "Yes." inside its voice: kept as written
+      { word: [5, 5.6], sentence: [5, 6.4] }, // "We"
+      { word: [5.6, 6.4], sentence: [5, 6.4] }, // "go." over the voice's end: put inside
+    ];
+    const expected: Span[] = [
+      [5, 5.3],
+      [5, 5.6],
+      [5.6, 6],
+    ];
+    const times = wordTimesInVoice(words, voice, "mask");
+    expect(times).toHaveLength(expected.length);
+    times.forEach(([a, b], k) => {
+      expect(a, `word ${k}`).toBeCloseTo(expected[k][0], 9);
+      expect(b, `word ${k}`).toBeCloseTo(expected[k][1], 9);
+    });
+  });
+
   it("never puts, when masking, a word of a sentence before one that started earlier", () => {
     fc.assert(
       fc.property(
