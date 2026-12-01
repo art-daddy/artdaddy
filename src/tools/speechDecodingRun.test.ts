@@ -432,29 +432,32 @@ describe("what is kept of a file, and its run at the width its language needs, n
 });
 
 // art-daddy/backlog#278's regression test (the design of #318, section 4): a music-only file must not cost a beam-5 re-run.
-// The engine is scripted as the one the app ships with our patch: with the voice filter (`--vad`) it writes what the patched
-// engine wrote for the #278 music ("The JSON after the patch": no voice found, no language, no sentence); without it, what
-// the shipped engine printed for that music (Sinhala at p = 0.23, gibberish). On a build without the filter the music is
-// launched twice on a PC whose language is English (greedy refused for Sinhala, then beam 5) and its gibberish is kept.
-// The engine's output with the filter is the patched engine's own, captured once in the lab on the #278 music recipe and on
-// 64.6 s of English speech (__fixtures__/whisper/vad/, README.md there says how).
-const VAD = (name: string): string =>
-  readFileSync(path.join(__dirname, "__fixtures__", "whisper", "vad", name), "utf8");
-const MUSIC_HEARD: unknown = JSON.parse(VAD("music.json"));
-const MUSIC_HEARD_STDERR = VAD("music.stderr.txt");
-const SPEECH_HEARD: unknown = JSON.parse(VAD("speech.json"));
-const SPEECH_HEARD_STDERR = VAD("speech.stderr.txt");
+// The engine is scripted as the one the app ships with our patch, as the app uses it (speechVoiceFilter.ts, masking): the
+// filter runs alone first (`--vad-spans-only`) and writes where it heard voice; a file with voice is then decoded as before
+// the filter. Each answer is the patched engine's own, captured once in the lab on the #278 music recipe and on 64.6 s of
+// English speech (__fixtures__/whisper/vad/mask, README.md there says how). An engine asked to decode the music answers
+// what the shipped engine printed for it (Sinhala at p = 0.23, gibberish). On a build without the filter the music is
+// decoded twice on a PC whose language is English (greedy refused for Sinhala, then beam 5) and its gibberish is kept.
+const MASK = (name: string): string =>
+  readFileSync(path.join(__dirname, "__fixtures__", "whisper", "vad", "mask", name), "utf8");
+const MUSIC_SPANS: unknown = JSON.parse(MASK("spans-music.json"));
+const MUSIC_SPANS_STDERR = MASK("spans-music.stderr.txt");
+const SPEECH_SPANS: unknown = JSON.parse(MASK("spans-speech.json"));
+const SPEECH_SPANS_STDERR = MASK("spans-speech.stderr.txt");
+const SPEECH_DECODED: unknown = JSON.parse(MASK("plain-speech.json"));
+const SPEECH_DECODED_STDERR = MASK("plain-speech.stderr.txt");
+const filterAlone = (args: readonly string[]): boolean => args.includes("--vad-spans-only");
 
 describe("music with no voice, with the voice filter (art-daddy/backlog#278)", () => {
   const engine =
     (speech: boolean) =>
     (_: number, args: string[]): Say =>
-      args.includes("--vad")
+      filterAlone(args)
         ? speech
-          ? { language: "en", text: "", json: SPEECH_HEARD, stderr: SPEECH_HEARD_STDERR }
-          : { language: "", text: "", json: MUSIC_HEARD, stderr: MUSIC_HEARD_STDERR }
+          ? { language: "", text: "", json: SPEECH_SPANS, stderr: SPEECH_SPANS_STDERR }
+          : { language: "", text: "", json: MUSIC_SPANS, stderr: MUSIC_SPANS_STDERR }
         : speech
-          ? { language: "en", text: "hello", stderr: heard("en", 0.996725, 0, 64.6) }
+          ? { language: "en", text: "", json: SPEECH_DECODED, stderr: SPEECH_DECODED_STDERR }
           : { language: "si", text: GIBBERISH, stderr: MUSIC };
 
   it("costs one launch, remembers no language, and is kept as no speech", async () => {
@@ -473,7 +476,7 @@ describe("music with no voice, with the voice filter (art-daddy/backlog#278)", (
     expect(r.launches).toHaveLength(1);
   });
 
-  it("on a PC whose language is English: one greedy launch for the music, English still its language, the next speech greedy", async () => {
+  it("on a PC whose language is English: the music is never decoded, English stays its language, the next speech is decoded greedy", async () => {
     __setExportFlag("speech_voice_filter" as never, true);
     rememberSpeechLanguage("en");
     let speech = false;
@@ -482,8 +485,10 @@ describe("music with no voice, with the voice filter (art-daddy/backlog#278)", (
     expect(lastSpeechLanguage()).toBe("en");
     speech = true;
     const next = await runWhisper(r.ctx, freshSrc());
-    expect(r.launches.map(beamOf)).toEqual([GREEDY_BEAM, GREEDY_BEAM]);
-    expect(words(next).join(" ")).toContain("vegetables");
+    // The filter heard each file once; the only decode is the speech's, at greedy.
+    expect(r.launches.map(filterAlone)).toEqual([true, true, false]);
+    expect(r.launches.filter((a) => !filterAlone(a)).map(beamOf)).toEqual([GREEDY_BEAM]);
+    expect(words(next).join(" ")).toContain("vegetable");
     expect(next.language).toBe("en");
     expect(lastSpeechLanguage()).toBe("en");
   });

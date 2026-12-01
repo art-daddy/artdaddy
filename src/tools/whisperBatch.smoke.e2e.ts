@@ -99,11 +99,13 @@ describe("the shipped engine over several clips", () => {
       const outcomes = await ensureTranscripts(ctx, files, "small", "en");
       expect(outcomes.map((o) => (o.ok ? "ok" : String(o.error)))).toEqual(files.map(() => "ok"));
 
-      // ONE process, with every clip in it
-      expect(launches).toHaveLength(1);
-      expect(flagValues(launches[0], "-f")).toHaveLength(CLIPS.length);
-      expect(new Set(flagValues(launches[0], "-of")).size).toBe(CLIPS.length);
-      expect(launches[0], "the voice filter is on").toContain("--vad");
+      // ONE decoding process, with every clip in it, after the filter heard them all in one launch of its own (masking)
+      expect(launches.map((a) => a.includes("--vad-spans-only"))).toEqual([true, false]);
+      for (const a of launches) {
+        expect(flagValues(a, "-f")).toHaveLength(CLIPS.length);
+        expect(new Set(flagValues(a, "-of")).size).toBe(CLIPS.length);
+      }
+      expect(launches[1], "the decode carries none of the filter").not.toContain("--vad");
 
       // each clip says its own sentence and nobody else's
       for (const [i, c] of CLIPS.entries()) {

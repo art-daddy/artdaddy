@@ -2065,8 +2065,8 @@ class VoiceFilterRefused extends TranscriptionFailure {
   }
 }
 
-/** This session met an engine without our patch: no launch carries the filter any more. An update brings a new engine
- *  and a new session. */
+/** This session met an engine that cannot run the voice filter (one without our patch, or whose filter's own launch
+ *  failed): no launch carries the filter any more. An update brings a new engine and a new session. */
 let engineUnpatched = false;
 
 /** Where the installer's copy of the voice filter's model is, once this session has looked: its path when it is the
@@ -2079,14 +2079,18 @@ const reportedVoiceFilter = new Set<string>();
 
 /** Tell the app's error reports, once a session for each kind, why a launch goes without the voice filter. Only the kind
  *  leaves the machine: never a path. */
-function reportVoiceFilter(kind: "model_missing" | "model_wrong" | "engine_unpatched"): void {
+function reportVoiceFilter(
+  kind: "model_missing" | "model_wrong" | "engine_unpatched" | "filter_failed",
+): void {
   if (reportedVoiceFilter.has(kind)) return;
   reportedVoiceFilter.add(kind);
   const why = {
     model_missing: "its model file is not in the app, so transcription runs without it",
     model_wrong: "its model file is not the pinned one, so transcription runs without it",
     engine_unpatched:
-      "the speech engine wrote no record of it (an engine without the patch), so the run was refused and transcription runs without it",
+      "the speech engine wrote no record of it (an engine without the patch), so transcription runs without it",
+    filter_failed:
+      "the speech engine's launch that runs it alone failed, so transcription runs without it",
   }[kind];
   reportAppError(`speech_voice_filter_${kind}: ${why}`);
 }
@@ -2411,14 +2415,20 @@ async function engineFor(
   /** Masking (speechVoiceFilter.ts, `spansFirst`): the filter alone, in a launch of its own over the run's files, before
    *  the decode. A file it heard no voice in gets its no-speech output at once and leaves the decode; when no file had
    *  voice nothing is decoded, and that launch is the run (`done`). An engine that wrote no record of any file is one
-   *  without our patch: the run is decoded as before the filter, the session's launches go without it, and that is
-   *  reported once. Null when the filter does not run first. */
+   *  without our patch (it reads the filter's flag as an unknown argument, prints its usage and exits 0), and a launch of
+   *  the filter that failed is one whose filter cannot run: either way the run is decoded as before the filter, the
+   *  session's launches go without it, and that is reported once. Null when the filter does not run first. */
   const filterFirst = async (): Promise<{ done: EngineRun | null } | null> => {
     if (!spansFirst()) return null;
     const model = await voiceFilterModelNow(ctx);
     if (!model) return null;
     const run = await launch(true, false, model);
-    if (stopped.by || ctx.signal?.aborted || run.code !== 0) return { done: run };
+    if (stopped.by || ctx.signal?.aborted || engineCouldNotStart(run)) return { done: run };
+    if (run.code !== 0) {
+      engineUnpatched = true;
+      reportVoiceFilter("filter_failed");
+      return null;
+    }
     const items = meta.kind === "transcripts" ? meta.items : [meta];
     const heard: Array<{ speech: unknown; record: SpeechRecord } | null> = [];
     for (const m of items) heard.push(await filterOutput(ctx.store, m));

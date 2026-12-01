@@ -1423,8 +1423,8 @@ describe("how the app uses what the filter heard (the mode)", () => {
     )
     .map((spans) => ({ found: spans.length > 0, spans: normalizeSpans(spans) }));
 
-  it("is cutting the audio, in this build", () => {
-    expect(VOICE_FILTER_MODE).toBe("cut");
+  it("is masking, in this build (the scrum master's decision of 2 Dec 2026): the cutter is reached by no switch", () => {
+    expect(VOICE_FILTER_MODE).toBe("mask");
   });
 
   it("keeps every word when cutting, and none of a file with no voice in either mode", () => {

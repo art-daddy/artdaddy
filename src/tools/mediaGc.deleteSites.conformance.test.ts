@@ -62,7 +62,10 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
   "src/tools/inspect.ts": { calls: 2, why: "its own frame output, failed or already in place" },
   "src/tools/mediaFrames.ts": { calls: 4, why: "its own temporary frames" },
   "src/tools/storyboard.ts": { calls: 1, why: "an overview sheet's own work folder" },
-  "src/tools/transcribe.ts": { calls: 8, why: "transcription's own outputs, markers and scratch" },
+  "src/tools/transcribe.ts": {
+    calls: 9,
+    why: "transcription's own outputs, markers and scratch (the voice filter's own output among them)",
+  },
   "src/timeline/exportQueue.ts": { calls: 4, why: "an export's own scratch and stage" },
   "src/timeline/exportStaging.ts": { calls: 1, why: "stages an earlier export session left" },
   "src/timeline/render.ts": { calls: 1, why: "a render's own scratch folder" },

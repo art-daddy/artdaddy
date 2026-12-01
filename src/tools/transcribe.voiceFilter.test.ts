@@ -18,8 +18,8 @@ vi.mock("../api/appEvents", async (orig) => ({
 }));
 vi.mock("@tauri-apps/api/path", () => ({ resolveResource: async (r: string) => `C:/app/${r}` }));
 // How the app uses what the filter heard is decided in speechVoiceFilter.ts alone (its mode): a test can switch it for the
-// whole path through the functions that carry it.
-const mode = vi.hoisted(() => ({ value: "cut" as "cut" | "mask" }));
+// whole path through the functions that carry it. Unset, each takes the module's own, the shipped mode.
+const mode = vi.hoisted(() => ({ value: undefined as "cut" | "mask" | undefined }));
 vi.mock("./speechVoiceFilter", async (orig) => {
   const real = await orig<typeof import("./speechVoiceFilter")>();
   return {
@@ -96,6 +96,12 @@ const SPOKEN = {
       ],
     },
   ],
+};
+
+/** The decode of the speech file's own audio, without the filter (masking): what the engine wrote before the filter. */
+const DECODED = {
+  result: { language: "en" },
+  transcription: SPOKEN.transcription.map((s) => ({ ...s, offsets: { from: 3020, to: 12900 } })),
 };
 
 /** What an engine without our patch writes for the same file with `--vad`: no record of the filter, and word times on the
@@ -264,12 +270,71 @@ beforeEach(() => {
   __resetExportFlags();
   reportAppError.mockClear();
   reportTranscription.mockClear();
-  mode.value = "cut";
+  mode.value = undefined;
 });
 afterEach(() => __resetExportFlags());
 
 describe("the launch point: every launch carries the filter while it may run", () => {
-  it("gives a run alone, a window and a run over several files the filter, at the end of their arguments", async () => {
+  const spansOnly = (args: readonly string[]): boolean => args.includes("--vad-spans-only");
+  /** The filter-alone launch's own arguments for the installer's copy, as the launch point gives them. */
+  const SPANS_ARGS = ["--vad-spans-only", ...FILTER_ARGS];
+
+  it("masking: asks the filter alone first for a run alone, a window and a run over several files, and decodes without it", async () => {
+    const r = rig(patched(SPOKEN, DECODED));
+    await runWhisper(r.ctx, freshSrc());
+    await runWhisper(r.ctx, freshSrc(), "small", undefined, { start: 30, end: 90 });
+    await ensureTranscripts(r.ctx, [freshSrc(), freshSrc(), freshSrc()]);
+    expect(r.launches.map(spansOnly)).toEqual([true, false, true, false, true, false]);
+    for (const args of r.launches) {
+      if (spansOnly(args))
+        expect(args.slice(-SPANS_ARGS.length), args.join(" ")).toEqual(SPANS_ARGS);
+      else expect(filtered(args), args.join(" ")).toBe(false);
+      expect(args).not.toContain("-p");
+      expect(args).not.toContain("-dtw");
+    }
+    // The run over three files is one launch of the filter over the three and one decode of the three.
+    expect(r.launches.slice(4).map((a) => a.filter((x) => x === "-f").length)).toEqual([3, 3]);
+  });
+
+  it("masking: the processor's run after a crash of the graphics chip decodes again, without asking the filter again", async () => {
+    const r = rig((launch, args) =>
+      spansOnly(args)
+        ? { outputs: [{ speech: SPOKEN.speech }] }
+        : launch === 1
+          ? {
+              outputs: [null],
+              code: -1073740791,
+              stderr: "whisper_backend_init_gpu: using Vulkan0 backend",
+            }
+          : { outputs: [DECODED] },
+    );
+    const t = await runWhisper(r.ctx, freshSrc());
+    expect(r.launches.map(spansOnly)).toEqual([true, false, false]);
+    expect(r.launches[1]).not.toContain("-ng");
+    expect(r.launches[2]).toContain("-ng");
+    expect(t.voice?.found).toBe(true);
+    expect(words(t)).toEqual(["Welcome", "back", "to", "the", "show."]);
+  });
+
+  it("masking: decodes as before the filter when the filter's own launch fails, and the session goes without it, said once", async () => {
+    const r = rig((_, args) =>
+      spansOnly(args)
+        ? { outputs: [null], code: 3, stderr: "error: failed to load the VAD model" }
+        : { outputs: [plain("en", "hello")] },
+    );
+    const t = await runWhisper(r.ctx, freshSrc());
+    expect(r.launches.map(spansOnly)).toEqual([true, false]);
+    expect(words(t)).toEqual(["hello"]);
+    expect(t.voice).toBeUndefined();
+    await runWhisper(r.ctx, freshSrc());
+    expect(r.launches.map(spansOnly)).toEqual([true, false, false]);
+    expect(reportAppError.mock.calls.map((c) => String(c[0]))).toEqual([
+      expect.stringMatching(/^speech_voice_filter_filter_failed/),
+    ]);
+  });
+
+  it("cutting: gives a run alone, a window and a run over several files the filter, at the end of their arguments", async () => {
+    mode.value = "cut";
     const r = rig((_, args) => ({ outputs: args.filter((a) => a === "-of").map(() => SPOKEN) }));
     await runWhisper(r.ctx, freshSrc());
     await runWhisper(r.ctx, freshSrc(), "small", undefined, { start: 30, end: 90 });
@@ -285,7 +350,8 @@ describe("the launch point: every launch carries the filter while it may run", (
     expect(r.launches[2].filter((a) => a === "--vad")).toHaveLength(1);
   });
 
-  it("gives the processor's run after a crash of the graphics chip the filter too", async () => {
+  it("cutting: gives the processor's run after a crash of the graphics chip the filter too", async () => {
+    mode.value = "cut";
     const r = rig((launch) =>
       launch === 0
         ? {
@@ -386,7 +452,8 @@ describe("the commit point", () => {
     expect(reportTranscription).toHaveBeenCalledTimes(2);
   });
 
-  it("refuses the unpatched engine's files in a run over several, and runs each again alone without the filter", async () => {
+  it("cutting: refuses the unpatched engine's files in a run over several, and runs each again alone without the filter", async () => {
+    mode.value = "cut";
     const r = rig((_, args) => ({
       outputs: args
         .filter((a) => a === "-of")
@@ -398,7 +465,8 @@ describe("the commit point", () => {
     expect(r.launches.slice(1).every((a) => a.filter((x) => x === "-f").length === 1)).toBe(true);
   });
 
-  it("keeps one record per file in a run over several, a file with no voice in the middle included", async () => {
+  it("cutting: keeps one record per file in a run over several, a file with no voice in the middle included", async () => {
+    mode.value = "cut";
     const r = rig((_, args) => ({
       outputs: args.filter((a) => a === "-of").map((_o, i) => (i === 1 ? NO_VOICE : SPOKEN)),
       stderr: [stderrOf({ language: "en" }), stderrOf({}), stderrOf({ language: "en" })].join(
@@ -417,7 +485,8 @@ describe("the commit point", () => {
 });
 
 describe("reading what the patched engine wrote", () => {
-  it("gives the words the times the patch mapped, and each sentence the bounds of its own words, not the engine's", async () => {
+  it("cutting: gives the words the times the patch mapped, and each sentence the bounds of its own words, not the engine's", async () => {
+    mode.value = "cut";
     const r = rig(patched(SPOKEN));
     const t = await runWhisper(r.ctx, freshSrc());
     expect(words(t)).toEqual(["Welcome", "back", "to", "the", "show."]);
@@ -441,7 +510,7 @@ describe("reading what the patched engine wrote", () => {
   });
 
   it("moves a window's spans onto the file's clock with its words", async () => {
-    const r = rig(patched(SPOKEN));
+    const r = rig(patched(SPOKEN, DECODED));
     const src = freshSrc();
     const t = await runWhisper(r.ctx, src, "small", undefined, { start: 100, end: 160 });
     expect(t.words[0].start_seconds).toBeCloseTo(103.04, 9);
@@ -491,13 +560,15 @@ describe("the cache", () => {
 });
 
 describe("the pace counts the audio the engine decoded", () => {
-  it("measures a filtered run by the voice the filter kept, from the engine's own count", async () => {
+  it("cutting: measures a filtered run by the voice the filter kept, from the engine's own count", async () => {
+    mode.value = "cut";
     const r = rig(patched(SPOKEN, undefined, stderrOf({ language: "en", voiced: 320_000 })));
     await runWhisper(r.ctx, freshSrc());
     expect(readPace()).toEqual([[20, 12, "cpu"]]);
   });
 
-  it("falls back on the spans the filter reported when the engine's count is not in its output", async () => {
+  it("cutting: falls back on the spans the filter reported when the engine's count is not in its output", async () => {
+    mode.value = "cut";
     const r = rig(patched(SPOKEN, undefined, stderrOf({ language: "en" })));
     await runWhisper(r.ctx, freshSrc());
     const [sample] = readPace();
@@ -546,6 +617,7 @@ describe("the mode is decided in speechVoiceFilter.ts alone", () => {
   };
 
   it("cutting, keeps every word the engine wrote and counts the voice it decoded", async () => {
+    mode.value = "cut";
     const r = rig(patched(OVER_MUSIC, undefined, stderrOf({ language: "en", voiced: 320_000 })));
     const t = await runWhisper(r.ctx, freshSrc());
     expect(words(t)).toEqual(["Welcome", "back.", "la", "la"]);
@@ -597,9 +669,11 @@ describe("get_transcript: what the filter heard where each clip plays", () => {
       },
     ],
   });
-  /** The engine with our patch, hearing the speech or the music; without the filter, no word of the music. */
+  /** The engine with our patch, hearing the speech or the music; decoding without the filter, `decoded` for the speech
+   *  (masking decodes its own audio) and no word of the music. */
   const engineFor =
-    (heard: () => (args: readonly string[]) => string) => (_: number, args: string[]) => {
+    (heard: () => (args: readonly string[]) => string, decoded: unknown) =>
+    (_: number, args: string[]) => {
       const music = heard()(args).includes("music");
       return {
         outputs: [
@@ -609,13 +683,13 @@ describe("get_transcript: what the filter heard where each clip plays", () => {
               : SPOKEN
             : music
               ? { result: { language: "en" }, transcription: [] }
-              : plain("en", "hello"),
+              : decoded,
         ],
       };
     };
-  const timelineRig = () => {
+  const timelineRig = (decoded: unknown = DECODED) => {
     let heard: (args: readonly string[]) => string = () => "";
-    const r = rig(engineFor(() => heard));
+    const r = rig(engineFor(() => heard, decoded));
     heard = r.heardFile;
     r.texts.set(`${DIR}/internals/timeline.json`, TIMELINE);
     return r;
@@ -644,12 +718,14 @@ describe("get_transcript: what the filter heard where each clip plays", () => {
       },
       { clip_id: "c2", track_id: "a1", words: [], no_speech: [[900, 1500]], speech: "none" },
     ]);
-    expect(r.launches.every(filtered)).toBe(true);
+    // The music was heard by the filter alone and never decoded.
+    const decodes = r.launches.filter((a) => !a.includes("--vad-spans-only"));
+    expect(decodes.map((a) => r.heardFile(a))).toEqual(["/media/speech.mp4"]);
   });
 
   it("says nothing of voice for a transcript made without the filter, and leaves a clip with no words out, as before", async () => {
     __setExportFlag("speech_voice_filter", false);
-    const r = timelineRig();
+    const r = timelineRig(plain("en", "hello"));
     const reply = (await getTranscriptTool({}, r.ctx)) as Record<string, unknown>;
     expect(reply.clips).toEqual([{ clip_id: "c1", track_id: "a1", words: [[0, "hello", 0, 30]] }]);
     expect(r.launches.some(filtered)).toBe(false);
@@ -664,7 +740,10 @@ describe("get_transcript: what the filter heard where each clip plays", () => {
   });
 });
 
-describe("on the patched engine's own output (captured in the lab, __fixtures__/whisper/vad)", () => {
+describe("cutting, on the patched engine's own output (captured in the lab, __fixtures__/whisper/vad)", () => {
+  beforeEach(() => {
+    mode.value = "cut";
+  });
   const VAD = (name: string): string =>
     readFileSync(path.join(__dirname, "__fixtures__", "whisper", "vad", name), "utf8");
   const json = (name: string): unknown => JSON.parse(VAD(`${name}.json`));
@@ -734,11 +813,6 @@ describe("masking: the filter runs alone first, and only the files it heard voic
   /** The lab's capture of the filter alone and of today's decode (__fixtures__/whisper/vad/mask). */
   const MASK = (name: string): string =>
     readFileSync(path.join(__dirname, "__fixtures__", "whisper", "vad", "mask", name), "utf8");
-  /** The decode of the original audio over the speech file (no filter): what the engine wrote before the filter. */
-  const DECODED = {
-    result: { language: "en" },
-    transcription: SPOKEN.transcription.map((s) => ({ ...s, offsets: { from: 3020, to: 12900 } })),
-  };
 
   it("costs a file with no voice the filter's own launch and nothing else, kept as no speech", async () => {
     mode.value = "mask";

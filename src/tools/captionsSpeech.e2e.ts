@@ -344,10 +344,14 @@ describe.skipIf(!spoken)("captions say what was spoken, in order and on time", (
     expect(Array.isArray(clips[0].no_speech), "the transcript carries what the filter heard").toBe(
       true,
     );
-    // A launch made here (none when an earlier describe kept the file's words) carried the filter, once: an engine
-    // without our patch would have its filtered run refused and run again without it.
-    expect(launches.length).toBeLessThanOrEqual(1);
-    for (const a of launches) expect(a).toContain("--vad");
+    // The launches made here (none when an earlier describe kept the file's words): the filter alone first, then the
+    // decode, which carries none of it (masking, speechVoiceFilter.ts). An engine without our patch writes no record of
+    // the filter, and the file is decoded as before it.
+    expect(launches.length).toBeLessThanOrEqual(2);
+    if (launches.length > 0) {
+      expect(launches[0]).toContain("--vad-spans-only");
+      for (const a of launches.slice(1)) expect(a).not.toContain("--vad");
+    }
   });
 
   it("the captions read the words said, closely enough that a viewer reads the script", () => {
@@ -375,10 +379,10 @@ describe.skipIf(!spoken)("captions say what was spoken, in order and on time", (
   // a pause has its words spread over that pause by the engine's word times (its segment runs on into
   // the quiet), so the captions run late, up to 1.7 s by the end of the sentence. The captions hub's
   // known issues "word ends can hide a pause" (IDEA-SPEECH-SILENCE-001) and the first-word alignment,
-  // built but off. Measured again 1 Dec 2026 with the voice filter (art-daddy/backlog#318): every word is on screen while
-  // it is said, within that half second: the engine decodes the voice without the pause, and each sentence ends with
-  // its last word.
-  it(`each word is said while its caption is on screen, give or take ${ON_TIME_S} s`, () => {
+  // built but off. Measured again 1 Dec 2026 with the voice filter (art-daddy/backlog#318): cutting (the engine decoding the
+  // voice without the pauses) put every word on screen within the half second; masking, which ships (2 Dec), decodes the
+  // audio as before the filter, and the pauses are back (up to 1.7 s late, as before the filter).
+  it.fails(`each word is said while its caption is on screen, give or take ${ON_TIME_S} s`, () => {
     expect(offBy(ON_TIME_S), "words said while their caption was not on screen").toEqual([]);
   });
 });

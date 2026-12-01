@@ -27,18 +27,21 @@ import type { Clip } from "../timeline/model";
 export type Span = readonly [start: number, end: number];
 
 /** How the app uses what the filter heard. The one place the choice lives; nothing outside this module assumes either.
- *  - "cut", whisper.cpp's own `--vad`: the engine decodes only the voice the filter kept, packed together, and our patch
- *    maps each word's time back onto the file's clock. A file with no voice is not decoded.
- *  - "mask", a candidate the lab is scoring (1 Dec 2026): the engine decodes the file's own audio, as before the filter
- *    (from where its voice starts when that is late, so a long intro does not decide its language: `decodeFrom`);
- *    the filter only skips the decode of a file with no voice, the sentences written outside the voice it heard are
- *    dropped and the words of the others are kept within it. It runs the filter alone first ({@link SPANS_ONLY_FLAG},
- *    which only the patched engine has: vad-engine's build of 1 Dec 2026, not yet published), so switching to it is
- *    this constant.
+ *  - "mask", the shipped mode (the scrum master's decision of 2 Dec 2026, on vad-lab's and vad-gate's evidence): the
+ *    engine decodes the file's own audio, as before the filter (from where its voice starts when that is late, so a long
+ *    intro does not decide its language: `decodeFrom`); the filter only skips the decode of a file with no voice, the
+ *    sentences written outside the voice it heard are dropped and the words of the others are kept within it. It runs
+ *    the filter alone first ({@link SPANS_ONLY_FLAG}, which only the patched engine has). On vad-lab's stress files it
+ *    keeps 0.995 of today's words, and 0.984 to 1.000 on every speech clip; vad-gate finds today's transcripts on the
+ *    whole FLEURS gate.
+ *  - "cut", whisper.cpp's own `--vad` (the design of 1 Dec 2026): the engine decodes only the voice the filter kept,
+ *    packed together, and our patch maps each word's time back onto the file's clock. It kept 0.789 of the words on the
+ *    stress files (quiet speech, a moved 30 s seam, packed speakers) and failed the gate on vi and zh at every setting
+ *    tried, so it stays only as code behind this constant: no remote switch reaches it.
  *  What both share is decided the same way for both: the record of the filter in the engine's JSON, a file with no voice
  *  kept as no speech with no language, the no-speech stretches, the cache key and the remote switch. */
 export type VoiceFilterMode = "cut" | "mask";
-export const VOICE_FILTER_MODE: VoiceFilterMode = "cut";
+export const VOICE_FILTER_MODE: VoiceFilterMode = "mask";
 
 /** The model file the filter runs: Silero v6.2.0 converted for whisper.cpp (ggml-org/whisper-vad on Hugging Face, MIT).
  *  Bundled in the installer, never downloaded; a copy whose size or SHA-256 differs is never used. Plain literals on
