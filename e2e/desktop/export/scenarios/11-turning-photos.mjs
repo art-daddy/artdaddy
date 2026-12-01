@@ -273,22 +273,10 @@ async function lastEncoder(d) {
     const last = all[all.length - 1]; return last ? String(last.encoder ?? 'unknown') : 'none'; } catch (e) { return 'unreadable: ' + e; } })()`);
 }
 
-/** Export the open project to `file` from the Export dialog, timing what a person waits for and watching ffmpeg. Graphics
- *  chip is set to Off under Advanced settings first: both reels then run on the processor (the PCs the bug stopped had no
- *  working chip), and the first export of a fresh app, which runs on the processor while the chip is still untested, cannot
- *  be weighed against a later one on the chip (the first run of this scenario did exactly that: 1.55 GB on x264 against
- *  0.67 GB on the chip). */
+/** Export the open project to `file` from the Export dialog, timing what a person waits for and watching ffmpeg. */
 async function timedExport(t, label, file) {
   t.note(`PC before the ${label} export: ${await t.machine()}`);
   await openExportDialog(t.d);
-  const off = '[aria-label="export video"] input[name="chip-pref"][value="off"]';
-  const shown = `(() => { const e = document.querySelector('${off}'); return !!e && e.getBoundingClientRect().width > 0; })()`;
-  if (!(await t.d.eval(shown))) await pressInDialog(t.d, "Advanced settings");
-  const row = await t.d.waitFor(shown, 15_000).catch(() => false);
-  if (row) {
-    await t.d.click(off);
-    await t.d.waitFor(`document.querySelector('${off}')?.checked === true`, 5000);
-  } else t.note(`${label}: no Graphics chip row in the dialog; the export runs on what the app picks`);
   const watch = ffmpegWatch(t.pid);
   const { savedAt } = await startExport(t.d, t.pid, file);
   const said = [];
@@ -598,6 +586,11 @@ export const scenarios = [
         t.notRun(`the PC never got quiet enough to time an export (${quiet.said})`);
         return;
       }
+      // Setup: the Graphics chip switch (Advanced settings) at Off, as this PC remembers it (chipPref.ts), so both reels run on
+      // the processor, as on the PCs the bug stopped (none had a working chip). Left at Auto, the first export of a fresh app
+      // runs on the processor while the chip is untested and a later one on the chip: the first run of this scenario weighed
+      // 1.55 GB on x264 against 0.67 GB on the chip, a comparison of encoders.
+      await t.d.eval(`localStorage.setItem('artdaddy.chipPref.v1', 'off')`);
       const turnedFile = path.join(out, "turning photos.mp4");
       const a = await phase(t, "turned: export", async () => {
         const r = await timedExport(t, "turned", turnedFile);
