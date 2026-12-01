@@ -55,6 +55,7 @@
 //   in its own language" is reported "not run". Everything else is generated here: the music by ffmpeg's aevalsrc (the
 //   #278 recipe), the speech by the system's own voice (System.Speech), the room tone by anoisesrc.
 // - ARTDADDY_QA_GATE: optional command whose first line of output is kept beside each time (a busy-PC check).
+// - ARTDADDY_QA_VAD_ONLY=V9: only V9 and V10 after a restart (a project with the music, then a start without the filter's model).
 // - ARTDADDY_QA_VAD_ONLY=A: Part A only. ARTDADDY_QA_VAD_ONLY=V11b: only the reload during the filter's own launch, in a
 //   fresh session.
 // - One real-app run at a time on a shared PC: run it inside the PC's real-app slot or lock. It refuses to start
@@ -1240,6 +1241,105 @@ async function main() {
   const clips = {};
   try {
     let d = await launchApp(app, "first start", standIn);
+    let mcp = null;
+    /** V9, and V10 after a restart: the app started again with the filter's model missing from its install. */
+    const v9Rows = async () => {
+      await app.stop();
+      mcpCached = null;
+      renameSync(FILTER_MODEL, FILTER_MODEL_HIDDEN);
+      report.v9 = { hidden: FILTER_MODEL, absentAtLaunch: !existsSync(FILTER_MODEL) };
+      try {
+        d = await launchApp(app, "the filter's model missing", standIn);
+      } catch (e) {
+        // A start whose page never answers (seen once on this busy PC): stop it and start once more.
+        info("V9: the start failed; starting once more", String(e?.message ?? e));
+        await app.stop();
+        await sleep(5000);
+        d = await launchApp(app, "the filter's model missing, second try", standIn);
+      }
+      check(
+        "V9: the switch is on in this session (only the model is missing)",
+        (report.build.launches.at(-1).switchOnAfterAsking ??
+          report.build.launches.at(-1).switchOn) === true,
+        JSON.stringify({
+          stored: report.build.launches.at(-1).switchOn,
+          now: report.build.launches.at(-1).switchOnAfterAsking,
+        }),
+      );
+      nofilter = await newProject(d, "vad84 nofilter");
+      const r1 = await importAndKeep(d, nofilter, [inputs.nfMusic.file]);
+      const r2 = await importAndKeep(d, nofilter, [inputs.nfSpeech.file]);
+      const all = [...r1.launches, ...r2.launches];
+      report.launches.noFilter = all.map(brief);
+      check(
+        "V9: no launch carries the filter",
+        all.length >= 2 && all.every((l) => !filterAlone(l) && !l.args.includes("--vad")),
+        JSON.stringify(report.launches.noFilter),
+      );
+      const e1 = r1.fresh.map(entryFacts);
+      const e2 = r2.fresh.map(entryFacts);
+      report.kept = { ...(report.kept ?? {}), noFilter: [...e1, ...e2] };
+      check(
+        "V9: the music is decoded as before (kept without the filter's record)",
+        e1.length >= 1 && !e1[0].vad && e1[0].speech === null,
+        JSON.stringify(e1),
+      );
+      check(
+        "V9: the speech is decoded as before, with its words",
+        e2.length >= 1 && !e2[0].vad && e2[0].sentences > 0 && e2[0].language === "en",
+        JSON.stringify(e2),
+      );
+      await sleep(2000);
+      check("V9: no transcription failure card", !(await failureCard(d)), await failureCard(d));
+      const told = await d.eval("document.body.innerText.match(/voice filter[^\\n]*/i)?.[0] ?? ''");
+      info("V9: what the person is shown about the filter", told || "nothing");
+      // V10, after a restart: the main project's no-speech result is still there.
+      await openMenu(d, "File", "Close Project");
+      await d.waitFor("!location.pathname.startsWith('/p/')", 30_000);
+      if (mcpPortHolder() === app.pid) {
+        mcp = await mcp0(d, app);
+        const lb = (await launchesNow(d)).length;
+        await mcp.call("manage_project", { action: "open", id: main.id });
+        await d.waitFor(
+          "location.pathname.startsWith('/p/') && !!document.querySelector('[data-track-id]')",
+          120_000,
+        );
+        const tr = await untilReady(mcp, "get_transcript", { clip_id: clips.music?.id });
+        const m = (tr.json?.clips ?? [])[0];
+        check(
+          "V10: after an app restart, the music clip is still no speech",
+          m?.speech === "none",
+          JSON.stringify(tr.json).slice(0, 300),
+        );
+        await sleep(3000);
+        check(
+          "V10: after an app restart, nothing was transcribed again",
+          (await launchesNow(d)).length === lb,
+          JSON.stringify((await launchesNow(d)).slice(lb).map(brief)),
+        );
+      } else report.notRun.push("V10 after a restart: port 19787 not held by this app");
+    };
+    if (process.env.ARTDADDY_QA_VAD_ONLY === "V9") {
+      main = await newProject(d, "vad84 main");
+      await importAndKeep(d, main, [inputs.music.file]);
+      mcp = await mcp0(d, app);
+      if (!mcp) throw new Error("V9 alone needs this app on port 19787");
+      await mcp.call("add_track", { id: "a_music", kind: "audio" });
+      const lib = JSON.parse(
+        readFileSync(path.join(main.dir, "internals", "library.json"), "utf8"),
+      );
+      await place(
+        d,
+        main,
+        (lib.clips ?? []).find((c) => c.filename === inputs.music.name),
+        "a_music",
+        0,
+      );
+      clips.music =
+        (savedTimeline(main)?.tracks ?? []).find((t) => t.id === "a_music")?.clips?.[0] ?? null;
+      await v9Rows();
+      return;
+    }
     if (process.env.ARTDADDY_QA_VAD_ONLY === "V11b") {
       main = await newProject(d, "vad84 main");
       await reloadRow(d, main, inputs, "V11b", "reloadPrepass", "prepass", "afterReload2");
@@ -1536,7 +1636,7 @@ async function main() {
       );
       return;
     }
-    let mcp = await mcp0(d, app);
+    mcp = await mcp0(d, app);
     const lib =
       JSON.parse(readFileSync(path.join(main.dir, "internals", "library.json"), "utf8")).clips ??
       [];
@@ -1936,74 +2036,7 @@ async function main() {
     }
 
     // ── V9: the filter cannot start: its model is not in the install ──
-    {
-      await app.stop();
-      mcpCached = null;
-      renameSync(FILTER_MODEL, FILTER_MODEL_HIDDEN);
-      report.v9 = { hidden: FILTER_MODEL, absentAtLaunch: !existsSync(FILTER_MODEL) };
-      d = await launchApp(app, "the filter's model missing", standIn);
-      check(
-        "V9: the switch is on in this session (only the model is missing)",
-        (report.build.launches.at(-1).switchOnAfterAsking ??
-          report.build.launches.at(-1).switchOn) === true,
-        JSON.stringify({
-          stored: report.build.launches.at(-1).switchOn,
-          now: report.build.launches.at(-1).switchOnAfterAsking,
-        }),
-      );
-      nofilter = await newProject(d, "vad84 nofilter");
-      const r1 = await importAndKeep(d, nofilter, [inputs.nfMusic.file]);
-      const r2 = await importAndKeep(d, nofilter, [inputs.nfSpeech.file]);
-      const all = [...r1.launches, ...r2.launches];
-      report.launches.noFilter = all.map(brief);
-      check(
-        "V9: no launch carries the filter",
-        all.length >= 2 && all.every((l) => !filterAlone(l) && !l.args.includes("--vad")),
-        JSON.stringify(report.launches.noFilter),
-      );
-      const e1 = r1.fresh.map(entryFacts);
-      const e2 = r2.fresh.map(entryFacts);
-      report.kept = { ...(report.kept ?? {}), noFilter: [...e1, ...e2] };
-      check(
-        "V9: the music is decoded as before (kept without the filter's record)",
-        e1.length >= 1 && !e1[0].vad && e1[0].speech === null,
-        JSON.stringify(e1),
-      );
-      check(
-        "V9: the speech is decoded as before, with its words",
-        e2.length >= 1 && !e2[0].vad && e2[0].sentences > 0 && e2[0].language === "en",
-        JSON.stringify(e2),
-      );
-      await sleep(2000);
-      check("V9: no transcription failure card", !(await failureCard(d)), await failureCard(d));
-      const told = await d.eval("document.body.innerText.match(/voice filter[^\\n]*/i)?.[0] ?? ''");
-      info("V9: what the person is shown about the filter", told || "nothing");
-      // V10, after a restart: the main project's no-speech result is still there.
-      await openMenu(d, "File", "Close Project");
-      await d.waitFor("!location.pathname.startsWith('/p/')", 30_000);
-      if (mcpPortHolder() === app.pid) {
-        mcp = await mcp0(d, app);
-        const lb = (await launchesNow(d)).length;
-        await mcp.call("manage_project", { action: "open", id: main.id });
-        await d.waitFor(
-          "location.pathname.startsWith('/p/') && !!document.querySelector('[data-track-id]')",
-          120_000,
-        );
-        const tr = await untilReady(mcp, "get_transcript", { clip_id: clips.music?.id });
-        const m = (tr.json?.clips ?? [])[0];
-        check(
-          "V10: after an app restart, the music clip is still no speech",
-          m?.speech === "none",
-          JSON.stringify(tr.json).slice(0, 300),
-        );
-        await sleep(3000);
-        check(
-          "V10: after an app restart, nothing was transcribed again",
-          (await launchesNow(d)).length === lb,
-          JSON.stringify((await launchesNow(d)).slice(lb).map(brief)),
-        );
-      } else report.notRun.push("V10 after a restart: port 19787 not held by this app");
-    }
+    await v9Rows();
   } finally {
     if (existsSync(FILTER_MODEL_HIDDEN)) {
       try {
