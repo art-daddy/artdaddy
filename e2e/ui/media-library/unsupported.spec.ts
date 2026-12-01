@@ -303,6 +303,28 @@ test.describe("a file of a type ArtDaddy does not take", () => {
     expect(await projectFiles(qa, id)).toEqual(before);
   });
 
+  test("a camera's raw file chosen with the start screen's Add footage is refused in the same words once the project opens", async ({
+    qa,
+  }) => {
+    await openProject(qa, PROJECT);
+    const [raw] = await onDisk(qa, { "C001_C003.r3d": "notes.pdf" });
+    await fileMenu(qa, /^Close Project$/);
+    await qa.page.waitForURL((u) => !u.pathname.startsWith("/p/"), { timeout: 20_000 });
+    await qa.page.locator("#picker-prompt").fill("sweep cut my red footage");
+    qa.shell.pickFiles([raw]);
+    await qa.page.getByRole("button", { name: "Add footage…" }).click();
+    // The start screen keeps the chosen file until the project exists: no project store to import into yet.
+    await expect(
+      qa.page.getByRole("list", { name: "Footage" }).getByText("C001_C003.r3d"),
+    ).toBeVisible();
+    // Whether the first message goes out without the footage is not this test's question: answer it if it does.
+    qa.server.script(plainText("I'll wait for footage I can use."));
+    await qa.page.getByRole("button", { name: "Start", exact: true }).click();
+    await qa.page.waitForURL(/\/p\//, { timeout: 30_000 });
+    expect(await told(qa.page, 20_000)).toBe(R3D);
+    expect(await savedRows(qa, qa.projectId())).toEqual([]);
+  });
+
   test("six known types in one drop, one written in capitals: the message stays short and still says what to do", async ({
     qa,
   }) => {
