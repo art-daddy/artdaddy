@@ -31,6 +31,19 @@ export function verifyWhisperUnicodeProof(exe, library, proofFile) {
     throw new Error("whisper Unicode-path proof does not match the staged native artifact");
 }
 
+/** The voice-filter proof a Windows engine build carries (scripts/whisperVadProof.mjs, run by whisper-windows.yml on
+ *  that very build): every check passed, on these exact bytes. A build without it predates the voice-filter patch, and
+ *  the app would keep no word it transcribes with the filter on. */
+export function verifyWhisperVadProof(exe, library, proofFile) {
+  const proof = JSON.parse(readFileSync(proofFile, "utf8"));
+  const hash = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
+  const checks = ["speechAfterSilence", "musicHasNoSpeech", "unfilteredUnchanged", "controlShowsTheBug", "filterTime", "spansOnly"];
+  if (proof.version !== 1 || proof.ok !== true ||
+      !checks.every((name) => Array.isArray(proof.checks?.[name]) && proof.checks[name].length === 0) ||
+      proof.executableSha256 !== hash(exe) || proof.librarySha256 !== hash(library))
+    throw new Error("whisper voice-filter proof does not match the staged native artifact");
+}
+
 export function patchWhisperModelPaths(sourceDir) {
   const source = join(resolve(sourceDir), "src", "whisper.cpp");
   const text = readFileSync(source, "utf8");

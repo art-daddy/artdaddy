@@ -37,7 +37,7 @@ import {
   voiceFilterUrl,
   ytDlpPin,
 } from "./sidecarStaging.mjs";
-import { checkWhisper, verifyWhisperUnicodeProof } from "./smoke-whisper.mjs";
+import { checkWhisper, verifyWhisperUnicodeProof, verifyWhisperVadProof } from "./smoke-whisper.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const binariesDir = join(here, "..", "src-tauri", "binaries");
@@ -197,7 +197,7 @@ async function fetchFfmpeg() {
 // accounts does not need a code change — getting it wrong is invisible at runtime, because the
 // download just fails and the app falls back to a slower CPU build.
 const WHISPER_VULKAN_REPO = process.env.ARTDADDY_WHISPER_VULKAN_REPO ?? "art-daddy/artdaddy";
-const WHISPER_VULKAN_TAG = "whisper-vulkan-v1.9.2-sdk1.4.357.0-b3";
+const WHISPER_VULKAN_TAG = "whisper-vulkan-v1.9.2-sdk1.4.357.0-b4";
 const WHISPER_VULKAN_ASSET = "whisper-vulkan-win-x64.zip";
 const WHISPER_UPSTREAM_TAG = "v1.9.2";
 
@@ -263,8 +263,14 @@ async function fetchWhisper() {
   const unicodeProof = findFile(out, (name) => name === "whisper-unicode-proof.json");
   if (!unicodeProof) throw new Error("whisper build has no native Unicode-path proof");
   verifyWhisperUnicodeProof(exe, join(dirname(exe), "whisper.dll"), unicodeProof);
+  // From -b4 on the zip also carries the voice-filter proof (art-daddy/backlog#318): a build without it predates the
+  // patch, and the app would keep no word it transcribes with the filter on.
+  const vadProof = findFile(out, (name) => name === "whisper-vad-proof.json");
+  if (!vadProof) throw new Error("whisper build has no voice-filter proof: it predates the voice-filter JSON patch");
+  verifyWhisperVadProof(exe, join(dirname(exe), "whisper.dll"), vadProof);
   stage("whisper-cli", exe);
   copyFileSync(unicodeProof, `${staged("whisper-cli")}.unicode.json`);
+  copyFileSync(vadProof, `${staged("whisper-cli")}.vad.json`);
   // The Windows whisper.cpp release is a DYNAMIC build: whisper-cli.exe cannot
   // load without its sibling runtime DLLs (ggml*.dll, whisper.dll, …). Ship them
   // as a bundled RESOURCE (resources/whisper/); the runner points whisper-cli's
@@ -440,6 +446,8 @@ async function main() {
         console.log(`  ${key} is staged but is not the pinned ${ytDlpPin(osName).version}; refetching`);
       } else if (key === "whisper-cli" && osName === "win" && !existsSync(`${staged("whisper-cli")}.unicode.json`)) {
         console.log("  whisper-cli lacks Unicode-path proof; refetching the corrected artifact");
+      } else if (key === "whisper-cli" && osName === "win" && !existsSync(`${staged("whisper-cli")}.vad.json`)) {
+        console.log("  whisper-cli lacks the voice-filter proof (a build before the patch); refetching the pinned build");
       } else {
         console.log(`  skip ${key} (already staged; --force to refetch)`);
         continue;
@@ -558,6 +566,7 @@ async function main() {
       // so a checkout that predates this would otherwise never gain the runtime it needs.
       stageVcRuntime();
       verifyWhisperUnicodeProof(staged("whisper-cli"), join(whisperResDir, "whisper.dll"), `${staged("whisper-cli")}.unicode.json`);
+      verifyWhisperVadProof(staged("whisper-cli"), join(whisperResDir, "whisper.dll"), `${staged("whisper-cli")}.vad.json`);
       const have = new Set(readdirSync(whisperResDir).map((n) => n.toLowerCase()));
       const missing = VC_RUNTIME_DLLS.filter((n) => !have.has(n));
       if (missing.length) {
