@@ -140,6 +140,10 @@ public class QaShellDrag {
     };
 
     form.Shown += delegate(object s, EventArgs e) {
+      // A helper started hidden (a parent's windowsHide) has its first show turned into a hide by Windows: show it
+      // again, on top, so the press lands on it.
+      ShowWindow(form.Handle, 5);
+      SetWindowPos(form.Handle, new IntPtr(-1), 4, 4, 200, 120, 0x0040);
       Thread clicker = new Thread(delegate() {
         Thread.Sleep(600);
         SetForegroundWindow(form.Handle);

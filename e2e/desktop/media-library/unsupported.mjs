@@ -294,7 +294,8 @@ function helper(args) {
     ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", DROP_HELPER, ...args],
     {
       encoding: "utf8",
-      windowsHide: true,
+      // Not hidden: Windows turns a hidden process's first window show into a hide, and the drag source is a window.
+      windowsHide: false,
       timeout: 60_000,
     },
   );
