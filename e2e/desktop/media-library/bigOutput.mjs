@@ -5,11 +5,15 @@
 // with run_ffmpeg into films of 180 MB and 1.5 GB, crops a picture into an 80 MB PNG, downloads a 90 MB video from a
 // file server on this PC (no internet: yt-dlp reads it over loopback) and imports a folder that holds a 90 MB video.
 // Each must come back as a media_ref with no path and no "refusing to read", be in the library once (its file's
-// sha256 is its id), show in the library panel, place with add_clips and play on the stage; a small join must be
-// filed as before. The ways out: ffmpeg failing midway, writing nothing, a cancel while ffmpeg runs, a cancel while
-// the finished output is being filed, the app killed during a join, and the project closed and opened again. Judged
-// on the saved project (internals/library.json, internals/timeline.json, the project folder on disk), the stage's
-// pixels and the replies, with the waits a person feels timed.
+// sha256 is its id; while it is filed the project holds it at most twice, the output and its copy for the library,
+// art-daddy/artdaddy#62's residual 3), show in the library panel, place with add_clips and play on the stage; a small
+// join must be filed as before. The ways out: ffmpeg failing midway, writing nothing, a cancel while ffmpeg runs, a
+// cancel or a File > Close Project while the finished output is being filed (nothing of it may be left), the catalog
+// held by another program while outputs are filed (each output is kept whole in its run folder and the agent is told
+// why: residual 2), the app killed during a join or while its output is copied (its run folder is left: residual 1),
+// and the project closed and opened again (no sweep removes a run folder; the text output still reads). Judged on the
+// saved project (internals/library.json, internals/timeline.json, the project folder on disk), the stage's pixels and
+// the replies, with the waits a person feels timed.
 //
 //   python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/media-library/bigOutput.mjs [filter] [--label L]
 //
@@ -35,6 +39,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statfsSync,
   statSync,
   writeFileSync,
   writeSync,
@@ -189,6 +194,12 @@ function makeFootage() {
     ...CBR,
     ...["-c:a", "aac", "-shortest", "-movflags", "+faststart", webFile],
   ]);
+  // The same take with a title of its own: other bytes, so its download is a film the library does not hold yet.
+  const webFile2 = path.join(web, "long-take-2.mp4");
+  ff([
+    ...["-i", webFile, "-map", "0", "-c", "copy", "-map_metadata", "-1"],
+    ...["-metadata", "title=second take", "-movflags", "+faststart", webFile2],
+  ]);
   // A recording cut off part way: its index is at the front (faststart), its picture stops at 40 % of the file.
   const full = path.join(footage, "full take.mp4");
   ff([
@@ -224,12 +235,12 @@ function makeFootage() {
   ]);
   rmSync(raw);
   const sizes = Object.fromEntries(
-    [...parts, longTake, short, webFile, cutOff, noise].map((f) => [
+    [...parts, longTake, short, webFile, webFile2, cutOff, noise].map((f) => [
       path.relative(footage, f),
       statSync(f).size,
     ]),
   );
-  return { parts, folder, longTake, short, webFile, cutOff, noise, web, sizes };
+  return { parts, folder, longTake, short, webFile, webFile2, cutOff, noise, web, sizes };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -618,22 +629,99 @@ function joinArgs(n, codec, after = "") {
 
 const RAW = ["-c:v", "rawvideo", "-pix_fmt", "uyvy422", "-c:a", "pcm_s16le"];
 
+/** The run folders (internals/cache/<tool>/run-…) the project holds now, by their path in the project. */
+const runFolderSet = (state) => new Set(runFolders(state.mainId).map((f) => f.rel));
+
+/** A run folder by its path and the names in it (not their sizes: an ffmpeg the app left running may still write). */
+const shapeOf = (f) => [f.rel, f.files.map((x) => x.name).sort()];
+
+/** Another program holds the project's catalog (internals/library.json) open for reading only, as a sync or virus
+ *  scanner can: the app still reads it, but can neither replace it nor write it, so the catalog's write fails
+ *  (Windows: os error 32). `release()` lets it go. Only this run's project's catalog, by its full path. */
+async function holdCatalog(state) {
+  const file = path.join(projectDir(state.mainId), "internals", "library.json");
+  if (!OURS.test(state.mainId) || !existsSync(file))
+    throw new Error("only this run's own catalog may be held");
+  const flag = path.join(runDir, `release-catalog-${Date.now()}.flag`);
+  const q = (s) => s.replaceAll("'", "''");
+  const script =
+    `$f = [System.IO.File]::Open('${q(file)}', 'Open', 'Read', 'Read'); [Console]::Out.WriteLine('held'); ` +
+    `while (-not (Test-Path -LiteralPath '${q(flag)}')) { Start-Sleep -Milliseconds 50 }; $f.Close()`;
+  const child = spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], {
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  let said = "";
+  child.stdout.on("data", (b) => (said += b));
+  child.stderr.on("data", (b) => (said += b));
+  await waitFor(() => /held/.test(said) || child.exitCode !== null, 20_000, 50);
+  if (!/held/.test(said)) {
+    child.kill();
+    throw new Error(`could not hold the catalog: ${brief(said, 200)}`);
+  }
+  return {
+    pid: child.pid,
+    async release() {
+      writeFileSync(flag, "");
+      for (let i = 0; i < 100 && child.exitCode === null; i += 1) await sleep(50);
+      if (child.exitCode === null) child.kill();
+      rmSync(flag, { force: true });
+    },
+  };
+}
+
+/** Wait until the app is done with a call's output: no run folder of the call is left (or what is left has stopped
+ *  changing) and the library has stopped changing, for 2 s in a row. */
+async function settled(state, foldersBefore, ms = 120_000) {
+  const dir = projectDir(state.mainId);
+  let last = "";
+  let still = 0;
+  const end = Date.now() + ms;
+  while (Date.now() < end && still < 8) {
+    const now = JSON.stringify([
+      runFolders(state.mainId).filter((f) => !foldersBefore.has(f.rel)),
+      filesUnder(path.join(dir, "library")).map((f) => `${f.rel}:${f.size}`),
+    ]);
+    still = now === last ? still + 1 : 0;
+    last = now;
+    await sleep(250);
+  }
+  return still >= 8;
+}
+
 /** Watch a run folder of `tool` for `name` while a call runs: the last time the output was written (ffmpeg's end),
- *  when the library's copy appeared, and the most bytes the run folder and the library held together. */
+ *  when the library's copy appeared, the most bytes the run folder and the library held together, and the least
+ *  free space the project's drive had (its free space when the watch began is `freeAtStart`). */
 function watchOutput(state, tool, name, libraryBefore) {
   const dir = projectDir(state.mainId);
   const libDir = path.join(dir, "library");
+  const free = () => {
+    const s = statfsSync(dir);
+    return Number(s.bavail) * Number(s.bsize);
+  };
   const w = {
     lastWrite: null,
     copyAt: null,
+    copyBytes: 0,
     peakBytes: 0,
     outputBytes: 0,
     seenFolder: null,
+    freeAtStart: free(),
+    freeMin: Infinity,
     stop: false,
   };
   (async () => {
     while (!w.stop) {
-      let total = 0;
+      // Bytes by file identity: a copy renamed into library/ between two listings is the same file, counted once.
+      const held = new Map();
+      const count = (full) => {
+        try {
+          const s = statSync(full, { bigint: true });
+          held.set(`${s.dev}:${s.ino}`, Number(s.size));
+        } catch {
+          /* gone while listed */
+        }
+      };
       for (const f of runFolders(state.mainId)) {
         if (!f.rel.startsWith(`internals/cache/${tool}/`)) continue;
         const out = f.files.find((x) => x.name === name);
@@ -646,19 +734,31 @@ function watchOutput(state, tool, name, libraryBefore) {
         } catch {
           /* gone */
         }
-        if (!w.copyAt && f.files.some((x) => x.name === `${name}.library`)) w.copyAt = Date.now();
-        total += f.files.reduce((n, x) => n + x.size, 0);
+        const copy = f.files.find((x) => x.name === `${name}.library`);
+        if (copy) {
+          w.copyAt ??= Date.now();
+          w.copyBytes = copy.size;
+        }
+        for (const x of f.files) count(path.join(dir, f.rel, x.name));
       }
-      for (const f of filesUnder(libDir)) if (!libraryBefore.has(f.rel)) total += f.size;
+      for (const f of filesUnder(libDir))
+        if (!libraryBefore.has(f.rel)) count(path.join(libDir, f.rel));
+      const total = [...held.values()].reduce((n, b) => n + b, 0);
       w.peakBytes = Math.max(w.peakBytes, total);
+      try {
+        w.freeMin = Math.min(w.freeMin, free());
+      } catch {
+        /* the drive could not be asked this time */
+      }
       await sleep(25);
     }
   })();
   return w;
 }
 
-/** The common judgement of a media output a tool filed: reply, catalog row, the file, the disk, the panel. */
-async function judgeFiled(t, out, { name, ext, kind, minBytes, maxBytes, tool }) {
+/** The common judgement of a media output a tool filed: reply, catalog row, the file, the disk, the panel.
+ *  `foldersBefore` are the run folders the project held before the call (a text output's stays while it is open). */
+async function judgeFiled(t, out, { name, ext, kind, minBytes, maxBytes, tool, foldersBefore }) {
   const p = out.payload ?? {};
   const text = out.text ?? "";
   t.check(
@@ -698,12 +798,8 @@ async function judgeFiled(t, out, { name, ext, kind, minBytes, maxBytes, tool })
     same.length === 1,
     brief(same.map((f) => f.rel)),
   );
-  const left = runFolders(t.state.mainId).filter((f) =>
-    f.rel.startsWith(
-      `internals/cache/${tool === "run_ffmpeg" ? "ffmpeg" : tool === "crop_image" ? "crops" : "downloads"}/`,
-    ),
-  );
-  t.check(`${name}: the tool's own output folder is gone`, left.length === 0, brief(left));
+  const left = runFolders(t.state.mainId).filter((f) => !foldersBefore?.has(f.rel));
+  t.check(`${name}: the call's own output folder is gone`, left.length === 0, brief(left));
   const temps = filesUnder(dir).filter((f) => /\.library$/.test(f.rel));
   t.check(`${name}: no copy left half-way (.library)`, temps.length === 0, brief(temps));
   return { ref, file, size, row, mtimeMs: size > 0 ? statSync(file).mtimeMs : null };
@@ -718,6 +814,7 @@ const scenarios = [
         filesUnder(path.join(projectDir(t.state.mainId), "library")).map((f) => f.rel),
       );
       const w = watchOutput(t.state, "ffmpeg", "joined long.mp4", libBefore);
+      const foldersBefore = runFolderSet(t.state);
       const sent = Date.now();
       const out = await t.call("run_ffmpeg", {
         inputs: t.state.parts,
@@ -732,6 +829,7 @@ const scenarios = [
         kind: "video",
         minBytes: MIB64,
         tool: "run_ffmpeg",
+        foldersBefore,
       });
       t.check(
         "the reply says 18 s of 640x360 video with sound",
@@ -826,6 +924,7 @@ const scenarios = [
         filesUnder(path.join(projectDir(t.state.mainId), "library")).map((f) => f.rel),
       );
       const w = watchOutput(t.state, "ffmpeg", "joined short.mp4", libBefore);
+      const foldersBefore = runFolderSet(t.state);
       const out = await t.call("run_ffmpeg", {
         inputs: t.state.parts,
         output_name: "joined short.mp4",
@@ -839,6 +938,7 @@ const scenarios = [
         kind: "video",
         maxBytes: MIB64,
         tool: "run_ffmpeg",
+        foldersBefore,
       });
       const keys = Object.keys(out.payload ?? {})
         .sort()
@@ -862,6 +962,7 @@ const scenarios = [
     what: "the same join run again: one row and one file, the same media_ref",
     async run(t) {
       const before = rowsOf(t.state.mainId).length;
+      const foldersBefore = runFolderSet(t.state);
       const out = await t.call("run_ffmpeg", {
         inputs: t.state.parts,
         output_name: "joined long.mp4",
@@ -878,6 +979,7 @@ const scenarios = [
           kind: "video",
           minBytes: MIB64,
           tool: "run_ffmpeg",
+          foldersBefore,
         });
         return;
       }
@@ -900,7 +1002,7 @@ const scenarios = [
       );
       t.check(
         "no output folder left",
-        runFolders(t.state.mainId).filter((f) => f.rel.includes("/ffmpeg/")).length === 0,
+        runFolders(t.state.mainId).filter((f) => !foldersBefore.has(f.rel)).length === 0,
         brief(runFolders(t.state.mainId)),
       );
     },
@@ -913,6 +1015,7 @@ const scenarios = [
         filesUnder(path.join(projectDir(t.state.mainId), "library")).map((f) => f.rel),
       );
       const w = watchOutput(t.state, "ffmpeg", "joined raw.mov", libBefore);
+      const foldersBefore = runFolderSet(t.state);
       const sent = Date.now();
       const out = await t.call("run_ffmpeg", {
         inputs: t.state.parts,
@@ -927,6 +1030,7 @@ const scenarios = [
         kind: "video",
         minBytes: 1_000_000_000,
         tool: "run_ffmpeg",
+        foldersBefore,
       });
       const ended = w.lastWrite ?? filed.mtimeMs;
       if (ended) {
@@ -935,9 +1039,24 @@ const scenarios = [
           replied - ended,
         );
         t.note(
-          `ffmpeg ran ${((ended - sent) / 1000).toFixed(1)} s; its end to the reply ${((replied - ended) / 1000).toFixed(2)} s for ${mb(filed.size)}; the copy began ${w.copyAt ? `${((w.copyAt - ended) / 1000).toFixed(2)} s after ffmpeg's end` : "unseen"}; the run folder and the library held ${mb(w.peakBytes)} at most (${(w.peakBytes / Math.max(1, filed.size)).toFixed(2)}x the film)`,
+          `ffmpeg ran ${((ended - sent) / 1000).toFixed(1)} s; its end to the reply ${((replied - ended) / 1000).toFixed(2)} s for ${mb(filed.size)}; the copy for the library appeared ${w.copyAt ? `${((w.copyAt - ended) / 1000).toFixed(2)} s after ffmpeg's end` : "unseen"}; the run folder and the library held ${mb(w.peakBytes)} at most (${(w.peakBytes / Math.max(1, filed.size)).toFixed(2)}x the film); the drive's free space fell by ${mb(w.freeAtStart - w.freeMin)} at the least (${((w.freeAtStart - w.freeMin) / Math.max(1, filed.size)).toFixed(2)}x the film)`,
         );
       }
+      t.state.peak15 = {
+        film: filed.size,
+        peakBytes: w.peakBytes,
+        freeDrop: w.freeAtStart - w.freeMin,
+        ffmpegMs: ended ? ended - sent : null,
+        filingMs: ended ? replied - ended : null,
+      };
+      // Sampled every 25 ms while the call ran: ffmpeg's output in its run folder plus anything new in library/. The
+      // copy for the library is made beside the output, so twice the film is expected while it is filed (#62's named
+      // residual 3); more would be a third copy somewhere. Once filed, judgeFiled saw it on the disk once.
+      t.check(
+        "while it was filed, the project held the film at most twice (the output and its copy: residual 3)",
+        filed.size > 0 && w.peakBytes > 0 && w.peakBytes <= filed.size * 2.05,
+        `${mb(w.peakBytes)} at most for a ${mb(filed.size)} film (${(w.peakBytes / Math.max(1, filed.size)).toFixed(2)}x)`,
+      );
       t.state.raw = filed;
     },
   },
@@ -970,6 +1089,15 @@ const scenarios = [
       t.check(
         "no library row for text",
         !rowsOf(t.state.mainId).some((r) => /metadata\.txt/.test(String(r.filename))),
+      );
+      // Read again later in the session (reopen does, before it closes the project and after it opens it again).
+      t.state.textRef = p.output_ref;
+      t.state.textFolder = runFolders(t.state.mainId).find((f) =>
+        f.files.some((x) => x.name === "metadata.txt"),
+      )?.rel;
+      t.check(
+        "its run folder stays while the project is open: the output_ref reads it",
+        !!t.state.textFolder,
       );
     },
   },
@@ -1028,6 +1156,7 @@ const scenarios = [
       const imp = await t.call("import_media", { source: { path: t.state.footage.noise } });
       const src = imp.payload?.media_ref;
       if (!src) throw new Error(`the picture did not import: ${brief(imp.text, 300)}`);
+      const foldersBefore = runFolderSet(t.state);
       const out = await t.call("crop_image", {
         media_ref: src,
         bbox: { x: 40, y: 30, w: 6900, h: 3900 },
@@ -1038,6 +1167,7 @@ const scenarios = [
         kind: "image",
         minBytes: MIB64,
         tool: "crop_image",
+        foldersBefore,
       });
       t.check(
         "the crop is 6900x3900",
@@ -1091,6 +1221,7 @@ const scenarios = [
         filesUnder(path.join(projectDir(t.state.mainId), "library")).map((f) => f.rel),
       );
       const w = watchOutput(t.state, "downloads", "downloaded take.mp4", libBefore);
+      const foldersBefore = runFolderSet(t.state);
       await t.ensureOurs();
       const t0 = performance.now();
       const out = await rawCall(t.state, "qa-download", "download_video", {
@@ -1111,6 +1242,7 @@ const scenarios = [
         kind: "video",
         minBytes: MIB64,
         tool: "download_video",
+        foldersBefore,
       });
       const served = t.state.footage.webFile;
       t.check(
@@ -1128,6 +1260,136 @@ const scenarios = [
         "only this PC's file server was asked",
         t.state.files.seen.length > 0 && t.state.files.seen.every((l) => /127\.0\.0\.1$/.test(l)),
         brief(t.state.files.seen),
+      );
+    },
+  },
+  {
+    name: "catalog-fail",
+    what: "another program holds the catalog while a finished 180 MB join and a 90 MB download are filed: each is kept whole in its run folder, the agent is told why with no path; run again, each is filed",
+    async run(t) {
+      const dir = projectDir(t.state.mainId);
+      const rows = rowsOf(t.state.mainId).length;
+      const libBefore = new Set(filesUnder(path.join(dir, "library")).map((f) => f.rel));
+      const foldersBefore = runFolderSet(t.state);
+      const url = `${t.state.files.url}/long-take-2.mp4`;
+      if (!/^http:\/\/127\.0\.0\.1:\d+\//.test(url))
+        throw new Error("only a loopback download is allowed here");
+      // Bytes the library does not hold yet (the join's negative, another take), so filing must write the catalog. The
+      // footage is solid colours, so a flip would not do: it leaves the bytes as they were.
+      const join = {
+        inputs: t.state.parts,
+        output_name: "joined kept.mp4",
+        args: joinArgs(3, [...CBR, "-c:a", "aac"], "negate"),
+      };
+      const download = { url, output_name: "downloaded kept.mp4", with_audio: true };
+      await t.ensureOurs();
+      const hold = await holdCatalog(t.state);
+      t.note(
+        `the catalog is held open by another program (pid ${hold.pid}): it reads, it cannot be replaced`,
+      );
+      let joined;
+      let downloaded;
+      try {
+        joined = await t.call("run_ffmpeg", join);
+        await t.ensureOurs();
+        const t0 = performance.now();
+        downloaded = await rawCall(t.state, "qa-download-kept", "download_video", download);
+        t.result.calls.push({
+          tool: "download_video",
+          args: download,
+          reply: downloaded.payload ?? downloaded.text,
+          ms: Math.round(performance.now() - t0),
+        });
+        // What the person sees in the app while an outside agent's call fails (MCP lane: the agent is told).
+        await t.app.d.screenshot(path.join(runDir, "catalog-fail-app.png")).catch(() => {});
+      } finally {
+        await hold.release();
+      }
+      const kept = runFolders(t.state.mainId).filter((f) => !foldersBefore.has(f.rel));
+      const cases = [
+        ["the join", joined, "ffmpeg", "joined kept.mp4"],
+        ["the download", downloaded, "downloads", "downloaded kept.mp4"],
+      ];
+      for (const [what, out, tool, name] of cases) {
+        const text = String(out?.text ?? "");
+        t.note(`${what}: the agent was told: ${brief(text, 400)}`);
+        t.check(
+          `${what}: the reply is a failure with no media_ref`,
+          (out?.isError || out?.payload?.ok === false) && !out?.payload?.media_ref,
+          brief(text, 200),
+        );
+        t.check(
+          `${what}: it says the output was made, that filing it failed and why, and that it has no media_ref`,
+          text.includes(`'${name}' was made, but adding it to the library failed: `) &&
+            /It has no media_ref/.test(text),
+          brief(text, 300),
+        );
+        t.check(
+          `${what}: the reply names no path on this PC`,
+          !PATH_IN_TEXT.test(text),
+          pathHit(text),
+        );
+        const folder = kept.find(
+          (f) =>
+            f.rel.startsWith(`internals/cache/${tool}/`) && f.files.some((x) => x.name === name),
+        );
+        t.check(
+          `${what}: the output is kept in its run folder, alone (no copy beside it)`,
+          folder?.files.length === 1 && folder.files[0].size > MIB64,
+          brief(folder ?? kept),
+        );
+        t.state.keptFolders = [...(t.state.keptFolders ?? []), ...(folder ? [folder.rel] : [])];
+        if (tool === "downloads" && folder) {
+          const served = t.state.footage.webFile2;
+          t.check(
+            "the kept download is the served file, byte for byte",
+            (await sha256(path.join(dir, folder.rel, name))) === (await sha256(served)),
+          );
+        }
+      }
+      t.check("nothing else was left: those two run folders only", kept.length === 2, brief(kept));
+      t.check(
+        "no row was added, and the catalog is whole",
+        rowsOf(t.state.mainId).length === rows &&
+          !rowsOf(t.state.mainId).some((r) => /kept\.mp4$/.test(String(r.filename))),
+        `${rows} -> ${rowsOf(t.state.mainId).length}`,
+      );
+      const newLib = filesUnder(path.join(dir, "library")).filter((f) => !libBefore.has(f.rel));
+      t.check("nothing was added to library/", newLib.length === 0, brief(newLib));
+      const temps = filesUnder(path.join(dir, "internals")).filter((f) =>
+        /^library\.tmp-/.test(f.rel),
+      );
+      t.note(
+        `the catalog's temporary files left in internals/: ${temps.length ? brief(temps) : "none"}`,
+      );
+      t.state.catalogTemps = temps.map((f) => f.rel);
+
+      // Run again, as the agent was told: each is filed now. The join's bytes are the kept file's (its id is that
+      // file's sha256), so what was kept was the whole film.
+      const keptJoin = (t.state.keptFolders ?? []).find((rel) => rel.includes("/ffmpeg/"));
+      const keptHash = keptJoin ? await sha256(path.join(dir, keptJoin, "joined kept.mp4")) : "";
+      const again = await t.call("run_ffmpeg", join);
+      t.check(
+        "run again, the join is filed, and it is the very film that was kept",
+        /^media_[0-9a-f]{12}$/.test(String(again.payload?.media_ref)) &&
+          String(again.payload?.media_ref).slice(6) === keptHash.slice(0, 12),
+        `${brief(again.text, 160)}; kept ${keptHash.slice(0, 12)}`,
+      );
+      await t.ensureOurs();
+      const againDown = await rawCall(t.state, "qa-download-again", "download_video", download);
+      t.check(
+        "run again, the download is filed",
+        /^media_[0-9a-f]{12}$/.test(String(againDown.payload?.media_ref)),
+        brief(againDown.text, 160),
+      );
+      const nowKept = runFolders(t.state.mainId)
+        .filter((f) => !foldersBefore.has(f.rel))
+        .map((f) => f.rel)
+        .sort();
+      t.check(
+        "the kept run folders are still there, and the second runs left none (residual 2: nothing removes them)",
+        JSON.stringify(nowKept) === JSON.stringify([...kept.map((f) => f.rel)].sort()),
+        brief(nowKept),
       );
     },
   },
@@ -1259,40 +1521,31 @@ const scenarios = [
       const libBefore = new Set(
         filesUnder(path.join(projectDir(t.state.mainId), "library")).map((f) => f.rel),
       );
+      const foldersBefore = runFolderSet(t.state);
       const w = watchOutput(t.state, "ffmpeg", name, libBefore);
       await t.ensureOurs();
       const pending = rawCall(t.state, "qa-cancel-filing", "run_ffmpeg", {
         inputs: t.state.parts,
         output_name: name,
-        args: joinArgs(3, RAW, "scale=1600:900,hflip"),
+        // A film the library does not hold (solid colours: a flip would give joined raw.mov's bytes again).
+        args: joinArgs(3, RAW, "scale=1600:900,negate"),
       });
+      // ffmpeg has finished and the app is copying the 1.5 GB output for the library (the copy is growing beside it).
       const copying = await waitFor(() => w.copyAt, 120_000, 10);
       t.check("ffmpeg finished and the app began filing the output (its copy appeared)", !!copying);
       await cancelCall(t.state, "qa-cancel-filing");
+      const cancelledAt = Date.now();
+      const copiedThen = w.copyBytes;
       const out = await pending;
       t.check(
         "the cancelled call answers that it was cancelled",
         /cancelled/i.test(out.text),
         brief(out.text, 200),
       );
-      // Wait until the app has finished with it: its copy is gone (moved into the library, then given up, or dropped)
-      // and nothing in the run folders or the library has changed for 2 s.
-      let last = "";
-      let still = 0;
-      const dir = projectDir(t.state.mainId);
-      for (let i = 0; i < 480 && still < 8; i += 1) {
-        const copyLeft = filesUnder(dir).some((f) => /\.library$/.test(f.rel));
-        const now = JSON.stringify([
-          runFolders(t.state.mainId),
-          filesUnder(path.join(dir, "library")).length,
-        ]);
-        still = !copyLeft && now === last ? still + 1 : 0;
-        last = now;
-        await sleep(250);
-      }
+      const calm = await settled(t.state, foldersBefore);
       w.stop = true;
       t.note(
-        `the cancel reached the app ${((Date.now() - copying) / 1000).toFixed(1)} s ago; settled ${still >= 8 ? "yes" : "no (2 min)"}`,
+        `the cancel left ${copying ? `${((cancelledAt - copying) / 1000).toFixed(2)} s after the copy appeared (listed at ${mb(copiedThen)}: Windows sizes a copy in full as it begins)` : "with no copy seen"}; settled ${calm ? "yes" : "no (2 min)"}`,
       );
       const late = rowsOf(t.state.mainId).length > rows;
       if (late)
@@ -1304,18 +1557,104 @@ const scenarios = [
         (f) => !libBefore.has(f.rel),
       );
       t.check("no file was added to library/", newLib.length === 0, brief(newLib));
-      const left = runFolders(t.state.mainId).filter((r) =>
-        r.files.some((x) => x.name.startsWith(name)),
-      );
+      const left = runFolders(t.state.mainId).filter((r) => !foldersBefore.has(r.rel));
       t.state.cancelLeft = left;
+      t.check(
+        "nothing of the output is left in the project, before any close",
+        left.length === 0,
+        brief(left),
+      );
+    },
+  },
+  {
+    name: "close-filing",
+    what: "File > Close Project after ffmpeg finished, while a 1.5 GB output is being filed: no row, nothing left, and the project opens again",
+    async run(t) {
+      const name = "closed while filed.mov";
+      const d = t.app.d;
+      const rows = rowsOf(t.state.mainId).length;
+      const libBefore = new Set(
+        filesUnder(path.join(projectDir(t.state.mainId), "library")).map((f) => f.rel),
+      );
+      const foldersBefore = runFolderSet(t.state);
+      const w = watchOutput(t.state, "ffmpeg", name, libBefore);
+      await t.ensureOurs();
+      const pending = rawCall(t.state, "qa-close-filing", "run_ffmpeg", {
+        inputs: t.state.parts,
+        output_name: name,
+        args: joinArgs(3, RAW, "scale=1600:900,drawbox=x=0:y=0:w=200:h=200:color=white:t=fill"),
+      });
+      // ffmpeg has finished and the app is copying the output for the library: the person closes the project now.
+      const copying = await waitFor(() => w.copyAt, 120_000, 10);
+      t.check("ffmpeg finished and the app began filing the output (its copy appeared)", !!copying);
+      const c0 = performance.now();
+      const closeAt = Date.now();
+      await openMenu(d, "File", "Close Project");
+      const closed = await d
+        .waitFor("!location.pathname.startsWith('/p/')", 60_000)
+        .then(() => true)
+        .catch(() => false);
+      t.check("the project closes", closed);
+      if (closed)
+        t.time(
+          "project: File > Close Project while a 1.5 GB output is filed, to the start screen (MCP lane, dev build)",
+          performance.now() - c0,
+        );
+      const out = await pending;
+      t.note(
+        `the close began ${((closeAt - copying) / 1000).toFixed(2)} s after the copy appeared; the agent was told: ${brief(out.text, 300)}`,
+      );
+      t.check(
+        "the agent is not told the output was filed",
+        !(out.payload?.ok === true && out.payload?.media_ref),
+        brief(out.text, 200),
+      );
+      const calm = await settled(t.state, foldersBefore);
+      w.stop = true;
+      t.note(`settled ${calm ? "yes" : "no (2 min)"}`);
+      t.check(
+        "no row was added",
+        rowsOf(t.state.mainId).length === rows,
+        `${rows} -> ${rowsOf(t.state.mainId).length}`,
+      );
+      const newLib = filesUnder(path.join(projectDir(t.state.mainId), "library")).filter(
+        (f) => !libBefore.has(f.rel),
+      );
+      t.check("no file was added to library/", newLib.length === 0, brief(newLib));
+      const left = runFolders(t.state.mainId).filter((r) => !foldersBefore.has(r.rel));
       t.check("nothing of the output is left in the project", left.length === 0, brief(left));
+      await t.openMain();
+      const opened = await d
+        .waitFor("!!document.querySelector('[data-track-id]')", 120_000)
+        .then(() => true)
+        .catch(() => false);
+      t.check(
+        "the project opens again with its library as it was",
+        opened &&
+          rowsOf(t.state.mainId).length === rows &&
+          !!t.state.big &&
+          existsSync(t.state.big.file),
+        `${rowsOf(t.state.mainId).length} rows`,
+      );
     },
   },
   {
     name: "reopen",
-    what: "File > Close Project, then open it again: the film is still there and plays; what close cleaned up",
+    what: "File > Close Project, then open it again: the film is still there and plays; no run folder is swept or added, the text output still reads, library/ matches its rows",
     async run(t) {
       const d = t.app.d;
+      const dir = projectDir(t.state.mainId);
+      if (t.state.textRef) {
+        const again = await t.call("read_file", { path_or_key: t.state.textRef });
+        t.check(
+          "the text output still reads by its output_ref, many calls later in the session",
+          again.payload?.ok === true && /;FFMETADATA1/.test(String(again.payload?.content)),
+          brief(again.text, 200),
+        );
+      }
+      const beforeClose = runFolders(t.state.mainId)
+        .map((f) => f.rel)
+        .sort();
       await openMenu(d, "File", "Close Project");
       await d.waitFor("!location.pathname.startsWith('/p/')", 30_000);
       await sleep(3000); // the close-time clean-ups run in the background
@@ -1341,24 +1680,179 @@ const scenarios = [
       await clickTransport(d, 0.5);
       const seen = await waitStage(d, "green", 60_000);
       t.check("the stage plays it again: green at the middle", seen === "green", seen);
-      const kept = afterClose.filter((r) => r.files.some((x) => !/metadata\.txt$/.test(x.name)));
+      const afterOpen = runFolders(t.state.mainId)
+        .map((f) => f.rel)
+        .sort();
       t.check(
-        "closing the project cleans up every media output that never reached the library",
-        kept.length === 0,
-        brief(kept),
+        "closing and opening the project neither removes nor adds a run folder (no sweep judges them)",
+        JSON.stringify(afterOpen) === JSON.stringify(beforeClose) &&
+          JSON.stringify(afterClose.map((f) => f.rel).sort()) === JSON.stringify(beforeClose),
+        `${beforeClose.length} before, ${afterOpen.length} after: ${brief(afterOpen)}`,
       );
-      const text = afterClose.filter((r) => r.files.some((x) => /metadata\.txt$/.test(x.name)));
-      t.note(
-        `the text output's folder after the close: ${text.length ? `kept (${brief(text)})` : "removed"}`,
+      const expected = new Set(
+        [t.state.textFolder, ...(t.state.keptFolders ?? [])].filter(Boolean),
       );
+      const unexpected = afterOpen.filter((rel) => !expected.has(rel));
+      t.check(
+        "the only run folders left are those #62 keeps: the text output's and those whose filing failed",
+        unexpected.length === 0,
+        brief(runFolders(t.state.mainId).filter((f) => unexpected.includes(f.rel))),
+      );
+      const rowsNow = rowsOf(t.state.mainId);
+      const named = new Set(rowsNow.filter((r) => !r.external).map((r) => r.path));
+      const libFiles = filesUnder(path.join(dir, "library")).map((f) => `library/${f.rel}`);
+      const orphans = libFiles.filter((p) => !named.has(p));
+      const dangling = [...named].filter((p) => !existsSync(path.join(dir, p)));
+      t.check(
+        "library/ holds exactly the files its rows name (no copy without a row, no row without its file)",
+        orphans.length === 0 && dangling.length === 0,
+        brief({ orphans, dangling }),
+      );
+      const halfCopies = filesUnder(dir).filter((f) => /\.library$/.test(f.rel));
+      t.check(
+        "no copy for the library (.library) is left anywhere",
+        halfCopies.length === 0,
+        brief(halfCopies),
+      );
+      const links = rowsNow.filter((r) => r.external);
+      t.check(
+        "the folder's links are still in place: external rows whose files are where they were",
+        links.length >= 2 &&
+          links.every((r) => existsSync(r.path) && statSync(r.path).size === r.size_bytes) &&
+          rowsNow.some((r) => r.id === t.state.longTakeRef && r.external),
+        brief(links.map((r) => [r.filename, r.external])),
+      );
+      if (t.state.textRef) {
+        const later = await t.call("read_file", { path_or_key: t.state.textRef });
+        t.check(
+          "after the close and reopen, the text output still reads by its output_ref",
+          later.payload?.ok === true && /;FFMETADATA1/.test(String(later.payload?.content)),
+          brief(later.text, 200),
+        );
+      }
+    },
+  },
+  {
+    name: "play-raw",
+    what: "add_clips places the 1.5 GB film after the 180 MB one, by its media_ref, and the stage plays it: red, then green, then blue",
+    async run(t) {
+      const ref = t.state.raw?.ref;
+      const first = t.state.big?.ref;
+      if (!ref || !first) throw new Error("join-1-5gb or join-big did not file a film");
+      const before = await savedTimeline(t.app, t.state.mainId);
+      const end = Math.max(
+        0,
+        ...clipsOf(before)
+          .filter((c) => (c.kind ?? "video") === "video")
+          .map((c) => Number(c.timeline_out) || 0),
+      );
+      const out = await t.call("add_clips", { entries: [{ media_ref: ref, timeline_in: end }] });
+      t.check(
+        "add_clips answers success",
+        !out.isError && out.payload?.ok !== false,
+        brief(out.text, 300),
+      );
+      const tl = await savedTimeline(t.app, t.state.mainId);
+      const clip = clipsOf(tl).find((c) => c.media_ref === ref && (c.kind ?? "video") === "video");
+      t.check(
+        "the saved timeline holds the 1.5 GB film after the first one, by its media_ref",
+        !!clip && Number(clip.timeline_in) === end && !PATH_IN_TEXT.test(JSON.stringify(clip)),
+        brief(clip),
+      );
+      const total = Math.max(...clipsOf(tl).map((c) => Number(c.timeline_out) || 0));
+      const d = t.app.d;
+      // Fractions of the whole timeline that land in the second film's first, second and last thirds.
+      const at = (share) => (end + (total - end) * share) / Math.max(1, total);
+      for (const [share, colour] of [
+        [0.15, "red"],
+        [0.5, "green"],
+        [0.85, "blue"],
+      ]) {
+        const s0 = performance.now();
+        await clickTransport(d, at(share));
+        const seen = await waitStage(d, colour, 120_000);
+        t.check(
+          `a seek to ${Math.round(share * 100)} % of the 1.5 GB film shows ${colour}`,
+          seen === colour,
+          `${seen} at ${await playhead(d)} s`,
+        );
+        if (seen === colour)
+          t.time(
+            "preview: a seek in the 1.5 GB raw film to its new picture (MCP lane, dev build)",
+            performance.now() - s0,
+          );
+      }
+    },
+  },
+  {
+    name: "killed-filing",
+    what: "the app is killed while a finished 1.5 GB output is copied for the library, started again: no row, nothing in library/; its run folder is left (residual 1) and nothing else, and no close removes it",
+    async run(t) {
+      const name = "killed while filed.mov";
+      const dir = projectDir(t.state.mainId);
+      const rows = rowsOf(t.state.mainId).length;
+      const libBefore = new Set(filesUnder(path.join(dir, "library")).map((f) => f.rel));
+      const foldersBefore = runFolderSet(t.state);
+      const w = watchOutput(t.state, "ffmpeg", name, libBefore);
+      await t.ensureOurs();
+      rawCall(t.state, "qa-killed-filing", "run_ffmpeg", {
+        inputs: t.state.parts,
+        output_name: name,
+        args: joinArgs(3, RAW, "scale=1600:900,drawbox=x=0:y=0:w=200:h=200:color=black:t=fill"),
+      }).catch(() => {});
+      const copying = await waitFor(() => w.copyAt, 120_000, 10);
+      t.check("ffmpeg finished and the app began copying the output for the library", !!copying);
+      t.app.kill();
+      const killedAt = Date.now();
+      for (let i = 0; i < 100 && t.app.running(); i += 1) await sleep(100);
+      w.stop = true;
+      t.check("the app is gone", !t.app.running());
+      t.note(`killed ${((killedAt - copying) / 1000).toFixed(2)} s after the copy appeared`);
+      await sleep(1500);
+      const boot = await t.app.launch("after the kill while filing");
+      t.note(`started again in ${boot.ms} ms`);
+      await t.reconnect();
+      await t.openMain();
+      await t.app.d.waitFor("!!document.querySelector('[data-track-id]')", 120_000);
+      t.check(
+        "no row for the output",
+        rowsOf(t.state.mainId).length === rows &&
+          !rowsOf(t.state.mainId).some((r) => r.filename === name),
+      );
+      const newLib = filesUnder(path.join(dir, "library")).filter((f) => !libBefore.has(f.rel));
+      t.check("nothing was added to library/", newLib.length === 0, brief(newLib));
+      const left = runFolders(t.state.mainId).filter((r) => !foldersBefore.has(r.rel));
+      t.note(`after the restart, left: ${brief(left)}`);
+      t.check(
+        "what is left is its own run folder only, with the output and at most a part-made copy beside it (residual 1)",
+        left.length === 1 &&
+          left[0].files.some((x) => x.name === name && x.size === w.outputBytes) &&
+          left[0].files.every((x) => x.name === name || x.name === `${name}.library`),
+        brief(left),
+      );
+      await openMenu(t.app.d, "File", "Close Project");
+      await t.app.d.waitFor("!location.pathname.startsWith('/p/')", 30_000);
+      await sleep(3000);
+      const afterClose = runFolders(t.state.mainId).filter((r) => !foldersBefore.has(r.rel));
+      t.check(
+        "a close leaves it as it was (residual 1: nothing sweeps run folders), and adds nothing",
+        JSON.stringify(afterClose.map(shapeOf)) === JSON.stringify(left.map(shapeOf)),
+        brief(afterClose),
+      );
+      await t.openMain();
+      await t.app.d.waitFor("!!document.querySelector('[data-track-id]')", 120_000);
+      t.state.keptFolders = [...(t.state.keptFolders ?? []), ...left.map((f) => f.rel)];
     },
   },
   {
     name: "killed",
-    what: "the app is killed during a join, started again: no row; the half-written output is cleaned up at the next close",
+    what: "the app is killed during a join, started again: no row, nothing in library/; the half-written output's run folder is left (residual 1) and nothing else, and no close removes it",
     async run(t) {
       const name = "killed mid-join.mp4";
+      const dir = projectDir(t.state.mainId);
       const rows = rowsOf(t.state.mainId).length;
+      const libBefore = new Set(filesUnder(path.join(dir, "library")).map((f) => f.rel));
+      const foldersBefore = runFolderSet(t.state);
       await t.ensureOurs();
       rawCall(t.state, "qa-killed", "run_ffmpeg", {
         inputs: t.state.parts,
@@ -1386,25 +1880,27 @@ const scenarios = [
         rowsOf(t.state.mainId).length === rows &&
           !rowsOf(t.state.mainId).some((r) => r.filename === name),
       );
-      const crashLeft = runFolders(t.state.mainId).filter((r) =>
-        r.files.some((x) => x.name === name),
-      );
-      t.note(
-        `after the restart the half-written join is ${crashLeft.length ? `still at ${brief(crashLeft)}` : "gone"}`,
+      const newLib = filesUnder(path.join(dir, "library")).filter((f) => !libBefore.has(f.rel));
+      t.check("nothing was added to library/", newLib.length === 0, brief(newLib));
+      const crashLeft = runFolders(t.state.mainId).filter((r) => !foldersBefore.has(r.rel));
+      t.note(`after the restart, left: ${brief(crashLeft)}`);
+      t.check(
+        "what is left is the join's own run folder only, with the half-written join (residual 1)",
+        crashLeft.length === 1 && crashLeft[0].files.every((x) => x.name === name),
+        brief(crashLeft),
       );
       await openMenu(t.app.d, "File", "Close Project");
       await t.app.d.waitFor("!location.pathname.startsWith('/p/')", 30_000);
       await sleep(3000);
-      const afterClose = runFolders(t.state.mainId).filter((r) =>
-        r.files.some((x) => x.name === name),
-      );
+      const afterClose = runFolders(t.state.mainId).filter((r) => !foldersBefore.has(r.rel));
       t.check(
-        "closing the project cleans up the half-written join",
-        afterClose.length === 0,
+        "a close leaves it as it was (residual 1: nothing sweeps run folders), and adds nothing",
+        JSON.stringify(afterClose.map(shapeOf)) === JSON.stringify(crashLeft.map(shapeOf)),
         brief(afterClose),
       );
       await t.openMain();
       await t.app.d.waitFor("!!document.querySelector('[data-track-id]')", 120_000);
+      t.state.keptFolders = [...(t.state.keptFolders ?? []), ...crashLeft.map((f) => f.rel)];
     },
   },
 ];
