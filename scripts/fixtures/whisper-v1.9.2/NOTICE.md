@@ -1,13 +1,13 @@
-# Notice: the whisper.cpp excerpts in this folder
+# Notice: the whisper.cpp files in this folder
 
-`scripts/smoke-whisper.test.mjs` checks the voice-filter JSON patch (`patchWhisperVadJson` in `scripts/smoke-whisper.mjs`) against these two files. Each is an exact run of lines of whisper.cpp at tag `v1.9.2` (commit `306c88f4d1286aec1bf96e544632897886af5501`), byte for byte, with LF line endings (`.gitattributes` keeps git from changing them):
+`scripts/smoke-whisper.test.mjs` checks the voice-filter JSON patch (`patchWhisperVadJson` in `scripts/smoke-whisper.mjs`) against these two files. Both are whisper.cpp at tag `v1.9.2` (commit `306c88f4d1286aec1bf96e544632897886af5501`), byte for byte, with LF line endings (`.gitattributes` keeps git from changing them):
 
 | file | upstream file | lines | SHA-256 of the whole upstream file |
 | --- | --- | --- | --- |
-| `cli.cpp.excerpt` | `examples/cli/cli.cpp` (`output_json`) | 624 to 811 | `840f331f80a98c41fc21eb4cf109c4c6a5496b8f248e9bbce58dd733dece76b2` |
+| `cli.cpp.upstream` | `examples/cli/cli.cpp` | the whole file | `840f331f80a98c41fc21eb4cf109c4c6a5496b8f248e9bbce58dd733dece76b2` |
 | `whisper.cpp.excerpt` | `src/whisper.cpp` (the start of `whisper_vad`) | 6651 to 6673 | `00d02d64b6818ef24ab97cc2184794634668e7cb0343ede2791d78a3f651dc45` |
 
-They are excerpts, so they cannot show that an anchor occurs only once in the whole file. The workflows that build the engine apply the same patch to the whole files, and it refuses there unless every anchor occurs exactly once.
+The excerpt of `src/whisper.cpp` cannot show that its anchors occur only once in the whole file. The workflows that build the engine apply the same patch to the whole files, and it refuses there unless every anchor occurs exactly once.
 
 whisper.cpp is under the MIT License, Copyright (c) 2023-2026 The ggml authors (https://github.com/ggml-org/whisper.cpp/blob/v1.9.2/LICENSE).
 
@@ -21,3 +21,4 @@ whisper.cpp is under the MIT License, Copyright (c) 2023-2026 The ggml authors (
 | `filtered-music.json` | patched | 10 s of synthetic music, after that speech in the same run |
 | `control-speech.json` | not patched | jfk.wav after 20 s of silence |
 | `no-batch-clear-music.json` | patched without the reset of the filter's spans (the third edit) | the music, after the speech in the same run |
+| `spans-only-speech.json`, `spans-only-music.json` | patched, `--vad-spans-only` (no `-m`, no `-t`) | the same two files in one run |

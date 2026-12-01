@@ -7,6 +7,10 @@
 //      language null (the unpatched engine writes "en", or the previous file's language).
 //   3. Without the filter, all three files give byte-identical JSON from this engine and from the same sources built
 //      without the patch.
+//   4. The filter's own time (whisper's "vad time") is at most a fifth of the audio's length: a tripwire for the filter
+//      taking many times real time, as whisper.cpp's own 4 threads did on a 3-core runner.
+//   5. --vad-spans-only on the same two files in one run: for each, the very speech block --vad wrote, nothing decoded
+//      and the whisper model never loaded.
 // And a control: the unpatched engine run with the filter must put the first word before 20 s. If it does not, this
 // run cannot tell a patched engine from an unpatched one, and the proof fails rather than pass on nothing.
 // The filter runs at the engine's own defaults (--vad -vm): this proves the engine's JSON, not the app's settings.
@@ -174,6 +178,43 @@ export function checkControl(json, { leadMs }) {
   return problems;
 }
 
+/** The most of the audio's own length the filter may take on a CI runner: not the lab's measure (3% on a quiet PC), a
+ *  tripwire. With whisper.cpp's own 4 threads it took 5.5 times the audio's length on the 3-core macOS runner. */
+export const MAX_FILTER_SHARE = 0.2;
+
+/** The filter's own time in an engine's log: whisper.cpp prints "vad time = <ms> ms" after each file, adding up over a
+ *  run, so the last one is the run's total. Null when the log has none. */
+export function filterTimeMs(log) {
+  const times = [...String(log).matchAll(/vad time = ([0-9.]+) ms processing \d+ samples/g)].map((m) => Number(m[1]));
+  return times.length ? times[times.length - 1] : null;
+}
+
+/** The filter's own time over a run against the length of the audio it was given. */
+export function checkFilterTime(log, audioSeconds, maxShare = MAX_FILTER_SHARE) {
+  const ms = filterTimeMs(log);
+  if (ms === null) return ["the engine's log says nothing about the filter's time"];
+  if (!(ms <= maxShare * audioSeconds * 1000))
+    return [`the filter alone took ${(ms / 1000).toFixed(1)} s for ${audioSeconds.toFixed(1)} s of audio, more than ${Math.round(maxShare * 100)}% of it`];
+  return [];
+}
+
+const sameSpeech = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+/** Check 5, --vad-spans-only on the speech and then the music in one run: for each, exactly the speech block the --vad
+ *  run wrote for the same file, nothing decoded (no sentences, no language, and the whisper model never loaded). */
+export function checkSpansOnly({ speech, music, log }, { filter, filtered }) {
+  const problems = [];
+  for (const [name, json, cutter] of [["speech", speech, filtered.speech], ["music", music, filtered.music]]) {
+    const shape = speechProblems(json, filter);
+    if (shape.length) problems.push(...shape.map((p) => `${name}: ${p}`));
+    else if (!sameSpeech(json.speech, cutter?.speech)) problems.push(`${name}: the spans differ from what --vad wrote for it`);
+    if (json && ("transcription" in json || "result" in json)) problems.push(`${name}: it decoded the audio`);
+  }
+  if (speech?.speech?.found !== true) problems.push("speech: the filter heard no voice in the speech");
+  if (/loading model from/.test(String(log))) problems.push("it loaded the whisper model");
+  return problems;
+}
+
 const sha256 = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
 
 function parseArgs(argv) {
@@ -187,17 +228,18 @@ function parseArgs(argv) {
   return opts;
 }
 
-/** One engine run over `files` ([input wav, output base] pairs); the JSON it wrote for each, as bytes. */
+/** One engine run over `files` ([input wav, output base] pairs): the JSON it wrote for each, as bytes, and its log. */
 function run(exe, label, args, files, out) {
   const argv = ["-t", "4", "-l", "auto", "-ojf", ...args, ...files.flatMap(([wav]) => ["-f", wav]), ...files.flatMap(([, base]) => ["-of", base])];
   const started = Date.now();
   // The cwd is the engine's own folder: the Windows build loads its DLLs from there.
   const result = spawnSync(exe, argv, { cwd: dirname(exe), encoding: "utf8", timeout: 15 * 60_000 });
-  writeFileSync(join(out, `${label}.log`), `${exe} ${argv.join(" ")}\n\n${result.stdout ?? ""}\n${result.stderr ?? ""}`);
+  const log = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
+  writeFileSync(join(out, `${label}.log`), `${exe} ${argv.join(" ")}\n\n${log}`);
   if (result.error || result.status !== 0)
     throw new Error(`${label}: the engine failed (${result.error?.message ?? `exit ${result.status}`}); see ${label}.log\n${(result.stderr ?? "").slice(-2000)}`);
   console.log(`[vad-proof] ${label}: ${((Date.now() - started) / 1000).toFixed(1)} s`);
-  return files.map(([, base]) => readFileSync(`${base}.json`));
+  return { json: files.map(([, base]) => readFileSync(`${base}.json`)), log };
 }
 
 function main(opts) {
@@ -208,20 +250,24 @@ function main(opts) {
   const leadMs = LEAD_S * 1000;
   const padded = join(out, "speech-after-20s.wav");
   const music = join(out, "music-10s.wav");
-  writeFileSync(padded, pcm16Wav(withSilenceBefore(readPcm16Wav(readFileSync(speech)), LEAD_S)));
+  const paddedSamples = withSilenceBefore(readPcm16Wav(readFileSync(speech)), LEAD_S);
+  writeFileSync(padded, pcm16Wav(paddedSamples));
   writeFileSync(music, pcm16Wav(syntheticMusic(MUSIC_S)));
   const name = basename(filter);
   const vad = ["--vad", "-vm", filter, "-m", model];
   const plain = ["-m", model];
 
-  const [vadSpeech, vadMusic] = run(engine, "filtered", vad, [[padded, join(out, "filtered-speech")], [music, join(out, "filtered-music")]], out);
-  const [control] = run(reference, "control", vad, [[padded, join(out, "control-speech")]], out);
+  const filteredRun = run(engine, "filtered", vad, [[padded, join(out, "filtered-speech")], [music, join(out, "filtered-music")]], out);
+  const [vadSpeech, vadMusic] = filteredRun.json;
+  const spansRun = run(engine, "spans-only", ["--vad-spans-only", "-vm", filter, "-m", model], [[padded, join(out, "spans-speech")], [music, join(out, "spans-music")]], out);
+  const [control] = run(reference, "control", vad, [[padded, join(out, "control-speech")]], out).json;
   const inputs = [["jfk", speech], ["speech-after-20s", padded], ["music-10s", music]];
-  const before = run(reference, "unfiltered-reference", plain, inputs.map(([n, wav]) => [wav, join(out, `reference-${n}`)]), out);
-  const after = run(engine, "unfiltered-engine", plain, inputs.map(([n, wav]) => [wav, join(out, `engine-${n}`)]), out);
+  const before = run(reference, "unfiltered-reference", plain, inputs.map(([n, wav]) => [wav, join(out, `reference-${n}`)]), out).json;
+  const after = run(engine, "unfiltered-engine", plain, inputs.map(([n, wav]) => [wav, join(out, `engine-${n}`)]), out).json;
 
   const filtered = JSON.parse(vadSpeech.toString("utf8"));
   const silent = JSON.parse(vadMusic.toString("utf8"));
+  const filteredSeconds = paddedSamples.length / RATE + MUSIC_S;
   const checks = {
     speechAfterSilence: checkFiltered(filtered, { filter: name, leadMs }),
     musicHasNoSpeech: checkNoSpeech(silent, { filter: name }),
@@ -230,6 +276,14 @@ function main(opts) {
       return wordsOf(JSON.parse(before[i].toString("utf8"))).length || n === "music-10s" ? [] : [`${n}: no timed words to compare`];
     }),
     controlShowsTheBug: checkControl(JSON.parse(control.toString("utf8")), { leadMs }),
+    filterTime: checkFilterTime(filteredRun.log, filteredSeconds),
+    spansOnly: [
+      ...checkSpansOnly(
+        { speech: JSON.parse(spansRun.json[0].toString("utf8")), music: JSON.parse(spansRun.json[1].toString("utf8")), log: spansRun.log },
+        { filter: name, filtered: { speech: filtered, music: silent } },
+      ),
+      ...checkFilterTime(spansRun.log, filteredSeconds),
+    ],
   };
   const ok = Object.values(checks).every((problems) => problems.length === 0);
   const words = wordsOf(filtered);
@@ -250,6 +304,12 @@ function main(opts) {
         controlFirstWord: wordsOf(JSON.parse(control.toString("utf8")))[0] ?? null,
       },
       music: { speech: silent.speech, language: silent.result?.language, sentences: silent.transcription?.length },
+      filterTime: { ms: filterTimeMs(filteredRun.log), audioSeconds: filteredSeconds },
+      spansOnly: {
+        speech: JSON.parse(spansRun.json[0].toString("utf8")).speech ?? null,
+        music: JSON.parse(spansRun.json[1].toString("utf8")).speech ?? null,
+        filterMs: filterTimeMs(spansRun.log),
+      },
     },
   };
   writeFileSync(join(out, "proof.json"), `${JSON.stringify(proof, null, 2)}\n`);

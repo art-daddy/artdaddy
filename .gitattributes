@@ -12,3 +12,4 @@ src/tools/__fixtures__/goldenProjects/** -text
 src-tauri/tests/fixtures/updater/*.json -text
 # Exact excerpts of whisper.cpp v1.9.2 (scripts/smoke-whisper.test.mjs): the same bytes on every platform.
 scripts/fixtures/whisper-v1.9.2/*.excerpt -text
+scripts/fixtures/whisper-v1.9.2/*.upstream -text

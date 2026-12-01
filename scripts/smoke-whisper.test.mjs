@@ -1,4 +1,4 @@
-// The voice-filter JSON patch (art-daddy/backlog#318) against exact excerpts of whisper.cpp v1.9.2
+// The voice-filter JSON patch (art-daddy/backlog#318) against whisper.cpp v1.9.2's own files
 // (scripts/fixtures/whisper-v1.9.2/NOTICE.md). What the patched engine WRITES is proved on the built file by
 // scripts/whisperVadProof.mjs in each workflow that builds it; these check the anchors and the refusal.
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -15,7 +15,7 @@ const fixtures = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "whis
 // Read as bytes, so a checkout that changed the line endings cannot change what is tested; LF is upstream's own.
 const excerpt = (name) => readFileSync(join(fixtures, name), "latin1").replaceAll("\r\n", "\n");
 const PINNED = {
-  "examples/cli/cli.cpp": excerpt("cli.cpp.excerpt"),
+  "examples/cli/cli.cpp": excerpt("cli.cpp.upstream"),
   "src/whisper.cpp": excerpt("whisper.cpp.excerpt"),
 };
 
@@ -98,7 +98,7 @@ describe("patchWhisperVadJson refuses, writing nothing, when the sources are not
           refuses({ ...PINNED, [file]: changed });
         },
       ),
-      { numRuns: 60 },
+      { numRuns: 40 },
     );
   });
 

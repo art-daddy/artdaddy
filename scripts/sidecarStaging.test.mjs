@@ -53,22 +53,39 @@ describe("the voice filter's model is staged and bundled where speechVoiceFilter
     expect(voiceFilterUrl(pin)).toMatch(new RegExp(`^https://huggingface\\.co/ggml-org/whisper-vad/resolve/[0-9a-f]{40}/${pin.file.replaceAll(".", "\\.")}$`));
   });
 
+  // The value of VOICE_FILTER_RESOURCE as written, a plain string or a template on VOICE_FILTER_MODEL.file.
+  const PLACE = /(export const VOICE_FILTER_RESOURCE\b[^=]*=\s*)(`[^`]*`|"[^"]*")/;
+  // Guard the guard: a pattern that no longer matches the module would leave it as it is, and the reader would then
+  // be tested on the real, readable pin.
+  const edited = (pattern, by) => {
+    const out = source.replace(pattern, by);
+    expect(out, `${pattern} no longer matches speechVoiceFilter.ts`).not.toBe(source);
+    return out;
+  };
+
   it("refuses to guess a pin it cannot read", () => {
-    const without = (pattern, by) => source.replace(pattern, by);
     for (const broken of [
-      without(/export const VOICE_FILTER_MODEL\b/, "export const SOME_OTHER_MODEL"),
-      without(/sha256: "[0-9a-f]{64}"/, "sha256: PINNED_SHA256"),
-      without(/bytes: [0-9_]+/, "bytes: SIZE"),
-      without(/file: "[^"]+"/, "file: NAME"),
-      without(/export const VOICE_FILTER_RESOURCE\b/, "export const SOME_PLACE"),
-      without(/(export const VOICE_FILTER_RESOURCE\b[^=]*=\s*`)[^`]*`/, "$1resources/speech/${SOMETHING_ELSE}`"),
+      edited(/export const VOICE_FILTER_MODEL\b/, "export const SOME_OTHER_MODEL"),
+      edited(/sha256: "[0-9a-f]{64}"/, "sha256: PINNED_SHA256"),
+      edited(/bytes: [0-9_]+/, "bytes: SIZE"),
+      edited(/file: "[^"]+"/, "file: NAME"),
+      edited(/export const VOICE_FILTER_RESOURCE\b/, "export const SOME_PLACE"),
+      edited(PLACE, "$1`resources/speech/${SOMETHING_ELSE}`"),
     ])
       expect(() => voiceFilterPin(broken)).toThrow(/speechVoiceFilter\.ts|VOICE_FILTER/);
   });
 
+  it("reads the place as a plain string or as a template on the model's file name", () => {
+    expect(PLACE.test(source), "speechVoiceFilter.ts writes VOICE_FILTER_RESOURCE as neither").toBe(true);
+    expect(voiceFilterPin(source.replace(PLACE, "$1`resources/speech/${VOICE_FILTER_MODEL.file}`")).resource).toBe(pin.resource);
+    expect(voiceFilterPin(source.replace(PLACE, `$1"${pin.resource}"`)).resource).toBe(pin.resource);
+  });
+
   it("refuses a place in resources/whisper/, which fetch-sidecars prunes, or outside resources/", () => {
-    for (const place of ["resources/whisper/${VOICE_FILTER_MODEL.file}", "speech/${VOICE_FILTER_MODEL.file}", "resources/${VOICE_FILTER_MODEL.file}"])
-      expect(() => voiceFilterPin(source.replace(/(export const VOICE_FILTER_RESOURCE\b[^=]*=\s*`)[^`]*`/, `$1${place}\``))).toThrow(/own folder/);
+    for (const place of ["resources/whisper/${VOICE_FILTER_MODEL.file}", "speech/${VOICE_FILTER_MODEL.file}", "resources/${VOICE_FILTER_MODEL.file}"]) {
+      expect(() => voiceFilterPin(edited(PLACE, `$1\`${place}\``))).toThrow(/own folder/);
+      expect(() => voiceFilterPin(edited(PLACE, `$1"${place.replace("${VOICE_FILTER_MODEL.file}", pin.file)}"`))).toThrow(/own folder/);
+    }
   });
 });
 
