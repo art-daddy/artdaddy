@@ -485,9 +485,17 @@ test.describe("the agent's import_media carries the same words", () => {
     expect(results[0].result.error).toBe(
       `'00001.mts' can't be imported. .mts files are not supported yet. ${TAKES} ${OTHER_WAY} Everything ArtDaddy imports: ${ACCEPTED}.`,
     );
-    expect(String(results[1].result.error)).toMatch(/^no supported media files in directory /);
-    expect(String(results[1].result.error)).toContain(
-      `(only the files directly inside it are looked at, not its subfolders). Blackmagic RAW (.braw), .cube and .txt files are not supported yet. ${TAKES} ${CAMERA_WAY} ArtDaddy imports ${ACCEPTED}.`,
+    const folderError = String(results[1].result.error);
+    expect(folderError).toMatch(/^no supported media files in directory /);
+    // The types are named in the order the folder lists its files, which is the file system's (by name on NTFS, by
+    // hash on ext4 and APFS): any order of the three is the same message.
+    const named =
+      /\(only the files directly inside it are looked at, not its subfolders\)\. (.+), (.+) and (.+) files are not supported yet\. /.exec(
+        folderError,
+      );
+    expect(named?.slice(1).sort()).toEqual([".cube", ".txt", "Blackmagic RAW (.braw)"]);
+    expect(folderError).toContain(
+      ` files are not supported yet. ${TAKES} ${CAMERA_WAY} ArtDaddy imports ${ACCEPTED}.`,
     );
     expect(results[2].result).toMatchObject({
       ok: true,
