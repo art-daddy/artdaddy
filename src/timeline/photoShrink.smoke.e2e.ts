@@ -13,13 +13,13 @@
 //
 // ARTDADDY_SHRINK_WRITE=1 writes the references instead: run it ONLY on the code before the change (it says so and stops otherwise), never to make this test
 // pass. ARTDADDY_SHRINK_MEASURE=<scenarios> runs the long measurements of the pull request (s1-whole-z20, s20-whole-z14, ...: see `scenarioOf`), opt in.
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, promises as fsp, readFileSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import { useExportJob } from "../store/exportJob";
 import {
@@ -115,6 +115,14 @@ interface Metered {
 const CAP_MB = Number(process.env.ARTDADDY_SHRINK_CAP_MB ?? "");
 const CAPMEM = process.env.ARTDADDY_SHRINK_CAPMEM ?? "";
 
+/** Every ffmpeg a test started that has not ended. A test that runs out of time leaves its ffmpeg running, and the next test's numbers would be measured
+ *  beside it (1 Dec 2026): it is stopped when its test ends, whatever the outcome. */
+const LIVE = new Set<ChildProcess>();
+afterEach(() => {
+  for (const child of LIVE) child.kill("SIGKILL");
+  LIVE.clear();
+});
+
 /** nodeRunner, except that every ffmpeg reports its peak memory (`-benchmark`), and a render (it reports progress and runs a graph) reports its progress every
  *  50 ms, so its first picture is timed to a few frames. */
 function meteredRunner(runs: Metered[]): CommandRunner {
@@ -156,6 +164,7 @@ function meteredRunner(runs: Metered[]): CommandRunner {
               windowsHide: true,
             })
           : spawn(binary, argv, { cwd, windowsHide: true });
+        LIVE.add(child);
         let stdout = "";
         let stderr = "";
         const onAbort = () => child.kill("SIGKILL");
@@ -168,8 +177,12 @@ function meteredRunner(runs: Metered[]): CommandRunner {
             run.firstPictureMs = performance.now() - started;
         });
         child.stderr.on("data", (d) => (stderr += d.toString()));
-        child.on("error", (e) => resolve({ code: -1, stdout, stderr: String(e) }));
+        child.on("error", (e) => {
+          LIVE.delete(child);
+          resolve({ code: -1, stdout, stderr: String(e) });
+        });
         child.on("close", (code) => {
+          LIVE.delete(child);
           signal?.removeEventListener("abort", onAbort);
           run.wallMs = performance.now() - started;
           run.code = code;
@@ -716,6 +729,11 @@ interface GraphRun {
   /** Under a memory cap (CAP_MB): the job's peak, and whether the cap refused ffmpeg memory (then the run is cut short and `frames` says how far it got). */
   cap?: { peakMiB: number; hit: boolean };
   frames: number;
+  /** What the plan's lean paths did, how long each probe of the build took, and whether the measured graph pays a per-pixel aperture (geq) on every frame:
+   *  the export's own record of why a run was slow. */
+  lean: { ran: string[]; kept: string[] } | null;
+  probesMs: number[];
+  aperture: boolean;
 }
 
 /** What the Export dialog builds for the whole timeline (the lean paths and their probes) and runs first, by ffmpeg with the graph's picture going to a null
@@ -747,15 +765,20 @@ async function graphRun(
           engine: door === "auto" ? "auto" : "file-sequence-v1",
         });
   let args: string[];
+  let written: { name: string; content: string }[];
   if (plan.transport) {
     // The streamed engine: its parts' graphs are already staged files of the plan, and the first part is the ffmpeg that renders the first frames.
-    for (const file of plan.assFiles) await fsp.writeFile(path.join(cwd, file.name), file.content);
+    written = plan.assFiles;
     args = [...(plan.steps?.[0]?.args ?? [])];
   } else {
     const staged = graphFromFile(plan.args, plan.assFiles, "graph.ffgraph", true);
-    for (const file of staged.files) await fsp.writeFile(path.join(cwd, file.name), file.content);
+    written = staged.files;
     args = staged.args;
   }
+  for (const file of written) await fsp.writeFile(path.join(cwd, file.name), file.content);
+  const graphName = args[args.indexOf("-/filter_complex") + 1];
+  const graphText = written.find((file) => file.name === graphName)?.content ?? "";
+  expect(graphText.length, "the measured graph was found").toBeGreaterThan(0);
   const map = args.indexOf("-map");
   expect(map).toBeGreaterThan(0);
   args = [...args.slice(0, map + 2), "-frames:v", String(frames), "-f", "null", "-"];
@@ -778,6 +801,12 @@ async function graphRun(
     inputs,
     ...(run.cap ? { cap: run.cap } : {}),
     frames: reached,
+    lean: plan.lean ? { ran: [...plan.lean.ran], kept: [...plan.lean.kept] } : null,
+    probesMs: runs
+      .slice(0, before)
+      .filter((p) => p.role === "probe")
+      .map((p) => Math.round(p.wallMs)),
+    aperture: graphText.includes("geq="),
   };
 }
 
@@ -796,17 +825,17 @@ async function reel4k(name: string, n: number, motion: Motion, runs: Metered[]) 
 /** The graph's first second (30 frames): where every photo's input is opened and its first frame made, which is where the memory peaks. */
 const GUARD_FRAMES = 30;
 
-/** Budgets, from the measurements of the pull request (1 Dec 2026, the Windows lab PC, 16 logical processors, busy with other work; the dialog's engine, 60
- *  frames, each ffmpeg alone under a 12 GB cap) with a margin:
- *    one photo:   this change 1629 MiB, its first frame 1.6 s + 2.8 s after the build began; the code before 2106 MiB, 1.9 s + 4.1 s.
- *    20 photos:   this change 5868 MiB (the first part opens 5 of them), 8.8 s + 12.4 s; the code before 11095 MiB, 9.0 s + 41.6 s.
+/** Budgets, from the measurements of the pull request (1 Dec 2026, the Windows lab PC, 16 logical processors, busy with other workers' jobs; the dialog's
+ *  engine, each ffmpeg alone under a 12 GB cap) with a margin:
+ *    one photo:   this change 1628-1629 MiB, its first frame 4.4-7.7 s after the build began (three runs); the code before 2106 MiB, 6.1 s.
+ *    20 photos:   this change 5868-5869 MiB (the first part opens 5 of them), 21.2-28.2 s (three runs); the code before 11095 MiB, 50.6-72.4 s (two).
  *  The memory budgets sit between the two. One photo's first frame was not faster by more than this PC's noise, so its time budget only catches a first frame
  *  that waits for frames made ahead (#68's bug: minutes); twenty photos' is between the two. The streamed engine runs its graph on one thread and decodes
  *  each picture on one, so the memory does not grow with the machine; the times are given more on a machine with fewer processors (TIME_SCALE). Per-runner
  *  budgets come from the first CI run's printed numbers (art-daddy/backlog#220, rule 4). */
 const BUDGET = {
-  one: { peakMiB: 1900, firstFrameMs: 7_000 },
-  twenty: { peakMiB: 7000, firstFrameMs: 32_000 },
+  one: { peakMiB: 1900, firstFrameMs: 15_000 },
+  twenty: { peakMiB: 7000, firstFrameMs: 40_000 },
 };
 /** A machine with fewer logical processors than the lab PC's 16 gets proportionally more time (the probes and the encoder share them), never less. */
 const TIME_SCALE = Math.max(1, 16 / os.availableParallelism());
@@ -823,7 +852,7 @@ describe("art-daddy/backlog#315 guards: 4K, 48-megapixel photos that turn and zo
     expect(r.peakMiB).toBeLessThan(BUDGET.one.peakMiB);
     expect(r.buildMs + r.firstFrameMs).toBeLessThan(BUDGET.one.firstFrameMs * TIME_SCALE);
     expect(r.cap?.hit ?? false, "ffmpeg was refused memory by the cap").toBe(false);
-  }, 600_000);
+  }, 1_200_000);
 
   const small = os.totalmem() < TWENTY_NEEDS_BYTES;
   if (small)
@@ -844,7 +873,7 @@ describe("art-daddy/backlog#315 guards: 4K, 48-megapixel photos that turn and zo
       expect(r.buildMs + r.firstFrameMs).toBeLessThan(BUDGET.twenty.firstFrameMs * TIME_SCALE);
       expect(r.cap?.hit ?? false, "ffmpeg was refused memory by the cap").toBe(false);
     },
-    900_000,
+    1_500_000,
   );
 });
 
