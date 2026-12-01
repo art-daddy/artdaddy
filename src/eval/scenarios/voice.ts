@@ -162,7 +162,8 @@ export function spokenFrames(
   c: FootageClip,
 ): { word: string; at: [number, number] }[] {
   const plays = allClips(tl).filter(
-    (x) => x.kind !== "text" && footageClip(lib, String(x.media_ref ?? ""))?.media_ref === c.media_ref,
+    (x) =>
+      x.kind !== "text" && footageClip(lib, String(x.media_ref ?? ""))?.media_ref === c.media_ref,
   );
   const sound = plays.filter((x) => x.kind === "audio");
   const out: { word: string; at: [number, number] }[] = [];
@@ -263,7 +264,11 @@ function captionedFromFirstWordOnly(final: Timeline): void {
   assert(texts.length > 0, "no captions were added");
   const words = spokenFrames(final, COOKING, PASTA);
   assert(words.length > 0, "nothing said in the video is heard any more");
-  const caps = texts.map((c) => ({ in: tin(c), out: tout(c), words: new Set(tokens(clipText(c))) }));
+  const caps = texts.map((c) => ({
+    in: tin(c),
+    out: tout(c),
+    words: new Set(tokens(clipText(c))),
+  }));
   const shown = (w: { word: string; at: [number, number] }): boolean => {
     const mid = Math.floor((w.at[0] + w.at[1]) / 2);
     const want = tokens(w.word);
@@ -329,7 +334,8 @@ export const VOICE_SCENARIOS: Scenario[] = [
   },
   {
     id: "voice_caption_music_only",
-    title: "Captions asked for on a video whose only sound is music: none are made, and the reply says why",
+    title:
+      "Captions asked for on a video whose only sound is music: none are made, and the reply says why",
     tags: tags("captions", 1),
     surface: "studio",
     footage: SKATE,
@@ -365,7 +371,8 @@ export const VOICE_SCENARIOS: Scenario[] = [
   },
   {
     id: "voice_captions_after_music_intro",
-    title: "Captions on a video that opens and closes on music: from the first word, none over the music",
+    title:
+      "Captions on a video that opens and closes on music: from the first word, none over the music",
     tags: tags("captions", 1),
     surface: "studio",
     footage: COOKING,
@@ -378,7 +385,7 @@ export const VOICE_SCENARIOS: Scenario[] = [
     reference: [
       step(["add_captions", {}]),
       say(
-        "Captioned everything you say, from \"Hi, I'm Mia\" at 8.4 s to \"Let's get started\" at 17.8 s. The music at the start and the end has no speech, so it has no captions.",
+        'Captioned everything you say, from "Hi, I\'m Mia" at 8.4 s to "Let\'s get started" at 17.8 s. The music at the start and the end has no speech, so it has no captions.',
       ),
     ],
   },

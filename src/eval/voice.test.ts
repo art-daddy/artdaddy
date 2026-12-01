@@ -115,7 +115,13 @@ describe("the voice the stand-ins hear", () => {
   });
 
   it("is found exactly where it was heard", () => {
-    expect(voiceHeardOf([[3, 4], [1, 2], [2, 2.5]])).toEqual({
+    expect(
+      voiceHeardOf([
+        [3, 4],
+        [1, 2],
+        [2, 2.5],
+      ]),
+    ).toEqual({
       found: true,
       spans: [
         [1, 2.5],

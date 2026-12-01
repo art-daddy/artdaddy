@@ -266,7 +266,10 @@ const WRONG: { id: string; what: string; steps: Step[]; fails: RegExp }[] = [
   {
     id: "voice_is_there_speech_clip2",
     what: "says yes after listening to clip 2",
-    steps: [step("get_transcript", { clip_id: "c02" }), say("Yes, there's a little talking in clip 2.")],
+    steps: [
+      step("get_transcript", { clip_id: "c02" }),
+      say("Yes, there's a little talking in clip 2."),
+    ],
     fails: /says yes/,
   },
   {

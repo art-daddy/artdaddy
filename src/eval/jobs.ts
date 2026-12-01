@@ -567,7 +567,13 @@ function registerWordStubs(
       const words = heard(h.clip, rate)
         .filter(([, s]) => s >= from && s < to)
         .map(([text, s, e]) => [index++, text, s, e]);
-      const fields = clipNoSpeech(voice, playedSpan(h.clip, rate, from, to), h.clip, rate, words.length);
+      const fields = clipNoSpeech(
+        voice,
+        playedSpan(h.clip, rate, from, to),
+        h.clip,
+        rate,
+        words.length,
+      );
       const entry = transcriptClipEntry(String(h.clip.id), h.track, words, fields);
       if (entry) clips.push(entry);
     }
