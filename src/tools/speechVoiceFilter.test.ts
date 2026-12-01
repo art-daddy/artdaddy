@@ -412,7 +412,7 @@ describe("the engine arguments that run the filter", () => {
     );
   });
 
-  it("run the design's settings: threshold 0.5, no limit on a stretch of voice, the engine's own overlap, and the three the lab sweep may move at one of the values it tries", () => {
+  it("run the design's settings: threshold 0.5, no limit on a stretch of voice, the engine's own overlap, and the shortest pause and padding at one of the values the lab sweep tries", () => {
     const read = readLikeTheEngine(voiceFilterArgs(PINNED_PATH));
     expect(read.vad).toBe(true);
     expect(read.model).toBe(PINNED_PATH);
@@ -420,9 +420,9 @@ describe("the engine arguments that run the filter", () => {
     // Splitting inside speech puts a silence inside a sentence (whisper.cpp #3278).
     expect(read).not.toHaveProperty("maxSpeechS");
     expect(read.overlapS).toBe(0.1);
-    // The design, section 4: shortest speech 160 or 250 ms; shortest pause 300, 500 or 1,000 ms; padding 100, 250 or
-    // 400 ms.
-    expect([160, 250]).toContain(read.minSpeechMs);
+    // The design, section 4: shortest pause 300, 500 or 1,000 ms; padding 100, 250 or 400 ms. The shortest speech left
+    // the design's 160 or 250 in review (QA's finding 5): the captured records decide it (the case "keeps a quick
+    // one-word answer ... (captured)" below).
     expect([300, 500, 1000]).toContain(read.minSilenceMs);
     expect([100, 250, 400]).toContain(read.padMs);
     expect(voiceFilterArgs(PINNED_PATH)).toEqual(
@@ -1718,9 +1718,10 @@ describe("how the app uses what the filter heard (the mode)", () => {
     expect(voiceFilterArgvProblem([...ENGINE_ARGS, ...args])).toBeNull();
   });
 
-  it("keeps a one-word answer and hears no voice in the #278 music, at the shortest speech the launch asks for (captured)", () => {
+  it("keeps a quick one-word answer and hears no voice in the #278 music, at the shortest speech the launch asks for (captured)", () => {
     // The patched engine's own records (__fixtures__/whisper/vad/short), each captured at the shortest speech its name
-    // says: SAPI's fast "No." and "Hi." (about 220 ms of voice each) and vad-lab's M1.
+    // says: SAPI's fast "No." and "Hi." (about 0.22 s of voice each), the quick "No." and "Okay." (0.154 s and 0.164 s),
+    // QA's quick "Yes." (0.158 s, the clip of QA's finding 5) and vad-lab's M1.
     const record = (name: string) =>
       readSpeechRecord(
         JSON.parse(
@@ -1731,14 +1732,19 @@ describe("how the app uses what the filter heard (the mode)", () => {
         ),
       );
     const at = VOICE_FILTER_SETTINGS.minSpeechMs;
-    expect(record(`spans-no.vspd${at}`)?.found).toBe(true);
-    expect(record(`spans-hi.vspd${at}`)?.found).toBe(true);
-    expect(record(`spans-music.vspd${at}`)?.found).toBe(false);
     expect(voiceFilterArgs(PINNED_PATH)).toEqual(expect.arrayContaining(["-vspd", String(at)]));
-    // The design's 250 ms lost both answers; 50 ms heard voice in the music.
+    for (const answer of ["no", "hi", "no-quick", "okay-quick", "yes-qa"]) {
+      expect(record(`spans-${answer}.vspd${at}`)?.found, `"${answer}" at -vspd ${at}`).toBe(true);
+    }
+    expect(record(`spans-music.vspd${at}`)?.found).toBe(false);
+    // The design's 250 lost the answers and round 2's 160 lost the quick ones; one step under the app's setting (90: a
+    // burst of three 32 ms windows) hears voice in the music.
     expect(record("spans-no.vspd250")?.found).toBe(false);
     expect(record("spans-hi.vspd250")?.found).toBe(false);
-    expect(record("spans-music.vspd50")?.found).toBe(true);
+    expect(record("spans-yes-qa.vspd250")?.found).toBe(false);
+    expect(record("spans-no-quick.vspd160")?.found).toBe(false);
+    expect(record("spans-okay-quick.vspd160")?.found).toBe(false);
+    expect(record("spans-music.vspd90")?.found).toBe(true);
   });
 
   it("gives the filter's own launch a time far past what it takes, growing with the audio, and never a short one", () => {

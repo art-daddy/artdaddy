@@ -1307,9 +1307,10 @@ describe("a request made with the switch off never joins a run that hears with t
   });
 });
 
-describe("a one-word answer, through the filter as the app runs it (round 2, item 5)", () => {
+describe("a one-word answer, through the filter as the app runs it (round 2, item 5; QA's finding 5)", () => {
   const spansOnly = (args: readonly string[]): boolean => args.includes("--vad-spans-only");
-  /** The patched engine's capture (__fixtures__/whisper/vad/short): SAPI's fast "No." and the #278 music. */
+  /** The patched engine's capture (__fixtures__/whisper/vad/short): the quick "No." (0.154 s of voice, which -vspd 160
+   *  lost) and the #278 music. */
   const SHORT = (name: string): unknown =>
     JSON.parse(
       readFileSync(
@@ -1319,17 +1320,17 @@ describe("a one-word answer, through the filter as the app runs it (round 2, ite
     );
   /** The engine as captured, at the shortest speech the launch asks the filter for; today's decode of the answer. */
   const engine =
-    (clip: "no" | "music") =>
+    (clip: "no-quick" | "music") =>
     (_: number, args: string[]): Answer =>
       spansOnly(args)
         ? { outputs: [SHORT(`spans-${clip}.vspd${args[args.indexOf("-vspd") + 1]}`)] }
         : {
-            outputs: [SHORT("plain-no")],
-            stderr: stderrOf({ language: "en", p: 0.803162, seconds: 2.6 }),
+            outputs: [SHORT("plain-no-quick")],
+            stderr: stderrOf({ language: "en", p: 0.784205, seconds: 2.9 }),
           };
 
   it("is decoded and kept with its word, never as no speech", async () => {
-    const r = rig(engine("no"));
+    const r = rig(engine("no-quick"));
     const t = await runWhisper(r.ctx, freshSrc());
     expect(r.launches.map(spansOnly)).toEqual([true, false]);
     expect(words(t).join(" ")).toMatch(/^No\.?$/);
