@@ -82,6 +82,7 @@ import {
 } from "./speechWordTimes";
 import { exportFlag, speechModelSources } from "../api/exportFlags";
 import {
+  decodeFrom,
   isPinnedVoiceModel,
   paceSeconds,
   readSpeechRecord,
@@ -2285,6 +2286,9 @@ async function engineFor(
   /** The filter ran first and heard each file of the run (masking): the decode carries none of it, and what it heard
    *  is what the commit point reads. */
   let heardFirst = false;
+  /** The extracts the decode reads instead of a file whose voice starts late (masking), each cut from that file's own:
+   *  made, and held, for the decode's launches only. */
+  const lates: Array<{ wav: string; late: string; fromS: number }> = [];
   const launch = async (
     cpuOnly: boolean,
     afterCrash: boolean,
@@ -2437,6 +2441,18 @@ async function engineFor(
       );
     }
     if (silent.size === items.length) return { done: run };
+    // A file whose voice starts late is decoded from where it starts, from an extract of its own, so a long intro does not
+    // decide the language of the speech after it (speechVoiceFilter.ts, `decodeFrom`).
+    for (const [i, m] of items.entries()) {
+      const fromS = silent.has(i) ? 0 : decodeFrom(voiceHeardOf(heard[i]!.record));
+      const wav = nthFile(decoding, i);
+      if (fromS <= 0 || wav === null) continue;
+      const late = `${wav.replace(/\.wav$/i, "")}.from${Math.round(fromS * 1000)}.wav`;
+      lates.push({ wav, late, fromS });
+      m.decodedFromMs = Math.round(fromS * 1000);
+      m.wavs = [...m.wavs, late];
+      decoding = withFile(decoding, i, late);
+    }
     decoding = withoutFiles(decoding, silent);
     return { done: null };
   };
@@ -2446,15 +2462,22 @@ async function engineFor(
     chipHeld = cpuOnlyNow();
     const asked = await filterFirst();
     if (asked?.done) return asked.done;
-    const cpuOnly = chipHeld || enginePath(decoding, false);
-    const first = await launchWithFallback(cpuOnly, false);
-    if (stopped.by || cpuOnly || ctx.signal?.aborted || !isGpuCrash(first)) return first;
-    const second = await launchWithFallback(true, true);
-    if (stopped.by) return second;
-    const worked = second.code === 0;
-    if (worked) holdCpuOnly(first.code);
-    reportGpuCrash(first.code, worked);
-    return second;
+    return holdingWavs(
+      ctx.store,
+      lates.map((l) => l.late),
+      async () => {
+        for (const l of lates) await extractWav(ctx, l.wav, l.late, { start: l.fromS, end: null });
+        const cpuOnly = chipHeld || enginePath(decoding, false);
+        const first = await launchWithFallback(cpuOnly, false);
+        if (stopped.by || cpuOnly || ctx.signal?.aborted || !isGpuCrash(first)) return first;
+        const second = await launchWithFallback(true, true);
+        if (stopped.by) return second;
+        const worked = second.code === 0;
+        if (worked) holdCpuOnly(first.code);
+        reportGpuCrash(first.code, worked);
+        return second;
+      },
+    );
   };
   const release = async (): Promise<void> => {
     for (const id of jobs) await sup?.forget(id).catch(() => undefined);
@@ -2501,6 +2524,20 @@ function filesOf(args: readonly string[]): string[] {
     else if (args[i] === "-of") out.push("-of", filterOutputOf(args[++i]));
   }
   return out;
+}
+
+/** The file at place `n` of a launch's arguments (counting from 0 by `-f`), or null when it has fewer. */
+function nthFile(args: readonly string[], n: number): string | null {
+  let seen = 0;
+  for (let i = 0; i + 1 < args.length; i++)
+    if (args[i] === "-f" && seen++ === n) return args[i + 1];
+  return null;
+}
+
+/** A launch's arguments with the file at place `n` (counting from 0 by `-f`) read from `wav` instead. */
+function withFile(args: readonly string[], n: number, wav: string): string[] {
+  let seen = 0;
+  return args.map((a, i) => (i > 0 && args[i - 1] === "-f" && seen++ === n ? wav : a));
 }
 
 /** A decoding launch's arguments without the files at the places `drop` names (counting from 0 by `-f`, with the `-of`
@@ -2572,6 +2609,11 @@ interface TranscriptJobMeta {
    *  patched engine's record of what the filter heard, and the transcript is kept under the filter's own key. LOCAL like
    *  the fields above, written only when true. */
   voiceFilter?: boolean;
+  /** Where the decode of this file started, in ms on the clock of the audio the run was handed, when the filter ran first
+   *  and heard its voice start late (masking, speechVoiceFilter.ts `decodeFrom`): the decode read an extract of its own
+   *  that starts there, and the commit point moves its words back by this before it reads the filter's record. LOCAL like
+   *  the fields above, written only when the decode did not start at 0. */
+  decodedFromMs?: number;
 }
 
 /** A run of whisper made into its transcript and kept: the one finish, for the page that ran it
@@ -2637,7 +2679,9 @@ async function finishWhisper(
     // from an engine without our patch: its word times are on the clock of the audio the filter shortened, so it is
     // refused here and never kept, the caller runs the request again, and no launch of this session carries the filter
     // any more. A launch without the filter has nothing of it read or kept. When the filter ran alone first (masking),
-    // its record of this file is beside the decode's output, and is read from there.
+    // its record of this file is beside the decode's output, and is read from there, once the words of a decode that
+    // started where a late voice does are moved back onto the clock that record is on.
+    if (meta.decodedFromMs) shiftWhisperJson(data, meta.decodedFromMs);
     if (meta.voiceFilter === true && data.speech === undefined) {
       const first = await filterOutput(io, meta);
       if (first) data.speech = first.speech as WhisperCppJson["speech"];

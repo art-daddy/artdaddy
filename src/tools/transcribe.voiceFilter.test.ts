@@ -28,6 +28,7 @@ vi.mock("./speechVoiceFilter", async (orig) => {
       real.wordsInVoice(a[0], a[1], mode.value),
     wordTimesInVoice: (...a: Parameters<typeof real.wordTimesInVoice>) =>
       real.wordTimesInVoice(a[0], a[1], mode.value),
+    decodeFrom: (...a: Parameters<typeof real.decodeFrom>) => real.decodeFrom(a[0], mode.value),
     paceSeconds: (...a: Parameters<typeof real.paceSeconds>) => real.paceSeconds(a[0], mode.value),
     spansFirst: () => real.spansFirst(mode.value),
   };
@@ -153,6 +154,8 @@ function rig(answer: (launch: number, args: string[]) => Answer, filterFile = "p
   const texts = new Map<string, string>();
   const kept = new Map<string, unknown>();
   const launches: string[][] = [];
+  /** Every 16 kHz extract asked of ffmpeg, by its arguments. */
+  const extracts: string[][] = [];
   /** The file each 16 kHz extract was made from (through the extracts it was cut from): what a launch is handed. */
   const madeFrom = new Map<string, string>();
   const sourceOf = (p: string): string => (madeFrom.has(p) ? sourceOf(madeFrom.get(p)!) : p);
@@ -202,6 +205,7 @@ function rig(answer: (launch: number, args: string[]) => Answer, filterFile = "p
   const runner = {
     run: async (program: string, args: string[]) => {
       if (program === "ffmpeg") {
+        extracts.push(args);
         files.add(args[args.length - 1]);
         madeFrom.set(args[args.length - 1], args[args.indexOf("-i") + 1]);
         return { code: 0, stdout: "", stderr: "" };
@@ -223,7 +227,7 @@ function rig(answer: (launch: number, args: string[]) => Answer, filterFile = "p
   /** The file a launch's `n`th `-f` was made from. */
   const heardFile = (args: readonly string[], n = 0): string =>
     sourceOf(args.flatMap((a, i) => (a === "-f" ? [args[i + 1]] : []))[n]);
-  return { ctx, launches, kept, texts, heardFile };
+  return { ctx, launches, kept, texts, heardFile, extracts, files };
 }
 
 /** The answer of an engine with our patch, for every file a launch is handed: the filtered JSON with `--vad`, the plain
@@ -759,6 +763,11 @@ describe("masking: the filter runs alone first, and only the files it heard voic
     const t = await runWhisper(r.ctx, freshSrc());
     expect(r.launches.map(spansOnly)).toEqual([true, false]);
     expect(r.launches[1]).not.toContain("--vad");
+    // Its voice starts at 3.02 s: decoded from the start of the same audio the filter heard, as today.
+    expect(r.launches[1][r.launches[1].indexOf("-f") + 1]).toBe(
+      r.launches[0][r.launches[0].indexOf("-f") + 1],
+    );
+    expect(r.extracts.some((a) => a.includes("-ss"))).toBe(false);
     expect(words(t)).toEqual(["Welcome", "back", "to", "the", "show."]);
     expect(t.voice?.spans).toEqual([
       [3.02, 9.84],
@@ -811,33 +820,86 @@ describe("masking: the filter runs alone first, and only the files it heard voic
     expect(kept[2]?.words.map((w) => w.word).join(" ")).toMatch(/ticket/);
   });
 
-  it("on the engine's own output (captured): keeps the words off the music around the speech, which today's decode stamps over it (X4)", async () => {
+  it("on the engine's own output (captured): keeps each word of today's decode inside the voice, never before it (S1)", async () => {
     mode.value = "mask";
     const r = rig((_, args) =>
       spansOnly(args)
         ? {
-            outputs: [JSON.parse(MASK("spans-intro-outro.json"))],
-            stderr: MASK("spans-intro-outro.stderr.txt"),
+            outputs: [JSON.parse(MASK("spans-speech.json"))],
+            stderr: MASK("spans-speech.stderr.txt"),
           }
         : {
-            outputs: [JSON.parse(MASK("plain-intro-outro.json"))],
-            stderr: MASK("plain-intro-outro.stderr.txt"),
+            outputs: [JSON.parse(MASK("plain-speech.json"))],
+            stderr: MASK("plain-speech.stderr.txt"),
           },
     );
     const t = await runWhisper(r.ctx, freshSrc());
     expect(r.launches.map(spansOnly)).toEqual([true, false]);
-    // Decoded without the filter, "Good" runs from 0 s over the 20 s intro and the last full stop to 80 s over the outro.
-    // The recipe's voice starts at 21.72 s; the filter's spans (padding included) run from 21.64 s to 61.31 s.
+    // Voice from 1.48 s (the filter's span, padding included) is decoded from the file's start, as today, and the engine
+    // stamps "Good" from 0 s; the recipe's voice starts at 1.72 s.
+    const fileOf = (a: readonly string[]): string => a[a.indexOf("-f") + 1];
+    expect(fileOf(r.launches[1])).toBe(fileOf(r.launches[0]));
     expect(t.words[0].word).toBe("Good");
-    expect(t.words[0].start_seconds).toBeGreaterThanOrEqual(21.64);
-    expect(t.words[0].start_seconds).toBeLessThanOrEqual(21.72 + 0.5);
-    expect(t.words.every((w) => w.start_seconds >= 21.64 && w.end_seconds <= 61.31)).toBe(true);
+    expect(t.words[0].start_seconds).toBeGreaterThanOrEqual(1.48);
+    expect(t.words.every((w) => w.start_seconds >= 1.48 && w.end_seconds <= 63.26)).toBe(true);
     for (const s of t.segments) {
       expect(s.start_seconds).toBe(s.words[0].start_seconds);
       expect(s.end_seconds).toBe(Math.max(...s.words.map((w) => w.end_seconds)));
     }
     expect(t.language).toBe("en");
   });
+
+  /** vad-lab's X6: 32.8 s of the #278 music, then 40 s of English. The filter heard voice from 34.47 s; decoded from the
+   *  start, the music was heard as Javanese and the speech written as nonsense (59% of its words wrong). */
+  const X6 = { speech: { filter: FILTER_NAME, found: true, spans: [[34470, 72190]] } };
+  const filesOfLaunch = (a: readonly string[]): string[] =>
+    a.flatMap((x, i) => (x === "-f" ? [a[i + 1]] : []));
+
+  it("decodes a file whose voice starts 20 s in or later from where it starts, so its intro never decides its language (X6)", async () => {
+    mode.value = "mask";
+    const r = rig((_, args) => ({
+      outputs: args
+        .filter((a) => a === "-of")
+        .map(() => (spansOnly(args) ? X6 : plain("en", "hello"))),
+      stderr: spansOnly(args) ? "" : stderrOf({ language: "en", seconds: 38.3 }),
+    }));
+    const t = await runWhisper(r.ctx, freshSrc());
+    expect(r.launches.map(spansOnly)).toEqual([true, false]);
+    const [[heard], [decoded]] = r.launches.map(filesOfLaunch);
+    // The decode reads an extract of the run's audio that starts where the voice does.
+    expect(decoded).not.toBe(heard);
+    const cut = r.extracts.find((a) => a[a.indexOf("-i") + 1] === heard);
+    expect(cut?.slice(cut.indexOf("-ss"), cut.indexOf("-ss") + 2)).toEqual(["-ss", "34.470"]);
+    // Its words are kept on the file's clock, inside the voice the filter heard there.
+    expect(t.words.map((w) => [w.word, w.start_seconds, w.end_seconds])).toEqual([
+      ["hello", 34.47, 35.47],
+    ]);
+    expect(t.voice).toEqual({ found: true, spans: [[34.47, 72.19]] });
+    expect(t.language).toBe("en");
+    // The extract is the run's own: gone once the run is.
+    expect(await r.ctx.store.exists(decoded)).toBe(false);
+  });
+
+  it("decodes, of a run over two files, the one whose voice starts late from there and the other from its start, in one launch", async () => {
+    mode.value = "mask";
+    const r = rig((_, args) =>
+      spansOnly(args)
+        ? { outputs: [X6, { speech: SPOKEN.speech }] }
+        : { outputs: [plain("en", "hello"), DECODED] },
+    );
+    const srcs = [freshSrc(), freshSrc()];
+    const outcomes = await ensureTranscripts(r.ctx, srcs);
+    expect(outcomes.every((o) => o.ok)).toBe(true);
+    expect(r.launches.map(spansOnly)).toEqual([true, false]);
+    const [heard, decoded] = r.launches.map(filesOfLaunch);
+    expect(decoded).toHaveLength(2);
+    expect(decoded[0]).not.toBe(heard[0]);
+    expect(decoded[1]).toBe(heard[1]);
+    const kept = await Promise.all(srcs.map((s) => peekTranscript(r.ctx, s)));
+    expect(kept[0]?.words.map((w) => [w.word, w.start_seconds])).toEqual([["hello", 34.47]]);
+    expect(kept[1]?.words.map((w) => w.word)).toEqual(["Welcome", "back", "to", "the", "show."]);
+  });
+
   it("decodes as before the filter when the engine writes no record (one without the patch), and says so once", async () => {
     mode.value = "mask";
     const r = rig((_, args) => ({

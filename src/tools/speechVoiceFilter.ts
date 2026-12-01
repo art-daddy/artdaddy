@@ -7,7 +7,8 @@
 //   * the rules a launch must keep (`voiceFilterArgvProblem`, which the launch guard in speechModel.ts applies);
 //   * the record the patched engine writes in its JSON, read strictly (`readSpeechRecord`);
 //   * how the app uses what the filter heard (`VOICE_FILTER_MODE`): which words of a transcript are kept and at what times
-//     (`wordsInVoice`, `wordTimesInVoice`) and which seconds a run counts in this PC's pace (`paceSeconds`);
+//     (`wordsInVoice`, `wordTimesInVoice`), where a decode starts (`decodeFrom`) and which seconds a run counts in this
+//     PC's pace (`paceSeconds`);
 //   * the arithmetic on the spans it reports: the no-speech stretches (the complement, 1 s or more), the shift of a window
 //     cut out on its own, the seconds of voice, and the mapping onto a clip's project frames.
 // Everything else imports it and never restates a setting. Pure: no engine, no storage, no clock, no switch.
@@ -28,7 +29,8 @@ export type Span = readonly [start: number, end: number];
 /** How the app uses what the filter heard. The one place the choice lives; nothing outside this module assumes either.
  *  - "cut", whisper.cpp's own `--vad`: the engine decodes only the voice the filter kept, packed together, and our patch
  *    maps each word's time back onto the file's clock. A file with no voice is not decoded.
- *  - "mask", a candidate the lab is scoring (1 Dec 2026): the engine decodes the file's own audio, as before the filter;
+ *  - "mask", a candidate the lab is scoring (1 Dec 2026): the engine decodes the file's own audio, as before the filter
+ *    (from where its voice starts when that is late, so a long intro does not decide its language: `decodeFrom`);
  *    the filter only skips the decode of a file with no voice, the sentences written outside the voice it heard are
  *    dropped and the words of the others are kept within it. It runs the filter alone first ({@link SPANS_ONLY_FLAG},
  *    which only the patched engine has: vad-engine's build of 1 Dec 2026, not yet published), so switching to it is
@@ -349,6 +351,23 @@ export function wordTimesInVoice(
     const start = Math.min(Math.max(word[0], lo), hi);
     return [start, Math.min(Math.max(word[1], start), hi)] as const;
   });
+}
+
+/** When masking, a file whose voice starts this many seconds in or later is decoded from where its voice starts.
+ *  whisper.cpp guesses a run's language from the first 30 s of the audio it is handed (from its start, whatever `-ot`
+ *  says), so a long music intro decided the language of the speech after it: vad-lab's X6 (32.8 s of the #278 music,
+ *  then 40 s of English) was heard as Javanese at p 0.21 and its speech written as nonsense (59% of the words wrong),
+ *  then refused at greedy and decoded at beam 5 as Javanese (69% wrong). Voice that starts earlier leaves the decode as
+ *  it is today: the first 30 s then hold 10 s of it or more (X4, 20 s of music then English, is heard as English). */
+export const LATE_VOICE_S = 20;
+
+/** Where the decode of a file starts, in SOURCE seconds of the audio the run was handed, by {@link VOICE_FILTER_MODE}: at
+ *  the start, as before the filter, unless masking a file whose voice starts {@link LATE_VOICE_S} or later, which is
+ *  decoded from the start of its first span of voice (padding included). Cutting decodes only the voice already. */
+export function decodeFrom(voice: VoiceHeard, mode: VoiceFilterMode = VOICE_FILTER_MODE): number {
+  if (mode === "cut" || !voice.found) return 0;
+  const first = normalizeSpans(voice.spans)[0];
+  return first !== undefined && first[0] >= LATE_VOICE_S ? first[0] : 0;
 }
 
 /** The seconds of audio a finished run with the filter counts in this PC's pace (speechPace.ts, `recordSpeechRun`): the

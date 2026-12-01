@@ -11,7 +11,9 @@ import { readPace, recordSpeechRun, type SpeechBackend } from "./speechPace";
 import type { Clip } from "../timeline/model";
 import {
   complementSpans,
+  decodeFrom,
   isPinnedVoiceModel,
+  LATE_VOICE_S,
   msToSeconds,
   namesPinnedVoiceModel,
   NO_SPEECH_MIN_S,
@@ -1558,6 +1560,28 @@ describe("how the app uses what the filter heard (the mode)", () => {
       [58.53, 59.08],
       [59.08, 61.31],
     ]);
+  });
+
+  it("decodes from the start, except, when masking, a file whose voice starts late, from where its voice starts", () => {
+    fc.assert(
+      fc.property(voiceArb, (voice) => {
+        expect(decodeFrom(voice, "cut")).toBe(0);
+        const from = decodeFrom(voice, "mask");
+        if (!voice.found) {
+          expect(from).toBe(0);
+          return;
+        }
+        const first = Math.min(...voice.spans.map(([a]) => a));
+        // Never after the voice starts, so no voice is left out of the decode.
+        expect(from).toBeLessThanOrEqual(first);
+        // Voice that starts early is decoded as today, from the start; a late one from its start, so the first 30 s the
+        // engine guesses the language from begin with voice.
+        expect(from).toBe(first < LATE_VOICE_S ? 0 : first);
+      }),
+    );
+    // vad-lab's clips: X6 (32.8 s of music first) from its voice; S1 (voice from 1.48 s) from the start.
+    expect(decodeFrom({ found: true, spans: [[34.47, 72.19]] }, "mask")).toBe(34.47);
+    expect(decodeFrom({ found: true, spans: [[1.48, 63.26]] }, "mask")).toBe(0);
   });
   it("counts in the pace no second of a file with no voice, the voice it kept when cutting, all the audio when masking", () => {
     const none = { found: false, spans: [] };
