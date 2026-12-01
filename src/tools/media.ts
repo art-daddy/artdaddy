@@ -5,7 +5,12 @@ import type { ClientToolContext } from "./context";
 import { AAC_SAMPLE_RATE, replacedRates } from "./ffmpegPolicy";
 import { shortHash } from "./hash";
 import { stillPicture } from "../media/stillPicture";
-import { dropOwnedOutput, prepareOwnedOutput, registerOwnedOutput } from "./import";
+import {
+  dropOwnedOutput,
+  keepOwnedOutput,
+  prepareOwnedOutput,
+  registerOwnedOutput,
+} from "./import";
 import { unresolvedRefError } from "./refState";
 import type { ClientToolRegistry } from "./registry";
 import { kindOf } from "../media/formats";
@@ -303,7 +308,7 @@ export async function runFfmpegTool(
       `AAC, such as WAV, FLAC, MP3 or Opus.`
     : undefined;
   const stderrTail = stderrExcerpt(r.stderr);
-  const exists = await ctx.store.exists(outPath);
+  const exists = await ctx.store.exists(outPath).catch(() => false);
   if (r.code !== 0 || !exists) {
     await dropOwnedOutput(ctx.store, out);
     return {
@@ -339,6 +344,7 @@ export async function runFfmpegTool(
     };
   }
   // Non-media output (e.g. a text artifact): a project-relative ref, no system path.
+  keepOwnedOutput(out);
   return {
     ok: true,
     output_ref: ctx.store.toRef(outPath),
@@ -393,7 +399,7 @@ export async function clipVideoTool(
   cmd.push(outPath);
 
   const r = await ctx.runner.run("ffmpeg", cmd);
-  const exists = await ctx.store.exists(outPath);
+  const exists = await ctx.store.exists(outPath).catch(() => false);
   if (r.code !== 0 || !exists) {
     await dropOwnedOutput(ctx.store, out);
     return { ok: false, error: stderrExcerpt(r.stderr || r.stdout || "ffmpeg failed", 500) };
@@ -473,7 +479,7 @@ export async function cropImageTool(
     "1",
     outPath,
   ]);
-  const exists = await ctx.store.exists(outPath);
+  const exists = await ctx.store.exists(outPath).catch(() => false);
   if (r.code !== 0 || !exists) {
     await dropOwnedOutput(ctx.store, out);
     return { ok: false, error: stderrExcerpt(r.stderr || r.stdout || "ffmpeg crop failed", 500) };

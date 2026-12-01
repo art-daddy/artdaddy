@@ -243,7 +243,7 @@ export async function downloadVideoTool(
   cmd.push("-o", outPath, "--no-playlist", "--no-warnings", "--force-overwrites", url);
 
   const r = await runYtdlp(ctx.runner, cmd, false);
-  const exists = await ctx.store.exists(outPath);
+  const exists = await ctx.store.exists(outPath).catch(() => false);
   if (r.code !== 0 || !exists) {
     await dropOwnedOutput(ctx.store, out);
     // A bare "cancelled" reads as "the user stopped it", and nobody had. The only thing that

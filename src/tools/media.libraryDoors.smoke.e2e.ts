@@ -323,12 +323,17 @@ describe("media a tool makes, or a folder brings in, reaches the library whateve
   it("Stop while a finished output is handed to the library: no row, and nothing of it is left once the project closes", async () => {
     const stop = new AbortController();
     // The person presses Stop as the hand-over begins: ffmpeg has finished, and the app starts filing its output (it
-    // copies the file, or, before art-daddy/artdaddy#62, read it whole).
+    // hashes and moves the file; between art-daddy/artdaddy#62's first two rounds it copied it, and before #62 it read
+    // it whole).
     const output = /joined stopped\.mov$/;
     const { dir, ctx } = await project(
       "stopped",
       (b) => ({
         ...b,
+        probeMedia: async (p, head) => {
+          if (output.test(p)) stop.abort();
+          return b.probeMedia!(p, head);
+        },
         copyFile: async (from, to) => {
           if (output.test(from)) stop.abort();
           return b.copyFile!(from, to);

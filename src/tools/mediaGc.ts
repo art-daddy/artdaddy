@@ -23,6 +23,9 @@ import { proxyKey } from "../preview/proxyPaths";
 import { captureError } from "../observability/sentry";
 import { projectIdOfDir } from "./dataRoot";
 import { isTempName } from "./tempNames";
+import { isRunFolderName, runFolderHeld } from "./runFolders";
+import { pathsJobsHold } from "./projectTemps";
+import { foreignProjectLock } from "./projectLock";
 
 /** Add every clip `media_ref` string in a timeline-shaped value to `into`. Tolerant of `unknown`
  *  (chat checkpoints are typed loosely) + malformed shapes — a bad snapshot just contributes nothing. */
@@ -273,7 +276,8 @@ function liveArtifactKeys(clips: LibraryClip[]): string[] {
 
 /** Close-time GC of the derived-artifact cache. Removes regeneratable files under
  *  `internals/cache/` that nothing persisted points at, keeping user deliverables
- *  and the per-asset proxies/posters/thumbnails of media that is still live.
+ *  and the per-asset proxies/posters/thumbnails of media that is still live, and the run folders of
+ *  tool executions that nothing holds or names (what a crash or a text output left).
  *  Same fail-closed contract as {@link sweepOwnedMedia}: if an authoritative reference
  *  source exists but can't be read, remove NOTHING. Returns the relative paths removed. */
 export async function sweepArtifactCache(
@@ -300,6 +304,12 @@ export async function sweepArtifactCache(
     return { removed: [] };
   }
   const liveKeys = liveArtifactKeys(refs.clips);
+  // A run folder is judged only when what could still be writing one can be told: the jobs of the app
+  // process, and no other machine with the project open (its executions are invisible from here).
+  const foreign = await foreignProjectLock(store.fsForProjectRegistry(), store.projectDir).catch(
+    () => true,
+  );
+  const jobPaths = foreign ? null : await pathsJobsHold();
 
   const removed: string[] = [];
   for (const sub of subs) {
@@ -313,13 +323,24 @@ export async function sweepArtifactCache(
       continue;
     }
     for (const e of entries) {
-      if (e.isDirectory) continue; // one level deep; scratch folders are the temp sweep's
-      // A temp is not its asset's artifact: a half-built proxy carries the asset's key, and was kept
-      // for as long as the asset lived. The temp sweep (projectTemps.ts) removes it once stale.
-      if (isTempName(e.name)) continue;
       const rel = `${sub.name}/${e.name}`;
-      if (refs.mentions(e.name)) continue; // a checkpoint/timeline/catalog can still reach it
-      if (assetDerived && liveKeys.some((k) => e.name.includes(k))) continue; // still-live asset
+      if (e.isDirectory) {
+        // A run folder holds what one execution of a tool wrote (import.ts prepareOwnedOutput). The
+        // execution removes it on every way it ends, so one that no call of this app holds and no job
+        // names is what a crash left, or a text output: it goes whole once no reference names it.
+        // Any other folder is scratch, the temp sweep's (projectTemps.ts).
+        if (!jobPaths || !isRunFolderName(e.name)) continue;
+        const folder = joinPath(cacheDir, rel);
+        if (runFolderHeld(folder)) continue;
+        if ([...jobPaths].some((p) => p === folder || p.startsWith(`${folder}/`))) continue;
+        if (refs.mentions(e.name)) continue;
+      } else {
+        // A temp is not its asset's artifact: a half-built proxy carries the asset's key, and was
+        // kept for as long as the asset lived. The temp sweep (projectTemps.ts) removes it once stale.
+        if (isTempName(e.name)) continue;
+        if (refs.mentions(e.name)) continue; // a checkpoint/timeline/catalog can still reach it
+        if (assetDerived && liveKeys.some((k) => e.name.includes(k))) continue; // still-live asset
+      }
       try {
         await store.remove(joinPath(cacheDir, rel));
         removed.push(rel);

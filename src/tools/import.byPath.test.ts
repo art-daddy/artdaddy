@@ -10,8 +10,9 @@ import { describe, expect, it } from "vitest";
 
 import type { CommandRunner } from "./command";
 import type { ClientToolContext } from "./context";
-import { importMediaTool } from "./import";
+import { dropOwnedOutput, importMediaTool, prepareOwnedOutput } from "./import";
 import { clipVideoTool, cropImageTool, runFfmpegTool } from "./media";
+import { sweepArtifactCache } from "./mediaGc";
 import { downloadVideoTool } from "./net";
 import {
   INTERNAL_DIR,
@@ -339,7 +340,7 @@ describe("media a tool wrote enters the library by path, whatever its size", () 
 
     expect(catalogRows(disk)).toEqual([]);
     expect(reads).toEqual([]);
-    expect(disk.copiesOf(disk.produced!.bytes)).not.toEqual([]); // what ffmpeg made is still there
+    expect(cacheFiles(disk)).toEqual([]); // nothing of an output that never reached the library
   });
 });
 
@@ -349,25 +350,20 @@ function cacheFiles(disk: Disk): string[] {
 }
 
 // The library never loses the only copy of what a tool made, a media id is always the hash of its
-// file's bytes, and a tool takes over only a file it wrote itself, where no other call can reach it.
+// The library never holds bytes under an id that is not their hash, a tool takes over only a file it
+// wrote itself, where no other call can reach it, and an output that does not reach the library leaves
+// nothing in the project.
 describe("a tool's output is handed to the library safely", () => {
   for (const [name, run] of PRODUCERS) {
-    it(`${name}: when the catalog cannot be written, what the tool made is kept outside the library`, async () => {
+    it(`${name}: when the catalog cannot be written, nothing of what the tool made is left`, async () => {
       const disk = withParts(new Disk());
-      let outsideAtPublication: string[] = [];
-      disk.failCatalogWrite = () => {
-        outsideAtPublication = disk
-          .copiesOf(disk.produced!.bytes)
-          .filter((k) => !k.startsWith(`${DIR}/library/`));
-      };
+      disk.failCatalogWrite = () => undefined;
 
       await expect(run(ctxOn(disk))).rejects.toThrow();
 
       expect(catalogRows(disk)).toEqual([]);
-      // While the row was being written, a copy sat where the library's clean-up never looks
-      // (a crash there loses nothing), and after the failure the bytes are still on the disk.
-      expect(outsideAtPublication).not.toEqual([]);
-      expect(disk.copiesOf(disk.produced!.bytes)).not.toEqual([]);
+      expect(disk.copiesOf(disk.produced!.bytes)).toEqual([]);
+      expect(cacheFiles(disk)).toEqual([]);
     });
   }
 
@@ -428,5 +424,45 @@ describe("a tool's output is handed to the library safely", () => {
     expect(r.ok).toBe(false);
     expect(await ctx.store.resolveMediaRef(String(imported.media_ref))).toBe(kept);
     expect(disk.files.get(kept)).toEqual(text("a film already in the library"));
+  });
+});
+
+// A crash ends no execution properly, so the close-time cleanup removes the run folders nothing holds,
+// under the same guard as every delete that relies on "nothing names this".
+describe("the close-time cleanup removes what no execution finished, and nothing else", () => {
+  const leftBehind = (disk: Disk, name: string): string => {
+    const folder = `${DIR}/${INTERNAL_DIR}/cache/ffmpeg/${name}`;
+    disk.put(`${folder}/joined.mp4`, `a partial film in ${name}`, true);
+    return folder;
+  };
+
+  it("a run folder a crash left goes; one still being written, or one a row names, stays", async () => {
+    const disk = withParts(new Disk());
+    const ctx = ctxOn(disk);
+    const crashed = leftBehind(disk, "run-crashed");
+    const running = await prepareOwnedOutput(ctx.store, "ffmpeg", "joined.mp4");
+    disk.put(running.path, "a film still being written", true);
+    const named = leftBehind(disk, "run-named");
+    const linked = await importMediaTool({ source: { path: `${named}/joined.mp4` } }, ctx);
+    expect(linked.ok, JSON.stringify(linked)).toBe(true);
+
+    const { removed } = await sweepArtifactCache(ctx.store);
+
+    expect(removed).toEqual(["ffmpeg/run-crashed"]);
+    expect(cacheFiles(disk).filter((k) => k.startsWith(`${crashed}/`))).toEqual([]);
+    expect(disk.files.has(running.path)).toBe(true);
+    expect(disk.files.has(`${named}/joined.mp4`)).toBe(true);
+    await dropOwnedOutput(ctx.store, running);
+  });
+
+  it("removes nothing while the catalog is damaged", async () => {
+    const disk = withParts(new Disk());
+    const crashed = leftBehind(disk, "run-crashed");
+    disk.texts.set(`${DIR}/${INTERNAL_DIR}/library.json`, '{"version": 1, "clips": [');
+
+    const { removed } = await sweepArtifactCache(ctxOn(disk).store);
+
+    expect(removed).toEqual([]);
+    expect(disk.files.has(`${crashed}/joined.mp4`)).toBe(true);
   });
 });

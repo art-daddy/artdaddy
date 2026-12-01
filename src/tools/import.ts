@@ -21,6 +21,7 @@ import { recordImport } from "../api/editorEvents";
 import { projectIdOfDir } from "./dataRoot";
 import { writeLibraryCatalog } from "./libraryCatalog";
 import { projectReferences } from "./mediaGc";
+import { holdRunFolder, releaseRunFolder } from "./runFolders";
 import { indexImportedSource, transcriptQueueStatus, type QueueStatus } from "./transcriptQueue";
 import {
   acceptedMediaSummary,
@@ -333,52 +334,44 @@ export async function prepareOwnedOutput(
   tool: string,
   filename: string,
 ): Promise<OwnedOutput> {
-  const folder = `${tool}/run-${runId()}`;
-  const path = await store.prepareArtifact(`${folder}/${filename}`);
-  if (await store.exists(path)) throw new Error(`the output folder for ${filename} is not new`);
-  const out: OwnedOutput = { path, folder: store.artifactPath(folder) };
+  const rel = `${tool}/run-${runId()}`;
+  const out: OwnedOutput = {
+    path: store.artifactPath(`${rel}/${filename}`),
+    folder: store.artifactPath(rel),
+  };
+  // Held before the folder exists, so a close-time sweep never takes it from under this execution.
+  holdRunFolder(out.folder);
+  await store.prepareArtifact(`${rel}/${filename}`);
+  if (await store.exists(out.path)) {
+    releaseRunFolder(out.folder);
+    throw new Error(`the output folder for ${filename} is not new`);
+  }
   ownedOutputs.add(out);
   return out;
 }
 
-/** Remove an execution's output folder when its command failed or wrote nothing to keep. */
+/** Remove an execution's output folder: its command failed or wrote nothing to keep. */
 export async function dropOwnedOutput(store: ProjectStoreAccess, out: OwnedOutput): Promise<void> {
   ownedOutputs.delete(out);
   await store.remove(out.folder).catch(() => undefined);
+  releaseRunFolder(out.folder);
 }
 
-/** A native copy of an execution's output, made beside it and hashed: the id is the hash of the very
- *  bytes that will be moved into the library, and the output itself is not touched. Null where the
- *  platform cannot copy, hash and rename natively. */
-async function stageOwnedCopy(store: ProjectStoreAccess, path: string): Promise<StagedFile | null> {
-  if (!store.canStreamImport || !store.canRename || !store.canCopyFile) return null;
-  const copy = `${path}.library`;
-  const drop = () => store.remove(copy).catch(() => undefined);
-  try {
-    await store.copyFile(path, copy);
-    const probe = await store.probeMedia(copy, HEAD_BYTES);
-    const size = await store.byteSize(path);
-    if (!probe || (size !== null && probe.size !== size))
-      throw new Error("the copy of the output for the library is incomplete");
-    return {
-      id12: probe.id12,
-      size: probe.size,
-      head: probe.head,
-      commit: (dest) => store.rename(copy, dest),
-      discard: drop,
-    };
-  } catch (e) {
-    await drop();
-    throw e;
-  }
+/** Keep an execution's output where it is (a text output, read by its `output_ref`). From now on the
+ *  close-time cache sweep judges its folder like any cached file: it goes once nothing names it. */
+export function keepOwnedOutput(out: OwnedOutput): void {
+  ownedOutputs.delete(out);
+  releaseRunFolder(out.folder);
 }
 
 /** Add the media file one execution wrote (`prepareOwnedOutput`) to the library and return its entry.
- *  Where the platform can copy and hash natively, its bytes never cross into the webview, whatever
- *  its size: a copy is hashed and moved into the library. The output stays where it is until the
- *  catalog row is written, so a failed or interrupted publication never loses the only copy of what
- *  the tool made; its folder goes once the row is in. Elsewhere (tests, the web build) the output is
- *  read whole, under the store's read ceiling. */
+ *  Where the platform can hash and rename natively, the file is hashed where it is and MOVED into the
+ *  library: a rename, since the run folder and `library/` are in the same project, so its bytes never
+ *  cross into the webview and are never on the disk twice. Nothing can replace the file between the
+ *  hash and the move: the folder is this execution's own and its command has ended. Elsewhere (tests,
+ *  the web build) the file is read whole, under the store's read ceiling, and copied. Whether its row
+ *  is written or not, the execution's folder goes: an output that does not reach the library leaves
+ *  nothing in the project (registration removes what it moved into `library/` unless a row names it). */
 export async function registerOwnedOutput(
   store: ProjectStoreAccess,
   out: OwnedOutput,
@@ -389,17 +382,16 @@ export async function registerOwnedOutput(
 ): Promise<LibEntry> {
   if (!ownedOutputs.delete(out))
     throw new Error("only an output this execution created can be added to the library");
-  const staged = await stageOwnedCopy(store, out.path);
-  let entry: LibEntry;
   try {
-    const src = staged ?? (await store.readBytes(out.path));
-    entry = await registerLibraryClip(store, src, filename, kind, source, undefined, opts);
-  } catch (e) {
-    await staged?.discard();
-    throw e;
+    const src =
+      store.canStreamImport && store.canRename
+        ? await stageByPath(store, out.path, true)
+        : await store.readBytes(out.path);
+    return await registerLibraryClip(store, src, filename, kind, source, undefined, opts);
+  } finally {
+    await store.remove(out.folder).catch(() => undefined);
+    releaseRunFolder(out.folder);
   }
-  await store.remove(out.folder).catch(() => undefined);
-  return entry;
 }
 
 /** Tell the UI the library changed. Lives beside the catalog's one write, which announces every
