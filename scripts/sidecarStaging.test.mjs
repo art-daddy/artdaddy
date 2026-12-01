@@ -20,12 +20,57 @@ import {
   rewriteYtDlpPin,
   stalePaths,
   verifySha256,
+  voiceFilterPin,
+  voiceFilterUrl,
   withDownloadRetries,
   YT_DLP_PIN,
   ytDlpPin,
 } from "./sidecarStaging.mjs";
+import { VOICE_FILTER_MODEL, VOICE_FILTER_RESOURCE } from "../src/tools/speechVoiceFilter.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
+
+describe("the voice filter's model is staged and bundled where speechVoiceFilter.ts pins it", () => {
+  const source = readFileSync(join(here, "..", "src", "tools", "speechVoiceFilter.ts"), "utf8");
+  const pin = voiceFilterPin(source);
+
+  it("reads exactly the module's own name, size, SHA-256 and place", () => {
+    expect(pin).toEqual({ ...VOICE_FILTER_MODEL, resource: VOICE_FILTER_RESOURCE });
+  });
+
+  // tauri.windows.conf.json's list replaces the base list on Windows, so a file only the base list names ships on macOS
+  // and Linux and is missing from every Windows installer.
+  it("is in the bundle's resources on every platform", () => {
+    const covers = (glob, path) =>
+      new RegExp(`^${glob.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("**/*", "\u0000").replaceAll("*", "[^/]*").replaceAll("\u0000", ".*")}$`).test(path);
+    for (const conf of ["tauri.conf.json", "tauri.windows.conf.json"]) {
+      const { resources } = JSON.parse(readFileSync(join(here, "..", "src-tauri", conf), "utf8")).bundle;
+      expect(resources.some((glob) => covers(glob, pin.resource)), `${conf} bundles ${pin.resource}`).toBe(true);
+    }
+  });
+
+  it("is fetched at a pinned commit, never a branch", () => {
+    expect(voiceFilterUrl(pin)).toMatch(new RegExp(`^https://huggingface\\.co/ggml-org/whisper-vad/resolve/[0-9a-f]{40}/${pin.file.replaceAll(".", "\\.")}$`));
+  });
+
+  it("refuses to guess a pin it cannot read", () => {
+    const without = (pattern, by) => source.replace(pattern, by);
+    for (const broken of [
+      without(/export const VOICE_FILTER_MODEL\b/, "export const SOME_OTHER_MODEL"),
+      without(/sha256: "[0-9a-f]{64}"/, "sha256: PINNED_SHA256"),
+      without(/bytes: [0-9_]+/, "bytes: SIZE"),
+      without(/file: "[^"]+"/, "file: NAME"),
+      without(/export const VOICE_FILTER_RESOURCE\b/, "export const SOME_PLACE"),
+      without(/(export const VOICE_FILTER_RESOURCE\b[^=]*=\s*`)[^`]*`/, "$1resources/speech/${SOMETHING_ELSE}`"),
+    ])
+      expect(() => voiceFilterPin(broken)).toThrow(/speechVoiceFilter\.ts|VOICE_FILTER/);
+  });
+
+  it("refuses a place in resources/whisper/, which fetch-sidecars prunes, or outside resources/", () => {
+    for (const place of ["resources/whisper/${VOICE_FILTER_MODEL.file}", "speech/${VOICE_FILTER_MODEL.file}", "resources/${VOICE_FILTER_MODEL.file}"])
+      expect(() => voiceFilterPin(source.replace(/(export const VOICE_FILTER_RESOURCE\b[^=]*=\s*`)[^`]*`/, `$1${place}\``))).toThrow(/own folder/);
+  });
+});
 
 describe("the ffmpeg each platform ships is pinned", () => {
   // Every triple a release workflow builds, read from the workflows themselves (Windows builds on

@@ -2,9 +2,10 @@
 // Fetch the REAL per-platform sidecar binaries into src-tauri/binaries/<name>-<triple>
 // for a RELEASE build. setup-sidecars.mjs only copies host PATH binaries (dev);
 // this downloads self-contained builds so the shipped app needs nothing installed.
+// Also the voice filter's model (data, the same on every platform) into src-tauri/resources/speech/.
 // Idempotent: skips a binary that already exists (pass --force to refetch).
 //
-//   node scripts/fetch-sidecars.mjs [--only yt-dlp,ffmpeg,whisper-cli] [--force]
+//   node scripts/fetch-sidecars.mjs [--only yt-dlp,ffmpeg,whisper-cli,voice-filter] [--force]
 //   TARGET_TRIPLE=aarch64-apple-darwin node scripts/fetch-sidecars.mjs   (cross)
 import { execSync, spawnSync } from "node:child_process";
 import {
@@ -32,6 +33,8 @@ import {
   isPinnedBuild,
   matchesSha256,
   stalePaths,
+  voiceFilterPin,
+  voiceFilterUrl,
   ytDlpPin,
 } from "./sidecarStaging.mjs";
 import { checkWhisper, verifyWhisperUnicodeProof } from "./smoke-whisper.mjs";
@@ -39,6 +42,11 @@ import { checkWhisper, verifyWhisperUnicodeProof } from "./smoke-whisper.mjs";
 const here = dirname(fileURLToPath(import.meta.url));
 const binariesDir = join(here, "..", "src-tauri", "binaries");
 const whisperResDir = join(here, "..", "src-tauri", "resources", "whisper");
+// The voice filter's model (art-daddy/backlog#318): data the engine reads, bundled on every platform. Its name, size,
+// SHA-256 and place in the bundle are speechVoiceFilter.ts's, the one authority; its own folder, because the whisper
+// folder is pruned of anything the engine's zip did not bring.
+const voiceFilter = voiceFilterPin(readFileSync(join(here, "..", "src", "tools", "speechVoiceFilter.ts"), "utf8"));
+const stagedVoiceFilter = join(here, "..", "src-tauri", ...voiceFilter.resource.split("/"));
 // Same source of truth the app and tauri.conf.json use; a literal here would stage a
 // file under a name the externalBin entry cannot find, and only fail at runtime.
 const { identity } = JSON.parse(readFileSync(join(here, "..", "src", "brand.json"), "utf8"));
@@ -99,6 +107,11 @@ const stagedFfmpegIsPinned = () =>
   ["ffmpeg", "ffprobe"].every((n) => isPinnedBuild(stagedVersion(n), ffmpegPin(triple)));
 /** The staged yt-dlp is byte-for-byte the pinned one. Needs no run, so it also holds for a cross build. */
 const stagedYtDlpIsPinned = () => existsSync(staged("yt-dlp")) && matchesSha256(readFileSync(staged("yt-dlp")), ytDlpPin(osName).sha256);
+/** The staged voice filter is byte-for-byte the pinned model. */
+const stagedVoiceFilterIsPinned = () => {
+  if (!existsSync(stagedVoiceFilter) || statSync(stagedVoiceFilter).size !== voiceFilter.bytes) return false;
+  return matchesSha256(readFileSync(stagedVoiceFilter), voiceFilter.sha256);
+};
 function extract(archive, outDir) {
   mkdirSync(outDir, { recursive: true });
   execSync(`tar -xf "${archive}" -C "${outDir}"`, { stdio: "inherit" }); // bsdtar handles .zip + .tar.*
@@ -136,6 +149,17 @@ function findFiles(dir, pred) {
 async function fetchYtDlp() {
   const pin = ytDlpPin(osName);
   stage("yt-dlp", await downloadPinned(pin, join(tmp, pin.name)));
+}
+
+// The same file on every platform, and no program: the engine reads it when the app passes `-vm <its path>`.
+async function fetchVoiceFilter() {
+  const download = await downloadPinned(
+    { url: voiceFilterUrl(voiceFilter), sha256: voiceFilter.sha256 },
+    join(tmp, voiceFilter.file),
+  );
+  mkdirSync(dirname(stagedVoiceFilter), { recursive: true });
+  copyFileSync(download, stagedVoiceFilter);
+  console.log(`  staged the voice filter ${voiceFilter.file} -> ${stagedVoiceFilter} (${statSync(stagedVoiceFilter).size} bytes)`);
 }
 
 async function fetchFfmpeg() {
@@ -427,6 +451,16 @@ async function main() {
       console.warn(`  FAILED ${key}: ${e.message}`);
     }
   }
+  if (want("voice-filter")) {
+    if (!force && stagedVoiceFilterIsPinned()) console.log("  skip voice-filter (already staged; --force to refetch)");
+    else {
+      try {
+        await fetchVoiceFilter();
+      } catch (e) {
+        console.warn(`  FAILED voice-filter: ${e.message}`);
+      }
+    }
+  }
   rmSync(tmp, { recursive: true, force: true });
 
   // Guard (F8): fail loudly if any externalBin the bundler needs is missing for
@@ -461,6 +495,16 @@ async function main() {
       process.exit(1);
     }
     console.log(`[fetch-sidecars] verified yt-dlp is the pinned ${pin.version}.`);
+  }
+
+  // The artifact, not the download, as for yt-dlp: the bundle lists resources/speech/*, and a missing or different
+  // model would leave every transcription without its voice filter.
+  if (want("voice-filter")) {
+    if (!stagedVoiceFilterIsPinned()) {
+      console.error(`\n[fetch-sidecars] the staged voice filter (${stagedVoiceFilter}) is not the pinned ${voiceFilter.file} (${voiceFilter.bytes} bytes, sha256 ${voiceFilter.sha256}).`);
+      process.exit(1);
+    }
+    console.log(`[fetch-sidecars] verified the voice filter is the pinned ${voiceFilter.file}.`);
   }
 
   // The artifact, not the download: a failed fetch is only a warning above and would leave an

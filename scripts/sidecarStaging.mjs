@@ -281,6 +281,40 @@ export function stalePaths(existing, incoming) {
   return existing.filter((n) => !keep.has(n.toLowerCase()));
 }
 
+/** Where the voice filter's model is fetched from at build time: Hugging Face's ggml-org/whisper-vad (MIT), at the
+ *  commit that added v6.2.0, not `main`, so an upload there cannot change what a build fetches. Whether the bytes are
+ *  the model is decided by the pin alone ({@link voiceFilterPin}). */
+export const VOICE_FILTER_HOST = Object.freeze({ repo: "ggml-org/whisper-vad", commit: "9ffd54a1e1ee413ddf265af9913beaf518d1639b" });
+
+export const voiceFilterUrl = (pin, host = VOICE_FILTER_HOST) =>
+  `https://huggingface.co/${host.repo}/resolve/${host.commit}/${pin.file}`;
+
+/** The voice filter's model as src/tools/speechVoiceFilter.ts pins it, read from that file's source: it is the one
+ *  authority for the file's name, size, SHA-256 and place in the bundle, and this script runs on plain Node, which cannot
+ *  import TypeScript. scripts/sidecarStaging.test.mjs checks what this reads against the module's real exports. Throws,
+ *  rather than guess, when a constant is not found as a plain literal, and for a place inside resources/whisper/, which
+ *  fetch-sidecars prunes of anything the engine's zip did not bring. */
+export function voiceFilterPin(source) {
+  const model = /export const VOICE_FILTER_MODEL\b[^{=]*=[^{]*\{([^}]*)\}/.exec(String(source));
+  if (!model) throw new Error("speechVoiceFilter.ts has no VOICE_FILTER_MODEL object to read the pin from");
+  const field = (name, value) => {
+    const found = new RegExp(`(?:^|[\\s,{])${name}:\\s*(${value})\\s*(?:,|$)`).exec(model[1]);
+    if (!found) throw new Error(`VOICE_FILTER_MODEL.${name} is not a plain literal in speechVoiceFilter.ts`);
+    return found[1];
+  };
+  const file = JSON.parse(field("file", '"[A-Za-z0-9._-]+\\.bin"'));
+  const bytes = Number(field("bytes", "[1-9][0-9_]*").replaceAll("_", ""));
+  const sha256 = JSON.parse(field("sha256", '"[0-9a-f]{64}"'));
+  const place = /export const VOICE_FILTER_RESOURCE\b[^=]*=\s*(`[^`]*`|"[^"]*")\s*;/.exec(String(source));
+  if (!place) throw new Error("speechVoiceFilter.ts has no VOICE_FILTER_RESOURCE string to read the bundle place from");
+  const resource = place[1].slice(1, -1).replaceAll("${VOICE_FILTER_MODEL.file}", file);
+  if (/[$`"\\]/.test(resource) || resource !== `${resource.slice(0, resource.lastIndexOf("/"))}/${file}`)
+    throw new Error(`VOICE_FILTER_RESOURCE (${place[1]}) does not name ${file} by a plain path`);
+  if (!/^resources\/[A-Za-z0-9_-]+\//.test(resource) || resource.startsWith("resources/whisper/"))
+    throw new Error(`VOICE_FILTER_RESOURCE ${resource} must be in its own folder under resources/, never resources/whisper/`);
+  return { file, bytes, sha256, resource };
+}
+
 /** Why the Vulkan release could not be fetched, in words a developer can act on.
  *
  *  The fallback is CPU-only whisper, which transcribes correctly and merely takes minutes
