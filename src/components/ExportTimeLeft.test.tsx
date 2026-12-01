@@ -292,10 +292,9 @@ describe("the same words on the card, in the dialog and in the assistant's list"
       if (t === 3 || t === 5) expectSaid("Estimating time"); // 2 and 4 s of pictures: no pace to read yet
       // 6 s in: 3 % made, 194 s left at the pace of the 5 s of pictures (the nearest minute: 3 min). 30 s in: 170 s left; 45 s in: 155 s left, still inside the figure's cell widened by a quarter.
       if (t === 6 || t === 30 || t === 45) expectSaid("about 3 min left", 180);
-      // 80 s in: the last 20 s made 0.01 of the render, so 0.69 / 0.0005 = 1,380 s would be left at that pace alone; the whole run since its first picture (1 s in)
-      // made 0.305 in 79 s, 179 s left at its pace, and the figure stays within 1.5 times of that: 268 s, 4 min. 90 s in: 197 s at the whole run's pace, so 295 s: 5 min.
-      if (t === 80) expectSaid("about 4 min left", 240);
-      if (t === 90) expectSaid("about 5 min left", 300);
+      // 80 s in: each half of the last 20 s went at 0.0005 a second, which leaves 0.69 / 0.0005 = 1,380 s, more than twice the
+      // 4 min the whole run's pace allows (179 s, kept within 1.5 times): a slow phase, so the figure is withdrawn. So at 90 s.
+      if (t === 80 || t === 90) expectSaid("Estimating time");
       // 100 s in: 99 s rendered for 0.315 made implies a total of 314 s, over one and a half times the 200 s at the alarm's reference point (30 s in): from second 95 on.
       if (t === 100) expectSaid("taking longer than expected");
     }

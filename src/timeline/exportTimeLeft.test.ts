@@ -53,6 +53,15 @@ for (let s = 60; s <= 600; s += 60) GRID.push(s);
 for (let s = 900; s <= 3600; s += 300) GRID.push(s);
 for (let s = 4500; s <= 180_000; s += 900) GRID.push(s);
 
+/** The share made at `ms`, read off the reports on either side of it. */
+function shareAtRef(samples: ReadonlyArray<{ ms: number; f: number }>, ms: number): number {
+  let i = 0;
+  while (i + 1 < samples.length && samples[i + 1].ms <= ms) i += 1;
+  const a = samples[i];
+  const b = samples[i + 1];
+  return b === undefined || a.ms >= ms ? a.f : a.f + ((b.f - a.f) * (ms - a.ms)) / (b.ms - a.ms);
+}
+
 /** The largest figure of the grid at or under `x` (30 under it). */
 function gridAtOrUnder(x: number): number {
   let best = 30;
@@ -318,6 +327,7 @@ function modelRun(reps: readonly Rep[]): ModelRun {
     }
     // Never above twice a figure said over the last minute: the ones said in it and the one being said when it began.
     let held = false;
+    let withdrawn = false;
     if (open) {
       let from = 0;
       while (from + 1 < history.length && history[from + 1].ms <= ms - 60_000) from += 1;
@@ -328,7 +338,25 @@ function modelRun(reps: readonly Rep[]): ModelRun {
           held = true;
         }
       }
-      if (history.length === 0 || history[history.length - 1].seconds !== shown)
+      // Not said when both halves of the last 20 s went at a pace that leaves more than twice the figure (once the feed
+      // covers the 20 s, when the first half holds a report of its own, and only when each half made something).
+      const windowStart = ms - 20_000;
+      const middle = ms - 10_000;
+      if (
+        samples.length > 0 &&
+        samples[0].ms <= windowStart &&
+        samples.some((sample) => sample.ms > windowStart && sample.ms <= middle)
+      ) {
+        const first = shareAtRef(samples, middle) - shareAtRef(samples, windowStart);
+        const second = f - shareAtRef(samples, middle);
+        if (first > 0 && second > 0) {
+          const limit = 2 * shown;
+          const paces = [((1 - f) * 10) / first, ((1 - f) * 10) / second];
+          if (paces.some((left) => Math.abs(left - limit) <= limit * 1e-9)) fragile = true;
+          withdrawn = paces.every((left) => left > limit);
+        }
+      }
+      if (!withdrawn && (history.length === 0 || history[history.length - 1].seconds !== shown))
         history.push({ ms, seconds: shown });
     }
     capped.push(held);
@@ -348,7 +376,7 @@ function modelRun(reps: readonly Rep[]): ModelRun {
     }
     current = longer
       ? { kind: "longer", seconds: null }
-      : open
+      : open && !withdrawn
         ? { kind: "left", seconds: shown }
         : { kind: "estimating", seconds: null };
     said.push(current);
@@ -1043,13 +1071,14 @@ describe("R4 finishing", () => {
 describe("R5 no flicker", () => {
   const ALLOWED: Record<TimeLeft["kind"], ReadonlyArray<TimeLeft["kind"]>> = {
     none: ["none", "estimating", "left", "finishing"],
-    estimating: ["estimating", "left", "finishing"],
-    left: ["left", "longer", "finishing"],
+    // "estimating" after a figure is a figure withdrawn through a slow phase, which "taking longer" may follow
+    estimating: ["estimating", "left", "longer", "finishing"],
+    left: ["left", "estimating", "longer", "finishing"],
     longer: ["longer", "finishing"],
     finishing: ["finishing"],
   };
 
-  it("goes only from nothing to a figure to taking longer to Finishing, never back, on any feed", () => {
+  it("goes only from nothing to a figure (withdrawn to 'estimating' through a slow phase) to taking longer to Finishing, never back to nothing, on any feed", () => {
     let reachedAFigure = 0;
     fc.assert(
       fc.property(perturbedArb, ([spec, seed, level]) => {
@@ -1209,7 +1238,11 @@ describe("R6 hysteresis: a figure does not flap around a rounding boundary", () 
         fc.pre(!run.fragile);
         let previous: number | null = null;
         valuesOf(reps).forEach((v, i) => {
-          if (v.kind !== "left") return;
+          // After a figure withdrawn for a slow phase, the next figure is compared with nothing.
+          if (v.kind !== "left") {
+            previous = null;
+            return;
+          }
           // A figure held down to twice one said within the minute is not about the band (the written rule's own test checks it).
           if (run.capped[i]) {
             previous = v.seconds;
@@ -1287,7 +1320,7 @@ describe("R7 taking longer", () => {
     expect(after[after.length - 1].kind).toBe("longer");
   });
 
-  it("turns exactly where the average-pace total crosses 1.5 times its value at the reference point: 1.49 times is a figure, 1.51 times is taking longer", () => {
+  it("turns exactly where the average-pace total crosses 1.5 times its value at the reference point: 1.49 times is a figure (or 'estimating' through a slow phase), 1.51 times is taking longer", () => {
     fc.assert(
       fc.property(
         fc.double({ min: 0.008, max: 0.025, noNaN: true }),
@@ -1296,8 +1329,8 @@ describe("R7 taking longer", () => {
           const end = 30 + extra;
           const referenceShare = round12(pace * 20);
           for (const [ratio, want] of [
-            [1.49, "left"],
-            [1.51, "longer"],
+            [1.49, ["left", "estimating"]],
+            [1.51, ["longer"]],
           ] as const) {
             // a share at `end` that makes the total there `ratio` times its value at the reference point (20 s)
             const endShare = (end * pace) / ratio;
@@ -1309,7 +1342,8 @@ describe("R7 taking longer", () => {
             ];
             const vs = valuesOf(reps);
             const last = vs[vs.length - 1];
-            if (last.kind !== want) throw new Error(`at ${ratio} times: ${show(last)}`);
+            if (!(want as readonly string[]).includes(last.kind))
+              throw new Error(`at ${ratio} times: ${show(last)}`);
             if (ratio < 1.5 && vs.some((v) => v.kind === "longer")) throw new Error("turned early");
           }
         },

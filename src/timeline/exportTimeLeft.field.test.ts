@@ -109,3 +109,33 @@ describe("the time left on the feeds the assistant read on 24 and 25 Nov", () =>
     expect(third!).toBeLessThanOrEqual(960);
   });
 });
+
+// The review of #86: a render whose pace turns slow for good. 301 pictures: 240 made in 80 s (3 a second), then the end
+// card's 61 at one every 4 s, so the render ends at 324 s. From 100 s to 125 s, 224 to 199 s remain; the whole run's
+// pace (2.45 pictures a second at 100 s) held the figure at "under a minute" there, and before this rule 20 s of the new
+// pace said 240 s. A low figure through a slow phase that lasts is the wrong answer: the time is still being worked out.
+describe("a render whose pace turns slow for good", () => {
+  const PICTURES = 301;
+  const END = 324;
+  const picturesAt = (t: number) =>
+    Math.min(PICTURES, t <= 80 ? 3 * t : 240 + Math.floor((t - 80) / 4));
+
+  it("says no figure under half of what remains once the slow phase has lasted 20 s, and 'estimating' from 100 s to 125 s", () => {
+    let state = startPace();
+    const said: Array<{ t: number; value: TimeLeft }> = [];
+    for (let t = 1; t <= END; t++) {
+      state = notePace(state, { at: t * 1000, fraction: picturesAt(t) / PICTURES });
+      said.push({ t, value: state.value });
+    }
+    // Before the slow phase a figure is said: the rule is not one that never says anything.
+    expect(said.filter(({ t, value }) => t <= 80 && value.kind === "left").length).toBeGreaterThan(
+      60,
+    );
+    const low = said.filter(
+      ({ t, value }) => t >= 100 && value.kind === "left" && value.seconds < (END - t) / 2,
+    );
+    expect(low).toEqual([]);
+    for (const { t, value } of said)
+      if (t >= 100 && t <= 125) expect(value, `${t} s`).toEqual({ kind: "estimating" });
+  });
+});

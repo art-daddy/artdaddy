@@ -18,7 +18,10 @@
 //    picture over the time since it), the work done so far: a render that crawls for a few seconds moves it by a bounded
 //    step, and a steady render is not touched. And it never rises above twice any figure said over the last minute, so
 //    two looks a minute apart never see it more than double (a figure that falls is a render that went faster, and is
-//    said at once). The last 20 s alone once turned "about 2 min"
+//    said at once). Neither may hide a slow phase behind a low figure: when both halves of the last 20 s went at a pace
+//    that leaves more than twice the figure, the answer is "estimating" until the pace and the figure agree again (a
+//    render that turned slow for good, say on its end card, is not told "under a minute" while minutes remain). The
+//    last 20 s alone once turned "about 2 min"
 //    into "1 h 15 min" between two looks on a slow PC, and a working export was cancelled;
 //  - when the average pace since the render began implies a total over 1.5 times the one it implied at the alarm's reference
 //    point, the answer is "longer", for good. The reference point is the first moment the render has run 20 s and either made
@@ -131,6 +134,43 @@ function noteSaid(said: readonly Said[], at: number, figure: number | null): rea
   if (figure === null) return said;
   const last = said[said.length - 1];
   return inStepWindow(last?.seconds === figure ? said : [...said, { at, seconds: figure }], at);
+}
+
+/** The share made at `t`, read off the reports on either side of it (the window's reports and the one before it). */
+function shareAt(samples: readonly Sample[], t: number): number {
+  let before = samples[0];
+  for (const sample of samples) {
+    if (sample.at > t)
+      return (
+        before.fraction +
+        ((sample.fraction - before.fraction) * (t - before.at)) / (sample.at - before.at)
+      );
+    before = sample;
+  }
+  return before.fraction;
+}
+
+/** Whether the render went, over each half of the last window, at a pace that leaves more than STEP_FACTOR times
+ *  `figure`: a slow phase, not a blip, that the whole run's pace and the bound would otherwise hide behind a figure that
+ *  is too low. Measured by reports, never guessed across a gap: not before the feed covers the whole window, not when
+ *  the first half holds no report of its own, and not when either half made nothing (a render that stands still, or
+ *  says nothing, is the quiet's to tell, not the pace's). */
+function slowerThanSaid(
+  samples: readonly Sample[],
+  at: number,
+  fraction: number,
+  figure: number,
+): boolean {
+  const start = at - PACE_WINDOW_SECONDS * 1000;
+  if (samples.length === 0 || samples[0].at > start) return false;
+  const middle = at - (PACE_WINDOW_SECONDS * 1000) / 2;
+  if (!samples.some((sample) => sample.at > start && sample.at <= middle)) return false;
+  const first = shareAt(samples, middle) - shareAt(samples, start);
+  const second = fraction - shareAt(samples, middle);
+  if (!(first > 0) || !(second > 0)) return false;
+  const half = PACE_WINDOW_SECONDS / 2;
+  const limit = STEP_FACTOR * figure;
+  return ((1 - fraction) * half) / first > limit && ((1 - fraction) * half) / second > limit;
 }
 
 /** The shown figure, or the one the raw time left now rounds to when it has left the shown figure's cell by more than the margin. */
@@ -337,6 +377,8 @@ function advance(state: PaceState, report: PaceReport): PaceState {
   const figure =
     raw === null ? seen.shown : seen.shown === null ? roundTimeLeft(raw) : held(seen.shown, raw);
   const shown = figure === null ? null : withinSteps(seen.said, at, figure);
+  // A figure the recent pace says is far too low is not said: "estimating" until they agree again.
+  const withdrawn = shown !== null && slowerThanSaid(samples, at, fraction, shown);
   // The alarm's reference is taken once, and later than the first figure: a figure said a few seconds in is on average a little too short, and healthy renders pass 1.5 times a total taken from it.
   const reference =
     seen.base === null &&
@@ -349,10 +391,10 @@ function advance(state: PaceState, report: PaceReport): PaceState {
   return {
     ...seen,
     shown,
-    said: noteSaid(seen.said, at, shown),
+    said: withdrawn ? seen.said : noteSaid(seen.said, at, shown),
     base: reference ? total : seen.base,
     longer,
-    value: longer ? LONGER : shown === null ? ESTIMATING : figureOf(seen.value, shown),
+    value: longer ? LONGER : shown === null || withdrawn ? ESTIMATING : figureOf(seen.value, shown),
   };
 }
 

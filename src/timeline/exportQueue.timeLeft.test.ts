@@ -264,7 +264,11 @@ describe("what the row and the card say stand together", () => {
       if (first !== null) {
         expect(longer, `${t} s: once said, said for good`).toBe(true);
         expect(left, `${t} s`).toBeUndefined();
-      } else if (t >= 6) expect(left, `${t} s, before the slow-down is felt`).toBeDefined();
+      } else if (t >= 6 && t < 50)
+        expect(left, `${t} s, before the slow-down is felt`).toBeDefined();
+      // From 50 s the fifth of the pace has held through both halves of the last 20 s: the figure (2 min) is far under the
+      // 5 min that pace leaves, so it is withdrawn until the alarm.
+      else if (t >= 50) expect(card, `${t} s`).toMatch(/ ? Estimating time$/);
     }
     // the alarm took its reference at 21 s with 20 s rendered and a fifth made (a total of 100 s, though a figure had been said since 6 s); the average pace passes 150 s at 51 s: 50 s over the 33.2 % made
     expect(first).toBe(51);
