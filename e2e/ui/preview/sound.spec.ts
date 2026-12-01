@@ -574,20 +574,32 @@ test.describe("the preview's sound", () => {
     expect(heard, "a second was skipped or repeated").toEqual(heard.map((_, i) => srcIn + i));
     expect(heard, "playback never crossed the 10 s mark").toContain(srcIn + 11);
 
-    // In step with the picture: each second is heard as the playhead reaches it.
+    // In step with the picture: each second is heard as the playhead reaches it. The picture's clock is the wall
+    // clock and the sound's is the page's sound clock; a machine with no sound device (a macOS CI runner) can run
+    // the latter several percent slow, and the sound then falls behind the picture however it is scheduled: such a
+    // run is not judged on it, and says so.
+    const w = rec.wall;
+    const clockRate =
+      w.length > 1 ? (w[w.length - 1][0] - w[0][0]) / ((w[w.length - 1][1] - w[0][1]) / 1000) : 1;
     const offsets = steps.slice(1).map((s) => {
       const p = playheadAt(rec, s.from);
       return p === null ? null : r3(p - (clipIn + (s.k - srcIn)));
     });
     test.info().annotations.push({
       type: "picture minus sound at each second (s)",
-      description: JSON.stringify(offsets),
+      description: JSON.stringify({ offsets, soundClockRate: Math.round(clockRate * 1e4) / 1e4 }),
     });
-    for (const o of offsets.filter((x): x is number => x !== null))
-      expect(
-        Math.abs(o),
-        `sound and picture apart by ${o} s: ${JSON.stringify(offsets)}`,
-      ).toBeLessThan(0.15);
+    if (Math.abs(clockRate - 1) > 0.02)
+      test.info().annotations.push({
+        type: "not judged in step",
+        description: `the page's sound clock ran at ${Math.round(clockRate * 1e4) / 1e4} of the wall clock's pace while it played`,
+      });
+    else
+      for (const o of offsets.filter((x): x is number => x !== null))
+        expect(
+          Math.abs(o),
+          `sound and picture apart by ${o} s: ${JSON.stringify(offsets)}`,
+        ).toBeLessThan(0.15);
 
     // Unbroken: what was played is the sound file's own samples, one after the other, across the 10 s mark. A held
     // picture pauses the sound and starts it again (the stage's stall gate, by design): such a run is not compared
@@ -1106,8 +1118,10 @@ test.describe("the preview's sound, long and slow", () => {
         landed,
         `after the jump to minute ${jumpedTo}: ${JSON.stringify(afterJump)}`,
       ).toBeTruthy();
+      // The sound plays on from where it landed, into the next minute when it lands near a minute's end (CI run
+      // 46669832852, macOS: 2.1 s of minute 27, then 28); any other minute is the old one going on.
       expect(
-        afterJump.filter((s) => s.from > landed!.from && s.k !== jumpedTo),
+        afterJump.filter((s) => s.from > landed!.from && s.k !== jumpedTo && s.k !== jumpedTo + 1),
         "the old minute went on playing after the jump",
       ).toEqual([]);
       expect(landed!.from - jump.marks.jump, "the sound took too long to follow").toBeLessThan(1.5);
