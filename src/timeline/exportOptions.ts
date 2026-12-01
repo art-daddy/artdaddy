@@ -624,6 +624,10 @@ export interface ExportOptions {
   range?: { from: number; to: number };
   /** The lean render paths (leanOptions.ts, Phase 3a). Absent: 0.27.0's plan, byte for byte. Only one production boundary passes it: a whole-timeline export (`prepareRender`); a clip on its own and a working render keep 0.27.0's recipe. */
   lean?: LeanOptions;
+  /** Each picture decoded once and shrunk once (leanStills.ts, art-daddy/backlog#315) in a plan without the lean paths: a clip exported on its own
+   *  (exportItems.ts) passes the `lean_stills` switch here and keeps every other part of 0.27.0's recipe. A whole-timeline export holds its pictures
+   *  through `lean.stills` instead. Absent or false: each picture is read for every frame, as in 0.27.0. */
+  holdPictures?: boolean;
 }
 
 /** The SHORTER side each preset targets. Reading presets off the short side means "1080p" is the

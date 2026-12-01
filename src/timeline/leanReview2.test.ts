@@ -247,13 +247,17 @@ describe("F-C: a cover-zoom picture with a crop", () => {
       ]),
     ]);
 
-  it("the answer to the finding: a cover zoom of a cropped picture is not held (the probe's question has no crop, so its answer is not the size that would be held): no question, today's read, named not_proven", () => {
+  it("the answer to the finding, revised by art-daddy/backlog#315: a cover zoom of a cropped picture is held, because holding it asks ffmpeg nothing (the 15 Nov size budget is gone); the crop stays in front of the capped pre-scale and the repeat", () => {
     const asked: LeanOptions = { stills: true, requests: [] };
     const first = buildRenderCommand(cropped(0.45), OUT, { lean: asked });
     expect(asked.requests).toHaveLength(0);
-    expect(first.lean?.kept).toContain("not_proven");
-    expect(first.lean?.ran).not.toContain("stills");
-    expect(argsOf(first)).toContain("-loop 1 -framerate");
+    expect(first.lean?.ran).toContain("stills");
+    expect(first.lean?.kept ?? []).not.toContain("not_proven");
+    expect(argsOf(first)).not.toContain("-loop 1 -framerate");
+    const chain = first.filterComplex.split(";").find((c) => c.startsWith("[0:v]")) ?? "";
+    expect(chain.indexOf("crop=iw*")).toBeGreaterThan(-1);
+    expect(chain.indexOf("crop=iw*")).toBeLessThan(chain.indexOf("min(trunc(iw/2)*2"));
+    expect(chain.indexOf("min(trunc(iw/2)*2")).toBeLessThan(chain.indexOf("loop=loop"));
   });
 
   it("(control) a cropped picture in a fixed box is fitted to exactly its box whatever the crop, so it is held, with the crop in front of the repeat in the graph", () => {
@@ -646,7 +650,13 @@ const ALL_OFF: LeanOptions = {
 const stripWindows = (s: string): string =>
   s.replace(/(a='alpha\(X,Y\)\*[^']*')(:enable='[^']*')/g, "$1");
 const TAIL = /loop=loop=-1:size=1:start=0,settb=1\/\d+,setpts=N,trim=duration=[\d.]+,/g;
-function canon(plan: Plan, strip: { windows?: boolean; caps?: boolean; loops?: boolean }): string {
+/** A held picture's zoom pre-scale asks for at most its own size (art-daddy/backlog#315): back to the plain request it replaces. */
+const CAPPED =
+  /scale=w='max\(2,min\(trunc\(iw\/2\)\*2,(\d+)\)\)':h='max\(2,min\(trunc\(ih\/2\)\*2,(\d+)\)\)'/g;
+function canon(
+  plan: Plan,
+  strip: { windows?: boolean; caps?: boolean; loops?: boolean; held?: boolean },
+): string {
   let removedLoops = 0;
   const args = (list: readonly string[]): string[] => {
     const out: string[] = [];
@@ -672,6 +682,7 @@ function canon(plan: Plan, strip: { windows?: boolean; caps?: boolean; loops?: b
   const text = (s: string): string => {
     let t = strip.windows ? stripWindows(s) : s;
     if (strip.loops) t = t.replace(TAIL, "");
+    if (strip.held) t = t.replace(CAPPED, "scale=w=$1:h=$2");
     return t;
   };
   const { lean: _lean, args: a, steps, assFiles, filterComplex, ...rest } = plan;
@@ -899,8 +910,9 @@ describe("composition: each switch alone is the reference plus its own edit (ran
     expect(windowed).toBeGreaterThan(40);
   }, 120_000);
 
-  it("fix 3 alone replaces each held picture's `-loop 1 -framerate` by exactly one repeat in the graph (no probe answers: a cover zoom keeps today's read)", () => {
+  it("fix 3 alone replaces each held picture's `-loop 1 -framerate` by exactly one repeat in the graph and caps a held zoom's pre-scale at the picture's own size, and nothing else (no probe answers: since art-daddy/backlog#315 a cover zoom is held too)", () => {
     let held = 0;
+    let capped = 0;
     fc.assert(
       fc.property(mixedArb, (m) => {
         const { t, options } = assemble(m);
@@ -911,16 +923,18 @@ describe("composition: each switch alone is the reference plus its own edit (ran
         if (!ref.ok) return;
         expect(lean.ok).toBe(true);
         if (!lean.ok) return;
-        expect(canon(lean.value, { loops: true }).replace(/"removedLoops":\d+/, "")).toBe(
-          canon(ref.value, { loops: true }).replace(/"removedLoops":\d+/, ""),
-        );
+        expect(
+          canon(lean.value, { loops: true, held: true }).replace(/"removedLoops":\d+/, ""),
+        ).toBe(canon(ref.value, { loops: true }).replace(/"removedLoops":\d+/, ""));
         // every `-loop 1 -framerate` that is gone has its repeat in a graph, and no repeat appears without one gone
         expect(loopsOf(ref.value) - loopsOf(lean.value)).toBe(tailsOf(lean.value));
         held += tailsOf(lean.value);
+        capped += (canon(lean.value, {}).match(CAPPED) ?? []).length;
       }),
       { numRuns: 250, seed: 20261117 },
     );
     expect(held).toBeGreaterThan(40);
+    expect(capped).toBeGreaterThan(5);
   }, 120_000);
 });
 
@@ -950,17 +964,17 @@ describe("Q4: the probe path through buildLeanRenderCommand", () => {
   afterEach(() => __resetExportFlags());
   const zoomPicture = project([videoTrack([picture("/z.jpg", 0, 2, { transform: zoomOf(2) })])]);
 
-  it("zoom OFF, stills ON: the picture still asks ffmpeg once, is held after the answer, and the zoom keeps its geq", async () => {
+  it("zoom OFF, stills ON: the picture is held without asking ffmpeg anything (art-daddy/backlog#315), and the zoom keeps its geq", async () => {
     __setExportFlag("lean_zoom", false);
     const run = runnerWith("ok");
     const plan = await buildLeanRenderCommand(run.ctx, zoomPicture, OUT, {});
-    expect(run.calls).toHaveLength(1);
+    expect(run.calls).toHaveLength(0);
     expect(plan.lean?.ran).toEqual(["stills", "decoders"]);
     expect(plan.filterComplex).toContain("loop=loop=-1:size=1:start=0");
     expect(plan.filterComplex).toContain("gte(X,(W-");
   });
 
-  it("zoom ON and stills ON: one probe serves both (one question per path and pre-scale), and the mask and the repeat are both taken", async () => {
+  it("zoom ON and stills ON: the mask asks once (one question per path and pre-scale), the repeat needs no answer, and the mask and the repeat are both taken", async () => {
     const run = runnerWith("ok");
     const plan = await buildLeanRenderCommand(run.ctx, zoomPicture, OUT, {});
     expect(run.calls).toHaveLength(1);
@@ -969,15 +983,15 @@ describe("Q4: the probe path through buildLeanRenderCommand", () => {
     expect(plan.filterComplex).toContain("loop=loop=-1:size=1:start=0");
   });
 
-  it("the probe is unanswered: the first build is returned, the picture keeps 0.27.0's read, the record says unknown_source", async () => {
+  it("the probe is unanswered: the first build is returned, the picture is held all the same (holding asks nothing), only the zoom keeps its geq, and the record says unknown_source", async () => {
     const run = runnerWith("fail");
     const plan = await buildLeanRenderCommand(run.ctx, zoomPicture, OUT, {});
     expect(run.calls).toHaveLength(1);
-    expect(argsOf(plan)).toContain("-loop 1 -framerate 30");
-    expect(plan.filterComplex).not.toContain("loop=loop");
+    expect(argsOf(plan)).not.toContain("-loop 1 -framerate 30");
+    expect(plan.filterComplex).toContain("loop=loop=-1:size=1:start=0");
     expect(plan.filterComplex).toContain("gte(X,(W-");
     expect(plan.lean?.kept).toContain("unknown_source");
-    expect(plan.lean?.ran).toEqual([]);
+    expect(plan.lean?.ran).toEqual(["stills", "decoders"]);
   });
 
   it("stills OFF with the zoom switch still ON: the mask is off with it (it needs the held pictures), so ffmpeg is not asked and the zoom keeps 0.27.0's geq; both OFF: the same", async () => {
