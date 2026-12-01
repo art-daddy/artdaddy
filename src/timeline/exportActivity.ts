@@ -32,7 +32,10 @@ export const ACTIVITY_STALE_SECONDS = 20;
  *  that is suspended uses none, and one whose every worker waits for ever uses only what printing its progress twice a
  *  second costs (measured well under 1 ms a second); a slow or starved encoder uses more. */
 export const IDLE_CPU_MS_PER_SECOND = 5;
-/** And in disk reads: under this many bytes in the whole window. */
+/** And in disk reads: under this many bytes over IDLE_WINDOW_SECONDS, and under the same rate over a shorter window (about
+ *  5.8 KB a second). A steady reader is busy over every window it reads through: held to the whole 1 MiB, the half
+ *  minute that tells the card whether it is working called a 10,000-bytes-a-second reader idle while the 3-minute stop
+ *  called it busy. */
 export const IDLE_READ_BYTES = 1024 * 1024;
 /** And in page faults: under this many for every second of the window. A process the PC is paging in and out because
  *  memory is short faults hundreds of times a second while its processor time stays low. */
@@ -179,9 +182,10 @@ export class ActivityRing {
    *  window's start to its first reading, between two readings in it, or from the newest to `nowSeconds`; a counter that
    *  went down inside the window (a reader that started again: the difference no longer says what was used); or a time
    *  or window that is not a number or not positive. Otherwise "idle" when the processor time is under
-   *  IDLE_CPU_MS_PER_SECOND for every second of the window, the reads are under IDLE_READ_BYTES and, where both ends count
-   *  them, the page faults are under IDLE_FAULTS_PER_SECOND for every second and not one byte was written to the output;
-   *  and "busy" when not. */
+   *  IDLE_CPU_MS_PER_SECOND for every second of the window, the reads are under IDLE_READ_BYTES for every
+   *  IDLE_WINDOW_SECONDS of it (the same rate over any window, so a steady process gets one answer whatever the window)
+   *  and, where both ends count them, the page faults are under IDLE_FAULTS_PER_SECOND for every second and not one byte
+   *  was written to the output; and "busy" when not. */
   verdict(nowSeconds: number, windowSeconds: number = IDLE_WINDOW_SECONDS): ActivityVerdict {
     const readings = this.readings;
     const newest = readings[readings.length - 1];
@@ -230,7 +234,7 @@ export class ActivityRing {
     const faulted = counted ? (newest.faults ?? 0) - (oldest.faults ?? 0) : 0;
     const wrote = counted ? (newest.outBytes ?? 0) - (oldest.outBytes ?? 0) : 0;
     return cpuUsed < IDLE_CPU_MS_PER_SECOND * windowSeconds &&
-      readUsed < IDLE_READ_BYTES &&
+      readUsed < (IDLE_READ_BYTES * windowSeconds) / IDLE_WINDOW_SECONDS &&
       faulted < IDLE_FAULTS_PER_SECOND * windowSeconds &&
       wrote <= 0
       ? "idle"

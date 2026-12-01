@@ -550,6 +550,20 @@ describe("RunWatch stopping a stalled export only when it is idle (the idle rule
     expect(stops).toEqual([["frozen", STALL_STOP_SECONDS]]);
   });
 
+  it("calls a steady reader working, so neither the card, the assistant nor the stall log hear it has stalled", () => {
+    // The review of #86: 10,000 bytes a second read, 1 ms of processor a second, nothing written yet, no new picture. The
+    // 3-minute stop called it busy, but the half minute the card and the assistant read and the minute the stall log reads
+    // called it idle: "No progress", stalled_for_s and a logged stall, while the reads went on.
+    const { w, trace, stops, pass } = counted();
+    w.chunk(block(100, 3300));
+    pass(STALL_LOG_SECONDS + 30, { cpuMs: 1, readBytes: 10_000 });
+    expect(w.busy()).toBe(true);
+    pass(STALL_STOP_SECONDS, { cpuMs: 1, readBytes: 10_000 });
+    expect(w.busy()).toBe(true);
+    expect(trace.snapshot().filter((e) => e.e === "stall_detected")).toEqual([]);
+    expect(stops).toEqual([]);
+  });
+
   it("takes ffmpeg's own total_size growing as movement", () => {
     const { w, stops, pass } = counted();
     w.chunk(block(100, 3300));

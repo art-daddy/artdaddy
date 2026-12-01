@@ -11,8 +11,10 @@ import {
   ACTIVITY_RING_CAPACITY,
   ACTIVITY_STALE_SECONDS,
   ActivityRing,
+  BUSY_WINDOW_SECONDS,
   IDLE_CPU_MS_PER_SECOND,
   IDLE_READ_BYTES,
+  IDLE_WINDOW_SECONDS,
   formatActivityMark,
   parseActivityMarks,
   quietVerdict,
@@ -120,6 +122,46 @@ describe("ActivityRing on a scripted process", () => {
     expect(hung.verdict(400)).toBe("idle");
   });
 
+  it("calls a steady reader busy over the half minute, the minute and the three minutes alike", () => {
+    // The review of #86: 10,000 bytes a second, 1 ms of processor a second, nothing written yet. Over three minutes that is
+    // 1.8 MB read, busy; held to the same 1 MiB, the half minute (300,000 bytes) and the minute (600,000) said idle, and
+    // the card, the assistant and the stall log heard "no progress" while the reads went on.
+    const ring = new ActivityRing();
+    for (let t = 0; t <= 240; t += 5)
+      ring.push(t, { cpuMs: t, readBytes: 10_000 * t, faults: 0, outBytes: 0 });
+    for (const window of [BUSY_WINDOW_SECONDS, 60, IDLE_WINDOW_SECONDS])
+      expect(ring.verdict(240, window), `${window} s`).toBe("busy");
+  });
+
+  it("gives a steady process the same verdict over every window (property)", () => {
+    // Steady rates around every threshold; marks every 5 s, windows that end on a mark.
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 12 }),
+        fc.integer({ min: 0, max: 40_000 }),
+        fc.integer({ min: 0, max: 12 }),
+        (cpuPerS, readPerS, faultsPerS) => {
+          const ring = new ActivityRing();
+          for (let t = 0; t <= 200; t += 5)
+            ring.push(t, {
+              cpuMs: cpuPerS * t,
+              readBytes: readPerS * t,
+              faults: faultsPerS * t,
+              outBytes: 0,
+            });
+          const verdicts = [BUSY_WINDOW_SECONDS, 60, IDLE_WINDOW_SECONDS].map((window) =>
+            ring.verdict(200, window),
+          );
+          expect(
+            new Set(verdicts).size,
+            JSON.stringify({ cpuPerS, readPerS, faultsPerS, verdicts }),
+          ).toBe(1);
+        },
+      ),
+      { numRuns: 400 },
+    );
+  });
+
   it("goes unknown when the marks stop coming, however quiet the process was", () => {
     const ring = ringOf(rhythm(300, () => 0));
     expect(ring.verdict(300)).toBe("idle");
@@ -217,11 +259,14 @@ describe("the edges of the rule", () => {
     expect(usedAt(5, 899, 1_048_576).verdict(180)).toBe("busy");
   });
 
-  it("scales the processor threshold with the window, not the read threshold, and ignores use before the window", () => {
+  it("scales the processor and the read thresholds with the window, and ignores use before the window", () => {
     expect(usedAt(125, 299, 0).verdict(180, 60)).toBe("idle"); // 5 ms x 60 s
     expect(usedAt(125, 300, 0).verdict(180, 60)).toBe("busy");
-    expect(usedAt(125, 0, 1_048_575).verdict(180, 60)).toBe("idle");
-    expect(usedAt(125, 0, 1_048_576).verdict(180, 60)).toBe("busy");
+    // 1 MiB over three minutes is 349,525.3 bytes over one
+    expect(usedAt(125, 0, 349_525).verdict(180, 60)).toBe("idle");
+    expect(usedAt(125, 0, 349_526).verdict(180, 60)).toBe("busy");
+    expect(usedAt(5, 0, 1_048_575).verdict(180)).toBe("idle");
+    expect(usedAt(5, 0, 1_048_576).verdict(180)).toBe("busy");
     expect(usedAt(5, 5_000_000, 5_000_000_000).verdict(180, 60)).toBe("idle");
   });
 
@@ -473,7 +518,9 @@ function reference(
   if (steps.some((step) => step.cpu < 0 || step.read < 0)) return "unknown";
   const cpu = steps.reduce((sum, step) => sum + step.cpu, 0);
   const read = steps.reduce((sum, step) => sum + step.read, 0);
-  return cpu < IDLE_CPU_MS_PER_SECOND * window && read < IDLE_READ_BYTES ? "idle" : "busy";
+  // the reads: the 3-minute window's 1 MiB, at the same rate over any window
+  const readLimit = (IDLE_READ_BYTES / IDLE_WINDOW_SECONDS) * window;
+  return cpu < IDLE_CPU_MS_PER_SECOND * window && read < readLimit ? "idle" : "busy";
 }
 
 describe("ActivityRing properties", () => {
@@ -532,7 +579,7 @@ describe("ActivityRing properties", () => {
         const cpu = usedBy(spans, t, "cpuPerS") - usedBy(spans, now - window, "cpuPerS");
         const read = usedBy(spans, t, "readPerS") - usedBy(spans, now - window, "readPerS");
         expect(cpu).toBeLessThan(IDLE_CPU_MS_PER_SECOND * window);
-        expect(read).toBeLessThan(IDLE_READ_BYTES);
+        expect(read).toBeLessThan((IDLE_READ_BYTES / IDLE_WINDOW_SECONDS) * window);
       }),
       { numRuns: 600 },
     );
