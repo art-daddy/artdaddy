@@ -20,6 +20,8 @@ vi.mock("@tauri-apps/api/path", () => ({ resolveResource: async (r: string) => `
 // How the app uses what the filter heard is decided in speechVoiceFilter.ts alone (its mode): a test can switch it for the
 // whole path through the functions that carry it. Unset, each takes the module's own, the shipped mode.
 const mode = vi.hoisted(() => ({ value: undefined as "cut" | "mask" | undefined }));
+/** How long the filter's own launch may go, when a test sets it (milliseconds). */
+const prepassTimeout = vi.hoisted(() => ({ ms: undefined as number | undefined }));
 vi.mock("./speechVoiceFilter", async (orig) => {
   const real = await orig<typeof import("./speechVoiceFilter")>();
   return {
@@ -31,11 +33,15 @@ vi.mock("./speechVoiceFilter", async (orig) => {
     decodeFrom: (...a: Parameters<typeof real.decodeFrom>) => real.decodeFrom(a[0], mode.value),
     paceSeconds: (...a: Parameters<typeof real.paceSeconds>) => real.paceSeconds(a[0], mode.value),
     spansFirst: () => real.spansFirst(mode.value),
+    prepassTimeoutMs: (...a: Parameters<typeof real.prepassTimeoutMs>) =>
+      prepassTimeout.ms ?? real.prepassTimeoutMs(...a),
   };
 });
 
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
+import { FakeJobs } from "../test/fakeJobs";
 import type { ClientToolContext } from "./context";
+import { __resetJobSupervisor, __setJobSupervisor } from "./jobSupervisor";
 import { lastSpeechLanguage, rememberSpeechLanguage } from "./speechDecoding";
 import { readPace } from "./speechPace";
 import {
@@ -155,7 +161,10 @@ const stderrOf = (opts: { language?: string; p?: number; voiced?: number; second
  *  and its exit status. */
 type Answer = { outputs: Array<unknown | null>; stderr?: string; code?: number };
 
-function rig(answer: (launch: number, args: string[]) => Answer, filterFile = "pinned") {
+function rig(
+  answer: (launch: number, args: string[], signal?: AbortSignal) => Answer | Promise<Answer>,
+  filterFile = "pinned",
+) {
   const files = new Set<string>([MODEL]);
   const texts = new Map<string, string>();
   const kept = new Map<string, unknown>();
@@ -208,32 +217,48 @@ function rig(answer: (launch: number, args: string[]) => Answer, filterFile = "p
     appendBytes: async () => true,
     resolveRef: async (r: string) => r,
   };
+  /** What the engine does for one launch: writes each file's answer under its `-of`, and says how it ended. */
+  const answered = async (args: string[], signal?: AbortSignal) => {
+    const launch = launches.length;
+    launches.push(args);
+    const said = await answer(launch, args, signal);
+    const outs = args.flatMap((a, i) => (a === "-of" ? [args[i + 1]] : []));
+    outs.forEach((base, i) => {
+      const json = said.outputs[i];
+      if (json === null || json === undefined) return;
+      files.add(`${base}.json`);
+      texts.set(`${base}.json`, JSON.stringify(json));
+    });
+    return { code: said.code ?? 0, stdout: "", stderr: said.stderr ?? "" };
+  };
   const runner = {
-    run: async (program: string, args: string[]) => {
+    run: async (program: string, args: string[], signal?: AbortSignal) => {
       if (program === "ffmpeg") {
         extracts.push(args);
         files.add(args[args.length - 1]);
         madeFrom.set(args[args.length - 1], args[args.indexOf("-i") + 1]);
         return { code: 0, stdout: "", stderr: "" };
       }
-      const launch = launches.length;
-      launches.push(args);
-      const said = answer(launch, args);
-      const outs = args.flatMap((a, i) => (a === "-of" ? [args[i + 1]] : []));
-      outs.forEach((base, i) => {
-        const json = said.outputs[i];
-        if (json === null || json === undefined) return;
-        files.add(`${base}.json`);
-        texts.set(`${base}.json`, JSON.stringify(json));
-      });
-      return { code: said.code ?? 0, stdout: "", stderr: said.stderr ?? "" };
+      return answered(args, signal);
     },
   };
   const ctx = { store, runner } as unknown as ClientToolContext;
   /** The file a launch's `n`th `-f` was made from. */
   const heardFile = (args: readonly string[], n = 0): string =>
     sourceOf(args.flatMap((a, i) => (a === "-f" ? [args[i + 1]] : []))[n]);
-  return { ctx, launches, kept, texts, heardFile, extracts, files };
+  /** The engine as jobs of the app process (src/test/fakeJobs.ts): each started job answers as a launch does, and exits,
+   *  unless `hold` keeps it running, for the test to end with `jobs.exit`. */
+  const asJobs = (jobs: FakeJobs, hold: (args: readonly string[]) => boolean = () => false) => {
+    jobs.onStart = async (spec) => {
+      if (hold(spec.args)) {
+        launches.push(spec.args);
+        return;
+      }
+      const r = await answered(spec.args);
+      jobs.exit(spec.id, r.code, r.stderr);
+    };
+  };
+  return { ctx, launches, kept, texts, heardFile, extracts, files, asJobs, answered };
 }
 
 /** The answer of an engine with our patch, for every file a launch is handed: the filtered JSON with `--vad`, the plain
@@ -271,8 +296,12 @@ beforeEach(() => {
   reportAppError.mockClear();
   reportTranscription.mockClear();
   mode.value = undefined;
+  prepassTimeout.ms = undefined;
 });
-afterEach(() => __resetExportFlags());
+afterEach(() => {
+  __resetExportFlags();
+  __resetJobSupervisor();
+});
 
 describe("the launch point: every launch carries the filter while it may run", () => {
   const spansOnly = (args: readonly string[]): boolean => args.includes("--vad-spans-only");
@@ -990,5 +1019,195 @@ describe("masking: the filter runs alone first, and only the files it heard voic
     expect(reportAppError.mock.calls.map((c) => String(c[0]))).toEqual([
       expect.stringMatching(/^speech_voice_filter_engine_unpatched/),
     ]);
+  });
+});
+
+describe("round 2 of the review (art-daddy/artdaddy#84): the filter's own launch, a run over several files, its time", () => {
+  const spansOnly = (args: readonly string[]): boolean => args.includes("--vad-spans-only");
+  async function until(pred: () => boolean): Promise<void> {
+    for (let i = 0; i < 500 && !pred(); i++) await new Promise((r) => setTimeout(r, 1));
+    expect(pred()).toBe(true);
+  }
+  /** The page after a crash: every module fresh, the app process (its jobs) and the disk the same. */
+  async function nextPage(r: ReturnType<typeof rig>, jobs: FakeJobs) {
+    jobs.pageDied();
+    vi.resetModules();
+    const [transcribe, supervisor] = await Promise.all([
+      import("./transcribe"),
+      import("./jobSupervisor"),
+    ]);
+    supervisor.__setJobSupervisor(jobs);
+    const s = r.ctx.store as unknown as {
+      exists(p: string): Promise<boolean>;
+      readText(p: string): Promise<string>;
+      remove(p: string): Promise<void>;
+      appCache(): Promise<never>;
+    };
+    const io = {
+      exists: (p: string) => s.exists(p),
+      readText: (p: string) => s.readText(p),
+      remove: (p: string) => s.remove(p),
+      appCache: () => s.appCache(),
+    };
+    return { transcribe, io };
+  }
+  const voiceOutputOf = (jobs: FakeJobs, id: string): string => {
+    const args = jobs.submitted.find((s) => s.id === id)!.args;
+    return `${args[args.indexOf("-of") + 1]}.json`;
+  };
+
+  it("lets the filter's own launch go, never finished as a transcript, when the page died while it ran", async () => {
+    const r = rig(patched(SPOKEN, DECODED));
+    const jobs = new FakeJobs();
+    __setJobSupervisor(jobs);
+    r.asJobs(jobs, spansOnly);
+    const src = freshSrc();
+    void runWhisper(r.ctx, src).catch(() => undefined);
+    await until(() => jobs.started.length === 1);
+    const [prepass] = jobs.started;
+    // It wrote what it heard, and its page died before it ended.
+    await r.ctx.store.writeText(
+      voiceOutputOf(jobs, prepass),
+      JSON.stringify({ speech: SPOKEN.speech }),
+    );
+    const next = await nextPage(r, jobs);
+    r.asJobs(jobs);
+    expect(await next.transcribe.adoptTranscriptions(next.io)).toBe(0);
+    expect(jobs.killed).toEqual([prepass]);
+    jobs.exit(prepass, 255);
+    await until(() => jobs.forgotten.includes(prepass));
+    expect(await r.ctx.store.exists(voiceOutputOf(jobs, prepass))).toBe(false);
+    // Asked for again, the file runs from the start: the filter alone, then the decode, and its words are kept with what
+    // the filter heard.
+    const t = await next.transcribe.runWhisper(r.ctx, src);
+    expect(words(t)).toEqual(["Welcome", "back", "to", "the", "show."]);
+    expect(t.voice?.found).toBe(true);
+    expect(jobs.submitted.map((s) => spansOnly(s.args))).toEqual([true, true, false]);
+    expect(reportAppError.mock.calls.map((c) => String(c[0]))).toEqual([]);
+  });
+
+  it("lets the filter's own launch go when the page died after it ended, before the decode began", async () => {
+    const r = rig(patched(SPOKEN, DECODED));
+    const jobs = new FakeJobs();
+    __setJobSupervisor(jobs);
+    // The filter ends, and its page dies before it hears so: the decode is never asked for.
+    jobs.onStart = async (spec) => {
+      await r.answered(spec.args);
+      jobs.pageDied();
+      jobs.exit(spec.id, 0);
+    };
+    const src = freshSrc();
+    void runWhisper(r.ctx, src).catch(() => undefined);
+    await until(() => jobs.started.length === 1);
+    const [prepass] = jobs.started;
+    await until(() => jobs.view(prepass)?.state === "exited");
+    const next = await nextPage(r, jobs);
+    r.asJobs(jobs);
+    expect(await next.transcribe.adoptTranscriptions(next.io)).toBe(0);
+    await until(() => jobs.forgotten.includes(prepass));
+    expect(await r.ctx.store.exists(voiceOutputOf(jobs, prepass))).toBe(false);
+    const t = await next.transcribe.runWhisper(r.ctx, src);
+    expect(words(t)).toEqual(["Welcome", "back", "to", "the", "show."]);
+    expect(t.voice?.found).toBe(true);
+    expect(reportAppError.mock.calls.map((c) => String(c[0]))).toEqual([]);
+  });
+
+  it("finishes the decode the page died during, with what the filter heard, its own launch already let go", async () => {
+    const r = rig(patched(SPOKEN, DECODED));
+    const jobs = new FakeJobs();
+    __setJobSupervisor(jobs);
+    r.asJobs(jobs, (args) => !spansOnly(args));
+    const src = freshSrc();
+    void runWhisper(r.ctx, src).catch(() => undefined);
+    await until(() => jobs.started.length === 2);
+    const [prepass, decode] = jobs.started;
+    // The filter's launch was let go before the decode began: the decode is the run's one job.
+    expect(jobs.forgotten).toEqual([prepass]);
+    const next = await nextPage(r, jobs);
+    expect(await next.transcribe.adoptTranscriptions(next.io)).toBe(1);
+    const joined = next.transcribe.runWhisper(r.ctx, src);
+    await r.answered(jobs.submitted.find((s) => s.id === decode)!.args);
+    jobs.exit(decode, 0);
+    const t = await joined;
+    expect(words(t)).toEqual(["Welcome", "back", "to", "the", "show."]);
+    expect(t.voice).toEqual({
+      found: true,
+      spans: [
+        [3.02, 9.84],
+        [12.1, 30.55],
+      ],
+    });
+    expect(jobs.submitted).toHaveLength(2);
+    expect(reportAppError.mock.calls.map((c) => String(c[0]))).toEqual([]);
+  });
+
+  it("keeps the filter's decision for every file of a run over several when it wrote no record of one", async () => {
+    // Speech, the #278 music, and a file the filter wrote nothing for (one it could not read).
+    const r = rig((_, args) =>
+      spansOnly(args)
+        ? { outputs: [{ speech: SPOKEN.speech }, { speech: NO_VOICE.speech }, null] }
+        : {
+            outputs: args
+              .filter((a) => a === "-of")
+              .map((_o, i, all) => (i === all.length - 1 ? plain("en", "hello") : DECODED)),
+          },
+    );
+    const srcs = [freshSrc(), freshSrc(), freshSrc()];
+    const outcomes = await ensureTranscripts(r.ctx, srcs);
+    expect(outcomes.every((o) => o.ok)).toBe(true);
+    // The music is never decoded: one decode, of the speech and of the file with no record.
+    expect(r.launches.map((a) => [spansOnly(a), a.filter((x) => x === "-f").length])).toEqual([
+      [true, 3],
+      [false, 2],
+    ]);
+    expect(r.heardFile(r.launches[1], 0)).toBe(srcs[0]);
+    expect(r.heardFile(r.launches[1], 1)).toBe(srcs[2]);
+    const kept = await Promise.all(srcs.map((s) => peekTranscript(r.ctx, s)));
+    expect(kept.map((t) => t?.voice?.found)).toEqual([true, false, undefined]);
+    expect(kept.map((t) => t?.words.length)).toEqual([5, 0, 1]);
+    expect(kept[1]?.language).toBeNull();
+  });
+
+  it("stops the filter's own launch at its time, decodes without it, and says so once", async () => {
+    prepassTimeout.ms = 30;
+    const hang = (signal?: AbortSignal): Promise<Answer> =>
+      new Promise((resolve) =>
+        signal?.addEventListener("abort", () =>
+          resolve({ outputs: [null], code: -1, stderr: "cancelled" }),
+        ),
+      );
+    const r = rig((_, args, signal) =>
+      spansOnly(args) ? hang(signal) : { outputs: [plain("en", "hello")] },
+    );
+    const t = await runWhisper(r.ctx, freshSrc());
+    expect(r.launches.map(spansOnly)).toEqual([true, false]);
+    expect(r.launches[1]).not.toContain("--vad");
+    expect(words(t)).toEqual(["hello"]);
+    expect(t.voice).toBeUndefined();
+    await runWhisper(r.ctx, freshSrc());
+    expect(r.launches.map(spansOnly)).toEqual([true, false, false]);
+    expect(reportAppError.mock.calls.map((c) => String(c[0]))).toEqual([
+      expect.stringMatching(/^speech_voice_filter_filter_timeout/),
+    ]);
+  });
+
+  it("ends the run when the person cancels during the filter's own launch: no decode, nothing said of the filter", async () => {
+    prepassTimeout.ms = 60_000;
+    const r = rig((_, args, signal) =>
+      spansOnly(args)
+        ? new Promise<Answer>((resolve) =>
+            signal?.addEventListener("abort", () =>
+              resolve({ outputs: [null], code: -1, stderr: "cancelled" }),
+            ),
+          )
+        : { outputs: [plain("en", "hello")] },
+    );
+    const stop = new AbortController();
+    const run = runWhisper({ ...r.ctx, signal: stop.signal }, freshSrc());
+    await until(() => r.launches.length === 1);
+    stop.abort();
+    await expect(run).rejects.toThrow(/cancelled/);
+    expect(r.launches).toHaveLength(1);
+    expect(reportAppError.mock.calls.map((c) => String(c[0]))).toEqual([]);
   });
 });

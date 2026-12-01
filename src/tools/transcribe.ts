@@ -85,6 +85,7 @@ import {
   decodeFrom,
   isPinnedVoiceModel,
   paceSeconds,
+  prepassTimeoutMs,
   readSpeechRecord,
   spansFirst,
   spansOnlyArgs,
@@ -1976,6 +1977,9 @@ type EngineRun = CommandResult & {
   liveProjectedS?: number;
   /** This launch carried the word-times arguments (speechWordTimes.ts). Written only when true. */
   wordTimes?: boolean;
+  /** The launch that runs the voice filter alone was stopped for going past its own time (speechVoiceFilter.ts,
+   *  `prepassTimeoutMs`). Written only when true. */
+  timedOut?: boolean;
 };
 
 /** A signal that aborts when either `a` or `b` does, and the way to let go of both. */
@@ -2001,6 +2005,24 @@ function eitherSignal(
 /** What `engineFor` is given to make jobs of: one transcription's meta, or a run over several files' (each file's own
  *  meta, as the page that started the run wrote them). */
 type JobMeta = TranscriptJobMeta | { kind: "transcripts"; items: TranscriptJobMeta[] };
+
+/** What the job that runs the voice filter alone carries (masking): a kind of its own, so a page that takes the app's jobs
+ *  over after a crash never finishes it as a transcript ({@link adoptTranscriptions}), and what that page needs to let it
+ *  go: each file's scratch name, under which it wrote what it heard, and the extracts it read. */
+interface VoicePrepassMeta {
+  kind: "voice_prepass";
+  items: Array<{ scratch: string; wavs: string[] }>;
+}
+
+function prepassMetaOf(meta: JobMeta): VoicePrepassMeta {
+  return {
+    kind: "voice_prepass",
+    items: (meta.kind === "transcripts" ? meta.items : [meta]).map((m) => ({
+      scratch: m.scratch,
+      wavs: [...m.wavs],
+    })),
+  };
+}
 
 /** A launch the manifest does not allow is a failure of the run, said plainly, never a crash of something else. */
 function refusedLaunch(e: unknown): unknown {
@@ -2040,15 +2062,31 @@ function noteWordTimes(meta: JobMeta, on: boolean): void {
   }
 }
 
-/** Say on each transcription's meta whether this launch carries the voice filter (speechVoiceFilter.ts), before the job is
- *  made from it: the commit point reads it, for the page that ran it and for one that takes it over after a crash. Written
- *  at every launch of the run, so it describes the launch whose output is read, and only when true, so a launch without
- *  the filter leaves the meta as it was. */
-function noteVoiceFilter(meta: JobMeta, on: boolean): void {
+/** Say on each transcription's meta whether this launch carries the voice filter, or follows its own launch that read the
+ *  file (speechVoiceFilter.ts), before the job is made from it: the commit point reads it, for the page that ran it and
+ *  for one that takes it over after a crash. Written at every launch of the run, so it describes the launch whose output
+ *  is read, and only when true, so a launch without the filter leaves the meta as it was. */
+function noteVoiceFilter(meta: JobMeta, on: (m: TranscriptJobMeta) => boolean): void {
   for (const m of meta.kind === "transcripts" ? meta.items : [meta]) {
-    if (on) m.voiceFilter = true;
+    if (on(m)) m.voiceFilter = true;
     else delete m.voiceFilter;
   }
+}
+
+/** The seconds of audio the files a launch's arguments name hold (each `-f`, a 16 kHz extract), or null when one of them
+ *  cannot be measured. */
+async function secondsHeard(
+  ctx: ClientToolContext,
+  args: readonly string[],
+): Promise<number | null> {
+  let total = 0;
+  for (let i = 0; i + 1 < args.length; i++) {
+    if (args[i] !== "-f") continue;
+    const seconds = await wavSeconds(ctx, args[i + 1]);
+    if (seconds === null) return null;
+    total += seconds;
+  }
+  return total;
 }
 
 /** A run made with the voice filter by an engine without our patch (speechVoiceFilter.ts): its JSON has no record of what
@@ -2080,7 +2118,7 @@ const reportedVoiceFilter = new Set<string>();
 /** Tell the app's error reports, once a session for each kind, why a launch goes without the voice filter. Only the kind
  *  leaves the machine: never a path. */
 function reportVoiceFilter(
-  kind: "model_missing" | "model_wrong" | "engine_unpatched" | "filter_failed",
+  kind: "model_missing" | "model_wrong" | "engine_unpatched" | "filter_failed" | "filter_timeout",
 ): void {
   if (reportedVoiceFilter.has(kind)) return;
   reportedVoiceFilter.add(kind);
@@ -2091,6 +2129,8 @@ function reportVoiceFilter(
       "the speech engine wrote no record of it (an engine without the patch), so transcription runs without it",
     filter_failed:
       "the speech engine's launch that runs it alone failed, so transcription runs without it",
+    filter_timeout:
+      "the speech engine's launch that runs it alone went past its time and was stopped, so transcription runs without it",
   }[kind];
   reportAppError(`speech_voice_filter_${kind}: ${why}`);
 }
@@ -2287,17 +2327,18 @@ async function engineFor(
   /** The arguments the decoding launches are made from: `args`, less the files the filter heard no voice in when it ran
    *  first in a launch of its own (masking). */
   let decoding: string[] = args;
-  /** The filter ran first and heard each file of the run (masking): the decode carries none of it, and what it heard
-   *  is what the commit point reads. */
-  let heardFirst = false;
+  /** The files of the run the filter, run first in a launch of its own, wrote a record of (masking): their decode carries
+   *  none of it, and what it heard is what the commit point reads. A file it wrote none of is decoded as before it. */
+  let heardFirst: ReadonlySet<TranscriptJobMeta> = new Set();
   /** The extracts the decode reads instead of a file whose voice starts late (masking), each cut from that file's own:
    *  made, and held, for the decode's launches only. */
   const lates: Array<{ wav: string; late: string; fromS: number }> = [];
   const launch = async (
     cpuOnly: boolean,
     afterCrash: boolean,
-    /** The filter's model, for the launch that runs the filter alone over the run's files (masking). */
-    filterAlone?: string,
+    /** For the launch that runs the filter alone over the run's files (masking): the filter's model, and how long the
+     *  launch may go before it is stopped (speechVoiceFilter.ts, `prepassTimeoutMs`). */
+    filterAlone?: { model: string; timeoutMs: number },
   ): Promise<EngineRun> => {
     // THE place whisper-cli is started (the test "where the engine is started" in speechModelRun.test.ts walks the
     // sources for any other). The model file `args` name says which path it may take: a file the manifest restricts
@@ -2313,7 +2354,9 @@ async function engineFor(
     // the first, the one after a crash of the graphics chip (`-ng`) and the one made again without the alignment. When
     // the filter runs alone first (masking), that launch is the filter's and the decode carries none of it.
     const filter =
-      filterAlone === undefined ? await voiceFilterLaunchArgs(ctx) : spansOnlyArgs(filterAlone);
+      filterAlone === undefined
+        ? await voiceFilterLaunchArgs(ctx)
+        : spansOnlyArgs(filterAlone.model);
     const id = `whisper-${scratchToken()}`;
     jobs.push(id);
     // Decided here, at the spawn, from the path this launch takes and the audio it will be handed (speechWordTimes.ts).
@@ -2328,7 +2371,7 @@ async function engineFor(
     const wordTimes = aligned.args;
     if (aligned.voice) lead = leadOf(aligned.voice);
     noteWordTimes(meta, wordTimes.length > 0);
-    noteVoiceFilter(meta, filter.length > 0 || heardFirst);
+    noteVoiceFilter(meta, (m) => filter.length > 0 || heardFirst.has(m));
     noteLaunch(meta, {
       ng: onProcessor,
       held: chipHeld,
@@ -2342,6 +2385,14 @@ async function engineFor(
     checkLaunch(run);
     const own = new AbortController();
     const both = eitherSignal(ctx.signal, own.signal);
+    // The filter alone prints no progress, so the live check never stops it: it has a time of its own instead.
+    let timedOut = false;
+    const timer = filterAlone
+      ? setTimeout(() => {
+          timedOut = true;
+          own.abort();
+        }, filterAlone.timeoutMs)
+      : undefined;
     const watch = watchSpeechRun({
       ...info,
       id,
@@ -2364,7 +2415,12 @@ async function engineFor(
               lane: id,
               program: "whisper-cli",
               args: run,
-              meta: { ...meta } as Record<string, unknown>,
+              // The filter alone is a job of its own kind: a page that takes it over after a crash lets it go and never
+              // finishes it as a transcript, which it is not.
+              meta: (filterAlone ? prepassMetaOf(meta) : { ...meta }) as unknown as Record<
+                string,
+                unknown
+              >,
             },
             both.signal,
             watch.onStdout,
@@ -2380,11 +2436,13 @@ async function engineFor(
         ...(end.startupS === null ? {} : { startupS: end.startupS }),
         ...(stopped.by ? { stoppedBy: stopped.by } : {}),
         ...(end.liveProjectedS === null ? {} : { liveProjectedS: end.liveProjectedS }),
+        ...(timedOut ? { timedOut: true } : {}),
       };
     } catch (e) {
       watch.finish(null, stopped.by);
       throw e;
     } finally {
+      clearTimeout(timer);
       both.off();
     }
   };
@@ -2414,22 +2472,30 @@ async function engineFor(
   };
   /** Masking (speechVoiceFilter.ts, `spansFirst`): the filter alone, in a launch of its own over the run's files, before
    *  the decode. A file it heard no voice in gets its no-speech output at once and leaves the decode; when no file had
-   *  voice nothing is decoded, and that launch is the run (`done`). An engine that wrote no record of any file is one
-   *  without our patch (it reads the filter's flag as an unknown argument, prints its usage and exits 0), and a launch of
-   *  the filter that failed is one whose filter cannot run: either way the run is decoded as before the filter, the
-   *  session's launches go without it, and that is reported once. Null when the filter does not run first. */
+   *  voice nothing is decoded, and that launch is the run (`done`). A file it wrote no record of (one it could not read)
+   *  is decoded as before the filter, and the other files keep what it heard in them. An engine that wrote no record of
+   *  any file is one without our patch (it reads the filter's flag as an unknown argument, prints its usage and exits 0),
+   *  and a launch of the filter that failed or went past its time is one whose filter cannot run here: either way the run
+   *  is decoded as before the filter, the session's launches go without it, and that is reported once. A person's Cancel
+   *  is the run's end, as for any launch. Null when the filter does not run first. */
   const filterFirst = async (): Promise<{ done: EngineRun | null } | null> => {
     if (!spansFirst()) return null;
     const model = await voiceFilterModelNow(ctx);
     if (!model) return null;
-    const run = await launch(true, false, model);
-    if (stopped.by || ctx.signal?.aborted || engineCouldNotStart(run)) return { done: run };
-    if (run.code !== 0) {
+    const items = meta.kind === "transcripts" ? meta.items : [meta];
+    const audioS = info.spanS ?? (await secondsHeard(ctx, decoding));
+    const launched = jobs.length;
+    const run = await launch(true, false, { model, timeoutMs: prepassTimeoutMs(audioS) });
+    // The filter alone is over: its job is let go before the decode takes over, so a page that takes the run over after a
+    // crash finds the decode's job alone, never two that share one scratch name.
+    if (jobs.length > launched) await retire(jobs[jobs.length - 1]);
+    if (stopped.by || ctx.signal?.aborted) return { done: run };
+    if (run.timedOut || (!engineCouldNotStart(run) && run.code !== 0)) {
       engineUnpatched = true;
-      reportVoiceFilter("filter_failed");
+      reportVoiceFilter(run.timedOut ? "filter_timeout" : "filter_failed");
       return null;
     }
-    const items = meta.kind === "transcripts" ? meta.items : [meta];
+    if (engineCouldNotStart(run)) return { done: run };
     const heard: Array<{ speech: unknown; record: SpeechRecord } | null> = [];
     for (const m of items) heard.push(await filterOutput(ctx.store, m));
     if (heard.every((h) => h === null)) {
@@ -2437,13 +2503,11 @@ async function engineFor(
       reportVoiceFilter("engine_unpatched");
       return null;
     }
-    // A file the engine could not read has no record: it is decoded as before the filter, like a run without it.
-    if (heard.some((h) => h === null)) return null;
-    heardFirst = true;
+    heardFirst = new Set(items.filter((_, i) => heard[i] !== null));
     const silent = new Set<number>();
     for (const [i, m] of items.entries()) {
-      const h = heard[i]!;
-      if (h.record.found) continue;
+      const h = heard[i];
+      if (!h || h.record.found) continue;
       silent.add(i);
       await ctx.store.writeText(
         `${m.scratch}.json`,
@@ -2454,7 +2518,8 @@ async function engineFor(
     // A file whose voice starts late is decoded from where it starts, from an extract of its own, so a long intro does not
     // decide the language of the speech after it (speechVoiceFilter.ts, `decodeFrom`).
     for (const [i, m] of items.entries()) {
-      const fromS = silent.has(i) ? 0 : decodeFrom(voiceHeardOf(heard[i]!.record));
+      const h = heard[i];
+      const fromS = !h || silent.has(i) ? 0 : decodeFrom(voiceHeardOf(h.record));
       const wav = nthFile(decoding, i);
       if (fromS <= 0 || wav === null) continue;
       const late = `${wav.replace(/\.wav$/i, "")}.from${Math.round(fromS * 1000)}.wav`;
@@ -2465,6 +2530,10 @@ async function engineFor(
     }
     decoding = withoutFiles(decoding, silent);
     return { done: null };
+  };
+  /** Let a launch's job go once it has ended, so it is no longer one of this run's (`release` lets the rest go). */
+  const retire = async (id: string): Promise<void> => {
+    if (sup && (await sup.forget(id).catch(() => false))) jobs.splice(jobs.indexOf(id), 1);
   };
   const engine = async (): Promise<EngineRun> => {
     // A file that may only run on the processor makes this a processor run from its first launch: no chip is tried,
@@ -2805,6 +2874,27 @@ function transcriptsMeta(v: JobView): TranscriptJobMeta[] | null {
   );
 }
 
+/** The launch that ran the voice filter alone before a decode (masking), as its page described it, or null for any other
+ *  job. */
+function prepassMetaOfJob(v: JobView): VoicePrepassMeta | null {
+  const items = v.meta.items;
+  if (v.meta.kind !== "voice_prepass" || !Array.isArray(items)) return null;
+  return {
+    kind: "voice_prepass",
+    items: items.flatMap((i) => {
+      const m = i as { scratch?: unknown; wavs?: unknown };
+      return typeof m?.scratch === "string"
+        ? [
+            {
+              scratch: m.scratch,
+              wavs: Array.isArray(m.wavs) ? m.wavs.filter((w) => typeof w === "string") : [],
+            },
+          ]
+        : [];
+    }),
+  };
+}
+
 async function desktopScratchIO(): Promise<ScratchIO | null> {
   try {
     const [{ TauriFs }, { appCacheFor }] = await Promise.all([
@@ -2860,6 +2950,25 @@ async function adoptOrphans(io?: ScratchIO): Promise<number> {
         });
   let adopted = 0;
   for (const v of await sup.list()) {
+    const prepass = prepassMetaOfJob(v);
+    if (prepass) {
+      // The filter alone, whose page died before its decode (masking): nothing of it is a transcript. It is stopped, what
+      // it wrote and the extracts it read are let go (held as any run holds them, so a run still reading one keeps it),
+      // and so is its job; whoever needs the transcript asks for it again, and it runs from the start.
+      void holdingWavs(
+        scratchIo,
+        prepass.items.flatMap((m) => m.wavs),
+        async () => {
+          await sup.kill(v.id).catch(() => false);
+          await whenJobEnds(sup, v.id);
+          for (const m of prepass.items)
+            await scratchIo.remove(`${filterOutputOf(m.scratch)}.json`).catch(() => undefined);
+        },
+      )
+        .catch(() => undefined)
+        .finally(() => void sup.forget(v.id).catch(() => undefined));
+      continue;
+    }
     const together = transcriptsMeta(v);
     if (together) {
       adopted++;

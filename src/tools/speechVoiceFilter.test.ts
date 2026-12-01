@@ -24,6 +24,7 @@ import {
   noSpeechStretches,
   normalizeSpans,
   paceSeconds,
+  prepassTimeoutMs,
   readSpeechRecord,
   shiftSpans,
   type Span,
@@ -1679,6 +1680,24 @@ describe("how the app uses what the filter heard (the mode)", () => {
     // the rules the launch guard applies.
     expect(args.slice(1)).toEqual(pinnedFilter());
     expect(voiceFilterArgvProblem([...ENGINE_ARGS, ...args])).toBeNull();
+  });
+
+  it("gives the filter's own launch a time far past what it takes, growing with the audio, and never a short one", () => {
+    // Measured: on one thread the filter takes about 5 ms a second of audio, and 0.46 s a second at the worst seen (a
+    // saturated PC, with the four threads whisper.cpp gave it).
+    fc.assert(
+      fc.property(
+        fc.double({ min: 0, max: 36_000, noNaN: true }),
+        fc.double({ min: 0, max: 36_000, noNaN: true }),
+        (a, b) => {
+          const [short, long] = a <= b ? [a, b] : [b, a];
+          expect(prepassTimeoutMs(short)).toBeLessThanOrEqual(prepassTimeoutMs(long));
+          expect(prepassTimeoutMs(long)).toBeGreaterThanOrEqual(1000 * Math.max(30, 0.46 * long));
+        },
+      ),
+    );
+    for (const unknown of [null, Number.NaN, -1])
+      expect(prepassTimeoutMs(unknown)).toBeGreaterThanOrEqual(30_000);
   });
   it("counts in the pace no second of a file with no voice, the voice it kept when cutting, all the audio when masking", () => {
     const none = { found: false, spans: [] };

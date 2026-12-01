@@ -222,6 +222,16 @@ export function spansOnlyArgs(
   return [SPANS_ONLY_FLAG, ...voiceFilterArgs(modelPath, settings)];
 }
 
+/** How long the launch that runs the filter alone may go before it is stopped and its run decoded without the filter
+ *  (transcribe.ts): it prints no progress, so the live check that stops a slow decode never sees it. 30 s, and half a
+ *  second more for every second of audio it is handed: on one thread the filter takes about 5 ms a second of audio (0.18 s
+ *  for 41 s on the CI runner), and the slowest seen, on a saturated PC with the four threads whisper.cpp gave it, was 0.46
+ *  s a second (vad-lab, 1 Dec 2026). Audio of a length not known: 2 minutes. */
+export function prepassTimeoutMs(audioS: number | null): number {
+  const known = audioS !== null && Number.isFinite(audioS) && audioS >= 0;
+  return Math.round(1000 * (known ? 30 + 0.5 * audioS : 120));
+}
+
 /** The file name a path ends with, by either separator. */
 function baseName(path: string): string {
   return path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
