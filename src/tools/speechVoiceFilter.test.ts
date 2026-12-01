@@ -1400,18 +1400,18 @@ describe("the cache key of a transcript made with the filter", () => {
 });
 
 describe("how the app uses what the filter heard (the mode)", () => {
-  /** A list of words, each [start, end] in seconds with end >= start. */
-  const wordsArb = fc.array(
+  /** A stretch [start, end] in seconds, on a hundredth-of-a-second grid, with end >= start. */
+  const stretchArb = (maxLength: number) =>
     fc
-      .tuple(fc.integer({ min: 0, max: 6000 }), fc.integer({ min: 0, max: 300 }))
-      .map(([a, d]): Span => [a / 100, (a + d) / 100]),
-    { maxLength: 30 },
-  );
+      .tuple(fc.integer({ min: 0, max: 6000 }), fc.integer({ min: 0, max: maxLength }))
+      .map(([a, d]): Span => [a / 100, (a + d) / 100]);
+  /** Words, each with the sentence it is in (any stretch: the rule must not assume the word lies inside it). */
+  const wordsArb = fc.array(fc.record({ word: stretchArb(300), sentence: stretchArb(1500) }), {
+    maxLength: 30,
+  });
   const voiceArb = fc
     .array(
-      fc
-        .tuple(fc.integer({ min: 0, max: 6000 }), fc.integer({ min: 1, max: 900 }))
-        .map(([a, d]): Span => [a / 100, (a + d) / 100]),
+      stretchArb(900).filter(([a, b]) => b > a),
       { maxLength: 6 },
     )
     .map((spans) => ({ found: spans.length > 0, spans: normalizeSpans(spans) }));
@@ -1431,19 +1431,17 @@ describe("how the app uses what the filter heard (the mode)", () => {
     );
   });
 
-  it("keeps, when masking, exactly the words that overlap the voice, or that have no length and sit inside it", () => {
+  it("keeps, when masking, exactly the words whose sentence overlaps the voice, whatever the word's own time", () => {
     fc.assert(
       fc.property(wordsArb, voiceArb, (words, voice) => {
         const mask = wordsInVoice(words, voice, "mask");
-        words.forEach(([a, b], i) => {
-          // Measured without the module: a point a hundredth of a second inside the word, or the word itself if it has
-          // no length, inside some span of voice.
-          const inVoice = (t: number): boolean =>
-            voice.spans.some(([lo, hi]) => t >= lo && t <= hi);
+        words.forEach(({ sentence: [a, b] }, i) => {
+          // Measured without the module: a point a hundredth of a second inside the sentence, or the sentence itself if it
+          // has no length, inside some span of voice.
           const steps = Math.round((b - a) * 100);
           const overlaps =
             steps === 0
-              ? inVoice(a)
+              ? voice.spans.some(([lo, hi]) => a >= lo && a <= hi)
               : Array.from({ length: steps }, (_, k) => a + (k + 0.5) / 100).some((t) =>
                   voice.spans.some(([lo, hi]) => t > lo && t < hi),
                 );
@@ -1451,21 +1449,23 @@ describe("how the app uses what the filter heard (the mode)", () => {
         });
       }),
     );
-    // Over music: a word that only touches the voice's edge is not in it.
+    // The first word of a window, put at the window's start before the voice, is kept with its sentence; a sentence that
+    // only touches the voice's edge is not in it.
+    const voice = { found: true, spans: [[2, 2.6]] as Span[] };
     expect(
       wordsInVoice(
         [
-          [1, 2],
-          [2, 3],
-          [2.5, 2.5],
-          [9, 9.5],
+          { word: [0, 0.4], sentence: [0, 2.5] },
+          { word: [2.1, 2.4], sentence: [0, 2.5] },
+          { word: [1, 2], sentence: [1, 2] },
+          { word: [2.5, 2.5], sentence: [2.5, 2.5] },
+          { word: [9, 9.5], sentence: [9, 9.5] },
         ],
-        { found: true, spans: [[2, 2.6]] },
+        voice,
         "mask",
       ),
-    ).toEqual([false, true, true, false]);
+    ).toEqual([true, true, false, true, false]);
   });
-
   it("counts in the pace no second of a file with no voice, the voice it kept when cutting, all the audio when masking", () => {
     const none = { found: false, spans: [] };
     const some = { found: true, spans: [[3020, 9840] as const, [12100, 30550] as const] };

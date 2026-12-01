@@ -29,9 +29,9 @@ export type Span = readonly [start: number, end: number];
  *  - "cut", whisper.cpp's own `--vad`: the engine decodes only the voice the filter kept, packed together, and our patch
  *    maps each word's time back onto the file's clock. A file with no voice is not decoded.
  *  - "mask", a candidate the lab is scoring (1 Dec 2026): the engine decodes the file's own audio, as before the filter;
- *    the filter only skips the decode of a file with no voice, and the words outside the voice it heard are dropped. It
- *    needs a launch that reports the spans alone, which the engine does not have yet: switching to it is this constant,
- *    the arguments of that launch, and that launch in transcribe.ts.
+ *    the filter only skips the decode of a file with no voice, and the sentences written outside the voice it heard are
+ *    dropped. It needs a launch that reports the spans alone, which the engine does not have yet: switching to it is this
+ *    constant, the arguments of that launch, and that launch in transcribe.ts.
  *  What both share is decided the same way for both: the record of the filter in the engine's JSON, a file with no voice
  *  kept as no speech with no language, the no-speech stretches, the cache key and the remote switch. */
 export type VoiceFilterMode = "cut" | "mask";
@@ -276,24 +276,34 @@ export function voiceHeardOf(record: SpeechRecord): VoiceHeard {
   return { found: record.found, spans: msToSeconds(record.spans) };
 }
 
-/** Which words of a transcript the filter heard are kept, one answer per word (`[start, end]` in the unit of
- *  `voice.spans`, SOURCE seconds), by {@link VOICE_FILTER_MODE}:
+/** One word of a transcript as the filter's mode judges it: the word's own time, and the time of the sentence it is in as
+ *  the engine stored it, in the unit of the voice's spans (SOURCE seconds). */
+export interface HeardWord {
+  readonly word: Span;
+  readonly sentence: Span;
+}
+
+/** Whether `[a, b]` overlaps the voice by more than nothing, or, having no length, sits inside it. */
+const inVoice = (spans: readonly Span[], [a, b]: Span): boolean =>
+  spans.some(([lo, hi]) => (b > a ? a < hi && b > lo : a >= lo && a <= hi));
+
+/** Which words of a transcript the filter heard are kept, one answer per word, by {@link VOICE_FILTER_MODE}:
  *  - cutting, every word: the engine heard nothing but the voice, and a word's time is where our patch put it, at the
  *    edge of the voice at worst;
- *  - masking, a word that overlaps the voice by more than nothing, or a word of no length inside it: the engine heard
- *    the whole file, so a word it wrote over music, noise or silence is dropped.
+ *  - masking, the words of each sentence that overlaps the voice: the engine heard the whole file, so a sentence it wrote
+ *    over music, noise or silence is dropped. Judged by the sentence, not the word: the engine puts the first word of a
+ *    window at the window's start, before the voice, and the lab's gate (1 Dec 2026) lost the first words of most clips
+ *    when each word was judged by its own time, where keeping whole sentences changed no clip of the gate's sets.
  *  A file with no voice keeps no word in either mode. */
 export function wordsInVoice(
-  words: readonly Span[],
+  words: readonly HeardWord[],
   voice: VoiceHeard,
   mode: VoiceFilterMode = VOICE_FILTER_MODE,
 ): boolean[] {
   if (!voice.found) return words.map(() => false);
   if (mode === "cut") return words.map(() => true);
   const spans = normalizeSpans(voice.spans);
-  return words.map(([a, b]) =>
-    spans.some(([lo, hi]) => (b > a ? a < hi && b > lo : a >= lo && a <= hi)),
-  );
+  return words.map(({ sentence }) => inVoice(spans, sentence));
 }
 
 /** The seconds of audio a finished run with the filter counts in this PC's pace (speechPace.ts, `recordSpeechRun`): the

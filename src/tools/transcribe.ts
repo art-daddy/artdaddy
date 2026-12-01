@@ -401,10 +401,18 @@ function parseHeard(data: WhisperCppJson, heard: SpeechRecord): ParsedTranscript
 }
 
 /** `parsed` with only the words the filter's mode keeps, numbered again, and without a sentence that lost every word it
- *  had. While every word is kept (the filter cutting the audio keeps them all), `parsed` itself. */
+ *  had. While every word is kept (the filter cutting the audio keeps them all), `parsed` itself. Each word is judged with
+ *  the sentence it is in, as the engine stored it. */
 function keepWordsInVoice(parsed: ParsedTranscript, voice: VoiceHeard): ParsedTranscript {
+  const sentenceOf = new Map(parsed.segments.map((s) => [s.segment_id, s] as const));
   const keep = wordsInVoice(
-    parsed.words.map((w): Span => [w.start_seconds, w.end_seconds]),
+    parsed.words.map((w) => {
+      const s = sentenceOf.get(w.segment_id);
+      return {
+        word: [w.start_seconds, w.end_seconds] as Span,
+        sentence: (s ? [s.start_seconds, s.end_seconds] : [w.start_seconds, w.end_seconds]) as Span,
+      };
+    }),
     voice,
   );
   if (keep.every(Boolean)) return parsed;
