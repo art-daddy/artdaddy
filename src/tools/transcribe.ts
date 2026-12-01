@@ -92,6 +92,7 @@ import {
   voiceFilterCacheKey,
   voiceHeardOf,
   wordsInVoice,
+  wordTimesInVoice,
   type Span,
   type SpeechRecord,
   type VoiceHeard,
@@ -402,21 +403,24 @@ function parseHeard(data: WhisperCppJson, heard: SpeechRecord): ParsedTranscript
   return parsed;
 }
 
-/** `parsed` with only the words the filter's mode keeps, numbered again, and without a sentence that lost every word it
- *  had. While every word is kept (the filter cutting the audio keeps them all), `parsed` itself. Each word is judged with
- *  the sentence it is in, as the engine stored it. */
+/** `parsed` with only the words the filter's mode keeps, at the times it gives them (speechVoiceFilter.ts, `wordsInVoice`
+ *  and `wordTimesInVoice`), numbered again, and without a sentence that lost every word it had. While every word is kept
+ *  (the filter cutting the audio keeps them all), `parsed` itself. Each word is judged with the sentence it is in, as the
+ *  engine stored it. Changes `parsed`, which the caller has just made. */
 function keepWordsInVoice(parsed: ParsedTranscript, voice: VoiceHeard): ParsedTranscript {
   const sentenceOf = new Map(parsed.segments.map((s) => [s.segment_id, s] as const));
-  const keep = wordsInVoice(
-    parsed.words.map((w) => {
-      const s = sentenceOf.get(w.segment_id);
-      return {
-        word: [w.start_seconds, w.end_seconds] as Span,
-        sentence: (s ? [s.start_seconds, s.end_seconds] : [w.start_seconds, w.end_seconds]) as Span,
-      };
-    }),
-    voice,
-  );
+  const heard = parsed.words.map((w) => {
+    const s = sentenceOf.get(w.segment_id);
+    return {
+      word: [w.start_seconds, w.end_seconds] as Span,
+      sentence: (s ? [s.start_seconds, s.end_seconds] : [w.start_seconds, w.end_seconds]) as Span,
+    };
+  });
+  const keep = wordsInVoice(heard, voice);
+  wordTimesInVoice(heard, voice).forEach(([start, end], i) => {
+    parsed.words[i].start_seconds = start;
+    parsed.words[i].end_seconds = end;
+  });
   if (keep.every(Boolean)) return parsed;
   const kept = new Set(parsed.words.filter((_, i) => keep[i]));
   const words: WordPayload[] = [];

@@ -6,8 +6,8 @@
 //   * the model file the app bundles, pinned by name, size and SHA-256 (`VOICE_FILTER_MODEL`);
 //   * the rules a launch must keep (`voiceFilterArgvProblem`, which the launch guard in speechModel.ts applies);
 //   * the record the patched engine writes in its JSON, read strictly (`readSpeechRecord`);
-//   * how the app uses what the filter heard (`VOICE_FILTER_MODE`): which words of a transcript are kept
-//     (`wordsInVoice`) and which seconds a run counts in this PC's pace (`paceSeconds`);
+//   * how the app uses what the filter heard (`VOICE_FILTER_MODE`): which words of a transcript are kept and at what times
+//     (`wordsInVoice`, `wordTimesInVoice`) and which seconds a run counts in this PC's pace (`paceSeconds`);
 //   * the arithmetic on the spans it reports: the no-speech stretches (the complement, 1 s or more), the shift of a window
 //     cut out on its own, the seconds of voice, and the mapping onto a clip's project frames.
 // Everything else imports it and never restates a setting. Pure: no engine, no storage, no clock, no switch.
@@ -29,9 +29,10 @@ export type Span = readonly [start: number, end: number];
  *  - "cut", whisper.cpp's own `--vad`: the engine decodes only the voice the filter kept, packed together, and our patch
  *    maps each word's time back onto the file's clock. A file with no voice is not decoded.
  *  - "mask", a candidate the lab is scoring (1 Dec 2026): the engine decodes the file's own audio, as before the filter;
- *    the filter only skips the decode of a file with no voice, and the sentences written outside the voice it heard are
- *    dropped. It needs a launch that reports the spans alone, which the engine does not have yet: switching to it is this
- *    constant, the arguments of that launch, and that launch in transcribe.ts.
+ *    the filter only skips the decode of a file with no voice, the sentences written outside the voice it heard are
+ *    dropped and the words of the others are kept within it. It runs the filter alone first ({@link SPANS_ONLY_FLAG},
+ *    which only the patched engine has: vad-engine's build of 1 Dec 2026, not yet published), so switching to it is
+ *    this constant.
  *  What both share is decided the same way for both: the record of the filter in the engine's JSON, a file with no voice
  *  kept as no speech with no language, the no-speech stretches, the cache key and the remote switch. */
 export type VoiceFilterMode = "cut" | "mask";
@@ -323,6 +324,31 @@ export function wordsInVoice(
   if (mode === "cut") return words.map(() => true);
   const spans = normalizeSpans(voice.spans);
   return words.map(({ sentence }) => inVoice(spans, sentence));
+}
+
+/** Each word's time as kept, by {@link VOICE_FILTER_MODE}:
+ *  - cutting, as the engine wrote it: our patch already put it on the file's clock, inside the voice;
+ *  - masking, inside the voiced part of its sentence (from where the first voice that overlaps the sentence starts to
+ *    where the last one ends, within the sentence): the engine stamps the first word of a window at the window's start
+ *    and can stretch a last word to the end of the audio, so after a music intro "Good" ran from 0 s to 21.8 s and the
+ *    full stop of the last sentence over the 20 s outro (vad-lab's capture, X4). A word of a sentence that does not
+ *    overlap the voice, or of a file with no voice, is left as it was (it is not kept).
+ *  The end is never before the start. */
+export function wordTimesInVoice(
+  words: readonly HeardWord[],
+  voice: VoiceHeard,
+  mode: VoiceFilterMode = VOICE_FILTER_MODE,
+): Span[] {
+  if (mode === "cut" || !voice.found) return words.map(({ word }) => word);
+  const spans = normalizeSpans(voice.spans);
+  return words.map(({ word, sentence: [s0, s1] }) => {
+    const over = spans.filter(([lo, hi]) => inVoice([[lo, hi]], [s0, s1]));
+    if (!over.length) return word;
+    const lo = Math.max(s0, over[0][0]);
+    const hi = Math.max(lo, Math.min(s1, over[over.length - 1][1]));
+    const start = Math.min(Math.max(word[0], lo), hi);
+    return [start, Math.min(Math.max(word[1], start), hi)] as const;
+  });
 }
 
 /** The seconds of audio a finished run with the filter counts in this PC's pace (speechPace.ts, `recordSpeechRun`): the

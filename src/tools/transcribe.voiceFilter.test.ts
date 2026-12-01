@@ -18,7 +18,7 @@ vi.mock("../api/appEvents", async (orig) => ({
 }));
 vi.mock("@tauri-apps/api/path", () => ({ resolveResource: async (r: string) => `C:/app/${r}` }));
 // How the app uses what the filter heard is decided in speechVoiceFilter.ts alone (its mode): a test can switch it for the
-// whole path through the two functions that carry it.
+// whole path through the functions that carry it.
 const mode = vi.hoisted(() => ({ value: "cut" as "cut" | "mask" }));
 vi.mock("./speechVoiceFilter", async (orig) => {
   const real = await orig<typeof import("./speechVoiceFilter")>();
@@ -26,6 +26,8 @@ vi.mock("./speechVoiceFilter", async (orig) => {
     ...real,
     wordsInVoice: (...a: Parameters<typeof real.wordsInVoice>) =>
       real.wordsInVoice(a[0], a[1], mode.value),
+    wordTimesInVoice: (...a: Parameters<typeof real.wordTimesInVoice>) =>
+      real.wordTimesInVoice(a[0], a[1], mode.value),
     paceSeconds: (...a: Parameters<typeof real.paceSeconds>) => real.paceSeconds(a[0], mode.value),
     spansFirst: () => real.spansFirst(mode.value),
   };
@@ -725,6 +727,9 @@ describe("on the patched engine's own output (captured in the lab, __fixtures__/
 
 describe("masking: the filter runs alone first, and only the files it heard voice in are decoded, without it", () => {
   const spansOnly = (args: readonly string[]): boolean => args.includes("--vad-spans-only");
+  /** The lab's capture of the filter alone and of today's decode (__fixtures__/whisper/vad/mask). */
+  const MASK = (name: string): string =>
+    readFileSync(path.join(__dirname, "__fixtures__", "whisper", "vad", "mask", name), "utf8");
   /** The decode of the original audio over the speech file (no filter): what the engine wrote before the filter. */
   const DECODED = {
     result: { language: "en" },
@@ -783,8 +788,6 @@ describe("masking: the filter runs alone first, and only the files it heard voic
 
   it("on the engine's own output (captured): of S2, the #278 music and S3a in one run, the music is never decoded", async () => {
     mode.value = "mask";
-    const MASK = (name: string): string =>
-      readFileSync(path.join(__dirname, "__fixtures__", "whisper", "vad", "mask", name), "utf8");
     const spans = ["spans-batch.1-S2", "spans-batch.2-M1", "spans-batch.3-S3a"].map(
       (n) => JSON.parse(MASK(`${n}.json`)) as unknown,
     );
@@ -806,6 +809,28 @@ describe("masking: the filter runs alone first, and only the files it heard voic
     expect(kept[0]?.words.map((w) => w.word).join(" ")).toMatch(/Captions should follow the voice/);
     expect(kept[1]?.words).toEqual([]);
     expect(kept[2]?.words.map((w) => w.word).join(" ")).toMatch(/ticket/);
+  });
+
+  it("on the engine's own output (captured): keeps the words off the music around the speech, which today's decode stamps over it (X4)", async () => {
+    mode.value = "mask";
+    const r = rig((_, args) =>
+      spansOnly(args)
+        ? { outputs: [JSON.parse(MASK("spans-intro-outro.json"))], stderr: MASK("spans-intro-outro.stderr.txt") }
+        : { outputs: [JSON.parse(MASK("plain-intro-outro.json"))], stderr: MASK("plain-intro-outro.stderr.txt") },
+    );
+    const t = await runWhisper(r.ctx, freshSrc());
+    expect(r.launches.map(spansOnly)).toEqual([true, false]);
+    // Decoded without the filter, "Good" runs from 0 s over the 20 s intro and the last full stop to 80 s over the outro.
+    // The recipe's voice starts at 21.72 s; the filter's spans (padding included) run from 21.64 s to 61.31 s.
+    expect(t.words[0].word).toBe("Good");
+    expect(t.words[0].start_seconds).toBeGreaterThanOrEqual(21.64);
+    expect(t.words[0].start_seconds).toBeLessThanOrEqual(21.72 + 0.5);
+    expect(t.words.every((w) => w.start_seconds >= 21.64 && w.end_seconds <= 61.31)).toBe(true);
+    for (const s of t.segments) {
+      expect(s.start_seconds).toBe(s.words[0].start_seconds);
+      expect(s.end_seconds).toBe(Math.max(...s.words.map((w) => w.end_seconds)));
+    }
+    expect(t.language).toBe("en");
   });
   it("decodes as before the filter when the engine writes no record (one without the patch), and says so once", async () => {
     mode.value = "mask";
