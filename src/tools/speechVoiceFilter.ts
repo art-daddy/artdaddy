@@ -390,24 +390,25 @@ export function wordTimesInVoice(
 /** {@link wordTimesInVoice} for the words `first` to `end` (not included) of one sentence, whose voiced part is
  *  `[lo, hi]`: in place. */
 function placeInside(times: Span[], first: number, end: number, lo: number, hi: number): void {
-  const own = times.slice(first, end);
-  if (own.every(([a, b]) => a >= lo && b <= hi)) return;
+  if (times.slice(first, end).every(([a, b]) => a >= lo && b <= hi)) return;
   if (!(hi - lo >= (end - first) * MOVED_WORD_S)) return;
-  // Forward: into the voice, each start a step after the last, each word a step long at least.
+  // Starts: into the voice, each a step after the one before; then back from the end of the voice, for the ones the steps
+  // pushed past it (there is room for every step).
+  const starts: number[] = [];
   let before = -Infinity;
   for (let i = first; i < end; i++) {
-    const a = Math.max(Math.min(Math.max(times[i][0], lo), hi), before + MOVED_WORD_S);
-    const b = Math.max(Math.min(Math.max(times[i][1], a), hi), a + MOVED_WORD_S);
-    times[i] = [a, b];
-    before = a;
+    before = Math.max(Math.min(Math.max(times[i][0], lo), hi), before + MOVED_WORD_S);
+    starts.push(before);
   }
-  // Back from the end of the voice, for the words the steps pushed past it: there is room for every step.
   let after = hi;
-  for (let i = end - 1; i >= first; i--) {
-    const a = Math.min(times[i][0], after - MOVED_WORD_S);
-    times[i] = [a, Math.min(Math.max(times[i][1], a + MOVED_WORD_S), hi)];
-    after = a;
+  for (let k = starts.length - 1; k >= 0; k--) {
+    starts[k] = Math.min(starts[k], after - MOVED_WORD_S);
+    after = starts[k];
   }
+  // Ends: a step after the start at least, and inside the voice.
+  starts.forEach((a, k) => {
+    times[first + k] = [a, Math.min(Math.max(times[first + k][1], a + MOVED_WORD_S), hi)];
+  });
 }
 
 /** When masking, a file whose voice starts this many seconds in or later is decoded from where its voice starts: whisper.cpp

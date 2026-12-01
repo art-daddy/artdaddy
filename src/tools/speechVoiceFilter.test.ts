@@ -1473,11 +1473,13 @@ describe("how the app uses what the filter heard (the mode)", () => {
           { word: [2, 2], sentence: [2, 2] },
           { word: [2.6, 2.6], sentence: [2.6, 2.6] },
           { word: [2.6, 3], sentence: [2.6, 3] },
+          // Past them, a sentence with no length is not in it.
+          { word: [3, 3], sentence: [3, 3] },
         ],
         voice,
         "mask",
       ),
-    ).toEqual([true, true, false, true, false, true, true, false]);
+    ).toEqual([true, true, false, true, false, true, true, false, false]);
   });
 
   /** The stretch of `sentence` that has voice in it, measured without the module: from the first hundredth of a second
@@ -1586,6 +1588,40 @@ describe("how the app uses what the filter heard (the mode)", () => {
     // The word after them keeps its own end, the one after that its time.
     expect(times[3][1]).toBe(2.1);
     expect(times[4]).toEqual([2.1, 2.3]);
+  });
+
+  it("moves, when masking, only the sentences that stray out of their voice, and only when each word can have its step", () => {
+    const voice = { found: true, spans: [[1, 2] as Span, [5, 6.5] as Span] };
+    const words: { word: Span; sentence: Span }[] = [
+      // Inside its voice, words shorter than a step and on the voice's very edges: kept as the engine wrote them.
+      { word: [1, 1.05], sentence: [1, 2] },
+      { word: [1.5, 1.52], sentence: [1, 2] },
+      { word: [1.97, 2], sentence: [1, 2] },
+      // Five words stamped before the voice, with exactly five steps of voice (5 s to 5.5 s): one step each.
+      ...[0, 0.1, 0.2, 0.3, 0.4].map((s) => ({
+        word: [4 + s, 4.05 + s] as Span,
+        sentence: [4, 5.5] as Span,
+      })),
+      // Another sentence ending where that one ends, starting elsewhere, already inside: not moved with it.
+      { word: [5.3, 5.32], sentence: [5.25, 5.5] },
+    ];
+    const expected: Span[] = [
+      [1, 1.05],
+      [1.5, 1.52],
+      [1.97, 2],
+      [5, 5.1],
+      [5.1, 5.2],
+      [5.2, 5.3],
+      [5.3, 5.4],
+      [5.4, 5.5],
+      [5.3, 5.32],
+    ];
+    const times = wordTimesInVoice(words, voice, "mask");
+    expect(times).toHaveLength(expected.length);
+    times.forEach(([a, b], k) => {
+      expect(a, `word ${k}`).toBeCloseTo(expected[k][0], 9);
+      expect(b, `word ${k}`).toBeCloseTo(expected[k][1], 9);
+    });
   });
 
   it("never puts, when masking, a word of a sentence before one that started earlier", () => {
@@ -1719,8 +1755,10 @@ describe("how the app uses what the filter heard (the mode)", () => {
         },
       ),
     );
-    for (const unknown of [null, Number.NaN, -1])
+    for (const unknown of [null, Number.NaN, -1, Number.POSITIVE_INFINITY]) {
       expect(prepassTimeoutMs(unknown)).toBeGreaterThanOrEqual(30_000);
+      expect(Number.isFinite(prepassTimeoutMs(unknown))).toBe(true);
+    }
   });
   it("counts in the pace no second of a file with no voice, the voice it kept when cutting, all the audio when masking", () => {
     const none = { found: false, spans: [] };
