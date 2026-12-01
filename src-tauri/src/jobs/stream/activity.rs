@@ -97,13 +97,57 @@ fn parse_io(text: &str) -> Option<u64> {
   text.lines().find_map(|line| line.strip_prefix("rchar:")).and_then(|rest| rest.trim().parse().ok())
 }
 
-/// One live worker's use. Only Linux has /proc; a Mac says nothing for now, and so does a worker whose files cannot be read.
+/// One live worker's use, or nothing when it cannot be read: Linux reads /proc, a Mac asks the kernel (mac_use).
 fn worker_use(pid: u32) -> Option<Used> {
+  if cfg!(target_os = "macos") { return mac_use(pid); }
   if !cfg!(target_os = "linux") { return None; }
   let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
   let io = std::fs::read_to_string(format!("/proc/{pid}/io")).ok()?;
   Some(Used { cpu_ms: parse_stat(&stat)?, read_bytes: parse_io(&io)?, faults: parse_faults(&stat)?, written: 0 })
 }
+
+/// Processor time in ms from Mach absolute time units and the Mach timebase: nanoseconds are ticks * numer / denom (1/1 on
+/// Intel, 125/3 on Apple silicon). Nothing for a timebase that cannot be real.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mach_ms(ticks: u64, numer: u32, denom: u32) -> Option<u64> {
+  if numer == 0 || denom == 0 { return None; }
+  u64::try_from(u128::from(ticks) * u128::from(numer) / u128::from(denom) / 1_000_000).ok()
+}
+
+/// One live worker's use on a Mac: its task's processor time and page faults (proc_pidinfo, PROC_PIDTASKINFO; the faults
+/// of every kind, as Windows and Linux count them) and the bytes it read from the disk itself (proc_pid_rusage: a file the
+/// system holds in memory is read with processor time instead). Both are allowed on a process of the same user without
+/// any entitlement. Without them a Mac printed no marks, and its hung exports were stopped only at the long ceilings.
+#[cfg(target_os = "macos")]
+fn mac_use(pid: u32) -> Option<Used> {
+  #[repr(C)]
+  struct Timebase { numer: u32, denom: u32 }
+  extern "C" { fn mach_timebase_info(info: *mut Timebase) -> libc::c_int; }
+  let pid = libc::c_int::try_from(pid).ok()?;
+  let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_taskinfo>()).ok()?;
+  let mut task = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+  // SAFETY: the buffer is one proc_taskinfo and the kernel is told its size; it answers with how much it wrote.
+  if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, task.as_mut_ptr().cast(), size) } != size { return None; }
+  // SAFETY: the kernel wrote the whole of it.
+  let task = unsafe { task.assume_init() };
+  let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+  // SAFETY: RUSAGE_INFO_V2 writes one rusage_info_v2, the size of the buffer.
+  if unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, usage.as_mut_ptr().cast()) } != 0 { return None; }
+  // SAFETY: the call succeeded, so the kernel filled it.
+  let usage = unsafe { usage.assume_init() };
+  let mut base = Timebase { numer: 0, denom: 0 };
+  // SAFETY: a plain out-parameter.
+  if unsafe { mach_timebase_info(&mut base) } != 0 { return None; }
+  Some(Used {
+    cpu_ms: mach_ms(task.pti_total_user.checked_add(task.pti_total_system)?, base.numer, base.denom)?,
+    read_bytes: usage.ri_diskio_bytesread,
+    faults: u64::try_from(task.pti_faults).ok()?,
+    written: 0,
+  })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn mac_use(_pid: u32) -> Option<Used> { None }
 
 /// Every live worker, looked at one by one. One that cannot be read spoils the look: half a total would read as idle.
 fn per_worker(control: &Control, tally: &mut Tally) -> Option<Used> {
@@ -170,8 +214,8 @@ mod tests {
 
   fn deadline() -> u64 { super::super::super::now_ms() + 120_000 }
 
-  /// Whether this platform can read a live export's use at all (a Mac says nothing for now).
-  fn readable() -> bool { cfg!(any(windows, target_os = "linux")) }
+  /// Whether this platform can read a live export's use at all.
+  fn readable() -> bool { cfg!(any(windows, target_os = "linux", target_os = "macos")) }
 
   fn spin_for(duration: Duration) {
     let end = Instant::now() + duration;
@@ -477,7 +521,8 @@ mod tests {
 
   #[test]
   fn a_worker_that_reads_a_file_is_counted_in_bytes() {
-    if !readable() { return; }
+    // A Mac counts the bytes read from the disk itself, and this file, just written, is read back from memory.
+    if !readable() || cfg!(target_os = "macos") { return; }
     let dir = directory("read");
     std::fs::write(dir.path().join("data.bin"), vec![7u8; 8 << 20]).unwrap();
     let control = control();
@@ -499,8 +544,8 @@ mod tests {
     let _worker = worker(&touching, dir.path(), WorkerRole::Single);
     let mut tally = Tally::default();
     let before = sample(&touching, &mut tally);
-    let (after, faulted) = wait_for(&touching, &mut tally, |used| used.faults >= before.faults + 8192);
-    assert!(faulted, "a worker that touches 32 MiB of fresh memory again and again never showed 8192 faults: {before:?} then {after:?}");
+    let (after, faulted) = wait_for(&touching, &mut tally, |used| used.faults >= before.faults + 1024);
+    assert!(faulted, "a worker that touches 32 MiB of fresh memory again and again never showed 1024 faults (a Mac has 16 KiB pages and may hand a freed block back without faulting): {before:?} then {after:?}");
     touching.stop();
 
     let sleep_dir = directory("sleep");
@@ -640,13 +685,109 @@ mod tests {
     assert_eq!(watches, 2, "the single engine and the streamed engine each start a watch");
   }
 
-  #[cfg(target_os = "macos")]
   #[test]
-  fn a_mac_says_nothing_for_now() {
-    let dir = directory("sleep");
-    let control = control();
-    let _worker = worker(&control, dir.path(), WorkerRole::Single);
-    assert_eq!(read_use(&control, &mut Tally::default()), None);
-    control.stop();
+  fn mach_time_is_brought_to_milliseconds_on_either_kind_of_mac() {
+    // Intel counts nanoseconds (1/1); Apple silicon counts 24 MHz ticks (125/3 ns each).
+    assert_eq!(mach_ms(2_500_000_000, 1, 1), Some(2_500));
+    assert_eq!(mach_ms(24_000_000, 125, 3), Some(1_000));
+    assert_eq!(mach_ms(u64::MAX, 125, 3), Some(768_614_336_404_564));
+    assert_eq!(mach_ms(5, 0, 1), None);
+    assert_eq!(mach_ms(5, 1, 0), None);
+  }
+
+  /// Writes into an export's output the way its producer does: through the app's own writer on Windows (an upload to its
+  /// local FTP address, the last argument of the command), straight into the file elsewhere.
+  struct OutputSink {
+    #[cfg(windows)]
+    _control: std::net::TcpStream,
+    #[cfg(windows)]
+    data: std::net::TcpStream,
+    #[cfg(not(windows))]
+    file: std::fs::File,
+  }
+
+  #[cfg(windows)]
+  fn ftp(control: &mut std::net::TcpStream, replies: &mut BufReader<std::net::TcpStream>, command: &str, code: &str) -> String {
+    if !command.is_empty() { control.write_all(format!("{command}\r\n").as_bytes()).unwrap(); }
+    let mut line = String::new();
+    replies.read_line(&mut line).unwrap();
+    assert!(line.starts_with(code), "{command:?} was answered {line:?}");
+    line
+  }
+
+  impl OutputSink {
+    fn open(target: &str, stage: &Path) -> Self {
+      #[cfg(windows)]
+      {
+        let _ = stage;
+        let rest = target.strip_prefix("ftp://export:").expect("the command writes through the app's own writer");
+        let (password, rest) = rest.split_once('@').unwrap();
+        let address = rest.split_once('/').unwrap().0;
+        let mut control = std::net::TcpStream::connect(address).unwrap();
+        let mut replies = BufReader::new(control.try_clone().unwrap());
+        ftp(&mut control, &mut replies, "", "220");
+        ftp(&mut control, &mut replies, "USER export", "331");
+        ftp(&mut control, &mut replies, &format!("PASS {password}"), "230");
+        let passive = ftp(&mut control, &mut replies, "EPSV", "229");
+        let port = passive.split("|||").nth(1).unwrap().split('|').next().unwrap().parse::<u16>().unwrap();
+        let data = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        ftp(&mut control, &mut replies, "STOR /output.mp4", "150");
+        OutputSink { _control: control, data }
+      }
+      #[cfg(not(windows))]
+      {
+        let _ = target;
+        OutputSink { file: std::fs::OpenOptions::new().append(true).open(stage).unwrap() }
+      }
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+      #[cfg(windows)]
+      self.data.write_all(bytes).unwrap();
+      #[cfg(not(windows))]
+      self.file.write_all(bytes).unwrap();
+    }
+  }
+
+  // What the output owner has taken reaches the page in every mark, through the real sampler, while nothing else moves (no
+  // worker, no frame): the reading that tells an export writing to a slow disk from a hung one. A sampler that printed 0
+  // there would leave the page reading such an export as idle, and the 3-minute stop would end it.
+  #[test]
+  fn the_marks_carry_the_bytes_the_output_owner_has_taken_while_nothing_else_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = dir.path().join("pending.mp4");
+    std::fs::File::create(&stage).unwrap();
+    let workspace = super::super::super::Workspace::new(64 << 20);
+    let key = super::super::super::Supervisor::workspace_key(&stage);
+    let _claim = workspace.claim_output(&key, &|| Ok(())).unwrap();
+    let spec = JobSpec { id: "written".into(), lane: "export".into(), program: "ffmpeg".into(), args: vec![], steps: vec![],
+      cwd: None, meta: serde_json::json!({ "_native_final_stage": stage.to_string_lossy(), "_native_execution_deadline": deadline() }) };
+    let mut args = vec![stage.to_string_lossy().into_owned()];
+    let output = super::super::FinalOutput::open(&spec, &mut args, workspace.clone()).unwrap().unwrap();
+    let control = Arc::new(Control::new(deadline(), Some(output)).unwrap());
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let kept = lines.clone();
+    let sampler = {
+      let control = control.clone();
+      std::thread::spawn(move || {
+        let mut tally = Tally::default();
+        run(&control, Duration::from_millis(20), || read_use(&control, &mut tally), |text| kept.lock().unwrap().push(text));
+      })
+    };
+    let written = || lines.lock().unwrap().iter().filter_map(|line| parse_all(line)).map(|used| used.written).collect::<Vec<_>>();
+    assert!(until(Duration::from_secs(20), || !written().is_empty()), "the sampler printed no mark");
+    let mut sink = OutputSink::open(args.last().unwrap(), &stage);
+    for round in 1..=3u64 {
+      sink.write(&[0x5a; 8192]);
+      assert!(until(Duration::from_secs(20), || written().last().is_some_and(|bytes| *bytes >= 8192 * round)),
+        "round {round}: the marks never showed what the output owner took: {:?}; the owner says {:?}", written(), control.state.lock().unwrap().final_output.as_ref().and_then(|output| output.output_limit.as_ref()).map(super::super::output::OutputLimit::diagnostics));
+    }
+    let seen = written();
+    assert_eq!(seen.first(), Some(&0), "the first mark comes before anything is written: {seen:?}");
+    assert!(seen.windows(2).all(|pair| pair[0] <= pair[1]), "the count went down: {seen:?}");
+    let _ = control.settle();
+    sampler.join().unwrap();
+    drop(sink);
+    let _ = control.finish_output(Err("the test is over".into()));
   }
 }
