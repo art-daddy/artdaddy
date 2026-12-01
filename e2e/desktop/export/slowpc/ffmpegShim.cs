@@ -12,8 +12,9 @@
 //   takes, and counts, came through the relay. `slowpc\control.txt` says what the relay and the encoder do now, read
 //   every quarter second:
 //     open              the relay passes everything (the default)
-//     trickle <B/s>     the relay takes at most that many bytes a second from ffmpeg: a slow disk
-//     blocked           the relay takes nothing: a disk that takes nothing
+//     trickle <B/s>     the file takes that many bytes a second: a slow disk (what ffmpeg sends waits in a 256 KiB
+//                       queue, as in the builder's repro sink, so ffmpeg is held back for minutes)
+//     blocked           the file takes nothing: a disk that takes nothing (the queue fills, then ffmpeg waits)
 //     suspend           the encoder is suspended (NtSuspendProcess): a hung export
 //     duty <run> <per>  the encoder runs <run> ms of every <per> ms: a slow phase
 // - The real ffmpeg is in a job of this process's own that kills it when this process ends, so a cancel that ends this
@@ -288,7 +289,7 @@ public static class FfmpegShim
             }
             catch (Exception e) { Log("control connection to the broker failed: " + e.Message); client.Close(); continue; }
             Socket c = client, u = up;
-            Start(delegate () { Pump(c, u, false); });
+            Start(delegate () { Pump(c, u); });
             Start(delegate () { Replies(u, c); });
         }
     }
@@ -343,7 +344,7 @@ public static class FfmpegShim
     static int Passive(int brokerData)
     {
         TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
-        // A small window: ffmpeg is held back by what the relay takes, not by megabytes the PC buffers for it.
+        // A small window: what ffmpeg can send ahead is the relay's own queue, not megabytes the PC buffers for it.
         listener.Server.ReceiveBufferSize = 8192;
         listener.Start(1);
         int local = ((IPEndPoint)listener.LocalEndpoint).Port;
@@ -359,43 +360,100 @@ public static class FfmpegShim
                 up.Connect(IPAddress.Loopback, brokerData);
             }
             catch (Exception e) { Log("data connection to the broker failed: " + e.Message); client.Close(); return; }
-            Start(delegate () { Pump(client, up, true); });
-            Start(delegate () { Pump(up, client, false); });
+            Start(delegate () { PumpToBroker(client, up); });
+            Start(delegate () { Pump(up, client); });
         });
         return local;
     }
 
-    /// Copy one direction until it ends. Toward the broker on a data connection, at most what the control file allows.
-    static void Pump(Socket from, Socket to, bool toBroker)
+    /// Copy one direction until it ends (the broker's read-backs to ffmpeg, the control commands to the broker).
+    static void Pump(Socket from, Socket to)
     {
         byte[] buf = new byte[65536];
-        double tokens = 0;
-        Stopwatch clock = Stopwatch.StartNew();
-        double last = 0;
         try
         {
             while (true)
             {
-                int allow = buf.Length;
-                int r = toBroker ? rate : -1;
-                if (r == 0) { tokens = 0; Thread.Sleep(100); last = clock.Elapsed.TotalSeconds; continue; }
-                if (r > 0)
-                {
-                    double now = clock.Elapsed.TotalSeconds;
-                    // A tenth of a second's worth at a time: a few wake-ups a second, not a busy loop in the export's job.
-                    double chunk = Math.Max(1.0, r / 10.0);
-                    tokens = Math.Min(tokens + r * (now - last), chunk);
-                    last = now;
-                    allow = (int)Math.Floor(tokens);
-                    if (allow < (int)chunk) { Thread.Sleep(50); continue; }
-                }
-                else last = clock.Elapsed.TotalSeconds;
-                int n = from.Receive(buf, 0, Math.Min(allow, buf.Length), SocketFlags.None);
+                int n = from.Receive(buf, 0, buf.Length, SocketFlags.None);
                 if (n <= 0) break;
                 int sent = 0;
                 while (sent < n) sent += to.Send(buf, sent, n - sent, SocketFlags.None);
-                if (toBroker) Interlocked.Add(ref relayed, n);
-                if (r > 0) tokens -= n;
+            }
+        }
+        catch (Exception) { }
+        try { to.Shutdown(SocketShutdown.Send); } catch (Exception) { }
+    }
+
+    /// ffmpeg's file on its way to the broker, the way the builder's repro sink takes it (exportStall.smoke.e2e.ts,
+    /// FtpSink): what ffmpeg sends is queued, up to 256 KiB (reading pauses there and resumes under half of it), and the
+    /// queue reaches the broker as fast as the control file allows: all of it (open), at a rate (trickle) or none
+    /// (blocked). So a slow disk holds ffmpeg back for minutes while bytes still reach the file.
+    static void PumpToBroker(Socket from, Socket to)
+    {
+        const int HIGH = 256 * 1024;
+        System.Collections.Generic.Queue<byte[]> queue = new System.Collections.Generic.Queue<byte[]>();
+        object gate = new object();
+        int queued = 0;
+        bool ended = false;
+        bool paused = false;
+        Start(delegate ()
+        {
+            byte[] buf = new byte[65536];
+            try
+            {
+                while (true)
+                {
+                    lock (gate)
+                    {
+                        if (queued >= HIGH) paused = true;
+                        while (paused && queued >= HIGH / 2) Monitor.Wait(gate, 200);
+                        paused = false;
+                    }
+                    int n = from.Receive(buf, 0, buf.Length, SocketFlags.None);
+                    if (n <= 0) break;
+                    byte[] chunk = new byte[n];
+                    Buffer.BlockCopy(buf, 0, chunk, 0, n);
+                    lock (gate) { queue.Enqueue(chunk); queued += n; Monitor.PulseAll(gate); }
+                }
+            }
+            catch (Exception) { }
+            lock (gate) { ended = true; Monitor.PulseAll(gate); }
+        });
+        double tokens = 0;
+        Stopwatch clock = Stopwatch.StartNew();
+        double last = 0;
+        byte[] head = null;
+        int offset = 0;
+        try
+        {
+            while (true)
+            {
+                int r = rate;
+                double now = clock.Elapsed.TotalSeconds;
+                double allowance = r < 0 ? double.MaxValue : r == 0 ? 0 : tokens = Math.Min(tokens + r * (now - last), Math.Max(1.0, r / 10.0));
+                last = now;
+                if (r == 0) tokens = 0;
+                bool done;
+                lock (gate)
+                {
+                    if (head == null && queue.Count > 0) { head = queue.Dequeue(); offset = 0; }
+                    done = ended && head == null && queue.Count == 0;
+                    if (head == null && !done) { Monitor.Wait(gate, 100); continue; }
+                }
+                if (done) break;
+                int count = (int)Math.Min(head.Length - offset, Math.Floor(allowance));
+                if (count <= 0) { Thread.Sleep(100); continue; }
+                int sent = 0;
+                while (sent < count) sent += to.Send(head, offset + sent, count - sent, SocketFlags.None);
+                offset += count;
+                Interlocked.Add(ref relayed, count);
+                if (r > 0) tokens -= count;
+                lock (gate)
+                {
+                    queued -= count;
+                    if (offset >= head.Length) head = null;
+                    Monitor.PulseAll(gate);
+                }
             }
         }
         catch (Exception) { }
