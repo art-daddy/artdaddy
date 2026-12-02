@@ -103,7 +103,7 @@ const report = {
 };
 
 const git = (...args) =>
-  spawnSync("git", ["-C", root, ...args], { encoding: "utf8" }).stdout.trim();
+  spawnSync("git", ["-C", root, ...args], { encoding: "utf8" }).stdout.trimEnd();
 const brief = (v, n = 400) => {
   const s = typeof v === "string" ? v : JSON.stringify(v);
   return s && s.length > n ? `${s.slice(0, n)}…` : s;
