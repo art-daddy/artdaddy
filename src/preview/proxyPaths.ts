@@ -4,6 +4,7 @@
 // (ClipThumbnail) without any of them depending on ffmpeg.
 import { shortHash } from "../tools/hash";
 import { INTERNAL_DIR } from "../tools/store";
+import { isSvgStill } from "../media/svgPicture";
 
 /** Canonical form of a clip source for proxy/poster keying, so the SAME library
  *  file referenced as an ABSOLUTE path (…/library/x.mp4, e.g. added by the agent)
@@ -90,9 +91,11 @@ export function animIndexRel(source: string): string {
 
 /** Versioned poster filename — shared by the generator (mediaProxy) and the
  *  reader (posterRel) so a recipe bump re-generates instead of both sides
- *  silently disagreeing on the path (generator writes X, reader looks for Y). */
+ *  silently disagreeing on the path (generator writes X, reader looks for Y).
+ *  An SVG's is a PNG: it is usually drawn on nothing, and a JPEG would turn the clear parts black, so a black icon's
+ *  thumbnail would be a black square. */
 export function posterName(source: string): string {
-  return `${proxyKey(source)}.r${POSTER_REV}.jpg`;
+  return `${proxyKey(source)}.r${POSTER_REV}.${isSvgStill(source) ? "png" : "jpg"}`;
 }
 
 /** First-frame poster used as the timeline clip thumbnail. */

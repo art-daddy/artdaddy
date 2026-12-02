@@ -263,12 +263,14 @@ async function processImage(
   }
   const poster = await store.prepareArtifact(`posters/${posterName(source)}`);
   if (from && !(await store.exists(poster))) {
+    // A PNG poster (an SVG's, proxyPaths.ts posterName) keeps the picture's transparency; -q:v is the JPEG's.
+    const quality = poster.endsWith(".png") ? [] : ["-q:v", "4"];
     if (
       await transcode(
         store,
         runner,
         poster,
-        ["-i", from, "-frames:v", "1", "-vf", "scale=-2:360", "-q:v", "4"],
+        ["-i", from, "-frames:v", "1", "-vf", "scale=-2:360", ...quality],
         signal,
       )
     )

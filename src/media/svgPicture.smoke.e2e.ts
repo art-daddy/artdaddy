@@ -177,7 +177,8 @@ describe("an SVG is drawn once, in the browser, and every consumer reads that pi
     expect(await isHalf("the preview's stand-in", stand)).toEqual([]);
     const poster = joinPath(ctx.store.projectDir, posterRel(abs));
     expect(existsSync(poster), "no poster for the timeline").toBe(true);
-    expect((await dims(poster))[1]).toBe(360);
+    // Clear where the SVG is clear, as a PNG's thumbnail is: a black icon must not become a black square.
+    expect(await isHalf("the timeline's poster", poster, [720, 360])).toEqual([]);
   }, 240_000);
 
   it("export: over a blue layer, the picture where it is drawn and the blue below where it is clear", async (t) => {

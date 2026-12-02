@@ -380,7 +380,7 @@ describe("preview proxy — stills the browser cannot decode", () => {
     expect(fs.files.get(joinPath(stand))).toBe("png of 7 bytes");
     expect(drawn).toHaveLength(1);
     expect(calls.filter((c) => c.args.some((a) => /\.svg$/i.test(a)))).toEqual([]);
-    const poster = calls.find((c) => /posters\/.*\.jpg$/.test(c.args[c.args.length - 1]));
+    const poster = calls.find((c) => /posters\/.*\.png$/.test(c.args[c.args.length - 1]));
     expect(poster?.args[poster.args.indexOf("-i") + 1]).toBe(stand);
   });
 
