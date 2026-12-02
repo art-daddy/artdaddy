@@ -16,7 +16,7 @@ import {
   proxyRel,
   webOkRel,
 } from "./proxyPaths";
-import { highH264DecodesCorrectly } from "./h264Support";
+import { decodeAnswers, noCheckFailed } from "./nativeDecode";
 import { onMediaDerived } from "./mediaDerived";
 import type { StillAnimation } from "./protocol";
 
@@ -172,18 +172,20 @@ async function resolvePreviewUrlUncached(
     const abs = (await store.resolveRef(s)) ?? s;
     if (PREVIEW_VID_RE.test(abs)) {
       const proxyAbs = joinPath(store.projectDir, proxyRel(abs));
+      const answers = await decodeAnswers();
+      const approved = (): Promise<boolean> =>
+        store.exists(joinPath(store.projectDir, webOkRel(abs, answers)));
       if (await store.exists(proxyAbs)) {
-        console.debug(`[resolve] preview via proxy ${proxyAbs}`);
-        return resolveSourceUrl(store, proxyAbs);
-      }
-      const nativeH264 = await highH264DecodesCorrectly();
-      if (
-        !nativeH264 &&
-        !(await store.exists(joinPath(store.projectDir, webOkRel(abs, nativeH264))))
-      ) {
+        // A copy made while this web view was judged unable to play the original (a failing check,
+        // art-daddy/backlog#294) yields once the original is approved under this session's answers.
+        if (!(await approved())) {
+          console.debug(`[resolve] preview via proxy ${proxyAbs}`);
+          return resolveSourceUrl(store, proxyAbs);
+        }
+      } else if (!noCheckFailed(answers) && !(await approved())) {
         return null;
       }
-      console.debug(`[resolve] no proxy (looked ${proxyAbs}); using original ${s}`);
+      console.debug(`[resolve] using original ${s}`);
     } else if (needsPreviewProxy(abs)) {
       // A still with no browser decoder (TIFF/HEIC): the original would draw nothing.
       const pngAbs = joinPath(store.projectDir, imageProxyRel(abs));

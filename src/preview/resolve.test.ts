@@ -116,6 +116,9 @@ function previewStore(existsFn: (p: string) => boolean, refFn: (ref: string) => 
   return { store, exists, resolveRef };
 }
 
+/** A video's preview copy, and nothing else in its folder (no marker approving the original over it). */
+const isCopy = (p: string): boolean => /\/cache\/proxies\/[^/]+\.r\d+\.mp4$/.test(p);
+
 describe("proxyPaths", () => {
   it("derives stable, distinct proxy + poster paths from the source", () => {
     const h = shortHash("inputs/uploads/a.mp4");
@@ -234,14 +237,32 @@ describe("resolvePreviewUrl", () => {
     expect(await resolvePreviewUrl(store, source)).toBe(`asset://${proxy}`);
   });
 
-  it("prefers the H.264 proxy when one exists for a video source", async () => {
-    const { store, exists } = previewStore(
-      (p) => p.includes("cache/proxies/"),
-      (r) => r,
-    );
+  it("prefers a video's preview copy when one exists and its original is not approved this session", async () => {
+    const { store, exists } = previewStore(isCopy, (r) => r);
     const url = await resolvePreviewUrl(store, "inputs/uploads/a.mp4");
     expect(url).toBe(`asset:///proj/${proxyRel("inputs/uploads/a.mp4")}`);
-    expect(exists).toHaveBeenCalledOnce();
+    // Whether a copy exists, then whether this session approved the original over it.
+    expect(exists).toHaveBeenCalledTimes(2);
+  });
+
+  // art-daddy/backlog#294: every release build failed the H.264 check, so H.264 videos got copies. Once the original
+  // is approved under this session's answers, the copy made under the failing ones stops being used.
+  it("plays the original over a copy made under other answers, once this session approved it", async () => {
+    const source = "/proj/library/a.mp4";
+    const { store } = previewStore(
+      (p) => isCopy(p) || p === `/proj/${webOkRel(source, { h264: true })}`,
+      (ref) => ref,
+    );
+    expect(await resolvePreviewUrl(store, source)).toBe(`asset://${source}`);
+  });
+
+  it("...and keeps the copy where only another session's answers approved the original", async () => {
+    const source = "/proj/library/a.mp4";
+    const { store } = previewStore(
+      (p) => isCopy(p) || p === `/proj/${webOkRel(source, { h264: false })}`,
+      (ref) => ref,
+    );
+    expect(await resolvePreviewUrl(store, source)).toBe(`asset:///proj/${proxyRel(source)}`);
   });
 
   it("falls back to the original when no proxy exists", async () => {
@@ -260,9 +281,8 @@ describe("resolvePreviewUrl", () => {
   it.fails(
     "row 8: a source with a preview copy previews the original the export reads (it plays the copy)",
     async () => {
-      const { store } = previewStore(
-        (p) => p.includes("cache/proxies/"),
-        (r) => (r === "inputs/uploads/phone.mov" ? "/proj/inputs/uploads/phone.mov" : null),
+      const { store } = previewStore(isCopy, (r) =>
+        r === "inputs/uploads/phone.mov" ? "/proj/inputs/uploads/phone.mov" : null,
       );
       expect(await resolvePreviewUrl(store, "inputs/uploads/phone.mov")).toBe(
         "asset:///proj/inputs/uploads/phone.mov",
@@ -276,7 +296,7 @@ describe("resolvePreviewUrl", () => {
     const files = new Set([
       `/proj/internals/cache/proxies/${proxyKey(source)}.webok`,
       `/proj/internals/cache/proxies/${proxyKey(source)}.r3.mp4`,
-      `/proj/${webOkRel(source, true)}`,
+      `/proj/${webOkRel(source, { h264: true })}`,
     ]);
     const { store } = previewStore(
       (p) => files.has(p),
@@ -292,7 +312,7 @@ describe("resolvePreviewUrl", () => {
     vi.mocked(highH264DecodesCorrectly).mockResolvedValue(false);
     const source = "/proj/library/a.mp4";
     const { store } = previewStore(
-      (p) => p === `/proj/${webOkRel(source, false)}`,
+      (p) => p === `/proj/${webOkRel(source, { h264: false })}`,
       (ref) => ref,
     );
     expect(await resolvePreviewUrl(store, source)).toBe(`asset://${source}`);
@@ -314,12 +334,10 @@ describe("resolvePreviewUrl", () => {
   // return. Counting the round-trips is the point: the URL comes back correct either way, so an
   // assertion on the URL alone cannot see the cost.
   it("asks the filesystem once per source, not once per render", async () => {
-    const { store, exists, resolveRef } = previewStore(
-      (p) => p.includes("cache/proxies/"),
-      (r) => r,
-    );
+    const { store, exists, resolveRef } = previewStore(isCopy, (r) => r);
     for (let i = 0; i < 20; i++) await resolvePreviewUrl(store, "inputs/uploads/a.mp4");
-    expect(exists).toHaveBeenCalledTimes(1);
+    // Two: whether a copy exists, then whether this session approved the original over it.
+    expect(exists).toHaveBeenCalledTimes(2);
     // Two: the source, then the proxy path it swapped in. Constant, not per render.
     expect(resolveRef).toHaveBeenCalledTimes(2);
   });
@@ -329,7 +347,7 @@ describe("resolvePreviewUrl", () => {
     // permanent — indexCoordinator clears this once a transcode lands.
     let transcoded = false;
     const { store } = previewStore(
-      (p) => transcoded && p.includes("cache/proxies/"),
+      (p) => transcoded && isCopy(p),
       (r) => r,
     );
     const src = "inputs/uploads/a.mp4";
@@ -342,7 +360,7 @@ describe("resolvePreviewUrl", () => {
   });
 
   it("keys the memo per project, so a switch does not serve another project's proxy", async () => {
-    const exists = vi.fn(async (p: string) => p.startsWith("/a/"));
+    const exists = vi.fn(async (p: string) => p.startsWith("/a/") && isCopy(p));
     const resolveRef = vi.fn(async (r: string) => r);
     const mk = (dir: string) =>
       Object.assign(new ProjectStoreAccess(dir, NO_DISK), { exists, resolveRef });
@@ -396,7 +414,7 @@ describe("resolvePosterUrl", () => {
   it("does not collide with the proxy memo for the same source", async () => {
     // Both memos share one map; keying them the same would serve a poster as the video.
     const { store } = previewStore(
-      () => true,
+      (p) => !p.endsWith(".webok"), // a copy and a poster, and no approval of the original over the copy
       (r) => r,
     );
     expect(await resolvePreviewUrl(store, src)).toBe(`asset:///proj/${proxyRel(src)}`);

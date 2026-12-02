@@ -10,8 +10,15 @@ import { probePath } from "../tools/media";
 import { projectIdOfDir } from "../tools/dataRoot";
 import { recordMedia, type ProxyState } from "../api/editorEvents";
 import type { ProjectStoreAccess } from "../tools/store";
-import { imageProxyName, posterName, proxyKey, proxyName, webOkName } from "./proxyPaths";
-import { highH264DecodesCorrectly } from "./h264Support";
+import {
+  imageProxyName,
+  posterName,
+  proxyKey,
+  proxyName,
+  webNoName,
+  webOkName,
+} from "./proxyPaths";
+import { decodeAnswers, decodesHere } from "./nativeDecode";
 import { announceMediaDerived } from "./mediaDerived";
 import { makeStillFramePack } from "./stillFramePack";
 
@@ -50,7 +57,8 @@ function reportMedia(
     /* a record is a beacon, not a feature: it must never fail the preview copy it describes */
   }
 }
-// Video codecs the in-app WebCodecs preview can decode in the WebView.
+// Video codecs the in-app WebCodecs preview can decode in the WebView; one with a runtime check
+// (nativeDecode.ts: H.264) only where that check passed.
 const WEB_VIDEO_OK = new Set(["h264", "vp8", "vp9", "av1"]);
 // ...and the containers our demuxer reads. mp4box parses ISOBMFF ONLY, so h264-in-Matroska
 // is undecodable here despite the codec being fine — which is exactly what a screen recording
@@ -132,27 +140,36 @@ async function deriveArtifacts(
     if (made) changed = true;
   }
 
-  // H.264 preview proxy — if missing AND the source codec isn't web-decodable.
+  // H.264 preview proxy — if the source codec isn't web-decodable here.
   // A `.webok` marker records "examined, web-decodable, no proxy needed" so a
-  // web-codec clip isn't re-probed on every load (matters for big timelines).
+  // web-codec clip isn't re-probed on every load (matters for big timelines); a
+  // `.webno` marker records that a copy is needed. Both are named by this session's
+  // decode answers: a source looked at under other answers is looked at again, so a
+  // copy made while the H.264 check was failing (art-daddy/backlog#294) stops being
+  // used once the original is approved. That copy stays on disk for the media GC.
   const proxy = await store.prepareArtifact(`proxies/${proxyName(source)}`);
-  const nativeH264 = await highH264DecodesCorrectly();
+  const answers = await decodeAnswers();
   if (signal?.aborted) return changed;
-  const webOk = await store.prepareArtifact(`proxies/${webOkName(source, nativeH264)}`);
-  if (!(await store.exists(proxy)) && !(await store.exists(webOk))) {
+  const webOk = await store.prepareArtifact(`proxies/${webOkName(source, answers)}`);
+  const webNo = await store.prepareArtifact(`proxies/${webNoName(source, answers)}`);
+  const copied = await store.exists(proxy);
+  if (!(await store.exists(webOk)) && !(copied && (await store.exists(webNo)))) {
     const probe = await probePath(runner, abs);
     const video = (probe.video ?? null) as Record<string, unknown> | null;
     const codec = String(video?.codec ?? "").toLowerCase();
     const container = String(probe.format ?? "");
     if (signal?.aborted) return changed;
     const playable =
-      WEB_VIDEO_OK.has(codec) &&
-      WEB_CONTAINER_OK.test(container) &&
-      (codec !== "h264" || nativeH264);
+      WEB_VIDEO_OK.has(codec) && WEB_CONTAINER_OK.test(container) && decodesHere(codec, answers);
     console.debug(
       `[mediaProxy] proxy check key=${key} codec=${codec || "?"} container=${container || "?"} needsProxy=${!!codec && !playable}`,
     );
     if (codec && !playable) {
+      // The copy it already has is the copy it needs: marked so, it is not looked at again under these answers.
+      if (copied) {
+        await markCopyNeeded(store, webNo);
+        return changed;
+      }
       // The poster made a moment ago is on disk now and the copy is minutes away: the stage and the
       // library tile can show it NOW. Announcing only at the end of the job (as this once did) kept a
       // finished picture off the screen for as long as the slowest artifact of the same job took:
@@ -199,7 +216,10 @@ async function deriveArtifacts(
           ? (p) => onProgress({ outMs: p.outMs, totalMs, speed: p.speed, done: p.done })
           : undefined,
       );
-      if (made) changed = true;
+      if (made) {
+        changed = true;
+        await markCopyNeeded(store, webNo);
+      }
       if (!signal?.aborted)
         reportMedia(store, probe, made ? "built" : "failed", performance.now() - began);
     } else if (codec || (!video && probe.audio && WEB_CONTAINER_OK.test(container))) {
@@ -213,6 +233,15 @@ async function deriveArtifacts(
     }
   }
   return changed;
+}
+
+/** Best-effort: without the marker the source is only looked at again on the next load. */
+async function markCopyNeeded(store: ProjectStoreAccess, webNo: string): Promise<void> {
+  try {
+    await store.writeText(webNo, "");
+  } catch {
+    /* marker is best-effort */
+  }
 }
 
 /** Stills the WebView has no decoder for (TIFF) get a PNG stand-in, and a HEIF-family still is

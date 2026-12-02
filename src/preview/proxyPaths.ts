@@ -4,6 +4,7 @@
 // (ClipThumbnail) without any of them depending on ffmpeg.
 import { shortHash } from "../tools/hash";
 import { INTERNAL_DIR } from "../tools/store";
+import type { DecodeAnswers } from "./nativeDecode";
 
 /** Canonical form of a clip source for proxy/poster keying, so the SAME library
  *  file referenced as an ABSOLUTE path (…/library/x.mp4, e.g. added by the agent)
@@ -21,12 +22,27 @@ export function proxyKey(source: string): string {
   return shortHash(canonicalSource(source));
 }
 
-export function webOkName(source: string, nativeH264: boolean): string {
-  return `${proxyKey(source)}.r${PROXY_REV}.h264-${Number(nativeH264)}.webok`;
+/** The decode answers a marker was written under, as they appear in its name: `h264-1`. */
+function answersTag(answers: DecodeAnswers): string {
+  return Object.entries(answers)
+    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([codec, passed]) => `${codec}-${Number(passed)}`)
+    .join(".");
 }
 
-export function webOkRel(source: string, nativeH264: boolean): string {
-  return `${INTERNAL_DIR}/cache/proxies/${webOkName(source, nativeH264)}`;
+/** Marks a source looked at under `answers` whose original the preview plays as it is: no copy is needed. */
+export function webOkName(source: string, answers: DecodeAnswers): string {
+  return `${proxyKey(source)}.r${PROXY_REV}.${answersTag(answers)}.webok`;
+}
+
+export function webOkRel(source: string, answers: DecodeAnswers): string {
+  return `${INTERNAL_DIR}/cache/proxies/${webOkName(source, answers)}`;
+}
+
+/** Marks a source looked at under `answers` whose original the preview cannot play: its copy is still needed. Kept
+ *  so a source with a copy is looked at once per set of answers, not on every load. */
+export function webNoName(source: string, answers: DecodeAnswers): string {
+  return `${proxyKey(source)}.r${PROXY_REV}.${answersTag(answers)}.webno`;
 }
 
 // Bump when the proxy transcode RECIPE changes (codec/scale/GOP/…) so existing

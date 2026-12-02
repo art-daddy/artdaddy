@@ -171,3 +171,51 @@ describe("the H.264 check, on the check clip as a release build stores it", () =
     }
   });
 });
+
+// What the check's answer is for: with the clip decoding from its data: URL, an H.264 video plays from its original
+// at full quality. A new one gets no copy, and one copied while the check was failing stops using its copy, the way a
+// release build before this fix copied every H.264 video.
+describe("with the check passing, an H.264 video plays from its original", () => {
+  it("a new one gets no preview copy, and one copied while the check failed is played from its original", async () => {
+    serveClip((init) => realFetch(DATA_URL, init));
+    vi.resetModules(); // one session: the check, the copy pass and the preview share this module graph
+    const { processImportedMedia } = await import("./mediaProxy");
+    const { resolvePreviewUrl, setAssetAccessGrant, setAssetUrlConverter } =
+      await import("./resolve");
+    const { proxyRel } = await import("./proxyPaths");
+    const { MemFs } = await import("../test/timelineKit");
+    const { ProjectStoreAccess } = await import("../tools/store");
+    setAssetUrlConverter((p) => `asset://${p}`);
+    setAssetAccessGrant(async () => undefined);
+    const fs = new MemFs();
+    const store = new ProjectStoreAccess("C:/proj", fs);
+    for (const name of ["new.mp4", "copied.mp4"])
+      await fs.writeTextFile(`C:/proj/library/${name}`, "h264");
+    await fs.writeTextFile(`C:/proj/${proxyRel("library/copied.mp4")}`, "the 720p copy");
+    const copies: string[] = [];
+    const runner = {
+      run: async (program: string, args: string[]) => {
+        if (program === "ffprobe")
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              format: { format_name: "mov,mp4,m4a,3gp,3g2,mj2", duration: "30" },
+              streams: [{ codec_type: "video", codec_name: "h264", width: 3840, height: 2160 }],
+            }),
+            stderr: "",
+          };
+        if (args.includes("libx264")) copies.push(args[args.indexOf("-i") + 1]);
+        await fs.writeTextFile(args[args.length - 1], "out");
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+    for (const name of ["new.mp4", "copied.mp4"])
+      await processImportedMedia(store, runner, `library/${name}`);
+    expect(copies, "a preview copy was made of H.264").toEqual([]);
+    for (const name of ["new.mp4", "copied.mp4"])
+      expect(await resolvePreviewUrl(store, `library/${name}`), name).toBe(
+        `asset://C:/proj/library/${name}`,
+      );
+    expect(same(handed[0].data, FRAMES[0].bytes)).toBe(true);
+  });
+});
