@@ -9,6 +9,8 @@ vi.hoisted(() => vi.resetModules());
 // A desktop window behind another one: the system's request is what the person would see.
 const win = vi.hoisted(() => ({
   focused: false,
+  /** The taskbar button is flashing now. */
+  flashing: false,
   isFocused: vi.fn(async (): Promise<boolean> => false),
   requestUserAttention: vi.fn(async (_kind: unknown): Promise<void> => undefined),
   onFocusChanged: vi.fn(async () => () => undefined),
@@ -37,8 +39,12 @@ function Waits({ waiting }: { waiting: boolean }) {
 
 beforeEach(() => {
   win.focused = false;
+  win.flashing = false;
   win.isFocused.mockImplementation(async () => win.focused);
-  win.requestUserAttention.mockImplementation(async () => undefined);
+  // Like the shell: a window in front is not made to flash, and taking a request back stops the flash.
+  win.requestUserAttention.mockImplementation(async (kind) => {
+    if (!win.focused) win.flashing = kind !== null;
+  });
   vi.spyOn(document, "hasFocus").mockImplementation(() => win.focused);
 });
 
@@ -67,6 +73,20 @@ describe("a dialog or a screen that waits on the person", () => {
     );
     await settle();
     expect(asked()).toHaveLength(1);
+    expect(win.flashing).toBe(true); // React's second run does not end the wait
+  });
+
+  it("takes the call back when the wait is over while the person is away: it stops waiting, or it goes", async () => {
+    const view = render(<Waits waiting />);
+    await settle();
+    expect(win.flashing).toBe(true);
+    view.rerender(<Waits waiting={false} />);
+    expect(win.flashing).toBe(false);
+    view.rerender(<Waits waiting />);
+    await settle();
+    expect(win.flashing).toBe(true);
+    view.unmount();
+    expect(win.flashing).toBe(false);
   });
 
   it("asks nothing while the window is in front", async () => {
@@ -113,6 +133,13 @@ describe("the shared dialogs", () => {
     );
     await settle();
     expect(asked()).toHaveLength(1);
+    // Closed with nobody at the window (the question went away by itself): the call goes with it.
+    view.rerender(
+      <ConfirmDialog {...props} open={false}>
+        Gone for good.
+      </ConfirmDialog>,
+    );
+    expect(win.flashing).toBe(false);
   });
 
   it("the overlay every other dialog sits in asks as it opens", async () => {

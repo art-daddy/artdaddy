@@ -1,7 +1,8 @@
 // The native boxes are the one place a question can open while the window is in the background with nothing of the
 // app's own on screen (a quit from the taskbar while an export runs, a clip dropped from Explorer that does not fit
-// the canvas). Each box the door can show must ask the system to call the person first, before the box opens: asked
-// after, the box would hold the focus and the window would read as not in front.
+// the canvas). Each box the door can show is a wait on the person: the system is asked to call them first, before the
+// box opens (asked after, the box would hold the focus and the window would read as not in front), and the call is
+// taken back once the box has been answered, unless something else still waits on them.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // The test setup loads this door with the real platform and window. Start from a clean module registry, so the door
@@ -17,15 +18,16 @@ const win = vi.hoisted(() => ({
 }));
 const dialog = vi.hoisted(() => ({
   confirm: vi.fn(async (_message: string, _options?: unknown): Promise<boolean> => true),
+  message: vi.fn(async (_message: string, _options?: unknown): Promise<void> => undefined),
 }));
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => win,
   UserAttentionType: { Critical: 1, Informational: 2 },
 }));
-vi.mock("@tauri-apps/plugin-dialog", () => ({ confirm: dialog.confirm }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ confirm: dialog.confirm, message: dialog.message }));
 vi.mock("../platform", () => ({ platform: { name: "tauri" } }));
 
-import { __resetAttentionForTests } from "./attention";
+import { __resetAttentionForTests, askForAttention } from "./attention";
 import * as door from "./confirm";
 
 /** How to put each question the door can ask. A function added to the door fails "knows every question" until it
@@ -46,13 +48,16 @@ beforeEach(() => {
   seen.order.length = 0;
   win.focused = false;
   win.isFocused.mockImplementation(async () => win.focused);
+  // "attention" when the system is asked to call the person, "back" when the call is taken back.
   win.requestUserAttention.mockImplementation(async (kind) => {
-    if (kind !== null) seen.order.push("attention");
+    seen.order.push(kind === null ? "back" : "attention");
   });
-  dialog.confirm.mockImplementation(async () => {
+  const box = (answer: unknown) => async () => {
     seen.order.push("box");
-    return true;
-  });
+    return answer;
+  };
+  dialog.confirm.mockImplementation(box(true) as () => Promise<boolean>);
+  dialog.message.mockImplementation(box(undefined) as () => Promise<void>);
   vi.spyOn(window, "prompt").mockImplementation(() => {
     seen.order.push("box");
     return "sweep_renamed";
@@ -76,10 +81,10 @@ describe("the door to the system's own message boxes", () => {
   });
 
   it.each(asking)(
-    "%s calls the person, then opens its box, when the window is behind",
+    "%s calls the person, then opens its box, and takes the call back once the box is answered, when the window is behind",
     async (name, ask) => {
       await ask(...QUESTIONS[name]);
-      expect(seen.order).toEqual(["attention", "box"]);
+      expect(seen.order).toEqual(["attention", "box", "back"]);
       expect(win.requestUserAttention).toHaveBeenCalledWith(1); // the kind that lasts until the window is in front
     },
   );
@@ -89,6 +94,18 @@ describe("the door to the system's own message boxes", () => {
     await ask(...QUESTIONS[name]);
     expect(seen.order).toEqual(["box"]);
   });
+
+  it.each(asking)(
+    "%s keeps the call while another wait on the person goes on, until that one ends",
+    async (name, ask) => {
+      const approval = new AbortController();
+      await askForAttention(approval.signal); // an approval, still up
+      await ask(...QUESTIONS[name]);
+      expect(seen.order).toEqual(["attention", "box"]);
+      approval.abort();
+      expect(seen.order).toEqual(["attention", "box", "back"]);
+    },
+  );
 
   it.each(asking)(
     "%s still asks its question when the system refuses the request",
@@ -114,5 +131,22 @@ describe("the door to the system's own message boxes", () => {
     expect(await door.askForText("Rename project", "a")).toBe("sweep_renamed");
     dialog.confirm.mockResolvedValue(false);
     expect(await door.confirmCanvasChange("Match?")).toBe(false);
+  });
+
+  it("tells the person through the dialog plugin's own box in the desktop app, and waits until it is closed", async () => {
+    let close!: () => void;
+    dialog.message.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          seen.order.push("box");
+          close = resolve;
+        }),
+    );
+    const told = door.showMessage("That project is open.");
+    await vi.waitFor(() => expect(seen.order).toEqual(["attention", "box"]));
+    expect(dialog.message).toHaveBeenCalledWith("That project is open.");
+    close();
+    await told;
+    expect(seen.order).toEqual(["attention", "box", "back"]);
   });
 });

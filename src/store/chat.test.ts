@@ -3136,4 +3136,30 @@ describe("useChat records each turn (T-11, T-12)", () => {
     emit("turn_done", snap());
     expect(askForAttention).toHaveBeenCalledTimes(2);
   });
+
+  // The wait ends the moment the turn stops waiting, however that happens, so the hint is taken back when nothing else
+  // waits (lib/attention.ts): an answer, Continue, Stop, or the turn's end.
+  it("ends the person's wait when the turn stops waiting on them, however it stops", async () => {
+    const waitOf = (n: number): AbortSignal => vi.mocked(askForAttention).mock.calls[n][0]!;
+    await startTurn();
+    emit("awaiting_approval", {
+      calls: [
+        { call_id: "c1", name: "export", arguments: {} },
+        { call_id: "c2", name: "generate_image", arguments: {} },
+      ],
+    });
+    await useChat.getState().approve("c1");
+    expect(waitOf(0).aborted).toBe(false); // one call is still waiting for its answer
+    await useChat.getState().deny(undefined, "c2");
+    expect(waitOf(0).aborted).toBe(true);
+
+    emit("turn_paused", snap({ can_continue: true }));
+    await useChat.getState().continueRun();
+    expect(waitOf(1).aborted).toBe(true);
+
+    emit("awaiting_approval", { calls: [{ call_id: "c3", name: "export", arguments: {} }] });
+    await useChat.getState().stop();
+    expect(waitOf(2).aborted).toBe(true);
+    expect(askForAttention).toHaveBeenCalledTimes(3);
+  });
 });

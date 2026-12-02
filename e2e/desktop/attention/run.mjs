@@ -16,11 +16,14 @@
 //   page's own auth store, which with no server stays offline.
 // - Moves the front between the app and its own test window (window.ps1) the way a person does, never with a key or the
 //   pointer, and gives the front back at the end to whatever window had it before the run.
-// - Waits on the person five ways: the approval bar with the window in front (nothing asked), the approval bar behind
-//   another window (asked), a confirm dialog (Delete this chat?) behind another window, once in the same absence (one
-//   request already out, nothing more asked) and once after the person came back and left again (asked), the browser
-//   engine's prompt box (Rename project) behind another window, and a box of the system's own (Discard unsaved
-//   changes?, through lib/confirm.ts) behind another window, closed by the test window as its X button does.
+// - Waits on the person these ways: the approval bar with the window in front (nothing asked) and behind another window
+//   (asked), then gone while the person is still away (the call taken back: the shell hears the app's flash stop, the
+//   window still behind); a confirm dialog (Delete this chat?) behind another window, with a box of the system's own
+//   opened over it in the same absence (one call for both, still flashing once the box is answered), the person coming
+//   back to it (the call taken back), and again in a new absence, closing while they are away (the flash stops); the
+//   browser engine's prompt box (Rename project) behind another window; and a box of the system's own (Discard unsaved
+//   changes?, through lib/confirm.ts) behind another window. The system's boxes are closed by the test window as their
+//   X button does.
 // - Creates one project, `sweep_qa-attention`, and removes it through the app at the end (closed first: the app never
 //   removes the project that is open), checking its folder is gone; what an earlier run left is removed at the start.
 //
@@ -53,6 +56,10 @@ const SETTLE_MS = 2_500;
 const HOLD_MS = 6_000;
 /** How long a box stays open with nobody answering it, before the run answers it. */
 const BOX_OPEN_MS = 3_000;
+/** After a wait ends: how long a flash already on its way may still be heard, then how long the shell must hear none. A
+ *  flash that lasts is heard about once a second. */
+const STOP_GRACE_MS = 1_500;
+const STOP_WATCH_MS = 5_000;
 
 const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 const runDir = path.join(root, "reports", "qa", "attention", `run-${stamp}`);
@@ -435,6 +442,13 @@ async function main() {
     const record = () => d.eval(`window.__artdaddyTest.attention()`);
     const flashesSince = (t) =>
       win.events.filter((e) => e.event === "flash" && e.hwnd === appWindow.hwnd && e.t >= t).length;
+    const flashesBetween = (from, to) =>
+      win.events.filter(
+        (e) => e.event === "flash" && e.hwnd === appWindow.hwnd && e.t >= from && e.t < to,
+      ).length;
+    const activatedSince = (t) =>
+      win.events.filter((e) => e.event === "activated" && e.hwnd === appWindow.hwnd && e.t >= t)
+        .length;
     const toFront = async () => {
       await win.command(`give ${appWindow.hwnd}`, "give");
       const end = Date.now() + 10_000;
@@ -470,6 +484,26 @@ async function main() {
       await d
         .screenshot(path.join(runDir, `${name.replace(/[^\w]+/g, "-").slice(0, 60)}.png`))
         .catch(() => {});
+    };
+    /** Run `end` (what ends the last wait on the person) while the window is behind, then check that the app took its
+     *  call back and that the shell stopped hearing the app's taskbar flash, the window still behind. */
+    const stopsFlashing = async (name, end) => {
+      const flashingBefore = flashesBetween(Date.now() - 3_000, Date.now());
+      const seenBefore = (await record()).length;
+      await end();
+      const endedAt = Date.now();
+      await sleep(STOP_GRACE_MS + STOP_WATCH_MS);
+      const outcomes = (await record()).slice(seenBefore).map((r) => r.outcome);
+      const flashesAfter = flashesBetween(
+        endedAt + STOP_GRACE_MS,
+        endedAt + STOP_GRACE_MS + STOP_WATCH_MS,
+      );
+      const stillBehind = !(await focused()) && activatedSince(endedAt) === 0;
+      check(
+        name,
+        flashingBefore > 0 && outcomes.includes("ended") && flashesAfter === 0 && stillBehind,
+        { outcomes, flashingBefore, flashesAfter, stillBehind },
+      );
     };
 
     // A project, and the assistant switched on (there is no server to say who is signed in).
@@ -570,9 +604,18 @@ async function main() {
       ({ inFront, outcomes, flashes }) =>
         !inFront && outcomes.filter((o) => o === "requested").length === 1 && flashes > 0,
     );
-    await refuse();
 
-    // 3. A confirm in the same absence: the request is already out (it lasts until the window is in front).
+    // 3. The approval goes away while the person is still away (answered from the page, as Stop, the turn's end or
+    //    another surface would take it): nothing waits on them any more, so the call is taken back and the taskbar
+    //    stops flashing, the window still behind.
+    await stopsFlashing(
+      "the approval goes away while the person is away: the call is taken back and the taskbar stops flashing",
+      refuse,
+    );
+
+    // 4. Two waits in one absence. Delete this chat? opens: asked again, as the call for the approval was taken back.
+    //    Then a box of the system's own opens over it (through lib/confirm.ts, from the page's code): the call is out
+    //    already, so nothing more is asked. The box is closed; the confirm still waits, so the flash goes on.
     //    New chat puts the chat with the approvals away, so it can be deleted; it is offered once the turn is over.
     await d.waitFor(
       `document.querySelector('[aria-label="New chat"]')?.disabled === false`,
@@ -581,14 +624,51 @@ async function main() {
     await press("New chat", `document.querySelector('[aria-label="New chat"]')`);
     await d.waitFor(`document.body.innerText.includes('Ask anything, or start with:')`, 30_000);
     await scenario(
-      "confirm, same absence: the request already out, nothing more asked",
+      "confirm (Delete this chat?), same absence after the call was taken back: asked again",
       confirmDelete,
-      ({ inFront, outcomes }) =>
-        !inFront && outcomes.length > 0 && outcomes.every((o) => o === "already_asked"),
+      ({ inFront, outcomes, flashes }) =>
+        !inFront && outcomes.filter((o) => o === "requested").length === 1 && flashes > 0,
     );
-    await cancelConfirm();
+    let overBoxes = [];
+    let boxClosedAt = 0;
+    const beforeBox = (await record()).length;
+    await scenario(
+      "a box of the system's own over the confirm, same absence: nothing more asked",
+      async () => {
+        await d.eval(`import('/src/lib/confirm.ts').then((m) => {
+          void m.showMessage('ArtDaddy QA: a second wait on the person (attention check)');
+          return true;
+        })`);
+        await sleep(BOX_OPEN_MS);
+        const end = Date.now() + 10_000;
+        while (!overBoxes.length && Date.now() < end) {
+          overBoxes = (await win.command(`closebox ${app.pid}`, "closebox")).windows;
+          if (!overBoxes.length) await sleep(500);
+        }
+        boxClosedAt = Date.now();
+      },
+      ({ inFront, outcomes }) =>
+        !inFront &&
+        overBoxes.length > 0 &&
+        outcomes.length > 0 &&
+        outcomes.every((o) => o === "already_asked"),
+    );
+    report.notes.push(
+      `the box over the confirm, closed by the test window: ${JSON.stringify(overBoxes)}`,
+    );
+    await sleep(Math.max(0, boxClosedAt + STOP_GRACE_MS + STOP_WATCH_MS - Date.now()));
+    const sinceBox = (await record()).slice(beforeBox).map((r) => r.outcome);
+    const flashesAfterBox = flashesBetween(
+      boxClosedAt + STOP_GRACE_MS,
+      boxClosedAt + STOP_GRACE_MS + STOP_WATCH_MS,
+    );
+    check(
+      "the box answered, the confirm still waiting: the call stands and the taskbar still flashes",
+      !sinceBox.includes("ended") && flashesAfterBox > 0,
+      { outcomes: sinceBox, flashesAfterBox },
+    );
 
-    // 4. The person comes back: the absence ends and the request is taken back.
+    // 5. The person comes back, the confirm still waiting: the absence ends and the call is taken back.
     const back = (await record()).length;
     await toFront();
     await sleep(800);
@@ -596,8 +676,10 @@ async function main() {
     check("the person comes back: the request is taken back", afterBack.includes("withdrawn"), {
       outcomes: afterBack,
     });
+    await cancelConfirm();
 
-    // 5. A confirm that opens while the window is behind another, in a new absence: asked.
+    // 6. A confirm that opens while the window is behind another, in a new absence: asked. It then closes while the
+    //    person is still away (its own way out: the dialog goes), which takes the call back and stops the flash.
     await behind();
     await scenario(
       "confirm (Delete this chat?), window behind another: the taskbar is asked to flash",
@@ -605,9 +687,12 @@ async function main() {
       ({ inFront, outcomes, flashes }) =>
         !inFront && outcomes.filter((o) => o === "requested").length === 1 && flashes > 0,
     );
-    await cancelConfirm();
+    await stopsFlashing(
+      "the confirm closes while the person is away: the call is taken back and the taskbar stops flashing",
+      cancelConfirm,
+    );
 
-    // 6. A box of the browser engine's own (Rename project: the prompt box) that opens while the window is behind
+    // 7. A box of the browser engine's own (Rename project: the prompt box) that opens while the window is behind
     //    another. The Open Project dialog is opened in front, as a person opens it; the box is then asked for while
     //    they are away, and left open for BOX_OPEN_MS (nobody is there to answer it) before it is dismissed.
     await toFront();
@@ -646,7 +731,7 @@ async function main() {
     report.notes.push(`boxes the page opened: ${JSON.stringify(dialogs)}`);
     d.onEvent = null;
 
-    // 7. A box of the system's own (the dialog plugin's, through lib/confirm.ts) that opens while the window is
+    // 8. A box of the system's own (the dialog plugin's, through lib/confirm.ts) that opens while the window is
     //    behind another: "Discard unsaved changes?", asked from the unsaved-changes dialog a close from the taskbar
     //    raises. That dialog is opened in front here (through the page's close coordinator, as the close does);
     //    Discard is then pressed by the page's own code while the person is away, and the box is left open for
