@@ -154,11 +154,11 @@ function shimPinned(pinned) {
 }
 
 /** An export of a 30 s vertical section on the processor, hung at HANG_AT %: the shim suspends its encoder. */
-async function hungExport(t, label, { chip = false } = {}) {
+async function hungExport(t, label, { chip = false, seconds = 30 } = {}) {
   slowPc(t, "open");
   shimPinned(false);
   if (!chip) await onTheProcessor(t);
-  const started = await startExport(t, label, busyClip(FIXTURES, { seconds: 30, width: 1080, height: 1920 }));
+  const started = await startExport(t, label, busyClip(FIXTURES, { seconds, width: 1080, height: 1920 }));
   const mcp = await mcpClient();
   const looks = [];
   const w = looker(t, started, looks, mcp);
@@ -841,13 +841,25 @@ export const scenarios = [
       await t.d.eval("localStorage.removeItem('artdaddy.chipPref.v1'), 'auto'");
       t.note(`chip storage at the start: ${JSON.stringify(await chipKeys())}`);
       slowPc(t, "open");
-      // Left at Auto, the first export of a fresh app runs on the processor while the chip is untested, a later one on the chip.
-      const warm = await startExport(t, "chip warm up", t.fixtures.red());
+      // Left at Auto, the chip is tested while the Export dialog is open ("Checking this PC's graphics chip…", in the seconds a
+      // person spends choosing): the warm-up waits in the dialog for the chip row's verdict before Export, so the exports after
+      // it can go to the chip.
+      await projectWith(t, "chip warm up", [{ file: t.fixtures.red(), at: 0 }]);
+      await openExportDialog(t.d);
+      const chipRow = await t.d
+        .waitFor(`(() => { const s = document.querySelector('${DIALOG} [data-testid=chip-row]')?.innerText ?? ''; return /Auto: used|Auto: not used|set aside|Off:/.test(s) ? s.replace(/\\s+/g, ' ') : null; })()`, 120_000, 500)
+        .catch(() => null);
+      t.note(`the dialog's chip row before the warm-up: ${chipRow ?? "no verdict in 2 min"}`);
+      await pressInDialog(t.d, "Export");
+      const warmOut = path.join(outDir(t), "chip-warm-up.mp4");
+      const warmSave = saveAs(t.pid, warmOut, { timeoutMs: 120_000 });
+      if (!warmSave.ok) throw new Error(`Save As: ${warmSave.reason ?? JSON.stringify(warmSave)}`);
       const e0 = await waitForEnd(t.d, { ms: 300_000, every: 500 });
-      t.note(`warm-up: ${e0.status}; encoder ${await t.d.eval(`(() => { try { const all = JSON.parse(localStorage.getItem('artdaddy-export-calibration-v4') ?? '[]'); return String(all.at(-1)?.encoder ?? 'none'); } catch (e) { return String(e); } })()`)} (${warm.name})`);
+      t.note(`warm-up: ${e0.status}; encoder ${await t.d.eval(`(() => { try { const all = JSON.parse(localStorage.getItem('artdaddy-export-calibration-v4') ?? '[]'); return String(all.at(-1)?.encoder ?? 'none'); } catch (e) { return String(e); } })()`)}`);
+      await t.d.key("Escape");
       let h = null;
       try {
-        h = await hungExport(t, "hung on chip", { chip: true });
+        h = await hungExport(t, "hung on chip", { chip: true, seconds: 120 });
         const { started, mcp, looks, w, hungAt } = h;
         const encoder = /-c:v\s+(\S+)/.exec(h.encoders[0]?.cmd ?? "")?.[1] ?? "unknown";
         t.note(`the hung export's encoder: ${encoder}`);
