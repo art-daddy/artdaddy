@@ -21,7 +21,8 @@
 //   request already out, nothing more asked) and once after the person came back and left again (asked), the browser
 //   engine's prompt box (Rename project) behind another window, and a box of the system's own (Discard unsaved
 //   changes?, through lib/confirm.ts) behind another window, closed by the test window as its X button does.
-// - Creates one project, `sweep_qa-attention`, and removes it through the app at the end.
+// - Creates one project, `sweep_qa-attention`, and removes it through the app at the end (closed first: the app never
+//   removes the project that is open), checking its folder is gone; what an earlier run left is removed at the start.
 //
 // What the first run of this check found (2 Dec 2026): on Windows `isFocused()` answers false while the app is in front
 // and in use (the web view holds the keyboard focus, which the shell takes from the window), so the helper now asks the
@@ -36,6 +37,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { connectPage } from "../export/cdp.mjs";
+import { projectsRoot } from "../webdriver.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..", "..", "..");
@@ -360,6 +362,30 @@ async function main() {
   let app = null;
   let d = null;
   const projects = [];
+  /** Remove these `sweep_qa_attention_` projects through the app's own removal (folder and list entry), and say
+   *  whether each folder is gone. The app never removes the project that is open, so that is closed first. */
+  async function removeProjects(ids) {
+    if (await d.eval("location.pathname.startsWith('/p/')")) {
+      await d.key("Escape");
+      await d.clickText("File", { sel: "button" });
+      await d.clickText("Close Project", { sel: "button,[role=menuitem]" });
+      await d.waitFor("!location.pathname.startsWith('/p/')", 30_000);
+      await sleep(400);
+    }
+    const out = [];
+    for (const id of ids.filter((x) => /^sweep_qa_attention_/.test(x))) {
+      const result = await d
+        .eval(
+          `import('/src/store/projects.ts').then(async ({ useProjects }) => {
+            await useProjects.getState().refresh();
+            return useProjects.getState().removePermanently(${JSON.stringify(id)}).then(() => 'ok', (e) => 'threw: ' + e);
+          })`,
+        )
+        .catch((e) => `threw: ${e.message}`);
+      out.push({ id, result, gone: !existsSync(path.join(projectsRoot(), id)) });
+    }
+    return out;
+  }
   try {
     report.build.shell = buildShell();
     app = launchApp();
@@ -382,6 +408,13 @@ async function main() {
       `window.__TAURI_INTERNALS__.invoke('plugin:app|version').catch((e) => 'unknown: ' + e)`,
     );
     await d.waitFor(`!!window.__artdaddyTest?.attention`, 30_000);
+    // What an earlier run of this check left (a run that stopped half-way), removed through the app first.
+    const leftovers =
+      await d.eval(`import('/src/store/projects.ts').then(async ({ useProjects }) => {
+      await useProjects.getState().refresh();
+      return useProjects.getState().projects.map((p) => p.id).filter((id) => /^sweep_qa_attention_/.test(id));
+    })`);
+    if (leftovers.length) report.leftoversRemoved = await removeProjects(leftovers);
 
     const found = await win.command(`find ${app.pid}`, "found");
     const appWindow = found.windows.find((w) => w.title === "ArtDaddy") ?? found.windows[0];
@@ -654,17 +687,14 @@ async function main() {
     report.shell = win.events;
     // Put it back: this run's project, the app, the page, the stand-in, the test window, the front, the link key.
     if (d) {
-      for (const id of projects.filter((p) => /^sweep_/.test(p))) {
-        const removed = await d
-          .eval(
-            `import('/src/store/projects.ts').then(async ({ useProjects }) => {
-            await useProjects.getState().refresh();
-            return useProjects.getState().removePermanently(${JSON.stringify(id)}).then(() => 'ok', (e) => 'threw: ' + e);
-          })`,
-          )
-          .catch((e) => `threw: ${e.message}`);
-        report.notes.push(`project ${id}: ${JSON.stringify(removed)}`);
-      }
+      const removed = await removeProjects(projects).catch((e) => [{ error: String(e) }]);
+      report.projectsRemoved = removed;
+      check(
+        "this run's project is removed (folder and list)",
+        projects.length === 0 ||
+          (removed.length === projects.length && removed.every((r) => r.gone)),
+        { removed },
+      );
       d.close();
     }
     if (app?.pid)
