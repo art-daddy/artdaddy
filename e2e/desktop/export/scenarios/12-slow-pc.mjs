@@ -20,7 +20,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import path from "node:path";
 
 import { PAGE_ROOT, root, STAGED_EXE } from "../app.mjs";
-import { cardState, dialogState, fileState, openExportDialog, pressInDialog, saveAs, sleep, waitForEnd } from "../journey.mjs";
+import { cardState, DIALOG, dialogState, fileState, openExportDialog, pressInDialog, saveAs, sleep, waitForEnd } from "../journey.mjs";
 import { mcpClient } from "../mcp.mjs";
 import { busyClip, decodesCleanly, endCardSeconds, ffmpeg, probe, sha256 } from "../media.mjs";
 import { near, outDir, projectWith } from "./01-dialog.mjs";
@@ -31,9 +31,20 @@ const FIXTURES = path.join(root, "reports", "qa", "export", "fixtures");
 const shimmed = () => !!SLOW && existsSync(path.join(SLOW, "config.txt"));
 /** The shim looks at the control file once a second, so a change takes effect up to this long after slowPc() wrote it. */
 const SHIM_LOOK_SECONDS = 1;
-/** Shipped before #86 (staging abac552c has the minute rule and the 10 s redraw); no card yet. */
-const QUIET_CARD_LAG =
-  "The export card keeps saying the time left for up to 10 s after a minute with no new picture, when the assistant already does not";
+/** The card and the dialog redrew on a 10 s clock, so for up to 10 s they said what the rule had already withdrawn (a
+ *  figure, or the time left after a minute with no new picture) while the assistant did not. Staging (abac552c) has it;
+ *  #86 fixed it in 1b6b4931 (they redraw the moment the words change). */
+const BUG_331 =
+  "art-daddy/backlog#331: The export card and dialog keep a time left for up to 10 s after it is withdrawn (they redraw on a 10 s clock; the assistant does not)";
+const FIX_331 = "1b6b4931";
+let fixed331Memo = null;
+/** Whether the page under test (served from PAGE_ROOT's source) has the fix of #331: its worktree's HEAD descends from it.
+ *  A page without it (staging) keeps the known-bug mark; one with it must agree with the assistant at every look. */
+function fixed331() {
+  if (fixed331Memo === null)
+    fixed331Memo = spawnSync("git", ["-C", PAGE_ROOT, "merge-base", "--is-ancestor", FIX_331, "HEAD"], { encoding: "utf8" }).status === 0;
+  return fixed331Memo;
+}
 
 /** What the relay and the encoder do from now on (ffmpegShim.cs). */
 function slowPc(t, mode, at) {
@@ -68,6 +79,10 @@ function heldBytes(lines, mode) {
   return end ? count(end) - count(lines[i]) : NaN;
 }
 
+/** The top of a grid figure's rounding cell (exportTimeLeft.ts cellOf): the most the figure can stand for. */
+const cellTop = (mid) =>
+  mid <= 30 ? 45 : mid === 60 ? 90 : mid < 600 ? mid + 30 : mid === 600 ? 750 : mid < 3600 ? mid + 150 : mid === 3600 ? 4050 : mid + 450;
+
 /** "about 4 min left", "under a minute left", "about 1 h 5 min left", "Estimating time", "Finishing",
  *  "taking longer than expected": what kind, and for a figure its grid value (`mid`, what the assistant's time_left_s
  *  says for it) and the most it can stand for (`top`: the top of its rounding cell, exportTimeLeft.ts cellOf). */
@@ -80,11 +95,19 @@ export function timeLeftOf(text) {
   const m = /about (?:(\d+) h)?\s*(?:(\d+) min)? left/.exec(t);
   if (m && (m[1] || m[2])) {
     const mid = (Number(m[1] ?? 0) * 60 + Number(m[2] ?? 0)) * 60;
-    const top = mid === 60 ? 90 : mid < 600 ? mid + 30 : mid === 600 ? 750 : mid < 3600 ? mid + 150 : mid === 3600 ? 4050 : mid + 450;
-    return { kind: "left", top, mid };
+    return { kind: "left", top: cellTop(mid), mid };
   }
   return null;
 }
+
+/** What the assistant's row says of the time left, in timeLeftOf's terms: a figure (`time_left_s`), "estimating", or
+ *  none (the row gives no figure for "Finishing", "taking longer than expected", or a render quiet for a minute). */
+const rowTimeLeft = (row) =>
+  typeof row?.time_left_s === "number"
+    ? { kind: "left", mid: row.time_left_s, top: cellTop(row.time_left_s) }
+    : row?.time_left === "estimating"
+      ? { kind: "estimating" }
+      : { kind: "none" };
 
 const percentOf = (text) => {
   const m = /(\d+)%/.exec(text ?? "");
@@ -148,6 +171,11 @@ async function watch(t, { name, savedAt, mcp, every = 2000, mcpEvery = 3, ms = 1
     const at = (performance.now() - savedAt) / 1000;
     const s = await dialogState(t.d);
     const cardBefore = (await cardState(t.d))?.status?.[0] ?? null;
+    // The dialog's time left again, after the card: a look where it changed around the card read (a redraw between the
+    // two reads) is not one where the two can be compared.
+    const paceAfter = await t.d
+      .eval(`document.querySelector('${DIALOG} [data-testid=export-pace]')?.innerText?.trim() ?? ''`)
+      .catch(() => null);
     // The grey line under the card's status (a busy quiet of five minutes or more says what is busy).
     const quietNote = await t.d
       .eval(`document.querySelector('[aria-label="exports"] [data-testid=export-card-quiet-note]')?.innerText?.trim() ?? null`)
@@ -159,7 +187,7 @@ async function watch(t, { name, savedAt, mcp, every = 2000, mcpEvery = 3, ms = 1
       ({ row, ms: mcpMs } = await rowOf(mcp, name));
       cardAfter = (await cardState(t.d))?.status?.[0] ?? null;
     }
-    const look = { at: Math.round(at * 10) / 10, status: s.status ?? "", pace: s.pace ?? "", card: cardBefore, cardAfter, quietNote, row, mcpMs };
+    const look = { at: Math.round(at * 10) / 10, status: s.status ?? "", pace: s.pace ?? "", paceAfter, card: cardBefore, cardAfter, quietNote, row, mcpMs };
     // What the page itself holds for the export (the store's live feed: ffmpeg's frame count as parsed, the share made,
     // the output's size), so a bar that goes back can be told from a count that went back.
     look.live = await t.d
@@ -179,55 +207,78 @@ async function watch(t, { name, savedAt, mcp, every = 2000, mcpEvery = 3, ms = 1
  *  that a phase it has not seen yet will be slow, so a scenario starts this 20 s (the rule's window) after its slow
  *  phase began. */
 function judgeTimeLeft(t, looks, doneAt, { lowFrom = null } = {}) {
-  // 1. Never more than twice up within a minute: the assistant's own figures (whole seconds, the rule's grid).
-  const said = looks.filter((l) => typeof l.row?.time_left_s === "number").map((l) => ({ at: l.at, s: l.row.time_left_s }));
-  let worst = { ratio: 0 };
-  for (const b of said)
-    for (const a of said)
-      if (a.at < b.at && b.at - a.at <= 60 && b.s / a.s > worst.ratio) worst = { ratio: b.s / a.s, a, b };
-  t.note(`time_left_s said: ${JSON.stringify(said.map((x) => `${x.at}s:${x.s}`))}`);
-  t.check("the time left never went up more than twice within a minute (the assistant's time_left_s)", worst.ratio <= 2,
-    worst.a ? `largest rise ${worst.ratio.toFixed(2)}x: ${worst.a.s} s at ${worst.a.at} s then ${worst.b.s} s at ${worst.b.at} s` : "no rise");
-  // The card, too: its words, read as the grid figure they say.
-  const cardSaid = looks.map((l) => ({ at: l.at, left: timeLeftOf(l.card) })).filter((x) => x.left?.kind === "left");
-  let worstCard = { ratio: 0 };
-  for (const b of cardSaid)
-    for (const a of cardSaid)
-      if (a.at < b.at && b.at - a.at <= 60 && b.left.mid / a.left.mid > worstCard.ratio)
-        worstCard = { ratio: b.left.mid / a.left.mid, a, b };
-  t.check("the card's time left never went up more than twice within a minute", worstCard.ratio <= 2,
-    worstCard.a ? `largest rise ${worstCard.ratio.toFixed(2)}x (${worstCard.a.left.mid} s at ${worstCard.a.at} s, then ${worstCard.b.left.mid} s at ${worstCard.b.at} s)` : "no rise");
+  const fixed = fixed331();
+  t.note(`art-daddy/backlog#331: ${fixed ? `judged as fixed (the page's worktree has ${FIX_331})` : `kept as a known bug (the page's worktree lacks ${FIX_331})`}`);
+  // What each says of the time left at a look: the card's line, the Export dialog's right side, the assistant's row.
+  const sources = [
+    ["the card", (l) => timeLeftOf(l.card)],
+    ["the dialog", (l) => timeLeftOf(l.pace)],
+    ["the assistant", (l) => (l.row ? rowTimeLeft(l.row) : null)],
+  ];
+  const figures = (of) => looks.map((l) => ({ at: l.at, left: of(l) })).filter((x) => x.left?.kind === "left");
+  t.note(`time_left_s said: ${JSON.stringify(figures(sources[2][1]).map((x) => `${x.at}s:${x.left.mid}`))}`);
+  // 1. Never more than twice up within a minute, read as the grid figure each says.
+  for (const [who, of] of sources) {
+    const said = figures(of);
+    let worst = { ratio: 0 };
+    for (const b of said)
+      for (const a of said)
+        if (a.at < b.at && b.at - a.at <= 60 && b.left.mid / a.left.mid > worst.ratio) worst = { ratio: b.left.mid / a.left.mid, a, b };
+    t.check(`${who}'s time left never went up more than twice within a minute`, worst.ratio <= 2,
+      worst.a ? `largest rise ${worst.ratio.toFixed(2)}x (${worst.a.left.mid} s at ${worst.a.at} s, then ${worst.b.left.mid} s at ${worst.b.at} s)` : "no rise");
+  }
   // 2. No figure far below what was really left: never under half of it (a figure read at the top of its cell).
-  const low = cardSaid.filter((x) => x.left.top < (doneAt - x.at) / 2);
-  const lowText = (list) => list.slice(0, 4).map((x) => `${x.at} s: said up to ${x.left.top} s, ${Math.round(doneAt - x.at)} s were left`).join("; ");
+  const low = sources
+    .flatMap(([who, of]) => figures(of).map((x) => ({ ...x, who })))
+    .filter((x) => x.left.top < (doneAt - x.at) / 2)
+    .sort((a, b) => a.at - b.at);
+  const lowText = (list) => list.slice(0, 6).map((x) => `${x.at} s: ${x.who} said up to ${x.left.top} s, ${Math.round(doneAt - x.at)} s were left`).join("; ");
   if (lowFrom === null) t.note(`figures under half of what was left (not judged here): ${lowText(low) || "none"}`);
   else {
     const before = low.filter((x) => x.at < lowFrom);
     if (before.length) t.note(`within the rule's first 20 s of the slow phase: ${lowText(before)}`);
     const judged = low.filter((x) => x.at >= lowFrom);
-    t.check("no time left on the card was under half of what was really left", judged.length === 0, lowText(judged));
+    t.check("no time left on the card, in the dialog or to the assistant was under half of what was really left", judged.length === 0, lowText(judged));
   }
-  // 3. The card and the assistant say the same thing (read on either side of the same call).
-  const pairs = looks.filter((l) => l.row && l.row.state === "running" && l.card === l.cardAfter);
-  const differ = pairs.filter((l) => {
-    const card = timeLeftOf(l.card);
-    const row = l.row;
-    if (card?.kind === "left") return row.time_left_s !== card.mid;
-    if (card?.kind === "estimating") return row.time_left !== "estimating" || "time_left_s" in row;
-    return "time_left_s" in row || row.time_left === "estimating";
-  });
-  // Shipped before this change (staging abac552c): after a minute with no new picture the time left is no longer said,
-  // and the row drops it at once while the card, redrawn every 10 s (STATUS_REFRESH_MS), goes on saying it for up to 10 s.
-  const quietLag = (l) => (l.row.quiet_for_s >= 60 || "stalled_for_s" in l.row) && !("time_left_s" in l.row) && l.row.time_left === undefined;
-  const show = (list) => list.slice(0, 4).map((l) => `${l.at} s: card "${l.card}", row ${JSON.stringify({ time_left_s: l.row.time_left_s, time_left: l.row.time_left, quiet_for_s: l.row.quiet_for_s })}`).join("; ");
-  const shipped = differ.filter(quietLag);
-  const rest = differ.filter((l) => !quietLag(l));
-  t.check("the assistant's time_left_s / time_left matched the card at every look", rest.length === 0,
-    show(rest) || `${pairs.length} looks compared${shipped.length ? `, ${shipped.length} at a minute of quiet (below)` : ""}`);
-  // Seen only when a look falls inside the card's 10 s redraw window, so a run that does not see it proves nothing.
-  if (shipped.length)
-    t.knownBug(QUIET_CARD_LAG, "at a minute with no new picture the card stops saying the time left when the assistant does", false, show(shipped));
-  else t.note("the card's lag at a minute with no new picture was not seen (only a look inside its 10 s redraw window can see it)");
+  // 3. All three say the same thing at every look: the card and the assistant read on either side of the same call, the
+  // card and the dialog read in one look with the dialog read again after the card.
+  const none = { kind: "none" };
+  const sameOnScreens = (a, b) => (a ?? none).kind === (b ?? none).kind && ((a ?? none).kind !== "left" || a.mid === b.mid);
+  const rowSays = (screen, row) => {
+    const kind = (screen ?? none).kind;
+    return kind === "left" ? row.kind === "left" && row.mid === screen.mid : kind === "estimating" ? row.kind === "estimating" : row.kind === "none";
+  };
+  // #331, on a page without its fix: a screen still saying what the clock has since withdrawn: a figure where the other
+  // says "Estimating time", or a time left where the other has given it up after a minute with no new picture.
+  const behind = (screen, other, otherQuiet) => {
+    const s = (screen ?? none).kind;
+    const o = (other ?? none).kind;
+    return (s === "left" && o === "estimating") || (s !== "none" && o === "none" && otherQuiet);
+  };
+  const quietRow = (row) => row.quiet_for_s >= 60 || "stalled_for_s" in row;
+  const quietLine = (text) => /no new picture for|No progress for/i.test(text ?? "");
+  const withRow = looks.filter((l) => l.row && l.row.state === "running" && l.card === l.cardAfter);
+  const rowDiffer = withRow.filter((l) => !rowSays(timeLeftOf(l.card), rowTimeLeft(l.row)));
+  const rowLag = (l) => !fixed && behind(timeLeftOf(l.card), rowTimeLeft(l.row), quietRow(l.row));
+  const rendering = (text) => /Rendering|Encoding/.test(text ?? "");
+  const withDialog = looks.filter((l) => rendering(l.status) && rendering(l.card) && (l.paceAfter === undefined || l.paceAfter === l.pace));
+  const dialogDiffer = withDialog.filter((l) => !sameOnScreens(timeLeftOf(l.card), timeLeftOf(l.pace)));
+  const dialogLag = (l) =>
+    !fixed &&
+    (behind(timeLeftOf(l.card), timeLeftOf(l.pace), quietLine(l.status)) || behind(timeLeftOf(l.pace), timeLeftOf(l.card), quietLine(l.card)));
+  const showRow = (list) => list.slice(0, 4).map((l) => `${l.at} s: card "${l.card}", row ${JSON.stringify({ time_left_s: l.row.time_left_s, time_left: l.row.time_left, quiet_for_s: l.row.quiet_for_s })}`).join("; ");
+  const showDialog = (list) => list.slice(0, 4).map((l) => `${l.at} s: card "${l.card}", dialog "${l.status} | ${l.pace}"`).join("; ");
+  const rowRest = rowDiffer.filter((l) => !rowLag(l));
+  const dialogRest = dialogDiffer.filter((l) => !dialogLag(l));
+  t.check("the assistant's time_left_s / time_left matched the card at every look", rowRest.length === 0, showRow(rowRest) || `${withRow.length} looks compared`);
+  t.check("the Export dialog's time left matched the card at every look", dialogRest.length === 0, showDialog(dialogRest) || `${withDialog.length} looks compared`);
+  // On a page without the fix the lag is seen only when a look falls inside a 10 s redraw window: a run that does not see
+  // it proves nothing, so the mark is recorded only when it is seen.
+  const lagged = [...rowDiffer.filter(rowLag), ...dialogDiffer.filter(dialogLag)];
+  if (lagged.length)
+    t.knownBug(BUG_331, "a screen said what the rule had already withdrawn, for up to 10 s", false,
+      [showRow(rowDiffer.filter(rowLag)), showDialog(dialogDiffer.filter(dialogLag))].filter(Boolean).join("; "));
+  else if (!fixed) t.note("art-daddy/backlog#331 was not seen (only a look inside a 10 s redraw window can see it)");
 }
 
 /** The rows the assistant got while the export was quiet, by kind. */
@@ -424,6 +475,18 @@ export const scenarios = [
       t.note(`the card's grey line: ${greys.join(" | ") || "never shown"}`);
       t.check("after five minutes of quiet the card's grey line says the file is still being written", greys.length > 0 && greys.every((g) => /the file is still being written/i.test(g)), greys.join(" | ") || "never shown");
       t.check("and never that the processor is busy", !greys.some((g) => /processor/i.test(g)), greys.join(" | "));
+      // The grey line comes the moment five minutes of quiet are reached, as the assistant's quiet_for_s says (a page with
+      // #331's fix redraws the card when its words change by the clock alone); read a second either side of that moment.
+      const busyRows = looks.filter((l) => l.row?.working === true && typeof l.row.quiet_for_s === "number");
+      const fromFive = busyRows.filter((l) => l.row.quiet_for_s >= 301);
+      const late = fromFive.filter((l) => !l.quietNote);
+      const early = busyRows.filter((l) => l.row.quiet_for_s <= 298 && l.quietNote);
+      const showGrey = (list) => list.slice(0, 3).map((l) => `${l.at} s: quiet_for_s ${l.row.quiet_for_s}, grey line ${l.quietNote ? "shown" : "not shown"}`).join("; ");
+      t.check("the grey line was not shown before five minutes of quiet", early.length === 0, showGrey(early));
+      if (fixed331())
+        t.check("the grey line was shown at every look from five minutes of quiet (the assistant's quiet_for_s)", fromFive.length > 0 && late.length === 0,
+          showGrey(late) || `${fromFive.length} looks from 301 s of quiet`);
+      else if (late.length) t.knownBug(BUG_331, "the grey line came up to 10 s after five minutes of quiet", false, showGrey(late));
       const mcpTimes = looks.map((l) => l.mcpMs).filter((x) => x !== null).sort((a, b) => a - b);
       t.time("mcp.manage_exports.list", mcpTimes.at(-1), { median: mcpTimes[Math.floor(mcpTimes.length / 2)], calls: mcpTimes.length });
       judgeTimeLeft(t, looks, run.doneAt);
