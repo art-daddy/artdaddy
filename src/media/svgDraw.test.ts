@@ -154,8 +154,9 @@ describe("what it refuses, and the words it uses", () => {
   it("refuses another SVG, an XML document or a style sheet however it is written in, in the forms measured drawing in Chromium and WebKit", () => {
     const sheet = btoa(`rect { mask-image: url("data:image/svg+xml,%3Csvg/%3E") }`);
     for (const inner of [
-      // WebKit drops the line break and draws the SVG inside.
+      // WebKit drops the line break and draws the SVG inside; both engines drop a space around its kind.
       `<image href="data:image/s&#10;vg+xml,%3Csvg/%3E" width="1" height="1"/>`,
+      `<image href="data: image/svg+xml ,%3Csvg/%3E" width="1" height="1"/>`,
       // Chromium reads CSS escapes, in a style sheet and a style attribute alike, and draws the SVG as a mask...
       `<style>rect { mask-image: url("data:image\\2f svg\\2b xml,%3Csvg/%3E") }</style><rect/>`,
       `<rect style="mask-image: url(&quot;data:image\\/svg\\+xml,%3Csvg/%3E&quot;)"/>`,

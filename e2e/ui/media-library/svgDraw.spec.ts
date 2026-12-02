@@ -174,6 +174,7 @@ test.describe("an SVG drawn into the PNG every consumer reads", () => {
     // Each was measured drawing the SVG inside, unchecked, in the browser's image sandbox alone.
     for (const inner of [
       `<image href="data:image/s&#10;vg+xml,${red}" width="200" height="100"/>`, // WebKit drops the line break
+      `<image href="data: image/svg+xml,${red}" width="200" height="100"/>`, // both drop the space
       `<style>rect { mask-image: url("data:image\\2f svg\\2b xml,${red}") }</style><rect width="200" height="100"/>`, // Chromium reads the escapes
       `<style>@import url("data:text/css;base64,${sheet}");</style><rect width="200" height="100"/>`,
       `<rect width="200" height="100" filter="url(data:application/xml,${red}#f)"/>`,

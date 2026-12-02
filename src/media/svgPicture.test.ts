@@ -475,6 +475,7 @@ function writtenAnyWay(text: string): fc.Arbitrary<string> {
 /** Where a link sits: alone in an attribute, in a style, in a style sheet's rule or import, in a filter or fill. */
 const PLACES: ((link: string) => string)[] = [
   (link) => `${link},%3Csvg%2F%3E`,
+  (link) => `${link} ,%3Csvg%2F%3E`, // a space before the comma, which the link drops
   (link) => ` ${link};base64,PHN2Zy8+`,
   (link) => `mask-image: url(${link},%3Csvg%2F%3E)`,
   (link) => `rect { mask-image: url("${link};charset=utf-8,%3Csvg%2F%3E") }`,
@@ -535,6 +536,7 @@ describe("a document written into an SVG, which the browser would draw unchecked
   it("is found in the forms measured drawing in a browser", () => {
     for (const text of [
       "data:image/s\nvg+xml,%3Csvg/%3E", // WebKit drops the line break
+      "data: image/svg+xml,%3Csvg/%3E", // both engines drop the space
       'mask-image: url("data:image\\2f svg\\2b xml,%3Csvg%3E")', // Chromium reads the escapes
       'mask-image: url("data:image/s\\\nvg+xml,%3Csvg%3E")', // a line continued in a CSS string
       'mask-image: url("da\tta:image/svg+xml,%3Csvg%3E")',
