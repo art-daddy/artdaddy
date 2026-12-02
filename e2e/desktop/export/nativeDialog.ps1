@@ -32,7 +32,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type -Namespace QaExport -Name Win32 -MemberDefinition @'
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, System.Text.StringBuilder lParam);
-[DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 '@
 $AE = [System.Windows.Automation.AutomationElement]
@@ -181,7 +181,8 @@ if ($Button -ieq 'Cancel') {
 } else {
   # Typed, one character at a time, over the suggested name. Setting the box's text directly (WM_SETTEXT)
   # changes what it shows but not what the dialog returns: it saved under the suggested name, in the
-  # suggested folder, on 26 Nov. A typed character is what the dialog listens to.
+  # suggested folder, on 26 Nov. A typed character is what the dialog listens to. Each is sent as UTF-16
+  # (SendMessageW): the ANSI SendMessage passed only a character's low byte, so U+65E5 arrived as U+00E5.
   $h = Hwnd $edit
   [void][QaExport.Win32]::SendMessage($h, $EM_SETSEL, [IntPtr]0, [IntPtr](-1))
   foreach ($ch in $Path.ToCharArray()) { [void][QaExport.Win32]::SendMessage($h, $WM_CHAR, [IntPtr][int]$ch, [IntPtr]::Zero) }

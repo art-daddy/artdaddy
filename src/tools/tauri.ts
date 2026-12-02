@@ -84,8 +84,8 @@ export class TauriCommandRunner implements CommandRunner {
 
 /** The app's rules for starting `program`, applied by both doors a process is started by: this
  *  runner, and a job of the app process (jobSupervisor.ts). Here and nowhere else, so no producer
- *  has to remember them: ffmpeg's (ffmpegPolicy.ts: AAC is always encoded at 48 kHz), and
- *  whisper-cli's working directory. */
+ *  has to remember them: ffmpeg's (ffmpegPolicy.ts: no banner, and AAC is always encoded at
+ *  48 kHz), and whisper-cli's working directory. */
 export async function launchSpec(
   program: string,
   args: string[],
