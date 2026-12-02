@@ -389,7 +389,7 @@ async function exportOnce(t, { label, cfg, arm, served: fingerprint, file, cance
             .catch(() => {})
             .finally(() => (asking = false));
         }
-        const stage = (s.status ?? "").replace(/\s*·?\s*\d+%/, "");
+        const stage = (s.status ?? "").replace(/\s*Â·?\s*\d+%/, "");
         if (stage && said.at(-1)?.stage !== stage) said.push({ at: Math.round(at), stage });
         const percent = Number(/(\d+)%/.exec(s.status ?? "")?.[1] ?? NaN);
         if (rendering === null && /^(Rendering|Encoding)/.test(s.status ?? "")) rendering = at;
@@ -442,7 +442,7 @@ async function exportOnce(t, { label, cfg, arm, served: fingerprint, file, cance
   t.note(
     `${label} (${arm}, ${fingerprint}): ${end.status}${cancelled ? " (cancelled by QA)" : ""}; first picture ${firstPicture === null ? "never" : `${(firstPicture / 1000).toFixed(1)} s`}, end ${(total / 1000).toFixed(1)} s; ` +
       `memory peak: all ${gib(mem.totalPrivate)} private (${gib(mem.totalWorkingSet)} working set), app ${gib(mem.appPrivate)}, web view ${gib(mem.webviewPrivate)}, ffmpeg ${gib(mem.ffmpegPrivate)} private / ${gib(mem.ffmpegPeakCommit)} peak commit (${mem.ffmpegProcesses} processes); PC free at least ${gib(mem.freeMin)}; ` +
-      `inputs ${JSON.stringify(inputs)}; asked ${JSON.stringify(asked.map((q) => [q.title, q.facts]))}; stages ${said.map((x) => `${(x.at / 1000).toFixed(1)} s ${x.stage}`).join(" → ")}${end.error ? `; error: ${end.error}` : ""}`,
+      `inputs ${JSON.stringify(inputs)}; asked ${JSON.stringify(asked.map((q) => [q.title, q.facts]))}; stages ${said.map((x) => `${(x.at / 1000).toFixed(1)} s ${x.stage}`).join(" â†’ ")}${end.error ? `; error: ${end.error}` : ""}`,
   );
   t.check(`${label} (${arm}): QA never had to stop an ffmpeg of the app (none passed 12 GB)`, mem.stoppedByQa.length === 0, JSON.stringify(mem.stoppedByQa));
   t.check(`${label} (${arm}): the PC kept at least 2 GiB free`, mem.freeMin >= 2 * GiB, gib(mem.freeMin));
@@ -565,7 +565,20 @@ export const scenarios = [
           const { savedAt } = await startExport(t.d, t.pid, file, { overwrite: previous !== null });
           const q = await answerIfAsked(t);
           if (q) t.note(`again, round ${round}: it asked "${q.title}" (${JSON.stringify(q.facts)}) and was answered`);
-          const atCancel = await waitForPercent(t.d, 25, 20 * 60_000);
+          // A quarter of the way, or its end if it ends first (a memory stop before the first picture): then there is nothing to cancel midway.
+          const reached = await t.d.waitFor(
+            `(() => { const s = (document.querySelector('[aria-label="export video"] [data-testid=export-status]')?.innerText ?? '').trim();
+              const m = /(\\d+)%/.exec(s); if (m && Number(m[1]) >= 25) return 'at:' + s; return /^(Done|Failed|Cancelled)$/.test(s) ? 'end:' + s : null; })()`,
+            20 * 60_000,
+            150,
+          );
+          if (reached.startsWith("end:")) {
+            const s = await dialogState(t.d);
+            t.check(`again, round ${round}: the export got a quarter of the way, so it could be cancelled midway`, false, `${reached.slice(4)}${s.error ? `: ${s.error}` : ""}`);
+            await pressInDialog(t.d, "Close").catch(() => t.d.key("Escape"));
+            break;
+          }
+          const atCancel = reached.slice(3);
           const c0 = performance.now();
           await pressInDialog(t.d, "Cancel render");
           const end = await waitForEnd(t.d, { ms: 120_000, every: 250 });
@@ -590,15 +603,19 @@ export const scenarios = [
           await sleep(3000);
           states.push({ cancelled, done: diskState(p, out) });
         }
-        const [one, two] = states;
-        const newTemp = two.done.temp.filter((n) => !before.temp.includes(n));
-        t.note(`again: disk before ${JSON.stringify({ identity: before.identity, project: before.project })}; round 1 done ${JSON.stringify({ identity: one.done.identity, project: one.done.project, out: one.done.out })}; round 2 done ${JSON.stringify({ identity: two.done.identity, project: two.done.project, out: two.done.out })}; new entries in TEMP: ${newTemp.join(", ") || "none"}`);
-        const scratch = grew(one.done.identity, two.done.identity);
-        t.check("again: the app's own folder (the export journal and scratch) does not grow from one cancelled-and-repeated export to the next (within 1 MiB)", scratch.bytes <= MiB, JSON.stringify(scratch));
-        const proj = grew(one.done.project, two.done.project);
-        t.check("again: the project's folder does not grow from one cancelled-and-repeated export to the next (within 1 MiB)", proj.bytes <= MiB, JSON.stringify(proj));
-        t.check("again: the destination folder holds only the delivered file, no copy and no partial", two.done.out.files === one.done.out.files && two.done.partials.length === 0, JSON.stringify(two.done.out));
-        t.check("again: no new temporary file or folder is left in TEMP", newTemp.length === 0, newTemp.join(", "));
+        if (states.length < 2) {
+          t.note(`again: ${states.length} of 2 rounds ran to their export; the disk is not compared`);
+        } else {
+          const [one, two] = states;
+          const newTemp = two.done.temp.filter((n) => !before.temp.includes(n));
+          t.note(`again: disk before ${JSON.stringify({ identity: before.identity, project: before.project })}; round 1 done ${JSON.stringify({ identity: one.done.identity, project: one.done.project, out: one.done.out })}; round 2 done ${JSON.stringify({ identity: two.done.identity, project: two.done.project, out: two.done.out })}; new entries in TEMP: ${newTemp.join(", ") || "none"}`);
+          const scratch = grew(one.done.identity, two.done.identity);
+          t.check("again: the app's own folder (the export journal and scratch) does not grow from one cancelled-and-repeated export to the next (within 1 MiB)", scratch.bytes <= MiB, JSON.stringify(scratch));
+          const proj = grew(one.done.project, two.done.project);
+          t.check("again: the project's folder does not grow from one cancelled-and-repeated export to the next (within 1 MiB)", proj.bytes <= MiB, JSON.stringify(proj));
+          t.check("again: the destination folder holds only the delivered file, no copy and no partial", two.done.out.files === one.done.out.files && two.done.partials.length === 0, JSON.stringify(two.done.out));
+          t.check("again: no new temporary file or folder is left in TEMP", newTemp.length === 0, newTemp.join(", "));
+        }
       }
 
       for (const cfg of [
