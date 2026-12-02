@@ -15,7 +15,8 @@
 // again). Without them each configuration runs once, on this build.
 //
 // Configurations (ARTDADDY_QA_SLIDES=<names>, in this order by default):
-//   hd        1920x1080, Automatic (at this size the one-graph engine), the 20 photos 1 s each, to the end;
+//   hd        1920x1080, Automatic (at this size the one-graph engine), the photos 1 s each, to the end (2 Dec 2026: with 20 and with 18 photos it
+//             stopped at the 8 GiB cap on staging and on art-daddy/artdaddy#85 alike, art-daddy/backlog#293; 12 finished, the same bytes on both);
 //   again     the same: Cancel at 25 %, export again to the same name, twice: no partial or temporary file is left, and nothing on disk grows from run to run
 //             (on the second build of the order only);
 //   uhd       3840x2160, Automatic (the streamed engine, whose parts are up to a minute long: one part holds all 20 photos), to the end or its stop;
@@ -649,7 +650,11 @@ export const scenarios = [
           t.note(`again: ${states.length} of 2 rounds ran to their export; the disk is not compared`);
         } else {
           const [one, two] = states;
-          const newTemp = two.done.temp.filter((n) => !before.temp.includes(n));
+          // What other programs on the PC leave in TEMP meanwhile is not the app's: Python's tempfile names (tmp + 8 characters) are counted apart.
+          const fresh = two.done.temp.filter((n) => !before.temp.includes(n));
+          const python = fresh.filter((n) => /^tmp[a-z0-9_]{8}$/.test(n));
+          const newTemp = fresh.filter((n) => !python.includes(n));
+          if (python.length) t.note(`again: TEMP also gained ${python.join(", ")} (Python's tempfile names: another program's, not the app's)`);
           t.note(`again: disk before ${JSON.stringify({ identity: before.identity, project: before.project })}; round 1 done ${JSON.stringify({ identity: one.done.identity, project: one.done.project, out: one.done.out })}; round 2 done ${JSON.stringify({ identity: two.done.identity, project: two.done.project, out: two.done.out })}; new entries in TEMP: ${newTemp.join(", ") || "none"}`);
           const scratch = grew(one.done.identity, two.done.identity);
           t.check("again: the app's own folder (the export journal and scratch) does not grow from one cancelled-and-repeated export to the next (within 1 MiB)", scratch.bytes <= MiB, JSON.stringify(scratch));
