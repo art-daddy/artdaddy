@@ -8,7 +8,8 @@
 # - It reads commands on stdin, one per line: `front` (this window takes the front), `give <hwnd>` (that window takes
 #   the front, as when the person clicks it), `fg` (which window is in front), `find <pid>` (the top-level windows of a
 #   process), `selfflash` (this window flashes its own taskbar button, so a run can see the shell report a flash
-#   before it relies on one), `quit`. The front is moved with SetForegroundWindow, joined to the input of the window
+#   before it relies on one), `closebox <pid>` (that process's system message boxes are closed as their X button
+#   does: Cancel), `quit`. The front is moved with SetForegroundWindow, joined to the input of the window
 #   in front for the moment it takes; no key is pressed and the pointer is not moved.
 #
 #   powershell -NoProfile -STA -ExecutionPolicy Bypass -File e2e/desktop/attention/window.ps1 -Log <file>
@@ -44,6 +45,8 @@ public class AttentionWatch : Form {
   [StructLayout(LayoutKind.Sequential)]
   struct FLASHWINFO { public uint cbSize; public IntPtr hwnd; public uint dwFlags; public uint uCount; public uint dwTimeout; }
   [DllImport("user32.dll")] static extern bool FlashWindowEx(ref FLASHWINFO info);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hWnd, StringBuilder name, int max);
+  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
   const int HSHELL_WINDOWACTIVATED = 4;
   const int HSHELL_RUDEAPPACTIVATED = 0x8004;
@@ -174,6 +177,25 @@ public class AttentionWatch : Form {
           info.cbSize = (uint)Marshal.SizeOf(info);
           FlashWindowEx(ref info);
           Report("selfflash");
+          break;
+        }
+        case "closebox": {
+          // The system's message boxes of that process (dialog class #32770) are closed as their X button does,
+          // which a box with Cancel answers as Cancel.
+          uint owner = uint.Parse(parts[1]);
+          var closed = new List<string>();
+          EnumWindows((h, l) => {
+            uint pid;
+            GetWindowThreadProcessId(h, out pid);
+            var cls = new StringBuilder(64);
+            GetClassName(h, cls, 64);
+            if (pid == owner && IsWindowVisible(h) && cls.ToString() == "#32770") {
+              closed.Add("{" + Describe(h) + "}");
+              PostMessage(h, 0x0010, IntPtr.Zero, IntPtr.Zero);
+            }
+            return true;
+          }, IntPtr.Zero);
+          Write("{\"t\":" + Now() + ",\"event\":\"closebox\",\"windows\":[" + string.Join(",", closed) + "]}");
           break;
         }
         case "quit":

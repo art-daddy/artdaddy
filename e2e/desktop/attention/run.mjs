@@ -16,10 +16,11 @@
 //   page's own auth store, which with no server stays offline.
 // - Moves the front between the app and its own test window (window.ps1) the way a person does, never with a key or the
 //   pointer, and gives the front back at the end to whatever window had it before the run.
-// - Waits on the person four ways: the approval bar with the window in front (nothing asked), the approval bar behind
+// - Waits on the person five ways: the approval bar with the window in front (nothing asked), the approval bar behind
 //   another window (asked), a confirm dialog (Delete this chat?) behind another window, once in the same absence (one
-//   request already out, nothing more asked) and once after the person came back and left again (asked), and a box of
-//   the system's own (Rename project, the browser engine's prompt box, through lib/confirm.ts) behind another window.
+//   request already out, nothing more asked) and once after the person came back and left again (asked), the browser
+//   engine's prompt box (Rename project) behind another window, and a box of the system's own (Discard unsaved
+//   changes?, through lib/confirm.ts) behind another window, closed by the test window as its X button does.
 // - Creates one project, `sweep_qa-attention`, and removes it through the app at the end.
 //
 // What the first run of this check found (2 Dec 2026): on Windows `isFocused()` answers false while the app is in front
@@ -48,6 +49,8 @@ const PROJECT_NAME = "sweep_qa-attention";
 const SETTLE_MS = 2_500;
 /** How long the stand-in takes to ask for the picture: the person turns to another window meanwhile. */
 const HOLD_MS = 6_000;
+/** How long a box stays open with nobody answering it, before the run answers it. */
+const BOX_OPEN_MS = 3_000;
 
 const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 const runDir = path.join(root, "reports", "qa", "attention", `run-${stamp}`);
@@ -571,8 +574,9 @@ async function main() {
     );
     await cancelConfirm();
 
-    // 6. A box of the system's own (Rename project) that opens while the window is behind another. The Open Project
-    //    dialog is opened in front, as a person opens it; the box is then asked for while they are away.
+    // 6. A box of the browser engine's own (Rename project: the prompt box) that opens while the window is behind
+    //    another. The Open Project dialog is opened in front, as a person opens it; the box is then asked for while
+    //    they are away, and left open for BOX_OPEN_MS (nobody is there to answer it) before it is dismissed.
     await toFront();
     await d.key("Escape");
     await d.clickText("File", { sel: "button" });
@@ -582,13 +586,15 @@ async function main() {
     d.onEvent = (m) => {
       if (m.method === "Page.javascriptDialogOpening") {
         dialogs.push({ type: m.params?.type, message: m.params?.message, at: Date.now() });
-        void d.cdp.send("Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
+        setTimeout(
+          () => void d.cdp.send("Page.handleJavaScriptDialog", { accept: false }).catch(() => {}),
+          BOX_OPEN_MS,
+        );
       }
     };
     await behind();
-    let boxAt = null;
     await scenario(
-      "a box of the system's own (Rename project), window behind another: asked before it opens",
+      "the prompt box (Rename project), window behind another: asked before it opens",
       async () => {
         await press(
           "Rename",
@@ -596,7 +602,7 @@ async function main() {
         );
         const end = Date.now() + 10_000;
         while (!dialogs.length && Date.now() < end) await sleep(50);
-        boxAt = dialogs[0]?.at ?? null;
+        await sleep(BOX_OPEN_MS + 500); // the page answers nothing while the box is open
       },
       ({ inFront, outcomes, flashes }) =>
         !inFront &&
@@ -604,16 +610,45 @@ async function main() {
         outcomes.filter((o) => o === "requested").length === 1 &&
         flashes > 0,
     );
-    const firstFlash = win.events.find(
-      (e) => e.event === "flash" && e.hwnd === appWindow.hwnd && boxAt && e.t >= boxAt - 5_000,
-    );
-    report.notes.push(
-      `Rename: the shell's first flash at ${firstFlash?.t ?? "none"}, the box opened at ${boxAt ?? "never"}`,
-    );
-    report.notes.push(`system boxes the page opened: ${JSON.stringify(dialogs)}`);
+    report.notes.push(`boxes the page opened: ${JSON.stringify(dialogs)}`);
     d.onEvent = null;
+
+    // 7. A box of the system's own (the dialog plugin's, through lib/confirm.ts) that opens while the window is
+    //    behind another: "Discard unsaved changes?", asked from the unsaved-changes dialog a close from the taskbar
+    //    raises. That dialog is opened in front here (through the page's close coordinator, as the close does);
+    //    Discard is then pressed by the page's own code while the person is away, and the box is left open for
+    //    BOX_OPEN_MS before the test window closes it (its X button: Cancel, so nothing is discarded).
     await toFront();
     await d.key("Escape");
+    await d.eval(`import('/src/store/closeCoordinator.ts').then(({ useCloseCoordinator }) => {
+      useCloseCoordinator.getState().setPending({ failedId: ${JSON.stringify(id)}, target: null, exit: false, kind: 'unsaved' });
+      return true;
+    })`);
+    await d.waitFor(`document.body.innerText.includes('Save changes before closing?')`, 10_000);
+    await behind();
+    let boxes = [];
+    await scenario(
+      "a box of the system's own (Discard unsaved changes?), window behind another: asked before it opens",
+      async () => {
+        await press("Discard changes", buttonText("Discard changes", modal));
+        await sleep(BOX_OPEN_MS);
+        const end = Date.now() + 10_000;
+        while (!boxes.length && Date.now() < end) {
+          boxes = (await win.command(`closebox ${app.pid}`, "closebox")).windows;
+          if (!boxes.length) await sleep(500);
+        }
+      },
+      ({ inFront, outcomes, flashes }) =>
+        !inFront &&
+        boxes.length > 0 &&
+        outcomes.filter((o) => o === "requested").length === 1 &&
+        flashes > 0,
+    );
+    report.notes.push(`system boxes closed by the test window: ${JSON.stringify(boxes)}`);
+    await d.waitFor(`document.body.innerText.includes('Save changes before closing?')`, 10_000);
+    await press("Cancel", buttonText("Cancel", modal));
+    await d.waitFor(`!document.body.innerText.includes('Save changes before closing?')`, 10_000);
+    await toFront();
   } finally {
     report.standIn = backend.seen;
     report.shell = win.events;
