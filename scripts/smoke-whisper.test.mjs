@@ -1,6 +1,7 @@
 // The voice-filter JSON patch (art-daddy/backlog#318) against whisper.cpp v1.9.2's own files
 // (scripts/fixtures/whisper-v1.9.2/NOTICE.md). What the patched engine WRITES is proved on the built file by
 // scripts/whisperVadProof.mjs in each workflow that builds it; these check the anchors and the refusal.
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -9,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { patchWhisperVadJson, VAD_JSON_EDITS } from "./smoke-whisper.mjs";
+import { patchWhisperVadJson, VAD_JSON_EDITS, verifyWhisperVadProof } from "./smoke-whisper.mjs";
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "whisper-v1.9.2");
 // Read as bytes, so a checkout that changed the line endings cannot change what is tested; LF is upstream's own.
@@ -121,5 +122,34 @@ describe("patchWhisperVadJson refuses, writing nothing, when the sources are not
     const cli = PINNED["examples/cli/cli.cpp"];
     const cut = cli.indexOf("\n", cli.length / 2);
     refuses({ ...PINNED, "examples/cli/cli.cpp": cli.slice(0, cut).replaceAll("\n", "\r\n") + cli.slice(cut) });
+  });
+});
+
+// fetch-sidecars stages a Windows engine only when the voice-filter proof in its zip passed on those very bytes.
+describe("verifyWhisperVadProof", () => {
+  const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  const build = (proofOf = (exe, dll) => ({})) => {
+    const exe = Buffer.from("the engine's bytes");
+    const dll = Buffer.from("the library's bytes");
+    const passed = { speechAfterSilence: [], musicHasNoSpeech: [], unfilteredUnchanged: [], controlShowsTheBug: [], filterTime: [], spansOnly: [] };
+    const proof = { version: 1, ok: true, checks: passed, executableSha256: sha(exe), librarySha256: sha(dll), ...proofOf(exe, dll) };
+    const root = tree({ "whisper-cli.exe": exe.toString("latin1"), "whisper.dll": dll.toString("latin1"), "proof.json": JSON.stringify(proof) });
+    return () => verifyWhisperVadProof(join(root, "whisper-cli.exe"), join(root, "whisper.dll"), join(root, "proof.json"));
+  };
+
+  it("accepts a proof that passed on these exact bytes", () => {
+    expect(build()).not.toThrow();
+  });
+
+  it("refuses a proof that failed, one missing a check, or one made on other bytes", () => {
+    for (const change of [
+      () => ({ ok: false }),
+      () => ({ checks: { speechAfterSilence: [], musicHasNoSpeech: ["speech.found is not false"], unfilteredUnchanged: [], controlShowsTheBug: [] } }),
+      () => ({ checks: { speechAfterSilence: [], musicHasNoSpeech: [], unfilteredUnchanged: [], controlShowsTheBug: [], filterTime: [] } }),
+      () => ({ version: 2 }),
+      () => ({ executableSha256: sha(Buffer.from("another engine")) }),
+      () => ({ librarySha256: undefined }),
+    ])
+      expect(build(change)).toThrow(/voice-filter proof does not match/);
   });
 });
