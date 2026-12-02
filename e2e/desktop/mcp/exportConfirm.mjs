@@ -1601,7 +1601,13 @@ const scenarios = [
       } finally {
         await undo();
         if (await waitQuestion(t.d, 500)) await answer(t.d, "Cancel").catch(() => {});
-        if ((await dialogState(t.d)).open) await pressInDialog(t.d, "Close").catch(() => {});
+        const s = await dialogState(t.d);
+        if (s.open) {
+          // An export the dialog is still running (one that asked nothing) ends before the next row starts.
+          if (s.status && !["Done", "Failed", "Cancelled"].includes(s.status))
+            await waitForEnd(t.d, { ms: 120_000 }).catch(() => {});
+          await pressInDialog(t.d, "Close").catch(() => {});
+        }
       }
     },
   },
