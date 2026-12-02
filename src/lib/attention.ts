@@ -95,13 +95,21 @@ function watch(win: AppWindow): void {
   }
 }
 
+/** Whether the window is in front. Two answers are asked because each misses a case: on Windows the system says
+ *  "not focused" whenever the page holds the keyboard focus (the web view takes it from the window), which is nearly
+ *  always while the person uses the app; the page says "not focused" while a box of the system's own is open over it. */
+async function inFront(win: AppWindow): Promise<boolean> {
+  if (typeof document !== "undefined" && document.hasFocus()) return true;
+  return win.isFocused();
+}
+
 async function ask(): Promise<void> {
   const absence = returns;
   try {
     const { getCurrentWindow, UserAttentionType } = await import("@tauri-apps/api/window");
     const win = getCurrentWindow();
     watch(win);
-    if (await win.isFocused()) {
+    if (await inFront(win)) {
       // They are here, so any absence has ended, even one whose focus event never arrived.
       if (askedIn !== null) cameBack(win);
       note("in_front");

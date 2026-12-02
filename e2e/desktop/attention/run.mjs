@@ -1,0 +1,621 @@
+// The attention check (art-daddy/backlog#333) on the REAL app: when the app starts waiting on the person and its window
+// is behind another program's, Windows is asked to flash its taskbar button; with the window in front, nothing is
+// asked. Judged twice over: on what the app says it did (lib/attention.ts keeps a record, read through the dev build's
+// seam in src/main.tsx) and on what the Windows shell was told (window.ps1 hears HSHELL_FLASH for the app's window).
+//
+//   node --experimental-websocket e2e/desktop/attention/run.mjs
+//
+// What a run does:
+// - Builds the shell from THIS worktree under its own identity (com.artdaddy.qa.attention, its own link scheme), as the
+//   export lane does (e2e/desktop/export/app.mjs says why), serves the page with Vite (hot reload off) and points it at
+//   a stand-in server on 127.0.0.1. The stand-in answers the build check, and answers each model round with a written
+//   reply: the first round of a prompt asks for a paid picture (generate_image), which the app's default mode stops to
+//   ask about, and the round after a refusal answers in words. Every other route, /auth/ included, is refused with 503
+//   (a 401 there would sign the owner out of his installed app: the keychain entry is shared, art-daddy/backlog#99). No
+//   request can reach a model or a vendor, and the picture is never allowed. The assistant is switched on through the
+//   page's own auth store, which with no server stays offline.
+// - Moves the front between the app and its own test window (window.ps1) the way a person does, never with a key or the
+//   pointer, and gives the front back at the end to whatever window had it before the run.
+// - Waits on the person four ways: the approval bar with the window in front (nothing asked), the approval bar behind
+//   another window (asked), a confirm dialog (Delete this chat?) behind another window, once in the same absence (one
+//   request already out, nothing more asked) and once after the person came back and left again (asked), and a box of
+//   the system's own (Rename project, the browser engine's prompt box, through lib/confirm.ts) behind another window.
+// - Creates one project, `sweep_qa-attention`, and removes it through the app at the end.
+//
+// What the first run of this check found (2 Dec 2026): on Windows `isFocused()` answers false while the app is in front
+// and in use (the web view holds the keyboard focus, which the shell takes from the window), so the helper now asks the
+// page too (lib/attention.ts, inFront). The checks print both answers.
+//
+// Run it inside the lab's real-app slot. Output: reports/qa/attention/run-<stamp>/ (report.json, shell.jsonl, the
+// stand-in's request log, the app's log, screenshots). Exit code 1 when a check failed.
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { connectPage } from "../export/cdp.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, "..", "..", "..");
+const IDENTIFIER = "com.artdaddy.qa.attention";
+const LINK_SCHEME = "artdaddy-qa-attention";
+const PAGE_PORT = Number(process.env.ARTDADDY_QA_ATTENTION_PAGE_PORT || 5333);
+const CDP_PORT = Number(process.env.ARTDADDY_QA_ATTENTION_CDP_PORT || 9333);
+const API_PORT = Number(process.env.ARTDADDY_QA_ATTENTION_API_PORT || 8333);
+const PROJECT_NAME = "sweep_qa-attention";
+/** How long after a wait begins its ask must have settled (the record and the shell's report). */
+const SETTLE_MS = 2_500;
+
+const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+const runDir = path.join(root, "reports", "qa", "attention", `run-${stamp}`);
+mkdirSync(runDir, { recursive: true });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const git = (...args) =>
+  spawnSync("git", ["-C", root, ...args], { encoding: "utf8" }).stdout.trim();
+
+const report = {
+  lane: "e2e/desktop/attention",
+  started: new Date().toISOString(),
+  build: {},
+  checks: [],
+  notes: [],
+};
+function check(name, ok, detail) {
+  report.checks.push({ name, ok: !!ok, ...detail });
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` ${JSON.stringify(detail)}` : ""}`);
+}
+
+/** No model key may reach the app or anything it starts. */
+function cleanEnv(extra = {}) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env))
+    if (/AZURE|GOOGLE|OPENAI|VERTEX|ANTHROPIC/i.test(key)) delete env[key];
+  return { ...env, ...extra };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The stand-in server.
+
+const USAGE = { input_tokens: 1200, output_tokens: 40, reasoning_tokens: 0, cost_usd: 0 };
+let callSeq = 0;
+const askForPicture = () => ({
+  kind: "tool_calls",
+  pending_calls: [
+    {
+      call_id: `call_qa_attention_${++callSeq}`,
+      name: "generate_image",
+      arguments: { prompt: "a red kite over green hills at dawn", aspect_ratio: "9:16" },
+      rationale: "I'll make a picture for the opening.",
+    },
+  ],
+  final_text: "",
+  error: "",
+  finish_reason: "tool_calls",
+  usage: { ...USAGE },
+  provider_snapshot: {},
+});
+const answerInWords = () => ({
+  kind: "text",
+  pending_calls: [],
+  final_text: "All right, no picture.",
+  error: "",
+  finish_reason: "stop",
+  usage: { ...USAGE },
+  provider_snapshot: {},
+});
+
+function startBackend() {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://stand-in");
+    const cors = {
+      "Access-Control-Allow-Origin": req.headers.origin || "*",
+      "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+      "Access-Control-Allow-Headers": req.headers["access-control-request-headers"] || "*",
+      "Access-Control-Expose-Headers": "X-Request-ID, Retry-After",
+    };
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, cors);
+      res.end();
+      return;
+    }
+    let body = "";
+    req.on("data", (chunk) => {
+      if (body.length < 4 << 20) body += chunk;
+    });
+    req.on("end", () => {
+      const p = url.pathname;
+      const answer = (status, payload) => {
+        seen.push(`${new Date().toISOString()} ${req.method} ${p} ${status}`);
+        res.writeHead(status, { ...cors, "Content-Type": "application/json" });
+        res.end(JSON.stringify(payload));
+      };
+      if (req.method === "POST" && p === "/client/compatibility") {
+        let id = null;
+        try {
+          id = JSON.parse(body).catalog_id ?? null;
+        } catch {
+          /* answered as unsupported */
+        }
+        const ok = typeof id === "string" && id.length > 0;
+        return answer(200, { catalog_id: id, supported: ok, required_update: !ok });
+      }
+      if (req.method === "POST" && p === "/inference/stream") {
+        let round = {};
+        try {
+          round = JSON.parse(body);
+        } catch {
+          /* a round with no body is answered in words */
+        }
+        const results = round?.round_input?.tool_results;
+        const result =
+          Array.isArray(results) && results.length > 0 ? answerInWords() : askForPicture();
+        if (round?.history_mode === "client") result.history_mode = "client";
+        seen.push(`${new Date().toISOString()} POST ${p} 200 (${result.kind})`);
+        res.writeHead(200, {
+          ...cors,
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache",
+          "X-Request-ID": `qa-attention-${callSeq}`,
+        });
+        res.end(`event: result\r\ndata: ${JSON.stringify(result)}\r\n\r\n`);
+        return;
+      }
+      answer(503, { detail: "attention check stand-in: no service here" });
+    });
+  });
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(API_PORT, "127.0.0.1", () =>
+      resolve({
+        url: `http://127.0.0.1:${API_PORT}`,
+        seen,
+        close: () => new Promise((r) => server.close(() => r())),
+      }),
+    );
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The shell, the page and the app.
+
+const tauriConfig = () => ({
+  identifier: IDENTIFIER,
+  build: { devUrl: `http://127.0.0.1:${PAGE_PORT}`, beforeDevCommand: "", beforeBuildCommand: "" },
+  plugins: { "deep-link": { desktop: { schemes: [LINK_SCHEME] } } },
+});
+
+function exePath() {
+  const conf = JSON.parse(readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8"));
+  const target = process.env.CARGO_TARGET_DIR || path.join(root, "src-tauri", "target");
+  return path.join(target, "debug", `${conf.mainBinaryName || conf.productName}.exe`);
+}
+
+function buildShell() {
+  const t0 = Date.now();
+  const r = spawnSync(
+    "cargo",
+    ["build", "--manifest-path", path.join(root, "src-tauri", "Cargo.toml")],
+    {
+      cwd: root,
+      env: cleanEnv({ TAURI_CONFIG: JSON.stringify(tauriConfig()) }),
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+    },
+  );
+  writeFileSync(path.join(runDir, "cargo-build.log"), `${r.stdout ?? ""}\n${r.stderr ?? ""}`);
+  if (r.status !== 0) throw new Error(`cargo build failed (${r.status}); see cargo-build.log`);
+  return { ms: Date.now() - t0, exe: exePath(), builtAt: statSync(exePath()).mtime.toISOString() };
+}
+
+async function startPage(apiBase) {
+  Object.assign(process.env, {
+    VITE_API_BASE_URL: apiBase,
+    VITE_E2E_AUTH_BYPASS: "1",
+    VITE_SENTRY_DSN: "",
+  });
+  const { createServer } = await import("vite");
+  const server = await createServer({
+    root,
+    configFile: path.join(root, "vite.config.ts"),
+    mode: "development",
+    logLevel: "warn",
+    server: { host: "127.0.0.1", port: PAGE_PORT, strictPort: true, hmr: false, ws: false },
+  });
+  await server.listen();
+  return server;
+}
+
+function launchApp() {
+  const chunks = [];
+  const child = spawn(exePath(), [], {
+    cwd: root,
+    env: cleanEnv({
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${CDP_PORT}`,
+      WEBVIEW2_USER_DATA_FOLDER: path.join(runDir, "webview"),
+      RUST_LOG: process.env.RUST_LOG || "info",
+    }),
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: false,
+  });
+  child.stdout.on("data", (d) => chunks.push(d));
+  child.stderr.on("data", (d) => chunks.push(d));
+  child.on("exit", () => writeFileSync(path.join(runDir, "app.log"), Buffer.concat(chunks)));
+  return child;
+}
+
+/** The test window: it stands in front of the app, and hears what the shell is told (window.ps1). */
+function startWindow() {
+  const events = [];
+  const waiters = [];
+  const child = spawn(
+    "powershell",
+    [
+      "-NoProfile",
+      "-STA",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      path.join(here, "window.ps1"),
+      "-Log",
+      path.join(runDir, "shell.jsonl"),
+    ],
+    { stdio: ["pipe", "pipe", "pipe"] },
+  );
+  let partial = "";
+  child.stdout.on("data", (d) => {
+    partial += d.toString();
+    const lines = partial.split(/\r?\n/);
+    partial = lines.pop() ?? "";
+    for (const line of lines) {
+      if (!line.trim().startsWith("{")) continue;
+      const event = JSON.parse(line);
+      events.push(event);
+      for (const w of [...waiters])
+        if (w.match(event)) {
+          waiters.splice(waiters.indexOf(w), 1);
+          w.resolve(event);
+        }
+    }
+  });
+  const next = (match, ms = 15_000) =>
+    new Promise((resolve, reject) => {
+      const found = events.find(match);
+      if (found) return resolve(found);
+      const w = { match, resolve };
+      waiters.push(w);
+      setTimeout(() => {
+        if (waiters.includes(w)) {
+          waiters.splice(waiters.indexOf(w), 1);
+          reject(new Error("the test window did not answer"));
+        }
+      }, ms);
+    });
+  return {
+    events,
+    child,
+    ready: () => next((e) => e.event === "ready", 60_000),
+    async command(line, event) {
+      const since = Date.now() - 1;
+      child.stdin.write(`${line}\n`);
+      return next((e) => e.event === event && e.t >= since);
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The checks.
+
+async function main() {
+  const modelVars = Object.keys(process.env).filter((k) => /AZURE|GOOGLE|OPENAI|VERTEX/i.test(k));
+  if (modelVars.length)
+    throw new Error(`refusing to run with model variables set: ${modelVars.join(", ")}`);
+  if (process.platform !== "win32") throw new Error("the attention check reads the Windows shell");
+
+  report.build = {
+    worktree: root,
+    head: git("rev-parse", "HEAD"),
+    clean: git("status", "--short") === "",
+  };
+  const linkBefore = spawnSync(
+    "reg",
+    ["query", "HKCU\\Software\\Classes\\artdaddy\\shell\\open\\command", "/ve"],
+    { encoding: "utf8" },
+  ).stdout.trim();
+
+  const win = startWindow();
+  const ready = await win.ready();
+  check("the test window hears the shell", ready.hooked, { window: ready.hwnd });
+  const before = await win.command("fg", "fg");
+  report.notes.push(`in front before the run: pid ${before.foreground.pid}`);
+  await win.command("selfflash", "selfflash");
+  const selfFlash = await new Promise((resolve) => {
+    const end = Date.now() + 5_000;
+    const look = () => {
+      const hit = win.events.find((e) => e.event === "flash" && e.hwnd === ready.hwnd);
+      if (hit || Date.now() > end) resolve(hit);
+      else setTimeout(look, 100);
+    };
+    look();
+  });
+  check(
+    "the shell reports a flash (the test window's own, before anything relies on it)",
+    !!selfFlash,
+  );
+
+  const backend = await startBackend();
+  const page = await startPage(backend.url);
+  let app = null;
+  let d = null;
+  const projects = [];
+  try {
+    report.build.shell = buildShell();
+    app = launchApp();
+    report.build.pid = app.pid;
+    report.build.commandLine = spawnSync(
+      "powershell",
+      [
+        "-NoProfile",
+        "-Command",
+        `(Get-CimInstance Win32_Process -Filter "ProcessId=${app.pid}").CommandLine`,
+      ],
+      { encoding: "utf8" },
+    ).stdout.trim();
+    d = await connectPage(CDP_PORT, 120_000, () => app.exitCode !== null);
+    await d.waitFor(
+      `[...document.querySelectorAll('button')].some(b => (b.innerText ?? '').trim() === 'File')`,
+      300_000,
+    );
+    report.build.version = await d.eval(
+      `window.__TAURI_INTERNALS__.invoke('plugin:app|version').catch((e) => 'unknown: ' + e)`,
+    );
+    await d.waitFor(`!!window.__artdaddyTest?.attention`, 30_000);
+
+    const found = await win.command(`find ${app.pid}`, "found");
+    const appWindow = found.windows.find((w) => w.title === "ArtDaddy") ?? found.windows[0];
+    if (!appWindow) throw new Error("the app's window was not found");
+    report.build.window = appWindow.hwnd;
+
+    /** In front, by the page's answer and by the system's: on Windows the system's says no while the page holds the
+     *  keyboard focus (lib/attention.ts asks both, for that reason). */
+    const focusState = () =>
+      d.eval(`Promise.all([
+        document.hasFocus(),
+        window.__TAURI_INTERNALS__.invoke('plugin:window|is_focused', { label: 'main' }).catch(() => null),
+      ]).then(([page, system]) => ({ page, system }))`);
+    const focused = async () => {
+      const { page, system } = await focusState();
+      return page === true || system === true;
+    };
+    const record = () => d.eval(`window.__artdaddyTest.attention()`);
+    const flashesSince = (t) =>
+      win.events.filter((e) => e.event === "flash" && e.hwnd === appWindow.hwnd && e.t >= t).length;
+    const toFront = async () => {
+      await win.command(`give ${appWindow.hwnd}`, "give");
+      const end = Date.now() + 10_000;
+      while (!(await focused())) {
+        if (Date.now() > end)
+          throw new Error(
+            `the app did not come to the front: ${JSON.stringify(await focusState())}`,
+          );
+        await sleep(150);
+      }
+    };
+    const behind = async () => {
+      await win.command("front", "front");
+      const end = Date.now() + 10_000;
+      while (await focused()) {
+        if (Date.now() > end)
+          throw new Error(`the app stayed in front: ${JSON.stringify(await focusState())}`);
+        await sleep(150);
+      }
+    };
+    /** Run `wait` (what makes the app wait on the person), then report what the app and the shell said of it. */
+    const scenario = async (name, wait, expect) => {
+      const startedAt = Date.now();
+      const focus = await focusState();
+      const inFront = focus.page === true || focus.system === true;
+      const seenBefore = (await record()).length;
+      await wait();
+      await sleep(SETTLE_MS);
+      const outcomes = (await record()).slice(seenBefore).map((r) => r.outcome);
+      const flashes = flashesSince(startedAt);
+      const ok = expect({ inFront, outcomes, flashes });
+      check(name, ok, { focus, outcomes, shellFlashes: flashes });
+      await d
+        .screenshot(path.join(runDir, `${name.replace(/[^\w]+/g, "-").slice(0, 60)}.png`))
+        .catch(() => {});
+    };
+
+    // A project, and the assistant switched on (there is no server to say who is signed in).
+    await d.key("Escape");
+    await d.clickText("File", { sel: "button" });
+    await d.clickText("New Project…", { sel: "button,[role=menuitem]" });
+    const nameBox = 'input[placeholder="Project name…"]';
+    await d.waitFor(`!!document.querySelector(${JSON.stringify(nameBox)})`);
+    await d.click(nameBox);
+    await d.type(PROJECT_NAME);
+    await d.clickText("Create", { sel: "button" });
+    const id = await d.waitFor(
+      "location.pathname.startsWith('/p/') && decodeURIComponent(location.pathname.slice(3))",
+      120_000,
+    );
+    projects.push(id);
+    await d.eval(
+      `import('/src/store/auth.ts').then((m) => { m.useAuth.setState({ status: 'unlocked' }); return m.useAuth.getState().status; })`,
+    );
+    const composer = 'textarea[placeholder="Message the editor…"]';
+    await d.waitFor(
+      `!!document.querySelector(${JSON.stringify(composer)}) && !document.querySelector(${JSON.stringify(composer)}).disabled`,
+      30_000,
+    );
+
+    const askForAPicture = async () => {
+      await d.click(composer);
+      await d.type("Make a picture for the opening.");
+      await d.key("Enter");
+      await d.waitFor(`document.body.innerText.includes('wants to:')`, 60_000);
+    };
+    const refuse = async () => {
+      await d.clickText("Deny", { sel: "button" });
+      await d.waitFor(
+        `!document.body.innerText.includes('wants to:') && document.body.innerText.includes('All right, no picture.')`,
+        60_000,
+      );
+      await d.waitFor(
+        `!!document.querySelector(${JSON.stringify(composer)}) && !document.querySelector(${JSON.stringify(composer)}).disabled`,
+        30_000,
+      );
+    };
+    const confirmDelete = async () => {
+      await d.click('[aria-label="Chat history"]');
+      await d.waitFor(`!!document.querySelector('[aria-label^="Delete chat:"]')`, 10_000);
+      await d.click('[aria-label^="Delete chat:"]');
+      await d.waitFor(`document.body.innerText.includes('Delete this chat?')`, 10_000);
+    };
+    const cancelConfirm = async () => {
+      await d.clickText("Cancel", { sel: "button" });
+      await d.waitFor(`!document.body.innerText.includes('Delete this chat?')`, 10_000);
+      await d.key("Escape");
+    };
+
+    // 1. The approval bar with the window in front: the person is looking at it, nothing is asked.
+    await toFront();
+    await scenario(
+      "approval, window in front: nothing asked",
+      askForAPicture,
+      ({ inFront, outcomes, flashes }) =>
+        inFront && outcomes.length > 0 && outcomes.every((o) => o === "in_front") && flashes === 0,
+    );
+    await refuse();
+
+    // 2. The approval bar behind another window: asked, and the shell is told to flash the app's button.
+    await behind();
+    await scenario(
+      "approval, window behind another: the taskbar is asked to flash",
+      askForAPicture,
+      ({ inFront, outcomes, flashes }) =>
+        !inFront && outcomes.filter((o) => o === "requested").length === 1 && flashes > 0,
+    );
+    await refuse();
+
+    // 3. A confirm in the same absence: the request is already out (it lasts until the window is in front).
+    await d.click('[aria-label="New chat"]'); // the chat with the approvals is put away, so it can be deleted
+    await sleep(500);
+    await scenario(
+      "confirm, same absence: the request already out, nothing more asked",
+      confirmDelete,
+      ({ inFront, outcomes }) =>
+        !inFront && outcomes.length > 0 && outcomes.every((o) => o === "already_asked"),
+    );
+    await cancelConfirm();
+
+    // 4. The person comes back: the absence ends and the request is taken back.
+    const back = (await record()).length;
+    await toFront();
+    await sleep(800);
+    const afterBack = (await record()).slice(back).map((r) => r.outcome);
+    check("the person comes back: the request is taken back", afterBack.includes("withdrawn"), {
+      outcomes: afterBack,
+    });
+
+    // 5. A confirm behind another window, in a new absence: asked.
+    await behind();
+    await scenario(
+      "confirm (Delete this chat?), window behind another: the taskbar is asked to flash",
+      confirmDelete,
+      ({ inFront, outcomes, flashes }) =>
+        !inFront && outcomes.filter((o) => o === "requested").length === 1 && flashes > 0,
+    );
+    await cancelConfirm();
+
+    // 6. A box of the system's own (Rename project) behind another window. The Open Project dialog is opened in front,
+    //    as a person opens it; then they turn away, and the box is asked for (through the app's own button).
+    await toFront();
+    await d.key("Escape");
+    await d.clickText("File", { sel: "button" });
+    await d.clickText("Open Project…", { sel: "button,[role=menuitem]" });
+    await d.waitFor(`document.body.innerText.includes('Open Project')`, 10_000);
+    const dialogs = [];
+    d.onEvent = (m) => {
+      if (m.method === "Page.javascriptDialogOpening") {
+        dialogs.push({ type: m.params?.type, message: m.params?.message, at: Date.now() });
+        void d.cdp.send("Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
+      }
+    };
+    await behind();
+    await scenario(
+      "a box of the system's own (Rename project), window behind another: asked before it opens",
+      async () => {
+        const at = await d.eval(`(() => {
+          const row = [...document.querySelectorAll('button')].find((b) => (b.innerText ?? '').trim() === ${JSON.stringify(PROJECT_NAME)})?.parentElement;
+          const rename = row?.querySelector('button[title="Rename"]');
+          if (!rename) return null;
+          rename.scrollIntoView({ block: 'center' });
+          const r = rename.getBoundingClientRect();
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+        })()`);
+        if (!at) throw new Error("the Rename button of this run's project was not found");
+        await d.clickAtPoint(at.x, at.y);
+        const end = Date.now() + 10_000;
+        while (!dialogs.length && Date.now() < end) await sleep(100);
+      },
+      ({ inFront, outcomes, flashes }) =>
+        !inFront &&
+        dialogs.some((x) => x.type === "prompt") &&
+        outcomes.filter((o) => o === "requested").length === 1 &&
+        flashes > 0,
+    );
+    report.notes.push(`system boxes the page opened: ${JSON.stringify(dialogs)}`);
+    d.onEvent = null;
+    await toFront();
+    await d.key("Escape");
+  } finally {
+    report.standIn = backend.seen;
+    report.shell = win.events;
+    // Put it back: this run's project, the app, the page, the stand-in, the test window, the front, the link key.
+    if (d) {
+      for (const id of projects.filter((p) => /^sweep_/.test(p))) {
+        const removed = await d
+          .eval(
+            `import('/src/store/projects.ts').then(async ({ useProjects }) => {
+            await useProjects.getState().refresh();
+            return useProjects.getState().removePermanently(${JSON.stringify(id)}).then(() => 'ok', (e) => 'threw: ' + e);
+          })`,
+          )
+          .catch((e) => `threw: ${e.message}`);
+        report.notes.push(`project ${id}: ${JSON.stringify(removed)}`);
+      }
+      d.close();
+    }
+    if (app?.pid)
+      spawnSync("taskkill.exe", ["/PID", String(app.pid), "/T", "/F"], { encoding: "utf8" });
+    await page.close().catch(() => {});
+    await backend.close().catch(() => {});
+    await win.command(`give ${before.foreground.hwnd}`, "give").catch(() => {});
+    await win.command("quit", "quit").catch(() => {});
+    spawnSync("reg", ["delete", `HKCU\\Software\\Classes\\${LINK_SCHEME}`, "/f"], {
+      encoding: "utf8",
+    });
+    const linkAfter = spawnSync(
+      "reg",
+      ["query", "HKCU\\Software\\Classes\\artdaddy\\shell\\open\\command", "/ve"],
+      { encoding: "utf8" },
+    ).stdout.trim();
+    check("the installed app's sign-in link is unchanged", linkAfter === linkBefore);
+    report.ended = new Date().toISOString();
+    writeFileSync(path.join(runDir, "report.json"), JSON.stringify(report, null, 2));
+    writeFileSync(path.join(runDir, "stand-in.log"), backend.seen.join("\n"));
+    console.log(`report: ${path.join(runDir, "report.json")}`);
+  }
+}
+
+main()
+  .then(() => process.exit(report.checks.every((c) => c.ok) ? 0 : 1))
+  .catch((e) => {
+    console.error(e);
+    report.error = String(e?.stack ?? e);
+    writeFileSync(path.join(runDir, "report.json"), JSON.stringify(report, null, 2));
+    process.exit(1);
+  });

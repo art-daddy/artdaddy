@@ -7,12 +7,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // module registry, so the helper under test is the one wired to the stand-ins below.
 vi.hoisted(() => vi.resetModules());
 
-// A desktop window as the helper sees it: whether it is in front, the system's request, and its focus event.
+// A desktop window as the helper sees it, behaving as the real one does: whether it is in front, what the system and
+// the page each say of that, the system's request (which, like the shell's own, flashes nothing for a window in
+// front), and its focus event.
 const win = vi.hoisted(() => {
   const handlers: Array<(event: { payload: boolean }) => void> = [];
   return {
     handlers,
+    /** The window is in front. */
     focused: false,
+    /** What the system answers when asked, when that differs from the truth (Windows, while the page has focus). */
+    systemSays: undefined as boolean | undefined,
+    /** What the page answers, when that differs from the truth (a box of the system's own is open over it). */
+    pageSays: undefined as boolean | undefined,
+    /** The times the taskbar was really made to flash. */
+    flashes: 0,
     isFocused: vi.fn(async (): Promise<boolean> => false),
     requestUserAttention: vi.fn(async (_kind: unknown): Promise<void> => undefined),
     onFocusChanged: vi.fn(async (handler: (event: { payload: boolean }) => void) => {
@@ -49,15 +58,20 @@ function comeBack(): void {
 /** ...and goes to another window again. */
 function leave(): void {
   win.focused = false;
+  win.systemSays = undefined;
+  win.pageSays = undefined;
   for (const handler of [...win.handlers]) handler({ payload: false });
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
   shell.name = "tauri";
-  win.focused = false;
-  win.isFocused.mockImplementation(async () => win.focused);
-  win.requestUserAttention.mockImplementation(async () => undefined);
+  Object.assign(win, { focused: false, systemSays: undefined, pageSays: undefined, flashes: 0 });
+  win.isFocused.mockImplementation(async () => win.systemSays ?? win.focused);
+  win.requestUserAttention.mockImplementation(async (kind) => {
+    if (kind !== null && !win.focused) win.flashes++;
+  });
+  vi.spyOn(document, "hasFocus").mockImplementation(() => win.pageSays ?? win.focused);
 });
 
 afterEach(() => {
@@ -70,12 +84,33 @@ describe("calling the person to a window that waits on them", () => {
   it("asks the system once, the kind that lasts until the window is in front, when the window is behind", async () => {
     await askForAttention();
     expect(asked()).toEqual([CRITICAL]);
+    expect(win.flashes).toBe(1);
   });
 
   it("asks nothing while the window is in front", async () => {
     win.focused = true;
     await askForAttention();
     expect(requests()).toEqual([]);
+  });
+
+  // Found on the real app: on Windows the system answers "not focused" whenever the web view holds the keyboard
+  // focus, so a window in front, in use, read as behind. A dialog the person opened themselves then used up the
+  // absence, and the approval that came after they had left called nobody.
+  it("knows the window is in front while the page holds the focus, whatever the system says (Windows)", async () => {
+    win.focused = true;
+    win.systemSays = false;
+    await askForAttention(); // a dialog the person opened themselves
+    expect(asked()).toEqual([]);
+    leave();
+    await askForAttention(); // an approval while they are away
+    expect(win.flashes).toBe(1);
+  });
+
+  it("knows the window is in front while a box of the system's own is open over the page", async () => {
+    win.focused = true;
+    win.pageSays = false;
+    await askForAttention();
+    expect(asked()).toEqual([]);
   });
 
   it("asks nothing outside the desktop app, and does not even look at the window", async () => {
@@ -105,6 +140,7 @@ describe("calling the person to a window that waits on them", () => {
     leave();
     await askForAttention();
     expect(asked()).toEqual([CRITICAL, CRITICAL]);
+    expect(win.flashes).toBe(2);
   });
 
   it("ends the absence on the page's own focus event too, when the system's event cannot be followed", async () => {

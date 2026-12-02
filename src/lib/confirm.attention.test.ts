@@ -60,6 +60,7 @@ beforeEach(() => {
   vi.spyOn(window, "alert").mockImplementation(() => {
     seen.order.push("box");
   });
+  vi.spyOn(document, "hasFocus").mockImplementation(() => win.focused);
   window.__TAURI_INTERNALS__ = {};
 });
 

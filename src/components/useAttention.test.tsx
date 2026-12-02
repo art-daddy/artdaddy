@@ -39,6 +39,7 @@ beforeEach(() => {
   win.focused = false;
   win.isFocused.mockImplementation(async () => win.focused);
   win.requestUserAttention.mockImplementation(async () => undefined);
+  vi.spyOn(document, "hasFocus").mockImplementation(() => win.focused);
 });
 
 afterEach(() => {
