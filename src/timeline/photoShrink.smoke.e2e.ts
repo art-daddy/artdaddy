@@ -368,6 +368,10 @@ interface PixelCase {
   frames: readonly number[];
   /** The whole timeline is exported with the zoom mask (lean_zoom) off as well, as the frames before are: see the grain case. */
   noZoomMask?: true;
+  /** A canvas, clip length and time budget of the case's own, where SMALL, CLIP_FRAMES and PIXEL_CASE_MS would cost too much: see zoom-x10. */
+  canvas?: { width: number; height: number; fps: number };
+  clipFrames?: number;
+  timeoutMs?: number;
 }
 
 const PIXEL_CASES: readonly PixelCase[] = [
@@ -435,11 +439,17 @@ const PIXEL_CASES: readonly PixelCase[] = [
     frames: [0, 15, 29],
   },
   {
+    // The same 4 times past the photo's own pixels at the zoom's peak as a 1600 x 1200 photo zoomed 10 times in the 640 x 360 frame, at a quarter of the frame:
+    // there every frame of 0.27.0's recipe pre-scaled the photo to 6400 x 4800 and ran the per-pixel aperture over it, and the case took 773 s on CI's Linux
+    // runner and over 900 s on its Windows and macOS ones (art-daddy/artdaddy#85, 2 Dec 2026). Here the box peaks at 1600 x 1200, over 10 frames.
     name: "zoom-x10",
-    what: "an extreme zoom, 1 to 10",
-    photo: [1600, 1200],
+    what: "an extreme zoom, 1 to 10, of a 400 x 300 photo in a 160 x 90 frame (its box 1600 x 1200 at the peak)",
+    photo: [400, 300],
     motion: { zoom: [1, 10] },
-    frames: [0, 15, 29],
+    canvas: { width: 160, height: 90, fps: 30 },
+    clipFrames: 10,
+    frames: [0, 5, 9],
+    timeoutMs: 180_000,
   },
   {
     name: "tiny",
@@ -496,8 +506,8 @@ const PIXEL_CASES: readonly PixelCase[] = [
   })),
 ];
 
-/** One pixel case: the slowest took 69 s on the busy lab PC with the change alone, and the frames before add 0.27.0's recipe (a 10x zoom pre-scaled to
- *  6400 x 4800 for every frame). */
+/** One pixel case's time budget: the slowest on CI took 401 s (odd-crop on macOS, 2 Dec 2026), the frames before running 0.27.0's recipe. A case that would cost
+ *  more gets a canvas, clip and budget of its own (zoom-x10). */
 const PIXEL_CASE_MS = 900_000;
 
 describe("art-daddy/backlog#315: a photo's frames are the frames the export made before the shrink", () => {
@@ -524,8 +534,15 @@ describe("art-daddy/backlog#315: a photo's frames are the frames the export made
       `${c.name}: ${c.what}`,
       async () => {
         useExportJob.setState({ engine: "auto" });
-        const ctx = await project(`pix-${c.name}`, SMALL);
-        const id = await placePhoto(ctx, await pictureOf(c), 0, CLIP_FRAMES, c.motion);
+        const canvas = c.canvas ?? SMALL;
+        const ctx = await project(`pix-${c.name}`, canvas);
+        const id = await placePhoto(
+          ctx,
+          await pictureOf(c),
+          0,
+          c.clipFrames ?? CLIP_FRAMES,
+          c.motion,
+        );
         __setExportFlag("lean_stills", false);
         const before = await exportWhole(ctx, `${c.name}-before`);
         __setExportFlag("lean_stills", true);
@@ -536,12 +553,12 @@ describe("art-daddy/backlog#315: a photo's frames are the frames the export made
         ];
         const failed: string[] = [];
         for (const n of c.frames) {
-          const was = await frame(before, n, SMALL.width, SMALL.height);
+          const was = await frame(before, n, canvas.width, canvas.height);
           const wasBlocks = pool(was, BLOCK);
           for (const [door, file] of doors) {
             const size = await probe(file);
-            expect([size.width, size.height], door).toEqual([SMALL.width, SMALL.height]);
-            const full = await frame(file, n, SMALL.width, SMALL.height);
+            expect([size.width, size.height], door).toEqual([canvas.width, canvas.height]);
+            const full = await frame(file, n, canvas.width, canvas.height);
             if (KEEP) {
               await fsp.mkdir(KEEP, { recursive: true });
               writeFileSync(path.join(KEEP, `${c.name}@${n}.before.png`), encodePng(was));
@@ -560,7 +577,7 @@ describe("art-daddy/backlog#315: a photo's frames are the frames the export made
         }
         expect(failed, `allowed mean ${TOLERANCE.mean}, max ${TOLERANCE.max}`).toEqual([]);
       },
-      PIXEL_CASE_MS,
+      c.timeoutMs ?? PIXEL_CASE_MS,
     );
   }
 
