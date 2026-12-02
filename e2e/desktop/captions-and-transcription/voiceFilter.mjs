@@ -1185,6 +1185,8 @@ async function redoRows(d, app, project, inputs, fps) {
           },
         }),
       );
+      // art-daddy/backlog#326 (word-by-word captions dropped words that share a start time, without the filter too) is
+      // fixed on this branch, so its known-bug mark is gone: a word lost here again is a failure.
       check(
         `V3w: word-by-word captions on ${key} hold every word get_transcript gives, without the filter`,
         off.transcriptWords > 0 && lostOff === 0,
@@ -1193,7 +1195,6 @@ async function redoRows(d, app, project, inputs, fps) {
           missing: off.missing,
           wordsSharingAStartFrame: off.wordsSharingAStartFrame,
         }),
-        "Word-by-word captions (max_words 1) drop words that share a start time (shipped behaviour: it happens without the voice filter)",
       );
       full.off[key] = await oneWordCaptions(
         mcp,
