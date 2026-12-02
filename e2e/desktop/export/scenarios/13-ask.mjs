@@ -802,7 +802,8 @@ export const scenarios = [
         t.check("six minutes after it stood still, it was neither asked about nor stopped", last.at - hungAt >= 360 && !held.some((l) => asked(l) || l.asking === true || ended(l)), `${round1(last.at - hungAt)} s; ${last.status}`);
         t.check("it still runs (Rendering), its encoder alive", /Rendering/.test(last.status ?? "") && exportProcesses().length >= 1, last.status);
         t.note(`the card, by stage: ${JSON.stringify(stages(held, "card"))}`);
-        t.check('the card says "No progress for N min" in its status line (logged, not asked)', held.some((l) => /No progress for \d+ min/.test(l.card ?? "")), stages(held, "card").join(" | "));
+        // With idle_rule off the app reads no activity, so the line says "No new picture" (it cannot tell), with it on "No progress".
+        t.check('the card says "No progress for N min" or "No new picture for N min" in its status line (logged, not asked)', held.some((l) => /No (progress|new picture) for \d+ min/.test(l.card ?? "")), stages(held, "card").join(" | "));
         t.check("and never that ArtDaddy will ask", !held.some((l) => /ArtDaddy will ask you/.test(l.cardText ?? "")), "");
         const rows = held.map((l) => l.row).filter((r) => r && r.state === "running" && r.note);
         t.note(`a row: ${JSON.stringify(rows.at(-1) ?? null)}`);
