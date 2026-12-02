@@ -216,7 +216,9 @@ describe("an SVG is drawn once, in the browser, and every consumer reads that pi
     const res = (await exportTimelineTool({ name: "svg-export" }, watched)) as Rec;
     const ended = res.ok === true ? await whenExportEnds(String(res.job_id)) : null;
     expect(ended?.state, String(ended?.error ?? res.error)).toBe("done");
-    expect(commands.length, "the export ran nothing through the context's runner").toBeGreaterThan(0);
+    expect(commands.length, "the export ran nothing through the context's runner").toBeGreaterThan(
+      0,
+    );
     expect(commands.filter((c) => c.some((a) => a.includes("half.svg")))).toEqual([]);
     const out = await ctx.store.exportPath("svg-export.mp4");
     const red = await meanColour(await flatPng(joinPath(ROOT, "ref-red.png"), 64, 64, "red"));
