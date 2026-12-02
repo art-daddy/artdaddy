@@ -1,0 +1,142 @@
+# The system's own message boxes of the app, and its taskbar button, for the attention QA lane (qa.mjs beside this file).
+# Nothing here moves the pointer, presses a key or takes the front: a box is read through UI Automation and answered with
+# the message its button sends, so the app's window stays behind whatever window is in front.
+#
+#   -Kind list    -ProcessId <pid>                       the boxes of that process (window class #32770): handle, title, text, buttons
+#   -Kind press   -ProcessId <pid> -Hwnd <h> -Id <n>     press button <n> of that box: a task dialog (what the dialog plugin shows)
+#                                                        is told TDM_CLICK_BUTTON, a plain message box WM_COMMAND. The plugin's ids
+#                                                        (rfd 0.16): OK 1, Cancel 2, a button with its own label 1000 (the OK one)
+#                                                        and 1001 (the Cancel one). Waits up to 5 s for the box to close.
+#   -Kind taskbar -Name <text>                           the taskbar buttons whose name contains <text>, and where they are on screen
+#   -Kind grabs   -Rect x,y,w,h -Count n -EveryMs ms [-OutDir dir]
+#                                                        n pictures of that part of the screen, one every ms: when each was taken, a
+#                                                        hash of its pixels and its mean colour (and the pictures, when -OutDir)
+#
+# Prints one JSON line. Only what the lane asked about is printed: the other programs' taskbar buttons are never listed.
+param(
+  [Parameter(Mandatory = $true)][ValidateSet('list', 'press', 'taskbar', 'grabs')][string]$Kind,
+  [int]$ProcessId = 0,
+  [long]$Hwnd = 0,
+  [int]$Id = 0,
+  [string]$Name = '',
+  [string]$Rect = '',
+  [int]$Count = 6,
+  [int]$EveryMs = 250,
+  [string]$OutDir = ''
+)
+$ErrorActionPreference = 'Stop'
+Add-Type -Namespace QaAttention -Name Native -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+[DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
+'@
+# Screen pixels, not scaled ones: UI Automation's rectangles and the screen grab must agree on a scaled display.
+[void][QaAttention.Native]::SetProcessDPIAware()
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
+
+$AE = [System.Windows.Automation.AutomationElement]
+$Scope = [System.Windows.Automation.TreeScope]
+$CT = [System.Windows.Automation.ControlType]
+function Out-Result($result, [int]$code) {
+  $result | ConvertTo-Json -Compress -Depth 5
+  exit $code
+}
+function Prop($property, $value) { New-Object System.Windows.Automation.PropertyCondition($property, $value) }
+function Now() { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+
+# The boxes of the process: a box is a top-level window (owned by the app's window), or a child of one.
+function Get-Boxes {
+  $found = @()
+  foreach ($window in $AE::RootElement.FindAll($Scope::Children, (Prop $AE::ProcessIdProperty $ProcessId))) {
+    try {
+      if ($window.Current.ClassName -eq '#32770') { $found += $window }
+      $found += @($window.FindAll($Scope::Children, (Prop $AE::ClassNameProperty '#32770')))
+    } catch {}
+  }
+  return $found
+}
+function Describe($box) {
+  $texts = @()
+  $buttons = @()
+  foreach ($e in $box.FindAll($Scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) {
+    try {
+      $c = $e.Current
+      if ($c.ControlType -eq $CT::Button) {
+        if ($c.Name -and $c.Name -ne 'Close') { $buttons += $c.Name.Replace('&', '') }
+      } elseif ($c.Name -and ($c.ControlType -eq $CT::Text -or $c.ClassName -eq 'Static')) {
+        $texts += $c.Name
+      }
+    } catch {}
+  }
+  $task = $null -ne $box.FindFirst($Scope::Descendants, (Prop $AE::ClassNameProperty 'DirectUIHWND'))
+  return [ordered]@{ hwnd = [long]$box.Current.NativeWindowHandle; title = $box.Current.Name; text = ($texts -join "`n"); buttons = $buttons; task = $task }
+}
+
+if ($Kind -eq 'list') {
+  $boxes = @()
+  foreach ($b in Get-Boxes) { try { $boxes += (Describe $b) } catch {} }
+  Out-Result @{ ok = $true; at = (Now); boxes = $boxes } 0
+}
+
+if ($Kind -eq 'press') {
+  $target = $null
+  foreach ($b in Get-Boxes) { if ([long]$b.Current.NativeWindowHandle -eq $Hwnd) { $target = $b } }
+  if (-not $target) { Out-Result @{ ok = $false; reason = "no box $Hwnd of process $ProcessId" } 1 }
+  $h = [IntPtr]$Hwnd
+  $task = $null -ne $target.FindFirst($Scope::Descendants, (Prop $AE::ClassNameProperty 'DirectUIHWND'))
+  # TDM_CLICK_BUTTON (WM_USER + 102) for a task dialog; a message box's buttons answer WM_COMMAND with their id.
+  if ($task) { [void][QaAttention.Native]::PostMessage($h, 0x0466, [IntPtr]$Id, [IntPtr]::Zero) }
+  else { [void][QaAttention.Native]::PostMessage($h, 0x0111, [IntPtr]$Id, [IntPtr]::Zero) }
+  $pressedAt = Now
+  $deadline = [DateTime]::UtcNow.AddMilliseconds(5000)
+  while ([DateTime]::UtcNow -lt $deadline -and [QaAttention.Native]::IsWindow($h)) { Start-Sleep -Milliseconds 100 }
+  $closed = -not [QaAttention.Native]::IsWindow($h)
+  Out-Result @{ ok = $closed; at = $pressedAt; id = $Id; via = $(if ($task) { 'task dialog' } else { 'message box' }); closed = $closed } $(if ($closed) { 0 } else { 1 })
+}
+
+if ($Kind -eq 'taskbar') {
+  $hits = @()
+  foreach ($bar in $AE::RootElement.FindAll($Scope::Children, (Prop $AE::ClassNameProperty 'Shell_TrayWnd'))) {
+    foreach ($e in $bar.FindAll($Scope::Descendants, (Prop $AE::ControlTypeProperty $CT::Button))) {
+      try {
+        $n = $e.Current.Name
+        if ($n -and $n.IndexOf($Name, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+          $r = $e.Current.BoundingRectangle
+          $hits += [ordered]@{ name = $n; x = [int]$r.X; y = [int]$r.Y; w = [int]$r.Width; h = [int]$r.Height }
+        }
+      } catch {}
+    }
+  }
+  Out-Result @{ ok = ($hits.Count -gt 0); buttons = $hits } 0
+}
+
+# -Kind grabs
+$p = $Rect.Split(',') | ForEach-Object { [int]$_ }
+if ($p.Count -ne 4 -or $p[2] -le 0 -or $p[3] -le 0) { Out-Result @{ ok = $false; reason = "bad -Rect '$Rect'" } 1 }
+if ($OutDir) { [void](New-Item -ItemType Directory -Force -Path $OutDir) }
+$bmp = New-Object System.Drawing.Bitmap $p[2], $p[3], ([System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$sha = [System.Security.Cryptography.SHA1]::Create()
+$frames = @()
+try {
+  for ($i = 0; $i -lt $Count; $i++) {
+    $t = Now
+    $g.CopyFromScreen($p[0], $p[1], 0, 0, $bmp.Size)
+    $lock = $bmp.LockBits((New-Object System.Drawing.Rectangle 0, 0, $p[2], $p[3]), [System.Drawing.Imaging.ImageLockMode]::ReadOnly, $bmp.PixelFormat)
+    $bytes = New-Object byte[] ($lock.Stride * $p[3])
+    [System.Runtime.InteropServices.Marshal]::Copy($lock.Scan0, $bytes, 0, $bytes.Length)
+    $bmp.UnlockBits($lock)
+    $sum = @(0, 0, 0)
+    for ($k = 0; $k -lt $bytes.Length; $k += 4) { $sum[0] += $bytes[$k + 2]; $sum[1] += $bytes[$k + 1]; $sum[2] += $bytes[$k] }
+    $n = [Math]::Max(1, $bytes.Length / 4)
+    $hash = ([System.BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '').Substring(0, 16)
+    if ($OutDir) { $bmp.Save((Join-Path $OutDir ('frame-{0:d2}.png' -f $i)), [System.Drawing.Imaging.ImageFormat]::Png) }
+    $frames += [ordered]@{ t = $t; hash = $hash; mean = @([int]($sum[0] / $n), [int]($sum[1] / $n), [int]($sum[2] / $n)) }
+    if ($i -lt $Count - 1) { Start-Sleep -Milliseconds $EveryMs }
+  }
+} finally {
+  $g.Dispose()
+  $bmp.Dispose()
+}
+$distinct = @($frames | ForEach-Object { $_.hash } | Sort-Object -Unique).Count
+Out-Result @{ ok = $true; frames = $frames; distinct = $distinct } 0

@@ -1,0 +1,1501 @@
+// QA of the taskbar flash (art-daddy/backlog#333, art-daddy/artdaddy#97) on the REAL app: the journeys a QA worker takes
+// beyond the builder's own check (run.mjs beside this file). Each wait is judged four ways:
+// - what the Windows shell was told: the test window (window.ps1) hears HSHELL_FLASH for the app's window;
+// - what the app says it did: lib/attention.ts keeps a record, read through the dev build's seam (src/main.tsx). A page
+//   without the seam (staging, before the feature) is judged on the rest, and its attention checks are only reported;
+// - what a person sees: the taskbar button's pixels while it flashes and after they are back (box.ps1 grabs), the page,
+//   and the words of each system box;
+// - what each system box's answer then does: the saved project, the projects folder, the Recycle Bin, the app process.
+//   Run once with this branch's page and once with staging's (--page staging), the same checks say whether an answer
+//   still does what it did.
+//
+//   node --experimental-websocket e2e/desktop/attention/qa.mjs [--page pr|staging] [--page-commit <sha>] [--only a,b]
+//
+// Groups, in the order they run (--only picks some; a group that needs a clip on the timeline places one):
+//   canvas    a clip that does not fit the project's chosen canvas: the box in front (Keep Current), then behind
+//             another window (Change to Match), and the person coming back to the box by the taskbar
+//   approval  the assistant's approval lands while the person is in another window; they come back
+//   continue  the assistant's Continue pause, the other wait of the assistant, while they are away
+//   question  an export the assistant starts while they are away stops at the export check's question (the PC's free
+//             memory is reported short, as the export lane does: e2e/desktop/export/journey.mjs, pcSays)
+//   projects  Delete in Open Project: behind (Cancel), in front (OK, to the Recycle Bin); Rename: a name, and Cancel
+//   discard   "Save changes before closing?" then Discard: the system box behind (Cancel), in front (OK)
+//   gate      the server says this build must be updated (426) while the person is away; Retry Check lets them back in
+//   quit      an export runs; the app is closed from the taskbar while behind (Cancel), then by its X in front (OK)
+//
+// The app is built from THIS worktree under its own identity (com.artdaddy.qa.attention-qa, its own link scheme, the
+// window titled "ArtDaddy QA (test)"), its page served by Vite with the API pointed at a stand-in server on 127.0.0.1
+// that answers the build check and each model round with a written reply, answers 426 for the gate, and refuses
+// everything else with 503, /auth/ included (a 401 there would sign the owner out of his installed app:
+// art-daddy/backlog#99). No request can reach a model or a vendor, the picture is never allowed, and no body is logged.
+// While the app is behind nothing is pressed over CDP (CDP input gives the page the focus: the builder's finding); what
+// happens behind happens by itself (a model's answer, the app's own code, a window message the taskbar would send, a
+// box answered by its button's message). Projects are named `sweep_qa97 …` and removed through the app at the end; the
+// one moved to the Recycle Bin is removed from it. Output: reports/qa/attention/qa-<page>-<stamp>/.
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { record as recordTime } from "../../lib/timing.mjs";
+import { connectPage } from "../export/cdp.mjs";
+import {
+  exportProcesses,
+  importFiles,
+  nativeDialog,
+  openExportDialog,
+  pcSays,
+  startExport,
+} from "../export/journey.mjs";
+import { busyClip, partialsIn } from "../export/media.mjs";
+import { projectsRoot } from "../webdriver.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, "..", "..", "..");
+const IDENTIFIER = "com.artdaddy.qa.attention-qa";
+const LINK_SCHEME = "artdaddy-qa-attention-qa";
+const WINDOW_TITLE = "ArtDaddy QA (test)";
+const PAGE_PORT = Number(process.env.ARTDADDY_QA97_PAGE_PORT || 5334);
+const CDP_PORT = Number(process.env.ARTDADDY_QA97_CDP_PORT || 9334);
+const API_PORT = Number(process.env.ARTDADDY_QA97_API_PORT || 8334);
+const PREFIX = "sweep_qa97";
+/** How long after a wait begins its ask must have settled (the record and the shell's report). */
+const SETTLE_MS = 2_500;
+/** How long the stand-in takes over a round: the person turns to another window meanwhile. */
+const HOLD_MS = 6_000;
+/** How long a system box stays open with nobody answering it. */
+const BOX_OPEN_MS = 3_000;
+/** How long the shell is listened to once the person is back. */
+const AFTER_BACK_MS = 3_000;
+/** A flash already on its way when the window came forward is not counted against the return. */
+const IN_FLIGHT_MS = 300;
+
+const args = process.argv.slice(2);
+const arg = (name, fallback = "") => {
+  const i = args.indexOf(`--${name}`);
+  return i >= 0 && args[i + 1] ? args[i + 1] : fallback;
+};
+const PAGE = arg("page", "pr");
+const ONLY = new Set(arg("only").split(",").filter(Boolean));
+const wants = (group) => ONLY.size === 0 || ONLY.has(group);
+
+const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+const runDir = path.join(root, "reports", "qa", "attention", `qa-${PAGE}-${stamp}`);
+mkdirSync(runDir, { recursive: true });
+process.env.ARTDADDY_TIMING_FILE ??= path.join(runDir, "timing.jsonl");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const git = (...a) => spawnSync("git", ["-C", root, ...a], { encoding: "utf8" });
+
+const report = {
+  lane: "e2e/desktop/attention/qa.mjs",
+  page: PAGE,
+  started: new Date().toISOString(),
+  build: {},
+  checks: [],
+  notes: [],
+  boxes: [],
+};
+/** A check of what a box's answer does, or of the app at all: it passes or fails on either page. */
+function check(name, ok, detail = {}) {
+  report.checks.push({ name, ok: !!ok, ...detail });
+  console.log(`${ok ? "PASS" : "FAIL"} ${name} ${JSON.stringify(detail)}`);
+}
+/** A check of the feature itself: on the page before it (staging) it is only reported. */
+function att(name, ok, detail = {}) {
+  const info = PAGE !== "pr";
+  report.checks.push({ name, ok: !!ok, info, ...detail });
+  console.log(`${info ? "INFO" : ok ? "PASS" : "FAIL"} ${name} ${JSON.stringify(detail)}`);
+}
+const note = (s) => {
+  report.notes.push(s);
+  console.log(`note: ${s}`);
+};
+
+/** No model key may reach the app or anything it starts. */
+function cleanEnv(extra = {}) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env))
+    if (/AZURE|GOOGLE|OPENAI|VERTEX|ANTHROPIC/i.test(key)) delete env[key];
+  return { ...env, ...extra };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The stand-in server: written replies, keyed on what the person typed.
+
+const EXPORT_FILE = path.join(runDir, "out", "assistant export.mp4");
+
+function startBackend() {
+  const seen = [];
+  const answered = [];
+  let seq = 0;
+  const usage = () => ({ input_tokens: 1200, output_tokens: 40, reasoning_tokens: 0, cost_usd: 0 });
+  const calls = (list) => ({
+    kind: "tool_calls",
+    pending_calls: list.map((c) => ({ call_id: `call_qa97_${++seq}`, ...c })),
+    final_text: "",
+    error: "",
+    finish_reason: "tool_calls",
+    usage: usage(),
+    provider_snapshot: {},
+  });
+  const words = (text) => ({
+    kind: "text",
+    pending_calls: [],
+    final_text: text,
+    error: "",
+    finish_reason: "stop",
+    usage: usage(),
+    provider_snapshot: {},
+  });
+  /** The reply to one round: a round carrying tool results is answered in words; a first round by what was asked. */
+  function replyFor(round) {
+    const input = round?.round_input ?? {};
+    if (Array.isArray(input.tool_results) && input.tool_results.length)
+      return { kind: "words", result: words("All right."), hold: 0 };
+    const text = `${input.user_text ?? ""} ${(input.extra_texts ?? []).join(" ")}`.toLowerCase();
+    if (text.includes("picture"))
+      return {
+        kind: "picture",
+        hold: HOLD_MS,
+        result: calls([
+          {
+            name: "generate_image",
+            arguments: { prompt: "a red kite over green hills at dawn", aspect_ratio: "9:16" },
+            rationale: "I'll make a picture for the opening.",
+          },
+        ]),
+      };
+    if (text.includes("look over"))
+      // Forty reads in one round: the default mode's cap (agent/loop.ts, CONTINUE_CAPS), so the turn pauses at Continue.
+      return {
+        kind: "reads",
+        hold: HOLD_MS,
+        result: calls(
+          Array.from({ length: 40 }, () => ({ name: "get_project_state", arguments: {} })),
+        ),
+      };
+    if (text.includes("export"))
+      return {
+        kind: "export",
+        hold: HOLD_MS,
+        result: calls([{ name: "export", arguments: { output_path: EXPORT_FILE } }]),
+      };
+    if (text.includes("update")) return { kind: "426", hold: HOLD_MS, status: 426 };
+    return { kind: "words", result: words("Hello."), hold: 0 };
+  }
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://stand-in");
+    const cors = {
+      "Access-Control-Allow-Origin": req.headers.origin || "*",
+      "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+      "Access-Control-Allow-Headers": req.headers["access-control-request-headers"] || "*",
+      "Access-Control-Expose-Headers": "X-Request-ID, Retry-After",
+    };
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, cors);
+      res.end();
+      return;
+    }
+    let body = "";
+    req.on("data", (chunk) => {
+      if (body.length < 4 << 20) body += chunk;
+    });
+    req.on("end", () => {
+      const p = url.pathname;
+      const answer = (status, payload) => {
+        seen.push(`${new Date().toISOString()} ${req.method} ${p} ${status}`);
+        res.writeHead(status, { ...cors, "Content-Type": "application/json" });
+        res.end(JSON.stringify(payload));
+      };
+      if (req.method === "POST" && p === "/client/compatibility") {
+        let id = null;
+        try {
+          id = JSON.parse(body).catalog_id ?? null;
+        } catch {
+          /* answered as unsupported */
+        }
+        const ok = typeof id === "string" && id.length > 0;
+        return answer(200, { catalog_id: id, supported: ok, required_update: !ok });
+      }
+      if (req.method === "POST" && p === "/inference/stream") {
+        let round = {};
+        try {
+          round = JSON.parse(body);
+        } catch {
+          /* answered in words */
+        }
+        const reply = replyFor(round);
+        setTimeout(() => {
+          answered.push({ t: Date.now(), kind: reply.kind });
+          if (reply.status) {
+            seen.push(`${new Date().toISOString()} POST ${p} ${reply.status} (${reply.kind})`);
+            res.writeHead(reply.status, { ...cors, "Content-Type": "application/json" });
+            res.end(JSON.stringify({ detail: "This build must be updated." }));
+            return;
+          }
+          if (round?.history_mode === "client") reply.result.history_mode = "client";
+          seen.push(`${new Date().toISOString()} POST ${p} 200 (${reply.kind})`);
+          res.writeHead(200, {
+            ...cors,
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache",
+            "X-Request-ID": `qa97-${seq}`,
+          });
+          res.end(`event: result\r\ndata: ${JSON.stringify(reply.result)}\r\n\r\n`);
+        }, reply.hold);
+        return;
+      }
+      answer(503, { detail: "attention QA stand-in: no service here" });
+    });
+  });
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(API_PORT, "127.0.0.1", () =>
+      resolve({
+        url: `http://127.0.0.1:${API_PORT}`,
+        seen,
+        answered,
+        close: () => new Promise((r) => server.close(() => r())),
+      }),
+    );
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The shell, the page, the app, the test window and the boxes.
+
+function tauriConfig() {
+  const conf = JSON.parse(readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8"));
+  return {
+    identifier: IDENTIFIER,
+    build: {
+      devUrl: `http://127.0.0.1:${PAGE_PORT}`,
+      beforeDevCommand: "",
+      beforeBuildCommand: "",
+    },
+    app: { windows: conf.app.windows.map((w) => ({ ...w, title: WINDOW_TITLE })) },
+    plugins: { "deep-link": { desktop: { schemes: [LINK_SCHEME] } } },
+  };
+}
+
+function exePath() {
+  const conf = JSON.parse(readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8"));
+  const target = process.env.CARGO_TARGET_DIR || path.join(root, "src-tauri", "target");
+  return path.join(target, "debug", `${conf.mainBinaryName || conf.productName}.exe`);
+}
+
+function buildShell() {
+  const t0 = Date.now();
+  const r = spawnSync(
+    "cargo",
+    ["build", "--manifest-path", path.join(root, "src-tauri", "Cargo.toml")],
+    {
+      cwd: root,
+      env: cleanEnv({ TAURI_CONFIG: JSON.stringify(tauriConfig()) }),
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+    },
+  );
+  writeFileSync(path.join(runDir, "cargo-build.log"), `${r.stdout ?? ""}\n${r.stderr ?? ""}`);
+  if (r.status !== 0) throw new Error(`cargo build failed (${r.status}); see cargo-build.log`);
+  return { ms: Date.now() - t0, exe: exePath(), builtAt: statSync(exePath()).mtime.toISOString() };
+}
+
+async function startPage(apiBase) {
+  Object.assign(process.env, {
+    VITE_API_BASE_URL: apiBase,
+    VITE_E2E_AUTH_BYPASS: "1",
+    VITE_SENTRY_DSN: "",
+  });
+  const { createServer } = await import("vite");
+  const server = await createServer({
+    root,
+    configFile: path.join(root, "vite.config.ts"),
+    mode: "development",
+    logLevel: "warn",
+    server: { host: "127.0.0.1", port: PAGE_PORT, strictPort: true, hmr: false, ws: false },
+  });
+  await server.listen();
+  return server;
+}
+
+function launchApp(label) {
+  const chunks = [];
+  const child = spawn(exePath(), [], {
+    cwd: root,
+    env: cleanEnv({
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${CDP_PORT}`,
+      WEBVIEW2_USER_DATA_FOLDER: path.join(runDir, "webview"),
+      RUST_LOG: process.env.RUST_LOG || "info",
+    }),
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: false,
+  });
+  child.stdout.on("data", (d) => chunks.push(d));
+  child.stderr.on("data", (d) => chunks.push(d));
+  child.on("exit", () =>
+    writeFileSync(path.join(runDir, `app-${label}.log`), Buffer.concat(chunks)),
+  );
+  return child;
+}
+const running = (child) => !!child && child.exitCode === null && child.signalCode === null;
+
+/** The test window: it stands in front of the app, and hears what the shell is told (window.ps1, the builder's). */
+function startWindow() {
+  const events = [];
+  const waiters = [];
+  const child = spawn(
+    "powershell",
+    [
+      "-NoProfile",
+      "-STA",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      path.join(here, "window.ps1"),
+      "-Log",
+      path.join(runDir, "shell.jsonl"),
+    ],
+    { stdio: ["pipe", "pipe", "pipe"] },
+  );
+  let partial = "";
+  child.stdout.on("data", (d) => {
+    partial += d.toString();
+    const lines = partial.split(/\r?\n/);
+    partial = lines.pop() ?? "";
+    for (const line of lines) {
+      if (!line.trim().startsWith("{")) continue;
+      const event = JSON.parse(line);
+      events.push(event);
+      for (const w of [...waiters])
+        if (w.match(event)) {
+          waiters.splice(waiters.indexOf(w), 1);
+          w.resolve(event);
+        }
+    }
+  });
+  const next = (match, ms = 15_000) =>
+    new Promise((resolve, reject) => {
+      const found = events.find(match);
+      if (found) return resolve(found);
+      const w = { match, resolve };
+      waiters.push(w);
+      setTimeout(() => {
+        if (waiters.includes(w)) {
+          waiters.splice(waiters.indexOf(w), 1);
+          reject(new Error("the test window did not answer"));
+        }
+      }, ms);
+    });
+  return {
+    events,
+    child,
+    ready: () => next((e) => e.event === "ready", 60_000),
+    async command(line, event) {
+      const since = Date.now() - 1;
+      child.stdin.write(`${line}\n`);
+      return next((e) => e.event === event && e.t >= since);
+    },
+  };
+}
+
+/** box.ps1: the app's system boxes (read, answered by their buttons' messages), and its taskbar button. */
+function box(kind, pid, extra = []) {
+  const r = spawnSync(
+    "powershell",
+    [
+      "-NoProfile",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      path.join(here, "box.ps1"),
+      "-Kind",
+      kind,
+      ...(pid ? ["-ProcessId", String(pid)] : []),
+      ...extra.map(String),
+    ],
+    { encoding: "utf8", windowsHide: true },
+  );
+  const line = (r.stdout || "").trim().split(/\r?\n/).pop() ?? "";
+  try {
+    return JSON.parse(line);
+  } catch {
+    return { ok: false, reason: `box.ps1 printed: ${(r.stdout + r.stderr).slice(0, 400)}` };
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+
+async function main() {
+  const modelVars = Object.keys(process.env).filter((k) => /AZURE|GOOGLE|OPENAI|VERTEX/i.test(k));
+  if (modelVars.length)
+    throw new Error(`refusing to run with model variables set: ${modelVars.join(", ")}`);
+  if (process.platform !== "win32") throw new Error("this check reads the Windows shell");
+
+  const head = git("rev-parse", "HEAD").stdout.trim();
+  const pageCommit = arg("page-commit", head);
+  report.build = {
+    worktree: root,
+    head,
+    clean: git("status", "--short").stdout.trim() === "",
+    page: PAGE,
+    pageCommit,
+    // The page is this worktree's src/ as it is on disk: say which commit's src/ that is.
+    srcIsPageCommit: git("diff", "--quiet", pageCommit, "--", "src").status === 0,
+    shellIsHeadShell: git("diff", "--quiet", head, "--", "src-tauri").status === 0,
+  };
+  process.env.ARTDADDY_BUILD ??= `${PAGE}@${pageCommit.slice(0, 12)}`;
+  if (!report.build.srcIsPageCommit)
+    throw new Error(`src/ on disk is not ${pageCommit}'s src/: name the page's commit`);
+  const linkBefore = spawnSync(
+    "reg",
+    ["query", "HKCU\\Software\\Classes\\artdaddy\\shell\\open\\command", "/ve"],
+    {
+      encoding: "utf8",
+    },
+  ).stdout.trim();
+
+  const win = startWindow();
+  const ready = await win.ready();
+  check("the test window hears the shell", ready.hooked, { window: ready.hwnd });
+  const before = await win.command("fg", "fg");
+  note(`in front before the run: pid ${before.foreground.pid}`);
+  await win.command("selfflash", "selfflash");
+  await sleep(2500);
+  check(
+    "the shell reports a flash (the test window's own, before anything relies on it)",
+    win.events.some((e) => e.event === "flash" && e.hwnd === ready.hwnd),
+  );
+
+  const media = busyClip(path.join(runDir, "media"), { seconds: 150 });
+  mkdirSync(path.dirname(EXPORT_FILE), { recursive: true });
+  const backend = await startBackend();
+  const page = await startPage(backend.url);
+  let app = null;
+  let d = null;
+  let appHwnd = null;
+  let hasRecord = false;
+  const made = {};
+  let taskbar = null;
+
+  const connect = async (label) => {
+    app = launchApp(label);
+    const child = app;
+    report.build.launches = [
+      ...(report.build.launches ?? []),
+      { label, pid: child.pid, at: new Date().toISOString() },
+    ];
+    d = await connectPage(CDP_PORT, 120_000, () => !running(child));
+    await d.waitFor(
+      `[...document.querySelectorAll('button')].some(b => (b.innerText ?? '').trim() === 'File')`,
+      300_000,
+    );
+    // The speech model is not wanted by this check (App.tsx fetches it 3 s in, unless declined).
+    await d
+      .eval(`import('/src/tools/modelDecline.ts').then((m) => { m.declineModel(); return true; })`)
+      .catch(() => {});
+    await d.waitFor(`!!window.__artdaddyTest?.editor`, 30_000);
+    hasRecord = await d.eval(`typeof window.__artdaddyTest?.attention === 'function'`);
+    const found = await win.command(`find ${child.pid}`, "found");
+    const w = found.windows.find((x) => x.title === WINDOW_TITLE);
+    if (!w) throw new Error(`the app's window was not found: ${JSON.stringify(found.windows)}`);
+    appHwnd = w.hwnd;
+  };
+
+  /** Remove these projects through the app's own removal (folder and list entry); the open one is closed first. */
+  async function removeProjects(ids) {
+    if (await d.eval("location.pathname.startsWith('/p/')")) {
+      await d.key("Escape");
+      await d.clickText("File", { sel: "button" });
+      await d.clickText("Close Project", { sel: "button,[role=menuitem]" });
+      await d.waitFor("!location.pathname.startsWith('/p/')", 30_000);
+      await sleep(400);
+    }
+    const out = [];
+    for (const id of ids.filter((x) => x && x.startsWith(`${PREFIX}_`))) {
+      const result = await d
+        .eval(
+          `import('/src/store/projects.ts').then(async ({ useProjects }) => {
+            await useProjects.getState().refresh();
+            return useProjects.getState().removePermanently(${JSON.stringify(id)}).then(() => 'ok', (e) => 'threw: ' + e);
+          })`,
+        )
+        .catch((e) => `threw: ${e.message}`);
+      out.push({ id, result, gone: !existsSync(path.join(projectsRoot(), id)) });
+    }
+    return out;
+  }
+
+  try {
+    report.build.shell = buildShell();
+    await connect("run");
+    report.build.pid = app.pid;
+    report.build.commandLine = spawnSync(
+      "powershell",
+      [
+        "-NoProfile",
+        "-Command",
+        `(Get-CimInstance Win32_Process -Filter "ProcessId=${app.pid}").CommandLine`,
+      ],
+      { encoding: "utf8" },
+    ).stdout.trim();
+    report.build.version = await d.eval(
+      `window.__TAURI_INTERNALS__.invoke('plugin:app|version').catch((e) => 'unknown: ' + e)`,
+    );
+    report.build.window = appHwnd;
+    report.build.attentionRecord = hasRecord;
+    note(`the page ${hasRecord ? "keeps" : "does not keep"} an attention record`);
+    const tb = box("taskbar", 0, ["-Name", WINDOW_TITLE]);
+    taskbar = tb.buttons?.[0] ?? null;
+    note(
+      `the app's taskbar button: ${taskbar ? JSON.stringify(taskbar) : `not found (${tb.reason ?? "no button named " + WINDOW_TITLE})`}`,
+    );
+
+    // What an earlier run left, removed through the app first.
+    const leftovers =
+      await d.eval(`import('/src/store/projects.ts').then(async ({ useProjects }) => {
+      await useProjects.getState().refresh();
+      return useProjects.getState().projects.map((p) => p.id).filter((id) => id.startsWith(${JSON.stringify(`${PREFIX}_`)}));
+    })`);
+    if (leftovers.length) report.leftoversRemoved = await removeProjects(leftovers);
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Moving the front, and reading what the app and the shell said.
+
+    const focusState = () =>
+      d.eval(`Promise.all([
+        document.hasFocus(),
+        window.__TAURI_INTERNALS__.invoke('plugin:window|is_focused', { label: 'main' }).catch(() => null),
+      ]).then(([page, system]) => ({ page, system }))`);
+    const focused = async () => {
+      const { page, system } = await focusState();
+      return page === true || system === true;
+    };
+    /** The person comes to the app's window (as a click on its taskbar button does). Resolves with when the shell saw it. */
+    const toFront = async () => {
+      const since = Date.now();
+      await win.command(`give ${appHwnd}`, "give");
+      const end = Date.now() + 10_000;
+      while (!(await focused())) {
+        if (Date.now() > end)
+          throw new Error(
+            `the app did not come to the front: ${JSON.stringify(await focusState())}`,
+          );
+        await sleep(150);
+      }
+      const act = win.events.find(
+        (e) => e.event === "activated" && e.hwnd === appHwnd && e.t >= since - 1,
+      );
+      return act?.t ?? Date.now();
+    };
+    /** The person turns to another window. */
+    const behind = async () => {
+      await win.command("front", "front");
+      const end = Date.now() + 10_000;
+      while (await focused()) {
+        if (Date.now() > end)
+          throw new Error(`the app stayed in front: ${JSON.stringify(await focusState())}`);
+        await sleep(150);
+      }
+    };
+    const outcomesSince = async (t) =>
+      hasRecord
+        ? (await d.eval(`window.__artdaddyTest.attention()`))
+            .filter((r) => r.at >= t - 20)
+            .map((r) => r.outcome)
+        : null;
+    const flashes = (from, to = Infinity) =>
+      win.events.filter(
+        (e) => e.event === "flash" && e.hwnd === appHwnd && e.t >= from && e.t <= to,
+      );
+    /** What the app and the shell said of a wait that began at t0. */
+    const said = async (t0) => {
+      const f = flashes(t0);
+      return {
+        outcomes: await outcomesSince(t0),
+        flashes: f.length,
+        firstFlashMs: f.length ? f[0].t - t0 : null,
+      };
+    };
+    const asked = (s) =>
+      s.outcomes ? s.outcomes.filter((o) => o === "requested").length === 1 : true;
+    const quiet = (s) =>
+      s.outcomes ? s.outcomes.length > 0 && s.outcomes.every((o) => o === "in_front") : true;
+    /** The person comes back: the request is taken back and the shell stops flashing the window. */
+    const comeBack = async (name, t0) => {
+      const since = Date.now();
+      const at = await toFront();
+      await sleep(AFTER_BACK_MS);
+      const after = flashes(at + IN_FLIGHT_MS);
+      const last = flashes(t0, at + IN_FLIGHT_MS).pop();
+      const outcomes = await outcomesSince(since);
+      att(
+        `${name}: back at the window, the request is taken back and the taskbar stops flashing`,
+        after.length === 0 && (!outcomes || outcomes.includes("withdrawn")),
+        {
+          outcomes,
+          flashesAfterBack: after.length,
+        },
+      );
+      if (last)
+        recordTime(
+          "attention: back at the window to the taskbar's last flash",
+          Math.max(0, last.t - at),
+        );
+      return { at, after: after.length, outcomes };
+    };
+    const shot = (name) =>
+      d
+        .screenshot(path.join(runDir, `${name.replace(/[^\w]+/g, "-").slice(0, 60)}.png`))
+        .catch(() => {});
+    /** A click made by the page's own code (element.click()): it moves no focus, so it can happen behind. */
+    const press = async (what, js) => {
+      const ok = await d.eval(
+        `(() => { const e = ${js}; if (!e) return false; e.click(); return true; })()`,
+      );
+      if (!ok) throw new Error(`nothing to press: ${what}`);
+    };
+    const buttonText = (text, within = "document") =>
+      `[...${within}.querySelectorAll('button')].find((b) => (b.innerText ?? '').trim() === ${JSON.stringify(text)})`;
+    const modal = `document.querySelector('[role="dialog"][aria-modal="true"]')`;
+
+    /** Wait for a system box of the app whose text has `words`. */
+    const waitBox = async (words, ms = 20_000) => {
+      const end = Date.now() + ms;
+      for (;;) {
+        const r = box("list", app.pid);
+        const hit = (r.boxes ?? []).find((b) => `${b.title}\n${b.text}`.includes(words));
+        if (hit) {
+          report.boxes.push({ at: new Date().toISOString(), ...hit });
+          return hit;
+        }
+        if (Date.now() > end)
+          throw new Error(`no box saying "${words}" came: ${JSON.stringify(r.boxes ?? r)}`);
+        await sleep(300);
+      }
+    };
+    const answerBox = (b, id) => {
+      const r = box("press", app.pid, ["-Hwnd", b.hwnd, "-Id", id]);
+      if (!r.ok) throw new Error(`the box did not take button ${id}: ${JSON.stringify(r)}`);
+      return r;
+    };
+    /** Close whatever system box is still open (a scenario that stopped half-way), as Cancel: the plugin's own Cancel
+     *  (2) or, on a box with its own labels, the Cancel one (1001). */
+    const sweepBoxes = () => {
+      for (const b of box("list", app.pid).boxes ?? []) {
+        const r = box("press", app.pid, ["-Hwnd", b.hwnd, "-Id", 2]);
+        if (!r.ok) box("press", app.pid, ["-Hwnd", b.hwnd, "-Id", 1001]);
+      }
+    };
+    /** The taskbar button's pixels, `count` pictures `every` ms apart. */
+    const grabs = (label, count, every) =>
+      taskbar
+        ? box("grabs", 0, [
+            "-Rect",
+            `${taskbar.x},${taskbar.y},${taskbar.w},${taskbar.h}`,
+            "-Count",
+            count,
+            "-EveryMs",
+            every,
+            "-OutDir",
+            path.join(runDir, "taskbar", label),
+          ])
+        : null;
+
+    const projectDir = (id) => path.join(projectsRoot(), id);
+    const savedTimeline = (id) => {
+      try {
+        return JSON.parse(
+          readFileSync(path.join(projectDir(id), "internals", "timeline.json"), "utf8"),
+        );
+      } catch {
+        return null;
+      }
+    };
+    const clipCount = (tl) => (tl?.tracks ?? []).reduce((n, t) => n + (t.clips ?? []).length, 0);
+    const listed = () =>
+      d.eval(`import('/src/store/projects.ts').then(async ({ useProjects }) => {
+        await useProjects.getState().refresh();
+        return useProjects.getState().projects.map((p) => ({ id: p.id, name: p.name }));
+      })`);
+
+    const composer = 'textarea[placeholder="Message the editor…"]';
+    const composerReady = () =>
+      d.waitFor(
+        `!!document.querySelector(${JSON.stringify(composer)}) && !document.querySelector(${JSON.stringify(composer)}).disabled`,
+        60_000,
+      );
+    /** The person types a request in the chat (the window is in front: they are typing). */
+    const sendPrompt = async (text) => {
+      await composerReady();
+      await d.click(composer);
+      await d.type(text);
+      await d.key("Enter");
+      await d.waitFor(`!document.querySelector(${JSON.stringify(composer)}).value`, 10_000);
+    };
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Set-up: two spare projects (made through the app's store), then the one the person works in, made through
+    // File > New Project with its canvas chosen (9:16), and the assistant switched on (no server says who is signed in).
+
+    const spares = await d.eval(`import('/src/store/projects.ts').then(async ({ useProjects }) => {
+      const a = await useProjects.getState().create(${JSON.stringify(`${PREFIX} keep`)}, '16:9');
+      const b = await useProjects.getState().create(${JSON.stringify(`${PREFIX} trash`)}, '16:9');
+      return [a.id, b.id];
+    })`);
+    made.keep = spares[0];
+    made.trash = spares[1];
+    await toFront();
+    await d.key("Escape");
+    await d.clickText("File", { sel: "button" });
+    await d.clickText("New Project…", { sel: "button,[role=menuitem]" });
+    const nameBox = 'input[placeholder="Project name…"]';
+    await d.waitFor(`!!document.querySelector(${JSON.stringify(nameBox)})`);
+    await d.click(nameBox);
+    await d.type(`${PREFIX} main`);
+    await d.select('select[aria-label="Aspect"]', "9:16");
+    await d.clickText("Create", { sel: "button" });
+    made.main = await d.waitFor(
+      "location.pathname.startsWith('/p/') && decodeURIComponent(location.pathname.slice(3))",
+      120_000,
+    );
+    await d.waitFor("!!document.querySelector('[data-track-id]')", 60_000);
+    await d.eval(
+      `import('/src/store/auth.ts').then((m) => { m.useAuth.setState({ status: 'unlocked' }); return true; })`,
+    );
+    const project = { id: made.main, dir: projectDir(made.main) };
+    const lib = await importFiles(d, project, [media]);
+    const entry = lib[path.basename(media)];
+    const ref =
+      path.isAbsolute(String(entry.path)) || /^[A-Za-z]:[\\/]/.test(String(entry.path))
+        ? entry.id
+        : entry.path;
+    const canvasNow = () => savedTimeline(made.main)?.canvas ?? null;
+    note(
+      `project ${made.main}: canvas ${JSON.stringify(canvasNow())}; the clip is ${ref} (1920x1080, 150 s)`,
+    );
+
+    const timelineHasClips = `(window.__artdaddyTest.editor.getState().timeline?.tracks ?? []).some((t) => (t.clips ?? []).length > 0)`;
+    /** A clip on the timeline, for the groups that need one when the canvas group did not run. */
+    const ensureClip = async () => {
+      if (clipCount(savedTimeline(made.main)) > 0) return;
+      await toFront();
+      const placing = d.eval(
+        `window.__artdaddyTest.editor.getState().addClip(${JSON.stringify(ref)}, 'v1', 0).then(() => 'ok', (e) => 'threw: ' + e)`,
+      );
+      const b = await waitBox("Clip and project differ", 8_000).catch(() => null);
+      if (b) answerBox(b, 1000);
+      await placing;
+      await d.waitFor(timelineHasClips, 20_000);
+    };
+    /** The assistant's answers in words so far: each round after a tool call ends with one more. */
+    const wordsSoFar = () =>
+      d.eval(`(document.body.innerText.match(/All right\\./g) ?? []).length`);
+    const moreWords = async (than, ms = 60_000) =>
+      d.waitFor(`(document.body.innerText.match(/All right\\./g) ?? []).length > ${than}`, ms);
+
+    const group = async (name, fn) => {
+      if (!wants(name)) return;
+      console.log(`--- ${name}`);
+      try {
+        await fn();
+      } catch (e) {
+        check(`${name}: the group ran to its end`, false, {
+          error: String(e?.stack ?? e).slice(0, 800),
+        });
+        await shot(`error-${name}`);
+        try {
+          sweepBoxes();
+        } catch {
+          /* nothing open */
+        }
+      }
+    };
+
+    // ---------------------------------------------------------------------------------------------------------
+    await group("canvas", async () => {
+      check(
+        "the project's canvas is the one chosen (9:16)",
+        canvasNow()?.width === 1080 && canvasNow()?.height === 1920,
+        { canvas: canvasNow() },
+      );
+      // In front: the library's door (addClip), as a person dragging the clip in.
+      await toFront();
+      let t0 = Date.now();
+      const placing = d.eval(
+        `window.__artdaddyTest.editor.getState().addClip(${JSON.stringify(ref)}, 'v1', 0).then(() => 'ok', (e) => 'threw: ' + e)`,
+      );
+      let b = await waitBox("Clip and project differ");
+      await sleep(BOX_OPEN_MS);
+      let s = await said(t0);
+      att(
+        "canvas box, window in front: nothing asked, nothing flashes",
+        quiet(s) && s.flashes === 0,
+        s,
+      );
+      check(
+        "the box offers Change to Match and Keep Current",
+        b.buttons.includes("Change to Match") && b.buttons.includes("Keep Current"),
+        { buttons: b.buttons, text: b.text },
+      );
+      answerBox(b, 1001);
+      check("Keep Current: the clip is placed", (await placing) === "ok");
+      await d.waitFor(timelineHasClips, 20_000);
+      await sleep(1500);
+      check(
+        "Keep Current: the canvas stays 1080x1920, with the clip on it",
+        canvasNow()?.width === 1080 &&
+          canvasNow()?.height === 1920 &&
+          clipCount(savedTimeline(made.main)) === 1,
+        {
+          canvas: canvasNow(),
+          clips: clipCount(savedTimeline(made.main)),
+        },
+      );
+      // Undo the placement, so the timeline is empty and the question can be asked again.
+      await d.eval(`window.__artdaddyTest.editor.getState().undo().then(() => true)`);
+      await d.waitFor(`!${timelineHasClips}`, 20_000);
+      await sleep(1500);
+
+      // Behind another window: a clip arrives by the drop's door (addClips), as a file dropped from Explorer onto the
+      // app's window in the background does.
+      await behind();
+      t0 = Date.now();
+      const dropping = d.eval(
+        `window.__artdaddyTest.editor.getState().addClips([${JSON.stringify(ref)}], 'v1', 0).then(() => 'ok', (e) => 'threw: ' + e)`,
+      );
+      b = await waitBox("Clip and project differ");
+      const boxAt = Date.now();
+      await sleep(BOX_OPEN_MS);
+      s = await said(t0);
+      att(
+        "canvas box, window behind: asked before the box opens, and the taskbar flashes",
+        asked(s) && s.flashes > 0,
+        s,
+      );
+      if (s.firstFlashMs !== null)
+        recordTime(
+          "attention: a system box opens behind another window to the first taskbar flash",
+          s.firstFlashMs,
+        );
+      note(`canvas box behind: the box was found ${boxAt - t0} ms after the clip arrived`);
+      // The person comes back by the taskbar: Windows brings the box forward (the window under it is disabled).
+      const toBox = Date.now();
+      await win.command(`give ${b.hwnd}`, "give");
+      await sleep(AFTER_BACK_MS);
+      const boxFront = win.events.find(
+        (e) => e.event === "activated" && e.hwnd === b.hwnd && e.t >= toBox - 1,
+      );
+      const whileAtBox = flashes((boxFront?.t ?? toBox) + IN_FLIGHT_MS);
+      att(
+        "canvas box: the person is back at the box, the taskbar stops flashing",
+        whileAtBox.length === 0,
+        {
+          boxActivated: !!boxFront,
+          flashesWhileAtTheBox: whileAtBox.length,
+          outcomes: await outcomesSince(toBox),
+        },
+      );
+      // They answer it there: the box goes, and the app's window has the front.
+      const answeredAt = Date.now();
+      answerBox(b, 1000);
+      check("Change to Match: the clip is placed", (await dropping) === "ok");
+      await d.waitFor(timelineHasClips, 20_000);
+      await sleep(AFTER_BACK_MS);
+      check(
+        "Change to Match: the canvas becomes the clip's 1920x1080",
+        canvasNow()?.width === 1920 &&
+          canvasNow()?.height === 1080 &&
+          clipCount(savedTimeline(made.main)) === 1,
+        {
+          canvas: canvasNow(),
+          clips: clipCount(savedTimeline(made.main)),
+        },
+      );
+      const afterAnswer = flashes(answeredAt + IN_FLIGHT_MS);
+      const outcomes = await outcomesSince(toBox);
+      att(
+        "canvas box: answered, the window has the front, the request is taken back and nothing flashes",
+        afterAnswer.length === 0 && (!outcomes || outcomes.includes("withdrawn")),
+        {
+          focus: await focusState(),
+          outcomes,
+          flashesAfterTheAnswer: afterAnswer.length,
+        },
+      );
+    });
+
+    // ---------------------------------------------------------------------------------------------------------
+    await group("approval", async () => {
+      await toFront();
+      await sendPrompt("Make a picture for the opening.");
+      await behind();
+      const base = grabs("approval-before", 3, 200);
+      const t0 = Date.now();
+      await d.waitFor(`document.body.innerText.includes('wants to:')`, 60_000);
+      const landed = backend.answered.filter((a) => a.kind === "picture").pop()?.t ?? t0;
+      const during = grabs("approval-flashing", 10, 200);
+      await sleep(SETTLE_MS);
+      const s = await said(t0);
+      att(
+        "approval, window behind another: asked, and the taskbar flashes",
+        asked(s) && s.flashes > 0,
+        s,
+      );
+      const first = flashes(landed)[0];
+      if (first)
+        recordTime(
+          "attention: an approval lands behind another window to the first taskbar flash",
+          first.t - landed,
+        );
+      if (during) {
+        const baseHash = base?.frames?.[0]?.hash;
+        att(
+          "what a person sees: the taskbar button changes while it flashes",
+          during.distinct >= 2 || during.frames.some((f) => f.hash !== baseHash),
+          {
+            distinctWhileFlashing: during.distinct,
+            means: during.frames.map((f) => f.mean.join(",")),
+            before: base?.frames?.map((f) => f.mean.join(",")),
+          },
+        );
+      } else note("the taskbar button was not found: what a person sees there is not captured");
+      const back = await comeBack("approval", t0);
+      if (taskbar) {
+        const after = grabs("approval-back", 6, 200);
+        att(
+          "what a person sees: the taskbar button is steady once they are back",
+          after?.distinct === 1,
+          { distinctAfterBack: after?.distinct },
+        );
+      }
+      check(
+        "the approval is on screen when the person is back",
+        await d.eval(`document.body.innerText.includes('wants to:')`),
+        { backAt: back.at },
+      );
+      await shot("approval-on-return");
+      const wordsBefore = await wordsSoFar();
+      await press("Deny", buttonText("Deny"));
+      await d.waitFor(`!document.body.innerText.includes('wants to:')`, 30_000);
+      await moreWords(wordsBefore);
+    });
+
+    // ---------------------------------------------------------------------------------------------------------
+    await group("continue", async () => {
+      await toFront();
+      await sendPrompt("Look over the timeline for me.");
+      await behind();
+      const t0 = Date.now();
+      await d.waitFor(`document.body.innerText.includes('continue to iterate?')`, 90_000);
+      await sleep(SETTLE_MS);
+      const s = await said(t0);
+      att(
+        "Continue pause, window behind another: asked, and the taskbar flashes",
+        asked(s) && s.flashes > 0,
+        s,
+      );
+      await comeBack("Continue pause", t0);
+      await shot("continue-on-return");
+      const wordsBefore = await wordsSoFar();
+      await d.clickText("▶ Continue", { sel: "button" });
+      await d.waitFor(`!document.body.innerText.includes('continue to iterate?')`, 30_000);
+      await moreWords(wordsBefore);
+      await composerReady();
+    });
+
+    // ---------------------------------------------------------------------------------------------------------
+    await group("question", async () => {
+      await ensureClip();
+      await toFront();
+      const undoPc = await pcSays(d, { available_memory_bytes: 50_000_000 });
+      try {
+        await sendPrompt("Export the video to a file.");
+        await behind();
+        const t0 = Date.now();
+        const QUESTION = "[data-export-question] [role=dialog]";
+        await d.waitFor(`!!document.querySelector('${QUESTION}')`, 90_000);
+        const shownAt = Date.now();
+        await sleep(SETTLE_MS);
+        const s = await said(t0);
+        att(
+          "the export check's question, window behind another: asked, and the taskbar flashes",
+          asked(s) && s.flashes > 0,
+          { ...s, questionAfterMs: shownAt - t0 },
+        );
+        await comeBack("export question", t0);
+        const title = await d.eval(
+          `document.querySelector('${QUESTION}')?.getAttribute('aria-label') ?? null`,
+        );
+        check(
+          "the question is on screen when the person is back",
+          title === "Not enough free memory",
+          { title },
+        );
+        await shot("question-on-return");
+        const wordsBefore = await wordsSoFar();
+        await d.clickText("Cancel", { sel: `${QUESTION} button` });
+        await d.waitFor(`!document.querySelector('${QUESTION}')`, 10_000);
+        await moreWords(wordsBefore);
+        await sleep(1500);
+        check(
+          "Cancel: nothing is exported",
+          !existsSync(EXPORT_FILE) && exportProcesses().length === 0,
+        );
+      } finally {
+        await undoPc();
+      }
+      await composerReady();
+    });
+
+    // ---------------------------------------------------------------------------------------------------------
+    await group("projects", async () => {
+      const keepName = `${PREFIX} keep`;
+      const trashName = `${PREFIX} trash`;
+      const renamed = `${PREFIX} renamed`;
+      const rowButton = (name, title) =>
+        `[...document.querySelectorAll('button')].find((b) => (b.innerText ?? '').trim() === ${JSON.stringify(name)})?.parentElement?.querySelector('button[title=${JSON.stringify(title)}]')`;
+      await toFront();
+      await d.key("Escape");
+      await d.clickText("File", { sel: "button" });
+      await d.clickText("Open Project…", { sel: "button,[role=menuitem]" });
+      await d.waitFor(
+        `!!(${rowButton(keepName, "Delete")}) && !!(${rowButton(trashName, "Delete")})`,
+        15_000,
+      );
+
+      // Behind: Delete, then Cancel.
+      await behind();
+      let t0 = Date.now();
+      await press("Delete", rowButton(keepName, "Delete"));
+      let b = await waitBox("to the trash");
+      await sleep(BOX_OPEN_MS);
+      let s = await said(t0);
+      att(
+        "Delete project box, window behind another: asked before it opens, and the taskbar flashes",
+        asked(s) && s.flashes > 0,
+        s,
+      );
+      check(
+        "the box names the project and the trash",
+        b.text.includes(`Move "${keepName}" to the trash?`),
+        { text: b.text, buttons: b.buttons },
+      );
+      answerBox(b, 2);
+      await sleep(1500);
+      let list = await listed();
+      check(
+        "Cancel: the project stays, in the list and on disk",
+        list.some((p) => p.id === made.keep) && existsSync(projectDir(made.keep)),
+        {
+          listed: list.some((p) => p.id === made.keep),
+        },
+      );
+      await comeBack("Delete project box", t0);
+
+      // In front: Delete, then OK. A real click on that row's button (the list also holds the owner's projects: nothing
+      // else in it is ever pressed).
+      t0 = Date.now();
+      const at = await d.eval(
+        `(() => { const e = ${rowButton(trashName, "Delete")}; if (!e) return null; e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`,
+      );
+      if (!at) throw new Error(`no Delete button on the row of ${trashName}`);
+      await d.clickAtPoint(at.x, at.y);
+      b = await waitBox("to the trash");
+      if (!b.text.includes(`"${trashName}"`)) {
+        answerBox(b, 2);
+        throw new Error(`the Delete box named another project: ${b.text.split("\n")[0]}`);
+      }
+      await sleep(1500);
+      s = await said(t0);
+      att(
+        "Delete project box, window in front: nothing asked, nothing flashes",
+        quiet(s) && s.flashes === 0,
+        s,
+      );
+      answerBox(b, 1);
+      await d.waitFor(`!(${rowButton(trashName, "Delete")})`, 20_000).catch(() => {});
+      await sleep(1500);
+      list = await listed();
+      const bin = spawnSync(
+        "powershell",
+        [
+          "-NoProfile",
+          "-Command",
+          `$s = New-Object -ComObject Shell.Application; $b = $s.NameSpace(10); @($b.Items() | Where-Object { $_.Name -eq '${made.trash}' }).Count`,
+        ],
+        { encoding: "utf8" },
+      ).stdout.trim();
+      check(
+        "OK: the project leaves the list and its folder goes to the Recycle Bin",
+        !list.some((p) => p.id === made.trash) &&
+          !existsSync(projectDir(made.trash)) &&
+          Number(bin) >= 1,
+        {
+          listed: list.some((p) => p.id === made.trash),
+          folder: existsSync(projectDir(made.trash)),
+          inRecycleBin: Number(bin),
+        },
+      );
+      made.trashed = Number(bin) >= 1;
+
+      // Rename: a name, then Cancel. The prompt box is the browser engine's own, answered over CDP.
+      let answerWith = renamed;
+      const prompts = [];
+      d.onEvent = (m) => {
+        if (m.method !== "Page.javascriptDialogOpening") return;
+        prompts.push({
+          type: m.params?.type,
+          message: m.params?.message,
+          value: m.params?.defaultPrompt,
+          at: Date.now(),
+        });
+        setTimeout(
+          () =>
+            void d.cdp
+              .send(
+                "Page.handleJavaScriptDialog",
+                answerWith === null ? { accept: false } : { accept: true, promptText: answerWith },
+              )
+              .catch(() => {}),
+          800,
+        );
+      };
+      try {
+        await press("Rename", rowButton(keepName, "Rename"));
+        await d.waitFor(`!!(${rowButton(renamed, "Rename")})`, 15_000).catch(() => {});
+        await sleep(800);
+        list = await listed();
+        const onDisk = (() => {
+          try {
+            return JSON.parse(
+              readFileSync(path.join(projectDir(made.keep), "project.json"), "utf8"),
+            ).name;
+          } catch (e) {
+            return `unreadable: ${e.message}`;
+          }
+        })();
+        check(
+          "Rename with a name: the project takes it, in the list and in its project.json",
+          list.find((p) => p.id === made.keep)?.name === renamed && onDisk === renamed,
+          {
+            prompt: prompts[0] ?? null,
+            listedAs: list.find((p) => p.id === made.keep)?.name,
+            onDisk,
+          },
+        );
+        answerWith = null;
+        await press("Rename", rowButton(renamed, "Rename"));
+        const end = Date.now() + 10_000;
+        while (prompts.length < 2 && Date.now() < end) await sleep(100);
+        await sleep(1500);
+        list = await listed();
+        check(
+          "Rename, Cancel: the name stays",
+          prompts.length >= 2 && list.find((p) => p.id === made.keep)?.name === renamed,
+          {
+            prompts: prompts.length,
+            listedAs: list.find((p) => p.id === made.keep)?.name,
+          },
+        );
+      } finally {
+        d.onEvent = null;
+      }
+      await toFront();
+      await d.key("Escape");
+    });
+
+    // ---------------------------------------------------------------------------------------------------------
+    await group("discard", async () => {
+      await toFront();
+      await d.key("Escape");
+      // "Save changes before closing?", as a close with unsaved edits raises it (the close coordinator's own state).
+      const raise = () =>
+        d.eval(`import('/src/store/closeCoordinator.ts').then(({ useCloseCoordinator }) => {
+          useCloseCoordinator.getState().setPending({ failedId: ${JSON.stringify(made.main)}, target: null, exit: false, kind: 'unsaved' });
+          return true;
+        })`);
+      await raise();
+      await d.waitFor(`document.body.innerText.includes('Save changes before closing?')`, 10_000);
+
+      // Behind: Discard changes, then Cancel on the system box.
+      await behind();
+      let t0 = Date.now();
+      await press("Discard changes", buttonText("Discard changes", modal));
+      let b = await waitBox("Discard unsaved changes");
+      await sleep(BOX_OPEN_MS);
+      let s = await said(t0);
+      att(
+        "Discard box, window behind another: asked before it opens, and the taskbar flashes",
+        asked(s) && s.flashes > 0,
+        s,
+      );
+      answerBox(b, 2);
+      await sleep(1500);
+      check(
+        "Cancel: the question stays and the project stays open",
+        (await d.eval(`document.body.innerText.includes('Save changes before closing?')`)) &&
+          (await d.eval(`location.pathname`)) === `/p/${encodeURIComponent(made.main)}`,
+        {
+          path: await d.eval(`location.pathname`),
+        },
+      );
+      await comeBack("Discard box", t0);
+
+      // In front: Discard changes, then OK.
+      t0 = Date.now();
+      await d.clickText("Discard changes", { sel: '[role="dialog"][aria-modal="true"] button' });
+      b = await waitBox("Discard unsaved changes");
+      await sleep(1500);
+      s = await said(t0);
+      att(
+        "Discard box, window in front: nothing asked, nothing flashes",
+        quiet(s) && s.flashes === 0,
+        s,
+      );
+      answerBox(b, 1);
+      const closed = await d
+        .waitFor(`!location.pathname.startsWith('/p/') && location.pathname`, 20_000)
+        .catch(() => null);
+      check(
+        "OK: the changes are dropped and the project closes",
+        !!closed &&
+          !(await d.eval(`document.body.innerText.includes('Save changes before closing?')`)),
+        { path: closed },
+      );
+
+      // Open it again for what follows.
+      await d.key("Escape");
+      await d.clickText("File", { sel: "button" });
+      await d.clickText("Open Project…", { sel: "button,[role=menuitem]" });
+      await d.clickText(`${PREFIX} main`, { sel: "button", ms: 15_000 });
+      await d.waitFor(
+        `location.pathname === ${JSON.stringify(`/p/${encodeURIComponent(made.main)}`)}`,
+        60_000,
+      );
+      await d.waitFor("!!document.querySelector('[data-track-id]')", 60_000);
+      await d.eval(
+        `import('/src/store/auth.ts').then((m) => { m.useAuth.setState({ status: 'unlocked' }); return true; })`,
+      );
+    });
+
+    // ---------------------------------------------------------------------------------------------------------
+    await group("gate", async () => {
+      await toFront();
+      await sendPrompt("Check for an update.");
+      await behind();
+      const t0 = Date.now();
+      await d.waitFor(`document.body.innerText.includes('ArtDaddy update required')`, 60_000);
+      await sleep(SETTLE_MS);
+      const s = await said(t0);
+      att(
+        "update required, reached behind another window: asked, and the taskbar flashes",
+        asked(s) && s.flashes > 0,
+        s,
+      );
+      await comeBack("update required", t0);
+      await shot("gate-on-return");
+      await d.clickText("Retry Check", { sel: "button" });
+      await d.waitFor(`!document.body.innerText.includes('ArtDaddy update required')`, 30_000);
+      check(
+        "Retry Check, the build verified again: the app is usable",
+        await d.eval(`!!document.querySelector('[data-track-id]')`),
+      );
+    });
+
+    // ---------------------------------------------------------------------------------------------------------
+    await group("quit", async () => {
+      await ensureClip();
+      await toFront();
+      await d.key("Escape");
+      const out = path.join(runDir, "out");
+      const file = path.join(out, "quit.mp4");
+      await openExportDialog(d);
+      await startExport(d, app.pid, file);
+      const stage = () =>
+        d.eval(
+          `document.querySelector('[aria-label="export video"] [data-testid=export-status]')?.innerText ?? ''`,
+        );
+      const pct = (x) => Number(/(\d+)%/.exec(x ?? "")?.[1] ?? -1);
+      await d.waitFor(
+        `/(\\d+)%/.test(document.querySelector('[aria-label="export video"] [data-testid=export-status]')?.innerText ?? '')`,
+        120_000,
+      );
+      const before = await stage();
+
+      // Behind: closed from the taskbar (the window message its Close window sends), then Cancel.
+      await behind();
+      let t0 = Date.now();
+      nativeDialog(app.pid, ["-Kind", "close"]);
+      let b = await waitBox("An export is still running");
+      await sleep(BOX_OPEN_MS);
+      let s = await said(t0);
+      att(
+        "quit while exporting, closed behind another window: asked before the box opens, and the taskbar flashes",
+        asked(s) && s.flashes > 0,
+        s,
+      );
+      if (s.firstFlashMs !== null)
+        recordTime(
+          "attention: closed from the taskbar while exporting to the first taskbar flash",
+          s.firstFlashMs,
+        );
+      check(
+        "the box says what quitting does",
+        b.text.includes("An export is still running. Quit and stop it?"),
+        { text: b.text, buttons: b.buttons },
+      );
+      answerBox(b, 2);
+      await sleep(2500);
+      const after = await stage();
+      check(
+        "Cancel: the app stays open and the export goes on",
+        running(app) && (pct(after) > pct(before) || /Checking|Saving|Done/.test(after)),
+        { before, after },
+      );
+      await comeBack("quit while exporting", t0);
+
+      // In front: the window's X, then OK.
+      if (!/Done|Failed|Cancelled/.test(await stage())) {
+        t0 = Date.now();
+        nativeDialog(app.pid, ["-Kind", "close"]);
+        b = await waitBox("An export is still running");
+        await sleep(1500);
+        s = await said(t0);
+        att(
+          "quit while exporting, window in front: nothing asked, nothing flashes",
+          quiet(s) && s.flashes === 0,
+          s,
+        );
+        const during = await stage();
+        const q0 = Date.now();
+        const child = app;
+        answerBox(b, 1);
+        const end = Date.now() + 30_000;
+        while (running(child) && Date.now() < end) await sleep(100);
+        recordTime("app: quit while exporting, OK to the app gone", Date.now() - q0);
+        check("OK: the app closes within 30 s", !running(child), { during });
+        const stopEnd = Date.now() + 15_000;
+        while (exportProcesses().length && Date.now() < stopEnd) await sleep(300);
+        check("OK: the export's encoder stops with it", exportProcesses().length === 0);
+        if (/Rendering|\d+%/.test(during))
+          check("OK while it rendered: no file is delivered", !existsSync(file));
+        note(`quit with OK while the dialog said "${during}"`);
+        d = null;
+      } else
+        note(
+          `the export ended before the in-front quit could be asked (${await stage()}): the OK answer was not taken`,
+        );
+      made.out = out;
+    });
+  } finally {
+    report.standIn = backend.seen;
+    // Put it back: the projects (through the app: started again if the quit closed it), the app, the page, the stand-in,
+    // the test window and the front, the link key, and this identity's own folders.
+    try {
+      if (report.build.shell && !running(app)) {
+        await connect("cleanup");
+        await sleep(2000);
+      }
+      if (made.out)
+        check(
+          "after the next start, no partial is left beside the export",
+          partialsIn(made.out).length === 0,
+          { partials: partialsIn(made.out) },
+        );
+      if (d && running(app)) {
+        const removed = await removeProjects([made.main, made.keep]);
+        report.projectsRemoved = removed;
+        check(
+          "this run's projects are removed (folder and list)",
+          removed.every((r) => r.gone),
+          { removed },
+        );
+      }
+    } catch (e) {
+      check("this run's projects are removed (folder and list)", false, { error: String(e) });
+    }
+    if (made.trashed) {
+      const r = spawnSync(
+        "powershell",
+        [
+          "-NoProfile",
+          "-Command",
+          `$s = New-Object -ComObject Shell.Application; $b = $s.NameSpace(10); $n = 0; foreach ($i in @($b.Items() | Where-Object { $_.Name -eq '${made.trash}' })) { $r = $i.Path; $leaf = Split-Path $r -Leaf; $meta = Join-Path (Split-Path $r) ('$I' + $leaf.Substring(2)); Remove-Item -LiteralPath $r -Recurse -Force; if (Test-Path -LiteralPath $meta) { Remove-Item -LiteralPath $meta -Force }; $n++ }; $n`,
+        ],
+        { encoding: "utf8" },
+      );
+      check(
+        "the project sent to the Recycle Bin is removed from it",
+        Number(r.stdout.trim()) >= 1,
+        { removed: r.stdout.trim(), err: r.stderr.trim().slice(0, 200) },
+      );
+    }
+    // A spare that was not trashed (the projects group did not get that far) is removed with the others.
+    if (made.trash && !made.trashed && existsSync(projectDir(made.trash)) && d && running(app)) {
+      const removed = await removeProjects([made.trash]).catch((e) => [{ error: String(e) }]);
+      check(
+        "the spare project is removed (folder and list)",
+        removed.every((r) => r.gone),
+        { removed },
+      );
+    }
+    try {
+      d?.close();
+    } catch {
+      /* gone */
+    }
+    if (app?.pid)
+      spawnSync("taskkill.exe", ["/PID", String(app.pid), "/T", "/F"], { encoding: "utf8" });
+    await page.close().catch(() => {});
+    await backend.close().catch(() => {});
+    await win.command(`give ${before.foreground.hwnd}`, "give").catch(() => {});
+    await win.command("quit", "quit").catch(() => {});
+    spawnSync("reg", ["delete", `HKCU\\Software\\Classes\\${LINK_SCHEME}`, "/f"], {
+      encoding: "utf8",
+    });
+    await sleep(1500);
+    for (const base of [process.env.LOCALAPPDATA, process.env.APPDATA])
+      try {
+        if (base && existsSync(path.join(base, IDENTIFIER)))
+          rmSync(path.join(base, IDENTIFIER), { recursive: true, force: true });
+      } catch (e) {
+        note(`${path.join(base, IDENTIFIER)} could not be removed: ${e.message}`);
+      }
+    const linkAfter = spawnSync(
+      "reg",
+      ["query", "HKCU\\Software\\Classes\\artdaddy\\shell\\open\\command", "/ve"],
+      {
+        encoding: "utf8",
+      },
+    ).stdout.trim();
+    check("the installed app's sign-in link is unchanged", linkAfter === linkBefore);
+    report.shell = win.events;
+    report.ended = new Date().toISOString();
+    writeFileSync(path.join(runDir, "report.json"), JSON.stringify(report, null, 2));
+    writeFileSync(path.join(runDir, "stand-in.log"), backend.seen.join("\n"));
+    await sleep(1500);
+    try {
+      rmSync(path.join(runDir, "webview"), { recursive: true, force: true });
+    } catch (e) {
+      note(`the web view's folder could not be removed yet: ${e.message}`);
+    }
+    console.log(`report: ${path.join(runDir, "report.json")}`);
+  }
+}
+
+main()
+  .then(() => {
+    const failed = report.checks.filter((c) => !c.ok && !c.info);
+    console.log(
+      `${report.checks.length - failed.length} of ${report.checks.length} checks passed or reported; ${failed.length} failed`,
+    );
+    process.exit(failed.length ? 1 : 0);
+  })
+  .catch((e) => {
+    console.error(e);
+    report.error = String(e?.stack ?? e);
+    writeFileSync(path.join(runDir, "report.json"), JSON.stringify(report, null, 2));
+    process.exit(1);
+  });
