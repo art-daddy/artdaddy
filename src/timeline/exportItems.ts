@@ -31,6 +31,7 @@ import { totalExpectation, type Expectation, type ExportOptions } from "./export
 import { describeExpectedForAssistant } from "./exportWords";
 import type { Rung } from "./exportPlan";
 import { canvasFps } from "./frames";
+import { readLeanFlags } from "./leanOptions";
 import type { Timeline } from "./model";
 import { missingClip } from "./operations";
 import {
@@ -312,9 +313,11 @@ async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promi
       fps: typeof args.fps === "number" ? args.fps : undefined,
       branding,
       range: { from: c.from, to: c.to },
+      // Each picture is decoded once and fitted once here too (art-daddy/backlog#315), under the same switch as the whole timeline's.
+      ...(readLeanFlags().stills ? { holdPictures: true } : {}),
     };
-    // The same rule as the whole timeline's, decided for this clip's own length and picture. A clip on its own keeps 0.27.0's recipe (Phase 3a): it has no
-    // Try again that could fall back to it, so the lean render paths are for the Export dialog's whole-timeline exports only.
+    // The same rule as the whole timeline's, decided for this clip's own length and picture. A clip on its own keeps 0.27.0's recipe (Phase 3a) apart from its
+    // pictures: it has no Try again that could fall back to it, so the other lean render paths are for the Export dialog's whole-timeline exports only.
     const plan = buildRenderCommand(loaded!.seconds, stage, {
       ...clipOptions,
       ...(await encoderOptions(
