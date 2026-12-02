@@ -19,6 +19,7 @@ import {
   webOkName,
 } from "./proxyPaths";
 import { decodeAnswers, decodesHere } from "./nativeDecode";
+import type { StreamFacts } from "./decodeKinds";
 import { announceMediaDerived } from "./mediaDerived";
 import { makeStillFramePack } from "./stillFramePack";
 
@@ -59,7 +60,7 @@ function reportMedia(
   }
 }
 // Video codecs the in-app WebCodecs preview can decode in the WebView; one with a runtime check
-// (nativeDecode.ts: H.264) only where that check passed.
+// (nativeDecode.ts: H.264) only where that check passed, and only of the kind its clip proves (decodeKinds.ts).
 const WEB_VIDEO_OK = new Set(["h264", "vp8", "vp9", "av1"]);
 // ...and the containers our demuxer reads. mp4box parses ISOBMFF ONLY, so h264-in-Matroska
 // is undecodable here despite the codec being fine — which is exactly what a screen recording
@@ -145,7 +146,8 @@ async function deriveArtifacts(
   // A `.webok` marker records "examined, web-decodable, no proxy needed" so a
   // web-codec clip isn't re-probed on every load (matters for big timelines); a
   // `.webno` marker records that a copy is needed. Both are named by this session's
-  // decode answers: a source looked at under other answers is looked at again, so a
+  // decode answers and the approval rule's revision (proxyPaths.ts): a source looked at under
+  // other answers or an older rule is looked at again, so a
   // copy made while the H.264 check was failing (art-daddy/backlog#294) stops being
   // used once the original is approved. That copy stays on disk for the media GC.
   const proxy = await store.prepareArtifact(`proxies/${proxyName(source)}`);
@@ -155,13 +157,22 @@ async function deriveArtifacts(
   const webNo = await store.prepareArtifact(`proxies/${webNoName(source, answers)}`);
   const copied = await store.exists(proxy);
   if (!(await store.exists(webOk)) && !(copied && (await store.exists(webNo)))) {
-    const probe = await probePath(runner, abs);
+    const probe = await probePath(runner, abs, { decodeFacts: true });
     const video = (probe.video ?? null) as Record<string, unknown> | null;
     const codec = String(video?.codec ?? "").toLowerCase();
     const container = String(probe.format ?? "");
     if (signal?.aborted) return changed;
+    const said = (field: string): string | null =>
+      typeof video?.[field] === "string" ? (video[field] as string) : null;
+    const stream: StreamFacts = {
+      codec,
+      profile: said("profile"),
+      pix_fmt: said("pix_fmt"),
+      field_order: said("field_order"),
+      color_range: said("color_range"),
+    };
     const playable =
-      WEB_VIDEO_OK.has(codec) && WEB_CONTAINER_OK.test(container) && decodesHere(codec, answers);
+      WEB_VIDEO_OK.has(codec) && WEB_CONTAINER_OK.test(container) && decodesHere(stream, answers);
     console.debug(
       `[mediaProxy] proxy check key=${key} codec=${codec || "?"} container=${container || "?"} needsProxy=${!!codec && !playable}`,
     );

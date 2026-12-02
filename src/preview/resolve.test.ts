@@ -273,6 +273,18 @@ describe("resolvePreviewUrl", () => {
     expect(await resolvePreviewUrl(store, source)).toBe(`asset:///proj/${proxyRel(source)}`);
   });
 
+  // 6bebf115 approved any H.264 under a passing check, a 10-bit one included, and named its marker without the rule's
+  // revision: under the narrower rule that marker approves nothing, so the copy stays in use until the file is looked at
+  // again (mediaProxy.ts).
+  it("...and keeps the copy where only a marker written under the older, wider rule approved the original", async () => {
+    const source = "/proj/library/ten-bit.mp4";
+    const { store } = previewStore(
+      (p) => isCopy(p) || p === `/proj/internals/cache/proxies/${proxyKey(source)}.r4.h264-1.webok`,
+      (ref) => ref,
+    );
+    expect(await resolvePreviewUrl(store, source)).toBe(`asset:///proj/${proxyRel(source)}`);
+  });
+
   // A video looked at and found to need a copy is not tried from its original while the copy is made: the preview
   // could only fail to decode it (and kept re-reading it to try), so the poster stands in until the copy lands.
   it("withholds a video whose copy is decided but not made yet, then plays the copy", async () => {

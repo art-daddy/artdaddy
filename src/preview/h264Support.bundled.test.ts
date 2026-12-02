@@ -200,7 +200,18 @@ describe("with the check passing, an H.264 video plays from its original", () =>
             code: 0,
             stdout: JSON.stringify({
               format: { format_name: "mov,mp4,m4a,3gp,3g2,mj2", duration: "30" },
-              streams: [{ codec_type: "video", codec_name: "h264", width: 3840, height: 2160 }],
+              // What the shipped ffprobe says of an ordinary H.264, the check clip's kind (src/test/h264Kinds.ts).
+              streams: [
+                {
+                  codec_type: "video",
+                  codec_name: "h264",
+                  width: 3840,
+                  height: 2160,
+                  profile: "High",
+                  pix_fmt: "yuv420p",
+                  field_order: "progressive",
+                },
+              ],
             }),
             stderr: "",
           };

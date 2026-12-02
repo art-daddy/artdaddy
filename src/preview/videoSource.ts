@@ -18,6 +18,7 @@ import MP4Box, { type MP4ArrayBuffer, type MP4Info } from "mp4box";
 
 import type { PreviewFailure } from "../api/editorEvents";
 import { codecFamily, PreviewFailureError } from "./previewFailure";
+import { provenToReader } from "./decodeKinds";
 import { type Orientation, UPRIGHT, displaySize, mp4Orientation } from "./orientation";
 import { readRange } from "./rangeRead";
 
@@ -204,6 +205,19 @@ export class VideoSource {
           file.flush();
           if (!samples.length || !config) {
             reject(new PreviewFailureError("no_index", "no sample index found (no moov)"));
+            return;
+          }
+          // Only the kind of stream a decode check proves is decoded from the file itself (decodeKinds.ts). A file not
+          // looked at yet is tried as it is, and an H.264 of another profile (High 10, 4:2:2, 4:4:4) the web view does
+          // decode would show colours nobody checked until its copy came. It fails here instead, as one the web view
+          // refuses does, and its copy stands in (art-daddy/backlog#294).
+          if (!provenToReader(config.codec, config.description as Uint8Array | undefined)) {
+            reject(
+              new PreviewFailureError(
+                "unsupported",
+                `the preview plays ${config.codec} from its copy: no check proves its kind`,
+              ),
+            );
             return;
           }
           // A stream this web view says it cannot decode fails here, once, and reads nothing more. Handed on, every

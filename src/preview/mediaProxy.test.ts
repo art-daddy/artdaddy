@@ -12,6 +12,7 @@ import { highH264DecodesCorrectly } from "./h264Support";
 import { onMediaDerived } from "./mediaDerived";
 import { posterName, proxyKey, proxyRel, webNoName, webOkName } from "./proxyPaths";
 import { ExportMemFs, MemFs } from "../test/timelineKit";
+import { H264_KINDS, h264KindProbe } from "../test/h264Kinds";
 import { ProjectStoreAccess } from "../tools/store";
 
 vi.mock("./h264Support", () => ({ highH264DecodesCorrectly: vi.fn() }));
@@ -25,6 +26,15 @@ beforeEach(() => {
 });
 
 type Probe = { codec: string; format: string; audioOnly?: boolean };
+
+/** What the shipped ffprobe says of an ordinary H.264, the check clip's own kind (src/test/h264Kinds.ts). */
+const H264_FACTS = { profile: "High", pix_fmt: "yuv420p", field_order: "progressive" };
+const videoStream = (codec: string, size = { width: 1920, height: 1080 }) => ({
+  codec_type: "video",
+  codec_name: codec,
+  ...size,
+  ...(codec === "h264" ? H264_FACTS : {}),
+});
 
 /** Records the ffmpeg invocations a probe of `p` provokes. */
 async function run(p: Probe, source = "library/a.mp4", legacyWebOk = false, failProxy = false) {
@@ -45,7 +55,7 @@ async function run(p: Probe, source = "library/a.mp4", legacyWebOk = false, fail
             streams: [
               p.audioOnly
                 ? { codec_type: "audio", codec_name: p.codec, sample_rate: "48000", channels: 1 }
-                : { codec_type: "video", codec_name: p.codec, width: 1920, height: 1080 },
+                : videoStream(p.codec),
             ],
           }),
           stderr: "",
@@ -285,7 +295,17 @@ describe("preview proxy — what the WebView can actually decode", () => {
 // fixed check passing, a project opened on a PC where it fails) the video is looked at again, once.
 describe("a video looked at under other decode answers is looked at again", () => {
   /** `source` in a project, with its poster made and, unless `copy` is false, the preview copy an earlier look made. */
-  async function project(codec: string, { copy = true, format = "mov,mp4,m4a,3gp,3g2,mj2" } = {}) {
+  async function project(
+    codec: string,
+    {
+      copy = true,
+      format = "mov,mp4,m4a,3gp,3g2,mj2",
+      probe = JSON.stringify({
+        format: { format_name: format, duration: "5" },
+        streams: [videoStream(codec)],
+      }),
+    } = {},
+  ) {
     const source = "library/a.mp4";
     const fs = new MemFs();
     await fs.writeTextFile(`C:/proj/${source}`, "media");
@@ -296,15 +316,7 @@ describe("a video looked at under other decode answers is looked at again", () =
     const runner = {
       run: async (program: string, args: string[]) => {
         calls.push(program === "ffprobe" ? "probe" : args.includes("libx264") ? "copy" : "ffmpeg");
-        if (program === "ffprobe")
-          return {
-            code: 0,
-            stdout: JSON.stringify({
-              format: { format_name: format, duration: "5" },
-              streams: [{ codec_type: "video", codec_name: codec, width: 1920, height: 1080 }],
-            }),
-            stderr: "",
-          };
+        if (program === "ffprobe") return { code: 0, stdout: probe, stderr: "" };
         await fs.writeTextFile(args[args.length - 1], "out");
         return { code: 0, stdout: "", stderr: "" };
       },
@@ -399,7 +411,77 @@ describe("a video looked at under other decode answers is looked at again", () =
     }
     expect(log).toEqual(["told", "copy (marked: true)", "told"]);
   });
+
+  // 6bebf115 approved any H.264 under a passing check, a 10-bit one included, and named its marker without the rule's
+  // revision. That marker must not keep approving a file the narrower rule copies.
+  it("a 10-bit H.264 approved under the older, wider rule is looked at again and gets its copy", async () => {
+    const high10 = H264_KINDS.find((kind) => kind.facts.profile === "High 10")!;
+    const { store, calls, source, marker, look } = await project("h264", {
+      copy: false,
+      probe: h264KindProbe(high10),
+    });
+    await store.writeText(
+      store.artifactPath(`proxies/${proxyKey(source)}.r4.h264-1.webok`), // as 6bebf115 named it
+      "",
+    );
+    expect(await look()).toBe(true);
+    expect(calls).toEqual(["probe", "copy"]);
+    expect(await store.exists(`C:/proj/${proxyRel(source)}`)).toBe(true);
+    expect(await marker(webNoName(source, { h264: true }))).toBe(true);
+    expect(await marker(webOkName(source, { h264: true }))).toBe(false);
+    expect(vi.mocked(recordMedia).mock.calls.map(([facts]) => facts)).toMatchObject([
+      { codec: "h264", proxy: "built" },
+    ]);
+  });
 });
+
+// One clip proves one kind of stream (AGENTS.md, test rule 8). The H.264 check clip is 8-bit 4:2:0, limited range, High
+// profile, progressive; with it passing, every other kind of H.264 keeps its preview copy, as it had in every release
+// build while the check failed (art-daddy/backlog#294). Driven by what the shipped ffprobe says of each kind.
+describe("an H.264 plays from its original only as the kind the check clip proves", () => {
+  it.each(H264_KINDS.map((kind) => [`${kind.facts.profile} ${kind.made}`, kind] as const))(
+    "%s",
+    async (_name, kind) => {
+      const { ffmpeg, store } = await runKind(kind);
+      const source = "library/a.mp4";
+      const marked = (name: string) => store.exists(store.artifactPath(`proxies/${name}`));
+      expect(proxyRuns(ffmpeg), "a preview copy was made").toHaveLength(kind.proven ? 0 : 1);
+      expect(await marked(webOkName(source, { h264: true })), "approved").toBe(kind.proven);
+      expect(await marked(webNoName(source, { h264: true })), "a copy decided").toBe(!kind.proven);
+      expect(vi.mocked(recordMedia).mock.calls.map(([facts]) => facts)).toMatchObject([
+        { codec: "h264", proxy: kind.proven ? "none" : "built" },
+      ]);
+    },
+  );
+
+  it("and where the check failed, every kind keeps its copy", async () => {
+    vi.mocked(highH264DecodesCorrectly).mockResolvedValue(false);
+    for (const kind of H264_KINDS) {
+      const { ffmpeg } = await runKind(kind);
+      expect(proxyRuns(ffmpeg), `${kind.facts.profile} ${kind.made}`).toHaveLength(1);
+    }
+  });
+});
+
+/** processImportedMedia over a file of `kind`, its poster already made. */
+async function runKind(kind: (typeof H264_KINDS)[number]) {
+  const fs = new MemFs();
+  const source = "library/a.mp4";
+  await fs.writeTextFile(`C:/proj/${source}`, "media");
+  const store = new ProjectStoreAccess("C:/proj", fs);
+  await fs.writeTextFile(store.artifactPath(`posters/${posterName(source)}`), "poster");
+  const ffmpeg: string[][] = [];
+  const runner = {
+    run: async (program: string, args: string[]) => {
+      if (program === "ffprobe") return { code: 0, stdout: h264KindProbe(kind), stderr: "" };
+      ffmpeg.push(args);
+      await fs.writeTextFile(args[args.length - 1], "out");
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  };
+  await processImportedMedia(store, runner, source);
+  return { ffmpeg, store };
+}
 
 // A still the WebView has no decoder for is invisible everywhere — preview, source monitor,
 // timeline thumbnail — while exporting perfectly well, because ffmpeg reads it and

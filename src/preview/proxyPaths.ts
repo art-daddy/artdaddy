@@ -30,9 +30,15 @@ function answersTag(answers: DecodeAnswers): string {
     .join(".");
 }
 
+// Bump when the rule for which originals play changes (decodeKinds.ts), so every marker written under the old rule is
+// looked at again rather than approving under it. m2: an H.264 plays from its original only as the kind its check clip
+// proves; markers without an `m` were written while any H.264 passed under a passing check, a 10-bit one included
+// (art-daddy/backlog#294).
+const MARKER_REV = 2;
+
 /** Marks a source looked at under `answers` whose original the preview plays as it is: no copy is needed. */
 export function webOkName(source: string, answers: DecodeAnswers): string {
-  return `${proxyKey(source)}.r${PROXY_REV}.${answersTag(answers)}.webok`;
+  return `${proxyKey(source)}.r${PROXY_REV}.m${MARKER_REV}.${answersTag(answers)}.webok`;
 }
 
 export function webOkRel(source: string, answers: DecodeAnswers): string {
@@ -43,7 +49,7 @@ export function webOkRel(source: string, answers: DecodeAnswers): string {
  *  that is decided, so the preview stops trying the original while the copy is made, and kept so a source with a copy
  *  is looked at once per set of answers, not on every load. */
 export function webNoName(source: string, answers: DecodeAnswers): string {
-  return `${proxyKey(source)}.r${PROXY_REV}.${answersTag(answers)}.webno`;
+  return `${proxyKey(source)}.r${PROXY_REV}.m${MARKER_REV}.${answersTag(answers)}.webno`;
 }
 
 export function webNoRel(source: string, answers: DecodeAnswers): string {

@@ -5,6 +5,7 @@ import path from "node:path";
 import MP4Box, { type MP4ArrayBuffer } from "mp4box";
 import { PreviewFailureError } from "./previewFailure";
 import { VideoSource, indexedVideoSamples } from "./videoSource";
+import { H264_KINDS, h264KindPath } from "../test/h264Kinds";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -432,6 +433,57 @@ describe("a file the preview cannot open says why, in a word", () => {
       source.pump(0);
       expect(started).toHaveLength(1);
       source.close();
+    });
+  });
+
+  // art-daddy/backlog#294: one clip proves one kind of stream. A file not looked at yet is tried as it is, so the reader
+  // itself refuses an H.264 of a profile the check does not prove, even where this web view would decode it: no colours
+  // nobody checked are shown before the file's copy is decided. It never refuses a kind the approval proves.
+  describe("the reader decodes only the kind of H.264 a check proves", () => {
+    const willingDecoder = () => {
+      const started: unknown[] = [];
+      vi.stubGlobal(
+        "VideoDecoder",
+        class {
+          static isConfigSupported = async () => ({ supported: true });
+          state = "configured";
+          constructor() {
+            started.push(this);
+          }
+          configure() {}
+          decode() {}
+          flush() {
+            return Promise.resolve();
+          }
+          close() {
+            this.state = "closed";
+          }
+        },
+      );
+      vi.stubGlobal("EncodedVideoChunk", class {});
+      return started;
+    };
+
+    it.each(
+      H264_KINDS.filter((kind) => kind.file !== null).map(
+        (kind) => [`${kind.facts.profile} ${kind.made}`, kind] as const,
+      ),
+    )("%s", async (_name, kind) => {
+      serve(new Uint8Array(readFileSync(h264KindPath(kind.file!))));
+      const started = willingDecoder();
+      const result = await outcome();
+      if (kind.reader === "plays") {
+        expect(result.ok, "an approvable kind was refused").toBe(true);
+        if (result.ok) result.source.close();
+        return;
+      }
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error).toMatchObject({ reason: "unsupported" });
+      expect(started, "a decoder was started for it").toEqual([]);
+    });
+
+    it("refuses no kind the approval proves", () => {
+      expect(H264_KINDS.filter((kind) => kind.proven && kind.reader !== "plays")).toEqual([]);
     });
   });
 });
