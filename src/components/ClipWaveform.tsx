@@ -12,10 +12,10 @@
 // (art-daddy/backlog#268).
 import { useEffect, useState } from "react";
 
-import { conformWindow, previewRunner } from "../preview/conformAudio";
+import { openWindowSound, previewRunner } from "../preview/conformAudio";
 import { overPreviewBudget } from "../preview/mediaBudget";
 import { resolveSourceUrl } from "../preview/resolve";
-import { openExtract, scanPeaks } from "../preview/wavChunks";
+import { scanPeaks } from "../preview/wavChunks";
 import { computePeaks, peaksToPath } from "../preview/waveform";
 import type { ProjectStoreAccess } from "../tools/store";
 
@@ -68,11 +68,8 @@ export function ClipWaveform({
         const runner = await previewRunner();
         let computed: Float32Array | null;
         if (runner) {
-          const wav = await conformWindow({ store, runner }, source, inSec, outSec);
-          if (!wav || !alive) return;
-          const url = await resolveSourceUrl(store, wav);
-          if (!url || !alive) return;
-          const extract = await openExtract(url, () => store.byteSize(wav));
+          // The same conform the sound engine waits on: one ffmpeg run, a whole extract.
+          const extract = await openWindowSound({ store, runner }, source, inSec, outSec);
           // Refused: a server that will not read in pieces, and an extract too big to read whole.
           if (!extract || extract.kind === "refused" || !alive) return;
           computed =

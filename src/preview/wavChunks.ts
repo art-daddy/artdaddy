@@ -13,7 +13,7 @@ import { RangeIgnoredError, readExactRange } from "./rangeRead";
 /** Seconds of sound per chunk: 1.92 MB of a conformed WAV, kept as it is read. */
 export const CHUNK_SECONDS = 10;
 /** The most of a file's header read at once. */
-const HEAD_BYTES = 4096;
+export const HEAD_BYTES = 4096;
 /** Chunks stepped over before the samples. ffmpeg writes a format chunk and a LIST of tags. */
 const MAX_HEAD_CHUNKS = 64;
 
@@ -60,6 +60,20 @@ export async function findSamples(read: ReadBytes, size: number): Promise<WavFor
     at += 8 + bytes + (bytes & 1);
   }
   return null;
+}
+
+/** Whether the WAV whose first bytes are `head` and whose length is `size` is one ffmpeg finished
+ *  (art-daddy/backlog#146). ffmpeg writes a placeholder RIFF size first and the real one in its
+ *  trailer, after the last sample, so a file it is still writing, or one a run died in, still holds
+ *  the placeholder, and one torn by a second run writing the same file has lost its header. Past
+ *  4 GiB the field cannot hold the length and ffmpeg leaves it as it was, and RF64 keeps its sizes
+ *  elsewhere, so there it cannot tell. The rest of the header is findSamples' to judge. */
+export function wavFinished(head: Uint8Array, size: number): boolean {
+  if (head.length < 12 || tag(head, 8) !== "WAVE") return false;
+  if (tag(head, 0) === "RF64") return true;
+  if (tag(head, 0) !== "RIFF") return false;
+  if (size - 8 > 0xffffffff) return true;
+  return new DataView(head.buffer, head.byteOffset, 8).getUint32(4, true) === size - 8;
 }
 
 /** A conformed WAV opened for reading, a chunk at a time. Opening it reads only its header. */

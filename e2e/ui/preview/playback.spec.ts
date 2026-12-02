@@ -27,8 +27,8 @@ import {
   openProject,
   osDrop,
   playheadSeconds,
-  PREVIEW_SOUND_TORN,
   previewCannotDrawHere,
+  previewSoundRuns,
   stage,
   stageCanvas,
   stageColour,
@@ -246,18 +246,23 @@ test.describe("the live preview", () => {
         description: `this machine plays no sound: ${JSON.stringify(sound)}`,
       });
     } else {
-      // Silence is the known bug only when the app was seen reading the sound while ffmpeg still wrote it. The bug
-      // comes and goes with timing, so it cannot be an expected failure; any other silence fails here.
-      const torn = tornPreviewSound(qa);
-      if (torn.length === 0)
-        throw new Error(
-          `no sound reached the meter while the clip played, though this browser plays a tone: ${JSON.stringify(sound)}`,
-        );
-      test.info().annotations.push({
-        type: "known bug",
-        description: `${PREVIEW_SOUND_TORN}: ${JSON.stringify(torn)}`,
-      });
+      // Any silence fails. What the app read of the clip's sound, and how many ffmpeg runs wrote it, say why.
+      throw new Error(
+        `no sound reached the meter while the clip played, though this browser plays a tone: ${JSON.stringify(sound)}; ` +
+          `sound read while it was not what it is now: ${JSON.stringify(tornPreviewSound(qa))}; ` +
+          `ffmpeg runs per sound file: ${JSON.stringify(previewSoundRuns(qa))}`,
+      );
     }
+    // art-daddy/backlog#146: the clip's sound file is written by one ffmpeg run, and nothing reads it before it is whole.
+    // Two runs writing it at once is how the preview came to read it torn and stay silent for the session.
+    const runs = previewSoundRuns(qa);
+    expect(Object.keys(runs), "no ffmpeg run made the clip's sound").not.toHaveLength(0);
+    for (const [file, n] of Object.entries(runs))
+      expect(n, `${file} was written by ${n} ffmpeg runs`).toBe(1);
+    expect(
+      tornPreviewSound(qa),
+      "the app read the clip's sound while it was being written",
+    ).toEqual([]);
   });
 
   test("at a cut the picture changes from the video to the picture after it", async ({ qa }) => {
@@ -293,7 +298,9 @@ test.describe("the live preview", () => {
     // read the copy), a click shows the moment clicked. The known bug "a click made just as a phone video's preview
     // copy comes in can leave the clip's first picture on the stage" (art-daddy/backlog#147) comes and goes with timing: not tested here.
     const copyReads = () =>
-      assetReadsOf(qa.page).filter((r) => /\/cache\/proxies\/[^/]+\.mp4$/.test(r.shown)).length;
+      assetReadsOf(qa.page).filter(
+        (r) => r.status < 400 && /\/cache\/proxies\/[^/]+\.mp4$/.test(r.shown),
+      ).length;
     await expect
       .poll(copyReads, { timeout: 90_000, message: "the preview never used a preview copy" })
       .toBeGreaterThan(1);

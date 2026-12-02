@@ -7,7 +7,8 @@
 // and `-drop` with the file's path and the position in physical pixels, and the app's own router
 // (src/lib/osDrop.ts) finds the zone under that point. The real OLE drag from Explorer is the desktop
 // lane's (e2e/desktop/osdrop.desktop.mjs, osdropTimeline.desktop.mjs).
-import { existsSync, promises as fsp, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, promises as fsp, readFileSync } from "node:fs";
 import path from "node:path";
 
 import type { Locator, Page, Route } from "@playwright/test";
@@ -69,16 +70,22 @@ const CONTENT_TYPES: Record<string, string> = {
   ".m4a": "audio/mp4",
 };
 
-/** One file the app read through the asset protocol: its page path, the file behind it, when, how many bytes it got
- *  (a whole read when `ranged` is false) and how long the file was at that moment. */
+/** One file the app read through the asset protocol: its page path, the file behind it, when, what it was answered
+ *  (404 when the file was not there, 416 when the range began past its end), the first byte asked for, how many bytes
+ *  it got (a whole read when `ranged` is false) and a hash of them, and how long the file was at that moment. */
 export interface AssetRead {
   shown: string;
   real: string;
   at: number;
+  status: number;
+  from: number;
   got: number;
+  sha1: string;
   ranged: boolean;
   size: number;
 }
+
+const sha1 = (b: Uint8Array): string => createHash("sha1").update(b).digest("hex");
 
 const assetReads = new WeakMap<Page, AssetRead[]>();
 
@@ -102,20 +109,33 @@ export async function serveAssetsLikeTauri(qa: AgentRig): Promise<void> {
   assetReads.set(qa.page, reads);
   const serve = async (route: Route): Promise<void> => {
     let bytes: Buffer;
-    let file: string;
+    let file = "";
     const shown = decodeURIComponent(new URL(route.request().url()).pathname.slice(1));
+    const m = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers()["range"] ?? "");
+    const at = Date.now();
     try {
       file = qa.shell.real(shown);
       bytes = await fsp.readFile(file);
     } catch {
+      // Noted too: a read that found no file is one way a sound can go missing.
+      reads.push({
+        shown,
+        real: file || shown,
+        at,
+        status: 404,
+        from: m ? Number(m[1]) : 0,
+        got: 0,
+        sha1: sha1(new Uint8Array(0)),
+        ranged: m !== null,
+        size: 0,
+      });
       await route.fulfill({ status: 404, body: "", headers: cors });
       return;
     }
     const type = CONTENT_TYPES[path.extname(file).toLowerCase()] ?? "application/octet-stream";
-    const m = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers()["range"] ?? "");
-    const read = { shown, real: file, at: Date.now(), ranged: m !== null, size: bytes.length };
+    const read = { shown, real: file, at, ranged: m !== null, size: bytes.length };
     if (!m) {
-      reads.push({ ...read, got: bytes.length });
+      reads.push({ ...read, status: 200, from: 0, got: bytes.length, sha1: sha1(bytes) });
       await route.fulfill({
         status: 200,
         body: bytes,
@@ -125,6 +145,7 @@ export async function serveAssetsLikeTauri(qa: AgentRig): Promise<void> {
     }
     const start = Number(m[1]);
     if (start >= bytes.length) {
+      reads.push({ ...read, status: 416, from: start, got: 0, sha1: sha1(new Uint8Array(0)) });
       await route.fulfill({
         status: 416,
         body: "",
@@ -133,10 +154,11 @@ export async function serveAssetsLikeTauri(qa: AgentRig): Promise<void> {
       return;
     }
     const end = Math.min(m[2] ? Number(m[2]) : bytes.length - 1, bytes.length - 1, start + CAP - 1);
-    reads.push({ ...read, got: end + 1 - start });
+    const body = bytes.subarray(start, end + 1);
+    reads.push({ ...read, status: 206, from: start, got: body.length, sha1: sha1(body) });
     await route.fulfill({
       status: 206,
-      body: bytes.subarray(start, end + 1),
+      body,
       headers: {
         ...cors,
         "Content-Type": type,
@@ -354,28 +376,70 @@ export async function canPlaySound(
   });
 }
 
-/** The preview's sound files (`cache/preview/audio_*.wav`, the clip's sound that ffmpeg extracts for the preview) that
- *  the app read while they were still being written: the file was shorter when it was read than it is now. The preview
- *  reads them by range (art-daddy/backlog#268), so a read that learned a short length took the sound to be short. Each is
- *  the known bug PREVIEW_SOUND_TORN, and the conform runs that wrote that file at the same time say how it came about. */
-export function tornPreviewSound(
-  qa: AgentRig,
-): Array<{ file: string; got: number; now: number; writers: number }> {
-  return assetReadsOf(qa.page)
-    .filter((r) => /\/cache\/preview\/audio_[^/]+\.wav$/.test(r.shown))
-    .map((r) => ({
-      file: path.basename(r.shown),
-      got: r.size,
-      now: existsSync(r.real) ? statSync(r.real).size : 0,
-      writers: qa.shell.sidecarRuns.filter(
-        (run) =>
-          /ffmpeg/.test(run.program) &&
-          path.basename(run.args[run.args.length - 1] ?? "") === path.basename(r.shown),
-      ).length,
-    }))
-    .filter((r) => r.got < r.now);
+const SOUND_FILE = /\/cache\/preview\/audio_[^/]+\.wav$/;
+
+/** The name a file has once it is written: ffmpeg writes `<name>.tmp-<random>.<ext>` and the app renames it into place
+ *  (src/media/transcode.ts). */
+const finalName = (p: string): string =>
+  path.basename(p.replace(/\\/g, "/")).replace(/\.tmp-[a-z0-9]+(?=\.[^.]+$)/i, "");
+
+/** How many ffmpeg runs wrote each of the preview's sound files (`cache/preview/audio_*.wav`, the clip's sound that
+ *  ffmpeg extracts for the preview), under its own name or a temporary one, by file name. One is the rule
+ *  (art-daddy/backlog#146): two runs writing one file at once is how a reader came to read it torn. */
+export function previewSoundRuns(qa: AgentRig): Record<string, number> {
+  const runs: Record<string, number> = {};
+  for (const run of qa.shell.sidecarRuns) {
+    const out = (run.args[run.args.length - 1] ?? "").replace(/\\/g, "/");
+    if (
+      !/ffmpeg/.test(run.program) ||
+      !SOUND_FILE.test(out.replace(/\.tmp-[a-z0-9]+\.wav$/i, ".wav"))
+    )
+      continue;
+    runs[finalName(out)] = (runs[finalName(out)] ?? 0) + 1;
+  }
+  return runs;
 }
 
-/** The known bug behind a torn preview sound, in one line. */
-export const PREVIEW_SOUND_TORN =
-  "art-daddy/backlog#146: A clip just placed can play silent in the preview: its sound is read while ffmpeg is still writing it, and never again";
+/** The reads of the preview's sound files that met a file other than the one there now: it was not there (404), or
+ *  was shorter than where the read began (416), or had another length, or the bytes the read got are not the file's
+ *  bytes there now. The preview reads these files by range (art-daddy/backlog#268): a read that learned a short length
+ *  took the sound to be short, and one that met a header a second ffmpeg run had just emptied took it to be no sound at
+ *  all. That read met the file's whole length (CI run 46235291514: its first 512 KiB zeros but for the two sizes), so
+ *  comparing lengths alone missed it; the bytes are compared. `runs` is how many ffmpeg runs wrote that file. */
+export function tornPreviewSound(qa: AgentRig): Array<{
+  file: string;
+  status: number;
+  from: number;
+  got: number;
+  size: number;
+  now: number;
+  runs: number;
+}> {
+  const runs = previewSoundRuns(qa);
+  const nowOf = new Map<string, Buffer | null>();
+  const now = (real: string): Buffer | null => {
+    if (!nowOf.has(real)) nowOf.set(real, existsSync(real) ? readFileSync(real) : null);
+    return nowOf.get(real)!;
+  };
+  return assetReadsOf(qa.page)
+    .filter((r) => SOUND_FILE.test(r.shown))
+    .filter((r) => {
+      const file = now(r.real);
+      if (!file) return r.status !== 404; // gone since: it was read as something
+      if (r.status === 404) return true;
+      if (r.status === 416) return r.from < file.length;
+      const end = r.from + r.got;
+      return (
+        r.size !== file.length || end > file.length || sha1(file.subarray(r.from, end)) !== r.sha1
+      );
+    })
+    .map((r) => ({
+      file: path.basename(r.shown),
+      status: r.status,
+      from: r.from,
+      got: r.got,
+      size: r.size,
+      now: now(r.real)?.length ?? 0,
+      runs: runs[path.basename(r.shown)] ?? 0,
+    }));
+}

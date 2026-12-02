@@ -10,12 +10,12 @@ import type { Animatable, Timeline } from "../timeline/model";
 import { useProjectNotice } from "../store/projectNotice";
 import { audibleTracks, clipPlays } from "../timeline/visibility";
 import type { ProjectStoreAccess } from "../tools/store";
-import { conformWindow, previewRunner } from "./conformAudio";
+import { openWindowSound, previewRunner } from "./conformAudio";
 import { displayName, overPreviewBudget, silentSoundNotice, tooLargeNotice } from "./mediaBudget";
 import { peakOf } from "./meter";
 import { type Pcm, type VoicePath, chunksFor, renderSpan, sourceFrame } from "./resample";
 import { resolveSourceUrl } from "./resolve";
-import { ChunkCache, type WavReader, openExtract } from "./wavChunks";
+import { ChunkCache, type Extract, type WavReader } from "./wavChunks";
 
 export { setPreviewAudioRunner } from "./conformAudio";
 
@@ -38,6 +38,8 @@ const PUMP_MS = 250;
 /** A piece whose chunk arrives after its moment starts this far ahead of the clock instead: time to
  *  build it and still start it SAFE_LEAD_SEC ahead. */
 const LATE_LEAD_SEC = 0.04;
+/** Times a window's sound may fail to load in one session before it is left silent. */
+const MAX_TRIES = 3;
 /** How far ahead of the clock a piece's first frame must still be when start() is called. The
  *  browser renders ahead of the clock it reports (QA of #67 saw a start 12 ms ahead come out late),
  *  and a slow page can be held up between reading the clock and the call; a piece started late plays
@@ -300,6 +302,13 @@ export class PreviewAudio {
   /** Reused across every read so metering at 60Hz allocates nothing. */
   private scratch: Float32Array<ArrayBuffer> | null = null;
   private readonly sounds = new Map<string, ClipSound | null>(); // null = in-flight / no audio
+  /** Windows whose sound failed to load (not "no sound": a failure), by how many times. Each is
+   *  tried again on the next load or Play, at most MAX_TRIES times in all, so a window that keeps
+   *  failing never becomes an ffmpeg run per edit. A relink or a project switch starts it over. */
+  private readonly failures = new Map<string, number>();
+  /** Bumped when the decoded sounds are dropped, so a load still running from before cannot touch
+   *  what came after. */
+  private epoch = 0;
   private cache = new ChunkCache<Int16Array>(CACHED_CHUNKS);
   private nodes = new Set<AudioBufferSourceNode>();
   private voices: Playing[] = [];
@@ -464,28 +473,36 @@ export class PreviewAudio {
       c.base = runner ? Math.max(0, c.srcInSec) : 0;
       (wanted.get(key) ?? wanted.set(key, []).get(key)!).push(c);
     }
+    const epoch = this.epoch;
     await Promise.all(
       [...wanted].map(async ([key, group]) => {
         if (this.sounds.has(key)) return; // decoded or already in-flight
+        if ((this.failures.get(key) ?? 0) >= MAX_TRIES) return; // failed every time: left alone
         this.sounds.set(key, null);
         const c = group[0];
         try {
           let sound: ClipSound | null;
           if (runner) {
-            const wav = await conformWindow(
-              { store: this.store!, runner },
-              c.source,
-              c.srcInSec,
-              c.srcOutSec,
-            );
-            if (!wav) return; // no audio in that span — legitimately silent
-            const url = await resolveSourceUrl(this.store!, wav);
-            if (!url) return;
-            const extract = await openExtract(
-              url,
-              async () => (await this.store?.byteSize?.(wav)) ?? null,
-            );
-            if (!extract) return;
+            // Waits for a conform another reader started, and opens only a whole extract.
+            let extract: Extract | null;
+            try {
+              extract = await openWindowSound(
+                { store: this.store!, runner },
+                c.source,
+                c.srcInSec,
+                c.srcOutSec,
+              );
+            } catch {
+              // The run, its rename or the read failed, or the run hung: not "no sound". Forget it,
+              // so the next load or Play tries again rather than the clip staying silent for the
+              // session (art-daddy/backlog#146).
+              if (epoch === this.epoch && this.sounds.get(key) === null) {
+                this.sounds.delete(key);
+                this.failures.set(key, (this.failures.get(key) ?? 0) + 1);
+              }
+              return;
+            }
+            if (!extract) return; // no audio in that span — legitimately silent
             if (extract.kind === "refused") {
               const abs = await this.store?.resolveRef?.(c.source).catch(() => null);
               useProjectNotice
@@ -533,8 +550,14 @@ export class PreviewAudio {
     void ctx?.resume?.();
   }
 
-  /** Start playback from `fromSec` (the playhead). */
+  /** Start playback from `fromSec` (the playhead). A window whose sound failed to load is tried
+   *  again here, as on the next load. */
   play(fromSec: number): void {
+    if (this.clips.some((c) => !this.sounds.has(c.key))) void this.decode(this.clips);
+    this.start(fromSec);
+  }
+
+  private start(fromSec: number): void {
     const ctx = this.ensureCtx();
     if (!ctx || !this.master) {
       console.log("[audio] play: no ctx/master");
@@ -561,7 +584,7 @@ export class PreviewAudio {
 
   /** Resync to a new playhead mid-playback (e.g. a scrub while playing). No-op when paused. */
   seek(toSec: number): void {
-    if (this.playing) this.play(toSec);
+    if (this.playing) this.start(toSec);
   }
 
   dispose(): void {
@@ -578,6 +601,8 @@ export class PreviewAudio {
     this.buses.clear();
     this.scratch = null;
     this.sounds.clear();
+    this.failures.clear();
+    this.epoch += 1;
     this.cache = new ChunkCache<Int16Array>(CACHED_CHUNKS);
     this.clips = [];
     this.project = null; // a disposed engine holds no project, so a rebind reloads
@@ -587,6 +612,7 @@ export class PreviewAudio {
    *  relinked since was offline when they were tried. Decoded audio is kept. */
   forgetUnresolved(): void {
     for (const [key, sound] of this.sounds) if (sound === null) this.sounds.delete(key);
+    this.failures.clear();
   }
 
   /** Drop the schedule + decoded audio; keep the context. Prefer setProject() for a
@@ -595,6 +621,8 @@ export class PreviewAudio {
     this.stopNodes();
     this.playing = false;
     this.sounds.clear();
+    this.failures.clear();
+    this.epoch += 1;
     // A chunk still being read for the project that went away lands in the old cache, unseen.
     this.cache = new ChunkCache<Int16Array>(CACHED_CHUNKS);
     this.clips = [];
@@ -613,7 +641,7 @@ export class PreviewAudio {
   private reschedule(): void {
     if (!this.ctx) return;
     const now = this.fromSec + (this.ctx.currentTime - this.startedAt);
-    this.play(Math.max(0, now));
+    this.start(Math.max(0, now));
   }
 
   private scheduleClip(ctx: AudioContext, c: Scheduled, fromSec: number, t0: number): void {
