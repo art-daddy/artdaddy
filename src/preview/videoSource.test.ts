@@ -413,5 +413,25 @@ describe("a file the preview cannot open says why, in a word", () => {
         if (result.ok) result.source.close();
       }
     });
+
+    // The draw loop pumps a source as soon as it has samples. One pumped while the web view's answer was still on its
+    // way (its start time not yet known) was left showing its first frame after a seek, in 2 of 8 production runs.
+    it("is not pumped, read or decoded before the web view has answered", async () => {
+      serveCounted();
+      let answer!: (a: { supported: boolean }) => void;
+      const started = decoderAnswering(() => new Promise((r) => (answer = r)));
+      const source = new VideoSource("C:/Users/me/My Holiday.mp4");
+      await vi.waitFor(() => expect(answer).toBeDefined());
+      const afterIndex = reads();
+      for (let frame = 0; frame < 10; frame++) source.pump(frame / 30);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(started, "a decoder was started before the answer").toEqual([]);
+      expect(reads(), "samples were read before the answer").toBe(afterIndex);
+      answer({ supported: true });
+      await source.whenReady();
+      source.pump(0);
+      expect(started).toHaveLength(1);
+      source.close();
+    });
   });
 });

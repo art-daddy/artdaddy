@@ -75,6 +75,18 @@ export interface VideoDims {
   h: number;
 }
 
+/** False only when the web view itself answers that it cannot decode `config`. No answer (no WebCodecs check here,
+ *  or one that throws) is not a no: the decoder is tried, as before. */
+async function decodable(config: VideoDecoderConfig): Promise<boolean> {
+  if (typeof VideoDecoder === "undefined" || typeof VideoDecoder.isConfigSupported !== "function")
+    return true;
+  try {
+    return (await VideoDecoder.isConfigSupported(config)).supported !== false;
+  } catch {
+    return true;
+  }
+}
+
 interface Pending {
   ts: number;
   resolve: (frame: VideoFrame | null) => void;
@@ -140,6 +152,11 @@ export class VideoSource {
 
   private load(): Promise<void> {
     return new Promise<void>((resolve, reject) => {
+      // Kept here until the source is known to be decodable and wholly set up: the draw loop pumps a source as soon
+      // as it has a config and samples, and a source it pumps half set up (its start time not yet known, its ready
+      // still pending) could be left showing its first frame after a seek.
+      let config = null as VideoDecoderConfig | null; // set by onReady, which TypeScript cannot follow
+      let samples: Sample[] = [];
       const file = MP4Box.createFile();
       file.onError = (e) =>
         reject(new PreviewFailureError("unsupported", `mp4box(${this.url}): ${e}`));
@@ -154,7 +171,7 @@ export class VideoSource {
         this.orientation = mp4Orientation(file, track);
         this.dims = displaySize({ w: track.video.width, h: track.video.height }, this.orientation);
         this.duration = track.duration / track.timescale;
-        this.config = {
+        config = {
           codec: track.codec,
           codedWidth: track.video.width,
           codedHeight: track.video.height,
@@ -162,7 +179,7 @@ export class VideoSource {
         };
         // The moov alone carries the sample table (mp4box fills offsets/sizes from stco+stsz
         // before onReady), so the index costs a few numbers per frame and NO media bytes.
-        this.samples = indexedVideoSamples(file, track.id);
+        samples = indexedVideoSamples(file, track.id);
       };
       void (async () => {
         try {
@@ -171,7 +188,7 @@ export class VideoSource {
           // moov-at-the-end recording costs two reads, not the file.
           let pos = 0;
           let read = 0;
-          while (!this.samples.length && read < INDEX_BUDGET) {
+          while (!samples.length && read < INDEX_BUDGET) {
             const chunk = await this.readRange(pos, pos + INDEX_CHUNK - 1);
             if (!chunk.bytes.length) break;
             read += chunk.bytes.length;
@@ -185,24 +202,25 @@ export class VideoSource {
             if (pos >= chunk.total) break;
           }
           file.flush();
-          if (!this.samples.length) {
+          if (!samples.length || !config) {
             reject(new PreviewFailureError("no_index", "no sample index found (no moov)"));
             return;
           }
           // A stream this web view says it cannot decode fails here, once, and reads nothing more. Handed on, every
           // frame of the draw loop started a decoder that failed and re-read the file to feed it: a 4K HEVC original
           // was read by range 250 to 305 times while its preview copy was made (Edge 158, art-daddy/backlog#294).
-          if (!(await this.decodable())) {
-            const codec = this.config?.codec ?? "";
-            this.samples = [];
-            this.config = null;
-            reject(new PreviewFailureError("unsupported", `this web view cannot decode ${codec}`));
+          if (!(await decodable(config))) {
+            reject(
+              new PreviewFailureError("unsupported", `this web view cannot decode ${config.codec}`),
+            );
             return;
           }
-          this.startCts = this.samples.reduce((m, s) => Math.min(m, s.cts), Infinity);
+          this.config = config;
+          this.samples = samples;
+          this.startCts = samples.reduce((m, s) => Math.min(m, s.cts), Infinity);
           // A muxer may leave the last sample's duration at 0; it still shows for a frame.
-          const frameTicks = this.samples.find((s) => s.duration > 0)?.duration ?? 0;
-          const endCts = this.samples.reduce(
+          const frameTicks = samples.find((s) => s.duration > 0)?.duration ?? 0;
+          const endCts = samples.reduce(
             (m, s) => Math.max(m, s.cts + (s.duration > 0 ? s.duration : frameTicks)),
             -Infinity,
           );
@@ -225,22 +243,6 @@ export class VideoSource {
     end: number,
   ): Promise<{ bytes: Uint8Array; start: number; total: number }> {
     return readRange(this.url, start, end);
-  }
-
-  /** False only when the web view itself answers that it cannot decode this stream's config. No answer (no WebCodecs
-   *  check here, or one that throws) is not a no: the decoder is tried, as before. */
-  private async decodable(): Promise<boolean> {
-    if (
-      !this.config ||
-      typeof VideoDecoder === "undefined" ||
-      typeof VideoDecoder.isConfigSupported !== "function"
-    )
-      return true;
-    try {
-      return (await VideoDecoder.isConfigSupported(this.config)).supported !== false;
-    } catch {
-      return true;
-    }
   }
 
   private description(file: ReturnType<typeof MP4Box.createFile>, trackId: number): Uint8Array {
