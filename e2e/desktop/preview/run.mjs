@@ -22,7 +22,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  copyFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -158,6 +157,8 @@ function decisions(app, file, since = 0) {
 // ---- one project, one clip
 
 let app;
+/** What the running scenario has found so far: kept with its error if it fails half-way (an app that ends mid-way). */
+let PARTIAL = {};
 let mcp;
 let memFile;
 let d;
@@ -223,11 +224,18 @@ async function seekAndWait(seconds, { fps = 30, start = 0, ms = 15_000 } = {}) {
   };
 }
 
-/** The stage now, as a PNG, and how it compares with ffmpeg's decode of the same frame (by its barcode). */
-function frameMatch(png, file, { matrix = "bt709", range = "tv" } = {}) {
-  const n = M.pngFrameNumber(png);
-  if (n === null) return { n: null, diff: null };
-  return { n, diff: M.rgbDiff(M.pngRgb(png), M.ffmpegFrameRgb(file, { index: n, matrix, range })) };
+/** The stage now, as a PNG, and how it compares with ffmpeg's decode of the same frame: the frame its barcode names,
+ *  or `nHint` (the frame the stage probe read from the canvas) where something on the page covers the barcode (the
+ *  "Processing imported" pill sits over its right end while copies are made). */
+function frameMatch(png, file, { matrix = "bt709", range = "tv" } = {}, nHint = null) {
+  const read = M.pngFrameNumber(png);
+  const n = read ?? nHint;
+  if (n === null || n === undefined) return { n: null, diff: null };
+  return {
+    n,
+    from: read === null ? "probe" : "picture",
+    diff: M.rgbDiff(M.pngRgb(png), M.ffmpegFrameRgb(file, { index: n, matrix, range })),
+  };
 }
 
 // Ten seek times per clip, the same for every build and round (a fixed generator).
@@ -374,52 +382,129 @@ const scenarios = {
     return out;
   },
 
-  // 3. H.264 the check clip does not prove: each kind in MP4 and MOV, one after another on one timeline.
-  async kinds() {
-    const kinds = [
-      "k_high10",
-      "k_high422",
-      "k_high444",
-      "k_1080i",
-      "k_fullrange",
-      "k_hlg10",
-      "k_pq10",
-      "k_hlg8",
-    ];
+  // 3. H.264 the check clip does not prove: each kind in MP4 and MOV, one after another on one timeline. The HDR-tagged
+  // kinds have their own scenario (hdr), which isolates what happens when the stage shows them; kinds16 puts all
+  // sixteen files on one timeline, as the run in which the app ended did.
+  async kinds(all = false) {
+    const kinds = ["k_high10", "k_high422", "k_high444", "k_1080i", "k_fullrange"];
+    if (all) kinds.push("k_hlg10", "k_pq10", "k_hlg8");
     const files = kinds.flatMap((k) => [`${k}.mp4`, `${k}.mov`]);
-    const id = await newProject(`sweep_qa101-${tag}-kinds`);
+    const asked = [...kinds, "k_hlg10", "k_pq10", "k_hlg8"].flatMap((k) => [
+      `${k}.mp4`,
+      `${k}.mov`,
+    ]);
+    const id = await newProject(`sweep_qa101-${tag}-${all ? "kinds16" : "kinds"}`);
+    PARTIAL.project = id;
     const since = Date.now();
     // What this web view says it can decode, asked as the preview's VideoSource asks (codec, size, avcC).
-    const configs = files.map((f) => ({ name: f, ...avcConfig(media(f)) }));
+    const configs = asked.map((f) => ({ name: f, ...avcConfig(media(f)) }));
     const support =
       await d.eval(`(async (cs) => { const out = {}; for (const c of cs) { const desc = Uint8Array.from(atob(c.desc), (ch) => ch.charCodeAt(0)); const r = { codec: c.codec };
       for (const hw of ['no-preference', 'prefer-hardware', 'prefer-software']) { try { r[hw] = (await VideoDecoder.isConfigSupported({ codec: c.codec, codedWidth: c.w, codedHeight: c.h, description: desc, ...(hw === 'no-preference' ? {} : { hardwareAcceleration: hw }) })).supported; } catch (e) { r[hw] = 'threw ' + String(e).slice(0, 80); } }
       out[c.name] = r; } return out; })(${JSON.stringify(configs)})`);
+    PARTIAL.support = support;
     const refs = [];
     for (const f of files) refs.push(await importFile(media(f)));
     await place({
       entries: refs.map((ref, i) => ({ media_ref: ref, timeline_in: i * 150, duration: 150 })),
     });
     await lengthAtLeast(files.length * 5 - 0.5);
-    const out = {};
+    const out = (PARTIAL.perFile = {});
     for (const [i, f] of files.entries()) {
       const fps = f.startsWith("k_1080i") ? 30000 / 1001 : 30;
       const s = await seekAndWait(i * 5 + 2.5, { fps, start: i * 5, ms: 180_000 });
-      const png = path.join(OUT, `${tag}-${f}.png`);
+      const png = path.join(OUT, `${tag}-${all ? "k16-" : ""}${f}.png`);
       await S.captureStage(d, png);
       const range = f.startsWith("k_fullrange") ? "pc" : "tv";
-      const matrix = /hlg|pq/.test(f) ? "bt2020" : "bt709";
       out[f] = {
         seek: s,
-        frameMatch: frameMatch(png, media(f), { matrix, range }),
+        frameMatch: frameMatch(png, media(f), { range }, s.n),
         probe: M.probe(media(f)),
         support: support?.[f],
+        alive: app.running(),
       };
     }
     await sleep(1000);
     const px = proxies(id);
     for (const f of files) out[f].decision = decisions(app, f, since);
-    return { project: id, perFile: out, proxies: px };
+    return { project: id, perFile: out, proxies: px, support };
+  },
+  kinds16() {
+    return scenarios.kinds(true);
+  },
+
+  // 3c. HDR-tagged H.264 (10-bit HLG, 10-bit PQ, and 8-bit HLG, which the rule approves): the stage shown each one in
+  // three passes, first with nothing of this lane's in the page (no probe, no screenshot), then with the probe, then
+  // with screenshots, the app's life checked after every step. In one run the app ended right after the stage showed
+  // a PQ clip, in both builds; this says whether the app itself or this lane's instruments end it.
+  async hdr() {
+    const files = ["k_hlg10.mp4", "k_pq10.mp4", "k_hlg8.mp4"];
+    const id = await newProject(`sweep_qa101-${tag}-hdr`);
+    PARTIAL.project = id;
+    const since = Date.now();
+    const refs = [];
+    for (const f of files) refs.push(await importFile(media(f)));
+    await mcp.tool("add_clips", {
+      entries: refs.map((ref, i) => ({ media_ref: ref, timeline_in: i * 150, duration: 150 })),
+    });
+    await lengthAtLeast(files.length * 5 - 0.5);
+    // Let each file be looked at and its copy made before the passes.
+    const end = Date.now() + 120_000;
+    while (Date.now() < end && proxies(id).copies.length + proxies(id).webok.length < files.length)
+      await sleep(1000);
+    const steps = (PARTIAL.steps = []);
+    const alive = async () =>
+      app.running() &&
+      (await d.eval("1").then(
+        () => true,
+        () => false,
+      ));
+    const revive = async () => {
+      steps.push({ revived: true, at: new Date().toISOString() });
+      if (app.running()) app.kill();
+      await app.launch();
+      d = app.d;
+      mcp = new Mcp(await openMcpDoor(d));
+      await mcp.connect();
+      await openProject(id);
+    };
+    for (const pass of ["bare", "probe", "screenshot"]) {
+      if (pass !== "bare") await S.installProbe(d);
+      for (const [i, f] of files.entries()) {
+        const step = { pass, file: f, at: new Date().toISOString() };
+        try {
+          if (pass === "bare") {
+            await S.clickTransport(d, i * 5 + 2.5);
+            await sleep(4000);
+          } else {
+            step.seek = await seekAndWait(i * 5 + 2.5, { start: i * 5, ms: 60_000 });
+            await sleep(3000);
+          }
+          if (pass === "screenshot") {
+            const png = path.join(OUT, `${tag}-hdr-${f}.png`);
+            await S.captureStage(d, png);
+            step.picture = M.pngRgb(png, { w: 4, h: 2 })?.toString("hex") ?? null;
+            await sleep(3000);
+          }
+          step.alive = await alive();
+        } catch (e) {
+          step.error = String(e?.message ?? e).slice(0, 200);
+          step.alive = await alive();
+        }
+        steps.push(step);
+        console.log(
+          `  hdr ${pass} ${f}: alive ${step.alive}${step.error ? ` (${step.error})` : ""}`,
+        );
+        if (!step.alive) await revive();
+      }
+    }
+    return {
+      project: id,
+      steps,
+      appDied: steps.some((s) => s.alive === false),
+      proxies: proxies(id),
+      decision: Object.fromEntries(files.map((f) => [f, decisions(app, f, since)])),
+    };
   },
 
   // 3b. The moments before a kind the check does not prove is looked at: what the stage shows between the import and
@@ -576,48 +661,43 @@ const scenarios = {
     return out;
   },
 
-  // 7. Rotated phone videos: upright at the right display size.
+  // 7. Rotated phone videos: upright at the right display size. Each 2-frame fixture in a project of its own, at the
+  // playhead's start, so no seek has to land inside a 0.067 s clip.
   async rotation() {
     const dir = path.join(OUT, "rotation");
     const expected = M.rotationFixtures(dir);
-    const id = await newProject(`sweep_qa101-${tag}-rotation`);
-    const since = Date.now();
-    const refs = [];
-    for (const f of M.ROTATIONS) refs.push(await importFile(path.join(dir, f)));
-    await place({
-      entries: refs.map((ref, i) => ({ media_ref: ref, timeline_in: i * 30 })),
-    });
-    await lengthAtLeast(M.ROTATIONS.length - 1);
-    const out = {};
-    for (const [i, f] of M.ROTATIONS.entries()) {
+    const out = (PARTIAL.perFile = {});
+    for (const f of M.ROTATIONS) {
+      const id = await newProject(`sweep_qa101-${tag}-rot-${f.replace(/\W+/g, "_")}`);
+      const since = Date.now();
+      await place({
+        entries: [{ media_ref: await importFile(path.join(dir, f)), timeline_in: 0 }],
+      });
       const want = expected[f];
       let shot = null;
-      const end = Date.now() + 120_000;
-      let aim = i + 1 / 30;
+      const end = Date.now() + 90_000;
       while (Date.now() < end) {
-        // A 2-frame clip spans 0.067 s: aim at its middle and correct for where the transport's steps put the playhead.
-        const at = await S.clickTransport(d, aim);
-        if (at < i || at >= i + 2 / 30) {
-          aim += i + 1 / 30 - at;
-          continue;
-        }
-        await sleep(700);
+        await sleep(800);
         const png = path.join(OUT, `${tag}-${f}.png`);
         await S.captureStage(d, png);
         shot = boxAndCorners(png);
         if (shot.box && shot.corners.every((c) => c !== "black")) break;
-        await sleep(1500);
       }
       const aspect = want.display[0] / want.display[1];
       out[f] = {
+        project: id,
         expected: want,
         seen: shot,
         upright: !!shot?.box && JSON.stringify(shot.corners) === JSON.stringify(want.corners),
         aspectOk: !!shot?.box && Math.abs(shot.box.aspect - aspect) / aspect < 0.08,
         decision: decisions(app, f, since),
+        proxies: proxies(id),
       };
+      console.log(
+        `  ${f}: upright ${out[f].upright}, size ${out[f].aspectOk} (${shot?.box?.aspect} for ${want.display.join("x")})`,
+      );
     }
-    return { project: id, perFile: out, proxies: proxies(id) };
+    return { perFile: out };
   },
 
   // 8. Frame accuracy: the frame shown at five times is ffmpeg's frame there, within one.
@@ -707,12 +787,9 @@ const scenarios = {
     };
   },
 
-  // 11. Twenty H.264 videos at once (one folder, one import), then placed and played across their cuts.
+  // 11. Twenty distinct H.264 videos at once (one folder, one import), then placed and played across their cuts.
   async many() {
-    const dir = path.join(OUT, "many");
-    mkdirSync(dir, { recursive: true });
-    for (let i = 1; i <= 20; i++)
-      copyFileSync(media("c_src.mp4"), path.join(dir, `clip_${String(i).padStart(2, "0")}.mp4`));
+    const dir = M.ensureMany(MEDIA, 20);
     const id = await newProject(`sweep_qa101-${tag}-many`);
     await d.eval(
       `(() => { window.__qaLong = []; try { new PerformanceObserver((l) => { for (const e of l.getEntries()) window.__qaLong.push(Math.round(e.duration)); }).observe({ type: 'longtask' }); } catch {} return true; })()`,
@@ -730,20 +807,29 @@ const scenarios = {
     })();
     const imp = await mcp.tool("import_media", { source: { path: dir } });
     const importMs = Date.now() - T0;
+    const refs = (imp?.imported ?? []).map((x) => x.media_ref);
+    Object.assign(PARTIAL, {
+      project: id,
+      importMs,
+      refs: refs.length,
+      distinctRefs: new Set(refs).size,
+    });
     // Wait for every clip to be looked at: a marker (or a copy) each.
     const end = Date.now() + 240_000;
     let px = proxies(id);
-    while (Date.now() < end && px.webok.length + px.copies.length < 20) {
+    while (Date.now() < end && px.webok.length + px.webno.length + px.copies.length < 20) {
       await sleep(500);
       px = proxies(id);
     }
     const settledMs = Date.now() - T0;
-    const refs = (imp?.imported ?? []).map((x) => x.media_ref);
+    const looked = { webok: px.webok.length, webno: px.webno.length, copies: px.copies.length };
+    Object.assign(PARTIAL, { settledMs, looked, posters: posters(id).length });
+    // Each clip is 3 s: placed 5 s apart, the timeline ends 3 s after the last one starts.
     await place({
-      entries: refs.map((ref, i) => ({ media_ref: ref, timeline_in: i * 150, duration: 150 })),
+      entries: refs.map((ref, i) => ({ media_ref: ref, timeline_in: i * 150 })),
     });
-    await lengthAtLeast(99);
-    await seekAndWait(12, { start: 10, ms: 60_000 }).catch(() => null);
+    await lengthAtLeast((refs.length - 1) * 5 + 2.5);
+    await seekAndWait(11, { start: 10, ms: 60_000 }).catch(() => null);
     const pp = await S.pageNow(d);
     await S.pressPlay(d);
     await sleep(10_000);
@@ -756,9 +842,11 @@ const scenarios = {
     return {
       project: id,
       imported: refs.length,
+      distinctRefs: new Set(refs).size,
       importMs,
       settledMs,
-      proxies: { webok: px.webok.length, webno: px.webno.length, copies: px.copies.length },
+      proxies: looked,
+      copiesAfterPlay: proxies(id).copies.length,
       posters: posters(id).length,
       uiRoundTripMs: {
         samples: rtts.length,
@@ -1036,12 +1124,30 @@ async function main() {
       for (const s of SCEN) {
         console.log(`\n> ${s}`);
         const t0 = Date.now();
+        PARTIAL = {};
+        // An app that ended in an earlier scenario is started again, so one failure costs that scenario only.
+        if (!app.running()) {
+          await app.launch();
+          d = app.d;
+          mcp = new Mcp(await openMcpDoor(d));
+          await mcp.connect();
+          report.relaunchedBefore = [...(report.relaunchedBefore ?? []), s];
+        }
         try {
           const r = await scenarios[s]();
           report.results[s] = Array.isArray(r) ? { items: r } : r;
         } catch (e) {
-          report.results[s] = { error: String(e?.stack ?? e).slice(0, 2000) };
-          check(`${s} ran to its end`, false, String(e?.message ?? e).slice(0, 300));
+          const died = !app.running();
+          report.results[s] = {
+            error: String(e?.stack ?? e).slice(0, 2000),
+            appEnded: died,
+            partial: PARTIAL,
+          };
+          check(
+            `${s} ran to its end`,
+            false,
+            `${died ? "the app ended; " : ""}${String(e?.message ?? e).slice(0, 300)}`,
+          );
           await d?.screenshot(path.join(OUT, `${tag}-${s}-error.png`)).catch(() => {});
         }
         if (report.results[s]) report.results[s].ms = Date.now() - t0;

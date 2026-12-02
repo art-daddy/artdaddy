@@ -377,6 +377,37 @@ export function ensureMedia(dir, names = CLIPS.map((c) => c.name), log = console
   return out;
 }
 
+/** Twenty distinct 3 s 1080p H.264 clips (each its own hue, so no two files are alike and the library keeps twenty
+ *  assets, not one) in a folder of their own, for one import of a whole folder. Returns the folder. */
+export function ensureMany(dir, count = 20) {
+  const folder = path.join(dir, `many${count}`);
+  mkdirSync(folder, { recursive: true });
+  for (let i = 1; i <= count; i++) {
+    const target = path.join(folder, `clip_${String(i).padStart(2, "0")}.mp4`);
+    if (existsSync(target)) continue;
+    const bg = `testsrc2=s=1920x1080:r=30:d=3,format=yuv420p,hue=h=${i * 18}`;
+    const args = x264({ ...HD, d: 3, bg });
+    run(
+      ffmpegPath(),
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        ...args,
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        `${target}.tmp`,
+      ],
+      `make ${target}`,
+    );
+    renameSync(`${target}.tmp`, target);
+  }
+  return folder;
+}
+
 /** The rotation fixtures this lane places (a subset of the repository's set, every turn and a flip). */
 export const ROTATIONS = [
   "h264_rot0.mp4",

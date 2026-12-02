@@ -285,7 +285,13 @@ export class App {
     const chunks = [];
     child.stdout.on("data", (d) => chunks.push(d));
     child.stderr.on("data", (d) => chunks.push(d));
-    child.on("exit", () => writeFileSync(log, Buffer.concat(chunks)));
+    const launch = { pid: child.pid, at: new Date().toISOString(), log };
+    // How the process ended: an exit code says whether it quit by itself, a signal whether it was killed. A crash on
+    // Windows ends with an NTSTATUS code (0xC0000005 is 3221225477, heap corruption 0xC0000374 is 3221226356).
+    child.on("exit", (code, signal) => {
+      writeFileSync(log, Buffer.concat(chunks));
+      launch.exit = { code, signal, at: new Date().toISOString() };
+    });
     this.child = child;
     const d = await connectPage(CDP_PORT, 120_000, () => !this.running());
     this.d = d;
@@ -310,7 +316,7 @@ export class App {
       180_000,
     );
     const ms = Math.round(performance.now() - t0);
-    this.launches.push({ pid: child.pid, ms, at: new Date().toISOString(), log });
+    this.launches.push(Object.assign(launch, { ms }));
     return { d, ms };
   }
 
