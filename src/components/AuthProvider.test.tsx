@@ -122,6 +122,9 @@ vi.mock("../api/authEvents", () => ({
   reportAuthStep: mocks.reportAuthStep,
   hasSignedInBefore: () => mocks.signedInBefore,
 }));
+// Whether a screen that waits on the person calls them; what the call does is lib/attention.ts's own test.
+const attention = vi.hoisted(() => ({ askForAttention: vi.fn(async () => undefined) }));
+vi.mock("../lib/attention", () => attention);
 
 import AuthProvider from "./AuthProvider";
 import { __testing as launchClock } from "./waking";
@@ -1269,5 +1272,41 @@ describe("AuthProvider, a server that is slow to start", () => {
     await pass(1_000);
     expect(screen.queryByRole("button", { name: /sign in again/i })).not.toBeInTheDocument();
     expect(screen.getByRole("status").textContent).toBe("Waking the server…");
+  });
+});
+
+// art-daddy/backlog#333: a screen nothing in the app can get past until the person acts calls them to it, as an approval
+// does, for it can come up while they are in another window (a slow launch they turned away from, a session that ended).
+describe("AuthProvider, calling the person to a screen that waits on them", () => {
+  const mount = () =>
+    render(
+      <AuthProvider>
+        <span>editor</span>
+      </AuthProvider>,
+    );
+  const pass = (ms: number) =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+
+  it("calls them once the launch screen offers Retry and Sign in again, and not while it is only restoring", async () => {
+    vi.useFakeTimers();
+    setLaunchedAt(Date.now());
+    mocks.storedSessionKnown.mockReturnValue(true);
+    mocks.refreshDesktopSession.mockReturnValue(new Promise<never>(() => undefined));
+    mount();
+    await pass(44_000);
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    expect(attention.askForAttention).not.toHaveBeenCalled();
+    await pass(1_500);
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(attention.askForAttention).toHaveBeenCalledTimes(1);
+  });
+
+  it("calls them to the sign-in screen", () => {
+    mocks.authStatus = "locked";
+    mount();
+    expect(screen.getByText(/sign in to continue/i)).toBeInTheDocument();
+    expect(attention.askForAttention).toHaveBeenCalledTimes(1);
   });
 });

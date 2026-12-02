@@ -4,6 +4,8 @@
 // open to retry.
 import { useEffect, useRef, useState } from "react";
 
+import { useAskForAttention } from "./useAttention";
+
 // Matches the server's _NOTE_MAX (feedback.py), which truncates beyond this.
 const NOTE_MAX = 2000;
 
@@ -29,6 +31,7 @@ export default function ReportProblemDialog({
       textareaRef.current?.focus();
     }
   }, [open]);
+  useAskForAttention(open);
 
   if (!open) return null;
 

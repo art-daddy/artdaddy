@@ -7,6 +7,9 @@ import { useAuth } from "../store/auth";
 import { __testing as launchClock } from "./waking";
 
 vi.mock("../platform", () => ({ platform: { name: "tauri" } }));
+// Whether the gate calls the person; what that call does is lib/attention.ts's own test.
+const attention = vi.hoisted(() => ({ askForAttention: vi.fn(async () => undefined) }));
+vi.mock("../lib/attention", () => attention);
 
 beforeEach(() => {
   useAuth.setState({ status: "offline" });
@@ -128,6 +131,26 @@ it("says nothing of it on a warm start, where the check answers within a second 
   } finally {
     vi.useRealTimers();
   }
+});
+
+// Nothing goes on until the person picks Update, Retry Check or Quit, and a check can end that way while they are in
+// another window (a later check in a running session): they are called to it, once, and not while the check is only out.
+it("calls the person to a build that must be updated or could not be verified, and not while it is being checked", () => {
+  render(
+    <CompatibilityGate>
+      <button>Editing surface</button>
+    </CompatibilityGate>,
+  );
+  expect(attention.askForAttention).not.toHaveBeenCalled();
+  act(() => useCompatibility.setState({ status: "required" }));
+  expect(attention.askForAttention).toHaveBeenCalledTimes(1);
+  act(() => useCompatibility.setState({ status: "allowed" }));
+  act(() => useCompatibility.setState({ status: "checking" }));
+  expect(attention.askForAttention).toHaveBeenCalledTimes(1);
+  act(() =>
+    useCompatibility.setState({ status: "unverified", error: "Couldn't verify this build." }),
+  );
+  expect(attention.askForAttention).toHaveBeenCalledTimes(2);
 });
 
 it.each(["required", "unverified"] as const)(
