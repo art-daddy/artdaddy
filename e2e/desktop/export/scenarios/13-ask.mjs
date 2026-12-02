@@ -940,7 +940,7 @@ export const scenarios = [
         const up = looks.filter((l) => l.at >= q.at);
         const p0 = percentOf(up[0].status) ?? -1;
         const p1 = percentOf(up.at(-1).status) ?? -1;
-        t.check("while it asked, the export kept going (the bar moved, nothing ended)", p1 > p0 && !up.some(ended) && up.every(askedLong), `${p0} % -> ${p1} %`);
+        t.check("while it asked, the export kept going (new pictures were made, nothing ended)", (up.at(-1).frame ?? -1) > (up[0].frame ?? -1) && !up.some(ended) && up.every(askedLong), `frame ${up[0].frame} -> ${up.at(-1).frame} (${p0} % -> ${p1} %)`);
         const rows = up.map((l) => l.row).filter(Boolean);
         t.note(`a row while it asked: ${JSON.stringify(rows.at(-1) ?? null)}`);
         t.check('the assistant\'s row says "Waiting for your answer: still exporting after 4 hours." and runs on', rows.length > 0 && rows.every((r) => r.state === "running" && LONG_NOTE.test(r.note ?? "")), rows.map((r) => r.note).find((n) => !LONG_NOTE.test(n ?? "")) ?? "");
@@ -973,7 +973,7 @@ export const scenarios = [
           const p0 = percentOf(rest[0]?.status) ?? -1;
           const p1 = percentOf(rest.at(-1)?.status) ?? -1;
           t.note(`not finished ${endMin} min after Keep going (about ${ranEnd !== null ? round1(ranEnd / 3600) : "?"} hours on the page clock): ${rest.at(-1)?.status}`);
-          t.check("after Keep going the export kept going (the bar moved, nothing stopped it)", p1 > p0 && !rest.some(ended), `${p0} % -> ${p1} %`);
+          t.check("after Keep going the export kept going (new pictures were made, nothing stopped it)", (rest.at(-1)?.frame ?? -1) > (rest[0]?.frame ?? -1) && !rest.some(ended), `frame ${rest[0]?.frame} -> ${rest.at(-1)?.frame} (${p0} % -> ${p1} %)`);
           if ((await dialogState(t.d)).open) {
             await pressInDialog(t.d, "Hide");
             await sleep(700);
