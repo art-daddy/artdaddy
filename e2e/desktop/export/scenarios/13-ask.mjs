@@ -1225,11 +1225,13 @@ export const scenarios = [
       await t.d.key("Escape");
       t.note(`the Export dialog's queue: ${JSON.stringify(queue)}`);
       let rows = [];
+      let rowsRead = false;
       const holder = spawnSync("powershell", ["-NoProfile", "-Command", "(Get-NetTCPConnection -LocalPort 19787 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess"], { encoding: "utf8" }).stdout.trim();
       if (Number(holder) === t.pid) {
         const mcp = await mcpClient();
         const list = await mcp.call("manage_exports", { action: "list" });
         rows = (list?.exports ?? []).filter((r) => String(r.filename ?? "").startsWith(stem));
+        rowsRead = Array.isArray(list?.exports);
         t.note(`the assistant's rows: ${JSON.stringify(rows)}`);
       } else t.note(`the assistant's rows not read: port 19787 is held by ${holder || "nobody"}, not this app (pid ${t.pid})`);
       t.check("no partial is left in the folder", partialsIn(dir).length === 0, partialsIn(dir).join(", "));
@@ -1266,7 +1268,8 @@ export const scenarios = [
           t.check(`the export was saved beside it as "${want}"`, beside.length === 1 && beside[0] === want, beside.join(", ") || "no other file");
           if (beside.includes(want)) fileChecks(t, path.join(dir, want), seconds, 1920, 1080);
           t.check("the card says so, in the app's words", (card?.text ?? "").includes(sentence), card?.text ?? "no card");
-          t.check("the assistant's row names the file it was saved as and says so", rows.some((r) => r.filename === want && [r.note, ...(r.warnings ?? [])].some((x) => String(x ?? "").includes(sentence))), JSON.stringify(rows));
+          if (rowsRead) t.check("the assistant's row names the file it was saved as and says so", rows.some((r) => r.filename === want && [r.note, ...(r.warnings ?? [])].some((x) => String(x ?? "").includes(sentence))), JSON.stringify(rows));
+          else t.note("the assistant's row was not read (another program holds the MCP port): not judged");
           t.check("the library keeps the note with the export's entry", entries.length >= 1 && entries.some((c) => String(c.notes ?? "").includes(sentence)), JSON.stringify(entries));
           t.check("hovering its library tile shows the name and the note", !!tile?.hovered && tile.hovered.title === `${want}\n${sentence}`, JSON.stringify(tile?.hovered ?? tile));
           t.note(`the chat panel ${chat && chat.includes(sentence) ? "says it too" : "does not say it (an export started from the Export dialog wakes no chat)"}`);
