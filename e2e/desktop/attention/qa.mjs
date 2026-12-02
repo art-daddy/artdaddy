@@ -470,7 +470,8 @@ async function main() {
     win.events.some((e) => e.event === "flash" && e.hwnd === ready.hwnd),
   );
 
-  const media = busyClip(path.join(runDir, "media"), { seconds: 150 });
+  // Made once and kept between runs (reports/ is ignored by git): a busy 150 s picture takes a while to encode.
+  const media = busyClip(path.join(root, "reports", "qa", "attention", "media"), { seconds: 150 });
   mkdirSync(path.dirname(EXPORT_FILE), { recursive: true });
   const backend = await startBackend();
   const page = await startPage(backend.url);
@@ -507,6 +508,25 @@ async function main() {
 
   /** Remove these projects through the app's own removal (folder and list entry); the open one is closed first. */
   async function removeProjects(ids) {
+    // Nothing may stand in the way: a box left open, a dialog, the update-required screen (it takes no clicks).
+    try {
+      for (const b of box("list", app.pid).boxes ?? []) {
+        if (!box("press", app.pid, ["-Hwnd", b.hwnd, "-Id", 2]).ok)
+          box("press", app.pid, ["-Hwnd", b.hwnd, "-Id", 1001]);
+      }
+    } catch {
+      /* nothing open */
+    }
+    await d
+      .eval(
+        `import('/src/store/closeCoordinator.ts').then(({ useCloseCoordinator }) => { useCloseCoordinator.getState().clearPending(); return true; })`,
+      )
+      .catch(() => {});
+    await d
+      .eval(
+        `import('/src/update/compatibility.ts').then(async ({ useCompatibility }) => { if (useCompatibility.getState().status !== 'allowed') await useCompatibility.getState().check(); return useCompatibility.getState().status; })`,
+      )
+      .catch(() => {});
     if (await d.eval("location.pathname.startsWith('/p/')")) {
       await d.key("Escape");
       await d.clickText("File", { sel: "button" });
