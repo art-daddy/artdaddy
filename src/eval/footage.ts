@@ -400,16 +400,20 @@ export function footageJoin(footage: Footage, args: Record<string, unknown>): Fo
   return { parts, sound };
 }
 
-/** The film a join makes: the parts one after another, what each shows (and says, when the sound is kept) moved
- *  along by the length of those before it, the first part's picture size and rate. Named as the app names media a
- *  tool made, `media_` and a digest: of the file's bytes there, of what was joined here. */
+/** The film a join makes: the parts one after another, what each shows (and says, and where its voice is, when the
+ *  sound is kept) moved along by the length of those before it, the first part's picture size and rate. Named as the
+ *  app names media a tool made, `media_` and a digest: of the file's bytes there, of what was joined here. */
 function joinedClip(join: FootageJoin, filename: string): FootageClip {
   let at = 0;
   const shots: FootageShot[] = [];
   const words: [string, number, number][] = [];
+  const voice: [number, number][] = [];
   for (const p of join.parts) {
     for (const s of p.shots ?? []) shots.push({ from: s.from + at, to: s.to + at, shows: s.shows });
-    if (join.sound) for (const [w, a, b] of p.words ?? []) words.push([w, a + at, b + at]);
+    if (join.sound) {
+      for (const [w, a, b] of p.words ?? []) words.push([w, a + at, b + at]);
+      for (const [a, b] of p.voice ?? []) voice.push([a + at, b + at]);
+    }
     at += p.duration_s ?? 0;
   }
   const first = join.parts[0];
@@ -427,6 +431,7 @@ function joinedClip(join: FootageJoin, filename: string): FootageClip {
     ...(join.sound && first.loudness ? { loudness: first.loudness } : {}),
     shots,
     ...(words.length ? { words } : {}),
+    ...(voice.length ? { voice } : {}),
     language: first.language,
   };
 }
