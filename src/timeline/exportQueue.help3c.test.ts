@@ -435,13 +435,14 @@ describe("with the verdict of the stall rule (B6)", () => {
     await run.end("fail");
   });
 
-  it("a quiet render whose activity cannot be read has stopped moving too", async () => {
+  it("a quiet render whose activity cannot be read is not said to have stopped moving: only how long it has been quiet", async () => {
     __setExportFlag("stall_stop", false);
     const run = await startRun({ history: 400 });
     await run.to(100, () => 400, "none");
     await run.to(200, () => null, "none");
-    expect(rowOf(run.id)).toMatchObject({ stalled_for_s: expect.any(Number) });
-    expect(factsOf3c(run.id)?.help_shown).toEqual(["quiet"]);
+    expect(rowOf(run.id)).toMatchObject({ quiet_for_s: expect.any(Number) });
+    expect(rowOf(run.id)).not.toHaveProperty("stalled_for_s");
+    expect(factsOf3c(run.id)?.help_shown ?? []).not.toContain("quiet");
     await run.end("fail");
   });
 });

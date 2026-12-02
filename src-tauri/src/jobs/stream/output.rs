@@ -45,6 +45,15 @@ impl OutputLimit {
     self.broker.cancel();
   }
 
+  /// The bytes the app's own writer has put in the output file so far (Windows, where ffmpeg writes through it); None
+  /// where ffmpeg writes the file itself and its size says the same.
+  pub(super) fn written(&self) -> Option<u64> {
+    #[cfg(windows)]
+    return Some(self.broker.written());
+    #[cfg(not(windows))]
+    None
+  }
+
   pub(super) fn finish(&mut self, _complete: bool) -> Result<(), String> {
     #[cfg(windows)]
     return self.broker.finish(_complete).map_err(|error| format!("{error}\n{}", self.diagnostics()));

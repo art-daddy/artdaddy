@@ -39,7 +39,14 @@ describe("parseProgressBlocks", () => {
   it("reads one complete block", () => {
     const { records, rest } = parseProgressBlocks(block());
     expect(records).toHaveLength(1);
-    expect(records[0]).toEqual({ frame: 120, fps: 48.5, outMs: 4000, speed: 1.5, done: false });
+    expect(records[0]).toEqual({
+      frame: 120,
+      fps: 48.5,
+      outMs: 4000,
+      speed: 1.5,
+      bytes: 98765,
+      done: false,
+    });
     expect(rest).toBe("");
   });
 
@@ -70,14 +77,30 @@ describe("parseProgressBlocks", () => {
     const first = block({ speed: "2.0" });
     const second = "frame=300\nout_time_us=9000000\nprogress=continue\n";
     const { records } = parseProgressBlocks(first + second);
-    expect(records[1]).toEqual({ frame: 300, fps: 0, outMs: 9000, speed: 0, done: false });
+    expect(records[1]).toEqual({
+      frame: 300,
+      fps: 0,
+      outMs: 9000,
+      speed: 0,
+      bytes: 0,
+      done: false,
+    });
   });
 
   it("survives ffmpeg's N/A placeholders before the first frame lands", () => {
     const { records } = parseProgressBlocks(
-      "frame=0\nfps=0.0\nout_time_us=N/A\nout_time=N/A\nspeed=N/A\nprogress=continue\n",
+      "frame=0\nfps=0.0\ntotal_size=N/A\nout_time_us=N/A\nout_time=N/A\nspeed=N/A\nprogress=continue\n",
     );
-    expect(records[0]).toEqual({ frame: 0, fps: 0, outMs: 0, speed: 0, done: false });
+    expect(records[0]).toEqual({ frame: 0, fps: 0, outMs: 0, speed: 0, bytes: 0, done: false });
+  });
+
+  it("reads total_size, the bytes ffmpeg has really written, and says 0 until it has said a number", () => {
+    const grown = parseProgressBlocks(
+      "frame=30\ntotal_size=48\nout_time_us=1000000\nprogress=continue\n" +
+        "frame=30\ntotal_size=262192\nout_time_us=1000000\nprogress=continue\n",
+    ).records;
+    expect(grown.map((r) => r.bytes)).toEqual([48, 262192]);
+    expect(grown.map((r) => r.frame)).toEqual([30, 30]);
   });
 
   it("falls back to out_time when the microsecond fields are absent", () => {
@@ -99,7 +122,14 @@ describe("parseProgressBlocks", () => {
     const crlf = block({ frame: 90 }, true).replace(/\n/g, "\r\n");
     const { records } = parseProgressBlocks(crlf);
     expect(records).toHaveLength(1);
-    expect(records[0]).toEqual({ frame: 90, fps: 48.5, outMs: 4000, speed: 1.5, done: true });
+    expect(records[0]).toEqual({
+      frame: 90,
+      fps: 48.5,
+      outMs: 4000,
+      speed: 1.5,
+      bytes: 98765,
+      done: true,
+    });
   });
 });
 

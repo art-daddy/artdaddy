@@ -119,10 +119,16 @@ describe("when a running export first has a time left to say", () => {
   const expectFigures = (seen: Awaited<ReturnType<typeof played>>, total: number) => {
     for (const { t, left, keys } of seen) {
       const present = mayHaveFigure(t, t / total);
+      // before the first figure (and before 90 %) the row says the time is being estimated
+      const estimating = !present && t - 1 < 5 && t / total < FINISHING_FROM;
       expect(left !== undefined, `${t} s into a render of ${total} s`).toBe(present);
-      // the rule adds `time_left_s` and nothing else: the row has the frozen key set, with that one field exactly when there is a figure
+      // the rule adds `time_left_s` (or `time_left` while it estimates) and nothing else: the row has the frozen key set, with that one field
       expect(keys, `${t} s`).toEqual(
-        present ? [...RENDERING_KEYS, "time_left_s"].sort() : RENDERING_KEYS,
+        present
+          ? [...RENDERING_KEYS, "time_left_s"].sort()
+          : estimating
+            ? [...RENDERING_KEYS, "time_left"].sort()
+            : RENDERING_KEYS,
       );
     }
   };
@@ -181,17 +187,27 @@ describe("what the row and the card say stand together", () => {
     const feed = feedOf(run, "idle");
     await feed.to(300, steady(1000));
     expect(look(run.id).left).toBeDefined();
-    await feed.wait(QUIET_SECONDS - 1);
-    expect(look(run.id).left).toBeDefined(); // 59 s of silence: a figure from a minute ago is still news
+    await feed.wait(19);
+    expect(look(run.id).left).toBeDefined(); // 19 s of silence: the figure stands, its pace still inside the rule's 20-s window
+    await feed.wait(1);
+    // 20 s with nothing new: there is no pace to read, so no figure, and the assistant is told the time is being worked out again
+    expect(look(run.id).left).toBeUndefined();
+    expect(look(run.id).row).toMatchObject({ time_left: "estimating" });
+    await feed.wait(QUIET_SECONDS - 21);
+    expect(look(run.id).row).toMatchObject({ time_left: "estimating" }); // 59 s
     await feed.wait(1);
     expect(look(run.id).left).toBeUndefined();
     expect(look(run.id).row).toMatchObject({ stalled_for_s: QUIET_SECONDS });
+    expect(look(run.id).row).not.toHaveProperty("time_left");
     await feed.wait(10);
     expect(look(run.id).left).toBeUndefined();
-    // the render moves on: a new picture, and the time left is back
+    // the render moves on: a new picture ends the quiet; the 20 s across the silence read far slower than the run as a whole, so the
+    // time is being worked out again, and a figure is back once the render has moved on at its pace for the rule's 20 s
     feed.say({ fraction: 0.31, etaSec: 690 });
-    expect(look(run.id).left).toBeDefined();
     expect(look(run.id).row).not.toHaveProperty("stalled_for_s");
+    expect(look(run.id).row).toMatchObject({ time_left: "estimating" });
+    await feed.to(395, (t) => ({ fraction: 0.31 + (t - 370) / 1000, etaSec: 690 }));
+    expect(look(run.id).left).toBeDefined();
     await run.end("fail");
   });
 
@@ -258,7 +274,11 @@ describe("what the row and the card say stand together", () => {
       if (first !== null) {
         expect(longer, `${t} s: once said, said for good`).toBe(true);
         expect(left, `${t} s`).toBeUndefined();
-      } else if (t >= 6) expect(left, `${t} s, before the slow-down is felt`).toBeDefined();
+      } else if (t >= 6 && t < 43)
+        expect(left, `${t} s, before the slow-down is read`).toBeDefined();
+      // From 43 s the last 20 s read more than 1.5 times slower than the run's own pace since its first picture (140 s left against
+      // 90 s): the figure is withdrawn, not held down to the run's pace, until the alarm.
+      else if (t >= 43) expect(card, `${t} s`).toMatch(/ · Estimating time$/);
     }
     // the alarm took its reference at 21 s with 20 s rendered and a fifth made (a total of 100 s, though a figure had been said since 6 s); the average pace passes 150 s at 51 s: 50 s over the 33.2 % made
     expect(first).toBe(51);

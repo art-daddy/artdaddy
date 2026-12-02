@@ -362,10 +362,11 @@ export interface Feed {
 
 export function feedOf(
   run: { id: string; jobs: FakeJobs },
-  activity: "busy" | "idle" | "none" = "busy",
+  activity: "busy" | "idle" | "none" | "writing" = "busy",
 ): Feed {
   let played = 0;
   let cpuMs = 0;
+  let outBytes = 0;
   const say = (said: Said | null): void => {
     if (said === null) return;
     const share = Number.isFinite(said.fraction) ? Math.min(1, Math.max(0, said.fraction)) : 0;
@@ -385,8 +386,15 @@ export function feedOf(
       await vi.advanceTimersByTimeAsync(1000);
       played++;
       if (activity !== "none" && played % 5 === 0) {
-        cpuMs += activity === "idle" ? 5 : 7_500;
-        run.jobs.stdout(run.id, formatActivityMark({ cpuMs, readBytes: 0 }));
+        if (activity === "writing") {
+          // Only the file takes bytes: the processor all but idle, nothing read or paged.
+          cpuMs += 5;
+          outBytes += 65_536;
+          run.jobs.stdout(run.id, formatActivityMark({ cpuMs, readBytes: 0, faults: 0, outBytes }));
+        } else {
+          cpuMs += activity === "idle" ? 5 : 7_500;
+          run.jobs.stdout(run.id, formatActivityMark({ cpuMs, readBytes: 0 }));
+        }
       }
     }
   };
