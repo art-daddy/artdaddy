@@ -126,6 +126,9 @@ const keysOf = (curve) => (Array.isArray(curve) ? curve.map((k) => [k.t, k.v]) :
 async function buildSlideshow(t, label) {
   const p = await t.project(label);
   const files = Array.from({ length: COUNT }, (_, k) => photoFile(k));
+  // Setup: the canvas is set below, so the question "Pictures and project differ" (a native dialog, src/lib/confirm.ts) is answered "keep it" through
+  // the module's own test seam instead of holding the editor's call until the CDP call times out.
+  await t.d.eval(`import('/src/lib/confirm.ts').then((m) => { m.__setCanvasChangeConfirmationForTests(async () => false); return 'ok'; })`);
   const t0 = performance.now();
   const lib = {};
   for (let i = 0; i < files.length; i += 5) Object.assign(lib, await importFiles(t.d, p, files.slice(i, i + 5)));
@@ -147,6 +150,7 @@ async function buildSlideshow(t, label) {
   }
   const done = await saved(p, (cs) => cs.length === COUNT && cs.every((c, k) => c.fit === "cover" && JSON.stringify(keysOf(c.transform?.scale)) === JSON.stringify([[0, 2], [SHORT - 1, 1]]) && JSON.stringify(keysOf(c.rotate)) === JSON.stringify([[0, 0], [SHORT - 1, turnOf(k)]])), "Fit cover, Scale and Rotate keys on every photo");
   t.check(`${label}: ${COUNT} photos of ${SHORT} frames on v1, each Fit cover with Scale 2 -> 1 and Rotate 0 -> +-12 keyed on its first and last frame`, done.length === COUNT, JSON.stringify(done.map((c) => [c.timeline_in, c.timeline_out])));
+  await t.d.eval(`import('/src/lib/confirm.ts').then((m) => { m.__setCanvasChangeConfirmationForTests(null); return 'ok'; })`);
   await must(t.d, "select(null)");
   return { p, ids: clips.map((c) => c.id) };
 }
