@@ -17,7 +17,6 @@ import { makeStillFramePack } from "./stillFramePack";
 
 import { extAlternation, kindOf, needsPreviewProxy } from "../media/formats";
 import { isMadeStill, stillPicture, stillPicturePath } from "../media/stillPicture";
-import { isSvgStill } from "../media/svgPicture";
 import { transcode } from "../media/transcode";
 
 const VID_RE = new RegExp(`\\.(${extAlternation("video")})$`, "i");
@@ -229,10 +228,7 @@ async function processImage(
 ): Promise<boolean> {
   // Any image may be one: ffmpeg goes by content, so a GIF saved as .png animates in the export.
   // Not behind the importing overlay: the still already draws, unmoving, until its frames land.
-  // Never an SVG: it is drawn once, as it first appears, and ffmpeg never reads it.
-  const animated = isSvgStill(source)
-    ? false
-    : await makeStillFramePack(store, runner, source, signal).catch(() => false);
+  const animated = await makeStillFramePack(store, runner, source, signal).catch(() => false);
   if (!needsPreviewProxy(source)) return animated;
   const abs = await store.resolveRef(source);
   if (!abs) return animated;
