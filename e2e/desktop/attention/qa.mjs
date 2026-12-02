@@ -9,8 +9,8 @@
 //   Run once with this branch's page and once with staging's (--page staging), the same checks say whether an answer
 //   still does what it did.
 //
-//   node --experimental-websocket e2e/desktop/attention/qa.mjs [--page pr|staging] [--page-commit <sha>] [--only a,b]
-//                                                             [--src-change <what was changed on purpose>]
+//   node --experimental-websocket e2e/desktop/attention/qa.mjs [--page pr|round2|staging|broken] [--page-commit <sha>]
+//                                                             [--only a,b] [--src-change <what was changed on purpose>]
 //
 // Groups, in the order they run (--only picks some; a group that needs a clip on the timeline places one):
 //   canvas    a clip that does not fit the project's chosen canvas: the box in front (Keep Current), then behind
@@ -105,9 +105,11 @@ function check(name, ok, detail = {}) {
   report.checks.push({ name, ok: !!ok, ...detail });
   console.log(`${ok ? "PASS" : "FAIL"} ${name} ${JSON.stringify(detail)}`);
 }
+/** The pages that carry the feature: on any other (staging, a page broken on purpose) its checks are only reported. */
+const FEATURE_PAGES = new Set(["pr", "round2"]);
 /** A check of the feature itself: on the page before it (staging) it is only reported. */
 function att(name, ok, detail = {}) {
-  const info = PAGE !== "pr";
+  const info = !FEATURE_PAGES.has(PAGE);
   report.checks.push({ name, ok: !!ok, info, ...detail });
   console.log(`${info ? "INFO" : ok ? "PASS" : "FAIL"} ${name} ${JSON.stringify(detail)}`);
 }
@@ -122,7 +124,7 @@ const TAKES_BACK = (() => {
 })();
 /** A check of the take-back: reported only, on a page that does not have it. */
 function gone(name, ok, detail = {}) {
-  const info = PAGE !== "pr" || !TAKES_BACK;
+  const info = !FEATURE_PAGES.has(PAGE) || !TAKES_BACK;
   report.checks.push({ name, ok: !!ok, info, ...detail });
   console.log(`${info ? "INFO" : ok ? "PASS" : "FAIL"} ${name} ${JSON.stringify(detail)}`);
 }
