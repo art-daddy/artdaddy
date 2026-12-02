@@ -53,9 +53,13 @@ describe("a whole-file answer is sliced to exactly the range asked for", () => {
         expect([...got.bytes]).toEqual([...file.slice(at, end + 1)]);
         expect(own(got.bytes), "mp4box is handed bytes.buffer itself").toBe(true);
         expect(got.start).toBe(at);
-        if (end + 1 >= file.length) expect(got.total).toBe(file.length);
+        // The file's length is known once the body ended inside the read, and never guessed before it did.
+        if (end + 1 > file.length) expect(got.total).toBe(file.length);
+        else if (end + 1 < file.length) expect(got.total).toBe(Number.POSITIVE_INFINITY);
+        else expect([file.length, Number.POSITIVE_INFINITY]).toContain(got.total);
         expect(asked).toEqual([[at, end]]); // one answer held all the file has of the span
       }),
+      { numRuns: 400 },
     );
   });
 
