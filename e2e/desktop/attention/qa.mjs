@@ -15,6 +15,7 @@
 //   canvas    a clip that does not fit the project's chosen canvas: the box in front (Keep Current), then behind
 //             another window (Change to Match), and the person coming back to the box by the taskbar
 //   approval  the assistant's approval lands while the person is in another window; they come back
+//   twowaits  the approval lands while the person is answering one of the app's own boxes, in front
 //   continue  the assistant's Continue pause, the other wait of the assistant, while they are away
 //   question  an export the assistant starts while they are away stops at the export check's question (the PC's free
 //             memory is reported short, as the export lane does: e2e/desktop/export/journey.mjs, pcSays)
@@ -157,7 +158,8 @@ function startBackend() {
     if (text.includes("picture"))
       return {
         kind: "picture",
-        hold: HOLD_MS,
+        // "slow": long enough for the person to open one of the app's boxes before it lands (group twowaits).
+        hold: text.includes("slow") ? 3 * HOLD_MS : HOLD_MS,
         result: calls([
           {
             name: "generate_image",
@@ -977,6 +979,57 @@ async function main() {
       );
       await shot("approval-on-return");
       const wordsBefore = await wordsSoFar();
+      await press("Deny", buttonText("Deny"));
+      await d.waitFor(`!document.body.innerText.includes('wants to:')`, 30_000);
+      await moreWords(wordsBefore);
+    });
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Two waits, and the person is right there: they are answering one of the app's own system boxes (in front) when
+    // the approval lands. The app is in front, so nothing should flash. (A system box takes the focus from the page
+    // and the window, which is what lib/attention.ts reads.)
+    await group("twowaits", async () => {
+      await toFront();
+      await d.key("Escape");
+      const wordsBefore = await wordsSoFar();
+      await sendPrompt("Make a slow picture for the closing.");
+      await d.eval(`import('/src/store/closeCoordinator.ts').then(({ useCloseCoordinator }) => {
+        useCloseCoordinator.getState().setPending({ failedId: ${JSON.stringify(made.main)}, target: null, exit: false, kind: 'unsaved' });
+        return true;
+      })`);
+      await d.waitFor(`document.body.innerText.includes('Save changes before closing?')`, 10_000);
+      await d.clickText("Discard changes", { sel: '[role="dialog"][aria-modal="true"] button' });
+      const b = await waitBox("Discard unsaved changes");
+      const boxSeen = Date.now();
+      await d.waitFor(`document.body.innerText.includes('wants to:')`, 60_000);
+      const landed = backend.answered.filter((a) => a.kind === "picture").pop()?.t ?? Date.now();
+      await sleep(SETTLE_MS);
+      const s = await said(landed - 50);
+      const valid = landed > boxSeen;
+      if (!valid)
+        note(
+          `twowaits: the approval landed before the box was seen open (${boxSeen - landed} ms): not judged`,
+        );
+      else
+        att(
+          "two waits: the approval lands while the person answers the app's own box in front: nothing is asked, nothing flashes",
+          s.flashes === 0 && (!s.outcomes || !s.outcomes.includes("requested")),
+          { ...s, focus: await focusState(), boxOpenBeforeItLandedMs: landed - boxSeen },
+        );
+      const answered = Date.now();
+      answerBox(b, 2);
+      await sleep(AFTER_BACK_MS);
+      att(
+        "two waits: once the box is answered, nothing flashes",
+        flashes(answered + IN_FLIGHT_MS).length === 0,
+        {
+          flashesAfterTheBox: flashes(answered + IN_FLIGHT_MS).length,
+          outcomes: await outcomesSince(answered),
+          focus: await focusState(),
+        },
+      );
+      await press("Cancel", buttonText("Cancel", modal));
+      await d.waitFor(`!document.body.innerText.includes('Save changes before closing?')`, 10_000);
       await press("Deny", buttonText("Deny"));
       await d.waitFor(`!document.body.innerText.includes('wants to:')`, 30_000);
       await moreWords(wordsBefore);
