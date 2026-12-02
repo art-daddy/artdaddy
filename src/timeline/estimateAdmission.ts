@@ -121,7 +121,8 @@ export function noteWatchTick3c(jobId: string): void {
 export interface RunEnd3c {
   jobId: string;
   ended: "done" | "failed" | "cancelled";
-  /** The app stopped the run because it stood still with its processors idle: a hang, which teaches nothing. */
+  /** The run stood still with its processors idle (the app's own stop before 2 Dec 2026, or the person's Stop on the no-progress
+   *  question since): a hang, which teaches nothing. */
   hung: boolean;
   /** How much of the project had been made, 0 to 1 (1 for a finished run). */
   produced: number;

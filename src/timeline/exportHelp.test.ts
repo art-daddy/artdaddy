@@ -222,14 +222,14 @@ describe("the stopped-moving banner and the stall rule's verdict", () => {
       ...over,
     });
 
-  it("shows after 60 s with no progress when the processor is idle, with the words of the copy and the stall rule's promise", () => {
+  it("shows after 60 s with no progress when the processor is idle, with the words of the copy and the question the stall rule will put", () => {
     expect(stopped({ verdict: "idle" })).toEqual({
       kind: "quiet",
       lines: [
         "This export has stopped moving",
         "No progress for 75 s.",
         "Quick export would take about 9 min, starting over.",
-        "ArtDaddy stops it if nothing moves for 3 minutes.",
+        "If nothing moves for 3 minutes, ArtDaddy will ask you what to do.",
       ],
       buttons: ["switch_to_quick", "keep_going", "cancel"],
       quickAvailable: true,

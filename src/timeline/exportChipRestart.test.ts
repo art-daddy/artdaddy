@@ -630,10 +630,12 @@ describe("a failure the chip does not explain is not restarted", () => {
   });
 });
 
-// A chip that hangs is stopped by the no-progress rule. An IDLE stop (the processors and the disk quiet: a driver that hangs uses no
-// processor) is the chip's to answer for and is started again; a stop at the BUSY ceiling is not (the chip was working, and a restart would
-// repeat most of that work on a slower encoder). Only the clock and the interval are faked: everything else runs as in the other journeys.
-describe("an export stopped by the no-progress rule", () => {
+// A chip that hangs used to be stopped by the no-progress rule, and an IDLE stop (a driver that hangs uses no processor) was the chip's to
+// answer for: started again on the processor, the chip set aside for a day. Since 2 Dec 2026 the app never stops an export for making no
+// progress (the owner's decision, art-daddy/backlog#286): it asks the person, Keep waiting or Stop. So a hung chip export is asked about and
+// runs on; nothing starts it again by itself and the chip is not set aside, and the person's Stop is a Cancel, which no reason starts again.
+// Only the clock and the interval are faked: everything else runs as in the other journeys.
+describe("an export on the chip that stops moving", () => {
   const FAKE = {
     toFake: ["setInterval", "clearInterval", "Date"] as (
       "setInterval" | "clearInterval" | "Date"
@@ -651,8 +653,6 @@ describe("an export stopped by the no-progress rule", () => {
     let cpuMs = 0;
     t.jobs.stdout(started.job_id, progressBlock(30, 1000));
     for (let elapsed = 0; elapsed <= seconds; elapsed += 5) {
-      // The app ends the export itself when the rule says so: from then on there is no process left to print anything.
-      if (t.jobs.view(started.job_id)?.state !== "running") break;
       t.jobs.stdout(started.job_id, formatActivityMark({ cpuMs, readBytes: 0 }));
       cpuMs += activity === "busy" ? 7_500 : 5;
       await vi.advanceTimersByTimeAsync(5_000);
@@ -662,39 +662,29 @@ describe("an export stopped by the no-progress rule", () => {
     return { t, started, jobsBefore };
   }
 
-  it("is started again on the processor after an idle stop: a hung driver uses no processor", async () => {
-    const { t, started, jobsBefore } = await hangs("idle", 200);
-    await until(() => expect(t.jobs.submitted.length).toBe(jobsBefore + 1));
-    expect(encoderOf(t.jobs.submitted.at(-1)!)).toBe("x264");
-    expect(listExportRecords()[0]).toMatchObject({
-      attempt: 2,
-      restarted: "processor",
-      restartReason: "chip_failed",
-    });
-    expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
-    expect(markChipSuspect).toHaveBeenCalledTimes(1);
-    t.jobs.exit(t.jobs.submitted.at(-1)!.id, 0);
-    expect(await whenExportEnds(started.job_id)).toMatchObject({ state: "done" });
-    await whenExportsSettle();
-  });
-
-  it("is not started again after a stop at the busy ceiling: the chip was working, so the plain failure and Try again stand", async () => {
-    const { t, started, jobsBefore } = await hangs("busy", 910);
-    await flush(60);
-    expect(t.jobs.submitted).toHaveLength(jobsBefore);
-    expect(listExportRecords()[0]).toMatchObject({
-      job_id: started.job_id,
-      state: "failed",
-      canRetry: true,
-      chipFailed: true,
-    });
-    expect(listExportRecords()[0].error).toMatch(/although the PC stayed busy \(stalled\)/);
-    expect(restartDecisions().map((d) => d.record)).toEqual(["no_route"]);
-    // As in 0.27.0: the chip is set aside and the person's own click runs it on the processor.
-    expect(markChipSuspect).toHaveBeenCalledTimes(1);
-    const [row] = await outcomes();
-    expect(row).toMatchObject({ state: "failed", failure_code: "time_limit", chip_failed: true });
-  });
+  it.each([
+    ["idle, a hung driver", "idle", 200],
+    ["busy, at the ceiling", "busy", 910],
+  ] as const)(
+    "is asked about and runs on when %s: nothing starts it again and the chip is not set aside, and the person's Stop is a Cancel",
+    async (_what, activity, seconds) => {
+      const { t, started, jobsBefore } = await hangs(activity, seconds);
+      expect(useExportJob.getState().live?.asking).toBe(true);
+      expect(t.jobs.submitted).toHaveLength(jobsBefore);
+      expect(listExportRecords()[0]).toMatchObject({ job_id: started.job_id, state: "running" });
+      expect(restartDecisions()).toEqual([]);
+      expect(markChipSuspect).not.toHaveBeenCalled();
+      expect(cancelExport(started.job_id, "person_card")).toBe(true);
+      expect(await whenExportEnds(started.job_id)).toMatchObject({ state: "cancelled" });
+      await whenExportsSettle();
+      expect(t.jobs.submitted).toHaveLength(jobsBefore);
+      expect(restartDecisions()).toEqual([]);
+      expect(markChipSuspect).not.toHaveBeenCalled();
+      const [row] = await outcomes();
+      expect(row).toMatchObject({ state: "cancelled" });
+      expect(row).not.toHaveProperty("chip_failed");
+    },
+  );
 });
 
 // A request from an outside assistant is warned before a long or slow export, and a warning is a question, which refuses a restart nobody is there to answer. The first attempt is judged on the honest figure

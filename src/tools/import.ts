@@ -460,7 +460,7 @@ export { notifyLibraryChanged } from "./libraryCatalog";
 
 /** Content-address media bytes into `<project>/library/<id><ext>` and register
  *  them in `internals/library.json`. Idempotent by content hash: identical bytes
- *  return the SAME id with no duplicate file or catalog entry. */
+ *  return the SAME id with no duplicate file or catalog entry. `opts.notes` starts a new entry's notes. */
 export async function registerLibraryClip(
   store: ProjectStoreAccess,
   bytes: Uint8Array | StagedFile,
@@ -468,7 +468,7 @@ export async function registerLibraryClip(
   kind: string,
   source?: Record<string, unknown>,
   externalPath?: string,
-  opts?: { origin?: MutationOrigin; signal?: AbortSignal },
+  opts?: { origin?: MutationOrigin; signal?: AbortSignal; notes?: string },
 ): Promise<LibEntry> {
   // Reported from the one door every asset enters by, because a refused import ends the
   // session before a prompt ever exists -- the trace just stops, and that is indistinguishable
@@ -517,7 +517,7 @@ async function registerLibraryClipInner(
   kind: string,
   source?: Record<string, unknown>,
   externalPath?: string,
-  opts?: { origin?: MutationOrigin; signal?: AbortSignal },
+  opts?: { origin?: MutationOrigin; signal?: AbortSignal; notes?: string },
 ): Promise<LibEntry> {
   const staged = isStaged(bytes) ? bytes : null;
   const raw = staged ? null : (bytes as Uint8Array);
@@ -645,6 +645,7 @@ async function registerLibraryClipInner(
           added_by: external ? "import_reference" : "import_media",
           added_at: Date.now() / 1000,
           ...(source ? { source } : {}),
+          ...(opts?.notes ? { notes: opts.notes } : {}),
         });
         // sessionLive guard: a write for a closed/superseded session is ABANDONED (returns false), not
         // torn — reject cleanly so the caller maps it + the staged bytes are cleaned below.

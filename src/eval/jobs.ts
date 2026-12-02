@@ -20,8 +20,9 @@
 //     (tools/captionTranscript.ts); after, both answer from the case's words, and get_transcript says where the voice
 //     filter heard no voice as the app does (voice.ts).
 //   - A running export reads in `manage_exports` as a row of the app's own list, look by look as the case scripts it
-//     (`exportLooks`: estimating, a time left that grows, a render that has gone quiet), with the app's own note for a
-//     quiet one (timeline/exportWords.ts quietNoteForAssistant).
+//     (`exportLooks`: estimating, a time left that grows, a render that has gone quiet, one the app is asking the person
+//     about), with the app's own note for a quiet one (timeline/exportWords.ts quietNoteForAssistant) and for one that waits
+//     for the person's answer (waitingNoteForAssistant, and longRunNoteForAssistant after four hours of running).
 //   - The clock is the conversation: a job lands at the first user turn at or after `landsAtTurn` that comes after the
 //     turn that started it. A runner says when a turn begins (JobBoard.atTurn) before any call of that turn runs.
 import { failPendingClip, reconcilePendingMedia, registerPendingClip } from "../tools/import";
@@ -36,7 +37,12 @@ import { joinPath, type LibraryClip, type ProjectStoreAccess } from "../tools/st
 import { videoSeconds } from "../tools/genModels";
 import { clipSourceSpanSeconds, clipSpanToFrames } from "../timeline/helpers";
 import { exportDestination, unresolvedMediaBlockers } from "../timeline/render";
-import { QUIET_SECONDS, quietNoteForAssistant } from "../timeline/exportWords";
+import {
+  QUIET_SECONDS,
+  longRunNoteForAssistant,
+  quietNoteForAssistant,
+  waitingNoteForAssistant,
+} from "../timeline/exportWords";
 import type { ExportReasonCode } from "../api/exportReason";
 import type { Clip, Timeline } from "../timeline/model";
 import {
@@ -93,9 +99,16 @@ const STEADY_LOOK: ExportLook = {
 
 /** A running export's own fields in the app's list (timeline/exportQueue.ts listExportOutcomes), at one look: its stage, how
  *  far it is and what may be said of the time left; once it has made no new picture for a minute, how long, what the app
- *  reads of its processes and the app's own note. A quiet render says no time left (timeline/exportWords.ts timeLeftNow). */
+ *  reads of its processes and the app's own note, which says it waits for the person's answer while the app asks them
+ *  whether to keep waiting or stop. A quiet render says no time left (timeline/exportWords.ts timeLeftNow). One the app asks
+ *  about after four hours of running has the note that says so in place of any other. */
 function runningFields(look: ExportLook): Record<string, unknown> {
   const quiet = look.quiet && look.quiet.seconds >= QUIET_SECONDS ? look.quiet : null;
+  const note = look.asking
+    ? quiet && waitingNoteForAssistant(quiet.seconds, quiet.busy, quiet.busyParts)
+    : look.askingLong
+      ? longRunNoteForAssistant()
+      : quiet && quietNoteForAssistant(quiet.seconds, quiet.busy, quiet.busyParts);
   return {
     stage: "rendering",
     progress_percent: look.progress_percent,
@@ -108,7 +121,7 @@ function runningFields(look: ExportLook): Record<string, unknown> {
           ? { stalled_for_s: quiet.seconds }
           : { quiet_for_s: quiet.seconds }
       : {}),
-    ...(quiet ? { note: quietNoteForAssistant(quiet.seconds, quiet.busy, quiet.busyParts) } : {}),
+    ...(note ? { note } : {}),
   };
 }
 

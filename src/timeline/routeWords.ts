@@ -253,8 +253,10 @@ export interface QuietBannerInput {
   quietSeconds: number;
   quickSeconds: number | null;
   quick: QuickHelp;
-  /** The processor is doing nothing either: ArtDaddy will stop the export itself. */
+  /** Nothing moves and the processes are doing nothing either: the app will ask the person what to do (where it can). */
   idle: boolean;
+  /** The no-progress question can come (its switches are on). Absent, it can. */
+  asks?: boolean;
 }
 
 /** "75 s" under two minutes, "3 min" after: the way the card counts a silence. */
@@ -263,7 +265,8 @@ function describeQuiet(seconds: number): string {
   return whole < 120 ? `${whole} s` : `${Math.floor(whole / 60)} min`;
 }
 
-/** The stopped-moving banner. It speaks of Quick only where Quick would help; the way out, Cancel, is always there. */
+/** The stopped-moving banner. It speaks of Quick only where Quick would help; the way out, Cancel, is always there. The app
+ *  never stops the export for standing still: where it can, it asks the person at three minutes, and says so here. */
 export function describeQuietBanner(input: QuietBannerInput): string[] {
   try {
     const lines = [
@@ -273,7 +276,8 @@ export function describeQuietBanner(input: QuietBannerInput): string[] {
     const quick = timeOf(input.quickSeconds);
     if (input.quick === "helps" && quick)
       lines.push(`Quick export would take ${quick}, starting over.`);
-    if (input.idle) lines.push("ArtDaddy stops it if nothing moves for 3 minutes.");
+    if (input.idle && input.asks !== false)
+      lines.push("If nothing moves for 3 minutes, ArtDaddy will ask you what to do.");
     return lines;
   } catch {
     return ["This export has stopped moving"];

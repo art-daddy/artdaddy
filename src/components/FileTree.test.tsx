@@ -75,6 +75,25 @@ describe("FileTree", () => {
     expect(screen.queryByText("timeline.json")).not.toBeInTheDocument();
   });
 
+  it("says the library's note about a file on its tile, on hover, and nothing on a tile without one", async () => {
+    getFiles.mockResolvedValue([
+      {
+        name: "final 2.mp4",
+        path: "media_beside",
+        type: "file",
+        offline: false,
+        note: "Saved beside.",
+      },
+      { name: "plain.mp4", path: "media_plain", type: "file", offline: false },
+    ]);
+    render(<FileTree projectId="p1" />);
+    const tile = (await screen.findByText("final 2.mp4")).closest("button")!;
+    expect(tile.getAttribute("title")).toBe("final 2.mp4\nSaved beside.");
+    expect(screen.getByText("plain.mp4").closest("button")!.getAttribute("title")).toBe(
+      "plain.mp4",
+    );
+  });
+
   // UJ-091: the library tile says what is being made for it, with the same percent the stage shows.
   describe("a preview copy being built shows on the tile of its file (UJ-091)", () => {
     beforeEach(() => useProxyJobs.setState({ jobs: [] }));
