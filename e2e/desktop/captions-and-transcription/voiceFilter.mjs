@@ -1256,10 +1256,22 @@ async function main() {
     report.notRun.push("everything: ARTDADDY_QA_VAD_INPUTS_ONLY=1 made the inputs only");
     return;
   }
+  // Inside the real-app slot no other ArtDaddy should run and port 19787 should be free; one still closing is waited
+  // for briefly, and an app that stays is not this run's, so never build or start beside it (its exe may be the shared
+  // debug build this run rebuilds).
+  for (
+    const end = Date.now() + 120_000;
+    (otherAppsRunning().length || mcpPortHolder()) && Date.now() < end;
+  )
+    await sleep(5000);
   const others = otherAppsRunning();
   if (others.length)
     throw new Error(
       `another ArtDaddy is running (${others.map((o) => o.pid).join(", ")}): this run waits for it to close`,
+    );
+  if (mcpPortHolder())
+    throw new Error(
+      `port 19787 is held by process ${mcpPortHolder()}, not this run's app: not starting beside it`,
     );
   if (!existsSync(MODEL)) {
     report.notRun.push(
