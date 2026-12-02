@@ -178,7 +178,7 @@ async function outputText(r: Rec): Promise<string> {
 
 describe("run_ffmpeg with a filter that names {out} (the field's calls, on media made here)", () => {
   // The field's case exactly: a project folder with nothing special in its name, under a drive.
-  // On Windows the drive's colon alone made this -22 ("No option name near '/Users/...'").
+  // On Windows the drive's colon alone made this -22 ("No option name near '/Users/you/...'").
   it("in a plain project folder, the filter writes {out} (the drive's colon alone broke it)", async () => {
     const plainDir = path.join(root, "plain").replace(/\\/g, "/");
     await fsp.mkdir(plainDir, { recursive: true });

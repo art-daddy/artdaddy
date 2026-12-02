@@ -11,7 +11,7 @@ import { GraphError, parseGraph, type ModelFilter } from "../test/ffmpegGraphMod
 // as it would have read it with a path that needs no escaping at all.
 
 const WIN_OUT =
-  "C:/Users/me/AppData/Roaming/ArtDaddy/projects/p_1/internals/cache/ffmpeg/run-1/s.txt";
+  "C:/Users/user/AppData/Roaming/ArtDaddy/projects/p_1/internals/cache/ffmpeg/run-1/s.txt";
 
 type Model = ModelFilter[][] | "error";
 function model(graph: string): Model {
@@ -138,8 +138,8 @@ describe("fillArgs: a path is read back whole wherever it stands", () => {
   const nasty = [
     WIN_OUT,
     "D:\\Videos\\it's [final], cut; v=2\\take 1.wav",
-    "/Users/me/My Movies/a:b'c\\d,e;f[g]h=i.mp4",
-    " /home/me/lead and trail /x.txt ",
+    "/Users/user/My Movies/a:b'c\\d,e;f[g]h=i.mp4",
+    " /home/user/lead and trail /x.txt ",
     "\\\\server\\share\\clips\\ü日本 😀.mov",
     "/tmp/tab\there/new\nline/\\",
   ];

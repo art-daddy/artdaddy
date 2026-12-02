@@ -6,8 +6,8 @@
 // splits filters at `,` `;` `[` `]` (and a filter's name from its options at `=`); the option level
 // splits a filter's options at `:` and an option's name from its value at `=`. Both read `\` as an
 // escape and `'...'` as a quote, and both drop unescaped whitespace at the ends of what they read. A
-// Windows path's drive colon ended the option there: `file=C:/Users/...` was read as `file=C` and an
-// option named `/Users/...`, so every such command failed with -22 on Windows (backlog #279), and a
+// Windows path's drive colon ended the option there: `file=C:/Users/you/...` was read as `file=C` and
+// an option named `/Users/you/...`, so every such command failed with -22 on Windows (backlog #279), and a
 // file named `a,b.mp4` could add a filter on any system.
 //
 // So a path in a filtergraph is escaped for both levels, for the place it stands: each character
