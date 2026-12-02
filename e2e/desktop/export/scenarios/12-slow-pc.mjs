@@ -236,7 +236,7 @@ function judgeTimeLeft(t, looks, doneAt, { lowFrom = null } = {}) {
   if (lowFrom === null) t.note(`figures under half of what was left (not judged here): ${lowText(low) || "none"}`);
   else {
     const before = low.filter((x) => x.at < lowFrom);
-    if (before.length) t.note(`within the rule's first 20 s of the slow phase: ${lowText(before)}`);
+    if (before.length) t.note(`not judged (before the rule's first 20 s of the slow phase, when it cannot know the phase is slow): ${lowText(before)}`);
     const judged = low.filter((x) => x.at >= lowFrom);
     t.check("no time left on the card, in the dialog or to the assistant was under half of what was really left", judged.length === 0, lowText(judged));
   }
@@ -543,8 +543,15 @@ export const scenarios = [
       // 8 s of timeline and the 2.033 s end card: 240 + 61 pictures, the card from 80 %. The reviewer's case: 240 pictures
       // in about 80 s, then the end card at one per 4 s. Here the encoder runs 100 ms of every second until the end card
       // (about 4 pictures a second on this PC's pinned encoder), then 25 ms of every 4 s.
+      // The switch is made when the page's share reaches `at` %. The encoder delivers its pictures in bursts and, on a
+      // quiet PC, runs ahead of its own reports, so a switch at 79 % can land after the end card's costly pictures and
+      // leave a slow end of seconds (round 4 of #86: 6 of 8 runs under two minutes). ARTDADDY_QA_SLOW_END_AT moves it
+      // earlier: the slow end then begins in the last of the clip, still after a fast start.
       const seconds = 8;
-      const run = await slowRun(t, { label: "slow end", seconds, initial: "duty 100 1000", at: 79, mode: "duty 25 4000", ms: 1_200_000, every: 2000 });
+      const at = Number(process.env.ARTDADDY_QA_SLOW_END_AT || 79);
+      if (!(at > 0 && at < 100)) throw new Error(`ARTDADDY_QA_SLOW_END_AT must be a share in % between 0 and 100, not ${process.env.ARTDADDY_QA_SLOW_END_AT}`);
+      t.note(`the slowdown starts at ${at} %`);
+      const run = await slowRun(t, { label: "slow end", seconds, initial: "duty 100 1000", at, mode: "duty 25 4000", ms: 1_200_000, every: 2000 });
       const { looks, end, from } = run;
       t.time("export.slowpc.slow-end.save-to-done", run.doneAt * 1000, { timelineSeconds: seconds });
       t.note(`dialog pace, by stage: ${JSON.stringify(stages(looks, "pace"))}`);
