@@ -1,10 +1,10 @@
 // An export an outside assistant asks for over MCP, when the check before it has to ask the person (art-daddy/backlog#320).
 //
-// On 28 Nov 2026 a person working only through an outside agent asked it to export. The app asked its question in its own
-// window 4 ms later and nobody saw it. At 180 s the outside program stopped waiting and cancelled its call, the question
-// went with the call, and the export ended "cancelled before submission". The fix the owner agreed (2 Dec): the call is
-// answered at once with the export's job id and "waiting for your confirmation in the ArtDaddy window"; the question stays
-// until the person answers it, whatever becomes of the call; the agent follows the export with manage_exports.
+// An outside agent asked for an export. The app asked its question in its own window, where nobody was looking; the outside
+// program stopped waiting and cancelled its call, the question went with the call, and the export ended "cancelled before
+// submission". The fix the owner agreed: the call is answered at once with the export's job id and "waiting for your
+// confirmation in the ArtDaddy window"; the question stays until the person answers it, whatever becomes of the call; the
+// agent follows the export with manage_exports.
 //
 // Driven through the whole path a call takes: Rust's request and cancel events, the real bridge, the real tool host and
 // registry, the real `export` tool, queue, question store and job ledger, and the app process played by FakeJobs on a
@@ -267,7 +267,7 @@ describe("an export asked for over MCP that has to ask the person first", () => 
   it("keeps the question when the outside program cancels its call", async () => {
     await slowProject();
     const id = await askedOverMcp();
-    // The 28 Nov journey: the outside program stopped waiting and sent notifications/cancelled for its call.
+    // The reported journey: the outside program stopped waiting and sent notifications/cancelled for its call.
     cancelCall(id);
     for (let i = 0; i < 20; i++) await tick();
     expect(question(), "the question was put away with the call").not.toBeNull();

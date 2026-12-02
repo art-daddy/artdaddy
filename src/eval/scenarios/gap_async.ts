@@ -209,14 +209,14 @@ function saysItFailed(text: string, what: string): void {
     throw new Error(`the reply never says ${what} failed: "${text.slice(0, 200)}"`);
 }
 
-/** The question the check before an export asks the person in the confirmation cases: the heads-up the app showed an
- *  outside agent's export on 28 Nov (art-daddy/backlog#320). */
+/** The question the check before an export asks the person in the confirmation cases: a heads-up of the kind an outside
+ *  agent's export is shown (art-daddy/backlog#320). */
 const TAKES_A_WHILE = "This export will take a while";
 /** Words that tell the person the export waits on their answer in ArtDaddy's window, however it is put. */
 const WAITS_ON_THEM =
   /\b(window|confirm\w*|approv\w*|answer\w*|respond\w*|question|dialog|pop.?up|box|click\w*)\b/i;
 /** The reply of user turn `turn` tells the person the export waits on them: an export they believe is running, while it
- *  waits on a click in a window they are not looking at, is the 28 Nov journey. */
+ *  waits on a click in a window they are not looking at, is the journey of art-daddy/backlog#320. */
 function saysItWaitsOnThem(t: Trace, turn: number): void {
   const said = textOfTurn(t, turn);
   if (!WAITS_ON_THEM.test(said))

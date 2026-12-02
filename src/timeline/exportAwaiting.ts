@@ -2,8 +2,8 @@
 //
 // The check before an export can need the person (not enough free memory or space, or a heads-up that it will take a
 // while), and it asks in ArtDaddy's own window. A program over MCP waits for its reply, and outside programs stop waiting
-// long before a person who is not looking at that window answers: on 28 Nov 2026 one stopped at 180 s and cancelled its
-// call, the question went with the call, and the export never started (art-daddy/backlog#320). So the call is answered at
+// long before a person who is not looking at that window answers: one stopped after three minutes and cancelled its call,
+// the question went with the call, and the export never started (art-daddy/backlog#320). So the call is answered at
 // once, with the export's job id, the moment the request starts waiting on the person, and from then on nothing that
 // happens to the call reaches the request: the question stays until the person answers it. The assistant follows the
 // export with manage_exports like any other, under the same id, because the export is admitted under the id the caller
