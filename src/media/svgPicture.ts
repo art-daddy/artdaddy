@@ -71,6 +71,12 @@ export const SVG_NESTED: SvgProblem = {
   why: "it has another SVG picture or a style sheet written inside it, which ArtDaddy does not draw",
   tooBig: false,
 };
+/** A file whose name or type says SVG while what is in it is something else (an error page saved under the picture's
+ *  name, a photo renamed). */
+export const SVG_NOT_ONE: SvgProblem = {
+  why: "it is named as an SVG picture, but what is in it is not one",
+  tooBig: false,
+};
 export const SVG_UNDRAWABLE: SvgProblem = {
   why: "it could not be drawn as a picture",
   tooBig: false,
@@ -93,6 +99,62 @@ export function svgTextOf(bytes: Uint8Array): string {
   for (let i = 0; i < Math.min(bytes.length, 256); i++) head += String.fromCharCode(bytes[i]);
   const declared = /^\s*<\?xml[^>]*?\bencoding\s*=\s*["']([A-Za-z0-9._:-]+)["']/.exec(head)?.[1];
   return (declared ? decode(declared.toLowerCase()) : null) ?? decode("utf-8") ?? "";
+}
+
+/** What a file's first bytes say it is: `svg` when its first element is `<svg>` (any prefix), after what XML lets come
+ *  before it (a declaration, comments, processing instructions, a DOCTYPE); `not-svg` when anything else comes first;
+ *  `unknown` when the bytes end before the first element's name does, which only bytes that are not the `whole` file
+ *  can. This is what decides whether a file is an SVG, never its name or its type, which a caller chooses. */
+export function svgSniff(bytes: Uint8Array, whole: boolean): "svg" | "not-svg" | "unknown" {
+  const open = whole ? "not-svg" : "unknown";
+  const text = svgTextOf(bytes);
+  let i = 0;
+  for (;;) {
+    while (XML_SPACE.has(text.charCodeAt(i))) i++;
+    if (i >= text.length) return open;
+    if (text[i] !== "<") return "not-svg";
+    let end: number;
+    if (text.startsWith("<?", i)) end = after(text, "?>", i + 2);
+    else if (text.startsWith("<!--", i)) end = after(text, "-->", i + 4);
+    else if (text.startsWith("<!DOCTYPE", i)) end = doctypeEnd(text, i);
+    else {
+      NAME.lastIndex = i + 1;
+      const name = NAME.exec(text)![0];
+      if (i + 1 + name.length >= text.length) return open; // the name may go on past these bytes
+      return name.slice(name.indexOf(":") + 1) === "svg" ? "svg" : "not-svg";
+    }
+    if (end === -1) return open;
+    i = end;
+  }
+}
+
+/** The characters XML counts as white space. */
+const XML_SPACE = new Set([0x20, 0x09, 0x0a, 0x0d]);
+/** An element's name, as far as telling it from what follows it. */
+const NAME = /[^\s/>]*/y;
+
+/** Where `close`, looked for from `from`, ends, or -1. */
+function after(text: string, close: string, from: number): number {
+  const at = text.indexOf(close, from);
+  return at === -1 ? -1 : at + close.length;
+}
+
+/** Where the DOCTYPE that starts at `at` ends (just past its `>`), stepping over quoted literals and over its internal
+ *  subset, whose declarations and comments hold `>`s of their own; -1 when the text ends first. */
+function doctypeEnd(text: string, at: number): number {
+  let inSubset = false;
+  for (let i = at + 9; ;) {
+    const c = text[i];
+    if (c === undefined) return -1;
+    if (c === '"' || c === "'") i = after(text, c, i + 1);
+    else if (inSubset && text.startsWith("<!--", i)) i = after(text, "-->", i + 4);
+    else if (c === ">" && !inSubset) return i + 1;
+    else {
+      if (c === "[") inSubset = true;
+      else if (c === "]") inSubset = false;
+      i++;
+    }
+  }
 }
 
 /** True for the first character of an XML name, as far as telling a start tag from the rest goes. */

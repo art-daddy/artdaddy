@@ -12,6 +12,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import { allTools, paramSchema, type ParamSchema } from "../contract";
 import { setSvgDrawer } from "../media/stillPicture";
+import { prepareSvg } from "../media/svgDraw";
+import { imageProxyName } from "../preview/proxyPaths";
 import { resetImportBatches, withImportBatch } from "../store/importJobs";
 import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import { createToolRegistry } from ".";
@@ -78,8 +80,10 @@ class RecFs implements FsLike {
   async readBytes(p: string): Promise<Uint8Array> {
     this.see(p);
     if (!this.files.has(this.k(p))) throw new Error(`ENOENT ${p}`);
-    // The SVG is the one file whose text is read: the drawer is handed it.
-    if (/\.svg$/i.test(p)) return new TextEncoder().encode(this.files.get(this.k(p)));
+    // An SVG is the one file whose text is read (the door tells one by it, and the drawer is handed it), whatever its
+    // file is called.
+    const text = this.files.get(this.k(p))!;
+    if (text.startsWith("<")) return new TextEncoder().encode(text);
     return new Uint8Array([1, 2, 3]);
   }
   async writeBytes(p: string): Promise<void> {
@@ -535,6 +539,103 @@ describe("an SVG's pixels are read only through the PNG drawn from it", () => {
       expect(read, calls.map((c) => c.join(" ").slice(0, 140)).join("\n")).toBe(true);
     });
   }
+
+  // The same walk over SVGs brought in by import_media however the agent named or typed them. Whether a file is an SVG
+  // is decided once, at the door, from what is in it, and every reader tells one by the name of the file it reads: each
+  // reader must read the PNG drawn from the very file the library row names, and never the SVG, wherever it is kept.
+  const IMPORTS: [string, string, Record<string, unknown>][] = [
+    [
+      "an .svg path under a name of the agent's own",
+      "D:/Footage/brand-logo.svg",
+      { source: { path: "D:/Footage/brand-logo.svg" }, name: "Logo" },
+    ],
+    [
+      "a path whose name does not end in .svg, named as one",
+      "D:/Footage/brand-mark",
+      { source: { path: "D:/Footage/brand-mark" }, name: "mark.svg" },
+    ],
+    [
+      "a path whose name does not end in .svg, typed as one only",
+      "D:/Footage/brand-badge",
+      { source: { path: "D:/Footage/brand-badge", mimeType: "image/svg+xml" } },
+    ],
+  ];
+  /** Import `args` (the SVG at `original` first), then run the call the import's ref makes, on the same project. The
+   *  calls the import made are not the reader's. Returns where the SVG is now, and where its picture is. */
+  async function importThenRun(
+    original: string,
+    args: Record<string, unknown>,
+    call: Call,
+  ): Promise<{ svgs: string[]; picture: string }> {
+    const store = seed();
+    fs.put(original, SVG_TEXT);
+    registerTestDocument(DIR);
+    const registry = createToolRegistry(() => agentToolContext({ store, runner }));
+    const imported = (await registry.run("import_media", args)) as Any;
+    expect(imported.ok, JSON.stringify(imported)).toBe(true);
+    const catalog = JSON.parse(await fs.readTextFile(joinPath(DIR, "internals/library.json")));
+    const row = catalog.clips.find((c: Any) => c.id === imported.media_ref);
+    const file = row.external ? row.path : joinPath(DIR, row.path);
+    calls = [];
+    const [name, callArgs] = call(imported.media_ref);
+    try {
+      await registry.run(name, callArgs);
+    } catch {
+      /* a refusal is a reader that read nothing */
+    }
+    return {
+      svgs: [original, file].map((p) => p.toLowerCase()),
+      picture: joinPath(DIR, "internals/cache/proxies", imageProxyName(file)).toLowerCase(),
+    };
+  }
+  for (const [what, original, args] of IMPORTS) {
+    for (const [param, spec] of Object.entries(PARAMS)) {
+      if (spec.kind !== "library-ref" || !spec.call) continue;
+      const call = spec.call;
+      it(`${what}: ${param} never hands the SVG itself to ffmpeg or ffprobe`, async () => {
+        const { svgs } = await importThenRun(original, args, call);
+        const raw = calls.filter(
+          (c) =>
+            !blindProbe(c) && c.slice(1).some((a) => svgs.some((s) => a.toLowerCase().includes(s))),
+        );
+        expect(raw.map((c) => c.join(" ").slice(0, 200))).toEqual([]);
+      });
+    }
+    for (const param of PIXEL_READERS) {
+      it(`${what}: ${param} reads the PNG drawn from it`, async () => {
+        const { picture } = await importThenRun(original, args, PARAMS[param].call!);
+        expect(drawn).toContain(SVG_TEXT);
+        const read = calls.some(
+          (c) =>
+            (c[0] === "ffmpeg" || c[0] === "ffprobe") &&
+            c.slice(1).some((a) => a.toLowerCase().includes(picture)),
+        );
+        expect(read, calls.map((c) => c.join(" ").slice(0, 140)).join("\n")).toBe(true);
+      });
+    }
+  }
+
+  it("a damaged .svg under a name of the agent's own is refused in words, and leaves no row to read", async () => {
+    // The real checks, on the real text: the stand-in drawer above draws anything.
+    setSvgDrawer(async (text) => {
+      const p = prepareSvg(text);
+      if ("why" in p) return p;
+      return { png: new Uint8Array([0x89, 0x50, 0x4e, 0x47]), width: p.width, height: p.height };
+    });
+    const store = seed();
+    fs.put("D:/Footage/broken.svg", `<svg xmlns="http://www.w3.org/2000/svg"><g></svg>`);
+    registerTestDocument(DIR);
+    const registry = createToolRegistry(() => agentToolContext({ store, runner }));
+    const r = (await registry
+      .run("import_media", { source: { path: "D:/Footage/broken.svg" }, name: "Logo" })
+      .catch((e: unknown) => ({ ok: false, error: String((e as Error).message) }))) as Any;
+    expect(r.ok).toBe(false);
+    expect(String(r.error)).toContain(
+      "'Logo' can't be used as a picture: it is damaged or is not really an SVG picture.",
+    );
+    const catalog = JSON.parse(await fs.readTextFile(joinPath(DIR, "internals/library.json")));
+    expect(catalog.clips.map((c: Any) => c.filename)).not.toContain("Logo");
+  });
 });
 
 // A ref to media the project is MAKING (or that failed, or whose linked file is gone) is a ref that
