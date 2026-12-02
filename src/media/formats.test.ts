@@ -237,24 +237,30 @@ describe("what import_media says about a file it cannot import", () => {
 });
 
 // A camera's raw originals (.braw) were refused at import with nothing a person could act on, and they left
-// (art-daddy/backlog#269). Every refusal of a type ArtDaddy does not take must say that the type is not supported yet,
-// which video it does take (from the one list, never a typed copy) and how to get a copy it takes, in words a person
-// knows: the types by name (MP4, WebM), never a codec (art-daddy/artdaddy#64).
+// (art-daddy/backlog#269). Every refusal of a type ArtDaddy does not take must say that the type is not supported yet and
+// which video it does take (from the one list, never a typed copy), in words a person knows: the types by name (MP4,
+// WebM), never a codec (art-daddy/artdaddy#64). For footage that list is the way forward, MP4 first; how to get such a
+// file is the person's own business, so the text gives no way to convert one.
 describe("what a person is told about a type ArtDaddy does not take", () => {
   const unsupportedExt = fc
     .stringMatching(/^[a-z0-9]{1,6}$/)
     .filter((e) => kindOf(`x.${e}`) === null);
   /** The video list as the text gives it, read back: "MP4, M4V, ... or AVI". */
   const videoListOf = (text: string): string[] => {
-    const m = /takes video as (.+?) files/.exec(text);
+    const m = /video as (.+?) files/.exec(text);
     return m ? m[1].split(/, | or /) : [];
   };
-  /** The type of copy the text asks for ("MP4" in "Save an MP4 copy"), or "" when it asks for none. */
-  const copyAskedFor = (text: string): string => /\bSave an? (\S+) copy\b/.exec(text)?.[1] ?? "";
-  /** Codec names, which a person bringing in a file need not know. */
-  const CODEC = /prores|h\.?\s?26[45]|hevc|\bav1\b|codec/i;
-  /** What the text says once it has named the refused types: the video taken and the way to a copy. */
-  const toldAfterNaming = (text: string): string => text.slice(text.indexOf("ArtDaddy takes"));
+  /** The type the text says to use instead ("MP4" in "Use MP4 or another type"), or "" when it says none. */
+  const typeToUse = (text: string): string => /\bUse (\S+) or another type\b/.exec(text)?.[1] ?? "";
+  /** What the text says once it has named the refused types and said what each is: the types it takes. */
+  const wayForward = (text: string): string =>
+    text.slice(text.search(/(?:Use \S+ or another type )?ArtDaddy takes/));
+  /** A codec, or a way to convert a file: neither is the person's question here. */
+  const CODEC_OR_CONVERSION =
+    /prores|h\.?\s?26[45]|hevc|\bav1\b|codec|\bcop(?:y|ies)\b|\bsave|\bexport|\bconvert|transcod|software|\bapp\b|device/i;
+  const USE = "Use MP4 or another type ArtDaddy takes: ";
+  const TAKES =
+    "video as MP4, M4V, MOV, WebM, MKV or AVI files, plus the usual picture, sound and subtitle files.";
 
   it("has a name for every video type the importer takes: its own extension, in plain capitals", () => {
     expect(Object.keys(VIDEO_FORMAT_NAMES).sort()).toEqual([...VIDEO_EXTS].sort());
@@ -264,16 +270,23 @@ describe("what a person is told about a type ArtDaddy does not take", () => {
     }
   });
 
-  it("says it in full, with no codec names: the camera maker's way for camera raw, the general way for the rest", () => {
+  it("says it in full: what is not supported, then the types to use instead, with no codec and no way to convert", () => {
     expect(unsupportedTypeText("A001_C002.braw")).toBe(
-      "Blackmagic RAW (.braw) files are not supported yet. ArtDaddy takes video as MP4, M4V, MOV, WebM, MKV or AVI " +
-        "files, plus the usual picture, sound and subtitle files. Save an MP4 copy with your camera maker's free " +
-        "software, then import that copy.",
+      `Blackmagic RAW (.braw) files are not supported yet. ${USE}${TAKES}`,
     );
-    expect(unsupportedTypeText("00001.mts")).toBe(
-      ".mts files are not supported yet. ArtDaddy takes video as MP4, M4V, MOV, WebM, MKV or AVI files, plus the " +
-        "usual picture, sound and subtitle files. Save an MP4 copy with the app or device that made it, then import " +
-        "that copy.",
+    expect(unsupportedTypeText("C001_C003.R3D")).toBe(
+      `REDCODE RAW (.r3d) files are not supported yet. ${USE}${TAKES}`,
+    );
+    expect(unsupportedTypeText(["00001.mts", "clip.wmv"])).toBe(
+      `.mts and .wmv files are not supported yet. ${USE}${TAKES}`,
+    );
+    // A text file is not footage, so it is told what it is and what ArtDaddy takes, not to use an MP4.
+    expect(unsupportedTypeText("notes.txt")).toBe(
+      `.txt files are not supported yet. It is a text document, not media. ArtDaddy takes ${TAKES}`,
+    );
+    expect(unsupportedTypeText("Shoot day 1")).toBe(
+      "Folders and files with no extension can't be brought in this way: pick or drop the media files themselves. " +
+        `ArtDaddy takes ${TAKES}`,
     );
   });
 
@@ -283,10 +296,10 @@ describe("what a person is told about a type ArtDaddy does not take", () => {
         const text = unsupportedTypeText(`clip.${ext}`);
         expect(text).toContain("not supported yet");
         expect(videoListOf(text).map((n) => n.toLowerCase())).toEqual([...VIDEO_EXTS]);
-        // ...never names a codec, and any copy it asks for is one the importer takes as video.
-        expect(toldAfterNaming(text)).not.toMatch(CODEC);
-        const copy = copyAskedFor(text);
-        if (copy) expect(kindOf(`x.${copy.toLowerCase()}`), text).toBe("video");
+        // ...names no codec and no way to convert, and any type it says to use is one the importer takes as video.
+        expect(wayForward(text)).not.toMatch(CODEC_OR_CONVERSION);
+        const use = typeToUse(text);
+        if (use) expect(kindOf(`x.${use.toLowerCase()}`), text).toBe("video");
       }),
       { numRuns: 200 },
     );
@@ -295,44 +308,40 @@ describe("what a person is told about a type ArtDaddy does not take", () => {
       expect(kindOf(`x.${n.toLowerCase()}`), n).toBe("video");
   });
 
-  it("tells someone with a camera's raw files to save an MP4 copy with the camera maker's software", () => {
+  it("tells camera raw, named by its maker's name, and any other type it does not know to use MP4 or another type it takes", () => {
     for (const [name, label] of [
       ["A001_C002.braw", "Blackmagic RAW (.braw)"],
       ["D:\\Card\\CLIP.BRAW", "Blackmagic RAW (.braw)"],
       ["A001_C002_0101AB.R3D", "REDCODE RAW (.r3d)"],
       ["clip.crm", "Canon Cinema RAW Light (.crm)"],
+      ["clip.ari", "ARRIRAW (.ari)"],
+      ["clip.mts", ".mts"],
+      ["broadcast.MXF", ".mxf"],
+      ["old.wmv", ".wmv"],
+      ["song.wma", ".wma"],
     ]) {
       const text = unsupportedTypeText(name);
-      expect(text, name).toContain(`${label} files are not supported yet.`);
-      expect(text, name).toContain(
-        "Save an MP4 copy with your camera maker's free software, then import that copy.",
-      );
-      expect(toldAfterNaming(text), name).not.toMatch(CODEC);
+      expect(text, name).toContain(`${label} files are not supported yet. ${USE}`);
+      expect(typeToUse(text), name).toBe("MP4");
     }
   });
 
-  it("gives any other type the general way to a copy, never the camera maker's", () => {
-    for (const name of ["clip.mts", "broadcast.MXF", "old.wmv", "song.wma"]) {
+  it("tells a document, a LUT or a vector image what it is and what ArtDaddy takes, never to use an MP4", () => {
+    for (const name of ["notes.txt", "shot list.pdf", "look.cube", "logo.svg", "README.md"]) {
       const text = unsupportedTypeText(name);
       expect(text, name).toContain(`.${extOf(name)} files are not supported yet.`);
-      expect(text, name).toContain(
-        "Save an MP4 copy with the app or device that made it, then import that copy.",
-      );
-      expect(text, name).not.toContain("camera maker");
+      expect(text, name).toContain(`ArtDaddy takes ${TAKES}`);
+      expect(typeToUse(text), name).toBe("");
     }
-    fc.assert(
-      fc.property(unsupportedExt, (ext) => {
-        const text = unsupportedTypeText(`clip.${ext}`);
-        expect(text.includes("camera maker")).toBe(["braw", "r3d", "crm", "ari"].includes(ext));
-      }),
-      { numRuns: 200 },
-    );
   });
 
-  it("names every type of a mixed refusal, and the camera's way when one of them is camera raw", () => {
+  it("names every type of a mixed refusal, and gives the way forward when any of them may be footage", () => {
     const text = unsupportedTypeText(["A001.braw", "A001.xml", "A002.braw"]);
-    expect(text).toContain("Blackmagic RAW (.braw) and .xml files are not supported yet.");
-    expect(text).toContain("camera maker's free software");
+    expect(text).toBe(
+      `Blackmagic RAW (.braw) and .xml files are not supported yet. ${USE}${TAKES}`,
+    );
+    expect(typeToUse(unsupportedTypeText(["notes.txt", "tape.mts"]))).toBe("MP4");
+    expect(typeToUse(unsupportedTypeText(["notes.txt", "shot list.pdf"]))).toBe("");
     // A folder of many kinds names four and counts the rest, so the notice stays readable.
     const many = unsupportedTypeText(["a.aa", "b.bb", "c.cc", "d.dd", "e.ee", "f.ff"]);
     expect(many).toContain(".aa, .bb, .cc, .dd and 2 other file types are not supported yet.");
@@ -349,8 +358,7 @@ describe("what a person is told about a type ArtDaddy does not take", () => {
     for (const name of ["x.constructor", "x.__proto__"]) {
       for (const text of [unsupportedTypeText(name), unsupportedMediaMessage(name)]) {
         expect(text, name).not.toMatch(/function|native code|\[object/);
-        expect(text, name).toContain(`.${extOf(name)} files are not supported yet.`);
-        expect(text, name).toContain("with the app or device that made it");
+        expect(text, name).toContain(`.${extOf(name)} files are not supported yet. ${USE}`);
       }
     }
   });

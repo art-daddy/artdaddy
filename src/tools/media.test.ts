@@ -450,13 +450,12 @@ describe("runFfmpegTool", () => {
   it("runs ffmpeg with substituted paths and probes the output", async () => {
     const fs = new MockFs();
     fs.touch(joinPath(DIR, "in.mp4"));
-    const outPath = joinPath(DIR, "internals/cache/ffmpeg/o.mp4");
     const calls: string[][] = [];
     const runner: CommandRunner = {
       run: vi.fn(async (program: string, args: string[]) => {
         calls.push([program, ...args]);
         if (program === "ffmpeg") {
-          fs.touch(outPath);
+          fs.touch(args[args.length - 1]);
           return { code: 0, stdout: "", stderr: "" };
         }
         return { code: 0, stdout: PROBE_JSON, stderr: "" };
@@ -473,7 +472,10 @@ describe("runFfmpegTool", () => {
     expect(r.kind).toBe("video");
     const ffmpegCall = calls.find((c) => c[0] === "ffmpeg") as string[];
     expect(ffmpegCall).toContain(joinPath(DIR, "in.mp4"));
-    expect(ffmpegCall).toContain(outPath);
+    // {out} is a new folder of this execution's own in the cache, keeping the name asked for.
+    expect(ffmpegCall[ffmpegCall.length - 1]).toMatch(
+      new RegExp(`^${DIR}/internals/cache/ffmpeg/run-[0-9a-z]+/o\\.mp4$`),
+    );
   });
   it("errors when ffmpeg fails or produces no output", async () => {
     const fs = new MockFs();
@@ -497,9 +499,9 @@ describe("runFfmpegTool", () => {
   async function runOne(args: string[], name: string, code = 0): Promise<Any> {
     const fs = new MockFs();
     fs.touch(joinPath(DIR, "in.wav"));
-    const runner = mockRunner((program) => {
+    const runner = mockRunner((program, args) => {
       if (program !== "ffmpeg") return { code: 0, stdout: PROBE_JSON, stderr: "" };
-      if (code === 0) fs.touch(joinPath(DIR, `internals/cache/ffmpeg/${name}`));
+      if (code === 0) fs.touch(args[args.length - 1]);
       return { code, stdout: "", stderr: code ? "Invalid argument" : "" };
     });
     return runFfmpegTool({ inputs: ["in.wav"], args, output_name: name }, ctxWith(runner, fs));
@@ -566,13 +568,12 @@ describe("clipVideoTool", () => {
   it("trims with -c copy and reports size from the probe", async () => {
     const fs = new MockFs();
     fs.touch(joinPath(DIR, "in.mp4"));
-    const outPath = joinPath(DIR, "internals/cache/cuts/o.mp4");
     const calls: string[][] = [];
     const runner: CommandRunner = {
       run: vi.fn(async (program: string, args: string[]) => {
         calls.push([program, ...args]);
         if (program === "ffmpeg") {
-          fs.touch(outPath);
+          fs.touch(args[args.length - 1]);
           return { code: 0, stdout: "", stderr: "" };
         }
         return { code: 0, stdout: PROBE_JSON, stderr: "" };
@@ -595,13 +596,12 @@ describe("clipVideoTool", () => {
   it("re-encodes when asked", async () => {
     const fs = new MockFs();
     fs.touch(joinPath(DIR, "in.mp4"));
-    const outPath = joinPath(DIR, "internals/cache/cuts/o.mp4");
     const calls: string[][] = [];
     const runner: CommandRunner = {
       run: vi.fn(async (program: string, args: string[]) => {
         calls.push([program, ...args]);
         if (program === "ffmpeg") {
-          fs.touch(outPath);
+          fs.touch(args[args.length - 1]);
           return { code: 0, stdout: "", stderr: "" };
         }
         return { code: 0, stdout: PROBE_JSON, stderr: "" };

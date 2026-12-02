@@ -297,7 +297,7 @@ test.describe("importing media", () => {
   });
 
   // art-daddy/backlog#269: a camera's raw originals were turned away with nothing a person could act on.
-  test("a camera's raw file dropped on the library is turned away with the video ArtDaddy takes and how to get a copy", async ({
+  test("a camera's raw file dropped on the library is turned away with the video ArtDaddy takes, to use instead", async ({
     qa,
   }) => {
     const id = await openProject(qa, PROJECT);
@@ -305,7 +305,7 @@ test.describe("importing media", () => {
     const [raw] = await onDisk(qa, { "A001_C002.braw": "notes.pdf" });
     await osDrop(qa.page, [raw], libraryPane(qa.page));
     await expect(notice(qa.page)).toContainText(
-      /Couldn't import A001_C002\.braw: Blackmagic RAW \(\.braw\) files are not supported yet\..*MP4.*MOV.*Save an MP4 copy with your camera maker's free software/,
+      /Couldn't import A001_C002\.braw: Blackmagic RAW \(\.braw\) files are not supported yet\. Use MP4 or another type ArtDaddy takes: video as MP4.*MOV/,
       { timeout: 10_000 },
     );
     expect(await savedRows(qa, id)).toEqual([]);

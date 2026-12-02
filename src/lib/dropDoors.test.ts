@@ -74,7 +74,7 @@ describe("a drop of paths (desktop)", () => {
   });
 
   // art-daddy/backlog#269: a camera's .braw originals were turned away without a word a person could act on.
-  it("tells the person which camera files it turned away, the video ArtDaddy takes, and how to get a copy", () => {
+  it("tells the person which camera files it turned away and the video ArtDaddy takes instead", () => {
     const media = acceptDroppedPaths(
       ["D:\\Card\\A001_C001.braw", "D:\\Card\\A001_C002.braw", "D:\\Card\\sound.wav"],
       "p1",
@@ -85,9 +85,8 @@ describe("a drop of paths (desktop)", () => {
     );
     const text = String(notice());
     expect(text).toContain("Blackmagic RAW (.braw) files are not supported yet.");
-    expect(text).toContain("ArtDaddy takes video as MP4, M4V, MOV, WebM, MKV or AVI files");
     expect(text).toContain(
-      "Save an MP4 copy with your camera maker's free software, then import that copy.",
+      "Use MP4 or another type ArtDaddy takes: video as MP4, M4V, MOV, WebM, MKV or AVI files",
     );
   });
 

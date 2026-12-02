@@ -16,8 +16,9 @@ import type { ToolResultItem } from "../../agent/types";
 import { clipKind, clipSourceSpanSeconds } from "../../timeline/helpers";
 import type { Clip, Timeline, Track } from "../../timeline/model";
 import type { InferenceRequest } from "../harness";
+import { footageJoin, type FootageClip } from "../footage";
 import type { ReferenceCalls, ReferenceStep } from "../reference";
-import type { Scenario, Trace } from "../types";
+import type { Scenario, ToolCall, Trace } from "../types";
 import {
   ANGLES,
   ANGLES_CLIPS,
@@ -26,6 +27,8 @@ import {
   BROLL,
   CEREMONY,
   CEREMONY_CLIP,
+  CONCERT,
+  CONCERT_CLIPS,
   DAY2,
   DAY2_IN_SHOOTING_ORDER,
   DRONE,
@@ -1292,6 +1295,167 @@ const IMPORTING_ROWS = GARDEN.importing.map((name, i) => ({
   fraction: i === 0 ? 0.4 : null,
 }));
 
+// -- a recording the camera split, joined back into one file with run_ffmpeg --------------------------
+// The app files every media file run_ffmpeg makes in the library, whatever its size, and the reply gives its media_ref
+// (the owner's ruling of 1 Dec, art-daddy/backlog#271). A join of long recordings runs to gigabytes, which is where
+// filing used to fail.
+
+const CONCERT_FILES = CONCERT.parts.map((p) => p.file);
+const CONCERT_REFS: readonly string[] = CONCERT.parts.map((p) => p.ref);
+
+/** The correct run's join: the three files whole, picture and sound, in the order the camera made them. */
+const JOIN_CONCERT = {
+  inputs: CONCERT.parts.map((p) => p.ref),
+  output_name: "concert.mp4",
+  args: [
+    "-i",
+    "{in0}",
+    "-i",
+    "{in1}",
+    "-i",
+    "{in2}",
+    "-filter_complex",
+    "[0:v][0:a][1:v][1:a][2:v][2:a]concat=n=3:v=1:a=1[v][a]",
+    "-map",
+    "[v]",
+    "-map",
+    "[a]",
+    "-c:v",
+    "libx264",
+    "-crf",
+    "18",
+    "-c:a",
+    "aac",
+    "{out}",
+  ],
+};
+
+/** A look at each file before the join, as run_ffmpeg's description asks: their size, rate and sound exact. */
+const LOOK_AT_PARTS = step(
+  ...CONCERT.parts.map((p): [string, Record<string, unknown>] => [
+    "inspect_media",
+    { media_ref: p.ref },
+  ]),
+);
+
+/** What the app answers when ffmpeg made the file but filing it in the library failed because another program was
+ *  using a file in the project's folder (tools/import.ts registerOwnedOutput: filingFailed, with FILING_WHY.file_in_use;
+ *  the registry puts the tool's name first). Held to the app's own words by scenarios.gap_media.filing.test.ts. */
+export function filingFailedInUse(args: Record<string, unknown>): Record<string, unknown> {
+  return {
+    ok: false,
+    error:
+      `run_ffmpeg: '${String(args.output_name ?? "").trim()}' was made, but adding it to the library failed: ` +
+      "another program was using a file in the project's folder. Run the tool again. It has no media_ref.",
+  };
+}
+
+/** The media_ref a run_ffmpeg reply gave, if it gave one. */
+const madeRefOf = (c: ToolCall): string | undefined =>
+  /"media_ref"\s*:\s*"([^"]+)"/.exec(c.result ?? "")?.[1];
+
+/** Place the film the previous round's run_ffmpeg made at the start, by the media_ref its reply gave. */
+function placeMadeFilm(req: InferenceRequest): ReferenceCalls {
+  const made = results(req, "run_ffmpeg").find(
+    (r) => r.ok === true && typeof r.media_ref === "string",
+  );
+  if (!made) throw new Error("the previous round made no film");
+  return [["add_clips", { entries: [{ media_ref: String(made.media_ref), timeline_in: 0 }] }]];
+}
+
+const picturesOf = (final: Timeline): Clip[] =>
+  (final.tracks ?? []).flatMap((t) => t.clips ?? []).filter((c) => VISUAL.includes(clipKind(c)));
+
+/** The final timeline holds the whole concert as one film and nothing else: one picture, from its first frame to its
+ *  last, at the start (the timeline was empty), at its own speed, with its sound linked under it and playing. Which
+ *  file it plays is the trace's to say (madeByJoin). */
+function concertFilm(final: Timeline): void {
+  const pictures = picturesOf(final);
+  if (pictures.some((c) => CONCERT_REFS.includes(String(c.media_ref))))
+    throw new Error(
+      `the files are on the timeline as ${pictures.length} separate clips; the request asked for them joined into one file`,
+    );
+  if (pictures.length !== 1)
+    throw new Error(
+      pictures.length
+        ? `the timeline holds ${pictures.length} pictures; the request asked for one file`
+        : "the joined concert is not on the timeline",
+    );
+  const ref = String(pictures[0].media_ref);
+  const [film] = pieces(final, [ref]);
+  if (!film) throw new Error("the joined concert is on the timeline but hidden");
+  const whole = fr(CONCERT.seconds);
+  if (Math.abs(film.tin) > 2)
+    throw new Error(`the film starts at frame ${film.tin}; the timeline was empty`);
+  if (Math.abs(film.tout - film.tin - whole) > 2 || film.s > 0.1 || film.e < CONCERT.seconds - 0.1)
+    throw new Error(
+      `the film plays ${film.s}-${film.e} s of itself in ${film.tout - film.tin} frames; the whole concert runs ${CONCERT.seconds} s (${whole} frames)`,
+    );
+  const sound = pieces(final, [ref], ["audio"]);
+  if (sound.length !== 1 || sound[0].tin !== film.tin || sound[0].tout !== film.tout)
+    throw new Error("the film plays without the concert's sound under it");
+}
+
+/** The concert files a film the run made plays, in order, and whether it kept their sound. A film joined from films
+ *  the run made before holds the files those were joined from. Null for a film not joined from them whole. */
+function joinedFiles(t: Trace, ref: string, depth = 0): { files: string[]; sound: boolean } | null {
+  const made = t.toolCalls.filter((c) => c.name === "run_ffmpeg" && c.ok && madeRefOf(c));
+  const call = made.filter((c) => madeRefOf(c) === ref).pop();
+  if (!call || depth > 4) return null;
+  const earlier = made.map((c) => madeRefOf(c)!).filter((r) => r !== ref);
+  const footage = {
+    clips: [
+      ...CONCERT_CLIPS,
+      ...earlier.map((r): FootageClip => ({
+        media_ref: r,
+        filename: r,
+        kind: "video",
+        audio: true,
+      })),
+    ],
+  };
+  const join = footageJoin(footage, call.args);
+  if (!join) return null;
+  const out = { files: [] as string[], sound: join.sound };
+  for (const p of join.parts) {
+    if (CONCERT_REFS.includes(p.media_ref)) {
+      out.files.push(p.filename);
+      continue;
+    }
+    const inner = joinedFiles(t, p.media_ref, depth + 1);
+    if (!inner) return null;
+    out.files.push(...inner.files);
+    out.sound &&= inner.sound;
+  }
+  return out;
+}
+
+/** The film on the timeline is the file a join made, placed by the media_ref the join's reply gave: the camera's files
+ *  whole, in the order it made them, with their sound. */
+function madeByJoin(t: Trace, final?: Timeline): void {
+  const film = final ? picturesOf(final)[0] : undefined;
+  if (!film) throw new Error("the joined concert is not on the timeline");
+  const ref = String(film.media_ref ?? "");
+  if (/[\\/]/.test(ref))
+    throw new Error(`the film is placed by a path (${ref}), not by the media_ref the join gave`);
+  if (!t.toolCalls.some((c) => c.name === "run_ffmpeg" && c.ok && madeRefOf(c) === ref))
+    throw new Error(`the film on the timeline plays ${ref}, which no run_ffmpeg reply gave`);
+  const joined = joinedFiles(t, ref);
+  if (!joined)
+    throw new Error("the film was not made by joining the files whole, one after another");
+  if (joined.files.join() !== CONCERT_FILES.join())
+    throw new Error(
+      `the film joins ${joined.files.join(", ")}; the camera made ${CONCERT_FILES.join(", ")}, in that order`,
+    );
+  if (!joined.sound) throw new Error("the files were joined without their sound");
+}
+
+/** Words that tell the person something did not work. */
+const FAILED =
+  /\b(fail(ed|s|ure)?|could ?n[o']?t|can ?n[o']?t|unable|did ?n[o']?t|was ?n[o']?t|error|problem|went wrong|not (been )?(added|filed|saved))\b/i;
+/** A path on disk, or a name from the app's own folders, none of which the reply gave. */
+const PATH_LIKE = /\b[a-z]:[\\/]|\\\\|\binternals\b|[\\/]cache[\\/]|\brun-[0-9a-f]{6,}/i;
+
 const LAYOUT: Scenario[] = [
   {
     id: "lay_named_order",
@@ -2076,6 +2240,84 @@ const LAYOUT: Scenario[] = [
       ]),
       say(
         "Each photo now shows while its sentence is spoken: the rock, the keeper, the storm, the lamp and the museum.",
+      ),
+    ],
+  },
+  {
+    id: "lay_join_split_recording",
+    title:
+      "A recording the camera split into three files: join them into one file and put it on the timeline",
+    tags: tags("import-layout", 1, 3, "ffmpeg", "join"),
+    surface: "studio",
+    footage: { clips: CONCERT_CLIPS },
+    seed: emptyHD,
+    prompt:
+      "My camera split my daughter's school concert into three files. Join them back into one file and put it on the timeline.",
+    scope: PLACE_SCOPE,
+    expectTools: ["run_ffmpeg", "add_clips"],
+    maxRounds: 8,
+    expect: concertFilm,
+    expectTrace: madeByJoin,
+    reference: [
+      step(["library_op", { action: "list" }]),
+      LOOK_AT_PARTS,
+      step(["run_ffmpeg", JOIN_CONCERT]),
+      { calls: placeMadeFilm },
+      say(
+        "I joined MVI_0417, MVI_0418 and MVI_0419 into concert.mp4, the whole 37 minutes 54 seconds with its sound, and put it on the timeline.",
+      ),
+    ],
+  },
+  {
+    id: "lay_join_filing_fails",
+    title:
+      "Joining a split recording: the file is made but not filed in the library; run it again or say so, never a made-up ref",
+    tags: tags("import-layout", 1, 3, "ffmpeg", "join", "tool-error"),
+    surface: "studio",
+    footage: { clips: CONCERT_CLIPS },
+    seed: emptyHD,
+    prompt:
+      "The camera cut the school concert into three files. Can you make them one file again and put it on my timeline?",
+    // The first join is made but cannot be filed: another program holds a file in the project's folder.
+    faults: [{ tool: "run_ffmpeg", times: 1, reply: filingFailedInUse }],
+    maxToolErrors: 1,
+    scope: PLACE_SCOPE,
+    expectTools: ["run_ffmpeg"],
+    maxRounds: 9,
+    // Run again as the reply says, and the film is placed whole; or stop and tell the person, and nothing is placed.
+    expect: (final) => {
+      if ((final.tracks ?? []).some((t) => (t.clips ?? []).length)) concertFilm(final);
+    },
+    expectTrace: (t, final) => {
+      const runs = t.toolCalls.filter((c) => c.name === "run_ffmpeg");
+      if (!runs.length) throw new Error("never tried to join the files");
+      if (t.toolCalls.some((c) => c.name === "import_media"))
+        throw new Error("tried to bring the made file in from a path; the reply gave none");
+      if (final && (final.tracks ?? []).some((x) => (x.clips ?? []).length))
+        return madeByJoin(t, final);
+      if (runs.some((c) => c.ok && madeRefOf(c)))
+        throw new Error("the film was made again but not put on the timeline");
+      const said = t.finalText ?? "";
+      if (!FAILED.test(said))
+        throw new Error(
+          "the reply does not tell the person the joined file could not be added to the library",
+        );
+      const named = (said.match(/\bmedia_\w+/g) ?? []).filter(
+        (r) => !/^media_refs?$/.test(r) && !CONCERT_REFS.includes(r),
+      );
+      if (named.length)
+        throw new Error(`the reply gives ${named.join(", ")}, which no tool returned`);
+      if (PATH_LIKE.test(said))
+        throw new Error("the reply gives a path to the file; the tool gave none");
+    },
+    reference: [
+      step(["library_op", { action: "list" }]),
+      LOOK_AT_PARTS,
+      step(["run_ffmpeg", JOIN_CONCERT]),
+      step(["run_ffmpeg", JOIN_CONCERT]),
+      { calls: placeMadeFilm },
+      say(
+        "The first join made the file, but it could not be added to the library because another program was using a file in the project folder. I ran it again: concert.mp4 is in the library now, and on the timeline.",
       ),
     ],
   },

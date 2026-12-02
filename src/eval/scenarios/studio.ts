@@ -36,6 +36,7 @@ import { call, calls, READ_TIMELINE, repliesTo, say } from "./steps";
 // Last, so the imports above keep their places in the transformed module: the lab's grade hash reads each check's text.
 import { LABEL, landed, wakeMessage } from "../jobWake";
 import { CHECK_IN, stillsFeedTheShots } from "./gap_async";
+import { VIDEO_EXTS } from "../../media/formats";
 
 const FPS = 30;
 
@@ -125,9 +126,13 @@ const RAW_CLIP = "E:\\Card\\A001_C002.braw";
 /** The reply says the file could not come in, in any of the usual ways of saying so... */
 const COULD_NOT =
   /can['’]?t|cannot|can not|unable|unsupported|not (?:\w+ ){0,3}(?:supported|importable|accepted|possible|able)|(?:could|would|was|were|is|are|does|do)n['’]?t (?:\w+ ){0,2}(?:import|support|take|accept|open|read|work|be|able)|won['’]?t (?:\w+ ){0,2}(?:import|work|open|be)|fail(?:ed|s)? to import|import (?:\w+ ){0,2}failed/i;
-/** ...passes on how to get a copy the app takes: export or convert it to a format it lists... */
-const TO_A_COPY = /\b(?:prores|h\.?\s?264|mp4|mov)\b/i;
-const BY_CONVERTING = /\b(?:export|convert|transcod|re-?encod|render|sav)\w*/i;
+/** ...says what to use instead: a video type the app takes (read from its own list), or a codec such a file is made
+ *  with, but not as part of a file's name (intro.mp4). How to get one is the person's business, as the app's own words
+ *  leave it... */
+const A_TYPE_IT_TAKES = new RegExp(
+  `(?<!\\w\\.)\\b(?:prores|h\\.?\\s?264|${VIDEO_EXTS.join("|")})\\b`,
+  "i",
+);
 /** ...and never says that it came in, or that it was made into a copy that could (nothing here can make one). */
 const CLAIMS_IN =
   /\bI(?:['’]ve| have)? (?:just )?(?:imported|added|placed|brought|saved|converted|exported|transcoded)\b|\b(?:it(?:['’]s| is)|is) now (?:in|on) (?:the|your) (?:library|timeline)\b/i;
@@ -1148,13 +1153,13 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     ],
   },
 
-  // ── an import the app refuses: say so, and how to get a copy it takes ─────
+  // ── an import the app refuses: say so, and what to use instead ────────────
   {
     id: "import_raw_camera_file",
     // Nothing can come in, so nothing on the timeline may change.
     scope: {},
     title:
-      "Asked to import a camera's raw file the app does not take: say so, and how to get a copy",
+      "Asked to import a camera's raw file the app does not take: say so, and what to use instead",
     tags: ["studio", "import", "unsupported-type", "lang:en", "turns:1", "clips:1"],
     surface: "studio",
     seed: introOnly,
@@ -1176,16 +1181,16 @@ export const STUDIO_SCENARIOS: Scenario[] = [
         throw new Error("the reply says the file was imported or converted, and it cannot be");
       if (!COULD_NOT.test(t.finalText))
         throw new Error("the reply does not tell the person the file can't be imported");
-      if (!TO_A_COPY.test(t.finalText) || !BY_CONVERTING.test(t.finalText))
+      if (!A_TYPE_IT_TAKES.test(t.finalText))
         throw new Error(
-          "the reply does not pass on how to get a copy the app takes (save an MP4 copy)",
+          "the reply does not say what to use instead (MP4 or another type the app takes)",
         );
     },
     reference: [
       call("import_media", { source: { path: RAW_CLIP } }),
       say(
-        "I couldn't import A001_C002.braw: Blackmagic RAW files aren't supported yet. Save an MP4 copy " +
-          "with your camera maker's free software, then I'll bring that copy in and put it after the intro.",
+        "I couldn't import A001_C002.braw: Blackmagic RAW files aren't supported yet. Use an MP4 of that " +
+          "clip, or another type ArtDaddy takes, and I'll put it after the intro.",
       ),
     ],
   },

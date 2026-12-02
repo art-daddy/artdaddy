@@ -1247,3 +1247,61 @@ export const GARDEN_CLIPS: FootageClip[] = GARDEN.inLibrary.map((ref, i) =>
     `a garden shot, number ${i + 1}: flowers in the morning`,
   ),
 );
+
+// -- a recording the camera split into files --------------------------------------------------------
+
+/** A school concert filmed from the back of the hall on one camera that starts a new file every 4 GB:
+ *  one recording, three files numbered in the order they were made, each going on where the last
+ *  one stopped. Together they run 37 min 54 s. */
+export const CONCERT = {
+  parts: [
+    { ref: "media_mvi_0417", file: "MVI_0417.MP4", seconds: 936 },
+    { ref: "media_mvi_0418", file: "MVI_0418.MP4", seconds: 936 },
+    { ref: "media_mvi_0419", file: "MVI_0419.MP4", seconds: 402 },
+  ],
+  seconds: 2274,
+} as const;
+const CONCERT_SOUND = "Children singing with a piano, and applause between the songs.";
+export const CONCERT_CLIPS: FootageClip[] = [
+  {
+    media_ref: CONCERT.parts[0].ref,
+    filename: CONCERT.parts[0].file,
+    kind: "video",
+    duration_s: CONCERT.parts[0].seconds,
+    audio: true,
+    sound: CONCERT_SOUND,
+    shots: [
+      shot(0, 95, "a school hall filling up with parents; the stage is empty"),
+      shot(95, 600, "the junior choir on the stage singing their first song, a teacher conducting"),
+      shot(
+        600,
+        936,
+        "the junior choir starting their second song; the file stops in the middle of it",
+      ),
+    ],
+  },
+  {
+    media_ref: CONCERT.parts[1].ref,
+    filename: CONCERT.parts[1].file,
+    kind: "video",
+    duration_s: CONCERT.parts[1].seconds,
+    audio: true,
+    sound: CONCERT_SOUND,
+    shots: [
+      shot(0, 210, "the junior choir carrying on with their second song from the middle"),
+      shot(210, 936, "the school orchestra playing, the violins at the front of the stage"),
+    ],
+  },
+  {
+    media_ref: CONCERT.parts[2].ref,
+    filename: CONCERT.parts[2].file,
+    kind: "video",
+    duration_s: CONCERT.parts[2].seconds,
+    audio: true,
+    sound: CONCERT_SOUND,
+    shots: [
+      shot(0, 330, "the orchestra finishing, then the whole school singing the last song together"),
+      shot(330, 402, "the children bowing while the audience applauds; the recording stops"),
+    ],
+  },
+];
