@@ -47,7 +47,6 @@ import { record as recordTime } from "../../lib/timing.mjs";
 import { connectPage } from "../export/cdp.mjs";
 import {
   exportProcesses,
-  importFiles,
   nativeDialog,
   openExportDialog,
   pcSays,
@@ -578,6 +577,7 @@ async function main() {
     }
     return out;
   }
+  const projectDir = (id) => path.join(projectsRoot(), id);
 
   try {
     report.build.shell = buildShell();
@@ -796,7 +796,6 @@ async function main() {
           ])
         : null;
 
-    const projectDir = (id) => path.join(projectsRoot(), id);
     const savedTimeline = (id) => {
       try {
         return JSON.parse(
@@ -832,6 +831,11 @@ async function main() {
     // Set-up: two spare projects (made through the app's store), then the one the person works in, made through
     // File > New Project with its canvas chosen (9:16), and the assistant switched on (no server says who is signed in).
 
+    // The assistant is switched on before the project opens: the change re-draws the screen, and a file handed to a
+    // file input in the middle of that is lost (it happened to two runs on 2 Dec).
+    await d.eval(
+      `import('/src/store/auth.ts').then((m) => { m.useAuth.setState({ status: 'unlocked' }); return true; })`,
+    );
     const spares = await d.eval(`import('/src/store/projects.ts').then(async ({ useProjects }) => {
       const a = await useProjects.getState().create(${JSON.stringify(`${PREFIX} keep`)}, '16:9');
       const b = await useProjects.getState().create(${JSON.stringify(`${PREFIX} trash`)}, '16:9');
@@ -857,9 +861,43 @@ async function main() {
     await d.eval(
       `import('/src/store/auth.ts').then((m) => { m.useAuth.setState({ status: 'unlocked' }); return true; })`,
     );
+    await sleep(1500);
     const project = { id: made.main, dir: projectDir(made.main) };
-    const lib = await importFiles(d, project, [media]);
-    const entry = lib[path.basename(media)];
+    /** Import the file the way the library's input takes it (copied into the project), judged on library.json. The
+     *  library's input is the first of the page's file inputs; should a try take nothing, the next is handed the file. */
+    const importMedia = async (file) => {
+      const libraryFile = path.join(project.dir, "internals", "library.json");
+      const want = path.basename(file);
+      const found = () => {
+        try {
+          return (JSON.parse(readFileSync(libraryFile, "utf8")).clips ?? []).find(
+            (c) => c.filename === want,
+          );
+        } catch {
+          return undefined;
+        }
+      };
+      const sel = `input[type=file][accept*="video"]`;
+      await d.cdp.send("DOM.enable").catch(() => {});
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const n = await d.eval(`document.querySelectorAll(${JSON.stringify(sel)}).length`);
+        const index = n ? attempt % n : 0;
+        const { result } = await d.cdp.send("Runtime.evaluate", {
+          expression: `document.querySelectorAll(${JSON.stringify(sel)})[${index}]`,
+        });
+        if (result?.objectId)
+          await d.cdp.send("DOM.setFileInputFiles", { files: [file], objectId: result.objectId });
+        const end = Date.now() + 90_000;
+        while (Date.now() < end) {
+          const hit = found();
+          if (hit) return hit;
+          await sleep(400);
+        }
+        note(`import: try ${attempt + 1} (file input ${index} of ${n}) took nothing in 90 s`);
+      }
+      throw new Error(`${want} never reached the library`);
+    };
+    const entry = await importMedia(media);
     const ref =
       path.isAbsolute(String(entry.path)) || /^[A-Za-z]:[\\/]/.test(String(entry.path))
         ? entry.id
@@ -1735,12 +1773,25 @@ async function main() {
         );
       made.out = out;
     });
+  } catch (e) {
+    // Said now: an error in the clean-up below must not hide what stopped the run.
+    console.error("the run stopped:", e);
+    report.error = String(e?.stack ?? e);
+    throw e;
   } finally {
     report.standIn = backend.seen;
     await keepRecord().catch(() => {});
     // Put it back: the projects (through the app: started again if the quit closed it), the app, the page, the stand-in,
-    // the test window and the front, the link key, and this identity's own folders.
-    try {
+    // the test window and the front, the link key, and this identity's own folders. Each step on its own: one that
+    // fails does not leave the rest undone.
+    const step = async (what, fn) => {
+      try {
+        await fn();
+      } catch (e) {
+        check(`clean-up: ${what}`, false, { error: String(e?.stack ?? e).slice(0, 400) });
+      }
+    };
+    await step("the projects", async () => {
       if (report.build.shell && !running(app)) {
         await connect("cleanup");
         await sleep(2000);
@@ -1752,7 +1803,10 @@ async function main() {
           { partials: partialsIn(made.out) },
         );
       if (d && running(app)) {
-        const removed = await removeProjects([made.main, made.keep]);
+        const ids = [made.main, made.keep];
+        // A spare that was not trashed (the projects group did not get that far) goes with them.
+        if (made.trash && !made.trashed && existsSync(projectDir(made.trash))) ids.push(made.trash);
+        const removed = await removeProjects(ids);
         report.projectsRemoved = removed;
         check(
           "this run's projects are removed (folder and list)",
@@ -1760,15 +1814,14 @@ async function main() {
           { removed },
         );
       }
-    } catch (e) {
-      check("this run's projects are removed (folder and list)", false, { error: String(e) });
-    }
+    });
     // What this run sent to the Recycle Bin (the project deleted with OK; on a page with its answers swapped, any of
     // them) is removed from it. Only this run's own project ids are touched.
-    const binIds = [made.trash, made.keep, made.main].filter(
-      (x) => x && x.startsWith(`${PREFIX}_`),
-    );
-    if (binIds.length) {
+    await step("the Recycle Bin", async () => {
+      const binIds = [made.trash, made.keep, made.main].filter(
+        (x) => x && x.startsWith(`${PREFIX}_`),
+      );
+      if (!binIds.length) return;
       const r = spawnSync(
         "powershell",
         [
@@ -1788,27 +1841,20 @@ async function main() {
           },
         );
       else note(`Recycle Bin: ${r.stdout.trim() || 0} item(s) of this run removed`);
-    }
-    // A spare that was not trashed (the projects group did not get that far) is removed with the others.
-    if (made.trash && !made.trashed && existsSync(projectDir(made.trash)) && d && running(app)) {
-      const removed = await removeProjects([made.trash]).catch((e) => [{ error: String(e) }]);
-      check(
-        "the spare project is removed (folder and list)",
-        removed.every((r) => r.gone),
-        { removed },
-      );
-    }
-    try {
-      d?.close();
-    } catch {
-      /* gone */
-    }
-    if (app?.pid)
-      spawnSync("taskkill.exe", ["/PID", String(app.pid), "/T", "/F"], { encoding: "utf8" });
-    await page.close().catch(() => {});
-    await backend.close().catch(() => {});
-    await win.command(`give ${before.foreground.hwnd}`, "give").catch(() => {});
-    await win.command("quit", "quit").catch(() => {});
+    });
+    await step("the app, the page, the stand-in and the test window", async () => {
+      try {
+        d?.close();
+      } catch {
+        /* gone */
+      }
+      if (app?.pid)
+        spawnSync("taskkill.exe", ["/PID", String(app.pid), "/T", "/F"], { encoding: "utf8" });
+      await page.close().catch(() => {});
+      await backend.close().catch(() => {});
+      await win.command(`give ${before.foreground.hwnd}`, "give").catch(() => {});
+      await win.command("quit", "quit").catch(() => {});
+    });
     spawnSync("reg", ["delete", `HKCU\\Software\\Classes\\${LINK_SCHEME}`, "/f"], {
       encoding: "utf8",
     });
@@ -1852,7 +1898,9 @@ main()
   })
   .catch((e) => {
     console.error(e);
-    report.error = String(e?.stack ?? e);
+    const said = String(e?.stack ?? e);
+    report.error =
+      report.error && report.error !== said ? `${report.error}\n--- then:\n${said}` : said;
     writeFileSync(path.join(runDir, "report.json"), JSON.stringify(report, null, 2));
     process.exit(1);
   });
