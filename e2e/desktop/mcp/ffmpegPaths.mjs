@@ -312,8 +312,10 @@ const rowFile = (dir, row) =>
   isAbs(String(row.path)) ? String(row.path) : path.join(dir, ...String(row.path).split("/"));
 
 /** What a reply must never show the agent: a drive path, the Windows account's name, the app's data folder, or
- *  the names of the folders this run put the project and the media in. */
-function leaks(text, { folders = true } = {}) {
+ *  the names of the folders this run put the project and the media in. Read from the reply's own strings: its
+ *  JSON text escapes a line break as `\r\n`, which would read as a drive path after any letter and a colon. */
+function leaks(out, { folders = true } = {}) {
+  const text = replyStrings(out);
   const found = [];
   if (/[A-Za-z]:[\\/]/.test(text)) found.push("a drive path");
   if (/\\\\[^\\\s]+\\/.test(text)) found.push("a UNC path");
@@ -323,6 +325,18 @@ function leaks(text, { folders = true } = {}) {
     for (const name of [SPECIAL, MEDIA_FOLDER, "QA paths", "ü日本"])
       if (text.includes(name)) found.push(`the folder name "${name}"`);
   return found;
+}
+
+/** Every string a reply holds, decoded. */
+function replyStrings(out) {
+  const all = [];
+  const walk = (v) => {
+    if (typeof v === "string") all.push(v);
+    else if (Array.isArray(v)) v.forEach(walk);
+    else if (v && typeof v === "object") Object.values(v).forEach(walk);
+  };
+  walk(out.payload ?? out.text ?? "");
+  return all.join("\n");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -346,7 +360,7 @@ async function textOutput(t, what, out, pattern) {
     `${what}: the reply names the file by a project-relative output_ref`,
     /^internals\/cache\/ffmpeg\//.test(ref) &&
       !isAbs(ref) &&
-      !leaks(out.text, { folders: false }).length,
+      !leaks(out, { folders: false }).length,
     ref,
   );
   const read = await t.call("read_file", { path_or_key: ref });
@@ -384,15 +398,19 @@ async function mediaOutput(t, what, out, kind) {
     `${what}: the reply gives a media_ref and no path`,
     /^media_[0-9a-f]+$/.test(String(p.media_ref)) &&
       p.kind === kind &&
-      !leaks(out.text, { folders: false }).length,
+      !leaks(out, { folders: false }).length,
     `${p.media_ref} ${p.kind}`,
   );
   const row = await libraryRow(t.state.dir, p.media_ref);
   const file = row ? rowFile(t.state.dir, row) : null;
   t.check(
-    `${what}: internals/library.json files it by reference (${p.media_ref}, ${kind}) and its file exists`,
-    !!row && row.kind === kind && !!file && existsSync(file),
-    row ? `path ${row.path}${row.added_by ? `, added_by ${row.added_by}` : ""}` : "no row",
+    `${what}: internals/library.json files it by reference (${p.media_ref}, ${kind}, made by run_ffmpeg) and its file exists`,
+    !!row &&
+      row.kind === kind &&
+      row.source?.added_by === "run_ffmpeg" &&
+      !!file &&
+      existsSync(file),
+    row ? `path ${row.path}, source ${JSON.stringify(row.source ?? null)}` : "no row",
   );
   return file && existsSync(file) ? file : null;
 }
@@ -1022,7 +1040,7 @@ function context(s, app, client, state) {
         !/ffmpeg version|configuration:|libavutil/.test(text),
         "",
       );
-      const found = leaks(String(out.text));
+      const found = leaks(out);
       t.check("no path, account name or folder name in the reply", !found.length, found.join(", "));
       return text;
     },
