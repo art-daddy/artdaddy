@@ -316,7 +316,8 @@ async function beginExport(t, label, clips, { beforeExport } = {}) {
   if (beforeExport) await beforeExport();
   await openExportDialog(t.d);
   await pressInDialog(t.d, "Export");
-  const answer = saveAs(t.pid, out, { timeoutMs: 120_000 });
+  // Five minutes: a freshly written large fixture can keep the PC (and its virus scan) busy before Save As appears.
+  const answer = saveAs(t.pid, out, { timeoutMs: 300_000 });
   if (!answer.ok) throw new Error(`Save As: ${answer.reason ?? JSON.stringify(answer)}`);
   const savedAt = performance.now();
   const notice = await waitNotice(t.d, 8000);
