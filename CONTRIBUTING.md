@@ -39,8 +39,10 @@ npm run smoke             # only if you touched rendering; needs real ffmpeg
 A pre-push hook checks every push and refuses it if a check fails. A push of `main` runs
 the build, the unit suite, the cargo tests and the real-ffmpeg goldens; any other push (your
 branch) runs a quick check of what you changed (prettier, the type check and the tests beside
-the changed files), and CI runs the full suite on your pull request. Please don't bypass it
-with `--no-verify`; if a test is wrong, fix the test in the same change and say why.
+the changed files), and CI runs the full suite on your pull request on Windows and Linux. Its
+macOS jobs run when a maintainer adds the label `mac` to the pull request, and on every push to
+`staging` and `main`. Please don't bypass the hook with `--no-verify`; if a test is wrong, fix
+the test in the same change and say why.
 
 ## What we look for in a change
 
