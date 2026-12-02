@@ -508,6 +508,26 @@ describe("what the line counts", () => {
       "Searched the web for “b roll of rain”",
     );
   });
+
+  it("counts the transcript's clips with no speech apart from the ones with words", () => {
+    // get_transcript lists a clip where the voice filter heard no voice with no words and speech "none".
+    const clip = (id: string, words: number, speech?: string) => ({
+      clip_id: id,
+      track_id: "a1",
+      words: Array.from({ length: words }, (_, i) => [i, "word", i * 10, i * 10 + 8]),
+      ...(speech === undefined ? {} : { no_speech: [[0, 300]], speech }),
+    });
+    const read = (clips: unknown[]) => call("get_transcript", {}, { ok: true, clips }).text;
+    const spoken = Array.from({ length: 12 }, (_, i) => clip(`c${i}`, 3));
+    expect(read([...spoken, clip("bed", 0, "none")])).toBe(
+      "Read the transcript (12 segments, 1 clip with no speech)",
+    );
+    expect(read([clip("bed", 0, "none"), clip("sting", 0, "none")])).toBe(
+      "Read the transcript (2 clips with no speech)",
+    );
+    expect(read([clip("a", 2)])).toBe("Read the transcript (1 segment)");
+    expect(read([])).toBe("Read the transcript");
+  });
 });
 
 // ── tracks are named the way the ruler names them ────────────────────────────

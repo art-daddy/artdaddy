@@ -4,8 +4,12 @@
 // Transcription is stubbed by putting whisper's output where the app cache keeps it for the file,
 // which is the same door a real second run comes through. That keeps whisper out of the test
 // without faking the module boundary.
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
 import { beforeEach, describe, expect, it } from "vitest";
 
+import { __setExportFlag } from "../api/exportFlags";
 import { addCaptionsTool } from "./captions";
 import { loadTimeline, applyOp } from "../timeline/engine";
 import { lineWidthIn, textBox } from "../timeline/renderPlan";
@@ -329,6 +333,148 @@ describe("add_captions", () => {
     expect(Number(caps[0].timeline_out)).toBe(Number(caps[1].timeline_in));
   });
 
+  it("captions every word the voice filter kept, one a caption, of the engine's own run over 64.6 s of speech (S1)", async () => {
+    // The patched engine's capture (__fixtures__/whisper/vad/mask, art-daddy/backlog#318): today's decode of the file,
+    // which stamps "Good morning and" from 0 s while the voice starts at 1.48 s, and the filter's record of it. Kept as
+    // the app keeps it, then read, chunked one word a caption and placed: no word the transcript keeps may be lost on the
+    // way (moved words that shared a frame were squeezed out of the track).
+    const { ctx, store } = await seededCtx();
+    await applyOp(store, "canvas", (tl) => {
+      tl.canvas = { ...tl.canvas, fps: FPS };
+    });
+    const ref = "library/s1.wav";
+    await withAudio(ctx, ref, Math.ceil(64.6 * FPS));
+    const mask = (name: string): unknown =>
+      JSON.parse(
+        readFileSync(
+          path.join(__dirname, "__fixtures__", "whisper", "vad", "mask", `${name}.json`),
+          "utf8",
+        ),
+      );
+    const decoded = mask("plain-speech") as Any;
+    const { speech } = mask("spans-speech") as Any;
+    const { transcriptCacheSlot, peekTranscript } = await import("./transcribe");
+    const src = String(await ctx.store.resolveRef(ref));
+    const slot = await transcriptCacheSlot(ctx, src);
+    await (await ctx.store.appCache())!.put(slot.namespace, slot.key!, { ...decoded, speech });
+    const kept = (await peekTranscript(ctx, src))!.words.map((w) => w.word);
+    expect(kept.slice(0, 3)).toEqual(["Good", "morning", "and"]);
+
+    const r = (await addCaptionsTool({ max_words: 1, max_gap_seconds: 0 }, ctx)) as Any;
+    expect(r.ok, JSON.stringify(r)).toBe(true);
+    expect(captions(await loadTimeline(store)).map(textOf)).toEqual(kept);
+  });
+
+  describe("captions every word of the transcript, with the voice filter or without, at any speed and frame rate", () => {
+    // The invariant is placement's, not the filter's: a caption track never drops a word its transcript holds where
+    // the clip plays. Words whisper stamps at one time, words the filter moved, and words a clip's speed puts on one
+    // project frame used to squeeze each other out of a one-word-a-caption track (art-daddy/backlog#326; QA's finding
+    // 1 on #84; the reviewer's S1 at 4x: 209 of 219 captioned without the filter, 208 with it).
+    // The engine's own runs (__fixtures__/whisper/vad): vad-lab's S1, X4, S2 and S3a, and QA's own x4 (music, speech,
+    // music) and pauses (speech with long pauses) of 1 Dec, each decoded as today and heard by the filter alone.
+    // Captioned with the filter's record and without it (the switch off), one word a caption and by default, at the
+    // clip's own speed on a 30 fps project and at four times its speed on 24 and 30 fps projects.
+    const CAPTURED: ReadonlyArray<readonly [string, string, string, number]> = [
+      ["S1", "mask/plain-speech", "mask/spans-speech", 64.6],
+      ["X4", "mask/plain-intro-outro", "mask/spans-intro-outro", 80],
+      ["S2", "mask/plain-batch.1-S2", "mask/spans-batch.1-S2", 11.6],
+      ["S3a", "mask/plain-batch.2-S3a", "mask/spans-batch.3-S3a", 20],
+      ["QA's x4", "qa/plain-x4", "qa/spans-x4", 80.4],
+      ["QA's pauses", "qa/plain-pauses", "qa/spans-pauses", 77],
+    ];
+    const PLAYBACK: ReadonlyArray<readonly [speed: number, fps: number]> = [
+      [1, 30],
+      [4, 24],
+      [4, 30],
+    ];
+    const vad = (name: string): Any =>
+      JSON.parse(
+        readFileSync(
+          path.join(__dirname, "__fixtures__", "whisper", "vad", `${name}.json`),
+          "utf8",
+        ),
+      ) as Any;
+    /** The words of the file's transcript, and the words its captions show, in order. */
+    async function captioned(
+      [name, plain, spans, seconds]: readonly [string, string, string, number],
+      args: Any,
+      filter: boolean,
+      [speed, fps]: readonly [number, number],
+    ): Promise<{ said: string[]; shown: string[] }> {
+      await resetTestDocuments();
+      __setExportFlag("speech_voice_filter", filter);
+      try {
+        const { ctx, store } = await seededCtx();
+        await applyOp(store, "canvas", (tl) => {
+          tl.canvas = { ...tl.canvas, fps };
+        });
+        const ref = `library/${name.replace(/\W+/g, "-")}-${filter ? "on" : "off"}.wav`;
+        await ctx.store.writeText(joinPath(DIR, ref), "fake-media");
+        // The whole file, played at `speed`: its source frames at the project's rate, its length on the timeline
+        // divided by the speed.
+        await applyOp(store, "seed", (tl) => {
+          tl.tracks.push({
+            id: "a1",
+            kind: "audio",
+            z: tl.tracks.length,
+            clips: [
+              {
+                id: "au-a1",
+                kind: "audio",
+                media_ref: ref,
+                timeline_in: 0,
+                timeline_out: Math.ceil((seconds * fps) / speed),
+                source_in: 0,
+                source_out: Math.ceil(seconds * fps),
+                ...(speed === 1 ? {} : { speed }),
+              } as Clip,
+            ],
+          });
+        });
+        const { transcriptCacheSlot, peekTranscript } = await import("./transcribe");
+        const src = String(await ctx.store.resolveRef(ref));
+        const slot = await transcriptCacheSlot(ctx, src);
+        const decoded = vad(plain);
+        await (await ctx.store.appCache())!.put(
+          slot.namespace,
+          slot.key!,
+          filter ? { ...decoded, speech: vad(spans).speech } : decoded,
+        );
+        const t = (await peekTranscript(ctx, src))!;
+        // The case is only a case if the filter's record is what was read with the filter, and nothing of it without.
+        expect(t.voice?.found, "the filter heard voice in the file").toBe(
+          filter ? true : undefined,
+        );
+        const r = (await addCaptionsTool({ max_gap_seconds: 0, ...args }, ctx)) as Any;
+        expect(r.ok, JSON.stringify(r)).toBe(true);
+        const caps = captions(await loadTimeline(store));
+        // Placeable as it is: one track, no caption over another, none without a frame.
+        caps.forEach((c, i) => {
+          expect(Number(c.timeline_out)).toBeGreaterThan(Number(c.timeline_in));
+          if (i)
+            expect(Number(c.timeline_in)).toBeGreaterThanOrEqual(Number(caps[i - 1].timeline_out));
+        });
+        return {
+          said: t.words.map((w) => w.word.trim()).filter(Boolean),
+          shown: caps.flatMap((c) => textOf(c).split(/\s+/).filter(Boolean)),
+        };
+      } finally {
+        __setExportFlag("speech_voice_filter", true);
+      }
+    }
+    for (const clip of CAPTURED)
+      for (const playback of PLAYBACK)
+        for (const [how, args] of [
+          ["one word a caption", { max_words: 1 }],
+          ["the default captions", {}],
+        ] as const)
+          it(`${clip[0]} at ${playback[0]}x on a ${playback[1]} fps project, ${how}`, async () => {
+            for (const filter of [false, true]) {
+              const { said, shown } = await captioned(clip, args, filter, playback);
+              expect(shown, `captioned ${filter ? "with" : "without"} the filter`).toEqual(said);
+            }
+          });
+  });
   it("applies casing to what the viewer reads", async () => {
     const { ctx, store } = await seededCtx();
     await withAudio(ctx);

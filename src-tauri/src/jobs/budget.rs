@@ -241,8 +241,9 @@ mod platform {
     }
 
     /// What every process that has run in the job has used so far, the ones that have exited included: processor time
-    /// (user plus kernel, in milliseconds) and bytes read. The operating system keeps the totals, so they never go down.
-    pub fn accounting(&self) -> Result<(u64, u64), String> {
+    /// (user plus kernel, in milliseconds), bytes read and page faults taken. The operating system keeps the totals, so
+    /// they never go down.
+    pub fn accounting(&self) -> Result<(u64, u64, u64), String> {
       let mut used = JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION::default();
       if unsafe { QueryInformationJobObject(self.job.as_raw_handle(), JobObjectBasicAndIoAccountingInformation,
         (&mut used as *mut JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION).cast(), std::mem::size_of_val(&used) as u32, std::ptr::null_mut()) } == 0 {
@@ -250,7 +251,7 @@ mod platform {
       }
       // Times come in 100-nanosecond ticks.
       let ticks = (used.BasicInfo.TotalUserTime.max(0) as u64).saturating_add(used.BasicInfo.TotalKernelTime.max(0) as u64);
-      Ok((ticks / 10_000, used.IoInfo.ReadTransferCount))
+      Ok((ticks / 10_000, used.IoInfo.ReadTransferCount, u64::from(used.BasicInfo.TotalPageFaultCount)))
     }
   }
 }
@@ -272,7 +273,7 @@ mod platform {
     pub fn commit_accounting(&self) -> Result<(usize, usize), String> {
       Err("aggregate commit accounting is not available on this platform".into())
     }
-    pub fn accounting(&self) -> Result<(u64, u64), String> {
+    pub fn accounting(&self) -> Result<(u64, u64, u64), String> {
       Err("aggregate processor accounting is not available on this platform".into())
     }
   }

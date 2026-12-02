@@ -1,12 +1,15 @@
 {
   "args": {
-    "generate_image": ["backend_id", "count", "resolution"],
+    "generate_image": ["backend_id", "count", "resolution", "aspect_ratio", "quality", "prompt", "reference_images"],
     "generate_video": ["backend_id", "duration", "resolution", "generate_audio"],
     "voiceover": ["model", "text"],
     "music": ["backend_id"]
   },
   "length_only": {
     "voiceover": ["text"]
+  },
+  "measured": {
+    "generate_image": { "prompt": "prompt_bytes", "reference_images": "reference_count" }
   },
   "text_cap": 20000
 }

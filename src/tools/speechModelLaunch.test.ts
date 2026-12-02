@@ -17,6 +17,8 @@ import {
   planModel,
 } from "./speechModel";
 import type { SpeechBackend } from "./speechPace";
+import { VOICE_FILTER_MODEL, voiceFilterArgs } from "./speechVoiceFilter";
+import { DTW_ARGS } from "./speechWordTimes";
 import { WHISPER_LANGUAGES } from "./whisperLanguages";
 
 // Written out on purpose: the module may not know a file or a key.
@@ -198,6 +200,25 @@ describe("assertLaunchArgv, on the arguments about to be spawned", () => {
       expect(message).not.toContain("ggml-medium");
       expect(message.length).toBeLessThan(200);
       expect((thrown as Error).name).toBe("ModelPairingError");
+    }
+  });
+
+  it("holds the voice filter's rules on the arguments about to be spawned: the pinned model, never with -dtw, never -p", () => {
+    const pinned = `C:\\Program Files\\ArtDaddy\\resources\\speech\\${VOICE_FILTER_MODEL.file}`;
+    const filter = voiceFilterArgs(pinned);
+    for (const path of [false, true]) {
+      const app = spawned(appArgv(B), { cpuOnly: path });
+      // The launch the app makes with the filter, on either path, is let through.
+      expect(() => assertLaunchArgv([...app, ...filter])).not.toThrow();
+      // Another model file for the filter, the filter beside the alignment's own times, and -p are refused.
+      for (const argv of [
+        [...app, ...voiceFilterArgs("C:\\models\\ggml-silero-v5.1.2.bin")],
+        [...app, ...DTW_ARGS, ...filter],
+        [...app, "-p", "2"],
+        [...app, ...filter, "--processors", "4"],
+        [...app, "--vad"],
+      ])
+        expect(() => assertLaunchArgv(argv), argv.join(" ")).toThrow(ModelPairingError);
     }
   });
 });

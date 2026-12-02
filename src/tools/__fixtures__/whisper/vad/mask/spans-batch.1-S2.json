@@ -1,0 +1,11 @@
+{
+	"speech": {
+		"filter": "ggml-silero-v6.2.0.bin",
+		"found": true,
+		"spans": [
+			[520, 2620],
+			[4130, 6650],
+			[8170, 10590]
+		]
+	}
+}

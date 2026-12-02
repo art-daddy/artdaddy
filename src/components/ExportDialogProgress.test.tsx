@@ -206,7 +206,7 @@ describe("the Export dialog's panel, while its export goes", () => {
         vi.setSystemTime(5_000_000 + 40_000 + 75_000);
         vi.advanceTimersByTime(10_000);
       });
-      expect(status()).toBe("No progress for 85 s · Rendering and encoding · 40%");
+      expect(status()).toBe("No new picture for 85 s · Rendering and encoding · 40%");
       expect(pace()).toBe("2.0×");
       // It moves again: back to normal (125 s into the export: two minutes in).
       report({ fraction: 0.5, etaSec: 60, speed: 2, frame: 1500 });
