@@ -22,6 +22,9 @@
 //   projects  Delete in Open Project: behind (Cancel), in front (OK, to the Recycle Bin); Rename: a name, and Cancel
 //   discard   "Save changes before closing?" then Discard: the system box behind (Cancel), in front (OK)
 //   gate      the server says this build must be updated (426) while the person is away; Retry Check lets them back in
+//   gone      waits that end without the person while they are away (a dialog closed by its own code, an export
+//             question whose request is stopped, the build check passing again, two waits ending one by one): the
+//             flash stops, the window still behind. Only reported on a page without the take-back (round 2 of #97)
 //   quit      an export runs; the app is closed from the taskbar while behind (Cancel), then by its X in front (OK)
 //
 // The app is built from THIS worktree under its own identity (com.artdaddy.qa.attention-qa, its own link scheme, the
@@ -105,6 +108,21 @@ function check(name, ok, detail = {}) {
 /** A check of the feature itself: on the page before it (staging) it is only reported. */
 function att(name, ok, detail = {}) {
   const info = PAGE !== "pr";
+  report.checks.push({ name, ok: !!ok, info, ...detail });
+  console.log(`${info ? "INFO" : ok ? "PASS" : "FAIL"} ${name} ${JSON.stringify(detail)}`);
+}
+/** Whether this page takes the call back when the last wait ends without the person (the second round of #97): its
+ *  record then says "ended". A page without it is only reported on the `gone` group. */
+const TAKES_BACK = (() => {
+  try {
+    return readFileSync(path.join(root, "src", "lib", "attention.ts"), "utf8").includes('"ended"');
+  } catch {
+    return false;
+  }
+})();
+/** A check of the take-back: reported only, on a page that does not have it. */
+function gone(name, ok, detail = {}) {
+  const info = PAGE !== "pr" || !TAKES_BACK;
   report.checks.push({ name, ok: !!ok, info, ...detail });
   console.log(`${info ? "INFO" : ok ? "PASS" : "FAIL"} ${name} ${JSON.stringify(detail)}`);
 }
@@ -1375,6 +1393,169 @@ async function main() {
         "Retry Check, the build verified again: the app is usable",
         await d.eval(`!!document.querySelector('[data-track-id]')`),
       );
+    });
+
+    // ---------------------------------------------------------------------------------------------------------
+    // A question that goes away by itself while the person is away stops the flash, the window still behind (the
+    // second round of #97). Each ends without the person: a dialog closed by its own code, an export question whose
+    // request is stopped, the build check passing again, and of two waits the first and then the last.
+    await group("gone", async () => {
+      const STOP_GRACE_MS = 1_500;
+      const STOP_WATCH_MS = 5_000;
+      const raisePending = () =>
+        d.eval(`import('/src/store/closeCoordinator.ts').then(({ useCloseCoordinator }) => {
+          useCloseCoordinator.getState().setPending({ failedId: ${JSON.stringify(made.main)}, target: null, exit: false, kind: 'unsaved' });
+          return true;
+        })`);
+      const clearPending = () =>
+        d.eval(
+          `import('/src/store/closeCoordinator.ts').then(({ useCloseCoordinator }) => { useCloseCoordinator.getState().clearPending(); return true; })`,
+        );
+      /** Run `end` with the window behind and say what the shell heard after it, the window still behind. */
+      const after = async (end) => {
+        const flashingBefore = flashes(Date.now() - 3_000).length;
+        const since = Date.now();
+        await end();
+        const endedAt = Date.now();
+        await sleep(STOP_GRACE_MS + STOP_WATCH_MS);
+        return {
+          flashingBefore,
+          flashesAfter: flashes(endedAt + STOP_GRACE_MS, endedAt + STOP_GRACE_MS + STOP_WATCH_MS)
+            .length,
+          outcomes: await outcomesSince(since),
+          stillBehind:
+            !(await focused()) &&
+            !win.events.some(
+              (e) => e.event === "activated" && e.hwnd === appHwnd && e.t >= endedAt,
+            ),
+        };
+      };
+      const stopped = (r) =>
+        r.flashingBefore > 0 &&
+        r.flashesAfter === 0 &&
+        r.stillBehind &&
+        (!r.outcomes || r.outcomes.includes("ended"));
+      note(
+        `this page ${TAKES_BACK ? "takes the call back when the last wait ends" : "predates the take-back: the gone checks are only reported"}`,
+      );
+
+      // A dialog closed by its own code.
+      await toFront();
+      await d.key("Escape");
+      await behind();
+      let t0 = Date.now();
+      await raisePending();
+      await d.waitFor(`document.body.innerText.includes('Save changes before closing?')`, 10_000);
+      await sleep(SETTLE_MS);
+      let s = await said(t0);
+      att(
+        "gone: 'Save changes before closing?' opens behind another window: asked, the taskbar flashes",
+        asked(s) && s.flashes > 0,
+        s,
+      );
+      let r = await after(clearPending);
+      gone(
+        "gone: the dialog is closed by its own code while the person is away: the call is taken back, the flash stops",
+        stopped(r),
+        r,
+      );
+
+      // An export question whose request is stopped (the turn is stopped by the app's code, as Stop does).
+      await toFront();
+      const undoPc = await pcSays(d, { available_memory_bytes: 50_000_000 });
+      try {
+        await sendPrompt("Export the video to a file.");
+        await behind();
+        t0 = Date.now();
+        const QUESTION = "[data-export-question] [role=dialog]";
+        await d.waitFor(`!!document.querySelector('${QUESTION}')`, 90_000);
+        await sleep(SETTLE_MS);
+        s = await said(t0);
+        att(
+          "gone: the export check's question behind another window: asked, the taskbar flashes",
+          asked(s) && s.flashes > 0,
+          s,
+        );
+        r = await after(async () => {
+          await d.eval(
+            `import('/src/store/chat.ts').then(async ({ useChat }) => { await useChat.getState().stop(); return true; })`,
+          );
+          await d.waitFor(`!document.querySelector('${QUESTION}')`, 15_000);
+        });
+        gone(
+          "gone: the export question goes away (its request stopped) while the person is away: the call is taken back, the flash stops",
+          stopped(r),
+          r,
+        );
+        check(
+          "the stopped request exported nothing",
+          !existsSync(EXPORT_FILE) && exportProcesses().length === 0,
+        );
+      } finally {
+        await undoPc();
+      }
+
+      // Two waits, the first goes, then the last: the approval and the dialog.
+      await toFront();
+      await composerReady();
+      let wordsBefore = await wordsSoFar();
+      await sendPrompt("Make a picture for the middle.");
+      await behind();
+      t0 = Date.now();
+      await d.waitFor(`document.body.innerText.includes('wants to:')`, 60_000);
+      await sleep(SETTLE_MS);
+      s = await said(t0);
+      att(
+        "gone: an approval lands behind another window: asked, the taskbar flashes",
+        asked(s) && s.flashes > 0,
+        s,
+      );
+      await raisePending();
+      await d.waitFor(`document.body.innerText.includes('Save changes before closing?')`, 10_000);
+      await sleep(1_000);
+      r = await after(clearPending);
+      gone(
+        "gone: of two waits the dialog goes, the approval still waits: the call stands, the taskbar still flashes",
+        r.flashesAfter > 0 && r.stillBehind && (!r.outcomes || !r.outcomes.includes("ended")),
+        r,
+      );
+      r = await after(async () => {
+        await press("Deny", buttonText("Deny"));
+        await d.waitFor(`!document.body.innerText.includes('wants to:')`, 30_000);
+      });
+      gone(
+        "gone: then the approval goes (answered from the page) while the person is away: the call is taken back, the flash stops",
+        stopped(r),
+        r,
+      );
+      await moreWords(wordsBefore);
+
+      // The update-required screen goes by itself: the app checks the build again, and it is fine.
+      await toFront();
+      wordsBefore = await wordsSoFar();
+      await sendPrompt("Check for an update.");
+      await behind();
+      t0 = Date.now();
+      await d.waitFor(`document.body.innerText.includes('ArtDaddy update required')`, 60_000);
+      await sleep(SETTLE_MS);
+      s = await said(t0);
+      att(
+        "gone: update required behind another window: asked, the taskbar flashes",
+        asked(s) && s.flashes > 0,
+        s,
+      );
+      r = await after(async () => {
+        await d.eval(
+          `import('/src/update/compatibility.ts').then(async ({ useCompatibility }) => { await useCompatibility.getState().check(); return useCompatibility.getState().status; })`,
+        );
+        await d.waitFor(`!document.body.innerText.includes('ArtDaddy update required')`, 30_000);
+      });
+      gone(
+        "gone: the update-required screen goes (the build checks out again) while the person is away: the call is taken back, the flash stops",
+        stopped(r),
+        r,
+      );
+      await toFront();
     });
 
     // ---------------------------------------------------------------------------------------------------------
