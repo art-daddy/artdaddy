@@ -58,9 +58,11 @@ import { fileURLToPath } from "node:url";
 
 import { record } from "../../lib/timing.mjs";
 import {
+  cardState,
   dialogState,
   exportProcesses,
   importFiles,
+  lockFile,
   nativeDialog,
   openExportDialog,
   openMenu,
@@ -83,11 +85,12 @@ import { callTools, GenStandIn, say } from "../generation/standIn.mjs";
 import { projectsRoot } from "../webdriver.mjs";
 
 // This lane's own page and debugging ports, set before the MCP lane's app module reads them.
-process.env.ARTDADDY_QA_MCP_PAGE_PORT = process.env.ARTDADDY_QA_CONFIRM_PAGE_PORT || "5396";
-process.env.ARTDADDY_QA_MCP_CDP_PORT = process.env.ARTDADDY_QA_CONFIRM_CDP_PORT || "9396";
+process.env.ARTDADDY_QA_MCP_PAGE_PORT = process.env.ARTDADDY_QA_CONFIRM_PAGE_PORT || "5739";
+process.env.ARTDADDY_QA_MCP_CDP_PORT = process.env.ARTDADDY_QA_CONFIRM_CDP_PORT || "9739";
 const {
   App,
   artdaddyProcesses,
+  CDP_PORT,
   cleanEnv,
   exePath,
   PAGE_PORT,
@@ -103,7 +106,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const IDENTIFIER = "com.artdaddy.qa.mcpconfirm";
 const LINK_SCHEME = "artdaddy-qa-mcpconfirm";
 const WINDOW_TITLE = "ArtDaddy QA (test): MCP export confirm";
-const API_PORT = Number(process.env.ARTDADDY_QA_CONFIRM_API_PORT || 8396);
+const API_PORT = Number(process.env.ARTDADDY_QA_CONFIRM_API_PORT || 8739);
 const MCP_URL = "http://127.0.0.1:19787/mcp";
 const MCP_PORT = 19787;
 const OURS = /^sweep_qa_mcpconfirm_/;
@@ -822,6 +825,7 @@ async function exportThatAsks(
 const scenarios = [
   {
     name: "calibrate",
+    needsMcp: false,
     what: "the person exports once from File > Export Video, so this PC knows how long this edit takes (setup)",
     async run(t) {
       const file = path.join(t.out, "from the menu.mp4");
@@ -1488,6 +1492,7 @@ const scenarios = [
   },
   {
     name: "in-app-stop",
+    needsMcp: false,
     what: "J6 (unchanged): the in-app assistant's export asks; its turn waits; the person puts the question in the chat and presses Stop: the question goes, nothing is written",
     async run(t) {
       const file = path.join(t.out, "in app.mp4");
@@ -1547,6 +1552,126 @@ const scenarios = [
         );
         const pane = await paneText(t.d);
         t.note(`the chat's last words: ${brief(pane.slice(-400), 400)}`);
+      } finally {
+        await undo();
+        if (await waitQuestion(t.d, 500)) await answer(t.d, "Cancel").catch(() => {});
+      }
+    },
+  },
+  {
+    name: "menu-asks",
+    needsMcp: false,
+    what: "J6 (unchanged): the Export menu's export asks about memory; the person frees memory and presses Continue; the file is delivered",
+    async run(t) {
+      const file = path.join(t.out, "menu asks.mp4");
+      await openExportDialog(t.d);
+      const undo = await pcSays(t.d, SHORT);
+      try {
+        const { savedAt } = await startExport(t.d, t.app.pid, file);
+        const q = await waitQuestion(t.d, 20_000, { title: MEMORY_QUESTION });
+        t.check(
+          "the menu's export asks the person before it starts",
+          !!q,
+          q?.title ?? "no question",
+        );
+        if (q)
+          t.time(
+            "export menu: Save to the memory question [real app]",
+            performance.now() - savedAt,
+          );
+        if (!q) return;
+        t.check(
+          "nothing is encoded or written while it asks",
+          (await encodesNow()) === 0 && !existsSync(file),
+        );
+        await undo();
+        await sleep(800);
+        const c0 = performance.now();
+        await answer(t.d, "Continue");
+        await answerFollowUps(t.d, q.id);
+        const end = await waitForEnd(t.d, { ms: 300_000 });
+        t.time("export menu: Continue to Done [real app]", performance.now() - c0);
+        const w = whole(file);
+        t.check(
+          "Continue exports it: the dialog says Done and the file is whole",
+          end.status === "Done" && w.ok,
+          `${end.status}; ${w.detail}`,
+        );
+        await pressInDialog(t.d, "Close").catch(() => {});
+      } finally {
+        await undo();
+        if (await waitQuestion(t.d, 500)) await answer(t.d, "Cancel").catch(() => {});
+        if ((await dialogState(t.d)).open) await pressInDialog(t.d, "Close").catch(() => {});
+      }
+    },
+  },
+  {
+    name: "try-again",
+    needs: "calibrate",
+    what: "J6 (unchanged): an MCP export fails (its file held open by another program); the card's Try again asks the person in the window as before, and delivers it",
+    async run(t) {
+      const name = "try again.mp4";
+      const file = path.join(t.out, name);
+      copyFileSync(colourClip(state.fixtures, { colour: "red", seconds: 3 }), file);
+      const r = await t.agent.call("export", { output_path: file }, { timeoutMs: GIVE_UP_MS });
+      t.check(
+        "the agent's export starts",
+        r.payload?.ok === true && ["exporting", "queued"].includes(r.payload?.status),
+        brief(r.payload, 200),
+      );
+      // Another program opens the old video while it renders and will not share it (a player, a sync client).
+      const lock = await lockFile(file);
+      let end;
+      try {
+        end = await followToEnd(t.agent, r.payload?.job_id, 180_000);
+      } finally {
+        lock.release();
+      }
+      t.check(
+        "with its file held open, it fails",
+        end?.row?.state === "failed",
+        brief(end?.row, 300),
+      );
+      const card = await cardState(t.d);
+      t.check(
+        "the card above the chat offers Try again for it",
+        !!card?.tryAgain.includes(`try again ${name}`),
+        card?.text ?? "no card",
+      );
+      if (!card?.tryAgain.includes(`try again ${name}`)) return;
+      const undo = await pcSays(t.d, SHORT);
+      try {
+        const r0 = performance.now();
+        await t.d.click(`button[aria-label="try again ${name}"]`);
+        const q = await waitQuestion(t.d, 20_000, { title: MEMORY_QUESTION });
+        t.check(
+          "Try again asks the person in the window, as before",
+          !!q,
+          q?.title ?? "no question",
+        );
+        if (!q) return;
+        await undo();
+        await sleep(800);
+        await answer(t.d, "Continue");
+        await answerFollowUps(t.d, q.id);
+        const until = performance.now() + 180_000;
+        let said = "";
+        // The card's own line for this file ("Exported “try again.mp4”"): another export's good news can share the card.
+        while (performance.now() < until) {
+          said = (await cardState(t.d))?.text ?? "";
+          if (said.includes(`Exported “${name}”`)) break;
+          await sleep(300);
+        }
+        t.time("export card: Try again to the file delivered [real app]", performance.now() - r0);
+        const w = whole(file);
+        t.check("Try again delivers the file", w.ok, `${w.detail}; the card: ${brief(said, 200)}`);
+        const all = await listed(t.agent);
+        t.note(
+          `manage_exports list then: ${brief(
+            all.rows.filter((x) => x.filename === name),
+            400,
+          )}`,
+        );
       } finally {
         await undo();
         if (await waitQuestion(t.d, 500)) await answer(t.d, "Cancel").catch(() => {});
@@ -1703,9 +1828,11 @@ async function runScenario(s, app, standIn) {
   const began = performance.now();
   try {
     if (!app.running()) throw new Error("the app is not running");
-    if (state.mcpFor !== app.pid) {
+    if (s.needsMcp !== false && state.mcpFor !== app.pid) {
+      // Another program holds the door (an eval batch's host, the owner's app): nothing is sent, and the row waits.
+      t.result.waitingForPort = true;
       t.notRun(
-        `port ${MCP_PORT} is held by ${portHolder() ?? "nobody"}, not this run's app (pid ${app.pid}): nothing sent`,
+        `waiting for the port: ${MCP_PORT} is held by ${portHolder() ?? "nobody"}, not this run's app (pid ${app.pid}); nothing sent`,
       );
     } else await s.run(t);
   } catch (e) {
@@ -1720,11 +1847,13 @@ async function runScenario(s, app, standIn) {
     if (swept.closed?.length) t.note(`closed a dialog left open: ${swept.closed.join(", ")}`);
   }
   t.result.ms = Math.round(performance.now() - began);
-  t.result.status = t.result.notRun
-    ? "not run"
-    : t.result.error || t.result.checks.some((c) => !c.ok)
-      ? "fail"
-      : "pass";
+  t.result.status = t.result.waitingForPort
+    ? "waiting for the port"
+    : t.result.notRun
+      ? "not run"
+      : t.result.error || t.result.checks.some((c) => !c.ok)
+        ? "fail"
+        : "pass";
   report.scenarios.push(t.result);
   console.log(`  ${t.result.status.toUpperCase()} (${(t.result.ms / 1000).toFixed(1)} s)`);
 }
@@ -1738,8 +1867,20 @@ async function main() {
   const holderAtStart = portHolder();
   report.portHolderAtStart = holderAtStart;
   report.othersAtStart = artdaddyProcesses();
+  // Another program on the MCP door (an eval batch's host, the owner's app) gets nothing from this run: the rows that
+  // need the door wait for it (qa rule 7), and the others run on an app that comes up without its door.
   if (holderAtStart !== null)
-    throw new Error(`port ${MCP_PORT} is held by pid ${holderAtStart}: nothing run (qa rule 7)`);
+    console.log(
+      `port ${MCP_PORT} is held by pid ${holderAtStart}: only the rows that need no MCP run; the others wait for the port`,
+    );
+  // This lane's own ports must be free too: another worker's server on one of them would answer for this run's page.
+  const taken = [PAGE_PORT, API_PORT, CDP_PORT, CDP_PORT + 1, CDP_PORT + 2]
+    .map((port) => ({ port, pid: portHolder(port) }))
+    .filter((p) => p.pid !== null);
+  if (taken.length)
+    throw new Error(
+      `ports in use: ${taken.map((p) => `${p.port} (pid ${p.pid})`).join(", ")}; pick others with ARTDADDY_QA_CONFIRM_PAGE_PORT, _CDP_PORT, _API_PORT`,
+    );
 
   const shell = buildShell(path.join(runDir, "cargo.log"));
   const status = git("status", "--short").split(/\r?\n/).filter(Boolean);

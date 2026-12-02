@@ -89,12 +89,20 @@ python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experime
 | `continue` | the check asks with the window minimized; the agent lists and waits (`wait_seconds`); the person comes back, frees memory, presses Continue | the reply at once (`awaiting_confirmation`, job id, question, the agreed words), Windows' taskbar flash for the app's window (`taskbarFlash.ps1`, a shell hook), the list row, `done` under the same job id, the file, the job ledger |
 | `decline-cancel` / `decline-escape` | the person presses Cancel / Escape | `declined` (the agent's wait answers at once), a cancel after it says so, the file already at the destination untouched, nothing encoded |
 | `manage-cancel` | the agent cancels it with `manage_exports` while it waits | `cancelled: true`, the question gone, the row `cancelled`, a second cancel says so, nothing written |
+| `separate-files` | the agent exports one clip on its own (`clip_ids`, `output_dir`) while the check asks | the answer at once with `exports: [{job_id, saved_to}]`, that job id waiting, then `done` under it, one file of the clip's length in the folder |
+| `second-export-while-waiting` | the agent exports again while the first waits (its note says not to) | both answered at once and listed waiting, one question on screen at a time, both delivered under their own job ids |
 | `client-gives-up` | the agent cancels its answered call at once and again when its own timer runs out (180 s, `ARTDADDY_QA_CONFIRM_GIVE_UP_S`; `ARTDADDY_QA_CONFIRM_LONG_S` keeps the question open longer, 660 passes the app's 600 s bound on a call) | the question still open, the row still waiting, then Continue delivers the file under the same job id |
 | `in-app-stop` | the in-app assistant's export asks (one pre-written reply); the person puts the question in the chat and presses Stop | the turn waits (Stop shown, no reply sent to the model), Stop puts the question away, nothing written |
+| `menu-asks` | File > Export Video while the check asks; the person frees memory and presses Continue | the question before anything starts, then Done and the file |
+| `try-again` | an MCP export fails (its file held open by another program); the person presses the card's Try again while the check asks | the failure, Try again asking in the window as before, the file delivered |
 | `restart-while-waiting` | the person closes the window with its X while the question waits, and starts the app again | the app closes, nothing written, no question at the next start, nothing listed as running or waiting |
 
 To see a check fail without the fix, put the app sources back as they were before it (for #93: `git checkout b5eee9e9
 -- src/timeline/exportQueue.ts src/timeline/exportItems.ts src/timeline/ops.ts src/project/jobLedger.ts`; the shell is
 the same, the page is served from the worktree), run with `--label red`, and `git checkout HEAD --` them again. The
-report says which door the page served (`build.pageHasFix`). Output:
+report says which door the page served (`build.pageHasFix`). When another program holds port 19787 (an eval batch's
+host, the owner's app), nothing is sent to it: the rows that need no MCP (`calibrate`, `in-app-stop`, `menu-asks`) still
+run, on an app that comes up without its door, and the others are reported "waiting for the port". The lane refuses to
+start when one of its own ports (page 5739, debugging 9739 to 9741, stand-in 8739; `ARTDADDY_QA_CONFIRM_*_PORT`) is
+taken. Output:
 `reports/qa/mcp/confirm-<label>-<stamp>/report.json`; waits go to the shared timing file as `mcp: … [real app]`.
