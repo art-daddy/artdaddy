@@ -154,13 +154,22 @@ function shimPinned(pinned) {
   writeFileSync(path.join(path.dirname(STAGED_EXE), "slowpc", "config.txt"), pinned ? "affinity=0x3\nthreads=2\n" : "affinity=0\nthreads=0\n");
 }
 
+/** An MCP client to this run's app, or null when another program holds port 19787 (an eval host, the owner's app): then
+ *  the assistant's rows are not read, and the checks that need them say "not judged". Never a call to someone else's app. */
+async function ourMcp(t) {
+  const holder = spawnSync("powershell", ["-NoProfile", "-Command", "(Get-NetTCPConnection -LocalPort 19787 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess"], { encoding: "utf8" }).stdout.trim();
+  if (Number(holder) === t.pid) return mcpClient();
+  t.note(`the assistant's rows are not read: port 19787 is held by ${holder || "nobody"}, not this app (pid ${t.pid})`);
+  return null;
+}
+
 /** An export of a 30 s vertical section on the processor, hung at HANG_AT %: the shim suspends its encoder. */
 async function hungExport(t, label, { chip = false, seconds = 30 } = {}) {
   slowPc(t, "open");
   shimPinned(false);
   if (!chip) await onTheProcessor(t);
   const started = await startExport(t, label, busyClip(FIXTURES, { seconds, width: 1080, height: 1920 }));
-  const mcp = await mcpClient();
+  const mcp = await ourMcp(t);
   const looks = [];
   const w = looker(t, started, looks, mcp);
   const at = await w.until((l) => (percentOf(l.status) ?? 0) >= HANG_AT || ended(l), { every: 250, ms: 1_200_000 });
@@ -386,9 +395,20 @@ async function stoppedChecks(t, started, mcp, reports, by, clickedAt) {
   if (clickToGone !== null) t.time("ask.stop.click-to-encoder-stopped", clickToGone);
   t.check("Stop ended the encoder within 10 s", clickToGone !== null && clickToGone < 10_000, clickToGone === null ? "still running after 30 s" : `${Math.round(clickToGone)} ms`);
   await sleep(2500);
-  const { row } = await rowOf(mcp, started.name);
   const s = await dialogState(t.d);
-  t.check("it ended as a cancel, not a failure (the assistant's row says cancelled, with no failure)", row?.state === "cancelled" && !row.failure && !row.failure_code, JSON.stringify(row));
+  let row = null;
+  if (mcp) {
+    ({ row } = await rowOf(mcp, started.name));
+    t.check("it ended as a cancel, not a failure (the assistant's row says cancelled, with no failure)", row?.state === "cancelled" && !row.failure && !row.failure_code, JSON.stringify(row));
+  } else {
+    // Without the assistant's row: the Export dialog's queue (this export's row) and the report's trace below.
+    if (!s.open) await openExportDialog(t.d).catch(() => {});
+    const queue = (await dialogState(t.d)).queue ?? [];
+    const mine = queue.find((r) => r.name === started.name);
+    t.check("it ended as a cancel, not a failure (the Export dialog's queue says Cancelled)", /Cancelled/.test(mine?.text ?? ""), JSON.stringify(mine ?? queue));
+    if (!s.open) await t.d.key("Escape");
+    t.note("the assistant's row was not read (another program holds the MCP port): the queue and the trace judge it");
+  }
   if (s.open) t.check('the dialog says "Cancelled"', s.status === "Cancelled", s.status);
   await sleep(1500);
   await reports.stop();
@@ -580,6 +600,51 @@ export const scenarios = [
         writeFileSync(path.join(t.dir, "attention.json"), JSON.stringify(attention.seen, null, 1));
         await attention.stop();
         taskbar.stop();
+      }
+    },
+  },
+  {
+    // J1, short: hung -> asks at 3 min -> Stop in the Export dialog is the person's cancel, nothing is left, the next export
+    // starts normally. Runs without the MCP door (the assistant's row is then not judged), so a build can be re-checked while
+    // another program holds port 19787.
+    name: "ask-hung-stop",
+    group: "ask",
+    named: true,
+    async run(t) {
+      if (!shimmed()) return t.notRun(SHIM_NEEDED);
+      let h = null;
+      try {
+        h = await hungExport(t, "hung stop");
+        const { started, mcp, w, hungAt } = h;
+        t.note(`hung at ${hungAt} s after Save (${HANG_AT} %)`);
+        const q = await w.until((l) => asked(l) || ended(l), { every: 2000, mcpEvery: mcp ? 5 : 0, ms: 600_000 });
+        if (!q || !asked(q)) {
+          t.check("the app asked within ten minutes of the export standing still", false, q ? `it ended: ${q.status}` : "no question");
+          return;
+        }
+        const after = round1(q.at - hungAt);
+        t.time("ask.hung.stood-still-to-question", after * 1000, { rule: `${RULE_S} s of idle` });
+        t.check("it asked no earlier than three minutes after the export stopped moving (175 s or more)", after >= 175, `${after} s`);
+        t.check('the card asks "No progress for N min" with Keep waiting and Stop', STALL_TEXT.test(q.cardStall ?? ""), q.cardStall);
+        t.check("nothing ended before the question", !h.looks.some((l) => l.at < q.at && ended(l)), "");
+        await t.shot("question");
+        const reports = await watchReports(t.d);
+        const s0 = performance.now();
+        await answer(t, "dialog", STALL_Q, "Stop");
+        await stoppedChecks(t, started, mcp, reports, "person_dialog", s0);
+        slowPc(t, "open");
+        const again = await exportAgain(t, "after-stop.mp4");
+        const startedIn = await waitForPercent(t.d, 1, 120_000).then(() => (performance.now() - again.savedAt) / 1000, () => null);
+        t.check("the next export started (its bar moved within two minutes)", startedIn !== null, startedIn === null ? "no progress" : `${round1(startedIn)} s`);
+        const e2 = await waitForEnd(t.d, { ms: 900_000, every: 500 });
+        t.time("export.after-stop.save-to-done", performance.now() - again.savedAt, { timelineSeconds: 30 });
+        t.check("and finished", e2.status === "Done", e2.all?.slice(0, 200));
+        if (e2.status === "Done") fileChecks(t, again.out, 30, 1080, 1920);
+      } finally {
+        slowPc(t, "open");
+        shimPinned(true);
+        await cancelLeftovers(t);
+        if (h) writeFileSync(path.join(t.dir, "looks.json"), JSON.stringify(h.looks, null, 1));
       }
     },
   },
@@ -913,7 +978,6 @@ export const scenarios = [
     name: "ask-four-hours-keep-going",
     group: "ask-clock",
     named: true,
-    needsMcp: true,
     async run(t) {
       if (!shimmed()) return t.notRun(SHIM_NEEDED);
       const taskbar = startTaskbarWatch(t);
@@ -925,7 +989,7 @@ export const scenarios = [
         await onTheProcessor(t);
         const file = busyClip(FIXTURES, { seconds: LONG_CLIP_S, width: 1080, height: 1920 });
         const started = await beginExport(t, "four hours", [{ file, at: 0 }], { beforeExport: async () => t.note(`fake clock: ${await t.d.eval(FOUR_HOUR_CLOCK)}`) });
-        const mcp = await mcpClient();
+        const mcp = await ourMcp(t);
         const w = looker(t, started, looks, mcp, { records: true });
         const q = await w.until((l) => askedLong(l) || asked(l) || ended(l), { every: 1000, mcpEvery: 5, ms: 600_000 });
         t.note(`fake clock: ${JSON.stringify(await t.d.eval("({ fastTicks: window.__qaClock?.fastTicks, rate: window.__qaClock?.rate })"))}`);
@@ -950,7 +1014,8 @@ export const scenarios = [
         t.check("while it asked, the export kept going (new pictures were made, nothing ended)", (up.at(-1).frame ?? -1) > (up[0].frame ?? -1) && !up.some(ended) && up.every(askedLong), `frame ${up[0].frame} -> ${up.at(-1).frame} (${p0} % -> ${p1} %)`);
         const rows = up.map((l) => l.row).filter(Boolean);
         t.note(`a row while it asked: ${JSON.stringify(rows.at(-1) ?? null)}`);
-        t.check('the assistant\'s row says "Waiting for your answer: still exporting after 4 hours." and runs on', rows.length > 0 && rows.every((r) => r.state === "running" && LONG_NOTE.test(r.note ?? "")), rows.map((r) => r.note).find((n) => !LONG_NOTE.test(n ?? "")) ?? "");
+        if (mcp) t.check('the assistant\'s row says "Waiting for your answer: still exporting after 4 hours." and runs on', rows.length > 0 && rows.every((r) => r.state === "running" && LONG_NOTE.test(r.note ?? "")), rows.map((r) => r.note).find((n) => !LONG_NOTE.test(n ?? "")) ?? "");
+        else t.note("the assistant's row while it asked: not judged (another program holds the MCP port)");
         // One question at a time: the encoder stands still while the four-hour question is up.
         slowPc(t, "suspend", (performance.now() - started.savedAt) / 1000);
         const stall = await w.until((l) => asked(l) || ended(l), { every: 500, ms: 90_000 });
@@ -1014,7 +1079,6 @@ export const scenarios = [
     name: "ask-four-hours-stop",
     group: "ask-clock",
     named: true,
-    needsMcp: true,
     async run(t) {
       if (!shimmed()) return t.notRun(SHIM_NEEDED);
       const looks = [];
@@ -1025,7 +1089,7 @@ export const scenarios = [
         const file = busyClip(FIXTURES, { seconds: LONG_CLIP_S, width: 1080, height: 1920 });
         const started = await beginExport(t, "four hours stop", [{ file, at: 0 }, { file, at: LONG_CLIP_S * 30 }], { beforeExport: async () => t.note(`fake clock: ${await t.d.eval(FOUR_HOUR_CLOCK)}`) });
         if (started.notice) t.note(`the notice before the export: ${started.notice}`);
-        const mcp = await mcpClient();
+        const mcp = await ourMcp(t);
         const w = looker(t, started, looks, mcp, { records: true });
         const q = await w.until((l) => askedLong(l) || asked(l) || ended(l), { every: 1000, mcpEvery: 5, ms: 600_000 });
         if (!q || !askedLong(q)) {
