@@ -92,17 +92,25 @@ export function planRangeAnswer(
   };
 }
 
-/** The bytes `plan` names of `resp`'s body, read as the body streams in; the rest of the body is cancelled unread.
- *  `length` is the body's whole length when it ended within the read, else null. The bytes are their own buffer
- *  (offset 0, exact length): mp4box is handed `bytes.buffer` itself. */
+/** The bytes `plan` names of `resp`'s body. A partial answer holds a span the server capped (Tauri: about 1 MB), so it
+ *  is read whole, the quick way, and a correct one is handed on as it came. A whole-file answer can be the file
+ *  itself, of any size, so it is read as it streams in, only as far as the span goes, and the rest is cancelled
+ *  unread. `length` is the body's whole length when it ended within the read, else null. The bytes are their own
+ *  buffer (offset 0, exact length): mp4box is handed `bytes.buffer` itself. */
 export async function readPlanned(
   resp: Response,
   plan: RangePlan,
 ): Promise<{ bytes: Uint8Array; length: number | null }> {
-  const reader = resp.body?.getReader();
+  // A partial answer is capped (about 1 MB), so it is read whole, the quick way: streaming it chunk by chunk would add
+  // a round trip per chunk to every seek. Only a whole-file answer, which can be the file itself, is streamed.
+  const reader = plan.whole ? resp.body?.getReader() : undefined;
   if (!reader) {
     const body = new Uint8Array(await resp.arrayBuffer());
-    return { bytes: body.slice(plan.skip, plan.skip + plan.take), length: body.length };
+    const asIs = plan.skip === 0 && body.length <= plan.take;
+    return {
+      bytes: asIs ? body : body.slice(plan.skip, plan.skip + plan.take),
+      length: body.length,
+    };
   }
   const parts: Uint8Array[] = [];
   let kept = 0;
