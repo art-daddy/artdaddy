@@ -424,8 +424,10 @@ describe("the text of an SVG file", () => {
     const head = utf8(`<?xml version="1.0" encoding="ISO-8859-1"?><svg>`);
     expect(svgTextOf(new Uint8Array([...head, 0xe9, ...utf8("</svg>")]))).toContain("<svg>é</svg>");
     const spaced = utf8(`<?xml version="1.0" encoding = 'windows-1252' ?><svg>`);
-    expect(svgTextOf(new Uint8Array([...spaced, 0x80, ...utf8("</svg>")]))).toContain(
-      "<svg>€</svg>",
+    // 0xE9 is é in windows-1252 on every Node (some read the label as latin1, which differs only at 0x80-0x9F) and is
+    // no character at all in UTF-8: only a declaration that was honoured gives é.
+    expect(svgTextOf(new Uint8Array([...spaced, 0xe9, ...utf8("</svg>")]))).toContain(
+      "<svg>é</svg>",
     );
     // A name this platform does not know is read as UTF-8, not refused.
     expect(svgTextOf(utf8(`<?xml version="1.0" encoding="x-nonsense"?><svg/>`))).toContain(
