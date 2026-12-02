@@ -33,7 +33,10 @@ interface FfStream {
   r_frame_rate?: string;
   avg_frame_rate?: string;
   codec_name?: string;
+  profile?: string;
   pix_fmt?: string;
+  field_order?: string;
+  color_range?: string;
   sample_aspect_ratio?: string;
   display_aspect_ratio?: string;
   nb_frames?: string;
@@ -60,8 +63,15 @@ export function quarterTurn(rotation: number | null): boolean {
   return rotation !== null && Math.abs(Math.round(rotation)) % 180 === 90;
 }
 
+/** What a caller of the probe may ask for beyond the tools' contract. */
+export interface ProbeOptions {
+  /** Add ffprobe's `profile`, `field_order` and `color_range` to `video`: the facts the preview's decode approval
+   *  reads (preview/decodeKinds.ts). Off for the tools, whose returns the tool catalog documents. */
+  decodeFacts?: boolean;
+}
+
 /** Parse ffprobe JSON into the trimmed contract (mirrors _probe_media_path). */
-export function parseProbe(path: string, raw: string): Result {
+export function parseProbe(path: string, raw: string, options: ProbeOptions = {}): Result {
   let data: FfProbe;
   try {
     data = JSON.parse(raw) as FfProbe;
@@ -109,6 +119,13 @@ export function parseProbe(path: string, raw: string): Result {
       display_aspect_ratio: v.display_aspect_ratio ?? null,
       rotation,
       nb_frames: v.nb_frames ?? null,
+      ...(options.decodeFacts
+        ? {
+            profile: v.profile ?? null,
+            field_order: v.field_order ?? null,
+            color_range: v.color_range ?? null,
+          }
+        : {}),
     };
   }
   let audio: Result | null = null;
@@ -133,7 +150,11 @@ export function parseProbe(path: string, raw: string): Result {
   };
 }
 
-export async function probePath(runner: CommandRunner, path: string): Promise<Result> {
+export async function probePath(
+  runner: CommandRunner,
+  path: string,
+  options: ProbeOptions = {},
+): Promise<Result> {
   const r = await runner.run("ffprobe", [
     "-v",
     "error",
@@ -146,7 +167,7 @@ export async function probePath(runner: CommandRunner, path: string): Promise<Re
   if (r.code !== 0 || !r.stdout.trim()) {
     return { ok: false, error: stderrExcerpt(r.stderr || "ffprobe produced no output") };
   }
-  const res = parseProbe(path, r.stdout);
+  const res = parseProbe(path, r.stdout, options);
   // Never expose the absolute system path in probe results (model sees refs only).
   if (res.ok) delete (res as Record<string, unknown>).path;
   if (res.ok) await turnByFrame(runner, path, res);

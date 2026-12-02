@@ -951,10 +951,7 @@ test.describe("the preview's sound", () => {
   test("with the H.264 check clip answered whole, as a release build's inlined copy is, an H.264 video plays from its original", async ({
     qa,
   }) => {
-    knownBug(
-      "art-daddy/backlog#294: In a release build the H.264 check always fails, so every H.264 video waits for a preview copy: the check clip is a data: URL, which answers a byte range with the whole file, and the video reader takes it for the range",
-      /a preview copy was made of H\.264/,
-    );
+    // art-daddy/backlog#294 was this test's known bug: the video reader took the whole-file answer for the range.
     // A release build inlines the four-colour check clip (1,666 bytes) as a data: URL. Decoded straight from one, and
     // from the dev server (which answers ranges, 206), in this browser, by the preview's own video reader:
     const clip = readFileSync(path.resolve("src/preview/h264Calibration.mp4"));

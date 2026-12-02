@@ -5,6 +5,7 @@ import path from "node:path";
 import MP4Box, { type MP4ArrayBuffer } from "mp4box";
 import { PreviewFailureError } from "./previewFailure";
 import { VideoSource, indexedVideoSamples } from "./videoSource";
+import { H264_KINDS, h264KindPath } from "../test/h264Kinds";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -336,5 +337,153 @@ describe("a file the preview cannot open says why, in a word", () => {
     onDecoderError?.();
     expect(told).toEqual(["decoder_error", "decoder_error"]);
     result.source.close();
+  });
+
+  // art-daddy/backlog#294: handed a stream it cannot decode (a 4K HEVC original while its copy was made, in Edge 158),
+  // the preview started a decoder that failed on every frame and re-read the file to feed it: 250 to 305 range reads.
+  describe("a stream this web view says it cannot decode", () => {
+    const decoderAnswering = (answer: () => Promise<{ supported: boolean }>) => {
+      const started: unknown[] = [];
+      vi.stubGlobal(
+        "VideoDecoder",
+        class {
+          static isConfigSupported = answer;
+          state = "configured";
+          constructor() {
+            started.push(this);
+          }
+          configure() {}
+          decode() {}
+          flush() {
+            return Promise.resolve();
+          }
+          close() {
+            this.state = "closed";
+          }
+        },
+      );
+      vi.stubGlobal("EncodedVideoChunk", class {});
+      return started;
+    };
+    const reads = () => (fetch as unknown as { mock: { calls: unknown[] } }).mock.calls.length;
+    const serveCounted = () =>
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (_url: string, init: RequestInit) => {
+          const range = new Headers(init.headers).get("Range")!.match(/bytes=(\d+)-(\d+)/)!;
+          const start = Number(range[1]);
+          const end = Math.min(Number(range[2]) + 1, whole.length);
+          return new Response(new Uint8Array(whole.subarray(start, end)), {
+            status: 206,
+            headers: { "Content-Range": `bytes ${start}-${end - 1}/${whole.length}` },
+          });
+        }),
+      );
+
+    it("fails once, as unsupported, and reads nothing more however often it is asked for frames", async () => {
+      serveCounted();
+      const started = decoderAnswering(async () => ({ supported: false }));
+      const source = new VideoSource("C:/Users/me/My Holiday.mp4");
+      const failure = await source.whenReady().then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(failure).toBeInstanceOf(PreviewFailureError);
+      expect(failure).toMatchObject({ reason: "unsupported" });
+      expect(source.codecFamily, "the failure still says which codec").toBe("avc1");
+      const afterIndex = reads();
+      expect(afterIndex, "its index was read").toBeGreaterThan(0);
+      for (let frame = 0; frame < 30; frame++) source.pump(frame / 30);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(reads(), "the file was read again to feed a decoder").toBe(afterIndex);
+      expect(started, "a decoder was started for it").toEqual([]);
+      source.close();
+    });
+
+    it("but an answer of supported, or no answer at all, tries the decoder as before", async () => {
+      for (const answer of [
+        async () => ({ supported: true }),
+        async () => {
+          throw new TypeError("no check here");
+        },
+      ]) {
+        serveCounted();
+        decoderAnswering(answer);
+        const result = await outcome();
+        expect(result.ok).toBe(true);
+        if (result.ok) result.source.close();
+      }
+    });
+
+    // The draw loop pumps a source as soon as it has samples. One pumped while the web view's answer was still on its
+    // way (its start time not yet known) was left showing its first frame after a seek, in 2 of 8 production runs.
+    it("is not pumped, read or decoded before the web view has answered", async () => {
+      serveCounted();
+      let answer!: (a: { supported: boolean }) => void;
+      const started = decoderAnswering(() => new Promise((r) => (answer = r)));
+      const source = new VideoSource("C:/Users/me/My Holiday.mp4");
+      await vi.waitFor(() => expect(answer).toBeDefined());
+      const afterIndex = reads();
+      for (let frame = 0; frame < 10; frame++) source.pump(frame / 30);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(started, "a decoder was started before the answer").toEqual([]);
+      expect(reads(), "samples were read before the answer").toBe(afterIndex);
+      answer({ supported: true });
+      await source.whenReady();
+      source.pump(0);
+      expect(started).toHaveLength(1);
+      source.close();
+    });
+  });
+
+  // art-daddy/backlog#294: one clip proves one kind of stream. A file not looked at yet is tried as it is, so the reader
+  // itself refuses an H.264 of a profile the check does not prove, even where this web view would decode it: no colours
+  // nobody checked are shown before the file's copy is decided. It never refuses a kind the approval proves.
+  describe("the reader decodes only the kind of H.264 a check proves", () => {
+    const willingDecoder = () => {
+      const started: unknown[] = [];
+      vi.stubGlobal(
+        "VideoDecoder",
+        class {
+          static isConfigSupported = async () => ({ supported: true });
+          state = "configured";
+          constructor() {
+            started.push(this);
+          }
+          configure() {}
+          decode() {}
+          flush() {
+            return Promise.resolve();
+          }
+          close() {
+            this.state = "closed";
+          }
+        },
+      );
+      vi.stubGlobal("EncodedVideoChunk", class {});
+      return started;
+    };
+
+    it.each(
+      H264_KINDS.filter((kind) => kind.file !== null).map(
+        (kind) => [`${kind.facts.profile} ${kind.made}`, kind] as const,
+      ),
+    )("%s", async (_name, kind) => {
+      serve(new Uint8Array(readFileSync(h264KindPath(kind.file!))));
+      const started = willingDecoder();
+      const result = await outcome();
+      if (kind.reader === "plays") {
+        expect(result.ok, "an approvable kind was refused").toBe(true);
+        if (result.ok) result.source.close();
+        return;
+      }
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error).toMatchObject({ reason: "unsupported" });
+      expect(started, "a decoder was started for it").toEqual([]);
+    });
+
+    it("refuses no kind the approval proves", () => {
+      expect(H264_KINDS.filter((kind) => kind.proven && kind.reader !== "plays")).toEqual([]);
+    });
   });
 });
