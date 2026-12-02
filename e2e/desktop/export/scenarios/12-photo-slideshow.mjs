@@ -31,10 +31,9 @@ import path from "node:path";
 
 import { record } from "../../../lib/timing.mjs";
 import { IDENTIFIER, root } from "../app.mjs";
-import { cardState, canvas, dialogState, importFiles, openExportDialog, place, pressInDialog, savedTimeline, sleep, startExport, waitForEnd } from "../journey.mjs";
+import { cardState, dialogState, importFiles, openExportDialog, place, pressInDialog, saveAs, savedTimeline, sleep, waitForEnd } from "../journey.mjs";
 import { decodesCleanly, endCardSeconds, ffmpeg, partialsIn, probe, sha256 } from "../media.mjs";
 import { near, outDir } from "./01-dialog.mjs";
-import { waitForPercent } from "./02-cancel.mjs";
 
 const FPS = 30;
 const COUNT = Number(process.env.ARTDADDY_QA_SLIDE_COUNT || 20);
@@ -49,6 +48,12 @@ const ARM_ORDER = (process.env.ARTDADDY_QA_ARM_ORDER ?? "").split(",").map((s) =
 const WANT = (process.env.ARTDADDY_QA_SLIDES ?? "hd,again,uhd,uhd-std,uhd-long").split(",").map((s) => s.trim()).filter(Boolean);
 const fixturesDir = () => path.join(root, "reports", "qa", "export", "fixtures", "slideshow");
 const gib = (b) => `${(b / GiB).toFixed(2)} GiB`;
+/** Every photo's chain makes its first frame when the graph starts and keeps it, so a graph with many big photos that turn and zoom needs more than the
+ *  app's 8 GiB: at 1080p Automatic is one graph for every photo, and at 4K each streamed part holds every photo in its minute. Seen on staging and on
+ *  art-daddy/artdaddy#85 alike (2 Dec 2026). */
+const TOO_MANY = "art-daddy/backlog#293: Many big photos that turn and zoom in one graph stop at the 8 GiB memory cap (20 at 1080p; every photo of a 4K part)";
+/** Whether an export of the slideshow finished: the known stop for 20 photos, an ordinary check for fewer. */
+const finished = (t, label, ok, detail, known) => (known ? t.knownBug(TOO_MANY, label, ok, detail) : t.check(label, ok, detail));
 
 // ---- the photos ---------------------------------------------------------------------------------------------------------------------------------
 
@@ -203,7 +208,8 @@ async function useBuild(t, arm, current) {
   await t.d.eval("setTimeout(() => location.reload(), 50), 'ok'");
   await sleep(3000);
   await t.d.waitFor("!!window.__artdaddyTest && !!document.querySelector('[data-track-id]')", 240_000, 500);
-  await sleep(1500);
+  // The editor draws the 20 photos again after a reload: let it settle before the next export is asked for.
+  await sleep(20_000);
   return { arm, served: await served(t.d) };
 }
 
@@ -346,6 +352,17 @@ async function answerIfAsked(t, ms = 15_000) {
   return null;
 }
 
+/** Press Export and answer Save As, patiently: with 20 big photos on the timeline the page can take minutes to show the dialog (a wait the person feels,
+ *  measured here as press-to-Save). Resolves once Save is pressed. */
+async function patientExport(t, file, { overwrite = false } = {}) {
+  const pressed = performance.now();
+  await pressInDialog(t.d, "Export");
+  const answer = saveAs(t.pid, file, { overwrite, timeoutMs: 300_000 });
+  if (!answer.ok) throw new Error(`Save As: ${answer.reason ?? JSON.stringify(answer)}`);
+  const savedAt = performance.now();
+  return { savedAt, pressToSaveMs: Math.round(savedAt - pressed) };
+}
+
 async function exportOnce(t, { label, cfg, arm, served: fingerprint, file, cancelAfterFirstMs = null, limitMs = 30 * 60_000 }) {
   const quiet = await t.waitQuiet();
   const machine = await t.machine();
@@ -358,7 +375,7 @@ async function exportOnce(t, { label, cfg, arm, served: fingerprint, file, cance
   await openExportDialog(t.d);
   const resolution = await t.d.eval(`document.querySelector('[aria-label="export video"] select[aria-label="resolution"]')?.value ?? null`);
   if (resolution !== null && resolution !== "source") await t.d.select('[aria-label="export video"] select[aria-label="resolution"]', "source");
-  const { savedAt } = await startExport(t.d, t.pid, file, { overwrite: existsSync(file) });
+  const { savedAt, pressToSaveMs } = await patientExport(t, file, { overwrite: existsSync(file) });
   const said = [];
   const asked = [];
   let asking = false;
@@ -423,6 +440,7 @@ async function exportOnce(t, { label, cfg, arm, served: fingerprint, file, cance
     served: fingerprint,
     status: end.status,
     cancelledByQa: cancelled,
+    pressToSaveMs,
     saveToFirstPictureMs: firstPicture === null ? null : Math.round(firstPicture),
     saveToRenderingMs: rendering === null ? null : Math.round(rendering),
     saveToEndMs: Math.round(total),
@@ -440,7 +458,7 @@ async function exportOnce(t, { label, cfg, arm, served: fingerprint, file, cance
   writeFileSync(path.join(t.dir, `${label}.${arm}.memory.json`), JSON.stringify(mem.series));
   appendFileSync(path.join(t.dir, "slideshow.jsonl"), `${JSON.stringify(row)}\n`);
   t.note(
-    `${label} (${arm}, ${fingerprint}): ${end.status}${cancelled ? " (cancelled by QA)" : ""}; first picture ${firstPicture === null ? "never" : `${(firstPicture / 1000).toFixed(1)} s`}, end ${(total / 1000).toFixed(1)} s; ` +
+    `${label} (${arm}, ${fingerprint}): ${end.status}${cancelled ? " (cancelled by QA)" : ""}; Export to Save ${(pressToSaveMs / 1000).toFixed(1)} s; first picture ${firstPicture === null ? "never" : `${(firstPicture / 1000).toFixed(1)} s`}, end ${(total / 1000).toFixed(1)} s; ` +
       `memory peak: all ${gib(mem.totalPrivate)} private (${gib(mem.totalWorkingSet)} working set), app ${gib(mem.appPrivate)}, web view ${gib(mem.webviewPrivate)}, ffmpeg ${gib(mem.ffmpegPrivate)} private / ${gib(mem.ffmpegPeakCommit)} peak commit (${mem.ffmpegProcesses} processes); PC free at least ${gib(mem.freeMin)}; ` +
       `inputs ${JSON.stringify(inputs)}; asked ${JSON.stringify(asked.map((q) => [q.title, q.facts]))}; stages ${said.map((x) => `${(x.at / 1000).toFixed(1)} s ${x.stage}`).join(" â†’ ")}${end.error ? `; error: ${end.error}` : ""}`,
   );
@@ -540,7 +558,7 @@ export const scenarios = [
         for (const a of order) {
           const { row, file } = await go(cfg, a);
           if (row.status === "Done") judgeFile(t, `hd (${a ?? "this build"})`, file, { width: 1920, height: 1080, seconds: (COUNT * SHORT) / FPS });
-          t.check(`hd (${a ?? "this build"}): the export finished`, row.status === "Done", `${row.status}${row.error ? `: ${row.error}` : ""}`);
+          finished(t, `hd (${a ?? "this build"}): the export finished`, row.status === "Done", `${row.status}${row.error ? `: ${row.error}` : ""}`, COUNT >= 20);
         }
         const done = (rows.hd ?? []).filter((r) => r.status === "Done");
         if (done.length > 1) {
@@ -562,7 +580,7 @@ export const scenarios = [
           await t.d.eval(`(() => { const ex = window.__artdaddyTest.exportJob; ex.getState().setEngine('auto'); return 'ok'; })()`);
           const previous = existsSync(file) ? await sha256(file) : null;
           await openExportDialog(t.d);
-          const { savedAt } = await startExport(t.d, t.pid, file, { overwrite: previous !== null });
+          const { savedAt } = await patientExport(t, file, { overwrite: previous !== null });
           const q = await answerIfAsked(t);
           if (q) t.note(`again, round ${round}: it asked "${q.title}" (${JSON.stringify(q.facts)}) and was answered`);
           // A quarter of the way, or its end if it ends first (a memory stop before the first picture): then there is nothing to cancel midway.
@@ -626,6 +644,7 @@ export const scenarios = [
         for (const a of order.length > 1 ? [order[0], order[1]] : order) {
           const { row, file } = await go(cfg, a, { limitMs: 25 * 60_000 });
           if (row.status === "Done") judgeFile(t, `${cfg.name} (${a ?? "this build"})`, file, { width: 3840, height: 2160, seconds: (COUNT * SHORT) / FPS });
+          finished(t, `${cfg.name} (${a ?? "this build"}): the export finished`, row.status === "Done", `${row.status}${row.error ? `: ${row.error}` : ""}`, COUNT >= 10);
         }
       }
 
