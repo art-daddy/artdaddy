@@ -52,13 +52,15 @@ function shimLog() {
   return { file, lines, relayed };
 }
 
-/** Bytes the relay passed to the app's writer between the shim taking `mode` and its next `open`. */
+/** Bytes the relay passed to the app's writer between the shim taking `mode` and its next `open` (or its last count,
+ *  when the export ended first). */
 function heldBytes(lines, mode) {
   const i = lines.findIndex((l) => l.includes(` mode ${mode}`));
+  if (i < 0) return NaN;
   const j = lines.findIndex((l, k) => k > i && / mode open/.test(l));
-  if (i < 0 || j < 0) return NaN;
-  const so = (l) => Number(/relayed so far (\d+)/.exec(l)?.[1] ?? NaN);
-  return so(lines[j]) - so(lines[i]);
+  const count = (l) => Number(/relayed (?:so far )?(\d+)/.exec(l)?.[1] ?? NaN);
+  const end = j >= 0 ? lines[j] : lines.slice(i + 1).filter((l) => /relayed \d+|relayed so far/.test(l)).at(-1);
+  return end ? count(end) - count(lines[i]) : NaN;
 }
 
 /** "about 4 min left", "under a minute left", "about 1 h 5 min left", "Estimating time", "Finishing",
@@ -214,6 +216,7 @@ function quietRows(looks) {
 }
 
 function fileChecks(t, out, seconds, w, h) {
+  if (!t.check("the file was delivered", !!fileState(out), out)) return;
   const info = probe(out);
   t.check("the file is the whole timeline plus the end card", near(info.duration, seconds + endCardSeconds(w, h), 0.2), `${info.duration} s`);
   t.check("it has a picture and a sound", info.streams.includes("video") && info.streams.includes("audio"), info.streams.join(","));
@@ -229,9 +232,9 @@ async function onTheProcessor(t) {
 }
 
 /** An export that will be quiet or stopped part-way: a vertical section like the field's, slowed by the shim. Looks
- *  every 250 ms until the slowdown starts (a short export passes 80 % within seconds), then every `every` ms. */
-async function slowRun(t, { label, seconds, at, mode, holdS = null, ms = 1_800_000, every = 2000 }) {
-  slowPc(t, "open");
+ *  every 250 ms until the slowdown starts, then every `every` ms. `initial` is what the shim does from the start. */
+async function slowRun(t, { label, seconds, at, mode, initial = "open", holdS = null, ms = 1_800_000, every = 2000 }) {
+  slowPc(t, initial);
   await onTheProcessor(t);
   const file = busyClip(FIXTURES, { seconds, width: 1080, height: 1920 });
   const started = await startExport(t, label, file);
@@ -297,6 +300,40 @@ function stopChecks(t, run, kind) {
   const last = run.after;
   t.check("afterwards the assistant's row is failed and says why (failure, failure_code)", last?.state === "failed" && !!last.failure && !!last.failure_code, JSON.stringify(last ?? null));
   return { stoppedAt, after, last };
+}
+
+/** The reports the app hands its reporter (src/api/exportEvents.ts reportExport), as it hands them: a debugger pause on
+ *  the function's entry reads its argument and goes on. The QA app has no account, so a report is built but never
+ *  queued or sent; this reads the same object the server would get. */
+async function watchReports(d) {
+  const { cdp } = d;
+  await cdp.send("Debugger.enable");
+  const fn = await cdp.send("Runtime.evaluate", { expression: "import('/src/api/exportEvents.ts').then((m) => m.reportExport)", awaitPromise: true });
+  const objectId = fn.result?.objectId;
+  if (!objectId) throw new Error("reportExport was not found in the page");
+  const { breakpointId } = await cdp.send("Debugger.setBreakpointOnFunctionCall", { objectId });
+  const seen = [];
+  const before = d.onEvent;
+  d.onEvent = (m) => {
+    if (m.method !== "Debugger.paused") return before?.(m);
+    const frame = m.params.callFrames?.[0];
+    cdp
+      .send("Debugger.evaluateOnCallFrame", {
+        callFrameId: frame.callFrameId,
+        expression: "JSON.stringify({ status: arguments[0]?.status, trace: arguments[0]?.trace })",
+        returnByValue: true,
+      })
+      .then((r) => seen.push(r.result?.value ?? null), (e) => seen.push(`unreadable: ${e.message}`))
+      .finally(() => cdp.send("Debugger.resume").catch(() => {}));
+  };
+  return {
+    seen,
+    async stop() {
+      d.onEvent = before;
+      await cdp.send("Debugger.removeBreakpoint", { breakpointId }).catch(() => {});
+      await cdp.send("Debugger.disable").catch(() => {});
+    },
+  };
 }
 
 export const scenarios = [
@@ -377,10 +414,11 @@ export const scenarios = [
     needsMcp: true,
     async run(t) {
       if (!shimmed()) return t.notRun("needs a build staged with the slow-PC shim (ARTDADDY_QA_EXPORT_EXE)");
-      // 8 s of timeline and the 2.033 s end card: 240 + 61 pictures, the card from 80 %. From there the encoder runs 50 ms
-      // of every 4 s: a picture or two every 4 s, the reviewer's case (240 in 80 s, then one per 4 s).
+      // 8 s of timeline and the 2.033 s end card: 240 + 61 pictures, the card from 80 %. The reviewer's case: 240 pictures
+      // in about 80 s, then the end card at one per 4 s. Here the encoder runs 100 ms of every second until the end card
+      // (about 4 pictures a second on this PC's pinned encoder), then 25 ms of every 4 s.
       const seconds = 8;
-      const run = await slowRun(t, { label: "slow end", seconds, at: 80, mode: "duty 50 4000", ms: 1_200_000, every: 2000 });
+      const run = await slowRun(t, { label: "slow end", seconds, initial: "duty 100 1000", at: 79, mode: "duty 25 4000", ms: 1_200_000, every: 2000 });
       const { looks, end, from } = run;
       t.time("export.slowpc.slow-end.save-to-done", run.doneAt * 1000, { timelineSeconds: seconds });
       t.note(`dialog pace, by stage: ${JSON.stringify(stages(looks, "pace"))}`);
@@ -402,11 +440,11 @@ export const scenarios = [
     async run(t) {
       // art-daddy/backlog#320, outside #86: an export asked for over MCP when the app wants to say "this will take a
       // while" first (an MCP export is asked about a slow or long estimate; the Export menu is not). Noted, not judged:
-      // what the window shows, how long the MCP call waits and what it answers. The project has the shape of the slow-disk
-      // export earlier in the run, so this PC's own history makes the estimate slow.
+      // what the window shows, how long the MCP call waits and what it answers. The project has the shape of the slow-end
+      // export earlier in the run (8 s, vertical), so this PC's own history makes the estimate slow.
       if (shimmed()) slowPc(t, "open");
       await onTheProcessor(t);
-      await projectWith(t, "over mcp", [{ file: busyClip(FIXTURES, { seconds: 30, width: 1080, height: 1920 }), at: 0 }]);
+      await projectWith(t, "over mcp", [{ file: busyClip(FIXTURES, { seconds: 8, width: 1080, height: 1920 }), at: 0 }]);
       const mcp = await mcpClient();
       const out = path.join(outDir(t), "over-mcp.mp4");
       const t0 = performance.now();
@@ -451,28 +489,29 @@ export const scenarios = [
         const m = /(\\d+)%/.exec(s); return m && Number(m[1]) >= 15; })()`, 300_000, 200);
       await pressInDialog(t.d, "Hide");
       await sleep(600);
+      const reports = await watchReports(t.d);
       const c0 = performance.now();
       await t.d.click(`button[aria-label="cancel ${started.name}"]`);
       const gone = await encoderGone(30_000);
       const toGone = gone === null ? null : performance.now() - c0;
       if (toGone !== null) t.time("export.cancel.card-to-encoder-stopped", toGone);
       t.check("the encode stopped within 10 s of the card's Cancel", toGone !== null && toGone < 10_000, toGone === null ? "still running after 30 s" : `${Math.round(toGone)} ms`);
-      await sleep(1500);
+      await sleep(3000);
+      await reports.stop();
       const mcp = await mcpClient();
       const { row } = await rowOf(mcp, started.name);
       t.check("the assistant's row says cancelled", row?.state === "cancelled", JSON.stringify(row));
-      const reports = await t.d.eval(`import('/src/api/exportOutbox.ts').then((m) => JSON.stringify(m.pendingReports()), (e) => 'threw: ' + e)`);
-      writeFileSync(path.join(t.dir, "outbox.json"), String(reports));
-      const mine = (() => {
+      writeFileSync(path.join(t.dir, "reports.json"), JSON.stringify(reports.seen, null, 1));
+      const events = reports.seen.flatMap((s) => {
         try {
-          return JSON.parse(reports).filter((r) => JSON.stringify(r.body).includes("cancel"));
+          return JSON.parse(s).trace ?? [];
         } catch {
           return [];
         }
-      })();
-      const by = mine.map((r) => /cancelled:([a-z_]+)/.exec(JSON.stringify(r.body))?.[1] ?? null).filter(Boolean);
-      t.note(`the report's trace says: cancelled by ${by.join(", ") || "nothing found"} (${mine.length} report(s) with a cancel)`);
-      t.check("the export's report says the person cancelled it on the card (cancelled:person_card)", by.includes("person_card"), by.join(", "));
+      });
+      const cancelled = events.filter((e) => e?.e === "cancelled").map((e) => e.v);
+      t.note(`the report the app built: ${reports.seen.length} report(s); its trace's cancel: ${cancelled.join(", ") || "none"}; outcome: ${events.filter((e) => e?.e === "outcome").map((e) => e.v).join(", ")}`);
+      t.check("the export's report says the person cancelled it on the card (cancelled:person_card)", cancelled.includes("person_card"), cancelled.join(", ") || "no cancel in the trace");
       t.check("and nothing was left at the destination", !fileState(started.out), started.out);
     },
   },
