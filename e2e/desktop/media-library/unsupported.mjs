@@ -1,10 +1,11 @@
-// A file of a type ArtDaddy does not take, in the REAL app (art-daddy/backlog#269, art-daddy/artdaddy#64): what the
+// A file of a type ArtDaddy does not take, in the REAL app (art-daddy/backlog#269, art-daddy/artdaddy#64 and #80): what the
 // browser lane (e2e/ui/media-library/unsupported.spec.ts) cannot reach. Files really on disk; a real drag from the
-// shell (an OLE drop, ./osDropFiles.ps1) onto the library; the real Windows Open dialog of the + button and of
+// shell (an OLE drop, ./osDropFiles.ps1) onto the library, a folder included; the real Windows Open dialog of the + button and of
 // File > Import Media, answered by typing into its name box (../export/nativeDialog.ps1); import_media over MCP from
 // another program (this script, on the MCP lane's client). Judged on the notice the person reads, the saved project
 // (internals/library.json, every file under the project folder), the app's own native calls (its IPC, seen over CDP:
-// nothing may read a refused file) and the MCP reply's words.
+// nothing may read a refused file) and the MCP reply's words. Since art-daddy/artdaddy#80 footage is told to use MP4 or
+// another type ArtDaddy takes and never how to make a copy; a document is told what it is, not to use an MP4.
 //
 //   python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/media-library/unsupported.mjs [filter]
 //
@@ -72,23 +73,31 @@ const API_PORT = Number(process.env.ARTDADDY_QA_UNSUPPORTED_API_PORT || 8394);
 const PROJECT = "sweep_qa-unsupported";
 const DROP_HELPER = path.join(root, "e2e", "desktop", "media-library", "osDropFiles.ps1");
 
-// The words a person (and an agent) reads, written out in full.
+// The words a person (and an agent) reads, written out in full: what ArtDaddy takes, and, for footage, that list as
+// what to use instead.
 const TAKES =
   "ArtDaddy takes video as MP4, M4V, MOV, WebM, MKV or AVI files, plus the usual picture, sound and subtitle files.";
-const CAMERA_WAY =
-  "Save an MP4 copy with your camera maker's free software, then import that copy.";
-const OTHER_WAY = "Save an MP4 copy with the app or device that made it, then import that copy.";
+const USE =
+  "Use MP4 or another type ArtDaddy takes: video as MP4, M4V, MOV, WebM, MKV or AVI files, plus the usual picture, sound and subtitle files.";
 const ACCEPTED =
   "video: mp4, m4v, mov, webm, mkv, avi; images: png, jpg, jpeg, gif, webp, bmp, avif, tif, tiff, heic, heif; " +
   "audio: mp3, wav, m4a, aac, flac, ogg, oga, opus, aiff, aif, aifc, caf; subtitles: srt, vtt";
 const WORDS = {
-  braw: `Couldn't import A001_C002.braw: Blackmagic RAW (.braw) files are not supported yet. ${TAKES} ${CAMERA_WAY}`,
+  braw: `Couldn't import A001_C002.braw: Blackmagic RAW (.braw) files are not supported yet. ${USE}`,
   pdf: `Couldn't import shot list.pdf: .pdf files are not supported yet. It is a document, not media; export the pages you need as images. ${TAKES}`,
   cube: `Couldn't import look.cube: .cube files are not supported yet. It is a colour lookup table (LUT), not footage, and LUTs cannot be imported yet. ${TAKES}`,
-  mixed: `Couldn't import 2 files (A001_C002.braw, notes.txt): Blackmagic RAW (.braw) and .txt files are not supported yet. ${TAKES} ${CAMERA_WAY}`,
-  r3d: `Couldn't import C001_C003.r3d: REDCODE RAW (.r3d) files are not supported yet. ${TAKES} ${CAMERA_WAY}`,
-  bigR3d: `Couldn't import B002_C007.r3d: REDCODE RAW (.r3d) files are not supported yet. ${TAKES} ${CAMERA_WAY}`,
+  mixed: `Couldn't import 2 files (A001_C002.braw, notes.txt): Blackmagic RAW (.braw) and .txt files are not supported yet. ${USE}`,
+  r3d: `Couldn't import C001_C003.r3d: REDCODE RAW (.r3d) files are not supported yet. ${USE}`,
+  bigR3d: `Couldn't import B002_C007.r3d: REDCODE RAW (.r3d) files are not supported yet. ${USE}`,
+  // A document is told what it is and what ArtDaddy takes, never to use an MP4 (art-daddy/artdaddy#80).
+  txt: `Couldn't import notes.txt: .txt files are not supported yet. It is a text document, not media. ${TAKES}`,
+  svg: `Couldn't import logo.svg: .svg files are not supported yet. SVG vector images are not supported; convert it to PNG first. ${TAKES}`,
+  beside: `Couldn't import 2 files (C001_C004.r3d, readme.txt): REDCODE RAW (.r3d) and .txt files are not supported yet. ${USE}`,
+  besideOtherOrder: `Couldn't import 2 files (readme.txt, C001_C004.r3d): .txt and REDCODE RAW (.r3d) files are not supported yet. ${USE}`,
 };
+/** The ways to a copy the refusal gave before the owner's words of 1 Dec 2026 ("use mp4 (or one of the other supported
+ *  formats, the conversion hassle is on the user's end)"): none may come back for footage (art-daddy/artdaddy#80). */
+const OLD_WAY = /Save an? \w+ copy|camera maker|app or device that made it|then import that copy/;
 /** Found by the browser lane (1 Dec 2026), for the scrum master to file; art-daddy/backlog#143 has its card. */
 const BUG_143 =
   "art-daddy/backlog#143: File > Import Media drops a file it cannot import without saying why (it reports 'Linked 0 file(s)')";
@@ -427,6 +436,14 @@ class NotRun extends Error {
   notRun = true;
 }
 
+/** True once `fn()` is, or false after `ms`: the IPC watch reads CDP's events as they come, and they can trail the
+ *  saved project the lane reads from disk (seen 1 Dec 2026: a probe recorded after the row it made was judged). */
+async function eventually(fn, ms = 5000) {
+  const end = Date.now() + ms;
+  while (!fn() && Date.now() < end) await sleep(100);
+  return fn();
+}
+
 /** Drop `files` and wait for the notice; returns what the person read and how long after the release it showed. */
 async function dropAndRead(t, files, { waitFor = "not supported yet" } = {}) {
   await t.app.d.eval(WATCH_NOTICE);
@@ -517,7 +534,7 @@ const scenarios = [
       });
       const { shown, drop } = await dropAndRead(t, Object.values(f));
       // The shell hands the paths over in the order it likes; either order of the two names is the same message.
-      const otherOrder = `Couldn't import 2 files (notes.txt, A001_C002.braw): .txt and Blackmagic RAW (.braw) files are not supported yet. ${TAKES} ${CAMERA_WAY}`;
+      const otherOrder = `Couldn't import 2 files (notes.txt, A001_C002.braw): .txt and Blackmagic RAW (.braw) files are not supported yet. ${USE}`;
       t.check(
         "the raw file and the text file are named, exactly",
         shown?.text === WORDS.mixed || shown?.text === otherOrder,
@@ -554,6 +571,202 @@ const scenarios = [
         "the AVCHD file is not named (turned away as before: the stated residual)",
         !(last ?? "").includes("00001.mts"),
         last,
+      );
+      t.state.rowsBefore = rows(t.state.id).length;
+    },
+  },
+  {
+    name: "drop-r3d-txt-svg",
+    what: "A RED .r3d, then a text file, then an SVG picture, each dragged alone from the shell onto the library",
+    async run(t) {
+      const f = put("drop-each", {
+        "C001_C003.r3d": pdfBytes(),
+        "notes.txt": "wide, then close\n",
+        "logo.svg":
+          '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#f80"/></svg>\n',
+      });
+      const hashes = Object.values(f).map((file) => [file, sha(file)]);
+      const before = projectFiles(t.state.id);
+      for (const [name, words, isFootage] of [
+        ["C001_C003.r3d", WORDS.r3d, true],
+        ["notes.txt", WORDS.txt, false],
+        ["logo.svg", WORDS.svg, false],
+      ]) {
+        await dismiss(t.app.d);
+        const from = t.state.ipc.length;
+        const { shown, drop } = await dropAndRead(t, [f[name]]);
+        t.check(`${name}: the words, exactly`, shown?.text === words, shown?.text);
+        if (shown)
+          t.time(
+            "import: a refused file's message after a drop from the shell (dev build)",
+            shown.at - drop.released,
+          );
+        t.check(
+          `${name}: no way to a copy (no "Save an MP4 copy", no camera maker, no app or device)`,
+          !!shown && !OLD_WAY.test(shown.text),
+          shown?.text,
+        );
+        t.check(
+          isFootage
+            ? `${name}: told to use MP4 or another type ArtDaddy takes`
+            : `${name}: not told to use an MP4 (it is not footage)`,
+          !!shown && shown.text.includes("Use MP4 or another type ArtDaddy takes:") === isFootage,
+          shown?.text,
+        );
+        await sleep(800);
+        const read = readsOf(t.state.ipc, from, name);
+        t.check(`${name}: no native call read the file`, read.length === 0, read.join(", "));
+      }
+      t.nothingStays(before, hashes);
+    },
+  },
+  {
+    name: "drop-unknown",
+    what: "Two types ArtDaddy does not know (an AVCHD .mts and a .wmv) dragged together with a video onto the library",
+    async run(t) {
+      const f = put("unknown", {
+        "take 2.mp4": mp4With(13),
+        "00001.mts": mp4With(14),
+        "clip.wmv": mp4With(15),
+      });
+      const count = rows(t.state.id).length;
+      const from = t.state.ipc.length;
+      await t.app.d.eval(WATCH_NOTICE);
+      const drop = await shellDrop(t.app, Object.values(f));
+      t.note(`drag helper: ${drop.out}`);
+      if (!drop.ok) throw new NotRun(`the shell drag did not complete: ${drop.out}`);
+      const end = Date.now() + 60_000;
+      let row = null;
+      while (!row && Date.now() < end) {
+        row = rows(t.state.id).find((r) => r.filename === "take 2.mp4") ?? null;
+        if (!row) await sleep(100);
+      }
+      // Timed by the row's own stamp (the app's clock, as is the helper's release): this process reads the disk and
+      // the page late while a helper or a slow debugging connection holds it.
+      if (row)
+        t.time(
+          "import: a dropped video's library row beside refused files (dev build)",
+          Number(row.added_at) * 1000 - drop.released,
+        );
+      t.check(
+        "the video comes in, linked where it lies",
+        row?.external === true &&
+          path.resolve(String(row.path)) === path.resolve(f["take 2.mp4"]) &&
+          row.kind === "video",
+        JSON.stringify(row),
+      );
+      await sleep(2500);
+      const added = rows(t.state.id)
+        .slice(count)
+        .map((r) => r.filename);
+      t.check(
+        "only the video entered the library",
+        JSON.stringify(added) === JSON.stringify(["take 2.mp4"]),
+        JSON.stringify(added),
+      );
+      const seen = (await noticesSeen(t.app.d)).map((n) => n.text);
+      t.check(
+        "the .mts and the .wmv are turned away without a word, as before (a drop names only the types ArtDaddy knows it cannot use; art-daddy/artdaddy#64)",
+        !seen.some((s) => /\.mts|\.wmv|not supported yet/.test(s)),
+        JSON.stringify(seen),
+      );
+      const read = [
+        ...readsOf(t.state.ipc, from, "00001.mts"),
+        ...readsOf(t.state.ipc, from, "clip.wmv"),
+      ];
+      t.check("no native call read the .mts or the .wmv", read.length === 0, read.join(", "));
+      t.state.rowsBefore = rows(t.state.id).length;
+    },
+  },
+  {
+    name: "drop-folder",
+    what: "A folder (holding a video) and a file with no extension dragged together onto the library",
+    async run(t) {
+      put(path.join("folder", "Shoot day 1"), { "take 3.mp4": mp4With(16) });
+      const f = put("folder", { A001_C004: mp4With(17) });
+      const dir = path.join(footage, "folder", "Shoot day 1");
+      const before = projectFiles(t.state.id);
+      const count = rows(t.state.id).length;
+      await t.app.d.eval(WATCH_NOTICE);
+      const drop = await shellDrop(t.app, [dir, f.A001_C004]);
+      t.note(`drag helper: ${drop.out}`);
+      if (!drop.ok) throw new NotRun(`the shell drag did not complete: ${drop.out}`);
+      await sleep(5000);
+      t.check(
+        "nothing comes in, the folder's video included (a drop takes files, not folders)",
+        rows(t.state.id).length === count,
+        JSON.stringify(
+          rows(t.state.id)
+            .slice(count)
+            .map((r) => r.filename),
+        ),
+      );
+      const seen = (await noticesSeen(t.app.d)).map((n) => n.text);
+      t.check(
+        "turned away without a word, as before (the no-extension sentence is not shown on a drop)",
+        seen.length === 0,
+        JSON.stringify(seen),
+      );
+      const lib = (list) => list.filter((x) => /^library[\\/]/.test(x));
+      t.check(
+        "nothing new in the project's library/ folder",
+        JSON.stringify(lib(projectFiles(t.state.id))) === JSON.stringify(lib(before)),
+        JSON.stringify(lib(projectFiles(t.state.id)).filter((x) => !lib(before).includes(x))),
+      );
+    },
+  },
+  {
+    name: "drop-beside",
+    what: "A video, a sound and a picture dragged together with a RED .r3d and a text file onto the library",
+    async run(t) {
+      const f = put("beside", {
+        "take 4.mp4": mp4With(18),
+        "tone.wav": readFileSync(path.join(FIXTURES, "tone_2s.wav")),
+        "orange.png": readFileSync(path.join(FIXTURES, "orange.png")),
+        "C001_C004.r3d": pdfBytes(),
+        "readme.txt": "call sheet\n",
+      });
+      const count = rows(t.state.id).length;
+      const { shown, drop } = await dropAndRead(t, Object.values(f));
+      t.check(
+        "the .r3d and the text file are named, with what to use instead, exactly",
+        shown?.text === WORDS.beside || shown?.text === WORDS.besideOtherOrder,
+        shown?.text,
+      );
+      t.check("no way to a copy", !!shown && !OLD_WAY.test(shown.text), shown?.text);
+      const want = { "take 4.mp4": "video", "tone.wav": "audio", "orange.png": "image" };
+      const end = Date.now() + 60_000;
+      let got = [];
+      while (Date.now() < end) {
+        got = rows(t.state.id).filter((r) => r.filename in want);
+        if (got.length === 3) break;
+        await sleep(100);
+      }
+      if (got.length === 3)
+        t.time(
+          "import: three supported files linked after a mixed drop from the shell (dev build)",
+          Math.max(...got.map((r) => Number(r.added_at) * 1000)) - drop.released,
+        );
+      t.check(
+        "the video, the sound and the picture come in, each linked where it lies as its kind",
+        got.length === 3 &&
+          got.every(
+            (r) =>
+              r.kind === want[r.filename] &&
+              r.external === true &&
+              path.resolve(String(r.path)) === path.resolve(f[r.filename]),
+          ),
+        JSON.stringify(got.map((r) => [r.filename, r.kind, r.external])),
+      );
+      await sleep(2000);
+      const added = rows(t.state.id)
+        .slice(count)
+        .map((r) => r.filename)
+        .sort();
+      t.check(
+        "only those three entered the library",
+        JSON.stringify(added) === JSON.stringify(["orange.png", "take 4.mp4", "tone.wav"]),
+        JSON.stringify(added),
       );
       t.state.rowsBefore = rows(t.state.id).length;
     },
@@ -713,13 +926,15 @@ const scenarios = [
         );
         t.check(
           `${name}: the app hashed it (the IPC watch sees a probe that names it)`,
-          t.state.ipc
-            .slice(from)
-            .some(
-              (c) =>
-                c.cmd === "probe_media_file" &&
-                c.body.includes(name === ".mp4" ? "\\\\.mp4" : name),
-            ),
+          await eventually(() =>
+            t.state.ipc
+              .slice(from)
+              .some(
+                (c) =>
+                  c.cmd === "probe_media_file" &&
+                  c.body.includes(name === ".mp4" ? "\\\\.mp4" : name),
+              ),
+          ),
           "",
         );
         const seen = (await noticesSeen(t.app.d)).map((n) => n.text);
@@ -800,14 +1015,14 @@ const scenarios = [
       t.check(
         "the .mts file: the words, exactly",
         a.out.payload?.error ===
-          `'00001.mts' can't be imported. .mts files are not supported yet. ${TAKES} ${OTHER_WAY} Everything ArtDaddy imports: ${ACCEPTED}.`,
+          `'00001.mts' can't be imported. .mts files are not supported yet. ${USE} Everything ArtDaddy imports: ${ACCEPTED}.`,
         a.out.payload?.error ?? a.out.text,
       );
       const b = await call({ source: { path: path.join(footage, "mcp", "raw_only") } });
       t.check(
-        "the folder with nothing ArtDaddy takes: an error that names its types and the camera maker's way, exactly",
+        "the folder with nothing ArtDaddy takes: an error that names its types and what to use instead, exactly",
         b.out.payload?.error ===
-          `no supported media files in directory 'raw_only' (only the files directly inside it are looked at, not its subfolders). Blackmagic RAW (.braw), .cube and .txt files are not supported yet. ${TAKES} ${CAMERA_WAY} ArtDaddy imports ${ACCEPTED}.`,
+          `no supported media files in directory 'raw_only' (only the files directly inside it are looked at, not its subfolders). Blackmagic RAW (.braw), .cube and .txt files are not supported yet. ${USE} ArtDaddy imports ${ACCEPTED}.`,
         b.out.payload?.error ?? b.out.text,
       );
       const c = await call({ source: { path: path.join(footage, "mcp", "card") } });
@@ -823,7 +1038,7 @@ const scenarios = [
       t.check(
         "its note names the .braw in the same words, exactly",
         p.note ===
-          `Not imported from this folder: A001_C002.braw. Blackmagic RAW (.braw) files are not supported yet. ${TAKES} ${CAMERA_WAY}`,
+          `Not imported from this folder: A001_C002.braw. Blackmagic RAW (.braw) files are not supported yet. ${USE}`,
         p.note,
       );
       t.check(
@@ -838,6 +1053,105 @@ const scenarios = [
         "the library gained the one video only",
         JSON.stringify(added) === JSON.stringify(["clip.mp4"]),
         JSON.stringify(added),
+      );
+      t.state.rowsBefore = rows(t.state.id).length;
+    },
+  },
+  {
+    name: "mcp-files",
+    what: "import_media over MCP from another program, one file at a time: a .braw, a .r3d and a text file; then a folder holding two types ArtDaddy does not know (.mts, .wmv), and a folder holding only a file with no extension",
+    async run(t) {
+      const f = put(path.join("mcp", "files"), {
+        "A001_C002.braw": pdfBytes(),
+        "C001_C003.r3d": pdfBytes(),
+        "notes.txt": "wide, then close\n",
+      });
+      put(path.join("mcp", "two_unknown"), { "00001.mts": mp4With(43), "clip.wmv": mp4With(44) });
+      put(path.join("mcp", "no_ext_only"), { A001_C005: mp4With(45) });
+      const before = rows(t.state.id).length;
+      const replies = [];
+      for (const [name, words] of [
+        [
+          "A001_C002.braw",
+          `'A001_C002.braw' can't be imported. Blackmagic RAW (.braw) files are not supported yet. ${USE} Everything ArtDaddy imports: ${ACCEPTED}.`,
+        ],
+        [
+          "C001_C003.r3d",
+          `'C001_C003.r3d' can't be imported. REDCODE RAW (.r3d) files are not supported yet. ${USE} Everything ArtDaddy imports: ${ACCEPTED}.`,
+        ],
+        [
+          "notes.txt",
+          `'notes.txt' can't be imported. .txt files are not supported yet. It is a text document, not media. ${TAKES} Everything ArtDaddy imports: ${ACCEPTED}.`,
+        ],
+      ]) {
+        const out = await t.state.call("import_media", { source: { path: f[name] } });
+        replies.push(out);
+        if (name === "A001_C002.braw")
+          t.time("mcp: import_media's refusal of a camera's raw file over MCP (dev build)", out.ms);
+        t.check(
+          `${name}: an error`,
+          out.isError || out.payload?.ok === false,
+          brief(out.text, 200),
+        );
+        t.check(
+          `${name}: the words, exactly`,
+          out.payload?.error === words,
+          out.payload?.error ?? out.text,
+        );
+        t.check(
+          `${name}: no way to a copy`,
+          !OLD_WAY.test(String(out.text ?? "")),
+          brief(out.text, 300),
+        );
+      }
+      t.check(
+        "the text file is not told to use an MP4",
+        !String(replies[2].payload?.error ?? "").includes("Use MP4"),
+        replies[2].payload?.error,
+      );
+      const u = await t.state.call("import_media", {
+        source: { path: path.join(footage, "mcp", "two_unknown") },
+      });
+      replies.push(u);
+      // The folder lists its files in the file system's order: either order of the two types is the same message.
+      const unknownWords = (a, b) =>
+        `no supported media files in directory 'two_unknown' (only the files directly inside it are looked at, not its subfolders). ${a} and ${b} files are not supported yet. ${USE} ArtDaddy imports ${ACCEPTED}.`;
+      t.check(
+        "the folder with an .mts and a .wmv: both types named, with what to use instead, exactly",
+        [unknownWords(".mts", ".wmv"), unknownWords(".wmv", ".mts")].includes(u.payload?.error),
+        u.payload?.error ?? u.text,
+      );
+      const n = await t.state.call("import_media", {
+        source: { path: path.join(footage, "mcp", "no_ext_only") },
+      });
+      replies.push(n);
+      t.check(
+        "the folder holding only a file with no extension: nothing it takes, in the words it had before",
+        n.payload?.error ===
+          `no supported media files in directory 'no_ext_only' (only the files directly inside it are looked at, not its subfolders). ArtDaddy imports ${ACCEPTED}.`,
+        n.payload?.error ?? n.text,
+      );
+      t.note(
+        `the no-extension sentence ("Folders and files with no extension can't be brought in this way") was ${replies.some((r) => /no extension can't be brought in/.test(String(r.text ?? ""))) ? "" : "NOT "}in any reply`,
+      );
+      t.check(
+        "no reply gives a way to a copy",
+        !replies.some((r) => OLD_WAY.test(String(r.text ?? ""))),
+        "",
+      );
+      t.check(
+        "no reply carries a path",
+        !replies.some((r) => /[A-Za-z]:[\\/]/.test(String(r.text ?? ""))),
+        "",
+      );
+      t.check(
+        "nothing entered the library",
+        rows(t.state.id).length === before,
+        JSON.stringify(
+          rows(t.state.id)
+            .slice(before)
+            .map((r) => r.filename),
+        ),
       );
       t.state.rowsBefore = rows(t.state.id).length;
     },
@@ -872,7 +1186,7 @@ const scenarios = [
       t.check(
         "clip.mp4.backup is refused, in the new words",
         results["clip.mp4.backup"].payload?.error ===
-          `'clip.mp4.backup' can't be imported. .backup files are not supported yet. ${TAKES} ${OTHER_WAY} Everything ArtDaddy imports: ${ACCEPTED}.`,
+          `'clip.mp4.backup' can't be imported. .backup files are not supported yet. ${USE} Everything ArtDaddy imports: ${ACCEPTED}.`,
         results["clip.mp4.backup"].payload?.error ?? results["clip.mp4.backup"].text,
       );
       t.state.rowsBefore = rows(t.state.id).length;
@@ -1010,14 +1324,35 @@ async function main() {
     console.log(
       `build ${report.build.head.slice(0, 10)}${report.build.clean ? "" : report.build.appSourceChanged ? " (app source changed!)" : " (only test files are new)"} · v${report.build.version} · ${shell.exe} · up in ${boot.ms} ms (pid ${app.pid}); run folder ${runDir}`,
     );
-    await app.d.cdp.send("Network.enable");
-    state.ipc = watchIpc(app.d);
+    // The IPC watch starts once the project is open: listing and making projects asks the shell about every project
+    // on the PC (hundreds of calls), and on 1 Dec 2026 the debugging connection stalled, then the page died, once a
+    // run had sent some 2,500 of them through it.
+
+    // An earlier run of this lane whose page died before its clean-up leaves its project and its entry in the shared
+    // project list: remove them through the app, as that clean-up would have. Only this lane's own project ids.
+    const listed = await app.d
+      .eval(
+        `import('/src/store/projects.ts').then(async ({ useProjects }) => {
+          await useProjects.getState().refresh();
+          return useProjects.getState().projects.map((p) => p.id);
+        }, () => [])`,
+      )
+      .catch(() => []);
+    const leftovers = (Array.isArray(listed) ? listed : []).filter((id) =>
+      /^sweep_qa_unsupported_[0-9a-f]{6}$/.test(id),
+    );
+    if (leftovers.length) {
+      report.leftoversRemoved = await removeProjects(app.d, leftovers);
+      console.log(`removed this lane's leftovers: ${JSON.stringify(report.leftoversRemoved)}`);
+    }
 
     state.id = await newProject(app.d);
     if (!/^sweep_/.test(state.id))
       throw new Error(`the project was made as ${state.id}, not a sweep_ project`);
     report.project = state.id;
     console.log(`project ${state.id} open`);
+    await app.d.cdp.send("Network.enable");
+    state.ipc = watchIpc(app.d);
 
     // MCP: only once Windows says this run's app holds the port.
     let door = null;
@@ -1075,19 +1410,45 @@ async function main() {
       await runScenario(s, app, state);
     }
   } finally {
-    try {
-      if (state.id && app.running()) {
-        await app.d.key("Escape");
-        if (await app.d.eval("location.pathname.startsWith('/p/')")) {
-          await openMenu(app.d, "File", "Close Project");
-          await app.d.waitFor("!location.pathname.startsWith('/p/')", 20_000).catch(() => {});
-        }
-        report.projectsRemoved = await removeProjects(app.d, [state.id]);
+    const closeAndRemove = async () => {
+      // Removing a project lists every project on the PC again: no IPC watch through the debugging connection then.
+      await app.d.cdp.send("Network.disable").catch(() => {});
+      await app.d.key("Escape");
+      if (await app.d.eval("location.pathname.startsWith('/p/')")) {
+        await openMenu(app.d, "File", "Close Project");
+        await app.d.waitFor("!location.pathname.startsWith('/p/')", 20_000).catch(() => {});
       }
+      report.projectsRemoved = await removeProjects(app.d, [state.id]);
+    };
+    try {
+      if (state.id && app.running()) await closeAndRemove();
     } catch (e) {
       report.cleanupError = String(e?.message ?? e);
     }
+    // The page can die before its clean-up (1 Dec 2026: "the page's renderer failed", then "CDP connection closed"):
+    // start the app once more and remove the project through it, so neither the folder nor its entry in the shared
+    // project list is left behind.
+    if (state.id && existsSync(projectDir(state.id))) {
+      try {
+        await app.stop();
+        await app.launch("clean-up launch");
+        await closeAndRemove();
+      } catch (e) {
+        report.cleanupRetryError = String(e?.message ?? e);
+      }
+    }
     await app.stop();
+    // What the app itself warned about (a page whose renderer failed, a file it could not find), for the receipt.
+    report.appLogWarnings = readdirSync(runDir)
+      .filter((f) => /^app-\d+\.log$/.test(f))
+      .flatMap((f) =>
+        readFileSync(path.join(runDir, f), "utf8")
+          .split(/\r?\n/)
+          .filter((l) => /\]\[(WARN|ERROR)\]/.test(l))
+          .map((l) => `${f}: ${l}`),
+      );
+    for (const l of report.appLogWarnings.filter((x) => /renderer failed/.test(x)))
+      console.log(`the app's page died: ${l}`);
     report.launches = app.launches;
     await page.close();
     standIn.close();
