@@ -9,6 +9,7 @@ import {
   drawnElementCount,
   isSvgStill,
   linksDocument,
+  svgSniff,
   SVG_MAX_EDGE,
   SVG_MAX_ELEMENTS,
   SVG_MAX_STATED_EDGE,
@@ -450,6 +451,115 @@ describe("which files are SVG", () => {
     expect(isSvgStill("logo.svgz")).toBe(false);
     expect(isSvgStill("svg")).toBe(false);
     expect(isSvgStill("media_ab12cd34ef56")).toBe(false);
+  });
+});
+
+// Whether a file IS an SVG is told from what is in it (the import door decides with this), never from its name or its
+// type, which a caller chooses (art-daddy/backlog#338).
+describe("what a file's first bytes say it is", () => {
+  const utf8 = (s: string) => new TextEncoder().encode(s);
+  const sniff = (s: string | Uint8Array, whole = true) =>
+    svgSniff(typeof s === "string" ? utf8(s) : s, whole);
+  const utf16 = (s: string, le: boolean): Uint8Array => {
+    const out = [le ? 0xff : 0xfe, le ? 0xfe : 0xff];
+    for (const c of s) out.push(...(le ? [c.charCodeAt(0), 0] : [0, c.charCodeAt(0)]));
+    return new Uint8Array(out);
+  };
+
+  it("an SVG, after whatever XML lets come before its first element", () => {
+    for (const text of [
+      `<svg xmlns="http://www.w3.org/2000/svg"/>`,
+      ` \r\n\t<svg>`,
+      `<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n<!-- Generator: Adobe Illustrator 27.0 -->\n<svg>`,
+      ILLUSTRATOR,
+      `<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg>`,
+      `<?xml-stylesheet href="a.css"?><svg:svg xmlns:svg="http://www.w3.org/2000/svg"/>`,
+      `<!DOCTYPE svg [<!ENTITY a "]>"><!-- ]> ' --><!ENTITY b '>'>]><svg/>`,
+      `<!DOCTYPE svg [<!--]>-->]><svg/>`, // a comment shorter than its own markers
+      `<svg width="10" height="10"><path d="M0 0h10"/></svg>`, // copied out of a web page
+    ])
+      expect(sniff(text), text).toBe("svg");
+    expect(sniff(new Uint8Array([0xef, 0xbb, 0xbf, ...utf8("<svg/>")]))).toBe("svg");
+    expect(sniff(utf16("<?xml version='1.0'?><svg/>", true))).toBe("svg");
+    expect(sniff(utf16("<svg/>", false))).toBe("svg");
+  });
+
+  it("not an SVG when anything else comes first, however much like markup it looks", () => {
+    for (const text of [
+      "",
+      " \n ",
+      "hello",
+      "<html><body><svg/></body></html>",
+      "<!DOCTYPE html><html>",
+      `<?xml version="1.0"?><root><svg/></root>`,
+      "<svgx/>",
+      "<SVG/>",
+      "<svg", // a download cut off before anything of it
+      "<!-- never closed",
+      "<?xml never closed",
+      `<!DOCTYPE svg [<!ENTITY a "b">`,
+    ])
+      expect(sniff(text), JSON.stringify(text)).toBe("not-svg");
+    for (const bytes of [
+      [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], // PNG
+      [0xff, 0xd8, 0xff, 0xe0], // JPEG
+      [0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70], // MP4
+      [0x52, 0x49, 0x46, 0x46], // WAV
+      [0x1f, 0x8b, 0x08], // a gzipped SVG (.svgz), which is not one until unzipped
+    ])
+      expect(sniff(new Uint8Array(bytes)), JSON.stringify(bytes)).toBe("not-svg");
+  });
+
+  it("not yet known only from the start of a file that ends before its first element's name does", () => {
+    for (const text of [
+      "",
+      "<!-- long",
+      "<?xml version='1.0'?>",
+      `<!DOCTYPE svg [<!ENTITY a "b">`,
+      "<sv",
+      "<svg",
+    ])
+      expect(sniff(text, false), JSON.stringify(text)).toBe("unknown");
+    expect(sniff("<svg ", false)).toBe("svg");
+    expect(sniff("<svgx ", false)).toBe("not-svg");
+    expect(sniff("hello", false)).toBe("not-svg");
+    expect(sniff(new Uint8Array([0x89, 0x50]), false)).toBe("not-svg");
+  });
+
+  // The rule that holds wherever a file is cut: nothing is decided before the first element's name is complete, and an
+  // SVG is told once it is, whatever came before it.
+  it("never decides before the first element's name is complete, and tells an SVG once it is", () => {
+    const text = fc.stringMatching(/^[a-zA-Z0-9 .,;:=#/]*$/);
+    const misc = fc.oneof(
+      fc.constantFrom(" ", "\n", "\t", "\r\n"),
+      text.map((s) => `<!--${s}-->`),
+      text.map((s) => `<?pi ${s}?>`),
+    );
+    const decl = fc.oneof(
+      text.map((s) => `<!ENTITY e "${s}>]'">`),
+      text.map((s) => `<!ENTITY e '${s}>]"'>`),
+      text.map((s) => `<!--${s} ]> -->`),
+    );
+    const doctype = fc.array(decl, { maxLength: 4 }).map((ds) => `<!DOCTYPE svg [${ds.join("")}]>`);
+    fc.assert(
+      fc.property(
+        fc.option(fc.constant(`<?xml version="1.0" encoding="UTF-8"?>`), { nil: "" }),
+        fc.array(misc, { maxLength: 4 }),
+        fc.option(doctype, { nil: "" }),
+        fc.array(misc, { maxLength: 3 }),
+        fc.constantFrom("svg", "svg:svg", "svgx", "html"),
+        (xmlDecl, before, dt, after, root) => {
+          const prolog = xmlDecl + before.join("") + dt + after.join("");
+          const file = `${prolog}<${root} width="1"/>`;
+          const named = prolog.length + 1 + root.length;
+          for (let cut = 0; cut <= named; cut++)
+            if (sniff(file.slice(0, cut), false) !== "unknown") return false;
+          const verdict = root === "svg" || root === "svg:svg" ? "svg" : "not-svg";
+          return sniff(file.slice(0, named + 1), false) === verdict && sniff(file) === verdict;
+        },
+      ),
+      { numRuns: 300 },
+    );
   });
 });
 

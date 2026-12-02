@@ -929,6 +929,24 @@ describe("pending (still-generating) media", () => {
     expect((await rows(fs))[0].status).toBe("generating");
   });
 
+  // Every reader tells an SVG by its file's name, and this row's is a picture's (art-daddy/backlog#338).
+  it("refuses to finalize a generation that came back as an SVG, and writes nothing under the picture's name", async () => {
+    const fs = new MockFs();
+    const store = new ProjectStoreAccess(DIR, fs);
+    const id = newPendingMediaId();
+    await registerPendingClip(store, { id, filename: "shot.png", kind: "image" });
+    const svg = new TextEncoder().encode(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>`,
+    );
+
+    await expect(finalizePendingClip(store, id, svg)).rejects.toThrow(
+      "the generated image can't be used as media: it came back as an SVG drawing, which ArtDaddy does not take from a generation.",
+    );
+
+    expect((await rows(fs))[0].status).toBe("generating");
+    expect(await fs.exists(joinPath(DIR, `library/${id}.png`))).toBe(false);
+  });
+
   it("refuses to finalize a generated video that has no index", async () => {
     const fs = new MockFs();
     const store = new ProjectStoreAccess(DIR, fs);
@@ -1311,6 +1329,137 @@ describe("an SVG brought in through any door", () => {
     expect(up.name).toBe("mark.svg");
     expect(pngSize(fs, pictureOf(abs))).toEqual([1024, 512]);
     expect((await rows(fs))[0].kind).toBe("image");
+  });
+
+  // Whether a file is an SVG is decided once, at the door, from what is in it: never from its name or its type, which a
+  // caller chooses. Every reader tells an SVG by the name of the file it reads, so the door keeps every SVG under a name
+  // that says so, and refuses a file whose name says SVG while what is in it is not one.
+  describe("is told by what is in it, never by its name or type", () => {
+    const rowOf = async (fs: MockFs, id: string): Promise<Any> =>
+      (await rows(fs)).find((c) => c.id === id);
+    /** import_media, with a refusal (which the tool host turns into a reply) read as one. */
+    const tried = (args: Any, fs: MockFs): Promise<Any> =>
+      importMediaTool(args, ctxWith(fs)).catch((e: unknown) => ({
+        ok: false,
+        error: String((e as Error).message),
+      }));
+
+    it("linked by a path that ends in .svg, under a name of the agent's own: drawn at the door and linked", async () => {
+      const fs = new MockFs();
+      fs.bytes.set(joinPath("D:/Brand/logo.svg"), utf8(SVG));
+      const r = await tried({ source: { path: "D:/Brand/logo.svg" }, name: "Logo" }, fs);
+      expect(r).toMatchObject({ ok: true, kind: "image", filename: "Logo", external: true });
+      expect((await rowOf(fs, r.media_ref)).path).toBe("D:/Brand/logo.svg");
+      expect(pngSize(fs, pictureOf("D:/Brand/logo.svg"))).toEqual([1024, 512]);
+      expect(drawn).toEqual([SVG]);
+    });
+
+    for (const [what, path, args] of [
+      ["named as one", "D:/Brand/mark", { source: { path: "D:/Brand/mark" }, name: "mark.svg" }],
+      [
+        "typed as one only",
+        "D:/Brand/badge",
+        { source: { path: "D:/Brand/badge", mimeType: "image/svg+xml" } },
+      ],
+      ["neither, but one inside", "D:/Brand/seal", { source: { path: "D:/Brand/seal" } }],
+    ] as const)
+      it(`linked by a path whose name does not end in .svg, ${what}: copied in under .svg, the file left where it is`, async () => {
+        const fs = new MockFs();
+        fs.bytes.set(joinPath(path), utf8(SVG));
+        const r = await tried(args, fs);
+        expect(r).toMatchObject({ ok: true, kind: "image", external: false });
+        expect(r.note).toBe(
+          `'${r.filename}' is an SVG picture whose file name does not end in .svg, so it was copied into the ` +
+            `project's library instead of being linked where it is.`,
+        );
+        const copy = await rowOf(fs, r.media_ref);
+        expect(copy.path).toMatch(/^library\/media_[0-9a-f]{12}\.svg$/);
+        expect(copy.external).toBeUndefined();
+        expect(fs.bytes.get(joinPath(DIR, copy.path))).toEqual(utf8(SVG));
+        expect(pngSize(fs, pictureOf(joinPath(DIR, copy.path)))).toEqual([1024, 512]);
+        expect(fs.bytes.get(joinPath(path))).toEqual(utf8(SVG));
+        expect([...fs.bytes.keys()].filter((k) => k.includes("/proxies/"))).toHaveLength(1);
+      });
+
+    it("copied in from bytes under a name of the agent's own, a picture's type, or nothing at all: kept under .svg", async () => {
+      const fs = new MockFs();
+      for (const [args, fill] of [
+        [{ name: "Logo", kind: "image" }, "#f00"],
+        [{ mimeType: "image/png" }, "#0f0"],
+        [{}, "#00f"],
+      ] as const) {
+        const { mimeType, ...rest } = args as Any;
+        const source = {
+          bytes: btoa(SVG.replace("#f00", fill)),
+          ...(mimeType ? { mimeType } : {}),
+        };
+        const r = await tried({ source, ...rest }, fs);
+        expect(r, JSON.stringify(args)).toMatchObject({ ok: true, kind: "image" });
+        const copy = await rowOf(fs, r.media_ref);
+        expect(copy.path, JSON.stringify(args)).toMatch(/^library\/media_[0-9a-f]{12}\.svg$/);
+        expect(pngSize(fs, pictureOf(joinPath(DIR, copy.path)))).toEqual([1024, 512]);
+      }
+    });
+
+    it("refuses a damaged SVG and a file named as an SVG that is not one, whatever the agent named it, and keeps nothing", async () => {
+      const fs = new MockFs();
+      fs.bytes.set(
+        joinPath("D:/Brand/broken.svg"),
+        utf8(`<svg xmlns="http://www.w3.org/2000/svg"><g></svg>`),
+      );
+      fs.bytes.set(joinPath("D:/Brand/page.svg"), utf8("<html><body>404 Not Found</body></html>"));
+      fs.bytes.set(joinPath("D:/Brand/photo"), new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0x10]));
+      expect(await tried({ source: { path: "D:/Brand/broken.svg" }, name: "Logo" }, fs)).toEqual({
+        ok: false,
+        error:
+          "'Logo' can't be used as a picture: it is damaged or is not really an SVG picture. Use a complete copy, or " +
+          "save it again from the app that made it.",
+      });
+      for (const args of [
+        { source: { path: "D:/Brand/page.svg" }, name: "Logo" },
+        { source: { path: "D:/Brand/photo" }, name: "photo.svg" },
+        { source: { path: "D:/Brand/photo", mimeType: "image/svg+xml" } },
+      ]) {
+        const r = await tried(args, fs);
+        expect(r.ok, JSON.stringify(args)).toBe(false);
+        expect(r.error, JSON.stringify(args)).toMatch(
+          /^'[^']+' can't be used as a picture: it is named as an SVG picture, but what is in it is not one\.$/,
+        );
+      }
+      expect(await rows(fs)).toEqual([]);
+      expect(
+        [...fs.bytes.keys()].filter((k) => k.includes("/proxies/") || k.includes("/library/")),
+      ).toEqual([]);
+      expect(reasons()).toEqual(["other", "other", "other", "other"]);
+    });
+
+    it("never moves the person's file to copy it in, where the desktop stages a linked file without reading it", async () => {
+      class StagingFs extends MockFs {
+        moved: string[] = [];
+        async appendBytes(): Promise<void> {}
+        async probeMedia(p: string, headBytes: number) {
+          const b = await this.readBytes(p);
+          return {
+            id12: "0123456789ab",
+            sha256: "0".repeat(64),
+            size: b.length,
+            head: b.subarray(0, headBytes),
+          };
+        }
+        async rename(from: string, to: string): Promise<void> {
+          this.moved.push(joinPath(from));
+          this.bytes.set(joinPath(to), await this.readBytes(from));
+          this.bytes.delete(joinPath(from));
+        }
+      }
+      const fs = new StagingFs();
+      fs.bytes.set(joinPath("D:/Brand/mark"), utf8(SVG));
+      const r = await tried({ source: { path: "D:/Brand/mark" }, name: "mark.svg" }, fs);
+      expect(r).toMatchObject({ ok: true, external: false, media_ref: "media_0123456789ab" });
+      expect(fs.moved).not.toContain(joinPath("D:/Brand/mark"));
+      expect(fs.bytes.get(joinPath("D:/Brand/mark"))).toEqual(utf8(SVG));
+      expect(fs.bytes.get(joinPath(DIR, "library/media_0123456789ab.svg"))).toEqual(utf8(SVG));
+    });
   });
 
   /** A file that cannot be drawn: what the caller is told, and that nothing of it stayed. */
