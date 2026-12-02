@@ -518,11 +518,14 @@ function holdEncoder(): void {
   });
 }
 
+/** Phone sizes (12 MP) in the A/B run, where ffmpeg's memory is compared; a quarter of that in CI, where only the orientation and the frames are checked
+ *  (the export suite is long already: every frame of the reference is the photo read again). */
+const PHONE_SIDE: readonly [number, number] = AB ? [4032, 3024] : [2016, 1512];
 const PHONE: readonly { name: string; shown: readonly [number, number]; o: 6 | 8 }[] = [
-  { name: "exif6-portrait", shown: [3024, 4032], o: 6 },
-  { name: "exif8-portrait", shown: [3024, 4032], o: 8 },
-  { name: "exif6-landscape", shown: [4032, 3024], o: 6 },
-  { name: "exif8-landscape", shown: [4032, 3024], o: 8 },
+  { name: "exif6-portrait", shown: [PHONE_SIDE[1], PHONE_SIDE[0]], o: 6 },
+  { name: "exif8-portrait", shown: [PHONE_SIDE[1], PHONE_SIDE[0]], o: 8 },
+  { name: "exif6-landscape", shown: PHONE_SIDE, o: 6 },
+  { name: "exif8-landscape", shown: PHONE_SIDE, o: 8 },
 ];
 /** A phone photo that zooms in and turns, as a Ken Burns move does; upright on its first frame (no zoom, no turn yet). */
 const PHONE_MOTION: Motion = { zoom: [1, 1.3], turn: [0, 10] };
