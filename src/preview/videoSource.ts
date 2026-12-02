@@ -189,6 +189,16 @@ export class VideoSource {
             reject(new PreviewFailureError("no_index", "no sample index found (no moov)"));
             return;
           }
+          // A stream this web view says it cannot decode fails here, once, and reads nothing more. Handed on, every
+          // frame of the draw loop started a decoder that failed and re-read the file to feed it: a 4K HEVC original
+          // was read by range 250 to 305 times while its preview copy was made (Edge 158, art-daddy/backlog#294).
+          if (!(await this.decodable())) {
+            const codec = this.config?.codec ?? "";
+            this.samples = [];
+            this.config = null;
+            reject(new PreviewFailureError("unsupported", `this web view cannot decode ${codec}`));
+            return;
+          }
           this.startCts = this.samples.reduce((m, s) => Math.min(m, s.cts), Infinity);
           // A muxer may leave the last sample's duration at 0; it still shows for a frame.
           const frameTicks = this.samples.find((s) => s.duration > 0)?.duration ?? 0;
@@ -215,6 +225,22 @@ export class VideoSource {
     end: number,
   ): Promise<{ bytes: Uint8Array; start: number; total: number }> {
     return readRange(this.url, start, end);
+  }
+
+  /** False only when the web view itself answers that it cannot decode this stream's config. No answer (no WebCodecs
+   *  check here, or one that throws) is not a no: the decoder is tried, as before. */
+  private async decodable(): Promise<boolean> {
+    if (
+      !this.config ||
+      typeof VideoDecoder === "undefined" ||
+      typeof VideoDecoder.isConfigSupported !== "function"
+    )
+      return true;
+    try {
+      return (await VideoDecoder.isConfigSupported(this.config)).supported !== false;
+    } catch {
+      return true;
+    }
   }
 
   private description(file: ReturnType<typeof MP4Box.createFile>, trackId: number): Uint8Array {
