@@ -2,7 +2,9 @@
 // progress for 3 min: Keep waiting / Stop', never stop by itself" and "No hard stop: ask at 4 hours, the export keeps
 // going". Judged in the REAL app: the export card and the Export dialog (read from the screen, answered with clicks), the
 // assistant's rows over MCP from another program, the report the app builds when the export ends, the taskbar (the
-// shell's own flash notices, attention/flashWatch.cs), the native runner's job list and the delivered file.
+// shell's own flash notices, attention/flashWatch.cs) and the delivered file. The native runner's own eight-hour stop is not
+// judged here: its job list does not carry the deadline it gives a worker (null on a build from before #98, which has one),
+// so a real-app check of it would take eight hours.
 //
 // The slow PC is 12-slow-pc.mjs's shim (slowpc/): the scenarios that hang or slow an export run on a build staged with it
 // (ARTDADDY_QA_EXPORT_EXE). `suspend` is a hung export, `blocked` a disk that takes nothing.
@@ -16,17 +18,18 @@
 //
 // Named scenarios only (none runs in a default lane run):
 //   ARTDADDY_QA_EXPORT_EXE=<shim folder>\artdaddy.exe ... run.mjs ask-hung,ask-moves-again,ask-switch,ask-hung-on-chip
+//   ARTDADDY_QA_EXPORT_EXE=<shim folder>\artdaddy.exe ... run.mjs ask-hung-stop             (needs no MCP door)
 //   ARTDADDY_QA_EXPORT_EXE=<shim folder>\artdaddy.exe ... run.mjs ask-four-hours
 //   ARTDADDY_QA_EXPORT_EXE=<shim folder>\artdaddy.exe ... run.mjs ask-assistant-leaves-it   (waits for a person or a Copilot
 //                                                         chat over MCP to look, then for <scenario folder>\assistant-done.txt)
-//   ARTDADDY_QA_EXPORT_EXE=<any folder>\artdaddy.exe ... run.mjs ask-native-deadline,ask-crash-recovery
+//   ARTDADDY_QA_EXPORT_EXE=<any folder>\artdaddy.exe ... run.mjs ask-crash-recovery
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { journalDir, PAGE_ROOT, root, STAGED_EXE } from "../app.mjs";
+import { journalDir, root, STAGED_EXE } from "../app.mjs";
 import { cardState, DIALOG, dialogState, exportProcesses, fileState, nativeDialog, openExportDialog, openMenu, pressInDialog, saveAs, sleep, waitForEnd } from "../journey.mjs";
 import { mcpClient } from "../mcp.mjs";
 import { busyClip, partialsIn, sha256 } from "../media.mjs";
@@ -44,8 +47,6 @@ const RULE_S = 180;
 const FOUR_HOURS_S = 4 * 3600;
 const CLOCK_RATE = 60;
 const FAST_TICK_MS = 250;
-/** The commit that took the native runner's deadline off exports (#98's second commit). */
-const NO_DEADLINE = "9eb51723";
 /** The four-hour scenarios' export: long enough to still be rendering on the shim's two processors after four fake hours
  *  (about 0.65 times real time on the lab PC: 300 s of video take about 8 minutes). */
 const LONG_CLIP_S = 300;
@@ -81,10 +82,10 @@ const recordsOf = (name) => `import('/src/timeline/exportQueue.ts').then((m) => 
   .map((r) => ({ job_id: r.job_id, state: r.state, attempt: r.attempt ?? 1, restarted: r.restarted ?? null, ranAt: r.ranAt ?? null,
     ranForS: r.ranAt ? Math.round((Date.now() - r.ranAt) / 1000) : null })), (e) => 'unreadable: ' + String(e))`;
 
-/** The native runner's jobs as the page can list them (jobs_list): each job's lane, state and the deadline the runner put
- *  on it, if any (`_native_execution_deadline`, ms since 1970). */
+/** The native runner's jobs as the page can list them (jobs_list): each job's lane and state. (The deadline the runner gives
+ *  a worker is on the worker's own copy, not in this list.) */
 const NATIVE_JOBS = `window.__TAURI_INTERNALS__.invoke('jobs_list').then((list) => list.map((j) => ({ id: j.id, lane: j.lane,
-  state: j.state, kind: j.meta?.kind ?? null, deadline: j.meta?._native_execution_deadline ?? null, queuedAt: j.queued_at,
+  state: j.state, kind: j.meta?.kind ?? null, queuedAt: j.queued_at,
   startedAt: j.started_at ?? null })), (e) => 'refused: ' + String(e))`;
 
 /** The fake clock of the four-hour scenarios (see the top of this file). Installed before the export begins, so the export
@@ -422,11 +423,6 @@ async function stoppedChecks(t, started, mcp, reports, by, clickedAt) {
   t.check("nothing was left at the destination", !fileState(started.out), started.out);
   t.check("and no hidden partial beside it", partialsIn(path.dirname(started.out)).length === 0, partialsIn(path.dirname(started.out)).join(", "));
   return { row, events };
-}
-
-/** Is the page served from a worktree that has commit `sha`? */
-function pageHas(sha) {
-  return spawnSync("git", ["-C", PAGE_ROOT, "merge-base", "--is-ancestor", sha, "HEAD"], { encoding: "utf8" }).status === 0;
 }
 
 /** The export journal entry (native, this identity's intents-v1) whose destination is `dest` (or whose id is `id`: a
@@ -1150,34 +1146,6 @@ export const scenarios = [
         await cancelLeftovers(t);
         if (h) writeFileSync(path.join(t.dir, "looks.json"), JSON.stringify(h.looks, null, 1));
       }
-    },
-  },
-  {
-    // J7 (part): the native runner gives an export no execution deadline (#98's 9eb51723); before it, every export carried one
-    // of eight hours. Read from the runner's own job list while a normal export renders.
-    name: "ask-native-deadline",
-    group: "ask-native",
-    named: true,
-    async run(t) {
-      await onTheProcessor(t);
-      if (shimmed()) slowPc(t, "open");
-      const started = await startExport(t, "native deadline", t.fixtures.busy(20));
-      await waitForPercent(t.d, 5, 300_000);
-      const jobs = await t.d.eval(NATIVE_JOBS);
-      const sawAt = Date.now();
-      const end = await waitForEnd(t.d, { ms: 600_000, every: 500 });
-      t.note(`the runner's jobs while it rendered: ${JSON.stringify(jobs)}`);
-      t.check("the export finished", end.status === "Done", end.status);
-      const exports = Array.isArray(jobs) ? jobs.filter((j) => j.lane === "export" || j.kind === "export") : [];
-      t.check("the runner listed the export", exports.length >= 1, typeof jobs === "string" ? jobs : `${exports.length} export job(s)`);
-      if (pageHas(NO_DEADLINE)) {
-        t.check("the export carries no execution deadline (nothing ends it for the time it runs)", exports.length >= 1 && exports.every((j) => j.deadline === null), JSON.stringify(exports));
-      } else {
-        const hours = exports.map((j) => (j.deadline - sawAt) / 3_600_000);
-        t.note(`a build without ${NO_DEADLINE}: the export's deadline is ${hours.map((x) => x.toFixed(2)).join(", ")} h away`);
-        t.check("(a build before #98) the export carries an eight-hour deadline", exports.length >= 1 && hours.every((x) => x > 7.9 && x <= 8.01), JSON.stringify(exports));
-      }
-      void started;
     },
   },
   ...[
