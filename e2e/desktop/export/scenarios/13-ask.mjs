@@ -45,6 +45,8 @@ const CLOCK_RATE = 60;
 const FAST_TICK_MS = 250;
 /** The commit that took the native runner's deadline off exports (#98's second commit). */
 const NO_DEADLINE = "9eb51723";
+/** Round 2 of #98: a recovery keeps a newer file at the destination and saves the export beside it. */
+const SAVED_BESIDE = "e8c74741";
 /** The four-hour scenarios' export: long enough to still be rendering on the shim's two processors after four fake hours
  *  (about 0.65 times real time on the lab PC: 300 s of video take about 8 minutes). */
 const LONG_CLIP_S = 300;
@@ -439,7 +441,7 @@ export const scenarios = [
       try {
         h = await hungExport(t, "hung asks");
         const { started, mcp, looks, w, hungAt } = h;
-        t.note(`hung at ${hungAt} s after Save (30 %); encoder: ${/-c:v\s+(\S+)/.exec(h.encoders[0]?.cmd ?? "")?.[1] ?? "unknown"}`);
+        t.note(`hung at ${hungAt} s after Save (${HANG_AT} %); encoder: ${/-c:v\s+(\S+)/.exec(h.encoders[0]?.cmd ?? "")?.[1] ?? "unknown"}`);
         const jobs = await t.d.eval(NATIVE_JOBS);
         t.note(`the native runner's jobs while it renders: ${JSON.stringify(jobs)}`);
 
@@ -450,8 +452,13 @@ export const scenarios = [
           return;
         }
         const after1 = round1(q1.at - hungAt);
-        t.time("ask.hung.stood-still-to-question", after1 * 1000, { rule: `${RULE_S} s` });
-        t.check(`the question came about three minutes after the export stopped moving (175 to 195 s)`, after1 >= 175 && after1 <= 195, `${after1} s`);
+        t.time("ask.hung.stood-still-to-question", after1 * 1000, { rule: `${RULE_S} s of idle` });
+        // The rule asks once the export has stood still for three minutes AND the app's own reading of its processes has
+        // been idle for those three minutes (#86's activity reading, unchanged by #98): a hung encoder's memory can still be
+        // read as busy for a while after it stops (paging), which moves the question later by that while.
+        const busyLooks = looks.filter((l) => l.at > hungAt && l.at < q1.at && /Still working/.test(l.card ?? ""));
+        t.note(`looks that read the hung export as busy before the question: ${busyLooks.length}${busyLooks.length ? ` (last at ${round1(busyLooks.at(-1).at - hungAt)} s after the hang: "${busyLooks.at(-1).card}")` : ""}`);
+        t.check("the question came no earlier than three minutes after the export stopped moving, and within a minute more (175 to 240 s)", after1 >= 175 && after1 <= 240, `${after1} s`);
         t.check('the card asks "No progress for 3 min" with Keep waiting and Stop', /^No progress for 3 min\s*Keep waiting\s*Stop$/.test(q1.cardStall ?? ""), q1.cardStall);
         t.check("the Export dialog asks the same", q1.dialogStall === q1.cardStall, q1.dialogStall);
         await t.shot("question-at-3-min");
@@ -460,9 +467,9 @@ export const scenarios = [
         t.check("the card never said ArtDaddy would stop it", !looks.some((l) => /stops it|will stop|be stopped/i.test(l.cardText ?? "")), "");
         const banner = [...new Set(before.map((l) => /If nothing moves for 3 minutes[^.]*\./.exec(l.cardText ?? "")?.[0]).filter(Boolean))];
         t.note(`the stopped-moving banner before the question: ${banner.join(" | ") || "not shown"}`);
-        const quietRows = before.map((l) => l.row).filter((r) => r && r.state === "running" && r.note);
+        const quietRows = before.map((l) => l.row).filter((r) => r && r.state === "running" && r.note && r.working !== true);
         t.note(`a row before the question: ${JSON.stringify(quietRows.at(-1) ?? null)}`);
-        t.check('before the question the assistant was told the app will ask ("If it stays stuck, the app asks them …")', quietRows.length > 0 && quietRows.every((r) => ASKS_LATER.test(r.note)), quietRows.map((r) => r.note).join(" | ").slice(0, 400));
+        t.check('before the question the assistant was told, for a quiet export not read as busy, that the app will ask ("If it stays stuck, the app asks them …")', quietRows.length > 0 && quietRows.every((r) => ASKS_LATER.test(r.note)), quietRows.map((r) => r.note).join(" | ").slice(0, 400));
         await taskbarAt(t, taskbar, attention, q1.wall, "the first question");
 
         // 2. Waiting on, to ten minutes after the export stood still.
@@ -569,7 +576,7 @@ export const scenarios = [
           return;
         }
         t.time("ask.blocked.stood-still-to-question", (q.at - at30.at) * 1000, { rule: `${RULE_S} s` });
-        t.check("the question came about three minutes after the file stopped taking bytes (175 to 200 s)", q.at - at30.at >= 175 && q.at - at30.at <= 200, `${round1(q.at - at30.at)} s`);
+        t.check("the question came no earlier than three minutes after the file stopped taking bytes, and within a minute more (175 to 240 s)", q.at - at30.at >= 175 && q.at - at30.at <= 240, `${round1(q.at - at30.at)} s`);
         t.note(`it asked: card "${q.cardStall}", dialog "${q.dialogStall}"`);
         await w.until(() => false, { every: 2000, mcpEvery: 3, ms: 20_000 });
         const reports = await watchReports(t.d);
@@ -624,7 +631,7 @@ export const scenarios = [
         } else {
           const after = round1(q.at - hungAt);
           t.time("ask.minimized.stood-still-to-question", after * 1000, { rule: `${RULE_S} s` });
-          t.check("minimized, the question still came about three minutes after the export stopped moving (175 to 200 s)", after >= 175 && after <= 200, `${after} s (looks every 5 s)`);
+          t.check("minimized, the question still came no earlier than three minutes after the export stopped moving, and within a minute more (175 to 240 s)", after >= 175 && after <= 240, `${after} s (looks every 5 s)`);
           await taskbarAt(t, taskbar, attention, q.wall, "the question while minimized");
         }
       } finally {
@@ -970,21 +977,35 @@ export const scenarios = [
       void started;
     },
   },
-  ...["crash", "quit"].map((way) => ({
-    // J9 (the review's finding, round 2): an export interrupted long ago must not, at the next launch, overwrite a file saved at
-    // its destination since. The app dies (or is quit) mid-export, another file is saved at the destination, the export's
-    // journal entry is made ARTDADDY_QA_RECOVERY_AGE_H hours old (default 9: past the eight hours a build before #98 allowed;
-    // 0 for an interruption a moment ago), and the app starts again. The saved file must be there byte for byte afterwards.
-    name: `ask-${way}-recovery-keeps-saved-file`,
+  ...[
+    ["crash", true],
+    ["crash", false],
+    ["quit", true],
+  ].map(([way, save]) => ({
+    // J9 (the review's finding on 9eb51723; round 2, e8c74741): an export interrupted in one launch and finished in a later one
+    // must not replace a file saved at its destination since. The app dies (or is quit) mid-export; with `save`, another file
+    // is then saved at the destination; the export's journal entry can be made ARTDADDY_QA_RECOVERY_AGE_H hours old (default
+    // 0; 9 is past the eight hours a build before #98 allowed); the app starts again. With `save`, the saved file must be there
+    // byte for byte afterwards (round 2 saves the export beside it, "<name> 2.mp4", and says so on the card and to the
+    // assistant); without, the export is published at its destination as before.
+    name: save ? `ask-${way}-recovery-keeps-saved-file` : `ask-${way}-recovery-untouched-destination`,
     group: "ask-recovery",
     named: true,
     async run(t) {
-      const ageH = Number(process.env.ARTDADDY_QA_RECOVERY_AGE_H ?? 9);
+      const ageH = Number(process.env.ARTDADDY_QA_RECOVERY_AGE_H ?? 0);
+      const fixed = pageHas(SAVED_BESIDE);
+      t.note(`the page ${fixed ? "has" : "lacks"} ${SAVED_BESIDE} (round 2: a newer file at the destination is kept, the export saved beside it)`);
       await onTheProcessor(t);
-      if (shimmed()) slowPc(t, "open");
+      if (shimmed()) {
+        slowPc(t, "open");
+        shimPinned(false);
+      }
       const seconds = 60;
-      const started = await startExport(t, `${way} recovery`, t.fixtures.busy(seconds));
-      await waitForPercent(t.d, 10, 300_000);
+      const label = `${way} recovery${save ? "" : " untouched"}`;
+      const started = await startExport(t, label, t.fixtures.busy(seconds));
+      const dir = path.dirname(started.out);
+      const stem = started.name.replace(/\.mp4$/, "");
+      await waitForPercent(t.d, 10, 600_000);
       const entryBefore = journalEntryFor(started.out);
       t.note(`the journal entry while it renders: ${entryBefore ? `${path.basename(entryBefore.file)} state ${entryBefore.entry.state}` : "none found"}`);
       if (way === "crash") {
@@ -997,11 +1018,15 @@ export const scenarios = [
         t.note(`quit: ${JSON.stringify(ok)}`);
         await t.app.waitExit(30_000);
       }
-      t.check("the app is gone, and its encoder with it", !t.app.running() && (await encoderGone(15_000)) !== null, "");
+      t.check(`after the ${way} the app is gone, and its encoder with it`, !t.app.running() && (await encoderGone(15_000)) !== null, "");
       t.check("nothing was delivered by the interrupted export", !existsSync(started.out), started.out);
-      // The person saves another file where the export was going.
-      copyFileSync(t.fixtures.green(), started.out);
-      const saved = await sha256(started.out);
+      let saved = null;
+      if (save) {
+        // The person saves another file where the export was going.
+        copyFileSync(t.fixtures.green(), started.out);
+        saved = await sha256(started.out);
+        t.note(`saved another file at the destination: ${started.name}, sha256 ${saved.slice(0, 16)}`);
+      }
       const entry = journalEntryFor(started.out);
       t.note(`the journal entry after the ${way}: ${entry ? `state ${entry.entry.state}, created ${new Date(entry.entry.created_at).toISOString()}, recovery attempts ${entry.entry.recovery_attempts}` : "none"}`);
       if (entry && ageH > 0) {
@@ -1011,31 +1036,59 @@ export const scenarios = [
       }
       const start = await t.app.launch(`after ${way}`);
       t.time(`app.relaunch-after-${way}.to-menu`, start.ms);
-      // The next start takes the export over (it runs again and is published) or refuses it: wait until nothing runs and the
-      // journal entry is settled, or the destination changes, for as long as the export takes.
+      // The next start takes the export over (it renders again and is published) or refuses it: wait until nothing runs and
+      // the journal entry has settled for 30 s, for as long as an export takes.
       const r0 = performance.now();
-      let changed = null;
+      let changedAt = null;
+      let landedAt = null;
       let quietSince = null;
-      while (performance.now() - r0 < 600_000) {
-        const now = fileState(started.out);
-        const hash = now ? await sha256(started.out) : null;
-        if (hash !== saved) {
-          changed = { at: round1((performance.now() - r0) / 1000), size: now?.size ?? null, hash };
-          break;
-        }
-        const running = exportProcesses().length;
+      const others = () => readdirSync(dir).filter((n) => /\.mp4$/i.test(n) && n !== started.name && !/\.partial$/i.test(n));
+      while (performance.now() - r0 < 900_000) {
+        if (save && changedAt === null && (!fileState(started.out) || (await sha256(started.out)) !== saved)) changedAt = round1((performance.now() - r0) / 1000);
+        if (landedAt === null && ((!save && fileState(started.out)) || others().length)) landedAt = round1((performance.now() - r0) / 1000);
         const e = journalEntryFor(started.out);
-        if (running === 0 && (!e || !["prepared", "verified", "publishing"].includes(e.entry.state))) quietSince ??= performance.now();
+        if (exportProcesses().length === 0 && (!e || !["prepared", "verified", "publishing"].includes(e.entry.state))) quietSince ??= performance.now();
         else quietSince = null;
         if (quietSince && performance.now() - quietSince > 30_000) break;
         await sleep(1000);
       }
+      if (landedAt !== null) t.time(`export.recovered-after-${way}.launch-to-file`, landedAt * 1000 + start.ms);
       const e2 = journalEntryFor(started.out);
-      t.note(`after the start: journal entry ${e2 ? `state ${e2.entry.state}, recovery attempts ${e2.entry.recovery_attempts}` : "gone"}; destination ${changed ? `CHANGED at ${changed.at} s (${changed.size} bytes)` : "unchanged"}`);
+      const beside = others();
+      t.note(`after the start: journal entry ${e2 ? `state ${e2.entry.state}, recovery attempts ${e2.entry.recovery_attempts}` : "gone"}; at the destination folder: ${readdirSync(dir).join(", ")}`);
+      // What the person and the assistant are told: the project opened again (its card), the Export dialog's queue, the row.
+      await t.d.clickText(`sweep_qa-export ${label}`, { sel: "button", ms: 30_000 }).catch((e) => t.note(`opening the project again: ${e.message}`));
+      await t.d.waitFor("!!document.querySelector('[data-track-id]')", 30_000).catch(() => {});
+      await sleep(2500);
       const card = await cardState(t.d).catch(() => null);
       t.note(`the card: ${card?.text ?? "none"}`);
-      t.check(`the file saved at the destination since survives the next start, byte for byte (interrupted ${ageH} h before)`, !changed && (await sha256(started.out)) === saved, changed ? `replaced: ${changed.size} bytes, sha256 ${changed.hash?.slice(0, 16)}` : "");
-      t.check("and no partial is left beside it", partialsIn(path.dirname(started.out)).length === 0, partialsIn(path.dirname(started.out)).join(", "));
+      await openExportDialog(t.d).catch(() => {});
+      const queue = (await dialogState(t.d)).queue ?? [];
+      await t.d.key("Escape");
+      t.note(`the Export dialog's queue: ${JSON.stringify(queue)}`);
+      let rows = [];
+      const holder = spawnSync("powershell", ["-NoProfile", "-Command", "(Get-NetTCPConnection -LocalPort 19787 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess"], { encoding: "utf8" }).stdout.trim();
+      if (Number(holder) === t.pid) {
+        const mcp = await mcpClient();
+        const list = await mcp.call("manage_exports", { action: "list" });
+        rows = (list?.exports ?? []).filter((r) => String(r.filename ?? "").startsWith(stem));
+        t.note(`the assistant's rows: ${JSON.stringify(rows)}`);
+      } else t.note(`the assistant's rows not read: port 19787 is held by ${holder || "nobody"}, not this app (pid ${t.pid})`);
+      t.check("no partial is left in the folder", partialsIn(dir).length === 0, partialsIn(dir).join(", "));
+      if (save) {
+        t.check(`the file saved at the destination since survives the next start, byte for byte (interrupted ${ageH} h before)`, changedAt === null && fileState(started.out) && (await sha256(started.out)) === saved, changedAt !== null ? `replaced or removed ${changedAt} s after the start` : "");
+        const want = `${stem} 2.mp4`;
+        if (fixed) {
+          t.check(`the export landed beside it as "${want}"`, beside.length === 1 && beside[0] === want, beside.join(", ") || "no other file");
+          if (beside.includes(want)) fileChecks(t, path.join(dir, want), seconds, 1920, 1080);
+          const sentence = `A newer file was at “${started.name}”, so this export was saved beside it as “${want}”. That file was not touched.`;
+          t.check("the card says so", (card?.text ?? "").includes(sentence), card?.text ?? "no card");
+          t.check("the assistant's row names the file it was saved as and says why", rows.some((r) => r.filename === want && [r.note, ...(r.warnings ?? [])].some((x) => String(x ?? "").includes(sentence))), JSON.stringify(rows));
+        } else t.note(`a build before round 2: ${beside.length ? `other files: ${beside.join(", ")}` : "no other file"}`);
+      } else {
+        t.check("the export was published at its destination as before", !!fileState(started.out) && beside.length === 0, `${fileState(started.out) ? "file there" : "no file"}; others: ${beside.join(", ") || "none"}`);
+        if (fileState(started.out)) fileChecks(t, started.out, seconds, 1920, 1080);
+        t.check("and nothing says it was saved elsewhere", !/saved beside it/.test(`${card?.text ?? ""} ${JSON.stringify(rows)}`), "");
+      }
     },
-  })),
-];
+  })),];
