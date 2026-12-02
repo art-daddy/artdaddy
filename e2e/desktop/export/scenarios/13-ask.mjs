@@ -164,13 +164,16 @@ async function ourMcp(t) {
   return null;
 }
 
-/** An export of a 30 s vertical section on the processor, hung at HANG_AT %: the shim suspends its encoder. */
+/** An export of a 30 s vertical section on the processor, hung at HANG_AT %: the shim suspends its encoder. Until then the
+ *  encoder runs 150 ms of every second (the shim's duty cycle): on a quiet PC the whole section is made in seconds, before the
+ *  first look can catch it at HANG_AT. */
 async function hungExport(t, label, { chip = false, seconds = 30 } = {}) {
-  slowPc(t, "open");
+  const mcp = await ourMcp(t);
+  const file = busyClip(FIXTURES, { seconds, width: 1080, height: 1920 });
+  slowPc(t, "duty 150 1000");
   shimPinned(false);
   if (!chip) await onTheProcessor(t);
-  const started = await startExport(t, label, busyClip(FIXTURES, { seconds, width: 1080, height: 1920 }));
-  const mcp = await ourMcp(t);
+  const started = await startExport(t, label, file);
   const looks = [];
   const w = looker(t, started, looks, mcp);
   const at = await w.until((l) => (percentOf(l.status) ?? 0) >= HANG_AT || ended(l), { every: 250, ms: 1_200_000 });
