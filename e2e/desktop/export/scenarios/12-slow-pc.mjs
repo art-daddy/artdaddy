@@ -29,6 +29,11 @@ import { encoderGone } from "./02-cancel.mjs";
 const SLOW = STAGED_EXE ? path.join(path.dirname(STAGED_EXE), "slowpc") : null;
 const FIXTURES = path.join(root, "reports", "qa", "export", "fixtures");
 const shimmed = () => !!SLOW && existsSync(path.join(SLOW, "config.txt"));
+/** The shim looks at the control file once a second, so a change takes effect up to this long after slowPc() wrote it. */
+const SHIM_LOOK_SECONDS = 1;
+/** Shipped before #86 (staging abac552c has the minute rule and the 10 s redraw); no card yet. */
+const QUIET_CARD_LAG =
+  "The export card keeps saying the time left for up to 10 s after a minute with no new picture, when the assistant already does not";
 
 /** What the relay and the encoder do from now on (ffmpegShim.cs). */
 function slowPc(t, mode, at) {
@@ -143,6 +148,10 @@ async function watch(t, { name, savedAt, mcp, every = 2000, mcpEvery = 3, ms = 1
     const at = (performance.now() - savedAt) / 1000;
     const s = await dialogState(t.d);
     const cardBefore = (await cardState(t.d))?.status?.[0] ?? null;
+    // The grey line under the card's status (a busy quiet of five minutes or more says what is busy).
+    const quietNote = await t.d
+      .eval(`document.querySelector('[aria-label="exports"] [data-testid=export-card-quiet-note]')?.innerText?.trim() ?? null`)
+      .catch(() => null);
     let row = null;
     let mcpMs = null;
     let cardAfter = cardBefore;
@@ -150,7 +159,7 @@ async function watch(t, { name, savedAt, mcp, every = 2000, mcpEvery = 3, ms = 1
       ({ row, ms: mcpMs } = await rowOf(mcp, name));
       cardAfter = (await cardState(t.d))?.status?.[0] ?? null;
     }
-    const look = { at: Math.round(at * 10) / 10, status: s.status ?? "", pace: s.pace ?? "", card: cardBefore, cardAfter, row, mcpMs };
+    const look = { at: Math.round(at * 10) / 10, status: s.status ?? "", pace: s.pace ?? "", card: cardBefore, cardAfter, quietNote, row, mcpMs };
     // What the page itself holds for the export (the store's live feed: ffmpeg's frame count as parsed, the share made,
     // the output's size), so a bar that goes back can be told from a count that went back.
     look.live = await t.d
@@ -207,8 +216,18 @@ function judgeTimeLeft(t, looks, doneAt, { lowFrom = null } = {}) {
     if (card?.kind === "estimating") return row.time_left !== "estimating" || "time_left_s" in row;
     return "time_left_s" in row || row.time_left === "estimating";
   });
-  t.check("the assistant's time_left_s / time_left matched the card at every look", differ.length === 0,
-    differ.slice(0, 4).map((l) => `${l.at} s: card "${l.card}", row ${JSON.stringify({ time_left_s: l.row.time_left_s, time_left: l.row.time_left })}`).join("; ") || `${pairs.length} looks compared`);
+  // Shipped before this change (staging abac552c): after a minute with no new picture the time left is no longer said,
+  // and the row drops it at once while the card, redrawn every 10 s (STATUS_REFRESH_MS), goes on saying it for up to 10 s.
+  const quietLag = (l) => (l.row.quiet_for_s >= 60 || "stalled_for_s" in l.row) && !("time_left_s" in l.row) && l.row.time_left === undefined;
+  const show = (list) => list.slice(0, 4).map((l) => `${l.at} s: card "${l.card}", row ${JSON.stringify({ time_left_s: l.row.time_left_s, time_left: l.row.time_left, quiet_for_s: l.row.quiet_for_s })}`).join("; ");
+  const shipped = differ.filter(quietLag);
+  const rest = differ.filter((l) => !quietLag(l));
+  t.check("the assistant's time_left_s / time_left matched the card at every look", rest.length === 0,
+    show(rest) || `${pairs.length} looks compared${shipped.length ? `, ${shipped.length} at a minute of quiet (below)` : ""}`);
+  // Seen only when a look falls inside the card's 10 s redraw window, so a run that does not see it proves nothing.
+  if (shipped.length)
+    t.knownBug(QUIET_CARD_LAG, "at a minute with no new picture the card stops saying the time left when the assistant does", false, show(shipped));
+  else t.note("the card's lag at a minute with no new picture was not seen (only a look inside its 10 s redraw window can see it)");
 }
 
 /** The rows the assistant got while the export was quiet, by kind. */
@@ -219,6 +238,18 @@ function quietRows(looks) {
     stalled: rows.filter((r) => "stalled_for_s" in r),
     quietOnly: rows.filter((r) => "quiet_for_s" in r && r.working !== true),
   };
+}
+
+/** Before the first picture (the page's own frame count still 0) nothing has been made: the bar is at 0 % and no time
+ *  is claimed, on the card, in the dialog or to the assistant. The sound runs ahead of the pictures, so a share or a
+ *  figure read then is not one. */
+function beforeFirstPicture(t, looks) {
+  const early = looks.filter((l) => l.live && l.live.frame === 0 && /Rendering and encoding/.test(l.status ?? ""));
+  t.note(`looks while rendering and before the first picture: ${early.length} (to ${early.at(-1)?.at ?? "-"} s)`);
+  const bar = early.filter((l) => (percentOf(l.status) ?? 0) > 0);
+  t.check("before the first picture the bar is at 0 %", bar.length === 0, bar.slice(0, 3).map((l) => `${l.at} s: ${l.status} (share ${l.live.fraction})`).join("; "));
+  const claimed = early.filter((l) => timeLeftOf(`${l.card ?? ""} ${l.pace}`)?.kind === "left" || typeof l.row?.time_left_s === "number");
+  t.check("before the first picture no time left is claimed", claimed.length === 0, claimed.slice(0, 3).map((l) => `${l.at} s: "${l.pace}" row ${l.row?.time_left_s ?? "-"}`).join("; "));
 }
 
 /** While it renders, the share made only goes up (lane 04's rule): the dialog's percentage and the page's own share. A
@@ -365,12 +396,14 @@ export const scenarios = [
     async run(t) {
       if (!shimmed()) return t.notRun("needs a build staged with the slow-PC shim (ARTDADDY_QA_EXPORT_EXE)");
       const seconds = 30;
-      const run = await slowRun(t, { label: "keeps working", seconds, at: 30, mode: "trickle 300", holdS: 240 });
+      // Five and a half minutes: the card's grey line comes after five minutes of a busy quiet (QUIET_BUSY_NOTE_SECONDS).
+      const holdS = 330;
+      const run = await slowRun(t, { label: "keeps working", seconds, at: 30, mode: "trickle 300", holdS });
       const { looks, end, from, to } = run;
-      t.time("export.slowpc.slow-disk.save-to-done", (run.doneAt) * 1000, { timelineSeconds: seconds, held: "300 B/s for 240 s" });
+      t.time("export.slowpc.slow-disk.save-to-done", (run.doneAt) * 1000, { timelineSeconds: seconds, held: `300 B/s for ${holdS} s` });
       t.note(`card, by stage: ${JSON.stringify(stages(looks, "card"))}`);
       t.note(`dialog pace, by stage: ${JSON.stringify(stages(looks, "pace"))}`);
-      t.check("the slow disk was held for four minutes", from !== null && to !== null && to - from >= 235, `${from} s to ${to} s`);
+      t.check(`the slow disk was held for ${holdS} s`, from !== null && to !== null && to - from >= holdS - 5, `${from} s to ${to} s`);
       t.check("the export was not stopped: it finished", end.status === "Done", end.all?.slice(0, 300));
       const quiet = looks.map((l) => /no new picture for (\d+) (s|min)/.exec(l.card ?? "")).filter(Boolean).map((m) => Number(m[1]) * (m[2] === "min" ? 60 : 1));
       const longest = Math.max(0, ...quiet);
@@ -382,6 +415,15 @@ export const scenarios = [
       t.check("the assistant's row said working (with quiet_for_s) during the quiet stretch", q.working.length > 0 && q.working.every((r) => typeof r.quiet_for_s === "number"), JSON.stringify(q.working.at(-1) ?? null));
       t.check("the assistant's row never said stalled_for_s", q.stalled.length === 0, JSON.stringify(q.stalled[0] ?? ""));
       t.note(`a working row's note: ${q.working.at(-1)?.note ?? "none"}`);
+      // What made it busy is the file still being written (the processor is all but idle: ffmpeg waits on the disk), and
+      // that is what the assistant and the person are told, not that the processor is busy.
+      const notes = [...new Set(q.working.map((r) => r.note ?? ""))];
+      t.check("the assistant's note says the file is still being written", notes.length > 0 && notes.every((n) => /the file is still being written/.test(n)), notes.join(" | "));
+      t.check("and never that the processor is busy", !notes.some((n) => /processor/i.test(n)), notes.join(" | "));
+      const greys = [...new Set(looks.map((l) => l.quietNote).filter(Boolean))];
+      t.note(`the card's grey line: ${greys.join(" | ") || "never shown"}`);
+      t.check("after five minutes of quiet the card's grey line says the file is still being written", greys.length > 0 && greys.every((g) => /the file is still being written/i.test(g)), greys.join(" | ") || "never shown");
+      t.check("and never that the processor is busy", !greys.some((g) => /processor/i.test(g)), greys.join(" | "));
       const mcpTimes = looks.map((l) => l.mcpMs).filter((x) => x !== null).sort((a, b) => a - b);
       t.time("mcp.manage_exports.list", mcpTimes.at(-1), { median: mcpTimes[Math.floor(mcpTimes.length / 2)], calls: mcpTimes.length });
       judgeTimeLeft(t, looks, run.doneAt);
@@ -448,7 +490,20 @@ export const scenarios = [
       t.check("the slow end lasted over two minutes", from !== null && run.doneAt - from >= 120, `${from} s to ${run.doneAt} s`);
       const slow = looks.filter((l) => from !== null && l.at >= from && l.status !== "Done");
       t.check('"Estimating time" was shown during the slow end', slow.some((l) => /Estimating time/.test(`${l.card ?? ""} ${l.pace}`)), stages(slow, "pace").join(" | "));
-      judgeTimeLeft(t, looks, run.doneAt, { lowFrom: from === null ? null : from + 20 });
+      beforeFirstPicture(t, looks);
+      const before = looks.filter((l) => from !== null && l.at < from);
+      const earlyLonger = before.filter((l) => /taking longer than expected/.test(`${l.card ?? ""} ${l.pace}`));
+      t.check('"taking longer than expected" was not said before the slow end', earlyLonger.length === 0, earlyLonger.slice(0, 2).map((l) => `${l.at} s: ${l.pace}`).join("; "));
+      const lateLonger = slow.filter((l) => /taking longer than expected/.test(`${l.card ?? ""} ${l.pace}`));
+      t.note(`"taking longer than expected" in the slow end: ${lateLonger.length ? `from ${lateLonger[0].at} s (${lateLonger.length} looks)` : "never"}`);
+      judgeTimeLeft(t, looks, run.doneAt, { lowFrom: from === null ? null : from + 20 + SHIM_LOOK_SECONDS });
+      // How far the card and the dialog trail the assistant when the clock alone withdraws a figure (the row is worked
+      // out at the call; the card and the dialog are redrawn on a clock, STATUS_REFRESH_MS).
+      const firstAt = (pred) => slow.find(pred)?.at ?? null;
+      const rowAt = firstAt((l) => l.row?.time_left === "estimating");
+      const cardAt = firstAt((l) => /Estimating time/.test(l.card ?? ""));
+      const paceAt = firstAt((l) => /Estimating time/.test(l.pace ?? ""));
+      t.note(`"Estimating time" in the slow end, first seen: assistant ${rowAt ?? "-"} s, card ${cardAt ?? "-"} s, dialog ${paceAt ?? "-"} s (slow phase from ${from} s)`);
       neverBack(t, looks);
       writeFileSync(path.join(t.dir, "shim.log"), shimLog().lines.join("\n"));
       fileChecks(t, run.out, seconds, 1080, 1920);
