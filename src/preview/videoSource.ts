@@ -18,6 +18,7 @@ import MP4Box, { type MP4ArrayBuffer, type MP4Info } from "mp4box";
 import type { PreviewFailure } from "../api/editorEvents";
 import { codecFamily, PreviewFailureError } from "./previewFailure";
 import { type Orientation, UPRIGHT, displaySize, mp4Orientation } from "./orientation";
+import { readRange } from "./rangeRead";
 
 interface Sample {
   cts: number; // timescale units
@@ -208,42 +209,11 @@ export class VideoSource {
     });
   }
 
-  /** Read [start,end] inclusive. Ranges come back SHORT by design — Tauri's asset protocol
-   *  caps a range response at ~1 MB — so this loops until the span is complete rather than
-   *  silently decoding a truncated sample. */
-  private async readRange(
+  private readRange(
     start: number,
     end: number,
   ): Promise<{ bytes: Uint8Array; start: number; total: number }> {
-    const out: Uint8Array[] = [];
-    let at = start;
-    let total = Number.POSITIVE_INFINITY;
-    while (at <= end) {
-      const resp = await fetch(this.url, { headers: { Range: `bytes=${at}-${end}` } });
-      if (!resp.ok && resp.status !== 206)
-        throw new PreviewFailureError("read_failed", `range read failed: ${resp.status}`);
-      const cr = resp.headers.get("content-range");
-      const slash = cr?.lastIndexOf("/") ?? -1;
-      if (slash >= 0) total = Number(cr!.slice(slash + 1)) || total;
-      const part = new Uint8Array(await resp.arrayBuffer());
-      if (!part.length) break;
-      out.push(part);
-      at += part.length;
-      // A server that ignores Range answers with the WHOLE file (200): one part is all of it.
-      if (resp.status !== 206) {
-        total = part.length;
-        break;
-      }
-      if (Number.isFinite(total) && at >= total) break;
-    }
-    if (out.length === 1) return { bytes: out[0], start, total };
-    const merged = new Uint8Array(out.reduce((n, p) => n + p.length, 0));
-    let o = 0;
-    for (const p of out) {
-      merged.set(p, o);
-      o += p.length;
-    }
-    return { bytes: merged, start, total };
+    return readRange(this.url, start, end);
   }
 
   private description(file: ReturnType<typeof MP4Box.createFile>, trackId: number): Uint8Array {
