@@ -74,8 +74,9 @@ const HOLD_MS = 6_000;
 const BOX_OPEN_MS = 3_000;
 /** How long the shell is listened to once the person is back. */
 const AFTER_BACK_MS = 3_000;
-/** A flash already on its way when the window came forward is not counted against the return. */
-const IN_FLIGHT_MS = 300;
+/** A flash already on its way when the window came forward is not counted against the return. The shell reports a
+ *  lasting flash about once a second, so one more within this much is the last of it, and a second would follow. */
+const IN_FLIGHT_MS = 700;
 
 const args = process.argv.slice(2);
 const arg = (name, fallback = "") => {
@@ -1542,14 +1543,18 @@ async function main() {
         const activatedAfter = win.events.filter(
           (e) => e.event === "activated" && e.hwnd === appHwnd && e.t >= endedAt,
         ).length;
+        const focus = await focusState();
         return {
           flashingBefore,
           flashesAfter: flashes(endedAt + STOP_GRACE_MS, endedAt + STOP_GRACE_MS + STOP_WATCH_MS)
             .length,
           outcomes: await outcomesSince(since),
-          focus: await focusState(),
+          focus,
           activatedAfter,
-          stillBehind: !(await focused()) && activatedAfter === 0,
+          // Behind by the shell (the app's window was not activated) and by the page. The system's own answer is not
+          // used: it was seen saying "focused" while the shell saw no activation (6f1165be, 2 Dec), after a dialog of
+          // the page closed with the window behind.
+          stillBehind: activatedAfter === 0 && focus.page !== true,
         };
       };
       /** The call was taken back as the last wait ended, the window still behind, and the shell hears no more flash. */
