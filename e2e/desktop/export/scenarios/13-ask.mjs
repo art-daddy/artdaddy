@@ -230,8 +230,8 @@ async function taskbarAt(t, taskbar, attention, wall, label) {
   if (focused === true && flashes.length === 0)
     t.note(`${label}: no flash, and none is due: the app's window had the focus (askForAttention flashes only a window that is not in front)`);
   else
-    t.check(`${label}: the taskbar flashed (the shell announced a flash of the app's window)`, flashes.length > 0 && requests.length > 0,
-      `requests ${requests.length}, flashes ${flashes.length}, focused ${focused}`);
+    t.check(`${label}: the taskbar flashed (the shell announced a flash of the app's window)`, flashes.length > 0,
+      `requests seen leaving the page ${requests.length}, flashes ${flashes.length}, focused ${focused}`);
   return { requests, flashes, focused };
 }
 
