@@ -661,6 +661,9 @@ export const scenarios = [
     named: true,
     async run(t) {
       const seconds = 20;
+      // On the processor, as every fingerprint so far (839bbeb6… on staging and #86): it was inherited from the slow runs
+      // before it on the same app identity, so a fresh identity could have exported on the graphics chip instead.
+      await onTheProcessor(t);
       const before = await t.machine();
       const started = await startExport(t, "normal", t.fixtures.busy(seconds));
       const looks = [];
