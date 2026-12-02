@@ -1334,6 +1334,10 @@ test.describe("the preview's sound, long and slow", () => {
     expect(run.killed, "a run that kept writing was killed").toBe(false);
     expect(run.ended!.code).toBe(0);
     expect(Object.values(previewSoundRuns(qa)), "it was run again").toEqual([1]);
+    // The run's file takes its final name just after the run ends (written to a temporary name, then renamed).
+    await expect
+      .poll(async () => (await soundFilesOnDisk(qa, id)).length, { timeout: 15_000 })
+      .toBe(1);
     const [file] = await soundFilesOnDisk(qa, id);
     const wav = await readWav(file.path);
     expect(wav.finished).toBe(true);
