@@ -32,9 +32,9 @@ import { INTERNAL_DIR, joinPath, ProjectStoreAccess, setAsidePath } from "./stor
 const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
   "src/tools/mediaGc.ts": { calls: 2, names: true, why: "the close-time media and cache sweeps" },
   "src/tools/import.ts": {
-    calls: 4,
+    calls: 6,
     names: true,
-    why: "an abandoned import's own bytes; also a download's own temp file (2) and a spooled copy the import did not need",
+    why: "an abandoned import's own bytes; also a download's own temp file (2), a spooled copy the import did not need, a tool execution's own run folder (its output filed, its command failed, or the person stopped it) and that execution's copy for the library when it was not filed",
   },
   "src/tools/library.ts": {
     calls: 6,

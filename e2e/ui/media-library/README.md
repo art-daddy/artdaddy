@@ -8,6 +8,15 @@ Space, playing to the end, the sound on the master meter, a cut, the zoom, an HE
 machine with no WebGL2. They judge what the person gets: the screen (the stage's pixels, read from a screenshot) and
 the saved project (`internals/library.json`, `internals/timeline.json`, the project's own `library/` folder).
 
+`bigOutput.spec.ts` has the agent join clips with `run_ffmpeg` into a film over the 64 MiB read ceiling: the model must
+be told its `media_ref`, and the film must be filed by its content and placed by that ref. It also presses Stop while
+the finished film is filed (nothing of it may be left), and fails the catalog's write as a full drive does (the film
+must be kept whole in its run folder, the model and the person told why with no path, and a second run must file those
+same bytes). The QA shell's `remove_file` leaves a folder in place where the app's Rust command removes it whole, so
+the spec stands between them and removes a folder as the app does. Its real-app twin, driven over MCP with the other
+ways out (ffmpeg failing, a cancel, a close, a catalog another program holds, the app killed) and what stays on disk, is
+`e2e/desktop/media-library/bigOutput.mjs`.
+
 ```
 npm run e2e:ui -- e2e/ui/media-library e2e/ui/preview
 ```
@@ -64,5 +73,5 @@ Two known bugs come and go with timing, so they cannot be expected failures:
 
 Recorded with the shared helper (`e2e/lib/timing`): `import: one video linked to its library tile`, `import: a dropped
 video to its library tile`, `preview: open a project to its first picture`, `preview: seek to a new picture`,
-`preview: an HEVC clip to its first true picture` and `import: a refused file's message after a drop`, each with the
-browser in its name.
+`preview: an HEVC clip to its first true picture`, `run_ffmpeg: ffmpeg's end to the model's next round, a 90 MB join` and
+`import: a refused file's message after a drop`, each with the browser in its name.
