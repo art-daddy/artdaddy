@@ -2346,6 +2346,15 @@ const scenarios = [
           colours: ["purple"],
           mayRefuse: true,
         },
+        {
+          key: "icon16",
+          label: "a 16x16 icon, full height at 1080p",
+          args: { source: { path: t.state.files.kinds["icon16.svg"].file } },
+          colours: ["green"],
+          // Its green square spans x 690-1230 of the 1080p frame (the 1080 x 1080 box centred, the square its middle
+          // half): drawn as a vector its edge stays sharp; a 16-pixel bitmap blown up would ramp over some 60 pixels.
+          edgeAt: { x: 690, y: 540 },
+        },
       ];
       const v1 = await t.app.d.eval(
         "(window.__artdaddyTest.editor.getState().timeline?.tracks ?? []).filter((tr) => (tr.kind ?? 'video') === 'video').sort((a, b) => (a.z ?? 0) - (b.z ?? 0))[0]?.id ?? null",
@@ -2479,6 +2488,25 @@ const scenarios = [
           raw.length >= 1920 * 1080 * 4 && got.every(([, v]) => v > 0.03),
           got.map(([k, v]) => `${k} ${v.toFixed(3)}`).join(" "),
         );
+        if (c.edgeAt && raw.length >= 1920 * 1080 * 4) {
+          // Luma along the row, 40 pixels either side of the edge: how many pixels sit between the two levels.
+          const lum = (x) => {
+            const i = (c.edgeAt.y * 1920 + x) * 4;
+            return 0.299 * raw[i] + 0.587 * raw[i + 1] + 0.114 * raw[i + 2];
+          };
+          const lo = lum(c.edgeAt.x - 40);
+          const hi = lum(c.edgeAt.x + 40);
+          let ramp = 0;
+          for (let x = c.edgeAt.x - 40; x <= c.edgeAt.x + 40; x++) {
+            const v = lum(x);
+            if (v > lo + 0.2 * (hi - lo) && v < lo + 0.8 * (hi - lo)) ramp++;
+          }
+          t.check(
+            `${c.label}: its edge in the 1080p export is sharp (at most 4 pixels between black and green)`,
+            hi - lo > 40 && ramp <= 4,
+            `levels ${lo.toFixed(0)} -> ${hi.toFixed(0)}, ${ramp} pixels between`,
+          );
+        }
       }
       // The person's door, for a file named .svg that is not SVG: the + button and the words it shows.
       await dismiss(t.app.d);
