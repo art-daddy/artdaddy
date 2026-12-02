@@ -21,8 +21,11 @@
 //   process ends it too. It inherits this process's standard handles: the app reads its progress and errors directly.
 // - Nothing is printed: what it did goes to slowpc\logs\shim-<pid>.log (the broker's secret is never written).
 //
-// Its own cost inside the export's job is kept near nothing (a quarter-second look at the control file's time, threads
-// that wait on sockets), so an idle export still reads as idle to the app.
+// Its own cost inside the export's job is kept near nothing, so an idle export still reads as idle to the app and a held
+// one is not made to look busy on the processor: it wakes about once a second while it holds, blocks or waits (a look at
+// the control file's time, a trickle sent as one write a second); a duty cycle wakes every 10 ms, but then ffmpeg runs.
+// Measured (2 Dec): with a wake-up every 100 to 250 ms the relay alone read 3 ms of processor a second on average and up
+// to 7 over 30 s, over the app's 5 ms/s line, so the app named the processor busy during a slow disk.
 //
 // Built with the C# compiler every Windows PC has (.NET Framework 4): stage.mjs runs it. C# 5 only.
 using System;
@@ -238,7 +241,7 @@ public static class FfmpegShim
             long seen = stamp;
             if (now >= nextLook)
             {
-                nextLook = now + 250;
+                nextLook = now + 1000;
                 try { seen = File.Exists(file) ? File.GetLastWriteTimeUtc(file).Ticks : 0; } catch (Exception) { }
             }
             if (seen != stamp)
@@ -269,7 +272,7 @@ public static class FfmpegShim
                 long total = Interlocked.Read(ref relayed);
                 if (total != lastLogged) { Log("relayed " + total); lastLogged = total; }
             }
-            Thread.Sleep(mode == "duty" ? 10 : 250);
+            Thread.Sleep(mode == "duty" ? 10 : 1000);
         }
         if (suspended) NtResumeProcess(process);
     }
@@ -406,7 +409,7 @@ public static class FfmpegShim
                     lock (gate)
                     {
                         if (queued >= HIGH) paused = true;
-                        while (paused && queued >= HIGH / 2) Monitor.Wait(gate, 200);
+                        while (paused && queued >= HIGH / 2) Monitor.Wait(gate, 1000);
                         paused = false;
                     }
                     int n = from.Receive(buf, 0, buf.Length, SocketFlags.None);
@@ -430,7 +433,7 @@ public static class FfmpegShim
             {
                 int r = rate;
                 double now = clock.Elapsed.TotalSeconds;
-                double allowance = r < 0 ? double.MaxValue : r == 0 ? 0 : tokens = Math.Min(tokens + r * (now - last), Math.Max(1.0, r / 10.0));
+                double allowance = r < 0 ? double.MaxValue : r == 0 ? 0 : tokens = Math.Min(tokens + r * (now - last), Math.Max(1.0, r));
                 last = now;
                 if (r == 0) tokens = 0;
                 bool done;
@@ -438,11 +441,12 @@ public static class FfmpegShim
                 {
                     if (head == null && queue.Count > 0) { head = queue.Dequeue(); offset = 0; }
                     done = ended && head == null && queue.Count == 0;
-                    if (head == null && !done) { Monitor.Wait(gate, 100); continue; }
+                    if (head == null && !done) { Monitor.Wait(gate, 1000); continue; }
                 }
                 if (done) break;
+                // A trickle goes as one write a second (a second's worth), not a write every tenth of one.
                 int count = (int)Math.Min(head.Length - offset, Math.Floor(allowance));
-                if (count <= 0) { Thread.Sleep(100); continue; }
+                if (count <= 0 || (r > 0 && count < Math.Min(head.Length - offset, Math.Max(1, r)))) { Thread.Sleep(1000); continue; }
                 int sent = 0;
                 while (sent < count) sent += to.Send(head, offset + sent, count - sent, SocketFlags.None);
                 offset += count;
