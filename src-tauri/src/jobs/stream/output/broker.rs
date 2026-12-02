@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const MAX_PEERS: usize = 8;
 const MAX_COMMANDS: u64 = 512;
@@ -46,7 +46,6 @@ pub(super) struct Statistics {
 struct Shared {
   file: Mutex<Option<File>>,
   cap: u64,
-  deadline: Instant,
   closing: AtomicBool,
   cancelled: AtomicBool,
   error: Mutex<Option<String>>,
@@ -73,9 +72,6 @@ impl Shared {
   fn check(&self) -> Result<(), String> {
     if self.cancelled.load(Ordering::Acquire) {
       return Err("native output sink was cancelled".into());
-    }
-    if Instant::now() >= self.deadline {
-      return Err("native output sink execution deadline expired".into());
     }
     Ok(())
   }
@@ -814,8 +810,10 @@ pub(super) struct Broker {
 }
 
 impl Broker {
-  pub(super) fn open(path: &Path, cap: u64, deadline: Instant) -> Result<Self, String> {
-    if cap == 0 || cap > i64::MAX as u64 || Instant::now() >= deadline {
+  /// The sink for one export's output file, capped at `cap` bytes. It has no deadline: nothing stops an export for the
+  /// time it has run (the owner, 2 Dec 2026); a cancel ends it.
+  pub(super) fn open(path: &Path, cap: u64) -> Result<Self, String> {
+    if cap == 0 || cap > i64::MAX as u64 {
       return Err("native output sink has no live bounded admission".into());
     }
     let mut random = [0u8; 32];
@@ -857,14 +855,10 @@ impl Broker {
     if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
       return Err("native output sink requires an existing regular non-reparse file".into());
     }
-    if Instant::now() >= deadline {
-      return Err("native output sink expired before file preparation".into());
-    }
     file.set_len(0).map_err(|error| error.to_string())?;
     let shared = Arc::new(Shared {
       file: Mutex::new(Some(file)),
       cap,
-      deadline,
       closing: AtomicBool::new(false),
       cancelled: AtomicBool::new(false),
       error: Mutex::new(None),
@@ -983,12 +977,13 @@ impl Drop for Broker {
 mod tests {
   use super::*;
   use std::io::{BufRead, BufReader};
+  use std::time::Instant;
 
   fn sink(cap: u64) -> (tempfile::TempDir, std::path::PathBuf, Broker) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("pending.mp4");
     File::create(&path).unwrap();
-    let broker = Broker::open(&path, cap, Instant::now() + Duration::from_secs(30)).unwrap();
+    let broker = Broker::open(&path, cap).unwrap();
     (directory, path, broker)
   }
 

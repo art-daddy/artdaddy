@@ -374,10 +374,13 @@ describe("required export preflight", () => {
       expect(result).toBe("started");
     });
 
-    it("asks with the warning wording when even the guess passes the time limit", async () => {
+    it("asks with the warning wording when even the guess passes the time limit, and never says it would be stopped", async () => {
       const { shown } = await submitAsked({ duration: 20_000 });
       expect(shown?.warning).toBe(true);
-      expect(shown?.message).toContain("longer than the longest an export may run");
+      expect(shown?.message).toContain("It is estimated to take longer than 8 h");
+      // Nothing stops an export for running long since 2 Dec 2026: the words say what happens instead.
+      expect(shown?.message).toContain("after 4 hours it asks you whether to keep going");
+      expect(shown?.message).not.toMatch(/\bstopped\b/);
       expect(shown?.message).toContain("rough guess");
     });
 
@@ -2283,10 +2286,10 @@ describe("the questions an export asks before it starts", () => {
   });
 
   it("still asks the Export menu about a known problem, in a notice", async () => {
-    const run = await scene({ via: "menu", history: { elapsedSeconds: 40_000 } }); // longer than any export may run
+    const run = await scene({ via: "menu", history: { elapsedSeconds: 40_000 } }); // longer than an export is planned for
     await vi.waitFor(() => expect(shown()?.kind).toBe("notice"));
     expect(shown()?.warning).toBe(true);
-    expect(shown()?.lines.join(" ")).toContain("about 8 h");
+    expect(shown()?.lines.join(" ")).toContain("longer than 8 h.");
     answer("cancel");
     expect(((await run.pending) as ExportRequestError).status).toBe("declined");
     leftNothing();

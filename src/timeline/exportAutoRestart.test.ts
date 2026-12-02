@@ -741,7 +741,8 @@ describe("the app starts an export again by itself when the PC ran short of memo
         memoryBytes: 100,
         temporaryBytes: 10,
       });
-      // The longest an export may run is now shorter than what this PC measured: the export would be stopped before it finishes.
+      // The longest an export is planned for is now shorter than what this PC measured: the restart's pre-start check finds a
+      // known problem, and a restart never asks, so it is refused at the door (this refusal on time is left as it was).
       pc.executionSeconds = 30;
       t.jobs.exit(first.job_id, -1, SHORT);
       await flush(40);

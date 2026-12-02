@@ -24,7 +24,9 @@ export const FIRST_QUARTER = 0.25;
  *  whose own start-up or longest silence measured longer would be stopped, or nearly, by that rule. */
 export const MAX_FIRST_REPORT_WAIT_S = 900;
 export const MAX_LONGEST_GAP_S = 450;
-/** A route expected to take longer than this is not offered: the native deadline for one export is 8 hours. */
+/** A route expected to take longer than this is not offered: sized to the native deadline of 8 hours one export had until
+ *  2 Dec 2026. Nothing stops an export for running long any more, but a restart onto a route this slow is still a poor
+ *  trade, so the bound stays. */
 export const MAX_ROUTE_SECONDS = 6 * 3600;
 /** A route is taken for its speed only when it peaks at no more than this share of the memory ceiling now. */
 export const ROOM_SHARE = 0.85;

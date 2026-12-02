@@ -750,32 +750,34 @@ impl ExportDelivery {
     Ok(Some(path))
   }
 
-  fn execution_deadline_ms(&self, at: u64) -> Result<u64, String> {
+  /// The export's execution clock (journals of version 2 and 3): when it was admitted, and how long it has waited in the
+  /// page's queue. Checked wherever the export moves on, so a journal whose clock cannot be trusted (an older version, a
+  /// clock that ran backwards, a wait longer than the export's life) is refused as it always was. It never ends an export
+  /// for the time it has run: until 2 Dec 2026 it did, eight hours after admission with the queue not counted (the owner:
+  /// "No hard stop: ask at 4 hours, the export keeps going"; the page asks the person at four hours of running).
+  fn check_execution_clock(&self, at: u64) -> Result<(), String> {
     if !matches!(self.version, 2 | 3) { return Err("retained export has no supported execution clock; export again".into()); }
     if at < self.created_at { return Err("export execution clock moved before admission".into()); }
     let pending = self.execution_queued_at_ms.map(|queued| at.checked_sub(queued).ok_or("export queue clock regressed")).transpose()?.unwrap_or(0);
     let queued = self.execution_queued_ms.checked_add(pending).ok_or("export queue clock overflow")?;
     let elapsed = at - self.created_at;
     if queued > elapsed { return Err("export queued duration exceeds its lifetime".into()); }
-    let deadline = self.created_at.checked_add(queued).and_then(|start| start.checked_add(EXPORT_EXECUTION_LIMIT_MS))
-      .ok_or("export execution deadline overflow")?;
-    if at >= deadline { return Err("export exceeded its eight-hour execution budget".into()); }
-    Ok(deadline)
+    Ok(())
   }
 
   fn enqueue_execution(&mut self, at: u64) -> Result<(), String> {
-    self.execution_deadline_ms(at)?;
+    self.check_execution_clock(at)?;
     if self.execution_queued_at_ms.is_none() { self.execution_queued_at_ms = Some(at); }
     Ok(())
   }
 
-  fn resume_execution(&mut self, at: u64) -> Result<u64, String> {
-    self.execution_deadline_ms(at)?;
+  fn resume_execution(&mut self, at: u64) -> Result<(), String> {
+    self.check_execution_clock(at)?;
     if let Some(queued) = self.execution_queued_at_ms.take() {
       self.execution_queued_ms = self.execution_queued_ms.checked_add(at.checked_sub(queued).ok_or("export queue clock regressed")?)
         .ok_or("export queue clock overflow")?;
     }
-    self.execution_deadline_ms(at)
+    self.check_execution_clock(at)
   }
 }
 
@@ -1007,6 +1009,9 @@ const EXPORT_WORKSPACE_PAYLOAD_BYTES: u64 = EXPORT_SCRATCH_LIMIT_BYTES - 2_000_0
 /// a few KiB each) is never refused while it runs: 64 MiB admits far more queued exports than a person
 /// can ask for, on a volume of any ordinary cluster size.
 const EXPORT_ADMISSION_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
+/// Eight hours: what the page plans an export against (`budgets.execution_seconds`: its notice before an export expected to
+/// take longer), and how long any ffmpeg job that is not an export may run before it is stopped. No export is stopped at it
+/// (the owner, 2 Dec 2026: "No hard stop: ask at 4 hours, the export keeps going").
 const EXPORT_EXECUTION_LIMIT_MS: u64 = 8 * 60 * 60 * 1000;
 /// While a job's sources are checked (hashed) before it starts, and again at every step, nothing is printed. A project on
 /// a slow drive can take minutes. The app process says it is still checking this often, so the page's watch for an export
@@ -1405,7 +1410,7 @@ impl Supervisor {
       self.journal()?.validate_delivery(entry)?;
       entry.require_confirmed_initial_entries()?;
       if entry.state != "prepared" || entry.producer_complete { return Err("output intent is no longer eligible while waiting for temporary capacity".into()); }
-      entry.execution_deadline_ms(now_ms())?;
+      entry.check_execution_clock(now_ms())?;
       if self.lock().jobs.get(id).is_some_and(|job| job.kill_requested ||
         (matches!(entry.source, DeliverySource::Render { .. }) && job.state == JobState::Exited)) {
         return Err("output was cancelled or superseded while waiting for temporary capacity".into());
@@ -1468,7 +1473,7 @@ impl Supervisor {
     let charge = InitialEntryCharge(Some(charge));
     #[cfg(test)]
     if let Some(hook) = &self.initial_entry_hook { hook(kind, InitialEntryPoint::IntentPersisted, &path)?; }
-    planned.execution_deadline_ms(now_ms())?;
+    planned.check_execution_clock(now_ms())?;
     self.infrastructure.authorize_path(&path, operation)?;
     let created = match kind {
       InitialEntryKind::Stage => {
@@ -1589,7 +1594,7 @@ impl Supervisor {
     let owned = PathBuf::from(&path);
     let mut written_bytes = 0u64;
     for file in files {
-      current.execution_deadline_ms(now_ms())?;
+      current.check_execution_clock(now_ms())?;
       let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(owned.join(file.name)).map_err(|error| error.to_string())?;
       output.write_all(file.content.as_bytes()).map_err(|error| error.to_string())?;
       written_bytes = written_bytes.checked_add(file.content.len() as u64).ok_or("render staging write size overflow")?;
@@ -1599,7 +1604,7 @@ impl Supervisor {
       let font_root = self.export_font_root.as_ref().ok_or("bundled render font root is unavailable")?;
       std::fs::create_dir(owned.join("fonts")).map_err(|error| error.to_string())?;
       for font in fonts {
-        current.execution_deadline_ms(now_ms())?;
+        current.check_execution_clock(now_ms())?;
         let source = font_root.join(&font);
         let metadata = std::fs::symlink_metadata(&source).map_err(|error| error.to_string())?;
         if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 32 * 1024 * 1024 {
@@ -1612,7 +1617,7 @@ impl Supervisor {
         let mut remaining = expected;
         let mut buffer = vec![0u8; 1024 * 1024];
         while remaining > 0 {
-          current.execution_deadline_ms(now_ms())?;
+          current.check_execution_clock(now_ms())?;
           let take = remaining.min(buffer.len() as u64) as usize;
           let count = input.read(&mut buffer[..take]).map_err(|error| error.to_string())?;
           if count == 0 { return Err("bundled font changed while staging".into()); }
@@ -1663,7 +1668,7 @@ impl Supervisor {
       if std::fs::metadata(&path).map_err(|error| error.to_string())?.len() != expected.size {
         return Err("render staged input changed before worker admission".into());
       }
-      let identity = artifact_identity_checked(&path, &|| delivery.execution_deadline_ms(now_ms()).map(|_| ()))?;
+      let identity = artifact_identity_checked(&path, &|| delivery.check_execution_clock(now_ms()))?;
       if identity.sha256 != expected.sha256 || identity.size != expected.size { return Err("render staged input changed before worker admission".into()); }
     }
     Ok(())
@@ -1759,7 +1764,7 @@ impl Supervisor {
     let delivery = self.deliveries.lock().map_err(|error| error.to_string())?.get(id).cloned().ok_or("unknown export intent")?;
     if delivery.state != "prepared" && delivery.state != "verified" { return Err("export intent cannot be verified".into()); }
     if delivery.execution_queued_at_ms.is_some() { return Err("queued export cannot be verified".into()); }
-    let check = || delivery.execution_deadline_ms(now_ms()).map(|_| ());
+    let check = || delivery.check_execution_clock(now_ms());
     check()?;
     self.require_completed_producer(&delivery)?;
     for (path, expected) in &delivery.sources {
@@ -1777,7 +1782,7 @@ impl Supervisor {
     let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
     let current = deliveries.get_mut(id).ok_or("export intent vanished")?;
     if current.state != "prepared" && current.state != "verified" { return Err("export intent was cancelled or superseded during verification".into()); }
-    current.execution_deadline_ms(now_ms())?;
+    current.check_execution_clock(now_ms())?;
     self.require_completed_producer(current)?;
     persist_delivery(root, &next)?;
     *current = next;
@@ -1792,7 +1797,7 @@ impl Supervisor {
     let checked_stage = Path::new(&captured.stage_path).exists() && captured.state != "published";
     let checked_path = if checked_stage { &captured.stage_path } else { &captured.dest_path };
     let actual = artifact_identity_checked(Path::new(checked_path), &|| {
-      if checked_stage { captured.execution_deadline_ms(now_ms())?; }
+      if checked_stage { captured.check_execution_clock(now_ms())?; }
       Ok(())
     })?;
     let expected = captured.identity.as_ref().ok_or("export has no verified identity")?;
@@ -1816,7 +1821,7 @@ impl Supervisor {
     let expected = delivery.identity.as_ref().ok_or("verified export has no artifact identity")?;
     let staged = Path::new(&delivery.stage_path);
     if staged.exists() {
-      delivery.execution_deadline_ms(now_ms())?;
+      delivery.check_execution_clock(now_ms())?;
       if actual.sha256 != expected.sha256 || actual.size != expected.size { return Err("staged export changed after verification".into()); }
       let mut publishing = delivery.clone();
       publishing.state = "publishing".into();
@@ -1984,7 +1989,7 @@ impl Supervisor {
       if current.state != "prepared" || current.producer_complete {
         return Err("export was cancelled or superseded during dependency checks".into());
       }
-      current.execution_deadline_ms(now_ms())?;
+      current.check_execution_clock(now_ms())?;
       Ok(())
     };
     check()?;
@@ -2033,7 +2038,7 @@ impl Supervisor {
     if serde_json::to_vec(current).map_err(|error| error.to_string())? != before {
       return Err("export intent changed before dependency binding; retry refused".into());
     }
-    current.execution_deadline_ms(now_ms())?;
+    current.check_execution_clock(now_ms())?;
     self.require_unleased_path(Path::new(&next.dest_path), deliveries.values().chain(std::iter::once(&next)),
       PathLeaseOperation::ExportDestination(&next))?;
     if first_binding {
@@ -2321,7 +2326,7 @@ impl Supervisor {
       !self.copying.lock().map_err(|error| error.to_string())?.contains(&delivery.id) {
       return Err("copy output has no active admitted producer".into());
     }
-    current.execution_deadline_ms(now_ms())?;
+    current.check_execution_clock(now_ms())?;
     let key = Self::workspace_key(Path::new(&current.stage_path));
     if let Some(path) = current.copy_scratch_path()? {
       let previous = match std::fs::metadata(path) {
@@ -2357,7 +2362,7 @@ impl Supervisor {
     let root = self.journal()?;
     let DeliverySource::Copy { path, .. } = &delivery.source else { return Err("copy source unavailable".into()) };
     let expected = delivery.sources.first().ok_or("copy source has no identity")?;
-    let check = || delivery.execution_deadline_ms(now_ms()).map(|_| ());
+    let check = || delivery.check_execution_clock(now_ms());
     let actual = artifact_identity_checked(Path::new(path), &check)?;
     if actual.sha256 != expected.1.sha256 || actual.size != expected.1.size { return Err("copy source changed before execution".into()); }
     let mut source = std::fs::File::open(path).map_err(|error| error.to_string())?;
@@ -2381,7 +2386,7 @@ impl Supervisor {
     };
     let Some(entry) = entries.get_mut(id) else { return Err(destination.abort("copy intent vanished before completion".into())) };
     if entry.state != "prepared" { return Err(destination.abort("copy was cancelled before completion".into())); }
-    if let Err(error) = entry.execution_deadline_ms(now_ms()) { return Err(destination.abort(error)); }
+    if let Err(error) = entry.check_execution_clock(now_ms()) { return Err(destination.abort(error)); }
     destination.finish(Some(0))?;
     before_completion_record()?;
     let mut next = entry.clone();
@@ -2524,10 +2529,12 @@ impl Supervisor {
       return;
     }
     let delivery = self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).get(&spec.id).cloned();
+    // An export is given no execution deadline: nothing stops it for the time it has run (the owner, 2 Dec 2026). Every
+    // other ffmpeg job keeps the one below.
+    let exporting = delivery.is_some();
     if let Some(delivery) = delivery {
-      match delivery.execution_deadline_ms(now_ms()) {
-        Ok(deadline) => { spec.meta["_native_execution_deadline"] = serde_json::json!(deadline); }
-        Err(error) => { self.finish(&spec.id, step, Some(-1), Some(error)); return; }
+      if let Err(error) = delivery.check_execution_clock(now_ms()) {
+        self.finish(&spec.id, step, Some(-1), Some(error)); return;
       }
       if matches!(&delivery.source, DeliverySource::Render { .. }) {
         if let (Some(cwd), Some(work_root)) = (&spec.cwd, &self.export_work_root) {
@@ -2566,7 +2573,7 @@ impl Supervisor {
         }
       }
     }
-    if spec.program == "ffmpeg" && spec.meta.get("_native_execution_deadline").is_none() {
+    if spec.program == "ffmpeg" && !exporting && spec.meta.get("_native_execution_deadline").is_none() {
       spec.meta["_native_execution_deadline"] = serde_json::json!(now_ms().saturating_add(EXPORT_EXECUTION_LIMIT_MS));
     }
     let me = self.clone();
@@ -2657,7 +2664,7 @@ impl Supervisor {
               return Err("render intent was cancelled or superseded before completion".into());
             }
             let root = self.journal()?;
-            delivery.execution_deadline_ms(now_ms())?;
+            delivery.check_execution_clock(now_ms())?;
             let mut next = delivery.clone();
             next.producer_complete = true;
             persist_delivery(root, &next)?;
@@ -5048,25 +5055,26 @@ mod export_delivery_tests {
   }
 
   #[test]
-  fn execution_clock_charges_active_work_but_not_queue_wait_across_serialization() {
+  fn execution_clock_keeps_its_queue_accounting_across_serialization_and_never_expires() {
     let dir = tempfile::tempdir().unwrap();
     let jobs = owner(&dir.path().join("journal"));
     let mut delivery = intent(&jobs, dir.path(), "execution-clock");
     delivery.created_at = 1000;
     delivery.execution_queued_at_ms = None;
-    let admitted = delivery.execution_deadline_ms(1000).unwrap();
+    delivery.check_execution_clock(1000).unwrap();
     delivery.enqueue_execution(2000).unwrap();
     delivery.enqueue_execution(3000).unwrap();
     let encoded = serde_json::to_vec(&delivery).unwrap();
     let mut reopened: ExportDelivery = serde_json::from_slice(&encoded).unwrap();
-    let resumed = reopened.resume_execution(100_000).unwrap();
-    assert_eq!(resumed - admitted, 98_000, "queue time must not consume execution budget");
-    assert_eq!(reopened.execution_deadline_ms(resumed - 1).unwrap(), resumed);
-    assert!(reopened.execution_deadline_ms(resumed).unwrap_err().contains("eight-hour"));
-    reopened.enqueue_execution(resumed - 1).unwrap();
-    let delayed = reopened.resume_execution(resumed + 100_000).unwrap();
-    assert_eq!(delayed, resumed + 100_001);
-    assert!(reopened.execution_deadline_ms(delayed).is_err(), "retry cannot reset active work already consumed");
+    reopened.resume_execution(100_000).unwrap();
+    assert_eq!(reopened.execution_queued_ms, 98_000, "the wait in the queue is still counted, and only once");
+    // Eight hours and a minute of running after it left the queue, and then as long again: the clock never says stop.
+    let past = 100_000 + EXPORT_EXECUTION_LIMIT_MS + 60_000;
+    reopened.check_execution_clock(past).unwrap();
+    reopened.enqueue_execution(past).unwrap();
+    reopened.resume_execution(past + 100_000).unwrap();
+    assert_eq!(reopened.execution_queued_ms, 198_000);
+    reopened.check_execution_clock(2 * past).unwrap();
   }
 
   #[test]
@@ -5076,58 +5084,73 @@ mod export_delivery_tests {
     let mut delivery = intent(&jobs, dir.path(), "invalid-clock");
     delivery.created_at = 1000;
     delivery.execution_queued_at_ms = None;
-    assert!(delivery.execution_deadline_ms(999).is_err());
+    assert!(delivery.check_execution_clock(999).is_err());
     delivery.execution_queued_ms = 2000;
-    assert!(delivery.execution_deadline_ms(2000).is_err());
+    assert!(delivery.check_execution_clock(2000).is_err());
     delivery.execution_queued_ms = 0;
     delivery.execution_queued_at_ms = Some(3000);
     assert!(delivery.resume_execution(2000).is_err());
     delivery.version = 1;
-    assert!(delivery.execution_deadline_ms(4000).unwrap_err().contains("no supported execution clock"));
+    assert!(delivery.check_execution_clock(4000).unwrap_err().contains("no supported execution clock"));
+  }
+
+  /// What recovering one interrupted export at the next launch leaves: the failures recovery reports, the job's last state,
+  /// the intent's own state, and the files (the destination, the source, the staged file's length if it is still there).
+  /// The export was admitted `ran_ms` of running ago, after `queued_ms` in the page's queue, in a journal of `version`.
+  #[allow(clippy::type_complexity)]
+  fn recovered_after(copy: bool, version: u32, queued_ms: u64, ran_ms: u64)
+    -> (Vec<String>, (JobState, Option<i32>), (String, bool, u32), Vec<u8>, Vec<u8>, Option<u64>) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("journal");
+    let source = dir.path().join("source.bin");
+    std::fs::write(&source, b"unchanged source").unwrap();
+    let jobs = owner(&root);
+    let delivery = jobs.prepare_delivery("expired".into(), "isolated-project".into(), dir.path().join("stage.partial").to_string_lossy().into(),
+      dir.path().join("delivered.mp4").to_string_lossy().into(), if copy {
+        DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_original".into() }
+      } else { DeliverySource::Render { paths: vec![source.to_string_lossy().into()] } }).unwrap();
+    if !copy {
+      jobs.retain_render_job(&JobSpec { id: delivery.id.clone(), lane: "export".into(), program: "ffmpeg".into(),
+        args: vec![delivery.stage_path.clone()], steps: vec![], cwd: None, meta: serde_json::json!({ "kind": "export" }) }).unwrap();
+    }
+    std::fs::write(&delivery.dest_path, b"previous complete destination").unwrap();
+    let mut retained = jobs.delivery_list().pop().unwrap();
+    retained.version = version;
+    retained.execution_queued_at_ms = None;
+    retained.execution_queued_ms = queued_ms;
+    retained.created_at = now_ms() - ran_ms - queued_ms;
+    persist_delivery(jobs.journal().unwrap(), &retained).unwrap();
+    drop(jobs);
+    let reopened = owner(&root);
+    assert_eq!(serde_json::to_value(reopened.delivery_list()).unwrap(), serde_json::json!([retained]));
+    let failures = reopened.recover_exports().into_iter().map(|(_, error)| error).collect();
+    let (jobs, intents) = (reopened.list(), reopened.delivery_list());
+    let (job, intent) = (&jobs[0], &intents[0]);
+    (failures, (job.state, job.code), (intent.state.clone(), intent.producer_complete, intent.recovery_attempts),
+      std::fs::read(&delivery.dest_path).unwrap(), std::fs::read(&source).unwrap(),
+      std::fs::metadata(&delivery.stage_path).ok().map(|metadata| metadata.len()))
   }
 
   #[test]
-  fn restart_refuses_expired_and_legacy_render_and_copy_execution_without_replacing_output() {
+  fn restart_refuses_a_legacy_clock_and_never_the_time_an_export_ran() {
+    let eight_hours_and_a_minute = EXPORT_EXECUTION_LIMIT_MS + 60_000;
     for copy in [false, true] {
-      for (version, queued_ms) in [(1, 0), (1, 60_000), (2, 0), (2, 60_000)] {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("journal");
-        let source = dir.path().join("source.bin");
-        std::fs::write(&source, b"unchanged source").unwrap();
-        let jobs = owner(&root);
-        let delivery = jobs.prepare_delivery("expired".into(), "isolated-project".into(), dir.path().join("stage.partial").to_string_lossy().into(),
-          dir.path().join("delivered.mp4").to_string_lossy().into(), if copy {
-            DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_original".into() }
-          } else { DeliverySource::Render { paths: vec![source.to_string_lossy().into()] } }).unwrap();
-        if !copy {
-          jobs.retain_render_job(&JobSpec { id: delivery.id.clone(), lane: "export".into(), program: "ffmpeg".into(),
-            args: vec![delivery.stage_path.clone()], steps: vec![], cwd: None, meta: serde_json::json!({ "kind": "export" }) }).unwrap();
-        }
-        std::fs::write(&delivery.dest_path, b"previous complete destination").unwrap();
-        let mut retained = jobs.delivery_list().pop().unwrap();
-        retained.version = version;
-        retained.execution_queued_at_ms = None;
-        retained.execution_queued_ms = queued_ms;
-        retained.created_at = now_ms() - EXPORT_EXECUTION_LIMIT_MS - queued_ms - 1;
-        assert!(retained.execution_deadline_ms(now_ms()).is_err(), "restart fixture must already be expired or unsupported");
-        persist_delivery(jobs.journal().unwrap(), &retained).unwrap();
-        drop(jobs);
-        let reopened = owner(&root);
-        assert_eq!(serde_json::to_value(reopened.delivery_list()).unwrap(), serde_json::json!([retained]));
-        let before_recovery = serde_json::to_string(&reopened.delivery_list()).unwrap();
-        let failures = reopened.recover_exports();
-        let expected = if version == 1 { "supported execution clock" } else { "eight-hour execution budget" };
-        assert!(failures.iter().any(|(_, error)| error.contains(expected)),
-          "copy={copy} version={version} queued_ms={queued_ms} failures={failures:?} before={before_recovery} after={}",
-          serde_json::to_string(&reopened.delivery_list()).unwrap());
-        assert_eq!(reopened.list()[0].state, JobState::Exited);
-        assert_ne!(reopened.list()[0].code, Some(0));
-        assert!(!reopened.delivery_list()[0].producer_complete);
-        assert!(reopened.verify_delivery(&delivery.id).is_err());
-        assert!(reopened.publish_delivery(&delivery.id).is_err());
-        assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"previous complete destination");
-        assert_eq!(std::fs::read(&source).unwrap(), b"unchanged source");
-        assert_eq!(std::fs::metadata(&delivery.stage_path).unwrap().len(), 0);
+      for queued_ms in [0, 60_000] {
+        // A journal of version 1 has no execution clock to trust: refused, and nothing is replaced.
+        let (failures, (state, code), (_, complete, _), destination, source, stage) =
+          recovered_after(copy, 1, queued_ms, eight_hours_and_a_minute);
+        assert!(failures.iter().any(|error| error.contains("supported execution clock")), "copy={copy} {failures:?}");
+        assert_eq!(state, JobState::Exited);
+        assert_ne!(code, Some(0));
+        assert!(!complete);
+        assert_eq!(destination, b"previous complete destination");
+        assert_eq!(source, b"unchanged source");
+        assert_eq!(stage, Some(0));
+        // Since 2 Dec 2026 the time an export has run never refuses it (the owner: no hard stop): one interrupted after eight
+        // hours and a minute of running is recovered exactly as one interrupted a moment after it began.
+        let late = recovered_after(copy, 2, queued_ms, eight_hours_and_a_minute);
+        assert_eq!(late, recovered_after(copy, 2, queued_ms, 1), "copy={copy} queued_ms={queued_ms}");
+        assert!(!late.0.iter().any(|error| error.contains("budget") || error.contains("deadline")), "{:?}", late.0);
       }
     }
   }
@@ -5173,6 +5196,70 @@ mod export_delivery_tests {
     jobs.verify_delivery(&delivery.id).unwrap();
     jobs.publish_delivery(&delivery.id).unwrap();
     assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"complete output after legitimate queue wait");
+  }
+
+  // The owner, 2 Dec 2026: "No hard stop: ask at 4 hours, the export keeps going". An export admitted eight hours and a
+  // minute ago, none of it spent in the page's queue, renders, is checked and is saved: the time it ran stops nothing.
+  #[test]
+  fn an_export_that_has_run_eight_hours_and_a_minute_is_not_stopped_for_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("journal");
+    let jobs = owner(&root);
+    let delivery = intent(&jobs, dir.path(), "eight-hours-and-a-minute");
+    {
+      let mut entries = jobs.deliveries.lock().unwrap();
+      let retained = entries.get_mut(&delivery.id).unwrap();
+      retained.created_at -= EXPORT_EXECUTION_LIMIT_MS + 60_000;
+      persist_delivery(jobs.journal().unwrap(), retained).unwrap();
+    }
+    render_bytes(&jobs, &delivery, b"complete output after eight hours of running");
+    let current = jobs.delivery_list().pop().unwrap();
+    assert!(current.producer_complete);
+    assert!(current.execution_queued_ms < 60_000, "the fixture is running time, not time in the queue");
+    jobs.verify_delivery(&delivery.id).unwrap();
+    jobs.publish_delivery(&delivery.id).unwrap();
+    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"complete output after eight hours of running");
+  }
+
+  // Which job is given a time limit, read from what the supervisor hands the worker: an export none (whatever its clock
+  // says), every other ffmpeg job its own eight hours from when it starts.
+  #[test]
+  fn an_export_is_given_no_deadline_and_every_other_ffmpeg_job_keeps_its_eight_hours() {
+    struct Recording(Mutex<Vec<JobSpec>>);
+    impl Spawner for Recording {
+      fn identity(&self, program: &str) -> Result<ArtifactIdentity, String> { NoSpawn.identity(program) }
+      fn spawn(&self, spec: &JobSpec, notify: Arc<dyn Fn(ProcEvent) + Send + Sync>, _: Arc<Workspace>) -> Result<u32, String> {
+        self.0.lock().unwrap().push(spec.clone());
+        if spec.lane == "export" { std::fs::write(spec.args.last().ok_or("fixture output missing")?, b"rendered").map_err(|error| error.to_string())?; }
+        notify(ProcEvent::Exit(Some(0)));
+        Ok(7)
+      }
+      fn kill(&self, _: &str, _: u32) {}
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = owner(&dir.path().join("journal"));
+    let delivery = intent(&jobs, dir.path(), "no-deadline");
+    {
+      let mut entries = jobs.deliveries.lock().unwrap();
+      let retained = entries.get_mut(&delivery.id).unwrap();
+      retained.created_at -= EXPORT_EXECUTION_LIMIT_MS + 60_000;
+      persist_delivery(jobs.journal().unwrap(), retained).unwrap();
+    }
+    let recording = Arc::new(Recording(Mutex::new(Vec::new())));
+    let runner = Supervisor { spawner: recording.clone(), ..jobs.clone() };
+    runner.submit(JobSpec { id: delivery.id.clone(), lane: "export".into(), program: "ffmpeg".into(),
+      args: vec![delivery.stage_path.clone()], steps: Vec::new(), cwd: None, meta: serde_json::json!({ "kind": "export" }) }).unwrap();
+    let before = now_ms();
+    runner.submit(JobSpec { id: "thumbnail".into(), lane: "media".into(), program: "ffmpeg".into(),
+      args: vec!["-i".into(), "in.mp4".into(), "out.png".into()], steps: Vec::new(), cwd: None, meta: serde_json::json!({}) }).unwrap();
+    let after = now_ms();
+    let seen = recording.0.lock().unwrap().clone();
+    let export = seen.iter().find(|spec| spec.id == delivery.id).expect("the export was started");
+    assert!(export.meta.get("_native_execution_deadline").is_none(), "{}", export.meta);
+    assert_eq!(runner.list().iter().find(|job| job.id == delivery.id).unwrap().code, Some(0));
+    let other = seen.iter().find(|spec| spec.id == "thumbnail").expect("the other job was started");
+    let deadline = other.meta.get("_native_execution_deadline").and_then(|value| value.as_u64()).expect("its deadline");
+    assert!((before + EXPORT_EXECUTION_LIMIT_MS..=after + EXPORT_EXECUTION_LIMIT_MS).contains(&deadline), "{deadline}");
   }
 
   fn render_bytes(owner: &Supervisor, delivery: &ExportDelivery, bytes: &[u8]) {
