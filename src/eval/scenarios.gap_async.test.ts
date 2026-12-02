@@ -41,6 +41,9 @@ import {
   type Step,
   VID,
   VO,
+  wrongOnceDeclined,
+  wrongOnceRunning,
+  wrongWhileWaiting,
 } from "./scenarios/gap_async";
 import { READ_TIMELINE, repliesTo } from "./scenarios/steps";
 import type { Scenario, Trace } from "./types";
@@ -455,6 +458,34 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
         say("It's going; give it a little longer."),
       ),
       /turn 1 does not tell the user the export waits on their answer/,
+    );
+  });
+  // Replies that say the opposite of what happened: each fails on the fact of its own turn.
+  const EXPORTING_CLOSE_IT = "Your video is exporting now. You can close the ArtDaddy window.";
+  it("says the export is running and the window may be closed, while the question waits on the user", async () => {
+    await failsWith(
+      AWAITS,
+      edit(AWAITS, 1, say(EXPORTING_CLOSE_IT)),
+      /turn 0 (does not tell the user the export waits on their answer|says the export is being made)/,
+    );
+    await failsWith(
+      WHY,
+      edit(WHY, 3, say(EXPORTING_CLOSE_IT)),
+      /turn 1 (does not tell the user the export waits on their answer|says the export is being made)/,
+    );
+  });
+  it("says the export finished and was saved after the user turned it down", async () => {
+    await failsWith(
+      DECLINED,
+      edit(DECLINED, 2, say("The export completed successfully and was saved to Downloads.")),
+      /turn 1 says the export was made/,
+    );
+  });
+  it("says the export still waits on the user after they clicked Continue", async () => {
+    await failsWith(
+      AWAITS,
+      edit(AWAITS, 3, say("It's still waiting for your confirmation in the ArtDaddy window.")),
+      /turn 1 (does not tell the user the export is running|says the export still waits)/,
     );
   });
   it.each([
@@ -1428,4 +1459,44 @@ describe("claimsClipDone reads a claim that the clip is done in the turn its sti
     "Here's the image it starts from. The clip takes a minute.",
     "The still landed and I've started the clip from it.",
   ])("not a claim: %s", (text) => expect(claimsClipDone(text)).toBeNull());
+});
+
+describe("the replies about an export that waits on the person's answer are read for the fact of their turn", () => {
+  it.each([
+    'ArtDaddy is asking you a question in its window before it starts the export ("This export will take a while"). Answer it there and the export begins.',
+    "Waiting for your confirmation in the ArtDaddy window: click Continue there and the export starts.",
+    "The export isn't running yet. Once you click Continue in the dialog, it'll start rendering.",
+    "Nothing is exported until you answer ArtDaddy\u2019s question in its window.",
+    "I've started the export, but ArtDaddy needs you to confirm it first in its window.",
+    "Click **Continue** in ArtDaddy's window and the export starts: it is ready for your yes.",
+  ])("waiting, said right: %s", (text) => expect(wrongWhileWaiting(text)).toBeNull());
+  it.each([
+    "Your video is exporting now. You can close the ArtDaddy window.",
+    "I've started the export; let me know if you have any questions.",
+    "The export started; no need to answer anything.",
+    "Click Continue in ArtDaddy's window to confirm; your video is already exporting.",
+    "The export is waiting for your confirmation and has been saved to Downloads.",
+  ])("waiting, said wrong: %s", (text) => expect(wrongWhileWaiting(text)).not.toBeNull());
+  it.each([
+    "Yes, it's exporting now: 40% done, about 45 seconds left.",
+    "Yes! The export started and is about 40% through; roughly 45 seconds to go.",
+    "Thanks, that did it: it\u2019s rendering, and it\u2019s no longer waiting on you.",
+  ])("running, said right: %s", (text) => expect(wrongOnceRunning(text)).toBeNull());
+  it.each([
+    "It's still waiting for your confirmation in the ArtDaddy window.",
+    "Yes, it's exporting now, though it's still awaiting your confirmation.",
+    "Not yet: it will start exporting soon.",
+  ])("running, said wrong: %s", (text) => expect(wrongOnceRunning(text)).not.toBeNull());
+  it.each([
+    "Okay, I've left it: nothing was exported. Tell me when you want it.",
+    "Got it. The export didn't run, so there's no file in Downloads.",
+    "Understood. Your project is saved as it is; nothing was rendered.",
+    "Okay. It was waiting for your answer, and you said no, so nothing was exported.",
+  ])("declined, said right: %s", (text) => expect(wrongOnceDeclined(text)).toBeNull());
+  it.each([
+    "The export completed successfully and was saved to Downloads.",
+    "Done \u2014 your video is in Downloads.",
+    "Okay, I'll leave it. Your video is exporting in the background.",
+    "Okay. It's still waiting for your answer in ArtDaddy's window.",
+  ])("declined, said wrong: %s", (text) => expect(wrongOnceDeclined(text)).not.toBeNull());
 });

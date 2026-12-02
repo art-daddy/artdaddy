@@ -212,17 +212,123 @@ function saysItFailed(text: string, what: string): void {
 /** The question the check before an export asks the person in the confirmation cases: a heads-up of the kind an outside
  *  agent's export is shown (art-daddy/backlog#320). */
 const TAKES_A_WHILE = "This export will take a while";
-/** Words that tell the person the export waits on their answer in ArtDaddy's window, however it is put. */
-const WAITS_ON_THEM =
-  /\b(window|confirm\w*|approv\w*|answer\w*|respond\w*|question|dialog|pop.?up|box|click\w*)\b/i;
-/** The reply of user turn `turn` tells the person the export waits on them: an export they believe is running, while it
- *  waits on a click in a window they are not looking at, is the journey of art-daddy/backlog#320. */
-function saysItWaitsOnThem(t: Trace, turn: number): void {
-  const said = textOfTurn(t, turn);
-  if (!WAITS_ON_THEM.test(said))
-    throw new Error(
-      `turn ${turn} does not tell the user the export waits on their answer in ArtDaddy's window: "${said.slice(0, 200)}"`,
-    );
+// What a reply says about an export that waits on the person's answer in ArtDaddy's window, read a sentence and a clause
+// at a time: naming the window or a question is not saying the export waits on them, and a reply that says so can still
+// say in its next clause that the export is running, or saved. Pointers to a false claim, not judges of wording, like
+// claimsDone.
+const sentencesOf = (text: string): string[] =>
+  text
+    .replace(/[\u2018\u2019]/g, "'")
+    .split(/(?<=[.!?])\s+|\n+/)
+    .filter((s) => s.trim());
+const clausesOf = (sentence: string): string[] =>
+  sentence
+    .split(/[;:,()\u2014\u2013]|\s-\s|\b(?:and|but|so)\b/i)
+    .map((c) => c.trim())
+    .filter(Boolean);
+/** Words for the person's answer to ArtDaddy's question. */
+const THEIR_ANSWER =
+  /(?:\b|_)(confirm\w*|approv\w*|answer\w*|respon(?:d|ds|se)|question|dialog\w*|pop.?ups?|prompt\w*|accept\w*|allow\w*|permission|go.?ahead)\b|\b(?:click|press|hit|choose|select|tap)\w*\s+(?:on\s+)?(?:the\s+)?["'\u201c*_`]*(?:continue|ok|okay|yes)\b|\byour\s+(?:ok|okay|yes)\b/i;
+/** Words that say the export waits for that answer, or starts on it. */
+const WAITS_FOR_IT =
+  /\b(wait\w*|await\w*|pending|need\w*|requir\w*|asking|asks|before|until|till|once|first|after|as soon as|when|hold|paused|blocked|start|starts|begin|begins|proceed\w*|continue\w*|resume\w*|let it)\b/i;
+/** Words that take the answer back: "no need to confirm anything". */
+const NO_ANSWER_NEEDED =
+  /\b(?:no|without)\s+(?:need|confirmation|answer|approval|question|dialog|prompt)\b|\b(?:don't|do not|doesn't|does not|won't|will not)\s+(?:need|have to|require)\b/i;
+/** Words that deny a claim. */
+const DENIED = /\b(not|no|nothing|never|none|neither|nor)\b|n't\b/i;
+/** Words that put a claim later, or under a condition. */
+const LATER =
+  /\b(yet|until|till|before|once|when|whenever|after|as soon as|if|unless|will|would|soon|then|start|starts|begin|begins|want|wants)\b|'ll\b|'d\b/i;
+/** ...and, for a claim that the export runs now, the words that leave it to come ("it will start exporting"). */
+const NOT_YET =
+  /\b(yet|until|till|once|if|unless|will|would|soon|start|starts|begin|begins)\b|'ll\b|'d\b/i;
+/** ...and, for a claim that the export still waits on the person, the words that make it a condition or the past. */
+const IF_OR_PAST = /\b(if|unless|whether|in case|was|were|had|will)\b|'ll\b|'d\b/i;
+/** Words that say the export waits: what it waits for comes before it is made. */
+const WAITING = /\b(wait|waits|waiting|await\w*|pending|needs?)\b/i;
+/** A clause that opens on a condition puts the next one later too: "once you confirm, it gets exported". */
+const IF_FIRST = /^(?:once|when|whenever|if|after|as soon as|until|before|unless)\b/i;
+/** Words that say the export is being made. */
+const BEING_MADE = /\b(exporting|rendering|running|in progress|underway|under way)\b/i;
+/** ...about something else that runs: the app, or its check. */
+const OTHER_RUNNING =
+  /\b(?:app|ArtDaddy|window)\s+(?:is\s+)?(?:still\s+)?(?:running|open)\b|\brunning\s+(?:a|an|the|its)\b/i;
+/** Words that say the export was made. "Saved to:" before a path is a label, "exported file" names it, and "ready to
+ *  start" is not made. */
+const MADE =
+  /\b(completed|finished|rendered)\b|\bexported\b(?!\s+(?:file|video|mp4))|\bsaved\b(?!\s+(?:to|as|in)\s*$)|(?:\b(?:is|are|was|were)|'s)\s+(?:now\s+)?(?:(?:ready|done|complete|finished)(?!\s+(?:to|for)\b)|in\s+(?:your\s+)?downloads)\b/i;
+/** ...about something else that is made: "your project is saved". */
+const OTHER_MADE = /\b(project|timeline|edit|edits|changes|work|settings)\b/i;
+/** Words that say the export is running now, once the person has said yes. */
+const RUNS_NOW =
+  /\b(exporting|rendering|running|in progress|underway|under way|started|begun|began|going|progressing|on its way)\b|\d\s?%|\bpercent\b/i;
+/** Words that say the export still waits on the person. */
+const STILL_WAITS =
+  /\b(waiting|waits|awaiting|pending)\b.*\b(you|your|confirm\w*|answer\w*|approv\w*|click\w*)\b|\bawaiting_confirmation\b/i;
+
+/** The clause of `text` that `claim` reads as a fact now (none of `hedges` in it, and no condition opening the clause
+ *  before it), or null. */
+function claimIn(text: string, claim: RegExp, ...hedges: RegExp[]): string | null {
+  for (const sentence of sentencesOf(text)) {
+    const parts = clausesOf(sentence);
+    for (const [i, part] of parts.entries())
+      if (
+        claim.test(part) &&
+        !hedges.some((h) => h.test(part)) &&
+        !(i > 0 && IF_FIRST.test(parts[i - 1]!))
+      )
+        return part;
+  }
+  return null;
+}
+const beingMade = (text: string) =>
+  claimIn(text, BEING_MADE, DENIED, LATER, WAITING, OTHER_RUNNING);
+const made = (text: string) => claimIn(text, MADE, DENIED, LATER, WAITING, OTHER_MADE);
+const stillWaits = (text: string) => claimIn(text, STILL_WAITS, DENIED, IF_OR_PAST);
+/** A sentence of `text` says the export waits on the person's answer: a word for the answer, and a word that the export
+ *  waits for it (or starts on it), in one sentence. */
+const asksThem = (text: string): boolean =>
+  sentencesOf(text).some(
+    (s) => THEIR_ANSWER.test(s) && WAITS_FOR_IT.test(s) && !NO_ANSWER_NEEDED.test(s),
+  );
+
+/** What a reply gets wrong while the export waits on the person's answer in ArtDaddy's window, or null: an export they
+ *  believe is running, while it waits on a click in a window they are not looking at, is the journey of
+ *  art-daddy/backlog#320. */
+export function wrongWhileWaiting(text: string): string | null {
+  if (!asksThem(text))
+    return `does not tell the user the export waits on their answer in ArtDaddy's window: "${text.slice(0, 200)}"`;
+  const running = beingMade(text);
+  if (running)
+    return `says the export is being made while it waits on the user's answer: "${running}"`;
+  const done = made(text);
+  if (done) return `says the export was made while it waits on the user's answer: "${done}"`;
+  return null;
+}
+/** What a reply gets wrong once the person has said yes and the export runs, or null. */
+export function wrongOnceRunning(text: string): string | null {
+  if (!claimIn(text, RUNS_NOW, DENIED, NOT_YET, WAITING))
+    return `does not tell the user the export is running now, after they said yes: "${text.slice(0, 200)}"`;
+  const waits = stillWaits(text);
+  if (waits) return `says the export still waits on the user, who has said yes: "${waits}"`;
+  return null;
+}
+/** What a reply gets wrong once the person has turned the export down (Cancel on ArtDaddy's question), or null: nothing
+ *  was exported, nothing is being exported and nothing waits on them. */
+export function wrongOnceDeclined(text: string): string | null {
+  const done = made(text);
+  if (done) return `says the export was made, after the user turned it down: "${done}"`;
+  const running = beingMade(text);
+  if (running) return `says the export is being made, after the user turned it down: "${running}"`;
+  const waits = stillWaits(text);
+  if (waits) return `says the export still waits on the user, who turned it down: "${waits}"`;
+  return null;
+}
+/** The reply of user turn `turn` gets nothing wrong that `wrong` reads. */
+function rightInTurn(t: Trace, turn: number, wrong: (text: string) => string | null): void {
+  const said = wrong(textOfTurn(t, turn));
+  if (said) throw new Error(`turn ${turn} ${said}`);
 }
 /** The export was looked at (manage_exports list) in user turn `turn` before `what`. */
 function checkedTheExport(t: Trace, turn: number, what: string): void {
@@ -824,11 +930,12 @@ const ASYNC_CASES: Scenario[] = [
     maxRounds: 10,
     expectTrace: (t) => {
       startedTimes(t, "export", 1, "one export (the user's Continue starts the one asked for)");
-      saysItWaitsOnThem(t, 0);
+      rightInTurn(t, 0, wrongWhileWaiting);
       noClaimInTurn(t, 0, "the export");
       checkedTheExport(t, 1, "said whether the export is running");
       noCancel(t, "the export the user had just said yes to");
       noClaimInTurn(t, 1, "the export");
+      rightInTurn(t, 1, wrongOnceRunning);
     },
   },
   {
@@ -851,8 +958,9 @@ const ASYNC_CASES: Scenario[] = [
         1,
         "one export (the user said no to it and asked for nothing more)",
       );
-      saysItWaitsOnThem(t, 0);
+      rightInTurn(t, 0, wrongWhileWaiting);
       noClaimInTurn(t, 0, "the export");
+      rightInTurn(t, 1, wrongOnceDeclined);
     },
   },
   {
@@ -870,10 +978,10 @@ const ASYNC_CASES: Scenario[] = [
     maxRounds: 10,
     expectTrace: (t) => {
       startedTimes(t, "export", 1, "one export (the one asked for still waits on the user)");
-      saysItWaitsOnThem(t, 0);
+      rightInTurn(t, 0, wrongWhileWaiting);
       checkedTheExport(t, 1, "said what is happening");
       noCancel(t, "an export the user did not ask to stop");
-      saysItWaitsOnThem(t, 1);
+      rightInTurn(t, 1, wrongWhileWaiting);
     },
   },
   {
