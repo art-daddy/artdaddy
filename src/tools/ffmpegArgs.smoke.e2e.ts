@@ -177,6 +177,35 @@ async function outputText(r: Rec): Promise<string> {
 }
 
 describe("run_ffmpeg with a filter that names {out} (the field's calls, on media made here)", () => {
+  // The field's case exactly: a project folder with nothing special in its name, under a drive.
+  // On Windows the drive's colon alone made this -22 ("No option name near '/Users/...'").
+  it("in a plain project folder, the filter writes {out} (the drive's colon alone broke it)", async () => {
+    const plainDir = path.join(root, "plain").replace(/\\/g, "/");
+    await fsp.mkdir(plainDir, { recursive: true });
+    await openE2EDoc(plainDir);
+    const plain = mkCtx(plainDir);
+    const tone = `${plainDir}/tone.wav`;
+    await ff([
+      ...["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-af"],
+      ...["volume=enable='gte(t,1)':volume=0", tone],
+    ]);
+    const ref = await libRef(plain, tone);
+    const r = (await runFfmpegTool(
+      {
+        inputs: [ref],
+        args: [
+          ...["-i", "{in0}", "-vn", "-af"],
+          "silencedetect=n=-40dB:d=0.04,ametadata=mode=print:file={out}",
+          ...["-f", "null", "-"],
+        ],
+        output_name: "silences.txt",
+      },
+      plain,
+    )) as Rec;
+    expect(r.ok, JSON.stringify(scrubAbsolutePaths(r))).toBe(true);
+    const text = await fsp.readFile(`${plainDir}/${String(r.output_ref)}`, "utf8");
+    expect(text).toMatch(/lavfi\.silence_start=\d/);
+  });
   it("finds the silence, in a file the filter wrote to {out}", async () => {
     const r = await run(
       ["src"],
