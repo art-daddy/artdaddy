@@ -1,7 +1,8 @@
 // Client-side media tools (run on the desktop via the Tauri shell + fs plugins).
 // Ported from src/akaru/v4/tools/mechanical.py to match the server contracts.
-import { stderrExcerpt, type CommandRunner } from "./command";
+import { stderrExcerpt, stderrTail, type CommandRunner } from "./command";
 import type { ClientToolContext } from "./context";
+import { fillArgs, restorePlaceholders } from "./ffmpegArgs";
 import { AAC_SAMPLE_RATE, replacedRates } from "./ffmpegPolicy";
 import { shortHash } from "./hash";
 import { stillPicture } from "../media/stillPicture";
@@ -32,7 +33,10 @@ interface FfStream {
   r_frame_rate?: string;
   avg_frame_rate?: string;
   codec_name?: string;
+  profile?: string;
   pix_fmt?: string;
+  field_order?: string;
+  color_range?: string;
   sample_aspect_ratio?: string;
   display_aspect_ratio?: string;
   nb_frames?: string;
@@ -59,8 +63,15 @@ export function quarterTurn(rotation: number | null): boolean {
   return rotation !== null && Math.abs(Math.round(rotation)) % 180 === 90;
 }
 
+/** What a caller of the probe may ask for beyond the tools' contract. */
+export interface ProbeOptions {
+  /** Add ffprobe's `profile`, `field_order` and `color_range` to `video`: the facts the preview's decode approval
+   *  reads (preview/decodeKinds.ts). Off for the tools, whose returns the tool catalog documents. */
+  decodeFacts?: boolean;
+}
+
 /** Parse ffprobe JSON into the trimmed contract (mirrors _probe_media_path). */
-export function parseProbe(path: string, raw: string): Result {
+export function parseProbe(path: string, raw: string, options: ProbeOptions = {}): Result {
   let data: FfProbe;
   try {
     data = JSON.parse(raw) as FfProbe;
@@ -108,6 +119,13 @@ export function parseProbe(path: string, raw: string): Result {
       display_aspect_ratio: v.display_aspect_ratio ?? null,
       rotation,
       nb_frames: v.nb_frames ?? null,
+      ...(options.decodeFacts
+        ? {
+            profile: v.profile ?? null,
+            field_order: v.field_order ?? null,
+            color_range: v.color_range ?? null,
+          }
+        : {}),
     };
   }
   let audio: Result | null = null;
@@ -132,7 +150,11 @@ export function parseProbe(path: string, raw: string): Result {
   };
 }
 
-export async function probePath(runner: CommandRunner, path: string): Promise<Result> {
+export async function probePath(
+  runner: CommandRunner,
+  path: string,
+  options: ProbeOptions = {},
+): Promise<Result> {
   const r = await runner.run("ffprobe", [
     "-v",
     "error",
@@ -145,7 +167,7 @@ export async function probePath(runner: CommandRunner, path: string): Promise<Re
   if (r.code !== 0 || !r.stdout.trim()) {
     return { ok: false, error: stderrExcerpt(r.stderr || "ffprobe produced no output") };
   }
-  const res = parseProbe(path, r.stdout);
+  const res = parseProbe(path, r.stdout, options);
   // Never expose the absolute system path in probe results (model sees refs only).
   if (res.ok) delete (res as Record<string, unknown>).path;
   if (res.ok) await turnByFrame(runner, path, res);
@@ -216,8 +238,6 @@ export async function probeMediaTool(
   return probePath(ctx.runner, path);
 }
 
-const PLACEHOLDER = /\{(\w+)\}/g;
-
 export async function runFfmpegTool(
   args: Record<string, unknown>,
   ctx: ClientToolContext | null,
@@ -264,34 +284,31 @@ export async function runFfmpegTool(
   // wrote, and no other call can replace it before it is in the library.
   const out = await prepareOwnedOutput(ctx.store, "ffmpeg", outputName);
   const outPath = out.path;
-  const subs: Record<string, string> = { out: outPath };
+  const files: Record<string, string> = { out: outPath };
   inPaths.forEach((p, i) => {
-    subs[`in${i}`] = p;
+    files[`in${i}`] = p;
   });
 
-  const bad: string[] = [];
-  const subArgs = (rawArgs as string[]).map((arg) =>
-    arg.replace(PLACEHOLDER, (m, k: string) => {
-      if (!(k in subs)) {
-        bad.push(k);
-        return m;
-      }
-      return subs[k];
-    }),
-  );
-  if (bad.length) {
+  // In a filtergraph a path is escaped for ffmpeg's two parsers (ffmpegArgs.ts): pasted in as it
+  // is, a Windows drive's colon ended the option and every such command failed with -22.
+  const filled = fillArgs(rawArgs as string[], files);
+  if (filled.unknown.length) {
     await dropOwnedOutput(ctx.store, out);
     return {
       ok: false,
-      error: `unknown placeholder(s) ${JSON.stringify([...new Set(bad)].sort())}; available: ${JSON.stringify(Object.keys(subs).sort())}.`,
+      error: `unknown placeholder(s) ${JSON.stringify(filled.unknown)}; available: ${JSON.stringify(Object.keys(files).sort())}.`,
     };
   }
   if (!(rawArgs as string[]).some((a) => a.includes("{out}"))) {
     await dropOwnedOutput(ctx.store, out);
     return { ok: false, error: "args must reference the output via {out} at least once." };
   }
+  if (filled.refused) {
+    await dropOwnedOutput(ctx.store, out);
+    return { ok: false, error: filled.refused };
+  }
 
-  const cmd = ["-y", "-nostdin", ...subArgs];
+  const cmd = ["-y", "-nostdin", ...filled.args];
   const r = await ctx.runner.run("ffmpeg", cmd);
   // The runner rewrites a command the agent cannot see. When it overrode a rate the agent asked
   // for, say so: QA watched an agent asked for 16 kHz AAC get 48 kHz back with no reason given and
@@ -302,14 +319,16 @@ export async function runFfmpegTool(
       `here, and no option changes that. To keep another sample rate, write a format that is not ` +
       `AAC, such as WAV, FLAC, MP3 or Opus.`
     : undefined;
-  const stderrTail = stderrExcerpt(r.stderr);
+  // The END of stderr, where ffmpeg says what stopped it, with each path put back as the placeholder
+  // the agent wrote: its own command, and no folder of the person's.
+  const tail = stderrTail(restorePlaceholders(r.stderr ?? "", filled.shown));
   const exists = await ctx.store.exists(outPath).catch(() => false);
   if (r.code !== 0 || !exists) {
     await dropOwnedOutput(ctx.store, out);
     return {
       ok: false,
       error: `ffmpeg failed (code=${r.code}). Read stderr_tail and fix your args.`,
-      stderr_tail: stderrTail,
+      stderr_tail: tail,
       ...(note ? { note } : {}),
     };
   }

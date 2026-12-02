@@ -20,6 +20,7 @@ import {
 } from "react";
 
 import { useEditor } from "../store/editor";
+import { frameAtSeconds } from "../timeline/frames";
 import { isAnimated, upsertKeyframe } from "../timeline/keyframe";
 import { clipKind } from "../timeline/helpers";
 import { boxShrinkFactor } from "../timeline/magnification";
@@ -119,7 +120,7 @@ export default function StageOverlay({ cropMode = false }: { cropMode?: boolean 
   }, []);
 
   const fps = Number(timeline?.canvas?.fps) || 30;
-  const frame = Math.round(playhead * fps);
+  const frame = frameAtSeconds(playhead, fps);
   const canvasW = Number(timeline?.canvas?.width) || 1;
   const canvasH = Number(timeline?.canvas?.height) || 1;
   const canvasRect: Rect = canvasRectInView(view.w, view.h, canvasW, canvasH);

@@ -15,7 +15,9 @@
 //
 // Four places read it, each at the deepest point it can: `planModel` before a run, `acceptableRun` at the commit point
 // (the language the engine detected, against the file and beam that were really used), `launchPlan` where the
-// engine's arguments are made, and `assertLaunchArgv` on the final arguments just before the engine is spawned.
+// engine's arguments are made, and `assertLaunchArgv` on the final arguments just before the engine is spawned. That last
+// check also holds the voice filter's rules (speechVoiceFilter.ts): the filter's model file is the pinned one, the filter
+// never goes with the alignment's own word times, and `-p` is never sent.
 import { backendsOf, DEFAULT_MODEL_KEY, MODEL_MANIFEST, type ModelEntry } from "./modelManifest";
 import {
   acceptableBeam,
@@ -28,6 +30,7 @@ import {
   type ModelVariant,
 } from "./speechDecoding";
 import type { SpeechBackend } from "./speechPace";
+import { voiceFilterArgvProblem } from "./speechVoiceFilter";
 import { whisperCode } from "./whisperLanguages";
 
 /** The one switch of the owner's decision on a PC that already has the larger file: false leaves it alone, so the
@@ -236,6 +239,10 @@ export function modelRules(
       throw new ModelPairingError(
         `model "${key}" may not be launched on the ${path === "cpu" ? "processor" : "graphics chip"}`,
       );
+    // The voice filter's rules (speechVoiceFilter.ts): its model file is the pinned one, it never goes with the alignment's
+    // own word times, and `-p` is never sent.
+    const filter = voiceFilterArgvProblem(argv);
+    if (filter !== null) throw new ModelPairingError(filter);
   };
 
   return { planModel, processorBeam, acceptableRun, launchPlan, assertLaunchArgv, modelKeyOfPath };
@@ -287,7 +294,9 @@ export function launchPlan(
 }
 
 /** The last check, on the arguments about to be spawned: the model file's entry must allow the path they imply (`-ng`
- *  present is the processor, absent is the chip). Throws {@link ModelPairingError} otherwise. */
+ *  present is the processor, absent is the chip), and the voice filter's rules hold (speechVoiceFilter.ts,
+ *  `voiceFilterArgvProblem`: `-vm` names the pinned model file, `--vad` never goes with `-dtw`, `-p` is never sent).
+ *  Throws {@link ModelPairingError} otherwise. */
 export function assertLaunchArgv(argv: readonly string[]): void {
   SHIPPED.assertLaunchArgv(argv);
 }

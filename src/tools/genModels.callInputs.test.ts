@@ -11,6 +11,7 @@ import {
   GEN_BY_ID,
   IMAGE_MODELS,
   MUSIC_MODELS,
+  RETIRED_IMAGE_MODELS,
   TTS_MODELS,
   VIDEO_MODELS,
   imageCount,
@@ -111,6 +112,50 @@ describe("resolveGenModel", () => {
     expect(resolveGenModel(VIDEO_MODELS[0].id, "image", DEFAULTS.image)).toBeNull();
     expect(resolveGenModel(IMAGE_MODELS[0].id, "video", DEFAULTS.video)).toBeNull();
     expect(resolveGenModel("no-such-model", "image", DEFAULTS.image)).toBeNull();
+  });
+
+  // MAI Image 2.5 was retired by Microsoft on 24 Nov 2026 and is no longer offered. An agent, an outside agent, a project's
+  // notes or an old eval case can still name it, by its id, its vendor id or its label: the call runs as MAI Image 2.7.
+  const replacement = GEN_BY_ID["mai-image-2.7"];
+
+  it("finds the replacement of a retired image model, however its name is written", () => {
+    expect(replacement?.backend_id).toBe("MAI-Image-2.7");
+    for (const name of [
+      "mai-image-2.5",
+      " MAI-Image-2.5 ",
+      "MAI Image 2.5",
+      "mai_image_2.5",
+      "MAI--Image__2.5",
+      "\uFF2D\uFF21\uFF29\uFF0D\uFF29\uFF4D\uFF41\uFF47\uFF45\uFF0D\uFF12\uFF0E\uFF15", // full-width
+    ])
+      expect(resolveGenModel(name, "image", DEFAULTS.image), JSON.stringify(name)).toBe(
+        replacement,
+      );
+  });
+
+  it("finds it for any letter case and any run of spaces, underscores or dashes between the words", () => {
+    const separator = fc
+      .array(fc.constantFrom(" ", "_", "-", "\t"), { minLength: 1, maxLength: 3 })
+      .map((s) => s.join(""));
+    const word = (w: string) =>
+      fc
+        .array(fc.boolean(), { minLength: w.length, maxLength: w.length })
+        .map((upper) => [...w].map((c, i) => (upper[i] ? c.toUpperCase() : c)).join(""));
+    fc.assert(
+      fc.property(word("mai"), separator, word("image"), separator, (a, s1, b, s2) => {
+        return resolveGenModel(`${a}${s1}${b}${s2}2.5`, "image", DEFAULTS.image) === replacement;
+      }),
+    );
+  });
+
+  it("maps only a retired model's own name, to an offered image model, and never for a video", () => {
+    expect(resolveGenModel("mai-image-2.5", "video", DEFAULTS.video)).toBeNull();
+    for (const near of ["mai-image-2.6", "mai-image-2.5-flash", "mai-image-25", "mai-image", "2.5"])
+      expect(resolveGenModel(near, "image", DEFAULTS.image), near).toBeNull();
+    for (const [gone, by] of Object.entries(RETIRED_IMAGE_MODELS)) {
+      expect(GEN_BY_ID[gone], `${gone} is retired, so it is not offered`).toBeUndefined();
+      expect(GEN_BY_ID[by]?.kind, `${gone} is made by an offered image model`).toBe("image");
+    }
   });
 });
 

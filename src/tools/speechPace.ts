@@ -130,7 +130,9 @@ export function readPace(storage: Store | null = browserStorage()): PaceSample[]
 
 /** Remember a finished run and the backend it ran on. A run with no timing, no backend (the engine
  *  did not say what it ran on, so it belongs to neither model), or too little audio to say anything,
- *  is not kept. Never throws: where nothing can be stored, the defaults stand. */
+ *  is not kept. Never throws: where nothing can be stored, the defaults stand. `audioSeconds` is the audio the engine
+ *  DECODED: all the audio it was handed, or for a run with the voice filter what the filter's mode says it decoded
+ *  (speechVoiceFilter.ts, `paceSeconds`; none at all for a file with no voice, which is then not kept). */
 export function recordSpeechRun(
   audioSeconds: number | null,
   wallSeconds: number | null,

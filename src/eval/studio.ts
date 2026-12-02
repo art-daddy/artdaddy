@@ -36,6 +36,17 @@ import { kindOf } from "../media/formats";
 import { isWebUrl } from "../../scripts/webUrl.mjs";
 import { registerJourneyStubs, type JourneyState } from "./journey";
 import { clipKind } from "../timeline/helpers";
+import {
+  audioModelsInfo,
+  callResolution,
+  DEFAULTS,
+  IMAGE_IDS,
+  IMAGE_MODELS,
+  imageCount,
+  modelInfo,
+  resolveGenModel,
+  VIDEO_MODELS,
+} from "../tools/genModels";
 
 /** What the studio stubs recorded, for a scenario's `expectTrace` grader. */
 export interface StudioState extends JourneyState {
@@ -547,6 +558,73 @@ async function looksAtFootage(
   return isFootage(clips.find((c) => c.id === a.clip_id)?.media_ref);
 }
 
+// ── generation: the app's own catalog and the app's own refusals ─────────────
+// list_models and the checks generate_image makes before anything is spent are pure in the app (tools/generation.ts,
+// built from tools/genModels.ts). The stand-ins answer from the same catalog, in the same words, so an agent that looks
+// up a model or asks for a size or a list of references the app refuses is told what the app would tell it
+// (studio.generation.test.ts holds both to the app's tool).
+
+/** list_models as the app answers it (tools/generation.ts listModels). */
+export function studioListModels(args: Record<string, unknown>): Record<string, unknown> {
+  const kind = String(args.type ?? "")
+    .trim()
+    .toLowerCase();
+  const models: Record<string, unknown>[] = [];
+  if (kind === "" || kind === "image") models.push(...IMAGE_MODELS.map(modelInfo));
+  if (kind === "" || kind === "video") models.push(...VIDEO_MODELS.map(modelInfo));
+  if (kind === "" || kind === "audio") models.push(...audioModelsInfo());
+  return {
+    ok: true,
+    models,
+    defaults: {
+      image: DEFAULTS.image,
+      video: DEFAULTS.video,
+      tts: DEFAULTS.tts,
+      music: DEFAULTS.music,
+    },
+  };
+}
+
+/** What the app's generate_image makes of a call before it spends anything (tools/generation.ts generateImage, in its
+ *  order and words): the model that makes the pictures (a retired model's name runs as its replacement) and how many,
+ *  or the refusal. Whether each reference is in the library is not checked here: the stand-ins keep no catalog. */
+export function studioImageCall(
+  args: Record<string, unknown>,
+): { ok: true; model: string; count: number } | { ok: false; error: string } {
+  if (!String(args.prompt ?? "").trim()) return { ok: false, error: "prompt is required" };
+  const m = resolveGenModel(String(args.model ?? ""), "image", DEFAULTS.image);
+  if (!m)
+    return {
+      ok: false,
+      error: `unknown image model ${JSON.stringify(args.model)}; call list_models (options: ${IMAGE_IDS.join(", ")})`,
+    };
+  const refs = args.reference_images ?? [];
+  if (!Array.isArray(refs) || refs.some((ref) => typeof ref !== "string" || !ref.trim()))
+    return { ok: false, error: "reference_images must be an array of non-empty media_ref strings" };
+  if (refs.length && !m.supports_reference_images)
+    return { ok: false, error: `${m.id} does not support reference images` };
+  if (refs.length > (m.max_reference_images ?? 0))
+    return {
+      ok: false,
+      error: `${m.id} supports at most ${m.max_reference_images ?? 0} reference image(s) per ArtDaddy request; got ${refs.length}. Choose another model from list_models or use fewer reference_images.`,
+    };
+  const quality = args.quality != null ? String(args.quality) : undefined;
+  if (quality && m.qualities?.length && !m.qualities.includes(quality))
+    return { ok: false, error: `${m.id} quality must be one of ${JSON.stringify(m.qualities)}` };
+  if (callResolution(m, args.resolution, true) === null)
+    return {
+      ok: false,
+      error: `${m.id} resolution must be one of ${JSON.stringify(m.resolutions)}`,
+    };
+  const aspect = String(args.aspect_ratio ?? "9:16");
+  if (aspect && !m.aspect_ratios.includes(aspect))
+    return {
+      ok: false,
+      error: `${m.id} aspect_ratio must be one of ${JSON.stringify(m.aspect_ratios)}`,
+    };
+  return { ok: true, model: m.id, count: imageCount(m, args.count) };
+}
+
 /** Register the deterministic stand-ins for everything outside the timeline.
  *  Timeline tools stay REAL — this only fills in the surface around them. `timeline` reads the
  *  scenario's live timeline, so a look at it answers from what is actually there. */
@@ -1045,32 +1123,7 @@ export function registerStudioStubs(
   });
 
   // ── generation ────────────────────────────────────────────────────────────
-  registry.register("list_models", async () => ({
-    ok: true,
-    models: [
-      {
-        id: "gemini-image",
-        kind: "image",
-        label: "Gemini Image",
-        aspect_ratios: ["1:1", "16:9", "9:16"],
-        qualities: ["standard", "high"],
-        max_images: 4,
-        supports_reference_images: true,
-      },
-      {
-        id: "veo-video",
-        kind: "video",
-        label: "Veo",
-        aspect_ratios: ["16:9", "9:16"],
-        durations: [4, 6, 8],
-        resolutions: ["720p", "1080p"],
-        supports_start_frame: true,
-        supports_end_frame: true,
-        supports_reference_images: true,
-      },
-    ],
-    defaults: { image: "gemini-image", video: "veo-video", tts: "tts-1", music: "music-1" },
-  }));
+  registry.register("list_models", async (args) => studioListModels(args ?? {}));
 
   // What the studio's own generations made, as the app catalogs it from the moment a generation starts
   // (tools/import.ts registerPendingClip): the library below finds it by id and lists it, and it is in the run's
@@ -1084,8 +1137,10 @@ export function registerStudioStubs(
 
   registry.register("generate_image", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
+    const made = studioImageCall(a);
+    if (!made.ok) return made;
     const prompt = str(a.prompt, "an image");
-    const count = Math.max(1, Math.min(4, num(a.count, 1)));
+    const count = made.count;
     const assets = Array.from({ length: count }, (_, i) => ({
       media_ref: i === 0 ? STUDIO_IMAGE_REF : `${STUDIO_IMAGE_REF}_${i + 1}`,
       path: `library/gen_image_${i + 1}.png`,
@@ -1095,7 +1150,7 @@ export function registerStudioStubs(
       state.generated.push({ media_ref: asset.media_ref, kind: "image", prompt });
       generated(asset.media_ref, "image", asset.path.slice("library/".length));
     }
-    return { ok: true, model: str(a.model, "gemini-image"), status: "generating", count, assets };
+    return { ok: true, model: made.model, status: "generating", count, assets };
   });
 
   registry.register("generate_video", async (args) => {

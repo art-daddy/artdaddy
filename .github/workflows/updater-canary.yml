@@ -141,10 +141,12 @@ jobs:
       - name: Stand-in sidecars and resources (the build script only checks that they exist)
         run: |
           triple="$(rustc -vV | sed -n 's/^host: //p')"
-          mkdir -p src-tauri/binaries src-tauri/resources/ms-playwright src-tauri/resources/node_modules
+          mkdir -p src-tauri/binaries src-tauri/resources/ms-playwright src-tauri/resources/node_modules src-tauri/resources/speech
           for n in ffmpeg ffprobe yt-dlp whisper-cli browser; do touch "src-tauri/binaries/artdaddy-$n-$triple"; done
           touch src-tauri/resources/artdaddy-browser.mjs src-tauri/resources/artdaddy.mcpb
           touch src-tauri/resources/ms-playwright/placeholder src-tauri/resources/node_modules/placeholder
+          # The voice filter's model (resources/speech/*): a stand-in for the bundle's glob, in this compile only.
+          touch src-tauri/resources/speech/placeholder
       - name: Compile the updater harness
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --test update_canary --no-run
       - name: Serve the candidate's staged feed on this runner

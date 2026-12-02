@@ -50,3 +50,12 @@ export function stderrExcerpt(stderr: string | null | undefined, max = 1500): st
   const cut = s.length - head - tail;
   return `${s.slice(0, head)}\n…[${cut} chars elided]…\n${s.slice(-tail)}`;
 }
+
+/** The END of a failed process's stderr, within `max` characters plus a marker of how much came
+ *  before: ffmpeg prints what stopped it last, after the inputs it read. run_ffmpeg used to hand
+ *  its agent `stderrExcerpt`'s head-heavy cut, and ffmpeg's head is its banner and the inputs, so
+ *  the agent read "I/O error" and never the line that named the problem (backlog #280). */
+export function stderrTail(stderr: string | null | undefined, max = 1500): string {
+  const s = (stderr ?? "").trim();
+  return s.length <= max ? s : `…[${s.length - max} chars elided]…\n${s.slice(-max)}`;
+}

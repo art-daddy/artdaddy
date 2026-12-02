@@ -1,15 +1,9 @@
-import fc from "fast-check";
+﻿import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { LeanOptions, LeanProbed } from "./leanOptions";
+import { typesFor } from "./effectRegistry";
 import { LeanTally } from "./leanRecord";
-import {
-  LEAN_STILL_BYTES_PER_PIXEL,
-  LEAN_STILL_BYTES_PER_PIXEL_GRADED,
-  LEAN_STILL_MAX_HELD_BYTES,
-  LEAN_STILLS_MAX_TOTAL_BYTES,
-  leanPictureLoop,
-  type PictureLoopRequest,
-} from "./leanStills";
+import { heldPictureLoop, leanPictureLoop, type PictureLoopRequest } from "./leanStills";
 import type { Timeline } from "./model";
 import { buildRenderCommand } from "./render";
 
@@ -17,30 +11,15 @@ import { buildRenderCommand } from "./render";
 type Any = any;
 
 const OUT = "/out.mp4";
-const PRE_SCALE = "scale=w=216:h=384:force_original_aspect_ratio=increase:force_divisible_by=2";
-/** The most pixels one held frame may have by the bytes estimate (8 bytes a pixel as decoded). */
-const MAX_PIXELS = Math.floor(LEAN_STILL_MAX_HELD_BYTES / LEAN_STILL_BYTES_PER_PIXEL);
 
 function request(over: Partial<PictureLoopRequest> = {}, lean: LeanOptions = { stills: true }) {
   const tally = new LeanTally();
-  const req: PictureLoopRequest = {
-    lean,
-    tally,
-    reader: "picture",
-    fps: 30,
-    path: "/p0.jpg",
-    heldPixels: 108 * 192,
-    preScale: null,
-    graded: false,
-    cropped: false,
-    budget: { bytes: 0 },
-    ...over,
-  };
+  const req: PictureLoopRequest = { lean, tally, reader: "picture", fps: 30, ...over };
   return { req, tally };
 }
 
 describe("leanPictureLoop: one still picture, decoded once or left on today's read", () => {
-  it("a picture of a known size is decoded once: no input loop, the held frame repeated and restamped after the fit, and the record says stills ran", () => {
+  it("a picture is decoded once: no input loop, the held frame repeated and restamped after the fit, and the record says stills ran", () => {
     const { req, tally } = request();
     const loop = leanPictureLoop(req);
     expect(loop).toEqual({
@@ -50,6 +29,7 @@ describe("leanPictureLoop: one still picture, decoded once or left on today's re
       passes: Infinity,
       hold: false,
     });
+    expect(loop).toEqual(heldPictureLoop(30));
     expect(tally.record()).toEqual({ ran: ["stills"], kept: [] });
   });
 
@@ -71,105 +51,21 @@ describe("leanPictureLoop: one still picture, decoded once or left on today's re
     for (const fps of [0, -30, NaN, Infinity]) {
       const bad = request({ fps });
       expect(leanPictureLoop(bad.req)).toBeNull();
+      expect(heldPictureLoop(fps)).toBeNull();
       expect(bad.tally.record()).toEqual({ ran: [], kept: ["error"] });
     }
-
-    const big = request({ heldPixels: MAX_PIXELS + 2 });
-    expect(leanPictureLoop(big.req)).toBeNull();
-    expect(big.tally.record()).toEqual({ ran: [], kept: ["over_budget"] });
-    const edge = request({ heldPixels: MAX_PIXELS });
-    expect(leanPictureLoop(edge.req)).not.toBeNull();
-
-    for (const heldPixels of [0, -5, NaN, Infinity]) {
-      const unknown = request({ heldPixels });
-      expect(leanPictureLoop(unknown.req)).toBeNull();
-      expect(unknown.tally.record()).toEqual({ ran: [], kept: ["unknown_source"] });
-    }
-    const nothing = request({ heldPixels: null, preScale: null });
-    expect(leanPictureLoop(nothing.req)).toBeNull();
-    expect(nothing.tally.record()).toEqual({ ran: [], kept: ["unknown_source"] });
-  });
-
-  it("a cover zoom asks ffmpeg for the size of its pre-scale once, keeps today's read until it is answered, then takes the loop at the size ffmpeg reported", () => {
-    const requests: NonNullable<LeanOptions["requests"]> = [];
-    const asked = request({ heldPixels: null, preScale: PRE_SCALE }, { stills: true, requests });
-    expect(leanPictureLoop(asked.req)).toBeNull();
-    expect(leanPictureLoop(asked.req)).toBeNull();
-    expect(asked.tally.record()).toEqual({ ran: [], kept: ["unknown_source"] });
-    expect(requests).toEqual([
-      {
-        key: `/p0.jpg\n${PRE_SCALE}`,
-        path: "/p0.jpg",
-        filters: `setsar=1,showinfo,${PRE_SCALE},showinfo`,
-      },
-    ]);
-
-    const answer = (scaled: readonly [number, number]): LeanOptions => ({
-      stills: true,
-      probed: new Map<string, LeanProbed>([
-        [`/p0.jpg\n${PRE_SCALE}`, { fmt: "yuvj420p", source: [4000, 3000], scaled }],
-      ]),
-    });
-    const ok = request({ heldPixels: null, preScale: PRE_SCALE }, answer([512, 384]));
-    expect(leanPictureLoop(ok.req)).not.toBeNull();
-    expect(ok.tally.record()).toEqual({ ran: ["stills"], kept: [] });
-    const huge = request({ heldPixels: null, preScale: PRE_SCALE }, answer([20000, 8000]));
-    expect(leanPictureLoop(huge.req)).toBeNull();
-    expect(huge.tally.record()).toEqual({ ran: [], kept: ["over_budget"] });
-  });
-
-  it("the held frame's memory is decided in BYTES by a conservative estimate: a graded picture is a float stack (16 bytes a pixel), and one command's held frames may not add up past 1.5 GiB", () => {
-    const px = Math.floor(LEAN_STILL_MAX_HELD_BYTES / LEAN_STILL_BYTES_PER_PIXEL_GRADED);
-    const graded = request({ heldPixels: px, graded: true });
-    expect(leanPictureLoop(graded.req)).not.toBeNull();
-    const tooBig = request({ heldPixels: px + 1, graded: true });
-    expect(leanPictureLoop(tooBig.req)).toBeNull();
-    expect(tooBig.tally.record()).toEqual({ ran: [], kept: ["over_budget"] });
-    // the same pixels ungraded are within the limit
-    expect(leanPictureLoop(request({ heldPixels: px + 1 }).req)).not.toBeNull();
-
-    const budget = { bytes: 0 };
-    const each = LEAN_STILL_MAX_HELD_BYTES / LEAN_STILL_BYTES_PER_PIXEL;
-    let held = 0;
-    for (let i = 0; i < 10; i += 1) {
-      const next = request({ heldPixels: each, budget });
-      if (leanPictureLoop(next.req) !== null) held += 1;
-    }
-    expect(held).toBe(Math.floor(LEAN_STILLS_MAX_TOTAL_BYTES / LEAN_STILL_MAX_HELD_BYTES));
-    expect(budget.bytes).toBeLessThanOrEqual(LEAN_STILLS_MAX_TOTAL_BYTES);
-  });
-
-  it("a cropped cover zoom is not held: the probe's question does not include the crop, so its answer is not the size that would be held", () => {
-    const cropped = request(
-      { heldPixels: null, preScale: PRE_SCALE, cropped: true },
-      {
-        stills: true,
-        probed: new Map<string, LeanProbed>([
-          [`/p0.jpg\n${PRE_SCALE}`, { fmt: "yuvj420p", source: [4000, 3000], scaled: [512, 384] }],
-        ]),
-      },
-    );
-    expect(leanPictureLoop(cropped.req)).toBeNull();
-    expect(cropped.tally.record()).toEqual({ ran: [], kept: ["not_proven"] });
-    // a fixed box is fitted to exactly its size whatever the crop, so it is held
-    expect(leanPictureLoop(request({ cropped: true }).req)).not.toBeNull();
   });
 
   it("the loop's text is a rule of the frame rate and nothing else (property), and it never throws whatever it is given", () => {
     fc.assert(
       fc.property(
-        fc.oneof(fc.integer({ min: 1, max: 240 }), fc.double({ noNaN: true })),
-        fc.oneof(fc.double({ noNaN: false }), fc.integer({ min: -10, max: 100_000_000 })),
+        fc.oneof(fc.integer({ min: 1, max: 240 }), fc.double({ noNaN: false })),
         fc.constantFrom("picture", "gif", "apng", "webp_anim", "mov"),
-        (fps, heldPixels, reader) => {
-          const { req, tally } = request({ fps, heldPixels, reader });
+        fc.boolean(),
+        (fps, reader, plain) => {
+          const { req, tally } = request({ fps, reader }, { stills: true, plain });
           const loop = leanPictureLoop(req);
-          const grounded =
-            Number.isFinite(fps) &&
-            fps > 0 &&
-            reader === "picture" &&
-            heldPixels > 0 &&
-            heldPixels * LEAN_STILL_BYTES_PER_PIXEL <= LEAN_STILL_MAX_HELD_BYTES;
+          const grounded = Number.isFinite(fps) && fps > 0 && reader === "picture" && !plain;
           if (!grounded) return loop === null && !tally.record().ran.length;
           return (
             loop !== null &&
@@ -292,42 +188,79 @@ describe("the builder: a picture is read once and its fitted frame is repeated",
     }
   });
 
-  it("a zoom that contains its picture is bounded by its largest box and loops at once; a cover zoom asks ffmpeg first and loops after the pre-scale at the size it reports", () => {
-    const contain = buildRenderCommand(project([zooming("contain")]), OUT, {
-      lean: { stills: true, requests: [] },
-    } as Any);
-    expect(contain.lean).toEqual({ ran: ["stills"], kept: ["flag_off"] });
-    expect(contain.filterComplex).toMatch(
-      /force_original_aspect_ratio=decrease:force_divisible_by=2,loop=loop=-1:size=1:start=0,settb=1\/30,setpts=N,trim=duration=2\.000000,fps=fps=30/,
+  it("a zoom of every fit is held at once, right after its pre-scale, and asks ffmpeg nothing to be held (art-daddy/backlog#315); a cropped cover zoom is held too", () => {
+    for (const fit of ["contain", "cover", "stretch"] as const) {
+      const asked: LeanOptions = { stills: true, requests: [] };
+      const plan = buildRenderCommand(project([zooming(fit)]), OUT, { lean: asked } as Any);
+      expect(plan.lean?.ran, fit).toEqual(["stills"]);
+      expect(plan.lean?.kept, fit).not.toContain("unknown_source");
+      expect(asked.requests, fit).toEqual([]);
+      expect(argsOf(plan), fit).not.toContain("-loop");
+      expect(plan.filterComplex, fit).toMatch(
+        /:force_divisible_by=2,loop=loop=-1:size=1:start=0,settb=1\/30,setpts=N,trim=duration=2\.000000,fps=fps=30/,
+      );
+    }
+    const cropped = buildRenderCommand(
+      project([zooming("cover", 2, { crop: { left: 0.1, top: 0, right: 0, bottom: 0.2 } })]),
+      OUT,
+      { lean: { stills: true } } as Any,
     );
-
-    const t = project([zooming("cover")]);
-    const asked: LeanOptions = { stills: true, requests: [] };
-    const first = buildRenderCommand(t, OUT, { lean: asked } as Any);
-    // (the zoom switch is off here, so the clip's aperture also counts as kept for that reason)
-    expect(first.lean?.ran).toEqual([]);
-    expect(first.lean?.kept).toContain("unknown_source");
-    expect(first.filterComplex).not.toContain("loop=loop");
-    expect(argsOf(first)).toContain("-loop 1 -framerate 30");
-    expect(asked.requests).toHaveLength(1);
-    const key = asked.requests?.[0].key ?? "";
-    const probed = new Map<string, LeanProbed>([
-      [key, { fmt: "yuvj420p", source: [4000, 3000], scaled: [288, 384] }],
-    ]);
-    const second = buildRenderCommand(t, OUT, { lean: { stills: true, probed } } as Any);
-    expect(second.lean?.ran).toEqual(["stills"]);
-    expect(second.lean?.kept).not.toContain("unknown_source");
-    expect(second.filterComplex).toMatch(
-      /force_original_aspect_ratio=increase:force_divisible_by=2,loop=loop=-1:size=1:start=0,settb=1\/30,setpts=N,trim=duration=2\.000000,fps=fps=30/,
+    expect(cropped.lean?.ran).toEqual(["stills"]);
+    expect(cropped.filterComplex).toMatch(
+      /\[0:v\]setsar=1,crop=[^,]+,scale=w=\d+:h=\d+:force_original_aspect_ratio=increase:force_divisible_by=2,loop=loop=-1:size=1:start=0/,
     );
-    expect(argsOf(second)).not.toContain("-loop");
   });
 
-  it("zoom and stills together: the mask still takes the zoomed picture (a picture's own repeat is not an animated reader's loop), and both are on the record", () => {
+  it("a held picture keeps the export's own pre-scale, whatever it shows: zoom past its pixels, turn, every effect of the registry, a grade; the copy is the size every filter after it always ran at (the review of 2 Dec 2026)", () => {
+    // 1.2 times a 108 x 192 canvas: the largest box is 130 x 230 (made even).
+    const old = "scale=w=130:h=230:force_original_aspect_ratio=increase:force_divisible_by=2";
+    const looks: [string, Record<string, unknown>][] = [
+      ["plain", {}],
+      ["rotate 12", { rotate: 12 }],
+      ["rotate 0", { rotate: 0 }],
+      [
+        "rotate keyframed",
+        {
+          rotate: [
+            { t: 0, v: 0 },
+            { t: 2, v: 30 },
+          ],
+        },
+      ],
+      ["grade", { color: { contrast: 1.3, saturation: 1.4 } }],
+      ...typesFor("video").map((type): [string, Record<string, unknown>] => [
+        `effect ${type}`,
+        { effects: [{ type, params: type === "custom" ? { expr: "boxblur=2" } : {} }] },
+      ]),
+    ];
+    for (const [name, extra] of looks) {
+      const t = project([zooming("cover", 2, extra)]);
+      const base = buildRenderCommand(t, OUT, { lean: { stills: false } } as Any);
+      expect(base.filterComplex, name).toContain(old);
+      for (const options of [{ lean: { stills: true } }, { holdPictures: true }]) {
+        const held = buildRenderCommand(t, OUT, options as Any);
+        expect(held.filterComplex, name).toContain("loop=loop=-1:size=1:start=0");
+        expect(held.filterComplex, name).toContain(old);
+        expect(held.filterComplex, name).not.toContain("min(trunc(iw");
+      }
+    }
+    const video = { ...zooming("cover"), media_ref: "/v.mp4" };
+    const moving = buildRenderCommand(project([video]), OUT, { lean: { stills: true } } as Any);
+    expect(moving.filterComplex).toContain(old);
+  });
+
+  it("zoom and stills together: the mask still takes the zoomed picture (a picture's own repeat is not an animated reader's loop), asks ffmpeg about the held pre-scale, and both are on the record", () => {
     const t = project([zooming("cover")]);
     const asked: LeanOptions = { zoom: true, stills: true, requests: [] };
-    buildRenderCommand(t, OUT, { lean: asked } as Any);
+    const first = buildRenderCommand(t, OUT, { lean: asked } as Any);
+    // Held before the answer: only the mask waits for it.
+    expect(first.lean?.ran).toEqual(["stills"]);
+    expect(first.lean?.kept).toContain("unknown_source");
     expect(asked.requests).toHaveLength(1);
+    // The mask is asked about the pre-scale the chain really runs: the export's own.
+    expect(asked.requests?.[0].filters).toContain(
+      "scale=w=130:h=230:force_original_aspect_ratio=increase:force_divisible_by=2",
+    );
     const probed = new Map<string, LeanProbed>(
       (asked.requests ?? []).map((r) => [
         r.key,
@@ -345,6 +278,28 @@ describe("the builder: a picture is read once and its fitted frame is repeated",
     const held = buildRenderCommand(apng, OUT, { lean: keep } as Any);
     expect(held.lean?.ran).not.toContain("stills");
     expect(held.filterComplex).not.toContain("alphamerge");
+  });
+
+  it("a clip exported on its own holds its pictures with `holdPictures` and nothing else of the lean paths; a look's window never holds one", () => {
+    const fading = picture({ fade: { in: 9 } });
+    const t = project([zooming("cover"), { ...fading, timeline_in: 2, timeline_out: 4 }]);
+    const base = buildRenderCommand(t, OUT, { range: { from: 0, to: 120 } });
+    const held = buildRenderCommand(t, OUT, { range: { from: 0, to: 120 }, holdPictures: true });
+    expect(argsOf(held)).not.toContain("-loop");
+    expect(held.filterComplex.match(/loop=loop=-1:size=1:start=0/g)).toHaveLength(2);
+    expect(held.filterComplex).not.toContain("min(trunc(iw");
+    // no lean record, and the fade keeps its per-frame mask on every frame of the clip (lean_fades would window it)
+    expect(held.lean).toBeUndefined();
+    expect(
+      held.filterComplex.replace(
+        /loop=loop=-1:size=1:start=0,settb=1\/30,setpts=N,trim=duration=[\d.]+,/g,
+        "",
+      ),
+    ).toBe(base.filterComplex);
+    const look = buildRenderCommand(t, "/look.png", { holdPictures: true }, { frame: 10 });
+    const lookBase = buildRenderCommand(t, "/look.png", {}, { frame: 10 });
+    expect(look.args).toEqual(lookBase.args);
+    expect(look.filterComplex).toBe(lookBase.filterComplex);
   });
 
   it("a picture outside the exported range asks ffmpeg nothing and is not counted (a clip export of a longer project): the review's BUG-1", () => {

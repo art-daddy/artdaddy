@@ -114,6 +114,12 @@ export interface CaptionSpan {
   out: number;
 }
 
+/** A placed caption span, and the input spans it shows. */
+export interface FittedSpan extends CaptionSpan {
+  /** Indices into the spans given to {@link fitSpans}, in order: one, or several that came to start on one frame. */
+  from: number[];
+}
+
 export interface FitOptions {
   /** Close a gap no larger than this by holding the earlier caption, and hold the final one
    *  for up to the same. 0 disables both. */
@@ -123,40 +129,79 @@ export interface FitOptions {
 }
 
 /** Make a run of caption spans placeable on ONE track: no overlaps, no sub-frame clips, short
- *  gaps closed, final caption held.
+ *  gaps closed, final caption held, and no span lost.
  *
  *  De-overlapping is not cosmetic — validateTimeline REFUSES a track whose clips overlap, so a
  *  one-frame rounding collision between neighbouring words would reject the whole edit.
- *  Spans arrive in timeline order. */
-export function fitSpans(spans: readonly CaptionSpan[], opts: FitOptions): CaptionSpan[] {
+ *
+ *  Spans that come to start on one frame are shown by ONE caption, which lists them all in `from`: words whisper
+ *  stamps at one time (art-daddy/backlog#326), or words spoken within a frame of each other once the clip's speed
+ *  and the project's frame rate are applied (four words a frame at 4x on a 30 fps project). Giving each its own
+ *  frame instead would move spoken words, and push the words after them, while the frame they share is all the
+ *  screen time they had; dropping one loses a word nobody re-reads their video to miss. A caption may so hold more
+ *  words than a word cap asked for, only where they were said on the same frame.
+ *
+ *  A span that rounds onto the very end of its clip starts on the clip's last frame; one that starts past the end is
+ *  not in the clip, and is not placed. Spans arrive in timeline order. */
+export function fitSpans(spans: readonly CaptionSpan[], opts: FitOptions): FittedSpan[] {
   const gap = Math.max(0, Math.floor(opts.maxGapFrames));
-  const out: CaptionSpan[] = [];
+  const out: FittedSpan[] = [];
+  if (!(opts.limit >= 1)) return out; // a clip with no frame to show anything on
 
-  for (const s of spans) {
-    const span = { in: Math.round(s.in), out: Math.round(s.out) };
-    if (span.out <= span.in) span.out = span.in + 1;
+  spans.forEach((s, i) => {
+    const span: FittedSpan = { in: Math.round(s.in), out: Math.round(s.out), from: [i] };
+    if (span.in === opts.limit) span.in = opts.limit - 1; // rounded onto the clip's end: its last frame
+    span.out = Math.min(Math.max(span.out, span.in + 1), opts.limit);
+    if (span.out <= span.in) return; // starts after the speech's clip ends: no frame of it to show on
     const prev = out[out.length - 1];
-    if (prev) {
-      // A caption that would start before its predecessor ends loses; the predecessor is
-      // already on screen and shortening it is less wrong than moving spoken words.
-      if (span.in < prev.out) prev.out = span.in;
-      if (prev.out <= prev.in) {
-        // The predecessor has been squeezed out of existence — drop it rather than emit a
-        // zero-length clip the renderer would have to special-case.
-        out.pop();
-      } else if (span.in - prev.out <= gap) {
-        prev.out = span.in; // hold across the silence instead of blinking off and on
-      }
+    if (prev && span.in <= prev.in) {
+      // It starts where its predecessor starts: one caption shows both, for as long as either.
+      prev.out = Math.max(prev.out, span.out);
+      prev.from.push(i);
+      return;
     }
-    if (span.in >= opts.limit) continue; // starts after the speech's clip ends
-    span.out = Math.min(span.out, opts.limit);
-    if (span.out <= span.in) continue;
+    // A caption that would start before its predecessor ends shortens it (the predecessor still has its first frame,
+    // and shortening it is less wrong than moving spoken words), and one a short gap after it holds it across the
+    // silence instead of blinking off and on.
+    if (prev && span.in - prev.out <= gap) prev.out = span.in;
     out.push(span);
-  }
+  });
 
   const last = out[out.length - 1];
-  if (last && gap > 0) last.out = Math.min(last.out + gap, opts.limit);
+  if (last) last.out = Math.min(last.out + gap, opts.limit);
   return out;
+}
+
+/** A caption cue: where it is asked to show, in project frames, its text, and its words' times, in seconds from
+ *  its own start (empty for a subtitle file, which gives a cue's text but no word boundaries). */
+export interface CaptionCue<R extends { t_in: number; t_out: number }> {
+  readonly in: number;
+  readonly out: number;
+  readonly text: string;
+  readonly words: readonly R[];
+}
+
+/** Place a run of cues on ONE track ({@link fitSpans}), losing none: each placed caption shows every cue that came
+ *  to start on its frame, their texts joined in order (by `join`, spoken words by default) and their words' times
+ *  counted from the caption's own start. Cues arrive in timeline order. */
+export function placeCues<R extends { t_in: number; t_out: number }>(
+  cues: readonly CaptionCue<R>[],
+  opts: FitOptions,
+  fps: number,
+  join: (texts: string[]) => string = joinWords,
+): CaptionCue<R>[] {
+  return fitSpans(cues, opts).map((span) => {
+    const shown = span.from.map((i) => cues[i]);
+    return {
+      in: span.in,
+      out: span.out,
+      text: join(shown.map((c) => c.text)),
+      words: shown.flatMap((c) => {
+        const by = (c.in - span.in) / fps;
+        return c.words.map((w) => ({ ...w, t_in: w.t_in + by, t_out: w.t_out + by }));
+      }),
+    };
+  });
 }
 
 /** Non-destructive display casing, applied at build time so the stored text stays readable. */

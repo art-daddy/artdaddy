@@ -13,10 +13,11 @@ import { REPLAY_RUNS, type ReplayRun } from "./__fixtures__/timeLeftRuns";
 import { replayRun, stalledFrom } from "./__fixtures__/replay";
 import { __resetFacts3c } from "./exportFacts3c";
 import { listExportOutcomes } from "./exportQueue";
-import { notePace, startPace, type TimeLeft } from "./exportTimeLeft";
+import { cellOf, notePace, startPace, type TimeLeft } from "./exportTimeLeft";
 import {
   describeDialogProgress,
   describeLiveStatus,
+  describeStageLine,
   QUIET_SECONDS,
   shownTimeLeftSeconds,
 } from "./exportWords";
@@ -30,6 +31,7 @@ useKit(__resetFacts3c);
 function wordsOf(value: TimeLeft): string {
   if (value.kind === "finishing") return "Finishing";
   if (value.kind === "longer") return "taking longer than expected";
+  if (value.kind === "estimating") return "Estimating time";
   if (value.kind !== "left") return "";
   const s = value.seconds;
   if (s < 45) return "under a minute left";
@@ -353,4 +355,190 @@ describe("the assistant's export list, on the real feeds", () => {
     expect(silent).toBeGreaterThan(20);
     await started.end("finish");
   });
+});
+
+// QA's slow PC of 2 Dec (qa86-stall): an 8 s 1080x1920 section and its 2.033 s end card (301 pictures at 30 fps), the encoder pinned
+// to 2 processors and run 100 ms of every second, then 25 ms of every 4 s from 79 % ("the slow end"). Each run is the page's frame count
+// as it changed in QA's own looks (seconds after Save: frame). Before the first picture the output time ran ahead with the sound; in
+// the slow end the pictures came in bursts a minute or more apart.
+//  - "QA round 2" (run 2026-12-02T02-06-38, on 073c31b8): the bar went from 16 % to 2 % at the first picture, a time was claimed
+//    before it, and "taking longer" was said for good.
+//  - "QA R19" and "QA R23" (round 3, runs 2026-12-02T04-44-42 and T05-15-33, on 7bbf91eb): after a stall in the slow end the next
+//    burst brought back "about 1 min left" with 216 s and 242 s left, the figure held down to 1.5 times the pace of the fast part.
+interface QaRun {
+  readonly name: string;
+  /** The page's frame count, from when it changed: "seconds:frame" pairs. */
+  readonly pictures: ReadonlyArray<readonly [number, number]>;
+  /** When the slow end began (QA's switch), and when the export was done. */
+  readonly slowFrom: number;
+  readonly done: number;
+}
+
+const picturesOf = (text: string): ReadonlyArray<readonly [number, number]> =>
+  text
+    .trim()
+    .split(/\s+/)
+    .map((pair) => pair.split(":").map(Number) as [number, number]);
+
+const QA_RUNS: readonly QaRun[] = [
+  {
+    name: "QA round 2",
+    pictures:
+      picturesOf(`27.2:6 33.2:14 38.3:22 44.4:25 49.3:30 54.3:32 60.4:35 65.3:38 71.2:41 77.3:43 83.3:47 89.5:51
+      95.4:58 101.3:60 106.3:63 112.4:65 117.2:67 122.3:69 128.3:71 133.4:75 138.3:83 144.5:89 150.2:92 155.4:95 160.4:97
+      166.2:99 172.3:102 177.5:106 182.4:113 188.3:119 193.4:123 199.4:125 206.4:129 211.4:133 215.5:134 220.3:137 225.5:145
+      231.4:151 236.4:155 240.5:158 246.2:160 251.2:163 257.3:165 261.3:168 266.5:171 272.2:180 277.5:184 283.4:188 288.2:192
+      293.2:195 298.2:198 303.4:202 308.4:206 313.4:210 319.4:217 323.3:226 329.4:232 335.4:235 340.3:242 429.9:252 501.1:268
+      598.5:278 620.8:298 627:301`),
+    slowFrom: 340.3,
+    done: 627,
+  },
+  {
+    name: "QA R19",
+    pictures:
+      picturesOf(`31.5:1 36.4:7 41.5:12 46.6:19 51.5:25 56.6:31 61.5:36 66.6:42 71.5:48 76.6:54 81.5:59 86.6:64
+      91.5:69 96.6:75 101.5:81 106.6:87 111.5:92 116.6:98 121.5:104 126.6:109 131.5:115 136.6:120 142.6:126 146.6:133 152.5:138
+      157.4:144 162.5:150 167.4:155 172.5:161 177.4:167 182.5:173 186.5:178 192.5:183 197.6:190 202.5:198 207.6:206 212.5:214
+      217.6:222 222.5:231 227.6:240 296.8:258 381.7:275 473.3:288 495.8:298 508.3:301`),
+    slowFrom: 227.6,
+    done: 512.4,
+  },
+  {
+    name: "QA R23",
+    pictures:
+      picturesOf(`48.4:3 54.2:10 60.2:15 65.3:22 70.4:29 75.2:39 80.3:48 86.2:56 91.3:64 96.3:73 102.3:81 106.2:89
+      111.4:93 117.2:96 122.2:98 127.3:102 132.2:107 137.3:113 142.4:118 147.2:123 152.3:128 157.1:133 162.3:139 167.4:144
+      172.2:150 177.3:154 182.4:159 187.2:165 192.3:171 197.4:176 203.1:181 208.3:186 213.2:191 218.3:194 224.1:199 229.4:204
+      235.2:210 240.3:214 245.1:218 251:222 256.4:228 261.2:232 266.4:238 351.6:250 442.8:264 532.5:279 575.1:294 591.3:301`),
+    slowFrom: 266.4,
+    done: 593.4,
+  },
+];
+const QA_PICTURES = 301;
+const QA_FIRST_REPORT_S = 8;
+
+/** The frame count at `t` seconds after Save, and how far ffmpeg's output time had got: before the first picture the sound ran ahead
+ *  (QA's page read 3 %, 11 % and 16 % from it at 11, 16 and 22 s in round 2), after it the sound stays about 1.6 s ahead of the pictures. */
+function qaAt(run: QaRun, t: number): { frame: number; outMs: number } {
+  let frame = 0;
+  for (const [at, f] of run.pictures) if (at <= t + 1e-9) frame = f;
+  const end = (QA_PICTURES / 30) * 1000;
+  const outMs =
+    frame === 0
+      ? Math.max(0, (t - QA_FIRST_REPORT_S) * 84)
+      : Math.min(end, Math.round((frame / 30) * 1000 + 1600));
+  return { frame, outMs };
+}
+
+const qaBlock = (run: QaRun, t: number, last: boolean): string => {
+  const { frame, outMs } = qaAt(run, t);
+  return `frame=${frame}\nfps=0.5\nout_time_us=${outMs * 1000}\ntotal_size=${48 + frame * 25_600}\nspeed=0.05x\nprogress=${last ? "end" : "continue"}\n`;
+};
+
+describe("QA's slow encoder of 2 Dec, through the reader, the reporter, the store, the card and the assistant's list", () => {
+  interface Look {
+    readonly at: number;
+    readonly percent: number | null;
+    readonly card: string;
+    readonly left: number | null;
+    readonly row: Record<string, unknown>;
+  }
+
+  /** Plays one of QA's runs: ffmpeg's blocks every half second (`every`), or only when its numbers change (`changes`), and a look every half second. */
+  async function playQa(run: QaRun, cadence: "every" | "changes"): Promise<Look[]> {
+    const started = await startRun();
+    useExportJob.getState().setLiveStage(started.id, "rendering");
+    const read = exportProgressReporter({ duration: QA_PICTURES / 30, output: { fps: 30 } });
+    const looks: Look[] = [];
+    let said = "";
+    const last = Math.round(run.done * 2);
+    for (let tick = QA_FIRST_REPORT_S * 2; tick <= last; tick++) {
+      const t = tick / 2;
+      vi.setSystemTime(START + t * 1000);
+      const block = qaBlock(run, t, tick === last);
+      const numbers = block.replace(/progress=.*\n$/, "");
+      if (cadence === "every" || numbers !== said) read(block);
+      said = numbers;
+      if (tick === last) break;
+      const now = Date.now();
+      const live = liveFeedOf(useExportJob.getState(), started.id)!;
+      const line = describeStageLine(live, now);
+      const percent = /(\d+)%/.exec(line);
+      const row = listExportOutcomes().find((r) => r.job_id === started.id)! as Record<
+        string,
+        unknown
+      >;
+      looks.push({
+        at: t,
+        percent: percent ? Number(percent[1]) : null,
+        card: describeLiveStatus(live, now),
+        left: shownTimeLeftSeconds(live, now),
+        row,
+      });
+    }
+    await started.end("finish");
+    return looks;
+  }
+
+  it.each(
+    QA_RUNS.flatMap((run) =>
+      (["every", "changes"] as const).map((cadence) => [run.name, cadence, run] as const),
+    ),
+  )(
+    "%s, ffmpeg reporting %s: the bar never goes back, no time before the first picture, no 'taking longer' before the slow end, 'Estimating time' in it, and no figure under half of what is left from 20 s into it",
+    async (_name, cadence, run) => {
+      const looks = await playQa(run, cadence);
+      const firstPicture = run.pictures[0][0];
+      // The bar only goes up (QA's lane rule: 16 % fell to 2 % at the first picture on 073c31b8).
+      const drops = looks
+        .slice(1)
+        .filter(
+          (l, i) =>
+            l.percent !== null && looks[i].percent !== null && l.percent < looks[i].percent!,
+        )
+        .map((l) => `${l.at} s: ${l.percent} %`);
+      expect(drops).toEqual([]);
+      // Before the first picture nothing is claimed: no share and no time ("Estimating time" is not a claim).
+      const before = looks.filter((l) => l.at < firstPicture);
+      expect(before.length).toBeGreaterThan(30);
+      for (const l of before) {
+        expect(l.percent, `${l.at} s`).toBe(0);
+        expect(l.card, `${l.at} s`).not.toMatch(/ left$|taking longer|Finishing/);
+        expect(l.row).not.toHaveProperty("time_left_s");
+      }
+      expect(before.some((l) => l.card.endsWith(" · Estimating time"))).toBe(true);
+      // No "taking longer" from the time before the pictures: the steady first phase never says it.
+      expect(
+        looks.filter((l) => l.at < run.slowFrom && /taking longer/.test(l.card)).map((l) => l.at),
+      ).toEqual([]);
+      // The slow end: "Estimating time" is said in it (QA's check), and once it has lasted the rule's 20 s no figure is under half of what
+      // was left (QA's R19 and R23: "about 1 min left" with 216 s and 242 s left, after a stall).
+      const slow = looks.filter((l) => l.at >= run.slowFrom);
+      expect(slow.some((l) => l.card.endsWith(" · Estimating time"))).toBe(true);
+      const low = slow
+        .filter((l) => l.at >= run.slowFrom + 20 && l.left !== null)
+        .filter((l) => cellOf(l.left!).hi < (run.done - l.at) / 2)
+        .map((l) => `${l.at} s: said ${l.left} s, ${Math.round(run.done - l.at)} s were left`);
+      expect(low).toEqual([]);
+      // The figures said never rise more than twice within a minute, and the assistant is told what the card shows, look by look.
+      const figures = looks.filter((l) => l.left !== null);
+      expect(figures.length).toBeGreaterThan(50);
+      for (const b of figures)
+        for (const a of figures)
+          if (a.at < b.at && b.at - a.at <= 60)
+            expect(
+              b.left! / a.left!,
+              `${a.left} s at ${a.at} s, then ${b.left} s at ${b.at} s`,
+            ).toBeLessThanOrEqual(2);
+      for (const l of looks) {
+        if (l.left !== null) {
+          expect(l.row.time_left_s, `${l.at} s`).toBe(l.left);
+          expect(l.card.endsWith(" left"), `${l.at} s: ${l.card}`).toBe(true);
+        } else expect(l.row, `${l.at} s`).not.toHaveProperty("time_left_s");
+        expect(l.row.time_left === "estimating", `${l.at} s: ${l.card}`).toBe(
+          l.card.endsWith(" · Estimating time"),
+        );
+      }
+    },
+  );
 });

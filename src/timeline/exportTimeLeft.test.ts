@@ -17,11 +17,13 @@ import {
   LONGER_REFERENCE_RENDERED_ALONE_SECONDS,
   LONGER_REFERENCE_RENDERED_SECONDS,
   NO_TIME_LEFT,
+  nothingMadeFor,
   notePace,
   PACE_MIN_SPAN_SECONDS,
   PACE_WINDOW_SECONDS,
   roundTimeLeft,
   startPace,
+  timeLeftAt,
   type PaceReport,
   type PaceState,
   type TimeLeft,
@@ -52,6 +54,22 @@ const GRID: number[] = [30];
 for (let s = 60; s <= 600; s += 60) GRID.push(s);
 for (let s = 900; s <= 3600; s += 300) GRID.push(s);
 for (let s = 4500; s <= 180_000; s += 900) GRID.push(s);
+
+/** The share made at `ms`, read off the reports on either side of it. */
+function shareAtRef(samples: ReadonlyArray<{ ms: number; f: number }>, ms: number): number {
+  let i = 0;
+  while (i + 1 < samples.length && samples[i + 1].ms <= ms) i += 1;
+  const a = samples[i];
+  const b = samples[i + 1];
+  return b === undefined || a.ms >= ms ? a.f : a.f + ((b.f - a.f) * (ms - a.ms)) / (b.ms - a.ms);
+}
+
+/** The largest figure of the grid at or under `x` (30 under it). */
+function gridAtOrUnder(x: number): number {
+  let best = 30;
+  for (const g of GRID) if (g <= x) best = g;
+  return best;
+}
 
 /** The grid by its own definition (30; whole minutes to 10 min; 5 min to 1 h; 15 min beyond), at any size. */
 function onGrid(x: number): boolean {
@@ -193,6 +211,8 @@ interface ModelRun {
   readonly raws: Array<number | null>;
   /** True when a decision sat within 1e-9 of an edge, where rounding noise could tip it. */
   readonly fragile: boolean;
+  /** True at a report whose figure was held down to a bound: never, since a figure above a bound is withdrawn (kept for the R6 property). */
+  readonly capped: boolean[];
 }
 
 /** True when moving `raw` by a billionth could change what is decided about it. */
@@ -225,12 +245,16 @@ function modelRun(reps: readonly Rep[]): ModelRun {
   let base: number | null = null;
   let fragile = false;
   let current: Said = { kind: "none", seconds: null };
+  const capped: boolean[] = [];
+  // The figures said, each with when it began to be said (null from a withdrawal: none was).
+  const history: Array<{ ms: number; seconds: number | null }> = [];
 
   for (const r of reps) {
     const rawMs = msOf(r.t);
     if (!Number.isFinite(rawMs) || !Number.isFinite(r.f)) {
       said.push(current);
       raws.push(null);
+      capped.push(false);
       continue;
     }
     const ms = Math.max(rawMs, newest);
@@ -243,22 +267,26 @@ function modelRun(reps: readonly Rep[]): ModelRun {
       floor = f;
     }
     if (f > 0) {
+      // Only a report that made something new is a point of the curve: one that repeats the share is time passing.
       const last = samples[samples.length - 1];
       if (last !== undefined && last.ms === ms) samples[samples.length - 1] = { ms, f };
-      else samples.push({ ms, f });
+      else if (last === undefined || f > last.f) samples.push({ ms, f });
     }
     if (f >= 0.9) finishing = true;
     if (finishing) {
       current = { kind: "finishing", seconds: null };
       said.push(current);
       raws.push(null);
+      capped.push(false);
       continue;
     }
 
     let raw: number | null = null;
+    let slower = false;
     if (samples.length > 0) {
-      const last = samples[samples.length - 1];
-      const windowStart = last.ms - 20_000;
+      // The pace is read up to the newest report that made something: between two new pictures it stands as it was read.
+      const end = samples[samples.length - 1].ms;
+      const windowStart = end - 20_000;
       while (lo + 1 < samples.length && samples[lo + 1].ms <= windowStart) lo += 1;
       let startMs = samples[0].ms;
       let startF = samples[0].f;
@@ -267,15 +295,26 @@ function modelRun(reps: readonly Rep[]): ModelRun {
         const after = samples[lo + 1];
         startMs = windowStart;
         startF =
-          before.ms === windowStart
+          before.ms === windowStart || after === undefined
             ? before.f
             : before.f +
               ((after.f - before.f) * (windowStart - before.ms)) / (after.ms - before.ms);
       }
-      const span = (last.ms - startMs) / 1000;
-      const made = last.f - startF;
+      const span = (end - startMs) / 1000;
+      const made = f - startF;
       if (span >= 5 && made > 0) {
-        const candidate = (1 - f) / (made / span);
+        let candidate = (1 - f) / (made / span);
+        // Held up to the time left at the whole run's pace since its first picture over 1.5; never held down to 1.5 times
+        // it: a slower reading is a new phase that pace cannot speak for, and the figure is withdrawn.
+        const first = samples[0];
+        const wholeSpan = (end - first.ms) / 1000;
+        const wholeMade = f - first.f;
+        if (wholeSpan >= 5 && wholeMade > 0) {
+          const whole = (1 - f) / (wholeMade / wholeSpan);
+          if (Math.abs(candidate - whole * 1.5) <= whole * 1.5 * 1e-9) fragile = true;
+          slower = candidate > whole * 1.5;
+          candidate = Math.max(whole / 1.5, candidate);
+        }
         if (Math.abs(candidate - FORTY_EIGHT_HOURS) <= FORTY_EIGHT_HOURS * 1e-9) fragile = true;
         if (candidate <= FORTY_EIGHT_HOURS) raw = candidate;
       }
@@ -294,6 +333,41 @@ function modelRun(reps: readonly Rep[]): ModelRun {
       const margin = 0.25 * (cell.hi - cell.lo);
       if (raw < cell.lo - margin || raw >= cell.hi + margin) shown = gridRef(raw);
     }
+    let withdrawn = false;
+    if (open) {
+      // Withdrawn, never held down: when the last window is slower than 1.5 times the whole run's pace; when the figure is
+      // above twice a figure said over the last minute (the ones said in it and the one being said when it began; a
+      // withdrawal says none); when nothing new has been made for the whole 20 s; and when both halves of the 20 s up to
+      // the newest new picture went at a pace that leaves more than twice the figure (once the feed covers the 20 s, when
+      // the first half holds a report that made something of its own, and only when each half made something).
+      if (slower) withdrawn = true;
+      let from = 0;
+      while (from + 1 < history.length && history[from + 1].ms <= ms - 60_000) from += 1;
+      for (const { seconds } of history.slice(from))
+        if (seconds !== null && shown > gridAtOrUnder(2 * seconds)) withdrawn = true;
+      const end = samples[samples.length - 1].ms;
+      const windowStart = end - 20_000;
+      const middle = end - 10_000;
+      if (ms - end >= 20_000) withdrawn = true;
+      else if (
+        samples[0].ms <= windowStart &&
+        samples.some((sample) => sample.ms > windowStart && sample.ms <= middle)
+      ) {
+        const first = shareAtRef(samples, middle) - shareAtRef(samples, windowStart);
+        const second = f - shareAtRef(samples, middle);
+        if (first > 0 && second > 0) {
+          const limit = 2 * shown;
+          const paces = [((1 - f) * 10) / first, ((1 - f) * 10) / second];
+          if (paces.some((left) => Math.abs(left - limit) <= limit * 1e-9)) fragile = true;
+          if (paces.every((left) => left > limit)) withdrawn = true;
+        }
+      }
+      const now = withdrawn ? null : shown;
+      const last = history[history.length - 1];
+      if (last === undefined ? now !== null : last.seconds !== now)
+        history.push({ ms, seconds: now });
+    }
+    capped.push(false);
     // The reference of "taking longer": the first moment the render has run 20 s and made 15 % (or run 60 s) with a pace that can be read; the first figure is earlier and is not a reference.
     if (
       base === null &&
@@ -310,12 +384,12 @@ function modelRun(reps: readonly Rep[]): ModelRun {
     }
     current = longer
       ? { kind: "longer", seconds: null }
-      : open
+      : open && !withdrawn
         ? { kind: "left", seconds: shown }
-        : { kind: "none", seconds: null };
+        : { kind: "estimating", seconds: null };
     said.push(current);
   }
-  return { said, raws, fragile };
+  return { said, raws, fragile, capped };
 }
 
 // ── generators ─────────────────────────────────────────────────────────────────────────────────
@@ -421,7 +495,7 @@ function problemWith(v: unknown): string | null {
   if (typeof v !== "object" || v === null) return "the value is not an object";
   const keys = Object.keys(v).sort().join(",");
   const kind = (v as { kind?: unknown }).kind;
-  if (kind === "none" || kind === "finishing" || kind === "longer") {
+  if (kind === "none" || kind === "estimating" || kind === "finishing" || kind === "longer") {
     return keys === "kind" ? null : `a ${kind} value carries ${keys}`;
   }
   if (kind === "left") {
@@ -626,7 +700,7 @@ describe("R2 before a pace can be read nothing is said", () => {
           const reps = steady(pace, dt, (Math.ceil((5 + dt) / dt) - 1) * dt);
           const vs = valuesOf(reps);
           reps.forEach((r, i) => {
-            const want = r.f >= 0.9 ? "finishing" : "none";
+            const want = r.f >= 0.9 ? "finishing" : "estimating";
             if (vs[i].kind !== want) throw new Error(`${r.t} s, ${r.f} made: said ${show(vs[i])}`);
           });
         },
@@ -649,7 +723,7 @@ describe("R2 before a pace can be read nothing is said", () => {
           if (firstPictureMs === null && best > 0) firstPictureMs = msOf(r.t);
           if (isFigure(vs[i])) sawFigure = true;
           if (firstPictureMs === null || msOf(r.t) - firstPictureMs < 5000) {
-            if (vs[i].kind !== (best >= 0.9 ? "finishing" : "none")) {
+            if (vs[i].kind !== (best >= 0.9 ? "finishing" : "estimating")) {
               throw new Error(`${show(vs[i])} at ${r.t} s with ${best} made`);
             }
           }
@@ -674,13 +748,13 @@ describe("R2 before a pace can be read nothing is said", () => {
       { t: 6.5, f: 0.97 },
     ];
     expect(shows(reps)).toEqual([
-      "none",
-      "none",
-      "none",
-      "none",
-      "none",
-      "none",
-      "none",
+      "estimating",
+      "estimating",
+      "estimating",
+      "estimating",
+      "estimating",
+      "estimating",
+      "estimating",
       "finishing",
       "finishing",
     ]);
@@ -689,7 +763,7 @@ describe("R2 before a pace can be read nothing is said", () => {
   it("says its first figure at exactly 5 s of pictures on a fast steady feed, not a report sooner and not a report later", () => {
     // 0.012 a second from the first picture at 1 s: 5 s later (6 s) 7.2 % is made and 0.928 is left, which is 77 s
     expect(shows(steady(0.012, 1, 8))).toEqual([
-      ...Array(6).fill("none"),
+      ...Array(6).fill("estimating"),
       ...Array(3).fill("left 60"),
     ]);
   });
@@ -697,12 +771,12 @@ describe("R2 before a pace can be read nothing is said", () => {
   it("does not wait for 15 % or for a minute: a slow feed says its first figure at the same 5 s of pictures", () => {
     // 0.001 a second: 0.6 % at 6 s; 0.994 left is 994 s, which rounds to 15 min
     expect(shows(steady(0.001, 1, 9))).toEqual([
-      ...Array(6).fill("none"),
+      ...Array(6).fill("estimating"),
       ...Array(4).fill("left 900"),
     ]);
     // 0.005 a second: 3 % at 6 s; 0.97 left is 194 s, which rounds to 3 min
     expect(shows(steady(0.005, 1, 9))).toEqual([
-      ...Array(6).fill("none"),
+      ...Array(6).fill("estimating"),
       ...Array(4).fill("left 180"),
     ]);
   });
@@ -712,7 +786,7 @@ describe("R2 before a pace can be read nothing is said", () => {
       fc.property(fc.double({ min: 0.0001, max: 0.0074, noNaN: true }), (pace) => {
         // at 6 s less than 15 % is made and less than 20 s have been rendered: a rule that waited for either would say nothing
         const vs = valuesOf(steady(pace, 1, 7));
-        expect(vs.slice(0, 6).every((v) => v.kind === "none")).toBe(true);
+        expect(vs.slice(0, 6).every((v) => v.kind === "estimating")).toBe(true);
         expect(vs[6].kind).toBe("left");
         expect(vs[7].kind).toBe("left");
       }),
@@ -723,20 +797,20 @@ describe("R2 before a pace can be read nothing is said", () => {
   it("counts the 5 s from the first picture, not from the first report", () => {
     // no picture for 10 s, then 20 % made and 0.02 a second: the first figure is 5 s after the first picture, at 15 s, whatever the clock before it said
     const reps = [...quiet(0, 9), ...line(10, 24, 1, 0.2, 0.02)];
-    expect(shows(reps)).toEqual([...Array(15).fill("none"), ...Array(10).fill("left 30")]);
+    expect(shows(reps)).toEqual([...Array(15).fill("estimating"), ...Array(10).fill("left 30")]);
   });
 
   it("needs 5 s of pictures before a pace can be read, even when the clock is long past 20 s", () => {
     // first picture at 19 s with 30 % made and 0.03 a second: 4 s of pictures at 23 s, 5 s at 24 s
     const reps = [...quiet(0, 18), ...line(19, 25, 1, 0.3, 0.03)];
-    expect(shows(reps)).toEqual([...Array(24).fill("none"), "left 30", "left 30"]);
+    expect(shows(reps)).toEqual([...Array(24).fill("estimating"), "left 30", "left 30"]);
   });
 
   it("says nothing for a render with no picture at all, however long, and starts once a pace can be read", () => {
-    expect(shows(quiet(0, 150))).toEqual(Array(151).fill("none"));
+    expect(shows(quiet(0, 150))).toEqual(Array(151).fill("estimating"));
     // the first picture at 70 s (2 % made), then 0.002 a second: a pace from 75 s; 0.97 left is 485 s
     const late = [...quiet(0, 69), ...line(70, 78, 1, 0.02, 0.002)];
-    expect(shows(late)).toEqual([...Array(75).fill("none"), ...Array(4).fill("left 480")]);
+    expect(shows(late)).toEqual([...Array(75).fill("estimating"), ...Array(4).fill("left 480")]);
   });
 
   it("reads the pace over the last 20 s only: a feed that sped up says the new pace, not the average", () => {
@@ -746,7 +820,7 @@ describe("R2 before a pace can be read nothing is said", () => {
     const reps = [...line(0, 20, 1, 0, 0.002), ...line(21, 30, 1, 0.052, 0.012)];
     const vs = valuesOf(reps);
     // the first picture is at 1 s: the first figure is at 6 s, on the slow pace, and by 30 s the figure has followed the new one
-    expect(vs.slice(0, 6).every((v) => v.kind === "none")).toBe(true);
+    expect(vs.slice(0, 6).every((v) => v.kind === "estimating")).toBe(true);
     expect(vs.slice(6, 30).every((v) => v.kind === "left")).toBe(true);
     expect(show(vs[30])).toBe("left 120");
   });
@@ -756,13 +830,15 @@ describe("R2 before a pace can be read nothing is said", () => {
     // share at 20 s = 0.02 + 0.02 * 10 / 20 = 0.03; made = 0.34 - 0.03 over 20 s; 0.66 left is 43 s
     // (the oldest report instead would give 0.01067 a second and 62 s)
     // the first figure is at 10 s (the pace from 0 s is 0.001 a second, 0.98 left is 980 s: 15 min) and holds at 30 s (960 s)
+    // at 40 s the whole run since its first picture made 0.33 in 40 s (80 s left), and the figure stays within 1.5 times of
+    // that: the 43 s of the window is read as 53 s, a minute
     const reps: Rep[] = [
       { t: 0, f: 0.01 },
       { t: 10, f: 0.02 },
       { t: 30, f: 0.04 },
       { t: 40, f: 0.34 },
     ];
-    expect(shows(reps)).toEqual(["none", "left 900", "left 900", "left 30"]);
+    expect(shows(reps)).toEqual(["estimating", "left 900", "left 900", "left 60"]);
 
     // The same reading with numbers that tell the right denominator from a wrong one (the example above says "under a minute" with either). The window at
     // 40 s starts at 20 s, between the reports at 0 s and 21 s: the report at 21 s is the SECOND of the three kept, not the newest one.
@@ -776,7 +852,7 @@ describe("R2 before a pace can be read nothing is said", () => {
       { t: 21, f: 0.21 },
       { t: 40, f: 0.3 },
     ];
-    expect(shows(sharp)).toEqual(["none", "left 60", "left 120"]);
+    expect(shows(sharp)).toEqual(["estimating", "left 60", "left 120"]);
   });
 
   it("keeps the one report at or before the start of the window, so that the start can be interpolated", () => {
@@ -788,7 +864,7 @@ describe("R2 before a pace can be read nothing is said", () => {
       { t: 5, f: 0.02 },
       { t: 50, f: 0.5 },
     ];
-    expect(shows(reps)).toEqual(["none", "left 480", "left 60"]);
+    expect(shows(reps)).toEqual(["estimating", "left 480", "left 60"]);
   });
 
   it("reads two reports at one instant as the later one", () => {
@@ -804,7 +880,7 @@ describe("R2 before a pace can be read nothing is said", () => {
       { t: 19, f: 0.21 },
       { t: 20, f: 0.22 },
     ];
-    expect(shows(reps)).toEqual([...Array(21).fill("none"), "left 60"]);
+    expect(shows(reps)).toEqual([...Array(21).fill("estimating"), "left 60"]);
   });
 
   it("survives thousands of reports at one instant and then reads the pace as if only the last had counted", () => {
@@ -820,7 +896,7 @@ describe("R2 before a pace can be read nothing is said", () => {
       { t: 20, f: 0.22 },
     ];
     const vs = valuesOf(reps);
-    expect(vs.slice(0, -1).every((v) => v.kind === "none")).toBe(true);
+    expect(vs.slice(0, -1).every((v) => v.kind === "estimating")).toBe(true);
     expect(show(vs[vs.length - 1])).toBe("left 60");
   });
 
@@ -833,30 +909,90 @@ describe("R2 before a pace can be read nothing is said", () => {
     expect(sayFirst(100_000)).toBe("left 99900");
     expect(sayFirst(171_000)).toBe("left 171000");
     expect(sayFirst(172_790)).toBe("left 172800");
-    expect(sayFirst(172_810)).toBe("none");
-    expect(sayFirst(174_000)).toBe("none");
-    expect(sayFirst(200_000)).toBe("none");
-    expect(sayFirst(333_000)).toBe("none");
+    expect(sayFirst(172_810)).toBe("estimating");
+    expect(sayFirst(174_000)).toBe("estimating");
+    expect(sayFirst(200_000)).toBe("estimating");
+    expect(sayFirst(333_000)).toBe("estimating");
     // no figure at all for the whole stretch while it stays beyond 48 h
-    expect(shows(steady(1 / 400_060, 1, 62)).every((s) => s === "none")).toBe(true);
+    expect(shows(steady(1 / 400_060, 1, 62)).every((s) => s === "estimating")).toBe(true);
   });
 });
 
 describe("R12 a render with no picture has no figure, and a slow one is not made to wait", () => {
   it("has no figure at 60 s when nothing has been drawn yet, nor ever while the share is 0", () => {
     const vs = valuesOf(quiet(0, 300, 5));
-    expect(vs.every((v) => v.kind === "none")).toBe(true);
+    expect(vs.every((v) => v.kind === "estimating")).toBe(true);
   });
 
   it("says nothing for a render whose pictures never move on, and a figure once they do", () => {
     // 3 % made at the first picture and then nothing for 40 s: no progress to read a pace from
     const stuck: Rep[] = [{ t: 0, f: 0 }, ...line(1, 41, 1, 0.03, 0)];
-    expect(valuesOf(stuck).every((v) => v.kind === "none")).toBe(true);
+    expect(valuesOf(stuck).every((v) => v.kind === "estimating")).toBe(true);
     // the same render, moving again at 41 s: the window of the last 20 s has progress in it, so there is a pace and a figure
     const moving: Rep[] = [...stuck, ...line(42, 46, 1, 0.04, 0.01)];
     const vs = valuesOf(moving);
-    expect(vs.slice(0, 42).every((v) => v.kind === "none")).toBe(true);
+    expect(vs.slice(0, 42).every((v) => v.kind === "estimating")).toBe(true);
     expect(vs.slice(42).some((v) => v.kind === "left")).toBe(true);
+  });
+});
+
+// ── R3 ─────────────────────────────────────────────────────────────────────────────────────────
+
+describe("R19 a render whose pictures come in bursts (a starved encoder: QA's slow PC of 2 Dec)", () => {
+  it("withdraws a figure to 'estimating' once nothing new has been made for the whole 20 s, and says one again when the render makes something and the pace agrees with the run", () => {
+    // 0.002 a second from 1 s to 100 s, then nothing new for 30 s while the reports repeat the share, then 0.002 a second again. When the render goes on, the
+    // 20 s across the stall read slower than 1.5 times the run's own pace, so the figure waits until the window holds enough of the render's pace again (143 s).
+    const reps = [
+      ...steady(0.002, 1, 100),
+      ...line(101, 130, 1, 0.2, 0),
+      ...line(131, 170, 1, 0.202, 0.002),
+    ];
+    const vs = valuesOf(reps);
+    expect(vs.slice(6, 120).every((v) => v.kind === "left")).toBe(true);
+    expect(vs.slice(120, 143).every((v) => v.kind === "estimating")).toBe(true);
+    expect(vs.slice(143).every((v) => v.kind === "left")).toBe(true);
+  });
+
+  it("counts pictures that arrive in one burst after a quiet over the quiet they took, not over the last 20 s alone", () => {
+    // 0.001 a second from 1 s; nothing new from 340 s (34 %) while the reports repeat the share; at 400 s the 6 % made meanwhile arrive at
+    // once. The window at 400 s starts at 380 s, read between the reports that made 34 % (340 s) and 40 % (400 s): 0.38, so 0.02 made in
+    // 20 s, and the 0.6 left is 600 s, the render's own pace. Read off the reports that repeated 34 %, all 6 % would have been made in the
+    // last 20 s: 200 s, held up to 400 s by the whole run's pace, "7 min".
+    const reps = [...steady(0.001, 1, 340), ...line(341, 399, 1, 0.34, 0), { t: 400, f: 0.4 }];
+    const vs = valuesOf(reps);
+    expect(show(vs[339])).toBe("left 600");
+    expect(vs[360].kind).toBe("estimating");
+    expect(show(vs[400])).toBe("left 600");
+  });
+
+  it("does not hold a figure down to the fast part's pace when a burst ends a stall in a slow end: 'estimating', never 'about 1 min' with minutes left (QA's R19, R23)", () => {
+    // 0.004 a second from 1 s to 200 s (80 % made, the fast part), nothing new for 60 s while the reports repeat the share, then 2 % at once at 260 s, then nothing
+    // again. At 260 s the window from 240 s, read across the stall, made 0.0067: 0.18 left at that pace is 540 s; the whole run's pace says 57 s. Held down to 1.5
+    // times that (85 s) the figure would be "about 1 min" (the round-3 rule); the two disagree, so the answer is "estimating" until they agree.
+    const reps = [
+      ...steady(0.004, 1, 200),
+      ...line(201, 259, 1, 0.8, 0),
+      ...line(260, 290, 1, 0.82, 0),
+    ];
+    const vs = valuesOf(reps);
+    expect(show(vs[199])).toMatch(/^left /);
+    expect(vs.slice(220, 291).every((v) => v.kind === "estimating")).toBe(true);
+  });
+
+  it("withdraws a figure by the clock too, between two reports, once nothing new has been made for 20 s", () => {
+    const s = states(steady(0.002, 1, 100)).at(-1)!;
+    expect(s.value.kind).toBe("left");
+    const newest = BASE + 100_000;
+    expect(nothingMadeFor(s, newest + 19_999)).toBe(false);
+    expect(timeLeftAt(s, newest + 19_999)).toBe(s.value);
+    expect(nothingMadeFor(s, newest + 20_000)).toBe(true);
+    expect(timeLeftAt(s, newest + 20_000)).toEqual({ kind: "estimating" });
+    // A reader's clock behind the newest report reads as that report's time, and one that is not a number withdraws nothing.
+    expect(timeLeftAt(s, newest - 60_000)).toBe(s.value);
+    expect(timeLeftAt(s, Number.NaN)).toBe(s.value);
+    // Only a figure is withdrawn: "estimating", "taking longer" and "Finishing" are what they are.
+    const finishing = states([...steady(0.01, 1, 95)]).at(-1)!;
+    expect(timeLeftAt(finishing, BASE + 3600_000).kind).toBe("finishing");
   });
 });
 
@@ -880,7 +1016,7 @@ describe("R3 the figure itself", () => {
         fc.pre(stableCell(trueLeft));
         const reps = steady(pace, dt, first + 4 * dt);
         const vs = valuesOf(reps);
-        const at = vs.findIndex((v) => v.kind !== "none");
+        const at = vs.findIndex((v) => v.kind !== "estimating");
         expect(reps[at].t).toBe(first);
         expect(show(vs[at])).toBe(`left ${gridRef(trueLeft)}`);
       }),
@@ -922,7 +1058,7 @@ describe("R3 the figure itself", () => {
     [0.00002, "left 50400"],
   ])("for %s of the render a second the first answer, at 6 s, is %s", (pace, said) => {
     const vs = valuesOf(steady(pace, 1, 6));
-    expect(vs.slice(0, 6).every((v) => v.kind === "none")).toBe(true);
+    expect(vs.slice(0, 6).every((v) => v.kind === "estimating")).toBe(true);
     expect(show(vs[6])).toBe(said);
   });
 });
@@ -950,7 +1086,7 @@ describe("R4 finishing", () => {
       { t: 3, f: 0.5 },
       { t: 9, f: 0.95 },
     ];
-    expect(shows(short)).toEqual(["none", "none", "finishing"]);
+    expect(shows(short)).toEqual(["estimating", "estimating", "finishing"]);
     expect(shows([{ t: 0, f: 0.95 }])).toEqual(["finishing"]);
     expect(
       shows([
@@ -1002,13 +1138,15 @@ describe("R4 finishing", () => {
 
 describe("R5 no flicker", () => {
   const ALLOWED: Record<TimeLeft["kind"], ReadonlyArray<TimeLeft["kind"]>> = {
-    none: ["none", "left", "finishing"],
-    left: ["left", "longer", "finishing"],
+    none: ["none", "estimating", "left", "finishing"],
+    // "estimating" after a figure is a figure withdrawn through a slow phase, which "taking longer" may follow
+    estimating: ["estimating", "left", "longer", "finishing"],
+    left: ["left", "estimating", "longer", "finishing"],
     longer: ["longer", "finishing"],
     finishing: ["finishing"],
   };
 
-  it("goes only from nothing to a figure to taking longer to Finishing, never back, on any feed", () => {
+  it("goes only from nothing to a figure (withdrawn to 'estimating' through a slow phase) to taking longer to Finishing, never back to nothing, on any feed", () => {
     let reachedAFigure = 0;
     fc.assert(
       fc.property(perturbedArb, ([spec, seed, level]) => {
@@ -1031,43 +1169,44 @@ describe("R5 no flicker", () => {
     expect(reachedAFigure).toBeGreaterThan(40);
   });
 
-  it("keeps a figure through a stall until it says taking longer, and never says nothing", () => {
+  it("keeps a figure through the first 20 s of a stall, says 'estimating' once nothing new has been made for 20 s, then taking longer, and never says nothing", () => {
     // 0.001 a second: the first figure at 6 s (the first picture at 1 s); the reference of the alarm at 60 s (6 % made); then no progress at all.
+    // Nothing new is made from 60 s: at 80 s the whole 20-s window has made nothing, so there is no pace to read and the figure is withdrawn.
     // The average-pace total grows as t / 0.06, which passes 1.5 times its value at the reference (1000 s) after 90 s.
     const vs = valuesOf([...steady(0.001, 1, 60), ...line(61, 95, 1, 0.06, 0)]);
-    expect(vs.slice(0, 6).every((v) => v.kind === "none")).toBe(true);
-    expect(vs.slice(6, 90).every((v) => v.kind === "left")).toBe(true);
+    expect(vs.slice(0, 6).every((v) => v.kind === "estimating")).toBe(true);
+    expect(vs.slice(6, 80).every((v) => v.kind === "left")).toBe(true);
+    expect(vs.slice(80, 91).every((v) => v.kind === "estimating")).toBe(true);
     expect(vs.slice(91).every((v) => v.kind === "longer")).toBe(true);
   });
 
-  it("lets a stall before the alarm's reference point grow the figure without a word of taking longer, and forgets it once it has left the 20-s window", () => {
+  it("keeps the figure read at the last new picture through a short stall before the alarm's reference point, withdraws it while the 20 s across the stall read slower than the run, and never says taking longer", () => {
     // A 256 s render at 1/256 a second: the first picture at 1 s, the first figure at 6 s (250 s left, 4 min). It makes nothing from second 12 to second 27 and then goes
-    // on at the same pace. The alarm's reference point (20 s rendered and 15 % made) is reached at second 54, so the alarm cannot act before it. In the stall the 20-s pace
-    // drops and the time left grows with it: 5 min at second 14 and 15 min at second 27 (976 s left). The stall leaves the window at second 47, where the pace is the
-    // render's own again (224 s left, 4 min).
+    // on at the same pace. The alarm's reference point (20 s rendered and 15 % made) is reached at second 54, so the alarm cannot act before it. The pace is read up to the
+    // newest new picture, so the 15 s of the stall leave the figure as it was read at second 12 (4 min). At second 28 the 20 s since second 8 made 5 pictures, read across
+    // the stall: 243 left at that pace is 972 s, more than 1.5 times the 546 s the whole run's pace leaves, so the figure is withdrawn ("estimating") rather than held
+    // down to the run's pace. From second 37 the window holds enough of the render's own pace again: 8 min (at most twice the 4 min said within the minute before),
+    // coming down to 4 min by second 46 as the stall leaves the window.
     const reps: Rep[] = [
       ...Array.from({ length: 13 }, (_, t) => ({ t, f: t / 256 })),
       ...Array.from({ length: 15 }, (_, k) => ({ t: 13 + k, f: 12 / 256 })),
       ...Array.from({ length: 40 }, (_, k) => ({ t: 28 + k, f: (13 + k) / 256 })),
     ];
     const vs = valuesOf(reps);
-    expect(vs.slice(0, 6).every((v) => v.kind === "none")).toBe(true);
-    expect(show(vs[6])).toBe("left 240");
-    expect(show(vs[12])).toBe("left 240");
-    expect(show(vs[14])).toBe("left 300");
-    expect(show(vs[27])).toBe("left 900");
-    const stalled = vs.slice(12, 28).map((v) => (v.kind === "left" ? v.seconds : -1));
-    expect(stalled).toEqual([...stalled].sort((a, b) => a - b));
-    expect(show(vs[47])).toBe("left 240");
-    expect(show(vs[53])).toBe("left 240");
-    expect(vs.slice(6).every((v) => v.kind === "left")).toBe(true);
+    expect(vs.slice(0, 6).every((v) => v.kind === "estimating")).toBe(true);
+    expect(vs.slice(6, 28).map(show)).toEqual(Array(22).fill("left 240"));
+    expect(vs.slice(28, 37).every((v) => v.kind === "estimating")).toBe(true);
+    expect(show(vs[37])).toBe("left 480");
+    expect(show(vs[46])).toBe("left 240");
+    expect(vs.slice(37).every((v) => v.kind === "left")).toBe(true);
+    expect(vs.some((v) => v.kind === "longer")).toBe(false);
   });
 });
 
 // ── R6 ─────────────────────────────────────────────────────────────────────────────────────────
 
 describe("R6 hysteresis: a figure does not flap around a rounding boundary", () => {
-  const none = "none";
+  const none = "estimating";
   const scenario = (name: string, raws: number[], want: string[]): void => {
     it(name, () => {
       const reps = controlled(raws);
@@ -1083,15 +1222,17 @@ describe("R6 hysteresis: a figure does not flap around a rounding boundary", () 
     });
   };
 
+  // Each scenario's time left hovers while the share grows, so its pace falls as it goes: where the last 20 s read more than 1.5 times slower than the run's own pace
+  // since its first picture, the figure is withdrawn ("estimating"), not held down to the run's pace (QA, 2 Dec).
   scenario(
     "holds 2 min while the time left wobbles between 80 s and 100 s around the 90 s boundary",
     [100, 80, 95, 85, 92],
-    [none, ...Array(5).fill("left 120")],
+    [none, ...Array(4).fill("left 120"), none],
   );
   scenario(
     "holds 1 min while the time left wobbles between 80 s and 98 s around the 90 s boundary",
     [80, 95, 85, 98],
-    [none, ...Array(4).fill("left 60")],
+    [none, ...Array(3).fill("left 60"), none],
   );
   scenario(
     "changes the figure once, at the edge of its band, and then holds it while the time left wobbles back",
@@ -1100,8 +1241,13 @@ describe("R6 hysteresis: a figure does not flap around a rounding boundary", () 
   );
   scenario(
     "moves the figure when the time left moves a whole cell away, and moves it back",
-    [100, 190, 100],
+    [100, 170, 100],
     [none, "left 120", "left 180", "left 120"],
+  );
+  scenario(
+    "withdraws the figure when the time left jumps further than 1.5 times the run's own pace allows, and says one again when they agree",
+    [100, 190, 100],
+    [none, "left 120", none, "left 120"],
   );
   scenario(
     "holds 15 min while the time left wobbles by 10 s around the 750 s boundary",
@@ -1120,8 +1266,8 @@ describe("R6 hysteresis: a figure does not flap around a rounding boundary", () 
   );
   scenario(
     "moves to a far figure in one step",
-    [760, 740, 760, 1500],
-    [none, "left 900", "left 900", "left 900", "left 1500"],
+    [760, 740, 760, 1150],
+    [none, "left 900", "left 900", "left 900", "left 1200"],
   );
   scenario(
     "keeps 2 min at 76 s and moves to 1 min at 74 s (the band reaches 15 s below the cell)",
@@ -1136,7 +1282,7 @@ describe("R6 hysteresis: a figure does not flap around a rounding boundary", () 
     // A 128 s render at 1/128 a second, the first picture at 1 s: 128 - t s left at second t. The first figure, at 6 s (122 s left), is 2 min:
     // cell [90, 150), band [75, 165). 75 s left is second 53.
     const vs = valuesOf(Array.from({ length: 56 }, (_, t) => ({ t, f: t / 128 })));
-    expect(show(vs[5])).toBe("none");
+    expect(show(vs[5])).toBe("estimating");
     expect(show(vs[6])).toBe("left 120");
     expect(show(vs[52])).toBe("left 120");
     expect(show(vs[53])).toBe("left 120");
@@ -1144,19 +1290,12 @@ describe("R6 hysteresis: a figure does not flap around a rounding boundary", () 
     expect(show(vs[55])).toBe("left 60");
   });
 
-  it("leaves a figure at exactly the top of its band", () => {
-    // A 256 s render at 1/256 a second that stops making pictures after 124 s (132 s left). The figure has come down to 2 min (band [75, 165)).
-    // The 20-s pace then reads 132 * 20 / (20 - s) s left, s seconds into the stall: 155.3 s at s = 3 and exactly 165 s at s = 4.
-    const reps: Rep[] = [
-      ...Array.from({ length: 125 }, (_, t) => ({ t, f: t / 256 })),
-      ...Array.from({ length: 5 }, (_, k) => ({ t: 125 + k, f: 124 / 256 })),
-    ];
-    const vs = valuesOf(reps);
-    expect(show(vs[122])).toBe("left 120");
-    expect(show(vs[124])).toBe("left 120");
-    expect(show(vs[127])).toBe("left 120");
-    expect(show(vs[128])).toBe("left 180");
-    expect(show(vs[129])).toBe("left 180");
+  it("leaves a figure at the top of its band, open there", () => {
+    // Two 20-s readings, the first 100 s (2 min: cell [90, 150), band [75, 165)), the second just under and just over the band's top. The pace is read up to the
+    // newest new picture, so a stall no longer walks the reading up to the edge; a reading of 165 s itself sits within a billionth of the edge here, so the two sides are
+    // checked a tenth of a second away from it.
+    expect(shows(controlled([100, 164.9]))).toEqual(["estimating", "left 120", "left 120"]);
+    expect(shows(controlled([100, 165.1]))).toEqual(["estimating", "left 120", "left 180"]);
   });
 
   it("says a figure never further than a quarter of its cell from the time left, and moves it only when the time left leaves that band", () => {
@@ -1168,7 +1307,16 @@ describe("R6 hysteresis: a figure does not flap around a rounding boundary", () 
         fc.pre(!run.fragile);
         let previous: number | null = null;
         valuesOf(reps).forEach((v, i) => {
-          if (v.kind !== "left") return;
+          // After a figure withdrawn for a slow phase, the next figure is compared with nothing.
+          if (v.kind !== "left") {
+            previous = null;
+            return;
+          }
+          // A figure held down to twice one said within the minute is not about the band (the written rule's own test checks it).
+          if (run.capped[i]) {
+            previous = v.seconds;
+            return;
+          }
           const raw = run.raws[i];
           const inBand = (figure: number): boolean => {
             const cell = cellRef(figure);
@@ -1219,8 +1367,9 @@ describe("R7 taking longer", () => {
 
   it("does not take a short stall inside a healthy render for taking longer: it reads the average pace, not the 20-s pace", () => {
     // 0.01 a second, 12 s of no progress, then 0.01 a second again.
-    // The 20-s pace falls to 0.004 and the 20-s total reaches 250 s, 2.5 times its first value (100 s);
-    // the average-pace total is 52 / 0.4 = 130 s at the worst moment, 1.3 times.
+    // The figure read at the last new picture stands through the stall; when the render goes on, the 20 s across the stall read slower than 1.5 times the run's
+    // own pace and the figure is withdrawn until the stall has left enough of the window (a figure again from 63 s). The average-pace total is 52 / 0.4 = 130 s
+    // at the worst moment, 1.3 times.
     const reps = [
       ...steady(0.01, 1, 40),
       ...line(41, 52, 1, 0.4, 0),
@@ -1228,7 +1377,9 @@ describe("R7 taking longer", () => {
     ];
     const vs = valuesOf(reps);
     expect(vs.some((v) => v.kind === "longer")).toBe(false);
-    expect(vs.slice(20).every((v) => v.kind === "left")).toBe(true);
+    expect(vs.slice(20, 53).every((v) => v.kind === "left")).toBe(true);
+    expect(vs.slice(53, 63).every((v) => v.kind === "estimating")).toBe(true);
+    expect(vs.slice(63).every((v) => v.kind === "left")).toBe(true);
   });
 
   it("turns when the average-pace total passes 1.5 times its value at the reference point: a stall of 29.8 s is still a figure, 30.2 s is taking longer", () => {
@@ -1241,7 +1392,7 @@ describe("R7 taking longer", () => {
     expect(after[after.length - 1].kind).toBe("longer");
   });
 
-  it("turns exactly where the average-pace total crosses 1.5 times its value at the reference point: 1.49 times is a figure, 1.51 times is taking longer", () => {
+  it("turns exactly where the average-pace total crosses 1.5 times its value at the reference point: 1.49 times is a figure (or 'estimating' through a slow phase), 1.51 times is taking longer", () => {
     fc.assert(
       fc.property(
         fc.double({ min: 0.008, max: 0.025, noNaN: true }),
@@ -1250,8 +1401,8 @@ describe("R7 taking longer", () => {
           const end = 30 + extra;
           const referenceShare = round12(pace * 20);
           for (const [ratio, want] of [
-            [1.49, "left"],
-            [1.51, "longer"],
+            [1.49, ["left", "estimating"]],
+            [1.51, ["longer"]],
           ] as const) {
             // a share at `end` that makes the total there `ratio` times its value at the reference point (20 s)
             const endShare = (end * pace) / ratio;
@@ -1263,7 +1414,8 @@ describe("R7 taking longer", () => {
             ];
             const vs = valuesOf(reps);
             const last = vs[vs.length - 1];
-            if (last.kind !== want) throw new Error(`at ${ratio} times: ${show(last)}`);
+            if (!(want as readonly string[]).includes(last.kind))
+              throw new Error(`at ${ratio} times: ${show(last)}`);
             if (ratio < 1.5 && vs.some((v) => v.kind === "longer")) throw new Error("turned early");
           }
         },
@@ -1283,7 +1435,7 @@ describe("R7 taking longer", () => {
     ];
     const vs = valuesOf(reps);
     const at = (t: number): TimeLeft => vs[reps.findIndex((r) => r.t === t)];
-    expect(at(5).kind).toBe("none"); // 4 s of pictures: no pace to read yet
+    expect(at(5).kind).toBe("estimating"); // 4 s of pictures: no pace to read yet
     expect(at(19).kind).toBe("left"); // a figure for 13 s already, and no reference point yet
     expect(at(20).kind).toBe("left"); // the reference point, and the total it is measured from
     expect(at(29).kind).toBe("left"); // total 116 s
@@ -1302,7 +1454,7 @@ describe("R7 taking longer", () => {
       ...line(13, 140, 1, 0.126, 0.006),
     ];
     const vs = valuesOf(reps);
-    expect(vs.slice(0, 6).every((v) => v.kind === "none")).toBe(true);
+    expect(vs.slice(0, 6).every((v) => v.kind === "estimating")).toBe(true);
     expect(show(vs[6])).toBe("left 120");
     expect(vs.some((v) => v.kind === "longer")).toBe(false);
     expect(vs.slice(6).every((v) => v.kind === "left")).toBe(true);
@@ -1318,7 +1470,7 @@ describe("R7 taking longer", () => {
       { t: 44, f: 0.5 },
     ];
     const kinds = valuesOf(reps).map((v) => v.kind);
-    expect(kinds.slice(0, 6)).toEqual(Array(6).fill("none"));
+    expect(kinds.slice(0, 6)).toEqual(Array(6).fill("estimating"));
     expect(kinds.slice(6, 31)).toEqual(Array(25).fill("left"));
     // 41 s and 42 s: the average-pace total is far under its value at the reference point again, and it is still said
     expect(kinds.slice(31, 43)).toEqual(Array(12).fill("longer"));
@@ -1332,7 +1484,8 @@ describe("R8 a render in parts", () => {
   it("says nothing in any part before the last, and the final encode says its first figure only after 5 s of its own pictures", () => {
     // the final encode starts at 120 s at 60 %, 0.004 a second: 5 s later 62 % is made and 0.38 left is 95 s, 2 min
     const said = shows(threeParts());
-    expect(said.slice(0, 125)).toEqual(Array(125).fill("none"));
+    expect(said.slice(0, 120)).toEqual(Array(120).fill("none"));
+    expect(said.slice(120, 125)).toEqual(Array(5).fill("estimating"));
     expect(said[125]).toBe("left 120");
     expect(said.slice(125).every((s) => s.startsWith("left"))).toBe(true);
   });
@@ -1398,10 +1551,10 @@ describe("R8 a render in parts", () => {
     // the first final encode says 120 from 5 s on (0.48 left at 0.004 a second is 120 s); the part says nothing; the second final encode says
     // nothing for 5 s and then 60 (0.28 left at 0.004 a second is 70 s)
     expect(shows(reps)).toEqual([
-      ...Array(5).fill("none"),
+      ...Array(5).fill("estimating"),
       ...Array(26).fill("left 120"),
       ...Array(10).fill("none"),
-      ...Array(5).fill("none"),
+      ...Array(5).fill("estimating"),
       ...Array(25).fill("left 60"),
     ]);
   });
@@ -1415,10 +1568,10 @@ describe("R8 a render in parts", () => {
       ...inPart(line(36, 70, 1, 0.7, 0.004), 3, 4),
     ];
     expect(shows(reps)).toEqual([
-      ...Array(5).fill("none"),
+      ...Array(5).fill("estimating"),
       ...Array(26).fill("left 120"),
       ...Array(5).fill("none"),
-      ...Array(5).fill("none"),
+      ...Array(5).fill("estimating"),
       ...Array(30).fill("left 60"),
     ]);
   });
@@ -1431,7 +1584,7 @@ describe("R8 a render in parts", () => {
     ];
     const vs = valuesOf(reps);
     // 0.62 was seen; the new final encode reports 0.30 up to 0.62 (at 73 s), which stands still
-    expect(vs.slice(41, 74).every((v) => v.kind === "none")).toBe(true);
+    expect(vs.slice(41, 74).every((v) => v.kind === "estimating")).toBe(true);
     expect(vs[90].kind).toBe("left");
   });
 
@@ -1626,7 +1779,7 @@ describe("R10 the answer depends on the feed, not on the clock it was read from"
     // at 5 s 0.53 is left at 0.004 a second: 132.5 s
     const reps = line(0, 100, 1, 0.45, 0.004);
     const vs = valuesOf(reps);
-    expect(vs.slice(0, 5).every((v) => v.kind === "none")).toBe(true);
+    expect(vs.slice(0, 5).every((v) => v.kind === "estimating")).toBe(true);
     expect(show(vs[5])).toBe("left 120");
     // the average pace here is the 0.004 a second made here, so 'taking longer' never comes
     expect(vs.some((v) => v.kind === "longer")).toBe(false);
@@ -1665,14 +1818,14 @@ describe("R11 an unchanged answer is the very same object", () => {
   it("hands out one object for each unchanged answer through nothing, a figure, taking longer and Finishing", () => {
     const vs = valuesOf(stallSprintFinish());
     expect(new Set(vs.map((v) => v.kind))).toEqual(
-      new Set(["none", "left", "longer", "finishing"]),
+      new Set(["estimating", "left", "longer", "finishing"]),
     );
     expect(unchangedButNewObject(vs)).toBeNull();
   });
 
   it("hands out one object for each unchanged answer in a render in parts too", () => {
     const vs = valuesOf(threeParts());
-    expect(new Set(vs.map((v) => v.kind))).toEqual(new Set(["none", "left"]));
+    expect(new Set(vs.map((v) => v.kind))).toEqual(new Set(["none", "estimating", "left"]));
     expect(unchangedButNewObject(vs)).toBeNull();
   });
 
@@ -1776,12 +1929,12 @@ describe("R15 a share that goes back stands still, and one out of range is clamp
     );
   });
 
-  it("counts a share that stands still as time passing with no progress: the time left grows instead of keeping the old figure", () => {
-    // 0.002 a second to 80 s, then reports of 5 % (below the 16 % seen) for 15 s: the share stands still
+  it("keeps the figure read at the last new picture while the share stands still, and does not count the reports that repeat it as pictures", () => {
+    // 0.002 a second to 80 s (420 s left, 7 min), then reports of 5 % (below the 16 % seen) for 15 s: the share stands still. The pace is read up to the newest
+    // report that made something (80 s), so the figure stays 7 min; 20 s with nothing new would withdraw it (R19).
     const vs = valuesOf([...steady(0.002, 1, 80), ...line(81, 95, 1, 0.05, 0)]);
-    const last = vs[vs.length - 1];
-    expect(last.kind).toBe("left");
-    expect(last.kind === "left" && last.seconds >= 1500).toBe(true);
+    expect(show(vs[80])).toBe("left 420");
+    expect(vs.slice(80).map(show)).toEqual(Array(16).fill("left 420"));
   });
 
   it("reads a share below 0 as 0 and a share above 1 as 1", () => {
@@ -1852,10 +2005,10 @@ describe("R18 reports that come very fast", () => {
     const fast = valuesOf(steady(0.01, 0.02, 25));
     const slow = valuesOf(steady(0.01, 0.5, 25));
     const firstFigure = (vs: TimeLeft[]): string =>
-      show(vs[vs.findIndex((v) => v.kind !== "none")]);
+      show(vs[vs.findIndex((v) => v.kind !== "estimating")]);
     // 0.01 a second: 5 s after the first picture 5 % is made and 95 s are left
     expect(firstFigure(fast)).toBe("left 120");
     expect(firstFigure(slow)).toBe("left 120");
-    expect(fast.findIndex((v) => v.kind !== "none")).toBe(251);
+    expect(fast.findIndex((v) => v.kind !== "estimating")).toBe(251);
   });
 });

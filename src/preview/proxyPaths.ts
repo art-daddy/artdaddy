@@ -5,6 +5,7 @@
 import { shortHash } from "../tools/hash";
 import { INTERNAL_DIR } from "../tools/store";
 import { isSvgStill } from "../media/svgPicture";
+import type { DecodeAnswers } from "./nativeDecode";
 
 /** Canonical form of a clip source for proxy/poster keying, so the SAME library
  *  file referenced as an ABSOLUTE path (…/library/x.mp4, e.g. added by the agent)
@@ -22,12 +23,38 @@ export function proxyKey(source: string): string {
   return shortHash(canonicalSource(source));
 }
 
-export function webOkName(source: string, nativeH264: boolean): string {
-  return `${proxyKey(source)}.r${PROXY_REV}.h264-${Number(nativeH264)}.webok`;
+/** The decode answers a marker was written under, as they appear in its name: `h264-1`. */
+function answersTag(answers: DecodeAnswers): string {
+  return Object.entries(answers)
+    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([codec, passed]) => `${codec}-${Number(passed)}`)
+    .join(".");
 }
 
-export function webOkRel(source: string, nativeH264: boolean): string {
-  return `${INTERNAL_DIR}/cache/proxies/${webOkName(source, nativeH264)}`;
+// Bump when the rule for which originals play changes (decodeKinds.ts), so every marker written under the old rule is
+// looked at again rather than approving under it. m2: an H.264 plays from its original only as the kind its check clip
+// proves; markers without an `m` were written while any H.264 passed under a passing check, a 10-bit one included
+// (art-daddy/backlog#294).
+const MARKER_REV = 2;
+
+/** Marks a source looked at under `answers` whose original the preview plays as it is: no copy is needed. */
+export function webOkName(source: string, answers: DecodeAnswers): string {
+  return `${proxyKey(source)}.r${PROXY_REV}.m${MARKER_REV}.${answersTag(answers)}.webok`;
+}
+
+export function webOkRel(source: string, answers: DecodeAnswers): string {
+  return `${INTERNAL_DIR}/cache/proxies/${webOkName(source, answers)}`;
+}
+
+/** Marks a source looked at under `answers` whose original the preview cannot play: its copy is needed. Written when
+ *  that is decided, so the preview stops trying the original while the copy is made, and kept so a source with a copy
+ *  is looked at once per set of answers, not on every load. */
+export function webNoName(source: string, answers: DecodeAnswers): string {
+  return `${proxyKey(source)}.r${PROXY_REV}.m${MARKER_REV}.${answersTag(answers)}.webno`;
+}
+
+export function webNoRel(source: string, answers: DecodeAnswers): string {
+  return `${INTERNAL_DIR}/cache/proxies/${webNoName(source, answers)}`;
 }
 
 // Bump when the proxy transcode RECIPE changes (codec/scale/GOP/…) so existing

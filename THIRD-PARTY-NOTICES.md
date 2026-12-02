@@ -32,6 +32,20 @@ use from that upstream repository or, when it is unavailable, from an unmodified
 `models.artdaddy.app`. Wherever the bytes come from, the app uses a file only after its size and SHA-256 equal the
 values pinned in `src/tools/modelManifest.ts`.
 
+## Voice filter model
+
+Before the speech engine transcribes, a voice filter marks where someone is talking. It is Silero VAD v6.2.0
+([snakers4/silero-vad](https://github.com/snakers4/silero-vad)), MIT, Copyright (c) 2020-present Silero Team, converted
+to the ggml format by the whisper.cpp project and published at
+[ggml-org/whisper-vad](https://huggingface.co/ggml-org/whisper-vad), whose model card declares the MIT license.
+
+The file, `ggml-silero-v6.2.0.bin`, is bundled in the installer unmodified, under `resources/speech/`, and is not
+committed to this repository. `scripts/fetch-sidecars.mjs` downloads it at build time from that upstream repository and
+stages it only when its size and SHA-256 equal the values pinned in `src/tools/speechVoiceFilter.ts`.
+
+The `whisper-cli` that runs it is built from whisper.cpp's source by this repository's workflows, with the small changes
+in `scripts/smoke-whisper.mjs`.
+
 ## Obtaining the source of bundled GPL components
 
 The ffmpeg builds are unmodified upstream releases. Their corresponding source is

@@ -6,6 +6,9 @@ import { COST_FEATURES } from "../timeline/costShape";
 import { ENCODER_IDS } from "../timeline/exportEncoder";
 import { EXPORT_SPEED_REVISION, type ExportCalibration } from "../timeline/exportOptions";
 import { NO_TIME_LEFT, startPace, type TimeLeft } from "../timeline/exportTimeLeft";
+
+/** What the rule says from a run's first report until it can read a pace. */
+const ESTIMATING: TimeLeft = { kind: "estimating" };
 import { describeDialogProgress, describeLiveStatus, quietSeconds } from "../timeline/exportWords";
 import { playSteady, steadyReports, type SteadyReport } from "../test/steadyFeed";
 
@@ -397,6 +400,38 @@ describe("the live feed of the running export", () => {
     expect(live()).toMatchObject({ lastMoveAt: 1_007_000, step: 2, steps: 5 });
   });
 
+  it("counts the output time moving as movement before the first picture, where the share made stays 0", () => {
+    // QA, 2 Dec: on a slow encoder the sound runs ahead of the first picture for tens of seconds; the bar says nothing made, but the
+    // render is moving and the card must not call it quiet.
+    const store = useExportJob.getState();
+    store.beginLive("j1");
+    at(2_000);
+    store.update({ fraction: 0, frame: 0, position: 250 });
+    expect(live()?.lastMoveAt).toBe(1_002_000);
+    at(9_000);
+    store.update({ fraction: 0, frame: 0, position: 1_080 });
+    expect(live()).toMatchObject({ lastMoveAt: 1_009_000, fraction: 0 });
+    at(12_000);
+    store.update({ fraction: 0, frame: 0, position: 1_080 });
+    expect(live()?.lastMoveAt).toBe(1_009_000);
+  });
+
+  it("never takes the bar back within an attempt, in the feed or in the dialog's job that follows it, and starts the next attempt afresh", () => {
+    const store = useExportJob.getState();
+    store.begin(null);
+    store.beginLive("j1");
+    const seen: number[] = [];
+    for (const fraction of [0.1, 0.16, 0.02, 0.05, 0.2, 0.19]) {
+      store.update({ phase: "rendering", fraction, frame: Math.round(fraction * 301) });
+      seen.push(live()!.fraction!);
+    }
+    expect(seen).toEqual([0.1, 0.16, 0.16, 0.16, 0.2, 0.2]);
+    expect(useExportJob.getState().fraction).toBe(0.2);
+    store.beginLive("j2");
+    store.update({ phase: "rendering", fraction: 0.03, frame: 9 });
+    expect(live()).toMatchObject({ jobId: "j2", fraction: 0.03 });
+  });
+
   it("keeps the stage it was told, and a new stage ends the silence", () => {
     const store = useExportJob.getState();
     store.beginLive("j1");
@@ -558,8 +593,8 @@ describe("the time left of the running export, as the store keeps it", () => {
       begin("a");
       const { said, lines } = play({ total, from: 0, to: first + 2, origin: ORIGIN });
       for (let t = 0; t < first; t++) {
-        expect(said.get(t), `${t} s in`).toEqual(NO_TIME_LEFT);
-        expect(lines.get(t), `${t} s in`).not.toMatch(/left|Finishing|longer/);
+        expect(said.get(t), `${t} s in`).toEqual(ESTIMATING);
+        expect(lines.get(t), `${t} s in`).not.toMatch(/\d (?:s|min|h) left|Finishing|longer/);
       }
       expect(said.get(first)).toEqual({ kind: "left", seconds: figure });
       // The raw pace the reporters publish (12 s left) is not what is said.
@@ -587,8 +622,10 @@ describe("the time left of the running export, as the store keeps it", () => {
     begin("a");
     // 240 reports of a 300 s render landing at one instant: 80 % made, nothing rendered yet.
     for (const r of steadyReports({ total: 300, from: 0, to: 240 })) report(r);
-    expect(live().timeLeft).toEqual(NO_TIME_LEFT);
-    expect(describeLiveStatus(live(), Date.now())).toBe("Rendering and encoding · 80%");
+    expect(live().timeLeft).toEqual(ESTIMATING);
+    expect(describeLiveStatus(live(), Date.now())).toBe(
+      "Rendering and encoding · 80% · Estimating time",
+    );
     // The same shares with a second between reports: 240 s in, 60 s left, which is a grid figure.
     begin("b");
     playSteady(report, { total: 300, from: 0, to: 240, origin: ORIGIN + 1_000_000 });
@@ -621,7 +658,7 @@ describe("the time left of the running export, as the store keeps it", () => {
 
     // A 500 s render from zero. Its first figure is at 6 s (494 s left, nearest minute 480 s), and nothing before. 90 % is 450 s in.
     const { said } = play({ total: 500, from: 0, to: 450, origin: ORIGIN + 200_000 });
-    for (let t = 0; t < 6; t++) expect(said.get(t), `${t} s in`).toEqual(NO_TIME_LEFT);
+    for (let t = 0; t < 6; t++) expect(said.get(t), `${t} s in`).toEqual(ESTIMATING);
     expect(said.get(6)).toEqual({ kind: "left", seconds: 480 });
     for (let t = 0; t < 450; t++) expect(said.get(t)?.kind, `${t} s in`).not.toBe("finishing");
     expect(said.get(450)).toEqual(FINISHING);
@@ -644,9 +681,15 @@ describe("the time left of the running export, as the store keeps it", () => {
       vi.setSystemTime(ORIGIN + t * 1000);
       report({ fraction: 0.15, frame: 45 * 30 });
     };
-    // Stuck at 15 % since 45 s, the implied total t / 0.15 passes 1.5 times 300 s (450 s) between 67 s and 68 s.
-    for (let t = 46; t <= 67; t++) stuck(t);
+    // Stuck at 15 % since 45 s: the figure stands for the rule's 20 s; at 65 s nothing new has been made for a whole window, so there is no pace to
+    // read and it is withdrawn ("Estimating time"); the implied total t / 0.15 passes 1.5 times 300 s (450 s) between 67 s and 68 s.
+    for (let t = 46; t <= 64; t++) stuck(t);
     expect(live().timeLeft.kind).toBe("left");
+    stuck(65);
+    expect(live().timeLeft).toEqual({ kind: "estimating" });
+    stuck(66);
+    stuck(67);
+    expect(live().timeLeft).toEqual({ kind: "estimating" });
     stuck(68);
     expect(live().timeLeft).toEqual({ kind: "longer" });
     expect(describeLiveStatus(live(), Date.now())).toBe(
@@ -655,6 +698,11 @@ describe("the time left of the running export, as the store keeps it", () => {
     // A minute with no new picture since 45 s: the words go with it, though the rule still holds its answer.
     for (let t = 69; t <= 105; t++) stuck(t);
     expect(live().timeLeft).toEqual({ kind: "longer" });
+    expect(describeLiveStatus(live(), Date.now())).toBe(
+      "No new picture for 60 s · Rendering and encoding · 15%",
+    );
+    // Told that nothing at all moves (the watch's reading), the line says there is no progress.
+    state().setLiveBusy("a", false);
     expect(describeLiveStatus(live(), Date.now())).toBe(
       "No progress for 60 s · Rendering and encoding · 15%",
     );
@@ -678,7 +726,7 @@ describe("the time left of the running export, as the store keeps it", () => {
       begin("a");
       const { said, job } = play({ total: 100, from: 0, to: 95, origin: ORIGIN });
       // 95 s in a 100 s render: a figure from 6 s (5 s after the first picture), "finishing" from 90 s.
-      expect(said.get(5)).toEqual(NO_TIME_LEFT);
+      expect(said.get(5)).toEqual(ESTIMATING);
       expect(said.get(6)?.kind).toBe("left");
       expect(said.get(95)).toEqual(FINISHING);
       for (const [t, answer] of said) expect(job.get(t), `${t} s in`).toEqual(answer);
@@ -787,7 +835,7 @@ describe("the time left of the running export, as the store keeps it", () => {
     for (let t = 91; t <= 131; t++) {
       vi.setSystemTime(ORIGIN + t * 1000);
       state().update({ fraction: t / 300, frame: t * 30, speed: 1, etaSec: 12, step: 2, steps: 3 });
-      if (t < 96) expect(live().timeLeft, `${t} s in the encode`).toEqual(NO_TIME_LEFT);
+      if (t < 96) expect(live().timeLeft, `${t} s in the encode`).toEqual(ESTIMATING);
       if (t === 96) expect(live().timeLeft).toEqual({ kind: "left", seconds: 180 });
     }
     expect(live().timeLeft).toEqual({ kind: "left", seconds: 180 });

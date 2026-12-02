@@ -143,6 +143,27 @@ jobs:
           cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS
           if ($LASTEXITCODE -ne 0) { Write-Host "::error::build failed"; exit 1 }
 
+      # The voice filter's JSON (art-daddy/backlog#318). The build above is the engine as it shipped before the patch;
+      # it is kept, DLLs and all, because the proof below compares the patched engine with it, and an incremental
+      # rebuild then recompiles only the two patched files. The patch refuses unless every anchor is found exactly once.
+      - name: Keep the build without the voice-filter patch, for the proof
+        run: |
+          $bin = Get-ChildItem whisper.cpp\build -Recurse -Filter whisper-cli.exe |
+                 Where-Object { $_.FullName -notmatch 'deprecat' } | Select-Object -First 1
+          if (-not $bin) { Write-Host "::error::no whisper-cli.exe was produced"; exit 1 }
+          New-Item -ItemType Directory -Force reference | Out-Null
+          Copy-Item $bin.FullName reference\whisper-cli.exe
+          Get-ChildItem $bin.Directory -Filter *.dll | ForEach-Object { Copy-Item $_.FullName reference\ }
+
+      - name: Apply the voice-filter JSON patch
+        run: node scripts/smoke-whisper.mjs --patch-vad-json whisper.cpp
+
+      - name: Rebuild with the patch
+        working-directory: whisper.cpp
+        run: |
+          cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::the rebuild with the voice-filter patch failed"; exit 1 }
+
       # Stage exactly what fetch-sidecars.mjs stages: the exe plus the whole sibling DLL set.
       # The Windows build is DYNAMIC, so the exe cannot even start without them.
       - name: Stage the sidecar and its runtime DLLs
@@ -211,6 +232,33 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Copy-Item unicode-proof\proof.json out\whisper-unicode-proof.json
 
+      # The model the app bundles, from the same pin and the same code that stage it for an installer.
+      - name: Fetch the voice filter's model
+        run: node scripts/fetch-sidecars.mjs --only voice-filter
+
+      # On the BUILT engine, not "the patch step ran" (scripts/whisperVadProof.mjs says what each check is): with the
+      # filter, the first word after 20 s of silence at 20 s or later and music with no voice, no sentence and no
+      # language; without it, byte for byte what the build without the patch writes. Multilingual tiny with -l auto,
+      # as the app detects the language. The proof goes in the zip beside the Unicode one.
+      - name: Prove the voice filter's word times on the built engine
+        run: |
+          curl.exe -fsSL -o tiny-multilingual.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin
+          node scripts/whisperVadProof.mjs --engine out/whisper-cli.exe --library out/whisper.dll --reference reference/whisper-cli.exe `
+            --model tiny-multilingual.bin --filter src-tauri/resources/speech/ggml-silero-v6.2.0.bin `
+            --speech whisper.cpp/samples/jfk.wav --out vad-proof
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::the built engine fails the voice-filter proof"; exit 1 }
+          Copy-Item vad-proof\proof.json out\whisper-vad-proof.json
+
+      - name: Keep the voice-filter proof's runs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: whisper-vad-proof-windows
+          path: |
+            vad-proof/*.json
+            vad-proof/*.log
+          if-no-files-found: warn
+
       - name: Package
         run: Compress-Archive -Path out\* -DestinationPath whisper-vulkan-win-x64.zip -Force
 
@@ -225,22 +273,31 @@ jobs:
       #
       # The `-b<n>` suffix is a BUILD REVISION and exists because the two pinned inputs do NOT
       # determine the output. Changing a cmake flag with the same whisper_ref/vulkan_sdk produced a
-      # genuinely different binary under the identical tag, and the upload below is --clobber: it
-      # would have silently replaced bytes people already fetched, with nothing to roll back to.
-      # BUMP IT whenever the build flags change. src/contract/whisperVulkan.test.ts fails until
+      # genuinely different binary under the identical tag. BUMP IT whenever the build changes (flags,
+      # or a patch such as the voice-filter one). src/contract/whisperVulkan.test.ts fails until
       # fetch-sidecars.mjs pins the same string, so the two cannot drift apart.
+      #
+      # A tag that already carries the zip is never written again: the upload used to be --clobber, so a
+      # changed build published under an old tag would have silently replaced bytes people had already
+      # fetched, with nothing to roll back to. Now that run fails here and says to bump the revision.
       - name: Publish the release fetch-sidecars downloads
         if: ${{ inputs.publish }}
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: whisper-vulkan-${{ inputs.whisper_ref }}-sdk${{ inputs.vulkan_sdk }}-b3
+          TAG: whisper-vulkan-${{ inputs.whisper_ref }}-sdk${{ inputs.vulkan_sdk }}-b4
         run: |
           gh release view "$env:TAG" 2>$null
           if ($LASTEXITCODE -ne 0) {
             gh release create "$env:TAG" --latest=false --title "whisper-cli Vulkan (Windows) $env:TAG" --notes "whisper.cpp ${{ inputs.whisper_ref }} built with -DGGML_VULKAN=ON, Vulkan SDK ${{ inputs.vulkan_sdk }}. Consumed by scripts/fetch-sidecars.mjs."
             if ($LASTEXITCODE -ne 0) { Write-Host "::error::could not create release $env:TAG"; exit 1 }
           }
-          gh release upload "$env:TAG" whisper-vulkan-win-x64.zip --clobber
+          $published = @(gh release view "$env:TAG" --json assets --jq '.assets[].name')
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::could not read the assets of $env:TAG"; exit 1 }
+          if ($published -contains 'whisper-vulkan-win-x64.zip') {
+            Write-Host "::error::$env:TAG already carries whisper-vulkan-win-x64.zip; a published build is never replaced. Bump the -b<n> build revision here and in scripts/fetch-sidecars.mjs."
+            exit 1
+          }
+          gh release upload "$env:TAG" whisper-vulkan-win-x64.zip
           if ($LASTEXITCODE -ne 0) { Write-Host "::error::could not upload the asset to $env:TAG"; exit 1 }
           # Ask what the release ACTUALLY carries rather than trusting the upload's exit code.
           # The first version of this step printed "published <tag>" on the line after

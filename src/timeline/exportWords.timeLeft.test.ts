@@ -6,13 +6,21 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
 import { describeExportTime } from "./exportOptions";
-import { IMPLAUSIBLE_SECONDS, NO_TIME_LEFT, roundTimeLeft, type TimeLeft } from "./exportTimeLeft";
+import {
+  IMPLAUSIBLE_SECONDS,
+  NO_TIME_LEFT,
+  notePace,
+  roundTimeLeft,
+  startPace,
+  type TimeLeft,
+} from "./exportTimeLeft";
 import {
   describeDialogProgress,
   describeLiveStatus,
   describeStage,
   describeStageLine,
   describeTimeLeft,
+  nextWordsChangeAt,
   QUIET_SECONDS,
   shownTimeLeftSeconds,
   timeLeftNow,
@@ -455,5 +463,59 @@ describe("the speed on the dialog's panel", () => {
       expect(job("rendering")).toBe(2);
       expect(job("preparing")).toBeNull();
     }
+  });
+});
+
+describe("the moment the words change by the clock alone (when the card and the dialog redraw)", () => {
+  // A render that made 1 % a second for 30 s: a figure, its newest new picture now, and its last movement now.
+  const paced = (pace = 0.01): LiveFacts => {
+    let state = startPace();
+    for (let t = 0; t <= 30; t++)
+      state = notePace(state, { at: NOW - 30_000 + t * 1000, fraction: t * pace });
+    return feed({ lastMoveAt: NOW, pace: state, timeLeft: state.value });
+  };
+
+  it("is the rule's withdrawal 20 s after the newest new picture, then the minute of quiet, then the grey line at five minutes", () => {
+    const live = paced();
+    expect(live.timeLeft?.kind).toBe("left");
+    expect(nextWordsChangeAt(live, NOW)).toBe(NOW + 20_000);
+    expect(timeLeftNow(live, NOW + 19_999).kind).toBe("left");
+    expect(timeLeftNow(live, NOW + 20_000)).toEqual({ kind: "estimating" });
+    expect(nextWordsChangeAt(live, NOW + 20_000)).toBe(NOW + 59_500);
+    expect(timeLeftNow(live, NOW + 59_499)).toEqual({ kind: "estimating" });
+    expect(timeLeftNow(live, NOW + 59_500)).toEqual(NO_TIME_LEFT);
+    expect(nextWordsChangeAt(live, NOW + 59_500)).toBe(NOW + 299_500);
+    expect(nextWordsChangeAt(live, NOW + 299_500)).toBeNull();
+  });
+
+  it("has nothing due once the render is over, and no withdrawal where no figure is said", () => {
+    for (const stage of ["queued", "checking", "saving"] as const)
+      expect(nextWordsChangeAt({ ...paced(), stage }, NOW)).toBeNull();
+    expect(nextWordsChangeAt({ ...paced(), timeLeft: { kind: "estimating" } }, NOW)).toBe(
+      NOW + 59_500,
+    );
+  });
+
+  it("never lets the time left said change by the clock before the moment it gives (property)", () => {
+    fc.assert(
+      fc.property(
+        fc.double({ min: 0.002, max: 0.02, noNaN: true }),
+        fc.integer({ min: -30_000, max: 0 }),
+        fc.integer({ min: 0, max: 400_000 }),
+        fc.array(fc.integer({ min: 0, max: 1_000_000 }), { minLength: 1, maxLength: 8 }),
+        (pace, moved, wait, probes) => {
+          const live = { ...paced(pace), lastMoveAt: NOW + moved };
+          const now = NOW + wait;
+          const due = nextWordsChangeAt(live, now);
+          const said = JSON.stringify(timeLeftNow(live, now));
+          for (const probe of probes) {
+            const t = now + (due === null ? probe : probe % Math.max(1, due - now));
+            if (due !== null && t >= due) continue;
+            expect(JSON.stringify(timeLeftNow(live, t)), `${t - NOW} ms`).toBe(said);
+          }
+        },
+      ),
+      { numRuns: 300 },
+    );
   });
 });

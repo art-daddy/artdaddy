@@ -10,7 +10,11 @@
 // leaving the cases on the old words.
 //
 // Pure on purpose: scenario files import it, and they must stay cheap to load.
+import type { ExportReasonCode } from "../api/exportReason";
 import { JOB_WAKE_LEAD } from "../store/jobNotes";
+import { plainFailure } from "../timeline/exportWords";
+import { describeLower } from "../timeline/lowerWords";
+import { quickAvailable } from "../timeline/quickAvailable";
 
 /** One finished job, in the fields the app's message reads (store/jobNotes.ts SettledJob). */
 export interface WakeJob {
@@ -98,6 +102,14 @@ export const exportFailed = (filename: string, failure: string, failure_code: st
   failure,
   failure_code,
 });
+
+/** What the app tells the assistant about why an export failed, in its export list and in this message alike
+ *  (timeline/exportQueue.ts failureForAssistant, with the export help on, as it ships): the card's sentence, then what to
+ *  lower where there is something true to say (timeline/lowerWords.ts). */
+export function exportFailure(code: ExportReasonCode): string {
+  const advice = describeLower({ code, quick: quickAvailable() });
+  return advice ? `${plainFailure(code)} ${advice}` : plainFailure(code);
+}
 
 /** What a provider returning nothing for an asset makes the app say (tools/genJobs.ts landOutputs): the ref, then why. */
 export const providerReturnedNothing = (ref: string): string =>

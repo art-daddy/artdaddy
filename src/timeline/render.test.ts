@@ -518,6 +518,65 @@ describe("the progress an export publishes", () => {
     }
   });
 
+  it("counts the share made in pictures against the file's own, the end card included, not in the furthest stream's time", () => {
+    // A 48 s section and its 2.033 s end card at 30 fps: 1,501 pictures in all. At the timeline's last picture (1,440) the sound has run
+    // on to 49 s: the share is 1,440 of 1,501, and the end card's 61 pictures are what is left of it.
+    const store = useExportJob.getState();
+    store.reset();
+    store.beginLive("j5");
+    try {
+      const read = exportProgressReporter({ duration: 1501 / 30, output: { fps: 30 } });
+      read("frame=1440\nfps=30\nout_time_us=49000000\nspeed=1.0x\nprogress=continue\n");
+      expect(useExportJob.getState().live!.fraction).toBeCloseTo(1440 / 1501, 6);
+      read("frame=1501\nfps=30\nout_time_us=50033333\nspeed=1.0x\nprogress=continue\n");
+      expect(useExportJob.getState().live!.fraction).toBe(1);
+    } finally {
+      store.endLive("j5");
+    }
+    // Without the frame rate the output time is all there is.
+    store.beginLive("j6");
+    try {
+      exportProgressReporter({ duration: 1501 / 30 })(
+        "frame=1440\nfps=30\nout_time_us=49000000\nspeed=1.0x\nprogress=continue\n",
+      );
+      expect(useExportJob.getState().live!.fraction).toBeCloseTo(49 / (1501 / 30), 6);
+    } finally {
+      store.endLive("j6");
+    }
+  });
+
+  it("counts nothing made before the first picture, however far the sound has taken the output time, and the bar never goes back when the first picture lands", () => {
+    // QA's slow PC of 2 Dec: 301 pictures (8 s and the end card); before the first picture ffmpeg's output time ran ahead with the sound
+    // and the bar read 3, 11 and 16 %, then 2 % at the first picture (6 of 301).
+    const store = useExportJob.getState();
+    store.reset();
+    store.beginLive("j7");
+    try {
+      const read = exportProgressReporter({ duration: 301 / 30, output: { fps: 30 } });
+      const shares: number[] = [];
+      for (const [frame, outMs] of [
+        [0, 256],
+        [0, 1084],
+        [0, 1555],
+        [6, 1800],
+        [14, 2070],
+      ]) {
+        read(
+          `frame=${frame}\nfps=0.5\nout_time_us=${outMs * 1000}\nspeed=0.05x\nprogress=continue\n`,
+        );
+        shares.push(useExportJob.getState().live!.fraction!);
+      }
+      expect(shares.slice(0, 3)).toEqual([0, 0, 0]);
+      expect(shares[3]).toBeCloseTo(6 / 301, 9);
+      expect(shares[4]).toBeCloseTo(14 / 301, 9);
+      // A feed that reports less than it has made (a part started again, a stray block) does not take the bar back.
+      read("frame=3\nfps=0.5\nout_time_us=900000\nspeed=0.05x\nprogress=continue\n");
+      expect(useExportJob.getState().live!.fraction).toBeCloseTo(14 / 301, 9);
+    } finally {
+      store.endLive("j7");
+    }
+  });
+
   it("leaves the part out for a render made in one process", () => {
     const store = useExportJob.getState();
     store.reset();

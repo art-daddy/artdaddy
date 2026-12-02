@@ -19,6 +19,8 @@ export interface RenderProgress {
   outMs: number;
   /** Multiple of realtime, e.g. 1.5 means 1.5s of video per second (0 = unknown). */
   speed: number;
+  /** Bytes the output has grown to so far (`total_size`), what ffmpeg has really written; 0 when it has not said. */
+  bytes: number;
   /** True for the final block. */
   done: boolean;
   /** For a render made in parts: which part this block belongs to (0-based) and how many parts there
@@ -59,6 +61,7 @@ export function parseProgressBlocks(text: string): { records: RenderProgress[]; 
           fps: Math.max(0, num(fields.fps)),
           outMs: Math.max(0, micros ? num(micros) / 1000 : hhmmssToMs(fields.out_time)),
           speed: Math.max(0, num((fields.speed ?? "").replace(/x$/, ""))),
+          bytes: Math.max(0, Math.round(num(fields.total_size))),
           done: value === "end",
         });
         fields = {};

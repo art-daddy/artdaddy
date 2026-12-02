@@ -359,6 +359,18 @@ impl Control {
       "limit": self.resident_limit, "workers_at_peak": state.resident_workers }))
   }
 
+  /// The bytes written so far to the export's own output file, for the activity sampler: what ffmpeg has really made,
+  /// even while its progress lines stand still because the file is written slower than it is made. On Windows it is the
+  /// app's own writer's count; elsewhere the file's size, read with no lock held. 0 for a job with no output of its own.
+  fn output_written(&self) -> u64 {
+    let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(output) = state.final_output.as_ref() else { return 0 };
+    if let Some(written) = output.output_limit.as_ref().and_then(output::OutputLimit::written) { return written; }
+    let path = output.path.clone();
+    drop(state);
+    std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0)
+  }
+
   fn finish_output(&self, producer: Result<(), String>) -> Result<(), String> {
     let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
     let cleanup = if !state.children.is_empty() { Err("native output still has unsettled writers".into()) }

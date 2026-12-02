@@ -15,7 +15,8 @@
 //
 // Stopgap, honestly: the real remedy is the preview PROXY the app already knows how to point at
 // (resolvePreviewUrl), so large sources are previewed from a small H.264 stand-in instead of
-// being refused.
+// being refused. On desktop no door reads preview media whole any more (the video and the sound
+// are read by range: videoSource.ts, wavChunks.ts), so this ceiling now guards the web build.
 export const MAX_PREVIEW_MEDIA_BYTES = 300 * 1024 * 1024;
 
 /** Unknown size (a platform without stat, a server without content-length) is ALLOWED, not
@@ -26,9 +27,22 @@ export function overPreviewBudget(size: number | null | undefined): boolean {
 
 /** One wording for every door, so the user gets the same explanation wherever it trips. */
 export function tooLargeNotice(name: string, size: number): string {
+  return `"${name}" is ${shownSize(size)} — too large to preview, so it won't play in the editor. It still exports normally.`;
+}
+
+/** Said when a clip's sound is kept off rather than read in one piece: the file server would not
+ *  hand it over a piece at a time, and it is too big to load whole (or its size is unknown). */
+export function silentSoundNotice(name: string, size: number | null): string {
+  const why =
+    size === null
+      ? "its size can't be checked"
+      : `at ${shownSize(size)} it is too big to load whole`;
+  return `"${name}" plays without sound in the preview: its sound can't be read a piece at a time here, and ${why}. It still exports normally.`;
+}
+
+function shownSize(size: number): string {
   const gb = size / 1024 ** 3;
-  const shown = gb >= 1 ? `${gb.toFixed(1)} GB` : `${Math.round(size / 1024 ** 2)} MB`;
-  return `"${name}" is ${shown} — too large to preview, so it won't play in the editor. It still exports normally.`;
+  return gb >= 1 ? `${gb.toFixed(1)} GB` : `${Math.round(size / 1024 ** 2)} MB`;
 }
 
 /** Basename for the notice: media_refs are opaque ids, so prefer the resolved path's tail. */

@@ -4,6 +4,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 import { captureError } from "../observability/sentry";
+import { useAskForAttention } from "./useAttention";
 
 export interface ConfirmDialogProps {
   open: boolean;
@@ -38,6 +39,7 @@ export default function ConfirmDialog({
     setBusy(false);
     cancelRef.current?.focus();
   }, [open]);
+  useAskForAttention(open);
 
   if (!open) return null;
 

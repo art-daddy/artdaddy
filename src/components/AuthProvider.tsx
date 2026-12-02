@@ -26,6 +26,7 @@ import { useSignInNotice } from "../store/signInNotice";
 import SignInScreen from "./SignInScreen";
 import { UpdateBanner } from "./UpdateBanner";
 import { useNow } from "./useNow";
+import { WaitingOnPerson } from "./useAttention";
 import { wakingLine } from "./waking";
 import WakingLine from "./WakingLine";
 
@@ -299,6 +300,8 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
             ) : null}
             {explain ? (
               <div className="mt-5 flex justify-center gap-3">
+                {/* A launch slow enough to reach these is one the person may have left for another window. */}
+                <WaitingOnPerson />
                 <button
                   type="button"
                   className="rounded-lg bg-brand px-4 py-2 text-sm font-semibold text-black"

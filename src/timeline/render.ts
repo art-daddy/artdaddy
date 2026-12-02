@@ -29,6 +29,7 @@ import {
   createSequenceProgressReader,
   etaSeconds,
   progressFraction,
+  type RenderProgress,
 } from "./ffmpegProgress";
 import { canvasFps, isNum, toSecondsView } from "./frames";
 import {
@@ -82,7 +83,7 @@ import { readLeanFlags, type LeanOptions, type LeanProbeRequest } from "./leanOp
 import { probeLean } from "./leanProbe";
 import { leanDecoderCap } from "./leanDecoders";
 import { leanGradeOnce } from "./leanGrade";
-import { leanPictureLoop, type LeanStillBudget } from "./leanStills";
+import { heldPictureLoop, leanPictureLoop } from "./leanStills";
 import {
   framesOf,
   onCanvasFrames,
@@ -273,7 +274,11 @@ function fittedPixels(
 }
 
 /** The pre-scale of a clip whose box animates: its picture at the box's LARGEST size, which the zoom then only shrinks. One text for the chain and for what the lean paths ask ffmpeg
- *  about it (leanProbe.ts: the same key serves the zoom mask and the held picture). */
+ *  about it (leanProbe.ts: the same key serves the zoom mask).
+ *
+ *  A picture decoded once (leanStills.ts, art-daddy/backlog#315) is held right after this, at exactly this size, even when that is bigger than the picture: every
+ *  effect, grade and turn after it runs at this size, so a copy capped at the picture's own size changed the picture (a blur on a 400 x 300 photo zoomed 1 to 3 came
+ *  out 4.8 times as wide, and odd sides lost their shape: the review of 2 Dec 2026). */
 function preScaleText(
   sizeW: Animatable | undefined,
   sizeH: Animatable | undefined,
@@ -282,21 +287,6 @@ function preScaleText(
   fit: FitKind,
 ): string {
   return `scale=w=${evenPx(peak(sizeW, w))}:h=${evenPx(peak(sizeH, h))}:force_original_aspect_ratio=${fitAspect(fit)}:force_divisible_by=2`;
-}
-
-/** What the lean picture loop (leanStills.ts) needs to bound the one frame it holds, once the chain has fitted the picture to its box: a fixed box is cropped or padded to exactly its
- *  size, and an animated one that contains or stretches its picture is scaled to its largest box at most. Covering overflows the box on one side by an amount that depends on the
- *  picture's own shape, which nothing here has read: then ffmpeg is asked (the pre-scale's text). */
-function heldFrameOf(
-  box: Box,
-  sizeW: Animatable | undefined,
-  sizeH: Animatable | undefined,
-): { heldPixels: number | null; preScale: string | null } {
-  const animated = (sizeW !== undefined && !isNum(sizeW)) || (sizeH !== undefined && !isNum(sizeH));
-  if (!animated) return { heldPixels: box.w * box.h, preScale: null };
-  if (fitAspect(box.fit) === "increase")
-    return { heldPixels: null, preScale: preScaleText(sizeW, sizeH, box.w, box.h, box.fit) };
-  return { heldPixels: evenPx(peak(sizeW, box.w)) * evenPx(peak(sizeH, box.h)), preScale: null };
 }
 
 /** Per-frame px anims for the ffmpeg overlay/scale, derived from the normalized
@@ -891,7 +881,8 @@ interface Input {
   reader?: StillReader;
   /** How the export reads and loops the still (media/stillReader.ts stillLoop). */
   loop?: StillLoop;
-  /** The picture is decoded once and its frame repeated in the graph (fix 3, leanStills.ts): its `loop.graph` is that repeat, not an animated reader's loop. */
+  /** The picture is decoded once, fitted or pre-scaled once and its frame repeated in the graph (fix 3 and art-daddy/backlog#315, leanStills.ts): its `loop.graph` is that
+   *  repeat, not an animated reader's loop. */
   leanStill?: true;
   /** Frame window: an animated still shown as this ONE decoded frame of a single pass (the frame the
    *  export shows there), repeated like a picture, instead of replaying every pass before it. */
@@ -1262,8 +1253,8 @@ function buildSingleRenderCommand(
   const lean = options.lean && !win && pass !== "audio" ? options.lean : null;
   const leanTally = new LeanTally();
   const leanBudget: LeanMaskBudget = lean?.budget ?? { chars: 0, boxes: 0 };
-  // What the pictures held once (fix 3) take in this command: one per command, a streamed export's parts each have their own.
-  const leanStillBudget: LeanStillBudget = { bytes: 0 };
+  // A clip exported on its own reads each picture once too (art-daddy/backlog#315), without the other lean paths; a look's window never does.
+  const holdPictures = !win && pass !== "audio" && options.holdPictures === true;
   const inputs: Input[] = [];
   const vrecs: VRec[] = [];
   const arecs: ARec[] = [];
@@ -1523,25 +1514,17 @@ function buildSingleRenderCommand(
       const visible = onCanvasFrames(pc, fps);
       if (visible.first >= rng.to || visible.end <= rng.from) continue;
     }
-    // Fix 3 (leanStills.ts): a picture decoded once and repeated in the graph, or null: today's read of the file for every frame. Decided here, for a picture that is an input of THIS command
-    // (a clip outside the exported range asks ffmpeg nothing and counts nothing; a look's window never takes a lean path).
-    if (lean && isImg && input.reader !== undefined && input.loop !== undefined) {
-      const crop = pc.media.crop;
-      const leanLoop = leanPictureLoop({
-        lean,
-        tally: leanTally,
-        reader: input.reader,
-        fps,
-        path: input.path,
-        ...heldFrameOf(box, ta.sizeW, ta.sizeH),
-        graded:
-          colorFilters(pc.media.color).length > 0 ||
-          (Array.isArray(clip.effects) && clip.effects.length > 0),
-        cropped: !!(crop.left || crop.top || crop.right || crop.bottom),
-        budget: leanStillBudget,
-      });
-      if (leanLoop) {
-        input.loop = leanLoop;
+    // Fix 3 and art-daddy/backlog#315 (leanStills.ts): a picture decoded once, fitted or pre-scaled once to the size this export draws it from (its fit, or its zoom's
+    // largest box) and that one frame repeated in the graph, or null: today's read of the file for every frame. Decided here, for a picture that is an input of THIS
+    // command (a clip outside the exported range counts nothing; a look's window never holds one).
+    if ((lean || holdPictures) && isImg && input.reader !== undefined && input.loop !== undefined) {
+      const held = lean
+        ? leanPictureLoop({ lean, tally: leanTally, reader: input.reader, fps })
+        : input.reader === "picture"
+          ? heldPictureLoop(fps)
+          : null;
+      if (held) {
+        input.loop = held;
         input.leanStill = true;
       }
     }
@@ -2545,6 +2528,7 @@ function segmentedRenderPlan(
         engine: options.engine,
         range: { from: start, to: end },
         ...(leanForParts ? { lean: leanForParts } : {}),
+        ...(options.holdPictures ? { holdPictures: true } : {}),
       },
       undefined,
       undefined,
@@ -2938,7 +2922,7 @@ export async function runRenderPlan(
       args,
       ctx.signal,
       cwd,
-      plan.frame ? undefined : progressReporter(plan.duration),
+      plan.frame ? undefined : progressReporter(plan.duration, plan.output?.fps),
     );
   });
   return explainRenderExit(ctx, plan.sources, res, commandLength(args) > ARG_BUDGET);
@@ -3040,16 +3024,34 @@ export async function undecodableStill(
   return null;
 }
 
+/** How far a one-pass render is, 0..1: the frames written against the frames the file will have (its whole length, the
+ *  end card included, at its frame rate), which is the work done. Nothing is made before the first picture, however far
+ *  the output time has got: that time follows the stream furthest on, and the sound runs ahead of the pictures (a slow
+ *  encoder's bar once read 16 % before its first picture and 2 % at it). The output time is what is left only when the
+ *  frame rate or the frame count is not known. */
+export function workFraction(
+  report: Pick<RenderProgress, "frame" | "outMs">,
+  durationSec: number,
+  fps: number | undefined,
+): number {
+  const frames =
+    fps !== undefined && fps > 0 && durationSec > 0 ? Math.round(durationSec * fps) : 0;
+  if (frames > 0) return Math.min(1, Math.max(0, report.frame) / frames);
+  return progressFraction(report.outMs, Math.max(0, durationSec * 1000));
+}
+
 /** Feed ffmpeg's `-progress` stream into the export job the UI is watching. */
-function progressReporter(durationSec: number): (chunk: string) => void {
+function progressReporter(durationSec: number, fps?: number): (chunk: string) => void {
   const totalMs = Math.max(0, durationSec * 1000);
   return createProgressReader((r) => {
     useExportJob.getState().update({
       phase: "rendering",
-      fraction: progressFraction(r.outMs, totalMs),
+      fraction: workFraction(r, durationSec, fps),
       etaSec: etaSeconds(r.outMs, totalMs, r.speed),
       speed: r.speed,
       frame: r.frame,
+      bytes: r.bytes,
+      position: r.outMs,
     });
   });
 }
@@ -3063,6 +3065,8 @@ function sequenceProgressReporter(durations: readonly number[]): (chunk: string)
       etaSec: etaSeconds(report.outMs, totalMs, report.speed),
       speed: report.speed,
       frame: report.frame,
+      bytes: report.bytes,
+      position: report.outMs,
       step: report.step ?? null,
       steps: report.steps ?? null,
     });
@@ -3070,11 +3074,13 @@ function sequenceProgressReporter(durations: readonly number[]): (chunk: string)
 }
 
 export function exportProgressReporter(
-  plan: Pick<ExportJobPlan, "duration" | "stepDurations">,
+  plan: Pick<ExportJobPlan, "duration" | "stepDurations"> & {
+    output?: Pick<ExportJobPlan["output"], "fps">;
+  },
 ): (chunk: string) => void {
   return plan.stepDurations
     ? sequenceProgressReporter(plan.stepDurations)
-    : progressReporter(plan.duration);
+    : progressReporter(plan.duration, plan.output?.fps);
 }
 
 /** Clips whose media is still being generated, or whose generation failed. A render cannot
