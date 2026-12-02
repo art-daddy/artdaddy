@@ -317,23 +317,34 @@ async function frame(file: string, n: number, w: number, h: number): Promise<Pic
   return { w, h, rgb };
 }
 
-/** A photo-like picture of `w` x `h`: ffmpeg's test card (fine lines, gradients, colour) as a JPEG, as a camera writes one. Made once per machine. */
-async function photoOf(w: number, h: number, hue = 0): Promise<string> {
-  const file = joinPath(FIXTURES, `card-${w}x${h}-h${hue}.jpg`);
-  if (existsSync(file) && statSync(file).size > 0) return file;
-  await ff([
-    ...["-y", "-f", "lavfi", "-i", `testsrc2=s=${w}x${h}:d=1,hue=h=${hue}`],
-    ...["-frames:v", "1", "-q:v", "3", file],
-  ]);
+/** A generated picture of exactly `w` x `h`, made once per machine: a cached file of another size (a fixture made by an older generator) is made again, and the
+ *  size it was encoded at is asserted, so a case never runs on a picture other than the one it names. */
+async function fixtureOf(file: string, w: number, h: number, make: () => Promise<unknown>) {
+  const cached = existsSync(file) && statSync(file).size > 0 ? await probe(file) : null;
+  if (!(cached?.width === w && cached?.height === h)) await make();
+  const made = await probe(file);
+  expect([made.width, made.height], `${path.basename(file)} as encoded`).toEqual([w, h]);
   return file;
 }
 
-/** The same test card as a PNG (RGB, so any size, odd ones too: a JPEG's colour is stored at half size). Made once per machine. */
+/** A photo-like picture of `w` x `h`: ffmpeg's test card (fine lines, gradients, colour) as a JPEG, as a camera writes one. */
+async function photoOf(w: number, h: number, hue = 0): Promise<string> {
+  const file = joinPath(FIXTURES, `card-${w}x${h}-h${hue}.jpg`);
+  return fixtureOf(file, w, h, () =>
+    ff([
+      ...["-y", "-f", "lavfi", "-i", `testsrc2=s=${w}x${h}:d=1,hue=h=${hue}`],
+      ...["-frames:v", "1", "-q:v", "3", file],
+    ]),
+  );
+}
+
+/** A test card as an RGB PNG, any size, odd ones too. `testsrc` draws in RGB; testsrc2 draws in YUV 4:2:0 and rounds an odd size down to even before the PNG is
+ *  written (asked for 31 x 23, it wrote 30 x 22: the review of 2 Dec 2026), and the `card-W x H.png` files it left in the fixtures folder are not used. */
 async function pngOf(w: number, h: number): Promise<string> {
-  const file = joinPath(FIXTURES, `card-${w}x${h}.png`);
-  if (existsSync(file) && statSync(file).size > 0) return file;
-  await ff(["-y", "-f", "lavfi", "-i", `testsrc2=s=${w}x${h}:d=1`, "-frames:v", "1", file]);
-  return file;
+  const file = joinPath(FIXTURES, `card-rgb-${w}x${h}.png`);
+  return fixtureOf(file, w, h, () =>
+    ff(["-y", "-f", "lavfi", "-i", `testsrc=s=${w}x${h}:d=1`, "-frames:v", "1", file]),
+  );
 }
 
 const pictureOf = (c: { photo: readonly [number, number]; png?: true }): Promise<string> =>
@@ -446,7 +457,7 @@ const PIXEL_CASES: readonly PixelCase[] = [
   },
   {
     name: "odd-png",
-    what: "an odd-sized PNG (31 x 23) zoomed 1 to 1.5: its shape is kept (rounded down to 30 x 22, it covered the frame 4 rows shorter)",
+    what: "an odd-sized PNG (31 x 23, as encoded) zoomed 1 to 1.5: its shape is kept (the cap rounded it down to 30 x 22, and it covered the frame 4 rows shorter)",
     photo: [31, 23],
     png: true,
     motion: { zoom: [1, 1.5] },
@@ -619,6 +630,10 @@ async function readEveryFrame(plan: RenderPlan, input: number): Promise<[number,
   return [shown[0].width, shown[0].height];
 }
 
+/** The copy staging's own code makes of the 31 x 23 PNG zoomed 1 to 1.5: its chain read for every frame, and its whole timeline's held copy, both 186 x 138 with
+ *  the product files at origin/staging 39c21aed (2 Dec 2026). */
+const ODD_PNG_COPY: [number, number] = [186, 138];
+
 describe("art-daddy/backlog#315: the copy a held photo keeps", () => {
   // The copy is the size the export always drew the picture from (its fit, or its zoom's largest box): shrunk once when the photo is bigger, and never
   // capped at the photo's own size when it is smaller, because every effect, grade and turn after it runs at that size (the review of 2 Dec 2026: a blur on
@@ -695,16 +710,16 @@ describe("art-daddy/backlog#315: the copy a held photo keeps", () => {
       },
     },
     {
-      // Its box at the zoom's peak, as the export always made it (180 x 132, staging 22d29892); the cap had held 30 x 22 (the sides rounded down to even) and
-      // scaled every frame from that, which changed its covered size (the review: 470 rows instead of 474 at a width of 640).
+      // Its box at the zoom's peak, as staging makes it of this picture (pinned below from staging's own code); the cap had held it at its sides rounded down to
+      // even and scaled every frame from that, which changed its covered size (the review: 470 rows instead of 474 at a width of 640).
       name: "an odd-sized PNG (31 x 23) is held at the box the export always made of it",
       photo: [31, 23],
       png: true,
       motion: { zoom: [1, 1.5] },
-      copy: (c) => expect(c).toEqual([180, 132]),
+      copy: (c) => expect(c).toEqual(ODD_PNG_COPY),
     },
     {
-      // 399 x 300 after the crop, covered at 1920 x 1444 (staging 22d29892); the cap had held 400 x 300.
+      // 399 x 300 after the crop, covered at 1920 x 1444 (staging's own code, origin/staging 39c21aed); the cap had held 400 x 300.
       name: "a PNG cropped to an odd width (399 x 300) is held at the box the export always made of it",
       photo: [400, 300],
       png: true,
@@ -729,8 +744,13 @@ describe("art-daddy/backlog#315: the copy a held photo keeps", () => {
         });
         const clip = buildRenderCommand(loaded.seconds, out, { range, holdPictures: true });
         const before = await readEveryFrame(buildRenderCommand(loaded.seconds, out, { range }), 0);
-        for (const plan of [whole, clip]) {
+        console.log(`[backlog#315] copy ${c.name}: read for every frame ${before.join(" x ")}`);
+        for (const [door, plan] of [
+          ["whole timeline", whole],
+          ["clip on its own", clip],
+        ] as const) {
           const copy = await heldCopy(plan, 0);
+          console.log(`[backlog#315] copy ${c.name}: held ${copy.join(" x ")} through the ${door}`);
           expect(copy, "the copy is the size the export made before it was held").toEqual(before);
           c.copy(copy);
         }
