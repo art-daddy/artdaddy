@@ -113,10 +113,50 @@ describe("the size an SVG says it is", () => {
     );
   });
 
+  it("reads every way SVG writes a number, and every unit, at 96 pixels an inch", () => {
+    for (const [length, px] of [
+      ["+12", 12],
+      [".25", 0.25],
+      ["1e+2", 100],
+      ["2e10", 2e10],
+      ["1PX", 1],
+      ["1pc", 16],
+      ["2.54cm", 96],
+      ["101.6Q", 96],
+      ["25.4mm", 96],
+      ["72pt", 96],
+      ["1in", 96],
+      ["1ex", 8],
+    ] as const)
+      expect(svgLengthPx(length), length).toBeCloseTo(px, 6);
+  });
+
   it("reads a viewBox only when it has four numbers and a size above zero", () => {
     expect(svgViewBox("0 0 10 20")).toEqual({ w: 10, h: 20 });
-    for (const bad of ["0 0 10", "0 0 -10 20", "0 0 10 0", "a b c d", "0 0 10 20 30", null])
+    expect(svgViewBox(" -5,-5  10 ,\t20 ")).toEqual({ w: 10, h: 20 });
+    for (const bad of [
+      "0 0 10",
+      "0 0 -10 20",
+      "0 0 10 0",
+      "a b c d",
+      "a 0 10 20",
+      "0 0 10 20 30",
+      null,
+    ])
       expect(svgViewBox(bad), String(bad)).toBeNull();
+  });
+
+  it("keeps its own width and height when a viewBox of another shape is there too", () => {
+    expect(svgOwnSize({ width: "100", height: "100", viewBox: "0 0 200 100" })).toEqual(
+      own(100, 100),
+    );
+  });
+
+  it("takes a stated size up to a million pixels on either edge, and refuses one past it", () => {
+    expect(svgSizeProblem(own(SVG_MAX_STATED_EDGE, 5))).toBeNull();
+    expect(svgSizeProblem(own(5, SVG_MAX_STATED_EDGE))).toBeNull();
+    expect(svgSizeProblem(own(SVG_MAX_STATED_EDGE + 1, 5))).not.toBeNull();
+    expect(svgSizeProblem(own(5, SVG_MAX_STATED_EDGE + 1))).not.toBeNull();
   });
 });
 
@@ -250,6 +290,55 @@ describe("what the text alone says before anything parses it", () => {
     expect(svgTextProblem(web)).toBe(SVG_READS_OUTSIDE);
     const param = `<!DOCTYPE svg [<!ENTITY % p "x"> %p;]><svg/>`;
     expect(svgTextProblem(param)).toBe(SVG_READS_OUTSIDE);
+    const spaced = `<!DOCTYPE svg [<!ENTITY   x\tSYSTEM "f">]><svg/>`;
+    expect(svgTextProblem(spaced)).toBe(SVG_READS_OUTSIDE);
+  });
+
+  it("finds the DOCTYPE's declarations past quoted literals and comments that hold its own brackets", () => {
+    const outside = `<!ENTITY x SYSTEM "f">`;
+    // A '>' in a quoted identifier is not the DOCTYPE's end, so the declarations after it are read.
+    expect(svgTextProblem(`<!DOCTYPE svg PUBLIC "a>b" "c" [${outside}]><svg/>`)).toBe(
+      SVG_READS_OUTSIDE,
+    );
+    // A ']' in a quoted value or a comment is not the end of the declarations.
+    expect(svgTextProblem(`<!DOCTYPE svg [<!ENTITY a "]">${outside}]><svg/>`)).toBe(
+      SVG_READS_OUTSIDE,
+    );
+    expect(svgTextProblem(`<!DOCTYPE svg [<!-- ] -->${outside}]><svg/>`)).toBe(SVG_READS_OUTSIDE);
+    // ...and a '[' in a quoted identifier does not open them.
+    expect(svgTextProblem(`<!DOCTYPE svg SYSTEM "[${outside}]"><svg/>`)).toBeNull();
+    // A DOCTYPE with no declarations has none to grow.
+    expect(svgTextProblem(`<!DOCTYPE svg PUBLIC "a" "b"><svg>&x;&x;</svg>`)).toBeNull();
+  });
+
+  it("measures what entities write out, as XML writes them", () => {
+    const doc = (decls: string, body: string) =>
+      `<!DOCTYPE svg [${decls}]><svg xmlns="http://www.w3.org/2000/svg"><text>${body}</text></svg>`;
+    const kb = "x".repeat(1024);
+    // Exactly the limit is taken; a byte more is not.
+    expect(svgTextProblem(doc(`<!ENTITY a "${kb}">`, "&a;".repeat(1024)))).toBeNull();
+    expect(svgTextProblem(doc(`<!ENTITY a "${kb}x">`, "&a;".repeat(1024)))).toBe(SVG_TEXT_GROWS);
+    // Single-quoted values count as double-quoted ones do.
+    expect(svgTextProblem(doc(`<!ENTITY a '${kb}x'>`, "&a;".repeat(1024)))).toBe(SVG_TEXT_GROWS);
+    // An entity's references to others are written out too: 1000 of a 10-character one are 10,000 characters.
+    const ten = `<!ENTITY a "${"x".repeat(10)}"><!ENTITY b "${"&a;".repeat(1000)}">`;
+    expect(svgTextProblem(doc(ten, "&b;".repeat(80)))).toBeNull(); // 800,000
+    expect(svgTextProblem(doc(ten, "&b;".repeat(120)))).toBe(SVG_TEXT_GROWS); // 1,200,000
+    // References inside the declarations themselves are not the document's.
+    const big = `<!ENTITY a "${kb}"><!ENTITY b "${"&a;".repeat(1000)}">`;
+    expect(svgTextProblem(doc(big, "&b;"))).toBeNull(); // 1,024,000
+    // The first declaration of a name is the one that counts.
+    const twice = `<!ENTITY a "x"><!ENTITY a "${kb}">`;
+    expect(svgTextProblem(doc(twice, "&a;".repeat(2000)))).toBeNull();
+    // A reference to an entity it does not declare (an HTML one) grows nothing here; the parser refuses it.
+    expect(svgTextProblem(doc(`<!ENTITY a "&nbsp;x">`, "&a;&nbsp;&amp;&#38;"))).toBeNull();
+  });
+
+  it("refuses a file that declares more entities than any drawing needs", () => {
+    const decls = (n: number) =>
+      Array.from({ length: n }, (_, i) => `<!ENTITY e${i} "x">`).join("");
+    expect(svgTextProblem(`<!DOCTYPE svg [${decls(1000)}]><svg/>`)).toBeNull();
+    expect(svgTextProblem(`<!DOCTYPE svg [${decls(1001)}]><svg/>`)).toBe(SVG_TEXT_GROWS);
   });
 
   it("refuses more elements than may be drawn, before a parser builds them", () => {
@@ -257,6 +346,17 @@ describe("what the text alone says before anything parses it", () => {
     expect(svgTextProblem(many)).toBe(SVG_TOO_MANY);
     const enough = `<svg xmlns="http://www.w3.org/2000/svg">${"<g/>".repeat(SVG_MAX_ELEMENTS - 1)}</svg>`;
     expect(svgTextProblem(enough)).toBeNull();
+    // Text is not elements, however long.
+    const words = `<svg xmlns="http://www.w3.org/2000/svg"><text>${"a b ".repeat(SVG_MAX_ELEMENTS)}</text></svg>`;
+    expect(svgTextProblem(words)).toBeNull();
+  });
+
+  it("counts as an element every tag an XML name can start, and nothing else after a '<'", () => {
+    const tags = (start: string) => `<${start}x/>`.repeat(SVG_MAX_ELEMENTS + 1);
+    for (const start of ["A", "Z", "a", "z", "_", ":", "\u00e9"])
+      expect(svgTextProblem(tags(start)), start).toBe(SVG_TOO_MANY);
+    for (const start of ["@", "[", "`", "{", "\u007f", "1", "!", "?", "/", " "])
+      expect(svgTextProblem(tags(start)), JSON.stringify(start)).toBeNull();
   });
 
   it("says a file over the size limit is too big, with its size", () => {
@@ -294,6 +394,22 @@ describe("the text of an SVG file", () => {
     expect(svgTextOf(new Uint8Array([0xef, 0xbb, 0xbf, ...utf8("<svg/>")]))).toBe("<svg/>");
   });
 
+  it("takes a byte-order mark only when all of it is there, and drops nothing else", () => {
+    for (const lead of [
+      [0xef, 0xbb, 0x20],
+      [0xef, 0x20, 0xbf],
+      [0x20, 0xbb, 0xbf],
+      [0xff, 0x20, 0x20],
+      [0x20, 0xfe, 0x20],
+      [0xfe, 0x20, 0x20],
+      [0x20, 0xff, 0x20],
+    ]) {
+      const text = svgTextOf(new Uint8Array([...lead, ...utf8("<svg/>")]));
+      expect(text, JSON.stringify(lead)).toContain("<svg/>");
+      expect(text.length, JSON.stringify(lead)).toBeGreaterThan("<svg/>".length);
+    }
+  });
+
   it("is read as UTF-16 when it starts with that byte-order mark", () => {
     const le = [0xff, 0xfe, ...[..."<svg/>"].flatMap((c) => [c.charCodeAt(0), 0])];
     expect(svgTextOf(new Uint8Array(le))).toBe("<svg/>");
@@ -304,6 +420,10 @@ describe("the text of an SVG file", () => {
   it("is read in the encoding its XML declaration names", () => {
     const head = utf8(`<?xml version="1.0" encoding="ISO-8859-1"?><svg>`);
     expect(svgTextOf(new Uint8Array([...head, 0xe9, ...utf8("</svg>")]))).toContain("<svg>é</svg>");
+    const spaced = utf8(`<?xml version="1.0" encoding = 'windows-1252' ?><svg>`);
+    expect(svgTextOf(new Uint8Array([...spaced, 0x80, ...utf8("</svg>")]))).toContain(
+      "<svg>€</svg>",
+    );
     // A name this platform does not know is read as UTF-8, not refused.
     expect(svgTextOf(utf8(`<?xml version="1.0" encoding="x-nonsense"?><svg/>`))).toContain(
       "<svg/>",

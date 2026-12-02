@@ -1367,6 +1367,30 @@ describe("an SVG brought in through any door", () => {
     expect(reasons()).toEqual(["image_too_large", "image_too_large"]);
   });
 
+  it("refuses, in words and with the word for why, an SVG of too many shapes, one whose entities grow it or read other files, and one with another SVG inside", async () => {
+    const NS = 'xmlns="http://www.w3.org/2000/svg"';
+    const many = await refused(`<svg ${NS}>${"<g/>".repeat(200_001)}</svg>`);
+    expect(many.error).toContain("it has more than 200,000 shapes, too many to draw.");
+    let laughs = `<!ENTITY l0 "lol">`;
+    for (let i = 1; i < 10; i++) laughs += `<!ENTITY l${i} "${`&l${i - 1};`.repeat(10)}">`;
+    const grows = await refused(`<!DOCTYPE svg [${laughs}]><svg ${NS}><text>&l9;</text></svg>`);
+    expect(grows.error).toContain(
+      "it repeats its own text so many times that it would grow too large to draw.",
+    );
+    const reads = await refused(
+      `<!DOCTYPE svg [<!ENTITY x SYSTEM "file:///C:/Windows/win.ini">]><svg ${NS}><text>&x;</text></svg>`,
+    );
+    expect(reads.error).toContain(
+      "it asks to read other files as it is opened, which ArtDaddy does not allow.",
+    );
+    const inner = `data:image/svg+xml;base64,${btoa(`<svg ${NS}/>`)}`;
+    const nested = await refused(`<svg ${NS}><image href="${inner}" width="1" height="1"/></svg>`);
+    expect(nested.error).toContain(
+      "it has another SVG picture inside it, which ArtDaddy does not draw.",
+    );
+    expect(reasons()).toEqual(["image_too_large", "image_too_large", "other", "other"]);
+  });
+
   it("refuses an SVG the web view could not draw, and says so", async () => {
     setSvgDrawer(async () => {
       throw new Error("the canvas went away");
