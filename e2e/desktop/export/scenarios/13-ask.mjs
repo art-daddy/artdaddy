@@ -556,7 +556,8 @@ export const scenarios = [
         await answer(t, "dialog", STALL_Q, "Stop");
         await stoppedChecks(t, started, mcp, reports, "person_dialog", s0);
 
-        // 6. The next export, of the same project, right after.
+        // 6. The next export, of the same project, right after (the encoder is no longer held).
+        slowPc(t, "open");
         const again = await exportAgain(t, "after-stop.mp4");
         const startedIn = await waitForPercent(t.d, 1, 120_000).then(() => (performance.now() - again.savedAt) / 1000, () => null);
         t.check("the next export started (its bar moved within two minutes)", startedIn !== null, startedIn === null ? "no progress" : `${round1(startedIn)} s`);
@@ -778,7 +779,8 @@ export const scenarios = [
         t.note(`chip storage after Stop: ${JSON.stringify(await chipKeys())}`);
         const card = await cardState(t.d);
         t.note(`the card after Stop: ${card?.text ?? "no card"}; buttons: try again ${JSON.stringify(card?.tryAgain ?? [])}`);
-        // What the person's next try does: export the same project again.
+        // What the person's next try does: export the same project again (the encoder no longer held).
+        slowPc(t, "open");
         const again = await exportAgain(t, "chip-next-try.mp4");
         await waitForPercent(t.d, 3, 180_000).catch(() => {});
         const next = /-c:v\s+(\S+)/.exec(exportProcesses()[0]?.cmd ?? "")?.[1] ?? "unknown";
