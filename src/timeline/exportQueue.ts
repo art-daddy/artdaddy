@@ -17,6 +17,7 @@
 //   one owner    - a destination already queued is REFUSED rather than raced, so two exports
 //                  cannot interleave writes to one path.
 import { openProjectJobs } from "../tools/genJobs";
+import { newJobId } from "../project/jobLedger";
 import { joinPath, type ProjectStoreAccess } from "../tools/store";
 import type { ClientToolContext } from "../tools/context";
 import {
@@ -65,6 +66,14 @@ import type { ChoiceFacts } from "./exportChoice";
 import type { LeanRecord } from "./leanRecord";
 import { CHIP_MAKERS, type ChipMaker, type ModeReason, type SizeClass } from "./exportEncoder";
 import { askQuestion, hostMounted, type QuestionOutcome } from "../store/exportQuestionHost";
+import {
+  AWAITING_STATE,
+  createAwaitingRegistry,
+  laneRow,
+  type Lane,
+  type LaneFile,
+  type LaneOutcome,
+} from "./exportAwaiting";
 import {
   assessExport,
   estimateExport,
@@ -200,6 +209,34 @@ const restartGaps = new Map<string, AbortController>();
 /** Exports a Cancel was asked of and that have not settled. Noted at once, before the delivery owner answers, so the
  *  decision to start an export again never misses a Cancel that is still on its way. */
 const cancelAsked = new Set<string>();
+
+/** Requests asked over MCP that wait on the person's yes, and those that ended without being admitted
+ *  (exportAwaiting.ts). manage_exports lists and cancels them under the job ids their callers were given, which are the
+ *  ids they are admitted under, so the same id follows the export from the question to its end. */
+const awaiting = createAwaitingRegistry({
+  newId: newJobId,
+  now: () => Date.now(),
+  changed: () => changed(),
+});
+
+/** A request is about to be made over MCP: its lane, whose signal the request is made with. The call's cancel reaches the
+ *  request through it until the request waits on the person; from then on only a cancel of the export does. Its
+ *  `waiting` resolves at that moment, which is when the caller is answered (exportItems.ts `exportToolCall`). */
+export function openExportLane(call: AbortSignal | undefined): Lane {
+  return awaiting.open(call);
+}
+
+/** The files of a lane's request as its caller is told of them: the ids they are admitted under, their names and the
+ *  question the person is asked. */
+export function exportLaneFiles(lane: Lane): LaneFile[] {
+  return awaiting.filesOf(lane);
+}
+
+/** A lane's request is over (its caller had the answer to it, or was answered while it waited): the files of it that were
+ *  not admitted end as `outcome`, and are returned. */
+export function endExportLane(lane: Lane, outcome: LaneOutcome | null, error?: string): LaneFile[] {
+  return awaiting.end(lane, outcome, error);
+}
 
 const RESTART_LOG_LIMIT = 50;
 /** What each decision to start an export again came to, newest last: a local record for a bug report. Nothing is sent.
@@ -674,7 +711,7 @@ export function listExportOutcomes(): Array<Record<string, unknown>> {
   const now = Date.now();
   const feeds = useExportJob.getState();
   const waiting = records.filter((r) => r.state === "queued" && !r.cancelling);
-  return records.map((r) => {
+  const rows = records.map((r) => {
     // The assistant holds the export's first attempt's id for as long as the export lasts, so that is the id it is shown
     // whichever attempt is the live one (exportAttempts.ts).
     const attempt = attempts.describe(r.job_id);
@@ -754,6 +791,23 @@ export function listExportOutcomes(): Array<Record<string, unknown>> {
       ...(failure ? { ...failure, ...(r.chipFailed ? { chip_failed: true } : {}) } : {}),
     };
   });
+  // Requests asked over MCP that wait on the person's yes, or ended without being admitted (exportAwaiting.ts), in the
+  // order they started waiting among the exports that were admitted.
+  const lanes = awaiting.views();
+  if (lanes.length === 0) return rows;
+  return [
+    ...rows.map((row, index) => ({ at: records[index].startedAt, row })),
+    ...lanes.map((file) => ({
+      at: file.since,
+      row: laneRow(
+        file,
+        now,
+        file.state === "failed" ? failureForAssistant(file.error, false) : undefined,
+      ),
+    })),
+  ]
+    .sort((a, b) => a.at - b.at)
+    .map((entry) => entry.row);
 }
 
 /** What the assistant is told about a failed export, in `manage_exports` and in the wake alike: 0.27.0's sentence (the chip's, when the chip
@@ -864,6 +918,8 @@ function noteCancelled(jobId: string, by: ExportCanceller): void {
  *  `by` says who stopped it, for the report's story: the person (in the export dialog, on the card,
  *  in the queue), the assistant, or the app itself (quitting). */
 export function cancelExport(jobId: string, by: ExportCanceller = "app"): boolean {
+  // A request that waits on the person's yes has no job yet (exportAwaiting.ts): it stops, and its question is put away.
+  if (awaiting.cancel(jobId)) return true;
   // A Cancel that reaches the gap between an attempt's end and the next one's start (exportAttempts.ts): the restart must
   // not start, and the export ends cancelled. Looked at before anything else, because the ended attempt has no controller.
   if (attempts.cancelPending(jobId)) {
@@ -963,6 +1019,7 @@ export function waitForExports(
   signal?: AbortSignal,
 ): Promise<void> {
   const open = (): boolean =>
+    awaiting.isWaiting(jobId) ||
     records.some((r) => (jobId === null || r.job_id === attempts.current(jobId)) && isOpen(r));
   if (ms <= 0 || signal?.aborted || !open()) return Promise.resolve();
   return new Promise((resolve) => {
@@ -1003,7 +1060,7 @@ export async function manageExportsTool(
   const action = String(args.action ?? "list").trim() || "list";
   if (action === "list") {
     const only = String(args.job_id ?? "").trim() || null;
-    if (only && !records.some((r) => r.job_id === attempts.current(only)))
+    if (only && !awaiting.view(only) && !records.some((r) => r.job_id === attempts.current(only)))
       return {
         ok: false,
         error: `no export with job_id '${only}' in this session; manage_exports action='list' shows them`,
@@ -1013,7 +1070,10 @@ export async function manageExportsTool(
     const rows = listExportOutcomes().filter(
       (r) => only === null || r.job_id === attempts.publicId(only),
     );
-    const open = rows.filter((r) => r.state === "running" || r.state === "queued").length;
+    // One that waits on the person's yes is not finished either (exportAwaiting.ts).
+    const open = rows.filter(
+      (r) => r.state === "running" || r.state === "queued" || r.state === AWAITING_STATE,
+    ).length;
     return { ok: true, exports: rows, ...(open > 0 ? unfinishedHint(open, waitedMs) : {}) };
   }
   if (action !== "cancel")
@@ -1021,6 +1081,22 @@ export async function manageExportsTool(
 
   const askedId = String(args.job_id ?? "").trim();
   if (!askedId) return { ok: false, error: "job_id is required to cancel an export" };
+  // A request that waits on the person's yes (exportAwaiting.ts): it stops before anything is admitted, and its question is
+  // put away. One that already ended that way says how.
+  if (awaiting.cancel(askedId)) return { ok: true, cancelled: true };
+  const unadmitted = awaiting.view(askedId);
+  if (unadmitted)
+    return {
+      ok: true,
+      cancelled: false,
+      state: unadmitted.state,
+      note:
+        unadmitted.state === "declined"
+          ? "the user chose Cancel on ArtDaddy's question, so it never started; nothing to cancel"
+          : unadmitted.state === "cancelled"
+            ? "that export was already cancelled"
+            : "that export never started; nothing to cancel",
+    };
   // The id the assistant holds is the export's first attempt's: a Cancel in the gap before the app's restart, or after
   // it, reaches the live attempt (exportAttempts.ts).
   if (attempts.hasPending(askedId))
@@ -1427,6 +1503,7 @@ export function __resetExportQueue(): void {
   cancelAsked.clear();
   restartLog.length = 0;
   attempts.reset();
+  awaiting.reset();
   __resetAdmission3c();
   __resetHelp3c();
   records.length = 0;
@@ -1766,8 +1843,10 @@ async function askNatively(
  *  enough free memory, not enough room on a drive, a heads-up. One question at a time, and after
  *  *Continue* on a memory or space question the PC is measured again, so closing programs or freeing
  *  space really counts and a repeat is the same question with the new numbers. Resolves with whether the
- *  room for the files is established; throws {@link ExportRequestError} when nothing may start. */
-async function confirmExportRequest(specs: readonly ExportSpec[]): Promise<boolean> {
+ *  room for the files is established; throws {@link ExportRequestError} when nothing may start. A request asked over
+ *  MCP (`lane`) has its caller answered the moment it first asks the person, and goes on waiting without the call
+ *  (exportAwaiting.ts). */
+async function confirmExportRequest(specs: readonly ExportSpec[], lane?: Lane): Promise<boolean> {
   const refuse = async (status: "cancelled" | "declined" | "blocked"): Promise<never> => {
     throw new ExportRequestError(
       status === "blocked"
@@ -1781,6 +1860,19 @@ async function confirmExportRequest(specs: readonly ExportSpec[]): Promise<boole
   };
   const stopped = () =>
     specs.some((spec) => spec.submissionSignal?.aborted || !spec.store.sessionLive());
+  // Over MCP, the person is about to be asked: the caller is answered now with the ids its files will be admitted under,
+  // and from here the request no longer follows the call, so the question stays until the person answers it.
+  const waitOnPerson = (question: ExportQuestion): void => {
+    if (!lane) return;
+    awaiting.ask(
+      lane,
+      specs.map((spec) => ({
+        filename: spec.filename,
+        operation: spec.copyOf ? ("copy" as const) : ("render" as const),
+      })),
+      question.title,
+    );
+  };
   // The plan's choice is part of every export's story, once, before anything is asked.
   for (const spec of specs) {
     const plan = spec.meta?.plan;
@@ -1813,6 +1905,7 @@ async function confirmExportRequest(specs: readonly ExportSpec[]): Promise<boole
     }
     if (!hostMounted()) {
       for (const question of questions) {
+        waitOnPerson(question);
         const decision = await askNatively(specs, question);
         if (stopped()) return refuse("cancelled");
         if (decision === "cancel") return refuse("declined");
@@ -1822,6 +1915,7 @@ async function confirmExportRequest(specs: readonly ExportSpec[]): Promise<boole
       return storageReady;
     }
     const question = questions[0];
+    waitOnPerson(question);
     const outcome = await askInDialog(specs, question);
     if (stopped()) return refuse("cancelled");
     switch (outcome.answer) {
@@ -1909,10 +2003,17 @@ export async function submitExports(request: readonly ExportSpec[]): Promise<Exp
   }
   // The request is being asked its questions: the PC's speed check stops, and does not start, until it is admitted or refused.
   const asking = beginExportAsk();
-  const storageReady = await confirmExportRequest(specs).finally(asking);
+  // A request asked over MCP (exportAwaiting.ts): every file of it carries its lane's signal.
+  const lane = awaiting.laneOf(specs.map((spec) => spec.submissionSignal));
+  const storageReady = await confirmExportRequest(specs, lane).finally(asking);
   const submitted: ExportSubmission[] = [];
   try {
-    for (const spec of specs) submitted.push(await admitExport(spec, storageReady));
+    for (let index = 0; index < specs.length; index++) {
+      // Admitted under the id its caller was given while it waited on the person, when it was given one.
+      const given = lane ? awaiting.idOf(lane, index) : undefined;
+      submitted.push(await admitExport(specs[index], storageReady, given));
+      if (lane) awaiting.admitted(lane, index);
+    }
   } catch (error) {
     const failed = specs[submitted.length];
     throw new ExportRequestError(
@@ -1926,7 +2027,13 @@ export async function submitExports(request: readonly ExportSpec[]): Promise<Exp
   return submitted;
 }
 
-async function admitExport(spec: ExportSpec, storageReady: boolean): Promise<ExportSubmission> {
+/** Admit one confirmed export. `given` is the job id its caller already holds (a request asked over MCP that waited on the
+ *  person's yes, exportAwaiting.ts): the export is admitted under exactly that id, or not at all. */
+async function admitExport(
+  spec: ExportSpec,
+  storageReady: boolean,
+  given?: string,
+): Promise<ExportSubmission> {
   spec = {
     ...spec,
     dependencies: [...spec.dependencies],
@@ -1997,7 +2104,10 @@ async function admitExport(spec: ExportSpec, storageReady: boolean): Promise<Exp
           tool: "export",
           label: `the export ${spec.filename}`,
           ...(session ? { session } : {}),
+          ...(given ? { id: given } : {}),
         });
+        if (given && jobId !== given)
+          throw new Error("the export could not be admitted under the job id its caller was given");
         const copyPath = spec.copyOf ? await spec.store.resolveMediaRef(spec.copyOf) : null;
         if (spec.copyOf && !copyPath) throw new Error("copy export source is unavailable");
         lease?.assertCanCommit();

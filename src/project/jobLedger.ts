@@ -91,6 +91,10 @@ function newId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+/** A new job id, by the ledger's own rule: for work whose id is given out before its record is begun (an export an
+ *  outside assistant was answered for while the person had still to say yes to it, timeline/exportAwaiting.ts). */
+export const newJobId = (): string => newId();
+
 export function jobsPath(projectDir: string): string {
   return joinPath(projectDir, INTERNAL_DIR, "jobs.json");
 }
@@ -230,11 +234,16 @@ export class JobLedger {
     owner?: string;
     api?: string;
     started_by?: "chat" | "elsewhere";
+    /** The id the job is to have, when it was already given out (one {@link newJobId} made). Refused when a job of this
+     *  ledger already has it: two jobs under one id would answer for each other. */
+    id?: string;
   }): Promise<string> {
     if (this.unreadable) await this.load(); // a lock that has cleared needs no restart
     if (this.unreadable) throw new JobLedgerUnreadableError(this.unreadableReason);
+    if (spec.id !== undefined && (!spec.id || this.records.some((r) => r.id === spec.id)))
+      throw new Error(`the job id '${spec.id}' is empty or already on record`);
     const rec: JobRecord = {
-      id: newId(),
+      id: spec.id ?? newId(),
       kind: spec.kind,
       tool: spec.tool,
       label: spec.label,
