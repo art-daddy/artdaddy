@@ -10,6 +10,7 @@
 //   still does what it did.
 //
 //   node --experimental-websocket e2e/desktop/attention/qa.mjs [--page pr|staging] [--page-commit <sha>] [--only a,b]
+//                                                             [--src-change <what was changed on purpose>]
 //
 // Groups, in the order they run (--only picks some; a group that needs a clip on the timeline places one):
 //   canvas    a clip that does not fit the project's chosen canvas: the box in front (Keep Current), then behind
@@ -464,9 +465,12 @@ async function main() {
     // The page is this worktree's src/ as it is on disk: say which commit's src/ that is.
     srcIsPageCommit: git("diff", "--quiet", pageCommit, "--", "src").status === 0,
     shellIsHeadShell: git("diff", "--quiet", head, "--", "src-tauri").status === 0,
+    // A page changed on purpose (a line broken to show the checks can fail) says what was changed.
+    srcChange: arg("src-change") || null,
+    srcDiff: git("diff", "--stat", pageCommit, "--", "src").stdout.trim() || null,
   };
   process.env.ARTDADDY_BUILD ??= `${PAGE}@${pageCommit.slice(0, 12)}`;
-  if (!report.build.srcIsPageCommit)
+  if (!report.build.srcIsPageCommit && !report.build.srcChange)
     throw new Error(`src/ on disk is not ${pageCommit}'s src/: name the page's commit`);
   const linkBefore = spawnSync(
     "reg",
@@ -1699,21 +1703,31 @@ async function main() {
     } catch (e) {
       check("this run's projects are removed (folder and list)", false, { error: String(e) });
     }
-    if (made.trashed) {
+    // What this run sent to the Recycle Bin (the project deleted with OK; on a page with its answers swapped, any of
+    // them) is removed from it. Only this run's own project ids are touched.
+    const binIds = [made.trash, made.keep, made.main].filter(
+      (x) => x && x.startsWith(`${PREFIX}_`),
+    );
+    if (binIds.length) {
       const r = spawnSync(
         "powershell",
         [
           "-NoProfile",
           "-Command",
-          `$s = New-Object -ComObject Shell.Application; $b = $s.NameSpace(10); $n = 0; foreach ($i in @($b.Items() | Where-Object { $_.Name -eq '${made.trash}' })) { $r = $i.Path; $leaf = Split-Path $r -Leaf; $meta = Join-Path (Split-Path $r) ('$I' + $leaf.Substring(2)); Remove-Item -LiteralPath $r -Recurse -Force; if (Test-Path -LiteralPath $meta) { Remove-Item -LiteralPath $meta -Force }; $n++ }; $n`,
+          `$ids = @(${binIds.map((x) => `'${x}'`).join(",")}); $s = New-Object -ComObject Shell.Application; $b = $s.NameSpace(10); $n = 0; foreach ($i in @($b.Items() | Where-Object { $ids -contains $_.Name })) { $r = $i.Path; $leaf = Split-Path $r -Leaf; $meta = Join-Path (Split-Path $r) ('$I' + $leaf.Substring(2)); Remove-Item -LiteralPath $r -Recurse -Force; if (Test-Path -LiteralPath $meta) { Remove-Item -LiteralPath $meta -Force }; $n++ }; $n`,
         ],
         { encoding: "utf8" },
       );
-      check(
-        "the project sent to the Recycle Bin is removed from it",
-        Number(r.stdout.trim()) >= 1,
-        { removed: r.stdout.trim(), err: r.stderr.trim().slice(0, 200) },
-      );
+      if (made.trashed)
+        check(
+          "the project sent to the Recycle Bin is removed from it",
+          Number(r.stdout.trim()) >= 1,
+          {
+            removed: r.stdout.trim(),
+            err: r.stderr.trim().slice(0, 200),
+          },
+        );
+      else note(`Recycle Bin: ${r.stdout.trim() || 0} item(s) of this run removed`);
     }
     // A spare that was not trashed (the projects group did not get that far) is removed with the others.
     if (made.trash && !made.trashed && existsSync(projectDir(made.trash)) && d && running(app)) {
