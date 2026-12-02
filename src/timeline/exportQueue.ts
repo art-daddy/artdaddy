@@ -125,6 +125,7 @@ import {
   longRunNoteForAssistant,
   quietNoteForAssistant,
   quietSeconds,
+  savedBesideNote,
   shownTimeLeftSeconds,
   timeLeftNow,
   waitingNoteForAssistant,
@@ -1314,11 +1315,13 @@ function normalizeDest(p: string): string {
  *  on disk and the user has it, so a catalog failure must not turn a good export into a failed one.
  *  Committed WITHOUT the asking turn's origin: the export belongs to the queue (UJ-022), so it is
  *  catalogued even when it finishes after that turn was stopped or retired by the next message,
- *  which the gate's origin fence would refuse. The close fence still applies. */
+ *  which the gate's origin fence would refuse. The close fence still applies. `notes` is what the library says about the
+ *  file (an export saved beside a file that was already at its name says why). */
 async function registerExportInLibrary(
   store: ProjectStoreAccess,
   spec: Pick<ExportSpec, "destPath" | "filename"> & { jobId: string },
   identity: ExportDelivery["identity"],
+  notes?: string,
 ): Promise<string | null> {
   try {
     const { registerLibraryClip, stageByPath } = await import("../tools/import");
@@ -1332,6 +1335,7 @@ async function registerExportInLibrary(
       "video",
       { kind: "export", job_id: spec.jobId, identity },
       spec.destPath,
+      notes ? { notes } : undefined,
     );
     return entry.id;
   } catch {
@@ -2459,7 +2463,9 @@ async function settle(x: Settle): Promise<void> {
   let { error } = x.run;
   let publishedIdentity: ExportDelivery["identity"] = null;
   let publicationPending = false;
-  const { cancelled, stderrTail, warnings } = x.run;
+  const { cancelled, stderrTail } = x.run;
+  let warnings = x.run.warnings;
+  let besideNote: string | undefined;
   if (!error && staged) {
     try {
       const port = deliveryPorts.get(x.jobId);
@@ -2480,6 +2486,18 @@ async function settle(x: Settle): Promise<void> {
       publishedIdentity = published.identity;
       publicationPending = false;
       await releaseStaging(x.stagePath);
+      // A recovery (a later launch than the one that admitted the export) that found a file at the destination left it as
+      // it was and saved the export beside it (src-tauri jobs.rs `recovered_publication_target`): from here the export is
+      // the file it was saved as, and the person, the assistant and the library are told why its name is not the one asked.
+      const savedAs = published.dest_path.split(/[\\/]/).pop() ?? "";
+      const cut = Math.max(x.destPath.lastIndexOf("/"), x.destPath.lastIndexOf("\\"));
+      const asked = x.destPath.slice(cut + 1);
+      if (savedAs && asked && savedAs !== asked) {
+        besideNote = savedBesideNote(asked, savedAs);
+        x = { ...x, filename: savedAs, destPath: `${x.destPath.slice(0, cut + 1)}${savedAs}` };
+        warnings = [...warnings, besideNote];
+        patch(x.jobId, { filename: x.filename, destPath: x.destPath, note: besideNote });
+      }
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     }
@@ -2578,7 +2596,7 @@ async function settle(x: Settle): Promise<void> {
   // file is that file's bytes, so it is that file's ref.
   const mediaRef = error
     ? null
-    : (x.copyOf ?? (await registerExportInLibrary(x.store, x, publishedIdentity)));
+    : (x.copyOf ?? (await registerExportInLibrary(x.store, x, publishedIdentity, besideNote)));
   if (mediaRef) patch(x.jobId, { mediaRef });
   if (!publicationPending) reserved.delete(x.key);
 
@@ -3111,7 +3129,7 @@ async function finishAdopted(
   if (done && useExportJob.getState().abort && done.state !== "running" && done.state !== "queued")
     useExportJob.getState().finish({
       phase: done.state === "done" ? "done" : done.state === "cancelled" ? "cancelled" : "failed",
-      savedTo: done.state === "done" ? m.destPath : null,
+      savedTo: done.state === "done" ? done.destPath : null,
       error: done.error ?? null,
     });
 }

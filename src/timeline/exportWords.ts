@@ -364,6 +364,13 @@ export function longRunNoteForAssistant(): string {
   return `Waiting for your answer: ${describeLongRunQuestion().toLowerCase()}. ArtDaddy is asking on the export card, in its window, whether to keep going or stop; the export keeps running meanwhile, and the app does not stop it by itself. Pass this on to the person, and do not cancel the export unless their latest message asks you to stop it.`;
 }
 
+/** What the card, the assistant and the library are told when an export finished after the app was started again (a crash
+ *  or a quit interrupted it) found a file at its destination. A recovery replaces nothing, whatever the file is: it is left
+ *  as it was, and the export is saved beside it under the next free name, as a default destination is numbered. */
+export function savedBesideNote(asked: string, savedAs: string): string {
+  return `A file was already at “${asked}” when ArtDaddy reopened, so this export was saved beside it as “${savedAs}”. That file was not touched.`;
+}
+
 /** What an export is expected to take: one sentence for the Export dialog before the click and for the chat card while it runs (the card leaves a guess out).
  *  Nothing when there is no time to say. An assistant is told it through {@link describeExpectedForAssistant}, which says nothing for a guess.
  *  `all` is for several files run one after another: it names the time in all and no size, which is one file's. */

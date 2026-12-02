@@ -234,7 +234,13 @@ export interface Run {
 /** A supervised export that is running (rendering, no report yet), as a person's or an assistant's click makes one. With `history` the PC has an earlier export of
  *  that many seconds, so the export is admitted with an expectation from it; without it the expectation is a guess. */
 export async function startRun(
-  over: { history?: number | null; dest?: string; kit?: Awaited<ReturnType<typeof fresh>> } = {},
+  over: {
+    history?: number | null;
+    dest?: string;
+    kit?: Awaited<ReturnType<typeof fresh>>;
+    /** What the export's own record says beyond the defaults (metaOf): its project, the encoder it was given. */
+    meta?: Record<string, unknown>;
+  } = {},
 ): Promise<Run> {
   const { fs, store, jobs } = over.kit ?? (await fresh());
   if (over.history) useExportJob.setState({ calibrations: [earlier(over.history)] });
@@ -246,7 +252,11 @@ export async function startRun(
   let wake!: () => void;
   const gate = new Promise<void>((resolve) => (wake = resolve));
   const sub = await submitExport({
-    ...described(store, { destPath: dest, stagePath: stage }),
+    ...described(store, {
+      destPath: dest,
+      stagePath: stage,
+      ...(over.meta ? { meta: metaOf(over.meta) } : {}),
+    }),
     supervisor: jobs,
     via: "chat",
     origin: AGENT,
