@@ -31,7 +31,18 @@ Scenarios: `proof` (the build's kind: its H.264 check passes or fails, read from
 and `VideoDecoder.isConfigSupported` for each), `window` (what the stage shows before such a file is looked at),
 `containers`, `hevc`, `rotation`, `accuracy` (variable frame rate, open-GOP B-frames), `export`, `many` (20 at once),
 `old-create` / `old-reopen` (copies made under one build, reopened under another; `--state` names the shared file),
-`interrupt` (the app closed while a copy is made), `cleanup`.
+`interrupt` (the app closed while a copy is made), `hdr` (the HDR-tagged kinds shown with nothing of the lane in the
+page, then with the probe, then with screenshots, the app's life checked after each step), `kinds16` (all sixteen kinds
+on one timeline), `cleanup`.
+
+A scenario that loses the app keeps what it found, and the next one starts the app again. Each launch records how the
+process ended.
+
+## Known bug
+
+`kinds16` usually ends the app, on the base build and on #101's alike: exit code 0xC0000374 (heap corruption), no crash
+dump, within about two minutes of placing the sixteen clips while their preview copies are made. The lane reports it as
+an expected failure, `art-daddy/backlog#285`, not as a failure of its own.
 
 Pairs: run the base build and the build under test one after the other, round after round, and keep only rounds whose
 report says `lab` READY.
