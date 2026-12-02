@@ -46,6 +46,8 @@ const API_PORT = Number(process.env.ARTDADDY_QA_ATTENTION_API_PORT || 8333);
 const PROJECT_NAME = "sweep_qa-attention";
 /** How long after a wait begins its ask must have settled (the record and the shell's report). */
 const SETTLE_MS = 2_500;
+/** How long the stand-in takes to ask for the picture: the person turns to another window meanwhile. */
+const HOLD_MS = 6_000;
 
 const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 const runDir = path.join(root, "reports", "qa", "attention", `run-${stamp}`);
@@ -149,8 +151,8 @@ function startBackend() {
           /* a round with no body is answered in words */
         }
         const results = round?.round_input?.tool_results;
-        const result =
-          Array.isArray(results) && results.length > 0 ? answerInWords() : askForPicture();
+        const words = Array.isArray(results) && results.length > 0;
+        const result = words ? answerInWords() : askForPicture();
         if (round?.history_mode === "client") result.history_mode = "client";
         seen.push(`${new Date().toISOString()} POST ${p} 200 (${result.kind})`);
         res.writeHead(200, {
@@ -159,7 +161,13 @@ function startBackend() {
           "Cache-Control": "no-cache",
           "X-Request-ID": `qa-attention-${callSeq}`,
         });
-        res.end(`event: result\r\ndata: ${JSON.stringify(result)}\r\n\r\n`);
+        res.flushHeaders();
+        // The picture is asked for a moment after the prompt, as a model takes its time: long enough for the person to
+        // have turned to another window, which is when the approval lands.
+        setTimeout(
+          () => res.end(`event: result\r\ndata: ${JSON.stringify(result)}\r\n\r\n`),
+          words ? 0 : HOLD_MS,
+        );
         return;
       }
       answer(503, { detail: "attention check stand-in: no service here" });
@@ -451,14 +459,31 @@ async function main() {
       30_000,
     );
 
-    const askForAPicture = async () => {
+    // While the window is in front the person's input is real (CDP's pointer and keys). While it is behind, nothing is
+    // pressed that way: input sent over CDP gives the page the focus of a window nobody is looking at
+    // (document.hasFocus() turns true; found on the second run), which no person can do. What happens behind happens
+    // the way it does for a person away from the window: the model's answer lands, or the app opens something itself
+    // (here a click made by the page's own code, element.click(), which moves no focus).
+    const press = async (what, js) => {
+      const ok = await d.eval(
+        `(() => { const e = ${js}; if (!e) return false; e.click(); return true; })()`,
+      );
+      if (!ok) throw new Error(`nothing to press: ${what}`);
+    };
+    const buttonText = (text, within = "document") =>
+      `[...${within}.querySelectorAll('button')].find((b) => (b.innerText ?? '').trim() === ${JSON.stringify(text)})`;
+    const modal = `document.querySelector('[role="dialog"][aria-modal="true"]')`;
+
+    /** The person asks for a picture in the window (it is in front: they are typing). */
+    const sendPrompt = async () => {
       await d.click(composer);
       await d.type("Make a picture for the opening.");
       await d.key("Enter");
-      await d.waitFor(`document.body.innerText.includes('wants to:')`, 60_000);
+      await d.waitFor(`!document.querySelector(${JSON.stringify(composer)}).value`, 10_000);
     };
+    const approvalLands = () => d.waitFor(`document.body.innerText.includes('wants to:')`, 60_000);
     const refuse = async () => {
-      await d.clickText("Deny", { sel: "button" });
+      await press("Deny", buttonText("Deny"));
       await d.waitFor(
         `!document.body.innerText.includes('wants to:') && document.body.innerText.includes('All right, no picture.')`,
         60_000,
@@ -469,39 +494,44 @@ async function main() {
       );
     };
     const confirmDelete = async () => {
-      await d.click('[aria-label="Chat history"]');
+      await press("Chat history", `document.querySelector('[aria-label="Chat history"]')`);
       await d.waitFor(`!!document.querySelector('[aria-label^="Delete chat:"]')`, 10_000);
-      await d.click('[aria-label^="Delete chat:"]');
+      await press("Delete chat", `document.querySelector('[aria-label^="Delete chat:"]')`);
       await d.waitFor(`document.body.innerText.includes('Delete this chat?')`, 10_000);
     };
     const cancelConfirm = async () => {
-      await d.clickText("Cancel", { sel: "button" });
+      await press("Cancel", buttonText("Cancel", modal));
       await d.waitFor(`!document.body.innerText.includes('Delete this chat?')`, 10_000);
-      await d.key("Escape");
     };
 
     // 1. The approval bar with the window in front: the person is looking at it, nothing is asked.
     await toFront();
     await scenario(
       "approval, window in front: nothing asked",
-      askForAPicture,
+      async () => {
+        await sendPrompt();
+        await approvalLands();
+      },
       ({ inFront, outcomes, flashes }) =>
         inFront && outcomes.length > 0 && outcomes.every((o) => o === "in_front") && flashes === 0,
     );
     await refuse();
 
-    // 2. The approval bar behind another window: asked, and the shell is told to flash the app's button.
+    // 2. The person asks for a picture, turns to another window, and the approval lands while they are away: asked,
+    //    and the shell is told to flash the app's taskbar button.
+    await toFront();
+    await sendPrompt();
     await behind();
     await scenario(
       "approval, window behind another: the taskbar is asked to flash",
-      askForAPicture,
+      approvalLands,
       ({ inFront, outcomes, flashes }) =>
         !inFront && outcomes.filter((o) => o === "requested").length === 1 && flashes > 0,
     );
     await refuse();
 
     // 3. A confirm in the same absence: the request is already out (it lasts until the window is in front).
-    await d.click('[aria-label="New chat"]'); // the chat with the approvals is put away, so it can be deleted
+    await press("New chat", `document.querySelector('[aria-label="New chat"]')`); // puts the chat with the approvals away
     await sleep(500);
     await scenario(
       "confirm, same absence: the request already out, nothing more asked",
@@ -520,7 +550,7 @@ async function main() {
       outcomes: afterBack,
     });
 
-    // 5. A confirm behind another window, in a new absence: asked.
+    // 5. A confirm that opens while the window is behind another, in a new absence: asked.
     await behind();
     await scenario(
       "confirm (Delete this chat?), window behind another: the taskbar is asked to flash",
@@ -530,8 +560,8 @@ async function main() {
     );
     await cancelConfirm();
 
-    // 6. A box of the system's own (Rename project) behind another window. The Open Project dialog is opened in front,
-    //    as a person opens it; then they turn away, and the box is asked for (through the app's own button).
+    // 6. A box of the system's own (Rename project) that opens while the window is behind another. The Open Project
+    //    dialog is opened in front, as a person opens it; the box is then asked for while they are away.
     await toFront();
     await d.key("Escape");
     await d.clickText("File", { sel: "button" });
@@ -545,27 +575,29 @@ async function main() {
       }
     };
     await behind();
+    let boxAt = null;
     await scenario(
       "a box of the system's own (Rename project), window behind another: asked before it opens",
       async () => {
-        const at = await d.eval(`(() => {
-          const row = [...document.querySelectorAll('button')].find((b) => (b.innerText ?? '').trim() === ${JSON.stringify(PROJECT_NAME)})?.parentElement;
-          const rename = row?.querySelector('button[title="Rename"]');
-          if (!rename) return null;
-          rename.scrollIntoView({ block: 'center' });
-          const r = rename.getBoundingClientRect();
-          return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-        })()`);
-        if (!at) throw new Error("the Rename button of this run's project was not found");
-        await d.clickAtPoint(at.x, at.y);
+        await press(
+          "Rename",
+          `[...document.querySelectorAll('button')].find((b) => (b.innerText ?? '').trim() === ${JSON.stringify(PROJECT_NAME)})?.parentElement?.querySelector('button[title="Rename"]')`,
+        );
         const end = Date.now() + 10_000;
-        while (!dialogs.length && Date.now() < end) await sleep(100);
+        while (!dialogs.length && Date.now() < end) await sleep(50);
+        boxAt = dialogs[0]?.at ?? null;
       },
       ({ inFront, outcomes, flashes }) =>
         !inFront &&
         dialogs.some((x) => x.type === "prompt") &&
         outcomes.filter((o) => o === "requested").length === 1 &&
         flashes > 0,
+    );
+    const firstFlash = win.events.find(
+      (e) => e.event === "flash" && e.hwnd === appWindow.hwnd && boxAt && e.t >= boxAt - 5_000,
+    );
+    report.notes.push(
+      `Rename: the shell's first flash at ${firstFlash?.t ?? "none"}, the box opened at ${boxAt ?? "never"}`,
     );
     report.notes.push(`system boxes the page opened: ${JSON.stringify(dialogs)}`);
     d.onEvent = null;
