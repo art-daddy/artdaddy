@@ -576,6 +576,50 @@ export const scenarios = [
     },
   },
   {
+    // J1b: an export that stands still before its first progress (its encoder held from the start). The rule waits five minutes
+    // there (SLOW_START_SECONDS), not three: what does the card promise meanwhile, and when does it ask?
+    name: "ask-hung-before-first-picture",
+    group: "ask",
+    named: true,
+    needsMcp: true,
+    async run(t) {
+      if (!shimmed()) return t.notRun(SHIM_NEEDED);
+      const looks = [];
+      let started = null;
+      try {
+        shimPinned(false);
+        await onTheProcessor(t);
+        slowPc(t, "suspend");
+        started = await startExport(t, "hung at start", busyClip(FIXTURES, { seconds: 30, width: 1080, height: 1920 }));
+        const mcp = await mcpClient();
+        const w = looker(t, started, looks, mcp);
+        const q = await w.until((l) => asked(l) || ended(l), { every: 2000, mcpEvery: 5, ms: 540_000 });
+        if (!q || !asked(q)) {
+          t.check("the app asked within nine minutes", false, q ? `it ended: ${q.status}` : "no question");
+          return;
+        }
+        t.time("ask.hung-at-start.save-to-question", q.at * 1000, { rule: "300 s of idle before the first progress" });
+        t.note(`asked at ${q.at} s after Save: card "${q.cardStall}"; the card's line then: "${q.card}"`);
+        t.check("it asked no earlier than five minutes (the rule before the first progress)", q.at >= 295, `${q.at} s`);
+        await t.shot("question-before-first-picture");
+        const promises = looks.filter((l) => l.at < q.at && /If nothing moves for 3 minutes/.test(l.cardText ?? ""));
+        const late = promises.filter((l) => Number(/No progress for (\d+) min/.exec(l.cardText ?? "")?.[1] ?? 0) >= 3);
+        t.note(`the banner's promise was shown from ${promises[0]?.at ?? "-"} s to ${promises.at(-1)?.at ?? "-"} s; e.g. "${/This export has stopped moving.*?Keep going/.exec(late[0]?.cardText ?? promises[0]?.cardText ?? "")?.[0] ?? ""}"`);
+        t.check("the card never promised a question at 3 minutes once 3 minutes had passed with no question", late.length === 0,
+          late.length ? `${late.length} looks from ${late[0].at} s to ${late.at(-1).at} s said "No progress for 3+ min" and "If nothing moves for 3 minutes, ArtDaddy will ask you what to do." with no question yet` : "");
+        const reports = await watchReports(t.d);
+        const s0 = performance.now();
+        await answer(t, "card", STALL_Q, "Stop");
+        await stoppedChecks(t, started, mcp, reports, "person_card", s0);
+      } finally {
+        slowPc(t, "open");
+        shimPinned(true);
+        await cancelLeftovers(t);
+        writeFileSync(path.join(t.dir, "looks.json"), JSON.stringify(looks, null, 1));
+      }
+    },
+  },
+  {
     // J2: a disk that takes nothing for over three minutes, then takes again: the question goes by itself, the file completes.
     name: "ask-moves-again",
     group: "ask",
