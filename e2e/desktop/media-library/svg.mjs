@@ -252,6 +252,12 @@ function makeFiles() {
     mark,
     `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200" viewBox="0 0 400 200"><polygon points="20,180 200,20 380,180" fill="#20c040"/></svg>\n`,
   );
+  // Another extensionless SVG (its own bytes, so its own row), imported with no name at all: only its content says.
+  const mark2 = path.join(named, "mark2");
+  writeFileSync(
+    mark2,
+    `<?xml version="1.0" encoding="UTF-8"?>\n<!-- no name says what this is -->\n<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200" viewBox="0 0 400 200"><polygon points="20,180 200,20 380,180" fill="#20c040"/></svg>\n`,
+  );
   const purplePng = path.join(named, "_purple.png");
   spawnSync(
     TOOLS.ffmpeg,
@@ -285,7 +291,7 @@ function makeFiles() {
     others,
     video,
     orange,
-    named: { logoNamed, mark, pngAsSvg, textAsSvg, dotSvg, logoBytes },
+    named: { logoNamed, mark, mark2, pngAsSvg, textAsSvg, dotSvg, logoBytes },
   };
 }
 
@@ -2055,6 +2061,20 @@ const scenarios = [
           args: { source: { path: n.mark }, name: "mark.svg" },
           colours: ["green"],
           mayRefuse: true,
+          // Imported, it is copied in under .svg (a linked file whose own name lacks .svg would be read raw), and the
+          // reply says so; the person's file stays where and as it was.
+          copied: true,
+          note: /copied into the project's library instead of being linked/,
+          untouched: n.mark,
+        },
+        {
+          key: "mark-noname",
+          label: "an SVG with no extension and no name (only its content says what it is)",
+          args: { source: { path: n.mark2 } },
+          colours: ["green"],
+          mayRefuse: true,
+          copied: true,
+          untouched: n.mark2,
         },
         {
           key: "logo-bytes",
@@ -2092,9 +2112,16 @@ const scenarios = [
       const placed = [];
       for (const c of cases) {
         const before = rows(t.state.id).length;
+        const hashBefore = c.untouched ? sha(c.untouched) : null;
         const out = await t.state.call("import_media", c.args);
         const p = out.payload ?? {};
+        if (c.untouched)
+          t.check(
+            `${c.label}: the person's file is left where and as it was`,
+            existsSync(c.untouched) && sha(c.untouched) === hashBefore,
+          );
         if (p.ok !== true) {
+          t.note(`${c.label}: the reply's words: ${brief(p.error ?? out.text, 300)}`);
           t.check(
             `${c.label}: ${c.mayRefuse || c.mustRefuse ? "refused in plain words" : "imported (it is an SVG picture)"}`,
             (c.mayRefuse || c.mustRefuse) && plainWords(p.error),
@@ -2116,10 +2143,23 @@ const scenarios = [
         if (!row) continue;
         if (c.copied)
           t.check(
-            `${c.label}: the copy is kept under .svg`,
-            /\.svg$/i.test(String(row.path)),
-            row.path,
+            `${c.label}: kept in the project's library under .svg (a copy, not a link)`,
+            /^library\/media_[0-9a-f]{12}\.svg$/i.test(String(row.path)) &&
+              !row.external &&
+              p.external !== true,
+            `${row.path} external ${row.external} reply.external ${p.external}`,
           );
+        if (c.note)
+          t.check(
+            `${c.label}: the reply says it was copied in`,
+            c.note.test(String(p.note ?? "")),
+            p.note,
+          );
+        t.check(
+          `${c.label}: the reply carries no path`,
+          !/[A-Za-z]:[\\/]/.test(String(out.text)),
+          brief(out.text, 300),
+        );
         const add = await t.state.call("add_clips", {
           entries: [
             { media_ref: row.id, timeline_in: at, duration: 30, ...(v1 ? { track_id: v1 } : {}) },
