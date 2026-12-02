@@ -124,6 +124,28 @@ describe("aacAt48k: every AAC encode runs at 48 kHz", () => {
     expect(ffmpegPolicy("ffmpeg", args)).not.toBe(args);
   });
 
+  // backlog #280: the banner took the whole budget of every failure's excerpt.
+  it("runs every ffmpeg command without its banner, asking once, and leaves the command's own order", () => {
+    for (const args of [
+      ["-i", "in.wav", "-c:a", "aac", "-ar", "16000", "o.m4a"],
+      ["-i", "in.mp4", "-c", "copy", "o.mp4"],
+      ["-version"],
+      [],
+      ["-hide_banner", "-i", "a.wav", "o.wav"],
+      ["-y", "-i", "a.wav", "-hide_banner", "o.wav"],
+    ]) {
+      const got = ffmpegPolicy("ffmpeg", args);
+      expect(
+        got.filter((a) => a === "-hide_banner"),
+        args.join(" "),
+      ).toHaveLength(1);
+      // Nothing else moves: the command is the AAC rule's, the flag only added in front.
+      const rest = [...got];
+      if (!args.includes("-hide_banner")) expect(rest.shift()).toBe("-hide_banner");
+      expect(rest).toEqual(aacAt48k(args));
+    }
+  });
+
   // Found by mutation testing: each of these is a way the rule could misread a real command.
   it("reads the codec of the AUDIO: a video codec named after it does not hide an AAC encode", () => {
     const args = ["-i", "a.wav", "-c:a", "aac", "-c:v", "libx264", "o.mp4"];
