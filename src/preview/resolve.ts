@@ -142,7 +142,10 @@ onMediaDerived(clearSourceUrlCache);
 const PREVIEW_VID_RE = new RegExp(`\\.(${extAlternation("video")})$`, "i");
 
 /** Like {@link resolveSourceUrl}, but prefers a generated H.264 PREVIEW PROXY
- *  when one exists (for sources the WebCodecs preview can't decode, e.g. HEVC).
+ *  when one exists (for sources the WebCodecs preview can't decode, e.g. HEVC),
+ *  unless this session's decode answers approve the original; and null (the
+ *  poster stands in) for a video whose copy is decided but not made yet, or not
+ *  looked at yet where a decode check failed.
  *  The timeline's clip source is unchanged — this only changes what the preview
  *  fetches; the server still renders from the original. */
 export async function resolvePreviewUrl(
