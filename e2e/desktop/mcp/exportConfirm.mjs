@@ -48,6 +48,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -218,6 +219,41 @@ function registryActive() {
   } catch {
     return undefined;
   }
+}
+
+/** The app keeps a delivery record per export it started, in this identity's own data folder. */
+const intentsDir = () =>
+  path.join(process.env.LOCALAPPDATA ?? os.homedir(), IDENTIFIER, "exports", "intents-v1");
+
+/** Exports of an earlier run of this lane whose project went before their follow-ups ended (a run that removed its
+ *  project while an export was still being delivered, as a RED run did). The app takes such an export over again at
+ *  every launch and teaches its estimate the whole time since the export was asked for, so every later export of this
+ *  edit reads as slow or long and an assistant's export asks first: a premise the rows here rely on. They are moved
+ *  into this run's folder before the app starts, and reported. */
+function setAsideLeftoverExports() {
+  const dir = intentsDir();
+  if (!existsSync(dir)) return [];
+  const moved = [];
+  for (const name of readdirSync(dir).filter((n) => n.endsWith(".json"))) {
+    const file = path.join(dir, name);
+    const intent = readJson(file, null);
+    const project = String(intent?.project_dir ?? "");
+    if (
+      intent?.followups_done !== false ||
+      !OURS.test(path.basename(project)) ||
+      existsSync(project)
+    )
+      continue;
+    const aside = path.join(runDir, "leftover-exports");
+    mkdirSync(aside, { recursive: true });
+    renameSync(file, path.join(aside, name));
+    moved.push({
+      id: intent.id ?? name,
+      state: intent.state ?? null,
+      project: path.basename(project),
+    });
+  }
+  return moved;
 }
 
 const projectDir = (id) => path.join(projectsRoot(), id);
@@ -1905,6 +1941,11 @@ async function main() {
   const linkBefore = signInLinkTarget();
   const linkKeyBefore = linkKeyExists();
   const activeBefore = registryActive();
+  report.leftoverExportsSetAside = setAsideLeftoverExports();
+  if (report.leftoverExportsSetAside.length)
+    console.log(
+      `set aside ${report.leftoverExportsSetAside.length} export(s) an earlier run left with its project gone: ${report.leftoverExportsSetAside.map((x) => String(x.id).slice(0, 8)).join(", ")}`,
+    );
 
   const standIn = await new GenStandIn({ logFile: path.join(runDir, "stand-in.log") }).start(
     API_PORT,
@@ -2003,6 +2044,14 @@ async function main() {
         if (await questionOpen(app.d).catch(() => null))
           await answer(app.d, "Cancel").catch(() => {});
         await app.d.key("Escape");
+        // An export still being delivered when its project is removed never ends its follow-ups, and the app takes it
+        // over at every later launch (setAsideLeftoverExports): let every export end first, a minute at most.
+        for (let i = 0; i < 3; i += 1)
+          await app.d
+            .eval(
+              "import('/src/timeline/exportQueue.ts').then((m) => m.waitForExports(null, 20000))",
+            )
+            .catch(() => {});
         if (await app.d.eval("location.pathname.startsWith('/p/')")) {
           await openMenu(app.d, "File", "Close Project");
           await app.d.waitFor("!location.pathname.startsWith('/p/')", 20_000).catch(() => {});
