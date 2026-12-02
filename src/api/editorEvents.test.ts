@@ -37,6 +37,7 @@ vi.mock("../platform/host", () => ({
 import {
   __heldEditorItems,
   __resetEditorEvents,
+  __setImportNamesShipped,
   bandMegabytes,
   bandSeconds,
   codecName,
@@ -46,6 +47,8 @@ import {
   flushEditorEventsForExit,
   IMPORT_DOORS,
   IMPORT_REASONS,
+  importFileName,
+  importFileType,
   MAX_EDITOR_COUNT,
   MAX_EDITOR_ITEMS,
   MAX_EDITOR_MS,
@@ -471,8 +474,8 @@ describe("nothing a person named, typed or showed can reach the wire", () => {
       fc.asyncProperty(hostile, hostile, hostile, hostile, async (a, b, c, d) => {
         __resetEditorEvents();
         posted.length = 0;
-        recordImport({ ok: false, reason: a, media: b, via: c }, "p1");
-        recordImport({ ok: true, media: d, via: a }, "p1");
+        recordImport({ ok: false, reason: a, media: b, via: c, name: d }, "p1");
+        recordImport({ ok: true, media: d, via: a, name: b }, "p1");
         recordMedia({ media: b, codec: c, proxy: "none" }, "p1");
         recordPreview({ what: "failure", reason: a, codec: d }, "p1");
         await flushEditorEvents();
@@ -483,6 +486,36 @@ describe("nothing a person named, typed or showed can reach the wire", () => {
               if (typeof value !== "string") continue;
               if (field === "codec") expect(value).toMatch(/^([a-z0-9][a-z0-9_.-]*)?$/);
               else expect(VOCAB.has(value), `${field}=${JSON.stringify(value)}`).toBe(true);
+            }
+      }),
+      { numRuns: 120 },
+    );
+  });
+
+  // art-daddy/backlog#340, held: the build as shipped sends none of this (the test above, and
+  // editorEvents.importNames.test.ts, which pins the switch). Once it is on, the own name and type of a file that did not
+  // come in are the only other text that leaves, only on that item, and only as they come out of their own rules.
+  it("once the build tells them, a refused file's own name and type are the only other text that leaves", async () => {
+    await fc.assert(
+      fc.asyncProperty(hostile, hostile, hostile, hostile, async (a, b, c, d) => {
+        __resetEditorEvents();
+        __setImportNamesShipped(true);
+        posted.length = 0;
+        recordImport({ ok: false, reason: a, media: b, via: c, name: d }, "p1");
+        recordImport({ ok: true, media: d, via: a, name: b }, "p1");
+        recordMedia({ media: b, codec: c, proxy: "none" }, "p1");
+        recordPreview({ what: "failure", reason: a, codec: d }, "p1");
+        await flushEditorEvents();
+        await settle();
+        for (const request of posted)
+          for (const item of request.body.events)
+            for (const [field, value] of Object.entries(item)) {
+              if (typeof value !== "string") continue;
+              if (field === "codec") expect(value).toMatch(/^([a-z0-9][a-z0-9_.-]*)?$/);
+              else if (field === "name" || field === "ext") {
+                expect([item.kind, item.ok], field).toEqual(["import", false]);
+                expect(value).toBe(field === "name" ? importFileName(d) : importFileType(d));
+              } else expect(VOCAB.has(value), `${field}=${JSON.stringify(value)}`).toBe(true);
             }
       }),
       { numRuns: 120 },

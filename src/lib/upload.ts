@@ -85,7 +85,7 @@ export function filesFromItems(items: DataTransferItemList | null | undefined): 
  *  always was: by its extension, else as a video, which ffmpeg then opens by what it holds (a valid MP4 called `footage`). */
 function kindToImport(name: string, projectId: string, via: ImportDoor): MediaKind {
   if (isKnownUnsupported(name)) {
-    recordRefusals(1, projectId, via);
+    recordRefusals([name], projectId, via);
     throw new ImportRefusal("unsupported_type", unsupportedTypeText(name));
   }
   return classify(name) ?? "video";
@@ -97,41 +97,49 @@ function kindToImport(name: string, projectId: string, via: ImportDoor): MediaKi
 export { notifyLibraryChanged as notifyFilesChanged } from "../tools/import";
 
 /** The ONE place a drop is told apart: the files that are media, which the caller goes on to import, and a record of each that
- *  is not, reported (one item per file, and one marker for the whole drop) as `unsupported_type`, with no name and no path.
+ *  is not, reported (one item per file, and one marker for the whole drop) as `unsupported_type`. The record is handed each
+ *  file's name or path, and recordImport lets nothing of it leave but the file's own name and type, and those only once the
+ *  build tells them (IMPORT_NAMES_SHIPPED); never a folder.
  *  A type ArtDaddy knows it cannot use (camera raw, a document, a LUT) is also named to the person, in the words every door
  *  uses (media/formats.ts); anything else is turned away as it always was. Every door a person can drop files on goes through
  *  one of these two (a test fails on one that filters by itself), so a new door cannot forget what it turned away.
  *  `projectId` is the project the drop was for, "" on the start screen. */
 export function acceptDroppedPaths(paths: readonly string[], projectId: string): string[] {
   const media = paths.filter((p) => MEDIA_RE.test(p));
-  refuseUnsupported(paths.filter((p) => !MEDIA_RE.test(p)).map(shownName), projectId, "reference");
+  refuseUnsupported(
+    paths.filter((p) => !MEDIA_RE.test(p)),
+    projectId,
+    "reference",
+  );
   return media;
 }
 export function acceptDroppedFiles(files: readonly File[], projectId: string): File[] {
   const media = files.filter((f) => MEDIA_RE.test(f.name));
   refuseUnsupported(
-    files.filter((f) => !MEDIA_RE.test(f.name)).map((f) => shownName(f.name)),
+    files.filter((f) => !MEDIA_RE.test(f.name)).map((f) => f.name),
     projectId,
     "copy",
   );
   return media;
 }
 
-/** `via` is how the file WOULD have come in: linked in place for a dropped path, copied for a file the browser handed over. */
-function refuseUnsupported(names: readonly string[], projectId: string, via: ImportDoor): void {
-  if (!names.length) return;
-  recordRefusals(names.length, projectId, via);
-  const known = names.filter((n) => isKnownUnsupported(n));
+/** `via` is how the file WOULD have come in: linked in place for a dropped path, copied for a file the browser handed over.
+ *  `refused` holds each one's path or name as it was dropped. */
+function refuseUnsupported(refused: readonly string[], projectId: string, via: ImportDoor): void {
+  if (!refused.length) return;
+  recordRefusals(refused, projectId, via);
+  const known = refused.map(shownName).filter((n) => isKnownUnsupported(n));
   if (known.length)
     useProjectNotice
       .getState()
       .notify(`Couldn't import ${filesInWords(known)}: ${unsupportedTypeText(known)}`);
 }
 
-/** One item per refused file and one marker for the whole refusal, as the word `unsupported_type`: never a name or a path. */
-function recordRefusals(count: number, projectId: string, via: ImportDoor): void {
-  for (let i = 0; i < count; i++)
-    recordImport({ ok: false, reason: "unsupported_type", media: "unknown", via }, projectId);
+/** One item per refused file and one marker for the whole refusal, as the word `unsupported_type`. Each item is handed the
+ *  file's name or path; the marker never is. */
+function recordRefusals(refused: readonly string[], projectId: string, via: ImportDoor): void {
+  for (const name of refused)
+    recordImport({ ok: false, reason: "unsupported_type", media: "unknown", via, name }, projectId);
   reportMediaImport(false, projectId, "unsupported_type", via);
 }
 

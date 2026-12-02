@@ -51,6 +51,22 @@ vi.mock("../api/editorEvents", async (orig) => ({
   },
 }));
 
+/** What the REAL editor stream would send for the facts a producer handed recordImport: in the build as shipped, and with the
+ *  switch for a refused file's own name and type on (art-daddy/backlog#340). */
+async function sentFor(facts: Record<string, unknown>): Promise<{ shipped: unknown; on: unknown }> {
+  const real = await vi.importActual<typeof import("../api/editorEvents")>("../api/editorEvents");
+  const held = (): unknown => real.__heldEditorItems()[0]?.item;
+  real.__resetEditorEvents();
+  real.recordImport(facts as never, "p1");
+  const shipped = held();
+  real.__resetEditorEvents();
+  real.__setImportNamesShipped(true);
+  real.recordImport(facts as never, "p1");
+  const on = held();
+  real.__resetEditorEvents();
+  return { shipped, on };
+}
+
 const DIR = "C:/data/projects/p1";
 
 class MockFs implements FsLike {
@@ -167,7 +183,19 @@ describe("how the media got in (media_import.via)", () => {
     expect(tele.calls).toEqual([{ ok: false, via: "copy" }]);
     // ...and what leaves the computer is the word for why. It used to be that message, which names the file.
     expect(tele.full[0].reason).toBe("image_too_large");
-    expect(JSON.stringify([tele.full, tele.items])).not.toContain("shot.png");
+    expect(JSON.stringify(tele.full)).not.toContain("shot.png");
+    // The editor stream is handed the file's name, and sends nothing of it in the build as shipped; once the build tells a
+    // refused file's own name and type, those two and never the message.
+    expect(tele.items[0].facts.name).toBe("shot.png");
+    const { shipped, on } = await sentFor(tele.items[0].facts);
+    expect(JSON.stringify(shipped)).not.toContain("shot");
+    expect(on).toMatchObject({
+      ok: false,
+      reason: "image_too_large",
+      name: "shot.png",
+      ext: "png",
+    });
+    expect(JSON.stringify(on)).not.toMatch(/used as media|pixels/);
   });
 });
 
@@ -232,8 +260,15 @@ describe("what a refused or finished import says about itself (the editor stream
       await registerLibraryClip(store, new Uint8Array([1, 2, 3, 4]), "hero.mp4", "video").catch(
         () => undefined,
       );
-      expect(tele.items.at(-1)?.facts).toMatchObject({ ok: false, reason: word });
-      expect(JSON.stringify(tele.items)).not.toContain("hero");
+      expect(tele.items.at(-1)?.facts).toMatchObject({ ok: false, reason: word, name: "hero.mp4" });
+      // Nothing of the system's words is kept; the file's own name is handed over only as its name, and the real stream sends
+      // nothing of it in the build as shipped.
+      const { name: _name, ...rest } = tele.items.at(-1)!.facts;
+      expect(JSON.stringify(rest)).not.toContain("hero");
+      const { shipped, on } = await sentFor(tele.items.at(-1)!.facts);
+      expect(JSON.stringify(shipped)).not.toContain("hero");
+      expect(on).toMatchObject({ ok: false, reason: word, name: "hero.mp4", ext: "mp4" });
+      expect(JSON.stringify(on)).not.toMatch(/error|denied|space|nobody/);
     },
   );
 
