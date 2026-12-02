@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { EXPORT_TRACE_EVENTS, EXPORT_TRACE_MAX_EVENTS, cleanTrace } from "../api/exportVocabulary";
 import {
   ACTIVITY_STALE_SECONDS,
+  BUSY_WINDOW_SECONDS,
   IDLE_CPU_MS_PER_SECOND,
   IDLE_READ_BYTES,
   IDLE_WINDOW_SECONDS,
@@ -484,9 +485,113 @@ describe("RunWatch stopping a stalled export only when it is idle (the idle rule
     const idle = watched({ enforce: () => false });
     idle.pass(IDLE_WINDOW_SECONDS + 5, IDLE);
     expect(idle.w.busy()).toBe(false);
+    // Whether it is working NOW is read over the last half minute: a busy export is said to be working a minute in, not
+    // only after three minutes of readings (0.29.1 said "no progress" and "stalled" all that time), and one that has just
+    // stopped is not called busy for minutes on what it did before.
     const early = watched();
-    early.pass(60, BUSY);
-    expect(early.w.busy()).toBeNull(); // not yet three minutes of readings
+    early.pass(25, BUSY);
+    expect(early.w.busy()).toBeNull(); // not yet half a minute of readings
+    early.pass(35, BUSY);
+    expect(early.w.busy()).toBe(true);
+    early.pass(BUSY_WINDOW_SECONDS + 5, IDLE);
+    expect(early.w.busy()).toBe(false);
+  });
+
+  it("logs no stall for a quiet export that is working, and logs one for a quiet export that is not", () => {
+    const busy = watched({ enforce: () => false });
+    busy.w.chunk(block(100, 3300));
+    busy.pass(STALL_LOG_SECONDS + 60, BUSY);
+    expect(busy.trace.snapshot().filter((e) => e.e === "stall_detected")).toEqual([]);
+    const idle = watched({ enforce: () => false });
+    idle.w.chunk(block(100, 3300));
+    idle.pass(STALL_LOG_SECONDS + 60, IDLE);
+    expect(idle.trace.snapshot().filter((e) => e.e === "stall_detected")).toHaveLength(1);
+  });
+
+  /** An export the way the newer app reports it: page faults and the bytes written to its output, beside the processor. */
+  function counted() {
+    const t = clockAt(0);
+    const trace = new ExportTrace(t.clock);
+    const stops: Array<[string, number]> = [];
+    const w = new RunWatch(trace, 60_000, t.clock, undefined, {
+      enforce: () => true,
+      idleRule: () => true,
+      onStall: (kind, seconds) => stops.push([kind, seconds]),
+    });
+    const used = { cpuMs: 0, readBytes: 0, faults: 0, outBytes: 0 };
+    const mark = () => w.chunk(formatActivityMark(used));
+    mark();
+    const pass = (seconds: number, per: Partial<typeof used>) => {
+      for (let s = 0; s < seconds; s += 5) {
+        t.advance(5000);
+        used.cpuMs += 5 * (per.cpuMs ?? 0);
+        used.readBytes += 5 * (per.readBytes ?? 0);
+        used.faults += 5 * (per.faults ?? 0);
+        used.outBytes += 5 * (per.outBytes ?? 0);
+        mark();
+        w.tick();
+      }
+    };
+    return { t, trace, w, stops, pass, used };
+  }
+
+  it("takes bytes reaching the output as movement: an encoder waiting on a slow writer is not stopped, and is stopped once nothing moves", () => {
+    // The 25 Nov stops: the progress lines stood still for three minutes with the processor near zero. When ffmpeg waits
+    // for its output to be written, the file still grows; that is the export moving, slowly.
+    const { w, trace, stops, pass } = counted();
+    w.chunk(block(100, 3300));
+    pass(STALL_STOP_SECONDS + 120, { cpuMs: 0.5, outBytes: 2048 });
+    expect(stops).toEqual([]);
+    expect(trace.snapshot().filter((e) => e.e === "stall_detected")).toEqual([]);
+    // and when nothing reaches the file any more, nothing moves: three minutes later it is stopped as frozen
+    pass(STALL_STOP_SECONDS - 5, { cpuMs: 0.5 });
+    expect(stops).toEqual([]);
+    pass(5, { cpuMs: 0.5 });
+    expect(stops).toEqual([["frozen", STALL_STOP_SECONDS]]);
+  });
+
+  it("calls a steady reader working, so neither the card, the assistant nor the stall log hear it has stalled", () => {
+    // The review of #86: 10,000 bytes a second read, 1 ms of processor a second, nothing written yet, no new picture. The
+    // 3-minute stop called it busy, but the half minute the card and the assistant read and the minute the stall log reads
+    // called it idle: "No progress", stalled_for_s and a logged stall, while the reads went on.
+    const { w, trace, stops, pass } = counted();
+    w.chunk(block(100, 3300));
+    pass(STALL_LOG_SECONDS + 30, { cpuMs: 1, readBytes: 10_000 });
+    expect(w.busy()).toBe(true);
+    pass(STALL_STOP_SECONDS, { cpuMs: 1, readBytes: 10_000 });
+    expect(w.busy()).toBe(true);
+    expect(trace.snapshot().filter((e) => e.e === "stall_detected")).toEqual([]);
+    expect(stops).toEqual([]);
+  });
+
+  it("takes ffmpeg's own total_size growing as movement", () => {
+    const { w, stops, pass } = counted();
+    w.chunk(block(100, 3300));
+    for (let i = 1; i <= 60; i += 1) {
+      pass(10, { cpuMs: 0.5 });
+      w.chunk(block(100, 3300).replace("progress=", `total_size=${1000 + i}\nprogress=`));
+    }
+    expect(stops).toEqual([]);
+  });
+
+  it("does not stop an export the PC is starving (a little processor, paging), only at the ceiling; a hung one with nothing at all is stopped at 3 minutes", () => {
+    const starved = counted();
+    starved.w.chunk(block(100, 3300));
+    starved.pass(BUSY_RUN_CEILING_SECONDS - 10, { cpuMs: 2, faults: 60 });
+    expect(starved.stops).toEqual([]);
+    starved.pass(10, { cpuMs: 2, faults: 60 });
+    expect(starved.stops).toEqual([["spinning", BUSY_RUN_CEILING_SECONDS]]);
+    // The same quiet with a sliver of processor and nothing else is what 0.29.1 stopped: under 2 % of a core, a working
+    // process the PC gives little time to. It is not idle now either.
+    const sliver = counted();
+    sliver.w.chunk(block(100, 3300));
+    sliver.pass(STALL_STOP_SECONDS + 60, { cpuMs: 12 });
+    expect(sliver.stops).toEqual([]);
+    // A suspended process uses nothing at all: it is stopped at the idle limit, as before.
+    const suspended = counted();
+    suspended.w.chunk(block(100, 3300));
+    suspended.pass(STALL_STOP_SECONDS, {});
+    expect(suspended.stops).toEqual([["frozen", STALL_STOP_SECONDS]]);
   });
 
   // The invariant of the whole change, as a test: the new rule never stops an export EARLIER than 0.27.0 would have, on

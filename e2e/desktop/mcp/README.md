@@ -64,6 +64,45 @@ sent unless this run's app holds port 19787, the stand-in server, only free tool
 projects, checks before every edit that one of them is open, and removes them through the app at the end. Output:
 `reports/qa/mcp/numtext-<label>-<stamp>/report.json`.
 
+## run_ffmpeg and Windows paths (`ffmpegPaths.mjs`)
+
+What an outside agent's `run_ffmpeg` calls do when a filter names a file (art-daddy/backlog#279, #280,
+art-daddy/artdaddy#99): on Windows the drive's colon in the path the app put in for `{out}` or `{inN}` ended the
+filter's option, so the call failed with -22, and a failed call's reply showed the agent ffmpeg's banner instead of the
+line that said why. The lane makes the field's calls, and the other filters that name a file, through the real door,
+on media it makes with the shipped ffmpeg, and judges what the app made: the text a measuring filter wrote (read back
+with `read_file`, and on disk in the open project's folder), the media it filed in `internals/library.json` (with the
+pixels of a burned-in subtitle), the decoded output of commands that must not change, and what a failed call tells the
+agent.
+
+```
+python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/mcp/ffmpegPaths.mjs [filter] [--label L] [--baseline <report.json>] [--other-drive]
+```
+
+The project starts in the app's projects folder (a drive path and nothing else: the field's case), then File > Save
+Project As… moves it into a folder named `QA paths [it's], a;b=c ü日本` (Windows' own dialog, answered by
+`../export/nativeDialog.ps1`), with inputs linked from a folder named the same way and one tone copied in as bytes.
+
+| Scenario | The calls | Checked on |
+| --- | --- | --- |
+| `plain-silences`, `plain-beat-analysis` | in the projects folder: silences into `{out}`; the field's failing astats call, and its retry with `file='{out}'` | the text `read_file` returns and the file in the project's folder |
+| `save-as-special-folder` | File > Save Project As… into the special folder | the project list, where the app resolves the project, the library there |
+| `special-silences`, `special-ebur128`, `special-loudnorm`, `special-mix-difference`, `special-blackdetect`, `copied-input-amovie` | measurements into `{out}` (one output named with the special characters, graphs ending in a label, an input read by `amovie`) | as above, in the special folder |
+| `special-subtitles`, `special-ass`, `special-amovie` | `subtitles={in1}` with a linked .srt; .srt to .ass by run_ffmpeg, then `ass={in1}` on that `output_ref`; `-f lavfi -i amovie={in0}` | the media_ref filed in `library.json`, the text in the frame's pixels, the length |
+| `error-no-such-filter`, `error-amerge`, `error-unparseable-graph` | a filter that does not exist; the field's amerge null test; a graph cut short | the reply names ffmpeg's cause, shows `{in0}`/`{out}`, and holds no banner, drive path, account name or folder name |
+| `plain-transcode`, `time-colons`, `ratio-16-9`, `expression-filter` | commands with no file in a filter, colons of the agent's own | the decoded video and sound, shape and length; with `--baseline`, the same as the earlier run's |
+| `crop-image`, `clip-video-withdrawn` | a frame by run_ffmpeg, then `crop_image`; `clip_video` (withdrawn) | the crop's pixels against the source's; the door refuses `clip_video` by name |
+| `other-drive` (with `--other-drive`) | inputs linked from a free drive letter mapped with `subst` (removed at the end), read by `amovie` and `subtitles` | as above |
+
+To see the bug, run it once with the four files the fix changed put back to `staging` (`git checkout origin/staging --
+src/tools/media.ts src/tools/command.ts src/tools/ffmpegPolicy.ts src/tools/tauri.ts`, then `git checkout HEAD --` the
+same files), label it, and pass its report as `--baseline` to the run on the fix. The rules are run.mjs's: the
+real-app slot, nothing sent unless this run's app holds port 19787, the stand-in server, only free tools. It creates
+only `sweep_qa-ffpaths …` projects, checks before every call that one of them is open, and removes them through the app
+at the end, with the folder Save As leaves in the projects folder. Output: `reports/qa/mcp/ffpaths-<label>-<stamp>/`
+(`report.json`, and `evidence/` with each measured text, each failed reply, the subtitled frames and the saved project
+files).
+
 ## An export that has to ask the person (`exportConfirm.mjs`)
 
 What an outside agent and the person at the window get when an export asked for over MCP must first ask the person
@@ -97,7 +136,7 @@ python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experime
 | `try-again` | an MCP export fails (its file held open by another program); the person presses the card's Try again while the check asks | the failure, Try again asking in the window as before, the file delivered |
 | `restart-while-waiting` | the person closes the window with its X while the question waits, and starts the app again | the app closes, nothing written, no question at the next start, nothing listed as running or waiting |
 
-To see a check fail without the fix, put the app sources back as they were before it (for #93: `git checkout b5eee9e9
+To see a check fail without the fix, put the app sources back as they were before it (for #93: `git checkout 81d834d3
 -- src/timeline/exportQueue.ts src/timeline/exportItems.ts src/timeline/ops.ts src/project/jobLedger.ts`; the shell is
 the same, the page is served from the worktree), run with `--label red`, and `git checkout HEAD --` them again. The
 report says which door the page served (`build.pageHasFix`). When another program holds port 19787 (an eval batch's

@@ -88,6 +88,17 @@ export function within(d: Difference, t: Tolerance): boolean {
   return d.mean <= t.mean && d.max <= t.max;
 }
 
+/** How close an export must come to its own frozen reference (the parity lane, and the photo shrink of
+ *  art-daddy/backlog#315). The references are Windows (x64) exports, and an x64 ffmpeg exports them to
+ *  the bit (Windows, and the Linux runners): there the tolerance only absorbs an encoder thread-count
+ *  change. The macOS (arm64) ffmpeg lands a level or two away, most at a sharp colour edge: measured on
+ *  macos-15 (26 Nov) mean 0.99 to 1.93 and max 6 to 21. A look that changed moves blocks by tens: a
+ *  missing caption by 190, another frame of the clip by 187 (mean 4.5). */
+export const EXPORT_TOLERANCE = {
+  x64: { mean: 1.5, max: 12 },
+  arm64: { mean: 2.5, max: 24 },
+} as const;
+
 export function describe(d: Difference): string {
   return `mean ${d.mean.toFixed(2)}, max ${d.max} at block (${d.at[0]}, ${d.at[1]})`;
 }

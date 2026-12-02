@@ -18,7 +18,7 @@ import {
   loadTimeline,
 } from "../timeline/engine";
 import { whenProjectIdle } from "../tools/coordinator";
-import { canvasFps } from "../timeline/frames";
+import { canvasFps, frameAtSeconds } from "../timeline/frames";
 import { gapAt } from "../timeline/gaps";
 import { linkGroupIds as linkGroupIdsOf } from "../timeline/helpers";
 import type { Clip, Timeline } from "../timeline/model";
@@ -758,7 +758,7 @@ function activeEditorStore(): StoreApi<EditorState> {
 function pushEditorSnapshot(s: EditorState): void {
   const fps = s.timeline ? canvasFps(s.timeline) : 30;
   setEditorContextSnapshot({
-    playheadFrame: s.timeline ? Math.max(0, Math.round(s.playhead * fps)) : null,
+    playheadFrame: s.timeline ? frameAtSeconds(s.playhead, fps) : null,
     selectedClipIds: s.selectedIds,
     selectedRange: s.selectedRange,
     selectedGap: s.selectedGap,

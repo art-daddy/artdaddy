@@ -11,10 +11,12 @@ import {
   REASONS_WITHOUT_TEXT,
 } from "../test/failureTexts";
 import { totalExpectation, type Expectation } from "./exportOptions";
+import type { BusyPart } from "./exportActivity";
 import { NO_TIME_LEFT, type TimeLeft } from "./exportTimeLeft";
 import { STALL_LOG_SECONDS } from "./exportTrace";
 import {
   canSaveElsewhere,
+  describeBusy,
   describeChipFailure,
   describeDialogProgress,
   describeEncoder,
@@ -37,6 +39,7 @@ import {
   plainFailure,
   QUIET_BUSY_NOTE_SECONDS,
   QUIET_SECONDS,
+  quietNoteForAssistant,
   quietSeconds,
   SAVE_ELSEWHERE_LINE,
   timeLeftSeconds,
@@ -123,22 +126,26 @@ describe("the status line", () => {
 
   it("says there is no progress, how long, and which step, and does not promise a retry", () => {
     const line = describeLiveStatus(
-      live({ step: 2, steps: 13, fraction: 0.38, lastMoveAt: T0 }),
+      live({ step: 2, steps: 13, fraction: 0.38, lastMoveAt: T0, busy: false }),
       T0 + 75_000,
     );
     expect(line).toBe("No progress for 75 s · Rendering part 3 of 12 · 38%");
     // A retry is something a later phase will do; this line must not claim it.
     expect(line).not.toMatch(/retry|gentler/i);
-    expect(describeLiveStatus(live({ lastMoveAt: T0 }), T0 + 200_000)).toContain(
+    expect(describeLiveStatus(live({ lastMoveAt: T0, busy: false }), T0 + 200_000)).toContain(
       "No progress for 3 min",
     );
+    // Where the app cannot tell whether the processes are working, the line says only how long it has been quiet.
+    expect(
+      describeLiveStatus(live({ step: 2, steps: 13, fraction: 0.38, lastMoveAt: T0 }), T0 + 75_000),
+    ).toBe("No new picture for 75 s · Rendering part 3 of 12 · 38%");
   });
 
   it("does not give a time left while the render is not moving", () => {
     expect(describeLiveStatus(live({ lastMoveAt: T0 }), T0 + 90_000)).not.toContain("left");
   });
 
-  it("calls a quiet render whose processors are busy 'still working', never 'no progress'; idle or unknown keep today's words", () => {
+  it("calls a quiet render whose processors are busy 'still working', never 'no progress'; 'no progress' only when idle; unknown says only the quiet", () => {
     const quiet = (busy: boolean | null | undefined) =>
       describeLiveStatus(
         live({ step: 2, steps: 13, fraction: 0.12, lastMoveAt: T0, busy }),
@@ -147,8 +154,9 @@ describe("the status line", () => {
     expect(quiet(true)).toBe(
       "Still working · no new picture for 7 min · Rendering part 3 of 12 · 12%",
     );
-    for (const idle of [false, null, undefined])
-      expect(quiet(idle)).toBe("No progress for 7 min · Rendering part 3 of 12 · 12%");
+    expect(quiet(false)).toBe("No progress for 7 min · Rendering part 3 of 12 · 12%");
+    for (const unknown of [null, undefined])
+      expect(quiet(unknown)).toBe("No new picture for 7 min · Rendering part 3 of 12 · 12%");
     // Under a minute of quiet nothing is said either way, and busy changes nothing there.
     expect(describeLiveStatus(live({ busy: true }), T0 + 20_000)).toBe(
       describeLiveStatus(live({ busy: false }), T0 + 20_000),
@@ -157,7 +165,10 @@ describe("the status line", () => {
 
   it("adds the grey line only for a render that is busy and has been quiet for five minutes, and promises nothing about the outcome", () => {
     const note = (busy: boolean | null | undefined, quietSeconds: number) =>
-      describeQuietNote(live({ lastMoveAt: T0, busy }), T0 + quietSeconds * 1000);
+      describeQuietNote(
+        live({ lastMoveAt: T0, busy, busyParts: ["processor"] }),
+        T0 + quietSeconds * 1000,
+      );
     expect(note(true, QUIET_BUSY_NOTE_SECONDS - 1)).toBeNull();
     expect(note(true, QUIET_BUSY_NOTE_SECONDS)).toBe(
       "The processor is busy on a heavy part. You can cancel at any time.",
@@ -167,6 +178,53 @@ describe("the status line", () => {
       describeQuietNote(live({ stage: "checking", lastMoveAt: T0, busy: true }), T0 + 3600_000),
     ).toBeNull(); // checking the file and saving are not the render standing still
     expect(note(true, 3600)).not.toMatch(/pixel|picture|same|identical|faster/i);
+  });
+
+  it("names what is busy, as the watch measured it, and never the processor when only the disk or the memory worked", () => {
+    // QA, 2 Dec: a slow end whose only activity was the file taking bytes was told "the processor is busy".
+    const grey = (busyParts: BusyPart[] | undefined) =>
+      describeQuietNote(live({ lastMoveAt: T0, busy: true, busyParts }), T0 + 3600_000);
+    expect(grey(["writing"])).toBe("The file is still being written. You can cancel at any time.");
+    expect(grey(["reading"])).toBe("It is still reading its files. You can cancel at any time.");
+    expect(grey(["memory"])).toBe("It is paging memory. You can cancel at any time.");
+    expect(grey(["writing", "processor"])).toBe(
+      "The processor is busy on a heavy part and the file is still being written. You can cancel at any time.",
+    );
+    expect(grey(undefined)).toBe("Its processes are busy. You can cancel at any time.");
+    for (const parts of [["writing"], ["reading"], ["memory"], [], undefined] as const) {
+      const said = quietNoteForAssistant(7 * 60, true, parts ? [...parts] : undefined);
+      expect(said).not.toMatch(/processor/);
+      expect(said).toMatch(/do not cancel/i);
+      expect(said).toMatch(/7 min/);
+    }
+    expect(quietNoteForAssistant(7 * 60, true, ["writing"])).toMatch(
+      /^Still working: the file is still being written, /,
+    );
+    expect(quietNoteForAssistant(7 * 60, true, ["memory", "reading"])).toMatch(
+      /^Still working: it is still reading its files and it is paging memory, /,
+    );
+    expect(quietNoteForAssistant(7 * 60, true, ["processor"])).toMatch(
+      /^Still working: the processor is busy on a heavy part, /,
+    );
+    expect(describeBusy(["processor", "reading", "memory", "writing"])).toBe(
+      "the processor is busy on a heavy part, it is still reading its files, it is paging memory and the file is still being written",
+    );
+  });
+
+  it("tells the assistant not to cancel a quiet export whatever its processes are doing, and says which it is", () => {
+    // 25 Nov: the assistant cancelled a working export after reading it had stalled. Busy, idle or unknown, the note says not to cancel it,
+    // and only the idle one says nothing moves at all.
+    const notes = [true, false, null].map((busy) => quietNoteForAssistant(7 * 60, busy));
+    for (const note of notes) {
+      expect(note).toMatch(/do not cancel/i);
+      expect(note).toMatch(/7 min/);
+    }
+    const [busy, idle, unknown] = notes;
+    expect(busy).toMatch(/busy/);
+    expect(idle).toMatch(/nothing has moved/i);
+    expect(idle).toMatch(/stops it by itself/);
+    expect(unknown).toMatch(/cannot tell/);
+    expect(new Set(notes).size).toBe(3);
   });
 
   it("gives no percentage outside the render", () => {
@@ -692,7 +750,7 @@ describe("the stage line", () => {
     expect(describeStageLine(live({ stage: "checking" }), T0 + 185_000)).toBe(
       "Still working · 3 min in · Checking the file",
     );
-    expect(describeStageLine(live({ lastMoveAt: T0 }), T0 + 75_000)).toBe(
+    expect(describeStageLine(live({ lastMoveAt: T0, busy: false }), T0 + 75_000)).toBe(
       "No progress for 75 s · Rendering and encoding · 52%",
     );
     expect(describeStageLine(live({ stage: "queued" }), T0)).toBe("Waiting");
@@ -910,7 +968,7 @@ describe("what the Export dialog says about its own export", () => {
     expect(at(T0 + 185_000, { lastMoveAt: T0 + 170_000 }).status).toBe(
       "Still working · 3 min in · Rendering and encoding · 52%",
     );
-    const stuck = at(T0 + 90_000);
+    const stuck = at(T0 + 90_000, { busy: false });
     expect(stuck.status).toBe("No progress for 90 s · Rendering and encoding · 52%");
     expect(stuck.timeLeft).toBe(""); // no time left is promised for a render that is not moving, whatever the rule last said
     expect(at(T0 + 20_000).timeLeft).toBe("about 4 min left"); // the same feed, while it moves, does say it

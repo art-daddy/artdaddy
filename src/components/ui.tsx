@@ -1,6 +1,8 @@
 import { useEffect } from "react";
 import type { ButtonHTMLAttributes, ReactNode } from "react";
 
+import { useAskForAttention } from "./useAttention";
+
 export function cn(...parts: (string | false | null | undefined)[]): string {
   return parts.filter(Boolean).join(" ");
 }
@@ -32,7 +34,8 @@ export function Spinner({ className }: { className?: string }) {
   );
 }
 
-/** The modal shell every dialog sits in: scrim, Escape to close, click-outside to close. */
+/** The modal shell every dialog sits in: scrim, Escape to close, click-outside to close. Like every dialog, it asks
+ *  for the person's attention as it opens (useAttention.ts). */
 export function Overlay({
   children,
   onClose,
@@ -47,6 +50,7 @@ export function Overlay({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
+  useAskForAttention(true);
   return (
     <div
       className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50"

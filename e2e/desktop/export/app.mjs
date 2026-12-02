@@ -23,11 +23,17 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const root = path.resolve(here, "..", "..", "..");
 
-export const IDENTIFIER = "com.artdaddy.qa.export";
-export const LINK_SCHEME = "artdaddy-qa-export";
+// Another identity, a folder of its own and another worktree's page can be named for a run (slowpc/stage.mjs):
+// ARTDADDY_QA_EXPORT_IDENTIFIER and ARTDADDY_QA_EXPORT_LINK_SCHEME (both, or neither), ARTDADDY_QA_EXPORT_EXE (a staged
+// build, which the run then does not build) and ARTDADDY_QA_EXPORT_PAGE_ROOT (the worktree the page is served from: the
+// one the staged shell was built from).
+export const IDENTIFIER = process.env.ARTDADDY_QA_EXPORT_IDENTIFIER || "com.artdaddy.qa.export";
+export const LINK_SCHEME = process.env.ARTDADDY_QA_EXPORT_LINK_SCHEME || "artdaddy-qa-export";
 export const PAGE_PORT = Number(process.env.ARTDADDY_QA_EXPORT_PAGE_PORT || 5287);
 export const CDP_PORT = Number(process.env.CDP_PORT || 9287);
 const PAGE_URL = `http://127.0.0.1:${PAGE_PORT}`;
+export const STAGED_EXE = process.env.ARTDADDY_QA_EXPORT_EXE || null;
+export const PAGE_ROOT = path.resolve(process.env.ARTDADDY_QA_EXPORT_PAGE_ROOT || root);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -44,6 +50,7 @@ export function targetDir() {
 }
 
 export function exePath() {
+  if (STAGED_EXE) return STAGED_EXE;
   const conf = JSON.parse(readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8"));
   const name = conf.mainBinaryName || conf.productName;
   return path.join(targetDir(), "debug", process.platform === "win32" ? `${name}.exe` : name);
@@ -83,8 +90,8 @@ export async function startPage(apiBase) {
   });
   const { createServer } = await import("vite");
   const server = await createServer({
-    root,
-    configFile: path.join(root, "vite.config.ts"),
+    root: PAGE_ROOT,
+    configFile: path.join(PAGE_ROOT, "vite.config.ts"),
     mode: "development",
     logLevel: "warn",
     server: { host: "127.0.0.1", port: PAGE_PORT, strictPort: true, hmr: false, ws: false },
@@ -160,6 +167,27 @@ export class App {
     const ms = Math.round(performance.now() - t0);
     this.launches.push({ label, pid: child.pid, ms, at: new Date().toISOString() });
     return { d, ms };
+  }
+
+  /** The page driver, connected again when the CDP transport has closed itself: scripts/cdp.mjs closes the connection
+   *  when one call takes over 30 s, which a busy PC can make a project list or removal take. */
+  async alive() {
+    try {
+      await this.d.eval("1");
+      return this.d;
+    } catch {
+      /* closed: connect again below */
+    }
+    if (!this.running()) throw new Error("the app is not running");
+    try {
+      this.d?.close();
+    } catch {
+      /* already closed */
+    }
+    const { connectPage } = await import("./cdp.mjs");
+    this.d = await connectPage(CDP_PORT, 60_000, () => !this.running());
+    this.reconnects = (this.reconnects ?? 0) + 1;
+    return this.d;
   }
 
   /** Wait for the process to end on its own (after a quit). */

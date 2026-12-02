@@ -1,6 +1,7 @@
 // What a generation will HOLD is decided on the server from a few of the arguments of the paid call (model, how many
-// images, the resolution of an image or a video, how many seconds and whether there is sound, how long a script is). The
-// approval bar shows "Up to N credits" beforehand by asking the server to price those same arguments (POST /ai/{name}/quote,
+// images, the resolution, quality and aspect ratio of an image or the resolution of a video, how long an image's prompt is
+// and how many reference images it has, how many seconds and whether there is sound, how long a script is). The approval
+// bar shows "Up to N credits" beforehand by asking the server to price those same arguments (POST /ai/{name}/quote,
 // api/quote.ts). A video's hold is exactly its price; an image's is an estimate above it.
 //
 // The quote is only honest if it is about the SAME call, so every input here comes from the code the tools themselves use
@@ -10,32 +11,51 @@
 //
 // It quotes only what the server HOLDS (the four generation tools). Everything else that is paid settles its real cost
 // afterwards and has nothing to show in advance. Nothing of the user's travels: not the prompt, not a media reference, not
-// a name, and a script only as a placeholder of the same length (the price depends on its length alone).
+// a name; an image's prompt and references only as numbers (how many bytes, how many references), and a script only as a
+// placeholder of the same length (the price depends on its length alone).
 import { clampArgs, dropStrictNulls } from "../contract/clamp";
 import {
+  callAspect,
+  callPrompt,
+  callQuality,
   callResolution,
   DEFAULTS,
   imageCount,
+  imageReferences,
   resolveGenModel,
   resolveMusicModel,
   resolveTtsBackend,
+  utf8Length,
   videoAudio,
   videoReferences,
   videoSeconds,
   voiceoverContents,
 } from "./genModels";
 
-/** The arguments of each priced proxy that move its hold, and the ones that matter only by their length. Pinned to
- *  __fixtures__/quotedArgs.json. `text_cap` is how long a script placeholder may get, comfortably above the server's own cap
- *  (ARTDADDY_MAX_TTS_CHARS), past which the price no longer changes. */
+/** The arguments of each priced proxy that move its hold, the ones that matter only by their length, and the ones quoted as a
+ *  number measured from them (`measured`: the paid call's `prompt` is quoted as its UTF-8 length, `prompt_bytes`, and its
+ *  `reference_images` as how many there are, `reference_count`). Pinned to __fixtures__/quotedArgs.json. `text_cap` is how long
+ *  a script placeholder may get, comfortably above the server's own cap (ARTDADDY_MAX_TTS_CHARS), past which the price no
+ *  longer changes. */
 export const QUOTE_CONTRACT = {
   args: {
-    generate_image: ["backend_id", "count", "resolution"],
+    generate_image: [
+      "backend_id",
+      "count",
+      "resolution",
+      "aspect_ratio",
+      "quality",
+      "prompt",
+      "reference_images",
+    ],
     generate_video: ["backend_id", "duration", "resolution", "generate_audio"],
     voiceover: ["model", "text"],
     music: ["backend_id"],
   },
   length_only: { voiceover: ["text"] },
+  measured: {
+    generate_image: { prompt: "prompt_bytes", reference_images: "reference_count" },
+  },
   text_cap: 20000,
 } as const;
 
@@ -75,9 +95,29 @@ export function holdInputs(tool: string, raw: Record<string, unknown>): HoldInpu
         const resolution = callResolution(m, args.resolution, true);
         // The tool refuses a resolution the model does not offer, so nothing would be sent and there is no price to show.
         if (resolution === null) return null;
+        // Likewise a reference list it refuses: malformed, on a model without references, or over the model's cap.
+        const references = imageReferences(args.reference_images);
+        if (
+          !references ||
+          (references.length && !m.supports_reference_images) ||
+          references.length > (m.max_reference_images ?? 0)
+        )
+          return null;
+        // And a quality or an aspect ratio the model does not offer.
+        const quality = callQuality(m, args.quality);
+        const aspect = callAspect(args.aspect_ratio);
+        if (quality === null || (aspect && !m.aspect_ratios.includes(aspect))) return null;
         return {
           proxy: "generate_image",
-          args: { backend_id: m.backend_id, count: imageCount(m, args.count), resolution },
+          args: {
+            backend_id: m.backend_id,
+            count: imageCount(m, args.count),
+            resolution,
+            aspect_ratio: aspect,
+            quality,
+            prompt_bytes: utf8Length(callPrompt(args.prompt)),
+            reference_count: references.length,
+          },
         };
       }
       case "generate_video": {

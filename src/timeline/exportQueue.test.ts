@@ -2965,7 +2965,12 @@ describe("what a running export publishes for the chat card", () => {
         await whenExportsSettle();
         // 40 s into a render of 160 s: 120 s left, which is exactly 2 min on the grid of whole minutes
         expect(before[0]).toMatchObject({ time_left_s: 120 });
-        expect(rows[0]).toMatchObject({ state: "running", stalled_for_s: 75 });
+        // Nothing reads the processes here, so it is not said to have stalled: only how long it has been quiet, and not
+        // to cancel it (the app stops a hung one by itself).
+        expect(rows[0]).toMatchObject({ state: "running", quiet_for_s: 75 });
+        expect(rows[0]).not.toHaveProperty("stalled_for_s");
+        expect(rows[0]).not.toHaveProperty("working");
+        expect(rows[0].note).toMatch(/Do not cancel it/);
         // The card says "no progress" and no time left (a render that is not moving has no ETA worth
         // reading), and the list says the same.
         expect(rows[0]).not.toHaveProperty("time_left_s");
@@ -3029,8 +3034,9 @@ describe("what a running export publishes for the chat card", () => {
         expect(seen.filter((s) => !onTheGrid(s.time_left_s))).toEqual([]);
         // nothing before the sane render: garbage and an absurd pace make no figure, even after a minute and a half of rendering
         expect(seen.filter((s) => s.at <= 91 && s.time_left_s !== undefined)).toEqual([]);
-        // the sane render does: 0.1 made over the last 20 s at 0.005 a second leaves 0.9 / 0.005 = 180 s, which is 3 min on the grid
-        expect(seen.at(-1)).toEqual({ at: 111, time_left_s: 180 });
+        // the sane render does: 0.1 made over the last 20 s at 0.005 a second leaves 180 s; the whole run since its first picture (5 s) made
+        // 0.1 in 106 s, 954 s left, and the figure stays within 1.5 times of that: 636 s, 10 min on the grid
+        expect(seen.at(-1)).toEqual({ at: 111, time_left_s: 600 });
       } finally {
         vi.useRealTimers();
       }
@@ -3661,16 +3667,18 @@ describe("what happened to an export, as its report tells it", () => {
       }
     });
 
-    it("tells the assistant a quiet export is working once its processors have been busy for the whole three minutes, so it does not cancel a heavy one", async () => {
+    it("tells the assistant a quiet export is working as soon as its processors have been busy for half a minute, never that it stalled, so it does not cancel a heavy one", async () => {
       vi.useFakeTimers({ now: 1_000_000 });
       try {
         const { submitted } = await frozenExport({ activity: "busy" });
         await vi.advanceTimersByTimeAsync(90_000);
-        // The readings do not cover three minutes yet, so nothing is known about the processors: said as it always was.
+        // 0.29.1 said stalled_for_s here: the readings did not cover three minutes, so nothing was known (25 Nov: the agent read
+        // a 'stalled' working export). Half a minute of readings is enough to say it is working now.
         const [early] = ((await manageExportsTool({ action: "list" })) as Any).exports;
-        expect(early).toMatchObject({ state: "running" });
-        expect(early.stalled_for_s).toBeGreaterThanOrEqual(60);
-        expect(early).not.toHaveProperty("working");
+        expect(early).toMatchObject({ state: "running", working: true });
+        expect(early.quiet_for_s).toBeGreaterThanOrEqual(60);
+        expect(early).not.toHaveProperty("stalled_for_s");
+        expect(early.note).toMatch(/do not cancel it for that alone/);
         await vi.advanceTimersByTimeAsync(110_000);
         const [working] = ((await manageExportsTool({ action: "list" })) as Any).exports;
         expect(working).toMatchObject({ state: "running", working: true });

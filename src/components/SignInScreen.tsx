@@ -11,6 +11,7 @@ import { useAuth } from "../store/auth";
 import { freshSignInNotice, useSignInNotice } from "../store/signInNotice";
 import { DiscordIcon } from "./DiscordIcon";
 import { Button } from "./ui";
+import { useAskForAttention } from "./useAttention";
 
 /** `offline` = we hold no session AND cannot reach the server, so we cannot tell who this is.
  *  A device that DOES hold a session never gets here — it keeps working on local projects. */
@@ -29,6 +30,8 @@ export default function SignInScreen({ offline = false }: { offline?: boolean })
       reason: offline ? "offline" : hasSignedInBefore() ? "returning" : "new",
     });
   }, [offline]);
+  // Nothing in the app can be reached until the person signs in, and a session can end while they are in another window.
+  useAskForAttention(true);
   const signIn = async () => {
     setBusy(true);
     setError(null);

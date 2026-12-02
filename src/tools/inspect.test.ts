@@ -2872,3 +2872,125 @@ describe("a look that read the words the assistant was waiting for", () => {
     expect(wakeViewOf(CHAT).ready).toBeNull();
   });
 });
+
+// art-daddy/backlog#318: a transcript made with the voice filter carries what it heard (`voice`, source seconds on the
+// file's clock). The look reports where it heard no voice in the unit of its sentence rows: source seconds for a
+// media_ref, project frames for a clip_id; a span with no voice at all has no language.
+describe("inspectMediaTool reports where the voice filter heard no voice", () => {
+  const sentence = (text: string, start: number, end: number) => ({
+    segment_id: 1,
+    start_seconds: start,
+    end_seconds: end,
+    start_timestamp: "",
+    end_timestamp: "",
+    text,
+    words: [],
+  });
+  /** A transcript as the app keeps one made with the filter: `spans` is where it heard a voice. */
+  const filtered = (
+    language: string | null,
+    spans: Array<[number, number]>,
+    sentences: ReturnType<typeof sentence>[],
+  ) => ({
+    language,
+    duration_seconds: 12.5,
+    segments: sentences,
+    words: [],
+    voice: { found: spans.length > 0, spans },
+  });
+  /** vid.mp4 (12.5 s) with one clip of it on a 30 fps timeline: frames 100 to 160 play its seconds 1 to 3. */
+  const project = (): MockFs => {
+    const fs = new MockFs();
+    fs.touch(joinPath(DIR, "vid.mp4"));
+    const clip = {
+      media_ref: "vid.mp4",
+      source_in: 30,
+      source_out: 90,
+      timeline_in: 100,
+      timeline_out: 160,
+    };
+    fs.files.set(
+      joinPath(DIR, "internals/timeline.json"),
+      JSON.stringify({
+        units: "frames",
+        canvas: { width: 1080, height: 1920, fps: 30 },
+        tracks: [{ id: "a1", kind: "audio", z: 0, clips: [{ id: "a", kind: "audio", ...clip }] }],
+        failures: [],
+      }),
+    );
+    return fs;
+  };
+  const look = async (fs: MockFs, args: Record<string, unknown>): Promise<Any> =>
+    (await inspectMediaTool(
+      { max_frames: 1, ...args },
+      ctxWith(mediaRunner(fs, { probe: VIDEO_PROBE }), fs),
+    )) as Any;
+
+  it("gives a media_ref the stretches with no voice in source seconds, beside its sentences", async () => {
+    asFastPc();
+    vi.mocked(runWhisper).mockResolvedValueOnce(
+      filtered("en", [[3.75, 9.25]], [sentence("Welcome back to the show.", 4, 9)]) as Any,
+    );
+    const r = await look(project(), { media_ref: "vid.mp4" });
+    expect(r.timing).toBe("source_seconds");
+    expect(r.transcript.segments).toEqual([["Welcome back to the show.", 4, 9]]);
+    expect(r.transcript.no_speech).toEqual([
+      [0, 3.75],
+      [9.25, 12.5],
+    ]);
+    expect(r.transcript.language).toBe("en");
+    expect(r.transcript.speech).toBeUndefined();
+  });
+
+  it("says a file with no voice has no speech and no language, whatever language the engine named", async () => {
+    asFastPc();
+    vi.mocked(runWhisper).mockResolvedValueOnce(filtered("en", [], []) as Any);
+    const r = await look(project(), { media_ref: "vid.mp4" });
+    expect(r.transcript).toMatchObject({
+      segments: [],
+      no_speech: [[0, 12.5]],
+      speech: "none",
+      language: null,
+    });
+  });
+
+  it("gives a clip_id the same stretch in project frames, through the clip's trim and position", async () => {
+    asFastPc();
+    // A voice from 2.5 s on: the clip plays 1 s to 3 s, so its first 1.5 s (frames 100 to 145) have none.
+    const heard = filtered("en", [[2.5, 9]], [sentence("Hi.", 2.6, 2.9)]);
+    vi.mocked(runWhisper).mockResolvedValueOnce(heard as Any);
+    const byClip = await look(project(), { clip_id: "a" });
+    expect(byClip.timing).toBe("project_frames");
+    expect(byClip.transcript.segments).toEqual([["Hi.", 148, 157]]);
+    expect(byClip.transcript.no_speech).toEqual([[100, 145]]);
+    // The same stretch of the same file asked for by media_ref: source seconds.
+    vi.mocked(runWhisper).mockResolvedValueOnce(heard as Any);
+    const bySource = await look(project(), {
+      media_ref: "vid.mp4",
+      start_seconds: 1,
+      end_seconds: 3,
+    });
+    expect(bySource.transcript.no_speech).toEqual([[1, 2.5]]);
+  });
+
+  it("says a clip that plays only music has no speech, in frames, with no language", async () => {
+    asFastPc();
+    vi.mocked(runWhisper).mockResolvedValueOnce(filtered(null, [[6, 9]], []) as Any);
+    const r = await look(project(), { clip_id: "a" });
+    expect(r.transcript).toMatchObject({
+      segments: [],
+      no_speech: [[100, 160]],
+      speech: "none",
+      language: null,
+    });
+  });
+
+  it("says nothing about voice for a transcript made without the filter", async () => {
+    asFastPc();
+    const r = await look(project(), { media_ref: "vid.mp4" });
+    expect(r.transcript.segments).toEqual([["hello world", 0, 2]]);
+    expect(r.transcript.language).toBe("en");
+    expect(r.transcript).not.toHaveProperty("no_speech");
+    expect(r.transcript).not.toHaveProperty("speech");
+  });
+});

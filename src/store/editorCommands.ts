@@ -16,7 +16,7 @@ import {
 import { findClip } from "../timeline/helpers";
 import { prepareCanvas } from "../timeline/canvasAuto";
 import { confirmCanvasChange } from "../lib/confirm";
-import { canvasFps } from "../timeline/frames";
+import { canvasFps, frameAtSeconds } from "../timeline/frames";
 import { useProjectNotice } from "./projectNotice";
 import { readAnim, writeAnim } from "../timeline/animProps";
 import { upsertKeyframe } from "../timeline/keyframe";
@@ -283,7 +283,7 @@ export function makeEditorCommands(
       const { store, timeline, playhead } = get();
       if (!store || !timeline) return;
       const fps = Number(timeline.canvas?.fps) || 30;
-      const at = Math.round(playhead * fps);
+      const at = frameAtSeconds(playhead, fps);
       // Probed before the lease, like every other length-changing edit.
       const lengths = await sourceLengths(await probeCtx(store), [clipId]);
       await runGesture(store, "trim_to_playhead", (apply) => {
@@ -406,7 +406,7 @@ export function makeEditorCommands(
       const { store, timeline, clipboard, playhead } = get();
       if (!store || !timeline || !clipboard) return;
       const fps = Number(timeline.canvas?.fps) || 30;
-      const at = atFrame ?? Math.round(playhead * fps);
+      const at = atFrame ?? frameAtSeconds(playhead, fps);
       const track =
         timeline.tracks.find((t) => t.id === clipboard.trackId) ??
         timeline.tracks.find((t) => String(t.kind) === clipboard.trackKind);

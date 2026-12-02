@@ -126,12 +126,13 @@ import {
 } from "./exportTrace";
 import {
   QUIET_SECONDS,
-  busyNoteForAssistant,
   describeChipFailure,
   expectationForAssistant,
   failureOf,
+  quietNoteForAssistant,
   quietSeconds,
   shownTimeLeftSeconds,
+  timeLeftNow,
 } from "./exportWords";
 import { limitThatFired, mibBand, parseNativeDiagnostics } from "./nativeDiagnostics";
 import { attempts, type Restarted, type RestartLink } from "./exportAttempts";
@@ -721,8 +722,10 @@ export function listExportOutcomes(): Array<Record<string, unknown>> {
     const running = r.state === "running" ? liveFeedOf(feeds, r.job_id) : null;
     const rendering = running !== null && running.stage === "rendering";
     const quiet = running ? quietSeconds(running, now) : 0;
-    const busy = running ? (stories.get(r.job_id)?.watch?.busy() ?? null) : null;
+    const watch = running ? stories.get(r.job_id)?.watch : undefined;
+    const busy = watch?.busy() ?? null;
     const left = running ? shownTimeLeftSeconds(running, now) : null;
+    const estimating = running !== null && timeLeftNow(running, now).kind === "estimating";
     const failure =
       r.state === "failed" ? failureForAssistant(r.error, r.chipFailed === true) : null;
     const restartNote = attempt.attempt > 1 ? restartNoteOf(r.job_id) : null;
@@ -730,9 +733,10 @@ export function listExportOutcomes(): Array<Record<string, unknown>> {
     const slow = r.state === "running" && !r.cancelling ? helpRowOf3c(r.job_id) : null;
     // What was expected of it, as an assistant may be told (expectationForAssistant): while it is going, and only a time worked out from this PC's own earlier exports.
     const told = isOpen(r) ? expectationForAssistant(r.expected) : null;
+    const quietFor = running && quiet >= QUIET_SECONDS ? quiet : 0;
     const notes = [
       ...(restartNote ? [restartNote] : []),
-      ...(busy === true && quiet >= QUIET_SECONDS ? [busyNoteForAssistant(quiet)] : []),
+      ...(quietFor ? [quietNoteForAssistant(quietFor, busy, watch?.busyParts())] : []),
       ...(slow ? [slow.note] : []),
     ];
     return {
@@ -775,15 +779,19 @@ export function listExportOutcomes(): Array<Record<string, unknown>> {
         ? { progress_percent: Math.round(Math.min(1, Math.max(0, running.fraction)) * 100) }
         : {}),
       // The figure the card says, on its rounding grid, in whole seconds: absent where the card says no figure (before the rule has one, "Finishing", "taking
-      // longer than expected", a render that has stopped moving or is not at its render).
+      // longer than expected", a render that has stopped moving or is not at its render). While the rule is still measuring the pace it says so.
       ...(left !== null ? { time_left_s: Math.round(left) } : {}),
+      ...(estimating ? { time_left: "estimating" } : {}),
       ...(slow ? slow.fields : {}),
-      // No new picture for a minute or more: idle (or unreadable) is said as it always was; busy is said as working, so the
-      // assistant does not cancel an export that is only heavy.
-      ...(quiet >= QUIET_SECONDS
+      // No new picture for a minute or more. Working (the processes busy now) is said as working; stalled only when
+      // nothing at all moves (idle: no processor time, reads, paging or output); when the app cannot tell, only how long
+      // it has been quiet. None of them is a reason for the assistant to cancel (the note says so).
+      ...(quietFor
         ? busy === true
-          ? { working: true, quiet_for_s: quiet }
-          : { stalled_for_s: quiet }
+          ? { working: true, quiet_for_s: quietFor }
+          : busy === false
+            ? { stalled_for_s: quietFor }
+            : { quiet_for_s: quietFor }
         : {}),
       ...(notes.length ? { note: notes.join(" ") } : {}),
       // A waiting export: its place in line (1 is next).
@@ -2318,8 +2326,10 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
     watchTimer = setInterval(() => {
       story.watch?.tick();
       noteWatchTick3c(jobId);
-      // What the processors are doing, for the card's line.
-      useExportJob.getState().setLiveBusy(jobId, story.watch?.busy() ?? null);
+      // What the processors are doing, and what of them is busy, for the card's line.
+      useExportJob
+        .getState()
+        .setLiveBusy(jobId, story.watch?.busy() ?? null, story.watch?.busyParts() ?? []);
       // The slow banner reads the feed as it is now, including what the line above just said about the processors.
       noteHelpTick3c(jobId, {
         record: records.find((r) => r.job_id === jobId),
@@ -2908,7 +2918,9 @@ function exportMeta(v: JobView): ExportJobMeta | null {
  *  (a step marker first for a render made in parts, so that block is read as the part it belongs to). Not the whole of that output: it holds minutes of a long render, and read in one instant it
  *  would look like progress made in no time (ffmpegProgress.ts, `newestProgressBlock`). */
 export async function joinedProgressReader(
-  plan: Pick<import("./render").ExportJobPlan, "duration" | "stepDurations">,
+  plan: Pick<import("./render").ExportJobPlan, "duration" | "stepDurations"> & {
+    output?: Pick<import("./render").ExportJobPlan["output"], "fps">;
+  },
   v: Pick<JobView, "stdout_tail" | "step">,
 ): Promise<(chunk: string) => void> {
   const { exportProgressReporter } = await import("./render");

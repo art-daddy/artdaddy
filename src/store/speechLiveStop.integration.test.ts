@@ -25,7 +25,7 @@ vi.mock("../timeline/placement", () => ({
   sourceDurationSeconds,
 }));
 
-import { __resetExportFlags } from "../api/exportFlags";
+import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import { __resetSpeechJobs, cancelSpeechJob, useSpeechJobs } from "../store/speechJobs";
 import { FakeJobs } from "../test/fakeJobs";
 import { speechRig } from "../test/speechRig";
@@ -60,6 +60,9 @@ const at = (seconds: number): void => void vi.setSystemTime(T0 + seconds * 1000)
 beforeEach(() => {
   localStorage.clear();
   __resetExportFlags();
+  // The engine here is one without the voice filter (its output has no record of it): what this file checks is the live
+  // stop, so the filter's switch is off (transcribe.voiceFilter.test.ts covers the filter).
+  __setExportFlag("speech_voice_filter", false);
   __resetPlanLog();
   __resetSpeechSession();
   __resetSpeechJobs();

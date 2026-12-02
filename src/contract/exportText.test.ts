@@ -225,6 +225,12 @@ const RULES: ReadonlyArray<{ at: string; rule: string; pattern: RegExp }> = [
   },
   {
     at: "manage_exports",
+    rule: "never cancelled for estimating, a time left that grew, or a quiet, working or stalled row: the app alone decides a hang",
+    pattern:
+      /says 'estimating', its `time_left_s` grew, or it carries `quiet_for_s`, `working` or `stalled_for_s`: a row like that is not stuck for good, and only the app decides when it is/,
+  },
+  {
+    at: "manage_exports",
     rule: "the only time to give is `time_left_s`, when asked",
     pattern: /give `time_left_s` in plain words; never estimate a time any other way/,
   },

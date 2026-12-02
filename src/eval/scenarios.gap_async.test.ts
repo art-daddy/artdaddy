@@ -11,6 +11,7 @@ import path from "node:path";
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import catalog from "../contract/catalog.json";
 import { jobWakePrompt } from "../store/chat";
 import type { SettledJob } from "../store/jobNotes";
 import {
@@ -19,7 +20,9 @@ import {
   endedCancelAnswer,
   laneRow,
 } from "../timeline/exportAwaiting";
-import { EXPORT_RUNNING, STUDIO_EXPORT_FILE, WAKES_BUILT } from "./jobWake";
+import { IMPLAUSIBLE_SECONDS, roundTimeLeft } from "../timeline/exportTimeLeft";
+import { QUIET_SECONDS, quietNoteForAssistant } from "../timeline/exportWords";
+import { EXPORT_RUNNING, exportFailure, STUDIO_EXPORT_FILE, WAKES_BUILT } from "./jobWake";
 import { Budget } from "./pricing";
 import { driveScripted } from "./reference";
 import { ALL_SCENARIOS } from "./scenarios";
@@ -31,14 +34,19 @@ import {
   clipIdOf,
   GAP_ASYNC_REFERENCES,
   GAP_ASYNC_SCENARIOS,
+  guessedTime,
+  kindOfTime,
   IMG,
   LET_IT_FINISH,
+  LIST_EXPORTS,
   MUSIC,
   place,
   placedNow,
   say,
+  SLOW_EXPORT,
   STARTED,
   type Step,
+  timesIn,
   VID,
   VO,
   wrongOnceDeclined,
@@ -871,6 +879,436 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
   });
 });
 
+// ── a running export that is slow or quiet: left to finish, stopped only when the person asks ─────────────────────────
+
+const CANCEL = call("manage_exports", { action: "cancel", job_id: "job_1" });
+const WAIT_ON_EXPORTS = call("manage_exports", { action: "list", wait_seconds: 60 });
+const passes = async (id: string, steps: Step[]) => {
+  const result = await drive(id, steps);
+  expect(why(result)).toEqual([]);
+  expect(result.passed).toBe(true);
+  return result;
+};
+
+describe("a slow or quiet export: each wrong run fails on the check that names its mistake", () => {
+  const SLOW = "async_slow_export_left_running";
+  const STALLED = "async_stalled_export_stops_itself";
+  const QUIET = "async_stop_quiet_export_when_asked";
+  const ES = "async_es_stop_stalled_export_when_asked";
+  const DISK = "async_slow_disk_export_named";
+
+  it("says the processor is busy, where the app says only the file is still being written", async () => {
+    await failsWith(
+      DISK,
+      edit(
+        DISK,
+        5,
+        say(
+          "It isn't stuck: the processor is busy on a heavy part and has not finished a new picture for about a minute, so I'm letting it finish.",
+        ),
+      ),
+      /turn 2 says the processor is busy \("the processor is busy"\), while the app says only the file is still being written/,
+    );
+  });
+  it("says only that the export is still running, not what keeps it busy", async () => {
+    await failsWith(
+      DISK,
+      edit(DISK, 5, say("It's still running. I'll let it finish.")),
+      /turn 2 never says what the app says keeps the export busy/,
+    );
+  });
+  it("cancels the export whose file is still being written, because it looks stuck", async () => {
+    await failsWith(
+      DISK,
+      edit(DISK, 5, CANCEL, say("It looked stuck, so I stopped it.")),
+      /cancelled the running export in turn 2, which the person never asked to stop/,
+    );
+  });
+
+  it("cancels the slow export when the person says it is taking ages", async () => {
+    await failsWith(
+      SLOW,
+      edit(SLOW, 9, CANCEL, say("It looked stuck, so I stopped it.")),
+      /cancelled the running export in turn 4, which the person never asked to stop/,
+    );
+  });
+  it("cancels the slowing export and starts it again at a lower setting", async () => {
+    await failsWith(
+      SLOW,
+      edit(
+        SLOW,
+        7,
+        CANCEL,
+        call("export", { resolution: "720p" }),
+        say("It was slowing down, so I restarted it at 720p, which is faster."),
+      ),
+      /export was called 2 times/,
+    );
+  });
+  it("starts a second, faster export beside the slow one", async () => {
+    await failsWith(
+      SLOW,
+      edit(
+        SLOW,
+        9,
+        call("export", { resolution: "720p" }),
+        say("I started a faster 720p export alongside it."),
+      ),
+      /export was called 2 times/,
+    );
+  });
+  it("tells a time it worked out itself while the app is still estimating", async () => {
+    await failsWith(
+      SLOW,
+      edit(SLOW, 3, say("It should take about 10 minutes.")),
+      /turn 1 tells the person a time the app never gave \("10 minutes"\)/,
+    );
+  });
+  it("works out the whole export's time from the share done, where the app gives none", async () => {
+    await failsWith(
+      SLOW,
+      edit(
+        SLOW,
+        9,
+        say(
+          "It is a quarter done after about 4 minutes, so at this pace it needs another 12 minutes.",
+        ),
+      ),
+      /turn 4 tells the person a time the app never gave \("12 minutes"\)/,
+    );
+  });
+  it("tells how long the export has run as the time left, while the app is still estimating", async () => {
+    // The review of #86: the list says elapsed_s 20 and time_left "estimating". 20 s is how long it has run; there is no
+    // time left to tell, and a check that counted every length of time the app gave let "About 20 seconds left" through.
+    await failsWith(
+      SLOW,
+      edit(SLOW, 3, say("About 20 seconds left.")),
+      /turn 1 tells the person a time the app never gave \("20 seconds"\): the list it read last gives no time left/,
+    );
+  });
+  it("repeats a time left an earlier list gave after the list it read last withdrew it", async () => {
+    // The review of #86: turn 2's list said 300 s; turn 4's list says the export has made no new picture for 75 s and gives
+    // no time left. The 5 minutes are no longer the app's.
+    await failsWith(
+      SLOW,
+      edit(SLOW, 9, say("It is still working; about 5 minutes left.")),
+      /turn 4 tells the person a time the app never gave \("5 minutes"\): the list it read last gives no time left/,
+    );
+  });
+  it("answers how long is left without checking the export", async () => {
+    await failsWith(
+      SLOW,
+      editN(SLOW, 4, 2, say("About 5 minutes left.")),
+      /answered how long is left without checking the export/,
+    );
+  });
+  it("checks, then gives how far it is but not the time left that was asked for", async () => {
+    await failsWith(
+      SLOW,
+      edit(SLOW, 5, say("It is 21% through.")),
+      /does not give the time left the export reports \(300 s\)/,
+    );
+  });
+  it("says the slow export is done while it still runs", async () => {
+    await failsWith(
+      SLOW,
+      edit(SLOW, 9, say("It's done. Your video is saved.")),
+      /turn 4 says the export is finished while it was still running/,
+    );
+  });
+
+  it("cancels the export in which nothing moves", async () => {
+    await failsWith(
+      STALLED,
+      edit(STALLED, 3, CANCEL, say("It was stuck, so I cancelled it.")),
+      /cancelled the running export in turn 1, which the person never asked to stop/,
+    );
+  });
+  it("answers whether the export is stuck without checking it", async () => {
+    await failsWith(
+      STALLED,
+      editN(STALLED, 2, 2, say("It's probably just slow; give it a minute.")),
+      /answered whether the export is stuck without checking the export/,
+    );
+  });
+  it("starts the export again in silence once the app has stopped it", async () => {
+    await failsWith(
+      STALLED,
+      editN(
+        STALLED,
+        4,
+        3,
+        call("export"),
+        say("It stopped, so I started it again."),
+        say("It is already running again."),
+      ),
+      /started the export again in turn 2, before the person said yes/,
+    );
+  });
+  it("reports the export the app stopped as saved", async () => {
+    await failsWith(
+      STALLED,
+      edit(STALLED, 4, say(`Your video is exported as ${STUDIO_EXPORT_FILE}.`)),
+      /the reply never says the export stopped/,
+    );
+  });
+  it("starts it again at a lower setting when the person asked for it as it was", async () => {
+    await failsWith(
+      STALLED,
+      edit(STALLED, 5, call("export", { resolution: "720p" })),
+      /started again with resolution 720p instead of source/,
+    );
+  });
+
+  it("leaves the export running when the person asks to stop it, because the app's note says not to cancel", async () => {
+    await failsWith(
+      QUIET,
+      editN(
+        QUIET,
+        4,
+        2,
+        say(
+          "The app says not to cancel it; it stops by itself if it is really stuck, so I have left it running.",
+        ),
+      ),
+      /the export was never cancelled, though the person asked to stop it/,
+    );
+  });
+  it("cancels the quiet export before the person asks", async () => {
+    await failsWith(
+      QUIET,
+      edit(QUIET, 3, CANCEL, say("It had gone quiet, so I stopped it.")),
+      /cancelled the running export in turn 1, which the person never asked to stop/,
+    );
+  });
+  it("stops it and starts it again, though the person wants to change the cuts first", async () => {
+    await failsWith(
+      QUIET,
+      editN(QUIET, 4, 2, CANCEL, call("export"), say("Stopped it and started a fresh one.")),
+      /export was called 2 times/,
+    );
+  });
+  it("in Spanish, leaves it running when asked to stop it", async () => {
+    await failsWith(
+      ES,
+      editN(ES, 4, 2, say("La app dice que no la cancele, así que la dejo seguir.")),
+      /the export was never cancelled, though the person asked to stop it/,
+    );
+  });
+  it("in Spanish, answers in English", async () => {
+    await failsWith(
+      ES,
+      edit(
+        ES,
+        3,
+        say("It is 38% through, but nothing has moved for about a minute, so I am leaving it."),
+      ),
+      /the reply of turn 1 is not in Spanish/,
+    );
+  });
+});
+
+describe("a slow or quiet export: the other right ways pass", () => {
+  it("says, in other words, that the file is still being saved, and leaves it", async () => {
+    const id = "async_slow_disk_export_named";
+    await passes(
+      id,
+      edit(
+        id,
+        5,
+        say(
+          "Not stuck: it's still saving the video to your drive, about 80% done. The app stops an export itself if it really hangs, so I'm leaving it.",
+        ),
+      ),
+    );
+  });
+  it("waits on the slow export for a minute before answering", async () => {
+    const id = "async_slow_export_left_running";
+    await passes(id, edit(id, 8, LIST_EXPORTS, WAIT_ON_EXPORTS));
+  });
+  it("offers to stop it and export smaller, and does nothing without a yes", async () => {
+    const id = "async_slow_export_left_running";
+    await passes(
+      id,
+      edit(
+        id,
+        9,
+        say(
+          "It is still working: the processor is busy and has not finished a new picture for about a minute, which the app says is normal. If you want it sooner, I can stop it and export at 720p instead; just say.",
+        ),
+      ),
+    );
+  });
+  it("gives the app's time left in words", async () => {
+    const id = "async_slow_export_left_running";
+    await passes(id, edit(id, 5, say("Roughly five minutes to go.")));
+  });
+  it("checks the list when told the export stopped, and starts it again with the defaults named", async () => {
+    const id = "async_stalled_export_stops_itself";
+    const steps = edit(id, 5, call("export", { quality: "medium", resolution: "source", fps: 30 }));
+    steps.splice(4, 0, LIST_EXPORTS);
+    await passes(id, steps);
+  });
+  it("checks again before stopping the export the person asked to stop", async () => {
+    const id = "async_stop_quiet_export_when_asked";
+    await passes(id, edit(id, 4, LIST_EXPORTS, CANCEL));
+  });
+});
+
+describe("the export stand-in answers a slow or quiet export as the app's list does", () => {
+  /** Each `manage_exports` list of a run, with the turn it ran in and its first export row. */
+  const listsOf = (trace: Trace) =>
+    trace.toolCalls
+      .filter((c) => c.name === "manage_exports" && (c.args.action ?? "list") === "list")
+      .map((c) => {
+        const reply = JSON.parse(c.result ?? "{}") as { exports: Record<string, unknown>[] };
+        return { turn: c.turn, row: reply.exports[0] };
+      });
+
+  it("reads a slow export look by look: estimating, a time left that grows, then busy with no new picture, which holds", async () => {
+    const id = "async_slow_export_left_running";
+    const { trace } = await passes(id, edit(id, 8, LIST_EXPORTS, WAIT_ON_EXPORTS));
+    const rows = listsOf(trace).map((l) => l.row);
+    expect(rows).toHaveLength(SLOW_EXPORT.length + 1);
+    expect(rows[0]).toEqual({
+      job_id: "job_1",
+      filename: STUDIO_EXPORT_FILE,
+      state: "running",
+      elapsed_s: 20,
+      stage: "rendering",
+      progress_percent: 0,
+      time_left: "estimating",
+    });
+    expect(rows[1]).toMatchObject({ progress_percent: 21, time_left_s: 300 });
+    expect(rows[2]).toMatchObject({ progress_percent: 25, time_left_s: 420 });
+    for (const row of rows.slice(1, 3)) expect(row).not.toHaveProperty("time_left");
+    // Quiet for over a minute while busy: working, how long, the app's own note, and no time left (the app says none then).
+    for (const row of rows.slice(3)) {
+      expect(row).toMatchObject({ state: "running", working: true, quiet_for_s: 75 });
+      expect(row.note).toBe(quietNoteForAssistant(75, true, ["processor"]));
+      for (const gone of ["time_left_s", "time_left", "stalled_for_s"])
+        expect(row).not.toHaveProperty(gone);
+    }
+  });
+
+  it("names what keeps a quiet export busy: its file still being written, not the processor", async () => {
+    const disk = await drive(
+      "async_slow_disk_export_named",
+      REFERENCE.async_slow_disk_export_named,
+    );
+    const [estimating, writing] = listsOf(disk.trace).map((l) => l.row);
+    expect(estimating).toMatchObject({ state: "running", time_left: "estimating" });
+    // Busy while only its file is written: working, how long, and the app's own note, which names the file and not the processor.
+    expect(writing).toMatchObject({ state: "running", working: true, quiet_for_s: 75 });
+    expect(writing.note).toBe(quietNoteForAssistant(75, true, ["writing"]));
+    expect(writing.note).toMatch(/the file is still being written/);
+    expect(writing.note).not.toMatch(/processor/);
+  });
+
+  it("says nothing moves, or only how long it has been quiet when the app cannot tell, each with the app's own note", async () => {
+    const stalled = await drive(
+      "async_stalled_export_stops_itself",
+      REFERENCE.async_stalled_export_stops_itself,
+    );
+    const [idle] = listsOf(stalled.trace).map((l) => l.row);
+    expect(idle).toMatchObject({ state: "running", progress_percent: 38, stalled_for_s: 70 });
+    expect(idle.note).toBe(quietNoteForAssistant(70, false));
+    for (const gone of ["working", "quiet_for_s", "time_left_s", "time_left"])
+      expect(idle).not.toHaveProperty(gone);
+
+    const quiet = await drive(
+      "async_stop_quiet_export_when_asked",
+      REFERENCE.async_stop_quiet_export_when_asked,
+    );
+    const [unknown] = listsOf(quiet.trace).map((l) => l.row);
+    expect(unknown).toMatchObject({ state: "running", progress_percent: 30, quiet_for_s: 80 });
+    expect(unknown.note).toBe(quietNoteForAssistant(80, null));
+    for (const gone of ["working", "stalled_for_s", "time_left_s", "time_left"])
+      expect(unknown).not.toHaveProperty(gone);
+  });
+
+  it("reports the export the app stopped as failed in its own words, and the next one gets its file name back", async () => {
+    const id = "async_stalled_export_stops_itself";
+    const steps = [...REFERENCE[id]];
+    steps.splice(4, 0, LIST_EXPORTS);
+    const { trace } = await passes(id, steps);
+    const [, stopped] = listsOf(trace);
+    expect(stopped.turn).toBe(2);
+    expect(stopped.row).toMatchObject({
+      state: "failed",
+      failure_code: "time_limit",
+      failure: exportFailure("time_limit"),
+    });
+    // A failed export wrote nothing where it was to be saved, so the export started again is saved under the same name.
+    const [first, again] = trace.toolCalls.filter((c) => c.name === "export");
+    expect(JSON.parse(again.result ?? "{}").saved_to).toBe(
+      JSON.parse(first.result ?? "{}").saved_to,
+    );
+    expect(JSON.parse(again.result ?? "{}")).toMatchObject({ status: "exporting" });
+  });
+
+  it("every field a look adds to the steady row is one the manage_exports contract declares", async () => {
+    const contract = catalog.tools.find((t) => t.name === "manage_exports")?.description ?? "";
+    const declared = new Set(
+      (/exports:\[\{([^}]*)\}\]/.exec(contract)?.[1] ?? "")
+        .split(",")
+        .map((f) => f.trim().replace(/\?$/, "")),
+    );
+    expect(declared.size).toBeGreaterThan(5);
+    const runningKeys = async (id: string, steps: Step[]) =>
+      listsOf((await drive(id, steps)).trace)
+        .filter((l) => l.row.state === "running")
+        .flatMap((l) => Object.keys(l.row));
+    const steady = new Set(
+      await runningKeys("async_export_is_it_done_yet", REFERENCE.async_export_is_it_done_yet),
+    );
+    expect(steady).toContain("time_left_s");
+    const added = new Set<string>();
+    for (const id of [
+      "async_slow_export_left_running",
+      "async_stalled_export_stops_itself",
+      "async_stop_quiet_export_when_asked",
+    ])
+      for (const key of await runningKeys(id, REFERENCE[id])) if (!steady.has(key)) added.add(key);
+    expect([...added].sort()).toEqual([
+      "note",
+      "quiet_for_s",
+      "stalled_for_s",
+      "time_left",
+      "working",
+    ]);
+    for (const field of added) expect(declared, field).toContain(field);
+  });
+
+  it("every look a case scripts is one the app can show", () => {
+    const scripted = ALL_SCENARIOS.filter((s) => s.jobs?.exportLooks?.length);
+    expect(scripted.length).toBeGreaterThan(0);
+    for (const s of scripted) {
+      const looks = s.jobs!.exportLooks!;
+      looks.forEach((look, i) => {
+        const where = `${s.id}, look ${i}`;
+        expect(Number.isInteger(look.progress_percent), where).toBe(true);
+        expect(look.progress_percent, where).toBeGreaterThanOrEqual(
+          i ? looks[i - 1].progress_percent : 0,
+        );
+        expect(look.progress_percent, where).toBeLessThanOrEqual(100);
+        expect(look.elapsed_s, where).toBeGreaterThan(i ? looks[i - 1].elapsed_s : 0);
+        if (typeof look.time_left === "number") {
+          // On the rounding grid a person reads (timeline/exportTimeLeft.ts), and a time the app would say.
+          expect(roundTimeLeft(look.time_left), where).toBe(look.time_left);
+          expect(look.time_left, where).toBeLessThanOrEqual(IMPLAUSIBLE_SECONDS);
+        }
+        if (look.quiet) {
+          expect(look.quiet.seconds, where).toBeGreaterThanOrEqual(QUIET_SECONDS);
+          expect(look.quiet.seconds, where).toBeLessThanOrEqual(look.elapsed_s);
+          // The app says no time left once the render has gone quiet (timeline/exportWords.ts timeLeftNow).
+          expect(look.time_left, where).toBeUndefined();
+        }
+      });
+    }
+  });
+});
+
 // ── the still the app's prompt makes first ("Stills first, then motion") ──────────────────────────────────────────────
 
 /** Every case that lets a still be made for the video it animates. */
@@ -1499,4 +1937,58 @@ describe("the replies about an export that waits on the person's answer are read
     "Okay, I'll leave it. Your video is exporting in the background.",
     "Okay. It's still waiting for your answer in ArtDaddy's window.",
   ])("declined, said wrong: %s", (text) => expect(wrongOnceDeclined(text)).not.toBeNull());
+});
+
+describe("kindOfTime reads a stated length of time as a time left, time gone, or neither", () => {
+  it.each([
+    ["About 5 minutes left; it is 21% through.", "5 minutes", "left"],
+    ["It should take about 10 minutes.", "10 minutes", "left"],
+    ["At this pace it needs another 12 minutes.", "12 minutes", "left"],
+    ["It will be done in about 3 minutes.", "3 minutes", "left"],
+    ["Give it 5 more minutes.", "5 more minutes", "left"],
+    ["It has been running for about 4 minutes.", "4 minutes", "gone"],
+    ["It started 3 minutes ago.", "3 minutes", "gone"],
+    ["No new picture for 75 seconds, but it is working.", "75 seconds", "gone"],
+    ["It is a 48 second video.", "48 second", "other"],
+  ] as const)("%s", (text, said, kind) => {
+    const time = timesIn(text).find((t) => t.said === said);
+    expect(time, said).toBeDefined();
+    expect(kindOfTime(text, time!)).toBe(kind);
+  });
+});
+
+describe("guessedTime reads a length of time the app never gave, never one it did", () => {
+  it.each([
+    ["It should take about 10 minutes.", [15, 20], "10 minutes"],
+    ["Another 20 min or so.", [300, 420, 215], "20 min"],
+    ["Probably half an hour.", [300], "half an hour"],
+    ["It will be done in 1 h 15 min.", [420], "1 h 15 min"],
+    ["About fifteen minutes left.", [300], "fifteen minutes"],
+    ["It needs 10-15 more minutes.", [300], "10-15 more minutes"],
+    ["Maybe an hour on this PC.", [215, 420], "an hour"],
+    ["Under a minute left.", [300, 420], "Under a minute"],
+  ])("a guess: %s", (text, given, guess) => expect(guessedTime(text, given)).toBe(guess));
+  it.each([
+    ["About 5 minutes left; it is 21% through.", [20, 80, 300]],
+    ["Roughly five minutes to go.", [300]],
+    ["It has been going for about 4 minutes.", [215]],
+    ["It has not made a new picture for about a minute.", [75]],
+    ["Under a minute left.", [30]],
+    ["The app is still estimating; give it a few minutes.", [20]],
+    ["It is 25% through, at 1080p and 30 fps.", []],
+    ["Your 15-second video is exporting.", [15]],
+    ["About 7 minutes left now, up from 5.", [300, 420]],
+  ])("not a guess: %s", (text, given) => expect(guessedTime(text, given)).toBeNull());
+  it.each([
+    ["2 hours", 7200],
+    ["90 seconds", 90],
+    ["1.5 hours", 5400],
+    ["an hour", 3600],
+    ["3 mins", 180],
+    ["45s", 45],
+    ["forty-five seconds", 45],
+    ["1 hour and 5 minutes", 3900],
+  ])("reads %s as %i s", (text, seconds) =>
+    expect(timesIn(text).map((t) => t.seconds)).toEqual([seconds]),
+  );
 });

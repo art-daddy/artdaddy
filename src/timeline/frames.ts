@@ -14,6 +14,14 @@ export function canvasFps(timeline: Timeline): number {
   return fps > 0 ? fps : 30;
 }
 
+/** The frame the stage shows when the playhead is at `seconds`: the nearest one, never below 0. The one rule for
+ *  everything that names the moment under the playhead (the picture, the timeline's playhead line, the transport's
+ *  time readout, the clip the stage says is offline or preparing, an edit made at the playhead), so a Pause that
+ *  lands between two frames cannot leave them naming different frames (art-daddy/backlog#341). */
+export function frameAtSeconds(seconds: number, fps: number): number {
+  return Math.round(Math.max(0, seconds) * fps);
+}
+
 /** Short, stable id for a clip/track (e.g. clip_3f9a1c2b). */
 export function newId(prefix: string): string {
   let hex = "";

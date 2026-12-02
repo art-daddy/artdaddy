@@ -303,7 +303,8 @@ describe("the slow banner on the card (B1)", () => {
 });
 
 describe("with the verdict of the stall rule (B6)", () => {
-  it("says the export has stopped moving, with what it has to do, when nothing can be read of what the processors are doing", async () => {
+  it("says nothing of a stop when nothing can be read of what the processors are doing: the card says only how long it has been quiet", async () => {
+    // 25 Nov: a section quiet for 66 s in its first minute, its processes not yet readable, was shown as stopped and cancelled from the card.
     const g = gated();
     await start("one.mp4", g.wait);
     render(<ExportCard />);
@@ -311,35 +312,8 @@ describe("with the verdict of the stall rule (B6)", () => {
     play(0, 100, 400);
     // the render stands still from 100 s: ffmpeg prints the same block over and over (its last report was made at 95 s)
     play(100, 170, null);
-    const shown = stopped();
-    expect(shown).not.toBeNull();
-    expect(within(shown!).getByText("This export has stopped moving")).toBeVisible();
-    expect(within(shown!).getByText("No progress for 75 s.")).toBeVisible();
-    expect(shown!.textContent).not.toMatch(/ArtDaddy stops it/);
-    expect(shown!.textContent).not.toMatch(/quick/i);
-    expect(
-      within(shown!)
-        .getAllByRole("button")
-        .map((b) => b.textContent),
-    ).toEqual(["Keep going", "Cancel"]);
-    // Keep going answers it for good: it is the same silence, and the app's own stop still stands
-    fireEvent.click(within(shown!).getByRole("button", { name: "Keep going" }));
     expect(stopped()).toBeNull();
-    play(170, 200, null);
-    expect(stopped()).toBeNull();
-    g.open();
-  });
-
-  it("goes when the render moves again", async () => {
-    const g = gated();
-    await start("one.mp4", g.wait);
-    render(<ExportCard />);
-    toRendering();
-    play(0, 100, 400);
-    play(100, 170, null);
-    expect(stopped()).not.toBeNull();
-    play(170, 175, 400);
-    expect(stopped()).toBeNull();
+    expect(status()).toMatch(/^No new picture for 7\d s · /);
     g.open();
   });
 
@@ -404,6 +378,37 @@ describe("with the verdict of the stall rule (B6)", () => {
       run.finish.open();
     });
 
+    it("offers Keep going and Cancel when nothing at all moves, and Keep going answers it for good: the app's own stop still stands", async () => {
+      __setExportFlag("stall_stop", false);
+      const run = await supervised();
+      render(<ExportCard />);
+      playSupervised(run, 100, 170, 5);
+      const shown = stopped();
+      expect(shown).not.toBeNull();
+      expect(shown!.textContent).not.toMatch(/quick/i);
+      expect(
+        within(shown!)
+          .getAllByRole("button")
+          .map((b) => b.textContent),
+      ).toEqual(["Keep going", "Cancel"]);
+      fireEvent.click(within(shown!).getByRole("button", { name: "Keep going" }));
+      expect(stopped()).toBeNull();
+      run.finish.open();
+    });
+
+    it("goes when the render moves again", async () => {
+      __setExportFlag("stall_stop", false);
+      const run = await supervised();
+      render(<ExportCard />);
+      playSupervised(run, 100, 170, 5);
+      expect(stopped()).not.toBeNull();
+      run.jobs.stdout(run.id, block(175, 175_000));
+      report(paced(400, 175));
+      act(() => void vi.advanceTimersByTime(5000));
+      expect(stopped()).toBeNull();
+      run.finish.open();
+    });
+
     it("says the export has stopped moving, and that the app stops it at three minutes, when the processors are idle too", async () => {
       __setExportFlag("stall_stop", false);
       const run = await supervised();
@@ -442,7 +447,7 @@ describe("the switch for the help (S2)", () => {
     );
     play(120, 200, null);
     expect(stopped()).toBeNull();
-    expect(status()).toMatch(/^No progress for 8\d s · Rendering and encoding · 10%$/);
+    expect(status()).toMatch(/^No new picture for 8\d s · Rendering and encoding · 10%$/);
     g.open();
   });
 

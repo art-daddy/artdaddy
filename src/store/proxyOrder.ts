@@ -1,5 +1,5 @@
 // Which preview copy the person is waiting for (UJ-091): the clip under the playhead, else the first clip on the timeline. Pure.
-import { canvasFps } from "../timeline/frames";
+import { canvasFps, frameAtSeconds } from "../timeline/frames";
 import type { Timeline } from "../timeline/model";
 
 /** The library ref of the clip whose copy should be built first, or null when the timeline has no picture-bearing clip. A clip that is only sound or only text has
@@ -18,6 +18,6 @@ export function focusRef(timeline: Timeline | null | undefined, frame: number): 
   return first?.ref ?? null;
 }
 
-/** The playhead (seconds) as the frame the timeline's own clock counts. */
+/** The playhead (seconds) as the frame the stage shows there. */
 export const frameAt = (timeline: Timeline | null | undefined, seconds: number): number =>
-  Math.floor(Math.max(0, seconds) * (timeline ? canvasFps(timeline) : 30));
+  frameAtSeconds(seconds, timeline ? canvasFps(timeline) : 30);

@@ -274,7 +274,22 @@ function wakeText(jobs: readonly SettledJob[]): string {
   ].join("\n");
 }
 
-const chatCreator: StateCreator<ChatState> = (set, get) => {
+const chatCreator: StateCreator<ChatState> = (set, get, store) => {
+  // The person may be in another window while the turn waits for them: an approval is up, or Continue is offered. The
+  // system is asked to call them (lib/attention.ts), and told the wait is over the moment it is, however it ends (an
+  // answer, Stop, the turn's end, another project). Read from the state the approval bar and Continue are drawn from,
+  // so no way out of the wait can forget to end it; an approval and the pause after it are one wait.
+  let personWait: AbortController | null = null;
+  store.subscribe((s) => {
+    const waiting = Boolean(s.pending?.length) || s.canContinue;
+    if (waiting && !personWait) {
+      personWait = new AbortController();
+      void askForAttention(personWait.signal);
+    } else if (!waiting && personWait) {
+      personWait.abort();
+      personWait = null;
+    }
+  });
   // Client-owned agent loop (Cursor pattern): the runner drives one turn locally
   // and persists across approve/deny/continue. Each turn owns an immutable
   // TurnExecution (its abort controller + stop flag + tool host + identity), so a
@@ -458,14 +473,10 @@ const chatCreator: StateCreator<ChatState> = (set, get) => {
           name: String(call?.name ?? ""),
         })),
       );
-      // The person may be in another window while the turn waits for them.
-      void askForAttention();
     } else if (event === "turn_paused") {
       wait.pausedForInput();
-      if ((data as { can_continue?: unknown } | undefined)?.can_continue) {
+      if ((data as { can_continue?: unknown } | undefined)?.can_continue)
         telemetry?.pausedForContinue();
-        void askForAttention();
-      }
     }
   }
 

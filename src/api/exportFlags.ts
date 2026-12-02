@@ -41,8 +41,9 @@
 //               the dip's colour layer is only as long as its gate (off: the dip's colour layer is as long as the
 //               whole project (or partition) as in 0.27.0)
 //   lean_stills
-//               each picture is read once (off: each picture is read again for every frame as in 0.27.0; it also
-//               switches lean_zoom off, because the held pictures pay for the zoom mask's memory)
+//               each picture is read once and fitted once, also in a clip exported on its own (art-daddy/backlog#315)
+//               (off: each picture is read again for every frame as in 0.27.0; it also switches lean_zoom off, because
+//               the held pictures pay for the zoom mask's memory)
 //   lean_grade
 //               a graded picture that is read once is graded once (off: a graded picture is graded for every frame as
 //               in 0.27.0)
@@ -102,6 +103,11 @@
 //               project's), at most 30 frames a second, Medium quality unless one was set, and the graphics chip or the
 //               faster setting (off: 0.28.0: the Export dialog has no Fast choice, and an export that asks for Fast
 //               runs as Quality)
+//   speech_voice_filter
+//               the speech engine runs its voice filter before it transcribes, so music, silence and noise with no
+//               voice are never transcribed or guessed as a language, and a file with no voice is kept as no speech
+//               (speechVoiceFilter.ts) (off: as in 0.29.1: every transcription runs without the voice filter, and
+//               transcripts made with it are no longer read)
 //
 // `quick_export` and `quick_route` are independent. In this build `quick_export` only decides whether the Graphics chip row is drawn (ChipRow.tsx, chipRow.ts) and whether the chat card's chip line says that the person switched
 // the chip off in the dialog (ChipLine.tsx; the card has no switch of its own); nothing reads it for a Fast export, which is `quick_route`. A name that has shipped is never renamed or dropped, so its entry above is kept as it was.
@@ -164,6 +170,7 @@ export const EXPORT_FLAG_NAMES = [
   "speech_wake",
   "speech_word_times",
   "quick_route",
+  "speech_voice_filter",
 ] as const;
 export type ExportFlagName = (typeof EXPORT_FLAG_NAMES)[number];
 
@@ -202,6 +209,7 @@ export const COMPILED_FLAG_DEFAULTS: Readonly<Record<ExportFlagName, boolean>> =
   speech_wake: true,
   speech_word_times: true,
   quick_route: true,
+  speech_voice_filter: true,
 };
 
 /** Behaviours that are in this build and NOT shipped: they stay off whatever the server says, whatever the compiled default says and whatever a stored answer holds, because the proof they were

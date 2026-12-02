@@ -133,7 +133,7 @@ describe("TauriCommandRunner — sidecar wiring", () => {
     expect(runs).toHaveLength(1);
     expect(runs[0].args).toMatchObject({
       program: "artdaddy-ffmpeg",
-      args: ["-version"],
+      args: ["-hide_banner", "-version"],
       cwd: null,
       progress: false,
     });
@@ -221,9 +221,9 @@ describe("TauriCommandRunner — sidecar wiring", () => {
     expect(runs[0].args.cwd).toBe("/work");
   });
 
-  // The one door every production ffmpeg passes, so the AAC rule lives here and nowhere else.
-  // Checked on what reaches the spawn, for a producer that never asked for it.
-  it("spawns an AAC encode at 48 kHz, and leaves other commands and programs exactly as given", async () => {
+  // The one door every production ffmpeg passes, so the app's ffmpeg rules live here and nowhere
+  // else. Checked on what reaches the spawn, for a producer that never asked for them.
+  it("spawns an AAC encode at 48 kHz and every ffmpeg without its banner, and leaves other programs exactly as given", async () => {
     const aac = ["-i", "/in/talk16k.wav", "-af", "adelay=5000|5000", "-c:a", "aac", "/out/a.m4a"];
     await new TauriCommandRunner().run("ffmpeg", aac);
     const spawned = runs[0].args.args;
@@ -231,11 +231,12 @@ describe("TauriCommandRunner — sidecar wiring", () => {
       "-ar",
       "48000",
     ]);
+    expect(spawned[0]).toBe("-hide_banner");
     expect(spawned[spawned.length - 1]).toBe("/out/a.m4a");
 
     const wav = ["-i", "/in/a.mp4", "-ar", "16000", "-c:a", "pcm_s16le", "/out/a.wav"];
     await new TauriCommandRunner().run("ffmpeg", wav);
-    expect(runs[1].args.args).toEqual(wav);
+    expect(runs[1].args.args).toEqual(["-hide_banner", ...wav]);
 
     await new TauriCommandRunner().run("ffprobe", aac);
     expect(runs[2].args.args).toEqual(aac);
@@ -330,8 +331,9 @@ describe("the app's jobs start each program as the runner does", () => {
     const { spec } = calls("jobs_submit_sequence").at(-1) as {
       spec: { args: string[]; steps: string[][] };
     };
-    expect(spec.args).toEqual(lossless);
-    expect(spec.steps[0]).toEqual(lossless);
+    expect(spec.args).toEqual(["-hide_banner", ...lossless]);
+    expect(spec.steps[0]).toEqual(["-hide_banner", ...lossless]);
+    expect(spec.steps[1][0]).toBe("-hide_banner");
     expect(spec.steps[1]).toContain("48000");
     expect(spec.steps[1]).not.toContain("16000");
     invoke.mockRejectedValueOnce(new Error("Command jobs_submit_sequence not found"));
