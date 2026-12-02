@@ -355,6 +355,8 @@ interface PixelCase {
   png?: true;
   motion: Motion;
   frames: readonly number[];
+  /** The whole timeline is exported with the zoom mask (lean_zoom) off as well, as the frames before are: see the grain case. */
+  noZoomMask?: true;
 }
 
 const PIXEL_CASES: readonly PixelCase[] = [
@@ -476,6 +478,10 @@ const PIXEL_CASES: readonly PixelCase[] = [
       effects: [{ type, ...(type === "custom" ? { params: { expr: "boxblur=2" } } : {}) }],
     },
     frames: [0, 15, 29],
+    // Grain is noise on every plane, the picture's alpha too: the per-pixel aperture of 0.27.0's recipe keeps that noisy alpha, the zoom mask (lean_zoom,
+    // shipped before this change, which held this photo already) replaces it, so the two differ by the grain's own size (mean 4.02, 2 Dec 2026) whatever
+    // the copy. The clip door has no mask; the whole timeline is compared with the mask off, which isolates the hold.
+    ...(type === "grain" ? { noZoomMask: true as const } : {}),
   })),
 ];
 
@@ -497,7 +503,10 @@ describe("art-daddy/backlog#315: a photo's frames are the frames the export made
   afterAll(() => {
     for (const flag of ENCODER_FLAGS) __setExportFlag(flag, true);
   });
-  afterEach(() => __setExportFlag("lean_stills", true));
+  afterEach(() => {
+    __setExportFlag("lean_stills", true);
+    __setExportFlag("lean_zoom", true);
+  });
   const seen = new Map<string, Picture>();
   for (const c of PIXEL_CASES) {
     it(
@@ -509,6 +518,7 @@ describe("art-daddy/backlog#315: a photo's frames are the frames the export made
         __setExportFlag("lean_stills", false);
         const before = await exportWhole(ctx, `${c.name}-before`);
         __setExportFlag("lean_stills", true);
+        if (c.noZoomMask) __setExportFlag("lean_zoom", false);
         const doors: [string, string][] = [
           ["whole timeline", await exportWhole(ctx, c.name)],
           ["clip on its own", await exportClip(ctx, id)],
@@ -685,19 +695,21 @@ describe("art-daddy/backlog#315: the copy a held photo keeps", () => {
       },
     },
     {
-      // Odd sides keep their shape: rounded down to 30 x 22 first, the copy came out 1.2% wider than the picture.
-      name: "an odd-sized PNG (31 x 23) keeps its shape",
+      // Its box at the zoom's peak, as the export always made it (180 x 132, staging 22d29892); the cap had held 30 x 22 (the sides rounded down to even) and
+      // scaled every frame from that, which changed its covered size (the review: 470 rows instead of 474 at a width of 640).
+      name: "an odd-sized PNG (31 x 23) is held at the box the export always made of it",
       photo: [31, 23],
       png: true,
       motion: { zoom: [1, 1.5] },
-      copy: (c) => expect(Math.abs(c[0] / c[1] - 31 / 23)).toBeLessThan(0.01),
+      copy: (c) => expect(c).toEqual([180, 132]),
     },
     {
-      name: "a PNG cropped to an odd width (399 x 300) keeps its shape",
+      // 399 x 300 after the crop, covered at 1920 x 1444 (staging 22d29892); the cap had held 400 x 300.
+      name: "a PNG cropped to an odd width (399 x 300) is held at the box the export always made of it",
       photo: [400, 300],
       png: true,
       motion: { zoom: [1, 3], crop: { left: 0.0025 } },
-      copy: (c) => expect(Math.abs(c[0] / c[1] - 399 / 300)).toBeLessThan(0.002),
+      copy: (c) => expect(c).toEqual([1920, 1444]),
     },
   ];
   for (const c of cases) {
