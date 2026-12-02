@@ -21,6 +21,16 @@ ways out (ffmpeg failing, a cancel, a close, a catalog another program holds, th
 npm run e2e:ui -- e2e/ui/media-library e2e/ui/preview
 ```
 
+## An SVG, drawn in the browser
+
+`svgDraw.spec.ts` (art-daddy/backlog#338) runs the app's SVG drawer (`src/media/svgDraw.ts`) in the page, in Chromium and
+in WebKit, the engine of the macOS web view: an SVG is drawn at its own size scaled to a 1024-pixel long edge,
+transparent where nothing is drawn; a scripted SVG that names a stylesheet, a font, a DTD, pictures and shapes on a web
+address and a file on this computer draws only its own shapes, runs nothing and asks this file's own web server for
+nothing, with and without what the drawer takes out first; a damaged one and a `<use>` bomb are refused in words, by
+the engine's own parser. It needs no rig: the drawer is a module of the page. Every consumer reading the PNG it makes is
+checked in the Node lanes (`src/media/svgPicture.smoke.e2e.ts`, in the Chromium the app ships).
+
 ## A file of a type ArtDaddy does not take
 
 `unsupported.spec.ts` (art-daddy/backlog#269, art-daddy/artdaddy#64 and #80) brings in what the app refuses: a camera's raw

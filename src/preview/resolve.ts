@@ -185,7 +185,7 @@ async function resolvePreviewUrlUncached(
       }
       console.debug(`[resolve] no proxy (looked ${proxyAbs}); using original ${s}`);
     } else if (needsPreviewProxy(abs)) {
-      // A still with no browser decoder (TIFF/HEIC): the original would draw nothing.
+      // A still with no browser decoder (TIFF/HEIC), or an SVG drawn into a PNG: the original would draw nothing.
       const pngAbs = joinPath(store.projectDir, imageProxyRel(abs));
       if (await store.exists(pngAbs)) return resolveSourceUrl(store, pngAbs);
       console.debug(`[resolve] no image proxy (looked ${pngAbs}); using original ${s}`);
