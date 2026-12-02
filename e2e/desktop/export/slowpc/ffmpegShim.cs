@@ -10,7 +10,7 @@
 //   processors in `slowpc\config.txt` (`affinity=0x3`) with `-threads N` added before the output (`threads=2`): the
 //   repro's small PC. Its output goes through a relay in this process to the app's broker, so every byte the broker
 //   takes, and counts, came through the relay. `slowpc\control.txt` says what the relay and the encoder do now, read
-//   every quarter second:
+//   once a second:
 //     open              the relay passes everything (the default)
 //     trickle <B/s>     the file takes that many bytes a second: a slow disk (what ffmpeg sends waits in a 256 KiB
 //                       queue, as in the builder's repro sink, so ffmpeg is held back for minutes)
@@ -224,7 +224,7 @@ public static class FfmpegShim
         return words.Length > i && int.TryParse(words[i], out value) ? value : 0;
     }
 
-    /// The control file, a quarter second at a time (only its time is read until it changes), and what it asks of the
+    /// The control file, once a second (only its time is read until it changes), and what it asks of the
     /// encoder: suspended, a duty cycle, or running.
     static void Control(IntPtr process, bool[] ended)
     {

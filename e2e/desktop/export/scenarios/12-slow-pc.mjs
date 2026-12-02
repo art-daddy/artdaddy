@@ -29,6 +29,8 @@ import { encoderGone } from "./02-cancel.mjs";
 const SLOW = STAGED_EXE ? path.join(path.dirname(STAGED_EXE), "slowpc") : null;
 const FIXTURES = path.join(root, "reports", "qa", "export", "fixtures");
 const shimmed = () => !!SLOW && existsSync(path.join(SLOW, "config.txt"));
+/** The shim looks at the control file once a second, so a change takes effect up to this long after slowPc() wrote it. */
+const SHIM_LOOK_SECONDS = 1;
 
 /** What the relay and the encoder do from now on (ffmpegShim.cs). */
 function slowPc(t, mode, at) {
@@ -481,7 +483,14 @@ export const scenarios = [
       t.check('"taking longer than expected" was not said before the slow end', earlyLonger.length === 0, earlyLonger.slice(0, 2).map((l) => `${l.at} s: ${l.pace}`).join("; "));
       const lateLonger = slow.filter((l) => /taking longer than expected/.test(`${l.card ?? ""} ${l.pace}`));
       t.note(`"taking longer than expected" in the slow end: ${lateLonger.length ? `from ${lateLonger[0].at} s (${lateLonger.length} looks)` : "never"}`);
-      judgeTimeLeft(t, looks, run.doneAt, { lowFrom: from === null ? null : from + 20 });
+      judgeTimeLeft(t, looks, run.doneAt, { lowFrom: from === null ? null : from + 20 + SHIM_LOOK_SECONDS });
+      // How far the card and the dialog trail the assistant when the clock alone withdraws a figure (the row is worked
+      // out at the call; the card and the dialog are redrawn on a clock, STATUS_REFRESH_MS).
+      const firstAt = (pred) => slow.find(pred)?.at ?? null;
+      const rowAt = firstAt((l) => l.row?.time_left === "estimating");
+      const cardAt = firstAt((l) => /Estimating time/.test(l.card ?? ""));
+      const paceAt = firstAt((l) => /Estimating time/.test(l.pace ?? ""));
+      t.note(`"Estimating time" in the slow end, first seen: assistant ${rowAt ?? "-"} s, card ${cardAt ?? "-"} s, dialog ${paceAt ?? "-"} s (slow phase from ${from} s)`);
       neverBack(t, looks);
       writeFileSync(path.join(t.dir, "shim.log"), shimLog().lines.join("\n"));
       fileChecks(t, run.out, seconds, 1080, 1920);
