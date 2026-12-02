@@ -246,6 +246,12 @@ interface ExportState extends ExportJob {
    *  busy here, and keep the watch from stopping the export, but they are not a new picture and do not keep a time
    *  left on screen. */
   setLiveBusy: (jobId: string, busy: boolean | null, parts?: readonly BusyPart[]) => void;
+  /** Whether the no-progress question is up for this export (exportTrace.ts RunWatch, through the queue): the card and the
+   *  Export dialog ask the person, Keep waiting or Stop. Only a change is a change. */
+  setLiveAsking: (jobId: string, asking: boolean) => void;
+  /** Whether the four-hour question is up for this export (exportTrace.ts RunWatch, through the queue): the card and the
+   *  Export dialog ask the person, Keep going or Stop. Only a change is a change. */
+  setLiveAskingLong: (jobId: string, askingLong: boolean) => void;
   endLive: (jobId: string) => void;
 }
 
@@ -371,6 +377,26 @@ export const useExportJob = create<ExportState>((set, get) => ({
       const other = s.finishing[jobId];
       return other && !same(other)
         ? { finishing: { ...s.finishing, [jobId]: { ...other, busy, busyParts } } }
+        : s;
+    }),
+  setLiveAsking: (jobId, asking) =>
+    set((s) => {
+      if (s.live && s.live.jobId === jobId)
+        return (s.live.asking === true) === asking ? s : { live: { ...s.live, asking } };
+      const other = s.finishing[jobId];
+      return other && (other.asking === true) !== asking
+        ? { finishing: { ...s.finishing, [jobId]: { ...other, asking } } }
+        : s;
+    }),
+  setLiveAskingLong: (jobId, askingLong) =>
+    set((s) => {
+      if (s.live && s.live.jobId === jobId)
+        return (s.live.askingLong === true) === askingLong
+          ? s
+          : { live: { ...s.live, askingLong } };
+      const other = s.finishing[jobId];
+      return other && (other.askingLong === true) !== askingLong
+        ? { finishing: { ...s.finishing, [jobId]: { ...other, askingLong } } }
         : s;
     }),
 }));

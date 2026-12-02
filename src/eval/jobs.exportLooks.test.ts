@@ -2,21 +2,27 @@
 //
 // A real export is played through the app's queue on a fake clock (src/test/exportRunKit.ts): its progress reports, and
 // what its processes do (busy, idle, or no reading at all). In each state the eval cases script (still estimating, a time
-// left, no new picture for a minute while busy, idle or unread, stopped by the app for making no progress), the app's own
-// `manage_exports` row is read, the stand-in is handed a look with the same facts, and the two rows must carry the same
-// fields and the same words. A field the app renames, adds or drops in one of these states, or a note it rewords, fails
-// here instead of leaving the cases measuring a row the app no longer gives.
+// left, no new picture for a minute while busy, idle or unread, the app asking the person whether to keep waiting or stop
+// because nothing moved, or whether to keep going after four hours of running), the app's own `manage_exports` row is read,
+// the stand-in is handed a look with the same facts, and the two rows must carry the same fields and the same words. A field
+// the app renames, adds or drops in one of these states, or a note it rewords, fails here instead of leaving the cases
+// measuring a row the app no longer gives.
 import { describe, expect, it, vi } from "vitest";
 
 import { __setExportFlag } from "../api/exportFlags";
 import { feedOf, Fs, startRun, steady, useKit } from "../test/exportRunKit";
 import { __resetFacts3c } from "../timeline/exportFacts3c";
-import { manageExportsTool, whenExportsSettle } from "../timeline/exportQueue";
-import { QUIET_SECONDS, quietNoteForAssistant } from "../timeline/exportWords";
+import { manageExportsTool } from "../timeline/exportQueue";
+import { LONG_RUN_SECONDS } from "../timeline/exportTrace";
+import {
+  QUIET_SECONDS,
+  longRunNoteForAssistant,
+  quietNoteForAssistant,
+  waitingNoteForAssistant,
+} from "../timeline/exportWords";
 import type { BusyPart } from "../timeline/exportActivity";
 import { ClientToolRegistry } from "../tools/registry";
 import { ProjectStoreAccess } from "../tools/store";
-import { exportFailure } from "./jobWake";
 import { registerJobStubs } from "./jobs";
 import { timeline, vclip, vtrack } from "./scenarios/helpers";
 import { emptyStudioState, registerStudioStubs } from "./studio";
@@ -104,7 +110,6 @@ describe("the export stand-in's row is the app's own, state by state", () => {
   ] as const)(
     "with no new picture for over a minute, its processes %s",
     async (activity, busy, parts) => {
-      __setExportFlag("stall_stop", false); // the app's own stop is held off, so the quiet row can be read
       const run = await startRun();
       const feed = feedOf(run, activity);
       await feed.to(40, steady(1000));
@@ -128,28 +133,46 @@ describe("the export stand-in's row is the app's own, state by state", () => {
     },
   );
 
-  it("stopped by the app because nothing moved: the same failure, in the same words, as the case's message gives it", async () => {
+  it.each([
+    ["nothing at all moves, for three minutes", "idle", false, 4 * 60, undefined],
+    ["the processes are busy, for fifteen minutes", "busy", true, 16 * 60, ["processor"]],
+  ] as const)(
+    "waiting for the person's answer, %s: the same fields and the same note, which never says the app stops it",
+    async (_what, activity, busy, quietFor, parts) => {
+      const run = await startRun();
+      const feed = feedOf(run, activity);
+      await feed.to(40, steady(1000));
+      await feed.wait(quietFor);
+      const asked = await appRow();
+      // The app asks the person instead of stopping the export (art-daddy/backlog#286): it is still running.
+      expect(asked.state).toBe("running");
+      expect(asked.note).toMatch(/^Waiting for your answer: /);
+      const look: ExportLook = {
+        ...lookOf(asked, busy, parts ? [...parts] : undefined),
+        asking: true,
+      };
+      const standIn = await standInRow(look);
+      sameRow(asked, standIn);
+      expect(standIn.note).toBe(
+        waitingNoteForAssistant(look.quiet!.seconds, busy, look.quiet!.busyParts),
+      );
+      expect(asked.note).not.toMatch(/stops (it|the export|an export) by itself|`failure`/);
+      await run.end("finish");
+    },
+  );
+
+  it("waiting for the person's answer after four hours of running: the same fields and the same note", async () => {
+    // Without the help for a slow export, so that no note on its pace (it is slower than the guess) joins the one under test.
+    __setExportFlag("export_help", false);
     const run = await startRun();
-    // A process the app has stopped prints nothing more (the kit's feed would go on printing its marks).
-    const print = run.jobs.stdout.bind(run.jobs);
-    run.jobs.stdout = (id, chunk) => {
-      if (run.jobs.view(id)) print(id, chunk);
-    };
-    const feed = feedOf(run, "idle");
-    await feed.to(40, steady(1000));
-    await feed.wait(4 * 60);
-    await whenExportsSettle();
-    const stopped = await appRow();
-    expect(stopped).toMatchObject({ state: "failed", failure_code: "time_limit" });
-    expect(stopped.failure).toBe(exportFailure("time_limit"));
-    const standIn = await standInRow(
-      { elapsed_s: 1, progress_percent: 0, time_left: "estimating" },
-      { fail: "time_limit" },
-    );
-    expect(standIn).toMatchObject({
-      state: "failed",
-      failure_code: stopped.failure_code,
-      failure: stopped.failure,
-    });
+    const feed = feedOf(run);
+    await feed.to(LONG_RUN_SECONDS + 10, steady(9 * 3600));
+    const asked = await appRow();
+    expect(asked.state).toBe("running");
+    expect(asked.note).toMatch(/^Waiting for your answer: still exporting after 4 hours\./);
+    const standIn = await standInRow({ ...lookOf(asked, undefined), askingLong: true });
+    sameRow(asked, standIn);
+    expect(standIn.note).toBe(longRunNoteForAssistant());
+    await run.end("finish");
   });
 });

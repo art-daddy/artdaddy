@@ -155,6 +155,14 @@ export interface ExportLook {
    *  (false: nothing at all moves) or that it cannot tell (null); for a busy one, what it reads as busy (the processor, its
    *  file reads, its memory, the file being written), which the app's note names. */
   quiet?: { seconds: number; busy: boolean | null; busyParts?: BusyPart[] };
+  /** The app is asking the person on its export card whether to keep waiting or stop (the no-progress question): the row's
+   *  note says it waits for their answer. Only with `quiet`, at least as long as the rule waits before it asks (three
+   *  minutes when nothing moves, fifteen when the processes are busy or cannot be read). */
+  asking?: true;
+  /** The app is asking the person on its export card whether to keep going or stop because the export has been running for
+   *  four hours (the four-hour question): the row's note says it waits for their answer. Only at four hours of running or
+   *  more, and never with `asking` (one question at a time). */
+  askingLong?: true;
 }
 
 /** Background work in a case (src/eval/jobs.ts): when the generations and exports it starts land. */

@@ -71,6 +71,9 @@ export interface HelpInput {
   };
   /** The remote switch `export_help`. */
   flagOn: boolean;
+  /** The no-progress question can come (`stall_stop` and `idle_rule` on): the stopped-moving banner says the app will ask.
+   *  Absent, it can. */
+  asks?: boolean;
 }
 
 export interface HelpView {
@@ -181,6 +184,7 @@ function help(input: HelpInput): HelpView {
         quickSeconds: quick,
         quick: offer ? "helps" : "none",
         idle: verdict === "idle",
+        asks: input.asks !== false,
       }),
       offer,
       quick,

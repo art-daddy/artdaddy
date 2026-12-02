@@ -93,6 +93,7 @@ export async function listProjectFiles(
         // The user can move or delete their own file at any time; say so instead of
         // failing at render with a path nobody recognises.
         offline: await store.isOffline(c),
+        ...(typeof c.notes === "string" && c.notes.trim() ? { note: c.notes } : {}),
       })),
   );
   if (!external.length) return onDisk;

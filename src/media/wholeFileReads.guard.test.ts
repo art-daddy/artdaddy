@@ -25,8 +25,9 @@ const BOUNDED = new Map<string, string>([
   [
     "preview/rangeRead.ts",
     "readRange (video): Range requests, each answered with at most ~1 MB by the asset protocol; a " +
-      "URL that ignores Range answers whole, as before (data: and blob: URLs: the inlined 1.7 KB " +
-      "calibration clip, a web upload already in memory). readExactRange (sound): reads only a 206 " +
+      "URL that ignores Range answers whole (data: and blob: URLs: the inlined 1.7 KB check clip, a " +
+      "web upload already in memory), and that body is read as it streams in, only as far as the " +
+      "span asked for, the rest cancelled unread. readExactRange (sound): reads only a 206 " +
       "whose Content-Range is the span asked for, and cancels any other answer unread",
   ],
   [

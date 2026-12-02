@@ -75,10 +75,10 @@ describe("readExactRange, the sound's reader", () => {
 
 describe("readRange, the video's reader", () => {
   it("takes a file whole from an answer that ignores the range, as it always has", async () => {
-    // data: and blob: URLs answer this way; the H.264 calibration clip is a data: URL in a build.
-    const seen = answer(200, {});
+    // data: and blob: URLs answer this way; the H.264 calibration clip is a data: URL in a build. A real body:
+    // readRange reads a whole-file answer as it streams in, only as far as the range asked for goes.
+    vi.stubGlobal("fetch", async () => new Response(new Uint8Array(10), { status: 200 }));
     const got = await readRange("data:video/mp4;base64,AAAA", 0, 1023);
-    expect(seen.read).toBe(true);
     expect(got.bytes.length).toBe(10);
     expect(got.total).toBe(10);
   });

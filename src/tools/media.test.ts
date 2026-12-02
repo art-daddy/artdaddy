@@ -104,6 +104,51 @@ describe("parseProbe", () => {
     expect(r.video.fps).toBe(30);
     expect(r.audio.codec).toBe("aac");
   });
+
+  // The preview's decode approval reads three more facts of the same ffprobe run (art-daddy/backlog#294). The tools'
+  // returns are documented in the tool catalog, which probe_media's description spells out key by key: those facts
+  // must not leak into them.
+  describe("the decode facts the preview's approval reads", () => {
+    const tagged = JSON.stringify({
+      format: { format_name: "mov,mp4,m4a" },
+      streams: [
+        {
+          codec_type: "video",
+          codec_name: "h264",
+          profile: "High 10",
+          pix_fmt: "yuv420p10le",
+          field_order: "progressive",
+          color_range: "pc",
+        },
+      ],
+    });
+
+    it("are added when asked for, as ffprobe says them, and null where it does not", () => {
+      expect(parseProbe("/x.mp4", tagged, { decodeFacts: true })).toMatchObject({
+        video: { profile: "High 10", field_order: "progressive", color_range: "pc" },
+      });
+      expect(parseProbe("/x.mp4", PROBE_JSON, { decodeFacts: true })).toMatchObject({
+        video: { profile: null, field_order: null, color_range: null },
+      });
+    });
+
+    it("and probe_media returns exactly the video keys its catalog description documents", async () => {
+      const catalog = JSON.parse(
+        (await import("node:fs")).readFileSync("src/contract/catalog.json", "utf8"),
+      ) as { tools: Array<{ name: string; description: string }> };
+      const described = catalog.tools
+        .find((tool) => tool.name === "probe_media")
+        ?.description.match(/Returns `[^`]*?video:\{([^}]*)\}/);
+      expect(
+        described,
+        "probe_media's description no longer spells out its video keys",
+      ).toBeTruthy();
+      const documented = described![1].split(",").map((key) => key.trim());
+      const runner = mockRunner(() => ({ code: 0, stdout: tagged, stderr: "" }));
+      const video = (await probePath(runner, "/x.mp4")).video as Record<string, unknown>;
+      expect(Object.keys(video).sort()).toEqual([...documented].sort());
+    });
+  });
   it("handles audio-only and bad json", () => {
     const a = parseProbe(
       "/a.wav",

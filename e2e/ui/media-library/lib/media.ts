@@ -95,7 +95,8 @@ export const assetReadsOf = (page: Page): AssetRead[] => assetReads.get(page) ??
 /** Serve the app's files (the asset protocol) the way Tauri does: a byte range is answered with 206 and at most about
  *  1 MB at a time, and the answer may be read from another origin (the preview reads it from its worker). The shell's
  *  own route sends the whole file for every request, and the preview's decoder reads a video by ranges
- *  (src/preview/videoSource.ts), so without this it reads the wrong bytes and the stage keeps showing the poster.
+ *  (src/preview/videoSource.ts), so without this it reads each range out of a whole file, which the app never meets
+ *  (before art-daddy/backlog#294 it read the wrong bytes and the stage kept showing the poster).
  *  Registered on the page after the shell's route, so it answers first, and on the browser context too, for the
  *  requests a worker makes (a page route does not see every one of them: see openProject). Like Tauri, it reads the
  *  file as it is at that moment, and it notes each read (assetReadsOf). */

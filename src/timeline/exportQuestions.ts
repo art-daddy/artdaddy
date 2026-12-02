@@ -17,7 +17,7 @@ import {
   isKnownProblem,
   type ExportPreflightReason as Reason,
 } from "./exportOptions";
-import { CONFIRM_REASON_BITS } from "./exportTrace";
+import { CONFIRM_REASON_BITS, LONG_RUN_SECONDS } from "./exportTrace";
 
 export type ExportQuestionKind = "memory" | "output_space" | "working_space" | "notice";
 export type ExportAnswer = "continue" | "start_anyway" | "cancel";
@@ -239,7 +239,7 @@ const NOTICE_ORDER: readonly NoticeReason[] = [
 ];
 
 const NOTICE_TITLE: Record<NoticeReason, string> = {
-  execution_limit: "This export may be stopped before it finishes",
+  execution_limit: "This export will take many hours",
   outside_promise: "This project is larger than usual",
   temporary_limit: "Temporary space is nearly full",
   long: "This export will take a long time",
@@ -249,8 +249,12 @@ const NOTICE_TITLE: Record<NoticeReason, string> = {
 function noticeLine(reason: NoticeReason, p: PreflightPicture): string {
   switch (reason) {
     case "execution_limit": {
-      const limit = describeExportTime(p.executionLimitSeconds);
-      return `It is estimated to take longer than the longest an export may run${limit ? ` (${limit})` : ""}, so it would be stopped. Try a shorter section or a lower resolution.`;
+      // Until 2 Dec 2026 an export was stopped at this limit; nothing stops one for running long any more (the owner: "No
+      // hard stop: ask at 4 hours"), so the line says what happens instead. The notice itself is asked as it always was.
+      // The limit is a fixed figure, not an estimate: it is said without "about".
+      const limit = describeExportTime(p.executionLimitSeconds)?.replace(/^about /, "");
+      const hours = Math.round(LONG_RUN_SECONDS / 3600);
+      return `It is estimated to take longer than ${limit ?? "most exports"}. ArtDaddy does not stop an export for taking long: after ${hours} hours it asks you whether to keep going. A shorter section or a lower resolution makes it faster.`;
     }
     case "outside_promise":
       return "This project is bigger than ArtDaddy has been tested with (picture size, frame rate, or the number of clips and layers). It may be slow, or may not finish.";

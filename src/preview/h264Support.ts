@@ -2,14 +2,17 @@ import { VideoSource } from "./videoSource";
 
 let calibration: Promise<boolean> | undefined;
 
+/** Whether this web view's own decoder plays High-profile H.264 in its true colours. Asked once a session. */
 export function highH264DecodesCorrectly(): Promise<boolean> {
-  calibration ??= checkPixels();
+  calibration ??= decodesCorrectly(new URL("./h264Calibration.mp4", import.meta.url).href);
   return calibration;
 }
 
-async function checkPixels(): Promise<boolean> {
+/** Whether the four-colour check clip at `url` decodes here, its corners in their true colours. A second codec's
+ *  check is its own clip, written the same way, asked through here (nativeDecode.ts lists the checks). */
+async function decodesCorrectly(url: string): Promise<boolean> {
   if (typeof VideoDecoder === "undefined" || typeof OffscreenCanvas === "undefined") return false;
-  const source = new VideoSource(new URL("./h264Calibration.mp4", import.meta.url).href);
+  const source = new VideoSource(url);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error("H.264 pixel calibration timed out")), 4000);

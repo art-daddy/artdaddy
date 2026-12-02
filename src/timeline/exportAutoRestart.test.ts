@@ -28,6 +28,8 @@ import {
   cancelExport,
   dismissExport,
   isDestinationReserved,
+  keepGoingOnLongExport,
+  keepWaitingOnExport,
   listExportRecords,
   listExports,
   localDeliveryPort,
@@ -261,6 +263,9 @@ const resident = (peak: number): string =>
 const FLOOR =
   "native render failed: render memory floor crossed: the PC has 410 MiB left and keeps 768 MiB for itself\n";
 const SHORT = resident(1.2 * GIB) + FLOOR;
+/** One block of ffmpeg's `-progress` output: the render has made `frame` pictures, `outMs` of the video. */
+const progressBlock = (frame: number, outMs: number): string =>
+  `frame=${frame}\nfps=30\nout_time_us=${outMs * 1000}\nspeed=1.0x\nprogress=continue\n`;
 
 const rungOf = (spec: { meta: Record<string, unknown> }): number =>
   ((spec.meta.telemetry as Any).plan?.rung ?? 0) as number;
@@ -741,7 +746,8 @@ describe("the app starts an export again by itself when the PC ran short of memo
         memoryBytes: 100,
         temporaryBytes: 10,
       });
-      // The longest an export may run is now shorter than what this PC measured: the export would be stopped before it finishes.
+      // The longest an export is planned for is now shorter than what this PC measured: the restart's pre-start check finds a
+      // known problem, and a restart never asks, so it is refused at the door (this refusal on time is left as it was).
       pc.executionSeconds = 30;
       t.jobs.exit(first.job_id, -1, SHORT);
       await flush(40);
@@ -830,17 +836,16 @@ describe("the app starts an export again by itself when the PC ran short of memo
   );
 });
 
-// The app's own stop for standing still ends an export through the same controller a Cancel does. What the decision to start
-// again is shown must tell the two apart: the app's stop is a failure (a reason such as the chip's reads it), a Cancel is not.
-describe("the decision to start again is shown the app's own stop for standing still as a stop, and a Cancel as a Cancel", () => {
+// The app's own stop for standing still used to end an export through the same controller a Cancel does, and what the decision
+// to start again was shown had to tell the two apart. Since 2 Dec 2026 the app never stops an export for making no progress: it
+// asks the person (art-daddy/backlog#286). Nothing it does by itself ends such a run, so no restart is decided for it, and the
+// person's Stop is a Cancel, which no reason starts again.
+describe("an export that stands still is asked about, never stopped: no restart is decided for it, and the person's Stop is a Cancel", () => {
   const block = (frame: number, outMs: number) =>
     `frame=${frame}\nfps=30\nout_time_us=${outMs * 1000}\nspeed=1.0x\nprogress=continue\n`;
 
-  /** An export that makes one picture and then stands still, stopped by today's rule after three minutes. `cancelOnTop`: the
-   *  person's Cancel lands while the app's own stop is being cleaned up. */
-  async function stoppedForStandingStill(cancelOnTop: boolean) {
+  it("runs on past three minutes and past its ceiling with nothing decided, and ends cancelled when the person stops it", async () => {
     vi.useFakeTimers({ now: 1_000_000 });
-    __setExportFlag("idle_rule", false);
     try {
       const t = await setup();
       const sub = await submitExport({
@@ -864,40 +869,25 @@ describe("the decision to start again is shown the app's own stop for standing s
           await t.jobs.submit({ id, lane: "export", program: "ffmpeg", args: ["x"], meta: {} });
           t.jobs.stdout(id, block(6, 200)); // one picture, then nothing
           await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
-          if (cancelOnTop) cancelExport(id, "person_card");
           t.jobs.exit(id, 255, "");
           throw new Error("ffmpeg render failed (code=255)");
         },
       });
       offerExportRetry(sub.job_id, async () => ({ ok: false, error: "not started in this test" }));
-      await vi.advanceTimersByTimeAsync(185_000);
+      const record = () => listExportRecords().find((r) => r.job_id === sub.job_id);
+      await vi.advanceTimersByTimeAsync(185_000); // 0.29.1 stopped it here as 0.27.0 did
+      expect(record()).toMatchObject({ state: "running" });
+      await vi.advanceTimersByTimeAsync(720_000); // past the ceiling, where the person is asked
+      expect(useExportJob.getState().live?.asking).toBe(true);
+      expect(record()).toMatchObject({ state: "running" });
+      expect(decided).toHaveLength(0);
+      expect(cancelExport(sub.job_id, "person_card")).toBe(true);
       await whenExportsSettle();
-      return sub;
+      expect(record()).toMatchObject({ state: "cancelled" });
+      expect(decided).toHaveLength(0);
     } finally {
-      __setExportFlag("idle_rule", true);
       vi.useRealTimers();
     }
-  }
-
-  it("reads it as a stop: the export was not cancelled, it stood still for three minutes", async () => {
-    const sub = await stoppedForStandingStill(false);
-    const record = listExportRecords().find((r) => r.job_id === sub.job_id);
-    expect(record).toMatchObject({ state: "failed" });
-    expect(record?.error).toMatch(/no progress for 3 min \(stalled\)/);
-    expect(decided).toHaveLength(1);
-    expect(decided[0]).toMatchObject({
-      failure: { code: "time_limit", stopKind: "idle" },
-      request: { aborted: false },
-    });
-  });
-
-  it("still reads a Cancel the person asked on top of the app's own stop as a Cancel", async () => {
-    await stoppedForStandingStill(true);
-    expect(decided).toHaveLength(1);
-    expect(decided[0]).toMatchObject({
-      failure: { stopKind: "idle" },
-      request: { aborted: true },
-    });
   });
 });
 
@@ -1162,6 +1152,30 @@ describe("every entry point that takes a job id works with either attempt's id o
       t.jobs.exit(t.jobs.submitted[2].id, 0);
       await whenExportsSettle();
     },
+    // The Export dialog holds the first id and answers the questions the live attempt asks.
+    keepWaitingOnExport: async ({ t, first, second }) => {
+      // The second attempt makes one picture and then none: in time the app asks the person, and never stops it.
+      t.jobs.stdout(second, progressBlock(6, 200));
+      for (let s = 0; s < 1200 && !liveFeedOf(useExportJob.getState(), second)?.asking; s += 5)
+        await vi.advanceTimersByTimeAsync(5_000);
+      expect(liveFeedOf(useExportJob.getState(), first)?.asking).toBe(true);
+      expect(keepWaitingOnExport(first, "dialog")).toBe(true);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(liveFeedOf(useExportJob.getState(), second)?.asking).toBe(false);
+      expect(listExportRecords()).toMatchObject([{ job_id: second, state: "running" }]);
+    },
+    keepGoingOnLongExport: async ({ t, first, second }) => {
+      // The second attempt keeps moving for four hours: the app asks once whether to keep going.
+      for (let minute = 1; minute <= 4 * 60 + 1; minute++) {
+        t.jobs.stdout(second, progressBlock(minute, minute));
+        await vi.advanceTimersByTimeAsync(60_000);
+      }
+      expect(liveFeedOf(useExportJob.getState(), first)?.askingLong).toBe(true);
+      expect(keepGoingOnLongExport(first, "dialog")).toBe(true);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(liveFeedOf(useExportJob.getState(), second)?.askingLong).toBe(false);
+      expect(listExportRecords()).toMatchObject([{ job_id: second, state: "running" }]);
+    },
     manageExportsTool: async ({ t, first, second }) => {
       expect(await outcomes(first)).toHaveLength(1);
       expect(await outcomes(second)).toHaveLength(1);
@@ -1188,7 +1202,16 @@ describe("every entry point that takes a job id works with either attempt's id o
     expect(Object.keys(cases).sort()).toEqual([...ID_ENTRY_POINTS].sort());
   });
 
+  // The questions come after minutes and hours of running, which the watch counts on its own clock: those cases run on a fake
+  // clock that also moves with real time, so the rest of the export runs as it does in every other case.
+  const CLOCKED: ReadonlySet<string> = new Set(["keepWaitingOnExport", "keepGoingOnLongExport"]);
+
   it.each([...ID_ENTRY_POINTS])("%s", async (entry) => {
-    await cases[entry](await restarted());
+    if (CLOCKED.has(entry)) vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await cases[entry](await restarted());
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
