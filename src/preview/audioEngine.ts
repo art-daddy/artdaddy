@@ -35,11 +35,18 @@ const SLICE_SEC = 0.5;
 const AHEAD_SEC = 2;
 const PREFETCH_SEC = 8;
 const PUMP_MS = 250;
-/** A piece whose chunk arrives after its moment starts this far ahead of the clock instead. */
-const LATE_LEAD_SEC = 0.02;
-/** How long before its moment a piece must be started, or the browser may be past it already (it
- *  renders 128 frames at a time) and starts it late, from its first frame, over the next piece. */
-const START_LEAD_SEC = 0.005;
+/** A piece whose chunk arrives after its moment starts this far ahead of the clock instead: time to
+ *  build it and still start it SAFE_LEAD_SEC ahead. */
+const LATE_LEAD_SEC = 0.04;
+/** How far ahead of the clock a piece's first frame must still be when start() is called. The
+ *  browser renders ahead of the clock it reports (QA of #67 saw a start 12 ms ahead come out late),
+ *  and a slow page can be held up between reading the clock and the call; a piece started late plays
+ *  from its first frame over the next one. Frames nearer than this are not played. 20 ms is the lead
+ *  a sound played whole has always had: no click in 661 restarts on a page four times slower. */
+const SAFE_LEAD_SEC = 0.02;
+/** How far ahead of the clock Play, or a restart, puts the playhead's sound: room to build its first
+ *  piece and still start that SAFE_LEAD_SEC ahead on an ordinary PC. */
+const PLAY_LEAD_SEC = 0.03;
 
 /** The context time at which a source given to start() begins on context sample frame `frame`.
  *  Chrome starts a source on the frame `ceil(when * sampleRate)`, so `when * sampleRate` must not
@@ -537,7 +544,7 @@ export class PreviewAudio {
     this.stopNodes();
     this.playing = true;
     this.fromSec = fromSec;
-    this.startedAt = ctx.currentTime + 0.02; // tiny lead so every source schedules in the future
+    this.startedAt = ctx.currentTime + PLAY_LEAD_SEC; // every source schedules in the future
     // Every clip's first piece is started here; what follows is built by the pump, a slice a task,
     // after the frame that asked for sound: a restart happens inside a frame of the stage.
     for (const c of this.clips) this.scheduleClip(ctx, c, fromSec, this.startedAt);
@@ -848,7 +855,7 @@ export class PreviewAudio {
       // Too near to start on (its chunk came late, or it was built too slowly): move on with the
       // clock, a whole number of frames, so the clip keeps time with the picture instead of
       // playing behind it.
-      if (when < now + START_LEAD_SEC) {
+      if (when < now + SAFE_LEAD_SEC) {
         v.k = Math.min(v.total, v.k + Math.ceil((now + LATE_LEAD_SEC - when) * v.ctxRate));
         continue;
       }
@@ -856,24 +863,10 @@ export class PreviewAudio {
       const buffer = this.piece(ctx, v, most);
       if (!buffer) return { built, started }; // still being read: the pump comes back when it arrives
       built++;
-      // Building it took time. Started after its moment, a piece plays late from its first frame,
-      // over the next one (QA of art-daddy/artdaddy#67): one built too slowly is dropped and the
-      // clock decides again, once; twice, and the next pump tries again rather than spin here.
-      if (when < ctx.currentTime + START_LEAD_SEC) {
-        if (++dropped > 1) break;
-        continue;
-      }
-      const node = ctx.createBufferSource();
-      node.buffer = buffer;
-      node.connect(v.into);
-      v.k += buffer.length;
-      try {
-        node.start(when);
-      } catch {
-        continue;
-      }
-      started++;
-      this.track(v, node);
+      // Nothing of it was still far enough ahead to start: once, the clock decides again; twice,
+      // and the next pump tries again rather than spin here.
+      if (this.launch(ctx, v, buffer)) started++;
+      else if (++dropped > 1) break;
     }
     if (v.done) return { built, started };
     const ahead = Math.min(
@@ -883,6 +876,42 @@ export class PreviewAudio {
     const each = v.sound.chunkFrames;
     for (const c of chunksFor(v.path, v.step, v.k, ahead, each)) v.sound.pcmAt(c * each);
     return { built, started };
+  }
+
+  /** Start `buffer`, the frames of `v` from its frame `k` on, on context frame `origin + k`. The
+   *  clock is read at the last moment: frames nearer than SAFE_LEAD_SEC are not played (it starts
+   *  from its first frame still that far ahead), so no piece is ever started late (QA of #67: a
+   *  piece started late plays from its first frame over the next one). One started this near its
+   *  moment also stops on the frame the next one starts on, so that if the browser still starts it
+   *  late, it cannot play over the next. False when nothing of it was still far enough ahead. */
+  private launch(ctx: AudioContext, v: Voice, buffer: AudioBuffer): boolean {
+    const node = ctx.createBufferSource();
+    node.buffer = buffer;
+    node.connect(v.into);
+    const first = v.origin + v.k;
+    v.k += buffer.length;
+    const now = ctx.currentTime;
+    const skip = Math.max(0, Math.ceil((now + SAFE_LEAD_SEC) * v.ctxRate) - first);
+    if (skip >= buffer.length) {
+      node.disconnect();
+      return false;
+    }
+    try {
+      if (skip === 0) node.start(frameTime(first, v.ctxRate));
+      else node.start(frameTime(first + skip, v.ctxRate), skip / v.ctxRate);
+    } catch {
+      node.disconnect();
+      return false;
+    }
+    if (frameTime(first, v.ctxRate) < now + SOON_SEC) {
+      try {
+        node.stop(frameTime(first + buffer.length, v.ctxRate));
+      } catch {
+        /* it ends with its buffer all the same */
+      }
+    }
+    this.track(v, node);
+    return true;
   }
 
   /** The next piece of `v`, from its frame `k`, at the context's rate: as many frames as have been

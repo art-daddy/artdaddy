@@ -79,6 +79,8 @@ class FakeSource {
   started: Array<[number, number | undefined, number | undefined]> = [];
   /** The context's clock when start() was called. */
   calledAt: number[] = [];
+  /** What stop() was given (undefined: at once), with the clock when it was called. */
+  stops: Array<[number | undefined, number]> = [];
   to: unknown = null;
   constructor(private readonly clock: () => number = () => 0) {}
   connect<T>(next: T): T {
@@ -90,7 +92,9 @@ class FakeSource {
     this.started.push([when, offset, dur]);
     this.calledAt.push(this.clock());
   }
-  stop() {}
+  stop(when?: number) {
+    this.stops.push([when, this.clock()]);
+  }
 }
 
 /** What `createBuffer` hands back: real sample storage, so a test can read what a node plays. */
@@ -124,6 +128,12 @@ class FakeCtx {
   meteringSupported = true;
   /** Seconds the clock moves on for each frame of a buffer made: building a piece takes time. */
   buildCost = 0;
+  /** Seconds the clock moves on while a source is made: the page held up after the engine's last
+   *  look at the clock, before its start(). */
+  handOffCost = 0;
+  /** How far ahead of currentTime the browser is already rendering: a start() for a moment before
+   *  that comes out late, from the buffer's first frame (Chrome; QA of #67 saw it 12 ms ahead). */
+  renderAhead = 0;
   /** Whether anything was decoded or built on this context (not on one an earlier test left playing). */
   decoded = false;
   createGain() {
@@ -144,6 +154,7 @@ class FakeCtx {
     return s;
   }
   createBufferSource() {
+    this.currentTime += this.handOffCost;
     const s = new FakeSource(() => this.currentTime);
     this.sources.push(s);
     return s;
@@ -841,7 +852,7 @@ describe("preview audio — a long clip is read a piece at a time (art-daddy/bac
     expectReadInPieces(reads);
     // ...and what plays at the playhead is the sound at the playhead, to the sample.
     expect(heard(ctx.sources[0])).toBe(7200 * RATE);
-    expect(ctx.sources[0].started[0][0]).toBeCloseTo(0.02, 9);
+    expect(ctx.sources[0].started[0][0]).toBeCloseTo(0.03, 9);
   });
 
   it("reopens the project on the extract already on disk, and plays three hours in the same way", async () => {
@@ -862,7 +873,7 @@ describe("preview audio — a long clip is read a piece at a time (art-daddy/bac
       ctx.currentTime += 0.25;
       await vi.advanceTimersByTimeAsync(250);
     }
-    let when = 0.02;
+    let when = 0.03;
     let frame = 7195 * RATE;
     for (const p of pieces()) {
       expect(p.when).toBeCloseTo(when, 6); // no gap, no overlap
@@ -886,8 +897,8 @@ describe("preview audio — a long clip is read a piece at a time (art-daddy/bac
     await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
     const [when] = ctx.sources[0].started[0];
     expect(when).toBeGreaterThanOrEqual(0.5);
-    // It plays what belongs at that moment: 100 s plus the time since play() began at 0.02.
-    expect(heard(ctx.sources[0])).toBe(Math.round((100 + when - 0.02) * RATE));
+    // It plays what belongs at that moment: 100 s plus the time since play() began at 0.03.
+    expect(heard(ctx.sources[0])).toBe(Math.round((100 + when - 0.03) * RATE));
   });
 
   // QA of art-daddy/artdaddy#67, its trimmed-clip test in Chromium at 48 kHz on the pieces built
@@ -923,7 +934,7 @@ describe("preview audio — a long clip is read a piece at a time (art-daddy/bac
       for (const nodes of clips) {
         expect(nodes.filter((s) => lead(s) < QUANTUM).map(lead)).toEqual([]);
         const parts = nodes.map(played);
-        expect(parts[0]).toMatchObject({ at: Math.ceil(0.02 * RATE), sound: 7195 * RATE });
+        expect(parts[0]).toMatchObject({ at: Math.ceil(0.03 * RATE), sound: 7195 * RATE });
         for (let i = 1; i < parts.length; i++) {
           expect(parts[i].at).toBe(parts[i - 1].at + parts[i - 1].frames); // no frame left silent
           expect(parts[i].sound).toBe(parts[i - 1].sound + parts[i - 1].frames); // none repeated
@@ -1025,6 +1036,70 @@ describe("preview audio — a long clip is read a piece at a time (art-daddy/bac
     }
   });
 
+  // QA's re-check of #67 (round 2): on a page four times slower, the piece a restart starts first
+  // was built inside the 20 ms it had before its moment, and its start() came at that moment or
+  // after it; the browser then plays it late, from its first frame, over the piece after it: the
+  // sound doubled for 1 to 28 ms, with a click at each end. Its start() can come late (the page
+  // held up after the engine's last look at the clock), or the browser can be further ahead than
+  // the clock it reports. Either way, no frame may sound from two pieces.
+  /** The context frames a started node sounds in Chrome: from the frame it was asked for or, asked
+   *  for one the browser has already rendered past, from where the browser is, playing its buffer
+   *  from the first frame it was given; up to its buffer's end or the frame it was stopped on. */
+  const sounded = (s: FakeSource): [number, number] => {
+    const [when, offset = 0] = s.started[0];
+    const at = Math.max(
+      Math.ceil(when * RATE),
+      Math.ceil((s.calledAt[0] + ctx.renderAhead) * RATE),
+    );
+    let to = at + (s.buffer as FakeBuffer).length - Math.round(offset * RATE);
+    for (const [stop, clock] of s.stops)
+      to = Math.min(to, Math.ceil((stop ?? clock + ctx.renderAhead) * RATE));
+    return [at, to];
+  };
+
+  it.each([
+    [
+      "the page is held up between the engine's last look at the clock and start()",
+      10e-3,
+      0.008,
+      0.012,
+    ],
+    ["building the restart's first piece takes most of its lead as well", 20e-3, 0.008, 0.012],
+    ["the browser renders further ahead than the clock it reports", 0, 0, 0.045],
+  ])(
+    "when %s, a restart's first piece never plays over the next one",
+    async (_, build, handOff, ahead) => {
+      vi.useFakeTimers();
+      const { audio } = await project(true, long);
+      audio.play(7195);
+      await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
+      ctx.buildCost = build / Math.ceil(0.25 * RATE); // the restart's quarter second in `build` s
+      ctx.handOffCost = handOff;
+      ctx.renderAhead = ahead;
+      let from = 0;
+      for (let i = 0; i < 3; i++) {
+        ctx.currentTime += 1;
+        await vi.advanceTimersByTimeAsync(1000);
+        audio.pause();
+        from = ctx.sources.length;
+        audio.play(7197 + i);
+      }
+      for (let i = 0; i < 12; i++) {
+        ctx.currentTime += 0.25;
+        await vi.advanceTimersByTimeAsync(250);
+      }
+      const after = ctx.sources.slice(from);
+      const spans = after.map(sounded).sort((a, b) => a[0] - b[0]);
+      expect(spans.length).toBeGreaterThan(3);
+      const doubled = spans
+        .slice(1)
+        .flatMap(([a], i) => (a < spans[i][1] ? [`${spans[i][1] - a} frames at ${a}`] : []));
+      expect(doubled).toEqual([]);
+      // Where the engine can see that it is late, it starts the piece's later frames on time instead.
+      if (ahead < 0.02) expect(after.filter((s) => lead(s) < ahead).map(lead)).toEqual([]);
+    },
+  );
+
   it("a long window that loops goes back to its start on time, across chunk edges", async () => {
     vi.useFakeTimers();
     const looped = { ...long, source_out: 25 * FPS, timeline_out: 60 * FPS, loop: true };
@@ -1035,7 +1110,7 @@ describe("preview audio — a long clip is read a piece at a time (art-daddy/bac
       ctx.currentTime += 0.25;
       await vi.advanceTimersByTimeAsync(250);
     }
-    let when = 0.02;
+    let when = 0.03;
     let pos = 0;
     for (const p of pieces()) {
       expect(p.when).toBeCloseTo(when, 6);
@@ -1043,7 +1118,7 @@ describe("preview audio — a long clip is read a piece at a time (art-daddy/bac
       when += p.dur;
       pos = (pos + p.dur) % 25;
     }
-    expect(when).toBeCloseTo(60.02, 6); // the slot, filled to its end and no further
+    expect(when).toBeCloseTo(60.03, 6); // the slot, filled to its end and no further
   });
 
   /** A project holding `clip`, whose extract `serve` answers for and a stat puts at `size`. */
