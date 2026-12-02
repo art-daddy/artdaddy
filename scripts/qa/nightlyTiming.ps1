@@ -17,7 +17,10 @@
      answers the app's build check and refuses everything else, so nothing can reach a real server or a model), serves
      the page where that identity's devUrl points, with the sign-in bypass, runs the lanes -Runs times, stops what it
      started, and reports a problem if the artdaddy:// link changed meanwhile.
-  4. Browser lane (the timed e2e/ui specs): Playwright starts its own page server; no lock.
+  4. Browser lane (the timed e2e/ui specs): Playwright starts its own page server; no lock. @playwright/test is not in
+     package.json, so right after step 1 it is installed the way CI installs it: the version CI pins in
+     .github/workflows/ci.yml (npm i --no-save) and the browsers CI installs there, each only when missing. When that
+     fails (offline, say), the lane is not run and the report says why.
   5. Compares with the budgets and writes <ReportRoot>\<date_time>\report.txt (also latest.txt and the console), with
      results.jsonl and run.log beside it.
   Exit 0 only when every budgeted wait was measured within its budget and every lane ran; 1 otherwise.
@@ -110,6 +113,88 @@ function Get-SignInLink {
   try { return [string]$key.GetValue('') } finally { $key.Close() }
 }
 
+function Get-InstalledVersion([string]$Manifest) {
+  if (-not (Test-Path -LiteralPath $Manifest)) { return $null }
+  try { return [string](Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json).version } catch { return $null }
+}
+
+# Why an install failed, from its output: npm's last failed request or its reason, Playwright's error, else the last
+# line; said plainly first when that is a network failure.
+function Get-Reason($Lines, [string]$Server) {
+  $why = 'it printed nothing'
+  $last = @($Lines | Where-Object { $_.Trim() } | Select-Object -Last 1)
+  if ($last.Count) { $why = $last[0].Trim() }
+  $retry = @($Lines | Where-Object { $_ -match 'attempt \d+ failed with' } | Select-Object -Last 1)
+  if ($retry.Count) { $why = $retry[0].Trim() } else {
+    foreach ($pattern in @('reason:', 'No matching version', '^Error: ', '^npm (ERR!|error) code ')) {
+      $hit = @($Lines | Where-Object { $_ -match $pattern } | Select-Object -First 1)
+      if ($hit.Count) {
+        $why = $hit[0].Trim()
+        break
+      }
+    }
+  }
+  if ($why -match 'ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|EPROTO|getaddrinfo|socket hang up|SSL|handshake') {
+    return "the PC could not reach $Server ($why)"
+  }
+  return $why
+}
+
+# The browser lane needs @playwright/test, which package.json leaves out: CI installs it in each run with --no-save,
+# and the refresh's npm ci removes anything installed that way. So it is installed here as CI installs it: the version
+# CI pins in .github/workflows/ci.yml (the one place it is written) and the browsers CI installs there, without
+# --with-deps (Linux system packages), each only when missing. Returns why the lane cannot run, or $null when it can.
+function Install-Playwright {
+  $ci = Join-Path $repo '.github\workflows\ci.yml'
+  if (-not (Test-Path -LiteralPath $ci)) { return "there is no $ci to read CI's Playwright version from" }
+  $workflow = [System.IO.File]::ReadAllText($ci)
+  $pins = @([regex]::Matches($workflow, 'npm\s+i(?:nstall)?\s+--no-save\s+@playwright/test@([^\s''"]+)') |
+      ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+  if ($pins.Count -ne 1) {
+    return "$ci should pin one Playwright version (npm i --no-save @playwright/test@<version>) but pins $($pins.Count)"
+  }
+  $pin = $pins[0]
+  $browsers = @([regex]::Matches($workflow, '(?m)npx\s+playwright\s+install\s([^\r\n#]*)') |
+      ForEach-Object { $_.Groups[1].Value -split '\s+' } | Where-Object { $_ -match '^[a-z][a-z0-9-]*$' } | Select-Object -Unique)
+  if (-not $browsers.Count) { return "$ci names no browsers to install (npx playwright install <browsers>)" }
+
+  $cli = Join-Path $repo 'node_modules\@playwright\test\cli.js'
+  $manifest = Join-Path $repo 'node_modules\@playwright\test\package.json'
+  $have = Get-InstalledVersion $manifest
+  if ($have -eq $pin -and (Test-Path -LiteralPath $cli)) {
+    Write-Log "Playwright $pin (CI's version) is installed"
+  } else {
+    # From the npm cache first, as the refresh installs; from the registry when the cache lacks that version, with
+    # the retries this PC's connection to it needs. npm has exited 0 after a failed download, so what counts is the
+    # version it left.
+    $npm = $null
+    foreach ($source in @(@('--offline'), @('--fetch-retries=8', '--maxsockets=2', '--loglevel=http'))) {
+      Write-Log "installing Playwright $pin, CI's version (this checkout has $(if ($have) { $have } else { 'none' })): npm i --no-save $($source -join ' ')"
+      $npm = Invoke-Native 'cmd.exe' (@('/c', 'npm', 'i', '--no-save', "@playwright/test@$pin", '--os=win32', '--cpu=x64',
+          '--no-audit', '--no-fund') + $source)
+      $have = Get-InstalledVersion $manifest
+      if ($npm.Code -eq 0 -and $have -eq $pin -and (Test-Path -LiteralPath $cli)) { break }
+    }
+    if ($npm.Code -ne 0 -or $have -ne $pin -or -not (Test-Path -LiteralPath $cli)) {
+      $state = if ($npm.Code -ne 0) { "npm exited $($npm.Code)" } elseif ($have) { "npm left version $have" } else { 'npm installed nothing' }
+      return "Playwright $pin could not be installed, $($state): $(Get-Reason $npm.Lines 'the npm registry')"
+    }
+  }
+  Write-Log "the browsers CI installs for the lane, $($browsers -join ', '): playwright install fetches only those missing"
+  # Every checkout on this PC shares the browsers folder, and most use its browsers without ever running playwright
+  # install, so Playwright's clean-up (it deletes the browsers no install of its own uses) is turned off here.
+  $env:PLAYWRIGHT_SKIP_BROWSER_GC = '1'
+  try {
+    $fetch = Invoke-Native 'node' (@($cli, 'install') + $browsers)
+  } finally {
+    Remove-Item Env:PLAYWRIGHT_SKIP_BROWSER_GC -ErrorAction SilentlyContinue
+  }
+  if ($fetch.Code -ne 0) {
+    return "the Playwright browsers ($($browsers -join ', ')) could not be installed, playwright install exited $($fetch.Code): $(Get-Reason $fetch.Lines "Playwright's download server")"
+  }
+  return $null
+}
+
 Write-Log "nightly timing in $repo, $Runs run(s) per test$(if ($Calibrate) { ', calibrating' })"
 
 # --- 1. the checkout -------------------------------------------------------------------------------------------
@@ -137,6 +222,16 @@ try {
   $commit = ((Invoke-Native 'git' @('rev-parse', 'HEAD')).Lines -join '').Trim()
   $clean = -not (Invoke-Native 'git' @('status', '--porcelain', '--untracked-files=no')).Lines.Count
   $env:ARTDADDY_BUILD = if ($clean) { $commit } else { "$commit+dirty" }
+
+  # The browser lane's Playwright, before anything is timed. When it cannot be installed the lane is not run.
+  if (-not $SkipBrowser) {
+    try { $noPlaywright = Install-Playwright } catch { $noPlaywright = $_.Exception.Message }
+    if ($noPlaywright) {
+      $SkipBrowser = $true
+      $problems.Add("browser lane not run: $noPlaywright")
+      Write-Log "browser lane not run: $noPlaywright"
+    }
+  }
 
   # --- 2. is the PC quiet enough to time anything (asked again after a wait for the lock) -------------------------
   function Get-NotReady {
