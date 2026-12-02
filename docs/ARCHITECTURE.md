@@ -528,6 +528,12 @@ surface (dialogs, external-media preview, fs/asset scopes, thumbnail-capture) â€
 
 ### CI retries (macOS)
 
+**When the macOS jobs run.** GitHub runs only a few macOS jobs at a time for the whole organisation, so CI
+runs its macOS entries on a push to `main`, `staging` or `qa/**`, and on a pull request only when it carries
+the label `mac`. Adding the label starts them: `ci-macos-label.yml` calls `ci.yml` with `macos_only`, which
+runs the macOS entries alone, because the Windows and Linux jobs already ran on that pull request. A push to
+`staging` runs the macOS entries alone too. The rules are in the header of `ci.yml`.
+
 The macOS lanes run on GitHub's GPU-less arm64 pool, which fails in three different ways, and each
 has its own answer. Nothing else is retried: a test or job that ran and failed stays red.
 
@@ -541,7 +547,8 @@ has its own answer. Nothing else is retried: a test or job that ran and failed s
 The requeue acts only on a job that provably never started (cancelled, no step run, a macOS label,
 GitHub's own "not acquired" annotation), in a push run of this repository whose branch has not moved
 and has no other CI run active: CI cancels in-progress runs of the same ref, so re-running an old run
-would cancel the newer one. To see what it would do for a run: Actions, "CI macOS requeue", Run
+would cancel the newer one. A pull request's macOS jobs are never re-queued (they run in a pull-request
+run): re-run them by hand. To see what it would do for a run: Actions, "CI macOS requeue", Run
 workflow with the run's number (a dry run unless you untick it).
 
 ---

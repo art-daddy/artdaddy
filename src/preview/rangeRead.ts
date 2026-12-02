@@ -1,14 +1,19 @@
-// One byte range of a file the preview reads, and what an answer to a byte-range request holds, whoever sent it.
+// One byte range of a file the preview reads through the asset protocol, and what an answer to a byte-range request
+// holds, whoever sent it.
 //
-// The preview reads every video by byte range (videoSource.ts), and not every transport honours a range. A `data:`
-// URL always answers 200 with the whole file, and a production build inlines the small H.264 check clip as one (it
-// is under the bundler's 4 KB inline limit); a file server may ignore Range too. Reading such a whole-file answer as
-// the range asked for handed the decoder the file's first bytes as its first frame, so in every release build the
-// H.264 check decoded nothing and every H.264 video waited for a preview copy (art-daddy/backlog#294).
+// On desktop the asset protocol is served by the app's own process. A request with no Range header makes it read the
+// WHOLE file into one buffer, which the webview then copies, so reading a multi-GB file that way is an out-of-memory
+// crash before any script can catch it. A ranged request is answered with at most about 1 MB. The preview reads media
+// only through here.
 //
-// So an answer is read by what it says it holds: a partial answer (206) holds the span its Content-Range names, any
-// other answer the whole file from its first byte. Only the bytes asked for are kept, and a body is read only as far
-// as they go: a whole-file answer is never held whole.
+// Not every transport honours a range. A `data:` URL always answers 200 with the whole file, and a production build
+// inlines the small H.264 check clip as one (it is under the bundler's 4 KB inline limit); a file server may ignore
+// Range too. Reading such a whole-file answer as the range asked for handed the decoder the file's first bytes as its
+// first frame, so in every release build the H.264 check decoded nothing and every H.264 video waited for a preview
+// copy (art-daddy/backlog#294). So the video's reader, readRange, reads an answer by what it says it holds: a partial
+// answer (206) holds the span its Content-Range names, any other answer the whole file from its first byte. Only the
+// bytes asked for are kept, and a body is read only as far as they go: a whole-file answer is never held whole. The
+// sound's reader, readExactRange, reads only an answer that is exactly the span asked for (art-daddy/backlog#268).
 import { PreviewFailureError } from "./previewFailure";
 
 /** Read [start,end] inclusive: exactly those bytes of the file, fewer only where the file ends. Ranges come back
@@ -145,4 +150,57 @@ function joined(
     at += part.length;
   }
   return bytes;
+}
+
+/** The server did not answer a byte-range request with that range: it sent the whole file, or a
+ *  range nobody asked for. Its body was cancelled unread, since reading it could mean holding a
+ *  multi-GB file in one piece, the very allocation the range was there to avoid. */
+export class RangeIgnoredError extends PreviewFailureError {
+  constructor(readonly status: number) {
+    super("read_failed", `the file server did not honour a byte range (status ${status})`);
+    this.name = "RangeIgnoredError";
+  }
+}
+
+/** readRange for a file that may be gigabytes long, where any answer other than the range asked for
+ *  must not be read (art-daddy/backlog#268): only a 206 whose Content-Range is that span is read;
+ *  anything else is cancelled unread and rejected with RangeIgnoredError. The preview's sound reads
+ *  through this. The video reader keeps readRange, which also reads an answer that ignores the range
+ *  (a data: or blob: URL answers that way, and a production build inlines the H.264 check clip as
+ *  one) and keeps only the span asked for. */
+export async function readExactRange(
+  url: string,
+  start: number,
+  end: number,
+): Promise<{ bytes: Uint8Array; start: number; total: number }> {
+  const out: Uint8Array[] = [];
+  let at = start;
+  let total = Number.POSITIVE_INFINITY;
+  while (at <= end) {
+    const resp = await fetch(url, { headers: { Range: `bytes=${at}-${end}` } });
+    const span = resp.status === 206 ? parseContentRange(resp.headers.get("content-range")) : null;
+    if (!span || span.from !== at || span.to > end) {
+      void resp.body?.cancel().catch(() => undefined);
+      if (!resp.ok)
+        throw new PreviewFailureError("read_failed", `range read failed: ${resp.status}`);
+      throw new RangeIgnoredError(resp.status);
+    }
+    const part = new Uint8Array(await resp.arrayBuffer());
+    if (part.length !== span.to - span.from + 1)
+      throw new PreviewFailureError(
+        "read_failed",
+        `range read came back with ${part.length} of ${span.to - span.from + 1} bytes`,
+      );
+    out.push(part);
+    at += part.length;
+    total = span.total ?? Number.POSITIVE_INFINITY;
+    if (at >= total) break;
+  }
+  const bytes = new Uint8Array(out.reduce((n, p) => n + p.length, 0));
+  let o = 0;
+  for (const p of out) {
+    bytes.set(p, o);
+    o += p.length;
+  }
+  return { bytes, start, total };
 }
