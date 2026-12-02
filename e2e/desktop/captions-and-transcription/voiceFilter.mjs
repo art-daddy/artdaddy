@@ -793,6 +793,10 @@ async function oneWordCaptions(mcp, project, clip, track, textTrack, maxWords = 
     wordsSharingAStartFrame: starts.length - new Set(starts).size,
     firstRows: rows.slice(0, 6),
     firstCaptions: caps.slice(0, 6).map((c) => [captionText(c), c.timeline_in, c.timeline_out]),
+    lastCaptions: caps.slice(-6).map((c) => [captionText(c), c.timeline_in, c.timeline_out]),
+    shortestCaptionFrames: caps.length
+      ? Math.min(...caps.map((c) => Number(c.timeline_out) - Number(c.timeline_in)))
+      : null,
     reply: cap.json?.ok === false ? cap.json : undefined,
   };
 }
@@ -1101,6 +1105,8 @@ async function redoRows(d, app, project, inputs, fps) {
           inCaptions: w.inOrder,
           missing: w.missing,
           sharing: w.wordsSharingAStartFrame,
+          shortestCaptionFrames: w.shortestCaptionFrames,
+          lastCaptions: w.lastCaptions,
         }),
       );
   }
@@ -1202,6 +1208,8 @@ async function redoRows(d, app, project, inputs, fps) {
         words: full.off[key].transcriptWords,
         inCaptions: full.off[key].inOrder,
         missing: full.off[key].missing,
+        shortestCaptionFrames: full.off[key].shortestCaptionFrames,
+        lastCaptions: full.off[key].lastCaptions,
       });
       // V7 early: the filter keeps the words the decode without it keeps, on the same file.
       if (key === "pauses")
