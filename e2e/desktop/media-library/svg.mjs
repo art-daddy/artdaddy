@@ -98,6 +98,10 @@ const WORDS = {
 };
 const BUG_144 =
   "art-daddy/backlog#144: a dropped file of a type ArtDaddy does not know is turned away without a word";
+/** Found by this lane (2 Dec 2026), outside the SVG change and on staging and main alike, for the scrum master to file:
+ *  the person's import (src/lib/upload.ts kindToImport) takes any type it does not know as a video. */
+const BUG_UNKNOWN_AS_VIDEO =
+  "the + button links a file of a type ArtDaddy does not know (.svgz) as a video: a broken library entry, and no word";
 
 const report = {
   lane: "e2e/desktop/media-library/svg.mjs",
@@ -576,7 +580,7 @@ function share(pic, pred, box = null) {
 }
 const isRed = (r, g, b) => r > 170 && g < 90 && b < 90;
 const isBlue = (r, g, b) => b > 160 && r < 90 && g < 160;
-const isOrange = (r, g, b) => r > 200 && g > 90 && g < 170 && b < 60;
+const isOrange = (r, g, b) => r > 200 && g > 90 && g < 185 && b < 60;
 const isBlack = (r, g, b) => r < 10 && g < 10 && b < 10;
 const isGreen = (r, g, b) => g > 150 && r < 90 && b < 120;
 const isPurple = (r, g, b) => r > 90 && r < 170 && g < 60 && b > 150;
@@ -608,19 +612,53 @@ function coreRed(src, { cx, cy, half }) {
   return all ? n / all : 0;
 }
 
-/** Put the playhead on `frame`, clear the selection, and wait until the stage shows what `want(pic)` asks. */
-async function stageAt(t, frame, want, name, ms = 15_000) {
-  await t.app.d.eval(
-    `(async () => { const s = window.__artdaddyTest.editor.getState(); s.select?.(null); s.setPlayhead(${frame} / (Number(s.timeline?.canvas?.fps) || ${FPS})); return true; })()`,
+/** A frame before `frame` that no picture covers (the stage must be black there), or null. Read from the editor. */
+async function gapBefore(d, frame) {
+  const spans = await d.eval(
+    "(window.__artdaddyTest.editor.getState().timeline?.tracks ?? []).filter((tr) => (tr.kind ?? 'video') !== 'audio').flatMap((tr) => (tr.clips ?? []).map((c) => [Number(c.timeline_in) || 0, Number(c.timeline_out) || 0]))",
   );
-  const t0 = performance.now();
-  let last = null;
-  while (performance.now() - t0 < ms) {
-    await sleep(400);
-    last = await stageShot(t.app.d, name);
-    if (last && want(last.pic)) return { ...last, ms: performance.now() - t0, ok: true };
-  }
-  return { ...(last ?? {}), ms: performance.now() - t0, ok: false };
+  const covered = (f) => (spans ?? []).some(([a, b]) => f >= a && f < b);
+  for (let f = frame - 1; f >= 0; f--) if (!covered(f)) return f;
+  return null;
+}
+
+/** Put the playhead on `frame`, clear the selection, and wait until the stage shows what `want(pic)` asks.
+ *
+ *  The app's window is raised first: a web view whose window is covered stops drawing, and a screenshot of it then
+ *  shows the last picture it drew (seen 2 Dec 2026: every look showed the frame of the look before). And the stage must
+ *  first be seen black at an empty frame before the target: a stage that does not redraw cannot pass a check by
+ *  showing an older picture that happens to look right. */
+async function stageAt(t, frame, want, name, opts = {}) {
+  const { ms = 15_000 } = typeof opts === "number" ? { ms: opts } : opts;
+  const raised = helper(["-ProcessId", String(t.app.pid), "-Raise"]);
+  await sleep(500);
+  const seek = (f) =>
+    t.app.d.eval(
+      `(async () => { const s = window.__artdaddyTest.editor.getState(); s.select?.(null); s.setPlayhead(${f} / (Number(s.timeline?.canvas?.fps) || ${FPS})); return true; })()`,
+    );
+  const watch = async (pred, limit, label) => {
+    const t0 = performance.now();
+    let last = null;
+    while (performance.now() - t0 < limit) {
+      await sleep(400);
+      last = await stageShot(t.app.d, label);
+      if (last && pred(last.pic)) return { ...last, ms: performance.now() - t0, ok: true };
+    }
+    return { ...(last ?? {}), ms: performance.now() - t0, ok: false };
+  };
+  const gap = await gapBefore(t.app.d, frame);
+  if (gap !== null) {
+    await seek(gap);
+    const dark = await watch((pic) => share(pic, isBlack) > 0.97, 8000, `${name}-gap`);
+    if (!dark.ok) {
+      t.note(
+        `${name}: the stage was not black at the empty frame ${gap} (window: ${raised}); it is not redrawing`,
+      );
+      return { ...dark, ok: false, frozen: true };
+    }
+  } else t.note(`${name}: no empty frame before ${frame} to prove the stage redraws`);
+  await seek(frame);
+  return watch(want, ms, name);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -904,21 +942,30 @@ const scenarios = [
     what: "File > Import Media: an SVG picked in the Link media dialog",
     async run(t) {
       const file = t.state.files.doors.menu;
+      // The menu's own words show for 3 s once the import is done, perhaps while the dialog helper still holds this
+      // process: noted in the page as they show.
+      await t.app.d.eval(`(() => { window.__qaToasts = []; window.__qaToastObs?.disconnect();
+        window.__qaToastObs = new MutationObserver((records) => { for (const r of records) for (const n of [r.target, ...r.addedNodes]) {
+          const x = (n.textContent ?? '').trim(); if (x.length < 40 && /^(Importing|Linked) \\d+ file\\(s\\)/.test(x) && !window.__qaToasts.includes(x)) window.__qaToasts.push(x); } });
+        window.__qaToastObs.observe(document.body, { subtree: true, childList: true, characterData: true }); return true; })()`);
       const pressed = await pick(
         t,
         () => openMenu(t.app.d, "File", "Import Media…"),
         "Link media*",
         file,
       );
-      // The menu's own word, shown for 3 s once the import is done.
-      const toast = await t.app.d
+      const toasts = await t.app.d
         .waitFor(
-          `[...document.querySelectorAll('div')].map((e) => e.textContent).find((x) => /^Linked \\d+ file\\(s\\)$/.test(x ?? ''))`,
+          `(window.__qaToasts ?? []).some((x) => /^Linked \\d+ file\\(s\\)$/.test(x)) && window.__qaToasts`,
           30_000,
           100,
         )
-        .catch(() => null);
-      t.check("the menu says it linked 1 file", toast === "Linked 1 file(s)", toast);
+        .catch(() => t.app.d.eval("window.__qaToasts ?? []"));
+      t.check(
+        "the menu says it linked 1 file",
+        Array.isArray(toasts) && toasts.includes("Linked 1 file(s)"),
+        JSON.stringify(toasts),
+      );
       await landed(t, "logo-menu.svg", file, { startedAt: pressed, label: "File > Import Media" });
     },
   },
@@ -1222,15 +1269,26 @@ const scenarios = [
       const shown = await t.app.d
         .waitFor(
           `(window.__qaNotices ?? []).find((n) => n.text.includes('logo.svgz'))`,
-          20_000,
+          10_000,
           100,
         )
         .catch(() => null);
-      t.check(
+      await sleep(1500);
+      const afterPlus = rows(t.state.id).slice(count);
+      t.knownBug(
+        BUG_UNKNOWN_AS_VIDEO,
         "+ button: refused in plain words naming it",
         !!shown && /not supported yet/.test(shown.text),
-        shown?.text,
+        shown?.text ??
+          `no words; rows added: ${JSON.stringify(afterPlus.map((r) => [r.filename, r.kind]))}`,
       );
+      t.knownBug(
+        BUG_UNKNOWN_AS_VIDEO,
+        "+ button: no row",
+        afterPlus.length === 0,
+        JSON.stringify(afterPlus.map((r) => [r.filename, r.kind])),
+      );
+      const beforeMcp = rows(t.state.id).length;
       const out = await t.state.call("import_media", { source: { path: file } });
       t.check(
         "MCP: refused in plain words naming it",
@@ -1240,8 +1298,10 @@ const scenarios = [
           ),
         brief(out.payload?.error ?? out.text, 300),
       );
+      t.check("MCP: no row", rows(t.state.id).length === beforeMcp);
       await dismiss(t.app.d);
       await t.app.d.eval(WATCH_NOTICE);
+      const beforeDrop = rows(t.state.id).length;
       const drop = await shellDrop(t.app, [file], "library");
       t.note(`drag helper: ${drop.out}`);
       await sleep(3000);
@@ -1252,11 +1312,7 @@ const scenarios = [
         seen.some((s) => s.includes("logo.svgz")),
         JSON.stringify(seen),
       );
-      t.check(
-        "never a row, whichever door",
-        rows(t.state.id).length === count,
-        JSON.stringify(rows(t.state.id).slice(count)),
-      );
+      t.check("dropped: no row", rows(t.state.id).length === beforeDrop);
       t.check("the app is still answering", (await t.app.d.eval("1 + 1")) === 2);
     },
   },
@@ -1589,22 +1645,26 @@ const scenarios = [
           150,
         );
         t.check(`${row.filename}: one Ctrl+Z brings the row and its clip back`, back);
-        if (row === svg) {
-          const pngFile = path.join(
-            projectDir(t.state.id),
-            await appRel(t.app.d, "imageProxyRel", row.path),
-          );
-          const seen = await stageAt(
-            t,
-            clip.timeline_in + 5,
-            (pic) => share(pic, isRed) > 0.004,
-            "stage-after-undo-delete",
-          );
-          t.check(
-            `${row.filename}: after the undo the stage shows it again (its PNG ${existsSync(pngFile) ? "is there" : "is missing"})`,
-            seen.ok,
-          );
-        }
+        // The stage after the undo: the SVG's red and blue, the PNG's orange (the same rule for both).
+        const shows =
+          row === svg
+            ? (pic) => share(pic, isRed) > 0.05 && share(pic, isBlue) > 0.05
+            : (pic) => share(pic, isOrange) > 0.05;
+        const pngFile =
+          row === svg
+            ? path.join(projectDir(t.state.id), await appRel(t.app.d, "imageProxyRel", row.path))
+            : null;
+        const seen = await stageAt(
+          t,
+          clip.timeline_in + 5,
+          shows,
+          `stage-after-undo-delete-${row === svg ? "svg" : "png"}`,
+        );
+        t.check(
+          `${row.filename}: after the undo the stage shows it again${pngFile ? ` (its PNG ${existsSync(pngFile) ? "is there" : "is missing"})` : ""}`,
+          seen.ok,
+          seen.frozen ? "the stage was not redrawing" : "",
+        );
       }
     },
   },
@@ -1664,7 +1724,19 @@ const scenarios = [
         addLogo.payload?.ok !== false && !addLogo.isError,
         brief(addLogo.text, 300),
       );
-      const clips = allClips(t.state.id);
+      // The saved timeline is written a moment after the edit: wait for it to hold both.
+      const clips =
+        (await eventually(
+          () => {
+            const cs = allClips(t.state.id);
+            return cs.some((c) => c.media_ref === logoRef) &&
+              cs.some((c) => c.media_ref === sceneRef)
+              ? cs
+              : null;
+          },
+          20_000,
+          200,
+        )) ?? allClips(t.state.id);
       const logoClip = clips.find((c) => c.media_ref === logoRef);
       const sceneClip = clips.find((c) => c.media_ref === sceneRef);
       if (!logoClip || !sceneClip)
