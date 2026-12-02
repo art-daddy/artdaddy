@@ -1,12 +1,28 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const win = vi.hoisted(() => ({
-  isFocused: vi.fn(async () => false),
-  requestUserAttention: vi.fn(async (_kind: unknown) => undefined),
-}));
+// The test setup loads lib/confirm.ts, which loads this helper with the real platform and window. Start from a clean
+// module registry, so the helper under test is the one wired to the stand-ins below.
+vi.hoisted(() => vi.resetModules());
+
+// A desktop window as the helper sees it: whether it is in front, the system's request, and its focus event.
+const win = vi.hoisted(() => {
+  const handlers: Array<(event: { payload: boolean }) => void> = [];
+  return {
+    handlers,
+    focused: false,
+    isFocused: vi.fn(async (): Promise<boolean> => false),
+    requestUserAttention: vi.fn(async (_kind: unknown): Promise<void> => undefined),
+    onFocusChanged: vi.fn(async (handler: (event: { payload: boolean }) => void) => {
+      handlers.push(handler);
+      return () => {
+        handlers.splice(handlers.indexOf(handler), 1);
+      };
+    }),
+  };
+});
 const shell = vi.hoisted(() => ({ name: "tauri" }));
 
 vi.mock("@tauri-apps/api/window", () => ({
@@ -15,40 +31,129 @@ vi.mock("@tauri-apps/api/window", () => ({
 }));
 vi.mock("../platform", () => ({ platform: shell }));
 
-import { askForAttention } from "./attention";
+import * as attention from "./attention";
+
+const { askForAttention } = attention;
+const CRITICAL = 1;
+
+/** The kinds of every request the system was asked for, in order (null takes one back). */
+const requests = () => win.requestUserAttention.mock.calls.map(([kind]) => kind);
+const asked = () => requests().filter((kind) => kind !== null);
+const withdrawn = () => requests().filter((kind) => kind === null);
+
+/** The person brings the window to the front: the system says so. */
+function comeBack(): void {
+  win.focused = true;
+  for (const handler of [...win.handlers]) handler({ payload: true });
+}
+/** ...and goes to another window again. */
+function leave(): void {
+  win.focused = false;
+  for (const handler of [...win.handlers]) handler({ payload: false });
+}
 
 beforeEach(() => {
   vi.clearAllMocks();
   shell.name = "tauri";
-  win.isFocused.mockResolvedValue(false);
-  win.requestUserAttention.mockResolvedValue(undefined);
+  win.focused = false;
+  win.isFocused.mockImplementation(async () => win.focused);
+  win.requestUserAttention.mockImplementation(async () => undefined);
 });
 
-describe("asking the system to draw the person's eye", () => {
-  it("flashes the taskbar, gently, when the window is not in front", async () => {
+afterEach(() => {
+  // The helper keeps one absence for the app's whole life; each test starts a new life.
+  (attention as { __resetAttentionForTests?: () => void }).__resetAttentionForTests?.();
+  win.handlers.length = 0;
+});
+
+describe("calling the person to a window that waits on them", () => {
+  it("asks the system once, the kind that lasts until the window is in front, when the window is behind", async () => {
     await askForAttention();
-    expect(win.requestUserAttention).toHaveBeenCalledTimes(1);
-    expect(win.requestUserAttention).toHaveBeenCalledWith(2); // Informational, never Critical
+    expect(asked()).toEqual([CRITICAL]);
   });
 
-  it("does nothing when the window is already in front", async () => {
-    win.isFocused.mockResolvedValue(true);
+  it("asks nothing while the window is in front", async () => {
+    win.focused = true;
     await askForAttention();
-    expect(win.requestUserAttention).not.toHaveBeenCalled();
+    expect(requests()).toEqual([]);
   });
 
-  it("does nothing outside the desktop app", async () => {
+  it("asks nothing outside the desktop app, and does not even look at the window", async () => {
     shell.name = "web";
     await askForAttention();
     expect(win.isFocused).not.toHaveBeenCalled();
-    expect(win.requestUserAttention).not.toHaveBeenCalled();
+    expect(requests()).toEqual([]);
   });
 
-  it("is never a failure: a platform without it, or a window already gone, is nothing to report", async () => {
+  it("asks once for a wait announced twice, and once for a second wait while the person is still away", async () => {
+    await askForAttention(); // the approval, from the store
+    await askForAttention(); // the same approval, from its dialog
+    await askForAttention(); // a confirm that came up meanwhile
+    expect(asked()).toEqual([CRITICAL]);
+  });
+
+  it("asks once for asks that arrive together", async () => {
+    await Promise.all([askForAttention(), askForAttention(), askForAttention()]);
+    expect(asked()).toEqual([CRITICAL]);
+    expect(win.isFocused).toHaveBeenCalledTimes(1);
+  });
+
+  it("takes the request back when the person comes to the window, and asks again for a wait after they leave", async () => {
+    await askForAttention();
+    comeBack();
+    expect(withdrawn()).toHaveLength(1);
+    leave();
+    await askForAttention();
+    expect(asked()).toEqual([CRITICAL, CRITICAL]);
+  });
+
+  it("ends the absence on the page's own focus event too, when the system's event cannot be followed", async () => {
+    win.onFocusChanged.mockRejectedValueOnce(new Error("not allowed"));
+    await askForAttention();
+    win.focused = true;
+    window.dispatchEvent(new Event("focus"));
+    expect(withdrawn()).toHaveLength(1);
+    win.focused = false;
+    await askForAttention();
+    expect(asked()).toEqual([CRITICAL, CRITICAL]);
+  });
+
+  it("treats a window found in front as the end of the absence, even when no focus event came", async () => {
+    await askForAttention();
+    win.focused = true; // they came back, and no event said so
+    await askForAttention(); // a dialog they opened themselves
+    win.focused = false;
+    await askForAttention(); // they left; a new wait
+    expect(asked()).toEqual([CRITICAL, CRITICAL]);
+  });
+
+  it("asks nothing when the person came back while the window was being checked", async () => {
+    win.isFocused.mockImplementationOnce(async () => {
+      comeBack(); // the window came to the front after the system answered "not in front"
+      return false;
+    });
+    await askForAttention();
+    expect(asked()).toEqual([]);
+  });
+
+  it("never fails the wait: a refused request or a window already gone is nothing to report", async () => {
     win.requestUserAttention.mockRejectedValueOnce(new Error("not supported"));
     await expect(askForAttention()).resolves.toBeUndefined();
+    comeBack();
+    leave();
     win.isFocused.mockRejectedValueOnce(new Error("window gone"));
     await expect(askForAttention()).resolves.toBeUndefined();
+  });
+
+  it("does not try a refused request again for the same wait, and tries it again once the person has been back", async () => {
+    win.requestUserAttention.mockRejectedValueOnce(new Error("not supported"));
+    await askForAttention();
+    await askForAttention();
+    expect(asked()).toEqual([CRITICAL]);
+    comeBack();
+    leave();
+    await askForAttention();
+    expect(asked()).toEqual([CRITICAL, CRITICAL]);
   });
 });
 

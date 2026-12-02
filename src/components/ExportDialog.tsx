@@ -45,6 +45,7 @@ import SpeedCheckLine from "./SpeedCheckLine";
 import { useSpeedCheck } from "./useSpeedCheck";
 import ChipRow from "./ChipRow";
 import ExportSettingsView from "./ExportSettingsView";
+import { useAskForAttention } from "./useAttention";
 
 export interface ExportSettings {
   resolution: ExportResolution;
@@ -274,6 +275,7 @@ export default function ExportDialog({
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [open, onCancel, reset]);
+  useAskForAttention(open);
 
   if (!open) return null;
   const running = phase === "preparing" || phase === "rendering";
