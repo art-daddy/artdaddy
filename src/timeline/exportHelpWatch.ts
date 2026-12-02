@@ -3,7 +3,7 @@
 //
 // All of it is advice: a throw, a number that is not a number or a facts record that cannot be read never reaches the export, and the remote switch is read at every look, so turning it off takes the banner away
 // at once and turning it on brings it back.
-import { exportFlag } from "../api/exportFlags";
+import { exportFlag, noProgressQuestionOn } from "../api/exportFlags";
 import type { ExportReasonCode } from "../api/exportReason";
 import { quietVerdict } from "./exportActivity";
 import { noteFact3c } from "./exportFacts3c";
@@ -188,6 +188,7 @@ function inputOf(facts: HelpTickFacts, nowMs: number): Entry["input"] | null {
     quietSeconds: rendering ? quiet_for_s : 0,
     verdict,
     canSwitch: rendering && facts.record?.canRetry === true && quickAvailable(),
+    asks: noProgressQuestionOn(),
   };
 }
 

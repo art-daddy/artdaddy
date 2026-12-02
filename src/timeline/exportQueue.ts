@@ -57,6 +57,7 @@ import {
   __resetHelp3c,
   endHelp3c,
   helpRowOf3c,
+  keepGoing3c,
   noteHelpTick3c,
   withLowerAdvice3c,
 } from "./exportHelpWatch";
@@ -87,7 +88,8 @@ import {
   type Plan,
   type Rung,
 } from "./exportPlan";
-import { exportFlag, refreshExportFlags } from "../api/exportFlags";
+import { exportFlag, noProgressQuestionOn, refreshExportFlags } from "../api/exportFlags";
+import { askForAttention } from "../lib/attention";
 import {
   bandOf,
   driveOf,
@@ -108,6 +110,7 @@ import type {
   ExportTraceValue,
 } from "../api/exportVocabulary";
 import {
+  ANSWERER_CODE,
   BUSY_RUN_CEILING_SECONDS,
   ExportStory,
   RunWatch,
@@ -119,10 +122,12 @@ import {
   describeChipFailure,
   expectationForAssistant,
   failureOf,
+  longRunNoteForAssistant,
   quietNoteForAssistant,
   quietSeconds,
   shownTimeLeftSeconds,
   timeLeftNow,
+  waitingNoteForAssistant,
 } from "./exportWords";
 import { limitThatFired, mibBand, parseNativeDiagnostics } from "./nativeDiagnostics";
 import { attempts, type Restarted, type RestartLink } from "./exportAttempts";
@@ -146,11 +151,27 @@ export type ExportCanceller = Extract<
   "person_dialog" | "person_card" | "person_queue" | "assistant" | "app"
 >;
 
+/** Who answered the no-progress question with a cancel, as the trace says it (`dialog_choice`'s `m`): the queue's pane is
+ *  a person outside the dialog, as the card is. */
+const ANSWERED_BY: Readonly<Record<ExportCanceller, number>> = {
+  person_dialog: ANSWERER_CODE.dialog,
+  person_card: ANSWERER_CODE.card,
+  person_queue: ANSWERER_CODE.card,
+  assistant: ANSWERER_CODE.assistant,
+  app: ANSWERER_CODE.app,
+};
+
 /** Destinations with an export queued or running, so a second one is refused rather than raced. */
 const reserved = new Set<string>();
 
 /** The story of each export in flight, by job id: what happened to it so far (see exportTrace.ts). */
 const stories = new Map<string, ExportStory>();
+
+/** The four-hour question across the attempts of one export (exportAttempts.ts), by the id of its first attempt: how long
+ *  its attempts that have ended ran (as the watch counts it), and whether the person said Keep going. An attempt the app
+ *  started again is the same export to the person, so its hours go on from there, and a Keep going holds for it. */
+const longRuns = new Map<string, { ranMs: number; keptGoing: boolean }>();
+const longRunKey = (jobId: string): string => attempts.chainOf(jobId)[0] ?? jobId;
 
 /** Serializes encodes across every project in the process. */
 let queueTail: Promise<unknown> = Promise.resolve();
@@ -518,6 +539,7 @@ function forgetChainWithoutRows(id: string): void {
   const chain = attempts.chainOf(id);
   if (!chain.some((attempt) => records.some((r) => r.job_id === attempt))) {
     for (const attempt of chain) forgetAdmission3c(attempt);
+    longRuns.delete(chain[0] ?? id);
     attempts.forget(id);
   }
 }
@@ -696,9 +718,20 @@ export function listExportOutcomes(): Array<Record<string, unknown>> {
     // What was expected of it, as an assistant may be told (expectationForAssistant): while it is going, and only a time worked out from this PC's own earlier exports.
     const told = isOpen(r) ? expectationForAssistant(r.expected) : null;
     const quietFor = running && quiet >= QUIET_SECONDS ? quiet : 0;
+    // The person is being asked whether to keep waiting or stop it (the no-progress question): the row says it waits for
+    // their answer, in the card's own count, in place of the quiet note. Or whether to keep going after four hours of
+    // running (the four-hour question, never up beside the other): the row says that.
+    const asking = running !== null && (watch?.asking() ?? null) !== null;
+    const askingLong = running !== null && !asking && (watch?.askingLong() ?? null) !== null;
     const notes = [
       ...(restartNote ? [restartNote] : []),
-      ...(quietFor ? [quietNoteForAssistant(quietFor, busy, watch?.busyParts())] : []),
+      ...(asking
+        ? [waitingNoteForAssistant(quiet, busy, watch?.busyParts())]
+        : askingLong
+          ? [longRunNoteForAssistant()]
+          : quietFor
+            ? [quietNoteForAssistant(quietFor, busy, watch?.busyParts(), noProgressQuestionOn())]
+            : []),
       ...(slow ? [slow.note] : []),
     ];
     return {
@@ -849,7 +882,8 @@ function markCancelling(jobId: string): void {
 
 /** What a cancel will say in the export's story: who, and where the export was at the moment it was asked
  *  (queued, or which stage and how far). Taken now, said later: the story must only tell a cancel that
- *  was accepted, and once, however many times the button is pressed. */
+ *  was accepted, and once, however many times the button is pressed. A cancel accepted while the no-progress
+ *  question is up answers it, so the story tells that the cancel followed the question. */
 function captureCancel(jobId: string, by: ExportCanceller): (() => void) | null {
   const story = stories.get(jobId);
   if (!story || story.cancelNoted || story.stalledOut) return null;
@@ -859,6 +893,8 @@ function captureCancel(jobId: string, by: ExportCanceller): (() => void) | null 
   return () => {
     if (story.cancelNoted || story.stalledOut) return;
     story.cancelNoted = true;
+    const asked = story.watch?.asking() ?? undefined;
+    if (story.watch?.answer("cancel", ANSWERED_BY[by])) story.stoppedOnQuestion = asked;
     story.trace.record("cancelled", by, stage, percent);
   };
 }
@@ -907,31 +943,55 @@ export function cancelExport(jobId: string, by: ExportCanceller = "app"): boolea
   return true;
 }
 
-/** Stop an export whose render has stood still, through the delivery owner like every cancel: it ends the
- *  process and discards the staged file. A stop it refuses (the file is already being saved) leaves the export
- *  alone. One that cannot be asked at all still ends the export: nobody is helped by waiting on it. The stop
- *  that is accepted first tells the story: a person's cancel accepted earlier keeps it a cancel. */
-function stopStalledExport(
-  jobId: string,
-  story: ExportStory,
-  stall: NonNullable<ExportStory["stalledOut"]>,
-): void {
-  const c = controllers.get(jobId);
-  if (!c) return;
-  const stop = () => {
-    if (!story.cancelNoted) story.stalledOut = stall;
-    c.abort();
-  };
-  const port = deliveryPorts.get(jobId);
-  if (!port) return stop();
-  void port.cancel(jobId).then((cancelled) => {
-    if (cancelled) stop();
-  }, stop);
+/** The person's Keep waiting on the no-progress question, on the chat card or in the Export dialog: the question goes and
+ *  the export carries on; it comes back only if the export then stands still for the whole interval again. Stop is the
+ *  person's cancel ({@link cancelExport}), through the same door as every other cancel. Read at the click: a question
+ *  that has already gone (the export moved again, it was answered elsewhere, the run ended) is not answered, and false
+ *  says so. The id given is any attempt's of the export. */
+export function keepWaitingOnExport(jobId: string, from: "card" | "dialog"): boolean {
+  const live = attempts.current(jobId);
+  const waited =
+    stories.get(live)?.watch?.answer("continue", ANSWERER_CODE[from], "no_progress") === true;
+  // The stopped-moving banner says much the same: one Keep waiting answers both, so it does not come straight back.
+  if (waited) keepGoing3c(live, "quiet", "rendering");
+  return waited;
+}
+
+/** The no-progress question is up for this export (exportTrace.ts RunWatch): its stall rule fired and it has not moved,
+ *  been answered or ended since. The card says so and flashes the taskbar; the assistant's list says it is waiting for the
+ *  person's answer. */
+function askedNoProgress(jobId: string): void {
+  useExportJob.getState().setLiveAsking(jobId, true);
+  void askForAttention().catch(() => undefined);
+}
+
+/** The person's Keep going on the four-hour question (Still exporting after 4 hours), on the chat card or in the Export
+ *  dialog: the question goes for good, for this export and any attempt of it the app starts again, and the export carries
+ *  on as it always does. Stop is the person's cancel ({@link cancelExport}). Read at the click: a question that is not up
+ *  (answered elsewhere, made way for the no-progress question, the run ended) is not answered, and false says so. The id
+ *  given is any attempt's of the export. */
+export function keepGoingOnLongExport(jobId: string, from: "card" | "dialog"): boolean {
+  const live = attempts.current(jobId);
+  const kept =
+    stories.get(live)?.watch?.answer("continue", ANSWERER_CODE[from], "long_run") === true;
+  if (kept) {
+    const key = longRunKey(live);
+    longRuns.set(key, { ranMs: longRuns.get(key)?.ranMs ?? 0, keptGoing: true });
+  }
+  return kept;
+}
+
+/** The four-hour question is up for this export (exportTrace.ts RunWatch): it has been running for four hours. The card
+ *  asks, the taskbar flashes, and the assistant's list says it is waiting for the person's answer. The export runs on. */
+function askedLongRun(jobId: string): void {
+  useExportJob.getState().setLiveAskingLong(jobId, true);
+  void askForAttention().catch(() => undefined);
 }
 
 /** What the app says about an export it stopped for standing still (the words the failure is read from, see
  *  exportReason.ts: a time limit). A stop at a ceiling, where the PC stayed busy, says so; the idle limits are under
- *  the ceilings, so the length tells the two apart. */
+ *  the ceilings, so the length tells the two apart. Nothing in this build stops an export for that (the person is asked
+ *  instead, art-daddy/backlog#286); the words stay for a story that has such a stop (ExportStory.stalledOut). */
 function stalledMessage(kind: StallKind, seconds: number): string {
   const minutes = Math.max(1, Math.round(seconds / 60));
   if (kind === "spinning" || seconds >= BUSY_RUN_CEILING_SECONDS)
@@ -1425,6 +1485,7 @@ async function reportSettledExport(
 /** Tests only. */
 export function __resetExportQueue(): void {
   stories.clear();
+  longRuns.clear();
   retries.clear();
   reserved.clear();
   inflight.clear();
@@ -1694,9 +1755,6 @@ function noteNoticeContinued(specs: readonly ExportSpec[], question: ExportQuest
     if (spec.story)
       noticesContinued.set(spec.story, (noticesContinued.get(spec.story) ?? 0) | question.bands.m);
 }
-
-/** Who answered, as the number a trace event carries. */
-const ANSWERER_CODE = { dialog: 1, card: 2, assistant: 3, app: 4 } as const;
 
 /** One signal for a request of several exports: it aborts when any of theirs does. */
 function requestSignal(specs: readonly ExportSpec[]): AbortSignal | undefined {
@@ -2205,13 +2263,25 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
     useExportJob.getState().beginLive(jobId);
     story.onEnter = (stage) => useExportJob.getState().setLiveStage(jobId, stage);
     // Only a run the supervisor follows has progress to watch; one that runs in the page alone is never
-    // stopped for silence, because its silence is the page's not reporting, not the render standing still.
+    // asked about, because its silence is the page's not reporting, not the render standing still. The app never
+    // stops an export for making no progress: when the rule fires it asks the person (No progress for N min: Keep
+    // waiting / Stop), and only their cancel ends it (the owner, 2 Dec 2026, art-daddy/backlog#286). With
+    // `stall_stop` or `idle_rule` off nothing is asked and nothing is stopped; the stall is only logged. Nothing stops an
+    // export for running long either: at four hours of running the person is asked once whether to keep going (the owner,
+    // 2 Dec 2026), and it runs on whatever they answer.
+    const carried = longRuns.get(longRunKey(jobId));
     const stallPolicy = spec.supervisor
       ? {
-          enforce: () => exportFlag("stall_stop"),
+          enforce: noProgressQuestionOn,
           idleRule: () => exportFlag("idle_rule"),
-          onStall: (kind: StallKind, seconds: number) =>
-            stopStalledExport(jobId, story, { kind, seconds }),
+          onStall: () => askedNoProgress(jobId),
+          onCleared: () => useExportJob.getState().setLiveAsking(jobId, false),
+          longRun: {
+            ranBeforeMs: carried?.ranMs ?? 0,
+            keptGoing: carried?.keptGoing === true,
+            onAsk: () => askedLongRun(jobId),
+            onCleared: () => useExportJob.getState().setLiveAskingLong(jobId, false),
+          },
         }
       : undefined;
     story.watch = new RunWatch(
@@ -2244,7 +2314,16 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
     watchTimer = undefined;
     if (renderEndedAt === undefined) renderEndedAt = Date.now();
     endHelp3c(jobId);
-    if (story?.watch && story.longestGapS === undefined) story.longestGapS = story.watch.finish();
+    if (story?.watch && story.longestGapS === undefined) {
+      story.longestGapS = story.watch.finish();
+      // The hours this attempt ran count for the next attempt of the same export, should the app start it again.
+      const key = longRunKey(jobId);
+      const before = longRuns.get(key);
+      longRuns.set(key, {
+        ranMs: (before?.ranMs ?? 0) + story.watch.ranMs(),
+        keptGoing: before?.keptGoing === true,
+      });
+    }
   };
   try {
     // Cancelled while still queued: never start an encode nobody is waiting for.
@@ -2446,11 +2525,14 @@ async function settle(x: Settle): Promise<void> {
   useExportJob.getState().endLive(x.jobId);
   // A failure only a chip can explain sets that chip aside for a day and is told once, in the story, before its end.
   const chipFailure = error && !cancelled ? chipFailureOf(x.meta?.choice, error) : null;
-  // What the estimate learns from this run, whatever its end: done, failed or cancelled. A run stopped for standing still while idle is a hang and teaches nothing.
+  // What the estimate learns from this run, whatever its end: done, failed or cancelled. A run that stood still while idle is a
+  // hang and teaches nothing, whether the app stopped it (no rule does since 2 Dec 2026) or the person stopped it when asked.
   learnFromRun3c({
     jobId: x.jobId,
     ended: error ? (cancelled ? "cancelled" : "failed") : "done",
-    hung: x.story?.stalledOut !== undefined && !isCeilingStop(error ?? undefined),
+    hung:
+      (x.story?.stalledOut !== undefined && !isCeilingStop(error ?? undefined)) ||
+      x.story?.stoppedOnQuestion?.idle === true,
     produced: error ? (live ? producedFraction(live) : 0) : 1,
     // The bar of a render made in steps covers its parts only (see producedFraction), so one that stopped part-way cannot say how long the whole takes.
     stepped: typeof live?.steps === "number" && live.steps > 1,

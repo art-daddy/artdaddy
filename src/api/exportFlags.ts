@@ -103,6 +103,11 @@
 //               faster setting (off: 0.28.0: the Export dialog has no Fast choice, and an export that asks for Fast
 //               runs as Quality)
 //
+// No switch brings back a stop for making no progress (the owner, 2 Dec 2026, art-daddy/backlog#286): where the rule fires the
+// app asks the person on the export card (Keep waiting / Stop), and `stall_stop` or `idle_rule` off means no question and no
+// stop, the stall only logged (`noProgressQuestionOn` below). The texts of the two above still say what they restored before;
+// the server's copies change with its half.
+//
 // `quick_export` and `quick_route` are independent. In this build `quick_export` only decides whether the Graphics chip row is drawn (ChipRow.tsx, chipRow.ts) and whether the chat card's chip line says that the person switched
 // the chip off in the dialog (ChipLine.tsx; the card has no switch of its own); nothing reads it for a Fast export, which is `quick_route`. A name that has shipped is never renamed or dropped, so its entry above is kept as it was.
 //
@@ -297,6 +302,15 @@ let inflight: Promise<void> | null = null;
 export function exportFlag(name: ExportFlagName): boolean {
   if (isOffInThisBuild(name)) return false;
   return current[name] ?? false;
+}
+
+/** Whether an export that makes no progress is asked about right now: "No progress for N min: Keep waiting / Stop" on its
+ *  card (timeline/exportTrace.ts RunWatch). Only while `stall_stop` and `idle_rule` are both on: with either off nothing
+ *  is asked and nothing is stopped, the stall is only logged. Since 2 Dec 2026 the app never stops an export for making no
+ *  progress by itself (the owner's decision, art-daddy/backlog#286), so `stall_stop` off and `idle_rule` off now restore
+ *  the same thing: no question and no stop. The texts above say what each restored before. */
+export function noProgressQuestionOn(): boolean {
+  return exportFlag("stall_stop") && exportFlag("idle_rule");
 }
 
 /** The cut-offs of the PC speed class right now: the pair the server last accepted this session, else the

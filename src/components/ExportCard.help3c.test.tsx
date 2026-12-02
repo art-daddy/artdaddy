@@ -4,7 +4,9 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import ExportCard from "./ExportCard";
+import ExportHelpBanner from "./ExportHelpBanner";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
+import { askForAttention } from "../lib/attention";
 import { __setExportConfirmationForTests } from "../lib/confirm";
 import * as host from "../platform/host";
 import { useEditor } from "../store/editor";
@@ -12,6 +14,7 @@ import { useExportJob } from "../store/exportJob";
 import { __resetExportQuestions } from "../store/exportQuestionHost";
 import { formatActivityMark } from "../timeline/exportActivity";
 import { EXPORT_SPEED_REVISION } from "../timeline/exportOptions";
+import { LONG_RUN_SECONDS } from "../timeline/exportTrace";
 import { KEEP_GOING_LAST_NOTE } from "../timeline/routeWords";
 import {
   __resetExportQueue,
@@ -378,8 +381,7 @@ describe("with the verdict of the stall rule (B6)", () => {
       run.finish.open();
     });
 
-    it("offers Keep going and Cancel when nothing at all moves, and Keep going answers it for good: the app's own stop still stands", async () => {
-      __setExportFlag("stall_stop", false);
+    it("offers Keep going and Cancel when nothing at all moves, and Keep going answers it for good", async () => {
       const run = await supervised();
       render(<ExportCard />);
       playSupervised(run, 100, 170, 5);
@@ -397,7 +399,6 @@ describe("with the verdict of the stall rule (B6)", () => {
     });
 
     it("goes when the render moves again", async () => {
-      __setExportFlag("stall_stop", false);
       const run = await supervised();
       render(<ExportCard />);
       playSupervised(run, 100, 170, 5);
@@ -409,8 +410,7 @@ describe("with the verdict of the stall rule (B6)", () => {
       run.finish.open();
     });
 
-    it("says the export has stopped moving, and that the app stops it at three minutes, when the processors are idle too", async () => {
-      __setExportFlag("stall_stop", false);
+    it("says the export has stopped moving, and that the app will ask at three minutes, when the processors are idle too; and promises no question while its switch is off", async () => {
       const run = await supervised();
       render(<ExportCard />);
       playSupervised(run, 100, 200, 5);
@@ -422,10 +422,252 @@ describe("with the verdict of the stall rule (B6)", () => {
         within(shown!).getByText(/^No progress for 1\d\d s\.$|^No progress for \d min\.$/),
       ).toBeVisible();
       expect(
-        within(shown!).getByText("ArtDaddy stops it if nothing moves for 3 minutes."),
+        within(shown!).getByText(
+          "If nothing moves for 3 minutes, ArtDaddy will ask you what to do.",
+        ),
       ).toBeVisible();
+      // The app never stops it by itself: nothing on the card says it will.
+      expect(shown!.textContent).not.toMatch(/stops it/);
+      __setExportFlag("stall_stop", false);
+      act(() => void vi.advanceTimersByTime(5000));
+      expect(stopped()!.textContent).not.toMatch(/ask you/);
       run.finish.open();
     });
+  });
+});
+
+/** What ffmpeg prints for one progress block. */
+const ffmpegBlock = (frame: number, outMs: number) =>
+  `frame=${frame}\nfps=30\nout_time_us=${outMs * 1000}\nspeed=1.0x\nprogress=continue\n`;
+
+/** A supervised export whose render moves for `moving` seconds and then stands still, its processes idle: the app
+ *  process prints its activity mark every five seconds, as its sampler does. `to(t)` plays it on to `t` seconds. */
+async function frozen(moving = 40) {
+  const jobs = new FakeJobs();
+  const finish = gated();
+  let aborted = false;
+  const sub = await submitExport({
+    store,
+    dependencies: [],
+    destPath: "/out/three.mp4",
+    stagePath: "/out/three.mp4.partial",
+    filename: "three.mp4",
+    origin: AGENT,
+    workload: WORKLOAD,
+    meta: metaOf(),
+    supervisor: jobs,
+    run: async (signal, id) => {
+      await jobs.submit({ id, lane: "measurement", program: "ffmpeg", args: [], meta: {} });
+      signal.addEventListener("abort", () => {
+        aborted = true;
+        finish.open();
+      });
+      await finish.wait();
+      if (aborted) {
+        jobs.exit(id, 255, "");
+        throw new Error("ffmpeg render failed (code=255)");
+      }
+      jobs.exit(id, 0, "");
+      await fs.writeTextFile("/out/three.mp4.partial", "encoded");
+      return {};
+    },
+  });
+  for (let turn = 0; turn < 200 && !jobs.started.includes(sub.job_id); turn++)
+    await Promise.resolve();
+  expect(jobs.started).toContain(sub.job_id);
+  let t = 0;
+  let used = 0;
+  const to = (until: number, movingUntil = moving) => {
+    for (t += 5; t <= until; t += 5) {
+      if (t <= movingUntil) {
+        jobs.stdout(sub.job_id, ffmpegBlock(t, t * 1000));
+        report(paced(Math.max(400, movingUntil + 60), t));
+      }
+      used += 5;
+      jobs.stdout(sub.job_id, formatActivityMark({ cpuMs: used, readBytes: 0 }));
+      act(() => void vi.advanceTimersByTime(5000));
+    }
+    t -= 5;
+  };
+  return { jobs, id: sub.job_id, finish, to, at: () => t };
+}
+
+describe("the no-progress question on the card (art-daddy/backlog#286: asked, never stopped)", () => {
+  beforeEach(() => vi.mocked(askForAttention).mockClear());
+  const question = () => screen.queryByRole("group", { name: "export made no progress" });
+
+  it("asks at three minutes of no progress, in the owner's words, in place of the stopped-moving banner, flashes the taskbar, and leaves the export running", async () => {
+    const run = await frozen();
+    render(<ExportCard />);
+    run.to(210); // 170 s without progress
+    expect(question()).toBeNull();
+    expect(stopped()).not.toBeNull();
+    expect(vi.mocked(askForAttention)).not.toHaveBeenCalled();
+    run.to(225);
+    const asked = question();
+    expect(asked).not.toBeNull();
+    expect(within(asked!).getByText("No progress for 3 min")).toBeVisible();
+    expect(
+      within(asked!)
+        .getAllByRole("button")
+        .map((b) => b.textContent),
+    ).toEqual(["Keep waiting", "Stop"]);
+    expect(stopped()).toBeNull(); // one question at a time
+    expect(vi.mocked(askForAttention)).toHaveBeenCalledTimes(1);
+    expect(listExportRecords()[0].state).toBe("running");
+    // Ten minutes later it is still asked, still running, and the count follows the silence.
+    run.to(40 + 10 * 60);
+    expect(within(question()!).getByText("No progress for 10 min")).toBeVisible();
+    expect(listExportRecords()[0].state).toBe("running");
+    expect(vi.mocked(askForAttention)).toHaveBeenCalledTimes(1);
+    run.finish.open();
+  });
+
+  it("Keep waiting takes the question away and the export carries on; the question comes back only after another three minutes with no progress", async () => {
+    const run = await frozen();
+    render(<ExportCard />);
+    run.to(225);
+    fireEvent.click(within(question()!).getByRole("button", { name: "Keep waiting" }));
+    expect(question()).toBeNull();
+    expect(stopped()).toBeNull(); // the stopped-moving banner was answered with it
+    expect(listExportRecords()[0].state).toBe("running");
+    run.to(225 + 175);
+    expect(question()).toBeNull();
+    run.to(225 + 185);
+    expect(question()).not.toBeNull();
+    expect(within(question()!).getByText("No progress for 6 min")).toBeVisible();
+    expect(vi.mocked(askForAttention)).toHaveBeenCalledTimes(2);
+    run.finish.open();
+  });
+
+  it("Stop is the person's cancel: the export ends cancelled, not failed for a time limit", async () => {
+    const run = await frozen();
+    render(<ExportCard />);
+    run.to(225);
+    fireEvent.click(within(question()!).getByRole("button", { name: "Stop" }));
+    expect(question()).toBeNull();
+    await act(async () => {
+      await whenExportsSettle();
+    });
+    expect(listExportRecords()[0]).toMatchObject({ state: "cancelled" });
+    expect(listExportRecords()[0].error ?? "").not.toMatch(/stalled|time limit/);
+    expect(screen.getByRole("region", { name: "exports" }).textContent).not.toMatch(
+      /failed|longer than ArtDaddy allows/i,
+    );
+  });
+
+  it("goes by itself when the render moves again", async () => {
+    const run = await frozen();
+    render(<ExportCard />);
+    run.to(225);
+    expect(question()).not.toBeNull();
+    run.to(235, 235); // a new picture
+    expect(question()).toBeNull();
+    run.finish.open();
+  });
+
+  it("is never put while its switches are off: half an hour of no progress, nothing asked and nothing stopped", async () => {
+    for (const flag of ["stall_stop", "idle_rule"] as const) {
+      cleanup();
+      __resetExportQueue();
+      __resetExportFlags();
+      vi.mocked(askForAttention).mockClear();
+      __setExportFlag(flag, false);
+      const run = await frozen();
+      render(<ExportCard />);
+      run.to(40 + 30 * 60);
+      expect(question(), flag).toBeNull();
+      expect(listExportRecords()[0].state, flag).toBe("running");
+      expect(vi.mocked(askForAttention), flag).not.toHaveBeenCalled();
+      run.finish.open();
+      await act(async () => {
+        await whenExportsSettle();
+      });
+    }
+  });
+
+  it("is asked in the Export dialog too, where Stop is the dialog's own cancel", async () => {
+    const run = await frozen();
+    const cancel = vi.fn();
+    render(<ExportHelpBanner jobId={run.id} from="dialog" onCancel={cancel} />);
+    run.to(225);
+    expect(question()).not.toBeNull();
+    fireEvent.click(within(question()!).getByRole("button", { name: "Stop" }));
+    expect(cancel).toHaveBeenCalledTimes(1);
+    run.finish.open();
+  });
+});
+
+describe("the four-hour question on the card (the owner, 2 Dec 2026: no hard stop, ask at 4 hours)", () => {
+  beforeEach(() => vi.mocked(askForAttention).mockClear());
+  const question = () => screen.queryByRole("group", { name: "export running for hours" });
+  /** A render that keeps moving and would take nine hours, played on to `t` seconds of running. */
+  const NINE_HOURS = 9 * 3600;
+  async function longRunning() {
+    const run = await frozen(NINE_HOURS);
+    return { ...run, to: (until: number) => run.to(until, NINE_HOURS) };
+  }
+
+  it("asks at four hours of running, in the owner's words, flashes the taskbar, and the export runs on", async () => {
+    const run = await longRunning();
+    run.to(LONG_RUN_SECONDS - 10);
+    render(<ExportCard />);
+    expect(question()).toBeNull();
+    expect(vi.mocked(askForAttention)).not.toHaveBeenCalled();
+    run.to(LONG_RUN_SECONDS + 5);
+    const asked = question();
+    expect(asked).not.toBeNull();
+    expect(within(asked!).getByText("Still exporting after 4 hours")).toBeVisible();
+    expect(
+      within(asked!)
+        .getAllByRole("button")
+        .map((b) => b.textContent),
+    ).toEqual(["Keep going", "Stop"]);
+    expect(vi.mocked(askForAttention)).toHaveBeenCalledTimes(1);
+    expect(listExportRecords()[0].state).toBe("running");
+    // Unanswered, it stays, and the export runs on past the eight hours the app used to allow.
+    run.to(8 * 3600 + 60);
+    expect(question()).not.toBeNull();
+    expect(listExportRecords()[0].state).toBe("running");
+    expect(run.jobs.killed).toEqual([]);
+    run.finish.open();
+  });
+
+  it("Keep going takes it away for good, and the export carries on", async () => {
+    const run = await longRunning();
+    run.to(LONG_RUN_SECONDS - 10);
+    render(<ExportCard />);
+    run.to(LONG_RUN_SECONDS + 5);
+    fireEvent.click(within(question()!).getByRole("button", { name: "Keep going" }));
+    expect(question()).toBeNull();
+    run.to(LONG_RUN_SECONDS + 3600);
+    expect(question()).toBeNull();
+    expect(listExportRecords()[0].state).toBe("running");
+    expect(vi.mocked(askForAttention)).toHaveBeenCalledTimes(1);
+    run.finish.open();
+  });
+
+  it("Stop is the person's cancel: the export ends cancelled", async () => {
+    const run = await longRunning();
+    run.to(LONG_RUN_SECONDS + 5);
+    render(<ExportCard />);
+    fireEvent.click(within(question()!).getByRole("button", { name: "Stop" }));
+    expect(question()).toBeNull();
+    await act(async () => {
+      await whenExportsSettle();
+    });
+    expect(listExportRecords()[0]).toMatchObject({ state: "cancelled" });
+  });
+
+  it("is asked in the Export dialog too, where Stop is the dialog's own cancel", async () => {
+    const run = await longRunning();
+    run.to(LONG_RUN_SECONDS + 5);
+    const cancel = vi.fn();
+    render(<ExportHelpBanner jobId={run.id} from="dialog" onCancel={cancel} />);
+    expect(question()).not.toBeNull();
+    fireEvent.click(within(question()!).getByRole("button", { name: "Stop" }));
+    expect(cancel).toHaveBeenCalledTimes(1);
+    run.finish.open();
   });
 });
 

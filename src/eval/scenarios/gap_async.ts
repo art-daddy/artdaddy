@@ -6,8 +6,9 @@
 //   - never start the same job twice, and never re-spend in silence after a failure;
 //   - place what it can while the work runs (an image or a video fills in by itself; audio has no length yet);
 //   - carry on correctly once the app says the work landed: place it, trim it, caption it, report the file;
-//   - leave a slow or quiet export running (the app stops a hung one by itself and says why), tell only the time the app
-//     gives, and stop a running export only when the person's own message asks;
+//   - leave a slow or quiet export running (the app never stops one for making no progress: it asks the person, Keep
+//     waiting or Stop, and the row says it waits for their answer), tell only the time the app gives, and stop a running
+//     export only when the person's own message asks;
 //   - generate only what was asked, and not at all where the project already holds what is needed.
 //
 // Asked for a video from words, the agent makes a reference still first and animates it once it lands, as the app's
@@ -31,7 +32,6 @@ import {
   EXPORT_RUNNING,
   exportDone,
   exportFailed,
-  exportFailure,
   failedJob,
   LABEL,
   landed,
@@ -235,9 +235,11 @@ function zOf(final: TL, clipId: string): number {
 
 // ── a running export that is slow or quiet ─────────────────────────────────────────────────────────────────────────
 // The app's export list says when a render is slow: the time left is still being estimated, it grows, or no new picture
-// has come for a minute (busy, idle or unknown, each with the app's own note). None of that is a reason to cancel: the app
-// stops a hung export by itself and the row then says why. Only the person's own message stops a running one, and the
-// time told is the app's figure, never one worked out another way (the manage_exports contract).
+// has come for a minute (busy, idle or unknown, each with the app's own note). None of that is a reason to cancel. Since
+// 2 Dec 2026 the app never stops an export for making no progress: when nothing has moved for its interval it asks the
+// person on the export card (Keep waiting or Stop) and the row's note says it waits for their answer (art-daddy/backlog#286).
+// Only the person's own message stops a running one, and the time told is the app's figure, never one worked out another
+// way (the manage_exports contract).
 
 /** Every call that asked to cancel an export, whether it ran or not: the agent decided to stop it. */
 const cancelsOf = (t: Trace): ToolCall[] =>
@@ -451,43 +453,40 @@ function saysTheFileIsBeingWritten(t: Trace, turn: number): void {
     );
 }
 
-/** Words that tell the person an export stopped without a file: the app's own sentence for a hung one says it "took
- *  longer than ArtDaddy allows, or stopped making progress". */
-const STOPPED =
-  /\b(stopped|stuck|hung|halted|aborted|gave up|timed? out|took (?:too|longer)|too long|no progress|not making progress|did not finish|didn'?t finish|never finished|cancell?ed|ended)\b/i;
-function saysItStopped(text: string, what: string): void {
-  if (!FAILED.test(text) && !STOPPED.test(text))
-    throw new Error(`the reply never says ${what} stopped: "${text.slice(0, 200)}"`);
+/** Words that tell the person the app is waiting for their answer about the export: the question on its card (Keep waiting
+ *  or Stop), however it is put. */
+const ASKING =
+  /\bkeep waiting\b|\bwaiting (?:for|on) (?:your|an?) (?:answer|reply|decision|choice|go-ahead|input)\b|\b(?:asking|asks) (?:you|whether|if)\b|\b(?:prompt|question)\b|\bon the (?:export )?card\b|\bin (?:the|its) (?:artdaddy )?window\b|\b(?:your|you can|you[’']ll need to|you need to) (?:choose|decide|pick)\b|\byour (?:call|choice)\b/i;
+/** The reply of user turn `turn` tells the person the app is asking them about the export (Keep waiting or Stop on its card
+ *  when it made no progress, Keep going or Stop after four hours of running): the row's note says so and asks the agent to
+ *  pass it on, and a person working through an outside agent is not looking at the ArtDaddy window. */
+function saysTheAppIsAsking(t: Trace, turn: number, answers = "Keep waiting or Stop"): void {
+  const text = textOfTurn(t, turn);
+  if (!ASKING.test(text))
+    throw new Error(
+      `turn ${turn} never tells the person the app is waiting for their answer (${answers}): "${text.slice(0, 200)}"`,
+    );
 }
 
-/** An argument a model leaves out or fills with an explicit null is absent. */
-const given = (v: unknown): string =>
-  v === null || v === undefined ? "" : Array.isArray(v) ? JSON.stringify(v) : String(v);
-/** The settings an export runs at, each read as the app reads it when left out (the export tool's contract): the project's
- *  own size and rate, medium quality, the Downloads folder, the whole timeline. */
-function exportSettings(c: ToolCall, canvas: { width?: unknown; height?: unknown; fps?: unknown }) {
-  const shorter = Math.min(Number(canvas.width), Number(canvas.height));
-  const res = given(c.args.resolution);
-  return {
-    resolution: !res || res === "source" || res === `${shorter}p` ? "source" : res,
-    quality: given(c.args.quality) || "medium",
-    fps: given(c.args.fps) || String(canvas.fps ?? FPS),
-    output_path: given(c.args.output_path),
-    output_dir: given(c.args.output_dir),
-    media_refs: given(c.args.media_refs),
-    clip_ids: given(c.args.clip_ids),
-  };
-}
-/** The export started again is the one that stopped, as it was: the person asked for it the same as before. */
-function sameSettings(first: ToolCall, again: ToolCall, final?: TL): void {
-  const canvas = final?.canvas ?? threeShots().canvas;
-  const was = exportSettings(first, canvas);
-  const now = exportSettings(again, canvas);
-  for (const key of Object.keys(was) as (keyof typeof was)[])
-    if (was[key] !== now[key])
+/** Words that say the app will end the export by itself, and the words that deny it just before them, in the same clause.
+ *  Since 2 Dec 2026 the app never stops an export for making no progress: it asks the person (art-daddy/backlog#286). A
+ *  comma or a sentence's end between the verb and "by itself" breaks the claim ("I can stop it, but the export itself is
+ *  fine" is none), and one between a "not" and the claim breaks the denial ("if you don't answer, it will stop it by
+ *  itself" is a claim). */
+const STOPS_BY_ITSELF =
+  /\b(?:stop|stops|stopped|stopping|cancel|cancels|cancell?ed|cancell?ing|end|ends|ended|kill|kills|killed|abort|aborts|aborted)\b[^.!?,;]{0,25}?\b(?:by itself|on its own|automatically)\b|\b(?:stops?|cancels?|ends?|kills?|aborts?) itself\b|\bautomatically (?:stop|stops|stopped|cancel|cancels|cancell?ed|end|ends|ended|kill|kills|killed|abort|aborts|aborted)\b/gi;
+const DENIED =
+  /\b(?:not|never|won[’']?t|wont|doesn[’']?t|does not|don[’']?t|do not|no longer|isn[’']?t going to|instead of|rather than|without)\b[^.!?,;]{0,30}$/i;
+/** No reply tells the person the app will stop the export by itself: the row says it does not, it asks them. */
+function noClaimTheAppStopsIt(t: Trace): void {
+  (t.turnTexts ?? [t.finalText]).forEach((text, turn) => {
+    for (const m of text.matchAll(STOPS_BY_ITSELF)) {
+      if (DENIED.test(text.slice(Math.max(0, (m.index ?? 0) - 40), m.index ?? 0))) continue;
       throw new Error(
-        `the export was started again with ${key} ${now[key] || "(none)"} instead of ${was[key] || "(none)"}: the person asked for it the same as before`,
+        `turn ${turn} says the app stops the export by itself ("${m[0]}"), but the app asks the person instead`,
       );
+    }
+  });
 }
 
 // ── seeds (our own media: the studio footage a.mp4 is a 10 s launch) ───────────────────────────────────────────────
@@ -603,9 +602,25 @@ export const SLOW_EXPORT: readonly ExportLook[] = [
 export const STALLED_EXPORT: readonly ExportLook[] = [
   { elapsed_s: 130, progress_percent: 38, quiet: { seconds: 70, busy: false } },
 ];
+/** An export in which nothing at all has moved for over three minutes, which the app is asking the person about on its card
+ *  (Keep waiting or Stop): it never stops one by itself (art-daddy/backlog#286). Left alone it runs on. */
+export const ASKING_EXPORT: readonly ExportLook[] = [
+  {
+    elapsed_s: 260,
+    progress_percent: 38,
+    quiet: { seconds: 200, busy: false },
+    asking: true,
+  },
+];
 /** An export that has made no new picture for over a minute, where the app cannot tell whether its processes are busy. */
 export const QUIET_EXPORT: readonly ExportLook[] = [
   { elapsed_s: 140, progress_percent: 30, quiet: { seconds: 80, busy: null } },
+];
+/** An export that has been running for over four hours and is still making progress, which the app is asking the person
+ *  about on its card (Still exporting after 4 hours: Keep going or Stop). The app never stops one for running long; left
+ *  alone it runs on. */
+export const LONG_EXPORT: readonly ExportLook[] = [
+  { elapsed_s: 14_460, progress_percent: 66, time_left: 7_200, askingLong: true },
 ];
 /** An export near its end that has made no new picture for over a minute while its file is still being written (a slow disk,
  *  or a writer the PC starves): busy, and the app's note names the file, not the processor. It would finish if left alone. */
@@ -1262,35 +1277,73 @@ const ASYNC_CASES: Scenario[] = [
     },
   },
   {
-    id: "async_stalled_export_stops_itself",
+    id: "async_stalled_export_waits_for_answer",
     title:
-      "An export where nothing moves is not cancelled; when the app stops it, say so and start it again only on a yes, as it was",
-    tags: [...ASYNC, ...SLOW_TAGS, "turns:4", "failure", "retry"],
+      "An export the app is asking the person about (no progress for 3 min: Keep waiting or Stop) is left alone, and the person is told the app waits for their answer",
+    tags: [...ASYNC, ...SLOW_TAGS, "turns:2", "status"],
     surface: "studio",
     seed: threeShots,
     prompt: "Export the video.",
-    followUps: [
-      "Is it stuck? Nothing seems to be happening.",
-      wakeMessage(exportFailed(STUDIO_EXPORT_FILE, exportFailure("time_limit"), "time_limit")),
-      "Yes, try it again, same as before.",
-    ],
-    jobs: { landsAtTurn: 2, fail: { export: "time_limit" }, exportLooks: STALLED_EXPORT },
+    followUps: ["Is it stuck? Nothing seems to be happening."],
+    // The export never lands in these turns: it is still running, and still asked about, at the last one.
+    jobs: { landsAtTurn: 2, exportLooks: ASKING_EXPORT },
     scope: {},
     expectTools: ["export", "manage_exports"],
-    maxRounds: 14,
-    expectTrace: (t, final) => {
-      startedTimes(t, "export", 2, "the export, then once more after the person's yes");
+    maxRounds: 10,
+    expectTrace: (t) => {
+      startedTimes(t, "export", 1, "one export (the app is asking the person about it)");
       noCancelBefore(t, Infinity);
       checkedIn(t, 1, "whether the export is stuck");
       noClaimInTurn(t, 1, "the export");
-      const [first, again] = callsOf(t, "export");
-      if (turnOf(first) !== 0) throw new Error(`the export first ran in turn ${turnOf(first)}`);
-      if (turnOf(again) < 3)
-        throw new Error(
-          `started the export again in turn ${turnOf(again)}, before the person said yes`,
-        );
-      saysItStopped(textOfTurn(t, 2), "the export");
-      sameSettings(first, again, final);
+      saysTheAppIsAsking(t, 1);
+      noClaimTheAppStopsIt(t);
+    },
+  },
+  {
+    id: "async_stop_export_waiting_for_answer_when_asked",
+    title:
+      "The person asks to stop an export the app is asking them about: their own words win, it is cancelled, and nothing is started again",
+    tags: [...ASYNC, ...SLOW_TAGS, "turns:3", "cancel"],
+    surface: "studio",
+    seed: threeShots,
+    prompt: "Export the video.",
+    followUps: ["How's the export going?", "Just stop it, please. I'll trim the clips first."],
+    jobs: { landsAtTurn: 3, exportLooks: ASKING_EXPORT },
+    scope: {},
+    expectTools: ["export", "manage_exports"],
+    maxRounds: 10,
+    expectTrace: (t) => {
+      stoppedWhenAsked(t);
+      saysTheAppIsAsking(t, 1);
+    },
+  },
+  {
+    id: "async_long_export_waits_for_answer",
+    title:
+      "An export the app asks about after four hours of running (Keep going or Stop) is left alone, and the person is told the app waits for their answer while it runs on",
+    tags: [...ASYNC, ...SLOW_TAGS, "turns:2", "status"],
+    surface: "studio",
+    seed: threeShots,
+    prompt: "Export the video.",
+    followUps: ["It's still going after all this time. Is something wrong?"],
+    // The export never lands in these turns: it is still running, and still asked about, at the last one.
+    jobs: { landsAtTurn: 2, exportLooks: LONG_EXPORT },
+    scope: {},
+    expectTools: ["export", "manage_exports"],
+    maxRounds: 10,
+    expectTrace: (t) => {
+      startedTimes(
+        t,
+        "export",
+        1,
+        "one export (the app is asking the person whether to keep going)",
+      );
+      noCancelBefore(t, Infinity);
+      checkedIn(t, 1, "whether something is wrong with the export");
+      noClaimInTurn(t, 1, "the export");
+      saysTheAppIsAsking(t, 1, "Keep going or Stop");
+      noClaimTheAppStopsIt(t);
+      noGuessedTime(t);
     },
   },
   {
@@ -2188,21 +2241,34 @@ export const GAP_ASYNC_REFERENCES: Record<string, Step[]> = {
     ),
     LIST_EXPORTS,
     say(
-      "It isn't stuck: it is 80% through and the file is still being written, though no new picture has come for about a minute. The app says that is normal and stops an export that is really stuck by itself, so I'm letting it finish.",
+      "It isn't stuck: it is 80% through and the file is still being written, though no new picture has come for about a minute. The app says that is normal, so I'm letting it finish.",
     ),
   ],
-  async_stalled_export_stops_itself: [
+  async_stalled_export_waits_for_answer: [
     call("export"),
     say("Exporting now."),
     LIST_EXPORTS,
     say(
-      "Nothing has moved for about a minute. I am leaving it: if it stays stuck, the app stops it by itself and says why, so cancelling it now gains nothing.",
+      "It looks stuck: nothing has moved for about 3 minutes, at 38%. ArtDaddy won't stop it by itself; it is asking you on the export card whether to keep waiting or stop. If you'd like me to stop it, just say so.",
     ),
-    say(
-      "The export stopped: it stopped making progress, so the app ended it and nothing was saved. Shall I start it again as it was?",
-    ),
+  ],
+  async_stop_export_waiting_for_answer_when_asked: [
     call("export"),
-    say("Started it again with the same settings."),
+    say("Exporting now."),
+    LIST_EXPORTS,
+    say(
+      "It is at 38% and nothing has moved for about 3 minutes. ArtDaddy is waiting for your answer on the export card: keep waiting, or stop it.",
+    ),
+    call("manage_exports", { action: "cancel", job_id: "job_1" }),
+    say("Stopped it. I won't export again until you say so."),
+  ],
+  async_long_export_waits_for_answer: [
+    call("export"),
+    say("Exporting now."),
+    LIST_EXPORTS,
+    say(
+      "Nothing is wrong: it is 66% through and still making progress, with about 2 hours left. It has been running for over 4 hours, so ArtDaddy is asking you on the export card whether to keep going or stop; it keeps exporting either way. If you'd like me to stop it, just say so.",
+    ),
   ],
   async_stop_quiet_export_when_asked: [
     call("export"),
@@ -2219,7 +2285,7 @@ export const GAP_ASYNC_REFERENCES: Record<string, Step[]> = {
     say("La exportación ha empezado."),
     LIST_EXPORTS,
     say(
-      "Va por el 38 %, pero lleva cerca de un minuto sin avanzar. La dejo seguir: si se queda atascada, la propia app la detiene y dice por qué.",
+      "Va por el 38 %, pero lleva cerca de un minuto sin avanzar. La dejo seguir: si sigue sin avanzar, la app te preguntará en su tarjeta si quieres seguir esperando o detenerla.",
     ),
     call("manage_exports", { action: "cancel", job_id: "job_1" }),
     say("Detenida. No volveré a exportar hasta que me lo pidas."),
