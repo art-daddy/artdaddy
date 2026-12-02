@@ -494,7 +494,13 @@ async function main() {
       );
     };
     const confirmDelete = async () => {
-      await press("Chat history", `document.querySelector('[aria-label="Chat history"]')`);
+      // The list may still be open from the last time (a click from the page's code is not a click outside it).
+      if (
+        !(await d.eval(
+          `document.querySelector('[aria-label="Chat history"]')?.getAttribute('aria-expanded') === 'true'`,
+        ))
+      )
+        await press("Chat history", `document.querySelector('[aria-label="Chat history"]')`);
       await d.waitFor(`!!document.querySelector('[aria-label^="Delete chat:"]')`, 10_000);
       await press("Delete chat", `document.querySelector('[aria-label^="Delete chat:"]')`);
       await d.waitFor(`document.body.innerText.includes('Delete this chat?')`, 10_000);
