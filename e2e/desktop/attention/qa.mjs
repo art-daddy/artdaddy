@@ -168,12 +168,13 @@ function startBackend() {
     usage: usage(),
     provider_snapshot: {},
   });
-  /** The reply to one round: a round carrying tool results is answered in words; a first round by what was asked. */
+  /** The reply to one round: a round that carries what the person just typed is answered by what they asked (it may
+   *  also carry results owed from a turn that was stopped); a round of tool results alone is answered in words. */
   function replyFor(round) {
     const input = round?.round_input ?? {};
-    if (Array.isArray(input.tool_results) && input.tool_results.length)
-      return { kind: "words", result: words("All right."), hold: 0 };
     const text = `${input.user_text ?? ""} ${(input.extra_texts ?? []).join(" ")}`.toLowerCase();
+    if (!text.trim() && Array.isArray(input.tool_results) && input.tool_results.length)
+      return { kind: "words", result: words("All right."), hold: 0 };
     if (text.includes("picture"))
       return {
         kind: "picture",
@@ -503,6 +504,13 @@ async function main() {
   let hasRecord = false;
   const made = {};
   let taskbar = null;
+  /** The app's own record of each ask (lib/attention.ts, capped at 50), kept in the report before the app quits. */
+  const keepRecord = async () => {
+    if (!hasRecord || !d || !running(app)) return;
+    const seen = new Set((report.attention ?? []).map((r) => `${r.at}:${r.outcome}`));
+    for (const r of await d.eval(`window.__artdaddyTest.attention()`))
+      if (!seen.has(`${r.at}:${r.outcome}`)) (report.attention ??= []).push(r);
+  };
 
   const connect = async (label) => {
     app = launchApp(label);
@@ -591,9 +599,16 @@ async function main() {
     report.build.attentionRecord = hasRecord;
     note(`the page ${hasRecord ? "keeps" : "does not keep"} an attention record`);
     const tb = box("taskbar", 0, ["-Name", WINDOW_TITLE]);
-    taskbar = tb.buttons?.[0] ?? null;
+    // Buttons grouped by program are named after the program ("artdaddy - 1 running window"), not the window: that
+    // one is taken only when it is the only such button (an installed ArtDaddy has one of the same name).
+    const byProgram = tb.buttons?.length
+      ? []
+      : (box("taskbar", 0, ["-Name", "artdaddy - "]).buttons ?? []).filter((b) =>
+          /^artdaddy - /i.test(b.name),
+        );
+    taskbar = tb.buttons?.[0] ?? (byProgram.length === 1 ? byProgram[0] : null);
     note(
-      `the app's taskbar button: ${taskbar ? JSON.stringify(taskbar) : `not found (${tb.reason ?? "no button named " + WINDOW_TITLE})`}`,
+      `the app's taskbar button: ${taskbar ? JSON.stringify(taskbar) : `not found (${tb.reason ?? `no button named ${WINDOW_TITLE}; ${byProgram.length} named artdaddy`})`}`,
     );
 
     // What an earlier run left, removed through the app first.
@@ -688,6 +703,40 @@ async function main() {
           Math.max(0, last.t - at),
         );
       return { at, after: after.length, outcomes };
+    };
+    /** The person comes back by the taskbar while one of the app's system boxes is open: Windows brings the box
+     *  forward (the window under it is disabled). They answer it there (button `id`); the box goes and the app's
+     *  window has the front again. */
+    const backToBox = async (name, b, t0, id) => {
+      const toBox = Date.now();
+      await win.command(`give ${b.hwnd}`, "give");
+      await sleep(AFTER_BACK_MS);
+      const boxFront = win.events.find(
+        (e) => e.event === "activated" && e.hwnd === b.hwnd && e.t >= toBox - 1,
+      );
+      const atBox = (boxFront?.t ?? toBox) + IN_FLIGHT_MS;
+      const whileAtBox = flashes(atBox).length;
+      att(`${name}: the person is back at the box, the taskbar stops flashing`, whileAtBox === 0, {
+        boxActivated: !!boxFront,
+        flashesWhileAtTheBox: whileAtBox,
+        outcomes: await outcomesSince(toBox),
+      });
+      const last = flashes(t0, atBox).pop();
+      if (last && boxFront)
+        recordTime(
+          "attention: back at a system box of the app to the taskbar's last flash",
+          Math.max(0, last.t - boxFront.t),
+        );
+      const answeredAt = Date.now();
+      answerBox(b, id);
+      await sleep(AFTER_BACK_MS);
+      const afterAnswer = flashes(answeredAt + IN_FLIGHT_MS).length;
+      const outcomes = await outcomesSince(toBox);
+      att(
+        `${name}: answered there, the window has the front, the request is taken back and nothing flashes`,
+        afterAnswer === 0 && (!outcomes || outcomes.includes("withdrawn")),
+        { focus: await focusState(), outcomes, flashesAfterTheAnswer: afterAnswer },
+      );
     };
     const shot = (name) =>
       d
@@ -1052,12 +1101,24 @@ async function main() {
         note(
           `twowaits: the approval landed before the box was seen open (${boxSeen - landed} ms): not judged`,
         );
-      else
+      else {
+        const detail = {
+          ...s,
+          focus: await focusState(),
+          boxOpenBeforeItLandedMs: landed - boxSeen,
+        };
+        // What a person sees, and what the app did: judged apart, as a request Windows ignores shows nothing here.
         att(
-          "two waits: the approval lands while the person answers the app's own box in front: nothing is asked, nothing flashes",
-          s.flashes === 0 && (!s.outcomes || !s.outcomes.includes("requested")),
-          { ...s, focus: await focusState(), boxOpenBeforeItLandedMs: landed - boxSeen },
+          "two waits: the approval lands while the person answers the app's own box in front: nothing flashes",
+          s.flashes === 0,
+          detail,
         );
+        att(
+          "two waits: the approval lands while the person answers the app's own box in front: the app asks nothing",
+          !s.outcomes || !s.outcomes.includes("requested"),
+          detail,
+        );
+      }
       const answered = Date.now();
       answerBox(b, 2);
       await sleep(AFTER_BACK_MS);
@@ -1160,7 +1221,7 @@ async function main() {
         15_000,
       );
 
-      // Behind: Delete, then Cancel.
+      // Behind: Delete; the person comes back to the box and answers Cancel there.
       await behind();
       let t0 = Date.now();
       await press("Delete", rowButton(keepName, "Delete"));
@@ -1177,8 +1238,7 @@ async function main() {
         b.text.includes(`Move "${keepName}" to the trash?`),
         { text: b.text, buttons: b.buttons },
       );
-      answerBox(b, 2);
-      await sleep(1500);
+      await backToBox("Delete project box", b, t0, 2);
       let list = await listed();
       check(
         "Cancel: the project stays, in the list and on disk",
@@ -1187,7 +1247,7 @@ async function main() {
           listed: list.some((p) => p.id === made.keep),
         },
       );
-      await comeBack("Delete project box", t0);
+      await toFront();
 
       // In front: Delete, then OK. A real click on that row's button (the list also holds the owner's projects: nothing
       // else in it is ever pressed).
@@ -1265,7 +1325,7 @@ async function main() {
         const onDisk = (() => {
           try {
             return JSON.parse(
-              readFileSync(path.join(projectDir(made.keep), "project.json"), "utf8"),
+              readFileSync(path.join(projectDir(made.keep), "internals", "project.json"), "utf8"),
             ).name;
           } catch (e) {
             return `unreadable: ${e.message}`;
@@ -1314,7 +1374,7 @@ async function main() {
       await raise();
       await d.waitFor(`document.body.innerText.includes('Save changes before closing?')`, 10_000);
 
-      // Behind: Discard changes, then Cancel on the system box.
+      // Behind: Discard changes; the person comes back to the system box and answers Cancel there.
       await behind();
       let t0 = Date.now();
       await press("Discard changes", buttonText("Discard changes", modal));
@@ -1326,8 +1386,7 @@ async function main() {
         asked(s) && s.flashes > 0,
         s,
       );
-      answerBox(b, 2);
-      await sleep(1500);
+      await backToBox("Discard box", b, t0, 2);
       check(
         "Cancel: the question stays and the project stays open",
         (await d.eval(`document.body.innerText.includes('Save changes before closing?')`)) &&
@@ -1336,7 +1395,7 @@ async function main() {
           path: await d.eval(`location.pathname`),
         },
       );
-      await comeBack("Discard box", t0);
+      await toFront();
 
       // In front: Discard changes, then OK.
       t0 = Date.now();
@@ -1427,6 +1486,7 @@ async function main() {
           flashesAfter: flashes(endedAt + STOP_GRACE_MS, endedAt + STOP_GRACE_MS + STOP_WATCH_MS)
             .length,
           outcomes: await outcomesSince(since),
+          focus: await focusState(),
           stillBehind:
             !(await focused()) &&
             !win.events.some(
@@ -1469,8 +1529,7 @@ async function main() {
           stillOpen: (box("list", app.pid).boxes ?? []).some((b) => b.hwnd === mb.hwnd),
         },
       );
-      answerBox(mb, 1);
-      await comeBack("box with only OK", t0);
+      await backToBox("box with only OK", mb, t0, 1);
 
       // A dialog closed by its own code.
       await toFront();
@@ -1593,6 +1652,7 @@ async function main() {
 
     // ---------------------------------------------------------------------------------------------------------
     await group("quit", async () => {
+      await keepRecord();
       await ensureClip();
       await toFront();
       await d.key("Escape");
@@ -1633,15 +1693,14 @@ async function main() {
         b.text.includes("An export is still running. Quit and stop it?"),
         { text: b.text, buttons: b.buttons },
       );
-      answerBox(b, 2);
-      await sleep(2500);
+      await backToBox("quit while exporting", b, t0, 2);
       const after = await stage();
       check(
         "Cancel: the app stays open and the export goes on",
         running(app) && (pct(after) > pct(before) || /Checking|Saving|Done/.test(after)),
         { before, after },
       );
-      await comeBack("quit while exporting", t0);
+      await toFront();
 
       // In front: the window's X, then OK.
       if (!/Done|Failed|Cancelled/.test(await stage())) {
@@ -1678,6 +1737,7 @@ async function main() {
     });
   } finally {
     report.standIn = backend.seen;
+    await keepRecord().catch(() => {});
     // Put it back: the projects (through the app: started again if the quit closed it), the app, the page, the stand-in,
     // the test window and the front, the link key, and this identity's own folders.
     try {

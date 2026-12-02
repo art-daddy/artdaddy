@@ -29,6 +29,20 @@ Add-Type -Namespace QaAttention -Name Native -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
+public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+[DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr lParam);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder name, int max);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder text, int max);
+public static string[] Children(IntPtr parent) {
+  var found = new System.Collections.Generic.List<string>();
+  EnumChildWindows(parent, (h, l) => {
+    var cls = new System.Text.StringBuilder(128); GetClassName(h, cls, 128);
+    var txt = new System.Text.StringBuilder(512); GetWindowText(h, txt, 512);
+    found.Add(cls.ToString() + "\t" + txt.ToString());
+    return true;
+  }, IntPtr.Zero);
+  return found.ToArray();
+}
 '@
 # Screen pixels, not scaled ones: UI Automation's rectangles and the screen grab must agree on a scaled display.
 [void][QaAttention.Native]::SetProcessDPIAware()
@@ -68,7 +82,14 @@ function Describe($box) {
       }
     } catch {}
   }
-  $task = $null -ne $box.FindFirst($Scope::Descendants, (Prop $AE::ClassNameProperty 'DirectUIHWND'))
+  # The window tree itself: a task dialog draws inside a DirectUIHWND, and its buttons are Win32 buttons in there,
+  # which UI Automation does not always list.
+  $kids = [QaAttention.Native]::Children([IntPtr][long]$box.Current.NativeWindowHandle)
+  $task = @($kids | Where-Object { $_.StartsWith("DirectUIHWND`t") }).Count -gt 0
+  foreach ($k in $kids) {
+    $parts = $k.Split("`t", 2)
+    if ($parts[0] -eq 'Button' -and $parts[1] -and $buttons -notcontains $parts[1].Replace('&', '')) { $buttons += $parts[1].Replace('&', '') }
+  }
   return [ordered]@{ hwnd = [long]$box.Current.NativeWindowHandle; title = $box.Current.Name; text = ($texts -join "`n"); buttons = $buttons; task = $task }
 }
 
@@ -83,15 +104,21 @@ if ($Kind -eq 'press') {
   foreach ($b in Get-Boxes) { if ([long]$b.Current.NativeWindowHandle -eq $Hwnd) { $target = $b } }
   if (-not $target) { Out-Result @{ ok = $false; reason = "no box $Hwnd of process $ProcessId" } 1 }
   $h = [IntPtr]$Hwnd
-  $task = $null -ne $target.FindFirst($Scope::Descendants, (Prop $AE::ClassNameProperty 'DirectUIHWND'))
-  # TDM_CLICK_BUTTON (WM_USER + 102) for a task dialog; a message box's buttons answer WM_COMMAND with their id.
-  if ($task) { [void][QaAttention.Native]::PostMessage($h, 0x0466, [IntPtr]$Id, [IntPtr]::Zero) }
-  else { [void][QaAttention.Native]::PostMessage($h, 0x0111, [IntPtr]$Id, [IntPtr]::Zero) }
+  # A task dialog takes TDM_CLICK_BUTTON (WM_USER + 102) with the button's id; a plain message box ignores it and is
+  # answered with WM_COMMAND and the id, so that goes second, once the first has had a moment.
+  [void][QaAttention.Native]::PostMessage($h, 0x0466, [IntPtr]$Id, [IntPtr]::Zero)
   $pressedAt = Now
-  $deadline = [DateTime]::UtcNow.AddMilliseconds(5000)
+  $via = 'task dialog'
+  $deadline = [DateTime]::UtcNow.AddMilliseconds(1500)
   while ([DateTime]::UtcNow -lt $deadline -and [QaAttention.Native]::IsWindow($h)) { Start-Sleep -Milliseconds 100 }
+  if ([QaAttention.Native]::IsWindow($h)) {
+    [void][QaAttention.Native]::PostMessage($h, 0x0111, [IntPtr]$Id, [IntPtr]::Zero)
+    $via = 'message box'
+    $deadline = [DateTime]::UtcNow.AddMilliseconds(3500)
+    while ([DateTime]::UtcNow -lt $deadline -and [QaAttention.Native]::IsWindow($h)) { Start-Sleep -Milliseconds 100 }
+  }
   $closed = -not [QaAttention.Native]::IsWindow($h)
-  Out-Result @{ ok = $closed; at = $pressedAt; id = $Id; via = $(if ($task) { 'task dialog' } else { 'message box' }); closed = $closed } $(if ($closed) { 0 } else { 1 })
+  Out-Result @{ ok = $closed; at = $pressedAt; id = $Id; via = $via; closed = $closed } $(if ($closed) { 0 } else { 1 })
 }
 
 if ($Kind -eq 'taskbar') {
