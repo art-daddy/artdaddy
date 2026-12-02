@@ -16,7 +16,9 @@ import {
   type QuestionOutcome,
 } from "./exportQuestionHost";
 
-const attention = vi.hoisted(() => ({ askForAttention: vi.fn(async () => undefined) }));
+const attention = vi.hoisted(() => ({
+  askForAttention: vi.fn(async (_until?: AbortSignal) => undefined),
+}));
 vi.mock("../lib/attention", () => attention);
 
 const base = planQuestions({
@@ -263,6 +265,38 @@ describe("when nothing can show the question", () => {
 });
 
 describe("the attention hint and the time it took", () => {
+  /** The end of the person's wait for the n-th question that came on screen. */
+  const waitOf = (n: number): AbortSignal => attention.askForAttention.mock.calls[n][0]!;
+
+  it("ends the person's wait with the question, however it ends, so the hint does not outlive it", async () => {
+    void askQuestion(question("A"), { projectDir: "p" });
+    expect(waitOf(0).aborted).toBe(false);
+    answerQuestion(openId(), "continue", "assistant"); // answered elsewhere while the window is behind
+    expect(waitOf(0).aborted).toBe(true);
+
+    const stop = new AbortController();
+    void askQuestion(question("B"), { projectDir: "p", signal: stop.signal });
+    stop.abort(); // the export was cancelled
+    expect(waitOf(1).aborted).toBe(true);
+
+    const queued = askQuestion(question("C"), { projectDir: "p" });
+    unmount(); // no dialog is left to show it
+    expect(await queued).toMatchObject({ answer: "unavailable" });
+    expect(waitOf(2).aborted).toBe(true);
+  });
+
+  it("begins the next question's wait before it ends the last one's, so one hint covers a queue", () => {
+    void askQuestion(question("A"), { projectDir: "p" });
+    void askQuestion(question("B"), { projectDir: "p" });
+    let nextBegunFirst = false;
+    waitOf(0).addEventListener("abort", () => {
+      nextBegunFirst = attention.askForAttention.mock.calls.length === 2;
+    });
+    answerQuestion(openId(), "continue", "dialog");
+    expect(nextBegunFirst).toBe(true);
+    expect(waitOf(1).aborted).toBe(false);
+  });
+
   it("asks the system to draw the eye once per question, when it appears (not while it waits)", () => {
     void askQuestion(question("A"), { projectDir: "p" });
     void askQuestion(question("B"), { projectDir: "p" });

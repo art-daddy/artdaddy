@@ -8,7 +8,7 @@ import { useEffect, useState } from "react";
 
 import type { ProjectListEntry } from "../api/types";
 import { BRAND } from "../brand";
-import { confirmDestructive } from "../lib/confirm";
+import { askForText, confirmDestructive, showMessage } from "../lib/confirm";
 import { platform } from "../platform";
 import { projectThumbnailUrl } from "../preview/resolve";
 import { ASPECT_CHOICES, AUTO_ASPECT } from "../store/aspect";
@@ -179,8 +179,10 @@ export function OpenProjectDialog({
             <button
               title="Rename"
               onClick={() => {
-                const n = window.prompt("Rename project", p.name);
-                if (n) void rename(p.id, n);
+                void (async () => {
+                  const n = await askForText("Rename project", p.name);
+                  if (n) void rename(p.id, n);
+                })();
               }}
               className="px-1.5 text-neutral-500 opacity-0 hover:text-neutral-200 group-hover:opacity-100"
             >
@@ -202,7 +204,7 @@ export function OpenProjectDialog({
                   const res = await remove(p.id);
                   // Refused (e.g. it's the currently-open project) — say why nothing happened.
                   if (res?.error && !res.trashFailed) {
-                    window.alert(res.error);
+                    await showMessage(res.error);
                     return;
                   }
                   // Trash move failed (cross-volume, locked, …): offer an explicit

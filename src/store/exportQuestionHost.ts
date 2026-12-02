@@ -65,6 +65,8 @@ interface Entry {
   hidden: boolean;
   /** Who ended it, once it has ended ("app" for a stop or for no dialog being left). */
   winner?: AnsweredBy | "app";
+  /** The person is waited on from the moment it is on screen until it ends (lib/attention.ts). */
+  attention?: AbortController;
   readonly finish: (outcome: QuestionOutcome) => void;
   readonly onIgnored?: (answer: ExportAnswer, by: AnsweredBy, winner: AnsweredBy | "app") => void;
 }
@@ -119,8 +121,10 @@ function promote(): void {
   current.shownAt = Date.now();
   publish();
   // A question can appear while the window is behind another; the system's own hint (taskbar flash)
-  // is how the person finds out. Nothing is shown inside the app by this call.
-  void askForAttention();
+  // is how the person finds out. Nothing is shown inside the app by this call. The question's end, however
+  // it comes (an answer here, on the card or from an assistant, a stop), ends the wait and takes the hint back.
+  current.attention = new AbortController();
+  void askForAttention(current.attention.signal);
 }
 
 /** True while at least one dialog is mounted to show a question. */
@@ -212,6 +216,7 @@ export function askQuestion(
       finish: (outcome) => {
         if (ended) return;
         ended = true;
+        entry.attention?.abort();
         options.signal?.removeEventListener("abort", onAbort);
         resolve(outcome);
       },
@@ -287,6 +292,7 @@ export function answerQuestion(
 export function __resetExportQuestions(): void {
   generation++;
   mounted = 0;
+  current?.attention?.abort();
   current = null;
   waiting.length = 0;
   cards.clear();

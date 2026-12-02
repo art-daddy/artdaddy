@@ -19,6 +19,7 @@ import { answerButtons } from "../timeline/exportQuestions";
 import { useAnswerShield } from "./answerShield";
 import SaveToRow from "./SaveToRow";
 import { cn } from "./ui";
+import { useAskForAttention } from "./useAttention";
 
 /** Another full-screen layer (the Export dialog, a settings box) sits on top of the chat and would hide the
  *  card that carries a put-away question. The question's own layer is marked and does not count. */
@@ -33,6 +34,8 @@ export default function ExportQuestionDialog(): JSX.Element | null {
   const box = useRef<HTMLDivElement>(null);
   const id = open?.id;
   const onScreen = open !== null && !open.hidden;
+  // The store asks too, as each question appears (exportQuestionHost.ts); the two are one ask.
+  useAskForAttention(open !== null);
 
   // Focus the dialog itself, not a button: a stray Enter from someone typing in the chat when it
   // appears must not answer it.

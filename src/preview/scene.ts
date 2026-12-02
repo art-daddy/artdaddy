@@ -3,7 +3,7 @@
 // time into a z-ordered draw list whose fit math mirrors the ffmpeg render
 // (contain = letterbox, cover = centre-crop). Images only for now; video-frame
 // clips are wired in a later slice.
-import { canvasFps, toSecondsView } from "../timeline/frames";
+import { canvasFps, frameAtSeconds, toSecondsView } from "../timeline/frames";
 import { clipKind } from "../timeline/helpers";
 import { fitScale } from "../timeline/magnification";
 import { clipPlays, visibleTracks } from "../timeline/visibility";
@@ -425,7 +425,7 @@ export function buildScene(
   const cw = Math.trunc(num(canvas.width, 1));
   const ch = Math.trunc(num(canvas.height, 1));
   const fps = canvasFps(timeline);
-  const tFrame = Math.round(tSeconds * fps);
+  const tFrame = frameAtSeconds(tSeconds, fps);
 
   const tracks = visibleTracks(timeline);
 
