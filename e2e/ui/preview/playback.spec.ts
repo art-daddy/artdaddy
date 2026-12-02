@@ -77,6 +77,21 @@ async function clickTransport(page: Page, fraction: number): Promise<void> {
   await page.mouse.click(box.x + box.width * fraction, box.y + box.height / 2);
 }
 
+/** Wait until the transport's readout passes `seconds`, checked inside the page on every frame. A look from outside
+ *  the page can take most of a second on a slow machine, and the clip is only 3 s long. */
+async function waitPast(page: Page, seconds: number): Promise<void> {
+  await page.waitForFunction(
+    (s) => {
+      const reads = [...document.querySelectorAll("span")]
+        .map((e) => e.textContent?.trim() ?? "")
+        .find((text) => /^\d+\.\d\ds \/ \d+\.\d\ds$/.test(text));
+      return reads !== undefined && Number(reads.split("s")[0]) > s;
+    },
+    seconds,
+    { polling: "raf", timeout: 15_000 },
+  );
+}
+
 /** Put the playhead at `seconds` through the editor's dev seam, the way a Pause leaves it: between two frames. */
 async function holdAt(page: Page, seconds: number): Promise<void> {
   await page.evaluate((s) => {
@@ -219,7 +234,8 @@ test.describe("the live preview", () => {
     const pause = transport.getByRole("button", { name: "pause" });
 
     await play.click();
-    await expect.poll(() => playheadSeconds(qa.page), { timeout: 15_000 }).toBeGreaterThan(1.2);
+    // Pause as soon as the readout passes 1.2 s, into the green second.
+    await waitPast(qa.page, 1.2);
     await pause.click();
     const held = await playheadSeconds(qa.page);
     await expectStage(qa.page, colourAt(held));
@@ -231,14 +247,15 @@ test.describe("the live preview", () => {
       .poll(meter, { timeout: 10_000, message: "the meter kept moving when paused" })
       .toBe(0);
 
-    // The space bar, on the timeline, plays and pauses too.
+    // The space bar, on the timeline, plays and pauses too. From the start, so there is clip left to play however
+    // late a slow machine let the Pause above land.
     const ruler = qa.page.getByRole("slider", { name: "timeline scrubber" });
     await ruler.focus();
+    await qa.page.keyboard.press("Home");
+    await expect.poll(() => playheadSeconds(qa.page)).toBe(0);
     await qa.page.keyboard.press("Space");
     await expect(pause).toBeVisible();
-    await expect
-      .poll(() => playheadSeconds(qa.page), { timeout: 15_000 })
-      .toBeGreaterThan(held + 0.2);
+    await expect.poll(() => playheadSeconds(qa.page), { timeout: 15_000 }).toBeGreaterThan(0.2);
     await qa.page.keyboard.press("Space");
     await expect(play).toBeVisible();
 
