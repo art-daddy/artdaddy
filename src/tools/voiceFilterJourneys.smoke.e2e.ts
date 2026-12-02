@@ -334,9 +334,20 @@ describe.skipIf(!ready)("the voice filter's journeys on the shipped engine", () 
           .map((c) => [textOf(c), c.timeline_in, c.timeline_out]),
       )}`,
     );
+    expect
+      .soft(
+        inOrder(said, each),
+        `words lost: transcript ${said.join(" ")} | captions ${each.join(" ")}`,
+      )
+      .toBe(said.length);
+    // The default captions made first, above: every word the transcript gives is in them too.
+    const shownWords = words(shown.map((c) => c.text).join(" "));
+    console.log(
+      `[voice journeys] X4 default captions: ${shown.length} captions holding ${inOrder(said, shownWords)} of ${said.length} words`,
+    );
     expect(
-      inOrder(said, each),
-      `words lost: transcript ${said.join(" ")} | captions ${each.join(" ")}`,
+      inOrder(said, shownWords),
+      `words lost from the default captions: transcript ${said.join(" ")} | captions ${shownWords.join(" ")}`,
     ).toBe(said.length);
   }, 900_000);
 
@@ -363,12 +374,12 @@ describe.skipIf(!ready)("the voice filter's journeys on the shipped engine", () 
   }, 900_000);
 
   /** A word said quickly by the system's voice, cut to about `maxVoiceS` of voice. */
-  const quickly = (text: string, name: string, maxVoiceS: number): string => {
+  const quickly = (text: string, name: string, maxVoiceS: number, aim = 0.9): string => {
     const raw = speak(text, `${name}_raw`, 8);
     const v = voice(raw);
     if (v.offset - v.onset <= maxVoiceS) return raw;
     const out = path.join(work, `${name}.wav`);
-    const factor = Math.min(4, (v.offset - v.onset) / (maxVoiceS * 0.9));
+    const factor = Math.min(4, (v.offset - v.onset) / (maxVoiceS * aim));
     const tempo =
       factor > 2 ? `atempo=2.0,atempo=${(factor / 2).toFixed(3)}` : `atempo=${factor.toFixed(3)}`;
     ff(["-i", raw, "-af", tempo, out]);
@@ -379,6 +390,7 @@ describe.skipIf(!ready)("the voice filter's journeys on the shipped engine", () 
     { name: "yes", spoken: () => speak("Yes.", "yes_raw"), said: /\byes\b/i },
     { name: "yes_quick", spoken: () => quickly("Yes.", "yes_quick", 0.17), said: /\byes\b/i },
     { name: "no_quick", spoken: () => quickly("No.", "no_quick", 0.17), said: /\bno\b/i },
+    { name: "no_154", spoken: () => quickly("No.", "no_154", 0.155, 1.045), said: /\bno\b/i },
     {
       name: "okay_quick",
       spoken: () => quickly("Okay.", "okay_quick", 0.18),

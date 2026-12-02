@@ -446,11 +446,11 @@ function makeInputs() {
   inputs.yesNormal = yes("yes_normal", 0, 0);
   inputs.yesShort = yes("yes_short", 8, 0.17);
   // The builder's round 2 kept quick one-word answers at 144 ms: "No." and "Okay." said as quickly.
-  const quickWord = (name, text, maxVoiceS) => {
+  const quickWord = (name, text, maxVoiceS, aim = 0.9) => {
     let word = speak(text, p(`${name}.word.wav`), 8);
     let v = voiceBounds(word);
     if (v.offset - v.onset > maxVoiceS) {
-      const factor = Math.min(4, (v.offset - v.onset) / (maxVoiceS * 0.9));
+      const factor = Math.min(4, (v.offset - v.onset) / (maxVoiceS * aim));
       const tempo =
         factor > 2 ? `atempo=2.0,atempo=${(factor / 2).toFixed(3)}` : `atempo=${factor.toFixed(3)}`;
       ff(["-i", word, "-af", tempo, p(`${name}.fast.wav`)], `a shorter ${text}`);
@@ -468,6 +468,8 @@ function makeInputs() {
     return { file, voiceS: Number((v.offset - v.onset).toFixed(3)), onset: 1 + v.onset };
   };
   inputs.noShort = quickWord("no_short", "No.", 0.17);
+  // The builder's quickest kept answer was a 0.154 s "No.": one about that short too.
+  inputs.noShort154 = quickWord("no_154", "No.", 0.155, 1.045);
   inputs.okayShort = quickWord("okay_short", "Okay.", 0.18);
   // The #278 music as the builder's real-engine smoke encodes it: 48 kHz stereo AAC at 160 kb/s (the app extracts it).
   ff(
@@ -764,15 +766,16 @@ async function untilReady(mcp, tool, args, ms = 600_000) {
   }
 }
 
-/** Word-by-word captions (max_words 1) on `track`, against get_transcript's words for `clip`: every word the transcript
- *  gives should become a caption (art-daddy/artdaddy#84 review, finding 1: words clamped onto one time were lost). */
-async function oneWordCaptions(mcp, project, clip, track, textTrack) {
+/** Captions on `track` (word by word with `maxWords` 1, the default chunking with null), against get_transcript's words
+ *  for `clip`: every word the transcript gives should be in a caption (art-daddy/artdaddy#84 review, finding 1: words
+ *  clamped onto one time were lost). */
+async function oneWordCaptions(mcp, project, clip, track, textTrack, maxWords = 1) {
   const tr = await untilReady(mcp, "get_transcript", { clip_id: clip?.id });
   const rows = (tr.json?.clips ?? []).flatMap((c) => c.words ?? []);
   const cap = await untilReady(mcp, "add_captions", {
     track_id: track,
     text_track_id: textTrack,
-    max_words: 1,
+    ...(maxWords ? { max_words: maxWords } : {}),
   });
   const caps = await savedCaptions(project, cap.json?.caption_group);
   const rowWords = rows.flatMap((r) => words(r[1]));
@@ -1012,6 +1015,7 @@ async function redoRows(d, app, project, inputs, fps) {
     ["yesNormal", /\byes\b/i],
     ["yesShort", /\byes\b/i],
     ["noShort", /\bno\b/i],
+    ["noShort154", /\bno\b/i],
     ["okayShort", /\b(okay|ok)\b/i],
   ];
   for (const [key, said] of quick) {
@@ -1067,7 +1071,8 @@ async function redoRows(d, app, project, inputs, fps) {
     own[key] = { clip, track };
   }
   const oneWord = { on: {}, off: {} };
-  for (const key of ["x4", "pauses"])
+  const full = { on: {}, off: {} };
+  for (const key of ["x4", "pauses"]) {
     oneWord.on[key] = await oneWordCaptions(
       mcp,
       project,
@@ -1075,6 +1080,30 @@ async function redoRows(d, app, project, inputs, fps) {
       own[key].track,
       `words_${key}`,
     );
+    // The default captions too (the review's finding 1 lost words there as well, on the real engine).
+    full.on[key] = await oneWordCaptions(
+      mcp,
+      project,
+      own[key].clip,
+      own[key].track,
+      `captions_${key}`,
+      null,
+    );
+    for (const [what, w] of [
+      ["word-by-word captions", oneWord.on[key]],
+      ["the default captions", full.on[key]],
+    ])
+      check(
+        `V3w: ${what} on ${key} hold every word get_transcript gives (filter on)`,
+        w.transcriptWords > 0 && w.inOrder === w.transcriptWords,
+        JSON.stringify({
+          words: w.transcriptWords,
+          inCaptions: w.inOrder,
+          missing: w.missing,
+          sharing: w.wordsSharingAStartFrame,
+        }),
+      );
+  }
   // ── V8b: the switch goes off while a filtered run is in flight; while it is off, the same captions without the
   // filter (what staging's decode gives) and the quick answers without the filter ──
   {
@@ -1160,6 +1189,27 @@ async function redoRows(d, app, project, inputs, fps) {
         }),
         "Word-by-word captions (max_words 1) drop words that share a start time (shipped behaviour: it happens without the voice filter)",
       );
+      full.off[key] = await oneWordCaptions(
+        mcp,
+        project,
+        own[key].clip,
+        own[key].track,
+        `captions_${key}_off`,
+        null,
+      );
+      report[`captions_${key}`] = { filterOn: full.on[key], filterOff: full.off[key] };
+      info(`V3w: the default captions on ${key} without the filter (what staging places)`, {
+        words: full.off[key].transcriptWords,
+        inCaptions: full.off[key].inOrder,
+        missing: full.off[key].missing,
+      });
+      // V7 early: the filter keeps the words the decode without it keeps, on the same file.
+      if (key === "pauses")
+        check(
+          "V7: the pauses file keeps as many words with the filter as without it",
+          on.transcriptWords > 0 && on.transcriptWords >= 0.98 * off.transcriptWords,
+          `${on.transcriptWords} with the filter, ${off.transcriptWords} without`,
+        );
     }
     for (const [key] of quick.slice(1)) {
       const r = await untilReady(mcp, "inspect_media", {
