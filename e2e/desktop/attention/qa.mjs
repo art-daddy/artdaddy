@@ -683,6 +683,10 @@ async function main() {
       s.outcomes ? s.outcomes.filter((o) => o === "requested").length === 1 : true;
     const quiet = (s) =>
       s.outcomes ? s.outcomes.length > 0 && s.outcomes.every((o) => o === "in_front") : true;
+    /** The request was taken back: by the person's return ("withdrawn") or, from the second round on, by the end of
+     *  the last wait it covered ("ended": a box answered at the box ends its wait as the window takes the front). */
+    const takenBack = (outcomes) =>
+      !outcomes || outcomes.some((o) => o === "withdrawn" || o === "ended");
     /** The person comes back: the request is taken back and the shell stops flashing the window. */
     const comeBack = async (name, t0) => {
       const since = Date.now();
@@ -736,7 +740,7 @@ async function main() {
       const outcomes = await outcomesSince(toBox);
       att(
         `${name}: answered there, the window has the front, the request is taken back and nothing flashes`,
-        afterAnswer === 0 && (!outcomes || outcomes.includes("withdrawn")),
+        afterAnswer === 0 && takenBack(outcomes),
         { focus: await focusState(), outcomes, flashesAfterTheAnswer: afterAnswer },
       );
     };
@@ -1050,7 +1054,7 @@ async function main() {
       const outcomes = await outcomesSince(toBox);
       att(
         "canvas box: answered, the window has the front, the request is taken back and nothing flashes",
-        afterAnswer.length === 0 && (!outcomes || outcomes.includes("withdrawn")),
+        afterAnswer.length === 0 && takenBack(outcomes),
         {
           focus: await focusState(),
           outcomes,
