@@ -31,6 +31,9 @@ const FIXTURES = path.join(root, "reports", "qa", "export", "fixtures");
 const shimmed = () => !!SLOW && existsSync(path.join(SLOW, "config.txt"));
 /** The shim looks at the control file once a second, so a change takes effect up to this long after slowPc() wrote it. */
 const SHIM_LOOK_SECONDS = 1;
+/** Shipped before #86 (staging abac552c has the minute rule and the 10 s redraw); no card yet. */
+const QUIET_CARD_LAG =
+  "The export card keeps saying the time left for up to 10 s after a minute with no new picture, when the assistant already does not";
 
 /** What the relay and the encoder do from now on (ffmpegShim.cs). */
 function slowPc(t, mode, at) {
@@ -213,8 +216,18 @@ function judgeTimeLeft(t, looks, doneAt, { lowFrom = null } = {}) {
     if (card?.kind === "estimating") return row.time_left !== "estimating" || "time_left_s" in row;
     return "time_left_s" in row || row.time_left === "estimating";
   });
-  t.check("the assistant's time_left_s / time_left matched the card at every look", differ.length === 0,
-    differ.slice(0, 4).map((l) => `${l.at} s: card "${l.card}", row ${JSON.stringify({ time_left_s: l.row.time_left_s, time_left: l.row.time_left })}`).join("; ") || `${pairs.length} looks compared`);
+  // Shipped before this change (staging abac552c): after a minute with no new picture the time left is no longer said,
+  // and the row drops it at once while the card, redrawn every 10 s (STATUS_REFRESH_MS), goes on saying it for up to 10 s.
+  const quietLag = (l) => (l.row.quiet_for_s >= 60 || "stalled_for_s" in l.row) && !("time_left_s" in l.row) && l.row.time_left === undefined;
+  const show = (list) => list.slice(0, 4).map((l) => `${l.at} s: card "${l.card}", row ${JSON.stringify({ time_left_s: l.row.time_left_s, time_left: l.row.time_left, quiet_for_s: l.row.quiet_for_s })}`).join("; ");
+  const shipped = differ.filter(quietLag);
+  const rest = differ.filter((l) => !quietLag(l));
+  t.check("the assistant's time_left_s / time_left matched the card at every look", rest.length === 0,
+    show(rest) || `${pairs.length} looks compared${shipped.length ? `, ${shipped.length} at a minute of quiet (below)` : ""}`);
+  // Seen only when a look falls inside the card's 10 s redraw window, so a run that does not see it proves nothing.
+  if (shipped.length)
+    t.knownBug(QUIET_CARD_LAG, "at a minute with no new picture the card stops saying the time left when the assistant does", false, show(shipped));
+  else t.note("the card's lag at a minute with no new picture was not seen (only a look inside its 10 s redraw window can see it)");
 }
 
 /** The rows the assistant got while the export was quiet, by kind. */
