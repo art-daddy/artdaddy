@@ -32,9 +32,9 @@ import { INTERNAL_DIR, joinPath, ProjectStoreAccess, setAsidePath } from "./stor
 const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
   "src/tools/mediaGc.ts": { calls: 2, names: true, why: "the close-time media and cache sweeps" },
   "src/tools/import.ts": {
-    calls: 4,
+    calls: 6,
     names: true,
-    why: "an abandoned import's own bytes; also a download's own temp file (2) and a spooled copy the import did not need",
+    why: "an abandoned import's own bytes; also a download's own temp file (2), a spooled copy the import did not need, a tool execution's own run folder (its output filed, its command failed, or the person stopped it) and that execution's copy for the library when it was not filed",
   },
   "src/tools/library.ts": {
     calls: 6,
@@ -62,7 +62,10 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
   "src/tools/inspect.ts": { calls: 2, why: "its own frame output, failed or already in place" },
   "src/tools/mediaFrames.ts": { calls: 4, why: "its own temporary frames" },
   "src/tools/storyboard.ts": { calls: 1, why: "an overview sheet's own work folder" },
-  "src/tools/transcribe.ts": { calls: 8, why: "transcription's own outputs, markers and scratch" },
+  "src/tools/transcribe.ts": {
+    calls: 10,
+    why: "transcription's own outputs, markers and scratch (the voice filter's own output among them)",
+  },
   "src/timeline/exportQueue.ts": { calls: 4, why: "an export's own scratch and stage" },
   "src/timeline/exportStaging.ts": { calls: 1, why: "stages an earlier export session left" },
   "src/timeline/render.ts": { calls: 1, why: "a render's own scratch folder" },

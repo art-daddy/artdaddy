@@ -4,14 +4,33 @@
 # tauri.conf.json + capabilities) and then produces the full bundle — so a broken
 # Cargo.toml / lib.rs / capabilities/*.json / tauri.conf.json fails the PR, not a
 # user. See ideas.md IDEA-CI-001 (F10).
+#
+# When the macOS jobs run. GitHub runs only a few macOS jobs at a time for the whole organisation, and six of them
+# queued on every pull request, holding merges up for hours. So the macOS entries of the matrices below run:
+#   - on a push to main or qa/** (the release and QA branches), with every other job, as before;
+#   - on a push to staging, alone: staging had no CI, and its Windows and Linux jobs ran on each pull request;
+#   - on a pull request only when it carries the label `mac`. Adding the label is not a push, so CI does not run
+#     again by itself: ci-macos-label.yml calls this workflow with macos_only, which runs the macOS entries alone.
+#     A pull request's `opened` run leaves them out even when the label is already there, because GitHub also
+#     sends `labeled` for it, and that run covers it.
+# Two conditions decide it, each written the same way wherever it is used: "no macOS here" (a pull request without
+# the label) and "macOS alone" (macos_only, or a push to staging). The Windows and Linux jobs run as before.
 name: CI
 
 on:
   push:
     # qa/**: throwaway branches that run this whole workflow before anything reaches main
     # (deleted after each run). main itself is only ever pushed by its owner.
-    branches: [main, "qa/**"]
+    # staging: the macOS jobs alone (above).
+    branches: [main, staging, "qa/**"]
   pull_request:
+  # ci-macos-label.yml, when the label `mac` is added to a pull request.
+  workflow_call:
+    inputs:
+      macos_only:
+        description: Run the macOS jobs alone (the Windows and Linux ones already ran on this pull request)
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -26,6 +45,12 @@ jobs:
         # macOS 15 is the image the release is built on; 26 is the newest, so what a user on the
         # newest macOS sees is tried on every push too. (macos-14 retired on 2026-11-02.)
         os: [windows-latest, macos-15, macos-26, ubuntu-22.04]
+        # When the macOS entries run: the header.
+        exclude:
+          - os: ${{ (github.event_name == 'pull_request' && !inputs.macos_only && (github.event.action == 'opened' || !contains(github.event.pull_request.labels.*.name, 'mac'))) && 'macos-15' || '' }}
+          - os: ${{ (github.event_name == 'pull_request' && !inputs.macos_only && (github.event.action == 'opened' || !contains(github.event.pull_request.labels.*.name, 'mac'))) && 'macos-26' || '' }}
+          - os: ${{ (inputs.macos_only || (github.event_name == 'push' && github.ref == 'refs/heads/staging')) && 'windows-latest' || '' }}
+          - os: ${{ (inputs.macos_only || (github.event_name == 'push' && github.ref == 'refs/heads/staging')) && 'ubuntu-22.04' || '' }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -50,6 +75,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-15, macos-26, ubuntu-22.04]
+        # When the macOS entries run: the header.
+        exclude:
+          - os: ${{ (github.event_name == 'pull_request' && !inputs.macos_only && (github.event.action == 'opened' || !contains(github.event.pull_request.labels.*.name, 'mac'))) && 'macos-15' || '' }}
+          - os: ${{ (github.event_name == 'pull_request' && !inputs.macos_only && (github.event.action == 'opened' || !contains(github.event.pull_request.labels.*.name, 'mac'))) && 'macos-26' || '' }}
+          - os: ${{ (inputs.macos_only || (github.event_name == 'push' && github.ref == 'refs/heads/staging')) && 'windows-latest' || '' }}
+          - os: ${{ (inputs.macos_only || (github.event_name == 'push' && github.ref == 'refs/heads/staging')) && 'ubuntu-22.04' || '' }}
     runs-on: ${{ matrix.os }}
     env:
       ARTDADDY_E2E_SKIP_SIDECARS: "whisper-cli,yt-dlp,artdaddy-browser"
@@ -126,6 +157,11 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-15, ubuntu-22.04]
+        # When the macOS entries run: the header.
+        exclude:
+          - os: ${{ (github.event_name == 'pull_request' && !inputs.macos_only && (github.event.action == 'opened' || !contains(github.event.pull_request.labels.*.name, 'mac'))) && 'macos-15' || '' }}
+          - os: ${{ (inputs.macos_only || (github.event_name == 'push' && github.ref == 'refs/heads/staging')) && 'windows-latest' || '' }}
+          - os: ${{ (inputs.macos_only || (github.event_name == 'push' && github.ref == 'refs/heads/staging')) && 'ubuntu-22.04' || '' }}
     runs-on: ${{ matrix.os }}
     env:
       TAURI_CONFIG: '{"bundle":{"externalBin":["binaries/artdaddy-ffmpeg","binaries/artdaddy-ffprobe"],"resources":[]}}'
@@ -238,6 +274,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-15, ubuntu-22.04]
+        # When the macOS entries run: the header.
+        exclude:
+          - os: ${{ (github.event_name == 'pull_request' && !inputs.macos_only && (github.event.action == 'opened' || !contains(github.event.pull_request.labels.*.name, 'mac'))) && 'macos-15' || '' }}
+          - os: ${{ (inputs.macos_only || (github.event_name == 'push' && github.ref == 'refs/heads/staging')) && 'ubuntu-22.04' || '' }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -260,10 +300,13 @@ jobs:
         shell: bash
         run: |
           triple="$(rustc -vV | sed -n 's/^host: //p')"
-          mkdir -p src-tauri/binaries src-tauri/resources/ms-playwright src-tauri/resources/node_modules
+          mkdir -p src-tauri/binaries src-tauri/resources/ms-playwright src-tauri/resources/node_modules src-tauri/resources/speech
           for n in yt-dlp whisper-cli browser; do touch "src-tauri/binaries/artdaddy-$n-$triple"; done
           touch src-tauri/resources/artdaddy-browser.mjs src-tauri/resources/artdaddy.mcpb
           touch src-tauri/resources/ms-playwright/placeholder src-tauri/resources/node_modules/placeholder
+          # The voice filter's model (resources/speech/*): a stand-in here only, for the bundle's glob; every installer
+          # fetches and checks the pinned file (scripts/fetch-sidecars.mjs).
+          touch src-tauri/resources/speech/placeholder
       # The sign-in token tests use the REAL credential store. On Linux that is the Secret Service
       # over D-Bus, which a desktop session provides and a headless runner does not: give the
       # tests the same backend (an unlocked gnome-keyring on a session bus), never a skip.
@@ -293,6 +336,8 @@ jobs:
 
   desktop:
     name: tauri desktop build (windows)
+    # Not in a macOS-alone run (the header).
+    if: ${{ !(inputs.macos_only || (github.event_name == 'push' && github.ref == 'refs/heads/staging')) }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -349,6 +394,8 @@ jobs:
   # against the client commit it pins: there is no server checkout here, and the job says so.
   contract:
     name: tool contract (codegen --check)
+    # Not in a macOS-alone run (the header).
+    if: ${{ !(inputs.macos_only || (github.event_name == 'push' && github.ref == 'refs/heads/staging')) }}
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     env:
@@ -397,6 +444,8 @@ jobs:
   # A reviewed false positive goes into .gitleaksignore by its fingerprint.
   secrets:
     name: secret scan (gitleaks)
+    # Not in a macOS-alone run (the header).
+    if: ${{ !(inputs.macos_only || (github.event_name == 'push' && github.ref == 'refs/heads/staging')) }}
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
@@ -475,6 +524,8 @@ jobs:
   # advisory of its own (scripts/ci/libraryAudit.mjs compares the change's lockfile with its base's).
   libraries:
     name: library audit (npm audit)
+    # Not in a macOS-alone run (the header).
+    if: ${{ !(inputs.macos_only || (github.event_name == 'push' && github.ref == 'refs/heads/staging')) }}
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
@@ -527,6 +578,8 @@ jobs:
   # block on; the lab PC's nightly run is the check.
   desktop-e2e:
     name: real app over WebDriver, with timings (windows)
+    # Not in a macOS-alone run (the header).
+    if: ${{ !(inputs.macos_only || (github.event_name == 'push' && github.ref == 'refs/heads/staging')) }}
     runs-on: windows-latest
     timeout-minutes: 75
     env:

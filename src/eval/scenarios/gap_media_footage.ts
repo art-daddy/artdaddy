@@ -66,6 +66,8 @@ export const MATCH_CLIP: FootageClip = {
   duration_s: MATCH.seconds,
   audio: true,
   sound: "Crowd noise from a small stand, the referee's whistle and a friend commentating.",
+  // The friend commentates the whole way through; the words are a sample (filler).
+  voice: [[0, MATCH.seconds]],
   shots: [
     shot(
       0,
@@ -301,6 +303,8 @@ export const PANEL_CLIP: FootageClip = {
   shots: PANEL_TURNS.map(([who, from, to], i) =>
     shot(from, to, PANEL_LOOK[who][PANEL_TURNS.findIndex(([w]) => w === who) === i ? 0 : 1]),
   ),
+  // Someone speaks the whole way through; the words are a sample (filler).
+  voice: [[0, PANEL.seconds]],
   words: byTime(
     PANEL_SAID,
     ...PANEL_TURNS.filter(([who]) => who !== "floor").map(([who, from, to]) =>
@@ -322,6 +326,8 @@ export const LECTURE_CLIP: FootageClip = {
   kind: "video",
   duration_s: LECTURE.seconds,
   audio: true,
+  // The lecturer talks the whole way through; the words are a sample (filler).
+  voice: [[0, LECTURE.seconds]],
   shots: [
     shot(
       0,
@@ -389,6 +395,12 @@ export const CEREMONY_CLIP: FootageClip = {
   duration_s: CEREMONY.seconds,
   audio: true,
   sound: "A string quartet before and after the ceremony; voices in between.",
+  // Voices from the welcome to the kiss, and guests chatting after the walk back up the aisle; the quartet alone
+  // before and during the walks. The words are a sample (filler).
+  voice: [
+    [540, 1815],
+    [1900, CEREMONY.seconds],
+  ],
   shots: [
     shot(0, 420, "guests arriving and taking their seats in a garden; a string quartet plays"),
     shot(
@@ -480,6 +492,11 @@ export const STREAM_CLIP: FootageClip = {
   duration_s: STREAM.seconds,
   audio: true,
   sound: "Game music and sound effects under the streamer's voice.",
+  // He talks all through, apart from his break; the words are a sample (filler).
+  voice: [
+    [0, 5950],
+    [6300, STREAM.seconds],
+  ],
   shots: [
     shot(0, 600, "the streamer's webcam in a corner over a game menu; he chats with viewers"),
     shot(600, 1500, "gameplay: the player explores a snowy forest"),
@@ -566,6 +583,8 @@ export const PODCAST_CLIP: FootageClip = {
   kind: "video",
   duration_s: PODCAST.seconds,
   audio: true,
+  // Someone speaks the whole way through; the words are a sample (filler).
+  voice: [[0, PODCAST.seconds]],
   shots: [
     shot(0, 1200, "two hosts and a guest at a table with microphones, a bakery logo on the wall"),
     shot(
@@ -924,7 +943,7 @@ export const SHOOT_CLIPS: FootageClip[] = [
     SHOOT.interview.file,
     40,
     "a woman talking to the camera in her kitchen",
-    { path: `D:/Shoot/${SHOOT.interview.file}`, inLibrary: false },
+    { path: `D:/Shoot/${SHOOT.interview.file}`, inLibrary: false, voice: [[0, 40]] },
   ),
   plain(SHOOT.market.ref, SHOOT.market.file, 12, "close-ups of a busy market", {
     path: `D:/Shoot/${SHOOT.market.file}`,
@@ -994,6 +1013,7 @@ export const TUTORIAL_CLIPS: FootageClip[] = [
   ),
   plain(TUTORIAL.webcam.ref, "webcam.mp4", 600, "a man at a desk talking to the camera", {
     sound: "The man's voice, explaining what he does on screen.",
+    voice: [[0, 600]],
   }),
 ];
 
@@ -1008,6 +1028,7 @@ export const BROLL = {
 export const INTERVIEW_CLIPS: FootageClip[] = [
   plain(INTERVIEW.ref, "baker_interview.mp4", 180, "a baker talking to the camera in her shop", {
     sound: "The baker's voice and a quiet hum from the fridges.",
+    voice: [[0, 180]],
   }),
   ...Object.values(BROLL).map((b) =>
     plain(b.ref, b.file, 12, `a cutaway: ${b.file.slice(0, -4).replace(/_/g, " ")}`, {
@@ -1124,8 +1145,12 @@ export const ANGLES = {
   close: { ref: "media_cam_close", seconds: 300 },
 } as const;
 export const ANGLES_CLIPS: FootageClip[] = [
-  plain(ANGLES.wide.ref, "cam_a_wide.mp4", 300, "a wide shot of two people talking at a table"),
-  plain(ANGLES.close.ref, "cam_b_closeup.mp4", 300, "a close-up of the guest talking"),
+  plain(ANGLES.wide.ref, "cam_a_wide.mp4", 300, "a wide shot of two people talking at a table", {
+    voice: [[0, 300]],
+  }),
+  plain(ANGLES.close.ref, "cam_b_closeup.mp4", 300, "a close-up of the guest talking", {
+    voice: [[0, 300]],
+  }),
 ];
 
 /** A voiceover and a piece of music, on disk. */
@@ -1146,6 +1171,8 @@ export const AUDIO_CLIPS: FootageClip[] = [
     sound: "A woman's voice narrating, no music.",
     path: `${AUDIO_DIR}/${VOICE.file}`,
     inLibrary: false,
+    // She narrates from the first line to the last; only those two are written out.
+    voice: [[1, 94]],
     words: [
       ["Every town has a story, and ours starts at the river.", 1, 6],
       ["That's the story of our river.", 90, 94],
@@ -1220,3 +1247,61 @@ export const GARDEN_CLIPS: FootageClip[] = GARDEN.inLibrary.map((ref, i) =>
     `a garden shot, number ${i + 1}: flowers in the morning`,
   ),
 );
+
+// -- a recording the camera split into files --------------------------------------------------------
+
+/** A school concert filmed from the back of the hall on one camera that starts a new file every 4 GB:
+ *  one recording, three files numbered in the order they were made, each going on where the last
+ *  one stopped. Together they run 37 min 54 s. */
+export const CONCERT = {
+  parts: [
+    { ref: "media_mvi_0417", file: "MVI_0417.MP4", seconds: 936 },
+    { ref: "media_mvi_0418", file: "MVI_0418.MP4", seconds: 936 },
+    { ref: "media_mvi_0419", file: "MVI_0419.MP4", seconds: 402 },
+  ],
+  seconds: 2274,
+} as const;
+const CONCERT_SOUND = "Children singing with a piano, and applause between the songs.";
+export const CONCERT_CLIPS: FootageClip[] = [
+  {
+    media_ref: CONCERT.parts[0].ref,
+    filename: CONCERT.parts[0].file,
+    kind: "video",
+    duration_s: CONCERT.parts[0].seconds,
+    audio: true,
+    sound: CONCERT_SOUND,
+    shots: [
+      shot(0, 95, "a school hall filling up with parents; the stage is empty"),
+      shot(95, 600, "the junior choir on the stage singing their first song, a teacher conducting"),
+      shot(
+        600,
+        936,
+        "the junior choir starting their second song; the file stops in the middle of it",
+      ),
+    ],
+  },
+  {
+    media_ref: CONCERT.parts[1].ref,
+    filename: CONCERT.parts[1].file,
+    kind: "video",
+    duration_s: CONCERT.parts[1].seconds,
+    audio: true,
+    sound: CONCERT_SOUND,
+    shots: [
+      shot(0, 210, "the junior choir carrying on with their second song from the middle"),
+      shot(210, 936, "the school orchestra playing, the violins at the front of the stage"),
+    ],
+  },
+  {
+    media_ref: CONCERT.parts[2].ref,
+    filename: CONCERT.parts[2].file,
+    kind: "video",
+    duration_s: CONCERT.parts[2].seconds,
+    audio: true,
+    sound: CONCERT_SOUND,
+    shots: [
+      shot(0, 330, "the orchestra finishing, then the whole school singing the last song together"),
+      shot(330, 402, "the children bowing while the audience applauds; the recording stops"),
+    ],
+  },
+];

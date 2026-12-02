@@ -178,13 +178,12 @@ describe("downloadVideoTool", () => {
   });
   it("downloads a full video and probes it", async () => {
     const fs = new MockFs();
-    const out = joinPath(DIR, "internals/cache/downloads/o.mp4");
     const calls: string[][] = [];
     const runner: CommandRunner = {
       run: vi.fn(async (program: string, args: string[]) => {
         calls.push([program, ...args]);
         if (program === "yt-dlp") {
-          fs.touch(out);
+          fs.touch(args[args.indexOf("-o") + 1]);
           return { code: 0, stdout: "", stderr: "" };
         }
         return { code: 0, stdout: PROBE_JSON, stderr: "" };
@@ -206,13 +205,12 @@ describe("downloadVideoTool", () => {
   });
   it("passes a --download-sections window", async () => {
     const fs = new MockFs();
-    const out = joinPath(DIR, "internals/cache/downloads/o.mp4");
     const calls: string[][] = [];
     const runner: CommandRunner = {
       run: vi.fn(async (program: string, args: string[]) => {
         calls.push([program, ...args]);
         if (program === "yt-dlp") {
-          fs.touch(out);
+          fs.touch(args[args.indexOf("-o") + 1]);
           return { code: 0, stdout: "", stderr: "" };
         }
         return { code: 0, stdout: PROBE_JSON, stderr: "" };
@@ -228,13 +226,12 @@ describe("downloadVideoTool", () => {
   });
   it("promotes a degenerate window to a full download with a note", async () => {
     const fs = new MockFs();
-    const out = joinPath(DIR, "internals/cache/downloads/o.mp4");
     const calls: string[][] = [];
     const runner: CommandRunner = {
       run: vi.fn(async (program: string, args: string[]) => {
         calls.push([program, ...args]);
         if (program === "yt-dlp") {
-          fs.touch(out);
+          fs.touch(args[args.indexOf("-o") + 1]);
           return { code: 0, stdout: "", stderr: "" };
         }
         return { code: 0, stdout: PROBE_JSON, stderr: "" };
@@ -251,12 +248,11 @@ describe("downloadVideoTool", () => {
   });
   it("rejects a near-empty windowed clip", async () => {
     const fs = new MockFs();
-    const out = joinPath(DIR, "internals/cache/downloads/o.mp4");
     const shortProbe = JSON.stringify({ format: { duration: "0.1", size: "10" }, streams: [] });
     const runner: CommandRunner = {
-      run: vi.fn(async (program: string) => {
+      run: vi.fn(async (program: string, args: string[]) => {
         if (program === "yt-dlp") {
-          fs.touch(out);
+          fs.touch(args[args.indexOf("-o") + 1]);
           return { code: 0, stdout: "", stderr: "" };
         }
         return { code: 0, stdout: shortProbe, stderr: "" };
@@ -279,7 +275,6 @@ describe("downloadVideoTool", () => {
   });
   it("caps resolution by the SHORT edge, so 9:16 is not downgraded", async () => {
     const fs = new MockFs();
-    const out = joinPath(DIR, "internals/cache/downloads/o.mp4");
     let fmtArg = "";
     let sortArg = "";
     const runner: CommandRunner = {
@@ -287,7 +282,7 @@ describe("downloadVideoTool", () => {
         if (program === "yt-dlp") {
           fmtArg = args[args.indexOf("-f") + 1];
           sortArg = args.includes("-S") ? args[args.indexOf("-S") + 1] : "";
-          fs.touch(out);
+          fs.touch(args[args.indexOf("-o") + 1]);
           return { code: 0, stdout: "", stderr: "" };
         }
         return { code: 0, stdout: PROBE_JSON, stderr: "" };

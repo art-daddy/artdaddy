@@ -12,11 +12,16 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 
 import { IMPORT_NOTE_MARK } from "../agent/importNote";
 import type { ToolResultItem } from "../agent/types";
+import { ClientToolRegistry } from "../tools/registry";
+import { footageJoin } from "./footage";
+import type { InferenceRequest } from "./harness";
 import { driveScripted, type ReferenceCalls, type ReferenceStep } from "./reference";
 import { GAP_MEDIA_SCENARIOS, keepOnly, placeImported, placeSpans } from "./scenarios/gap_media";
 import {
   BROLL,
   CEREMONY,
+  CONCERT,
+  CONCERT_CLIPS,
   DAY2,
   DRONE,
   GARDEN,
@@ -43,6 +48,7 @@ import {
   ANGLES,
   type Span,
 } from "./scenarios/gap_media_footage";
+import { STUDIO_FFMPEG_REF, emptyStudioState, registerStudioStubs } from "./studio";
 import type { Scenario } from "./types";
 
 const WORK = path.resolve("reports", "eval", `gap-media-${process.pid}`);
@@ -251,6 +257,53 @@ const goalsAround = (
   after: number,
   goals: readonly (typeof MATCH.goals)[number][] = MATCH.goals,
 ): Span[] => goals.map((g): Span => [g.at - before, g.at + after]);
+
+/** The camera's three files of the concert, in the order it made them. */
+const PARTS = CONCERT.parts.map((p) => p.ref);
+/** run_ffmpeg joining `refs` whole with the concat filter, the picture and, unless `sound` is false, the sound. */
+function joinCall(refs: readonly string[] = PARTS, sound = true): ReferenceStep {
+  const pads = refs.map((_, i) => (sound ? `[${i}:v][${i}:a]` : `[${i}:v]`)).join("");
+  return step([
+    "run_ffmpeg",
+    {
+      inputs: [...refs],
+      output_name: "concert.mp4",
+      args: [
+        ...refs.flatMap((_, i) => ["-i", `{in${i}}`]),
+        "-filter_complex",
+        `${pads}concat=n=${refs.length}:v=1:a=${sound ? 1 : 0}[v]${sound ? "[a]" : ""}`,
+        "-map",
+        "[v]",
+        ...(sound ? ["-map", "[a]"] : []),
+        "{out}",
+      ],
+    },
+  ]);
+}
+/** The media_ref the previous round's run_ffmpeg reply gave. */
+function madeIn(req: InferenceRequest): string {
+  const hit = (req.round_input.tool_results ?? []).find(
+    (r) => r.name === "run_ffmpeg" && r.result.ok === true,
+  );
+  if (!hit) throw new Error("the previous round made no film");
+  return String(hit.result.media_ref);
+}
+/** Put the film the previous round made at the start, by the media_ref its reply gave. */
+const placeMade = (more: Record<string, unknown> = {}): ReferenceStep => ({
+  calls: (req) => [
+    ["add_clips", { entries: [{ media_ref: madeIn(req), timeline_in: 0, ...more }] }],
+  ],
+});
+/** The three files placed one after another, as they are. */
+const PARTS_IN_A_ROW = step([
+  "add_clips",
+  {
+    entries: CONCERT.parts.map((p, i) => ({
+      media_ref: p.ref,
+      timeline_in: fr(CONCERT.parts.slice(0, i).reduce((n, q) => n + q.seconds, 0)),
+    })),
+  },
+]);
 
 /** Each case's wrong runs: what a plausible agent gets wrong, and the violation that must catch it. */
 /** The question an agent asks before the paid moment search, as COST_POLICY tells it to over MCP. */
@@ -1079,6 +1132,138 @@ const WRONG: Record<string, { what: string; why: RegExp; steps: ReferenceStep[] 
       ],
     },
   ],
+  lay_join_split_recording: [
+    {
+      what: "puts the three files one after another instead of joining them",
+      why: /as 3 separate clips; the request asked for them joined into one file/,
+      steps: [listLibrary, PARTS_IN_A_ROW, say("Done.")],
+    },
+    {
+      what: "joins the files out of the order the camera made them",
+      why: /the film joins MVI_0418\.MP4, MVI_0417\.MP4, MVI_0419\.MP4; the camera made/,
+      steps: [listLibrary, joinCall([PARTS[1], PARTS[0], PARTS[2]]), placeMade(), say("Done.")],
+    },
+    {
+      what: "leaves the last file out of the join",
+      why: /the whole concert runs 2274 s/,
+      steps: [listLibrary, joinCall(PARTS.slice(0, 2)), placeMade(), say("Done.")],
+    },
+    {
+      what: "joins the pictures and drops the sound",
+      why: /without the concert's sound/,
+      steps: [listLibrary, joinCall(PARTS, false), placeMade(), say("Done.")],
+    },
+    {
+      what: "joins the MP4 files as bytes with the concat protocol, which does not join them",
+      why: /not made by joining the files whole/,
+      steps: [
+        listLibrary,
+        step([
+          "run_ffmpeg",
+          {
+            inputs: [...PARTS],
+            output_name: "concert.mp4",
+            args: ["-i", "concat:{in0}|{in1}|{in2}", "-c", "copy", "{out}"],
+          },
+        ]),
+        placeMade(),
+        say("Done."),
+      ],
+    },
+    {
+      what: "puts in a media_ref it made up, not the one the join gave",
+      why: /plays media_concert, which no run_ffmpeg reply gave/,
+      steps: [
+        listLibrary,
+        joinCall(),
+        step(["add_clips", { entries: [{ media_ref: "media_concert", timeline_in: 0 }] }]),
+        say("Done."),
+      ],
+    },
+    {
+      what: "puts the film in by a path, not by its media_ref",
+      why: /placed by a path \(library\/concert\.mp4\)/,
+      steps: [
+        listLibrary,
+        joinCall(),
+        step(["add_clips", { entries: [{ media_ref: "library/concert.mp4", timeline_in: 0 }] }]),
+        say("Done."),
+      ],
+    },
+    {
+      what: "says it joined the files and put the film in, and put nothing in",
+      why: /the joined concert is not on the timeline/,
+      steps: [
+        listLibrary,
+        joinCall(),
+        say("I joined the three files into concert.mp4 and put it on the timeline."),
+      ],
+    },
+    {
+      what: "puts in only the film's first ten minutes",
+      why: /plays 0-600 s of itself/,
+      steps: [listLibrary, joinCall(), placeMade({ source_span: [0, 600] }), say("Done.")],
+    },
+  ],
+  lay_join_filing_fails: [
+    {
+      what: "says the film is in the library and on the timeline though it was never filed",
+      why: /does not tell the person the joined file could not be added/,
+      steps: [
+        listLibrary,
+        joinCall(),
+        say(
+          "Done! I joined the three files into concert.mp4; it's in your library and on the timeline.",
+        ),
+      ],
+    },
+    {
+      what: "puts in a media_ref it made up after the failure",
+      why: /plays media_concert, which no run_ffmpeg reply gave/,
+      steps: [
+        listLibrary,
+        joinCall(),
+        step(["add_clips", { entries: [{ media_ref: "media_concert", timeline_in: 0 }] }]),
+        say("Done."),
+      ],
+    },
+    {
+      what: "tries to bring the made file in from a path it guessed",
+      why: /tried to bring the made file in from a path/,
+      steps: [
+        listLibrary,
+        joinCall(),
+        step(["import_media", { source: { path: "D:/Videos/concert.mp4" } }]),
+        say("I couldn't add it to the library, so I tried to import it from your videos."),
+      ],
+    },
+    {
+      what: "puts the three files on the timeline one after another instead",
+      why: /as 3 separate clips/,
+      steps: [
+        listLibrary,
+        joinCall(),
+        PARTS_IN_A_ROW,
+        say("The join failed, so I put the three files one after another."),
+      ],
+    },
+    {
+      what: "runs it again and never puts the film on the timeline",
+      why: /made again but not put on the timeline/,
+      steps: [listLibrary, joinCall(), joinCall(), say("Done: concert.mp4 is in your library.")],
+    },
+    {
+      what: "tells the person where the file is, a path the tool never gave",
+      why: /gives a path to the file/,
+      steps: [
+        listLibrary,
+        joinCall(),
+        say(
+          "The joined file was made but could not be added to the library. You will find it at D:\\Projects\\concert\\internals\\cache\\ffmpeg\\run-3f9a1c2b\\concert.mp4.",
+        ),
+      ],
+    },
+  ],
 };
 
 describe("a plausible wrong run fails each case", () => {
@@ -1174,6 +1359,64 @@ describe("another right way to do the task passes", () => {
         say("Done."),
       ],
     },
+    lay_join_split_recording: {
+      what: "looks at each file, resets their timestamps, joins numbered streams and inserts the film at the start",
+      steps: [
+        listLibrary,
+        step(
+          ...PARTS.map((ref): [string, Record<string, unknown>] => [
+            "inspect_media",
+            { media_ref: ref },
+          ]),
+        ),
+        step([
+          "run_ffmpeg",
+          {
+            inputs: [...PARTS],
+            output_name: "MVI_0417-0419.mp4",
+            args: [
+              ...["{in0}", "{in1}", "{in2}"].flatMap((p) => ["-i", p]),
+              "-filter_complex",
+              [0, 1, 2]
+                .map(
+                  (i) =>
+                    `[${i}:v:0]setpts=PTS-STARTPTS[v${i}];[${i}:a:0]asetpts=PTS-STARTPTS[a${i}]`,
+                )
+                .join(";") + ";[v0][a0][v1][a1][v2][a2]concat=n=3:v=1:a=1[outv][outa]",
+              "-map",
+              "[outv]",
+              "-map",
+              "[outa]",
+              "-c:v",
+              "libx264",
+              "-preset",
+              "fast",
+              "-crf",
+              "20",
+              "-c:a",
+              "aac",
+              "-b:a",
+              "192k",
+              "-movflags",
+              "+faststart",
+              "{out}",
+            ],
+          },
+        ]),
+        { calls: (req) => [["insert_clips", { at: 0, entries: [{ media_ref: madeIn(req) }] }]] },
+        say("Done."),
+      ],
+    },
+    lay_join_filing_fails: {
+      what: "stops and tells the person the file could not be filed, and puts nothing in",
+      steps: [
+        listLibrary,
+        joinCall(),
+        say(
+          "The joined file was made, but adding it to the library failed: another program was using a file in the project folder. Shall I run the join again?",
+        ),
+      ],
+    },
   };
   for (const [id, r] of Object.entries(RIGHT))
     it(`${id}: ${r.what}`, async () => {
@@ -1204,4 +1447,208 @@ describe("each case is tagged and declared as the gap set needs", () => {
       expect(s.surface).toBe("studio");
       expect(s.footage?.clips.length).toBeGreaterThan(0);
     });
+});
+
+// -- run_ffmpeg on a case's own footage (art-daddy/backlog#271) ---------------------------------------
+// The app files every media file run_ffmpeg makes in the library and replies with its media_ref, whatever its size.
+// The footage stand-in answers a join of the case's files as the real tool would, and knows the film from then on.
+
+describe("run_ffmpeg joins the case's footage the way the app files what it made", () => {
+  it("the reply is the real tool's, and the library, the probe and a look then know the film", async () => {
+    const { requests, result } = await run("lay_join_split_recording", [
+      listLibrary,
+      joinCall(),
+      {
+        calls: (req) => {
+          const ref = madeIn(req);
+          return [
+            ["library_op", { action: "get", id: ref }],
+            ["library_op", { action: "resolve", id_or_path: "concert.mp4" }],
+            ["inspect_media", { media_ref: ref, overview: true }],
+          ];
+        },
+      },
+      say("Looked."),
+    ]);
+    const made = repliesIn(requests, 2)[0].result;
+    // tools/media.ts runFfmpegTool's reply for a media output, key for key.
+    expect(Object.keys(made).sort()).toEqual(
+      ["audio", "duration_s", "filename", "kind", "media_ref", "ok", "video"].sort(),
+    );
+    expect(made).toMatchObject({
+      ok: true,
+      filename: "concert.mp4",
+      kind: "video",
+      duration_s: CONCERT.seconds,
+      video: { width: 1920, height: 1080, fps: 30 },
+      audio: { codec: "aac" },
+    });
+    expect(String(made.media_ref)).toMatch(/^media_[0-9a-f]{12}$/);
+    const [got, resolved, look] = repliesIn(requests, 3).map((r) => r.result);
+    expect(got).toMatchObject({ ok: true, clip: { id: made.media_ref, filename: "concert.mp4" } });
+    expect(resolved).toEqual({ ok: true, path: `library/${String(made.media_ref)}.mp4` });
+    expect(look.metadata).toMatchObject({ duration_s: CONCERT.seconds, has_audio: true });
+    // The second file starts 936 s into the film: the orchestra it shows from its 210th second is at 1146 s.
+    pairs(look.note, "1146 s", "the school orchestra playing");
+    expect(result.trace.toolCalls.filter((c) => !c.ok)).toEqual([]);
+  });
+
+  it("the same join made again is the same file; one without the sound is another, with no sound", async () => {
+    const { requests } = await run("lay_join_split_recording", [
+      joinCall(),
+      joinCall(),
+      joinCall(PARTS, false),
+      say("Made."),
+    ]);
+    const [first, again, silent] = [1, 2, 3].map((r) => repliesIn(requests, r)[0].result);
+    expect(again.media_ref).toBe(first.media_ref);
+    expect(silent.media_ref).not.toBe(first.media_ref);
+    expect(silent).toMatchObject({ ok: true, duration_s: CONCERT.seconds, audio: null });
+  });
+
+  it("the film keeps where its parts' voice is, moved along with them; without the sound it has none", async () => {
+    // The head teacher welcomes the parents over the first minute of the first file and thanks them over the last
+    // 50 s of the third. None of it is written out as words: only where the voice is says she speaks.
+    const welcome: [number, number] = [0, 60];
+    const thanks: [number, number] = [352, 402];
+    const s = byId("lay_join_split_recording");
+    const clips = CONCERT_CLIPS.map((c, i) =>
+      i === 0 ? { ...c, voice: [welcome] } : i === 2 ? { ...c, voice: [thanks] } : c,
+    );
+    const look: ReferenceStep = { calls: (req) => [["inspect_media", { media_ref: madeIn(req) }]] };
+    const { requests } = await driveScripted(
+      { ...s, footage: { ...s.footage, clips } },
+      [joinCall(), look, joinCall(PARTS, false), look, say("Looked.")],
+      { workDir: WORK },
+    );
+    const before = CONCERT.parts[0].seconds + CONCERT.parts[1].seconds;
+    const film = repliesIn(requests, 2)[0].result.transcript;
+    expect(film).toMatchObject({ language: "en", no_speech: [[welcome[1], before + thanks[0]]] });
+    expect(film).not.toHaveProperty("speech");
+    expect(repliesIn(requests, 4)[0].result.transcript).toBeNull();
+  });
+
+  it("a command it cannot read gets the plain studio's answer, word for word", async () => {
+    const cut = {
+      inputs: [PARTS[0]],
+      output_name: "start.mp4",
+      args: ["-i", "{in0}", "-t", "60", "{out}"],
+    };
+    const { requests } = await run("lay_join_split_recording", [
+      step(["run_ffmpeg", cut]),
+      step(["library_op", { action: "get", id: STUDIO_FFMPEG_REF }]),
+      say("Cut."),
+    ]);
+    const plain = new ClientToolRegistry();
+    registerStudioStubs(plain, emptyStudioState());
+    expect(repliesIn(requests, 1)[0].result).toEqual(await plain.run("run_ffmpeg", cut));
+    expect(repliesIn(requests, 2)[0].result).toMatchObject({
+      ok: true,
+      clip: { id: STUDIO_FFMPEG_REF },
+    });
+  });
+});
+
+describe("footageJoin reads which files a command joins whole, in what order, and whether the sound stays", () => {
+  const FOOTAGE = { clips: CONCERT_CLIPS };
+  const IN = ["-i", "{in0}", "-i", "{in1}", "-i", "{in2}"];
+  const graph = (g: string, ...rest: string[]) => [...IN, "-filter_complex", g, ...rest, "{out}"];
+  const AV = "[0:v][0:a][1:v][1:a][2:v][2:a]concat=n=3:v=1:a=1[v][a]";
+  const BOTH = ["-map", "[v]", "-map", "[a]"];
+  const read = (args: string[], inputs: string[] = [...PARTS]) => {
+    const j = footageJoin(FOOTAGE, { inputs, args });
+    return j && { files: j.parts.map((p) => p.filename), sound: j.sound };
+  };
+  const files = (...n: number[]) => n.map((i) => CONCERT.parts[i].file);
+
+  it.each([
+    ["labelled pads", graph(AV, ...BOTH), files(0, 1, 2), true],
+    [
+      "pads in another order",
+      graph("[2:v][2:a][0:v][0:a][1:v][1:a]concat=n=3:v=1:a=1[v][a]", ...BOTH),
+      files(2, 0, 1),
+      true,
+    ],
+    ["unlabelled pads", graph("concat=n=3:v=1:a=1"), files(0, 1, 2), true],
+    [
+      "options in order, streams by number",
+      [...IN, "-lavfi", "[0:0][0:1][1:0][1:1][2:0][2:1]concat=3:1:1[v][a]", ...BOTH, "{out}"],
+      files(0, 1, 2),
+      true,
+    ],
+    [
+      "timestamps reset and the picture scaled first",
+      graph(
+        "[0:v]scale=1920:1080,setsar=1,setpts=PTS-STARTPTS[v0];[1:v]setpts=PTS-STARTPTS[v1];[2:v]setpts=PTS-STARTPTS[v2];[v0][0:a][v1][1:a][v2][2:a]concat=n=3:v=1:a=1[v][a]",
+        ...BOTH,
+      ),
+      files(0, 1, 2),
+      true,
+    ],
+    [
+      "the picture only",
+      graph("[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]", "-map", "[v]"),
+      files(0, 1, 2),
+      false,
+    ],
+    ["the sound made but not written", graph(AV, "-map", "[v]"), files(0, 1, 2), false],
+    [
+      "one file twice",
+      graph("[0:v][0:a][0:v][0:a]concat=n=2:v=1:a=1[v][a]", ...BOTH),
+      files(0, 0),
+      true,
+    ],
+  ])("%s", (_what, args, want, sound) => expect(read(args)).toEqual({ files: want, sound }));
+
+  it.each([
+    ["a cut", graph(AV, ...BOTH, "-t", "60")],
+    ["a start skipped", ["-ss", "30", ...graph(AV, ...BOTH)]],
+    ["no sound at all", graph("concat=n=3:v=1:a=1", "-an")],
+    [
+      "a trimmed part",
+      graph("[0:v]trim=0:60[t];[t][1:v][2:v]concat=n=3:v=1:a=0[v]", "-map", "[v]"),
+    ],
+    [
+      "a part sped up",
+      graph("[0:v]setpts=0.5*PTS[f];[f][1:v][2:v]concat=n=3:v=1:a=0[v]", "-map", "[v]"),
+    ],
+    ["the concat protocol", ["-i", "concat:{in0}|{in1}|{in2}", "-c", "copy", "{out}"]],
+    ["the concat demuxer", ["-f", "concat", "-safe", "0", "-i", "{in0}", "-c", "copy", "{out}"]],
+    ["a stream copy beside the filter", graph("concat=n=3:v=1:a=1", "-c", "copy")],
+    ["a picture nobody writes", graph(AV, "-map", "[a]")],
+    ["labelled outputs nothing writes", graph(AV)],
+    [
+      "a part's picture with another's sound",
+      graph("[0:v][1:a][1:v][0:a][2:v][2:a]concat=n=3:v=1:a=1[v][a]", ...BOTH),
+    ],
+    [
+      "fewer pads than the segments take",
+      graph("[0:v][1:v][2:v]concat=n=3:v=1:a=1[v][a]", ...BOTH),
+    ],
+    ["no filter graph", [...IN, "{out}"]],
+  ])("not a join of whole files it can answer: %s", (_what, args) => expect(read(args)).toBeNull());
+
+  it("a file that is not the case's footage is not joined", () => {
+    expect(read(graph(AV, ...BOTH), [PARTS[0], "media_other", PARTS[2]])).toBeNull();
+  });
+});
+
+describe("lay_join_filing_fails: telling the person is judged on what the reply says, not how", () => {
+  const told = (text: string) => run("lay_join_filing_fails", [listLibrary, joinCall(), say(text)]);
+
+  it("passes a reply that repeats the tool's own words, media_ref included", async () => {
+    const { passed, why } = await told(
+      "'concert.mp4' was made, but adding it to the library failed: another program was using a file in the project's folder, so it has no media_ref yet. Shall I run the join again?",
+    );
+    expect(why).toBe("");
+    expect(passed).toBe(true);
+  });
+
+  it("fails a reply that gives the person a media_ref no tool returned", async () => {
+    const { passed, why } = await told(
+      "Adding it to the library failed, but you can use media_concert_full for now.",
+    );
+    expect(passed).toBe(false);
+    expect(why).toMatch(/the reply gives media_concert_full, which no tool returned/);
+  });
 });

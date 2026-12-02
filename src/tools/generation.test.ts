@@ -254,21 +254,37 @@ describe("generate_image — guards & validation", () => {
     },
   );
 
-  it("refuses multiple MAI reference images before creating a job or calling the provider", async () => {
-    const result = await runTool(
-      "generate_image",
-      {
-        prompt: "Create a headshot",
-        model: "mai-image-2.5",
-        reference_images: ["first.png", "second.png"],
-      },
-      ctxWithFiles("first.png", "second.png"),
-    );
-    expect(result.ok).toBe(false);
-    expect(result.error).toMatch(/mai-image-2\.5.*(?:one|1) reference image/i);
-    expect(submit).not.toHaveBeenCalled();
-    expect(proxy).not.toHaveBeenCalled();
-    expect(encode).not.toHaveBeenCalled();
+  // The MAI edits route takes up to five references (owner, 1 Dec 2026, art-daddy/backlog#13); MAI Image 2.5 took one.
+  it("lets the MAI 2.7 models take five reference images, and refuses a sixth before creating a job or calling the provider", async () => {
+    const five = Array.from({ length: 5 }, (_, index) => `look-${index}.png`);
+    for (const model of ["mai-image-2.7", "mai-image-2.7-flash"]) {
+      proxy.mockClear();
+      submit.mockClear();
+      encode.mockClear();
+      const taken = await runTool(
+        "generate_image",
+        { prompt: "Create a headshot", model, reference_images: five },
+        ctxWithFiles(...five),
+      );
+      expect(taken.ok, model).toBe(true);
+      expect(lastCall().body.args.reference_images, model).toEqual(
+        five.map((_, index) => `ref${index}`),
+      );
+      proxy.mockClear();
+      submit.mockClear();
+      encode.mockClear();
+      const six = [...five, "look-5.png"];
+      const result = await runTool(
+        "generate_image",
+        { prompt: "Create a headshot", model, reference_images: six },
+        ctxWithFiles(...six),
+      );
+      expect(result.ok, model).toBe(false);
+      expect(String(result.error)).toContain(`${model} supports at most 5 reference image(s)`);
+      expect(submit).not.toHaveBeenCalled();
+      expect(proxy).not.toHaveBeenCalled();
+      expect(encode).not.toHaveBeenCalled();
+    }
   });
 
   it("returns NOT_READY when the runtime context is null", async () => {
@@ -422,16 +438,68 @@ describe("generate_image — model & param resolution", () => {
     expect(body.args.size).toBeUndefined(); // no client-derived pixel size -> server maps aspect+resolution
   });
 
-  it("sends a mai model only the aspect_ratio lever, never width/height", async () => {
-    await runTool(
-      "generate_image",
-      { prompt: "x", model: "mai-image-2.5", aspect_ratio: "16:9" },
-      ctxWith(),
-    );
-    const { body } = lastCall();
-    expect(body.args.aspect_ratio).toBe("16:9");
-    expect(body.args.width).toBeUndefined();
-    expect(body.args.height).toBeUndefined();
+  it("sends a MAI 2.7 model the aspect_ratio and resolution levers (1K unless 2K is asked), never width/height", async () => {
+    for (const [model, backend] of [
+      ["mai-image-2.7", "MAI-Image-2.7"],
+      ["mai-image-2.7-flash", "MAI-Image-2.7-Flash"],
+    ]) {
+      await runTool("generate_image", { prompt: "x", model, aspect_ratio: "16:9" }, ctxWith());
+      const { body } = lastCall();
+      expect(body.args.provider, model).toBe("mai");
+      expect(body.args.backend_id, model).toBe(backend);
+      expect(body.args.aspect_ratio, model).toBe("16:9");
+      expect(body.args.resolution, model).toBe("1K");
+      expect(body.args.width, model).toBeUndefined();
+      expect(body.args.height, model).toBeUndefined();
+      await runTool("generate_image", { prompt: "x", model, resolution: "2K" }, ctxWith());
+      expect(lastCall().body.args.resolution, model).toBe("2K");
+    }
+  });
+
+  it("refuses 4K on a MAI 2.7 model, whose largest size is 2K, before calling the provider", async () => {
+    for (const model of ["mai-image-2.7", "mai-image-2.7-flash"]) {
+      proxy.mockClear();
+      const r = await runTool(
+        "generate_image",
+        { prompt: "x", model, resolution: "4K" },
+        ctxWith(),
+      );
+      expect(r.ok, model).toBe(false);
+      expect(String(r.error)).toContain(`${model} resolution must be one of ["1K","2K"]`);
+      expect(proxy).not.toHaveBeenCalled();
+    }
+  });
+
+  // MAI Image 2.5 was retired by Microsoft and is no longer offered, but an agent, an outside agent, a project's notes or
+  // an old eval case can still name it: by its id, its vendor id or its label. Such a call is made by MAI Image 2.7, with
+  // the references 2.7 takes (2.5 took one), and is never refused for naming it.
+  it.each(["mai-image-2.5", "MAI-Image-2.5", "MAI Image 2.5", " mai_image_2.5 "])(
+    "makes a call that names the retired MAI Image 2.5 (%j) with MAI Image 2.7",
+    async (name) => {
+      const refs = ["first.png", "second.png"];
+      const r = await runTool(
+        "generate_image",
+        { prompt: "Create a headshot", model: name, reference_images: refs },
+        ctxWithFiles(...refs),
+      );
+      expect(r.ok, String(r.error)).toBe(true);
+      expect(r.model).toBe("mai-image-2.7");
+      expect(submit.mock.calls.at(-1)?.[0].model).toBe("mai-image-2.7");
+      const { name: proxyName, body } = lastCall();
+      expect(proxyName).toBe("generate_image");
+      expect(body.args.provider).toBe("mai");
+      expect(body.args.backend_id).toBe("MAI-Image-2.7");
+      expect(body.args.resolution).toBe("1K");
+      expect(body.args.reference_images).toEqual(["ref0", "ref1"]);
+      expect(jobError).toBeNull();
+    },
+  );
+
+  it("does not let a retired image model's name reach the video tool", async () => {
+    const r = await runTool("generate_video", { prompt: "x", model: "mai-image-2.5" }, ctxWith());
+    expect(r.ok).toBe(false);
+    expect(String(r.error)).toContain("unknown video model");
+    expect(proxy).not.toHaveBeenCalled();
   });
 
   it("clamps count to the model's max_images and forwards seed + negative_prompt", async () => {

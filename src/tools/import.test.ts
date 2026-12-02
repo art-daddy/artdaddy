@@ -559,20 +559,27 @@ describe("import_media", () => {
     });
 
     // art-daddy/backlog#269: an agent asked to bring in a camera's .braw originals must be able to tell the person what
-    // the person would be told: not supported yet, the video ArtDaddy takes, and how to get a copy it takes.
+    // the person would be told: not supported yet, and the video ArtDaddy takes instead.
     it.each([
-      ["a camera's raw file", "A001_C002.braw", "camera maker's free software"],
-      ["a file of any other type", "tape.mts", "with the app or device that made it"],
-    ])("refuses %s with the words the person is given, and adds nothing", async (_, name, how) => {
-      const { fs, abs } = fileAt(name);
-      const r = (await importMediaTool({ source: { path: abs } }, ctxWith(fs))) as Any;
-      expect(r.ok).toBe(false);
-      expect(r.error).toContain(unsupportedTypeText(name));
-      expect(r.error).toContain(how);
-      expect(r.error).toContain(acceptedMediaSummary());
-      expect(tele.items).toEqual([]); // refused before any import began
-      expect([...fs.files.keys()].some((k) => k.endsWith("library.json"))).toBe(false);
-    });
+      [
+        "a camera's raw file",
+        "A001_C002.braw",
+        "Blackmagic RAW (.braw) files are not supported yet.",
+      ],
+      ["a file of any other type", "tape.mts", ".mts files are not supported yet."],
+    ])(
+      "refuses %s with the words the person is given, and adds nothing",
+      async (_, name, notYet) => {
+        const { fs, abs } = fileAt(name);
+        const r = (await importMediaTool({ source: { path: abs } }, ctxWith(fs))) as Any;
+        expect(r.ok).toBe(false);
+        expect(r.error).toContain(unsupportedTypeText(name));
+        expect(r.error).toContain(`${notYet} Use MP4 or another type ArtDaddy takes: video as MP4`);
+        expect(r.error).toContain(acceptedMediaSummary());
+        expect(tele.items).toEqual([]); // refused before any import began
+        expect([...fs.files.keys()].some((k) => k.endsWith("library.json"))).toBe(false);
+      },
+    );
 
     it("says the same for a raw file sent as bytes under its own name", async () => {
       const r = (await importMediaTool(
@@ -590,7 +597,7 @@ describe("import_media", () => {
       const r = (await importMediaTool({ source: { path: "D:/card" } }, ctxWith(fs))) as Any;
       expect(r.ok).toBe(false);
       expect(r.error).toContain(unsupportedTypeText(["A001_C001.braw", "A001_C002.braw"]));
-      expect(r.error).toContain("camera maker's free software");
+      expect(r.error).toContain("Use MP4 or another type ArtDaddy takes");
     });
 
     it("imports the media of a folder and says which files it left, and why", async () => {

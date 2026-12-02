@@ -20,9 +20,11 @@ import { GAP_MEDIA_SCENARIOS } from "./scenarios/gap_media";
 import { GAP_ASYNC_SCENARIOS } from "./scenarios/gap_async";
 import { GAP_LANGUAGES } from "./scenarios/gap_languages";
 import { aclip, atrack, timeline, ttrack, vclip, vtrack } from "./scenarios/helpers";
+import { IMAGE_MODEL_SCENARIOS } from "./scenarios/image_models";
 import { JOURNEYS } from "./scenarios/journeys";
 import { REGRESSIONS } from "./scenarios/regressions";
 import { STUDIO_SCENARIOS } from "./scenarios/studio";
+import { VOICE_SCENARIOS } from "./scenarios/voice";
 import type { Scenario } from "./types";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -125,6 +127,8 @@ describe("caption-look eval graders (validated without the model)", () => {
       ...GAP_MEDIA_SCENARIOS,
       ...GAP_ASYNC_SCENARIOS,
       ...GAP_LANGUAGES,
+      ...IMAGE_MODEL_SCENARIOS,
+      ...VOICE_SCENARIOS,
     ];
     const withdrawn = new Set(
       catalog.tools.filter((tool) => tool.status === "withdrawn").map((tool) => tool.name),

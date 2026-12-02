@@ -88,8 +88,9 @@ import {
   type Plan,
   type Rung,
 } from "./exportPlan";
-import { exportFlag, noProgressQuestionOn, refreshExportFlags } from "../api/exportFlags";
+import { exportFlag, refreshExportFlags } from "../api/exportFlags";
 import { askForAttention } from "../lib/attention";
+import { noProgressQuestionOn } from "./noProgressQuestion";
 import {
   bandOf,
   driveOf,

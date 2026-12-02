@@ -1,8 +1,8 @@
 // A file of a type ArtDaddy does not take, brought in the way a person does (art-daddy/backlog#269, art-daddy/artdaddy#64):
 // a camera's raw original, a document or a LUT dropped on the library, a track, the chat or the start screen; a type the
 // Open dialog's filter hides, typed into its name box; a file handed to the library's upload; and the agent's
-// import_media on a file or a folder. The person must be told the type is not supported yet, which video ArtDaddy takes
-// and how to get a copy it takes, and nothing may enter the project. Files that came in before must still come in.
+// import_media on a file or a folder. The person must be told the type is not supported yet and which video ArtDaddy
+// takes, to use instead, and nothing may enter the project. Files that came in before must still come in.
 // Judged on the screen (the notice's words), on the saved project (internals/library.json, the project's library/ folder,
 // every file under the project) and on what the app asked the shell to read.
 //
@@ -34,14 +34,13 @@ import {
 
 const PROJECT = "sweep_qa_media_refused";
 
-// The words a person reads, written out in full: what ArtDaddy takes, and the two ways to a copy it takes.
+// The words a person reads, written out in full: what ArtDaddy takes, and, for footage, that list as what to use instead.
 const TAKES =
   "ArtDaddy takes video as MP4, M4V, MOV, WebM, MKV or AVI files, plus the usual picture, sound and subtitle files.";
-const CAMERA_WAY =
-  "Save an MP4 copy with your camera maker's free software, then import that copy.";
-const OTHER_WAY = "Save an MP4 copy with the app or device that made it, then import that copy.";
-const BRAW = `Couldn't import A001_C002.braw: Blackmagic RAW (.braw) files are not supported yet. ${TAKES} ${CAMERA_WAY}`;
-const R3D = `Couldn't import C001_C003.r3d: REDCODE RAW (.r3d) files are not supported yet. ${TAKES} ${CAMERA_WAY}`;
+const USE =
+  "Use MP4 or another type ArtDaddy takes: video as MP4, M4V, MOV, WebM, MKV or AVI files, plus the usual picture, sound and subtitle files.";
+const BRAW = `Couldn't import A001_C002.braw: Blackmagic RAW (.braw) files are not supported yet. ${USE}`;
+const R3D = `Couldn't import C001_C003.r3d: REDCODE RAW (.r3d) files are not supported yet. ${USE}`;
 const PDF = `Couldn't import shot list.pdf: .pdf files are not supported yet. It is a document, not media; export the pages you need as images. ${TAKES}`;
 const CUBE = `Couldn't import look.cube: .cube files are not supported yet. It is a colour lookup table (LUT), not footage, and LUTs cannot be imported yet. ${TAKES}`;
 const ACCEPTED =
@@ -140,7 +139,7 @@ const mp4With = (n: number, base = readFileSync(fixture("rgb_3s.mp4"))): Buffer 
 test.describe("a file of a type ArtDaddy does not take", () => {
   test.setTimeout(150_000);
 
-  test("a camera's raw file dropped on the library is named with the camera maker's way to a copy, at once, and nothing of it stays", async ({
+  test("a camera's raw file dropped on the library is named with the types to use instead, at once, and nothing of it stays", async ({
     qa,
   }) => {
     const id = await openProject(qa, PROJECT);
@@ -159,7 +158,7 @@ test.describe("a file of a type ArtDaddy does not take", () => {
 
     expect(await noticeWords(qa.page)).toBe(BRAW);
     // Every video type the importer takes is named, in capitals (the list the message is read from, walked whole).
-    const listed = /takes video as (.+?) files/.exec(await noticeWords(qa.page))?.[1] ?? "";
+    const listed = /video as (.+?) files/.exec(await noticeWords(qa.page))?.[1] ?? "";
     expect(listed.split(/, | or /).map((n) => n.toLowerCase())).toEqual([...VIDEO_EXTS]);
     // Refused by its name: not one byte of it read, no ffprobe, nothing written into the project.
     expect(reads(qa) - readsBefore, "bytes read of the refused file").toBe(0);
@@ -203,7 +202,7 @@ test.describe("a file of a type ArtDaddy does not take", () => {
     await osDrop(qa.page, dropped, libraryPane(qa.page));
     await expect(libraryItem(qa.page, "take 1.mp4")).toBeVisible({ timeout: 30_000 });
     expect(await told(qa.page)).toBe(
-      `Couldn't import 2 files (A001_C002.braw, notes.txt): Blackmagic RAW (.braw) and .txt files are not supported yet. ${TAKES} ${CAMERA_WAY}`,
+      `Couldn't import 2 files (A001_C002.braw, notes.txt): Blackmagic RAW (.braw) and .txt files are not supported yet. ${USE}`,
     );
     const rows = await savedRows(qa, id);
     expect(rows.map((r) => [r.filename, r.kind, r.external, r.path])).toEqual([
@@ -213,6 +212,44 @@ test.describe("a file of a type ArtDaddy does not take", () => {
     // (the pull request's stated residual), and not imported.
     expect(await noticeWords(qa.page)).not.toContain("00001.mts");
     expect(rows.map((r) => r.filename)).not.toContain("00001.mts");
+  });
+
+  // art-daddy/artdaddy#80: footage is told to use MP4 or another type ArtDaddy takes; a document is not footage.
+  test("a text file dropped alone is told what it is and what ArtDaddy takes, and is not told to use an MP4", async ({
+    qa,
+  }) => {
+    const id = await openProject(qa, PROJECT);
+    const [txt] = await writeOnDisk(qa, { "notes.txt": "wide, then close\n" }, "docs");
+    await osDrop(qa.page, [txt], libraryPane(qa.page));
+    const words = await told(qa.page);
+    expect(words).toBe(
+      `Couldn't import notes.txt: .txt files are not supported yet. It is a text document, not media. ${TAKES}`,
+    );
+    expect(words).not.toContain("Use MP4");
+    expect(await savedRows(qa, id)).toEqual([]);
+    expect(await libraryFolder(qa, id)).toEqual([]);
+  });
+
+  test("two types ArtDaddy does not know (.mts and .wmv) dropped with a video: the video comes in, the two are turned away without a word, as before", async ({
+    qa,
+  }) => {
+    const id = await openProject(qa, PROJECT);
+    const dropped = await writeOnDisk(
+      qa,
+      { "take 2.mp4": mp4With(5), "00001.mts": mp4With(6), "clip.wmv": mp4With(7) },
+      "unknown",
+    );
+    await osDrop(qa.page, dropped, libraryPane(qa.page));
+    await expect(libraryItem(qa.page, "take 2.mp4")).toBeVisible({ timeout: 30_000 });
+    await expect(qa.page.getByRole("status", { name: "importing media" })).toHaveCount(0, {
+      timeout: 30_000,
+    });
+    expect((await savedRows(qa, id)).map((r) => [r.filename, r.kind, r.external, r.path])).toEqual([
+      ["take 2.mp4", "video", true, dropped[0]],
+    ]);
+    // A drop names only the types ArtDaddy knows it cannot use (art-daddy/artdaddy#64, unchanged by #80); the agent's
+    // import_media names these two (below).
+    await expect(notice(qa.page)).toHaveCount(0);
   });
 
   test("the same raw file dropped on a track, on the chat and on the start screen is named in the same words, and nothing is placed or attached", async ({
@@ -334,7 +371,7 @@ test.describe("a file of a type ArtDaddy does not take", () => {
     await osDrop(qa.page, paths, libraryPane(qa.page));
     expect(await told(qa.page)).toBe(
       "Couldn't import 6 files (a.braw, b.R3D, c.crm and 3 more): Blackmagic RAW (.braw), REDCODE RAW (.r3d), " +
-        `Canon Cinema RAW Light (.crm), ARRIRAW (.ari) and 2 other file types are not supported yet. ${TAKES} ${CAMERA_WAY}`,
+        `Canon Cinema RAW Light (.crm), ARRIRAW (.ari) and 2 other file types are not supported yet. ${USE}`,
     );
     expect(await savedRows(qa, id)).toEqual([]);
   });
@@ -483,7 +520,7 @@ test.describe("the agent's import_media carries the same words", () => {
       ["import_media", true],
     ]);
     expect(results[0].result.error).toBe(
-      `'00001.mts' can't be imported. .mts files are not supported yet. ${TAKES} ${OTHER_WAY} Everything ArtDaddy imports: ${ACCEPTED}.`,
+      `'00001.mts' can't be imported. .mts files are not supported yet. ${USE} Everything ArtDaddy imports: ${ACCEPTED}.`,
     );
     const folderError = String(results[1].result.error);
     expect(folderError).toMatch(/^no supported media files in directory /);
@@ -495,17 +532,89 @@ test.describe("the agent's import_media carries the same words", () => {
       );
     expect(named?.slice(1).sort()).toEqual([".cube", ".txt", "Blackmagic RAW (.braw)"]);
     expect(folderError).toContain(
-      ` files are not supported yet. ${TAKES} ${CAMERA_WAY} ArtDaddy imports ${ACCEPTED}.`,
+      ` files are not supported yet. ${USE} ArtDaddy imports ${ACCEPTED}.`,
     );
     expect(results[2].result).toMatchObject({
       ok: true,
       count: 1,
       imported: [expect.objectContaining({ filename: "clip.mp4", kind: "video" })],
-      note: `Not imported from this folder: A001_C002.braw. Blackmagic RAW (.braw) files are not supported yet. ${TAKES} ${CAMERA_WAY}`,
+      note: `Not imported from this folder: A001_C002.braw. Blackmagic RAW (.braw) files are not supported yet. ${USE}`,
     });
     // What the project holds: the one video, linked where it lies.
     expect((await savedRows(qa, id)).map((r) => [r.filename, r.kind, r.external])).toEqual([
       ["clip.mp4", "video", true],
     ]);
+  });
+
+  // art-daddy/artdaddy#80: the agent reads what the person would; footage is told to use MP4 or another type, never how
+  // to make a copy, and a text file is told what it is.
+  test("a camera's raw file, a RED file and a text file, each alone, and a folder holding two types it does not know", async ({
+    qa,
+  }) => {
+    const id = await openProject(qa, PROJECT);
+    const [braw, r3d, txt] = await writeOnDisk(
+      qa,
+      {
+        "A001_C002.braw": readFileSync(fixture("notes.pdf")),
+        "C001_C003.r3d": readFileSync(fixture("notes.pdf")),
+        "notes.txt": "wide, then close\n",
+      },
+      "singles",
+    );
+    await writeOnDisk(qa, { "00001.mts": mp4With(8), "clip.wmv": mp4With(9) }, "two_unknown");
+    let results: Round["toolResults"] = [];
+    qa.server.script(
+      callTools(
+        [
+          { name: "import_media", arguments: { source: { path: braw } } },
+          { name: "import_media", arguments: { source: { path: r3d } } },
+          { name: "import_media", arguments: { source: { path: txt } } },
+          {
+            name: "import_media",
+            arguments: { source: { path: qa.shell.virtual("media/two_unknown") } },
+          },
+        ],
+        "Bringing them in.",
+      ),
+      (round: Round) => {
+        results = round.toolResults;
+        return plainText("Done.");
+      },
+    );
+    await qa.send("Import these");
+    await expect(qa.reply("Done.")).toBeVisible({ timeout: 60_000 });
+    await qa.idle();
+
+    expect(results.map((r) => [r.name, r.result.ok])).toEqual([
+      ["import_media", false],
+      ["import_media", false],
+      ["import_media", false],
+      ["import_media", false],
+    ]);
+    expect(results[0].result.error).toBe(
+      `'A001_C002.braw' can't be imported. Blackmagic RAW (.braw) files are not supported yet. ${USE} Everything ArtDaddy imports: ${ACCEPTED}.`,
+    );
+    expect(results[1].result.error).toBe(
+      `'C001_C003.r3d' can't be imported. REDCODE RAW (.r3d) files are not supported yet. ${USE} Everything ArtDaddy imports: ${ACCEPTED}.`,
+    );
+    expect(results[2].result.error).toBe(
+      `'notes.txt' can't be imported. .txt files are not supported yet. It is a text document, not media. ${TAKES} Everything ArtDaddy imports: ${ACCEPTED}.`,
+    );
+    const folderError = String(results[3].result.error);
+    expect(folderError).toMatch(/^no supported media files in directory /);
+    // Named in the order the folder lists its files (the file system's): either order is the same message.
+    const named =
+      /\(only the files directly inside it are looked at, not its subfolders\)\. (.+) and (.+) files are not supported yet\. /.exec(
+        folderError,
+      );
+    expect(named?.slice(1).sort()).toEqual([".mts", ".wmv"]);
+    expect(folderError).toContain(
+      ` files are not supported yet. ${USE} ArtDaddy imports ${ACCEPTED}.`,
+    );
+    for (const r of results)
+      expect(String(r.result.error)).not.toMatch(
+        /Save an? \w+ copy|camera maker|app or device that made it|then import that copy/,
+      );
+    expect(await savedRows(qa, id)).toEqual([]);
   });
 });

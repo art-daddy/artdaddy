@@ -3,7 +3,7 @@
 //
 // All of it is advice: a throw, a number that is not a number or a facts record that cannot be read never reaches the export, and the remote switch is read at every look, so turning it off takes the banner away
 // at once and turning it on brings it back.
-import { exportFlag, noProgressQuestionOn } from "../api/exportFlags";
+import { exportFlag } from "../api/exportFlags";
 import type { ExportReasonCode } from "../api/exportReason";
 import { quietVerdict } from "./exportActivity";
 import { noteFact3c } from "./exportFacts3c";
@@ -18,6 +18,7 @@ import { producedFraction } from "./exportRestart";
 import type { EstimateBasis } from "./exportTypes3c";
 import { timeLeftSeconds, type LiveFacts } from "./exportWords";
 import { describeLower } from "./lowerWords";
+import { noProgressQuestionOn } from "./noProgressQuestion";
 import { quickAvailable } from "./quickAvailable";
 import {
   ASSISTANT_SLOW_NOTE,

@@ -10,7 +10,8 @@
 //   - a look: inspect_media (the length, the size, what the pictures show IN WORDS, the loudness and
 //     the speech), video_ask and video_find_moment (the paid looks, with their 30-minute limits);
 //   - speech: get_transcript (the timeline's words, through each clip's trim, speed and position) and
-//     add_captions (caption clips from those words, chunked and timed by the app's own code);
+//     add_captions (caption clips from those words, chunked and timed by the app's own code), with where the voice
+//     filter hears no voice, as the app's own reply rows say it (voice.ts);
 //   - the probe: each file's length, size and sound track, so a clip placed whole runs its real length
 //     and a video with sound gets its linked audio clip, as in the app.
 // What stands in is only what needs pixels, sound or a disk: placement, the caption chunking, the
@@ -24,9 +25,19 @@ import type { ClientToolContext } from "../tools/context";
 import { mediaLookTimes, planTimelineLook, visibleClips } from "../tools/inspect";
 import { GRID_NOTE } from "../tools/inspectOverlay";
 import type { ClientToolRegistry } from "../tools/registry";
+import {
+  clipNoSpeech,
+  lookNoSpeech,
+  noSpeechCaptionsAnswer,
+  SPEECH_NONE,
+  transcriptClipEntry,
+  type UncaptionedClip,
+} from "../tools/noSpeechReply";
+import { playedSpan } from "../tools/speechSpans";
+import type { VoiceHeard } from "../tools/speechVoiceFilter";
 import { isUnsafeAgentRef } from "../tools/store";
 import { clipWordFrames } from "../tools/transcribe";
-import { applyCase, chunkWords, fitSpans, type CaptionWord } from "../timeline/captionChunk";
+import { applyCase, chunkWords, placeCues, type CaptionWord } from "../timeline/captionChunk";
 import { ctxApplyOp, loadTimeline } from "../timeline/engine";
 import { canvasFps, newId } from "../timeline/frames";
 import {
@@ -37,7 +48,16 @@ import {
 } from "../timeline/helpers";
 import type { Clip, Timeline } from "../timeline/model";
 import { lineWidthIn, planCanvas, resolveRenderPlan, textBox } from "../timeline/renderPlan";
-import { runLibraryOf, runMemberOp, studioStateOf } from "./studio";
+import { shortHash } from "../tools/hash";
+import {
+  fileMedia,
+  runLibraryOf,
+  runMemberOp,
+  STUDIO_FFMPEG_REF,
+  studioStateOf,
+  type StudioState,
+} from "./studio";
+import { heardVoice, voiceHeardOf } from "./voice";
 
 /** What the pictures show over [from, to) SOURCE seconds, in words. */
 export interface FootageShot {
@@ -71,6 +91,10 @@ export interface FootageClip {
   sound?: string;
   shots?: readonly FootageShot[];
   words?: FootageWords;
+  /** Where someone speaks in the file, [from, to) in SOURCE seconds, when `words` lists only some of what is said (a
+   *  long talk whose words are given only where a case needs them): the voice filter hears a voice there whether a
+   *  word is listed or not. Absent: the voice is where the words are (voice.ts), and a file with no words has none. */
+  voice?: readonly (readonly [number, number])[];
   /** The spoken language, as a short code. Default "en". */
   language?: string;
   loudness?: { integrated_lufs: number; true_peak_dbtp: number };
@@ -145,6 +169,12 @@ export function footageShotAt(c: FootageClip, t: number): string {
   return t < shots[0].from ? shots[0].shows : shots[shots.length - 1].shows;
 }
 
+/** What the voice filter hears in a footage file, as a transcript made with it carries it (voice.ts): a voice where its
+ *  words are, and where its `voice` says someone speaks; none in a file with neither, whatever its `sound` is. */
+export function footageVoice(c: FootageClip): VoiceHeard {
+  return voiceHeardOf([...heardVoice(c.words ?? [], c.duration_s), ...(c.voice ?? [])]);
+}
+
 // ── the probe ───────────────────────────────────────────────────────────────
 
 /** The ffprobe answer for a footage file, in the shape tools/media.ts probePath reads. */
@@ -180,6 +210,254 @@ function probeJson(c: FootageClip): Record<string, unknown> {
       size: String(sizeOf(c)),
     },
     streams,
+  };
+}
+
+// ── run_ffmpeg: a join of the footage's files ───────────────────────────────
+
+/** What a run_ffmpeg command makes of the footage when it joins footage files whole, one after
+ *  another, with the concat filter. */
+export interface FootageJoin {
+  /** The files, in the order the film plays them. */
+  parts: FootageClip[];
+  /** The film keeps their sound. */
+  sound: boolean;
+}
+
+/** Options that cut, loop or shift a file, drop its picture or sound, or filter it outside the one filter graph. */
+const NOT_WHOLE =
+  /^-(t|to|ss|sseof|fs|stream_loop|itsoffset|frames(:[va])?|vframes|aframes|an|vn|vf|af|filter(:[va])?|filter_script(:[va])?|filter_complex_script)$/;
+/** Options whose value `copy` passes a stream through unfiltered, which ffmpeg refuses beside a filter graph. */
+const CODEC = /^-(c|codec|vcodec|acodec)(:[va](:\d+)?)?$/;
+/** Filters that keep a stream's length and order (setpts and asetpts only as PTS-STARTPTS). */
+const KEEPS_LENGTH = new Set([
+  "scale",
+  "setsar",
+  "setdar",
+  "format",
+  "fps",
+  "settb",
+  "null",
+  "anull",
+  "aresample",
+  "aformat",
+  "pad",
+  "crop",
+  "volume",
+]);
+
+interface FilterChain {
+  ins: string[];
+  filters: string[];
+  outs: string[];
+}
+
+const filterName = (f: string): string => f.split("=")[0].trim();
+function keepsLength(f: string): boolean {
+  const name = filterName(f);
+  if (name === "setpts" || name === "asetpts")
+    return (
+      f
+        .slice(f.indexOf("=") + 1)
+        .replace(/\s+/g, "")
+        .toUpperCase() === "PTS-STARTPTS"
+    );
+  return KEEPS_LENGTH.has(name);
+}
+
+/** A filter graph's chains, or null when one cannot be read. */
+function chainsOf(graph: string): FilterChain[] | null {
+  const labels = (s: string) => [...s.matchAll(/\[([^\][]+)\]/g)].map((x) => x[1].trim());
+  const out: FilterChain[] = [];
+  for (const raw of graph.split(";")) {
+    const m = /^\s*((?:\[[^\][]+\]\s*)*)([^[\]]*?)\s*((?:\[[^\][]+\]\s*)*)$/.exec(raw);
+    const filters = (m?.[2] ?? "")
+      .split(",")
+      .map((f) => f.trim())
+      .filter(Boolean);
+    if (!m || !filters.length) return null;
+    out.push({ ins: labels(m[1]), filters, outs: labels(m[3]) });
+  }
+  return out;
+}
+
+/** concat's n, v and a, named or in that order (n=2, v=1, a=0 when left out). */
+function concatOptions(f: string): { n: number; v: number; a: number } | null {
+  const opts = { n: 2, v: 1, a: 0 };
+  const eq = f.indexOf("=");
+  if (eq < 0) return opts;
+  const order = ["n", "v", "a"] as const;
+  let next = 0;
+  for (const part of f.slice(eq + 1).split(":")) {
+    const [key, value] = part.includes("=") ? part.split("=") : [order[next++], part];
+    const k = String(key ?? "").trim();
+    if (k === "unsafe") continue;
+    const n = Number(value);
+    if (!(order as readonly string[]).includes(k) || !Number.isInteger(n) || n < 0) return null;
+    opts[k as (typeof order)[number]] = n;
+  }
+  return opts;
+}
+
+/** The input stream a pad names: [0], [0:v], [0:v:0], [0:a], [0:a:0], or by index, [0:0] and [0:1] (a
+ *  footage file's picture is its stream 0 and its sound stream 1, as the probe lists them). */
+function inputStream(label: string): { file: number; type: "v" | "a" | null } | null {
+  const typed = /^(\d+)(?::([va])(?::0)?)?$/.exec(label);
+  if (typed) return { file: Number(typed[1]), type: (typed[2] as "v" | "a" | undefined) ?? null };
+  const indexed = /^(\d+):([01])$/.exec(label);
+  return indexed ? { file: Number(indexed[1]), type: indexed[2] === "0" ? "v" : "a" } : null;
+}
+
+/** What run_ffmpeg makes of the footage when its command (`inputs`, `args`) joins footage videos
+ *  whole, one after another, with the concat filter: the files in the order the film plays them, and
+ *  whether it keeps their sound. Null for any other command, and for one ffmpeg would refuse: a cut, a
+ *  speed change, a file that is not footage, the concat demuxer or protocol (a list file, or MP4
+ *  parts joined as bytes), a stream copy beside the filter, a filter output nothing writes. What
+ *  those make is not known here. */
+export function footageJoin(footage: Footage, args: Record<string, unknown>): FootageJoin | null {
+  const inputs = args.inputs;
+  const argv = args.args;
+  if (!Array.isArray(inputs) || !Array.isArray(argv) || !argv.every((x) => typeof x === "string"))
+    return null;
+  const files: number[] = [];
+  const graphs: string[] = [];
+  const maps: string[] = [];
+  let inputFormat = false;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i] as string;
+    if (a === "-i") {
+      const m = /^\{in(\d+)\}$/.exec(String(argv[++i] ?? ""));
+      if (!m || inputFormat) return null;
+      files.push(Number(m[1]));
+    } else if (a === "-f") {
+      inputFormat = true;
+      i++;
+    } else if (a === "-filter_complex" || a === "-lavfi") graphs.push(String(argv[++i] ?? ""));
+    else if (a === "-map")
+      maps.push(
+        String(argv[++i] ?? "")
+          .trim()
+          .replace(/^\[(.*)\]$/, "$1"),
+      );
+    else if (NOT_WHOLE.test(a)) return null;
+    else if (CODEC.test(a) && String(argv[i + 1] ?? "") === "copy") return null;
+    else if (a.includes("{out}")) inputFormat = false;
+  }
+  if (graphs.length !== 1 || !files.length) return null;
+  const chains = chainsOf(graphs[0]);
+  if (!chains) return null;
+  const joins = chains.filter((c) => c.filters.some((f) => filterName(f) === "concat"));
+  if (joins.length !== 1 || filterName(joins[0].filters[0]) !== "concat") return null;
+  const join = joins[0];
+  const opts = concatOptions(join.filters[0]);
+  if (!opts || opts.n < 1 || opts.v !== 1 || opts.a > 1) return null;
+  if (join.filters.length > 1 && (opts.a > 0 || !join.filters.slice(1).every(keepsLength)))
+    return null;
+  // Every other chain passes one stream on, whole: its output label stands for its input.
+  const passes = new Map<string, string>();
+  for (const c of chains) {
+    if (c === join) continue;
+    if (c.ins.length !== 1 || c.outs.length !== 1 || !c.filters.every(keepsLength)) return null;
+    passes.set(c.outs[0], c.ins[0]);
+  }
+  const per = opts.v + opts.a;
+  const pads: { file: number; type: "v" | "a" | null }[] = [];
+  if (!join.ins.length) {
+    // Unlabelled pads take each file's streams in turn: ffmpeg links a pad to the first unused stream of its type.
+    for (let s = 0; s < opts.n; s++)
+      for (let j = 0; j < per; j++) pads.push({ file: s, type: null });
+  } else {
+    if (join.ins.length !== opts.n * per) return null;
+    for (const label of join.ins) {
+      let l = label;
+      for (let hops = 0; passes.has(l) && hops <= chains.length; hops++) l = passes.get(l)!;
+      const stream = inputStream(l);
+      if (!stream) return null;
+      pads.push(stream);
+    }
+  }
+  const parts: FootageClip[] = [];
+  for (let s = 0; s < opts.n; s++) {
+    const seg = pads.slice(s * per, (s + 1) * per);
+    const file = seg[0].file;
+    if (
+      seg.some(
+        (p, j) => p.file !== file || (p.type !== null && p.type !== (j < opts.v ? "v" : "a")),
+      )
+    )
+      return null;
+    const ref = files[file] === undefined ? undefined : inputs[files[file]];
+    const c = footageClip(footage, ref);
+    if (!c || c.kind !== "video" || (opts.a > 0 && !hasSound(c))) return null;
+    parts.push(c);
+  }
+  // Labelled outputs are written only where -map names them, and a picture nobody writes is refused; unlabelled
+  // ones all go to the output, beside nothing else.
+  if (join.outs.length) {
+    if (!maps.includes(join.outs[0]) || maps.some((m) => !join.outs.includes(m))) return null;
+  } else if (maps.length) return null;
+  const sound = opts.a > 0 && (!join.outs.length || maps.includes(join.outs[1]));
+  return { parts, sound };
+}
+
+/** The film a join makes: the parts one after another, what each shows (and says, and where its voice is, when the
+ *  sound is kept) moved along by the length of those before it, the first part's picture size and rate. Named as the
+ *  app names media a tool made, `media_` and a digest: of the file's bytes there, of what was joined here. */
+function joinedClip(join: FootageJoin, filename: string): FootageClip {
+  let at = 0;
+  const shots: FootageShot[] = [];
+  const words: [string, number, number][] = [];
+  const voice: [number, number][] = [];
+  for (const p of join.parts) {
+    for (const s of p.shots ?? []) shots.push({ from: s.from + at, to: s.to + at, shows: s.shows });
+    if (join.sound) {
+      for (const [w, a, b] of p.words ?? []) words.push([w, a + at, b + at]);
+      for (const [a, b] of p.voice ?? []) voice.push([a + at, b + at]);
+    }
+    at += p.duration_s ?? 0;
+  }
+  const first = join.parts[0];
+  const made = `run_ffmpeg|${filename}|${join.parts.map((p) => p.media_ref).join("+")}|${join.sound}`;
+  return {
+    media_ref: `media_${shortHash(made)}`,
+    filename,
+    kind: "video",
+    duration_s: round3(at),
+    width: widthOf(first),
+    height: heightOf(first),
+    fps: fpsOfClip(first),
+    audio: join.sound,
+    ...(join.sound && first.sound ? { sound: first.sound } : {}),
+    ...(join.sound && first.loudness ? { loudness: first.loudness } : {}),
+    shots,
+    ...(words.length ? { words } : {}),
+    ...(voice.length ? { voice } : {}),
+    language: first.language,
+  };
+}
+
+/** What the plain studio's run_ffmpeg (studio.ts) answers whatever the command, for one the footage cannot answer: one 6 s
+ *  film, filed in the run's library under one id. Kept word for word with it: scenarios.gap_media.test.ts compares the
+ *  two. */
+function plainFfmpegReply(state: StudioState, a: Record<string, unknown>): Record<string, unknown> {
+  const command = a.command ?? a.args;
+  state.ffmpegCalls.push({
+    command: typeof command === "string" && command ? command : "-i in.mp4 out.mp4",
+  });
+  fileMedia(runLibraryOf(state), {
+    id: STUDIO_FFMPEG_REF,
+    filename: "ffmpeg_out.mp4",
+    kind: "video",
+    folder: "",
+  });
+  return {
+    ok: true,
+    media_ref: STUDIO_FFMPEG_REF,
+    filename: "ffmpeg_out.mp4",
+    kind: "video",
+    duration_s: 6,
+    video: { width: 1080, height: 1920, fps: 30, codec: "h264" },
+    audio: null,
   };
 }
 
@@ -277,6 +555,9 @@ export function useFootage(
   ctx: ClientToolContext,
   footage: Footage,
 ): void {
+  // This run's footage: the case's files, then the films its run_ffmpeg joins make of them (below).
+  const clips: FootageClip[] = [...footage.clips];
+  footage = { clips };
   ctx.runner = footageRunner(footage, ctx.runner);
   const inLibrary = new Set(
     footage.clips.filter((c) => c.inLibrary !== false).map((c) => c.media_ref),
@@ -517,12 +798,20 @@ export function useFootage(
     const segs = (c.words ?? []).filter(inWin).map(project).filter(keep);
     const truncated = segs.length > SEGMENT_CAP;
     const next = truncated ? segs[SEGMENT_CAP][1] : null;
+    // Where the filter heard no voice over the stretch looked at, as tools/inspect.ts says it: a stretch with no voice
+    // and no sentence has no language.
+    const voice = lookNoSpeech(
+      footageVoice(c),
+      { start, end, clip: clip ? { placed: clip, fps } : null },
+      segs.length,
+    );
     return {
       format: fmt,
-      language: c.language ?? "en",
+      language: voice.speech === SPEECH_NONE ? null : (c.language ?? "en"),
       segments: segs.slice(0, SEGMENT_CAP),
       truncated,
       ...(clip ? { next_start_frame: next } : { next_start_s: next }),
+      ...voice,
       ...(words
         ? {
             words_format: fmt,
@@ -818,6 +1107,12 @@ export function useFootage(
       ? footageWordRows(c).map(([word, s, e]) => ({ word, start_seconds: s, end_seconds: e }))
       : [];
   };
+  /** What the filter heard in a placed clip's file; undefined for a file the footage does not hold or one with no
+   *  sound to filter, of which nothing is known. */
+  const voiceOf = (clip: Clip): VoiceHeard | undefined => {
+    const c = footageClip(footage, clip.media_ref);
+    return c && hasSound(c) ? footageVoice(c) : undefined;
+  };
 
   registry.register("get_transcript", async (args) => {
     const a = (args ?? {}) as Args;
@@ -846,7 +1141,16 @@ export function useFootage(
         if (tf < from || tf >= to || tf >= Number(clip.timeline_out)) continue;
         rows.push([idx++, text, tf, te]);
       }
-      if (rows.length) clips.push({ clip_id: clip.id, track_id: track, words: rows });
+      // A clip the filter heard no voice in is listed as no speech; one with words carries where it heard none (the
+      // app's own entry, noSpeechReply.ts).
+      const played = playedSpan(clip, fps, from, to);
+      const entry = transcriptClipEntry(
+        String(clip.id),
+        track,
+        rows,
+        clipNoSpeech(voiceOf(clip), played, clip, fps, rows.length),
+      );
+      if (entry) clips.push(entry);
     }
     const preview = clips
       .flatMap((x) => (x.words as [number, string, number, number][]).map((r) => r[1]))
@@ -948,7 +1252,24 @@ export function useFootage(
       }
       if (cues.length) cuesByTrack.set(trackId, cues);
     }
-    if (!cuesByTrack.size) return { ok: false, error: "no speech detected to caption" };
+    if (!cuesByTrack.size) {
+      // No words in any clip read: the app's own answer names them and where the filter heard no voice.
+      const read: UncaptionedClip[] = [];
+      for (const trackId of wantTrack ? [wantTrack] : [...byTrack.keys()])
+        for (const clip of byTrack.get(trackId) ?? [])
+          read.push({
+            clip_id: String(clip.id),
+            track_id: trackId,
+            ...clipNoSpeech(
+              voiceOf(clip),
+              playedSpan(clip, fps, -Infinity, Infinity),
+              clip,
+              fps,
+              0,
+            ),
+          });
+      return noSpeechCaptionsAnswer(read) ?? { ok: false, error: "no speech detected to caption" };
+    }
     const [sourceTrack, raw] = [...cuesByTrack.entries()].sort(
       (x, y) => y[1].length - x[1].length,
     )[0];
@@ -956,18 +1277,8 @@ export function useFootage(
     const limit = Math.max(
       ...(byTrack.get(sourceTrack) ?? []).map((x) => Number(x.timeline_out) || 0),
     );
-    const fitted = fitSpans(
-      raw.map((x) => ({ in: x.in, out: x.out })),
-      { maxGapFrames: Math.round(maxGap * fps), limit },
-    );
-    const placed: { in: number; out: number; text: string; words: Run[] }[] = [];
-    let cursor = 0;
-    for (const span of fitted) {
-      while (cursor < raw.length && raw[cursor].in < span.in) cursor++;
-      const src = raw[Math.min(cursor, raw.length - 1)];
-      placed.push({ ...src, in: span.in, out: span.out });
-      cursor++;
-    }
+    // Every cue is placed, as the app places them: cues whose words came to start on one frame share one caption.
+    const placed = placeCues(raw, { maxGapFrames: Math.round(maxGap * fps), limit }, fps);
     if (!placed.length) return { ok: false, error: "no speech detected to caption" };
     const group = newId("cap");
     return ctxApplyOp(ctx, "add_captions", (draft) => {
@@ -1004,4 +1315,43 @@ export function useFootage(
       return { created, count: created.length, caption_group: group, source_track: sourceTrack };
     });
   });
+
+  // ── run_ffmpeg ────────────────────────────────────────────────────────────
+  // A command that joins the footage's videos whole makes a film the stand-ins then know as one more file of this
+  // run's footage, in the library: the probe, the library and the looks answer for it as for the others. The reply is
+  // the real tool's (tools/media.ts runFfmpegTool): the film's media_ref, the output's name and its probe; the app files
+  // every media output in the library, whatever its size (art-daddy/backlog#271). The same join made again gives the
+  // same media_ref here, as the same bytes would there. What any other command makes is not known here: the plain
+  // studio answers it.
+  const studio = studioState;
+  if (studio)
+    registry.register("run_ffmpeg", async (args) => {
+      const a = (args ?? {}) as Args;
+      const join = footageJoin(footage, a);
+      const filename = str(a.output_name);
+      const writes = Array.isArray(a.args) && a.args.some((x) => String(x).includes("{out}"));
+      if (
+        !join ||
+        !writes ||
+        kindOf(filename) !== "video" ||
+        /[\\/]|\.\./.test(filename) ||
+        !join.parts.every((p) => known(p.media_ref))
+      )
+        return plainFfmpegReply(studio, a);
+      studio.ffmpegCalls.push({ command: (a.args as string[]).join(" ") });
+      const made = joinedClip(join, filename);
+      const film = clips.find((c) => c.media_ref === made.media_ref) ?? made;
+      if (film === made) clips.push(made);
+      inLibrary.add(film.media_ref);
+      const probe = metadataOf(film);
+      return {
+        ok: true,
+        media_ref: film.media_ref,
+        filename: film.filename,
+        kind: "video",
+        duration_s: probe.duration_s,
+        video: probe.video,
+        audio: probe.audio,
+      };
+    });
 }

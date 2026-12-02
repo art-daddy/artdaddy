@@ -1,0 +1,31 @@
+# Runs CI's macOS jobs on a pull request when the label `mac` is added to it.
+#
+# A pull request's own CI leaves its macOS jobs out unless it carries that label (ci.yml's header says when they run,
+# and why). Adding a label is not a push, so CI does not run again by itself. This calls ci.yml with macos_only, which
+# runs the macOS entries alone, on the pull request's merge commit as CI does: its Windows and Linux jobs already ran.
+#
+# Why not `labeled` in ci.yml's own triggers: that run would share CI's concurrency group and cancel a CI run still
+# going, and the jobs it did not run (the tool contract, the secret scan, ...) would be listed as skipped under the
+# same names as the checks that ran on the same commit, where a newer skipped row can be read in place of a failed
+# one. Called from here, every check is named after this workflow and its job ("macOS jobs / ..."), and ci.yml's
+# concurrency group carries this workflow's name, so neither can happen.
+#
+# GitHub cannot filter `labeled` by the label's name: adding any other label starts a run whose one job is skipped.
+# Adding `mac` again (after removing it) runs the macOS jobs again, and a run still going for the label is cancelled.
+name: CI macOS on label
+
+on:
+  pull_request:
+    types: [labeled]
+
+# What the macOS jobs need: they read the code and use only the run's own token.
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS jobs
+    if: github.event.label.name == 'mac' && github.event.pull_request.state == 'open'
+    uses: ./.github/workflows/ci.yml
+    with:
+      macos_only: true

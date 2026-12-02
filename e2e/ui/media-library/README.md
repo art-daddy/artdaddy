@@ -8,22 +8,34 @@ Space, playing to the end, the sound on the master meter, a cut, the zoom, an HE
 machine with no WebGL2. They judge what the person gets: the screen (the stage's pixels, read from a screenshot) and
 the saved project (`internals/library.json`, `internals/timeline.json`, the project's own `library/` folder).
 
+`bigOutput.spec.ts` has the agent join clips with `run_ffmpeg` into a film over the 64 MiB read ceiling: the model must
+be told its `media_ref`, and the film must be filed by its content and placed by that ref. It also presses Stop while
+the finished film is filed (nothing of it may be left), and fails the catalog's write as a full drive does (the film
+must be kept whole in its run folder, the model and the person told why with no path, and a second run must file those
+same bytes). The QA shell's `remove_file` leaves a folder in place where the app's Rust command removes it whole, so
+the spec stands between them and removes a folder as the app does. Its real-app twin, driven over MCP with the other
+ways out (ffmpeg failing, a cancel, a close, a catalog another program holds, the app killed) and what stays on disk, is
+`e2e/desktop/media-library/bigOutput.mjs`.
+
 ```
 npm run e2e:ui -- e2e/ui/media-library e2e/ui/preview
 ```
 
 ## A file of a type ArtDaddy does not take
 
-`unsupported.spec.ts` (art-daddy/backlog#269, art-daddy/artdaddy#64) brings in what the app refuses: a camera's raw
+`unsupported.spec.ts` (art-daddy/backlog#269, art-daddy/artdaddy#64 and #80) brings in what the app refuses: a camera's raw
 file, a PDF, a LUT and a text file dropped on the library, a track, the chat and the start screen; a raw file typed into
 the + button's and the paperclip's Open dialog, handed to the library's upload, picked with File > Import Media and with
-the start screen's Add footage; the agent's `import_media` on an AVCHD file and two folders. It reads the notice's exact
+the start screen's Add footage; the agent's `import_media` on an AVCHD file, a raw file, a RED file, a text file and
+three folders. Since #80 footage is told to use MP4 or another type ArtDaddy takes, never how to make a copy, and a
+document is told what it is, not to use an MP4; two types the app does not know by name (`.mts`, `.wmv`) dropped with a
+video still go without a word, as #64 left them. It reads the notice's exact
 words, the saved catalog, every file under the project and the shell's reads (a refusal reads no byte), and checks that
 files that came in before still do (an MP4 called `footage` led by a `uuid` box, `clip.mp4.backup`, `.mp4`). Two
 expected failures:
 File > Import Media says only "Linked 0 file(s)" (art-daddy/backlog#143), and a refusal in a drop is replaced by a
-later failure in the same drop (one notice at a time). The real-app half (a drag from the shell, the Windows Open
-dialog's name box, `import_media` over MCP) is `e2e/desktop/media-library/unsupported.mjs`.
+later failure in the same drop (one notice at a time). The real-app half (a drag from the shell, a folder included, the
+Windows Open dialog's name box, `import_media` over MCP) is `e2e/desktop/media-library/unsupported.mjs`.
 
 ## How it works
 
@@ -51,12 +63,15 @@ The preview tests skip WebKit on Windows (no WebGL2, no WebCodecs there), as the
 specs. Known bugs are marked with `knownBug` (from the agent lane's rig): the test fails today for that reason only,
 and turns red the day the bug is fixed.
 
-Two known bugs come and go with timing, so they cannot be expected failures:
+The sound test fails on any silence on a machine that plays a tone. A clip's sound file
+(`internals/cache/preview/audio_*.wav`) must be written by exactly one ffmpeg run, and nothing may read it before it
+is whole (art-daddy/backlog#146): the rig notes every file the app reads through the asset protocol (`assetReadsOf`,
+with what each read got and a hash of it), `previewSoundRuns` counts the ffmpeg runs that wrote each sound file (under
+its own name or a temporary one), and `tornPreviewSound` lists the reads that met a file other than the one there now
+(missing, shorter, or other bytes: a read of the whole length with a header another run had just emptied is one).
 
-- A clip just placed can play silent in the preview, because its sound is read while ffmpeg still writes it. The rig
-  notes every file the app reads through the asset protocol (`assetReadsOf`); when the meter stays silent and a torn
-  read of the clip's sound is seen (`tornPreviewSound`), the sound test adds a "known bug" annotation with that
-  evidence. Any other silence fails.
+One known bug comes and goes with timing, so it cannot be an expected failure:
+
 - A click made just as a phone (HEVC) video's preview copy comes in can leave the first picture on the stage. The HEVC
   test clicks once the copy is in use, so a click during the copy is not covered.
 
@@ -64,5 +79,5 @@ Two known bugs come and go with timing, so they cannot be expected failures:
 
 Recorded with the shared helper (`e2e/lib/timing`): `import: one video linked to its library tile`, `import: a dropped
 video to its library tile`, `preview: open a project to its first picture`, `preview: seek to a new picture`,
-`preview: an HEVC clip to its first true picture` and `import: a refused file's message after a drop`, each with the
-browser in its name.
+`preview: an HEVC clip to its first true picture`, `run_ffmpeg: ffmpeg's end to the model's next round, a 90 MB join` and
+`import: a refused file's message after a drop`, each with the browser in its name.

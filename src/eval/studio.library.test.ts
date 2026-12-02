@@ -323,14 +323,17 @@ const WAYS: readonly Way[] = [
   },
 ];
 
-/** Where the app's code files media in the project's library (its one door: tools/import.ts registerLibraryClip, and
- *  registerPendingClip for a generation), and the ways above that stand for each. Two more paths put a row there
+/** Where the app's code files media in the project's library (its one door: tools/import.ts registerLibraryClip,
+ *  registerPendingClip for a generation, and registerOwnedOutput, which files a file a tool wrote in a folder of its
+ *  own through registerLibraryClip), and the ways above that stand for each. Two more paths put a row there
  *  without that door, and the stand-ins model neither: library_op rescan, for a file someone put in the project's
  *  library folder outside the app, and the undo of a delete, which puts its row back (tools/library.ts). */
 const DOORS: Record<string, readonly string[]> = {
   "src/tools/import.ts": ["an import", "an import of the case's own footage"],
-  // run_ffmpeg and crop_image; also the withdrawn clip_video, whose stand-in files what it makes too.
+  // run_ffmpeg and crop_image, through registerOwnedOutput; also the withdrawn clip_video, whose stand-in files what
+  // it makes too.
   "src/tools/media.ts": ["an ffmpeg output", "a crop"],
+  // download_video, through registerOwnedOutput.
   "src/tools/net.ts": ["a download"],
   "src/tools/web.ts": ["a page's picture"],
   "src/tools/genJobs.ts": [
@@ -362,8 +365,10 @@ function doorCallers(): string[] {
           .split("\n")
           .some(
             (line) =>
-              /\b(registerLibraryClip|registerPendingClip)\(/.test(line) &&
-              !/function (registerLibraryClip|registerPendingClip)\(/.test(line),
+              /\b(registerLibraryClip|registerPendingClip|registerOwnedOutput)\(/.test(line) &&
+              !/function (registerLibraryClip|registerPendingClip|registerOwnedOutput)\(/.test(
+                line,
+              ),
           )
       )
         out.push(path.relative(process.cwd(), p).replace(/\\/g, "/"));

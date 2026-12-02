@@ -2,6 +2,10 @@
 // that transcription finish (owner decision 2026-10-04). The transcript is kept in
 // the app cache, where another project finds it; nothing is written into the closed project from the
 // moment it closed; and whisper's scratch is gone from the work folder when it is done.
+// The voice filter's model is found where the installer puts it, as the app finds it, so the run is the
+// shipped one: the filter alone first (the project closes as that launch starts), then the decode
+// (art-daddy/backlog#318). On an engine without the filter's patch (the b3 build) this fails, as
+// speechMusic.smoke.e2e.ts does: the filter cannot run there, and that is reported.
 // Run: npx vitest run --config vitest.smoke.config.ts src/store/indexClose.smoke.e2e.ts
 import { spawnSync } from "node:child_process";
 import { existsSync, promises as fsp } from "node:fs";
@@ -9,6 +13,11 @@ import os from "node:os";
 import path from "node:path";
 
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+vi.mock("@tauri-apps/api/path", async () => {
+  const p = await import("node:path");
+  return { resolveResource: async (r: string) => p.resolve(process.cwd(), "src-tauri", r) };
+});
 
 import { IndexCoordinator } from "./indexCoordinator";
 import type { CommandResult, CommandRunner } from "../tools/command";
@@ -91,9 +100,13 @@ describe("closing a project while its indexer transcribes (4i)", () => {
       let whisperStarted!: () => void;
       const started = new Promise<void>((r) => (whisperStarted = r));
       const whisper: CommandResult[] = [];
+      const launches: string[][] = [];
       const watching: CommandRunner = {
         async run(program, args, signal, cwd, onStdout) {
-          if (program === "whisper-cli") whisperStarted();
+          if (program === "whisper-cli") {
+            whisperStarted();
+            launches.push(args);
+          }
           const r = await nodeRunner.run(program, args, signal, cwd, onStdout);
           if (program === "whisper-cli") whisper.push(r);
           return r;
@@ -120,8 +133,10 @@ describe("closing a project while its indexer transcribes (4i)", () => {
         }
         await new Promise((r) => setTimeout(r, 250));
       }
-      // whisper ran to its end, not killed by the close...
-      expect(whisper.map((r) => r.code)).toEqual([0]);
+      // The filter alone first (the project closed as it started), then the decode: whisper ran to its end both
+      // times, not killed by the close...
+      expect(launches.map((a) => a.includes("--vad-spans-only"))).toEqual([true, false]);
+      expect(whisper.map((r) => r.code)).toEqual([0, 0]);
       // ...its words are kept, and another project reads them without running anything...
       expect(words).toEqual(expect.arrayContaining(["quick", "brown", "fox", "closed"]));
       // ...nothing in the closed project changed after the close...

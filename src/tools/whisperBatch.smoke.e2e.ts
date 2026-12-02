@@ -12,13 +12,20 @@ import { existsSync, promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { shippedSidecar } from "../test/sidecars";
 import type { CommandRunner } from "./command";
 import { joinPath } from "./store";
 import { ensureTranscripts, peekTranscript, whisperModelPath } from "./transcribe";
 import { mkCtx, nodeFs, nodeRunner } from "./__e2e";
+
+// The app's bundled resources where the installer puts them, the voice filter's model among them (resources/speech): the
+// engine reads the clips with the filter on, as the app runs it, and each clip must come back with its own record of it.
+vi.mock("@tauri-apps/api/path", async () => {
+  const p = await import("node:path");
+  return { resolveResource: async (r: string) => p.resolve(process.cwd(), "src-tauri", r) };
+});
 
 const proj = joinPath(os.tmpdir(), `artdaddy-whisper-batch-${Date.now()}`);
 const model = whisperModelPath(proj, "small");
@@ -92,10 +99,13 @@ describe("the shipped engine over several clips", () => {
       const outcomes = await ensureTranscripts(ctx, files, "small", "en");
       expect(outcomes.map((o) => (o.ok ? "ok" : String(o.error)))).toEqual(files.map(() => "ok"));
 
-      // ONE process, with every clip in it
-      expect(launches).toHaveLength(1);
-      expect(flagValues(launches[0], "-f")).toHaveLength(CLIPS.length);
-      expect(new Set(flagValues(launches[0], "-of")).size).toBe(CLIPS.length);
+      // ONE decoding process, with every clip in it, after the filter heard them all in one launch of its own (masking)
+      expect(launches.map((a) => a.includes("--vad-spans-only"))).toEqual([true, false]);
+      for (const a of launches) {
+        expect(flagValues(a, "-f")).toHaveLength(CLIPS.length);
+        expect(new Set(flagValues(a, "-of")).size).toBe(CLIPS.length);
+      }
+      expect(launches[1], "the decode carries none of the filter").not.toContain("--vad");
 
       // each clip says its own sentence and nobody else's
       for (const [i, c] of CLIPS.entries()) {
@@ -103,6 +113,7 @@ describe("the shipped engine over several clips", () => {
         const words = (kept?.words ?? []).map((w) => w.word.toLowerCase()).join(" ");
         console.log(`[whisper batch] clip ${i + 1}:`, words); // eslint-disable-line no-console
         expect(words, `clip ${i + 1}`).toContain(c.word);
+        expect(kept?.voice?.found, `clip ${i + 1}: the filter heard its voice`).toBe(true);
         for (const [j, other] of CLIPS.entries())
           if (j !== i)
             expect(words, `clip ${i + 1} must not say clip ${j + 1}'s word`).not.toContain(
