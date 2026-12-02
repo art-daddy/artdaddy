@@ -147,8 +147,9 @@ export function judgeDrawn(pic, spec) {
   return out;
 }
 
-/** The kinds of real SVG of scenario 2. `ffmpeg` makes the embedded JPEG. Returns name -> { file, size, pixels, ... }. */
-export function writeKinds(dir, { ffmpeg }) {
+/** The kinds of real SVG of scenario 2. `ffmpeg` makes the embedded JPEG unless `jpeg` (its bytes) is given. Returns
+ *  name -> { file, size, pixels, ... }. */
+export function writeKinds(dir, { ffmpeg, jpeg } = {}) {
   mkdirSync(dir, { recursive: true });
   const out = {};
   const put = (name, text, spec) => {
@@ -221,12 +222,14 @@ export function writeKinds(dir, { ffmpeg }) {
     {
       what: "gradients",
       size: drawnSize(600, 300),
+      // Wide enough for an engine that blends in another colour space (WebKit on macOS draws with Core Graphics): the
+      // rule judged is that each gradient runs from its first colour to its last, not one engine's arithmetic.
       pixels: [
-        px(3, 256, { rgba: [253, 0, 2, 255] }, 12),
-        px(508, 256, { rgba: [2, 0, 253, 255] }, 12),
-        px(256, 256, { rgba: [128, 0, 127, 255] }, 20),
+        px(3, 256, { rgba: [253, 0, 2, 255] }, 30),
+        px(508, 256, { rgba: [2, 0, 253, 255] }, 30),
+        px(256, 256, { rgba: [128, 0, 127, 255] }, 70),
         px(768, 256, { rgba: [255, 255, 255, 255] }, 16),
-        px(1021, 256, { rgba: [5, 162, 5, 255] }, 24),
+        px(1021, 256, { rgba: [5, 162, 5, 255] }, 40),
       ],
     },
   );
@@ -310,23 +313,25 @@ export function writeKinds(dir, { ffmpeg }) {
   // subfolder, so importing the kinds' folder (only the files directly inside it) does not take it too.
   mkdirSync(path.join(dir, "_src"), { recursive: true });
   const jpg = path.join(dir, "_src", "photo-for-svg.jpg");
-  execFileSync(ffmpeg, [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-y",
-    "-f",
-    "lavfi",
-    "-i",
-    "color=c=0xffd000:s=200x150",
-    "-vf",
-    "drawbox=x=100:y=0:w=100:h=150:color=0x7020a0:t=fill",
-    "-frames:v",
-    "1",
-    "-q:v",
-    "2",
-    jpg,
-  ]);
+  if (jpeg) writeFileSync(jpg, jpeg);
+  else
+    execFileSync(ffmpeg, [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=0xffd000:s=200x150",
+      "-vf",
+      "drawbox=x=100:y=0:w=100:h=150:color=0x7020a0:t=fill",
+      "-frames:v",
+      "1",
+      "-q:v",
+      "2",
+      jpg,
+    ]);
   const b64 = readFileSync(jpg).toString("base64");
   put(
     "photo-embedded.svg",
@@ -479,7 +484,7 @@ export function writeKinds(dir, { ffmpeg }) {
 }
 
 /** The hostile files of scenario 4. `port` is the local listener's; `secret` a picture that must never show up. */
-export function writeHostile(dir, { port, secret }) {
+export function writeHostile(dir, { port, secret, big17 = true }) {
   mkdirSync(dir, { recursive: true });
   const out = {};
   const put = (name, text, spec) => {
@@ -580,29 +585,31 @@ export function writeHostile(dir, { port, secret }) {
     { what: "an entity that reads a file (XXE)", refused: /asks to read other files/ },
   );
 
-  // 17 MB: a valid drawing under a long comment, so only its size can refuse it.
-  const big = path.join(dir, "big-17mb.svg");
-  const head = `<svg ${NS} width="200" height="100"><rect width="200" height="100" fill="#f00"/><!-- `;
-  const tail = " --></svg>\n";
-  const total = 17 * 1024 * 1024;
-  const fd = openSync(big, "w");
-  try {
-    writeSync(fd, head);
-    const chunk = Buffer.alloc(1024 * 1024, "a");
-    let left = total - head.length - tail.length;
-    while (left > 0) {
-      writeSync(fd, chunk, 0, Math.min(chunk.length, left));
-      left -= chunk.length;
+  // 17 MB: a valid drawing under a long comment, so only its size can refuse it (the door's rule, before a byte is read).
+  if (big17) {
+    const big = path.join(dir, "big-17mb.svg");
+    const head = `<svg ${NS} width="200" height="100"><rect width="200" height="100" fill="#f00"/><!-- `;
+    const tail = " --></svg>\n";
+    const total = 17 * 1024 * 1024;
+    const fd = openSync(big, "w");
+    try {
+      writeSync(fd, head);
+      const chunk = Buffer.alloc(1024 * 1024, "a");
+      let left = total - head.length - tail.length;
+      while (left > 0) {
+        writeSync(fd, chunk, 0, Math.min(chunk.length, left));
+        left -= chunk.length;
+      }
+      writeSync(fd, tail);
+    } finally {
+      closeSync(fd);
     }
-    writeSync(fd, tail);
-  } finally {
-    closeSync(fd);
+    out["big-17mb.svg"] = {
+      file: big,
+      what: "a 17 MB file",
+      refused: /it is 17\.0 MB, and an SVG picture can be at most 16\.0 MB/,
+    };
   }
-  out["big-17mb.svg"] = {
-    file: big,
-    what: "a 17 MB file",
-    refused: /it is 17\.0 MB, and an SVG picture can be at most 16\.0 MB/,
-  };
 
   const rects = [];
   for (let i = 0; i < 300_000; i++)
