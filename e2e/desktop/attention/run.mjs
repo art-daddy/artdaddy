@@ -531,8 +531,13 @@ async function main() {
     await refuse();
 
     // 3. A confirm in the same absence: the request is already out (it lasts until the window is in front).
-    await press("New chat", `document.querySelector('[aria-label="New chat"]')`); // puts the chat with the approvals away
-    await sleep(500);
+    //    New chat puts the chat with the approvals away, so it can be deleted; it is offered once the turn is over.
+    await d.waitFor(
+      `document.querySelector('[aria-label="New chat"]')?.disabled === false`,
+      30_000,
+    );
+    await press("New chat", `document.querySelector('[aria-label="New chat"]')`);
+    await d.waitFor(`document.body.innerText.includes('Ask anything, or start with:')`, 30_000);
     await scenario(
       "confirm, same absence: the request already out, nothing more asked",
       confirmDelete,
