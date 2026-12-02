@@ -3,12 +3,27 @@
 // envelope (it played keyframe[0] flat for the whole clip). Both survived because nothing here
 // was tested at all. These drive the real class through a fake AudioContext and assert what was
 // SCHEDULED, not what the code says it does.
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PreviewAudio, setPreviewAudioRunner } from "./audioEngine";
+import { conformWindow } from "./conformAudio";
 import { resolveSourceUrl } from "./resolve";
 import { useProjectNotice } from "../store/projectNotice";
+import { DATA_OFFSET, MemDisk, ffmpegLike, serveDisk, wavSample } from "../test/conformDisk";
+import {
+  type AssetRead,
+  ignoringRanges,
+  realFile,
+  serveLikeTauri,
+  virtualWav,
+} from "../test/wavAsset";
+import { webkitPlays } from "../test/webkitSource";
 import type { Timeline } from "../timeline/model";
+import { clearHasAudioCache } from "../timeline/placement";
+import { ProjectStoreAccess } from "../tools/store";
 
 vi.mock("./resolve", () => ({ resolveSourceUrl: vi.fn(async () => "blob:fake") }));
 
@@ -62,27 +77,69 @@ class FakeSource {
   playbackRate = { value: 1 };
   buffer: unknown = null;
   loop = false;
+  loopStart = 0;
+  loopEnd = 0;
   onended: (() => void) | null = null;
-  started: Array<[number, number, number | undefined]> = [];
+  started: Array<[number, number | undefined, number | undefined]> = [];
+  /** The context's clock when start() was called. */
+  calledAt: number[] = [];
+  /** What stop() was given (undefined: at once), with the clock when it was called. */
+  stops: Array<[number | undefined, number]> = [];
+  to: unknown = null;
+  constructor(private readonly clock: () => number = () => 0) {}
   connect<T>(next: T): T {
+    this.to = next;
     return next;
   }
   disconnect() {}
-  start(when: number, offset: number, dur?: number) {
+  start(when: number, offset?: number, dur?: number) {
     this.started.push([when, offset, dur]);
+    this.calledAt.push(this.clock());
   }
-  stop() {}
+  stop(when?: number) {
+    this.stops.push([when, this.clock()]);
+  }
+}
+
+/** What `createBuffer` hands back: real sample storage, so a test can read what a node plays. */
+class FakeBuffer {
+  readonly data: Float32Array[];
+  constructor(
+    readonly numberOfChannels: number,
+    readonly length: number,
+    readonly sampleRate: number,
+  ) {
+    this.data = Array.from({ length: numberOfChannels }, () => new Float32Array(length));
+  }
+  get duration() {
+    return this.length / this.sampleRate;
+  }
+  getChannelData(c: number) {
+    return this.data[c];
+  }
 }
 
 class FakeCtx {
   currentTime = 0;
+  sampleRate = 48_000;
   destination = {};
   gains: FakeGain[] = [];
   sources: FakeSource[] = [];
   analysers: FakeAnalyser[] = [];
   splitters: FakeSplitter[] = [];
+  buffers: FakeBuffer[] = [];
   /** Set false to model a browser (or a test env) with no analyser support. */
   meteringSupported = true;
+  /** Seconds the clock moves on for each frame of a buffer made: building a piece takes time. */
+  buildCost = 0;
+  /** Seconds the clock moves on while a source is made: the page held up after the engine's last
+   *  look at the clock, before its start(). */
+  handOffCost = 0;
+  /** How far ahead of currentTime the browser is already rendering: a start() for a moment before
+   *  that comes out late, from the buffer's first frame (Chrome; QA of #67 saw it 12 ms ahead). */
+  renderAhead = 0;
+  /** Whether anything was decoded or built on this context (not on one an earlier test left playing). */
+  decoded = false;
   createGain() {
     const g = new FakeGain();
     this.gains.push(g);
@@ -101,13 +158,21 @@ class FakeCtx {
     return s;
   }
   createBufferSource() {
-    const s = new FakeSource();
+    this.currentTime += this.handOffCost;
+    const s = new FakeSource(() => this.currentTime);
     this.sources.push(s);
     return s;
   }
+  createBuffer(channels: number, length: number, rate: number) {
+    this.decoded = true;
+    this.currentTime += length * this.buildCost;
+    const b = new FakeBuffer(channels, length, rate);
+    this.buffers.push(b);
+    return b;
+  }
   decodeAudioData() {
-    decoded = true;
-    return Promise.resolve({ duration: 10, sampleRate: 48000 });
+    this.decoded = true;
+    return Promise.resolve({ duration: 10, sampleRate: 48000, length: 480_000 });
   }
   resume() {
     return Promise.resolve();
@@ -118,11 +183,10 @@ class FakeCtx {
 }
 
 let ctx: FakeCtx;
-let decoded = false;
 
 beforeEach(() => {
   ctx = new FakeCtx();
-  decoded = false;
+  clearHasAudioCache();
   useProjectNotice.getState().clear();
   // Default to "no ffmpeg": these suites test the decode/scheduling maths, and letting
   // platform detection pick the path would make them agree with whatever it returned.
@@ -156,7 +220,7 @@ async function load(clip: Record<string, unknown>) {
 async function play(clip: Record<string, unknown>, fromSec = 0) {
   const audio = await load(clip);
   // decode() is fire-and-forget; the buffer has to land before play() can schedule anything.
-  await vi.waitFor(() => expect(decoded).toBe(true));
+  await vi.waitFor(() => expect(ctx.decoded).toBe(true));
   audio.play(fromSec);
   return audio;
 }
@@ -167,6 +231,14 @@ const schedules = () => ctx.gains.map((g) => g.gain.events).filter((e) => e.leng
 /** Fill an analyser's block with a steady tone so a read reports that peak. */
 const feed = (a: FakeAnalyser, amplitude: number) => {
   a.block = Array.from({ length: a.fftSize }, (_, i) => (i % 2 ? amplitude : -amplitude));
+};
+
+/** Serve every extract as a 48 kHz stereo WAV of `seconds`, the way the desktop app serves it. */
+const serveExtract = (seconds: number): AssetRead[] => {
+  const reads: AssetRead[] = [];
+  const tone = (f: number) => (f % 200) * 100 - 10_000;
+  vi.stubGlobal("fetch", serveLikeTauri(virtualWav(Math.round(seconds * 48_000), tone), reads));
+  return reads;
 };
 
 describe("preview audio — metering", () => {
@@ -215,7 +287,7 @@ describe("preview audio — metering", () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     audio.setStore({ projectDir: "/p" } as any);
     audio.load(twoTracks());
-    await vi.waitFor(() => expect(decoded).toBe(true));
+    await vi.waitFor(() => expect(ctx.decoded).toBe(true));
     audio.play(0);
     return audio;
   };
@@ -363,7 +435,7 @@ describe("preview audio — what plays at all", () => {
       disabled: true,
     });
     audio.play(0);
-    expect(decoded).toBe(false);
+    expect(ctx.decoded).toBe(false);
     expect(ctx.sources.length).toBe(0);
   });
 
@@ -393,7 +465,7 @@ describe("preview audio — binding to a project", () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     audio.setStore({ projectDir: "/p" } as any);
     audio.load(timeline(anAudioClip));
-    await vi.waitFor(() => expect(decoded).toBe(true));
+    await vi.waitFor(() => expect(ctx.decoded).toBe(true));
     return audio;
   }
 
@@ -433,6 +505,7 @@ describe("preview audio — conformed to the clip window", () => {
         byteSize: async () => 1_840_198_666,
         prepareArtifact: async (rel: string) => `/p/internals/cache/${rel}`,
         exists: async (p: string) => written.has(p),
+        remove: async (p: string) => void written.delete(p),
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
       } as any,
       written,
@@ -456,11 +529,13 @@ describe("preview audio — conformed to the clip window", () => {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
         }) as any,
     );
+    const reads = serveExtract(2);
     const audio = new PreviewAudio();
     audio.setStore(store);
     audio.load(timeline(clip));
-    await vi.waitFor(() => expect(decoded).toBe(true));
+    await vi.waitFor(() => expect(reads.length).toBeGreaterThan(0));
     audio.play(0);
+    await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
 
     // The OUTCOME: it played, and the multi-GB source was never fetched — only the extract.
     expect(ctx.sources.length).toBeGreaterThan(0);
@@ -518,10 +593,13 @@ describe("preview audio — conformed to the clip window", () => {
     setPreviewAudioRunner(
       async () =>
         ({
-          // ffmpeg fails / writes nothing: the source has no audio track.
-          run: async (_p: string, args: string[]) => {
+          // The source has no audio track: ffmpeg writes nothing and fails, and ffprobe lists no
+          // audio stream (what the bundled ones do).
+          run: async (p: string, args: string[]) => {
             ran.push(args);
-            return { code: 1, stdout: "", stderr: "no audio" };
+            return p === "ffprobe"
+              ? { code: 0, stdout: "", stderr: "" }
+              : { code: -22, stdout: "", stderr: "Output file does not contain any stream" };
           },
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
         }) as any,
@@ -529,10 +607,605 @@ describe("preview audio — conformed to the clip window", () => {
     const audio = new PreviewAudio();
     audio.setStore(store);
     audio.load(timeline(clip));
-    await vi.waitFor(() => expect(ran.length).toBe(1));
+    await vi.waitFor(() => expect(ran.length).toBe(2)); // the run, and the probe that says why
+    await new Promise((r) => setTimeout(r, 50));
     audio.play(0);
+    audio.load(timeline(clip));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(ran).toHaveLength(2); // no sound is an answer, not a failure to try again
     expect(ctx.sources.length).toBe(0);
-    expect(decoded).toBe(false);
+    expect(ctx.decoded).toBe(false);
+  });
+});
+
+// art-daddy/backlog#268: placing a 2-hour video took the app down, and so did every reopen of the
+// project. The engine fetched the window's whole extract (about 11.5 MB a minute of clip) and
+// decoded all of it at once; on desktop the app's own process reads such a fetch into one buffer.
+// The rule: however long the clip, its sound is read and held a chunk at a time, and what plays at
+// any moment is the sound that belongs to that moment.
+describe("preview audio — a long clip is read a piece at a time (art-daddy/backlog#268)", () => {
+  const FPS = 30;
+  const RATE = 48_000;
+  const LONG_SEC = 3 * 3600 + 10 * 60; // the 3 h 10 min clip that crashed
+  const CHUNK_BYTES = 10 * RATE * 4;
+  const long = {
+    kind: "audio",
+    timeline_in: 0,
+    timeline_out: LONG_SEC * FPS,
+    source_in: 0,
+    source_out: LONG_SEC * FPS,
+  };
+  /** Each sample says where it came from: left, the second of the extract; right, the frame
+   *  within that second. */
+  const where = (f: number, ch: number) =>
+    ch === 0 ? Math.floor(f / RATE) : (f % RATE) - RATE / 2;
+  /** The extract frame a started node plays first. */
+  const heard = (s: FakeSource): number => {
+    const b = s.buffer as FakeBuffer;
+    const i = Math.round((s.started[0][1] ?? 0) * b.sampleRate);
+    const second = Math.round(b.getChannelData(0)[i] * 32768);
+    return second * RATE + Math.round(b.getChannelData(1)[i] * 32768) + RATE / 2;
+  };
+  const settle = () =>
+    vi.isFakeTimers() ? vi.advanceTimersByTimeAsync(0) : new Promise((r) => setTimeout(r, 0));
+  const engines: PreviewAudio[] = [];
+  afterEach(() => {
+    for (const a of engines.splice(0)) a.dispose();
+    vi.useRealTimers();
+  });
+
+  /** What was read must be a few chunks, never the extract (2.2 GB) in one piece: each read asks
+   *  for a chunk and the frame after it. */
+  const expectReadInPieces = (reads: AssetRead[]) => {
+    expect(reads.filter((r) => !r.ranged)).toEqual([]);
+    expect(Math.max(...reads.map((r) => r.to - r.from + 1))).toBeLessThanOrEqual(CHUNK_BYTES + 4);
+    expect(reads.reduce((n, r) => n + r.got, 0)).toBeLessThan(5 * CHUNK_BYTES);
+  };
+
+  /** A project holding `clip` (on `tracks` tracks, one each), its extract `reopened` from disk or
+   *  extracted on placing. Resolves once the engine has opened the extract; `gate` holds back the
+   *  reads of its sound, and `sample` says what each of its samples is. */
+  async function project(
+    reopened: boolean,
+    clip: Record<string, unknown>,
+    gate?: Promise<void>,
+    sample: (frame: number, channel: number) => number = where,
+    tracks = 1,
+  ) {
+    const written = new Set<string>();
+    const ran: string[][] = [];
+    const store = {
+      projectDir: "/p",
+      resolveRef: async (r: string) => (r.startsWith("/p/") ? r : `D:/videos/${r}`),
+      prepareArtifact: async (rel: string) => `/p/internals/cache/${rel}`,
+      exists: async (p: string) => reopened || written.has(p),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any;
+    setPreviewAudioRunner(
+      async () =>
+        ({
+          run: async (_p: string, args: string[]) => {
+            ran.push(args);
+            written.add(args[args.length - 1]);
+            return { code: 0, stdout: "", stderr: "" };
+          },
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        }) as any,
+    );
+    const reads: AssetRead[] = [];
+    const serve = serveLikeTauri(virtualWav(LONG_SEC * RATE, sample), reads);
+    let opened = 0;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      const range = (init?.headers as Record<string, string> | undefined)?.Range ?? "";
+      if (!range.startsWith("bytes=0-")) {
+        if (gate) await gate;
+        return serve(url, init);
+      }
+      const head = await serve(url, init);
+      const body = await head.arrayBuffer();
+      return { ...head, arrayBuffer: async () => (opened++, body) };
+    });
+    const audio = new PreviewAudio();
+    engines.push(audio);
+    audio.setStore(store);
+    audio.load(
+      tracks === 1
+        ? timeline(clip)
+        : ({
+            ...timeline(clip),
+            tracks: Array.from({ length: tracks }, (_, i) => ({
+              id: `a${i + 1}`,
+              kind: "audio",
+              z: i,
+              clips: [{ id: `c${i + 1}`, media_ref: "m.mp3", ...clip }],
+            })),
+          } as unknown as Timeline),
+    );
+    await vi.waitFor(() => expect(reads.length).toBeGreaterThan(0));
+    expectReadInPieces(reads); // the bug read the whole extract here, before anything played
+    await vi.waitFor(() => expect(opened).toBe(1));
+    await settle();
+    return { audio, ran, reads };
+  }
+
+  /** Every node started so far, in the order they sound, with the seconds each plays. */
+  const pieces = () =>
+    ctx.sources
+      .map((s) => ({
+        s,
+        when: s.started[0][0],
+        dur: s.started[0][2] ?? (s.buffer as FakeBuffer).duration - (s.started[0][1] ?? 0),
+      }))
+      .sort((a, b) => a.when - b.when);
+
+  /** What Chrome plays for a started piece (audio_buffer_source_handler.cc): from the context frame
+   *  `ceil(when * rate)`, the buffer's frames from `round(offset * rate)` up to
+   *  `round((offset + duration) * rate)` (or its end), the grain's offset and end going through
+   *  TimeToSampleFrame rounded to the nearest frame. `sound` is the extract frame its first sample
+   *  is. */
+  const played = (s: FakeSource) => {
+    const [when, offset = 0, duration] = s.started[0];
+    const from = Math.round(offset * RATE);
+    const to =
+      duration === undefined
+        ? (s.buffer as FakeBuffer).length
+        : Math.round((offset + duration) * RATE);
+    return { at: Math.ceil(when * RATE), frames: to - from, sound: heard(s) };
+  };
+
+  // QA of art-daddy/artdaddy#67: resumed between two samples (2.4666 s, where a pause had left the
+  // playhead), one frame of silence sounded where the second 10 s piece began. Each piece's start
+  // was added up in seconds; Chrome then rounded its offset to a frame and its start time up, and
+  // the two roundings left a frame that no piece played.
+  it.each([2.4666, 2.4666 + 0.5 / RATE, 9.999_99, 7195.000_01, 12.345_678_9])(
+    "resumed from %f s, each piece sounds on the frame after the one before ends, with the next sample",
+    async (from) => {
+      vi.useFakeTimers();
+      const { audio } = await project(true, long);
+      audio.play(from);
+      await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
+      for (let i = 0; i < 60; i++) {
+        ctx.currentTime += 0.25;
+        await vi.advanceTimersByTimeAsync(250);
+      }
+      const parts = pieces().map((p) => played(p.s));
+      expect(parts.length).toBeGreaterThan(1); // it crossed a chunk's edge
+      expect(parts[0].sound).toBe(Math.round(from * RATE));
+      for (let i = 1; i < parts.length; i++) {
+        expect(parts[i].at).toBe(parts[i - 1].at + parts[i - 1].frames); // no frame left silent
+        expect(parts[i].sound).toBe(parts[i - 1].sound + parts[i - 1].frames); // none repeated
+      }
+    },
+  );
+
+  // QA of art-daddy/artdaddy#67: on WebKit, the engine of the app on macOS and Linux, with the sound
+  // output at 44.1 kHz, the sound clicked where two 10 s pieces met (CI runs 46552827572 and
+  // 46570991472). Each piece was a 48 kHz buffer the browser resampled on its own, and WebKit, which
+  // adds its step once a frame, played one frame more of a piece that ended on a whole context
+  // frame: the frame the next one starts on. Rendered as WebKit renders a node (webkitSource.ts, held
+  // to CI's recording), the clip must sound on every frame from exactly one piece, and sound there
+  // what one node playing its sound whole would.
+  it.each(
+    [22_050, 44_100, 48_000, 96_000].flatMap((rate) =>
+      [1, 1.1].flatMap((speed) => [7190, 7195.123_456].map((from) => [rate, speed, from])),
+    ),
+  )(
+    "at %i Hz and speed %f, played from %f s, one piece sounds on each frame and the sound is unbroken",
+    async (rate, speed, from) => {
+      vi.useFakeTimers();
+      ctx.sampleRate = rate;
+      // Two tones per channel: a frame dropped, doubled or bent shows against the whole.
+      const tone = (f: number, ch: number) =>
+        Math.round(
+          9000 * Math.sin((2 * Math.PI * (ch ? 1013 : 437) * f) / RATE) +
+            3000 * Math.sin((2 * Math.PI * 5011 * f) / RATE),
+        );
+      const { audio } = await project(true, { ...long, speed }, undefined, tone);
+      audio.play(from);
+      await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
+      for (let i = 0; i < 96; i++) {
+        ctx.currentTime += 0.25;
+        await vi.advanceTimersByTimeAsync(250);
+      }
+      const started = ctx.sources.map((s) => ({
+        buffer: s.buffer as FakeBuffer,
+        playbackRate: s.playbackRate.value,
+        when: s.started[0][0],
+        offset: s.started[0][1],
+        duration: s.started[0][2],
+      }));
+      const size = Math.ceil((ctx.currentTime + 4) * rate);
+      // The clip's sound from where it started, in one buffer, played by one node: no seam at all.
+      const first = Math.round(from * speed * RATE);
+      const whole = new FakeBuffer(2, Math.ceil((size * RATE * speed) / rate) + 4, RATE);
+      for (let c = 0; c < 2; c++) {
+        const data = whole.getChannelData(c);
+        for (let i = 0; i < data.length; i++) data[i] = tone(first + i, c) / 32768;
+      }
+      const when = Math.min(...started.map((s) => s.when));
+      for (let c = 0; c < 2; c++) {
+        const out = new Float32Array(size);
+        const hits = new Uint8Array(size);
+        for (const s of started) webkitPlays(s, rate, c, out, hits);
+        const ref = new Float32Array(size);
+        webkitPlays(
+          { buffer: whole, playbackRate: speed, when },
+          rate,
+          c,
+          ref,
+          new Uint8Array(size),
+        );
+        let a = -1;
+        let b = -1;
+        for (let f = 0; f < size; f++)
+          if (hits[f]) {
+            if (a < 0) a = f;
+            b = f;
+          }
+        expect(b - a).toBeGreaterThan(20 * rate); // past two seams at least
+        const notOnce: string[] = [];
+        for (let f = a; f <= b && notOnce.length < 5; f++)
+          if (hits[f] !== 1) notOnce.push(`frame ${f - a}: ${hits[f]} pieces`);
+        expect(notOnce).toEqual([]);
+        let worst = { by: 0, at: -1 };
+        for (let f = a; f <= b; f++) {
+          const by = Math.abs(out[f] - ref[f]);
+          if (by > worst.by) worst = { by, at: f - a };
+        }
+        expect(worst.by, `off by ${worst.by} at frame ${worst.at}`).toBeLessThan(1e-5);
+      }
+    },
+  );
+
+  it("places a 3-hour clip and plays it from two hours in, reading a few MB of its 2.2 GB of sound", async () => {
+    const { audio, ran, reads } = await project(false, long);
+    audio.play(7200);
+    await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
+    expect(ran).toHaveLength(1);
+    expectReadInPieces(reads);
+    // ...and what plays at the playhead is the sound at the playhead, to the sample.
+    expect(heard(ctx.sources[0])).toBe(7200 * RATE);
+    expect(ctx.sources[0].started[0][0]).toBeCloseTo(0.03, 9);
+  });
+
+  it("reopens the project on the extract already on disk, and plays three hours in the same way", async () => {
+    const { audio, ran, reads } = await project(true, long);
+    audio.play(10_800);
+    await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
+    expect(ran).toEqual([]); // nothing extracted again
+    expectReadInPieces(reads);
+    expect(heard(ctx.sources[0])).toBe(10_800 * RATE);
+  });
+
+  it("plays on chunk after chunk, each piece where the last ended, holding a few chunks at most", async () => {
+    vi.useFakeTimers();
+    const { audio, reads } = await project(true, long);
+    audio.play(7195); // five seconds before a chunk's edge
+    await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
+    for (let i = 0; i < 100; i++) {
+      ctx.currentTime += 0.25;
+      await vi.advanceTimersByTimeAsync(250);
+    }
+    let when = 0.03;
+    let frame = 7195 * RATE;
+    for (const p of pieces()) {
+      expect(p.when).toBeCloseTo(when, 6); // no gap, no overlap
+      expect(heard(p.s)).toBe(frame); // and the sound carries on from where it was
+      when += p.dur;
+      frame += Math.round(p.dur * RATE);
+    }
+    expect(when).toBeGreaterThan(25); // it kept ahead of 25 s of clock
+    // Sound held: what was played plus what is read ahead, never the clip.
+    expect(ctx.buffers.reduce((n, b) => n + b.duration, 0)).toBeLessThanOrEqual(50);
+    expectReadInPieces(reads);
+  });
+
+  it("a chunk that arrives after its moment starts where the clock is, not behind it", async () => {
+    let release!: () => void;
+    const late = new Promise<void>((r) => (release = r));
+    const { audio } = await project(true, long, late);
+    audio.play(100);
+    ctx.currentTime = 0.5; // half a second passes before the sound arrives
+    release();
+    await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
+    const [when] = ctx.sources[0].started[0];
+    expect(when).toBeGreaterThanOrEqual(0.5);
+    // It plays what belongs at that moment: 100 s plus the time since play() began at 0.03.
+    expect(heard(ctx.sources[0])).toBe(Math.round((100 + when - 0.03) * RATE));
+  });
+
+  // QA of art-daddy/artdaddy#67, its trimmed-clip test in Chromium at 48 kHz on the pieces built
+  // here: building the clip's first piece (475,648 frames, twice, as the next chunk was not read
+  // yet) took longer than the 20 ms the engine leaves before a piece's moment, and start() came
+  // 9 ms after it. A browser starts such a piece at once, from its first frame: it played 448
+  // frames late, over the next piece, which started on time. Building takes time, so no piece may be
+  // started at or after its moment, and while building keeps up none of the sound is dropped for it.
+  /** How long before its moment each node was started: a browser renders 128 frames at a time. */
+  const lead = (s: FakeSource) => s.started[0][0] - s.calledAt[0];
+  const QUANTUM = 128 / RATE;
+  /** Each clip's started nodes, in the order they sound. */
+  const byClip = () => {
+    const clips = new Map<unknown, FakeSource[]>();
+    for (const s of ctx.sources) (clips.get(s.to) ?? clips.set(s.to, []).get(s.to)!).push(s);
+    return [...clips.values()].map((n) => n.sort((a, b) => a.started[0][0] - b.started[0][0]));
+  };
+
+  it.each([1, 3])(
+    "%i clip(s) played together, each piece taking time to build: each is started before its moment, and every clip sounds unbroken from its first frame",
+    async (n) => {
+      vi.useFakeTimers();
+      const { audio } = await project(true, long, undefined, where, n);
+      ctx.buildCost = 60e-9; // 10 s of sound at 48 kHz in 29 ms, as long as QA's first piece took
+      audio.play(7195); // five seconds before a chunk's edge
+      await vi.waitFor(() => expect(byClip()).toHaveLength(n));
+      for (let i = 0; i < 60; i++) {
+        ctx.currentTime += 0.25;
+        await vi.advanceTimersByTimeAsync(250);
+      }
+      const clips = byClip();
+      expect(clips).toHaveLength(n);
+      for (const nodes of clips) {
+        expect(nodes.filter((s) => lead(s) < QUANTUM).map(lead)).toEqual([]);
+        const parts = nodes.map(played);
+        expect(parts[0]).toMatchObject({ at: Math.ceil(0.03 * RATE), sound: 7195 * RATE });
+        for (let i = 1; i < parts.length; i++) {
+          expect(parts[i].at).toBe(parts[i - 1].at + parts[i - 1].frames); // no frame left silent
+          expect(parts[i].sound).toBe(parts[i - 1].sound + parts[i - 1].frames); // none repeated
+        }
+        const last = parts[parts.length - 1];
+        expect(last.at + last.frames - parts[0].at).toBeGreaterThan(12 * RATE); // past the edge
+      }
+    },
+  );
+
+  it("where building is ten times slower, a piece built too late is dropped, never started late: what plays stays in step", async () => {
+    vi.useFakeTimers();
+    const { audio } = await project(true, long);
+    ctx.buildCost = 600e-9; // 10 s of sound takes 0.29 s to build
+    audio.play(7195);
+    await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
+    for (let i = 0; i < 60; i++) {
+      ctx.currentTime += 0.25;
+      await vi.advanceTimersByTimeAsync(250);
+    }
+    const nodes = pieces().map((p) => p.s);
+    expect(nodes.filter((s) => lead(s) < QUANTUM).map(lead)).toEqual([]);
+    const parts = nodes.map(played);
+    for (let i = 1; i < parts.length; i++)
+      expect(parts[i].at).toBeGreaterThanOrEqual(parts[i - 1].at + parts[i - 1].frames);
+    // Each piece sounds what belongs to its moment.
+    for (const p of parts) expect(p.sound - parts[0].sound).toBe(p.at - parts[0].at);
+    expect(parts[parts.length - 1].at - parts[0].at).toBeGreaterThan(12 * RATE);
+  });
+
+  it("where no piece can be built in time, Play does a few pieces' work and leaves the rest to the next pump, not a loop to the clip's end", async () => {
+    const thirty = { ...long, timeline_out: 30 * FPS, source_out: 30 * FPS };
+    const { audio } = await project(true, thirty);
+    audio.play(0); // its sound read
+    await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
+    audio.pause();
+    ctx.buildCost = 2e-6; // a quarter of a second of sound takes 24 ms to build
+    const made = ctx.buffers.length;
+    audio.play(0);
+    expect(ctx.buffers.length - made).toBeLessThanOrEqual(8);
+  });
+
+  // QA's re-check of art-daddy/artdaddy#67 and #70: the stage restarts a clip's sound each time the
+  // picture holds and goes on (pause, then play from the playhead, inside one of its frames), and
+  // each restart built the next 10 s of sound right there, on the page's main thread: 125 ms a
+  // restart on a busy PC, so the picture held more. What a task builds is counted here in frames,
+  // not timed: a restart builds no more than each clip's next quarter second, and every later task
+  // no more than one half-second slice, while the sound runs on unbroken from the playhead.
+  it("a restart builds only each clip's next quarter second in the frame that asks for it, and no later task more than a half-second slice", async () => {
+    vi.useFakeTimers();
+    const { audio } = await project(true, long, undefined, where, 2);
+    const frames = () => ctx.buffers.reduce((n, b) => n + b.length, 0);
+    audio.play(7195);
+    await vi.waitFor(() => expect(byClip()).toHaveLength(2));
+    for (let i = 0; i < 8; i++) {
+      ctx.currentTime += 0.25;
+      await vi.advanceTimersByTimeAsync(250);
+    }
+    const inPlay: number[] = [];
+    const perTask: number[] = [];
+    let from = 0;
+    let sources = 0;
+    // As the stall gate does, five times a second: pause, then play from where the playhead is.
+    for (let i = 0; i < 10; i++) {
+      ctx.currentTime += 0.2;
+      audio.pause();
+      from = 7195 + ctx.currentTime;
+      sources = ctx.sources.length;
+      const before = frames();
+      audio.play(from);
+      inPlay.push(frames() - before);
+      for (let t = 0; t < 12; t++) {
+        const b = frames();
+        await vi.advanceTimersToNextTimerAsync();
+        perTask.push(frames() - b);
+      }
+    }
+    expect(Math.max(...inPlay)).toBeLessThanOrEqual(2 * Math.ceil(0.25 * RATE));
+    expect(Math.max(...perTask)).toBeLessThanOrEqual(Math.ceil(0.5 * RATE));
+    // ...and the sound still runs on from the last restart, every piece started before its moment.
+    for (let i = 0; i < 16; i++) {
+      ctx.currentTime += 0.25;
+      await vi.advanceTimersByTimeAsync(250);
+    }
+    const after = ctx.sources.slice(sources);
+    expect(after.filter((s) => lead(s) < QUANTUM).map(lead)).toEqual([]);
+    const clips = new Map<unknown, FakeSource[]>();
+    for (const s of after) (clips.get(s.to) ?? clips.set(s.to, []).get(s.to)!).push(s);
+    expect(clips.size).toBe(2);
+    for (const nodes of clips.values()) {
+      const parts = nodes.sort((a, b) => a.started[0][0] - b.started[0][0]).map(played);
+      expect(parts[0].sound).toBe(Math.round(from * RATE));
+      for (let i = 1; i < parts.length; i++) {
+        expect(parts[i].at).toBe(parts[i - 1].at + parts[i - 1].frames);
+        expect(parts[i].sound).toBe(parts[i - 1].sound + parts[i - 1].frames);
+      }
+      const last = parts[parts.length - 1];
+      expect(last.at + last.frames - parts[0].at).toBeGreaterThan(5 * RATE);
+    }
+  });
+
+  // QA's re-check of #67 (round 2): on a page four times slower, the piece a restart starts first
+  // was built inside the 20 ms it had before its moment, and its start() came at that moment or
+  // after it; the browser then plays it late, from its first frame, over the piece after it: the
+  // sound doubled for 1 to 28 ms, with a click at each end. Its start() can come late (the page
+  // held up after the engine's last look at the clock), or the browser can be further ahead than
+  // the clock it reports. Either way, no frame may sound from two pieces.
+  /** The context frames a started node sounds in Chrome: from the frame it was asked for or, asked
+   *  for one the browser has already rendered past, from where the browser is, playing its buffer
+   *  from the first frame it was given; up to its buffer's end or the frame it was stopped on. */
+  const sounded = (s: FakeSource): [number, number] => {
+    const [when, offset = 0] = s.started[0];
+    const at = Math.max(
+      Math.ceil(when * RATE),
+      Math.ceil((s.calledAt[0] + ctx.renderAhead) * RATE),
+    );
+    let to = at + (s.buffer as FakeBuffer).length - Math.round(offset * RATE);
+    for (const [stop, clock] of s.stops)
+      to = Math.min(to, Math.ceil((stop ?? clock + ctx.renderAhead) * RATE));
+    return [at, to];
+  };
+
+  it.each([
+    [
+      "the page is held up between the engine's last look at the clock and start()",
+      10e-3,
+      0.008,
+      0.012,
+    ],
+    ["building the restart's first piece takes most of its lead as well", 20e-3, 0.008, 0.012],
+    ["the browser renders further ahead than the clock it reports", 0, 0, 0.045],
+  ])(
+    "when %s, a restart's first piece never plays over the next one",
+    async (_, build, handOff, ahead) => {
+      vi.useFakeTimers();
+      const { audio } = await project(true, long);
+      audio.play(7195);
+      await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
+      ctx.buildCost = build / Math.ceil(0.25 * RATE); // the restart's quarter second in `build` s
+      ctx.handOffCost = handOff;
+      ctx.renderAhead = ahead;
+      let from = 0;
+      for (let i = 0; i < 3; i++) {
+        ctx.currentTime += 1;
+        await vi.advanceTimersByTimeAsync(1000);
+        audio.pause();
+        from = ctx.sources.length;
+        audio.play(7197 + i);
+      }
+      for (let i = 0; i < 12; i++) {
+        ctx.currentTime += 0.25;
+        await vi.advanceTimersByTimeAsync(250);
+      }
+      const after = ctx.sources.slice(from);
+      const spans = after.map(sounded).sort((a, b) => a[0] - b[0]);
+      expect(spans.length).toBeGreaterThan(3);
+      const doubled = spans
+        .slice(1)
+        .flatMap(([a], i) => (a < spans[i][1] ? [`${spans[i][1] - a} frames at ${a}`] : []));
+      expect(doubled).toEqual([]);
+      // Where the engine can see that it is late, it starts the piece's later frames on time instead.
+      if (ahead < 0.02) expect(after.filter((s) => lead(s) < ahead).map(lead)).toEqual([]);
+    },
+  );
+
+  it("a long window that loops goes back to its start on time, across chunk edges", async () => {
+    vi.useFakeTimers();
+    const looped = { ...long, source_out: 25 * FPS, timeline_out: 60 * FPS, loop: true };
+    const { audio } = await project(true, looped);
+    audio.play(0);
+    await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
+    for (let i = 0; i < 260; i++) {
+      ctx.currentTime += 0.25;
+      await vi.advanceTimersByTimeAsync(250);
+    }
+    let when = 0.03;
+    let pos = 0;
+    for (const p of pieces()) {
+      expect(p.when).toBeCloseTo(when, 6);
+      expect(heard(p.s)).toBe(Math.round(pos * RATE));
+      when += p.dur;
+      pos = (pos + p.dur) % 25;
+    }
+    expect(when).toBeCloseTo(60.03, 6); // the slot, filled to its end and no further
+  });
+
+  /** A project holding `clip`, whose extract `serve` answers for and a stat puts at `size`. */
+  function placed(
+    serve: (url: string, init?: RequestInit) => Promise<Response>,
+    clip: Record<string, unknown>,
+    size: number | null,
+  ) {
+    const written = new Set<string>();
+    const store = {
+      projectDir: "/p",
+      resolveRef: async (r: string) => (r.startsWith("/p/") ? r : `D:/videos/${r}`),
+      prepareArtifact: async (rel: string) => `/p/internals/cache/${rel}`,
+      exists: async (p: string) => written.has(p),
+      byteSize: async () => size,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any;
+    setPreviewAudioRunner(
+      async () =>
+        ({
+          run: async (_p: string, args: string[]) => {
+            written.add(args[args.length - 1]);
+            return { code: 0, stdout: "", stderr: "" };
+          },
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        }) as any,
+    );
+    vi.stubGlobal("fetch", serve);
+    const audio = new PreviewAudio();
+    engines.push(audio);
+    audio.setStore(store);
+    audio.load(timeline(clip));
+    return audio;
+  }
+
+  it("plays a clip whose extract carries its source's long comment (samples at byte 5,088)", async () => {
+    // Made by the bundled ffmpeg with the conform recipe: see wavChunks.metadata.test.ts.
+    const file = new Uint8Array(
+      readFileSync(path.resolve("src/test/__fixtures__/wav/conform-long-comment.wav")),
+    );
+    const reads: AssetRead[] = [];
+    const short = { kind: "audio", timeline_in: 0, timeline_out: 6, source_in: 0, source_out: 6 };
+    const audio = placed(serveLikeTauri(realFile(file), reads), short, file.length);
+    await vi.waitFor(() => expect(reads.length).toBeGreaterThan(0));
+    audio.play(0);
+    await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
+    const first = new DataView(file.buffer, file.byteOffset).getInt16(5088, true) / 32768;
+    expect((ctx.sources[0].buffer as FakeBuffer).getChannelData(0)[0]).toBe(Math.fround(first));
+  });
+
+  it("where the file server ignores ranges, a 3-hour clip stays silent and says so, its extract never read whole", async () => {
+    const server = ignoringRanges(virtualWav(LONG_SEC * RATE, where));
+    const audio = placed(server.fetch, long, 78 + LONG_SEC * RATE * 4);
+    await vi.waitFor(() => expect(server.seen.requests).toBeGreaterThan(0));
+    await settle();
+    expect(server.seen.consumed).toBe(0); // the bug read all 2.2 GB here
+    expect(server.seen.cancelled).toBeGreaterThan(0);
+    await vi.waitFor(() => expect(useProjectNotice.getState().message).toContain("m.mp3"));
+    expect(useProjectNotice.getState().message).toContain("without sound");
+    audio.play(0);
+    await settle();
+    expect(ctx.sources).toHaveLength(0);
+    expect(server.seen.consumed).toBe(0);
+  });
+
+  it("...and a clip small enough to load whole still plays there, as it did before chunking", async () => {
+    const server = ignoringRanges(virtualWav(10 * RATE, where));
+    const tenSeconds = { ...long, timeline_out: 10 * FPS, source_out: 10 * FPS };
+    const audio = placed(server.fetch, tenSeconds, 78 + 10 * RATE * 4);
+    await vi.waitFor(() => expect(ctx.decoded).toBe(true));
+    audio.play(0);
+    expect(ctx.sources.length).toBeGreaterThan(0);
+    expect(server.seen.consumed).toBe(1); // one whole read of a 1.9 MB extract
+    expect(useProjectNotice.getState().message).toBeNull();
   });
 });
 
@@ -576,11 +1249,12 @@ describe("preview audio — a relinked file", () => {
     expect(ctx.sources.length).toBe(0);
 
     linked = true;
+    const reads = serveExtract(2);
     audio.forgetUnresolved();
     audio.load(tl);
-    await vi.waitFor(() => expect(decoded).toBe(true));
+    await vi.waitFor(() => expect(reads.length).toBeGreaterThan(0));
     audio.play(0);
-    expect(ctx.sources.length).toBeGreaterThan(0);
+    await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(0));
     expect(ran).toHaveLength(1);
     expect(ran[0][ran[0].indexOf("-i") + 1]).toBe("E:/moved/m.mp3");
 
@@ -590,6 +1264,280 @@ describe("preview audio — a relinked file", () => {
     await tick();
     expect(ran).toHaveLength(1);
     expect(vi.mocked(resolveSourceUrl).mock.calls.length).toBe(fetched);
+  });
+});
+
+// art-daddy/backlog#146: the engine kept a window whose sound file it met unfinished, torn or gone as "no
+// audio" for the rest of the session (only a relink cleared it). A file made in place by an older version
+// can be found that way on disk, and a file can go between its conform and its read. The rule: it plays
+// the window's whole sound, made again where it has to be, and a read that fails is tried again.
+
+/** Play from 1.5 s into a clip of source seconds 1 to 3 until it sounds; its pieces, one after
+ *  another, must be the window's own sound from that moment to the window's end, so its extract
+ *  holds the whole window. (Each piece is built from where the voice is, at the context's rate:
+ *  the first, a quarter of a second, at once, and the rest by the pump, a slice a task:
+ *  art-daddy/backlog#268.) */
+async function playsWholeWindow(audio: PreviewAudio): Promise<void> {
+  const RATE = 48_000;
+  let first = 0;
+  await vi.waitFor(
+    () => {
+      first = ctx.sources.length;
+      audio.play(1.5);
+      expect(ctx.sources.length).toBeGreaterThan(first);
+    },
+    { timeout: 3000 },
+  );
+  const played = (): number[] => {
+    const out: number[] = [];
+    for (const s of ctx.sources.slice(first)) {
+      const b = s.buffer as FakeBuffer;
+      out.push(...b.getChannelData(0).subarray(Math.round((s.started[0][1] ?? 0) * RATE)));
+    }
+    return out;
+  };
+  await vi.waitFor(() => expect(played().length).toBe(0.5 * RATE), { timeout: 3000 });
+  const all = played();
+  for (const f of [0, 0.5 * RATE - 1])
+    expect(all[f]).toBeCloseTo(wavSample(1.5 * RATE + f, 0) / 32768, 9);
+}
+
+describe("preview audio — a clip's sound file found unfinished, torn or gone (art-daddy/backlog#146)", () => {
+  const RATE = 48_000;
+  const SOURCE = "C:/footage/talk.mp4";
+  /** Plays source seconds 1 to 3 from the start of the timeline. */
+  const clip = {
+    kind: "audio",
+    media_ref: SOURCE,
+    timeline_in: 0,
+    timeline_out: 60,
+    source_in: 30,
+    source_out: 90,
+  };
+  let projects = 0;
+  afterEach(() => {
+    vi.mocked(resolveSourceUrl).mockImplementation(async () => "blob:fake");
+  });
+
+  /** A project whose extract of the clip's window was made once and is then found as `found` makes
+   *  it; `onRead` sees each read of the app's files first. */
+  async function foundOnDisk(
+    found: (whole: Uint8Array) => Uint8Array,
+    onRead?: (path: string, disk: MemDisk) => void,
+  ) {
+    const disk = new MemDisk();
+    disk.put(SOURCE, new Uint8Array(64));
+    const store = new ProjectStoreAccess(`C:/projects/engine${++projects}`, disk);
+    const ffmpeg = ffmpegLike(disk);
+    const wav = (await conformWindow({ store, runner: ffmpeg }, SOURCE, 1, 3))!;
+    disk.put(wav, found(disk.bytes(wav)!));
+    setPreviewAudioRunner(async () => ffmpeg);
+    vi.mocked(resolveSourceUrl).mockImplementation(async (_s, ref) => `mem:${ref}`);
+    vi.stubGlobal(
+      "fetch",
+      serveDisk(disk, (path) => onRead?.(path, disk)),
+    );
+    const audio = new PreviewAudio();
+    audio.setStore(store);
+    return { audio, ffmpeg, timeline: timeline(clip) };
+  }
+
+  it.each<[string, (whole: Uint8Array) => Uint8Array]>([
+    [
+      "left half-written by a run that died",
+      (whole) => {
+        const half = whole.slice(0, DATA_OFFSET + RATE * 4);
+        half.fill(0xff, 4, 8);
+        half.fill(0xff, DATA_OFFSET - 4, DATA_OFFSET);
+        return half;
+      },
+    ],
+    [
+      "torn by a second run: its whole length, zeros up to 1 s in but for the sizes (CI run 46235291514)",
+      (whole) => {
+        const torn = whole.slice();
+        torn.fill(0, 0, DATA_OFFSET + RATE * 4);
+        torn.set(whole.slice(4, 8), 4);
+        torn.set(whole.slice(DATA_OFFSET - 4, DATA_OFFSET), DATA_OFFSET - 4);
+        return torn;
+      },
+    ],
+  ])("a file %s is made again, and the window plays whole", async (_case, found) => {
+    const { audio, ffmpeg, timeline: tl } = await foundOnDisk(found);
+    audio.load(tl);
+    await playsWholeWindow(audio);
+    expect(ffmpeg.outputs).toHaveLength(2);
+    audio.dispose();
+  });
+
+  it("a file gone by the time the engine reads it is made again, and the window plays whole", async () => {
+    let gone = false;
+    const {
+      audio,
+      ffmpeg,
+      timeline: tl,
+    } = await foundOnDisk(
+      (whole) => whole,
+      (path, disk) => {
+        if (!gone && path.endsWith(".wav")) {
+          gone = true;
+          disk.files.delete(path);
+        }
+      },
+    );
+    audio.load(tl);
+    await playsWholeWindow(audio);
+    expect(ffmpeg.outputs).toHaveLength(2);
+    audio.dispose();
+  });
+
+  it("a read that fails even on a fresh conform is not kept as silence: the next load plays", async () => {
+    let failing = 2;
+    const { audio, timeline: tl } = await foundOnDisk(
+      (whole) => whole,
+      (path) => {
+        if (failing > 0 && path.endsWith(".wav")) {
+          failing--;
+          throw new Error("the read failed");
+        }
+      },
+    );
+    audio.load(tl);
+    // Let the first load settle: its reads fail (two here; the old engine read once and gave up).
+    await vi.waitFor(() => expect(failing).toBeLessThan(2));
+    await new Promise((r) => setTimeout(r, 50));
+    audio.play(1.5);
+    expect(ctx.sources.length).toBe(0); // nothing to play yet: the reads failed
+    audio.pause();
+    audio.load(tl);
+    await playsWholeWindow(audio);
+    audio.dispose();
+  });
+});
+
+// The review of the fix above (art-daddy/backlog#146): "no sound" is kept only for a source with no sound
+// track. A run that fails, a rename the platform refuses, a read that fails or a run that hangs is a
+// failure: the window is tried again on the next load or Play, a few times at most, never in a loop.
+describe("preview audio — a window whose sound failed to load is tried again (art-daddy/backlog#146)", () => {
+  let n = 0;
+  afterEach(() => {
+    vi.mocked(resolveSourceUrl).mockImplementation(async () => "blob:fake");
+    vi.useRealTimers();
+  });
+  const settle = () => new Promise((r) => setTimeout(r, 100));
+
+  /** An engine over a project whose clip plays source seconds 1 to 3 of a file of its own (`clip`
+   *  changes that). */
+  function rig(opts?: Parameters<typeof ffmpegLike>[1], clip: Record<string, unknown> = {}) {
+    const disk = new MemDisk();
+    const source = `C:/footage/retry-${++n}.mp4`;
+    disk.put(source, new Uint8Array(64));
+    const store = new ProjectStoreAccess(`C:/projects/retry${n}`, disk);
+    const ffmpeg = ffmpegLike(disk, opts);
+    setPreviewAudioRunner(async () => ffmpeg);
+    vi.mocked(resolveSourceUrl).mockImplementation(async (_s, ref) => `mem:${ref}`);
+    vi.stubGlobal("fetch", serveDisk(disk));
+    const audio = new PreviewAudio();
+    audio.setStore(store);
+    const tl = timeline({
+      kind: "audio",
+      media_ref: source,
+      timeline_in: 0,
+      timeline_out: 60,
+      source_in: 30,
+      source_out: 90,
+      ...clip,
+    });
+    return { disk, ffmpeg, audio, tl };
+  }
+
+  it("a rename the platform refuses once: loading the same timeline again makes the file, and the window plays", async () => {
+    const { disk, ffmpeg, audio, tl } = rig();
+    disk.failNextRename = true;
+    audio.load(tl);
+    await vi.waitFor(() => expect(ffmpeg.outputs).toHaveLength(1));
+    await settle();
+    audio.load(tl);
+    await playsWholeWindow(audio);
+    expect(ffmpeg.outputs).toHaveLength(2);
+    audio.dispose();
+  });
+
+  it("a rename the platform refuses once: pressing Play again makes the file, and the window plays", async () => {
+    const { disk, ffmpeg, audio, tl } = rig();
+    disk.failNextRename = true;
+    audio.load(tl);
+    await vi.waitFor(() => expect(ffmpeg.outputs).toHaveLength(1));
+    await settle();
+    await playsWholeWindow(audio);
+    expect(ffmpeg.outputs).toHaveLength(2);
+    audio.dispose();
+  });
+
+  it("a run that never writes is given up, and the next load plays the window", async () => {
+    const { ffmpeg, audio, tl } = rig({
+      before: (k) => (k === 1 ? new Promise<void>(() => undefined) : Promise.resolve()),
+    });
+    vi.useFakeTimers();
+    audio.load(tl);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ffmpeg.outputs).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    vi.useRealTimers();
+    audio.load(tl);
+    await playsWholeWindow(audio);
+    expect(ffmpeg.outputs).toHaveLength(2);
+    audio.dispose();
+  });
+
+  // The second review: a run still writing must never count as a failure, or a long window on a slow
+  // PC spends its three tries and stays silent.
+  it("a 10-minute window whose run is slow but keeps writing is not a failure: one run, and it plays", async () => {
+    const { ffmpeg, audio, tl } = rig(
+      { pace: { pieces: 60, everyMs: 10_000, frames: 96_000 } },
+      { timeline_out: 600 * 30, source_out: 30 + 600 * 30 },
+    );
+    vi.useFakeTimers();
+    audio.load(tl);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(700_000); // the run takes 600 s, past the old 360 s cap
+    vi.useRealTimers();
+    await playsWholeWindow(audio);
+    expect(ffmpeg.outputs).toHaveLength(1);
+    expect(ffmpeg.signals[0]?.aborted).toBe(false);
+    audio.dispose();
+  });
+
+  it("a window whose every run fails is tried three times in all, however often it is loaded or played", async () => {
+    const { ffmpeg, audio, tl } = rig({ fails: () => true });
+    for (let tries = 1; tries <= 3; tries++) {
+      audio.load(tl);
+      await vi.waitFor(() => expect(ffmpeg.outputs).toHaveLength(tries));
+      await settle();
+    }
+    for (let i = 0; i < 5; i++) {
+      audio.load(tl);
+      audio.play(0);
+      await settle();
+    }
+    expect(ffmpeg.outputs).toHaveLength(3);
+    expect(ctx.sources.length).toBe(0);
+    audio.dispose();
+  });
+
+  it("a source with no sound track is left silent: nothing is run again, whatever is loaded or played", async () => {
+    const { ffmpeg, audio, tl } = rig({ silent: true });
+    audio.load(tl);
+    await vi.waitFor(() => expect(ffmpeg.outputs).toHaveLength(1));
+    await settle();
+    for (let i = 0; i < 3; i++) {
+      audio.load(tl);
+      audio.play(0);
+      await settle();
+    }
+    expect(ffmpeg.outputs).toHaveLength(1);
+    expect(ctx.sources.length).toBe(0);
+    audio.dispose();
   });
 });
 
@@ -614,7 +1562,7 @@ describe("preview audio — no ffmpeg to conform with", () => {
     await vi.waitFor(() => expect(useProjectNotice.getState().message).toBeTruthy());
     // The OUTCOME: the bytes were never requested, so nothing could blow up allocating them.
     expect(fetch).not.toHaveBeenCalled();
-    expect(decoded).toBe(false);
+    expect(ctx.decoded).toBe(false);
     audio.play(0);
     expect(ctx.sources.length).toBe(0);
     // ...and the user is TOLD, because unexplained silence is the worse failure.
@@ -626,7 +1574,7 @@ describe("preview audio — no ffmpeg to conform with", () => {
     const audio = new PreviewAudio();
     audio.setStore(storeWith(12_000_000));
     audio.load(timeline(huge));
-    await vi.waitFor(() => expect(decoded).toBe(true));
+    await vi.waitFor(() => expect(ctx.decoded).toBe(true));
     audio.play(0);
     expect(ctx.sources.length).toBeGreaterThan(0);
     expect(useProjectNotice.getState().message).toBeNull();
@@ -638,7 +1586,7 @@ describe("preview audio — no ffmpeg to conform with", () => {
     const audio = new PreviewAudio();
     audio.setStore(storeWith(null));
     audio.load(timeline(huge));
-    await vi.waitFor(() => expect(decoded).toBe(true));
+    await vi.waitFor(() => expect(ctx.decoded).toBe(true));
     audio.play(0);
     expect(ctx.sources.length).toBeGreaterThan(0);
   });
@@ -655,7 +1603,6 @@ describe("preview audio — known mismatch with the export (row 13)", () => {
     await play({ ...twice, speed: 2 });
     expect(ctx.sources.map((s) => s.playbackRate.value)).toEqual([2]);
     ctx = new FakeCtx();
-    decoded = false;
     await play({ ...twice, stretch: true });
     expect(ctx.sources.map((s) => s.playbackRate.value)).toEqual([2]);
   });
