@@ -195,6 +195,11 @@ const idleTo = (t: number) =>
     vi.setSystemTime(at(t - 10));
     vi.advanceTimersByTime(10_000);
   });
+/** Real time passes (the fake clock stands): a redraw the screens set for a moment the fake clock has already passed runs. */
+const afterRealMs = (ms: number) =>
+  act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  });
 
 const cardLine = () => screen.getByTestId("export-card-status").textContent ?? "";
 const dialogStatus = () => screen.getByTestId("export-status").textContent ?? "";
@@ -346,6 +351,38 @@ describe("after Finishing", () => {
 });
 
 describe("a render that makes no report", () => {
+  // QA, 2 Dec (round 3): the assistant's list said "estimating" 20 s after the last new picture, while the card and the dialog kept "under a minute
+  // left" for up to 8 s more, until their ten-second redraw. They redraw at the moment the words change too.
+  it("says 'Estimating time' on the card and in the dialog at the moment the rule withdraws the figure, and gives up the time at a minute of quiet as the assistant does, not at the next ten-second redraw", async () => {
+    const run = await watched();
+    toStage(run.sub.job_id, "rendering");
+    for (let t = 1; t <= 160; t++) reportAt(t, t / 1000);
+    expectSaid("about 15 min left", 900);
+    // The ten-second beat draws the screens just before the rule's 20 s without a new picture are up: a figure still stands.
+    idleTo(179.95);
+    expect(cardWords()).toMatch(/ left$/);
+    expect(dialogWords()).toMatch(/ left$/);
+    // The clock passes the rule's 20 s with no report and no ten-second beat: the assistant's list says "estimating" at once,
+    // and so do the screens, at the moment (the redraw they set for it), not up to ten seconds later.
+    vi.setSystemTime(at(180.2));
+    expect(listExportOutcomes().find((row) => row.state === "running")).toMatchObject({
+      time_left: "estimating",
+    });
+    await afterRealMs(250);
+    expectSaid("Estimating time");
+    // A minute with no movement: the list gives up the time and says how long it has been quiet; so do the screens, at the moment.
+    idleTo(219.45);
+    expect(cardLine()).toMatch(/Estimating time$/);
+    vi.setSystemTime(at(219.6));
+    expect(listExportOutcomes().find((row) => row.state === "running")).toMatchObject({
+      quiet_for_s: 60,
+    });
+    await afterRealMs(250);
+    expectSaid("");
+    expect(cardLine()).toMatch(/^No new picture for 60 s/);
+    expect(dialogStatus()).toMatch(/^No new picture for 60 s/);
+  });
+
   // A render of 1,000 s in all: the first figure at 6 s with 994 s left (the nearest 5 minutes is 15 min), and still 840 s left at 160 s.
   it("says no time, on either surface, once a minute has passed without one, and the figure is back when the render moves again", async () => {
     const run = await watched();

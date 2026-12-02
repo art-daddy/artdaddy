@@ -177,19 +177,25 @@ function onTheGrid(seconds: number): boolean {
 
 // ── the claims, as lists of violations (empty = true) ──────────────────────────────────────────────────────────────────
 
-/** The report at which a pace can first be read, from the raw samples alone: the first report that is RULE_PICTURE_SPAN_SECONDS after the run's first picture (a report
- *  with a position above 0) and has made progress since it, while less than 90 % is made. -1 when there is none. (Every recorded run makes progress within the span of its
- *  first picture: a test below checks it, so that this oracle is the whole of the condition on these runs.) */
+/** When the share last rose, at or before report i: the newest report that made something new. The pace is read up to it, so a report that only repeats what was
+ *  made (a block with no position, near the end of a run) adds no time to the span of pictures. */
+function lastNewAt(f: Facts, i: number): number {
+  let j = i;
+  while (j > 0 && f.share[j] <= f.share[j - 1]) j--;
+  return f.run.samples[j][0];
+}
+
+/** The report at which a pace can first be read, from the raw samples alone: the first report at which the pictures made so far span RULE_PICTURE_SPAN_SECONDS, from the
+ *  run's first picture (a report with a position above 0) to the newest report that made something, with progress since the first, while less than 90 % is made. -1 when
+ *  there is none. (Every recorded run makes progress within the span of its first picture: a test below checks it, so that this oracle is the whole of the condition on
+ *  these runs.) */
 function readableAt(f: Facts): number {
   const picture = f.run.samples.findIndex(([, out]) => out > 0);
   if (picture < 0) return -1;
   const t0 = f.run.samples[picture][0];
   for (let i = picture + 1; i < f.recs.length; i++) {
     if (f.share[i] >= RULE_FINISHING_SHARE) return -1;
-    if (
-      (f.run.samples[i][0] - t0) / 1000 >= RULE_PICTURE_SPAN_SECONDS &&
-      f.share[i] > f.share[picture]
-    )
+    if ((lastNewAt(f, i) - t0) / 1000 >= RULE_PICTURE_SPAN_SECONDS && f.share[i] > f.share[picture])
       return i;
   }
   return -1;
@@ -347,7 +353,8 @@ function paceReadable(f: Facts, i: number): boolean {
       pictures[pictures.length - 1] = picture;
     else pictures.push(picture);
   }
-  const now = { at: f.run.samples[i][0], share: f.share[i] };
+  // Read up to the newest report that made something, as the rule reads it.
+  const now = { at: lastNewAt(f, i), share: f.share[i] };
   const start = now.at - 20_000;
   let k = 0;
   while (k + 1 < pictures.length && pictures[k + 1].at <= start) k++;

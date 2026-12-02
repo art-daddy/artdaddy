@@ -201,10 +201,13 @@ describe("what the row and the card say stand together", () => {
     expect(look(run.id).row).not.toHaveProperty("time_left");
     await feed.wait(10);
     expect(look(run.id).left).toBeUndefined();
-    // the render moves on: a new picture, and the time left is back
+    // the render moves on: a new picture ends the quiet; the 20 s across the silence read far slower than the run as a whole, so the
+    // time is being worked out again, and a figure is back once the render has moved on at its pace for the rule's 20 s
     feed.say({ fraction: 0.31, etaSec: 690 });
-    expect(look(run.id).left).toBeDefined();
     expect(look(run.id).row).not.toHaveProperty("stalled_for_s");
+    expect(look(run.id).row).toMatchObject({ time_left: "estimating" });
+    await feed.to(395, (t) => ({ fraction: 0.31 + (t - 370) / 1000, etaSec: 690 }));
+    expect(look(run.id).left).toBeDefined();
     await run.end("fail");
   });
 
@@ -271,11 +274,11 @@ describe("what the row and the card say stand together", () => {
       if (first !== null) {
         expect(longer, `${t} s: once said, said for good`).toBe(true);
         expect(left, `${t} s`).toBeUndefined();
-      } else if (t >= 6 && t < 50)
-        expect(left, `${t} s, before the slow-down is felt`).toBeDefined();
-      // From 50 s the fifth of the pace has held through both halves of the last 20 s: the figure (2 min) is far under the
-      // 5 min that pace leaves, so it is withdrawn until the alarm.
-      else if (t >= 50) expect(card, `${t} s`).toMatch(/ ? Estimating time$/);
+      } else if (t >= 6 && t < 43)
+        expect(left, `${t} s, before the slow-down is read`).toBeDefined();
+      // From 43 s the last 20 s read more than 1.5 times slower than the run's own pace since its first picture (140 s left against
+      // 90 s): the figure is withdrawn, not held down to the run's pace, until the alarm.
+      else if (t >= 43) expect(card, `${t} s`).toMatch(/ · Estimating time$/);
     }
     // the alarm took its reference at 21 s with 20 s rendered and a fifth made (a total of 100 s, though a figure had been said since 6 s); the average pace passes 150 s at 51 s: 50 s over the 33.2 % made
     expect(first).toBe(51);

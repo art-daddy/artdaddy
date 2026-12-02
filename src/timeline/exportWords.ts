@@ -10,6 +10,7 @@ import {
   type ExportMode,
 } from "./exportOptions";
 import {
+  figureWithdrawnAt,
   IMPLAUSIBLE_SECONDS,
   NO_TIME_LEFT,
   nothingMadeFor,
@@ -167,6 +168,28 @@ export function timeLeftNow(live: LiveFacts, now: number): TimeLeft {
 export function shownTimeLeftSeconds(live: LiveFacts, now: number): number | null {
   const said = timeLeftNow(live, now);
   return said.kind === "left" ? said.seconds : null;
+}
+
+/** The next moment after `now` at which what is said of this export changes by the clock alone, with no report: a figure
+ *  withdrawn to "Estimating time" once nothing new has been made for the rule's window, the time left given up (and the
+ *  quiet said) once the render has not moved for a minute, the grey line at five. Null when none is due. The card and
+ *  the Export dialog redraw then as well as on their ten-second clock, so they say what the rule says at that moment, as
+ *  the assistant's list, worked out at the call, does. */
+export function nextWordsChangeAt(live: LiveFacts, now: number): number | null {
+  if (live.stage !== "preparing" && live.stage !== "rendering") return null;
+  // `quietSeconds` rounds to the nearest second: a quiet of N s begins half a second before N whole seconds have passed.
+  const quietReaches = (seconds: number): number => live.lastMoveAt + seconds * 1000 - 500;
+  const due = [quietReaches(QUIET_SECONDS), quietReaches(QUIET_BUSY_NOTE_SECONDS)];
+  if (
+    live.stage === "rendering" &&
+    live.pace !== undefined &&
+    readTimeLeft(live.timeLeft).kind === "left"
+  ) {
+    const withdrawn = figureWithdrawnAt(live.pace);
+    if (withdrawn !== null) due.push(withdrawn);
+  }
+  const next = due.filter((at) => Number.isFinite(at) && at > now);
+  return next.length > 0 ? Math.min(...next) : null;
 }
 
 /** An answer of the rule in words: "about 4 min left", "under a minute left", "Estimating time", "Finishing", "taking longer than expected", or nothing. */

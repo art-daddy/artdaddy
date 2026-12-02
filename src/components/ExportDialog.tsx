@@ -29,6 +29,7 @@ import {
   describeFailureHere,
   describeModeLines,
   failureOf,
+  nextWordsChangeAt,
   STATUS_REFRESH_MS,
   type ModeView,
 } from "../timeline/exportWords";
@@ -42,6 +43,7 @@ import ExportProgressBar from "./ExportProgressBar";
 import ExportQueuePane from "./ExportQueuePane";
 import ExportHelpBanner from "./ExportHelpBanner";
 import SpeedCheckLine from "./SpeedCheckLine";
+import { useRedrawAt } from "./useRedrawAt";
 import { useSpeedCheck } from "./useSpeedCheck";
 import ChipRow from "./ChipRow";
 import ExportSettingsView from "./ExportSettingsView";
@@ -530,6 +532,9 @@ function Progress({
   }, [running]);
 
   const own = running && jobId ? liveFeedOf({ live, finishing }, jobId) : null;
+  // And at the moment the words change by the clock alone (a figure withdrawn, the time given up after a minute of quiet),
+  // so the dialog says what the rule says then, as the chat card and the assistant's list do.
+  useRedrawAt(own ? nextWordsChangeAt(own, Date.now()) : null, redraw);
   // Its place in line, while it waits for its turn (the same line the chat card counts). The queue lists the live attempt, and
   // the dialog holds the export's first attempt's id (exportAttempts.ts): an export the app started again waits as its new attempt.
   const place =

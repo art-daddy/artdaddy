@@ -16,19 +16,22 @@
 //  - once it has been said there is always an answer: a figure from the pace of the last 20 s, kept on a rounding grid
 //    (under a minute, whole minutes to 10, 5 minutes to an hour, quarter hours after) so it moves by steps and not by
 //    seconds, or "estimating" where no honest figure can be read. The pace is read off the reports that made something
-//    new: a report that repeats the share made is time passing, not a point of the curve, so pictures that arrive in one
-//    burst after a quiet (a starved encoder) are counted over the quiet they took and not over the last seconds alone.
+//    new, up to the newest of them: a report that repeats the share made is time passing, not a point of the curve, so
+//    the figure stands between two new pictures (a starved encoder delivers them in bursts), and pictures that arrive in
+//    one burst after a quiet are counted over the quiet they took and not over the last seconds alone.
 //    A render that has made nothing new for the whole 20 s has no pace to read: its figure is withdrawn to "estimating"
 //    until it makes something again (`timeLeftAt` says the same between two reports, by the clock).
-//    The figure stays within 1.5 times either way of the time left at the whole run's pace (the share made since the first
-//    picture over the time since it), the work done so far: a render that crawls for a few seconds moves it by a bounded
-//    step, and a steady render is not touched. And it never rises above twice any figure said over the last minute, so
-//    two looks a minute apart never see it more than double (a figure that falls is a render that went faster, and is
-//    said at once). Neither may hide a slow phase behind a low figure: when both halves of the last 20 s went at a pace
-//    that leaves more than twice the figure, the answer is "estimating" until the pace and the figure agree again (a
-//    render that turned slow for good, say on its end card, is not told "under a minute" while minutes remain). The
-//    last 20 s alone once turned "about 2 min" into "1 h 15 min" between two looks on a slow PC, and a working export
-//    was cancelled;
+//    A reading faster than the whole run's pace since its first picture (the share made since then over the time since)
+//    is held up to 1.5 times under it, so a render that sprints for a few seconds moves the figure by a bounded step and a
+//    steady render is not touched. A reading slower than 1.5 times the whole run's pace is NOT held down to it: that would
+//    say the old phase's pace for the new one (a slow PC's end card, after a fast start, was told "about 1 min" with
+//    4 min left); the two disagree, so the answer is "estimating" until they agree again. A figure never rises above
+//    twice any figure said over the last minute, so two looks a minute apart never see it more than double (a figure that
+//    falls is a render that went faster, and is said at once); one that would is not held down to the bound either but
+//    withdrawn, and a minute after the last figure said there is no bound. And when both halves of the last 20 s went at
+//    a pace that leaves more than twice the figure, the answer is "estimating" too. So no figure is ever lower than the
+//    pace reads: the last 20 s alone once turned "about 2 min" into "1 h 15 min" between two looks on a slow PC, and a
+//    working export was cancelled; a figure held low through a slow phase is the same mistake the other way;
 //  - when the average pace since the render began implies a total over 1.5 times the one it implied at the alarm's reference
 //    point, the answer is "longer", for good. The reference point is the first moment the render has run 20 s and either made
 //    15 % or run 60 s, with a pace that can be read. It is not the first figure: one said a few seconds in is on average a
@@ -55,9 +58,10 @@ const LONGER: TimeLeft = Object.freeze({ kind: "longer" as const });
 export const PACE_WINDOW_SECONDS = 20;
 /** A pace is not read from less than this much of the feed's pictures, counted from the first picture: this is how long the first figure waits. Less is noise. */
 export const PACE_MIN_SPAN_SECONDS = 5;
-/** The figure is kept within this factor, either way, of the time left at the whole run's pace since its first picture. */
+/** A reading faster than the whole run's pace since its first picture is held up to the time left at that pace over this factor; one
+ *  slower than this factor times it is a new phase the whole run's pace cannot speak for, and the figure is withdrawn. */
 export const WHOLE_RUN_BAND = 1.5;
-/** A figure is kept at or under this factor times every figure said over the last STEP_WINDOW_SECONDS. */
+/** A figure over this factor times any figure said over the last STEP_WINDOW_SECONDS is withdrawn, not said. */
 export const STEP_FACTOR = 2;
 export const STEP_WINDOW_SECONDS = 60;
 /** The reference point of the "taking longer" alarm is the first moment the render has run this long ... */
@@ -113,10 +117,10 @@ function gridFloor(seconds: number): number {
   return 900 * Math.floor(seconds / 900);
 }
 
-/** A figure said, and when it began to be said. */
+/** A figure said, and when it began to be said; `seconds` null from when a figure was withdrawn and none was said. */
 interface Said {
   readonly at: number;
-  readonly seconds: number;
+  readonly seconds: number | null;
 }
 
 /** The figures said over the window ending at `at`, with the one that was being said when it began. */
@@ -127,19 +131,21 @@ function inStepWindow(said: readonly Said[], at: number): readonly Said[] {
   return from > 0 ? said.slice(from) : said;
 }
 
-/** `figure`, kept on the grid at or under STEP_FACTOR times every figure said over the last window. A figure that falls
- *  is a render that went faster, and is said as soon as it is read. */
-function withinSteps(said: readonly Said[], at: number, figure: number): number {
+/** The highest figure that may be said at `at`: the grid figure at or under STEP_FACTOR times every figure said over the
+ *  last window (none when nothing was said in it). A figure that falls is a render that went faster, and is said as soon
+ *  as it is read; one above this is not said at all (it is withdrawn, never held down to the bound). */
+function stepBound(said: readonly Said[], at: number): number {
   let hi = Number.POSITIVE_INFINITY;
   for (const { seconds } of inStepWindow(said, at))
-    hi = Math.min(hi, gridFloor(seconds * STEP_FACTOR));
-  return Math.min(hi, figure);
+    if (seconds !== null) hi = Math.min(hi, gridFloor(seconds * STEP_FACTOR));
+  return hi;
 }
 
+/** The record of what was said, after `figure` is said at `at` (null: nothing is said, the figure is withdrawn). */
 function noteSaid(said: readonly Said[], at: number, figure: number | null): readonly Said[] {
-  if (figure === null) return said;
   const last = said[said.length - 1];
-  return inStepWindow(last?.seconds === figure ? said : [...said, { at, seconds: figure }], at);
+  if (last === undefined ? figure === null : last.seconds === figure) return inStepWindow(said, at);
+  return inStepWindow([...said, { at, seconds: figure }], at);
 }
 
 /** The share made at `t`, read off the reports on either side of it (the window's reports and the one before it). */
@@ -225,9 +231,9 @@ export interface PaceState {
   /** The reports that made something new (the first of each higher share), over the last window, with one at or
    *  before its start. The newest is when the render last made something. */
   readonly samples: readonly Sample[];
-  /** The grid figure being said, or null until the first figure has been said. */
+  /** The grid figure the pace reads (said, or withdrawn while the rule says "estimating"), or null until the first one. */
   readonly shown: number | null;
-  /** The figures said over the last STEP_WINDOW_SECONDS, with the one being said when it began. */
+  /** The figures said over the last STEP_WINDOW_SECONDS, with the one being said when it began (null from a withdrawal: none was). */
   readonly said: readonly Said[];
   /** The total the average pace implied at the alarm's reference point, or null until that point has been reached. */
   readonly base: number | null;
@@ -275,18 +281,18 @@ const sameParts = (a: Part | null, b: Part | null): boolean =>
 /** A part that is not the last: its pace says nothing about what is left. */
 const inParts = (part: Part | null): boolean => part !== null && part.step < part.steps - 1;
 
-/** The reports that made something new and fall in the window ending at `at`, plus the one before it that gives the
- *  window its start. A report at the instant of the newest replaces it; one that made nothing new adds nothing. */
+/** The reports that made something new, over the window ending at the newest of them, plus the one before it that gives
+ *  the window its start. A report at the instant of the newest replaces it; one that made nothing new adds nothing and
+ *  leaves the window where it is: the pace is read up to the newest new picture (see `advance`). */
 function withSample(samples: readonly Sample[], at: number, fraction: number): readonly Sample[] {
   const newest = samples[samples.length - 1];
+  if (newest !== undefined && newest.at !== at && !(fraction > newest.fraction)) return samples;
   const added =
     newest === undefined
       ? [{ at, fraction }]
       : newest.at === at
         ? [...samples.slice(0, -1), { at, fraction }]
-        : fraction > newest.fraction
-          ? [...samples, { at, fraction }]
-          : samples;
+        : [...samples, { at, fraction }];
   const start = at - PACE_WINDOW_SECONDS * 1000;
   let from = 0;
   while (from + 1 < added.length && added[from + 1].at <= start) from++;
@@ -294,18 +300,21 @@ function withSample(samples: readonly Sample[], at: number, fraction: number): r
   return kept.length > MAX_SAMPLES ? kept.slice(kept.length - MAX_SAMPLES) : kept;
 }
 
-/** The time left at the pace of the last window: what is left of the share, over the share made per second between the
+/** What the pace of the last window says is left: what is left of the share, over the share made per second between the
  *  window's start (read between the reports that made something on either side of it, or the first picture when the
- *  feed began inside it) and now, kept within WHOLE_RUN_BAND of the time left at the whole run's pace since its first
- *  picture. Null when that cannot be read: too little feed, nothing made in the window, or a time that cannot be real. */
-function leftFromPace(
+ *  feed began inside it) and now. A reading faster than the whole run's pace since its first picture allows is held up
+ *  to WHOLE_RUN_BAND of it (a render that sprints for a few seconds moves the figure by a bounded step); a slower one is
+ *  never held down to it, since that would say the old phase's pace for the new one: it is `slower`, and the figure is
+ *  withdrawn until the two agree. `left` is null when no pace can be read: too little feed, nothing made in the window,
+ *  or a time that cannot be real. */
+function readPace(
   state: Pick<PaceState, "pictureAt" | "pictureFraction">,
   samples: readonly Sample[],
   at: number,
   fraction: number,
-): number | null {
+): { readonly left: number | null; readonly slower: boolean } {
   const oldest = samples[0];
-  if (!oldest) return null;
+  if (!oldest) return NO_READING;
   const start = at - PACE_WINDOW_SECONDS * 1000;
   let from = oldest.at;
   let made = oldest.fraction;
@@ -320,15 +329,18 @@ function leftFromPace(
   }
   const span = (at - from) / 1000;
   const gained = fraction - made;
-  if (!(span >= PACE_MIN_SPAN_SECONDS) || !(gained > 0)) return null;
+  if (!(span >= PACE_MIN_SPAN_SECONDS) || !(gained > 0)) return NO_READING;
   const recent = ((1 - fraction) * span) / gained;
   const whole = leftAtWholeRunPace(state, at, fraction);
-  const left =
-    whole === null
-      ? recent
-      : Math.min(whole * WHOLE_RUN_BAND, Math.max(whole / WHOLE_RUN_BAND, recent));
-  return Number.isFinite(left) && left >= 0 && left <= IMPLAUSIBLE_SECONDS ? left : null;
+  const slower = whole !== null && recent > whole * WHOLE_RUN_BAND;
+  const left = whole === null ? recent : Math.max(whole / WHOLE_RUN_BAND, recent);
+  return {
+    left: Number.isFinite(left) && left >= 0 && left <= IMPLAUSIBLE_SECONDS ? left : null,
+    slower,
+  };
 }
+
+const NO_READING = Object.freeze({ left: null, slower: false });
 
 /** The time left at the pace of the whole run since its first picture: the work done over the time it took. Null before
  *  5 s of pictures, or when nothing has been made since the first. */
@@ -387,15 +399,25 @@ function advance(state: PaceState, report: PaceReport): PaceState {
   const rendered = (at - origin) / 1000;
   const made = fraction - floor;
   const total = made > 0 && rendered > 0 ? rendered / made : null;
-  const raw = leftFromPace(seen, samples, at, fraction);
+  // The pace is read up to the newest report that made something: between two new pictures it stands as it was read at
+  // the last (a starved encoder delivers its pictures in bursts, and the seconds between two bursts are not a slower
+  // phase); the clock speaks for the gap only once it lasts the whole window (madeNothingFor).
+  const end = samples.length > 0 ? samples[samples.length - 1].at : at;
+  const reading = readPace(seen, samples, end, fraction);
+  const raw = reading.left;
 
   const figure =
     raw === null ? seen.shown : seen.shown === null ? roundTimeLeft(raw) : held(seen.shown, raw);
-  const shown = figure === null ? null : withinSteps(seen.said, at, figure);
-  // A figure the recent pace says is far too low is not said, nor one from before a whole window in which nothing new
-  // was made: "estimating" until they agree again, or until the render makes something.
+  // No figure is said lower than the pace reads, nor one from before a whole window in which nothing new was made:
+  // "estimating" while the last window is slower than the whole run's pace allows (a new, slower phase), while the
+  // figure would rise more than twice over one said within the minute, through a slow phase both halves of the window
+  // show, and once nothing has been made for the window; until they agree again, or the render makes something.
   const withdrawn =
-    shown !== null && (madeNothingFor(samples, at) || slowerThanSaid(samples, at, fraction, shown));
+    figure !== null &&
+    (reading.slower ||
+      figure > stepBound(seen.said, at) ||
+      madeNothingFor(samples, at) ||
+      slowerThanSaid(samples, end, fraction, figure));
   // The alarm's reference is taken once, and later than the first figure: a figure said a few seconds in is on average a little too short, and healthy renders pass 1.5 times a total taken from it.
   const reference =
     seen.base === null &&
@@ -407,11 +429,15 @@ function advance(state: PaceState, report: PaceReport): PaceState {
     seen.longer || (total !== null && seen.base !== null && total > LONGER_FACTOR * seen.base);
   return {
     ...seen,
-    shown,
-    said: withdrawn ? seen.said : noteSaid(seen.said, at, shown),
+    shown: figure,
+    said: figure === null ? seen.said : noteSaid(seen.said, at, withdrawn ? null : figure),
     base: reference ? total : seen.base,
     longer,
-    value: longer ? LONGER : shown === null || withdrawn ? ESTIMATING : figureOf(seen.value, shown),
+    value: longer
+      ? LONGER
+      : figure === null || withdrawn
+        ? ESTIMATING
+        : figureOf(seen.value, figure),
   };
 }
 
@@ -442,4 +468,14 @@ export function nothingMadeFor(state: PaceState, now: number): boolean {
  *  withdrawn to "estimating" once nothing new has been made for a whole window ({@link nothingMadeFor}). */
 export function timeLeftAt(state: PaceState, now: number): TimeLeft {
   return state.value.kind === "left" && nothingMadeFor(state, now) ? ESTIMATING : state.value;
+}
+
+/** When the figure said now is withdrawn by the clock alone if the render makes nothing new before then: the newest report
+ *  that made something, plus the window. Null when no figure is said. A screen that redraws on a clock redraws then too, so
+ *  it says what the rule says at that moment, as the assistant's list (worked out at the call) does. */
+export function figureWithdrawnAt(state: PaceState): number | null {
+  const newest = state.samples[state.samples.length - 1];
+  return state.value.kind === "left" && newest !== undefined
+    ? newest.at + PACE_WINDOW_SECONDS * 1000
+    : null;
 }

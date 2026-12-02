@@ -848,7 +848,16 @@ describe("a frozen export: every report stops for 70 s while a figure is on scre
           if (!quiet && (b.line.includes("No progress") || b.line.includes("No new picture")))
             bad.push(`${label(run, b)}: still "No progress": ${b.line}`);
         }
-        const back = all[pivot + 1];
+        // The first words within 30 s of the reports resuming that are not "Estimating time": the 20 s across the stop read slower than the
+        // run as a whole, and the figure waits until the pace and the run agree again.
+        const resumed = frozen.samples[pivot + 1]?.[0] ?? Number.POSITIVE_INFINITY;
+        const back =
+          all
+            .slice(pivot + 1)
+            .find(
+              (b) =>
+                kindOf(b.said) !== "estimating" && frozen.samples[b.index][0] - resumed <= 30_000,
+            ) ?? all[pivot + 1];
         if (kindOf(back.said) === "figure") figureAgain[which]++;
         else if (kindOf(back.said) === "longer") longerAgain[which]++;
         bad.push(...gridViolations(run, all.slice(pivot + 1)));
@@ -869,7 +878,7 @@ describe("a frozen export: every report stops for 70 s while a figure is on scre
     expect(frozenRuns[0], "enough runs were frozen with a figure on screen").toBeGreaterThan(40);
     expect(silentTicks, "the silence was long enough to be quiet").toBeGreaterThan(frozenRuns[0]);
     expectNone(bad);
-    // A run stopped late for 70 s is still on time enough to be told a figure again (the rest, 'taking longer', is the rule: the stop made it late).
+    // A run stopped late for 70 s is still on time enough to be told a figure again within 30 s of the reports resuming (the rest, 'taking longer', is the rule: the stop made it late).
     expect(figureAgain[1], "runs told a figure again when the reports resumed").toBeGreaterThan(0);
   });
 });

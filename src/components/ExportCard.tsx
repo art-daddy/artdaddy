@@ -53,6 +53,7 @@ import {
   describeTryAgain,
   describeWaiting,
   failureOf,
+  nextWordsChangeAt,
   SAVE_ELSEWHERE_LINE,
   STATUS_REFRESH_MS,
 } from "../timeline/exportWords";
@@ -61,6 +62,7 @@ import ChipLine from "./ChipLine";
 import ExportHelpBanner from "./ExportHelpBanner";
 import SaveToRow from "./SaveToRow";
 import { cn } from "./ui";
+import { useRedrawAt } from "./useRedrawAt";
 
 /** How long good news stays: a finished export is a moment, a failed one stays until dismissed. */
 const GOOD_NEWS_MS = 60_000;
@@ -123,6 +125,16 @@ export default function ExportCard({
     const id = setInterval(redraw, STATUS_REFRESH_MS);
     return () => clearInterval(id);
   }, [ticking]);
+  // And at the moment the words change by the clock alone (a figure withdrawn, the time given up after a minute of quiet),
+  // so the card says what the rule says then, as the assistant's list does.
+  useRedrawAt(
+    running.reduce<number | null>((soonest, r) => {
+      const feed = liveFeedOf({ live, finishing }, r.job_id);
+      const at = feed ? nextWordsChangeAt(feed, now) : null;
+      return at === null ? soonest : soonest === null ? at : Math.min(soonest, at);
+    }, null),
+    redraw,
+  );
 
   if (!asked && running.length === 0 && waiting.length === 0 && failed.length === 0 && !goodNews)
     return null;
