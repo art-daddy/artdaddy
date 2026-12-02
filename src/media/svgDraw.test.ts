@@ -151,6 +151,33 @@ describe("what it refuses, and the words it uses", () => {
     ).toBe(SVG_NESTED);
   });
 
+  it("refuses another SVG, an XML document or a style sheet however it is written in, in the forms measured drawing in Chromium and WebKit", () => {
+    const sheet = btoa(`rect { mask-image: url("data:image/svg+xml,%3Csvg/%3E") }`);
+    for (const inner of [
+      // WebKit drops the line break and draws the SVG inside.
+      `<image href="data:image/s&#10;vg+xml,%3Csvg/%3E" width="1" height="1"/>`,
+      // Chromium reads CSS escapes, in a style sheet and a style attribute alike, and draws the SVG as a mask...
+      `<style>rect { mask-image: url("data:image\\2f svg\\2b xml,%3Csvg/%3E") }</style><rect/>`,
+      `<rect style="mask-image: url(&quot;data:image\\/svg\\+xml,%3Csvg/%3E&quot;)"/>`,
+      // ...a style sheet written into the file, whose rules are out of sight...
+      `<style>@import url("data:text/css;base64,${sheet}");</style><rect/>`,
+      // ...and a filter or a fill from an XML document that never says it is an SVG.
+      `<rect filter="url(data:application/xml,%3Csvg/%3E#f)"/>`,
+      `<rect style="fill: url('data:text/xml,%3Csvg/%3E#g')"/>`,
+    ])
+      expect(prepareSvg(`<svg ${NS}>${inner}</svg>`), inner).toBe(SVG_NESTED);
+  });
+
+  it("takes pictures and fonts written into the file, and CSS escapes that are only text", () => {
+    for (const inner of [
+      `<image href="data:image/png;base64,iVBORw0KGgo&#10;AAAANSUhEUg" width="1" height="1"/>`, // base64, wrapped
+      `<style>@font-face { font-family: f; src: url(data:font/woff2;base64,d09GMgABAAAA) }</style><text>x</text>`,
+      `<style>text { font-family: "\\5FAE\\8F6F\\96C5\\9ED1" }</style><text>x</text>`, // Microsoft YaHei, by Illustrator
+      `<g xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" data-name="Layer 1" inkscape:label="metadata:text/css"><rect/></g>`,
+    ])
+      expect("why" in prepareSvg(`<svg ${NS}>${inner}</svg>`), inner).toBe(false);
+  });
+
   it("says it could not draw it, and never throws, where there is no canvas to draw on", async () => {
     // happy-dom has no 2D canvas: the drawer's last step fails, as it would in any web view that cannot draw.
     expect(await drawSvg(`<svg ${NS} width="10" height="10"/>`)).toEqual(SVG_UNDRAWABLE);

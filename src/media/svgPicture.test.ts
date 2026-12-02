@@ -5,8 +5,10 @@ import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 
 import {
+  asLinkRead,
   drawnElementCount,
   isSvgStill,
+  linksDocument,
   SVG_MAX_EDGE,
   SVG_MAX_ELEMENTS,
   SVG_MAX_STATED_EDGE,
@@ -448,5 +450,118 @@ describe("which files are SVG", () => {
     expect(isSvgStill("logo.svgz")).toBe(false);
     expect(isSvgStill("svg")).toBe(false);
     expect(isSvgStill("media_ab12cd34ef56")).toBe(false);
+  });
+});
+
+/** `text` written any way a browser reads the same: each character as itself, as a CSS hex escape (`\2f `) or a CSS
+ *  character escape (`\/`, for one that is not a hex digit), each after a tab or line break a link loses, or none. */
+function writtenAnyWay(text: string): fc.Arbitrary<string> {
+  const way = fc.record({
+    how: fc.constantFrom("itself", "hex", "char"),
+    gap: fc.constantFrom("", "", "\t", "\n", "\r"),
+  });
+  return fc.array(way, { minLength: text.length, maxLength: text.length }).map((ways) =>
+    [...text]
+      .map((c, i) => {
+        const { how, gap } = ways[i];
+        if (how === "itself") return gap + c;
+        if (how === "char" && !/[0-9a-f]/i.test(c)) return `${gap}\\${c}`;
+        return `${gap}\\${c.codePointAt(0)!.toString(16)} `;
+      })
+      .join(""),
+  );
+}
+
+/** Where a link sits: alone in an attribute, in a style, in a style sheet's rule or import, in a filter or fill. */
+const PLACES: ((link: string) => string)[] = [
+  (link) => `${link},%3Csvg%2F%3E`,
+  (link) => ` ${link};base64,PHN2Zy8+`,
+  (link) => `mask-image: url(${link},%3Csvg%2F%3E)`,
+  (link) => `rect { mask-image: url("${link};charset=utf-8,%3Csvg%2F%3E") }`,
+  (link) => `@import url('${link};base64,cmVjdHtmaWxsOnJlZH0=');`,
+  (link) => `url(${link},%3Csvg%2F%3E#f)`,
+  (link) => `image-set("${link},x" 1x)`,
+];
+
+describe("a document written into an SVG, which the browser would draw unchecked", () => {
+  // Each was measured loading and drawing in the Chromium the app ships or in WebKit, as an image, a mask, a filter or
+  // a fill, or (a style sheet) as more style.
+  const DOCUMENTS = [
+    "image/svg+xml",
+    "IMAGE/SVG+XML",
+    "application/xml",
+    "text/xml",
+    "text/css",
+    "text/html",
+    "application/xhtml+xml",
+  ];
+  const INERT = [
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+    "font/woff2",
+    "application/font-woff",
+    "application/x-font-ttf",
+    "application/vnd.ms-fontobject",
+    "application/octet-stream",
+    "text/plain",
+    "",
+  ];
+
+  it("is found however it is written and wherever it sits", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom(...DOCUMENTS).chain((kind) => writtenAnyWay(`data:${kind}`)),
+        fc.constantFrom(...PLACES),
+        (link, place) => linksDocument(place(link)),
+      ),
+      { numRuns: 2000 },
+    );
+  });
+
+  it("never takes a picture of pixels, a font or plain text for one, however it is written", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom(...INERT).chain((kind) => writtenAnyWay(`data:${kind}`)),
+        fc.constantFrom(...PLACES),
+        (link, place) => !linksDocument(place(link)),
+      ),
+      { numRuns: 2000 },
+    );
+  });
+
+  it("is found in the forms measured drawing in a browser", () => {
+    for (const text of [
+      "data:image/s\nvg+xml,%3Csvg/%3E", // WebKit drops the line break
+      'mask-image: url("data:image\\2f svg\\2b xml,%3Csvg%3E")', // Chromium reads the escapes
+      'mask-image: url("data:image/s\\\nvg+xml,%3Csvg%3E")', // a line continued in a CSS string
+      'mask-image: url("da\tta:image/svg+xml,%3Csvg%3E")',
+      '@import url("data:text/css;base64,cmVjdHtmaWxsOnJlZH0=");',
+      "filter: url(data:application/xml,%3Csvg%3E#f)",
+      "data:image%2Fsvg%2Bxml,%3Csvg%3E", // percent escapes, in case an engine reads them
+    ])
+      expect(linksDocument(text), JSON.stringify(text)).toBe(true);
+  });
+
+  it("is not seen in text that only looks like one", () => {
+    for (const text of [
+      'font-family: "\\5FAE\\8F6F\\96C5\\9ED1"', // Microsoft YaHei, as Illustrator writes it
+      'content: "\\2014"',
+      "metadata:text/css", // another scheme's name ends in "data"
+      "Picture data: 2024",
+      "url(#gradient)",
+      "data:image/png;base64,iVBORw0KGgo\nAAAANSUhEUg", // a picture's base64, wrapped at 76 characters
+    ])
+      expect(linksDocument(text), JSON.stringify(text)).toBe(false);
+  });
+
+  it("reads CSS escapes as CSS does, and a code point no text can hold as the replacement character", () => {
+    expect(asLinkRead("\\64 ata:\\69mage\\/png")).toBe("data:image/png");
+    expect(asLinkRead("a\tb\nc\rd\fe")).toBe("abcde");
+    expect(asLinkRead("\\0 \\110000 \\d800 x")).toBe("\uFFFD\uFFFD\uFFFDx");
+    expect(asLinkRead("\\10ffff")).toBe(String.fromCodePoint(0x10ffff));
+    expect(asLinkRead("end\\")).toBe("end\\");
   });
 });

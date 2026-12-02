@@ -68,7 +68,7 @@ export const SVG_DAMAGED: SvgProblem = {
   tooBig: false,
 };
 export const SVG_NESTED: SvgProblem = {
-  why: "it has another SVG picture inside it, which ArtDaddy does not draw",
+  why: "it has another SVG picture or a style sheet written inside it, which ArtDaddy does not draw",
   tooBig: false,
 };
 export const SVG_UNDRAWABLE: SvgProblem = {
@@ -208,6 +208,59 @@ export function svgTextProblem(text: string): SvgProblem | null {
     if (nameStart(text.charCodeAt(i + 1)) && ++tags > SVG_MAX_ELEMENTS) return SVG_TOO_MANY;
   }
   return entityProblem(text);
+}
+
+/** Text as a browser reads a link written in it: CSS escapes decoded (a style sheet, a `style` attribute and every
+ *  presentation attribute are CSS; decoding them anywhere else only makes the check stricter) and the tabs and line
+ *  breaks a link loses taken out. */
+export function asLinkRead(text: string): string {
+  return text
+    .replace(
+      /\\(?:([0-9A-Fa-f]{1,6})[ \t\r\n\f]?|([\s\S]))/g,
+      (_m, hex: string | undefined, ch: string | undefined) => {
+        if (hex === undefined) return ch ?? "";
+        const code = parseInt(hex, 16);
+        return code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)
+          ? "\uFFFD"
+          : String.fromCodePoint(code);
+      },
+    )
+    .replace(/[\t\n\r\f]/g, "");
+}
+
+/** A `data:` link (not the tail of another scheme's name, as in `metadata:`), and the kind of thing it says it holds. */
+const DATA_LINK = /(?<![A-Za-z0-9+.-])data:([^,;]*)/gi;
+/** A kind as a link names it, `type/subtype`. A link that names none holds plain text. */
+const KIND = /^[a-z0-9!#$%&'*+.^_`|~-]+\/[a-z0-9!#$%&'*+.^_`|~-]+$/;
+
+/** Kinds a browser only ever draws as pixels or reads as a font: any picture but an SVG, any font, plain text and
+ *  plain bytes. */
+function isInertKind(kind: string): boolean {
+  if (kind.startsWith("image/")) return !kind.startsWith("image/svg") && !kind.endsWith("+xml");
+  return (
+    kind.startsWith("font/") ||
+    kind.startsWith("application/font-") ||
+    kind.startsWith("application/x-font-") ||
+    kind === "application/vnd.ms-fontobject" ||
+    kind === "application/octet-stream" ||
+    kind === "text/plain"
+  );
+}
+
+/** Whether `text`, an attribute's value or a style sheet, links a document written into the file itself: a `data:`
+ *  link to another SVG, any XML, a style sheet, HTML, or anything else that is not a picture of its own pixels or a
+ *  font. Measured in the Chromium the app ships and in WebKit, such a link is loaded and drawn (as an image, a mask, a
+ *  filter, a fill, or more style) with none of the checks here seeing into it, however it is written: with CSS escapes,
+ *  or with tabs and line breaks the browser drops. Percent escapes in the kind are decoded too, in case an engine does. */
+export function linksDocument(text: string): boolean {
+  for (const m of asLinkRead(text).matchAll(DATA_LINK)) {
+    const kind = m[1]
+      .replace(/%([0-9A-Fa-f]{2})/g, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)))
+      .trim()
+      .toLowerCase();
+    if (KIND.test(kind) && !isInertKind(kind)) return true;
+  }
+  return false;
 }
 
 /** CSS pixels per unit, at 96 per inch; `em` and `ex` at the default 16-pixel font. */

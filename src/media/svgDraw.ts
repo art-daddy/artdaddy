@@ -11,6 +11,7 @@
 // in a real browser: src/test/svgBrowser.ts), never in Node.
 import {
   drawnElementCount,
+  linksDocument,
   SVG_DAMAGED,
   SVG_MAX_ELEMENTS,
   SVG_NESTED,
@@ -29,8 +30,6 @@ const XLINK_NS = "http://www.w3.org/1999/xlink";
 const XHTML_NS = "http://www.w3.org/1999/xhtml";
 /** Where a browser puts the element that says the XML did not parse (Firefox has its own). */
 const PARSE_ERROR_NS = new Set([XHTML_NS, "http://www.mozilla.org/newlayout/xml/parsererror.xml"]);
-/** Another SVG picture inside this one, which the checks here cannot see into. */
-const SVG_DATA = /data:\s*image\/svg\+xml/i;
 
 /** An SVG ready to draw: its markup, set to draw at `width` x `height` pixels. */
 export interface PreparedSvg {
@@ -99,11 +98,12 @@ function stripOutside(root: Element): void {
   }
 }
 
-/** Another SVG written into this one (a `data:image/svg+xml` picture, in an attribute or a stylesheet). */
-function hasNestedSvg(root: Element): boolean {
+/** Another SVG, XML document or style sheet written into this one, in an attribute or a style sheet, which the browser
+ *  would load and draw without the checks here seeing into it (media/svgPicture.ts linksDocument). */
+function hasNestedDocument(root: Element): boolean {
   for (const el of [root, ...Array.from(root.getElementsByTagName("*"))]) {
-    for (const attr of Array.from(el.attributes)) if (SVG_DATA.test(attr.value)) return true;
-    if (el.localName === "style" && SVG_DATA.test(el.textContent ?? "")) return true;
+    for (const attr of Array.from(el.attributes)) if (linksDocument(attr.value)) return true;
+    if (el.localName === "style" && linksDocument(el.textContent ?? "")) return true;
   }
   return false;
 }
@@ -136,7 +136,7 @@ export function prepareSvg(text: string): PreparedSvg | SvgProblem {
   if (!isSvgRoot(doc)) return SVG_DAMAGED;
   const root = doc.documentElement;
   stripOutside(root);
-  if (hasNestedSvg(root)) return SVG_NESTED;
+  if (hasNestedDocument(root)) return SVG_NESTED;
   if (drawnElements(root) > SVG_MAX_ELEMENTS) return SVG_TOO_MUCH_WORK;
   const own = svgOwnSize({
     width: root.getAttribute("width"),

@@ -1386,7 +1386,7 @@ describe("an SVG brought in through any door", () => {
     const inner = `data:image/svg+xml;base64,${btoa(`<svg ${NS}/>`)}`;
     const nested = await refused(`<svg ${NS}><image href="${inner}" width="1" height="1"/></svg>`);
     expect(nested.error).toContain(
-      "it has another SVG picture inside it, which ArtDaddy does not draw.",
+      "it has another SVG picture or a style sheet written inside it, which ArtDaddy does not draw.",
     );
     expect(reasons()).toEqual(["image_too_large", "image_too_large", "other", "other"]);
   });

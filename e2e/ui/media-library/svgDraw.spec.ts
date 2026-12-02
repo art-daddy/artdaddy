@@ -161,4 +161,27 @@ test.describe("an SVG drawn into the PNG every consumer reads", () => {
       why: "its shapes repeat one another so many times that it would take too long to draw",
     });
   });
+
+  test("is refused with words, never drawn unchecked, when another SVG or a style sheet is hidden inside it", async ({
+    page,
+  }) => {
+    const red = encodeURIComponent(
+      `<svg ${NS} width="10" height="10"><rect width="10" height="10" fill="red"/></svg>`,
+    );
+    const sheet = Buffer.from(`rect { mask-image: url("data:image/svg+xml,${red}") }`).toString(
+      "base64",
+    );
+    // Each was measured drawing the SVG inside, unchecked, in the browser's image sandbox alone.
+    for (const inner of [
+      `<image href="data:image/s&#10;vg+xml,${red}" width="200" height="100"/>`, // WebKit drops the line break
+      `<style>rect { mask-image: url("data:image\\2f svg\\2b xml,${red}") }</style><rect width="200" height="100"/>`, // Chromium reads the escapes
+      `<style>@import url("data:text/css;base64,${sheet}");</style><rect width="200" height="100"/>`,
+      `<rect width="200" height="100" filter="url(data:application/xml,${red}#f)"/>`,
+    ])
+      expect(await draw(page, `<svg ${NS} width="200" height="100">${inner}</svg>`), inner).toEqual(
+        {
+          why: "it has another SVG picture or a style sheet written inside it, which ArtDaddy does not draw",
+        },
+      );
+  });
 });
