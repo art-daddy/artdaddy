@@ -614,11 +614,12 @@ test.describe("the preview's sound", () => {
       });
       return;
     }
-    // art-daddy/backlog#328, on Linux in CI only: Chromium there now and then plays the render quantum that holds a
-    // slice's start wrong from that quantum's first frame, the slice starting 1 to 2 ms later inside it, both taps
-    // hearing it (CI runs 46724355091 and 46754117271; never on Windows, macOS or in the app). Up to three such quanta
-    // are noted, not judged; anything else where pieces meet, and the same anywhere else, still fails.
-    const linuxCi = browserName === "chromium" && process.platform === "linux" && !!process.env.CI;
+    // art-daddy/backlog#328, Chromium in CI on every OS: Chromium's test pages now and then play the render quantum that
+    // holds a slice's start wrong from that quantum's first frame, the slice starting 1 to 2 ms later inside it, both
+    // taps hearing it (CI on Linux and Windows; the lab PC's Chromium in 5 of 53 runs, the engine before #67's e98c1d63
+    // and after alike; never in the app). In CI up to three such quanta are noted, not judged; anything else where pieces
+    // meet still fails, and so does the same block in WebKit or in a run outside CI.
+    const chromiumCi = browserName === "chromium" && !!process.env.CI;
     const quantumSec = 128 / rec.rate;
     /** The start of the render quantum that context time `t` opens (within `within` frames of its first frame), when a
      *  piece starts later inside that quantum. */
@@ -657,7 +658,7 @@ test.describe("the preview's sound", () => {
       const blocks = inPiece.filter((c, i) => i === 0 || c.t - inPiece[i - 1].t > 0.004).length;
       // #328 (above): a click on the first frame of a quantum that holds a slice's start, and any click after it in that
       // quantum, up to the slice's start.
-      const quanta328 = linuxCi
+      const quanta328 = chromiumCi
         ? [
             ...new Set(
               clicks
@@ -684,7 +685,7 @@ test.describe("the preview's sound", () => {
       if (known328.length && quanta328.length <= 3)
         test.info().annotations.push({
           type: "known bug",
-          description: `art-daddy/backlog#328: Linux CI Chromium, the quantum that holds a slice's start wrong from its first frame: ${JSON.stringify(known328.map((c) => ({ t: c.t, by: c.by, fromPieceStart: c.fromPieceStart, frame: Math.round(c.t * rec.rate) })))}`,
+          description: `art-daddy/backlog#328: Chromium in CI, the quantum that holds a slice's start wrong from its first frame: ${JSON.stringify(known328.map((c) => ({ t: c.t, by: c.by, fromPieceStart: c.fromPieceStart, frame: Math.round(c.t * rec.rate) })))}`,
         });
       expect(d.gaps, "the sound dropped out").toEqual([]);
       expect(
@@ -722,7 +723,7 @@ test.describe("the preview's sound", () => {
     // are noted and left out of the judgement below. Still judged: any other mismatch, any in another browser, and any
     // whose quantum is within 5 ms of a piece's start or of the 10 s mark: pieces meet there (every half second since
     // #67's b58f623f), and a block wrong there is the seam's (2 Dec, on the lab PC: one at a slice's start, 39 frames
-    // off), save art-daddy/backlog#328's on Linux in CI (above).
+    // off), save art-daddy/backlog#328's in Chromium in CI (above).
     const glitches = glitchesIn(rec, wav.left, line.lag, line.gain, start, end);
     const frame0 = Math.round(rec.t0 * rec.rate);
     const quantum = (i: number): number => Math.floor((frame0 + i) / 128);
@@ -745,8 +746,8 @@ test.describe("the preview's sound", () => {
         Math.abs(g.shiftedBy) <= 128 &&
         !atASeam(g),
     );
-    // #328: on Linux in CI, a block from the first frame of a quantum that holds a slice's start.
-    const known328Blocks = linuxCi
+    // #328: in Chromium in CI, a block from the first frame of a quantum that holds a slice's start.
+    const known328Blocks = chromiumCi
       ? glitches.filter(
           (g) =>
             g.samples <= 128 &&
@@ -772,7 +773,7 @@ test.describe("the preview's sound", () => {
     if (allow328)
       test.info().annotations.push({
         type: "known bug",
-        description: `art-daddy/backlog#328: Linux CI Chromium, the quantum that holds a slice's start wrong from its first frame: ${JSON.stringify(known328Blocks.map((g) => ({ at: g.at, fromMark: r3(g.at - edge), samples: g.samples, shiftedBy: g.shiftedBy, by: g.by })))}`,
+        description: `art-daddy/backlog#328: Chromium in CI, the quantum that holds a slice's start wrong from its first frame: ${JSON.stringify(known328Blocks.map((g) => ({ at: g.at, fromMark: r3(g.at - edge), samples: g.samples, shiftedBy: g.shiftedBy, by: g.by })))}`,
       });
     const before = largestMismatch(
       scored,
