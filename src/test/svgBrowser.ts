@@ -63,7 +63,7 @@ export async function svgBrowser(): Promise<SvgBrowser | null> {
     drawer: async (text) => {
       const out: Drawn = await page.evaluate(
         async ({ text, name }: { text: string; name: string }) => {
-          const svg = (globalThis as Record<string, never>)[name] as {
+          const svg = (globalThis as Record<string, unknown>)[name] as {
             drawSvg(
               t: string,
             ): Promise<
@@ -83,7 +83,7 @@ export async function svgBrowser(): Promise<SvgBrowser | null> {
     rasterize: async (prepared) => {
       const png64: string = await page.evaluate(
         async ({ prepared, name }: { prepared: PreparedSvg; name: string }) => {
-          const svg = (globalThis as Record<string, never>)[name] as {
+          const svg = (globalThis as Record<string, unknown>)[name] as {
             rasterizeSvg(p: PreparedSvg): Promise<Uint8Array>;
           };
           const png = await svg.rasterizeSvg(prepared);
