@@ -125,6 +125,8 @@ const TAKES_BACK = (() => {
     return false;
   }
 })();
+/** Whether the page has the feature's module at all: staging does not, and the `gone` group drives it directly. */
+const HAS_ATTENTION = existsSync(path.join(root, "src", "lib", "attention.ts"));
 /** A check of the take-back: reported only, on a page that does not have it. */
 function gone(name, ok, detail = {}) {
   const info = !FEATURE_PAGES.has(PAGE) || !TAKES_BACK;
@@ -1516,6 +1518,10 @@ async function main() {
     // does not keep a call going for a question that has ended. Each wait ends without the person: by the app's own
     // code, as another surface, an assistant or a stop would end it.
     await group("gone", async () => {
+      if (!HAS_ATTENTION) {
+        note("this page has no lib/attention.ts: the gone group, which drives it, does not apply");
+        return;
+      }
       const STOP_GRACE_MS = 1_500;
       const STOP_WATCH_MS = 5_000;
       const QUESTION = "[data-export-question] [role=dialog]";
@@ -1817,6 +1823,132 @@ async function main() {
       await toFront();
       await d.key("Escape");
     });
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Opt-in (`--only repeat`, `--times n`): how often an ask made behind another window reaches the taskbar. One run
+    // of 2 Dec (a page whose box answers were swapped on purpose, nothing else changed) noted "requested" for the
+    // Delete box and the shell heard no flash; every other ask made behind flashed. The page notes "requested" once the
+    // call has returned, and Tao returns from that call without asking Windows when the calling thread's active window
+    // is the window itself (GetActiveWindow), so the app thread's input state is sampled around each ask.
+    if (ONLY.has("repeat"))
+      await group("repeat", async () => {
+        const TIMES = Number(arg("times", "10"));
+        const WATCH_MS = 3_000;
+        const helper = spawn(
+          "powershell",
+          [
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            path.join(here, "box.ps1"),
+            "-Kind",
+            "serve",
+          ],
+          { stdio: ["pipe", "pipe", "pipe"], windowsHide: true },
+        );
+        const answers = [];
+        let rest = "";
+        helper.stdout.on("data", (chunk) => {
+          rest += chunk.toString();
+          const lines = rest.split(/\r?\n/);
+          rest = lines.pop() ?? "";
+          for (const line of lines)
+            if (line.trim().startsWith("{")) answers.shift()?.(JSON.parse(line));
+        });
+        /** The app thread's input state: its active and focus windows, and the window in front. */
+        const threadState = () =>
+          new Promise((resolve) => {
+            const take = (r) => {
+              clearTimeout(timer);
+              resolve({
+                active: r.active,
+                focus: r.focus,
+                front: r.foreground,
+                activeIsTheWindow: r.active === appHwnd,
+              });
+            };
+            const timer = setTimeout(() => {
+              answers.splice(answers.indexOf(take), 1);
+              resolve(null);
+            }, 10_000);
+            answers.push(take);
+            helper.stdin.write(`thread ${appHwnd}\n`);
+          });
+        const runs = [];
+        try {
+          await threadState();
+          const keepName = (await listed()).find((p) => p.id === made.keep)?.name;
+          if (!keepName) throw new Error("the kept project is not listed");
+          const deleteButton = `[...document.querySelectorAll('button')].find((b) => (b.innerText ?? '').trim() === ${JSON.stringify(keepName)})?.parentElement?.querySelector('button[title="Delete"]')`;
+          for (let i = 0; i < TIMES; i++) {
+            // The Delete box as in the run that missed: the project list has just opened, the person turns away, the
+            // box is asked for, half the time at once and half a second later.
+            await toFront();
+            await d.key("Escape");
+            await d.clickText("File", { sel: "button" });
+            await d.clickText("Open Project…", { sel: "button,[role=menuitem]" });
+            await d.waitFor(`!!(${deleteButton})`, 15_000);
+            await behind();
+            const waitMs = i % 2 ? 1_000 : 0;
+            if (waitMs) await sleep(waitMs);
+            const before = await threadState();
+            const t0 = Date.now();
+            await press("Delete", deleteButton);
+            const b = await waitBox("to the trash");
+            const atAsk = await threadState();
+            await sleep(WATCH_MS);
+            runs.push({ kind: "Delete box", waitMs, before, atAsk, ...(await said(t0)) });
+            answerBox(b, 2);
+            await sleep(500);
+          }
+          await toFront();
+          await d.key("Escape");
+          for (let i = 0; i < TIMES; i++) {
+            // An ask of the page itself with no dialog open: the same call to the system.
+            await toFront();
+            await behind();
+            const waitMs = i % 2 ? 1_000 : 0;
+            if (waitMs) await sleep(waitMs);
+            const before = await threadState();
+            const t0 = Date.now();
+            await d.eval(
+              `import('/src/lib/attention.ts').then((m) => { window.__qaRepeat = new AbortController(); void m.askForAttention(window.__qaRepeat.signal); return true; })`,
+            );
+            await sleep(400);
+            const atAsk = await threadState();
+            await sleep(WATCH_MS);
+            runs.push({ kind: "page", waitMs, before, atAsk, ...(await said(t0)) });
+            await d.eval(`(window.__qaRepeat?.abort(), true)`);
+            await sleep(1_000);
+          }
+        } finally {
+          report.repeat = runs;
+          try {
+            helper.stdin.write("quit\n");
+          } catch {
+            /* gone already */
+          }
+          setTimeout(() => helper.kill(), 2_000).unref();
+        }
+        await toFront();
+        const asks = runs.filter((r) => !r.outcomes || r.outcomes.includes("requested"));
+        const missed = asks.filter((r) => r.flashes === 0);
+        att(
+          `every ask made behind another window reaches the taskbar (${asks.length - missed.length} of ${asks.length})`,
+          asks.length === runs.length && missed.length === 0,
+          {
+            missed,
+            activeWasTheWindow: runs.filter(
+              (r) => r.before?.activeIsTheWindow || r.atAsk?.activeIsTheWindow,
+            ).length,
+          },
+        );
+        check(
+          "the Delete boxes answered Cancel: the project stays",
+          (await listed()).some((p) => p.id === made.keep) && existsSync(projectDir(made.keep)),
+        );
+      });
 
     // ---------------------------------------------------------------------------------------------------------
     await group("quit", async () => {

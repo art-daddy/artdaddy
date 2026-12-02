@@ -11,10 +11,16 @@
 #   -Kind grabs   -Rect x,y,w,h -Count n -EveryMs ms [-OutDir dir]
 #                                                        n pictures of that part of the screen, one every ms: when each was taken, a
 #                                                        hash of its pixels and its mean colour (and the pictures, when -OutDir)
+#   -Kind serve                                          stays up and answers one JSON line for each line read, without the cost of
+#                                                        starting PowerShell each time: "thread <hwnd>" is the input state of the
+#                                                        thread that owns that window (its active and focus windows, from
+#                                                        GetGUIThreadInfo) and the system's foreground window; "quit" ends it.
+#                                                        Tao asks Windows for no flash when the calling thread's active window is
+#                                                        the window to flash (GetActiveWindow), so this is what the lane samples.
 #
 # Prints one JSON line. Only what the lane asked about is printed: the other programs' taskbar buttons are never listed.
 param(
-  [Parameter(Mandatory = $true)][ValidateSet('list', 'press', 'taskbar', 'grabs')][string]$Kind,
+  [Parameter(Mandatory = $true)][ValidateSet('list', 'press', 'taskbar', 'grabs', 'serve')][string]$Kind,
   [int]$ProcessId = 0,
   [long]$Hwnd = 0,
   [int]$Id = 0,
@@ -33,6 +39,23 @@ public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
 [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr lParam);
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder name, int max);
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder text, int max);
+[StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+[StructLayout(LayoutKind.Sequential)] public struct GUITHREADINFO {
+  public int cbSize; public int flags; public IntPtr hwndActive; public IntPtr hwndFocus; public IntPtr hwndCapture;
+  public IntPtr hwndMenuOwner; public IntPtr hwndMoveSize; public IntPtr hwndCaret; public RECT rcCaret;
+}
+[DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+/// ok, thread, active, focus, foreground, flags
+public static long[] ThreadState(IntPtr hwnd) {
+  uint pid;
+  uint thread = GetWindowThreadProcessId(hwnd, out pid);
+  var info = new GUITHREADINFO();
+  info.cbSize = Marshal.SizeOf(typeof(GUITHREADINFO));
+  bool ok = thread != 0 && GetGUIThreadInfo(thread, ref info);
+  return new long[] { ok ? 1 : 0, thread, info.hwndActive.ToInt64(), info.hwndFocus.ToInt64(), GetForegroundWindow().ToInt64(), info.flags };
+}
 public static string[] Children(IntPtr parent) {
   var found = new System.Collections.Generic.List<string>();
   EnumChildWindows(parent, (h, l) => {
@@ -119,6 +142,23 @@ if ($Kind -eq 'press') {
   }
   $closed = -not [QaAttention.Native]::IsWindow($h)
   Out-Result @{ ok = $closed; at = $pressedAt; id = $Id; via = $via; closed = $closed } $(if ($closed) { 0 } else { 1 })
+}
+
+if ($Kind -eq 'serve') {
+  while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line -or $line.Trim() -eq 'quit') { break }
+    $parts = $line.Trim().Split(' ')
+    if ($parts[0] -eq 'thread' -and $parts.Count -ge 2) {
+      $s = [QaAttention.Native]::ThreadState([IntPtr][long]$parts[1])
+      $r = [ordered]@{ ok = ($s[0] -eq 1); at = (Now); thread = $s[1]; active = $s[2]; focus = $s[3]; foreground = $s[4]; flags = $s[5] }
+    } else {
+      $r = @{ ok = $false; reason = 'unknown command' }
+    }
+    [Console]::Out.WriteLine(($r | ConvertTo-Json -Compress))
+    [Console]::Out.Flush()
+  }
+  exit 0
 }
 
 if ($Kind -eq 'taskbar') {
