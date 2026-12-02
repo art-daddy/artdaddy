@@ -382,7 +382,7 @@ interface PixelCase {
  *  192 x 108 and 224 x 126 did too; at 256 x 144 each of 3 commands gave one picture in 12 runs (the lab PC, 2 Dec 2026). Those cases failed on the encoder
  *  alone, by up to mean 3.63 and max 21. */
 const MINI = { width: 256, height: 144, fps: 30 } as const;
-/** A MINI case's budget, far over what one takes: 8 to 11 s on the lab PC, zoom-x10 18 s (2 Dec 2026). CI's macOS runner took about 5 times the lab PC's time
+/** A MINI case's budget, far over what one takes: 8 to 13 s on the lab PC, zoom-x10 18 s (2 Dec 2026). CI's macOS runner took about 5 times the lab PC's time
  *  for the 640 x 360 cases. */
 const MINI_CASE_MS = 240_000;
 /** The photo zoomed past its pixels in the MINI frame: zoomed 1 to 3, its box peaks at 768 x 576, 8 times past it (1920 x 1440 is 4.8 times past a 400 x 300
