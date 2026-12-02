@@ -23,9 +23,11 @@
 //   projects  Delete in Open Project: behind (Cancel), in front (OK, to the Recycle Bin); Rename: a name, and Cancel
 //   discard   "Save changes before closing?" then Discard: the system box behind (Cancel), in front (OK)
 //   gate      the server says this build must be updated (426) while the person is away; Retry Check lets them back in
-//   gone      waits that end without the person while they are away (a dialog closed by its own code, an export
-//             question whose request is stopped, the build check passing again, two waits ending one by one): the
-//             flash stops, the window still behind. Only reported on a page without the take-back (round 2 of #97)
+//   gone      the second round of #97: waits that end without the person while they are away (an approval answered or
+//             cancelled elsewhere, a system box, the export question answered elsewhere or stopped, a dialog closed by
+//             its own code, the update-required screen gone): the flash stops, the window still behind; two overlapping
+//             waits ask once and flash until both end; a wait with no signal keeps flashing until the person is back
+//             (expected). Only reported on a page without the take-back
 //   quit      an export runs; the app is closed from the taskbar while behind (Cancel), then by its X in front (OK)
 //
 // The app is built from THIS worktree under its own identity (com.artdaddy.qa.attention-qa, its own link scheme, the
@@ -1503,12 +1505,19 @@ async function main() {
     });
 
     // ---------------------------------------------------------------------------------------------------------
-    // A question that goes away by itself while the person is away stops the flash, the window still behind (the
-    // second round of #97). Each ends without the person: a dialog closed by its own code, an export question whose
-    // request is stopped, the build check passing again, and of two waits the first and then the last.
+    // The second round of #97 (6f1165be): the call is taken back when the last wait ends while the window is still
+    // behind. The rows: (1) a wait ends while the window is behind and the flash stops, for the waits that say when they
+    // end (an approval answered or cancelled elsewhere, a system box, the export question answered elsewhere or stopped, a
+    // dialog closed by its own code, the update-required screen gone); (2) two overlapping waits ask once, and the flash
+    // goes on until both have ended; (3) coming back still stops it; (4) expected, not a fail: a wait with no signal
+    // (askForAttention() with no argument, as #98's two export questions call it) keeps flashing until the person is back.
+    // And two edges: a box with only OK holds the call as long as it is open, and a dialog the person left open (About)
+    // does not keep a call going for a question that has ended. Each wait ends without the person: by the app's own
+    // code, as another surface, an assistant or a stop would end it.
     await group("gone", async () => {
       const STOP_GRACE_MS = 1_500;
       const STOP_WATCH_MS = 5_000;
+      const QUESTION = "[data-export-question] [role=dialog]";
       const raisePending = () =>
         d.eval(`import('/src/store/closeCoordinator.ts').then(({ useCloseCoordinator }) => {
           useCloseCoordinator.getState().setPending({ failedId: ${JSON.stringify(made.main)}, target: null, exit: false, kind: 'unsaved' });
@@ -1518,37 +1527,60 @@ async function main() {
         d.eval(
           `import('/src/store/closeCoordinator.ts').then(({ useCloseCoordinator }) => { useCloseCoordinator.getState().clearPending(); return true; })`,
         );
-      /** Run `end` with the window behind and say what the shell heard after it, the window still behind. */
+      const stopTurn = () =>
+        d.eval(
+          `import('/src/store/chat.ts').then(async ({ useChat }) => { await useChat.getState().stop(); return true; })`,
+        );
+      const deny = () => press("Deny", buttonText("Deny"));
+      /** Run `end` with the window behind and say what the shell heard after it. */
       const after = async (end) => {
         const flashingBefore = flashes(Date.now() - 3_000).length;
         const since = Date.now();
         await end();
         const endedAt = Date.now();
         await sleep(STOP_GRACE_MS + STOP_WATCH_MS);
+        const activatedAfter = win.events.filter(
+          (e) => e.event === "activated" && e.hwnd === appHwnd && e.t >= endedAt,
+        ).length;
         return {
           flashingBefore,
           flashesAfter: flashes(endedAt + STOP_GRACE_MS, endedAt + STOP_GRACE_MS + STOP_WATCH_MS)
             .length,
           outcomes: await outcomesSince(since),
           focus: await focusState(),
-          stillBehind:
-            !(await focused()) &&
-            !win.events.some(
-              (e) => e.event === "activated" && e.hwnd === appHwnd && e.t >= endedAt,
-            ),
+          activatedAfter,
+          stillBehind: !(await focused()) && activatedAfter === 0,
         };
       };
+      /** The call was taken back as the last wait ended, the window still behind, and the shell hears no more flash. */
       const stopped = (r) =>
         r.flashingBefore > 0 &&
         r.flashesAfter === 0 &&
         r.stillBehind &&
         (!r.outcomes || r.outcomes.includes("ended"));
+      /** The person begins to be waited on while they are in another window: `begin` resolves once the wait is up. */
+      const awayWith = async (label, begin) => {
+        await behind();
+        const t0 = Date.now();
+        await begin();
+        await sleep(SETTLE_MS);
+        const s = await said(t0);
+        att(
+          `${label}, behind another window: asked, the taskbar flashes`,
+          asked(s) && s.flashes > 0,
+          s,
+        );
+        return t0;
+      };
+      const approvalUp = () => d.waitFor(`document.body.innerText.includes('wants to:')`, 60_000);
+      const approvalGone = () =>
+        d.waitFor(`!document.body.innerText.includes('wants to:')`, 30_000);
       note(
         `this page ${TAKES_BACK ? "takes the call back when the last wait ends" : "predates the take-back: the gone checks are only reported"}`,
       );
 
-      // A box with only OK (lib/confirm.ts showMessage), opened behind: it waits on the person as long as it is open,
-      // so the call must stand until it is answered. (Under Tauri `window.alert` returns before the box is answered.)
+      // Edge: a box with only OK (lib/confirm.ts showMessage), opened behind. It waits on the person as long as it is
+      // open, so the call must stand until it is answered. (Under Tauri `window.alert` returns before it is answered.)
       await toFront();
       await d.key("Escape");
       await behind();
@@ -1575,110 +1607,113 @@ async function main() {
       );
       await backToBox("box with only OK", mb, t0, 1);
 
-      // A dialog closed by its own code.
+      // Row 1: a system box (the door every confirm goes through) answered while the window stays behind.
       await toFront();
       await d.key("Escape");
-      await behind();
-      t0 = Date.now();
-      await raisePending();
-      await d.waitFor(`document.body.innerText.includes('Save changes before closing?')`, 10_000);
-      await sleep(SETTLE_MS);
-      s = await said(t0);
-      att(
-        "gone: 'Save changes before closing?' opens behind another window: asked, the taskbar flashes",
-        asked(s) && s.flashes > 0,
-        s,
-      );
-      let r = await after(clearPending);
+      let confirming = null;
+      let cb = null;
+      await awayWith("row 1: a system box (confirmDestructive, from the page)", async () => {
+        confirming = d.eval(
+          `import('/src/lib/confirm.ts').then((m) => m.confirmDestructive('ArtDaddy QA: a question only you can answer (attention check)'))`,
+        );
+        cb = await waitBox("a question only you can answer");
+      });
+      let r = await after(async () => {
+        answerBox(cb, 2);
+        await confirming;
+      });
+      // The box's own end, or the page's focus when the box goes: either way the flash must stop, the window behind.
       gone(
-        "gone: the dialog is closed by its own code while the person is away: the call is taken back, the flash stops",
+        "row 1: the system box is answered while the window stays behind: the call is taken back, the flash stops",
+        r.flashingBefore > 0 &&
+          r.flashesAfter === 0 &&
+          r.activatedAfter === 0 &&
+          takenBack(r.outcomes),
+        r,
+      );
+      check("that box's Cancel reaches the page as no", (await confirming) === false);
+
+      // Row 1: a dialog closed by its own code.
+      await toFront();
+      await d.key("Escape");
+      await awayWith("row 1: 'Save changes before closing?'", async () => {
+        await raisePending();
+        await d.waitFor(`document.body.innerText.includes('Save changes before closing?')`, 10_000);
+      });
+      r = await after(clearPending);
+      gone(
+        "row 1: the dialog is closed by its own code while the person is away: the call is taken back, the flash stops",
         stopped(r),
         r,
       );
 
-      // An export question whose request is stopped (the turn is stopped by the app's code, as Stop does).
-      await toFront();
-      const undoPc = await pcSays(d, { available_memory_bytes: 50_000_000 });
-      try {
-        await sendPrompt("Export the video to a file.");
-        await behind();
-        t0 = Date.now();
-        const QUESTION = "[data-export-question] [role=dialog]";
-        await d.waitFor(`!!document.querySelector('${QUESTION}')`, 90_000);
-        await sleep(SETTLE_MS);
-        s = await said(t0);
-        att(
-          "gone: the export check's question behind another window: asked, the taskbar flashes",
-          asked(s) && s.flashes > 0,
-          s,
-        );
+      // Row 1: an approval answered elsewhere, and one cancelled elsewhere.
+      for (const [how, end] of [
+        ["answered elsewhere (Deny, from the page)", deny],
+        ["cancelled elsewhere (the turn stopped, from the page)", stopTurn],
+      ]) {
+        await toFront();
+        await composerReady();
+        const wordsBefore = await wordsSoFar();
+        await sendPrompt("Make a picture for the end.");
+        await awayWith("row 1: an approval", approvalUp);
         r = await after(async () => {
-          await d.eval(
-            `import('/src/store/chat.ts').then(async ({ useChat }) => { await useChat.getState().stop(); return true; })`,
-          );
-          await d.waitFor(`!document.querySelector('${QUESTION}')`, 15_000);
+          await end();
+          await approvalGone();
         });
         gone(
-          "gone: the export question goes away (its request stopped) while the person is away: the call is taken back, the flash stops",
+          `row 1: the approval is ${how} while the person is away: the call is taken back, the flash stops`,
           stopped(r),
           r,
         );
-        check(
-          "the stopped request exported nothing",
-          !existsSync(EXPORT_FILE) && exportProcesses().length === 0,
-        );
+        if (end === deny) await moreWords(wordsBefore);
+      }
+
+      // Row 1: the export check's question answered elsewhere, and one whose request is stopped.
+      const undoPc = await pcSays(d, { available_memory_bytes: 50_000_000 });
+      try {
+        for (const [how, end] of [
+          [
+            "answered elsewhere (Cancel on the chat's card, from the page)",
+            () =>
+              d.eval(
+                `import('/src/store/exportQuestionHost.ts').then(({ useExportQuestions, answerQuestion }) => { const q = useExportQuestions.getState().open; return q ? answerQuestion(q.id, 'cancel', 'card') : 'no question'; })`,
+              ),
+          ],
+          ["gone with its request (the turn stopped, from the page)", stopTurn],
+        ]) {
+          await toFront();
+          await composerReady();
+          const wordsBefore = await wordsSoFar();
+          await sendPrompt("Export the video to a file.");
+          await awayWith("row 1: the export check's question", () =>
+            d.waitFor(`!!document.querySelector('${QUESTION}')`, 90_000),
+          );
+          r = await after(async () => {
+            await end();
+            await d.waitFor(`!document.querySelector('${QUESTION}')`, 15_000);
+          });
+          gone(
+            `row 1: the export question is ${how} while the person is away: the call is taken back, the flash stops`,
+            stopped(r),
+            r,
+          );
+          if (end !== stopTurn) await moreWords(wordsBefore);
+          check(
+            `the export question ${how}: nothing is exported`,
+            !existsSync(EXPORT_FILE) && exportProcesses().length === 0,
+          );
+        }
       } finally {
         await undoPc();
       }
 
-      // Two waits, the first goes, then the last: the approval and the dialog.
+      // Row 1: the update-required screen goes by itself (the app checks the build again, and it is fine).
       await toFront();
       await composerReady();
-      let wordsBefore = await wordsSoFar();
-      await sendPrompt("Make a picture for the middle.");
-      await behind();
-      t0 = Date.now();
-      await d.waitFor(`document.body.innerText.includes('wants to:')`, 60_000);
-      await sleep(SETTLE_MS);
-      s = await said(t0);
-      att(
-        "gone: an approval lands behind another window: asked, the taskbar flashes",
-        asked(s) && s.flashes > 0,
-        s,
-      );
-      await raisePending();
-      await d.waitFor(`document.body.innerText.includes('Save changes before closing?')`, 10_000);
-      await sleep(1_000);
-      r = await after(clearPending);
-      gone(
-        "gone: of two waits the dialog goes, the approval still waits: the call stands, the taskbar still flashes",
-        r.flashesAfter > 0 && r.stillBehind && (!r.outcomes || !r.outcomes.includes("ended")),
-        r,
-      );
-      r = await after(async () => {
-        await press("Deny", buttonText("Deny"));
-        await d.waitFor(`!document.body.innerText.includes('wants to:')`, 30_000);
-      });
-      gone(
-        "gone: then the approval goes (answered from the page) while the person is away: the call is taken back, the flash stops",
-        stopped(r),
-        r,
-      );
-      await moreWords(wordsBefore);
-
-      // The update-required screen goes by itself: the app checks the build again, and it is fine.
-      await toFront();
-      wordsBefore = await wordsSoFar();
       await sendPrompt("Check for an update.");
-      await behind();
-      t0 = Date.now();
-      await d.waitFor(`document.body.innerText.includes('ArtDaddy update required')`, 60_000);
-      await sleep(SETTLE_MS);
-      s = await said(t0);
-      att(
-        "gone: update required behind another window: asked, the taskbar flashes",
-        asked(s) && s.flashes > 0,
-        s,
+      await awayWith("row 1: update required", () =>
+        d.waitFor(`document.body.innerText.includes('ArtDaddy update required')`, 60_000),
       );
       r = await after(async () => {
         await d.eval(
@@ -1687,11 +1722,95 @@ async function main() {
         await d.waitFor(`!document.body.innerText.includes('ArtDaddy update required')`, 30_000);
       });
       gone(
-        "gone: the update-required screen goes (the build checks out again) while the person is away: the call is taken back, the flash stops",
+        "row 1: the update-required screen goes (the build checks out again) while the person is away: the call is taken back, the flash stops",
         stopped(r),
         r,
       );
+
+      // Row 2: two overlapping waits (the approval, then the dialog) ask once; the first to end leaves the call
+      // standing; when both have ended the flash stops.
       await toFront();
+      await composerReady();
+      let wordsBefore = await wordsSoFar();
+      await sendPrompt("Make a picture for the middle.");
+      t0 = await awayWith("row 2: the first of two waits (an approval)", approvalUp);
+      const second = Date.now();
+      await raisePending();
+      await d.waitFor(`document.body.innerText.includes('Save changes before closing?')`, 10_000);
+      await sleep(SETTLE_MS);
+      const both = await outcomesSince(t0);
+      const ofSecond = await outcomesSince(second);
+      att(
+        "row 2: two overlapping waits ask once (the second is covered by the call already out)",
+        !both ||
+          (both.filter((o) => o === "requested").length === 1 &&
+            ofSecond.every((o) => o === "already_asked")),
+        { outcomes: both, ofTheSecond: ofSecond },
+      );
+      r = await after(clearPending);
+      gone(
+        "row 2: the dialog ends first, the approval still waits: the call stands, the taskbar still flashes",
+        r.flashesAfter > 0 && r.stillBehind && (!r.outcomes || !r.outcomes.includes("ended")),
+        r,
+      );
+      r = await after(async () => {
+        await deny();
+        await approvalGone();
+      });
+      gone(
+        "row 2: then the approval ends too (answered from the page): the call is taken back, the flash stops",
+        stopped(r),
+        r,
+      );
+      await moreWords(wordsBefore);
+
+      // Row 4 (expected, not a fail): a wait with no signal keeps flashing until the person is back. Row 3: coming
+      // back still stops it.
+      await toFront();
+      await d.key("Escape");
+      t0 = await awayWith(
+        "row 4: a wait with no signal (askForAttention() with no argument, from the page)",
+        () =>
+          d.eval(
+            `import('/src/lib/attention.ts').then((m) => { void m.askForAttention(); return true; })`,
+          ),
+      );
+      await sleep(STOP_GRACE_MS + STOP_WATCH_MS);
+      const lastFive = flashes(Date.now() - STOP_WATCH_MS).length;
+      const o4 = await outcomesSince(t0);
+      att(
+        "row 4 (expected): a wait with no signal keeps flashing while the person is away",
+        lastFive > 0 && (!o4 || !o4.includes("ended")),
+        { flashesInTheLast5s: lastFive, outcomes: o4 },
+      );
+      await comeBack("row 3: coming back to a wait with no signal", t0);
+
+      // Edge: a dialog the person left open (About, built on Overlay, which every dialog's call counts as a wait) while
+      // an approval landed; the approval is answered elsewhere. Nothing waits on the person any more: the flash should stop.
+      await toFront();
+      await d.key("Escape");
+      await composerReady();
+      wordsBefore = await wordsSoFar();
+      await sendPrompt("Make a picture for the credits.");
+      await d.clickText("Help", { sel: "button" });
+      await d.clickText("About ArtDaddy", { sel: "button,[role=menuitem]" });
+      await d.waitFor(
+        `[...document.querySelectorAll('h2')].some((h) => h.innerText.trim() === 'About ArtDaddy')`,
+        10_000,
+      );
+      await awayWith("an approval, About left open", approvalUp);
+      r = await after(async () => {
+        await deny();
+        await approvalGone();
+      });
+      gone(
+        "a dialog left open (About) does not keep the call going once the approval is answered elsewhere: the flash stops",
+        stopped(r),
+        r,
+      );
+      await moreWords(wordsBefore);
+      await toFront();
+      await d.key("Escape");
     });
 
     // ---------------------------------------------------------------------------------------------------------
