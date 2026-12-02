@@ -60,8 +60,10 @@ function reportMedia(
   }
 }
 // Video codecs the in-app WebCodecs preview can decode in the WebView; one with a runtime check
-// (nativeDecode.ts: H.264) only where that check passed, and only of the kind its clip proves (decodeKinds.ts).
-const WEB_VIDEO_OK = new Set(["h264", "vp8", "vp9", "av1"]);
+// (nativeDecode.ts: H.264, HEVC) only where that check passed, and only of the kind its clip proves (decodeKinds.ts).
+// HEVC is here for the web views that decode it (a Mac's, a Windows PC with a licensed HEVC Video Extension): its
+// check fails everywhere else, and there it keeps its copy.
+const WEB_VIDEO_OK = new Set(["h264", "hevc", "vp8", "vp9", "av1"]);
 // ...and the containers our demuxer reads. mp4box parses ISOBMFF ONLY, so h264-in-Matroska
 // is undecodable here despite the codec being fine — which is exactly what a screen recording
 // named ".mp4" turned out to be. Judged from ffprobe's format, never the filename: that file
@@ -170,6 +172,9 @@ async function deriveArtifacts(
       pix_fmt: said("pix_fmt"),
       field_order: said("field_order"),
       color_range: said("color_range"),
+      codec_tag: said("codec_tag"),
+      color_transfer: said("color_transfer"),
+      color_primaries: said("color_primaries"),
     };
     const playable =
       WEB_VIDEO_OK.has(codec) && WEB_CONTAINER_OK.test(container) && decodesHere(stream, answers);

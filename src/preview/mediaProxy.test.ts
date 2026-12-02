@@ -9,19 +9,25 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { processImportedMedia } from "./mediaProxy";
 import { recordMedia } from "../api/editorEvents";
 import { highH264DecodesCorrectly } from "./h264Support";
+import { hevcDecodesCorrectly, hevcRefused } from "./hevcSupport";
 import { onMediaDerived } from "./mediaDerived";
 import { posterName, proxyKey, proxyRel, webNoName, webOkName } from "./proxyPaths";
 import { ExportMemFs, MemFs } from "../test/timelineKit";
 import { H264_KINDS, h264KindProbe } from "../test/h264Kinds";
+import { HEVC_KINDS, hevcKindProbe } from "../test/hevcKinds";
 import { ProjectStoreAccess } from "../tools/store";
 
 vi.mock("./h264Support", () => ({ highH264DecodesCorrectly: vi.fn() }));
+vi.mock("./hevcSupport", () => ({ hevcDecodesCorrectly: vi.fn(), hevcRefused: vi.fn() }));
 vi.mock("../api/editorEvents", async (orig) => ({
   ...(await orig<typeof import("../api/editorEvents")>()),
   recordMedia: vi.fn(),
 }));
 beforeEach(() => {
   vi.mocked(highH264DecodesCorrectly).mockResolvedValue(true);
+  // As on the lab PC: the web view refuses HEVC outright.
+  vi.mocked(hevcDecodesCorrectly).mockResolvedValue(false);
+  vi.mocked(hevcRefused).mockResolvedValue(true);
   vi.mocked(recordMedia).mockClear();
 });
 
@@ -174,7 +180,9 @@ describe("preview proxy — what the WebView can actually decode", () => {
     const { store, fs } = await run({ codec: "h264", format: "mov,mp4" }, source, true);
     expect(await store.exists(`C:/proj/${proxyRel(source)}`)).toBe(true);
     expect(
-      await store.exists(store.artifactPath(`proxies/${webOkName(source, { h264: false })}`)),
+      await store.exists(
+        store.artifactPath(`proxies/${webOkName(source, { h264: false, hevc: false })}`),
+      ),
     ).toBe(false);
     expect(await fs.readTextFile(`C:/proj/${source}`)).toBe("media");
   });
@@ -185,7 +193,9 @@ describe("preview proxy — what the WebView can actually decode", () => {
     const { store } = await run({ codec: "vp9", format: "mov,mp4" }, source);
     expect(await store.exists(`C:/proj/${proxyRel(source)}`)).toBe(false);
     expect(
-      await store.exists(store.artifactPath(`proxies/${webOkName(source, { h264: false })}`)),
+      await store.exists(
+        store.artifactPath(`proxies/${webOkName(source, { h264: false, hevc: false })}`),
+      ),
     ).toBe(true);
   });
 
@@ -195,7 +205,9 @@ describe("preview proxy — what the WebView can actually decode", () => {
     const { store, fs } = await run({ codec: "aac", format: "mov,mp4", audioOnly: true }, source);
     expect(await store.exists(`C:/proj/${proxyRel(source)}`)).toBe(false);
     expect(
-      await store.exists(store.artifactPath(`proxies/${webOkName(source, { h264: false })}`)),
+      await store.exists(
+        store.artifactPath(`proxies/${webOkName(source, { h264: false, hevc: false })}`),
+      ),
     ).toBe(true);
     expect(await fs.readTextFile(`C:/proj/${source}`)).toBe("media");
   });
@@ -243,10 +255,12 @@ describe("preview proxy — what the WebView can actually decode", () => {
         [...fs.files.keys()]
           .filter((file) => file.includes("/proxies/"))
           .map((f) => f.split("/").pop()),
-      ).toEqual([webNoName(source, { h264: false })]);
+      ).toEqual([webNoName(source, { h264: false, hevc: false })]);
       expect(await store.exists(`C:/proj/${proxyRel(source)}`)).toBe(false);
       expect(
-        await store.exists(store.artifactPath(`proxies/${webOkName(source, { h264: false })}`)),
+        await store.exists(
+          store.artifactPath(`proxies/${webOkName(source, { h264: false, hevc: false })}`),
+        ),
       ).toBe(false);
       expect([...fs.files.keys()].filter((file) => file.includes(".tmp-"))).toEqual([]);
       expect(await fs.readTextFile(abs)).toBe("original media");
@@ -341,7 +355,7 @@ describe("a video looked at under other decode answers is looked at again", () =
       off();
     }
     expect(calls, "looked at once, and no copy made").toEqual(["probe"]);
-    expect(await marker(webOkName(source, { h264: true }))).toBe(true);
+    expect(await marker(webOkName(source, { h264: true, hevc: false }))).toBe(true);
     expect(await store.exists(`C:/proj/${proxyRel(source)}`), "left for the media GC").toBe(true);
     expect(told, "the preview is told, so it looks again and finds the original approved").toBe(1);
     expect(vi.mocked(recordMedia).mock.calls.map(([facts]) => facts)).toMatchObject([
@@ -356,7 +370,7 @@ describe("a video looked at under other decode answers is looked at again", () =
     expect(await look()).toBe(false);
     await look();
     expect(calls).toEqual(["probe"]);
-    expect(await marker(webNoName(source, { h264: true }))).toBe(true);
+    expect(await marker(webNoName(source, { h264: true, hevc: false }))).toBe(true);
     expect(recordMedia, "nothing new became of its copy").not.toHaveBeenCalled();
     // The project opened where the check fails: its copy is looked at once more, under those answers.
     vi.mocked(highH264DecodesCorrectly).mockResolvedValue(false);
@@ -367,12 +381,15 @@ describe("a video looked at under other decode answers is looked at again", () =
 
   it("the other way: an H.264 video approved where the check passed gets its copy where it fails", async () => {
     const { store, calls, source, marker, look } = await project("h264", { copy: false });
-    await store.writeText(store.artifactPath(`proxies/${webOkName(source, { h264: true })}`), "");
+    await store.writeText(
+      store.artifactPath(`proxies/${webOkName(source, { h264: true, hevc: false })}`),
+      "",
+    );
     vi.mocked(highH264DecodesCorrectly).mockResolvedValue(false);
     expect(await look()).toBe(true);
     expect(calls).toEqual(["probe", "copy"]);
     expect(await store.exists(`C:/proj/${proxyRel(source)}`)).toBe(true);
-    expect(await marker(webNoName(source, { h264: false }))).toBe(true);
+    expect(await marker(webNoName(source, { h264: false, hevc: false }))).toBe(true);
     await look();
     expect(calls, "the copy it made is the one it needs").toEqual(["probe", "copy"]);
   });
@@ -385,7 +402,7 @@ describe("a video looked at under other decode answers is looked at again", () =
     await fs.writeTextFile(`C:/proj/${source}`, "media");
     const store = new ProjectStoreAccess("C:/proj", fs);
     await fs.writeTextFile(store.artifactPath(`posters/${posterName(source)}`), "poster");
-    const webNo = store.artifactPath(`proxies/${webNoName(source, { h264: true })}`);
+    const webNo = store.artifactPath(`proxies/${webNoName(source, { h264: true, hevc: false })}`);
     const log: string[] = [];
     const off = onMediaDerived(() => log.push("told"));
     const runner = {
@@ -427,8 +444,8 @@ describe("a video looked at under other decode answers is looked at again", () =
     expect(await look()).toBe(true);
     expect(calls).toEqual(["probe", "copy"]);
     expect(await store.exists(`C:/proj/${proxyRel(source)}`)).toBe(true);
-    expect(await marker(webNoName(source, { h264: true }))).toBe(true);
-    expect(await marker(webOkName(source, { h264: true }))).toBe(false);
+    expect(await marker(webNoName(source, { h264: true, hevc: false }))).toBe(true);
+    expect(await marker(webOkName(source, { h264: true, hevc: false }))).toBe(false);
     expect(vi.mocked(recordMedia).mock.calls.map(([facts]) => facts)).toMatchObject([
       { codec: "h264", proxy: "built" },
     ]);
@@ -446,8 +463,12 @@ describe("an H.264 plays from its original only as the kind the check clip prove
       const source = "library/a.mp4";
       const marked = (name: string) => store.exists(store.artifactPath(`proxies/${name}`));
       expect(proxyRuns(ffmpeg), "a preview copy was made").toHaveLength(kind.proven ? 0 : 1);
-      expect(await marked(webOkName(source, { h264: true })), "approved").toBe(kind.proven);
-      expect(await marked(webNoName(source, { h264: true })), "a copy decided").toBe(!kind.proven);
+      expect(await marked(webOkName(source, { h264: true, hevc: false })), "approved").toBe(
+        kind.proven,
+      );
+      expect(await marked(webNoName(source, { h264: true, hevc: false })), "a copy decided").toBe(
+        !kind.proven,
+      );
       expect(vi.mocked(recordMedia).mock.calls.map(([facts]) => facts)).toMatchObject([
         { codec: "h264", proxy: kind.proven ? "none" : "built" },
       ]);
@@ -465,6 +486,11 @@ describe("an H.264 plays from its original only as the kind the check clip prove
 
 /** processImportedMedia over a file of `kind`, its poster already made. */
 async function runKind(kind: (typeof H264_KINDS)[number]) {
+  return runProbe(h264KindProbe(kind));
+}
+
+/** processImportedMedia over a file ffprobe describes as `probe`, its poster already made. */
+async function runProbe(probe: string) {
   const fs = new MemFs();
   const source = "library/a.mp4";
   await fs.writeTextFile(`C:/proj/${source}`, "media");
@@ -473,7 +499,7 @@ async function runKind(kind: (typeof H264_KINDS)[number]) {
   const ffmpeg: string[][] = [];
   const runner = {
     run: async (program: string, args: string[]) => {
-      if (program === "ffprobe") return { code: 0, stdout: h264KindProbe(kind), stderr: "" };
+      if (program === "ffprobe") return { code: 0, stdout: probe, stderr: "" };
       ffmpeg.push(args);
       await fs.writeTextFile(args[args.length - 1], "out");
       return { code: 0, stdout: "", stderr: "" };
@@ -482,6 +508,91 @@ async function runKind(kind: (typeof H264_KINDS)[number]) {
   await processImportedMedia(store, runner, source);
   return { ffmpeg, store };
 }
+
+// The HEVC check (art-daddy/backlog#294, the owner's P1 of 2 Dec): an HEVC plays from its original where this web view
+// decodes the HEVC check clip in its true colours, and only as the clip's kind: 8-bit 4:2:0 Main in an `hvc1` entry,
+// limited range, SDR. An iPhone's default 10-bit HLG video keeps its copy. The `media` event says which, as it does for
+// every video: `codec: "hevc"` and `proxy: "none"` or `"built"`, the count that decides art-daddy/backlog#337.
+describe("an HEVC plays from its original only where its check passed, and only as the kind the check clip proves", () => {
+  it.each(HEVC_KINDS.map((kind) => [kind.made, kind] as const))(
+    "where it passed: %s",
+    async (_name, kind) => {
+      vi.mocked(hevcDecodesCorrectly).mockResolvedValue(true);
+      vi.mocked(hevcRefused).mockResolvedValue(false);
+      const { ffmpeg, store } = await runProbe(hevcKindProbe(kind));
+      const source = "library/a.mp4";
+      const answers = { h264: true, hevc: true };
+      const marked = (name: string) => store.exists(store.artifactPath(`proxies/${name}`));
+      expect(proxyRuns(ffmpeg), "a preview copy was made").toHaveLength(kind.proven ? 0 : 1);
+      expect(await marked(webOkName(source, answers)), "approved").toBe(kind.proven);
+      expect(await marked(webNoName(source, answers)), "a copy decided").toBe(!kind.proven);
+      expect(vi.mocked(recordMedia).mock.calls.map(([facts]) => facts)).toMatchObject([
+        { codec: "hevc", proxy: kind.proven ? "none" : "built" },
+      ]);
+    },
+  );
+
+  // The lab PC: its web view refuses HEVC. Every HEVC keeps its copy, and an H.264 plays as it did before the check.
+  it("where it failed, every HEVC keeps its copy and says so, and an H.264 still plays from its original", async () => {
+    for (const kind of HEVC_KINDS) {
+      vi.mocked(recordMedia).mockClear();
+      const { ffmpeg } = await runProbe(hevcKindProbe(kind));
+      expect(proxyRuns(ffmpeg), kind.made).toHaveLength(1);
+      expect(vi.mocked(recordMedia).mock.calls[0][0]).toMatchObject({
+        codec: "hevc",
+        proxy: "built",
+      });
+    }
+    const { ffmpeg, store } = await runKind(H264_KINDS[0]);
+    expect(proxyRuns(ffmpeg)).toHaveLength(0);
+    expect(
+      await store.exists(
+        store.artifactPath(`proxies/${webOkName("library/a.mp4", { h264: true, hevc: false })}`),
+      ),
+    ).toBe(true);
+  });
+
+  it("an HEVC copied where the check failed is looked at again where it passes, and plays from its original", async () => {
+    const proven = hevcKindProbe(HEVC_KINDS[0]);
+    const source = "library/a.mp4";
+    const fs = new MemFs();
+    await fs.writeTextFile(`C:/proj/${source}`, "media");
+    const store = new ProjectStoreAccess("C:/proj", fs);
+    await fs.writeTextFile(store.artifactPath(`posters/${posterName(source)}`), "poster");
+    const calls: string[] = [];
+    const runner = {
+      run: async (program: string, args: string[]) => {
+        calls.push(program === "ffprobe" ? "probe" : args.includes("libx264") ? "copy" : "ffmpeg");
+        if (program === "ffprobe") return { code: 0, stdout: proven, stderr: "" };
+        await fs.writeTextFile(args[args.length - 1], "out");
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+    const look = () => processImportedMedia(store, runner, source);
+    await look(); // where the check fails: the copy
+    expect(calls).toEqual(["probe", "copy"]);
+    vi.mocked(hevcDecodesCorrectly).mockResolvedValue(true); // a session where it passes
+    vi.mocked(hevcRefused).mockResolvedValue(false);
+    vi.mocked(recordMedia).mockClear();
+    expect(await look()).toBe(true);
+    expect(calls, "looked at once more, and no copy made").toEqual(["probe", "copy", "probe"]);
+    expect(
+      await store.exists(
+        store.artifactPath(`proxies/${webOkName(source, { h264: true, hevc: true })}`),
+      ),
+    ).toBe(true);
+    expect(vi.mocked(recordMedia).mock.calls.map(([facts]) => facts)).toMatchObject([
+      { codec: "hevc", proxy: "none" },
+    ]);
+    await look();
+    expect(calls, "and not again under the same answers").toEqual(["probe", "copy", "probe"]);
+    // Back where it fails, its copy and the decision made there still stand: it is not looked at again.
+    vi.mocked(hevcDecodesCorrectly).mockResolvedValue(false);
+    vi.mocked(hevcRefused).mockResolvedValue(true);
+    await look();
+    expect(calls).toEqual(["probe", "copy", "probe"]);
+  });
+});
 
 // A still the WebView has no decoder for is invisible everywhere — preview, source monitor,
 // timeline thumbnail — while exporting perfectly well, because ffmpeg reads it and
@@ -840,7 +951,9 @@ describe("telling the UI that derived media arrived", () => {
       };
       await processImportedMedia(store, runner, source);
       expect(
-        await store.exists(store.artifactPath(`proxies/${webOkName(source, { h264: false })}`)),
+        await store.exists(
+          store.artifactPath(`proxies/${webOkName(source, { h264: false, hevc: false })}`),
+        ),
       ).toBe(true);
     } finally {
       off();
@@ -857,7 +970,7 @@ describe("telling the UI that derived media arrived", () => {
     const store = new ProjectStoreAccess("C:/proj", fs);
     await fs.writeTextFile(await store.prepareArtifact(`posters/${posterName(source)}`), "p");
     await fs.writeTextFile(
-      await store.prepareArtifact(`proxies/${webOkName(source, { h264: true })}`),
+      await store.prepareArtifact(`proxies/${webOkName(source, { h264: true, hevc: false })}`),
       "",
     );
 

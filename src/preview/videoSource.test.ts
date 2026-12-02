@@ -4,8 +4,9 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import MP4Box, { type MP4ArrayBuffer } from "mp4box";
 import { PreviewFailureError } from "./previewFailure";
-import { VideoSource, indexedVideoSamples } from "./videoSource";
+import { VideoSource, bytesOf, indexedVideoSamples } from "./videoSource";
 import { H264_KINDS, h264KindPath } from "../test/h264Kinds";
+import { HEVC_KINDS, hevcKindPath } from "../test/hevcKinds";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -485,5 +486,96 @@ describe("a file the preview cannot open says why, in a word", () => {
     it("refuses no kind the approval proves", () => {
       expect(H264_KINDS.filter((kind) => kind.proven && kind.reader !== "plays")).toEqual([]);
     });
+  });
+
+  // The HEVC check: the reader hands WebCodecs an HEVC stream's own decoder description (its hvcC) and its codec string,
+  // from MP4 and from QuickTime, turned as a phone held upright turns it; and it refuses, before decoding, an HEVC no
+  // check proves (Main 10, an iPhone's HLG video, 4:2:2, an hev1 entry).
+  describe("the reader hands an HEVC to the decoder as the check clip proves it, and refuses any other", () => {
+    /** The payload of `file`'s hvcC box, found by walking its bytes for the box's name: what WebCodecs must be given. */
+    const hvcC = (file: Uint8Array): Uint8Array => {
+      for (let at = 4; at + 4 <= file.length; at++) {
+        if (String.fromCharCode(...file.subarray(at, at + 4)) !== "hvcC") continue;
+        const size =
+          ((file[at - 4] << 24) | (file[at - 3] << 16) | (file[at - 2] << 8) | file[at - 1]) >>> 0;
+        return file.subarray(at + 4, at - 4 + size);
+      }
+      throw new Error("no hvcC box");
+    };
+    const recordingDecoder = () => {
+      const configured: VideoDecoderConfig[] = [];
+      vi.stubGlobal(
+        "VideoDecoder",
+        class {
+          static isConfigSupported = async () => ({ supported: true });
+          state = "unconfigured";
+          configure(config: VideoDecoderConfig) {
+            configured.push(config);
+            this.state = "configured";
+          }
+          decode() {}
+          flush() {
+            return Promise.resolve();
+          }
+          close() {
+            this.state = "closed";
+          }
+        },
+      );
+      vi.stubGlobal("EncodedVideoChunk", class {});
+      return configured;
+    };
+
+    it.each(
+      HEVC_KINDS.filter((kind) => kind.file !== null).map((kind) => [kind.made, kind] as const),
+    )("%s", async (_name, kind) => {
+      const bytes = new Uint8Array(readFileSync(hevcKindPath(kind.file!)));
+      serve(bytes);
+      const configured = recordingDecoder();
+      const result = await outcome();
+      if (kind.reader === "refuses") {
+        expect(result.ok).toBe(false);
+        if (!result.ok) expect(result.error).toMatchObject({ reason: "unsupported" });
+        expect(configured, "a decoder was configured for it").toEqual([]);
+        return;
+      }
+      expect(result.ok, "an approvable kind was refused").toBe(true);
+      if (!result.ok) return;
+      expect(result.source.codecFamily).toBe("hvc1");
+      result.source.pump(0);
+      await vi.waitFor(() => expect(configured).toHaveLength(1));
+      expect(configured[0].codec).toMatch(/^hvc1\./);
+      expect(new Uint8Array(configured[0].description as Uint8Array)).toEqual(hvcC(bytes));
+      result.source.close();
+    });
+
+    it("turns a phone's upright HEVC .mov as the phone held it", async () => {
+      const file = hevcKindPath("src/test/__fixtures__/hevckinds/main_rot90.mov");
+      serve(new Uint8Array(readFileSync(file)));
+      recordingDecoder();
+      const result = await outcome();
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.source.dims, "stored 160x96, shown upright").toEqual({ w: 96, h: 160 });
+      result.source.close();
+    });
+
+    it("refuses no kind the approval proves", () => {
+      expect(HEVC_KINDS.filter((kind) => kind.proven && kind.reader !== "plays")).toEqual([]);
+    });
+  });
+
+  it("takes a box's bytes from the parts of the file read so far, across parts, and says when they do not hold them", () => {
+    const parts = [
+      { start: 10, bytes: Uint8Array.of(1, 2, 3, 4) },
+      { start: 14, bytes: Uint8Array.of(5, 6) },
+    ];
+    expect(bytesOf(parts, 11, 16)).toEqual(Uint8Array.of(2, 3, 4, 5, 6));
+    expect(bytesOf(parts, 9, 12), "a byte before the first part").toBeNull();
+    expect(bytesOf(parts, 15, 17), "a byte after the last part").toBeNull();
+    expect(bytesOf([parts[0], { start: 15, bytes: Uint8Array.of(6) }], 10, 16), "a gap").toBeNull();
+    expect(bytesOf([...parts, { start: 12, bytes: Uint8Array.of(3, 4, 5) }], 10, 16)).toEqual(
+      Uint8Array.of(1, 2, 3, 4, 5, 6),
+    );
   });
 });

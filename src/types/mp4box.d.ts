@@ -37,6 +37,10 @@ declare module "mp4box" {
   }
   export interface CodecBox {
     write(stream: DataStream): void;
+    /** Where the box begins in the file, its header's length and its whole length, as mp4box parsed it. */
+    start: number;
+    hdr_size: number;
+    size: number;
   }
   export interface StsdEntry {
     avcC?: CodecBox;

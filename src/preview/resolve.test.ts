@@ -4,6 +4,7 @@ import { joinPath, ProjectStoreAccess, type FsLike } from "../tools/store";
 import { MemFs } from "../test/timelineKit";
 import { serializePackIndex } from "../media/stillFrames";
 import { highH264DecodesCorrectly } from "./h264Support";
+import { hevcDecodesCorrectly, hevcRefused } from "./hevcSupport";
 import { announceMediaDerived } from "./mediaDerived";
 import {
   _resetAssetAccess,
@@ -28,6 +29,7 @@ import {
 import { shortHash } from "../tools/media";
 
 vi.mock("./h264Support", () => ({ highH264DecodesCorrectly: vi.fn() }));
+vi.mock("./hevcSupport", () => ({ hevcDecodesCorrectly: vi.fn(), hevcRefused: vi.fn() }));
 
 /** The store's own containment and library rules, over an empty disk (these fakes mock resolveRef). */
 const NO_DISK = { exists: async () => false } as unknown as FsLike;
@@ -46,6 +48,9 @@ function storeWith(fn: (ref: string) => Promise<string | null>) {
 let grants: Array<[string, boolean]> = [];
 beforeEach(() => {
   vi.mocked(highH264DecodesCorrectly).mockResolvedValue(true);
+  // As on the lab PC: the web view refuses HEVC outright.
+  vi.mocked(hevcDecodesCorrectly).mockResolvedValue(false);
+  vi.mocked(hevcRefused).mockResolvedValue(true);
   clearSourceUrlCache();
   _resetAssetAccess();
   grants = [];
@@ -258,7 +263,7 @@ describe("resolvePreviewUrl", () => {
   it("plays the original over a copy made under other answers, once this session approved it", async () => {
     const source = "/proj/library/a.mp4";
     const { store } = previewStore(
-      (p) => isCopy(p) || p === `/proj/${webOkRel(source, { h264: true })}`,
+      (p) => isCopy(p) || p === `/proj/${webOkRel(source, { h264: true, hevc: false })}`,
       (ref) => ref,
     );
     expect(await resolvePreviewUrl(store, source)).toBe(`asset://${source}`);
@@ -267,7 +272,7 @@ describe("resolvePreviewUrl", () => {
   it("...and keeps the copy where only another session's answers approved the original", async () => {
     const source = "/proj/library/a.mp4";
     const { store } = previewStore(
-      (p) => isCopy(p) || p === `/proj/${webOkRel(source, { h264: false })}`,
+      (p) => isCopy(p) || p === `/proj/${webOkRel(source, { h264: false, hevc: false })}`,
       (ref) => ref,
     );
     expect(await resolvePreviewUrl(store, source)).toBe(`asset:///proj/${proxyRel(source)}`);
@@ -285,11 +290,43 @@ describe("resolvePreviewUrl", () => {
     expect(await resolvePreviewUrl(store, source)).toBe(`asset:///proj/${proxyRel(source)}`);
   });
 
+  // The HEVC check: an HEVC copied where it failed plays from its original in a session where it passes, as an H.264
+  // copied while the H.264 check failed does; a session where it fails keeps the copy.
+  it("plays an HEVC from its original over its copy where this session's HEVC check approved it, and not elsewhere", async () => {
+    const source = "/proj/library/phone.mov";
+    const approved = `/proj/${webOkRel(source, { h264: true, hevc: true })}`;
+    const { store } = previewStore(
+      (p) => isCopy(p) || p === approved,
+      (ref) => ref,
+    );
+    vi.mocked(hevcDecodesCorrectly).mockResolvedValue(true);
+    vi.mocked(hevcRefused).mockResolvedValue(false);
+    expect(await resolvePreviewUrl(store, source)).toBe(`asset://${source}`);
+    clearSourceUrlCache();
+    vi.mocked(hevcDecodesCorrectly).mockResolvedValue(false);
+    vi.mocked(hevcRefused).mockResolvedValue(true);
+    expect(await resolvePreviewUrl(store, source)).toBe(`asset:///proj/${proxyRel(source)}`);
+  });
+
+  // A video not looked at yet is tried as it is unless a check failed in a way that could show a wrong picture. A web
+  // view that refuses HEVC outright (the lab PC) cannot; one that decodes HEVC in the wrong colours can.
+  it("tries a video not looked at yet where the web view refuses HEVC outright, and withholds it where HEVC decodes wrongly", async () => {
+    const source = "/proj/library/new.mp4";
+    const { store } = previewStore(
+      () => false,
+      (ref) => ref,
+    );
+    expect(await resolvePreviewUrl(store, source)).toBe(`asset://${source}`);
+    clearSourceUrlCache();
+    vi.mocked(hevcRefused).mockResolvedValue(false);
+    expect(await resolvePreviewUrl(store, source)).toBeNull();
+  });
+
   // A video looked at and found to need a copy is not tried from its original while the copy is made: the preview
   // could only fail to decode it (and kept re-reading it to try), so the poster stands in until the copy lands.
   it("withholds a video whose copy is decided but not made yet, then plays the copy", async () => {
     const source = "/proj/library/phone.mp4";
-    const files = new Set([`/proj/${webNoRel(source, { h264: true })}`]);
+    const files = new Set([`/proj/${webNoRel(source, { h264: true, hevc: false })}`]);
     const { store } = previewStore(
       (p) => files.has(p),
       (ref) => ref,
@@ -331,7 +368,7 @@ describe("resolvePreviewUrl", () => {
     const files = new Set([
       `/proj/internals/cache/proxies/${proxyKey(source)}.webok`,
       `/proj/internals/cache/proxies/${proxyKey(source)}.r3.mp4`,
-      `/proj/${webOkRel(source, { h264: true })}`,
+      `/proj/${webOkRel(source, { h264: true, hevc: false })}`,
     ]);
     const { store } = previewStore(
       (p) => files.has(p),
@@ -347,7 +384,7 @@ describe("resolvePreviewUrl", () => {
     vi.mocked(highH264DecodesCorrectly).mockResolvedValue(false);
     const source = "/proj/library/a.mp4";
     const { store } = previewStore(
-      (p) => p === `/proj/${webOkRel(source, { h264: false })}`,
+      (p) => p === `/proj/${webOkRel(source, { h264: false, hevc: false })}`,
       (ref) => ref,
     );
     expect(await resolvePreviewUrl(store, source)).toBe(`asset://${source}`);

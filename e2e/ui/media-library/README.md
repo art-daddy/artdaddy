@@ -73,7 +73,8 @@ its own name or a temporary one), and `tornPreviewSound` lists the reads that me
 One known bug comes and goes with timing, so it cannot be an expected failure:
 
 - A click made just as a phone (HEVC) video's preview copy comes in can leave the first picture on the stage. The HEVC
-  test clicks once the copy is in use, so a click during the copy is not covered.
+  test clicks once the copy is in use, so a click during the copy is not covered. Where the web view passes the HEVC
+  check (a Mac's), that video plays from its original and gets no copy; the test then holds it to that instead.
 
 ## Waits
 
