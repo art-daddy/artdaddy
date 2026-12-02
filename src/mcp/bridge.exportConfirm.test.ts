@@ -25,6 +25,10 @@ const h = vi.hoisted(() => ({
   /** Holds the PC's numbers back until released, so a cancel can arrive while the check runs. */
   gate: null as Promise<void> | null,
   measured: 0,
+  /** The room on the drive of a destination, when a test says (null: not known). */
+  freeAt: null as ((dest: string) => number | null) | null,
+  /** What an export is estimated to need on disk, when a test says. */
+  needs: null as { temporaryBytes: number; finalBytes: number } | null,
   reported: [] as Array<Record<string, unknown>>,
 }));
 
@@ -70,14 +74,14 @@ vi.mock("../tools/tauri", () => ({
 }));
 vi.mock("../platform/host", async (original) => ({
   ...(await original<typeof import("../platform/host")>()),
-  resolveExportResources: vi.fn(async () => {
+  resolveExportResources: vi.fn(async (dest: string) => {
     h.measured++;
     if (h.gate) await h.gate;
     return {
       total_memory_bytes: null,
       available_memory_bytes: 8 * 1024 ** 3,
       scratch_free_bytes: null,
-      destination_free_bytes: null,
+      destination_free_bytes: h.freeAt ? h.freeAt(dest) : null,
       budgets: { memoryBytes: null, temporaryBytes: null, executionSeconds: h.executionSeconds },
       adapters: [],
     };
@@ -88,6 +92,17 @@ vi.mock("../timeline/chipTest", async (original) => ({
   findChip: vi.fn(async () => ({ chip: null, events: [] })),
   markChipSuspect: vi.fn(),
 }));
+// What an export of the project is estimated to need on disk, when a test says: this rig's history gives none.
+vi.mock("../timeline/exportOptions", async (original) => {
+  const real = await original<typeof import("../timeline/exportOptions")>();
+  return {
+    ...real,
+    estimateExport: (...args: Parameters<typeof real.estimateExport>) => ({
+      ...real.estimateExport(...args),
+      ...(h.needs ?? {}),
+    }),
+  };
+});
 vi.mock("../api/exportEvents", async (original) => ({
   ...(await original<typeof import("../api/exportEvents")>()),
   reportExport: async (event: Record<string, unknown>) => {
@@ -132,6 +147,8 @@ beforeEach(async () => {
   h.executionSeconds = 28_800;
   h.gate = null;
   h.measured = 0;
+  h.freeAt = null;
+  h.needs = null;
   attention.askForAttention.mockClear();
   vi.stubGlobal(
     "fetch",
@@ -383,6 +400,37 @@ describe("an export asked for over MCP that has to ask the person first", () => 
     await until(
       () => t.jobs.submitted.some((spec) => spec.id === jobId),
       "the file was handed over under its id",
+    );
+  });
+
+  it("keeps the job id the caller holds when the person saves the video in another folder instead", async () => {
+    const t = await slowProject();
+    // The file and its temporary data need 51 MB: no room where it was going, plenty in the folder the person picks in
+    // the question's Save to box.
+    h.needs = { temporaryBytes: 1_000_000, finalBytes: 50_000_000 };
+    h.freeAt = (dest) => (dest.startsWith("D:/Elsewhere/") ? 500 * 1024 ** 3 : 1);
+    const id = await askedOverMcp();
+    const jobId = (await answered(id)).job_id as string;
+    const room = question()!;
+    expect(room.question.kind).toBe("output_space");
+    expect(questions.chooseQuestionFolder(room.id, "D:/Elsewhere")).toBe(true);
+    questions.answerQuestion(room.id, "continue", "dialog");
+    // Started again in that folder: whatever it asks there, it is the same request, under the same id.
+    await until(
+      () => question() !== null && question()!.id !== room.id,
+      "the request was asked about again in the new folder",
+    );
+    const listed = await call("manage_exports", { action: "list", job_id: jobId });
+    expect(listed.exports).toEqual([
+      expect.objectContaining({ job_id: jobId, state: "awaiting_confirmation" }),
+    ]);
+    questions.answerQuestion(question()!.id, "continue", "dialog");
+    await until(
+      () => t.jobs.submitted.some((spec) => spec.id === jobId),
+      "the export was handed over under the caller's id",
+    );
+    expect(queue.listExportRecords().find((r) => r.job_id === jobId)?.destPath).toBe(
+      "D:/Elsewhere/proj.mp4",
     );
   });
 
