@@ -151,6 +151,12 @@ async function watch(t, { name, savedAt, mcp, every = 2000, mcpEvery = 3, ms = 1
       cardAfter = (await cardState(t.d))?.status?.[0] ?? null;
     }
     const look = { at: Math.round(at * 10) / 10, status: s.status ?? "", pace: s.pace ?? "", card: cardBefore, cardAfter, row, mcpMs };
+    // What the page itself holds for the export (the store's live feed: ffmpeg's frame count as parsed, the share made,
+    // the output's size), so a bar that goes back can be told from a count that went back.
+    look.live = await t.d
+      .eval(`import('/src/store/exportJob.ts').then((m) => { const l = m.useExportJob.getState().live;
+        return l ? { frame: l.frame, fraction: l.fraction, bytes: l.bytes ?? null, step: l.step ?? null, steps: l.steps ?? null, speed: l.speed } : null; }, () => null)`)
+      .catch(() => null);
     looks.push(look);
     await onLook?.(look);
     if (s.open && ["Done", "Failed", "Cancelled"].includes(s.status)) return { looks, end: s };
@@ -213,6 +219,20 @@ function quietRows(looks) {
     stalled: rows.filter((r) => "stalled_for_s" in r),
     quietOnly: rows.filter((r) => "quiet_for_s" in r && r.working !== true),
   };
+}
+
+/** While it renders, the share made only goes up (lane 04's rule): the dialog's percentage and the page's own share. A
+ *  drop is reported with what the page held on either side of it. */
+function neverBack(t, looks) {
+  const rendering = looks.filter((l) => /Rendering and encoding · \d+%/.test(l.status ?? ""));
+  const drops = [];
+  for (let i = 1; i < rendering.length; i++) {
+    const a = percentOf(rendering[i - 1].status);
+    const b = percentOf(rendering[i].status);
+    if (a !== null && b !== null && b < a)
+      drops.push(`${rendering[i].at} s: ${a}% -> ${b}% (page frame ${rendering[i - 1].live?.frame} -> ${rendering[i].live?.frame}, share ${rendering[i - 1].live?.fraction?.toFixed?.(3)} -> ${rendering[i].live?.fraction?.toFixed?.(3)})`);
+  }
+  t.check("while it rendered, the percentage never went back", drops.length === 0, drops.slice(0, 3).join("; "));
 }
 
 function fileChecks(t, out, seconds, w, h) {
@@ -365,6 +385,7 @@ export const scenarios = [
       const mcpTimes = looks.map((l) => l.mcpMs).filter((x) => x !== null).sort((a, b) => a - b);
       t.time("mcp.manage_exports.list", mcpTimes.at(-1), { median: mcpTimes[Math.floor(mcpTimes.length / 2)], calls: mcpTimes.length });
       judgeTimeLeft(t, looks, run.doneAt);
+      neverBack(t, looks);
       const log = shimLog();
       writeFileSync(path.join(t.dir, "shim.log"), log.lines.join("\n"));
       // What reached the app's writer while the disk was slow: the relay's count when the trickle began and ended.
@@ -428,6 +449,7 @@ export const scenarios = [
       const slow = looks.filter((l) => from !== null && l.at >= from && l.status !== "Done");
       t.check('"Estimating time" was shown during the slow end', slow.some((l) => /Estimating time/.test(`${l.card ?? ""} ${l.pace}`)), stages(slow, "pace").join(" | "));
       judgeTimeLeft(t, looks, run.doneAt, { lowFrom: from === null ? null : from + 20 });
+      neverBack(t, looks);
       writeFileSync(path.join(t.dir, "shim.log"), shimLog().lines.join("\n"));
       fileChecks(t, run.out, seconds, 1080, 1920);
     },
