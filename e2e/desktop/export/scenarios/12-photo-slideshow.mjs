@@ -356,20 +356,44 @@ async function answerIfAsked(t, ms = 15_000) {
  *  measured here as press-to-Save). Resolves once Save is pressed. */
 async function patientExport(t, file, { overwrite = false } = {}) {
   const pressed = performance.now();
+  const before = await dialogState(t.d).catch(() => null);
   await pressInDialog(t.d, "Export");
-  const answer = saveAs(t.pid, file, { overwrite, timeoutMs: 300_000 });
-  if (!answer.ok) throw new Error(`Save As: ${answer.reason ?? JSON.stringify(answer)}`);
-  const savedAt = performance.now();
-  return { savedAt, pressToSaveMs: Math.round(savedAt - pressed) };
+  const asked = [];
+  let last = null;
+  while (performance.now() - pressed < 300_000) {
+    const answer = saveAs(t.pid, file, { overwrite, timeoutMs: 4000 });
+    if (answer.ok) {
+      const savedAt = performance.now();
+      if (asked.length) t.note(`before Save As it asked: ${JSON.stringify(asked.map((q) => [q.title, q.facts]))}`);
+      return { savedAt, pressToSaveMs: Math.round(savedAt - pressed) };
+    }
+    // A question the export puts before Save As: recorded and answered as a person who wants the file does.
+    const q = await t.d.eval(QUESTION_NOW).catch(() => null);
+    if (q) {
+      asked.push(q);
+      const pick = q.buttons.includes("Start anyway") ? "Start anyway" : q.buttons.includes("Continue") ? "Continue" : q.buttons[0];
+      if (pick) await t.d.clickText(pick, { sel: `${QUESTION} button` }).catch(() => {});
+      continue;
+    }
+    last = await dialogState(t.d).catch((e) => ({ unreadable: String(e) }));
+  }
+  await t.shot(`no-save-as-${Date.now()}`).catch(() => {});
+  const brief = (s) => JSON.stringify(s && { open: s.open, status: s.status, error: s.error, buttons: s.buttons, queue: s.queue }).slice(0, 700);
+  throw new Error(`Save As did not appear within 300 s of Export; asked ${JSON.stringify(asked.map((q) => q.title))}; the dialog before ${brief(before)}, last ${brief(last)}`);
+}
+
+/** The same encoder decision for every export: no export history (the estimate would move a later export onto another route), the chip set aside. */
+function coldStart(t, engine) {
+  return t.d.eval(`(() => { localStorage.removeItem('artdaddy-export-calibration-v4'); localStorage.setItem('artdaddy.chipPref.v1', 'off');
+    const ex = window.__artdaddyTest.exportJob; ex.setState({ calibrations: [] }); ex.getState().setEngine(${JSON.stringify(engine)}); return ex.getState().engine; })()`);
 }
 
 async function exportOnce(t, { label, cfg, arm, served: fingerprint, file, cancelAfterFirstMs = null, limitMs = 30 * 60_000 }) {
   const quiet = await t.waitQuiet();
   const machine = await t.machine();
   t.note(`${label} (${arm}): PC ${quiet.quiet ? "quiet" : "NOT quiet"}: ${quiet.said}; ${machine}`);
-  // The same encoder decision every time: no export history (the estimate would move a later export onto another route), the chip set aside.
-  await t.d.eval(`(() => { localStorage.removeItem('artdaddy-export-calibration-v4'); localStorage.setItem('artdaddy.chipPref.v1', 'off');
-    const ex = window.__artdaddyTest.exportJob; ex.setState({ calibrations: [] }); ex.getState().setEngine(${JSON.stringify(cfg.engine)}); return ex.getState().engine; })()`);
+  await coldStart(t, cfg.engine);
+
   const watch = treeWatch(t.pid, (x) => t.note(`${label}: QA stopped ffmpeg ${x.pid} at ${gib(x.priv)} private`));
   await sleep(2000);
   await openExportDialog(t.d);
@@ -577,7 +601,7 @@ export const scenarios = [
         const before = diskState(p, out);
         const states = [];
         for (const round of [1, 2]) {
-          await t.d.eval(`(() => { const ex = window.__artdaddyTest.exportJob; ex.getState().setEngine('auto'); return 'ok'; })()`);
+          await coldStart(t, "auto");
           const previous = existsSync(file) ? await sha256(file) : null;
           await openExportDialog(t.d);
           const { savedAt } = await patientExport(t, file, { overwrite: previous !== null });
