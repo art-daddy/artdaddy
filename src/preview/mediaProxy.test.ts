@@ -10,9 +10,10 @@ import { processImportedMedia } from "./mediaProxy";
 import { recordMedia } from "../api/editorEvents";
 import { highH264DecodesCorrectly } from "./h264Support";
 import { onMediaDerived } from "./mediaDerived";
-import { posterName, proxyKey, proxyRel, webOkName } from "./proxyPaths";
+import { imageProxyName, posterName, proxyKey, proxyRel, webOkName } from "./proxyPaths";
+import { setSvgDrawer } from "../media/stillPicture";
 import { ExportMemFs, MemFs } from "../test/timelineKit";
-import { ProjectStoreAccess } from "../tools/store";
+import { joinPath, ProjectStoreAccess } from "../tools/store";
 
 vi.mock("./h264Support", () => ({ highH264DecodesCorrectly: vi.fn() }));
 vi.mock("../api/editorEvents", async (orig) => ({
@@ -341,6 +342,46 @@ describe("preview proxy — stills the browser cannot decode", () => {
     const written = await image("library/photo.heic");
     expect(written.some((p) => /proxies\/.*\.png$/.test(p))).toBe(true);
     expect(written.some((p) => /posters\/.*\.jpg$/.test(p))).toBe(true);
+  });
+
+  // An SVG is drawn, not decoded (art-daddy/backlog#338): its stand-in is the PNG the drawer made, the poster is cut
+  // from that, and ffmpeg is never handed the SVG, which the macOS ffmpeg cannot read at all.
+  it("an SVG: the drawn picture is its stand-in, its poster is cut from that, and ffmpeg never sees the SVG", async () => {
+    class SvgFs extends ExportMemFs {
+      async writeBytes(p: string, b: Uint8Array): Promise<void> {
+        this.files.set(joinPath(p), `png of ${b.length} bytes`);
+      }
+    }
+    const fs = new SvgFs();
+    await fs.writeTextFile(
+      "C:/proj/library/logo.svg",
+      '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"/>',
+    );
+    const store = new ProjectStoreAccess("C:/proj", fs);
+    const calls: { program: string; args: string[] }[] = [];
+    const runner = {
+      run: async (program: string, args: string[]) => {
+        calls.push({ program, args });
+        await fs.writeTextFile(args[args.length - 1], "out");
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+    const drawn: string[] = [];
+    setSvgDrawer(async (text) => {
+      drawn.push(text);
+      return { png: new Uint8Array(7), width: 1024, height: 512 };
+    });
+    try {
+      expect(await processImportedMedia(store, runner, "library/logo.svg")).toBe(true);
+    } finally {
+      setSvgDrawer(null);
+    }
+    const stand = store.artifactPath(`proxies/${imageProxyName("library/logo.svg")}`);
+    expect(fs.files.get(joinPath(stand))).toBe("png of 7 bytes");
+    expect(drawn).toHaveLength(1);
+    expect(calls.filter((c) => c.args.some((a) => /\.svg$/i.test(a)))).toEqual([]);
+    const poster = calls.find((c) => /posters\/.*\.jpg$/.test(c.args[c.args.length - 1]));
+    expect(poster?.args[poster.args.indexOf("-i") + 1]).toBe(stand);
   });
 
   // The failure direction: a PNG already draws, so generating a PNG OF a PNG is pure waste.

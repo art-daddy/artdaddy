@@ -16,7 +16,15 @@ import {
   setAssetAccessGrant,
   setAssetUrlConverter,
 } from "./resolve";
-import { animIndexRel, animPackRel, posterRel, proxyKey, proxyRel, webOkRel } from "./proxyPaths";
+import {
+  animIndexRel,
+  animPackRel,
+  imageProxyRel,
+  posterRel,
+  proxyKey,
+  proxyRel,
+  webOkRel,
+} from "./proxyPaths";
 import { shortHash } from "../tools/media";
 
 vi.mock("./h264Support", () => ({ highH264DecodesCorrectly: vi.fn() }));
@@ -296,6 +304,18 @@ describe("resolvePreviewUrl", () => {
       (ref) => ref,
     );
     expect(await resolvePreviewUrl(store, source)).toBe(`asset://${source}`);
+  });
+
+  // An SVG is drawn into a PNG at import (media/stillPicture.ts, art-daddy/backlog#338): the preview draws that, the
+  // picture the export renders, and never the SVG itself.
+  it("previews an SVG from the PNG drawn from it, the one the export renders", async () => {
+    const source = "/proj/library/media_ab12cd34ef56.svg";
+    const png = `/proj/${imageProxyRel(source)}`;
+    const { store } = previewStore(
+      (p) => p === png,
+      (r) => r,
+    );
+    expect(await resolvePreviewUrl(store, source)).toBe(`asset://${png}`);
   });
 
   it("skips the proxy check for non-video and passthrough sources", async () => {
