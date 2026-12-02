@@ -456,6 +456,82 @@ describe("an export asked for over MCP that has to ask the person first", () => 
   });
 });
 
+describe("when the person's answer and something else meet", () => {
+  it("a cancel while the native box is up, which code cannot close, ends it cancelled once the box is answered", async () => {
+    const t = await slowProject();
+    const handedOver = t.jobs.submitted.length;
+    unmountHost();
+    let decide!: (answer: "continue" | "cancel") => void;
+    const { __setExportConfirmationForTests } = await import("../lib/confirm");
+    __setExportConfirmationForTests(() => new Promise((resolve) => (decide = resolve)));
+    const jobId = (await call("export", {})).job_id as string;
+    expect(await call("manage_exports", { action: "cancel", job_id: jobId })).toEqual({
+      ok: true,
+      cancelled: true,
+    });
+    // Asked to stop, and still waiting on the box: the list says both.
+    expect((await call("manage_exports", { action: "list", job_id: jobId })).exports).toEqual([
+      expect.objectContaining({ state: "awaiting_confirmation", cancelling: true }),
+    ]);
+    // The person presses Continue anyway: the cancel stands.
+    decide("continue");
+    await until(() => h.reported.length > 0, "the end was reported");
+    expect(h.reported[0]).toMatchObject({ status: "cancelled" });
+    expect((await call("manage_exports", { action: "list", job_id: jobId })).exports).toEqual([
+      expect.objectContaining({ state: "cancelled" }),
+    ]);
+    expect(t.jobs.submitted).toHaveLength(handedOver);
+  });
+
+  it("Continue and a cancel at the same moment: whichever wins, no file is delivered and it ends cancelled", async () => {
+    const t = await slowProject();
+    const jobId = (await answered(await askedOverMcp())).job_id as string;
+    questions.answerQuestion(question()!.id, "continue", "dialog");
+    const cancel = send("manage_exports", { action: "cancel", job_id: jobId });
+    expect(await answered(cancel)).toMatchObject({ ok: true, cancelled: true });
+    // If it was admitted before the cancel arrived, the app process is told to stop it; let it end either way.
+    for (const spec of t.jobs.submitted.filter((s) => s.id === jobId)) t.jobs.exit(spec.id, -1);
+    await until(
+      () =>
+        queue
+          .listExportOutcomes()
+          .some((row) => row.job_id === jobId && row.state !== "running" && row.state !== "queued"),
+      "the export ended",
+    );
+    await queue.whenExportsSettle();
+    const [row] = (await call("manage_exports", { action: "list", job_id: jobId })).exports;
+    expect(row).toMatchObject({ job_id: jobId, state: "cancelled" });
+    expect(await t.fs.exists(kit.DEST)).toBe(false);
+  });
+
+  it("a job id that cannot be kept at admission ends it failed, says why, and starts nothing", async () => {
+    const t = await slowProject();
+    const handedOver = t.jobs.submitted.length;
+    const jobId = (await answered(await askedOverMcp())).job_id as string;
+    // The project's record of running work already holds that id (it never does: ids are new): the deepest step refuses.
+    const { openProjectJobs } = await import("../tools/genJobs");
+    await (
+      await openProjectJobs(t.store)
+    ).begin({
+      kind: "export",
+      tool: "export",
+      label: "another",
+      id: jobId,
+    });
+    questions.answerQuestion(question()!.id, "continue", "dialog");
+    await until(() => h.reported.length > 0, "the refusal was reported");
+    const [row] = (await call("manage_exports", { action: "list", job_id: jobId })).exports;
+    expect(row).toMatchObject({
+      job_id: jobId,
+      state: "failed",
+      error: expect.stringMatching(/already on record/),
+      failure_code: expect.any(String),
+    });
+    expect(t.jobs.submitted).toHaveLength(handedOver);
+    expect(queue.isDestinationReserved(kit.DEST)).toBe(false);
+  });
+});
+
 describe("what does not change", () => {
   it("an export that asks nobody is answered as it always was", async () => {
     const t = await freshProject();
