@@ -368,11 +368,33 @@ interface PixelCase {
   frames: readonly number[];
   /** The whole timeline is exported with the zoom mask (lean_zoom) off as well, as the frames before are: see the grain case. */
   noZoomMask?: true;
-  /** A canvas, clip length and time budget of the case's own, where SMALL, CLIP_FRAMES and PIXEL_CASE_MS would cost too much: see zoom-x10. */
+  /** A canvas, clip length and time budget of the case's own, where SMALL, CLIP_FRAMES and PIXEL_CASE_MS would cost too much: see MINI. */
   canvas?: { width: number; height: number; fps: number };
   clipFrames?: number;
   timeoutMs?: number;
 }
+
+/** The frame of the cases whose photo is zoomed past its own pixels. 0.27.0's recipe pre-scales such a photo to its box for every frame and runs the per-pixel
+ *  aperture over that, in the frames before and through the clip door, so the cost follows the box: in the 640 x 360 frame these cases made this file take 65 min
+ *  on CI's Windows runner and 72 on its macOS one (art-daddy/artdaddy#85, 2 Dec 2026). One case stays at 640 x 360: the review's own (review-blur).
+ *  Not smaller: in a smaller frame x264 does not encode the same frames the same way twice. In a 160 x 90 frame one export command gave up to 6 different
+ *  pictures in 8 runs, from about the 13th frame on (its macroblock tree: with mbtree=0 every run matched; the frames it was given matched every time), and
+ *  192 x 108 and 224 x 126 did too; at 256 x 144 each of 3 commands gave one picture in 12 runs (the lab PC, 2 Dec 2026). Those cases failed on the encoder
+ *  alone, by up to mean 3.63 and max 21. */
+const MINI = { width: 256, height: 144, fps: 30 } as const;
+/** A MINI case's budget, far over what one takes: 8 to 11 s on the lab PC, zoom-x10 18 s (2 Dec 2026). CI's macOS runner took about 5 times the lab PC's time
+ *  for the 640 x 360 cases. */
+const MINI_CASE_MS = 240_000;
+/** The photo zoomed past its pixels in the MINI frame: zoomed 1 to 3, its box peaks at 768 x 576, 8 times past it (1920 x 1440 is 4.8 times past a 400 x 300
+ *  photo in the 640 x 360 frame). Even sides: testsrc2 draws the JPEG in YUV 4:2:0, which rounds an odd side down. */
+const PAST: readonly [number, number] = [96, 72];
+const pastPixels = (motion: Motion) => ({
+  photo: PAST,
+  motion: { ...motion, zoom: [1, 3] as const },
+  canvas: MINI,
+  frames: [0, 15, 29],
+  timeoutMs: MINI_CASE_MS,
+});
 
 const PIXEL_CASES: readonly PixelCase[] = [
   {
@@ -412,17 +434,14 @@ const PIXEL_CASES: readonly PixelCase[] = [
   },
   {
     name: "past-original",
-    what: "a small photo (400 x 300) zoomed past its own pixels, 1 to 3: held at its largest box, as the export always drew it",
-    photo: [400, 300],
-    motion: { zoom: [1, 3] },
-    frames: [0, 15, 29],
+    what: "a 96 x 72 photo zoomed past its own pixels, 1 to 3, in a 256 x 144 frame (its box 768 x 576): held at its largest box, as the export always drew it",
+    ...pastPixels({ zoom: [1, 3] }),
   },
   {
+    // Never red on the capped code of db4a9d18, which kept a turning photo's largest box (the turn resamples the copy): red where that cap reaches it too.
     name: "past-original-turned",
-    what: "the same photo zoomed past its own pixels while it turns",
-    photo: [400, 300],
-    motion: { zoom: [1, 3], turn: [0, 10] },
-    frames: [0, 15, 29],
+    what: "a 96 x 72 photo zoomed past its own pixels, 1 to 3, while it turns 0 to 10 degrees, in a 256 x 144 frame (its box 768 x 576)",
+    ...pastPixels({ zoom: [1, 3], turn: [0, 10] }),
   },
   {
     name: "zero-turn",
@@ -439,17 +458,17 @@ const PIXEL_CASES: readonly PixelCase[] = [
     frames: [0, 15, 29],
   },
   {
-    // The same 4 times past the photo's own pixels at the zoom's peak as a 1600 x 1200 photo zoomed 10 times in the 640 x 360 frame, at a quarter of the frame:
-    // there every frame of 0.27.0's recipe pre-scaled the photo to 6400 x 4800 and ran the per-pixel aperture over it, and the case took 773 s on CI's Linux
-    // runner and over 900 s on its Windows and macOS ones (art-daddy/artdaddy#85, 2 Dec 2026). Here the box peaks at 1600 x 1200, over 10 frames.
+    // In the 640 x 360 frame a 1600 x 1200 photo zoomed 10 times had every frame of 0.27.0's recipe pre-scale the photo to 6400 x 4800 and run the per-pixel
+    // aperture over it: the case took 773 s on CI's Linux runner and over 900 s on its Windows and macOS ones (art-daddy/artdaddy#85, 2 Dec 2026). Here the box
+    // peaks at 2560 x 1920, 6.4 times past the photo's pixels, over 6 frames (with 10 it took 27 s on the lab PC).
     name: "zoom-x10",
-    what: "an extreme zoom, 1 to 10, of a 400 x 300 photo in a 160 x 90 frame (its box 1600 x 1200 at the peak)",
+    what: "an extreme zoom, 1 to 10, of a 400 x 300 photo in a 256 x 144 frame (its box 2560 x 1920 at the peak)",
     photo: [400, 300],
     motion: { zoom: [1, 10] },
-    canvas: { width: 160, height: 90, fps: 30 },
-    clipFrames: 10,
-    frames: [0, 5, 9],
-    timeoutMs: 180_000,
+    canvas: MINI,
+    clipFrames: 6,
+    frames: [0, 3, 5],
+    timeoutMs: MINI_CASE_MS,
   },
   {
     name: "tiny",
@@ -475,40 +494,47 @@ const PIXEL_CASES: readonly PixelCase[] = [
   },
   {
     name: "odd-crop",
-    what: "a PNG cropped to an odd width (399 of its 400 columns) zoomed 1 to 3: its shape is kept",
-    photo: [400, 300],
+    what: "a 100 x 75 PNG cropped to an odd width (99 of its columns) zoomed 1 to 3 in a 256 x 144 frame: its shape is kept",
+    photo: [100, 75],
     png: true,
-    motion: { zoom: [1, 3], crop: { left: 0.0025 } },
+    motion: { zoom: [1, 3], crop: { left: 0.01 } },
+    canvas: MINI,
     frames: [0, 29],
+    timeoutMs: MINI_CASE_MS,
   },
   {
     name: "grade",
-    what: "a colour grade on a 400 x 300 photo zoomed 1 to 3 (its box 1920 x 1440): the grade runs on the copy at the size it always ran at",
+    what: "a colour grade on a 96 x 72 photo zoomed 1 to 3 in a 256 x 144 frame (its box 768 x 576): the grade runs on the copy at the size it always ran at",
+    ...pastPixels({ zoom: [1, 3], grade: { contrast: 1.3, saturation: 1.4 } }),
+  },
+  {
+    // The review's own case, at its own size (2 Dec 2026: with the copy stopped at 400 x 300 this blur came out 4.8 times as wide, mean error 35): the one case of a
+    // photo zoomed past its pixels kept in the 640 x 360 frame, as the guard for that report.
+    name: "review-blur",
+    what: "blur on a 400 x 300 photo zoomed 1 to 3 in the 640 x 360 frame (its box 1920 x 1440): the review's case",
     photo: [400, 300],
-    motion: { zoom: [1, 3], grade: { contrast: 1.3, saturation: 1.4 } },
+    motion: { zoom: [1, 3], effects: [{ type: "blur" }] },
     frames: [0, 15, 29],
   },
-  // Every video effect of the registry (effectRegistry.ts, from the bundled contract), on the photo the review of 2 Dec 2026 found blurred 4.8 times too much
-  // when its copy stopped at the photo's own size: an effect runs on the copy, so its result depends on the copy's size (a blur's radius is in pixels).
+  // Every video effect of the registry (effectRegistry.ts, from the bundled contract), on a photo zoomed past its own pixels, as the review's blur was: an effect
+  // runs on the copy, so its result depends on the copy's size (a blur's radius is in pixels).
   ...typesFor("video").map((type): PixelCase => ({
     name: `effect-${type}`,
-    what: `${type} on a 400 x 300 photo zoomed 1 to 3 (its box 1920 x 1440): the effect runs on the copy at the size it always ran at`,
-    photo: [400, 300],
-    motion: {
+    what: `${type} on a 96 x 72 photo zoomed 1 to 3 in a 256 x 144 frame (its box 768 x 576): the effect runs on the copy at the size it always ran at`,
+    ...pastPixels({
       zoom: [1, 3],
       effects: [{ type, ...(type === "custom" ? { params: { expr: "boxblur=2" } } : {}) }],
-    },
-    frames: [0, 15, 29],
+    }),
     // Grain is noise on every plane, the picture's alpha too: the per-pixel aperture of 0.27.0's recipe keeps that noisy alpha, the zoom mask (lean_zoom,
-    // shipped before this change, which held this photo already) replaces it, so the two differ by the grain's own size (mean 4.02, 2 Dec 2026) whatever
-    // the copy. The clip door has no mask; the whole timeline is compared with the mask off, which isolates the hold.
+    // shipped before this change, which held such a photo already) replaces it, so the two differ by the grain's own size (mean 4.02 in the 640 x 360 frame,
+    // 2 Dec 2026) whatever the copy. The clip door has no mask; the whole timeline is compared with the mask off, which isolates the hold.
     ...(type === "grain" ? { noZoomMask: true as const } : {}),
   })),
 ];
 
-/** One pixel case's time budget: the slowest on CI took 401 s (odd-crop on macOS, 2 Dec 2026), the frames before running 0.27.0's recipe. A case that would cost
- *  more gets a canvas, clip and budget of its own (zoom-x10). */
-const PIXEL_CASE_MS = 900_000;
+/** A 640 x 360 case's time budget. The slowest of those left took 219 s on CI's macOS runner (the review's blur, then effect-blur; portrait 155 s; 2 Dec 2026), the
+ *  frames before running 0.27.0's recipe. */
+const PIXEL_CASE_MS = 600_000;
 
 describe("art-daddy/backlog#315: a photo's frames are the frames the export made before the shrink", () => {
   // The frames before the shrink are made on the same machine, by this build with the photo switch off: 0.27.0's recipe (the picture read for every frame, a zoom
