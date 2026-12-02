@@ -109,8 +109,14 @@ vi.mock("../api/exportEvents", async (original) => ({
     h.reported.push(event);
   },
 }));
-const attention = vi.hoisted(() => ({ askForAttention: vi.fn(async () => undefined) }));
+const attention = vi.hoisted(() => ({
+  askForAttention: vi.fn(async (_until?: AbortSignal) => undefined),
+}));
 vi.mock("../lib/attention", () => attention);
+/** The waits on the person reported to lib/attention that have not ended. One reported with no end never ends: it is held
+ *  until the person is next at the window, whatever became of what they were called for. */
+const callingThem = (): number =>
+  attention.askForAttention.mock.calls.filter(([until]) => !until || !until.aborted).length;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -456,6 +462,81 @@ describe("an export asked for over MCP that has to ask the person first", () => 
   });
 });
 
+describe("the person is called to the window while the export waits on them, and no longer (art-daddy/backlog#333)", () => {
+  it("goes on calling them after the call was answered and ended, as an outside program's timeout ends it", async () => {
+    await slowProject();
+    const { dispatch } = await import("./bridge");
+    const callSignal = new AbortController();
+    const reply = dispatch(
+      { id: 9_002, method: "tools/call", params: { name: "export", arguments: {} } },
+      callSignal.signal,
+    );
+    await until(() => question() !== null, "the person was asked");
+    const first = await Promise.race([
+      reply,
+      (async () => {
+        for (let i = 0; i < 300; i++) await tick();
+        return null;
+      })(),
+    ]);
+    expect(first, "the call was answered while the question was open").not.toBeNull();
+    callSignal.abort();
+    for (let i = 0; i < 20; i++) await tick();
+    expect(question()).not.toBeNull();
+    expect(callingThem(), "the call to the person ended with the outside program's call").toBe(1);
+  });
+
+  it("takes the call back on Continue, once the export has started", async () => {
+    const t = await slowProject();
+    const jobId = (await answered(await askedOverMcp())).job_id as string;
+    expect(callingThem()).toBe(1);
+    questions.answerQuestion(question()!.id, "continue", "dialog");
+    await until(
+      () => t.jobs.submitted.some((spec) => spec.id === jobId),
+      "the export was handed over",
+    );
+    expect(callingThem(), "the person is still called after they said yes").toBe(0);
+    t.jobs.exit(jobId, 0);
+    await queue.whenExportEnds(jobId);
+    await queue.whenExportsSettle();
+  });
+
+  const ends: Array<[string, (jobId: string) => unknown]> = [
+    ["Cancel", () => questions.answerQuestion(question()!.id, "cancel", "dialog")],
+    [
+      "a cancel of the export",
+      (jobId) => call("manage_exports", { action: "cancel", job_id: jobId }),
+    ],
+    ["the end of the export when no dialog is left to ask it", () => unmountHost()],
+  ];
+  it.each(ends)("takes the call back when the export ends by %s", async (_how, end) => {
+    await slowProject();
+    const jobId = (await answered(await askedOverMcp())).job_id as string;
+    expect(callingThem()).toBe(1);
+    await end(jobId);
+    await until(() => question() === null, "the question ended");
+    await until(() => h.reported.length > 0, "the end was reported");
+    expect(callingThem(), "the person is still called after the export ended").toBe(0);
+  });
+
+  it("calls them once for two exports that wait, until the last of them is answered", async () => {
+    await slowProject();
+    await answered(await askedOverMcp());
+    const first = question()!.id;
+    expect(await answered(send("export", {}))).toMatchObject({
+      status: "awaiting_confirmation",
+    });
+    expect(callingThem()).toBe(1);
+    questions.answerQuestion(first, "cancel", "dialog");
+    await until(() => (question()?.id ?? first) !== first, "the second question was shown");
+    expect(callingThem(), "one call, for the question now on screen").toBe(1);
+    questions.answerQuestion(question()!.id, "cancel", "dialog");
+    await until(() => question() === null, "the second question ended");
+    await until(() => h.reported.length >= 2, "both ends were reported");
+    expect(callingThem()).toBe(0);
+  });
+});
+
 describe("when the person's answer and something else meet", () => {
   it("a cancel while the native box is up, which code cannot close, ends it cancelled once the box is answered", async () => {
     const t = await slowProject();
@@ -571,6 +652,10 @@ describe("what does not change", () => {
     release();
     for (let i = 0; i < 100; i++) await tick();
     expect(question(), "nobody is asked about a cancelled export").toBeNull();
+    expect(
+      attention.askForAttention,
+      "the person was called for a cancelled export",
+    ).not.toHaveBeenCalled();
     expect(t.jobs.submitted).toHaveLength(handedOver);
     expect(replyOf(id)).toMatchObject({ isError: true });
   });
