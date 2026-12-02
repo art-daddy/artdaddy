@@ -21,6 +21,7 @@
 //                                                         chat over MCP to look, then for <scenario folder>\assistant-done.txt)
 //   ARTDADDY_QA_EXPORT_EXE=<any folder>\artdaddy.exe ... run.mjs ask-native-deadline,ask-crash-recovery
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -408,15 +409,18 @@ function pageHas(sha) {
   return spawnSync("git", ["-C", PAGE_ROOT, "merge-base", "--is-ancestor", sha, "HEAD"], { encoding: "utf8" }).status === 0;
 }
 
-/** The export journal entry (native, this identity's intents-v1) whose destination is `dest`, with its file. */
-function journalEntryFor(dest) {
+/** The export journal entry (native, this identity's intents-v1) whose destination is `dest` (or whose id is `id`: a
+ *  recovered export's destination moves to the name beside), with its file. The journal keeps Windows' long form
+ *  (`\\?\C:\...`). */
+function journalEntryFor(dest, id = null) {
+  const plain = (p) => path.resolve(String(p ?? "").replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, ""));
   const dir = journalDir();
   if (!existsSync(dir)) return null;
   for (const name of readdirSync(dir).filter((n) => n.endsWith(".json"))) {
     const file = path.join(dir, name);
     try {
       const entry = JSON.parse(readFileSync(file, "utf8"));
-      if (path.resolve(entry.dest_path ?? "") === path.resolve(dest)) return { file, entry };
+      if (id ? entry.id === id : plain(entry.dest_path).toLowerCase() === plain(dest).toLowerCase()) return { file, entry };
     } catch {
       /* not one of ours, or mid-write */
     }
@@ -433,11 +437,13 @@ function fileTimes(file) {
 }
 
 /** Put a DIFFERENT file at `dest` (a new file: other bytes, another file id) with the same size as the one there and the
- *  given times: what a size-and-times check reads as the file it saw before. */
+ *  given times: what a size-and-times check reads as the file it saw before. Its hash comes from memory: reading the
+ *  file back would move its last-access time. */
 function swapForLookAlike(dest, times) {
   const other = Buffer.from(readFileSync(dest));
   const mid = Math.floor(other.length / 2);
   for (let i = mid; i < Math.min(other.length, mid + 1024); i++) other[i] ^= 0xff;
+  const sha256 = createHash("sha256").update(other).digest("hex");
   const idBefore = statSync(dest, { bigint: true }).ino;
   const fresh = `${dest}.qa-new`;
   writeFileSync(fresh, other);
@@ -447,7 +453,7 @@ function swapForLookAlike(dest, times) {
   const r = spawnSync("powershell", ["-NoProfile", "-Command",
     `$i = Get-Item -LiteralPath '${q}'; $i.CreationTimeUtc = [DateTime]::FromFileTimeUtc(${times.created}); $i.LastWriteTimeUtc = [DateTime]::FromFileTimeUtc(${times.written}); $i.LastAccessTimeUtc = [DateTime]::FromFileTimeUtc(${times.accessed})`], { encoding: "utf8", windowsHide: true });
   const idAfter = statSync(dest, { bigint: true }).ino;
-  return { newFile: idBefore !== idAfter, idBefore: String(idBefore), idAfter: String(idAfter), error: (r.stderr || "").trim().slice(0, 200) };
+  return { sha256, newFile: idBefore !== idAfter, idBefore: String(idBefore), idAfter: String(idAfter), error: (r.stderr || "").trim().slice(0, 200) };
 }
 
 export const scenarios = [
@@ -1159,6 +1165,7 @@ export const scenarios = [
       }
       await waitForPercent(t.d, 10, 600_000);
       const entryBefore = journalEntryFor(dest);
+      const jobId = entryBefore?.entry.id ?? null;
       t.note(`the journal entry while it renders: ${entryBefore ? `${path.basename(entryBefore.file)} state ${entryBefore.entry.state}` : "none found"}${admitted === "file" ? `; the admitted file is still at the destination: ${(await sha256(dest)) === admittedHash}` : ""}`);
       if (way === "crash") {
         t.app.crash();
@@ -1179,12 +1186,13 @@ export const scenarios = [
         t.note(`saved another file at the destination: ${fileName}, sha256 ${keep.slice(0, 16)}`);
       } else if (then === "same-size-and-times") {
         const swapped = swapForLookAlike(dest, admittedTimes);
-        keep = await sha256(dest);
+        keep = swapped.sha256;
         const now = fileTimes(dest);
-        t.note(`put a different file at the destination: ${JSON.stringify(swapped)}; sha256 ${keep.slice(0, 16)} (the admitted one: ${admittedHash.slice(0, 16)}); times now ${JSON.stringify(now)}, at admission ${JSON.stringify(admittedTimes)}`);
-        t.check("the file now at the destination differs from the admitted one in content (and is a new file), with the same size and times", keep !== admittedHash && swapped.newFile && now.size === admittedTimes.size && now.created === admittedTimes.created && now.written === admittedTimes.written && now.accessed === admittedTimes.accessed, JSON.stringify({ now, admittedTimes, swapped }));
+        t.note(`put a different file at the destination: ${JSON.stringify(swapped)}; sha256 ${keep.slice(0, 16)} (the admitted one: ${admittedHash.slice(0, 16)}); times now ${JSON.stringify(now)}, at admission ${JSON.stringify(admittedTimes)}; last access ${now.accessed === admittedTimes.accessed ? "the same too" : "differs (any read moves it, so no check can use it)"}`);
+        // Size, created and written: what a size-and-times check reads (the brief's row sets these two times).
+        t.check("the file now at the destination differs from the admitted one in content (and is a new file), with the same size, creation and write times", keep !== admittedHash && swapped.newFile && now.size === admittedTimes.size && now.created === admittedTimes.created && now.written === admittedTimes.written, JSON.stringify({ now, admittedTimes, swapped }));
       } else if (admitted === "file") keep = admittedHash;
-      const entry = journalEntryFor(dest);
+      const entry = journalEntryFor(dest, jobId);
       t.note(`the journal entry after the ${way}: ${entry ? `state ${entry.entry.state}, created ${new Date(entry.entry.created_at).toISOString()}, recovery attempts ${entry.entry.recovery_attempts}` : "none"}`);
       if (entry && ageH > 0) {
         const aged = { ...entry.entry, created_at: entry.entry.created_at - ageH * 3_600_000 };
@@ -1203,14 +1211,14 @@ export const scenarios = [
       while (performance.now() - r0 < 900_000) {
         if (keep !== null && changedAt === null && (!fileState(dest) || (await sha256(dest)) !== keep)) changedAt = round1((performance.now() - r0) / 1000);
         if (landedAt === null && (others().length || (keep === null && fileState(dest)))) landedAt = round1((performance.now() - r0) / 1000);
-        const e = journalEntryFor(dest);
+        const e = journalEntryFor(dest, jobId);
         if (exportProcesses().length === 0 && (!e || !["prepared", "verified", "publishing"].includes(e.entry.state))) quietSince ??= performance.now();
         else quietSince = null;
         if (quietSince && performance.now() - quietSince > 30_000) break;
         await sleep(1000);
       }
       if (landedAt !== null) t.time(`export.recovered-after-${way}.launch-to-file`, landedAt * 1000 + start.ms);
-      const e2 = journalEntryFor(dest);
+      const e2 = journalEntryFor(dest, jobId);
       const beside = others();
       t.note(`after the start: journal entry ${e2 ? `state ${e2.entry.state}, recovery attempts ${e2.entry.recovery_attempts}` : "gone"}; in the folder: ${readdirSync(dir).join(", ")}`);
       // What the person and the assistant are told: the project opened again (its card), the Export dialog's queue, the row.
