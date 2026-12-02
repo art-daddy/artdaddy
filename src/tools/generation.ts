@@ -28,6 +28,10 @@ import { unresolvedRefError } from "./refState";
 type Result = Record<string, unknown>;
 const NOT_READY: Result = { ok: false, error: "client tool runtime not ready" };
 
+/** The extension of the file a picture is sent as: a JPEG of most stills, the PNG drawn from an SVG
+ *  (geminiEncode.ts encodeImageForGemini). */
+const extOfFile = (path: string): string => /\.[a-z0-9]+$/i.exec(path)?.[0].toLowerCase() ?? ".jpg";
+
 /** The vendor is too busy for this model: hybrid guidance for the model (switch model, or ask the user), in the tool's own words.
  *
  *  Still a `RateLimitError`, never a plain Error: once the server has taken the order, the job ends only on an error it can tell is
@@ -156,7 +160,7 @@ async function generateImage(
       quality: 90,
       tag: "genref",
     });
-    media[key] = { b64: toB64(await ctx.store.readBytes(enc)), ext: ".jpg" };
+    media[key] = { b64: toB64(await ctx.store.readBytes(enc)), ext: extOfFile(enc) };
     refKeys.push(key);
   }
 
@@ -305,7 +309,7 @@ async function generateVideo(
         quality: 90,
         tag: "genref",
       });
-      media[key] = { b64: toB64(await ctx.store.readBytes(enc)), ext: ".jpg" };
+      media[key] = { b64: toB64(await ctx.store.readBytes(enc)), ext: extOfFile(enc) };
     }
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };

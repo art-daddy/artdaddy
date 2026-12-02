@@ -64,6 +64,12 @@ describe("contract conformance", () => {
   // takes. It said "image (png/jpg/jpeg/gif/webp/bmp/avif)" while the app took HEIC, HEIF and TIFF
   // too: an agent told that an iPhone photo is unsupported says so to the user, about a photo the
   // app handles. Checked against the one list (media/formats.ts), in both directions.
+  //
+  // The one exception is a format the app takes before the served text can name it: the text is
+  // the server's to serve, so a change to it waits for a server release, whose combined codegen adds
+  // the words. Each is checked both ways too: the app takes it, and the text does not name it yet, so
+  // this list must shrink the day the text names it (SVG, art-daddy/backlog#338).
+  const NOT_NAMED_YET: Readonly<Record<string, readonly string[]>> = { image: ["svg"] };
   it("import_media names exactly the formats the app accepts", () => {
     const text = toolByName("import_media")?.description ?? "";
     for (const [kind, exts] of [
@@ -74,8 +80,17 @@ describe("contract conformance", () => {
     ] as const) {
       const m = new RegExp(`${kind} \\(([a-z0-9/]+)\\)`).exec(text);
       expect(m, `import_media's description has no "${kind} (...)" list`).not.toBeNull();
-      expect(m![1].split("/").sort(), `${kind} formats named to the model`).toEqual(
-        [...exts].sort(),
+      const named = m![1].split("/");
+      const pending = NOT_NAMED_YET[kind] ?? [];
+      for (const ext of pending) {
+        expect(exts as readonly string[], `${ext} is not a format the app takes`).toContain(ext);
+        expect(
+          named,
+          `${ext} is named to the model now: take it out of NOT_NAMED_YET`,
+        ).not.toContain(ext);
+      }
+      expect(named.sort(), `${kind} formats named to the model`).toEqual(
+        exts.filter((e) => !pending.includes(e)).sort(),
       );
     }
   });

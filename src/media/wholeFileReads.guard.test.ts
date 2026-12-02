@@ -37,6 +37,11 @@ const BOUNDED = new Map<string, string>([
       "go through a generated PNG stand-in",
   ],
   ["preview/renderer.ts", "reads back a canvas blob the renderer itself just produced"],
+  [
+    "media/svgDraw.ts",
+    "reads back the PNG its own canvas just drew, at most 4096 pixels a side (SVG_MAX_EDGE); the SVG " +
+      "it draws was read under SVG_MAX_BYTES, checked from a stat first",
+  ],
   ["lib/upload.ts", "staged by path in chunks; the whole-file read is the small-file branch"],
   ["tools/import.ts", "downloads have their own byte cap before the buffer is taken"],
   [

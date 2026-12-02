@@ -9,7 +9,8 @@
 //
 // Coverage is a superset of other NLEs' ClipType(fileExtension:) — mov/mp4/m4v,
 // mp3/wav/aac/m4a/aiff/aif/aifc/caf/flac, png/jpg/jpeg/tiff/heic/webp — plus the containers
-// ffmpeg gives us for free (webm, mkv, avi, ogg/opus, gif/bmp/avif). Lottie (.json/.lottie) is
+// ffmpeg gives us for free (webm, mkv, avi, ogg/opus, gif/bmp/avif), and SVG, which the web view
+// draws into a PNG at import (media/svgPicture.ts). Lottie (.json/.lottie) is
 // a other NLEs FEATURE, not merely a format, and is deliberately absent rather than half-accepted.
 //
 // Subtitles (.srt/.vtt) ARE accepted, but they are not PLAYABLE: a subtitle asset can never
@@ -39,6 +40,7 @@ export const IMAGE_EXTS = [
   "tiff",
   "heic",
   "heif",
+  "svg",
 ] as const;
 export const AUDIO_EXTS = [
   "mp3",
@@ -76,10 +78,11 @@ export const REPLAYED_STILL_EXTS = [
   "gif",
   ...HEIF_EXTS,
 ] as const satisfies readonly (typeof IMAGE_EXTS)[number][];
-/** Images `createImageBitmap` decodes. TIFF and the HEIF family are importable but drawn from a
- *  decoded PNG stand-in: TIFF because the WebView has no decoder, and HEIF because a tiled iPhone
+/** Images `createImageBitmap` decodes. TIFF, the HEIF family and SVG are importable but drawn from a
+ *  decoded PNG stand-in: TIFF because the WebView has no decoder, HEIF because a tiled iPhone
  *  photo, a thumbnail stored first or an alpha plane all need the decode the export uses, or the
- *  preview and the export would show different pictures. */
+ *  preview and the export would show different pictures, and SVG because its picture is drawn once,
+ *  into a PNG every consumer reads (media/stillPicture.ts): ffmpeg on a Mac cannot read SVG at all. */
 const PREVIEW_NATIVE_IMAGE = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp"]);
 
 const KIND_BY_EXT = new Map<string, MediaKind>([
@@ -135,7 +138,6 @@ export function acceptedMediaSummary(): string {
  *  named `x.constructor` is not given one of Object's own members as its reason. */
 const KNOWN_NOT_IMPORTABLE: ReadonlyMap<string, string> = new Map([
   ["cube", "It is a colour lookup table (LUT), not footage, and LUTs cannot be imported yet."],
-  ["svg", "SVG vector images are not supported; convert it to PNG first."],
   ["lottie", "Lottie animations are not supported."],
   ["md", "It is a text document, not media."],
   ["txt", "It is a text document, not media."],
@@ -195,7 +197,7 @@ export function unsupportedTypeText(names: string | readonly string[]): string {
     VIDEO_EXTS.map((e) => VIDEO_FORMAT_NAMES[e]),
     "or",
   )} files, plus the usual picture, sound and subtitle files.`;
-  // A document, a LUT or a vector image is not footage: "use MP4" would be no answer for it.
+  // A document, a LUT or an animation file is not footage: "use MP4" would be no answer for it.
   const footage = typed.some((e) => !KNOWN_NOT_IMPORTABLE.has(e));
   return [
     notYet,

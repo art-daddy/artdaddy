@@ -19,6 +19,9 @@ import {
 import { encodeVideoForGemini } from "./geminiEncode";
 import { undecodableImageReason } from "./imageDims";
 import { missingIndexReason } from "../media/mp4Index";
+import { drawSvgBytes, stillPicturePath } from "../media/stillPicture";
+import type { DrawnSvg } from "../media/svgDraw";
+import { SVG_MAX_BYTES, svgTooBig, type SvgProblem } from "../media/svgPicture";
 import { ImportRefusal, importDoor, importReasonOf } from "../media/importReasons";
 import { reportMediaImport } from "../api/appEvents";
 import { recordImport, type ImportReason } from "../api/editorEvents";
@@ -63,6 +66,7 @@ const MIME_EXT: Record<string, string> = {
   "image/webp": ".webp",
   "image/bmp": ".bmp",
   "image/avif": ".avif",
+  "image/svg+xml": ".svg",
 };
 
 function extOf(name: string): string {
@@ -265,6 +269,9 @@ export interface StagedFile {
   size: number;
   /** Leading bytes, enough for the image-header check. */
   head: Uint8Array;
+  /** Where the content is until it is committed: the one place a check that needs all of it (an SVG's drawing)
+   *  reads it from. */
+  path: string;
   /** Put the content at `dest`. Not called for an external (referenced) import. */
   commit(dest: string): Promise<void>;
   /** Drop anything staged when the import is rejected. */
@@ -295,6 +302,7 @@ export async function stageByPath(
     id12: probe.id12,
     size: probe.size,
     head: probe.head,
+    path,
     // Rename, not copy: the bytes are already in the project, so this is a metadata
     // operation rather than a second pass over a gigabyte.
     commit: (dest) => store.rename(path, dest),
@@ -377,6 +385,7 @@ async function stageOwnedCopy(store: ProjectStoreAccess, path: string): Promise<
       id12: probe.id12,
       size: probe.size,
       head: probe.head,
+      path: copy,
       commit: (dest) => store.rename(copy, dest),
       discard: drop,
     };
@@ -483,6 +492,8 @@ export async function registerLibraryClip(
   const via = importDoor(externalPath, source);
   const project = projectIdOfDir(store.projectDir);
   const bytesIn = isStaged(bytes) ? bytes.size : bytes.length;
+  // An SVG is a picture whatever a caller called it: it is drawn as one, below.
+  const as = extOf(filename) === ".svg" ? "image" : kind;
   const started = typeof performance === "undefined" ? Date.now() : performance.now();
   const took = (): number =>
     Math.max(0, (typeof performance === "undefined" ? Date.now() : performance.now()) - started);
@@ -491,23 +502,56 @@ export async function registerLibraryClip(
       store,
       bytes,
       filename,
-      kind,
+      as,
       source,
       externalPath,
       opts,
     );
     reportMediaImport(true, project, "", via);
-    recordImport({ ok: true, media: kind, via, bytes: bytesIn, ms: took() }, project);
+    recordImport({ ok: true, media: as, via, bytes: bytesIn, ms: took() }, project);
     return entry;
   } catch (e) {
     // A project closing mid-import is a lifecycle event, not a rejection worth counting as one.
     if (!(e instanceof ProjectClosingError) && !isMutationRejected(e)) {
       const reason = importReasonOf(e);
       reportMediaImport(false, project, reason, via);
-      recordImport({ ok: false, reason, media: kind, via, bytes: bytesIn, ms: took() }, project);
+      recordImport({ ok: false, reason, media: as, via, bytes: bytesIn, ms: took() }, project);
     }
     throw e;
   }
+}
+
+/** Draw the SVG the door was handed, or refuse it with why: one over the size limit before a byte of it is read, one
+ *  that is damaged, would draw too much or would not draw at all once read. */
+async function drawAtDoor(
+  store: ProjectStoreAccess,
+  staged: StagedFile | null,
+  raw: Uint8Array | null,
+  size: number,
+  filename: string,
+): Promise<DrawnSvg> {
+  let drawn: DrawnSvg | SvgProblem;
+  if (size > SVG_MAX_BYTES) drawn = svgTooBig(size);
+  else {
+    let bytes = raw;
+    if (!bytes) {
+      try {
+        bytes = await store.readBytes(staged!.path);
+      } catch (e) {
+        await staged?.discard();
+        throw e;
+      }
+    }
+    drawn = await drawSvgBytes(bytes);
+  }
+  if ("why" in drawn) {
+    await staged?.discard();
+    throw new ImportRefusal(
+      drawn.tooBig ? "image_too_large" : "other",
+      `'${filename || "picture"}' can't be used as a picture: ${drawn.why}.`,
+    );
+  }
+  return drawn;
 }
 
 async function registerLibraryClipInner(
@@ -548,12 +592,26 @@ async function registerLibraryClipInner(
       );
     }
   }
+  // An SVG is never read as it is (media/svgPicture.ts): its picture is drawn HERE, before it may enter the library,
+  // so one that cannot be drawn is refused with why, and every consumer finds the PNG already made. Told by the
+  // extension the file is stored under, which a name with nothing before its dot (".svg") still has.
+  const svg =
+    extOf(filename) === ".svg" ? await drawAtDoor(store, staged, raw, size, filename) : null;
   const id = `media_${staged ? staged.id12 : await sha256Hex12(raw!)}`;
   const ext = extOf(filename) || defaultExt(kind);
   // EXTERNAL (referenced-in-place): record the absolute source path, copy nothing.
   const external = typeof externalPath === "string" && externalPath.trim().length > 0;
   const rel = external ? externalPath!.replace(/\\/g, "/") : `library/${id}${ext}`;
   const dest = external ? null : joinPath(store.projectDir, rel);
+  if (svg) {
+    // The picture before the row, as the bytes are: a row is never published for an SVG whose picture is not there.
+    try {
+      await store.writeBytesAtomic(await stillPicturePath(store, dest ?? rel), svg.png);
+    } catch (e) {
+      await staged?.discard();
+      throw e;
+    }
+  }
   // Stage the bytes FIRST (content-addressed, lock-free — no two writers contend on a hash path); the
   // authoritative catalog row is published through the gated commit below. `wroteBytes` tracks whether
   // THIS call created the file, so a rejected publish cleans up only its own staged bytes.

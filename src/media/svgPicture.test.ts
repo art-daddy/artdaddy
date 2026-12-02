@@ -1,0 +1,332 @@
+// The rules an SVG is held to before it is drawn (art-daddy/backlog#338): how large its picture is drawn, how much
+// drawing it may come to, and what its text may grow to. Pure, so the rules are walked over generated inputs as well as
+// the real shapes of the files they exist for (an icon, a print-size page, a "billion laughs" file, a <use> bomb).
+import { describe, expect, it } from "vitest";
+import fc from "fast-check";
+
+import {
+  drawnElementCount,
+  isSvgStill,
+  SVG_MAX_EDGE,
+  SVG_MAX_ELEMENTS,
+  SVG_MAX_STATED_EDGE,
+  SVG_MIN_EDGE,
+  SVG_READS_OUTSIDE,
+  SVG_TEXT_GROWS,
+  SVG_TOO_MANY,
+  svgDrawSize,
+  svgLengthPx,
+  svgOwnSize,
+  svgSizeProblem,
+  svgTextOf,
+  svgTextProblem,
+  svgTooBig,
+  svgViewBox,
+} from "./svgPicture";
+
+const own = (w: number, h: number) => ({ w, h });
+
+describe("the size an SVG's picture is drawn at", () => {
+  it("keeps the SVG's own size when its long edge is already inside 1024..4096", () => {
+    expect(svgDrawSize(own(1920, 1080))).toEqual({ width: 1920, height: 1080 });
+    expect(svgDrawSize(own(1024, 10))).toEqual({ width: 1024, height: 10 });
+    expect(svgDrawSize(own(3000, 4096))).toEqual({ width: 3000, height: 4096 });
+  });
+
+  it("draws a small icon up to a 1024-pixel long edge, and a huge page down to 4096, shape kept", () => {
+    expect(svgDrawSize(own(24, 24))).toEqual({ width: 1024, height: 1024 });
+    expect(svgDrawSize(own(100, 50))).toEqual({ width: 1024, height: 512 });
+    expect(svgDrawSize(own(50, 100))).toEqual({ width: 512, height: 1024 });
+    expect(svgDrawSize(own(20000, 10000))).toEqual({ width: 4096, height: 2048 });
+  });
+
+  it("never rounds a thin picture's short edge away to nothing", () => {
+    expect(svgDrawSize(own(100000, 1))).toEqual({ width: 4096, height: 1 });
+    expect(svgDrawSize(own(1, 100000))).toEqual({ width: 1, height: 4096 });
+  });
+
+  it("puts the long edge in 1024..4096 and keeps the shape, for any size a picture can state", () => {
+    const edge = fc.double({ min: 1e-3, max: SVG_MAX_STATED_EDGE, noNaN: true });
+    fc.assert(
+      fc.property(edge, edge, (w, h) => {
+        const { width, height } = svgDrawSize(own(w, h));
+        expect(Number.isInteger(width) && Number.isInteger(height)).toBe(true);
+        expect(Math.min(width, height)).toBeGreaterThanOrEqual(1);
+        const long = Math.max(width, height);
+        expect(long).toBeGreaterThanOrEqual(SVG_MIN_EDGE);
+        expect(long).toBeLessThanOrEqual(SVG_MAX_EDGE);
+        // The short edge is the long one times the SVG's own shape, to within the rounding to whole pixels.
+        const ratio = Math.min(w, h) / Math.max(w, h);
+        expect(Math.abs(Math.min(width, height) - Math.max(1, long * ratio))).toBeLessThanOrEqual(
+          1,
+        );
+      }),
+      { numRuns: 500 },
+    );
+  });
+});
+
+describe("the size an SVG says it is", () => {
+  it("reads its width and height in the units SVG allows, at 96 pixels an inch", () => {
+    expect(svgOwnSize({ width: "300", height: "150" })).toEqual(own(300, 150));
+    expect(svgOwnSize({ width: "1in", height: "72pt" })).toEqual(own(96, 96));
+    const a4 = svgOwnSize({ width: "210mm", height: "297mm" });
+    expect(a4.w).toBeCloseTo(793.7, 1);
+    expect(a4.h).toBeCloseTo(1122.5, 1);
+  });
+
+  it("takes the viewBox's shape when a side is a percentage or missing", () => {
+    expect(svgOwnSize({ width: "100%", height: "100%", viewBox: "0 0 640 480" })).toEqual(
+      own(640, 480),
+    );
+    expect(svgOwnSize({ width: "200", viewBox: "0,0,100,50" })).toEqual(own(200, 100));
+    expect(svgOwnSize({ height: "200", viewBox: "-10 -10 100 50" })).toEqual(own(400, 200));
+    expect(svgOwnSize({ viewBox: "0 0 24 24" })).toEqual(own(24, 24));
+  });
+
+  it("falls back to the 300 x 150 a browser gives a picture that states no size", () => {
+    expect(svgOwnSize({})).toEqual(own(300, 150));
+    expect(svgOwnSize({ width: "50%", viewBox: "0 0 0 10" })).toEqual(own(300, 150));
+    expect(svgOwnSize({ width: "500" })).toEqual(own(500, 150));
+  });
+
+  it("refuses a size no picture has, in words, and takes a large real one", () => {
+    expect(svgSizeProblem(own(5_000_000, 100))).toMatchObject({ tooBig: true });
+    expect(svgSizeProblem(own(5_000_000, 100))?.why).toContain("5,000,000 x 100 pixels");
+    expect(svgSizeProblem(own(Infinity, 1))).not.toBeNull();
+    expect(svgSizeProblem(own(200_000, 200_000))).toBeNull(); // a large-format print page
+  });
+
+  it("reads a length as a positive size or as nothing, never as a wrong number, whatever it is given", () => {
+    expect(svgLengthPx("12px")).toBe(12);
+    expect(svgLengthPx(" 1.5e2 ")).toBe(150);
+    expect(svgLengthPx("2em")).toBe(32);
+    for (const bad of ["", "auto", "12furlongs", "-3", "0", "50%", "1e999", "px", "1 2", null]) {
+      expect(svgLengthPx(bad), String(bad)).toBeNull();
+    }
+    fc.assert(
+      fc.property(fc.string({ maxLength: 20 }), (s) => {
+        const px = svgLengthPx(s);
+        expect(px === null || (Number.isFinite(px) && px > 0)).toBe(true);
+      }),
+      { numRuns: 500 },
+    );
+  });
+
+  it("reads a viewBox only when it has four numbers and a size above zero", () => {
+    expect(svgViewBox("0 0 10 20")).toEqual({ w: 10, h: 20 });
+    for (const bad of ["0 0 10", "0 0 -10 20", "0 0 10 0", "a b c d", "0 0 10 20 30", null])
+      expect(svgViewBox(bad), String(bad)).toBeNull();
+  });
+});
+
+/** An element, as drawnElementCount sees it: its children and the element a <use> points at. */
+interface Node {
+  kids: Node[];
+  target: Node | null;
+}
+const node = (kids: Node[] = [], target: Node | null = null): Node => ({ kids, target });
+const count = (root: Node, limit = SVG_MAX_ELEMENTS): number =>
+  drawnElementCount(
+    root,
+    (n) => n.kids,
+    (n) => n.target,
+    limit,
+  );
+
+/** A <use> bomb: each level holds `fan` copies of the level below. `levels` levels draw about fan^levels elements. */
+function bomb(levels: number, fan: number): Node {
+  let level = node([node()]);
+  const defs: Node[] = [level];
+  for (let i = 1; i < levels; i++) {
+    level = node(Array.from({ length: fan }, () => node([], level)));
+    defs.push(level);
+  }
+  return node([node(defs), node([], level)]);
+}
+
+describe("how many elements a drawing comes to with every <use> copied out", () => {
+  it("counts each element once, and a <use> as well as everything it points at", () => {
+    const shape = node([node(), node()]);
+    expect(count(node([shape]))).toBe(4);
+    expect(count(node([shape, node([], shape), node([], shape)]))).toBe(12);
+  });
+
+  it("stops just past the limit on a bomb of a few elements that asks for billions", () => {
+    const root = bomb(30, 10); // 10^29 elements
+    expect(count(root)).toBe(SVG_MAX_ELEMENTS + 1);
+    expect(count(bomb(5, 10))).toBeLessThan(SVG_MAX_ELEMENTS); // ~10^4: a real drawing with repeats
+  });
+
+  it("counts a <use> that leads back to itself as nothing, and still ends", () => {
+    const a = node();
+    const b = node([], a);
+    a.kids.push(node([], b)); // a holds a <use> of b, and b is a <use> of a
+    const self = node();
+    self.target = self;
+    expect(count(node([a, b, self]))).toBeLessThan(10);
+  });
+
+  it("walks a chain of a hundred thousand <use>s without running out of stack", () => {
+    let last = node();
+    const all = [last];
+    for (let i = 0; i < 100_000; i++) {
+      last = node([], last);
+      all.push(last);
+    }
+    expect(count(node([node([], last)]), 10 ** 12)).toBeGreaterThan(100_000);
+  });
+
+  it("agrees with copying every <use> out by hand, on any drawing whose <use>s point backwards", () => {
+    const spec = fc.array(
+      fc.record({ plain: fc.nat(3), uses: fc.array(fc.nat(), { maxLength: 3 }) }),
+      { maxLength: 8 },
+    );
+    fc.assert(
+      fc.property(spec, fc.integer({ min: 1, max: 2000 }), (defs, limit) => {
+        const made: Node[] = [];
+        for (const d of defs) {
+          const kids = Array.from({ length: d.plain }, () => node());
+          for (const u of d.uses) if (made.length) kids.push(node([], made[u % made.length]));
+          made.push(node(kids));
+        }
+        const root = node(made);
+        const byHand = (n: Node): number =>
+          1 + n.kids.reduce((s, k) => s + byHand(k), 0) + (n.target ? byHand(n.target) : 0);
+        expect(count(root, limit)).toBe(Math.min(byHand(root), limit + 1));
+      }),
+      { numRuns: 300 },
+    );
+  });
+});
+
+/** The "billion laughs" file: ten entities, each ten of the one before. */
+const LAUGHS =
+  `<?xml version="1.0"?>\n<!DOCTYPE svg [\n <!ENTITY lol "lol">\n` +
+  Array.from(
+    { length: 9 },
+    (_, i) => ` <!ENTITY lol${i + 1} "${`&lol${i === 0 ? "" : i};`.repeat(10)}">\n`,
+  ).join("") +
+  `]>\n<svg xmlns="http://www.w3.org/2000/svg"><text>&lol9;</text></svg>`;
+
+/** What Illustrator writes at the top of an SVG: a DOCTYPE whose entities name its namespaces, each used once. */
+const ILLUSTRATOR =
+  `<?xml version="1.0" encoding="utf-8"?>\n` +
+  `<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd" [\n` +
+  `\t<!ENTITY ns_extend "http://ns.adobe.com/Extensibility/1.0/">\n` +
+  `\t<!ENTITY ns_ai "http://ns.adobe.com/AdobeIllustrator/10.0/">\n` +
+  `\t<!ENTITY ns_svg "http://www.w3.org/2000/svg">\n` +
+  `\t<!ENTITY ns_xlink "http://www.w3.org/1999/xlink">\n]>\n` +
+  `<svg version="1.1" xmlns:x="&ns_extend;" xmlns:i="&ns_ai;" xmlns="&ns_svg;" xmlns:xlink="&ns_xlink;" ` +
+  `width="100px" height="50px" viewBox="0 0 100 50"><rect width="10" height="10"/></svg>`;
+
+describe("what the text alone says before anything parses it", () => {
+  it("lets through what design tools write, DOCTYPE and entities included", () => {
+    expect(svgTextProblem(ILLUSTRATOR)).toBeNull();
+    expect(svgTextProblem('<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>')).toBeNull();
+    // A ']' or '>' inside a quoted literal of the DOCTYPE is not its end.
+    expect(
+      svgTextProblem(
+        `<!DOCTYPE svg [<!ENTITY a "x>]y">]><svg xmlns="http://www.w3.org/2000/svg">&a;</svg>`,
+      ),
+    ).toBeNull();
+  });
+
+  it("refuses entities that would grow it to gigabytes, in words", () => {
+    expect(svgTextProblem(LAUGHS)).toBe(SVG_TEXT_GROWS);
+    // One big entity written out many times grows as surely.
+    const quadratic =
+      `<!DOCTYPE svg [<!ENTITY big "${"x".repeat(50_000)}">]>` +
+      `<svg xmlns="http://www.w3.org/2000/svg"><text>${"&big;".repeat(100)}</text></svg>`;
+    expect(svgTextProblem(quadratic)).toBe(SVG_TEXT_GROWS);
+    const loop = `<!DOCTYPE svg [<!ENTITY a "&b;"><!ENTITY b "&a;">]><svg>&a;</svg>`;
+    expect(svgTextProblem(loop)).toBe(SVG_TEXT_GROWS);
+  });
+
+  it("refuses entities that would make the XML reader read other files", () => {
+    const system = `<!DOCTYPE svg [<!ENTITY x SYSTEM "file:///C:/Windows/win.ini">]><svg>&x;</svg>`;
+    expect(svgTextProblem(system)).toBe(SVG_READS_OUTSIDE);
+    const web = `<!DOCTYPE svg [<!ENTITY x PUBLIC "-//x//" "http://127.0.0.1/x">]><svg>&x;</svg>`;
+    expect(svgTextProblem(web)).toBe(SVG_READS_OUTSIDE);
+    const param = `<!DOCTYPE svg [<!ENTITY % p "x"> %p;]><svg/>`;
+    expect(svgTextProblem(param)).toBe(SVG_READS_OUTSIDE);
+  });
+
+  it("refuses more elements than may be drawn, before a parser builds them", () => {
+    const many = `<svg xmlns="http://www.w3.org/2000/svg">${"<g/>".repeat(SVG_MAX_ELEMENTS + 1)}</svg>`;
+    expect(svgTextProblem(many)).toBe(SVG_TOO_MANY);
+    const enough = `<svg xmlns="http://www.w3.org/2000/svg">${"<g/>".repeat(SVG_MAX_ELEMENTS - 1)}</svg>`;
+    expect(svgTextProblem(enough)).toBeNull();
+  });
+
+  it("says a file over the size limit is too big, with its size", () => {
+    expect(svgTooBig(40 * 1024 * 1024)).toEqual({
+      why: "it is 40.0 MB, and an SVG picture can be at most 16.0 MB",
+      tooBig: true,
+    });
+  });
+
+  it("never throws on junk, a DOCTYPE cut short included", () => {
+    const junk = fc.oneof(
+      fc.string({ maxLength: 300 }),
+      fc
+        .array(
+          fc.constantFrom("<!DOCTYPE", "[", "]", ">", "<!ENTITY ", '"', "'", "&a;", "a ", "<g"),
+        )
+        .map((parts) => parts.join("")),
+    );
+    fc.assert(
+      fc.property(junk, (text) => {
+        const problem = svgTextProblem(text);
+        expect(problem === null || typeof problem.why === "string").toBe(true);
+      }),
+      { numRuns: 1000 },
+    );
+  });
+});
+
+describe("the text of an SVG file", () => {
+  const bytes = (...b: number[]) => new Uint8Array(b);
+  const utf8 = (s: string) => new TextEncoder().encode(s);
+
+  it("is read as UTF-8, with or without its byte-order mark", () => {
+    expect(svgTextOf(utf8("<svg>é</svg>"))).toBe("<svg>é</svg>");
+    expect(svgTextOf(new Uint8Array([0xef, 0xbb, 0xbf, ...utf8("<svg/>")]))).toBe("<svg/>");
+  });
+
+  it("is read as UTF-16 when it starts with that byte-order mark", () => {
+    const le = [0xff, 0xfe, ...[..."<svg/>"].flatMap((c) => [c.charCodeAt(0), 0])];
+    expect(svgTextOf(new Uint8Array(le))).toBe("<svg/>");
+    const be = [0xfe, 0xff, ...[..."<svg/>"].flatMap((c) => [0, c.charCodeAt(0)])];
+    expect(svgTextOf(new Uint8Array(be))).toBe("<svg/>");
+  });
+
+  it("is read in the encoding its XML declaration names", () => {
+    const head = utf8(`<?xml version="1.0" encoding="ISO-8859-1"?><svg>`);
+    expect(svgTextOf(new Uint8Array([...head, 0xe9, ...utf8("</svg>")]))).toContain("<svg>é</svg>");
+    // A name this platform does not know is read as UTF-8, not refused.
+    expect(svgTextOf(utf8(`<?xml version="1.0" encoding="x-nonsense"?><svg/>`))).toContain(
+      "<svg/>",
+    );
+  });
+
+  it("never throws, whatever the bytes", () => {
+    fc.assert(
+      fc.property(fc.uint8Array({ maxLength: 300 }), (b) => {
+        expect(typeof svgTextOf(b)).toBe("string");
+      }),
+      { numRuns: 500 },
+    );
+    expect(svgTextOf(bytes())).toBe("");
+  });
+});
+
+describe("which files are SVG", () => {
+  it("goes by the name, any case and any folder", () => {
+    expect(isSvgStill("logo.svg")).toBe(true);
+    expect(isSvgStill("D:\\Art\\LOGO.SVG")).toBe(true);
+    expect(isSvgStill("logo.svgz")).toBe(false);
+    expect(isSvgStill("svg")).toBe(false);
+    expect(isSvgStill("media_ab12cd34ef56")).toBe(false);
+  });
+});
