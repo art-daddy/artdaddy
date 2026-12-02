@@ -78,6 +78,8 @@ describe("graphArgs: which arguments ffmpeg reads as a filtergraph", () => {
   it("never reads a graph's text as options of its own", () => {
     expect(graphArgs(["-vf", "-af", "-i", "x"])).toEqual([false, true, false, false]);
     expect(graphArgs(["-vf"])).toEqual([false]);
+    // A value that merely ends like a filtergraph option is a value.
+    expect(graphArgs(["-metadata", "title=intro-vf", "{out}"])).toEqual([false, false, false]);
   });
 });
 
@@ -119,7 +121,8 @@ describe("fillArgs: the reported failure", () => {
 
 /** Every way a value can open around a placeholder `P`: plain; inside the graph level's quotes;
  *  after a graph-level escape; inside the option level's quotes; after an option-level escape;
- *  and each combination of the two levels. */
+ *  and each combination of the two levels. Then with text around it, and after a quote the option
+ *  level reads as an escaped character rather than a quote. */
 const VALUE_SPOTS = [
   "P",
   "'P'",
@@ -132,6 +135,9 @@ const VALUE_SPOTS = [
   "\\\\\\P",
   "pre P post",
   "a\\,bP",
+  "'pre P post'",
+  "\\'pre P post\\'",
+  "\\\\\\'P",
 ];
 
 describe("fillArgs: a path is read back whole wherever it stands", () => {
@@ -319,19 +325,28 @@ describe("fillArgs: properties", () => {
       }),
       { numRuns: 500 },
     );
-    for (const t of ["ametadata=mode=print:file={out}", "subtitles='{in0}':force_style=x"]) {
-      const filled = fillArgs(["-vf", t], { out: WIN_OUT, in0: "D:/a b/it's.srt" });
-      expect(restorePlaceholders(filled.args[1], filled.shown), t).toBe(t);
-    }
+    // The agent's usual spelling comes back exactly; inside its own quotes, the quotes the path
+    // was put between show as an empty pair each side, and the graph means the same.
+    const plain = fillArgs(["-af", "ametadata=mode=print:file={out}"], { out: WIN_OUT });
+    expect(restorePlaceholders(plain.args[1], plain.shown)).toBe("ametadata=mode=print:file={out}");
+    const quoted = fillArgs(["-vf", "subtitles='{in0}':force_style=x"], { in0: "D:/a b/it's.srt" });
+    const back = restorePlaceholders(quoted.args[1], quoted.shown);
+    expect(back).toBe("subtitles=''{in0}'':force_style=x");
+    expect(model(back)).toEqual(model("subtitles='{in0}':force_style=x"));
+    // A path with nothing special goes between the agent's quotes as it is, and comes back exactly.
+    const bare = fillArgs(["-vf", "subtitles='{in0}':force_style=x"], { in0: "/v/talk.srt" });
+    expect(bare.args[1]).toBe("subtitles='/v/talk.srt':force_style=x");
+    expect(restorePlaceholders(bare.args[1], bare.shown)).toBe("subtitles='{in0}':force_style=x");
   });
 });
 
 describe("fillArgs: what it refuses and what it reports", () => {
-  it("reports each placeholder with no file once, sorted, in plain and graph arguments alike", () => {
-    const r = fillArgs(["-i", "{in3}", "-vf", "movie={in3}:x={zz},null", "{out}"], {
+  it("reports each placeholder with no file once, sorted, in plain and graph arguments alike, and leaves its text", () => {
+    const r = fillArgs(["-i", "{zz}", "-vf", "movie={in3}:x={zz},null", "{out}"], {
       out: "/o.mp4",
     });
     expect(r.unknown).toEqual(["in3", "zz"]);
+    expect(r.args).toEqual(["-i", "{zz}", "-vf", "movie={in3}:x={zz},null", "/o.mp4"]);
   });
 
   it("a name the files object only inherits is not a file", () => {
@@ -340,13 +355,40 @@ describe("fillArgs: what it refuses and what it reports", () => {
   });
 
   it("refuses a path in sws_flags, which ffmpeg cuts at its first ';' before reading any escape", () => {
-    for (const graph of ["sws_flags=bicubic+{in0};scale=2:2", " sws_flags={in0}"])
-      expect(fillArgs(["-vf", graph], { in0: "/a;b" }).refused, graph).toMatch(/sws_flags/);
-    // After the flags' ';' a path is a value like any other; flags with no path are left alone.
-    const ok = fillArgs(["-vf", "sws_flags=bicubic;movie={in0}"], { in0: "/a;b" });
-    expect(ok.refused).toBeNull();
-    expect(optionsOf(ok.args[1])).toEqual([[null, "/a;b"]]);
+    for (const graph of [
+      "sws_flags=bicubic+{in0};scale=2:2",
+      " sws_flags={in0}",
+      `sws_flags={in0};${"scale=2:2,".repeat(20)}null`,
+    ]) {
+      const { refused } = fillArgs(["-vf", graph], { in0: "/a;b" });
+      // The agent is told what it cannot do and what to do instead, briefly.
+      expect(refused, graph).toMatch(/sws_flags \(.+\): name the file in a filter's option\.$/);
+      expect(refused!.length, graph).toBeLessThan(150);
+    }
+    // After the flags' ';' a path is a value like any other, whatever the flags hold; a later
+    // `sws_flags=` is no prefix; flags with no path are left alone.
+    for (const graph of ["sws_flags=bicubic;movie={in0}", "sws_flags=a';movie={in0}"]) {
+      const ok = fillArgs(["-vf", graph], { in0: "/a;b c" });
+      expect(ok.refused, graph).toBeNull();
+      expect(optionsOf(ok.args[1]), graph).toEqual([[null, "/a;b c"]]);
+    }
+    const later = fillArgs(["-vf", "movie={in0},sws_flags=1;null"], { in0: "/a;b c" });
+    expect(later.refused).toBeNull();
+    expect(optionsOf(later.args[1])).toEqual([[null, "/a;b c"]]);
     expect(fillArgs(["-vf", "sws_flags=bicubic"], {}).args[1]).toBe("sws_flags=bicubic");
+  });
+
+  it("gives back the longest text first, whichever placeholder went in first", () => {
+    // One file's path holds another's: each printed path goes back to its own placeholder.
+    const files = { in0: "C:/v/clip", out: "C:/v/clip/notes.txt" };
+    const printed = "from 'C:/v/clip': to 'C:/v/clip/notes.txt'";
+    for (const args of [
+      ["-i", "{in0}", "{out}"],
+      ["{out}", "-i", "{in0}"],
+    ])
+      expect(restorePlaceholders(printed, fillArgs(args, files).shown), args.join(" ")).toBe(
+        "from '{in0}': to '{out}'",
+      );
   });
 
   it("an empty text in `shown` never rewrites what ffmpeg printed", () => {

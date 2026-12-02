@@ -6,9 +6,9 @@
 // splits filters at `,` `;` `[` `]` (and a filter's name from its options at `=`); the option level
 // splits a filter's options at `:` and an option's name from its value at `=`. Both read `\` as an
 // escape and `'...'` as a quote, and both drop unescaped whitespace at the ends of what they read. A
-// Windows path's drive colon ended the option there: `file=C:/Users/you/...` was read as `file=C` and
-// an option named `/Users/you/...`, so every such command failed with -22 on Windows (backlog #279), and a
-// file named `a,b.mp4` could add a filter on any system.
+// Windows path's drive colon ended the option there: `file=C:/Users/you/...` was read as `file=C`
+// and an option named `/Users/you/...`, so every such command failed with -22 on Windows (backlog
+// #279), and a file named `a,b.mp4` could add a filter on any system.
 //
 // So a path in a filtergraph is escaped for both levels, for the place it stands: each character
 // either level treats as special gets a `\`, and inside quotes (the agent may write `file='{out}'`)
@@ -28,10 +28,9 @@ const PLACEHOLDER_AT = /\{(\w+)\}/y;
  *  spellings name a FILE, so their value is a plain argument. */
 const GRAPH_OPTION = /^-(?:vf|af|lavfi|filter_complex|filter(?::\S*)?)$/;
 
-/** ffmpeg's whitespace (libavutil's WHITESPACES): what both levels drop from the ends of a value. */
-const WHITESPACE = " \n\t\r";
 /** What the graph level treats as special in any token: its escape and quote, every token's end
- *  (a label's `]`, a name's `=,;[`, the options' `[],;`), and whitespace. */
+ *  (a label's `]`, a name's `=,;[`, the options' `[],;`), and ffmpeg's whitespace (libavutil's
+ *  WHITESPACES), which both levels drop from the ends of what they read. */
 const GRAPH_SPECIAL = /[\\'[\],;= \n\t\r]/g;
 /** What the option level treats as special: its escape and quote, the `:` between options, the `=`
  *  after an option's name (a value with none given is read as a name when it is followed by `=`), and
@@ -66,41 +65,44 @@ interface Spot {
   optionEscaped: boolean;
 }
 
-/** `text` as one level must be given it to read back `text`: each special character escaped with
- *  `\`. Inside quotes a text with nothing special stays as it is; any other closes the quote first
- *  and opens it again after, so its escapes count (and a quote the agent never closes cannot drop a
- *  space it ends with). A `\` the template left just before the placeholder escapes our first
- *  character, so it stands in for ours. */
-function escapeLevel(text: string, quoted: boolean, escaped: boolean, special: RegExp): string {
+/** `text` as one level must be given it to read back `text` (`put`): each special character escaped
+ *  with `\`. Inside quotes a text with nothing special stays as it is; any other closes the quote
+ *  first and opens it again after, so its escapes count (and a quote the agent never closes cannot
+ *  drop a space it ends with). A `\` the template left just before the placeholder escapes our first
+ *  character, so it stands in for ours. `shown`: the texts ffmpeg may print of it, without the quotes
+ *  put around it, which would match ffmpeg's own quotes around other text. */
+function escapeLevel(
+  text: string,
+  quoted: boolean,
+  escaped: boolean,
+  special: RegExp,
+): { put: string; shown: string[] } {
   const out = text.replace(special, "\\$&");
-  if (quoted) return out === text ? text : `'${out}'`;
-  return escaped && out.startsWith("\\") ? out.slice(1) : out;
+  if (quoted) return { put: out === text ? text : `'${out}'`, shown: [out] };
+  const put = escaped && out.startsWith("\\") ? out.slice(1) : out;
+  return { put, shown: [out, put] };
 }
 
-/** `path` written into a filtergraph at `spot`: what the option level is handed, and what the
- *  graph text holds. */
-function escapeAt(path: string, spot: Spot): { option: string; graph: string } {
+/** `path` written into a filtergraph at `spot` (`graph`), and every text ffmpeg may print of it:
+ *  the path, what the option level reads, and what the graph holds. */
+function escapeAt(path: string, spot: Spot): { graph: string; shown: string[] } {
   const option = spot.options
     ? escapeLevel(path, spot.optionQuoted, spot.optionEscaped, OPTION_SPECIAL)
-    : path;
-  return {
-    option,
-    graph: escapeLevel(option, spot.graphQuoted, spot.graphEscaped, GRAPH_SPECIAL),
-  };
+    : { put: path, shown: [] };
+  const graph = escapeLevel(option.put, spot.graphQuoted, spot.graphEscaped, GRAPH_SPECIAL);
+  return { graph: graph.put, shown: [path, ...option.shown, ...graph.shown] };
 }
 
 type Token = "label" | "name" | "options";
 /** The characters that end each token at the graph level (libavfilter graphparser.c). */
 const TOKEN_ENDS: Record<Token, string> = { label: "]", name: "=,;[", options: "[],;" };
 
-/** The token the parser starts at a character found between tokens: a label after `[`, a filter's
- *  options after `=`, nothing at a separator or whitespace, and otherwise a filter's name, of which
- *  the character is the first. */
-function opens(c: string): Token | null {
-  if (c === "[") return "label";
-  if (c === "=") return "options";
-  if (c === "," || c === ";" || WHITESPACE.includes(c)) return null;
-  return "name";
+/** The token the parser reads after `c` ends one: a link label after `[`, a filter's options after
+ *  `=`, and otherwise a filter's name. What follows a label, a `,` or a `;` is read as a name would
+ *  be: whitespace changes nothing, `[` opens a label and `=` the options, `\` and `'` escape and
+ *  quote. */
+function after(c: string): Token {
+  return c === "[" ? "label" : c === "=" ? "options" : "name";
 }
 
 /** `graph` with every placeholder filled by `fill`, which is told where each one stands. Follows
@@ -108,25 +110,20 @@ function opens(c: string): Token | null {
  *  inside each token `\` escapes and `'...'` quotes, and inside options the option level reads the
  *  graph level's output the same way. `null` when a placeholder stands where no escape protects it. */
 function fillGraph(graph: string, fill: (name: string, spot: Spot) => string): string | null {
-  let at = 0;
-  while (at < graph.length && WHITESPACE.includes(graph[at])) at++;
   // A graph opening with `sws_flags=` is cut at its first `;` before any escape is read, so a path
-  // in that part could end it early.
-  if (graph.startsWith("sws_flags=", at)) {
-    const end = graph.indexOf(";", at);
-    const first = /\{\w+\}/.exec(graph);
-    if (first !== null && (end < 0 || first.index < end)) return null;
-    if (end < 0) return graph;
-    at = end + 1;
+  // in that part could end it early. The graph proper starts after that `;`.
+  let at = 0;
+  if (/^[ \n\t\r]*sws_flags=/.test(graph)) {
+    at = graph.indexOf(";") + 1;
+    if (/\{\w+\}/.test(at ? graph.slice(0, at) : graph)) return null;
   }
   let out = graph.slice(0, at);
-  let token: Token | null = null;
+  let token: Token = "name";
   let graphQuoted = false;
   let graphEscaped = false;
-  // How the option level will read the text the graph level hands it, in a filter's options.
-  const option = { quoted: false, escaped: false };
+  // How the option level will read what the graph level hands it, from the start of the token.
+  let option = { quoted: false, escaped: false };
   const pass = (c: string) => {
-    if (token !== "options") return;
     if (option.escaped) option.escaped = false;
     else if (option.quoted) option.quoted = c !== "'";
     else if (c === "\\") option.escaped = true;
@@ -137,7 +134,6 @@ function fillGraph(graph: string, fill: (name: string, spot: Spot) => string): s
     PLACEHOLDER_AT.lastIndex = at;
     const m = PLACEHOLDER_AT.exec(graph);
     if (m) {
-      token ??= "name";
       out += fill(m[1], {
         options: token === "options",
         graphQuoted,
@@ -151,11 +147,6 @@ function fillGraph(graph: string, fill: (name: string, spot: Spot) => string): s
     }
     const c = graph[at++];
     out += c;
-    if (token === null) {
-      token = opens(c);
-      option.quoted = option.escaped = false;
-      if (token !== "name") continue;
-    }
     if (graphEscaped) {
       graphEscaped = false;
       pass(c);
@@ -165,9 +156,8 @@ function fillGraph(graph: string, fill: (name: string, spot: Spot) => string): s
     } else if (c === "\\") graphEscaped = true;
     else if (c === "'") graphQuoted = true;
     else if (TOKEN_ENDS[token].includes(c)) {
-      // The token ends at `c`; a label's `]` closes it, anything else is read as between tokens.
-      token = token === "label" ? null : opens(c);
-      option.quoted = option.escaped = false;
+      token = after(c);
+      option = { quoted: false, escaped: false };
     } else pass(c);
   }
   return out;
@@ -211,8 +201,8 @@ export function fillArgs(
         unknown.add(name);
         return `{${name}}`;
       }
-      const { option, graph } = escapeAt(files[name], spot);
-      for (const text of [files[name], option, graph]) shown.set(text, `{${name}}`);
+      const { graph, shown: texts } = escapeAt(files[name], spot);
+      for (const text of texts) shown.set(text, `{${name}}`);
       return graph;
     });
     if (filled !== null) return filled;
