@@ -373,7 +373,10 @@ const scenarios = [
       );
       const t0 = performance.now();
       const tl = await client.call("get_timeline", {});
-      record("mcp: get_timeline answered (dev build)", performance.now() - t0);
+      record(
+        "mcp: get_timeline answered, with the lane's check of the port (dev build)",
+        performance.now() - t0,
+      );
       const told = tl.payload?.current_frame;
       t.check(
         `get_timeline tells the agent current_frame ${told}, the frame on the stage (${shown})`,
@@ -382,7 +385,10 @@ const scenarios = [
       );
       const t1 = performance.now();
       const split = await client.call("split_clips", { splits: [{ clip_id: a.id, at: told }] });
-      record("mcp: split_clips answered (dev build)", performance.now() - t1);
+      record(
+        "mcp: split_clips answered, with the lane's check of the port (dev build)",
+        performance.now() - t1,
+      );
       t.check(
         "split_clips answered ok",
         !split.isError && split.payload?.ok !== false,
