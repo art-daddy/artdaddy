@@ -69,6 +69,7 @@ import { askQuestion, hostMounted, type QuestionOutcome } from "../store/exportQ
 import {
   AWAITING_STATE,
   createAwaitingRegistry,
+  endedCancelAnswer,
   laneRow,
   type Lane,
   type LaneFile,
@@ -1085,18 +1086,7 @@ export async function manageExportsTool(
   // put away. One that already ended that way says how.
   if (awaiting.cancel(askedId)) return { ok: true, cancelled: true };
   const unadmitted = awaiting.view(askedId);
-  if (unadmitted)
-    return {
-      ok: true,
-      cancelled: false,
-      state: unadmitted.state,
-      note:
-        unadmitted.state === "declined"
-          ? "the user chose Cancel on ArtDaddy's question, so it never started; nothing to cancel"
-          : unadmitted.state === "cancelled"
-            ? "that export was already cancelled"
-            : "that export never started; nothing to cancel",
-    };
+  if (unadmitted && unadmitted.state !== AWAITING_STATE) return endedCancelAnswer(unadmitted.state);
   // The id the assistant holds is the export's first attempt's: a Cancel in the gap before the app's restart, or after
   // it, reaches the live attempt (exportAttempts.ts).
   if (attempts.hasPending(askedId))

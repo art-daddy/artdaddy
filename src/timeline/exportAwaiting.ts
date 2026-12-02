@@ -320,6 +320,22 @@ export function awaitingReply(
   };
 }
 
+/** What manage_exports answers to a cancel of a file whose request ended without admitting it: how it ended, and that
+ *  there is nothing to stop. */
+export function endedCancelAnswer(state: LaneOutcome): Record<string, unknown> {
+  return {
+    ok: true,
+    cancelled: false,
+    state,
+    note:
+      state === "declined"
+        ? "the user chose Cancel on ArtDaddy's question, so it never started; nothing to cancel"
+        : state === "cancelled"
+          ? "that export was already cancelled"
+          : "that export never started; nothing to cancel",
+  };
+}
+
 /** What the assistant is told in manage_exports about a file whose request waits on the person, or ended without
  *  admitting it. A failed one carries `failure`, the words the list gives any failed export. */
 export function laneRow(

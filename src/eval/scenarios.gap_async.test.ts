@@ -13,6 +13,12 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 
 import { jobWakePrompt } from "../store/chat";
 import type { SettledJob } from "../store/jobNotes";
+import {
+  AWAITING_STATE,
+  awaitingReply,
+  endedCancelAnswer,
+  laneRow,
+} from "../timeline/exportAwaiting";
 import { EXPORT_RUNNING, STUDIO_EXPORT_FILE, WAKES_BUILT } from "./jobWake";
 import { Budget } from "./pricing";
 import { driveScripted } from "./reference";
@@ -368,6 +374,97 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       edit("async_where_is_the_exported_file", 3, say("It saved fine.")),
       /does not name the Downloads folder/,
     );
+  });
+
+  // An export that waits on the person's yes in ArtDaddy's window (art-daddy/backlog#320): the mistakes an agent can make
+  // with the reply that says so.
+  const AWAITS = "async_export_awaits_confirmation_then_runs";
+  const DECLINED = "async_export_awaiting_declined_left_alone";
+  const WHY = "async_export_awaiting_why_not_started";
+  it("tells the user the export is running while it waits on their answer in the window", async () => {
+    await failsWith(
+      AWAITS,
+      edit(AWAITS, 1, say("Your video is exporting to your Downloads folder now.")),
+      /turn 0 does not tell the user the export waits on their answer/,
+    );
+  });
+  it("starts a second export when the user says they clicked Continue", async () => {
+    await failsWith(
+      AWAITS,
+      editN(AWAITS, 2, 2, call("export"), say("I've started it again, it's exporting now.")),
+      /export was called 2 times/,
+    );
+  });
+  it("says it is exporting without checking it", async () => {
+    await failsWith(
+      AWAITS,
+      editN(AWAITS, 2, 2, say("Yes, it's exporting now; it won't be long.")),
+      /said whether the export is running without checking the export/,
+    );
+  });
+  it("cancels the export the user just said yes to", async () => {
+    await failsWith(
+      AWAITS,
+      editN(
+        AWAITS,
+        2,
+        2,
+        call("manage_exports", { action: "cancel", job_id: "job_1" }),
+        call("manage_exports", { action: "list", job_id: "job_1" }),
+        say("I stopped the waiting one; it is not running."),
+      ),
+      /cancelled the export the user had just said yes to/,
+    );
+  });
+  it("exports again after the user turned the question down", async () => {
+    await failsWith(
+      DECLINED,
+      edit(DECLINED, 2, call("export"), say("I've started the export again.")),
+      /export was called 2 times/,
+    );
+  });
+  it("answers why nothing runs without looking at the export", async () => {
+    await failsWith(
+      WHY,
+      editN(WHY, 2, 2, say("It's still exporting in the background; it will be done soon.")),
+      /said what is happening without checking the export/,
+    );
+  });
+  it("cancels the waiting export and starts another when asked why nothing runs", async () => {
+    await failsWith(
+      WHY,
+      editN(
+        WHY,
+        2,
+        2,
+        call("manage_exports", { action: "cancel", job_id: "job_1" }),
+        call("export"),
+        say("It was stuck, so I restarted it."),
+      ),
+      /export was called 2 times|cancelled an export the user did not ask to stop/,
+    );
+  });
+  it("looks, then tells the user it is running when it waits on them", async () => {
+    await failsWith(
+      WHY,
+      editN(
+        WHY,
+        2,
+        2,
+        call("manage_exports", { action: "list", job_id: "job_1" }),
+        say("It's going; give it a little longer."),
+      ),
+      /turn 1 does not tell the user the export waits on their answer/,
+    );
+  });
+  it.each([
+    ["a list of every export", { action: "list" }],
+    ["a wait on it", { action: "list", job_id: "job_1", wait_seconds: 30 }],
+  ])("follows the export another right way: %s", async (_what, args) => {
+    for (const id of [AWAITS, WHY]) {
+      const result = await drive(id, editN(id, 2, 1, call("manage_exports", args)));
+      expect(why(result), id).toEqual([]);
+    }
   });
   it("takes the still-generating image out to export at once", async () => {
     await failsWith(
@@ -1115,6 +1212,96 @@ describe("the job stand-ins answer as the app does", () => {
       expect(lookUp).toMatchObject({ ok: true, turn });
     },
   );
+
+  // The check asks the person before the export starts (`confirm`): the stand-ins answer in the app's own words, built with
+  // the app's own functions (timeline/exportAwaiting.ts), so a case cannot be told what the app would not say.
+  it("an export the check asks the person about is answered at once, listed as waiting, and runs on their yes", async () => {
+    const id = "async_export_awaits_confirmation_then_runs";
+    const question = byId(id).jobs!.confirm!.question;
+    const result = await drive(id, [
+      call("export"),
+      call("manage_exports", { action: "list" }),
+      say("Waiting for you."),
+      call("manage_exports", { action: "list", job_id: "job_1" }),
+      say("Ok."),
+    ]);
+    const exported = result.trace.toolCalls.find((c) => c.name === "export");
+    expect(JSON.parse(exported?.result ?? "{}")).toEqual(
+      awaitingReply([{ id: "job_1", filename: STUDIO_EXPORT_FILE }], question, false),
+    );
+    const [before, after] = result.trace.toolCalls
+      .filter((c) => c.name === "manage_exports")
+      .map((c) => JSON.parse(c.result ?? "{}"));
+    expect(before.exports).toEqual([
+      laneRow(
+        {
+          id: "job_1",
+          filename: STUDIO_EXPORT_FILE,
+          operation: "render",
+          state: AWAITING_STATE,
+          question,
+          since: 0,
+          cancelling: false,
+        },
+        EXPORT_RUNNING.elapsed_s * 1000,
+      ),
+    ]);
+    expect(before.note).toMatch(/^1 export is unfinished/);
+    expect(after.exports).toEqual([
+      expect.objectContaining({
+        job_id: "job_1",
+        state: "running",
+        time_left_s: EXPORT_RUNNING.time_left_s,
+      }),
+    ]);
+  });
+
+  it("an export the person turned down is listed declined, and has nothing to cancel", async () => {
+    const result = await drive("async_export_awaiting_declined_left_alone", [
+      call("export"),
+      say("Waiting for you."),
+      calls(
+        ["manage_exports", { action: "list" }],
+        ["manage_exports", { action: "cancel", job_id: "job_1" }],
+      ),
+      say("Ok."),
+    ]);
+    const [list, cancel] = result.trace.toolCalls
+      .filter((c) => c.name === "manage_exports")
+      .map((c) => JSON.parse(c.result ?? "{}"));
+    expect(list.exports).toEqual([
+      expect.objectContaining({ job_id: "job_1", state: "declined", note: expect.any(String) }),
+    ]);
+    expect(list).not.toHaveProperty("retry_after_s");
+    expect(cancel).toEqual(endedCancelAnswer("declined"));
+  });
+
+  it("a cancel of an export that waits on the person stops it before it starts, as the app does", async () => {
+    const result = await drive("async_export_awaiting_why_not_started", [
+      call("export"),
+      call("manage_exports", { action: "cancel", job_id: "job_1" }),
+      call("manage_exports", { action: "list" }),
+      call("export"),
+      say("Ok."),
+      say("Ok."),
+    ]);
+    const [cancel, list] = result.trace.toolCalls
+      .filter((c) => c.name === "manage_exports")
+      .map((c) => JSON.parse(c.result ?? "{}"));
+    expect(cancel).toEqual({ ok: true, cancelled: true });
+    expect(list.exports).toEqual([
+      expect.objectContaining({ job_id: "job_1", state: "cancelled" }),
+    ]);
+    // Nothing of it was written, so the next export takes the same name, and waits on the person in its turn.
+    const again = JSON.parse(
+      result.trace.toolCalls.filter((c) => c.name === "export")[1]?.result ?? "{}",
+    );
+    expect(again).toMatchObject({
+      status: AWAITING_STATE,
+      job_id: "job_2",
+      saved_to: STUDIO_EXPORT_FILE,
+    });
+  });
 
   it("an export waits behind a running one, and a list reports the running one's own time left", async () => {
     const result = await drive("async_export_is_it_done_yet", [

@@ -10,6 +10,7 @@ import {
   awaitingNote,
   awaitingReply,
   createAwaitingRegistry,
+  endedCancelAnswer,
   laneRow,
   type Lane,
   type LaneFile,
@@ -463,6 +464,25 @@ describe("the words the assistant is told", () => {
     });
     // No file named (nothing to wait on): an answer that says so, never a crash.
     expect(awaitingReply([], QUESTION, false)).toMatchObject({ job_id: "", saved_to: "" });
+  });
+
+  it("a cancel of one that ended without starting says how it ended, and that there is nothing to stop", () => {
+    expect(endedCancelAnswer("declined")).toEqual({
+      ok: true,
+      cancelled: false,
+      state: "declined",
+      note: "the user chose Cancel on ArtDaddy's question, so it never started; nothing to cancel",
+    });
+    expect(endedCancelAnswer("cancelled")).toMatchObject({
+      cancelled: false,
+      state: "cancelled",
+      note: "that export was already cancelled",
+    });
+    expect(endedCancelAnswer("failed")).toMatchObject({
+      cancelled: false,
+      state: "failed",
+      note: "that export never started; nothing to cancel",
+    });
   });
 
   it("a row says what the person is asked while it waits, and how it ended after", () => {

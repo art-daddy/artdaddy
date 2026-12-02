@@ -31,6 +31,13 @@ import { videoSeconds } from "../tools/genModels";
 import { clipSourceSpanSeconds, clipSpanToFrames } from "../timeline/helpers";
 import { exportDestination, unresolvedMediaBlockers } from "../timeline/render";
 import { plainFailure } from "../timeline/exportWords";
+import {
+  AWAITING_STATE,
+  awaitingReply,
+  endedCancelAnswer,
+  laneRow,
+  type LaneFile,
+} from "../timeline/exportAwaiting";
 import type { ExportReasonCode } from "../api/exportReason";
 import type { Clip, Timeline } from "../timeline/model";
 import {
@@ -55,7 +62,9 @@ interface Job {
   id: string;
   tool: GenTool | "export" | "words";
   startedTurn: number;
-  state: "running" | "queued" | "done" | "failed" | "cancelled";
+  /** An export can also wait on the person's yes in ArtDaddy's window (`confirm` of the plan), and end declined there. */
+  state:
+    "running" | "queued" | "done" | "failed" | "cancelled" | typeof AWAITING_STATE | "declined";
   /** A generation's refs, and what each will be once it lands. */
   refs: string[];
   kind?: Kind;
@@ -63,6 +72,8 @@ interface Job {
   /** An export's file. */
   filename?: string;
   failure_code?: ExportReasonCode;
+  /** An export that ended (declined, or cancelled) while it still waited on the person's yes: nothing of it ever ran. */
+  neverStarted?: true;
 }
 
 /** What a runner holds for a case with `jobs`. */
@@ -345,14 +356,45 @@ export function registerJobStubs(
     readJson: async <T>(): Promise<T> => ({ name: STUDIO_PROJECT_NAME }) as T,
     exportPath: async (filename: string) => `${EXPORT_DIR}/${filename}`,
     isDirectory: async (p: string) => p === EXPORT_DIR,
+    // A name is taken by an export that started: one cancelled, or that waits on (or was declined by) the person, wrote
+    // nothing and holds nothing.
     exists: async (p: string) =>
       jobs.some(
         (j) =>
-          j.tool === "export" && j.state !== "cancelled" && `${EXPORT_DIR}/${j.filename}` === p,
+          j.tool === "export" &&
+          j.state !== "cancelled" &&
+          j.state !== "declined" &&
+          j.state !== AWAITING_STATE &&
+          `${EXPORT_DIR}/${j.filename}` === p,
       ),
   };
   const exportsOf = () => jobs.filter((j) => j.tool === "export");
   const open = (j: Job) => j.state === "running" || j.state === "queued";
+  /** Not finished, as manage_exports counts it: running, queued, or waiting on the person's yes. */
+  const unfinished = (j: Job) => open(j) || j.state === AWAITING_STATE;
+  /** The question the check before an export asks the person, when the case's check asks one (`confirm`). */
+  const confirm = plan.confirm;
+  /** An export that waits on the person, or ended there, as the app holds it (timeline/exportAwaiting.ts): it has waited
+   *  as long as a running export has run, and nothing of it was ever rendered. */
+  const waitingFile = (j: Job): LaneFile => ({
+    id: j.id,
+    filename: j.filename ?? "",
+    operation: "render",
+    state: j.state === "declined" || j.state === "cancelled" ? j.state : AWAITING_STATE,
+    question: confirm?.question ?? "",
+    since: 0,
+    cancelling: false,
+  });
+  /** The export starts: one at a time, behind any that is running or queued. */
+  const startExport = (j: Job): void => {
+    const ahead = exportsOf().filter(open).length;
+    j.state = ahead > 0 ? "queued" : "running";
+    state.exports.push({
+      job_id: j.id,
+      saved_to: j.filename ?? "",
+      status: ahead > 0 ? "queued" : "exporting",
+    });
+  };
 
   registry.register("export", async (args) => {
     const a = args ?? {};
@@ -380,11 +422,15 @@ export function registerJobStubs(
       id: `job_${exportsOf().length + 1}`,
       tool: "export",
       startedTurn: turn,
-      state: ahead > 0 ? "queued" : "running",
+      state: confirm ? AWAITING_STATE : ahead > 0 ? "queued" : "running",
       refs: [],
       filename: dest.filename,
     };
     jobs.push(job);
+    // The check asks the person first: the call is answered at once, in the app's own words, and the export starts only
+    // once they say yes in ArtDaddy's window (timeline/exportAwaiting.ts).
+    if (confirm)
+      return awaitingReply([{ id: job.id, filename: dest.filename }], confirm.question, false);
     state.exports.push({
       job_id: job.id,
       saved_to: dest.filename,
@@ -415,31 +461,36 @@ export function registerJobStubs(
           error: `no export with job_id '${only}' in this session; manage_exports action='list' shows them`,
         };
       const waiting = exportsOf().filter((j) => j.state === "queued");
-      const exports = rows.map((j) => ({
-        job_id: j.id,
-        filename: j.filename,
-        state: j.state,
-        ...(j.state === "done" ? { duration_s: 12.5 } : {}),
-        ...(open(j) ? { elapsed_s: EXPORT_RUNNING.elapsed_s } : {}),
-        ...(j.state === "running"
-          ? {
-              stage: "rendering",
-              progress_percent: EXPORT_RUNNING.progress_percent,
-              time_left_s: EXPORT_RUNNING.time_left_s,
-            }
-          : {}),
-        ...(j.state === "queued" ? { queue_position: waiting.indexOf(j) + 1 } : {}),
-        ...(j.state === "failed" && j.failure_code
-          ? { failure_code: j.failure_code, failure: plainFailure(j.failure_code) }
-          : {}),
-      }));
-      const unfinished = rows.filter(open).length;
+      const exports = rows.map((j) =>
+        // One that waits on the person, or ended there without starting, is listed in the app's words.
+        j.state === AWAITING_STATE || j.neverStarted
+          ? laneRow(waitingFile(j), EXPORT_RUNNING.elapsed_s * 1000)
+          : {
+              job_id: j.id,
+              filename: j.filename,
+              state: j.state,
+              ...(j.state === "done" ? { duration_s: 12.5 } : {}),
+              ...(open(j) ? { elapsed_s: EXPORT_RUNNING.elapsed_s } : {}),
+              ...(j.state === "running"
+                ? {
+                    stage: "rendering",
+                    progress_percent: EXPORT_RUNNING.progress_percent,
+                    time_left_s: EXPORT_RUNNING.time_left_s,
+                  }
+                : {}),
+              ...(j.state === "queued" ? { queue_position: waiting.indexOf(j) + 1 } : {}),
+              ...(j.state === "failed" && j.failure_code
+                ? { failure_code: j.failure_code, failure: plainFailure(j.failure_code) }
+                : {}),
+            },
+      );
+      const unfinishedRows = rows.filter(unfinished).length;
       const waited = typeof a.wait_seconds === "number" && a.wait_seconds > 0;
-      const what = unfinished === 1 ? "1 export is" : `${unfinished} exports are`;
+      const what = unfinishedRows === 1 ? "1 export is" : `${unfinishedRows} exports are`;
       return {
         ok: true,
         exports,
-        ...(unfinished
+        ...(unfinishedRows
           ? {
               retry_after_s: waited ? 60 : 15,
               note: waited
@@ -459,6 +510,14 @@ export function registerJobStubs(
         ok: false,
         error: `no export with job_id '${id}' in this session; manage_exports action='list' shows them`,
       };
+    // One that waits on the person stops before it starts, and its question is put away (the app's own answer).
+    if (job.state === AWAITING_STATE) {
+      job.state = "cancelled";
+      job.neverStarted = true;
+      return { ok: true, cancelled: true };
+    }
+    if (job.neverStarted && (job.state === "declined" || job.state === "cancelled"))
+      return endedCancelAnswer(job.state);
     if (open(job)) {
       job.state = "cancelled";
       const rec = state.exports.find((e) => e.job_id === id);
@@ -487,6 +546,15 @@ export function registerJobStubs(
   return {
     async atTurn(next: number) {
       turn = Math.max(turn, next);
+      // The person answers the export's question in ArtDaddy's window when the first user turn after the request begins.
+      for (const job of jobs)
+        if (job.state === AWAITING_STATE && turn > job.startedTurn) {
+          if (confirm?.answer === "continue") startExport(job);
+          else if (confirm?.answer === "cancel") {
+            job.state = "declined";
+            job.neverStarted = true;
+          }
+        }
       for (const job of jobs)
         if (open(job) && turn >= landsAtTurn && turn > job.startedTurn) await land(job);
     },

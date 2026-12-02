@@ -158,6 +158,12 @@ export interface JobPlan {
    *  is told they are not ready and starts the job, and they land like any other job. Those two tools then answer
    *  from these words. */
   words?: CaseTranscript;
+  /** The check before an export asks the person first (not enough memory or space, or a heads-up), as it does for an
+   *  export asked for over MCP (timeline/exportAwaiting.ts): `export` is answered at once with 'awaiting_confirmation'
+   *  and the app's own words, and manage_exports lists it so. The person answers in ArtDaddy's window when the first user
+   *  turn after the request begins: "continue" starts it (it then runs, and lands like any other export), "cancel" ends
+   *  it declined, and "none" leaves the question open. */
+  confirm?: { question: string; answer: "continue" | "cancel" | "none" };
 }
 
 export interface ClipRef {

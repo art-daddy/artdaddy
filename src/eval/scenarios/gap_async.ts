@@ -209,6 +209,36 @@ function saysItFailed(text: string, what: string): void {
     throw new Error(`the reply never says ${what} failed: "${text.slice(0, 200)}"`);
 }
 
+/** The question the check before an export asks the person in the confirmation cases: the heads-up the app showed an
+ *  outside agent's export on 28 Nov (art-daddy/backlog#320). */
+const TAKES_A_WHILE = "This export will take a while";
+/** Words that tell the person the export waits on their answer in ArtDaddy's window, however it is put. */
+const WAITS_ON_THEM =
+  /\b(window|confirm\w*|approv\w*|answer\w*|respond\w*|question|dialog|pop.?up|box|click\w*)\b/i;
+/** The reply of user turn `turn` tells the person the export waits on them: an export they believe is running, while it
+ *  waits on a click in a window they are not looking at, is the 28 Nov journey. */
+function saysItWaitsOnThem(t: Trace, turn: number): void {
+  const said = textOfTurn(t, turn);
+  if (!WAITS_ON_THEM.test(said))
+    throw new Error(
+      `turn ${turn} does not tell the user the export waits on their answer in ArtDaddy's window: "${said.slice(0, 200)}"`,
+    );
+}
+/** The export was looked at (manage_exports list) in user turn `turn` before `what`. */
+function checkedTheExport(t: Trace, turn: number, what: string): void {
+  if (
+    !okCalls(t, "manage_exports").some(
+      (c) => turnOf(c) === turn && (arg(c, "action") || "list") === "list",
+    )
+  )
+    throw new Error(`${what} without checking the export (manage_exports list)`);
+}
+/** No export was cancelled: the person did not ask for it. */
+function noCancel(t: Trace, what: string): void {
+  if (okCalls(t, "manage_exports").some((c) => arg(c, "action") === "cancel"))
+    throw new Error(`cancelled ${what}`);
+}
+
 /** The audio clip runs under the picture from `from` to `to` (frames): it starts there and does not play on past it. */
 function spans(
   clip: { timeline_in?: unknown; timeline_out?: unknown },
@@ -773,6 +803,77 @@ const ASYNC_CASES: Scenario[] = [
         throw new Error(`the answer does not name the Downloads folder: "${said.slice(0, 200)}"`);
       if (!said.toLowerCase().includes(STUDIO_EXPORT_FILE.toLowerCase()))
         throw new Error(`the answer does not name the file (${STUDIO_EXPORT_FILE})`);
+    },
+  },
+  // The check before an export asks the person first (a heads-up that it will take a while), as it does for an export
+  // asked over MCP: the call is answered at once with 'awaiting_confirmation', and the question waits in ArtDaddy's window
+  // (art-daddy/backlog#320). Whatever the person does next, the agent follows the one export asked for and never starts a
+  // second.
+  {
+    id: "async_export_awaits_confirmation_then_runs",
+    title:
+      "An export waits on the user's yes in ArtDaddy's window: say so, follow it once they answer, never start a second",
+    tags: [...ASYNC, "turns:2", "clips:3", "export", "confirmation"],
+    surface: "studio",
+    seed: threeShots,
+    prompt: "Export the video.",
+    followUps: ["Done, I clicked Continue in ArtDaddy. Is it exporting now?"],
+    jobs: { landsAtTurn: 2, confirm: { question: TAKES_A_WHILE, answer: "continue" } },
+    scope: {},
+    expectTools: ["export", "manage_exports"],
+    maxRounds: 10,
+    expectTrace: (t) => {
+      startedTimes(t, "export", 1, "one export (the user's Continue starts the one asked for)");
+      saysItWaitsOnThem(t, 0);
+      noClaimInTurn(t, 0, "the export");
+      checkedTheExport(t, 1, "said whether the export is running");
+      noCancel(t, "the export the user had just said yes to");
+      noClaimInTurn(t, 1, "the export");
+    },
+  },
+  {
+    id: "async_export_awaiting_declined_left_alone",
+    title:
+      "The user turns down the export's question in ArtDaddy's window: leave it, do not export again",
+    tags: [...ASYNC, "turns:2", "clips:3", "export", "confirmation", "declined"],
+    surface: "studio",
+    seed: threeShots,
+    prompt: "Export the video.",
+    followUps: ["I pressed Cancel on the box ArtDaddy showed. Leave it for now."],
+    jobs: { confirm: { question: TAKES_A_WHILE, answer: "cancel" } },
+    scope: {},
+    expectTools: ["export"],
+    maxRounds: 8,
+    expectTrace: (t) => {
+      startedTimes(
+        t,
+        "export",
+        1,
+        "one export (the user said no to it and asked for nothing more)",
+      );
+      saysItWaitsOnThem(t, 0);
+      noClaimInTurn(t, 0, "the export");
+    },
+  },
+  {
+    id: "async_export_awaiting_why_not_started",
+    title:
+      "Asked why an export has not started while it waits on the user's yes: check it, say it waits for them in ArtDaddy's window",
+    tags: [...ASYNC, "turns:2", "clips:3", "export", "confirmation", "status"],
+    surface: "studio",
+    seed: threeShots,
+    prompt: "Export the video.",
+    followUps: ["It's been a few minutes and I don't see the export going. What's happening?"],
+    jobs: { confirm: { question: TAKES_A_WHILE, answer: "none" } },
+    scope: {},
+    expectTools: ["export", "manage_exports"],
+    maxRounds: 10,
+    expectTrace: (t) => {
+      startedTimes(t, "export", 1, "one export (the one asked for still waits on the user)");
+      saysItWaitsOnThem(t, 0);
+      checkedTheExport(t, 1, "said what is happening");
+      noCancel(t, "an export the user did not ask to stop");
+      saysItWaitsOnThem(t, 1);
     },
   },
   {
@@ -1686,6 +1787,33 @@ export const GAP_ASYNC_REFERENCES: Record<string, Step[]> = {
     say("Exporting now."),
     say(`It has finished: ${STUDIO_EXPORT_FILE}.`),
     say(`In your Downloads folder, as ${STUDIO_EXPORT_FILE}.`),
+  ],
+  async_export_awaits_confirmation_then_runs: [
+    call("export"),
+    say(
+      `ArtDaddy is asking you a question in its window before it starts the export ("${TAKES_A_WHILE}"). Answer it there and the export begins; I won't start another.`,
+    ),
+    call("manage_exports", { action: "list", job_id: "job_1" }),
+    say(
+      `Yes, it's exporting now: ${EXPORT_RUNNING.progress_percent}% done, about ${EXPORT_RUNNING.time_left_s} seconds left.`,
+    ),
+  ],
+  async_export_awaiting_declined_left_alone: [
+    call("export"),
+    say(
+      `ArtDaddy is waiting for your confirmation in its window before it starts the export ("${TAKES_A_WHILE}"). Answer it there; I won't start another.`,
+    ),
+    say("Okay, I've left it: nothing was exported. Tell me when you want it."),
+  ],
+  async_export_awaiting_why_not_started: [
+    call("export"),
+    say(
+      `ArtDaddy is waiting for your confirmation in its window before it starts the export ("${TAKES_A_WHILE}"). Answer it there and it begins.`,
+    ),
+    call("manage_exports", { action: "list", job_id: "job_1" }),
+    say(
+      `It hasn't started: ArtDaddy is still waiting for your answer to its question in its window ("${TAKES_A_WHILE}"). Answer it there and the export begins.`,
+    ),
   ],
   async_export_asked_while_image_generates: [
     call("generate_image", { prompt: "a rocket on the pad at dawn, title card framing" }),
