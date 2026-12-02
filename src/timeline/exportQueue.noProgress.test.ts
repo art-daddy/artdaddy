@@ -10,7 +10,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { __setExportFlag } from "../api/exportFlags";
 import { askForAttention } from "../lib/attention";
 import { liveFeedOf, useExportJob } from "../store/exportJob";
-import { startRun, steady, useKit, type Run } from "../test/exportRunKit";
+import { fresh, startRun, steady, useKit, type Run } from "../test/exportRunKit";
 import { __resetFacts3c } from "./exportFacts3c";
 import {
   cancelExport,
@@ -233,6 +233,87 @@ describe("the switches turn it all off", () => {
     await run.to(run.at() + 5, nothing, "idle");
     expect(asking(run.id)).toBe(true);
     await run.end("finish");
+  });
+});
+
+describe("what production can count of a stuck export on the graphics chip (the owner, 2 Dec 2026: measure, then decide)", () => {
+  // The user-journey run reads the export reports: an export on the chip (`encoder` a chip maker), asked the no-progress
+  // question (`dialog_shown` with the stall kind), what became of each question (the `dialog_choice` after it: continue is Keep
+  // waiting, cancel is a Stop and `m` says who, dismiss with `m` 4 is the app taking it away), and the encoder of the next
+  // export of the same project (`project_id` and `owner`). No new field is needed: these tests hold the ones there are.
+  const ON_CHIP = {
+    project_id: "project-launch",
+    choice: { encoder: "nvidia", chip: "nvidia", reason: "chip_default", tests: [] },
+  };
+  /** Each no-progress question of a report, as [stall kind, what became of it, who]. */
+  const questionsOf = (report: Any): Array<[string, string | undefined, number | undefined]> => {
+    const trace: Any[] = report.trace;
+    return trace.flatMap((event, i) => {
+      if (event.e !== "dialog_shown" || !["frozen", "slow_start", "spinning"].includes(event.v))
+        return [];
+      const answer = trace.slice(i + 1).find((later) => later.e === "dialog_choice");
+      return [[event.v, answer?.v, answer?.m]];
+    });
+  };
+  const stuckOnChip = async (kit?: Awaited<ReturnType<typeof fresh>>): Promise<Run> => {
+    const run = await startRun({ meta: ON_CHIP, ...(kit ? { kit } : {}) });
+    await run.to(MOVED_UNTIL, steady(400));
+    await run.to(MOVED_UNTIL + STALL_STOP_SECONDS + 20, nothing, "idle");
+    expect(asking(run.id)).toBe(true);
+    return run;
+  };
+
+  it("tells each answer apart on the chip's report: Keep waiting, Stop, and the question going by itself", async () => {
+    const waited = await stuckOnChip();
+    expect(keepWaitingOnExport(waited.id, "card")).toBe(true);
+    await waited.to(waited.at() + 5, (t) => ({ fraction: 0.2 + t / 10_000 }));
+    await waited.end("finish");
+    const kept = (await reported()).report;
+    expect(kept).toMatchObject({ status: "done", encoder: "nvidia", project_id: "project-launch" });
+    expect(questionsOf(kept)).toEqual([["frozen", "continue", 2]]);
+
+    const moved = await stuckOnChip();
+    await moved.to(moved.at() + 5, (t) => ({ fraction: 0.2 + t / 10_000 }));
+    await moved.end("finish");
+    expect(questionsOf((await reported()).report)).toEqual([["frozen", "dismiss", 4]]);
+
+    const stopped = await stuckOnChip();
+    expect(cancelExport(stopped.id, "person_dialog")).toBe(true);
+    await stopped.end("finish");
+    const stop = (await reported()).report;
+    expect(stop).toMatchObject({ status: "cancelled", encoder: "nvidia" });
+    expect(questionsOf(stop)).toEqual([["frozen", "cancel", 1]]);
+  });
+
+  it("names the encoder of the next export of the same project, after a Stop", async () => {
+    const kit = await fresh();
+    const stuck = await stuckOnChip(kit);
+    expect(cancelExport(stuck.id, "person_card")).toBe(true);
+    await stuck.end("finish");
+    // The person exports the project again with the chip switched off in the Export dialog.
+    const again = await startRun({
+      kit,
+      meta: {
+        project_id: "project-launch",
+        choice: { encoder: "x264", reason: "person", tests: [] },
+      },
+    });
+    await again.to(30, steady(30));
+    await again.end("finish");
+    await whenExportTelemetrySettles();
+    const [first, next] = exportBeacon.mock.calls.map(([report]) => report as Any);
+    expect(first).toMatchObject({
+      status: "cancelled",
+      encoder: "nvidia",
+      project_id: "project-launch",
+    });
+    expect(questionsOf(first)).toEqual([["frozen", "cancel", 2]]);
+    expect(next).toMatchObject({
+      status: "done",
+      encoder: "x264",
+      mode_reason: "person",
+      project_id: "project-launch",
+    });
   });
 });
 
