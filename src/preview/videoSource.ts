@@ -439,9 +439,13 @@ export class VideoSource {
     return ti;
   }
 
+  /** The keyframe a run that must show sample `ti` starts from: the last one before it in decode order that is not
+   *  shown after it. In an open GOP (x265's at a scene cut: a CRA keyframe) the pictures decoded just after a keyframe
+   *  but shown before it lead it, and refer to the GOP before; one of those is decoded from the keyframe before. */
   private keyframeBefore(ti: number): number {
+    const cts = this.samples[ti].cts;
     let ki = ti;
-    while (ki > 0 && !this.samples[ki].isSync) ki--;
+    while (ki > 0 && !(this.samples[ki].isSync && this.samples[ki].cts <= cts)) ki--;
     return ki;
   }
 
@@ -491,6 +495,12 @@ export class VideoSource {
     if (from > to) return;
     this.requestedIndex = to;
     const run = this.feedEpoch; // NOT bumped here: sequential feeds append to the same run
+    // The pictures that lead the keyframe this run started from (shown before it, decoded after it: HEVC's RASL after
+    // a CRA) refer to frames before that keyframe, which this decoder never saw. Chrome's decoder drops them; WebKit's
+    // failed on them, and every seek into such a GOP started a decoder that failed again: the picture stood still on a
+    // Mac (art-daddy/backlog#294). They are not needed: they are shown before anything this run was started to show.
+    const key = this.runStart;
+    const keyCts = key >= 0 ? this.samples[key].cts : -Infinity;
     this.feeding = this.feeding
       .then(async () => {
         if (run !== this.feedEpoch) return; // a restart/seek superseded this batch
@@ -514,6 +524,10 @@ export class VideoSource {
             const s = this.samples[k];
             const at = s.offset - start;
             if (at + s.size > buf.length) return; // short read: stop rather than decode garbage
+            if (k > key && s.cts < keyCts) {
+              this.fedIndex = k;
+              continue;
+            }
             this.decoder.decode(
               new EncodedVideoChunk({
                 type: s.isSync ? "key" : "delta",

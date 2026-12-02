@@ -565,6 +565,96 @@ describe("a file the preview cannot open says why, in a word", () => {
     });
   });
 
+  // An open GOP: x265 puts a CRA keyframe at each scene cut, and the pictures decoded just after it but shown before it
+  // (RASL) refer to the GOP before. On macOS 15 CI the HEVC phone clip (red, green, blue; keyframes at 0, 1 and 2 s)
+  // showed red for good in WebKit after a click at 1.5 s: a decoder started at the 1 s keyframe was handed those
+  // pictures, failed, and was started there again. Chrome's decoder drops them itself.
+  describe("a seek into an open GOP", () => {
+    /** A decoder as WebKit's behaves: a picture shown before the keyframe it was started from is an error. */
+    const strictDecoder = () => {
+      const failures: number[] = [];
+      vi.stubGlobal(
+        "VideoDecoder",
+        class {
+          static isConfigSupported = async () => ({ supported: true });
+          state = "unconfigured";
+          private from = -Infinity;
+          constructor(
+            private readonly init: { output: (frame: unknown) => void; error: (e: Error) => void },
+          ) {}
+          configure() {
+            this.state = "configured";
+          }
+          decode(chunk: { type: string; timestamp: number }) {
+            if (this.state !== "configured") return;
+            if (this.from === -Infinity) this.from = chunk.timestamp;
+            if (chunk.timestamp < this.from) {
+              failures.push(chunk.timestamp);
+              this.state = "closed";
+              queueMicrotask(() => this.init.error(new Error("EncodingError: Decoding error.")));
+              return;
+            }
+            const frame = { timestamp: chunk.timestamp, close() {} };
+            queueMicrotask(() => this.init.output(frame));
+          }
+          flush() {
+            return Promise.resolve();
+          }
+          close() {
+            this.state = "closed";
+          }
+        },
+      );
+      vi.stubGlobal(
+        "EncodedVideoChunk",
+        class {
+          constructor(readonly input: { type: string; timestamp: number }) {}
+          get type() {
+            return this.input.type;
+          }
+          get timestamp() {
+            return this.input.timestamp;
+          }
+        },
+      );
+      return failures;
+    };
+    const opened = async () => {
+      serve(new Uint8Array(readFileSync("e2e/ui/media-library/fixtures/media/rgb_3s.hevc.mp4")));
+      const failures = strictDecoder();
+      const result = await outcome();
+      if (!result.ok) throw result.error;
+      const first = await result.source.frameAt(0);
+      return { source: result.source, failures, first: first!.timestamp };
+    };
+    const ms = (timestamp: number, first: number) => Math.round((timestamp - first) / 1000);
+
+    it("shows the moment sought, from the keyframe before it, with no picture that leads that keyframe", async () => {
+      const { source, failures, first } = await opened();
+      try {
+        const later = await source.frameAt(1.5);
+        expect(later, "nothing was shown at 1.5 s").not.toBeNull();
+        expect(ms(later!.timestamp, first)).toBe(1500);
+        expect(failures, "a decoder was handed a picture shown before its keyframe").toEqual([]);
+      } finally {
+        source.close();
+      }
+    });
+
+    it("decodes a picture that leads a keyframe from the keyframe before, where it can be", async () => {
+      const { source, failures, first } = await opened();
+      try {
+        await source.frameAt(2.5); // a run started at the 2 s keyframe
+        const leading = await source.frameAt(0.95); // shown at 0.933 s, decoded after the 1 s keyframe
+        expect(leading, "nothing was shown at 0.95 s").not.toBeNull();
+        expect(ms(leading!.timestamp, first)).toBe(933);
+        expect(failures).toEqual([]);
+      } finally {
+        source.close();
+      }
+    });
+  });
+
   it("takes a box's bytes from the parts of the file read so far, across parts, and says when they do not hold them", () => {
     const parts = [
       { start: 10, bytes: Uint8Array.of(1, 2, 3, 4) },
