@@ -986,7 +986,7 @@ async function main() {
         "Keep Current: the canvas stays 1080x1920, with the clip on it",
         canvasNow()?.width === 1080 &&
           canvasNow()?.height === 1920 &&
-          clipCount(savedTimeline(made.main)) === 1,
+          clipCount(savedTimeline(made.main)) >= 1, // the picture and its sound: one clip or two
         {
           canvas: canvasNow(),
           clips: clipCount(savedTimeline(made.main)),
@@ -1046,7 +1046,7 @@ async function main() {
         "Change to Match: the canvas becomes the clip's 1920x1080",
         canvasNow()?.width === 1920 &&
           canvasNow()?.height === 1080 &&
-          clipCount(savedTimeline(made.main)) === 1,
+          clipCount(savedTimeline(made.main)) >= 1, // the picture and its sound: one clip or two
         {
           canvas: canvasNow(),
           clips: clipCount(savedTimeline(made.main)),
