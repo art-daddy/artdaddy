@@ -125,6 +125,7 @@ import {
   longRunNoteForAssistant,
   quietNoteForAssistant,
   quietSeconds,
+  savedBesideNote,
   shownTimeLeftSeconds,
   timeLeftNow,
   waitingNoteForAssistant,
@@ -2459,7 +2460,8 @@ async function settle(x: Settle): Promise<void> {
   let { error } = x.run;
   let publishedIdentity: ExportDelivery["identity"] = null;
   let publicationPending = false;
-  const { cancelled, stderrTail, warnings } = x.run;
+  const { cancelled, stderrTail } = x.run;
+  let warnings = x.run.warnings;
   if (!error && staged) {
     try {
       const port = deliveryPorts.get(x.jobId);
@@ -2480,6 +2482,18 @@ async function settle(x: Settle): Promise<void> {
       publishedIdentity = published.identity;
       publicationPending = false;
       await releaseStaging(x.stagePath);
+      // A recovery (a later launch than the one that admitted the export) that found a newer file at the destination left
+      // it as it was and saved the export beside it (src-tauri jobs.rs `recovered_publication_target`): from here the
+      // export is the file it was saved as, and the person and the assistant are told why its name is not the one asked.
+      const savedAs = published.dest_path.split(/[\\/]/).pop() ?? "";
+      const cut = Math.max(x.destPath.lastIndexOf("/"), x.destPath.lastIndexOf("\\"));
+      const asked = x.destPath.slice(cut + 1);
+      if (savedAs && asked && savedAs !== asked) {
+        const beside = savedBesideNote(asked, savedAs);
+        x = { ...x, filename: savedAs, destPath: `${x.destPath.slice(0, cut + 1)}${savedAs}` };
+        warnings = [...warnings, beside];
+        patch(x.jobId, { filename: x.filename, destPath: x.destPath, note: beside });
+      }
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     }
@@ -3111,7 +3125,7 @@ async function finishAdopted(
   if (done && useExportJob.getState().abort && done.state !== "running" && done.state !== "queued")
     useExportJob.getState().finish({
       phase: done.state === "done" ? "done" : done.state === "cancelled" ? "cancelled" : "failed",
-      savedTo: done.state === "done" ? m.destPath : null,
+      savedTo: done.state === "done" ? done.destPath : null,
       error: done.error ?? null,
     });
 }
