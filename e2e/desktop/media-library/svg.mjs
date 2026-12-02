@@ -8,7 +8,7 @@
 //   python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/media-library/svg.mjs [filter]
 //
 // `filter` picks scenarios by name, comma-separated (door, kinds, svgz, hostile, heavy, tools, others, undo, export,
-// missing, named). ARTDADDY_QA_SVG_HEAVY_DIR names a folder of further SVG files whose draw time is measured (scenario 5).
+// missing, relink, named). ARTDADDY_QA_SVG_HEAVY_DIR names a folder of further SVG files whose draw time is measured (scenario 5).
 //
 // It MOVES THE PC'S MOUSE and holds its button for about two seconds per drop (five drops): run it only inside the
 // real-app slot. The drop helper lets go only over this run's own window (by process id).
@@ -30,6 +30,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -283,6 +284,18 @@ function makeFiles() {
   const dotSvg = path.join(named, "dot", ".svg");
   copyFileSync(purplePng, dotSvg);
   const logoBytes = Buffer.from(logo.replace("</svg>", "<!-- bytes --></svg>")).toString("base64");
+  // Relink: a linked SVG (and a second one) whose folder goes away; files whose name and content disagree; then the
+  // right file in a new folder, beside a PNG that only calls itself the second SVG.
+  const relink = path.join(filesDir, "relink");
+  for (const sub of ["orig", "bad", "new"]) mkdirSync(path.join(relink, sub), { recursive: true });
+  const relinkLogo = logo.replace("</svg>", "<!-- relink --></svg>");
+  const relinkMark = readFileSync(mark, "utf8").replace("</svg>", "<!-- relink --></svg>");
+  writeFileSync(path.join(relink, "orig", "relink-logo.svg"), relinkLogo);
+  writeFileSync(path.join(relink, "orig", "relink-mark.svg"), relinkMark);
+  copyFileSync(purplePng, path.join(relink, "bad", "fake.svg"));
+  writeFileSync(path.join(relink, "bad", "picture.png"), relinkLogo);
+  writeFileSync(path.join(relink, "new", "relink-logo.svg"), relinkLogo);
+  copyFileSync(purplePng, path.join(relink, "new", "relink-mark.svg"));
   return {
     secret,
     kinds,
@@ -292,6 +305,7 @@ function makeFiles() {
     video,
     orange,
     named: { logoNamed, mark, mark2, pngAsSvg, textAsSvg, dotSvg, logoBytes },
+    relink,
   };
 }
 
@@ -498,6 +512,29 @@ async function pick(t, open, title, file) {
 }
 const plusButton = (t) => () =>
   t.app.d.click('[data-artdaddy-drop="library"] button[aria-label="import media"]');
+
+/** A right-click with the real mouse buttons of CDP's input (the library's row menu opens on it). */
+async function rightClick(d, selector) {
+  const c = await d.eval(`(() => { const e = document.querySelector(${JSON.stringify(selector)});
+    if (!e) return null; e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+  if (!c) throw new NotRun(`nothing to right-click: ${selector}`);
+  await d.cdp.send("Input.dispatchMouseEvent", {
+    type: "mouseMoved",
+    x: c.x,
+    y: c.y,
+    button: "none",
+  });
+  for (const type of ["mousePressed", "mouseReleased"])
+    await d.cdp.send("Input.dispatchMouseEvent", {
+      type,
+      x: c.x,
+      y: c.y,
+      button: "right",
+      clickCount: 1,
+    });
+  await sleep(250);
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Pictures of the screen.
@@ -2043,6 +2080,139 @@ const scenarios = [
     },
   },
   {
+    name: "relink",
+    what: "Relink a library SVG gone offline to files whose name and content disagree (refused in words, the entry unchanged), then to the right file: it works again, and the folder sweep passes over a PNG named as the other SVG",
+    exportProject: true,
+    async run(t) {
+      const dir = t.state.files.relink;
+      const imp = async (file) => {
+        const out = await t.state.call("import_media", { source: { path: file } });
+        if (out.payload?.ok !== true)
+          throw new Error(`import ${path.basename(file)}: ${brief(out.text, 200)}`);
+        return rows(t.state.id).find((r) => r.id === out.payload.media_ref);
+      };
+      const logoRow = await imp(path.join(dir, "orig", "relink-logo.svg"));
+      const markRow = await imp(path.join(dir, "orig", "relink-mark.svg"));
+      const v1 = await t.app.d.eval(
+        "(window.__artdaddyTest.editor.getState().timeline?.tracks ?? []).filter((tr) => (tr.kind ?? 'video') === 'video').sort((a, b) => (a.z ?? 0) - (b.z ?? 0))[0]?.id ?? null",
+      );
+      const at = Math.max(0, ...allClips(t.state.id).map((c) => Number(c.timeline_out) || 0)) + 15;
+      await t.state.call("add_clips", {
+        entries: [
+          { media_ref: logoRow.id, timeline_in: at, duration: 30, ...(v1 ? { track_id: v1 } : {}) },
+        ],
+      });
+      const logoShows = (pic) => share(pic, isRed) > 0.03 && share(pic, isBlue) > 0.03;
+      const first = await stageAt(t, at + 10, logoShows, "stage-relink-linked");
+      t.check("linked and placed, the preview shows it", first.ok);
+      // Its folder goes away, as a person tidying their drive does.
+      renameSync(path.join(dir, "orig"), path.join(dir, "orig-gone"));
+      const tile = (name) => `[data-artdaddy-drop="library"] button[title=${JSON.stringify(name)}]`;
+      await t.app.d
+        .click('[data-artdaddy-drop="library"] button[title="Refresh files"]')
+        .catch(() => {});
+      const offline = await t.app.d
+        .waitFor(
+          `["relink-logo.svg", "relink-mark.svg"].every((n) => (document.querySelector(${JSON.stringify('[data-artdaddy-drop="library"] button[title="')} + n + '"]')?.innerText ?? '').includes('Media Offline'))`,
+          20_000,
+          200,
+        )
+        .catch(() => false);
+      t.check("both show Media Offline in the library", !!offline);
+      const catalog = path.join(projectDir(t.state.id), "internals", "library.json");
+      const relinkTo = async (file) => {
+        await rightClick(t.app.d, tile("relink-logo.svg"));
+        await t.app.d.clickText("Relink…", { ms: 5000 });
+        const answered = nativeDialog(t.app.pid, [
+          "-Kind",
+          "save",
+          "-Title",
+          "Locate*",
+          "-Path",
+          file,
+          "-TimeoutMs",
+          "60000",
+        ]);
+        await sleep(400);
+        if (!answered.ok) {
+          nativeDialog(t.app.pid, ["-Kind", "sweep", "-TimeoutMs", "5000"]);
+          throw new NotRun(
+            `the Locate dialog did not take the name typed into its box: ${JSON.stringify(answered)}`,
+          );
+        }
+      };
+      const toastSays = (words) =>
+        t.app.d
+          .waitFor(
+            `[...document.querySelectorAll('button,div,span,p')].map((e) => (e.textContent ?? '').trim()).find((x) => x === ${JSON.stringify(words)}) ?? null`,
+            20_000,
+            100,
+          )
+          .catch(() => null);
+      for (const [file, words] of [
+        [
+          path.join(dir, "bad", "fake.svg"),
+          "'fake.svg' is named as an SVG picture, but what is in it is not one.",
+        ],
+        [
+          path.join(dir, "bad", "picture.png"),
+          "'picture.png' is an SVG picture, but its file name does not end in .svg, so it would not be read as one. Rename it to end in .svg, then relink it.",
+        ],
+      ]) {
+        const before = readFileSync(catalog);
+        await relinkTo(file);
+        const shown = await toastSays(words);
+        t.check(
+          `relinked to ${path.basename(file)}: refused in words, exactly`,
+          shown === words,
+          shown,
+        );
+        await sleep(500);
+        t.check(
+          `relinked to ${path.basename(file)}: the library's catalog is unchanged, byte for byte`,
+          readFileSync(catalog).equals(before),
+        );
+      }
+      // The right file, in a new folder beside a PNG that calls itself the other SVG.
+      await relinkTo(path.join(dir, "new", "relink-logo.svg"));
+      const done = await toastSays("Relinked 1; 1 still offline.");
+      t.check(
+        "relinked to the right file: it says one relinked and one still offline",
+        !!done,
+        done,
+      );
+      const logoNow = rows(t.state.id).find((r) => r.id === logoRow.id);
+      const markNow = rows(t.state.id).find((r) => r.id === markRow.id);
+      t.check(
+        "the entry points at the right file now",
+        path.resolve(String(logoNow?.path)) ===
+          path.resolve(path.join(dir, "new", "relink-logo.svg")),
+        logoNow?.path,
+      );
+      t.check(
+        "the folder sweep passed over relink-mark.svg in the new folder (a PNG named as an SVG): the other entry still points where it did",
+        path.resolve(String(markNow?.path)) === path.resolve(String(markRow.path)),
+        markNow?.path,
+      );
+      const again = await stageAt(t, at + 10, logoShows, "stage-relink-relinked", 30_000);
+      t.check("the entry works again: the preview shows its picture", again.ok);
+      const png = path.join(
+        projectDir(t.state.id),
+        await appRel(t.app.d, "imageProxyRel", logoNow?.path ?? ""),
+      );
+      t.check(
+        "its PNG is drawn for the file it points at now",
+        await eventually(() => existsSync(png), 20_000, 200),
+        png,
+      );
+      (t.state.extraExport ??= []).push({
+        label: "the relinked SVG",
+        at,
+        colours: ["red", "blue"],
+      });
+    },
+  },
+  {
     name: "named",
     what: "SVG told by its content, not its name: import_media with name 'Logo' on an .svg path, an extensionless SVG linked as 'mark.svg', SVG bytes named 'Logo', and files named .svg that are not SVG; each ends as a working picture in the preview and in an export, or a plain refusal",
     exportProject: true,
@@ -2189,7 +2359,7 @@ const scenarios = [
         placed.push({ ...c, at });
         at += 45;
       }
-      if (!placed.length) return;
+      if (!placed.length && !t.state.extraExport?.length) return;
       // One export of the whole timeline: each case's picture at its own time.
       await t.app.d.eval(`window.__artdaddyTest.exportJob.getState().setEngine("auto"); true`);
       const file = path.join(exportsDir, "named-automatic.mp4");
@@ -2207,7 +2377,7 @@ const scenarios = [
         )
       )
         return;
-      for (const c of placed) {
+      for (const c of [...placed, ...(t.state.extraExport ?? [])]) {
         const raw = spawnSync(
           TOOLS.ffmpeg,
           [
