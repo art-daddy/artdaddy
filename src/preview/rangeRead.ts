@@ -24,8 +24,7 @@ export async function readRange(
   let total = Number.POSITIVE_INFINITY;
   while (at <= end) {
     const resp = await fetch(url, { headers: { Range: `bytes=${at}-${end}` } });
-    if (!resp.ok && resp.status !== 206)
-      throw new PreviewFailureError("read_failed", `range read failed: ${resp.status}`);
+    if (!resp.ok) throw new PreviewFailureError("read_failed", `range read failed: ${resp.status}`);
     const contentRange = resp.headers.get("content-range");
     const plan = planRangeAnswer(resp.status, contentRange, at, end);
     if (!plan) {
@@ -36,13 +35,13 @@ export async function readRange(
       );
     }
     const { bytes: part, length } = await readPlanned(resp, plan);
+    // A whole-file answer (a `data:` URL, a server that ignores Range) gives the file's length once its body ends
+    // inside the read; either way it held all the file has of the span, so the loop ends with it.
     if (plan.total !== null) total = plan.total;
     else if (plan.whole && length !== null) total = length;
     if (!part.length) break;
     out.push(part);
     at += part.length;
-    // A whole-file answer (a `data:` URL, a server that ignores Range) held all the file has of the span.
-    if (plan.whole) break;
     if (Number.isFinite(total) && at >= total) break;
   }
   return { bytes: out.length === 1 ? out[0] : joined(out), start, total };
