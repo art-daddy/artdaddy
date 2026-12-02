@@ -4,7 +4,8 @@
 // asked cannot be pointed somewhere else after the fact (the render command, the staging file and the reservation all
 // derive from the destination), so it ends as an `ExportMoveRequest` and the call is made again at the folder. Whoever
 // calls `exportTimelineTool` must do that again, or a person's choice becomes an error message. The one door that does
-// (`exportTool`, the registry's `export`) is the only production caller; every other way in goes through it.
+// (`exportTool`, which the registry's `export` runs through `exportToolCall`) is the only production caller; every other
+// way in goes through it.
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -67,7 +68,21 @@ describe("the one loop that starts an export again where the person chose", () =
 
   it("is the way every door reaches the exporter: the registry's `export` is the loop's own tool", () => {
     const ops = code(path.join(SRC, "timeline", "ops.ts"));
-    expect(ops).toMatch(/register\("export",\s*\(args\)\s*=>\s*exportTool\(args, getCtx\(\)\)\)/);
+    expect(ops).toMatch(
+      /register\("export",\s*\(args\)\s*=>\s*exportToolCall\(args, getCtx\(\)\)\)/,
+    );
+    // The registry's door (`exportToolCall`) answers an outside assistant's call at once when the request waits on the
+    // person (art-daddy/backlog#320); whichever way it goes, it runs the loop's own tool and nothing else of the exporter.
+    const items = code(path.join(SRC, "timeline", "exportItems.ts"));
+    const start = items.indexOf("export async function exportToolCall(");
+    const end = items.indexOf("export async function exportTool(");
+    expect(start, "the registry's door is in exportItems.ts").toBeGreaterThanOrEqual(0);
+    expect(end, "the loop's own tool follows it").toBeGreaterThan(start);
+    const door = items.slice(start, end);
+    expect(door.match(/\bexportTool\(args, /g)).toHaveLength(2);
+    expect(door).not.toMatch(
+      /\b(exportTimelineTool|exportItemsTool|submitExports?|runWithMoves)\b/,
+    );
     // and the card's Try again, which starts an export again from outside the turn, runs the same tool
     const render = code(path.join(SRC, "timeline", "render.ts"));
     expect(render).toMatch(/const \{ exportTool \} = await import\("\.\/exportItems"\)/);
