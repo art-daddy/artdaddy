@@ -38,6 +38,7 @@ import { near, outDir } from "./01-dialog.mjs";
 
 const FPS = 30;
 const COUNT = Number(process.env.ARTDADDY_QA_SLIDE_COUNT || 20);
+const SET = process.env.ARTDADDY_QA_SLIDE_SET ?? "mixed";
 const SHORT = Number(process.env.ARTDADDY_QA_SLIDE_FRAMES || 30);
 const LONG = 300;
 const MiB = 1024 * 1024;
@@ -81,11 +82,12 @@ function withOrientation(jpg, o) {
 }
 
 /** Photo k: 48 MP (8000x6000), 24 MP (6000x4000), 48 MP, and a 24 MP phone portrait stored on its side with EXIF orientation 6, in turn, each with its own
- *  colours (ffmpeg's test card under light grain), so each is its own file to decode. The same set as photoShrink.qa.smoke.e2e.ts measures. Made once. */
+ *  colours (ffmpeg's test card under light grain), so each is its own file to decode. The same set as photoShrink.qa.smoke.e2e.ts measures. Made once.
+ *  ARTDADDY_QA_SLIDE_SET=landscape48: every photo 48 MP landscape (8000x6000), the shape of the pull request's own 20-photo guard. */
 function photoFile(k) {
   const dir = fixturesDir();
   mkdirSync(dir, { recursive: true });
-  const kind = k % 4;
+  const kind = SET === "landscape48" ? 0 : k % 4;
   const [w, h] = kind === 1 ? [6000, 4000] : kind === 3 ? [4000, 6000] : [8000, 6000];
   const file = path.join(dir, `slide-${k}-${w}x${h}${kind === 3 ? "-o6" : ""}.jpg`);
   if (existsSync(file) && statSync(file).size > 0) return file;
@@ -563,7 +565,7 @@ export const scenarios = [
     async run(t) {
       const out = outDir(t);
       const order = ARM_ORDER.length ? ARM_ORDER : [null];
-      t.note(`configurations ${WANT.join(", ")}; builds in the order ${order.map((a) => a ?? "this build").join(", ")}${ARM_SWITCH ? "" : " (no switch: this build only)"}; ${COUNT} photos of ${SHORT} frames`);
+      t.note(`configurations ${WANT.join(", ")}; builds in the order ${order.map((a) => a ?? "this build").join(", ")}${ARM_SWITCH ? "" : " (no switch: this build only)"}; ${COUNT} photos of ${SHORT} frames (set ${SET})`);
       const { p, ids } = await buildSlideshow(t, "photo slideshow");
       let arm = null;
       let n = 0;
