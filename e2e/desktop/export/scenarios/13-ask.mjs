@@ -1122,7 +1122,7 @@ export const scenarios = [
       }
       const seconds = 60;
       const label = name.replace(/^ask-/, "").replaceAll("-", " ");
-      await projectWith(t, label, [{ file: t.fixtures.busy(seconds), at: 0 }]);
+      const { p: project } = await projectWith(t, label, [{ file: t.fixtures.busy(seconds), at: 0 }]);
       const fileName = `${label.replaceAll(" ", "-")}.mp4`;
       const dir = outDir(t);
       const dest = path.join(dir, fileName);
@@ -1220,19 +1220,47 @@ export const scenarios = [
       } else t.note(`the assistant's rows not read: port 19787 is held by ${holder || "nobody"}, not this app (pid ${t.pid})`);
       t.check("no partial is left in the folder", partialsIn(dir).length === 0, partialsIn(dir).join(", "));
       const want = `${stem} 2.mp4`;
+      const sentence = `A file was already at “${fileName}” when ArtDaddy reopened, so this export was saved beside it as “${want}”. That file was not touched.`;
+      // The library: its entry for the export (internals/library.json) and its tile, hovered with the pointer (the tile's
+      // tooltip is its title: the name, then the note).
+      const library = (() => {
+        try {
+          return JSON.parse(readFileSync(path.join(project.dir, "internals", "library.json"), "utf8")).clips ?? [];
+        } catch {
+          return [];
+        }
+      })();
+      const entries = library.filter((c) => [c.filename, c.path, c.external_path].some((x) => String(x ?? "").replaceAll("\\", "/").endsWith(`/${want}`) || String(x ?? "") === want));
+      t.note(`the library's entries for "${want}": ${JSON.stringify(entries.map((c) => ({ id: c.id, filename: c.filename, notes: c.notes ?? null })))}`);
+      const tile = await t.d
+        .eval(`(() => { const e = [...document.querySelectorAll('[title]')].find((x) => (x.getAttribute('title') ?? '').split('\\n')[0].endsWith(${JSON.stringify(want)}));
+          if (!e) return null; e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect();
+          return { title: e.getAttribute('title'), x: r.x + r.width / 2, y: r.y + r.height / 2, tag: e.tagName }; })()`)
+        .catch(() => null);
+      if (tile) {
+        await t.d.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: tile.x, y: tile.y }).catch(() => {});
+        await sleep(1500);
+        const hovered = await t.d.eval(`(() => { const e = document.elementFromPoint(${tile.x}, ${tile.y}); const h = e?.closest('[title]'); return h ? { title: h.getAttribute('title'), hover: h.matches(':hover') } : null; })()`).catch(() => null);
+        t.note(`the library tile under the pointer: ${JSON.stringify(hovered)}`);
+        await t.shot("library-tile-hovered").catch(() => {});
+        tile.hovered = hovered;
+      } else t.note(`no library tile is titled "${want}"`);
+      const chat = await t.d.eval(`document.querySelector('[aria-label="chat"], [data-testid="chat"], aside')?.innerText?.replace(/\\s+/g, ' ').slice(0, 1500) ?? null`).catch(() => null);
       if (keep !== null) {
-        t.check(`the file at the destination survives the next start, byte for byte (${then === "untouched" ? "the admitted file, untouched" : then === "saved" ? "a file saved there after the export began" : "a different file with the admitted one's size and times"}; interrupted ${ageH} h before)`, changedAt === null && !!fileState(dest) && (await sha256(dest)) === keep, changedAt !== null ? `replaced or removed ${changedAt} s after the start` : "");
+        t.check(`the file at the destination survives the next start, byte for byte (${then === "untouched" ? "the file the person chose to replace, untouched" : then === "saved" ? "a file saved there after the export began" : "a different file with the admitted one's size and times"}; interrupted ${ageH} h before)`, changedAt === null && !!fileState(dest) && (await sha256(dest)) === keep, changedAt !== null ? `replaced or removed ${changedAt} s after the start` : "");
         if (way === "crash") {
           t.check(`the export was saved beside it as "${want}"`, beside.length === 1 && beside[0] === want, beside.join(", ") || "no other file");
           if (beside.includes(want)) fileChecks(t, path.join(dir, want), seconds, 1920, 1080);
-          const says = (text) => text.includes(`“${want}”`) && /beside/.test(text);
-          t.check(`the card says it was saved beside the file, as "${want}"`, says(card?.text ?? ""), card?.text ?? "no card");
-          t.check("the assistant's row names the file it was saved as and says why", rows.some((r) => r.filename === want && [r.note, ...(r.warnings ?? [])].some((x) => says(String(x ?? "")))), JSON.stringify(rows));
+          t.check("the card says so, in the app's words", (card?.text ?? "").includes(sentence), card?.text ?? "no card");
+          t.check("the assistant's row names the file it was saved as and says so", rows.some((r) => r.filename === want && [r.note, ...(r.warnings ?? [])].some((x) => String(x ?? "").includes(sentence))), JSON.stringify(rows));
+          t.check("the library keeps the note with the export's entry", entries.length >= 1 && entries.some((c) => String(c.notes ?? "").includes(sentence)), JSON.stringify(entries));
+          t.check("hovering its library tile shows the name and the note", !!tile?.hovered && tile.hovered.title === `${want}\n${sentence}`, JSON.stringify(tile?.hovered ?? tile));
+          t.note(`the chat panel ${chat && chat.includes(sentence) ? "says it too" : "does not say it (an export started from the Export dialog wakes no chat)"}`);
         } else t.note(`after a quit: ${beside.length ? `other files: ${beside.join(", ")}` : "no other file (the quit stopped the export)"}`);
       } else {
-        t.check("with nothing at the destination, the export was published there as before", !!fileState(dest) && beside.length === 0, `${fileState(dest) ? "file there" : "no file"}; others: ${beside.join(", ") || "none"}`);
+        t.check("with nothing at the destination, the export was published at its own name", !!fileState(dest) && beside.length === 0, `${fileState(dest) ? "file there" : "no file"}; others: ${beside.join(", ") || "none"}`);
         if (fileState(dest)) fileChecks(t, dest, seconds, 1920, 1080);
-        t.check("and nothing says it was saved elsewhere", !/beside/.test(`${card?.text ?? ""} ${JSON.stringify(rows)}`), "");
+        t.check("and nothing says it was saved elsewhere (card, row, library)", !/saved beside it/.test(`${card?.text ?? ""} ${JSON.stringify(rows)} ${JSON.stringify(library)}`), "");
       }
     },
   })),];
