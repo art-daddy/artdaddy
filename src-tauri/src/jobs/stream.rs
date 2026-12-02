@@ -1862,9 +1862,13 @@ mod tests {
     assert!(!scratch.join("part1.nut").exists());
     assert_eq!(std::fs::read(&destination).unwrap(), b"old destination");
     recovered.verify_delivery(&spec.id).unwrap();
+    // The recovery keeps the file at the destination and saves the export beside it.
     let published = recovered.publish_delivery(&spec.id).unwrap();
-    assert_eq!(published.identity.unwrap().sha256, super::super::artifact_identity(&destination).unwrap().sha256);
-    let decoded = Command::new(ffmpeg()).args(["-v", "error", "-i"]).arg(&destination)
+    let beside = std::path::PathBuf::from(&published.dest_path);
+    assert_eq!(beside.file_name().unwrap(), "delivered 2.nut");
+    assert_eq!(std::fs::read(&destination).unwrap(), b"old destination");
+    assert_eq!(published.identity.unwrap().sha256, super::super::artifact_identity(&beside).unwrap().sha256);
+    let decoded = Command::new(ffmpeg()).args(["-v", "error", "-i"]).arg(&beside)
       .args(["-map", "0:v:0", "-f", "rawvideo", "pipe:1"]).output().unwrap();
     assert!(decoded.status.success());
     assert_eq!(decoded.stdout.len(), 5_184_000);

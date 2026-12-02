@@ -28,6 +28,8 @@ import {
   cancelExport,
   dismissExport,
   isDestinationReserved,
+  keepGoingOnLongExport,
+  keepWaitingOnExport,
   listExportRecords,
   listExports,
   localDeliveryPort,
@@ -261,6 +263,9 @@ const resident = (peak: number): string =>
 const FLOOR =
   "native render failed: render memory floor crossed: the PC has 410 MiB left and keeps 768 MiB for itself\n";
 const SHORT = resident(1.2 * GIB) + FLOOR;
+/** One block of ffmpeg's `-progress` output: the render has made `frame` pictures, `outMs` of the video. */
+const progressBlock = (frame: number, outMs: number): string =>
+  `frame=${frame}\nfps=30\nout_time_us=${outMs * 1000}\nspeed=1.0x\nprogress=continue\n`;
 
 const rungOf = (spec: { meta: Record<string, unknown> }): number =>
   ((spec.meta.telemetry as Any).plan?.rung ?? 0) as number;
@@ -1147,6 +1152,30 @@ describe("every entry point that takes a job id works with either attempt's id o
       t.jobs.exit(t.jobs.submitted[2].id, 0);
       await whenExportsSettle();
     },
+    // The Export dialog holds the first id and answers the questions the live attempt asks.
+    keepWaitingOnExport: async ({ t, first, second }) => {
+      // The second attempt makes one picture and then none: in time the app asks the person, and never stops it.
+      t.jobs.stdout(second, progressBlock(6, 200));
+      for (let s = 0; s < 1200 && !liveFeedOf(useExportJob.getState(), second)?.asking; s += 5)
+        await vi.advanceTimersByTimeAsync(5_000);
+      expect(liveFeedOf(useExportJob.getState(), first)?.asking).toBe(true);
+      expect(keepWaitingOnExport(first, "dialog")).toBe(true);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(liveFeedOf(useExportJob.getState(), second)?.asking).toBe(false);
+      expect(listExportRecords()).toMatchObject([{ job_id: second, state: "running" }]);
+    },
+    keepGoingOnLongExport: async ({ t, first, second }) => {
+      // The second attempt keeps moving for four hours: the app asks once whether to keep going.
+      for (let minute = 1; minute <= 4 * 60 + 1; minute++) {
+        t.jobs.stdout(second, progressBlock(minute, minute));
+        await vi.advanceTimersByTimeAsync(60_000);
+      }
+      expect(liveFeedOf(useExportJob.getState(), first)?.askingLong).toBe(true);
+      expect(keepGoingOnLongExport(first, "dialog")).toBe(true);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(liveFeedOf(useExportJob.getState(), second)?.askingLong).toBe(false);
+      expect(listExportRecords()).toMatchObject([{ job_id: second, state: "running" }]);
+    },
     manageExportsTool: async ({ t, first, second }) => {
       expect(await outcomes(first)).toHaveLength(1);
       expect(await outcomes(second)).toHaveLength(1);
@@ -1173,7 +1202,16 @@ describe("every entry point that takes a job id works with either attempt's id o
     expect(Object.keys(cases).sort()).toEqual([...ID_ENTRY_POINTS].sort());
   });
 
+  // The questions come after minutes and hours of running, which the watch counts on its own clock: those cases run on a fake
+  // clock that also moves with real time, so the rest of the export runs as it does in every other case.
+  const CLOCKED: ReadonlySet<string> = new Set(["keepWaitingOnExport", "keepGoingOnLongExport"]);
+
   it.each([...ID_ENTRY_POINTS])("%s", async (entry) => {
-    await cases[entry](await restarted());
+    if (CLOCKED.has(entry)) vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await cases[entry](await restarted());
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

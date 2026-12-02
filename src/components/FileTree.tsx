@@ -481,7 +481,7 @@ function LibraryTile({
       onClick={() => openTab(node.path)}
       onDoubleClick={() => openTab(node.path, { pin: true })}
       onContextMenu={(e) => onItemMenu?.(e, node)}
-      title={node.name}
+      title={node.note ? `${node.name}\n${node.note}` : node.name}
       className={cn(
         "group flex flex-col overflow-hidden rounded border text-left",
         isSel ? "border-accent ring-1 ring-accent" : "border-edge/60 hover:border-neutral-500",
@@ -605,7 +605,7 @@ function Node({
         media && "cursor-pointer hover:text-neutral-200",
         media && selected === node.path && "bg-accent/20 text-neutral-100",
       )}
-      title={node.path}
+      title={node.note ? `${node.path}\n${node.note}` : node.path}
     >
       <span className="w-3" />
       <span>{fileIcon(node.name)}</span>

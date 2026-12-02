@@ -655,30 +655,9 @@ pub enum DeliverySource {
 }
 impl Default for DeliverySource { fn default() -> Self { Self::Render { paths: Vec::new() } } }
 
-/// What was at an export's destination when the export was admitted: nothing, or an entry (a file the person chose to
-/// replace, by Save as or by naming its path), as the file system described it then. A publication in a later launch of
-/// the app (a recovery) compares the destination with it, and replaces only what it was admitted to replace
-/// (`Supervisor::recovered_publication_target`). The size and the times say whether the entry changed, without reading a
-/// file that can be gigabytes.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum AdmittedDestination {
-  Absent,
-  Entry { regular_file: bool, size: u64, modified_ns: Option<u64>, created_ns: Option<u64> },
-}
-
-impl AdmittedDestination {
-  /// The destination as it is now. A destination that cannot be read is an error, never "absent".
-  fn read(path: &Path) -> Result<Self, String> {
-    let ns = |time: std::io::Result<SystemTime>| time.ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-      .and_then(|since| u64::try_from(since.as_nanos()).ok());
-    match std::fs::symlink_metadata(path) {
-      Ok(metadata) => Ok(Self::Entry { regular_file: metadata.is_file(), size: metadata.len(),
-        modified_ns: ns(metadata.modified()), created_ns: ns(metadata.created()) }),
-      Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::Absent),
-      Err(error) => Err(error.to_string()),
-    }
-  }
+/// Whether nothing is at `path`: an entry of any kind, and one that cannot be read, is something.
+fn nothing_at(path: &Path) -> bool {
+  matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// A name beside `dest`, in the same folder, that no entry has and no open export holds (`taken`, as `export_path_key`s):
@@ -736,11 +715,8 @@ pub struct ExportDelivery {
   pub copy_scratch: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub stage_ownership: Option<InitialEntryOwnership>,
-  /// What was at the destination when the export was admitted. Absent in a journal written before 2 Dec 2026, or when the
-  /// destination could not be read then: a recovery then replaces nothing that is there.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub admitted_destination: Option<AdmittedDestination>,
   /// The launch of the app that admitted the export (`Supervisor::launch_id`): a publication in another launch is a recovery.
+  /// Absent in a journal written before 2 Dec 2026, which makes every publication of it a recovery.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub admitted_launch: Option<String>,
 }
@@ -1764,13 +1740,11 @@ impl Supervisor {
       }
     };
     let execution_queued_at_ms = Some(now_ms());
-    // What the person agreed to replace, if anything: what is at the destination now. A recovery replaces only that.
-    let admitted_destination = AdmittedDestination::read(Path::new(&dest_path)).ok();
     let delivery = ExportDelivery { version: 3, id: id.clone(), project_dir, stage_path, dest_path,
       state: "failed".into(), identity: None, created_at: admitted_at, render_job: None, sources, recovery_attempts: 0, source, followups_done: false,
       command_sha256: None, worker_identity: None, producer_complete: false, execution_queued_at_ms, execution_queued_ms: 0,
       render_scratch: None, copy_scratch: None, stage_ownership: Some(InitialEntryOwnership::Planned),
-      admitted_destination, admitted_launch: Some(self.launch_id.to_string()) };
+      admitted_launch: Some(self.launch_id.to_string()) };
     self.require_unleased_path(Path::new(&delivery.dest_path), deliveries.values().chain(std::iter::once(&delivery)), PathLeaseOperation::Mutation)?;
     let delivery = self.create_initial_entry(&mut deliveries, delivery, InitialEntryKind::Stage)?;
     let queued = if matches!(delivery.source, DeliverySource::Copy { .. }) { Some(self.retain_copy_job(&delivery, JobState::Queued)?) } else { None };
@@ -1846,14 +1820,13 @@ impl Supervisor {
 
   /// Where an export may be published, when it is published in a later launch of the app than the one that admitted it (a
   /// recovery, after a crash or a quit, possibly days later now that nothing stops an export for its age): `None` for its
-  /// own destination, when nothing is there or what is there is what it was admitted to replace; otherwise a free name
-  /// beside it. A file saved at the destination since admission is never replaced. In the launch that admitted it the
-  /// destination is used as admitted (`None`), as it always was.
+  /// own destination when nothing is there, otherwise a free name beside it. A recovery never replaces anything: whatever
+  /// is at the destination when the app reopens is kept, even the file the person chose to replace, because a newer file
+  /// can have the same size and times. In the launch that admitted it the destination is used as admitted (`None`), as it
+  /// always was.
   fn recovered_publication_target<'a>(&self, owner: &ExportDelivery, deliveries: impl Iterator<Item = &'a ExportDelivery>)
     -> Result<Option<String>, String> {
-    if owner.admitted_launch.as_deref() == Some(&*self.launch_id) { return Ok(None); }
-    let now = AdmittedDestination::read(Path::new(&owner.dest_path))?;
-    if now == AdmittedDestination::Absent || owner.admitted_destination.as_ref() == Some(&now) { return Ok(None); }
+    if owner.admitted_launch.as_deref() == Some(&*self.launch_id) || nothing_at(Path::new(&owner.dest_path)) { return Ok(None); }
     let taken = deliveries
       .filter(|other| other.id != owner.id && !matches!(other.state.as_str(), "published" | "cancelled" | "failed"))
       .flat_map(|other| [other.dest_path.as_str(), other.stage_path.as_str()])
@@ -1875,8 +1848,8 @@ impl Supervisor {
     let expected = captured.identity.as_ref().ok_or("export has no verified identity")?;
     if actual.sha256 != expected.sha256 || actual.size != expected.size { return Err("export artifact identity differs at publication".into()); }
     let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
-    // Where the file goes: its destination, or, for a recovery that finds a file there it was not admitted to replace, a
-    // free name beside it (decided here, under the lock, before anything is moved).
+    // Where the file goes: its destination, or, for a recovery that finds anything there, a free name beside it (decided
+    // here, under the lock, before anything is moved).
     let mut beside = None;
     if checked_stage {
       let owner = deliveries.get(id).ok_or("unknown export intent")?;
@@ -1908,11 +1881,8 @@ impl Supervisor {
       if actual.sha256 != expected.sha256 || actual.size != expected.size { return Err("staged export changed after verification".into()); }
       let mut publishing = delivery.clone();
       publishing.state = "publishing".into();
-      // Recorded before the move, so a crash between the two finishes at the same name. Nothing is expected there: it was free.
-      if let Some(path) = beside {
-        publishing.dest_path = path;
-        publishing.admitted_destination = Some(AdmittedDestination::Absent);
-      }
+      // Recorded before the move, so a crash between the two finishes at the same name, or beside it if that is taken by then.
+      if let Some(path) = beside { publishing.dest_path = path; }
       persist_delivery(root, &publishing)?;
       *delivery = publishing;
       if let Err(error) = std::fs::rename(staged, &delivery.dest_path) {
@@ -5411,16 +5381,51 @@ mod export_delivery_tests {
     }
   }
 
-  // What must not change: a destination nobody touched is filled, or the file the person chose to replace is replaced, at
-  // its own name, exactly as before.
+  // The review of #98, round 3: while the app is closed, the file the person chose to replace can be swapped for different
+  // work with the same size and the same times, which no record short of the bytes tells apart. So a recovery replaces
+  // nothing: both files stay as they are and the export is saved beside them.
   #[test]
-  fn an_untouched_destination_still_recovers_and_publishes_as_before() {
+  fn a_different_file_with_the_same_size_and_times_survives_a_recovery() {
+    let (chosen, newer) = (b"the file the person chose to replace", b"newer work with the very same length");
+    assert_eq!(chosen.len(), newer.len());
     for kind in KINDS {
-      for before in [None, Some(&b"the file the person chose to replace"[..])] {
-        let (files, name) = recovered_destination(kind, before, |_| {});
-        assert_eq!(name, "film.mp4", "{kind:?} {before:?}");
-        assert_eq!(files, [("film.mp4".to_owned(), b"export bytes".to_vec())].into(), "{kind:?} {before:?}");
-      }
+      let (files, name) = recovered_destination(kind, Some(&chosen[..]), |dest| {
+        let was = std::fs::metadata(dest).unwrap();
+        std::fs::write(dest, newer).unwrap();
+        let times = std::fs::FileTimes::new().set_modified(was.modified().unwrap());
+        #[cfg(windows)]
+        let times = { use std::os::windows::fs::FileTimesExt; times.set_created(was.created().unwrap()) };
+        std::fs::File::options().write(true).open(dest).unwrap().set_times(times).unwrap();
+        let now = std::fs::metadata(dest).unwrap();
+        assert_eq!((now.is_file(), now.len(), now.modified().unwrap(), now.created().ok()),
+          (was.is_file(), was.len(), was.modified().unwrap(), was.created().ok()), "the fixture is the same size and times");
+      });
+      assert_eq!(files.get("film.mp4").map(Vec::as_slice), Some(&newer[..]), "{kind:?}: {files:?}");
+      assert_eq!(name, "film 2.mp4", "{kind:?}");
+      assert_eq!(files.get("film 2.mp4").map(Vec::as_slice), Some(&b"export bytes"[..]), "{kind:?}: {files:?}");
+      assert_eq!(files.len(), 2, "{kind:?}: nothing else is left in the folder: {files:?}");
+    }
+  }
+
+  // The same, untouched: in a later launch even the file the person chose to replace is kept, and the export saved beside it.
+  #[test]
+  fn the_file_the_person_chose_to_replace_is_kept_by_a_recovery() {
+    let chosen = b"the file the person chose to replace";
+    for kind in KINDS {
+      let (files, name) = recovered_destination(kind, Some(&chosen[..]), |_| {});
+      assert_eq!(name, "film 2.mp4", "{kind:?}");
+      assert_eq!(files, [("film.mp4".to_owned(), chosen.to_vec()), ("film 2.mp4".to_owned(), b"export bytes".to_vec())].into(),
+        "{kind:?}");
+    }
+  }
+
+  // What must not change: a destination that was empty and still is gets the export at its own name, exactly as before.
+  #[test]
+  fn an_empty_destination_still_recovers_at_its_own_name() {
+    for kind in KINDS {
+      let (files, name) = recovered_destination(kind, None, |_| {});
+      assert_eq!(name, "film.mp4", "{kind:?}");
+      assert_eq!(files, [("film.mp4".to_owned(), b"export bytes".to_vec())].into(), "{kind:?}");
     }
   }
 
@@ -5819,21 +5824,22 @@ mod export_delivery_tests {
     let root = dir.path().join("journal");
     let source = dir.path().join("source.wav");
     std::fs::write(&source, b"completed source samples").unwrap();
-    // The entry that blocks publication was there when the export was admitted, so the recovery tries the destination itself
-    // and fails. (One that appears after admission is kept, and the export is saved beside it: see
-    // a_file_saved_at_the_destination_after_admission_survives_a_recovery.)
-    let blocked = dir.path().join("blocked.wav");
-    std::fs::create_dir(&blocked).unwrap();
-    std::fs::write(blocked.join("keep.txt"), b"blocking content").unwrap();
     let jobs = owner(&root);
     let delivery = jobs.prepare_delivery("copy-publication-recovery".into(), "original-project".into(),
-      dir.path().join("copy.partial").to_string_lossy().into(), blocked.to_string_lossy().into(),
+      dir.path().join("copy.partial").to_string_lossy().into(), dir.path().join("blocked.wav").to_string_lossy().into(),
       DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_source".into() }).unwrap();
     jobs.copy_delivery(&delivery.id).unwrap();
     let verified = jobs.verify_delivery(&delivery.id).unwrap();
+    std::fs::create_dir(&delivery.dest_path).unwrap();
+    std::fs::write(Path::new(&delivery.dest_path).join("keep.txt"), b"blocking content").unwrap();
+    // A recovery saves beside whatever is at the destination (a_file_saved_at_the_destination_after_admission_survives_a_recovery):
+    // with every name beside it taken as well, it has nowhere to publish.
+    for number in 2..=1000 { std::fs::create_dir(dir.path().join(format!("blocked {number}.wav"))).unwrap(); }
     drop(jobs);
     let reopened = owner(&root);
-    assert_eq!(reopened.recover_exports().len(), 1);
+    let failures = reopened.recover_exports();
+    assert_eq!(failures.len(), 1);
+    assert!(failures[0].1.contains("no free name"), "{failures:?}");
     assert_eq!(reopened.list()[0].code, Some(0));
     assert!(reopened.delivery_list()[0].producer_complete);
     assert_eq!(reopened.delivery_list()[0].identity.as_ref().unwrap().sha256, verified.identity.unwrap().sha256);
@@ -6680,7 +6686,11 @@ mod export_delivery_tests {
     drop(jobs);
     let recovered = owner(&directory.path().join("journal"));
     assert!(recovered.recover_exports().is_empty());
-    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), vec![37u8; 32]);
+    // The file the person chose to replace stays where it is: a recovery saves beside whatever is at the destination.
+    let published = recovered.delivery_list()[0].dest_path.clone();
+    assert_eq!(Path::new(&published).file_name().unwrap(), "delivered 2.wav");
+    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"previous complete file");
+    assert_eq!(std::fs::read(&published).unwrap(), vec![37u8; 32]);
     assert_eq!(std::fs::read(directory.path().join("source.wav")).unwrap(), vec![37u8; 32]);
     assert!(!temporary.exists());
     assert_eq!(recovered.delivery_list()[0].state, "published");
@@ -7548,7 +7558,7 @@ mod export_delivery_tests {
     assert!(fixture.status.success(), "{}", String::from_utf8_lossy(&fixture.stderr));
     let original = Supervisor::new(Arc::new(RealSpawner(binary.clone())), Arc::new(|_| {})).with_export_root(root.clone()).unwrap();
     let delivery = intent(&original, dir.path(), "real-recovery");
-    std::fs::write(&delivery.dest_path, b"old destination must survive until publication").unwrap();
+    std::fs::write(&delivery.dest_path, b"a file at the destination survives the recovery").unwrap();
     let spec = JobSpec { id: delivery.id.clone(), lane: "export".into(), program: "ffmpeg".into(),
       args: vec!["-y".into(), "-nostdin".into(), "-loglevel".into(), "error".into(), "-i".into(), source.to_string_lossy().into(),
         "-c".into(), "copy".into(), "-f".into(), "mp4".into(), delivery.stage_path.clone()], steps: vec![], cwd: None,
@@ -7558,7 +7568,7 @@ mod export_delivery_tests {
     let recovered = Supervisor::new(Arc::new(RealSpawner(binary.clone())), Arc::new(|_| {})).with_export_root(root.clone()).unwrap();
     assert!(recovered.recover_exports().is_empty());
     assert_eq!(recovered.list()[0].code, Some(0));
-    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"old destination must survive until publication");
+    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"a file at the destination survives the recovery");
     // The staged ffprobe beside the staged ffmpeg, on whichever system this runs (artdaddy-ffmpeg-<triple>[.exe]).
     let probe = binary.with_file_name(binary.file_name().unwrap().to_string_lossy().replacen("ffmpeg", "ffprobe", 1));
     let output = std::process::Command::new(probe).args(["-v", "error", "-count_frames", "-select_streams", "v:0",
@@ -7569,8 +7579,11 @@ mod export_delivery_tests {
     assert_eq!(metadata["streams"][0]["height"], 180);
     assert_eq!(metadata["streams"][0]["nb_read_frames"], "30");
     let verified = recovered.verify_delivery(&delivery.id).unwrap();
-    recovered.publish_delivery(&delivery.id).unwrap();
-    assert_eq!(artifact_identity(Path::new(&delivery.dest_path)).unwrap().sha256, verified.identity.unwrap().sha256);
+    // The recovery keeps the file at the destination and saves the export beside it.
+    let published = recovered.publish_delivery(&delivery.id).unwrap();
+    assert_eq!(Path::new(&published.dest_path).file_name().unwrap(), "real-recovery 2.mp4");
+    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"a file at the destination survives the recovery");
+    assert_eq!(artifact_identity(Path::new(&published.dest_path)).unwrap().sha256, verified.identity.unwrap().sha256);
     assert!(!Path::new(&delivery.stage_path).exists());
     let original_identity = artifact_identity(&source).unwrap();
     let protected = recovered.prepare_delivery("real-source-protection".into(), "original-project".into(),
