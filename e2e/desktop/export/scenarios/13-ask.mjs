@@ -21,7 +21,7 @@
 //                                                         chat over MCP to look, then for <scenario folder>\assistant-done.txt)
 //   ARTDADDY_QA_EXPORT_EXE=<any folder>\artdaddy.exe ... run.mjs ask-native-deadline,ask-crash-recovery
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -45,8 +45,6 @@ const CLOCK_RATE = 60;
 const FAST_TICK_MS = 250;
 /** The commit that took the native runner's deadline off exports (#98's second commit). */
 const NO_DEADLINE = "9eb51723";
-/** Round 2 of #98: a recovery keeps a newer file at the destination and saves the export beside it. */
-const SAVED_BESIDE = "e8c74741";
 /** The four-hour scenarios' export: long enough to still be rendering on the shim's two processors after four fake hours
  *  (about 0.65 times real time on the lab PC: 300 s of video take about 8 minutes). */
 const LONG_CLIP_S = 300;
@@ -423,6 +421,32 @@ function journalEntryFor(dest) {
     }
   }
   return null;
+}
+
+/** A file's size and its three times exactly as Windows keeps them (FILETIME: 100 ns steps since 1601, as text: they pass 2^53). */
+function fileTimes(file) {
+  const r = spawnSync("powershell", ["-NoProfile", "-Command",
+    `$i = Get-Item -LiteralPath '${file.replaceAll("'", "''")}'; "$($i.Length) $($i.CreationTimeUtc.ToFileTimeUtc()) $($i.LastWriteTimeUtc.ToFileTimeUtc()) $($i.LastAccessTimeUtc.ToFileTimeUtc())"`], { encoding: "utf8", windowsHide: true });
+  const [size, created, written, accessed] = (r.stdout || "").trim().split(/\s+/);
+  return { size: Number(size), created, written, accessed };
+}
+
+/** Put a DIFFERENT file at `dest` (a new file: other bytes, another file id) with the same size as the one there and the
+ *  given times: what a size-and-times check reads as the file it saw before. */
+function swapForLookAlike(dest, times) {
+  const other = Buffer.from(readFileSync(dest));
+  const mid = Math.floor(other.length / 2);
+  for (let i = mid; i < Math.min(other.length, mid + 1024); i++) other[i] ^= 0xff;
+  const idBefore = statSync(dest, { bigint: true }).ino;
+  const fresh = `${dest}.qa-new`;
+  writeFileSync(fresh, other);
+  rmSync(dest);
+  renameSync(fresh, dest);
+  const q = dest.replaceAll("'", "''");
+  const r = spawnSync("powershell", ["-NoProfile", "-Command",
+    `$i = Get-Item -LiteralPath '${q}'; $i.CreationTimeUtc = [DateTime]::FromFileTimeUtc(${times.created}); $i.LastWriteTimeUtc = [DateTime]::FromFileTimeUtc(${times.written}); $i.LastAccessTimeUtc = [DateTime]::FromFileTimeUtc(${times.accessed})`], { encoding: "utf8", windowsHide: true });
+  const idAfter = statSync(dest, { bigint: true }).ino;
+  return { newFile: idBefore !== idAfter, idBefore: String(idBefore), idAfter: String(idAfter), error: (r.stderr || "").trim().slice(0, 200) };
 }
 
 export const scenarios = [
@@ -978,36 +1002,55 @@ export const scenarios = [
     },
   },
   ...[
-    ["crash", true],
-    ["crash", false],
-    ["quit", true],
-  ].map(([way, save]) => ({
-    // J9 (the review's finding on 9eb51723; round 2, e8c74741): an export interrupted in one launch and finished in a later one
-    // must not replace a file saved at its destination since. The app dies (or is quit) mid-export; with `save`, another file
-    // is then saved at the destination; the export's journal entry can be made ARTDADDY_QA_RECOVERY_AGE_H hours old (default
-    // 0; 9 is past the eight hours a build before #98 allowed); the app starts again. With `save`, the saved file must be there
-    // byte for byte afterwards (round 2 saves the export beside it, "<name> 2.mp4", and says so on the card and to the
-    // assistant); without, the export is published at its destination as before.
-    name: save ? `ask-${way}-recovery-keeps-saved-file` : `ask-${way}-recovery-untouched-destination`,
+    { name: "ask-crash-recovery-keeps-saved-file", way: "crash", admitted: "empty", then: "saved" },
+    { name: "ask-crash-recovery-untouched-destination", way: "crash", admitted: "empty", then: "untouched" },
+    { name: "ask-crash-recovery-keeps-same-size-and-times", way: "crash", admitted: "file", then: "same-size-and-times" },
+    { name: "ask-crash-recovery-admitted-file-untouched", way: "crash", admitted: "file", then: "untouched" },
+    { name: "ask-quit-recovery-keeps-saved-file", way: "quit", admitted: "empty", then: "saved" },
+  ].map(({ name, way, admitted, then }) => ({
+    // J9, the restart journey (the review of #98: a recovered export overwrote work saved at its destination). The rule of #98's
+    // final round: on a later launch a recovered export never replaces a file at its destination; it is saved beside it
+    // ("<name> 2.mp4") and the card and the assistant's row say so; with nothing there it is published at its destination.
+    // `admitted`: what the destination held when the export was admitted (nothing, or a file the person chose to replace in
+    // Save As). `then`, between the app's end and its next start: another file saved there; a DIFFERENT file with the very
+    // size and times of the admitted one (what the review's last case read as "unchanged"); or nothing. The export's journal
+    // entry can be made ARTDADDY_QA_RECOVERY_AGE_H hours old first (default 0). `way`: the app dies (crash) or is quit.
+    name,
     group: "ask-recovery",
     named: true,
     async run(t) {
       const ageH = Number(process.env.ARTDADDY_QA_RECOVERY_AGE_H ?? 0);
-      const fixed = pageHas(SAVED_BESIDE);
-      t.note(`the page ${fixed ? "has" : "lacks"} ${SAVED_BESIDE} (round 2: a newer file at the destination is kept, the export saved beside it)`);
       await onTheProcessor(t);
       if (shimmed()) {
         slowPc(t, "open");
         shimPinned(false);
       }
       const seconds = 60;
-      const label = `${way} recovery${save ? "" : " untouched"}`;
-      const started = await startExport(t, label, t.fixtures.busy(seconds));
-      const dir = path.dirname(started.out);
-      const stem = started.name.replace(/\.mp4$/, "");
+      const label = name.replace(/^ask-/, "").replaceAll("-", " ");
+      await projectWith(t, label, [{ file: t.fixtures.busy(seconds), at: 0 }]);
+      const fileName = `${label.replaceAll(" ", "-")}.mp4`;
+      const dir = outDir(t);
+      const dest = path.join(dir, fileName);
+      const stem = fileName.replace(/\.mp4$/, "");
+      let admittedHash = null;
+      if (admitted === "file") {
+        // What the person had at the destination and chose to replace in Save As.
+        copyFileSync(t.fixtures.red(), dest);
+        admittedHash = await sha256(dest);
+      }
+      const admittedTimes = admitted === "file" ? fileTimes(dest) : null;
+      await openExportDialog(t.d);
+      await pressInDialog(t.d, "Export");
+      const answered = saveAs(t.pid, dest, { timeoutMs: 120_000, overwrite: admitted === "file" });
+      if (!answered.ok) throw new Error(`Save As: ${answered.reason ?? JSON.stringify(answered)}`);
+      const notice = await waitNotice(t.d, 6000);
+      if (notice) {
+        t.note(`the app asked first: ${notice}`);
+        await t.d.clickText("Continue", { sel: "button" });
+      }
       await waitForPercent(t.d, 10, 600_000);
-      const entryBefore = journalEntryFor(started.out);
-      t.note(`the journal entry while it renders: ${entryBefore ? `${path.basename(entryBefore.file)} state ${entryBefore.entry.state}` : "none found"}`);
+      const entryBefore = journalEntryFor(dest);
+      t.note(`the journal entry while it renders: ${entryBefore ? `${path.basename(entryBefore.file)} state ${entryBefore.entry.state}` : "none found"}${admitted === "file" ? `; the admitted file is still at the destination: ${(await sha256(dest)) === admittedHash}` : ""}`);
       if (way === "crash") {
         t.app.crash();
         await t.app.waitExit(15_000);
@@ -1019,15 +1062,20 @@ export const scenarios = [
         await t.app.waitExit(30_000);
       }
       t.check(`after the ${way} the app is gone, and its encoder with it`, !t.app.running() && (await encoderGone(15_000)) !== null, "");
-      t.check("nothing was delivered by the interrupted export", !existsSync(started.out), started.out);
-      let saved = null;
-      if (save) {
-        // The person saves another file where the export was going.
-        copyFileSync(t.fixtures.green(), started.out);
-        saved = await sha256(started.out);
-        t.note(`saved another file at the destination: ${started.name}, sha256 ${saved.slice(0, 16)}`);
-      }
-      const entry = journalEntryFor(started.out);
+      t.check("the interrupted export delivered nothing: the destination holds what it held before", admitted === "file" ? (await sha256(dest)) === admittedHash : !existsSync(dest), dest);
+      let keep = null;
+      if (then === "saved") {
+        copyFileSync(t.fixtures.green(), dest);
+        keep = await sha256(dest);
+        t.note(`saved another file at the destination: ${fileName}, sha256 ${keep.slice(0, 16)}`);
+      } else if (then === "same-size-and-times") {
+        const swapped = swapForLookAlike(dest, admittedTimes);
+        keep = await sha256(dest);
+        const now = fileTimes(dest);
+        t.note(`put a different file at the destination: ${JSON.stringify(swapped)}; sha256 ${keep.slice(0, 16)} (the admitted one: ${admittedHash.slice(0, 16)}); times now ${JSON.stringify(now)}, at admission ${JSON.stringify(admittedTimes)}`);
+        t.check("the file now at the destination differs from the admitted one in content (and is a new file), with the same size and times", keep !== admittedHash && swapped.newFile && now.size === admittedTimes.size && now.created === admittedTimes.created && now.written === admittedTimes.written && now.accessed === admittedTimes.accessed, JSON.stringify({ now, admittedTimes, swapped }));
+      } else if (admitted === "file") keep = admittedHash;
+      const entry = journalEntryFor(dest);
       t.note(`the journal entry after the ${way}: ${entry ? `state ${entry.entry.state}, created ${new Date(entry.entry.created_at).toISOString()}, recovery attempts ${entry.entry.recovery_attempts}` : "none"}`);
       if (entry && ageH > 0) {
         const aged = { ...entry.entry, created_at: entry.entry.created_at - ageH * 3_600_000 };
@@ -1036,32 +1084,33 @@ export const scenarios = [
       }
       const start = await t.app.launch(`after ${way}`);
       t.time(`app.relaunch-after-${way}.to-menu`, start.ms);
-      // The next start takes the export over (it renders again and is published) or refuses it: wait until nothing runs and
-      // the journal entry has settled for 30 s, for as long as an export takes.
+      // The next start takes the export over (it renders again and is saved) or refuses it: wait until nothing runs and the
+      // journal entry has settled for 30 s, for as long as an export takes.
       const r0 = performance.now();
       let changedAt = null;
       let landedAt = null;
       let quietSince = null;
-      const others = () => readdirSync(dir).filter((n) => /\.mp4$/i.test(n) && n !== started.name && !/\.partial$/i.test(n));
+      const others = () => readdirSync(dir).filter((n) => /\.mp4$/i.test(n) && n !== fileName && !/\.partial$/i.test(n));
       while (performance.now() - r0 < 900_000) {
-        if (save && changedAt === null && (!fileState(started.out) || (await sha256(started.out)) !== saved)) changedAt = round1((performance.now() - r0) / 1000);
-        if (landedAt === null && ((!save && fileState(started.out)) || others().length)) landedAt = round1((performance.now() - r0) / 1000);
-        const e = journalEntryFor(started.out);
+        if (keep !== null && changedAt === null && (!fileState(dest) || (await sha256(dest)) !== keep)) changedAt = round1((performance.now() - r0) / 1000);
+        if (landedAt === null && (others().length || (keep === null && fileState(dest)))) landedAt = round1((performance.now() - r0) / 1000);
+        const e = journalEntryFor(dest);
         if (exportProcesses().length === 0 && (!e || !["prepared", "verified", "publishing"].includes(e.entry.state))) quietSince ??= performance.now();
         else quietSince = null;
         if (quietSince && performance.now() - quietSince > 30_000) break;
         await sleep(1000);
       }
       if (landedAt !== null) t.time(`export.recovered-after-${way}.launch-to-file`, landedAt * 1000 + start.ms);
-      const e2 = journalEntryFor(started.out);
+      const e2 = journalEntryFor(dest);
       const beside = others();
-      t.note(`after the start: journal entry ${e2 ? `state ${e2.entry.state}, recovery attempts ${e2.entry.recovery_attempts}` : "gone"}; at the destination folder: ${readdirSync(dir).join(", ")}`);
+      t.note(`after the start: journal entry ${e2 ? `state ${e2.entry.state}, recovery attempts ${e2.entry.recovery_attempts}` : "gone"}; in the folder: ${readdirSync(dir).join(", ")}`);
       // What the person and the assistant are told: the project opened again (its card), the Export dialog's queue, the row.
       await t.d.clickText(`sweep_qa-export ${label}`, { sel: "button", ms: 30_000 }).catch((e) => t.note(`opening the project again: ${e.message}`));
       await t.d.waitFor("!!document.querySelector('[data-track-id]')", 30_000).catch(() => {});
       await sleep(2500);
       const card = await cardState(t.d).catch(() => null);
       t.note(`the card: ${card?.text ?? "none"}`);
+      await t.shot("card-after-restart").catch(() => {});
       await openExportDialog(t.d).catch(() => {});
       const queue = (await dialogState(t.d)).queue ?? [];
       await t.d.key("Escape");
@@ -1075,20 +1124,20 @@ export const scenarios = [
         t.note(`the assistant's rows: ${JSON.stringify(rows)}`);
       } else t.note(`the assistant's rows not read: port 19787 is held by ${holder || "nobody"}, not this app (pid ${t.pid})`);
       t.check("no partial is left in the folder", partialsIn(dir).length === 0, partialsIn(dir).join(", "));
-      if (save) {
-        t.check(`the file saved at the destination since survives the next start, byte for byte (interrupted ${ageH} h before)`, changedAt === null && fileState(started.out) && (await sha256(started.out)) === saved, changedAt !== null ? `replaced or removed ${changedAt} s after the start` : "");
-        const want = `${stem} 2.mp4`;
-        if (fixed) {
-          t.check(`the export landed beside it as "${want}"`, beside.length === 1 && beside[0] === want, beside.join(", ") || "no other file");
+      const want = `${stem} 2.mp4`;
+      if (keep !== null) {
+        t.check(`the file at the destination survives the next start, byte for byte (${then === "untouched" ? "the admitted file, untouched" : then === "saved" ? "a file saved there after the export began" : "a different file with the admitted one's size and times"}; interrupted ${ageH} h before)`, changedAt === null && !!fileState(dest) && (await sha256(dest)) === keep, changedAt !== null ? `replaced or removed ${changedAt} s after the start` : "");
+        if (way === "crash") {
+          t.check(`the export was saved beside it as "${want}"`, beside.length === 1 && beside[0] === want, beside.join(", ") || "no other file");
           if (beside.includes(want)) fileChecks(t, path.join(dir, want), seconds, 1920, 1080);
-          const sentence = `A newer file was at “${started.name}”, so this export was saved beside it as “${want}”. That file was not touched.`;
-          t.check("the card says so", (card?.text ?? "").includes(sentence), card?.text ?? "no card");
-          t.check("the assistant's row names the file it was saved as and says why", rows.some((r) => r.filename === want && [r.note, ...(r.warnings ?? [])].some((x) => String(x ?? "").includes(sentence))), JSON.stringify(rows));
-        } else t.note(`a build before round 2: ${beside.length ? `other files: ${beside.join(", ")}` : "no other file"}`);
+          const says = (text) => text.includes(`“${want}”`) && /beside/.test(text);
+          t.check(`the card says it was saved beside the file, as "${want}"`, says(card?.text ?? ""), card?.text ?? "no card");
+          t.check("the assistant's row names the file it was saved as and says why", rows.some((r) => r.filename === want && [r.note, ...(r.warnings ?? [])].some((x) => says(String(x ?? "")))), JSON.stringify(rows));
+        } else t.note(`after a quit: ${beside.length ? `other files: ${beside.join(", ")}` : "no other file (the quit stopped the export)"}`);
       } else {
-        t.check("the export was published at its destination as before", !!fileState(started.out) && beside.length === 0, `${fileState(started.out) ? "file there" : "no file"}; others: ${beside.join(", ") || "none"}`);
-        if (fileState(started.out)) fileChecks(t, started.out, seconds, 1920, 1080);
-        t.check("and nothing says it was saved elsewhere", !/saved beside it/.test(`${card?.text ?? ""} ${JSON.stringify(rows)}`), "");
+        t.check("with nothing at the destination, the export was published there as before", !!fileState(dest) && beside.length === 0, `${fileState(dest) ? "file there" : "no file"}; others: ${beside.join(", ") || "none"}`);
+        if (fileState(dest)) fileChecks(t, dest, seconds, 1920, 1080);
+        t.check("and nothing says it was saved elsewhere", !/beside/.test(`${card?.text ?? ""} ${JSON.stringify(rows)}`), "");
       }
     },
   })),];
