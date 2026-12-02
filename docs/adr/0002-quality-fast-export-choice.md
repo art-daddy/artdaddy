@@ -93,15 +93,6 @@ the first 20 s); no healthy run says "taking longer" (the closest reaches 1.48 o
 38 4K, 16 streamed HD, 3 plain, 3 talking head, 4 photo slides): the first figure within 0.5 to 1.5 times the real time left in 88 of 89 (the earlier rule: 83 of 87), at most 14 changes in the first
 minute (one wild 4K run, 13 before) and 1.7 on average (1.1 before), and the same 2 healthy 4K slide exports as before say "taking longer".
 
-Amended by art-daddy/backlog#284 and #286 (December 2026), after an assistant cancelled a working export whose figure went from 2 min to
-1 h 15 min between two looks, and a slow PC's exports were stopped while they still moved. The share made is the pictures written against
-the pictures the file will have (the end card included), and nothing before the first picture (the output time runs ahead with the sound:
-a slow encoder's bar once read 16 % before its first picture and 2 % at it); the bar never goes back within an attempt. The figure is kept
-within 1.5 times either way of the time left at the whole run's pace, and never above twice a figure said over the last minute. It is
-withdrawn to "Estimating time" when both halves of the last 20 s went at a pace that leaves more than twice it, and when nothing new has
-been made for 20 s (between two reports too, by the reader's clock): a figure is never held through a stall. The pace is read off the
-reports that made something new, so pictures that arrive in a burst after a quiet are counted over the quiet they took.
-
 ## Why Fast is a modest gain
 
 Fast shrinks the picture after every frame is drawn at the project's own size: `render.ts` applies the delivery size as one `scale`
