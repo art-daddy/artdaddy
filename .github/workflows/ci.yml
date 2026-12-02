@@ -260,10 +260,13 @@ jobs:
         shell: bash
         run: |
           triple="$(rustc -vV | sed -n 's/^host: //p')"
-          mkdir -p src-tauri/binaries src-tauri/resources/ms-playwright src-tauri/resources/node_modules
+          mkdir -p src-tauri/binaries src-tauri/resources/ms-playwright src-tauri/resources/node_modules src-tauri/resources/speech
           for n in yt-dlp whisper-cli browser; do touch "src-tauri/binaries/artdaddy-$n-$triple"; done
           touch src-tauri/resources/artdaddy-browser.mjs src-tauri/resources/artdaddy.mcpb
           touch src-tauri/resources/ms-playwright/placeholder src-tauri/resources/node_modules/placeholder
+          # The voice filter's model (resources/speech/*): a stand-in here only, for the bundle's glob; every installer
+          # fetches and checks the pinned file (scripts/fetch-sidecars.mjs).
+          touch src-tauri/resources/speech/placeholder
       # The sign-in token tests use the REAL credential store. On Linux that is the Secret Service
       # over D-Bus, which a desktop session provides and a headless runner does not: give the
       # tests the same backend (an unlocked gnome-keyring on a session bus), never a skip.

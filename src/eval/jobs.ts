@@ -17,7 +17,8 @@
 //     that holds one, answer with the app's own refusals (tools/refState.ts, timeline/render.ts).
 //   - Speech a case names (`words`) is transcribed in the background as the app does on the person's computer: until its
 //     job lands, get_transcript lists it `in_progress` and add_captions refuses with the app's own reply
-//     (tools/captionTranscript.ts); after, both answer from the case's words.
+//     (tools/captionTranscript.ts); after, both answer from the case's words, and get_transcript says where the voice
+//     filter heard no voice as the app does (voice.ts).
 //   - A running export reads in `manage_exports` as a row of the app's own list, look by look as the case scripts it
 //     (`exportLooks`: estimating, a time left that grows, a render that has gone quiet), with the app's own note for a
 //     quiet one (timeline/exportWords.ts quietNoteForAssistant).
@@ -25,6 +26,8 @@
 //     turn that started it. A runner says when a turn begins (JobBoard.atTurn) before any call of that turn runs.
 import { failPendingClip, reconcilePendingMedia, registerPendingClip } from "../tools/import";
 import { pendingCaptionsResult } from "../tools/captionTranscript";
+import { clipNoSpeech, transcriptClipEntry } from "../tools/noSpeechReply";
+import { playedSpan } from "../tools/speechSpans";
 import type { ClientToolContext } from "../tools/context";
 import { registerLibraryTools } from "../tools/library";
 import { ClientToolRegistry } from "../tools/registry";
@@ -46,6 +49,7 @@ import {
 } from "./studio";
 import { EXPORT_RUNNING, exportFailure, LANDED_SECONDS, STUDIO_PROJECT_NAME } from "./jobWake";
 import type { ExportLook, JobPlan } from "./types";
+import { heardVoice, voiceHeardOf } from "./voice";
 
 export { EXPORT_RUNNING, LANDED_SECONDS } from "./jobWake";
 
@@ -602,17 +606,27 @@ function registerWordStubs(
       };
     const from = typeof a.start_frame === "number" ? a.start_frame : 0;
     const to = typeof a.end_frame === "number" ? a.end_frame : Infinity;
+    // What the voice filter heard in the speech, as a transcript made with it carries it (voice.ts).
+    const voice = voiceHeardOf(heardVoice(speech.words));
     let index = 0;
-    const clips = hosts
-      .map((h) => ({
-        clip_id: String(h.clip.id),
-        track_id: h.track,
-        words: heard(h.clip, rate)
-          .filter(([, s]) => s >= from && s < to)
-          .map(([text, s, e]) => [index++, text, s, e]),
-      }))
-      .filter((c) => c.words.length);
-    const script = clips.flatMap((c) => c.words.map((w) => String(w[1]))).join(" ");
+    const clips: Record<string, unknown>[] = [];
+    for (const h of hosts) {
+      const words = heard(h.clip, rate)
+        .filter(([, s]) => s >= from && s < to)
+        .map(([text, s, e]) => [index++, text, s, e]);
+      const fields = clipNoSpeech(
+        voice,
+        playedSpan(h.clip, rate, from, to),
+        h.clip,
+        rate,
+        words.length,
+      );
+      const entry = transcriptClipEntry(String(h.clip.id), h.track, words, fields);
+      if (entry) clips.push(entry);
+    }
+    const script = clips
+      .flatMap((c) => (c.words as unknown[][]).map((w) => String(w[1])))
+      .join(" ");
     return {
       ...empty,
       clips,

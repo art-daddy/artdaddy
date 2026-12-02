@@ -2,9 +2,10 @@
 // Fetch the REAL per-platform sidecar binaries into src-tauri/binaries/<name>-<triple>
 // for a RELEASE build. setup-sidecars.mjs only copies host PATH binaries (dev);
 // this downloads self-contained builds so the shipped app needs nothing installed.
+// Also the voice filter's model (data, the same on every platform) into src-tauri/resources/speech/.
 // Idempotent: skips a binary that already exists (pass --force to refetch).
 //
-//   node scripts/fetch-sidecars.mjs [--only yt-dlp,ffmpeg,whisper-cli] [--force]
+//   node scripts/fetch-sidecars.mjs [--only yt-dlp,ffmpeg,whisper-cli,voice-filter] [--force]
 //   TARGET_TRIPLE=aarch64-apple-darwin node scripts/fetch-sidecars.mjs   (cross)
 import { execSync, spawnSync } from "node:child_process";
 import {
@@ -32,13 +33,20 @@ import {
   isPinnedBuild,
   matchesSha256,
   stalePaths,
+  voiceFilterPin,
+  voiceFilterUrl,
   ytDlpPin,
 } from "./sidecarStaging.mjs";
-import { checkWhisper, verifyWhisperUnicodeProof } from "./smoke-whisper.mjs";
+import { checkWhisper, verifyWhisperUnicodeProof, verifyWhisperVadProof } from "./smoke-whisper.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const binariesDir = join(here, "..", "src-tauri", "binaries");
 const whisperResDir = join(here, "..", "src-tauri", "resources", "whisper");
+// The voice filter's model (art-daddy/backlog#318): data the engine reads, bundled on every platform. Its name, size,
+// SHA-256 and place in the bundle are speechVoiceFilter.ts's, the one authority; its own folder, because the whisper
+// folder is pruned of anything the engine's zip did not bring.
+const voiceFilter = voiceFilterPin(readFileSync(join(here, "..", "src", "tools", "speechVoiceFilter.ts"), "utf8"));
+const stagedVoiceFilter = join(here, "..", "src-tauri", ...voiceFilter.resource.split("/"));
 // Same source of truth the app and tauri.conf.json use; a literal here would stage a
 // file under a name the externalBin entry cannot find, and only fail at runtime.
 const { identity } = JSON.parse(readFileSync(join(here, "..", "src", "brand.json"), "utf8"));
@@ -99,6 +107,11 @@ const stagedFfmpegIsPinned = () =>
   ["ffmpeg", "ffprobe"].every((n) => isPinnedBuild(stagedVersion(n), ffmpegPin(triple)));
 /** The staged yt-dlp is byte-for-byte the pinned one. Needs no run, so it also holds for a cross build. */
 const stagedYtDlpIsPinned = () => existsSync(staged("yt-dlp")) && matchesSha256(readFileSync(staged("yt-dlp")), ytDlpPin(osName).sha256);
+/** The staged voice filter is byte-for-byte the pinned model. */
+const stagedVoiceFilterIsPinned = () => {
+  if (!existsSync(stagedVoiceFilter) || statSync(stagedVoiceFilter).size !== voiceFilter.bytes) return false;
+  return matchesSha256(readFileSync(stagedVoiceFilter), voiceFilter.sha256);
+};
 function extract(archive, outDir) {
   mkdirSync(outDir, { recursive: true });
   execSync(`tar -xf "${archive}" -C "${outDir}"`, { stdio: "inherit" }); // bsdtar handles .zip + .tar.*
@@ -138,6 +151,17 @@ async function fetchYtDlp() {
   stage("yt-dlp", await downloadPinned(pin, join(tmp, pin.name)));
 }
 
+// The same file on every platform, and no program: the engine reads it when the app passes `-vm <its path>`.
+async function fetchVoiceFilter() {
+  const download = await downloadPinned(
+    { url: voiceFilterUrl(voiceFilter), sha256: voiceFilter.sha256 },
+    join(tmp, voiceFilter.file),
+  );
+  mkdirSync(dirname(stagedVoiceFilter), { recursive: true });
+  copyFileSync(download, stagedVoiceFilter);
+  console.log(`  staged the voice filter ${voiceFilter.file} -> ${stagedVoiceFilter} (${statSync(stagedVoiceFilter).size} bytes)`);
+}
+
 async function fetchFfmpeg() {
   const pin = ffmpegPin(triple);
   if (osName === "mac") {
@@ -173,7 +197,7 @@ async function fetchFfmpeg() {
 // accounts does not need a code change — getting it wrong is invisible at runtime, because the
 // download just fails and the app falls back to a slower CPU build.
 const WHISPER_VULKAN_REPO = process.env.ARTDADDY_WHISPER_VULKAN_REPO ?? "art-daddy/artdaddy";
-const WHISPER_VULKAN_TAG = "whisper-vulkan-v1.9.2-sdk1.4.357.0-b3";
+const WHISPER_VULKAN_TAG = "whisper-vulkan-v1.9.2-sdk1.4.357.0-b4";
 const WHISPER_VULKAN_ASSET = "whisper-vulkan-win-x64.zip";
 const WHISPER_UPSTREAM_TAG = "v1.9.2";
 
@@ -239,8 +263,14 @@ async function fetchWhisper() {
   const unicodeProof = findFile(out, (name) => name === "whisper-unicode-proof.json");
   if (!unicodeProof) throw new Error("whisper build has no native Unicode-path proof");
   verifyWhisperUnicodeProof(exe, join(dirname(exe), "whisper.dll"), unicodeProof);
+  // From -b4 on the zip also carries the voice-filter proof (art-daddy/backlog#318): a build without it predates the
+  // patch, and the app would keep no word it transcribes with the filter on.
+  const vadProof = findFile(out, (name) => name === "whisper-vad-proof.json");
+  if (!vadProof) throw new Error("whisper build has no voice-filter proof: it predates the voice-filter JSON patch");
+  verifyWhisperVadProof(exe, join(dirname(exe), "whisper.dll"), vadProof);
   stage("whisper-cli", exe);
   copyFileSync(unicodeProof, `${staged("whisper-cli")}.unicode.json`);
+  copyFileSync(vadProof, `${staged("whisper-cli")}.vad.json`);
   // The Windows whisper.cpp release is a DYNAMIC build: whisper-cli.exe cannot
   // load without its sibling runtime DLLs (ggml*.dll, whisper.dll, …). Ship them
   // as a bundled RESOURCE (resources/whisper/); the runner points whisper-cli's
@@ -416,6 +446,8 @@ async function main() {
         console.log(`  ${key} is staged but is not the pinned ${ytDlpPin(osName).version}; refetching`);
       } else if (key === "whisper-cli" && osName === "win" && !existsSync(`${staged("whisper-cli")}.unicode.json`)) {
         console.log("  whisper-cli lacks Unicode-path proof; refetching the corrected artifact");
+      } else if (key === "whisper-cli" && osName === "win" && !existsSync(`${staged("whisper-cli")}.vad.json`)) {
+        console.log("  whisper-cli lacks the voice-filter proof (a build before the patch); refetching the pinned build");
       } else {
         console.log(`  skip ${key} (already staged; --force to refetch)`);
         continue;
@@ -425,6 +457,16 @@ async function main() {
       await fn();
     } catch (e) {
       console.warn(`  FAILED ${key}: ${e.message}`);
+    }
+  }
+  if (want("voice-filter")) {
+    if (!force && stagedVoiceFilterIsPinned()) console.log("  skip voice-filter (already staged; --force to refetch)");
+    else {
+      try {
+        await fetchVoiceFilter();
+      } catch (e) {
+        console.warn(`  FAILED voice-filter: ${e.message}`);
+      }
     }
   }
   rmSync(tmp, { recursive: true, force: true });
@@ -461,6 +503,16 @@ async function main() {
       process.exit(1);
     }
     console.log(`[fetch-sidecars] verified yt-dlp is the pinned ${pin.version}.`);
+  }
+
+  // The artifact, not the download, as for yt-dlp: the bundle lists resources/speech/*, and a missing or different
+  // model would leave every transcription without its voice filter.
+  if (want("voice-filter")) {
+    if (!stagedVoiceFilterIsPinned()) {
+      console.error(`\n[fetch-sidecars] the staged voice filter (${stagedVoiceFilter}) is not the pinned ${voiceFilter.file} (${voiceFilter.bytes} bytes, sha256 ${voiceFilter.sha256}).`);
+      process.exit(1);
+    }
+    console.log(`[fetch-sidecars] verified the voice filter is the pinned ${voiceFilter.file}.`);
   }
 
   // The artifact, not the download: a failed fetch is only a warning above and would leave an
@@ -514,6 +566,7 @@ async function main() {
       // so a checkout that predates this would otherwise never gain the runtime it needs.
       stageVcRuntime();
       verifyWhisperUnicodeProof(staged("whisper-cli"), join(whisperResDir, "whisper.dll"), `${staged("whisper-cli")}.unicode.json`);
+      verifyWhisperVadProof(staged("whisper-cli"), join(whisperResDir, "whisper.dll"), `${staged("whisper-cli")}.vad.json`);
       const have = new Set(readdirSync(whisperResDir).map((n) => n.toLowerCase()));
       const missing = VC_RUNTIME_DLLS.filter((n) => !have.has(n));
       if (missing.length) {

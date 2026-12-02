@@ -10,7 +10,8 @@
 //   - a look: inspect_media (the length, the size, what the pictures show IN WORDS, the loudness and
 //     the speech), video_ask and video_find_moment (the paid looks, with their 30-minute limits);
 //   - speech: get_transcript (the timeline's words, through each clip's trim, speed and position) and
-//     add_captions (caption clips from those words, chunked and timed by the app's own code);
+//     add_captions (caption clips from those words, chunked and timed by the app's own code), with where the voice
+//     filter hears no voice, as the app's own reply rows say it (voice.ts);
 //   - the probe: each file's length, size and sound track, so a clip placed whole runs its real length
 //     and a video with sound gets its linked audio clip, as in the app.
 // What stands in is only what needs pixels, sound or a disk: placement, the caption chunking, the
@@ -24,9 +25,19 @@ import type { ClientToolContext } from "../tools/context";
 import { mediaLookTimes, planTimelineLook, visibleClips } from "../tools/inspect";
 import { GRID_NOTE } from "../tools/inspectOverlay";
 import type { ClientToolRegistry } from "../tools/registry";
+import {
+  clipNoSpeech,
+  lookNoSpeech,
+  noSpeechCaptionsAnswer,
+  SPEECH_NONE,
+  transcriptClipEntry,
+  type UncaptionedClip,
+} from "../tools/noSpeechReply";
+import { playedSpan } from "../tools/speechSpans";
+import type { VoiceHeard } from "../tools/speechVoiceFilter";
 import { isUnsafeAgentRef } from "../tools/store";
 import { clipWordFrames } from "../tools/transcribe";
-import { applyCase, chunkWords, fitSpans, type CaptionWord } from "../timeline/captionChunk";
+import { applyCase, chunkWords, placeCues, type CaptionWord } from "../timeline/captionChunk";
 import { ctxApplyOp, loadTimeline } from "../timeline/engine";
 import { canvasFps, newId } from "../timeline/frames";
 import {
@@ -46,6 +57,7 @@ import {
   studioStateOf,
   type StudioState,
 } from "./studio";
+import { heardVoice, voiceHeardOf } from "./voice";
 
 /** What the pictures show over [from, to) SOURCE seconds, in words. */
 export interface FootageShot {
@@ -79,6 +91,10 @@ export interface FootageClip {
   sound?: string;
   shots?: readonly FootageShot[];
   words?: FootageWords;
+  /** Where someone speaks in the file, [from, to) in SOURCE seconds, when `words` lists only some of what is said (a
+   *  long talk whose words are given only where a case needs them): the voice filter hears a voice there whether a
+   *  word is listed or not. Absent: the voice is where the words are (voice.ts), and a file with no words has none. */
+  voice?: readonly (readonly [number, number])[];
   /** The spoken language, as a short code. Default "en". */
   language?: string;
   loudness?: { integrated_lufs: number; true_peak_dbtp: number };
@@ -151,6 +167,12 @@ export function footageShotAt(c: FootageClip, t: number): string {
   const hit = shots.find((s) => t >= s.from && t < s.to);
   if (hit) return hit.shows;
   return t < shots[0].from ? shots[0].shows : shots[shots.length - 1].shows;
+}
+
+/** What the voice filter hears in a footage file, as a transcript made with it carries it (voice.ts): a voice where its
+ *  words are, and where its `voice` says someone speaks; none in a file with neither, whatever its `sound` is. */
+export function footageVoice(c: FootageClip): VoiceHeard {
+  return voiceHeardOf([...heardVoice(c.words ?? [], c.duration_s), ...(c.voice ?? [])]);
 }
 
 // ── the probe ───────────────────────────────────────────────────────────────
@@ -378,16 +400,20 @@ export function footageJoin(footage: Footage, args: Record<string, unknown>): Fo
   return { parts, sound };
 }
 
-/** The film a join makes: the parts one after another, what each shows (and says, when the sound is kept) moved
- *  along by the length of those before it, the first part's picture size and rate. Named as the app names media a
- *  tool made, `media_` and a digest: of the file's bytes there, of what was joined here. */
+/** The film a join makes: the parts one after another, what each shows (and says, and where its voice is, when the
+ *  sound is kept) moved along by the length of those before it, the first part's picture size and rate. Named as the
+ *  app names media a tool made, `media_` and a digest: of the file's bytes there, of what was joined here. */
 function joinedClip(join: FootageJoin, filename: string): FootageClip {
   let at = 0;
   const shots: FootageShot[] = [];
   const words: [string, number, number][] = [];
+  const voice: [number, number][] = [];
   for (const p of join.parts) {
     for (const s of p.shots ?? []) shots.push({ from: s.from + at, to: s.to + at, shows: s.shows });
-    if (join.sound) for (const [w, a, b] of p.words ?? []) words.push([w, a + at, b + at]);
+    if (join.sound) {
+      for (const [w, a, b] of p.words ?? []) words.push([w, a + at, b + at]);
+      for (const [a, b] of p.voice ?? []) voice.push([a + at, b + at]);
+    }
     at += p.duration_s ?? 0;
   }
   const first = join.parts[0];
@@ -405,6 +431,7 @@ function joinedClip(join: FootageJoin, filename: string): FootageClip {
     ...(join.sound && first.loudness ? { loudness: first.loudness } : {}),
     shots,
     ...(words.length ? { words } : {}),
+    ...(voice.length ? { voice } : {}),
     language: first.language,
   };
 }
@@ -771,12 +798,20 @@ export function useFootage(
     const segs = (c.words ?? []).filter(inWin).map(project).filter(keep);
     const truncated = segs.length > SEGMENT_CAP;
     const next = truncated ? segs[SEGMENT_CAP][1] : null;
+    // Where the filter heard no voice over the stretch looked at, as tools/inspect.ts says it: a stretch with no voice
+    // and no sentence has no language.
+    const voice = lookNoSpeech(
+      footageVoice(c),
+      { start, end, clip: clip ? { placed: clip, fps } : null },
+      segs.length,
+    );
     return {
       format: fmt,
-      language: c.language ?? "en",
+      language: voice.speech === SPEECH_NONE ? null : (c.language ?? "en"),
       segments: segs.slice(0, SEGMENT_CAP),
       truncated,
       ...(clip ? { next_start_frame: next } : { next_start_s: next }),
+      ...voice,
       ...(words
         ? {
             words_format: fmt,
@@ -1072,6 +1107,12 @@ export function useFootage(
       ? footageWordRows(c).map(([word, s, e]) => ({ word, start_seconds: s, end_seconds: e }))
       : [];
   };
+  /** What the filter heard in a placed clip's file; undefined for a file the footage does not hold or one with no
+   *  sound to filter, of which nothing is known. */
+  const voiceOf = (clip: Clip): VoiceHeard | undefined => {
+    const c = footageClip(footage, clip.media_ref);
+    return c && hasSound(c) ? footageVoice(c) : undefined;
+  };
 
   registry.register("get_transcript", async (args) => {
     const a = (args ?? {}) as Args;
@@ -1100,7 +1141,16 @@ export function useFootage(
         if (tf < from || tf >= to || tf >= Number(clip.timeline_out)) continue;
         rows.push([idx++, text, tf, te]);
       }
-      if (rows.length) clips.push({ clip_id: clip.id, track_id: track, words: rows });
+      // A clip the filter heard no voice in is listed as no speech; one with words carries where it heard none (the
+      // app's own entry, noSpeechReply.ts).
+      const played = playedSpan(clip, fps, from, to);
+      const entry = transcriptClipEntry(
+        String(clip.id),
+        track,
+        rows,
+        clipNoSpeech(voiceOf(clip), played, clip, fps, rows.length),
+      );
+      if (entry) clips.push(entry);
     }
     const preview = clips
       .flatMap((x) => (x.words as [number, string, number, number][]).map((r) => r[1]))
@@ -1202,7 +1252,24 @@ export function useFootage(
       }
       if (cues.length) cuesByTrack.set(trackId, cues);
     }
-    if (!cuesByTrack.size) return { ok: false, error: "no speech detected to caption" };
+    if (!cuesByTrack.size) {
+      // No words in any clip read: the app's own answer names them and where the filter heard no voice.
+      const read: UncaptionedClip[] = [];
+      for (const trackId of wantTrack ? [wantTrack] : [...byTrack.keys()])
+        for (const clip of byTrack.get(trackId) ?? [])
+          read.push({
+            clip_id: String(clip.id),
+            track_id: trackId,
+            ...clipNoSpeech(
+              voiceOf(clip),
+              playedSpan(clip, fps, -Infinity, Infinity),
+              clip,
+              fps,
+              0,
+            ),
+          });
+      return noSpeechCaptionsAnswer(read) ?? { ok: false, error: "no speech detected to caption" };
+    }
     const [sourceTrack, raw] = [...cuesByTrack.entries()].sort(
       (x, y) => y[1].length - x[1].length,
     )[0];
@@ -1210,18 +1277,8 @@ export function useFootage(
     const limit = Math.max(
       ...(byTrack.get(sourceTrack) ?? []).map((x) => Number(x.timeline_out) || 0),
     );
-    const fitted = fitSpans(
-      raw.map((x) => ({ in: x.in, out: x.out })),
-      { maxGapFrames: Math.round(maxGap * fps), limit },
-    );
-    const placed: { in: number; out: number; text: string; words: Run[] }[] = [];
-    let cursor = 0;
-    for (const span of fitted) {
-      while (cursor < raw.length && raw[cursor].in < span.in) cursor++;
-      const src = raw[Math.min(cursor, raw.length - 1)];
-      placed.push({ ...src, in: span.in, out: span.out });
-      cursor++;
-    }
+    // Every cue is placed, as the app places them: cues whose words came to start on one frame share one caption.
+    const placed = placeCues(raw, { maxGapFrames: Math.round(maxGap * fps), limit }, fps);
     if (!placed.length) return { ok: false, error: "no speech detected to caption" };
     const group = newId("cap");
     return ctxApplyOp(ctx, "add_captions", (draft) => {

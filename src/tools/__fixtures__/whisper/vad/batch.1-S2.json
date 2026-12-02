@@ -1,0 +1,458 @@
+{
+	"systeminfo": "WHISPER : COREML = 0 | OPENVINO = 0 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | AVX512 = 1 | AVX512_VNNI = 1 | OPENMP = 1 | REPACK = 1 | ",
+	"model": {
+		"type": "small",
+		"multilingual": true,
+		"vocab": 51865,
+		"audio": {
+			"ctx": 1500,
+			"state": 768,
+			"head": 12,
+			"layer": 12
+		},
+		"text": {
+			"ctx": 448,
+			"state": 768,
+			"head": 12,
+			"layer": 12
+		},
+		"mels": 80,
+		"ftype": 1
+	},
+	"params": {
+		"model": "C:\\Users\\me\\AppData\\Local\\models\\ggml-small.bin",
+		"language": "auto",
+		"translate": false
+	},
+	"result": {
+		"language": "en"
+	},
+	"speech": {
+		"filter": "ggml-silero-v6.2.0.bin",
+		"found": true,
+		"spans": [
+			[520, 2620],
+			[4130, 6650],
+			[8170, 10590]
+		]
+	},
+	"transcription": [
+		{
+			"timestamps": {
+				"from": "00:00:00,520",
+				"to": "00:00:04,190"
+			},
+			"offsets": {
+				"from": 520,
+				"to": 4190
+			},
+			"text": " Captions should follow the voice.",
+			"tokens": [
+				{
+					"text": "[_BEG_]",
+					"timestamps": {
+						"from": "00:00:00,520",
+						"to": "00:00:00,530"
+					},
+					"offsets": {
+						"from": 520,
+						"to": 530
+					},
+					"id": 50364,
+					"p": 0.965387,
+					"t_dtw": -1
+				},
+				{
+					"text": " Capt",
+					"timestamps": {
+						"from": "00:00:00,710",
+						"to": "00:00:00,850"
+					},
+					"offsets": {
+						"from": 710,
+						"to": 850
+					},
+					"id": 9480,
+					"p": 0.873779,
+					"t_dtw": -1
+				},
+				{
+					"text": "ions",
+					"timestamps": {
+						"from": "00:00:00,850",
+						"to": "00:00:01,170"
+					},
+					"offsets": {
+						"from": 850,
+						"to": 1170
+					},
+					"id": 626,
+					"p": 0.995587,
+					"t_dtw": -1
+				},
+				{
+					"text": " should",
+					"timestamps": {
+						"from": "00:00:01,180",
+						"to": "00:00:01,680"
+					},
+					"offsets": {
+						"from": 1180,
+						"to": 1680
+					},
+					"id": 820,
+					"p": 0.996424,
+					"t_dtw": -1
+				},
+				{
+					"text": " follow",
+					"timestamps": {
+						"from": "00:00:01,680",
+						"to": "00:00:02,150"
+					},
+					"offsets": {
+						"from": 1680,
+						"to": 2150
+					},
+					"id": 1524,
+					"p": 0.997299,
+					"t_dtw": -1
+				},
+				{
+					"text": " the",
+					"timestamps": {
+						"from": "00:00:02,150",
+						"to": "00:00:02,310"
+					},
+					"offsets": {
+						"from": 2150,
+						"to": 2310
+					},
+					"id": 264,
+					"p": 0.998868,
+					"t_dtw": -1
+				},
+				{
+					"text": " voice",
+					"timestamps": {
+						"from": "00:00:04,190",
+						"to": "00:00:04,200"
+					},
+					"offsets": {
+						"from": 4190,
+						"to": 4200
+					},
+					"id": 3177,
+					"p": 0.994973,
+					"t_dtw": -1
+				},
+				{
+					"text": ".",
+					"timestamps": {
+						"from": "00:00:04,190",
+						"to": "00:00:04,200"
+					},
+					"offsets": {
+						"from": 4190,
+						"to": 4200
+					},
+					"id": 13,
+					"p": 0.912515,
+					"t_dtw": -1
+				},
+				{
+					"text": "[_TT_118]",
+					"timestamps": {
+						"from": "00:00:04,190",
+						"to": "00:00:04,200"
+					},
+					"offsets": {
+						"from": 4190,
+						"to": 4200
+					},
+					"id": 50482,
+					"p": 0.126417,
+					"t_dtw": -1
+				}
+			]
+		},
+		{
+			"timestamps": {
+				"from": "00:00:04,190",
+				"to": "00:00:08,190"
+			},
+			"offsets": {
+				"from": 4190,
+				"to": 8190
+			},
+			"text": " Every word appears while it is spoken.",
+			"tokens": [
+				{
+					"text": " Every",
+					"timestamps": {
+						"from": "00:00:04,390",
+						"to": "00:00:04,560"
+					},
+					"offsets": {
+						"from": 4390,
+						"to": 4560
+					},
+					"id": 2048,
+					"p": 0.980632,
+					"t_dtw": -1
+				},
+				{
+					"text": " word",
+					"timestamps": {
+						"from": "00:00:04,590",
+						"to": "00:00:04,890"
+					},
+					"offsets": {
+						"from": 4590,
+						"to": 4890
+					},
+					"id": 1349,
+					"p": 0.999546,
+					"t_dtw": -1
+				},
+				{
+					"text": " appears",
+					"timestamps": {
+						"from": "00:00:04,890",
+						"to": "00:00:05,440"
+					},
+					"offsets": {
+						"from": 4890,
+						"to": 5440
+					},
+					"id": 7038,
+					"p": 0.998292,
+					"t_dtw": -1
+				},
+				{
+					"text": " while",
+					"timestamps": {
+						"from": "00:00:05,440",
+						"to": "00:00:05,820"
+					},
+					"offsets": {
+						"from": 5440,
+						"to": 5820
+					},
+					"id": 1339,
+					"p": 0.997181,
+					"t_dtw": -1
+				},
+				{
+					"text": " it",
+					"timestamps": {
+						"from": "00:00:05,820",
+						"to": "00:00:05,970"
+					},
+					"offsets": {
+						"from": 5820,
+						"to": 5970
+					},
+					"id": 309,
+					"p": 0.99609,
+					"t_dtw": -1
+				},
+				{
+					"text": " is",
+					"timestamps": {
+						"from": "00:00:05,970",
+						"to": "00:00:05,990"
+					},
+					"offsets": {
+						"from": 5970,
+						"to": 5990
+					},
+					"id": 307,
+					"p": 0.998898,
+					"t_dtw": -1
+				},
+				{
+					"text": " spoken",
+					"timestamps": {
+						"from": "00:00:05,990",
+						"to": "00:00:06,210"
+					},
+					"offsets": {
+						"from": 5990,
+						"to": 6210
+					},
+					"id": 10759,
+					"p": 0.997769,
+					"t_dtw": -1
+				},
+				{
+					"text": ".",
+					"timestamps": {
+						"from": "00:00:06,650",
+						"to": "00:00:08,170"
+					},
+					"offsets": {
+						"from": 6650,
+						"to": 8170
+					},
+					"id": 13,
+					"p": 0.978088,
+					"t_dtw": -1
+				},
+				{
+					"text": "[_TT_252]",
+					"timestamps": {
+						"from": "00:00:08,190",
+						"to": "00:00:08,200"
+					},
+					"offsets": {
+						"from": 8190,
+						"to": 8200
+					},
+					"id": 50616,
+					"p": 0.320623,
+					"t_dtw": -1
+				}
+			]
+		},
+		{
+			"timestamps": {
+				"from": "00:00:08,190",
+				"to": "00:00:10,070"
+			},
+			"offsets": {
+				"from": 8190,
+				"to": 10070
+			},
+			"text": " The picture and the sound stay together.",
+			"tokens": [
+				{
+					"text": " The",
+					"timestamps": {
+						"from": "00:00:08,340",
+						"to": "00:00:08,350"
+					},
+					"offsets": {
+						"from": 8340,
+						"to": 8350
+					},
+					"id": 440,
+					"p": 0.973216,
+					"t_dtw": -1
+				},
+				{
+					"text": " picture",
+					"timestamps": {
+						"from": "00:00:08,440",
+						"to": "00:00:08,700"
+					},
+					"offsets": {
+						"from": 8440,
+						"to": 8700
+					},
+					"id": 3036,
+					"p": 0.992061,
+					"t_dtw": -1
+				},
+				{
+					"text": " and",
+					"timestamps": {
+						"from": "00:00:08,700",
+						"to": "00:00:08,820"
+					},
+					"offsets": {
+						"from": 8700,
+						"to": 8820
+					},
+					"id": 293,
+					"p": 0.997687,
+					"t_dtw": -1
+				},
+				{
+					"text": " the",
+					"timestamps": {
+						"from": "00:00:08,850",
+						"to": "00:00:09,000"
+					},
+					"offsets": {
+						"from": 8850,
+						"to": 9000
+					},
+					"id": 264,
+					"p": 0.998388,
+					"t_dtw": -1
+				},
+				{
+					"text": " sound",
+					"timestamps": {
+						"from": "00:00:09,000",
+						"to": "00:00:09,260"
+					},
+					"offsets": {
+						"from": 9000,
+						"to": 9260
+					},
+					"id": 1626,
+					"p": 0.958,
+					"t_dtw": -1
+				},
+				{
+					"text": " stay",
+					"timestamps": {
+						"from": "00:00:09,260",
+						"to": "00:00:09,440"
+					},
+					"offsets": {
+						"from": 9260,
+						"to": 9440
+					},
+					"id": 1754,
+					"p": 0.986504,
+					"t_dtw": -1
+				},
+				{
+					"text": " together",
+					"timestamps": {
+						"from": "00:00:09,460",
+						"to": "00:00:09,860"
+					},
+					"offsets": {
+						"from": 9460,
+						"to": 9860
+					},
+					"id": 1214,
+					"p": 0.999336,
+					"t_dtw": -1
+				},
+				{
+					"text": ".",
+					"timestamps": {
+						"from": "00:00:09,860",
+						"to": "00:00:09,980"
+					},
+					"offsets": {
+						"from": 9860,
+						"to": 9980
+					},
+					"id": 13,
+					"p": 0.947883,
+					"t_dtw": -1
+				},
+				{
+					"text": "[_TT_346]",
+					"timestamps": {
+						"from": "00:00:10,070",
+						"to": "00:00:10,080"
+					},
+					"offsets": {
+						"from": 10070,
+						"to": 10080
+					},
+					"id": 50710,
+					"p": 0.0448925,
+					"t_dtw": -1
+				}
+			]
+		}
+	]
+}

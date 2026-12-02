@@ -380,6 +380,8 @@ export const EVENT: Footage = {
       {
         sound: "a panelist speaking",
         words: [["The best tools are the ones you share.", 2.0, 4.6]],
+        // A panelist speaks the whole clip; only this line is written out.
+        voice: [[0, 14]],
       },
     ),
     v(

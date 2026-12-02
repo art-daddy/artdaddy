@@ -48,7 +48,8 @@
       "resources/ms-playwright/**/*",
       "resources/node_modules/**/*",
       "resources/fonts/*",
-      "resources/brand/*"
+      "resources/brand/*",
+      "resources/speech/*"
     ],
     "icon": [
       "icons/32x32.png",

@@ -9,7 +9,7 @@
 // the same footage costs nothing.
 import {
   chunkWords,
-  fitSpans,
+  placeCues,
   applyCase,
   type CaptionSpan,
   type CaptionWord,
@@ -25,6 +25,7 @@ import type { ClientToolContext } from "./context";
 import type { ClientToolRegistry } from "./registry";
 import { unresolvedRefError } from "./refState";
 import { captionWords, pendingCaptionsResult } from "./captionTranscript";
+import { clipNoSpeech, noSpeechCaptionsAnswer, type UncaptionedClip } from "./noSpeechReply";
 import { playedSpan, spanWindows } from "./speechSpans";
 import { FAILURE_ADVICE } from "./speechFailure";
 import { TRANSCRIPT_WAIT_MS } from "./transcribe";
@@ -213,6 +214,8 @@ export async function addCaptionsTool(args: Args, ctx: ClientToolContext | null)
    *  is the PC's state, not a file's), and the clips not reached are answered the same way. */
   let cannotStartText: string | null = null;
   let engineCannotStart = 0;
+  /** The clips whose words gave no caption, with what the voice filter heard where they play. */
+  const uncaptioned: UncaptionedClip[] = [];
   for (const trackId of candidates) {
     const cues: Cue[] = [];
     for (const clip of byTrack.get(trackId) ?? []) {
@@ -267,6 +270,7 @@ export async function addCaptionsTool(args: Args, ctx: ClientToolContext | null)
           segment: w.segment_id,
         }))
         .filter((w) => w.text.length > 0);
+      const cuesBefore = cues.length;
       for (const phrase of chunkWords(timed, { fits, maxWords, maxCharacters })) {
         // clipSpanToFrames owns source-seconds -> project-frames (trim + speed + position)
         // and drops anything outside the clip's visible span.
@@ -293,6 +297,12 @@ export async function addCaptionsTool(args: Args, ctx: ClientToolContext | null)
           words,
         });
       }
+      if (cues.length === cuesBefore)
+        uncaptioned.push({
+          clip_id: String(clip.id),
+          track_id: trackId,
+          ...clipNoSpeech(got.transcript.voice, use.span, clip, fps, 0),
+        });
     }
     if (cues.length) cuesByTrack.set(trackId, cues);
   }
@@ -327,7 +337,11 @@ export async function addCaptionsTool(args: Args, ctx: ClientToolContext | null)
         failed: failures,
       };
     }
-    return { ok: false, error: "no speech detected to caption" };
+    // The voice filter's record says where these clips have no voice: the answer names them and their stretches,
+    // so "nothing to caption" is not mistaken for a fault. A transcript made without the filter says nothing.
+    return (
+      noSpeechCaptionsAnswer(uncaptioned) ?? { ok: false, error: "no speech detected to caption" }
+    );
   }
 
   // Most speech wins: a music bed shouldn't beat the dialogue track just by being longer.
@@ -336,19 +350,12 @@ export async function addCaptionsTool(args: Args, ctx: ClientToolContext | null)
   rawCues.sort((a, b) => a.span.in - b.span.in);
 
   const limit = Math.max(...(byTrack.get(sourceTrack) ?? []).map((c) => num(c.timeline_out)));
-  const fitted = fitSpans(
-    rawCues.map((c) => c.span),
+  // Every cue is placed: cues whose words came to start on one frame share one caption (placeCues).
+  const placed: Cue[] = placeCues(
+    rawCues.map((c) => ({ in: c.span.in, out: c.span.out, text: c.text, words: c.words ?? [] })),
     { maxGapFrames: Math.round(maxGapSeconds * fps), limit },
-  );
-  // fitSpans may drop a squeezed-out cue, so pair by position rather than assuming 1:1.
-  const placed: Cue[] = [];
-  let cursor = 0;
-  for (const span of fitted) {
-    while (cursor < rawCues.length && rawCues[cursor].span.in < span.in) cursor++;
-    const src = rawCues[Math.min(cursor, rawCues.length - 1)];
-    placed.push({ span, text: src.text, words: src.words });
-    cursor++;
-  }
+    fps,
+  ).map((c) => ({ span: { in: c.in, out: c.out }, text: c.text, words: [...c.words] }));
   if (!placed.length) return { ok: false, error: "no speech detected to caption" };
 
   const group = newId("cap");
@@ -432,17 +439,14 @@ async function placeSubtitleCues(
   }));
   // Authored cues overlap more often than you would think; the timeline refuses that.
   const limit = Math.max(...raw.map((c) => c.span.out));
-  const fitted = fitSpans(
-    raw.map((c) => c.span),
+  // Every cue is placed: cues an author put on one frame are lines of their own, so one caption shows them one under
+  // the other (placeCues).
+  const placed: Cue[] = placeCues(
+    raw.map((c) => ({ in: c.span.in, out: c.span.out, text: c.text, words: [] as CaptionRun[] })),
     { maxGapFrames: 0, limit },
-  );
-  const placed: Cue[] = [];
-  let cursor = 0;
-  for (const span of fitted) {
-    while (cursor < raw.length && raw[cursor].span.in < span.in) cursor++;
-    placed.push({ span, text: raw[Math.min(cursor, raw.length - 1)].text });
-    cursor++;
-  }
+    fps,
+    (texts) => texts.join("\n"),
+  ).map((c) => ({ span: { in: c.in, out: c.out }, text: c.text }));
 
   const group = newId("cap");
   return ctxApplyOp(ctx, "add_captions", (tl) => {
