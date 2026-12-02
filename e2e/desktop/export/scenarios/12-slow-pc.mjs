@@ -1,0 +1,587 @@
+// Exports on a slow PC (art-daddy/backlog#286, #284; art-daddy/artdaddy#86): the no-progress stop must end only an
+// export where nothing moves, the card and the assistant must say "stalled" only then, and the time left must not jump
+// or hide a slow end. Judged in the REAL app, on the screen, over MCP from another program, and on the delivered file.
+//
+// The slow PC is the builder's repro (src/timeline/exportStall.smoke.e2e.ts) moved into the app: run the lane on a build
+// staged with the shim (slowpc/stage.mjs --shim; ARTDADDY_QA_EXPORT_EXE names it), and every export the app starts runs
+// pinned to two logical processors with -threads 2, its file reaching the app's own writer through a relay this lane
+// controls (slowpc/ffmpegShim.cs): `trickle 300` (300 bytes a second), `blocked` (nothing), `suspend` (ffmpeg suspended),
+// `duty <run> <period>` (ffmpeg runs <run> ms of every <period>). The app's job object, its activity marks, its writer,
+// its stop rule and its words are all the app's own.
+//
+// Named scenarios only (none runs in a default lane run):
+//   ARTDADDY_QA_EXPORT_EXE=<shim folder>\artdaddy.exe ... run.mjs stall          the slow-PC journeys (need the shim)
+//   ARTDADDY_QA_EXPORT_EXE=<plain folder>\artdaddy.exe ... run.mjs normal-export-fingerprint,person-cancel-is-recorded
+// A fingerprint of the normal export (its file, its frames, its words and its time) is written to the scenario's folder
+// and to ARTDADDY_QA_FINGERPRINTS when set, so two builds can be compared run against run.
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import path from "node:path";
+
+import { PAGE_ROOT, root, STAGED_EXE } from "../app.mjs";
+import { cardState, dialogState, fileState, openExportDialog, pressInDialog, saveAs, sleep, waitForEnd } from "../journey.mjs";
+import { mcpClient } from "../mcp.mjs";
+import { busyClip, decodesCleanly, endCardSeconds, ffmpeg, probe, sha256 } from "../media.mjs";
+import { near, outDir, projectWith } from "./01-dialog.mjs";
+import { encoderGone } from "./02-cancel.mjs";
+
+const SLOW = STAGED_EXE ? path.join(path.dirname(STAGED_EXE), "slowpc") : null;
+const FIXTURES = path.join(root, "reports", "qa", "export", "fixtures");
+const shimmed = () => !!SLOW && existsSync(path.join(SLOW, "config.txt"));
+
+/** What the relay and the encoder do from now on (ffmpegShim.cs). */
+function slowPc(t, mode, at) {
+  writeFileSync(path.join(SLOW, "control.txt"), `${mode}\n`);
+  t.note(`slow PC: ${mode}${at !== undefined ? ` at ${at.toFixed(1)} s` : ""}`);
+}
+
+/** The shim's log of the newest export (what it relayed to the app's writer, and when). */
+function shimLog() {
+  const dir = path.join(SLOW, "logs");
+  const logs = readdirSync(dir)
+    .map((n) => path.join(dir, n))
+    .filter((f) => readFileSync(f, "utf8").includes("export run"))
+    .sort((a, b) => statSync(a).mtimeMs - statSync(b).mtimeMs);
+  const file = logs.at(-1);
+  const lines = file ? readFileSync(file, "utf8").split(/\r?\n/).filter(Boolean) : [];
+  const relayed = lines
+    .map((l) => /^(\S+) (?:relayed|mode .*relayed so far) (\d+)/.exec(l))
+    .filter(Boolean)
+    .map((m) => ({ at: Date.parse(m[1]), bytes: Number(m[2]) }));
+  return { file, lines, relayed };
+}
+
+/** Bytes the relay passed to the app's writer between the shim taking `mode` and its next `open` (or its last count,
+ *  when the export ended first). */
+function heldBytes(lines, mode) {
+  const i = lines.findIndex((l) => l.includes(` mode ${mode}`));
+  if (i < 0) return NaN;
+  const j = lines.findIndex((l, k) => k > i && / mode open/.test(l));
+  const count = (l) => Number(/relayed (?:so far )?(\d+)/.exec(l)?.[1] ?? NaN);
+  const end = j >= 0 ? lines[j] : lines.slice(i + 1).filter((l) => /relayed \d+|relayed so far/.test(l)).at(-1);
+  return end ? count(end) - count(lines[i]) : NaN;
+}
+
+/** "about 4 min left", "under a minute left", "about 1 h 5 min left", "Estimating time", "Finishing",
+ *  "taking longer than expected": what kind, and for a figure its grid value (`mid`, what the assistant's time_left_s
+ *  says for it) and the most it can stand for (`top`: the top of its rounding cell, exportTimeLeft.ts cellOf). */
+export function timeLeftOf(text) {
+  const t = text ?? "";
+  if (/Estimating time/.test(t)) return { kind: "estimating" };
+  if (/Finishing/.test(t)) return { kind: "finishing" };
+  if (/taking longer than expected/.test(t)) return { kind: "longer" };
+  if (/under a minute left/.test(t)) return { kind: "left", top: 45, mid: 30 };
+  const m = /about (?:(\d+) h)?\s*(?:(\d+) min)? left/.exec(t);
+  if (m && (m[1] || m[2])) {
+    const mid = (Number(m[1] ?? 0) * 60 + Number(m[2] ?? 0)) * 60;
+    const top = mid === 60 ? 90 : mid < 600 ? mid + 30 : mid === 600 ? 750 : mid < 3600 ? mid + 150 : mid === 3600 ? 4050 : mid + 450;
+    return { kind: "left", top, mid };
+  }
+  return null;
+}
+
+const percentOf = (text) => {
+  const m = /(\d+)%/.exec(text ?? "");
+  return m ? Number(m[1]) : null;
+};
+const STALL_WORDS = /No progress|No new picture|stopped moving/;
+
+/** Start an export of a new project holding `file`, through the dialog and Save As, and answer a heads-up the app may
+ *  put first ("This export will take a while": an earlier slow run on this PC makes it). */
+async function startExport(t, label, file) {
+  await projectWith(t, label, [{ file, at: 0 }]);
+  const name = `${label.replaceAll(" ", "-")}.mp4`;
+  const out = path.join(outDir(t), name);
+  await openExportDialog(t.d);
+  await pressInDialog(t.d, "Export");
+  // Two minutes: on this busy PC the Save As dialog has taken over a minute to appear.
+  const answer = saveAs(t.pid, out, { timeoutMs: 120_000 });
+  if (!answer.ok) throw new Error(`Save As: ${answer.reason ?? JSON.stringify(answer)}`);
+  const savedAt = performance.now();
+  const notice = await waitNotice(t.d, 6000);
+  if (notice) {
+    t.note(`the app asked first: ${notice}`);
+    await t.d.clickText("Continue", { sel: "button" });
+  }
+  return { out, name, savedAt, notice };
+}
+
+const NOTICE = `(() => { const shown = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const b = [...document.querySelectorAll('button')].find((b) => /^(Continue|Continue anyway)$/.test((b.innerText ?? '').trim()) && shown(b));
+  if (!b) return null;
+  const box = b.closest('[role=dialog],[role=alertdialog],[aria-label="export question"]') ?? b.parentElement;
+  return (box?.innerText ?? '').replace(/\\s+/g, ' ').trim().slice(0, 300) || 'a question'; })()`;
+
+async function waitNotice(d, ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const n = await d.eval(NOTICE).catch(() => null);
+    if (n) return n;
+    const s = await dialogState(d);
+    if (/Rendering|%/.test(s.status ?? "")) return null;
+    await sleep(250);
+  }
+  return null;
+}
+
+/** The assistant's row for this export, as another program reads it over MCP. */
+async function rowOf(mcp, name) {
+  const t0 = performance.now();
+  const r = await mcp.call("manage_exports", { action: "list" });
+  const row = (r?.exports ?? []).find((e) => e.filename === name || String(e.filename ?? "").endsWith(name)) ?? null;
+  return { row, ms: Math.round(performance.now() - t0) };
+}
+
+/** Look at the export every `every` ms (a number, or a function asked before each wait) until the dialog says how it
+ *  ended: the dialog's lines, the card's line, and every `mcpEvery`-th look the assistant's row, read between two looks at
+ *  the card so the two can be compared. */
+async function watch(t, { name, savedAt, mcp, every = 2000, mcpEvery = 3, ms = 1_800_000, onLook }) {
+  const looks = [];
+  const end = Date.now() + ms;
+  for (let i = 0; ; i++) {
+    const at = (performance.now() - savedAt) / 1000;
+    const s = await dialogState(t.d);
+    const cardBefore = (await cardState(t.d))?.status?.[0] ?? null;
+    let row = null;
+    let mcpMs = null;
+    let cardAfter = cardBefore;
+    if (mcp && i % mcpEvery === 0) {
+      ({ row, ms: mcpMs } = await rowOf(mcp, name));
+      cardAfter = (await cardState(t.d))?.status?.[0] ?? null;
+    }
+    const look = { at: Math.round(at * 10) / 10, status: s.status ?? "", pace: s.pace ?? "", card: cardBefore, cardAfter, row, mcpMs };
+    // What the page itself holds for the export (the store's live feed: ffmpeg's frame count as parsed, the share made,
+    // the output's size), so a bar that goes back can be told from a count that went back.
+    look.live = await t.d
+      .eval(`import('/src/store/exportJob.ts').then((m) => { const l = m.useExportJob.getState().live;
+        return l ? { frame: l.frame, fraction: l.fraction, bytes: l.bytes ?? null, step: l.step ?? null, steps: l.steps ?? null, speed: l.speed } : null; }, () => null)`)
+      .catch(() => null);
+    looks.push(look);
+    await onLook?.(look);
+    if (s.open && ["Done", "Failed", "Cancelled"].includes(s.status)) return { looks, end: s };
+    if (Date.now() > end) return { looks, end: s, timedOut: true };
+    await sleep(typeof every === "function" ? every() : every);
+  }
+}
+
+/** Time-left checks over the looks of one export that ended Done at `doneAt` seconds. `lowFrom`: from when (seconds
+ *  after Save) a figure under half of what was really left counts as wrong; null notes them only. A rule cannot know
+ *  that a phase it has not seen yet will be slow, so a scenario starts this 20 s (the rule's window) after its slow
+ *  phase began. */
+function judgeTimeLeft(t, looks, doneAt, { lowFrom = null } = {}) {
+  // 1. Never more than twice up within a minute: the assistant's own figures (whole seconds, the rule's grid).
+  const said = looks.filter((l) => typeof l.row?.time_left_s === "number").map((l) => ({ at: l.at, s: l.row.time_left_s }));
+  let worst = { ratio: 0 };
+  for (const b of said)
+    for (const a of said)
+      if (a.at < b.at && b.at - a.at <= 60 && b.s / a.s > worst.ratio) worst = { ratio: b.s / a.s, a, b };
+  t.note(`time_left_s said: ${JSON.stringify(said.map((x) => `${x.at}s:${x.s}`))}`);
+  t.check("the time left never went up more than twice within a minute (the assistant's time_left_s)", worst.ratio <= 2,
+    worst.a ? `largest rise ${worst.ratio.toFixed(2)}x: ${worst.a.s} s at ${worst.a.at} s then ${worst.b.s} s at ${worst.b.at} s` : "no rise");
+  // The card, too: its words, read as the grid figure they say.
+  const cardSaid = looks.map((l) => ({ at: l.at, left: timeLeftOf(l.card) })).filter((x) => x.left?.kind === "left");
+  let worstCard = { ratio: 0 };
+  for (const b of cardSaid)
+    for (const a of cardSaid)
+      if (a.at < b.at && b.at - a.at <= 60 && b.left.mid / a.left.mid > worstCard.ratio)
+        worstCard = { ratio: b.left.mid / a.left.mid, a, b };
+  t.check("the card's time left never went up more than twice within a minute", worstCard.ratio <= 2,
+    worstCard.a ? `largest rise ${worstCard.ratio.toFixed(2)}x (${worstCard.a.left.mid} s at ${worstCard.a.at} s, then ${worstCard.b.left.mid} s at ${worstCard.b.at} s)` : "no rise");
+  // 2. No figure far below what was really left: never under half of it (a figure read at the top of its cell).
+  const low = cardSaid.filter((x) => x.left.top < (doneAt - x.at) / 2);
+  const lowText = (list) => list.slice(0, 4).map((x) => `${x.at} s: said up to ${x.left.top} s, ${Math.round(doneAt - x.at)} s were left`).join("; ");
+  if (lowFrom === null) t.note(`figures under half of what was left (not judged here): ${lowText(low) || "none"}`);
+  else {
+    const before = low.filter((x) => x.at < lowFrom);
+    if (before.length) t.note(`within the rule's first 20 s of the slow phase: ${lowText(before)}`);
+    const judged = low.filter((x) => x.at >= lowFrom);
+    t.check("no time left on the card was under half of what was really left", judged.length === 0, lowText(judged));
+  }
+  // 3. The card and the assistant say the same thing (read on either side of the same call).
+  const pairs = looks.filter((l) => l.row && l.row.state === "running" && l.card === l.cardAfter);
+  const differ = pairs.filter((l) => {
+    const card = timeLeftOf(l.card);
+    const row = l.row;
+    if (card?.kind === "left") return row.time_left_s !== card.mid;
+    if (card?.kind === "estimating") return row.time_left !== "estimating" || "time_left_s" in row;
+    return "time_left_s" in row || row.time_left === "estimating";
+  });
+  t.check("the assistant's time_left_s / time_left matched the card at every look", differ.length === 0,
+    differ.slice(0, 4).map((l) => `${l.at} s: card "${l.card}", row ${JSON.stringify({ time_left_s: l.row.time_left_s, time_left: l.row.time_left })}`).join("; ") || `${pairs.length} looks compared`);
+}
+
+/** The rows the assistant got while the export was quiet, by kind. */
+function quietRows(looks) {
+  const rows = looks.map((l) => l.row).filter((r) => r && r.state === "running");
+  return {
+    working: rows.filter((r) => r.working === true),
+    stalled: rows.filter((r) => "stalled_for_s" in r),
+    quietOnly: rows.filter((r) => "quiet_for_s" in r && r.working !== true),
+  };
+}
+
+/** While it renders, the share made only goes up (lane 04's rule): the dialog's percentage and the page's own share. A
+ *  drop is reported with what the page held on either side of it. */
+function neverBack(t, looks) {
+  const rendering = looks.filter((l) => /Rendering and encoding · \d+%/.test(l.status ?? ""));
+  const drops = [];
+  for (let i = 1; i < rendering.length; i++) {
+    const a = percentOf(rendering[i - 1].status);
+    const b = percentOf(rendering[i].status);
+    if (a !== null && b !== null && b < a)
+      drops.push(`${rendering[i].at} s: ${a}% -> ${b}% (page frame ${rendering[i - 1].live?.frame} -> ${rendering[i].live?.frame}, share ${rendering[i - 1].live?.fraction?.toFixed?.(3)} -> ${rendering[i].live?.fraction?.toFixed?.(3)})`);
+  }
+  t.check("while it rendered, the percentage never went back", drops.length === 0, drops.slice(0, 3).join("; "));
+}
+
+function fileChecks(t, out, seconds, w, h) {
+  if (!t.check("the file was delivered", !!fileState(out), out)) return;
+  const info = probe(out);
+  t.check("the file is the whole timeline plus the end card", near(info.duration, seconds + endCardSeconds(w, h), 0.2), `${info.duration} s`);
+  t.check("it has a picture and a sound", info.streams.includes("video") && info.streams.includes("audio"), info.streams.join(","));
+  const decoded = decodesCleanly(out);
+  t.check("every frame decodes without an error", decoded.ok, decoded.errors);
+}
+
+/** The processor, not the graphics chip: the Graphics chip switch (Advanced settings) at Off, as this PC remembers it
+ *  (chipPref.ts; the setup 11-turning-photos.mjs uses). The field's frozen exports ran on the processor, and a stop on the
+ *  chip is followed by the app's own restart on the processor (a stall cannot be told from a chip fault). */
+async function onTheProcessor(t) {
+  await t.d.eval(`localStorage.setItem('artdaddy.chipPref.v1', 'off')`);
+}
+
+/** An export that will be quiet or stopped part-way: a vertical section like the field's, slowed by the shim. Looks
+ *  every 250 ms until the slowdown starts, then every `every` ms. `initial` is what the shim does from the start. */
+async function slowRun(t, { label, seconds, at, mode, initial = "open", holdS = null, ms = 1_800_000, every = 2000 }) {
+  slowPc(t, initial);
+  await onTheProcessor(t);
+  const file = busyClip(FIXTURES, { seconds, width: 1080, height: 1920 });
+  const started = await startExport(t, label, file);
+  const mcp = await mcpClient();
+  let phase = "before";
+  let from = null;
+  let to = null;
+  const run = await watch(t, {
+    name: started.name,
+    savedAt: started.savedAt,
+    mcp,
+    every: () => (phase === "before" ? 250 : every),
+    ms,
+    onLook: (l) => {
+      const p = percentOf(l.status);
+      if (phase === "before" && p !== null && p >= at) {
+        slowPc(t, mode, l.at);
+        from = l.at;
+        phase = "held";
+      } else if (phase === "held" && holdS !== null && l.at - from >= holdS) {
+        slowPc(t, "open", l.at);
+        to = l.at;
+        phase = "after";
+      }
+    },
+  });
+  slowPc(t, "open");
+  const doneAt = run.looks.at(-1).at;
+  // How the assistant's row reads once the export ended (the last look's row may be from before the end).
+  await sleep(1500);
+  const after = await rowOf(mcp, started.name);
+  writeFileSync(path.join(t.dir, "looks.json"), JSON.stringify(run.looks, null, 1));
+  return { ...started, ...run, from, to, doneAt, mcp, after: after.row };
+}
+
+/** What a person saw, by stage (numbers left out), in order. */
+function stages(looks, key) {
+  const out = [];
+  for (const l of looks) {
+    const s = String(l[key] ?? "").replace(/\d+(\.\d+)?/g, "#");
+    if (out.at(-1) !== s) out.push(s);
+  }
+  return out;
+}
+
+function stopChecks(t, run, kind) {
+  const { looks, end, from } = run;
+  t.check(`the app stopped the ${kind} export`, end.status === "Failed", end.all?.slice(0, 300));
+  const stoppedAt = looks.find((l) => l.status === "Failed")?.at ?? null;
+  const after = stoppedAt !== null && from !== null ? stoppedAt - from : null;
+  if (after !== null) t.time(`export.slowpc.${kind}.held-to-stopped`, after * 1000);
+  t.check("it was stopped about three minutes after it stopped moving (170 to 240 s)", after !== null && after >= 170 && after <= 240, `${after} s`);
+  t.note(`the dialog said: ${end.error ?? ""} ${end.details ? `(details: ${end.details.slice(0, 200)})` : ""}`);
+  t.check("the dialog says why it stopped", !!end.error && end.error.length > 10, end.error ?? "nothing");
+  const held = looks.filter((l) => from !== null && l.at >= from && l.status !== "Failed");
+  const idle = held.filter((l) => /No progress for/.test(l.card ?? ""));
+  t.check('before the stop the card said "No progress for …" (nothing moved)', idle.length > 0, stages(held, "card").slice(-4).join(" | "));
+  t.check('the card never said "Still working" once nothing moved for a minute', !held.some((l) => l.at - from > 70 && /Still working · no new picture/.test(l.card ?? "")),
+    stages(held, "card").join(" | "));
+  const q = quietRows(held);
+  t.check("the assistant's row said stalled_for_s while nothing moved", q.stalled.length > 0, JSON.stringify(q.stalled.at(-1) ?? q.quietOnly.at(-1) ?? null));
+  t.check("it never said working once nothing moved for a minute", !q.working.some((r) => r.quiet_for_s > 70), JSON.stringify(q.working.find((r) => r.quiet_for_s > 70) ?? ""));
+  const last = run.after;
+  t.check("afterwards the assistant's row is failed and says why (failure, failure_code)", last?.state === "failed" && !!last.failure && !!last.failure_code, JSON.stringify(last ?? null));
+  return { stoppedAt, after, last };
+}
+
+/** The reports the app hands its reporter (src/api/exportEvents.ts reportExport), as it hands them: a debugger pause on
+ *  the function's entry reads its argument and goes on. The QA app has no account, so a report is built but never
+ *  queued or sent; this reads the same object the server would get. */
+async function watchReports(d) {
+  const { cdp } = d;
+  await cdp.send("Debugger.enable");
+  const fn = await cdp.send("Runtime.evaluate", { expression: "import('/src/api/exportEvents.ts').then((m) => m.reportExport)", awaitPromise: true });
+  const objectId = fn.result?.objectId;
+  if (!objectId) throw new Error("reportExport was not found in the page");
+  const { breakpointId } = await cdp.send("Debugger.setBreakpointOnFunctionCall", { objectId });
+  const seen = [];
+  const before = d.onEvent;
+  d.onEvent = (m) => {
+    if (m.method !== "Debugger.paused") return before?.(m);
+    const frame = m.params.callFrames?.[0];
+    cdp
+      .send("Debugger.evaluateOnCallFrame", {
+        callFrameId: frame.callFrameId,
+        expression: "JSON.stringify({ status: arguments[0]?.status, trace: arguments[0]?.trace })",
+        returnByValue: true,
+      })
+      .then((r) => seen.push(r.result?.value ?? null), (e) => seen.push(`unreadable: ${e.message}`))
+      .finally(() => cdp.send("Debugger.resume").catch(() => {}));
+  };
+  return {
+    seen,
+    async stop() {
+      d.onEvent = before;
+      await cdp.send("Debugger.removeBreakpoint", { breakpointId }).catch(() => {});
+      await cdp.send("Debugger.disable").catch(() => {});
+    },
+  };
+}
+
+export const scenarios = [
+  {
+    name: "slow-pc-keeps-working",
+    group: "stall",
+    named: true,
+    needsMcp: true,
+    async run(t) {
+      if (!shimmed()) return t.notRun("needs a build staged with the slow-PC shim (ARTDADDY_QA_EXPORT_EXE)");
+      const seconds = 30;
+      const run = await slowRun(t, { label: "keeps working", seconds, at: 30, mode: "trickle 300", holdS: 240 });
+      const { looks, end, from, to } = run;
+      t.time("export.slowpc.slow-disk.save-to-done", (run.doneAt) * 1000, { timelineSeconds: seconds, held: "300 B/s for 240 s" });
+      t.note(`card, by stage: ${JSON.stringify(stages(looks, "card"))}`);
+      t.note(`dialog pace, by stage: ${JSON.stringify(stages(looks, "pace"))}`);
+      t.check("the slow disk was held for four minutes", from !== null && to !== null && to - from >= 235, `${from} s to ${to} s`);
+      t.check("the export was not stopped: it finished", end.status === "Done", end.all?.slice(0, 300));
+      const quiet = looks.map((l) => /no new picture for (\d+) (s|min)/.exec(l.card ?? "")).filter(Boolean).map((m) => Number(m[1]) * (m[2] === "min" ? 60 : 1));
+      const longest = Math.max(0, ...quiet);
+      t.note(`longest quiet the card counted: ${longest} s`);
+      t.check('the card said "Still working · no new picture for …" through the quiet stretch', looks.some((l) => /Still working · no new picture for/.test(l.card ?? "")), stages(looks, "card").join(" | "));
+      t.check("the quiet stretch passed the stop's three minutes (so the old rule would have stopped it)", longest >= 180, `${longest} s`);
+      t.check('neither the card nor the dialog ever said "No progress"', !looks.some((l) => /No progress/.test(`${l.card ?? ""} ${l.status} ${l.cardAfter ?? ""}`)), "");
+      const q = quietRows(looks);
+      t.check("the assistant's row said working (with quiet_for_s) during the quiet stretch", q.working.length > 0 && q.working.every((r) => typeof r.quiet_for_s === "number"), JSON.stringify(q.working.at(-1) ?? null));
+      t.check("the assistant's row never said stalled_for_s", q.stalled.length === 0, JSON.stringify(q.stalled[0] ?? ""));
+      t.note(`a working row's note: ${q.working.at(-1)?.note ?? "none"}`);
+      const mcpTimes = looks.map((l) => l.mcpMs).filter((x) => x !== null).sort((a, b) => a - b);
+      t.time("mcp.manage_exports.list", mcpTimes.at(-1), { median: mcpTimes[Math.floor(mcpTimes.length / 2)], calls: mcpTimes.length });
+      judgeTimeLeft(t, looks, run.doneAt);
+      neverBack(t, looks);
+      const log = shimLog();
+      writeFileSync(path.join(t.dir, "shim.log"), log.lines.join("\n"));
+      // What reached the app's writer while the disk was slow: the relay's count when the trickle began and ended.
+      const tricklePassed = heldBytes(log.lines, "trickle");
+      t.note(`the app's writer took ${tricklePassed} bytes in the slow stretch (${(tricklePassed / Math.max(1, to - from)).toFixed(0)} B/s): ${log.lines.filter((l) => /mode|exited/.test(l)).map((l) => l.slice(11, 19) + " " + l.slice(29)).join(" / ")}`);
+      t.check("bytes kept reaching the app's writer through the slow stretch (a slow disk, not a stopped one)", tricklePassed > 1000, `${tricklePassed} bytes`);
+      fileChecks(t, run.out, seconds, 1080, 1920);
+    },
+  },
+  {
+    name: "slow-pc-hung-encoder",
+    group: "stall",
+    named: true,
+    needsMcp: true,
+    async run(t) {
+      if (!shimmed()) return t.notRun("needs a build staged with the slow-PC shim (ARTDADDY_QA_EXPORT_EXE)");
+      const run = await slowRun(t, { label: "hung", seconds: 30, at: 30, mode: "suspend", ms: 900_000 });
+      t.note(`card, by stage: ${JSON.stringify(stages(run.looks, "card"))}`);
+      stopChecks(t, run, "hung");
+      const card = await cardState(t.d);
+      t.note(`the card afterwards: ${card?.text ?? "no card"}`);
+      writeFileSync(path.join(t.dir, "shim.log"), shimLog().lines.join("\n"));
+      t.check("no file was left at the destination", !fileState(run.out), run.out);
+    },
+  },
+  {
+    name: "slow-pc-disk-takes-nothing",
+    group: "stall",
+    named: true,
+    needsMcp: true,
+    async run(t) {
+      if (!shimmed()) return t.notRun("needs a build staged with the slow-PC shim (ARTDADDY_QA_EXPORT_EXE)");
+      const run = await slowRun(t, { label: "disk takes nothing", seconds: 30, at: 30, mode: "blocked", ms: 900_000 });
+      t.note(`card, by stage: ${JSON.stringify(stages(run.looks, "card"))}`);
+      stopChecks(t, run, "blocked-disk");
+      t.note(`the card afterwards: ${(await cardState(t.d))?.text ?? "no card"}`);
+      const log = shimLog();
+      writeFileSync(path.join(t.dir, "shim.log"), log.lines.join("\n"));
+      t.note(`shim: ${log.lines.filter((l) => /mode|exited/.test(l)).map((l) => l.slice(11, 19) + " " + l.slice(29)).join(" / ")}`);
+      t.check("no file was left at the destination", !fileState(run.out), run.out);
+    },
+  },
+  {
+    name: "slow-end-time-left",
+    group: "stall",
+    named: true,
+    needsMcp: true,
+    async run(t) {
+      if (!shimmed()) return t.notRun("needs a build staged with the slow-PC shim (ARTDADDY_QA_EXPORT_EXE)");
+      // 8 s of timeline and the 2.033 s end card: 240 + 61 pictures, the card from 80 %. The reviewer's case: 240 pictures
+      // in about 80 s, then the end card at one per 4 s. Here the encoder runs 100 ms of every second until the end card
+      // (about 4 pictures a second on this PC's pinned encoder), then 25 ms of every 4 s.
+      const seconds = 8;
+      const run = await slowRun(t, { label: "slow end", seconds, initial: "duty 100 1000", at: 79, mode: "duty 25 4000", ms: 1_200_000, every: 2000 });
+      const { looks, end, from } = run;
+      t.time("export.slowpc.slow-end.save-to-done", run.doneAt * 1000, { timelineSeconds: seconds });
+      t.note(`dialog pace, by stage: ${JSON.stringify(stages(looks, "pace"))}`);
+      t.note(`card, by stage: ${JSON.stringify(stages(looks, "card"))}`);
+      t.check("the export finished", end.status === "Done", end.all?.slice(0, 300));
+      t.check("the slow end lasted over two minutes", from !== null && run.doneAt - from >= 120, `${from} s to ${run.doneAt} s`);
+      const slow = looks.filter((l) => from !== null && l.at >= from && l.status !== "Done");
+      t.check('"Estimating time" was shown during the slow end', slow.some((l) => /Estimating time/.test(`${l.card ?? ""} ${l.pace}`)), stages(slow, "pace").join(" | "));
+      judgeTimeLeft(t, looks, run.doneAt, { lowFrom: from === null ? null : from + 20 });
+      neverBack(t, looks);
+      writeFileSync(path.join(t.dir, "shim.log"), shimLog().lines.join("\n"));
+      fileChecks(t, run.out, seconds, 1080, 1920);
+    },
+  },
+  {
+    name: "mcp-export-confirm-notice",
+    group: "stall",
+    named: true,
+    needsMcp: true,
+    async run(t) {
+      // art-daddy/backlog#320, outside #86: an export asked for over MCP when the app wants to say "this will take a
+      // while" first (an MCP export is asked about a slow or long estimate; the Export menu is not). Noted, not judged:
+      // what the window shows, how long the MCP call waits and what it answers. The project has the shape of the slow-end
+      // export earlier in the run (8 s, vertical), so this PC's own history makes the estimate slow.
+      if (shimmed()) slowPc(t, "open");
+      await onTheProcessor(t);
+      await projectWith(t, "over mcp", [{ file: busyClip(FIXTURES, { seconds: 8, width: 1080, height: 1920 }), at: 0 }]);
+      const mcp = await mcpClient();
+      const out = path.join(outDir(t), "over-mcp.mp4");
+      const t0 = performance.now();
+      const call = mcp.call("export", { output_path: out });
+      let shown = null;
+      while (performance.now() - t0 < 230_000) {
+        const n = await t.d.eval(NOTICE).catch(() => null);
+        if (n && !shown) {
+          shown = { at: Math.round(performance.now() - t0), text: n };
+          t.note(`the window showed a question ${shown.at} ms after the MCP call: ${n}`);
+          await t.shot("question-in-window");
+        }
+        const settled = await Promise.race([call.then(() => true), sleep(1000).then(() => false)]);
+        if (settled) break;
+      }
+      const reply = await Promise.race([call, sleep(1000).then(() => ({ pending: true }))]);
+      const waited = Math.round(performance.now() - t0);
+      t.time("mcp.export.reply", waited, { question: !!shown });
+      t.note(`the MCP export call answered after ${waited} ms: ${JSON.stringify(reply).slice(0, 600)}`);
+      const still = await t.d.eval(NOTICE).catch(() => null);
+      t.note(`after the call: the question is ${still ? "still shown" : "gone"}`);
+      const list = await mcp.call("manage_exports", { action: "list" });
+      const row = (list?.exports ?? []).find((e) => String(e.filename ?? "").endsWith("over-mcp.mp4")) ?? null;
+      t.note(`its row: ${JSON.stringify(row)}`);
+      if (row && ["running", "queued"].includes(row.state)) {
+        const c = await mcp.call("manage_exports", { action: "cancel", job_id: row.job_id });
+        t.note(`cancelled it to clean up: ${JSON.stringify(c)}`);
+        await encoderGone(30_000);
+      }
+      t.check("observed (outside this change, art-daddy/backlog#320)", true, shown ? "a question was shown in the window" : "no question was shown");
+    },
+  },
+  {
+    name: "person-cancel-is-recorded",
+    group: "cancel-record",
+    named: true,
+    needsMcp: true,
+    async run(t) {
+      const seconds = 30;
+      const started = await startExport(t, "person cancels", t.fixtures.busy(seconds));
+      await t.d.waitFor(`(() => { const s = document.querySelector('[aria-label="export video"] [data-testid=export-status]')?.innerText ?? '';
+        const m = /(\\d+)%/.exec(s); return m && Number(m[1]) >= 15; })()`, 300_000, 200);
+      await pressInDialog(t.d, "Hide");
+      await sleep(600);
+      const reports = await watchReports(t.d);
+      const c0 = performance.now();
+      await t.d.click(`button[aria-label="cancel ${started.name}"]`);
+      const gone = await encoderGone(30_000);
+      const toGone = gone === null ? null : performance.now() - c0;
+      if (toGone !== null) t.time("export.cancel.card-to-encoder-stopped", toGone);
+      t.check("the encode stopped within 10 s of the card's Cancel", toGone !== null && toGone < 10_000, toGone === null ? "still running after 30 s" : `${Math.round(toGone)} ms`);
+      await sleep(3000);
+      await reports.stop();
+      const mcp = await mcpClient();
+      const { row } = await rowOf(mcp, started.name);
+      t.check("the assistant's row says cancelled", row?.state === "cancelled", JSON.stringify(row));
+      writeFileSync(path.join(t.dir, "reports.json"), JSON.stringify(reports.seen, null, 1));
+      const events = reports.seen.flatMap((s) => {
+        try {
+          return JSON.parse(s).trace ?? [];
+        } catch {
+          return [];
+        }
+      });
+      const cancelled = events.filter((e) => e?.e === "cancelled").map((e) => e.v);
+      t.note(`the report the app built: ${reports.seen.length} report(s); its trace's cancel: ${cancelled.join(", ") || "none"}; outcome: ${events.filter((e) => e?.e === "outcome").map((e) => e.v).join(", ")}`);
+      t.check("the export's report says the person cancelled it on the card (cancelled:person_card)", cancelled.includes("person_card"), cancelled.join(", ") || "no cancel in the trace");
+      t.check("and nothing was left at the destination", !fileState(started.out), started.out);
+    },
+  },
+  {
+    name: "normal-export-fingerprint",
+    group: "normal",
+    named: true,
+    async run(t) {
+      const seconds = 20;
+      const before = await t.machine();
+      const started = await startExport(t, "normal", t.fixtures.busy(seconds));
+      const looks = [];
+      const end = await waitForEnd(t.d, {
+        ms: 900_000,
+        every: 250,
+        onSample: (s) => looks.push({ at: (performance.now() - started.savedAt) / 1000, status: s.status ?? "", pace: s.pace ?? "" }),
+      });
+      const ms = performance.now() - started.savedAt;
+      const after = await t.machine();
+      t.check("the export finished", end.status === "Done", end.all?.slice(0, 200));
+      t.time("export.normal.save-to-done", ms, { timelineSeconds: seconds, before, after });
+      const words = { status: stages(looks, "status"), pace: stages(looks, "pace").map((p) => p.replace(/#×/g, "N×")) };
+      t.note(`the dialog said, by stage: ${JSON.stringify(words)}`);
+      t.check("nothing was said of a stall", !looks.some((l) => STALL_WORDS.test(`${l.status} ${l.pace}`) || /Still working · no new picture/.test(l.status)), "");
+      fileChecks(t, started.out, seconds, 1920, 1080);
+      const frames = spawnSync(ffmpeg(), ["-v", "error", "-i", started.out, "-map", "0", "-f", "framemd5", "-"], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+      const framesText = frames.stdout.split(/\r?\n/).filter((l) => l && !l.startsWith("#")).join("\n");
+      const print = {
+        page: PAGE_ROOT,
+        exe: STAGED_EXE,
+        build: STAGED_EXE ? JSON.parse(readFileSync(path.join(path.dirname(STAGED_EXE), "build.json"), "utf8")) : null,
+        at: new Date().toISOString(),
+        ms: Math.round(ms),
+        before,
+        after,
+        notice: started.notice,
+        sha256: await sha256(started.out),
+        bytes: statSync(started.out).size,
+        framesMd5: createHash("sha256").update(framesText).digest("hex"),
+        frames: framesText.split("\n").length,
+        words,
+      };
+      writeFileSync(path.join(t.dir, "fingerprint.json"), JSON.stringify(print, null, 2));
+      if (process.env.ARTDADDY_QA_FINGERPRINTS) {
+        mkdirSync(process.env.ARTDADDY_QA_FINGERPRINTS, { recursive: true });
+        writeFileSync(path.join(process.env.ARTDADDY_QA_FINGERPRINTS, `${path.basename(path.dirname(STAGED_EXE ?? PAGE_ROOT))}-${Date.now()}.json`), JSON.stringify(print, null, 2));
+      }
+      t.note(`fingerprint: ${print.sha256.slice(0, 16)} frames ${print.framesMd5.slice(0, 16)} (${print.frames} frame lines), ${Math.round(ms)} ms`);
+    },
+  },
+];
