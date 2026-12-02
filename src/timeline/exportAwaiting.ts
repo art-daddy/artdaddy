@@ -163,8 +163,8 @@ export function createAwaitingRegistry(deps: {
     laneOf(signals) {
       const first = signals[0];
       if (!first || signals.some((signal) => signal !== first)) return undefined;
-      const lane = bySignal.get(first);
-      return lane && !lane.over ? lane : undefined;
+      // A lane leaves this map at its end, so one found here is not over.
+      return bySignal.get(first);
     },
 
     ask(handle, files, question) {
@@ -235,10 +235,8 @@ export function createAwaitingRegistry(deps: {
         now.push(done);
         ended.push(done);
       });
-      while (ended.length > KEEP_ENDED) {
-        const gone = ended.shift()!;
-        if (byId.get(gone.id)?.lane.over) byId.delete(gone.id);
-      }
+      // Every file kept here belongs to a request that is over: the oldest go, from the list and from the ids.
+      while (ended.length > KEEP_ENDED) byId.delete(ended.shift()!.id);
       changed();
       return now;
     },

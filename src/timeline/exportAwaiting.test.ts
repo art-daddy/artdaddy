@@ -75,12 +75,22 @@ describe("before the request asks the person, it belongs to the call", () => {
   });
 
   it("a request that asks nobody is forgotten at its end, with nothing listed", () => {
-    const { r } = registry();
+    const { r, changed } = registry();
     const lane = r.open(new AbortController().signal);
     expect(r.end(lane, null)).toEqual([]);
     expect(r.end(lane, "declined")).toEqual([]);
     expect(r.views()).toEqual([]);
     expect(r.laneOf([lane.signal])).toBeUndefined();
+    expect(changed, "a reader was told of a change nobody can see").not.toHaveBeenCalled();
+  });
+
+  it("a request made with no call to follow is stopped by nothing outside, and asks and ends as any other", async () => {
+    const { r } = registry();
+    const lane = r.open(undefined);
+    r.ask(lane, [render("a.mp4")], QUESTION);
+    expect(await settled(lane.waiting)).toBe(true);
+    expect(lane.signal.aborted).toBe(false);
+    expect(r.end(lane, "declined").map((f) => f.state)).toEqual(["declined"]);
   });
 });
 
@@ -144,13 +154,16 @@ describe("once it asks the person, the caller is answered and the call no longer
 
   it("a handle from another registry, or one made by hand, is nothing to this one", () => {
     const { r } = registry();
+    const real = r.open(new AbortController().signal);
     const elsewhere = registry().r.open(new AbortController().signal);
     const forged: Lane = {
       signal: new AbortController().signal,
       waiting: Promise.resolve(),
       openedAt: 0,
     };
-    for (const lane of [elsewhere, forged]) {
+    // Even one that carries a real lane's signal: only the handle `open` gave is that lane.
+    const copied: Lane = { signal: real.signal, waiting: real.waiting, openedAt: real.openedAt };
+    for (const lane of [elsewhere, forged, copied]) {
       r.ask(lane, [render("x.mp4")], QUESTION);
       r.admitted(lane, 0);
       expect(r.idOf(lane, 0)).toBeUndefined();
@@ -158,6 +171,7 @@ describe("once it asks the person, the caller is answered and the call no longer
       expect(r.end(lane, "failed")).toEqual([]);
     }
     expect(r.views()).toEqual([]);
+    expect(r.laneOf([real.signal])).toBe(real);
   });
 });
 
@@ -214,9 +228,29 @@ describe("admission and the end of the request", () => {
     expect(r.idOf(lane, 1)).toBeUndefined();
     expect(r.laneOf([lane.signal])).toBeUndefined();
     expect(r.views().map((v) => v.state)).toEqual(["failed", "failed"]);
+    // Each file is found by its own id.
+    expect(r.view("job-3")).toMatchObject({ filename: "c.mov", operation: "copy" });
     // Ended once: a second end changes nothing.
     expect(r.end(lane, "declined")).toEqual([]);
     expect(r.view("job-2")?.state).toBe("failed");
+  });
+
+  it("lists every file in the order its request started waiting, whether it still waits or has ended", () => {
+    const { r, advance } = registry();
+    const first = r.open(new AbortController().signal);
+    r.ask(first, [render("first.mp4")], QUESTION);
+    advance(1_000);
+    const second = r.open(new AbortController().signal);
+    r.ask(second, [render("second.mp4")], QUESTION);
+    r.end(second, "declined");
+    advance(1_000);
+    const third = r.open(new AbortController().signal);
+    r.ask(third, [render("third.mp4")], QUESTION);
+    expect(r.views().map((v) => [v.filename, v.state])).toEqual([
+      ["first.mp4", AWAITING_STATE],
+      ["second.mp4", "declined"],
+      ["third.mp4", AWAITING_STATE],
+    ]);
   });
 
   it("an end with no outcome (the request was admitted whole) leaves nothing behind", () => {
@@ -385,17 +419,23 @@ describe("whatever happens, in whatever order", () => {
 
 describe("the words the assistant is told", () => {
   it("open with the words the owner agreed, name the question, and say how to follow it without starting it again", () => {
-    const one = awaitingNote(QUESTION, 1);
-    expect(one).toMatch(/^Waiting for your confirmation in the ArtDaddy window\. /);
-    expect(one).toContain(`("${QUESTION}")`);
-    expect(one).toContain("Do not call export again for it.");
-    expect(one).toContain(`manage_exports: action 'list' with this job_id and wait_seconds`);
-    expect(one).toContain(`'${AWAITING_STATE}'`);
-    expect(one).toContain("'declined'");
-    expect(one).toContain("manage_exports action 'cancel' with this job_id");
-    const many = awaitingNote(QUESTION, 3);
-    expect(many).toContain("Do not call export again for them.");
-    expect(many).toContain("any one of these job_ids");
+    // Word for word: an agent acts on these, and the eval stand-ins answer with them (src/eval/jobs.ts).
+    expect(awaitingNote(QUESTION, 1)).toBe(
+      "Waiting for your confirmation in the ArtDaddy window. " +
+        `Before this export starts, ArtDaddy asks the user a question in its window ("${QUESTION}"): tell them to answer it there. ` +
+        "Nothing is rendered until they answer, and the question stays open until they do. " +
+        "Do not call export again for it. " +
+        "Follow it with manage_exports: action 'list' with this job_id and wait_seconds (up to 60) shows 'awaiting_confirmation' until they answer, then the export's progress like any other, or 'declined' if they choose Cancel. " +
+        "To withdraw it, call manage_exports action 'cancel' with this job_id.",
+    );
+    expect(awaitingNote(QUESTION, 3)).toBe(
+      "Waiting for your confirmation in the ArtDaddy window. " +
+        `Before these exports start, ArtDaddy asks the user a question in its window ("${QUESTION}"): tell them to answer it there. ` +
+        "Nothing is rendered until they answer, and the question stays open until they do. " +
+        "Do not call export again for them. " +
+        "Follow them with manage_exports: action 'list' with a job_id and wait_seconds (up to 60) shows 'awaiting_confirmation' until they answer, then the export's progress like any other, or 'declined' if they choose Cancel. " +
+        "To withdraw them (all together), call manage_exports action 'cancel' with any one of these job_ids.",
+    );
   });
 
   it("the reply carries the ids the files are admitted under, in the shape the call's answer has", () => {
@@ -421,6 +461,8 @@ describe("the words the assistant is told", () => {
       question: QUESTION,
       note: awaitingNote(QUESTION, 2),
     });
+    // No file named (nothing to wait on): an answer that says so, never a crash.
+    expect(awaitingReply([], QUESTION, false)).toMatchObject({ job_id: "", saved_to: "" });
   });
 
   it("a row says what the person is asked while it waits, and how it ended after", () => {
