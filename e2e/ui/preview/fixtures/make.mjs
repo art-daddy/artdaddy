@@ -14,7 +14,8 @@
 //   frames_<rate>.mp4   3 s, 320x180, <rate> fps (24, 25, 30, 60 and 120), H.264 Constrained Baseline, a keyframe every
 //                       second, no sound. Placed first in an Auto project, it sets the project to its own rate.
 //   frames_2997.mp4     the same at 30000/1001 fps (29.97): the app makes a project of it at a whole rate.
-//   frames_30.hevc.mp4  frames_30 in HEVC (hvc1): the kind of file the preview needs a copy of.
+//   frames_<rate>.hevc.mp4  frames_<rate> in HEVC (hvc1), at 25, 30 and 60 fps: the kind of file the preview needs a
+//                       copy of (three different files, so three clips wait for three copies).
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
@@ -61,10 +62,20 @@ for (const fps of [24, 25, 30, 60, 120])
 
 run([...numbered("30000/1001"), ...h264(30), path.join(out, "frames_2997.mp4")]);
 
-run([
-  ...numbered("30"),
-  ...["-c:v", "libx265", "-tag:v", "hvc1", "-pix_fmt", "yuv420p"],
-  ...["-x265-params", "log-level=error", "-crf", "20", "-g", "30", "-movflags", "+faststart"],
-  path.join(out, "frames_30.hevc.mp4"),
-]);
+for (const fps of [25, 30, 60])
+  run([
+    ...numbered(String(fps)),
+    ...["-c:v", "libx265", "-tag:v", "hvc1", "-pix_fmt", "yuv420p"],
+    ...[
+      "-x265-params",
+      "log-level=error",
+      "-crf",
+      "20",
+      "-g",
+      String(fps),
+      "-movflags",
+      "+faststart",
+    ],
+    path.join(out, `frames_${fps}.hevc.mp4`),
+  ]);
 console.log(`fixtures written to ${out}`);

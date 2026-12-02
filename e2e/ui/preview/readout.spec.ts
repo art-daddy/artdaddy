@@ -818,9 +818,55 @@ test.describe("the agent is told the frame on the stage", () => {
 
 // ---------------------------------------------------------------------------------------------------------------
 
-test.describe("the stage's notices name the clip on the stage at a cut", () => {
+test.describe("at a cut, the stage's notices and the copy made first follow the clip on the stage", () => {
   test.setTimeout(300_000);
   test.beforeEach(noPreviewHere);
+
+  /** Every preview copy the app starts waits until the test lets it go: the ones whose source path holds `part`, or
+   *  all. `held()` lists the sources of the copies started so far, in order. Installed before the app loads. */
+  async function holdCopies(qa: AgentRig): Promise<{
+    held: () => Promise<string[]>;
+    release: (part?: string) => Promise<void>;
+  }> {
+    await qa.page.addInitScript(() => {
+      const w = window as unknown as {
+        __TAURI_INTERNALS__?: {
+          invoke: (cmd: string, args?: unknown, o?: unknown) => Promise<unknown>;
+        };
+        __qaCopies?: { held: string[]; release: (part?: string) => void };
+      };
+      const inner = w.__TAURI_INTERNALS__;
+      if (!inner) return;
+      const original = inner.invoke;
+      const gates = new Map<string, () => void>();
+      const copies = {
+        held: [] as string[],
+        release: (part?: string) => {
+          for (const [source, go] of [...gates])
+            if (!part || source.includes(part)) {
+              gates.delete(source);
+              go();
+            }
+        },
+      };
+      w.__qaCopies = copies;
+      inner.invoke = async (cmd, args, o) => {
+        const a = ((args ?? {}) as { args?: unknown[] }).args?.map(String) ?? [];
+        if (cmd === "sidecar_run" && a.includes("libx264") && a.includes("veryfast")) {
+          const source = a[a.indexOf("-i") + 1] ?? "";
+          copies.held.push(source);
+          await new Promise<void>((go) => gates.set(source, go));
+        }
+        return original(cmd, args, o);
+      };
+    });
+    type Copies = { __qaCopies: { held: string[]; release: (part?: string) => void } };
+    return {
+      held: () => qa.page.evaluate(() => [...(window as unknown as Copies).__qaCopies.held]),
+      release: (part) =>
+        qa.page.evaluate((p) => (window as unknown as Copies).__qaCopies.release(p), part),
+    };
+  }
 
   const offline = (page: Page) => stage(page).getByText(/^Media offline:/);
 
@@ -885,30 +931,7 @@ test.describe("the stage's notices name the clip on the stage at a cut", () => {
     tl,
   }) => {
     const fps = 30;
-    // Every preview copy the app starts is held until the test lets it go, so both clips wait while the test looks.
-    await qa.page.addInitScript(() => {
-      const w = window as unknown as {
-        __TAURI_INTERNALS__?: {
-          invoke: (cmd: string, args?: unknown, o?: unknown) => Promise<unknown>;
-        };
-        __qaCopies?: { held: string[]; release: () => void };
-      };
-      const inner = w.__TAURI_INTERNALS__;
-      if (!inner) return;
-      const original = inner.invoke;
-      let release = (): void => undefined;
-      const gate = new Promise<void>((done) => (release = done));
-      const copies = { held: [] as string[], release: () => release() };
-      w.__qaCopies = copies;
-      inner.invoke = async (cmd, args, o) => {
-        const a = ((args ?? {}) as { args?: unknown[] }).args?.map(String) ?? [];
-        if (cmd === "sidecar_run" && a.includes("libx264") && a.includes("veryfast")) {
-          copies.held.push(a[a.indexOf("-i") + 1] ?? "");
-          await gate;
-        }
-        return original(cmd, args, o);
-      };
-    });
+    const copies = await holdCopies(qa);
     const doc = await projectWith(
       qa,
       tl,
@@ -918,17 +941,20 @@ test.describe("the stage's notices name the clip on the stage at a cut", () => {
       [0, 90],
       [90, 180],
     ]);
-    const held = () =>
-      qa.page.evaluate(
-        () => (window as unknown as { __qaCopies: { held: string[] } }).__qaCopies.held.length,
-      );
     // Files that come in one after the other get their copies one after the other. The person closes the project
     // before either copy is done and opens it again: then both wait at once, and two copies are made side by side.
-    await expect.poll(held, { timeout: 30_000, message: "a copy was started" }).toBeGreaterThan(0);
+    await expect
+      .poll(async () => (await copies.held()).length, { timeout: 30_000, message: "a copy began" })
+      .toBeGreaterThan(0);
     await closeProject(qa);
     await qa.reopen(PROJECT);
     await expect(trackLane(qa.page, "v1")).toBeVisible({ timeout: 30_000 });
-    await expect.poll(held, { timeout: 30_000, message: "both copies were started" }).toBe(2);
+    await expect
+      .poll(async () => (await copies.held()).length, {
+        timeout: 30_000,
+        message: "both copies were started",
+      })
+      .toBe(2);
     const pill = stage(qa.page).getByRole("group", { name: "preparing preview" });
     await expect(pill).toContainText("of 2");
     for (const c of [
@@ -946,10 +972,61 @@ test.describe("the stage's notices name the clip on the stage at a cut", () => {
         .toMatch(new RegExp(`^Preparing preview of ${c.clip.replace(".", "\\.")}`));
       readoutNames(reads, c.frame, fps, `paused at ${t.toFixed(5)} s, on ${c.clip}`);
     }
-    await qa.page.evaluate(() =>
-      (window as unknown as { __qaCopies: { release: () => void } }).__qaCopies.release(),
-    );
+    await copies.release();
     await expect(pill).toHaveCount(0, { timeout: 60_000 });
+  });
+
+  test("four clips waiting for their copies, two made at a time: the copy made next is the one of the clip on the stage", async ({
+    qa,
+    tl,
+  }) => {
+    const fps = 30;
+    const copies = await holdCopies(qa);
+    const doc = await projectWith(
+      qa,
+      tl,
+      await onShellDisk(qa, {
+        "a.mp4": "frames_30.hevc.mp4",
+        "b.mp4": fixture("rgb_3s.hevc.mp4"),
+        "c.mp4": "frames_25.hevc.mp4",
+        "d.mp4": "frames_60.hevc.mp4",
+      }),
+    );
+    expect(spans(doc, "v1")).toEqual([
+      [0, 90],
+      [90, 180],
+      [180, 270],
+      [270, 360],
+    ]);
+    const order = async () => (await copies.held()).map((p) => p.split(/[\\/]/).pop());
+    await expect
+      .poll(async () => (await order()).length, { timeout: 30_000, message: "a copy began" })
+      .toBeGreaterThan(0);
+    await closeProject(qa);
+    await qa.reopen(PROJECT);
+    await expect(trackLane(qa.page, "v1")).toBeVisible({ timeout: 30_000 });
+    // Opened again, all four wait; a's and b's copies are made first, two at a time.
+    await expect
+      .poll(async () => (await order()).sort(), {
+        timeout: 30_000,
+        message: "a's and b's copies began",
+      })
+      .toEqual(["a.mp4", "b.mp4"]);
+    // The person pauses just past the middle of c's last frame and d's first: the stage is on d.
+    const t = between(269, fps, 1);
+    await holdAt(qa.page, t);
+    const reads = await playheadSeconds(qa.page);
+    readoutNames(reads, 270, fps, `paused at ${t.toFixed(5)} s, on d.mp4`);
+    await qa.page.waitForTimeout(300);
+    // a's copy ends: the next one made is d's, the clip on the stage, not c's.
+    await copies.release("/a.mp4");
+    await expect
+      .poll(async () => (await order()).length, { timeout: 30_000, message: "a third copy began" })
+      .toBe(3);
+    const made = await order();
+    note("copy-order", { t, reads, made });
+    expect(made[2], `paused at ${t.toFixed(5)} s, on d.mp4: the copy made next`).toBe("d.mp4");
+    await copies.release();
   });
 });
 
