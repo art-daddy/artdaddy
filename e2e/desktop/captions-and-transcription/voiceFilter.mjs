@@ -10,9 +10,19 @@
 // ANSWERED over MCP, and what it ASKED THE ENGINE to run: every whisper-cli launch the page submits to the job supervisor
 // is recorded (its arguments, and how and when it ended) by a probe on the page's own IPC requests. Every wait is timed.
 //
-// Scenarios (the QA table of art-daddy/artdaddy#84):
-//   V1  music only (an audio file, then a music video): kept as no speech in ONE launch, the filter alone; no failure card;
-//       nothing remembered (language, pace) that changes the next file
+// Scenarios (the QA table of art-daddy/artdaddy#84), in two sessions of the app:
+//   Part A, first, on its own (a reload that turns the filter off would change every row after it):
+//   V12 one-word answers in room tone, "Yes." said as usual, and "Yes.", "No." and "Okay." said quickly (about 0.16 s
+//       of voice each): kept as speech, with the word (the #84 review's finding 5)
+//   V3w word-by-word captions (max_words 1) lose no more words with the filter than the same captions without it (the
+//       review's finding 1)
+//   V8b the switch goes off while a filtered run is in flight: a request after it is not answered from that run (finding 4)
+//   V11 the page reloads while a decode runs: the next page keeps the transcript with the filter's record, and the next
+//       file is still heard by the filter first (finding 2)
+//   Part B, after a restart:
+//   V1  music only (an audio file; the same music as 48 kHz stereo AAC, as the builder's real-engine smoke encodes it;
+//       a music video): kept as no speech in ONE launch, the filter alone; no failure card; nothing remembered
+//       (language, pace) that changes the next file
 //   V2  the next speech file after the music: the filter, then ONE greedy decode, its language
 //   V3  a music intro and outro around speech (20 s, speech, 20 s), placed later on the timeline: add_captions puts no
 //       caption over the music and captions the first spoken word
@@ -25,13 +35,9 @@
 //       captions across the pauses timed against it (a known residual: reported, not failed)
 //   V8  the off-switch `speech_voice_filter`, served by the stand-in server: no filter launch, a transcript made with the
 //       filter is not reused; on again, it is read again
-//   V9  the filter cannot start (its model is not in the install): files are decoded as before, no failure card
+//   V11b the page reloads while the filter's own launch runs: as V11
 //   V10 close and reopen the project, and after a restart: the no-speech result is kept, no engine launch
-//   V11 the page reloads while a decode runs, V11b while the filter's own launch runs: the next page keeps the transcript
-//       with the filter's record, and the next file is still heard by the filter first (the #84 review's finding 2)
-//   V3w word-by-word captions (max_words 1) hold every word get_transcript gives for the clip (the review's finding 1)
-//   V8b the switch goes off while a filtered run is in flight: a request after it is not answered from that run (finding 4)
-//   V12 a one-word answer ("yes"), said as usual and said quickly (under 250 ms of voice), is kept as speech (finding 5)
+//   V9  the filter cannot start (its model is not in the install): files are decoded as before, no failure card
 //   T1, T2  how long the music and a 60 s speech file take from the start of transcription to the result
 //
 // What it needs:
@@ -49,7 +55,9 @@
 //   in its own language" is reported "not run". Everything else is generated here: the music by ffmpeg's aevalsrc (the
 //   #278 recipe), the speech by the system's own voice (System.Speech), the room tone by anoisesrc.
 // - ARTDADDY_QA_GATE: optional command whose first line of output is kept beside each time (a busy-PC check).
-// - ARTDADDY_QA_VAD_ONLY=V11b: only the reload during the filter's own launch, in a fresh session.
+// - ARTDADDY_QA_VAD_ONLY=V9: only V9 and V10 after a restart (a project with the music, then a start without the filter's model).
+// - ARTDADDY_QA_VAD_ONLY=A: Part A only. ARTDADDY_QA_VAD_ONLY=V11b: only the reload during the filter's own launch, in a
+//   fresh session.
 // - One real-app run at a time on a shared PC: run it inside the PC's real-app slot or lock. It refuses to start
 //   while another ArtDaddy runs.
 // - Projects are named `sweep_qa-export vad84 …` and removed through the app at the end.
@@ -71,6 +79,7 @@ import {
 import path from "node:path";
 
 import { record } from "../../lib/timing.mjs";
+import { projectsRoot } from "../webdriver.mjs";
 import {
   App,
   buildShell,
@@ -412,7 +421,7 @@ function makeInputs() {
       "nofilter_speech.wav",
     ),
   };
-  // V12: a one-word answer in room tone, said as usual and said quickly (under the filter's 250 ms shortest speech).
+  // V12: a one-word answer in room tone, said as usual and said quickly (about 0.16 s of voice: under the 250 ms the filter kept at first).
   const yes = (name, rate, maxVoiceS) => {
     let word = speak("Yes.", p(`${name}.word.wav`), rate);
     let v = voiceBounds(word);
@@ -436,6 +445,53 @@ function makeInputs() {
   };
   inputs.yesNormal = yes("yes_normal", 0, 0);
   inputs.yesShort = yes("yes_short", 8, 0.17);
+  // The builder's round 2 kept quick one-word answers at 144 ms: "No." and "Okay." said as quickly.
+  const quickWord = (name, text, maxVoiceS, aim = 0.9) => {
+    let word = speak(text, p(`${name}.word.wav`), 8);
+    let v = voiceBounds(word);
+    if (v.offset - v.onset > maxVoiceS) {
+      const factor = Math.min(4, (v.offset - v.onset) / (maxVoiceS * aim));
+      const tempo =
+        factor > 2 ? `atempo=2.0,atempo=${(factor / 2).toFixed(3)}` : `atempo=${factor.toFixed(3)}`;
+      ff(["-i", word, "-af", tempo, p(`${name}.fast.wav`)], `a shorter ${text}`);
+      word = p(`${name}.fast.wav`);
+      v = voiceBounds(word);
+    }
+    const file = stamped(
+      concat(p(`${name}.wav`), [
+        roomTone(p(`${name}.a.wav`), 1),
+        word,
+        roomTone(p(`${name}.b.wav`), 1.5),
+      ]),
+      `${name}.wav`,
+    );
+    return { file, voiceS: Number((v.offset - v.onset).toFixed(3)), onset: 1 + v.onset };
+  };
+  inputs.noShort = quickWord("no_short", "No.", 0.17);
+  // The builder's quickest kept answer was a 0.154 s "No.": one about that short too.
+  inputs.noShort154 = quickWord("no_154", "No.", 0.155, 1.045);
+  inputs.okayShort = quickWord("okay_short", "Okay.", 0.18);
+  // The #278 music as the builder's real-engine smoke encodes it: 48 kHz stereo AAC at 160 kb/s (the app extracts it).
+  ff(
+    [
+      "-f",
+      "lavfi",
+      "-i",
+      `aevalsrc='${MUSIC}':s=48000:d=32.8`,
+      "-ac",
+      "2",
+      "-c:a",
+      "aac",
+      "-b:a",
+      "160k",
+      p("music48.m4a"),
+    ],
+    "music, 48 kHz stereo AAC",
+  );
+  inputs.music48 = { file: stamped(p("music48.m4a"), "music48k_stereo.m4a", ["-c", "copy"]) };
+  // Part A's own copies of X4 and the pauses file (their own identities: Part B transcribes its own).
+  inputs.x4Redo = { ...inputs.x4, file: stamped(p("x4.wav"), "x4_redo.wav") };
+  inputs.pausesRedo = { ...inputs.pauses, file: stamped(p("pauses.wav"), "pauses_redo.wav") };
   // V8b, V11, V11b: more spoken files, each its own identity.
   inputs.inflight = { file: stamped(soup, "inflight.wav"), script: SOUP };
   inputs.reloadDecode = { file: stamped(soup, "reload_decode.wav"), script: SOUP };
@@ -710,15 +766,16 @@ async function untilReady(mcp, tool, args, ms = 600_000) {
   }
 }
 
-/** Word-by-word captions (max_words 1) on `track`, against get_transcript's words for `clip`: every word the transcript
- *  gives should become a caption (art-daddy/artdaddy#84 review, finding 1: words clamped onto one time were lost). */
-async function oneWordCaptions(mcp, project, clip, track, textTrack) {
+/** Captions on `track` (word by word with `maxWords` 1, the default chunking with null), against get_transcript's words
+ *  for `clip`: every word the transcript gives should be in a caption (art-daddy/artdaddy#84 review, finding 1: words
+ *  clamped onto one time were lost). */
+async function oneWordCaptions(mcp, project, clip, track, textTrack, maxWords = 1) {
   const tr = await untilReady(mcp, "get_transcript", { clip_id: clip?.id });
   const rows = (tr.json?.clips ?? []).flatMap((c) => c.words ?? []);
   const cap = await untilReady(mcp, "add_captions", {
     track_id: track,
     text_track_id: textTrack,
-    max_words: 1,
+    ...(maxWords ? { max_words: maxWords } : {}),
   });
   const caps = await savedCaptions(project, cap.json?.caption_group);
   const rowWords = rows.flatMap((r) => words(r[1]));
@@ -736,6 +793,10 @@ async function oneWordCaptions(mcp, project, clip, track, textTrack) {
     wordsSharingAStartFrame: starts.length - new Set(starts).size,
     firstRows: rows.slice(0, 6),
     firstCaptions: caps.slice(0, 6).map((c) => [captionText(c), c.timeline_in, c.timeline_out]),
+    lastCaptions: caps.slice(-6).map((c) => [captionText(c), c.timeline_in, c.timeline_out]),
+    shortestCaptionFrames: caps.length
+      ? Math.min(...caps.map((c) => Number(c.timeline_out) - Number(c.timeline_in)))
+      : null,
     reply: cap.json?.ok === false ? cap.json : undefined,
   };
 }
@@ -827,6 +888,16 @@ async function launchApp(app, label, standIn) {
     ),
     standIn: standIn.url,
   });
+  // The app keeps the last answer about its switches; a run that killed the app can leave an older one on disk (the
+  // stand-in's file says on). Every session starts with the switch as the server says it, before anything is imported.
+  const launched = report.build.launches.at(-1);
+  if (launched.switchOn !== true) {
+    launched.switchOnAfterAsking = await serveSwitch(d, true);
+    info(`${label}: the app started with the switch it last stored off; asked the stand-in again`, {
+      stored: launched.switchOn,
+      now: launched.switchOnAfterAsking,
+    });
+  }
   return d;
 }
 
@@ -891,11 +962,16 @@ async function reloadDuring(d, project, input, when) {
   await importInto(d, project, [input.file]);
   let hit = null;
   for (const end = Date.now() + 300_000; Date.now() < end && !hit; await sleep(60)) {
-    const ls = forFile((await launchesNow(d)).slice(lb), input.name);
-    hit = when === "prepass" ? ls.find((l) => filterAlone(l)) : ls.find((l) => !filterAlone(l));
+    const since = (await launchesNow(d)).slice(lb);
+    // The filter's own launch is a job of its own kind with no file label (it names each file's scratch only): it is the
+    // first one after this import, which is the only file being transcribed. A decode names its file.
+    hit =
+      when === "prepass"
+        ? since.find((l) => filterAlone(l))
+        : forFile(since, input.name).find((l) => !filterAlone(l));
     if (!hit && cacheNow().size !== before.size) break;
   }
-  const pre = forFile((await launchesNow(d)).slice(lb), input.name).map((l) => ({
+  const pre = (await launchesNow(d)).slice(lb).map((l) => ({
     ...brief(l),
     submittedAt: l.at,
     endedAt: l.end?.ended_at ?? null,
@@ -929,8 +1005,238 @@ async function reloadDuring(d, project, input, when) {
     hitLaunch: { ...brief(hit), submittedAt: hit.at, supervisor: hitJob },
     pre,
     fresh,
-    after: forFile(await launchesNow(d), input.name).map(brief),
+    // The page after the reload has its own probe: everything it launched is this file's (nothing else is imported).
+    after: (await launchesNow(d)).map(brief),
   };
+}
+
+/** Part A, in a session of its own, first: the four rows that failed on 3156e88e (the one-word answers, word-by-word
+ *  captions, the switch turned off while a filtered run is in flight, a reload during the decode). A reload that leaves
+ *  the session without the filter changes every row after it, so Part B runs after a restart. */
+async function redoRows(d, app, project, inputs, fps) {
+  // ── V12: one-word answers, said as usual and said quickly ──
+  const quick = [
+    ["yesNormal", /\byes\b/i],
+    ["yesShort", /\byes\b/i],
+    ["noShort", /\bno\b/i],
+    ["noShort154", /\bno\b/i],
+    ["okayShort", /\b(okay|ok)\b/i],
+  ];
+  for (const [key, said] of quick) {
+    const input = inputs[key];
+    const r = await importAndKeep(d, project, [input.file]);
+    const e = r.fresh.map(entryFacts);
+    report.launches[key] = r.launches.map(brief);
+    report.kept = { ...(report.kept ?? {}), [key]: e };
+    const mcp = await mcp0(d, app);
+    const look = mcp
+      ? await mcp.call("inspect_media", { media_ref: input.name, wait_seconds: 30 })
+      : null;
+    const text = look
+      ? (look.json?.transcript?.segments ?? []).map((s) => s[0]).join(" ")
+      : (e[0]?.text ?? "");
+    report.replies[`${key}Look`] = look?.json?.transcript ?? null;
+    check(
+      `V12: "${input.name}" (${input.voiceS} s of voice) is kept as speech, with its word`,
+      e.length >= 1 && e[0].speech?.found === true && said.test(text),
+      JSON.stringify({ kept: e, said: text, launches: report.launches[key] }),
+    );
+  }
+  const mcp = await mcp0(d, app);
+  if (!mcp) {
+    report.notRun.push(
+      `V3w, V8b: port 19787 is held by ${mcpPortHolder() ?? "nobody"}, not this app`,
+    );
+    return;
+  }
+  // ── V3w: word-by-word captions with the filter (judged against the same without it, below) ──
+  const X4_AT = 5 * fps;
+  const own = {};
+  for (const [key, input, track, at] of [
+    ["x4", inputs.x4Redo, "a_x4r", X4_AT],
+    ["pauses", inputs.pausesRedo, "a_pausesr", 0],
+  ]) {
+    const r = await importAndKeep(d, project, [input.file]);
+    report.launches[`${key}Redo`] = r.launches.map(brief);
+    const made = await mcp.call("add_track", { id: track, kind: "audio" });
+    if (made.json?.ok === false)
+      throw new Error(`add_track ${track}: ${JSON.stringify(made.json)}`);
+    const lib = JSON.parse(
+      readFileSync(path.join(project.dir, "internals", "library.json"), "utf8"),
+    );
+    await place(
+      d,
+      project,
+      (lib.clips ?? []).find((c) => c.filename === input.name),
+      track,
+      at,
+    );
+    const clip = (savedTimeline(project)?.tracks ?? []).find((t) => t.id === track)?.clips?.[0];
+    own[key] = { clip, track };
+  }
+  const oneWord = { on: {}, off: {} };
+  const full = { on: {}, off: {} };
+  for (const key of ["x4", "pauses"]) {
+    oneWord.on[key] = await oneWordCaptions(
+      mcp,
+      project,
+      own[key].clip,
+      own[key].track,
+      `words_${key}`,
+    );
+    // The default captions too (the review's finding 1 lost words there as well, on the real engine).
+    full.on[key] = await oneWordCaptions(
+      mcp,
+      project,
+      own[key].clip,
+      own[key].track,
+      `captions_${key}`,
+      null,
+    );
+    for (const [what, w] of [
+      ["word-by-word captions", oneWord.on[key]],
+      ["the default captions", full.on[key]],
+    ])
+      check(
+        `V3w: ${what} on ${key} hold every word get_transcript gives (filter on)`,
+        w.transcriptWords > 0 && w.inOrder === w.transcriptWords,
+        JSON.stringify({
+          words: w.transcriptWords,
+          inCaptions: w.inOrder,
+          missing: w.missing,
+          sharing: w.wordsSharingAStartFrame,
+          shortestCaptionFrames: w.shortestCaptionFrames,
+          lastCaptions: w.lastCaptions,
+        }),
+      );
+  }
+  // ── V8b: the switch goes off while a filtered run is in flight; while it is off, the same captions without the
+  // filter (what staging's decode gives) and the quick answers without the filter ──
+  {
+    const before = cacheNow();
+    const lb = (await launchesNow(d)).length;
+    await importInto(d, project, [inputs.inflight.file]);
+    let decoding = null;
+    for (const end = Date.now() + 300_000; Date.now() < end && !decoding; await sleep(100)) {
+      decoding = forFile((await launchesNow(d)).slice(lb), inputs.inflight.name).find(
+        (l) => !filterAlone(l) && !l.end,
+      );
+      if (!decoding && cacheNow().size !== before.size) break;
+    }
+    if (!decoding) {
+      report.notRun.push(
+        "V8b: the filtered decode had ended before the switch could be turned off",
+      );
+      await serveSwitch(d, false);
+    } else {
+      const off = await serveSwitch(d, false);
+      const lb2 = (await launchesNow(d)).length;
+      const look = await untilReady(mcp, "inspect_media", {
+        media_ref: inputs.inflight.name,
+        wait_seconds: 60,
+      });
+      await settle(d, 3000);
+      const t = look.json?.transcript ?? {};
+      report.replies.inflightAfterOff = t;
+      report.launches.inflight = (await launchesNow(d)).slice(lb).map(brief);
+      const after = (await launchesNow(d)).slice(lb2);
+      const filtered = "no_speech" in t || "speech" in t;
+      check(
+        "V8b: a request made after the switch went off is not answered from the in-flight filtered run",
+        off === false && !filtered && (t.segments ?? []).length > 0,
+        JSON.stringify({
+          switchOff: off === false,
+          fieldsOfTheFilter: filtered,
+          segments: (t.segments ?? []).length,
+          launchesAfterTheSwitch: after.map(brief),
+        }),
+      );
+      info("V8b: what ran after the switch went off", after.map(brief));
+    }
+    for (const key of ["x4", "pauses"]) {
+      oneWord.off[key] = await oneWordCaptions(
+        mcp,
+        project,
+        own[key].clip,
+        own[key].track,
+        `words_${key}_off`,
+      );
+      const on = oneWord.on[key];
+      const off = oneWord.off[key];
+      report[`oneWord_${key}_filterOn`] = on;
+      report[`oneWord_${key}_filterOff`] = off;
+      const lostOn = on.transcriptWords - on.inOrder;
+      const lostOff = off.transcriptWords - off.inOrder;
+      check(
+        `V3w: word-by-word captions on ${key} lose no more words with the filter than without it`,
+        on.transcriptWords > 0 && lostOn <= lostOff,
+        JSON.stringify({
+          filterOn: {
+            words: on.transcriptWords,
+            lost: lostOn,
+            missing: on.missing,
+            sharing: on.wordsSharingAStartFrame,
+          },
+          filterOff: {
+            words: off.transcriptWords,
+            lost: lostOff,
+            missing: off.missing,
+            sharing: off.wordsSharingAStartFrame,
+          },
+        }),
+      );
+      // art-daddy/backlog#326 (word-by-word captions dropped words that share a start time, without the filter too) is
+      // fixed on this branch, so its known-bug mark is gone: a word lost here again is a failure.
+      check(
+        `V3w: word-by-word captions on ${key} hold every word get_transcript gives, without the filter`,
+        off.transcriptWords > 0 && lostOff === 0,
+        JSON.stringify({
+          lost: lostOff,
+          missing: off.missing,
+          wordsSharingAStartFrame: off.wordsSharingAStartFrame,
+        }),
+      );
+      full.off[key] = await oneWordCaptions(
+        mcp,
+        project,
+        own[key].clip,
+        own[key].track,
+        `captions_${key}_off`,
+        null,
+      );
+      report[`captions_${key}`] = { filterOn: full.on[key], filterOff: full.off[key] };
+      info(`V3w: the default captions on ${key} without the filter (what staging places)`, {
+        words: full.off[key].transcriptWords,
+        inCaptions: full.off[key].inOrder,
+        missing: full.off[key].missing,
+        shortestCaptionFrames: full.off[key].shortestCaptionFrames,
+        lastCaptions: full.off[key].lastCaptions,
+      });
+      // V7 early: the filter keeps the words the decode without it keeps, on the same file.
+      if (key === "pauses")
+        check(
+          "V7: the pauses file keeps as many words with the filter as without it",
+          on.transcriptWords > 0 && on.transcriptWords >= 0.98 * off.transcriptWords,
+          `${on.transcriptWords} with the filter, ${off.transcriptWords} without`,
+        );
+    }
+    for (const [key] of quick.slice(1)) {
+      const r = await untilReady(mcp, "inspect_media", {
+        media_ref: inputs[key].name,
+        wait_seconds: 60,
+      });
+      report.replies[`${key}FilterOff`] = r.json?.transcript ?? r.json;
+      info(
+        `V12: "${inputs[key].name}" with the filter OFF`,
+        (r.json?.transcript?.segments ?? []).map((s) => s[0]).join(" ") ||
+          JSON.stringify(r.json).slice(0, 200),
+      );
+    }
+    const on = await serveSwitch(d, true);
+    check("V8b: the switch is back on", on === true, String(on));
+  }
+  // ── V11: the page reloads during the decode, right after the filter's own launch ──
+  await reloadRow(d, project, inputs, "V11", "reloadDecode", "decode", "afterReload1");
 }
 
 async function main() {
@@ -959,10 +1265,22 @@ async function main() {
     report.notRun.push("everything: ARTDADDY_QA_VAD_INPUTS_ONLY=1 made the inputs only");
     return;
   }
+  // Inside the real-app slot no other ArtDaddy should run and port 19787 should be free; one still closing is waited
+  // for briefly, and an app that stays is not this run's, so never build or start beside it (its exe may be the shared
+  // debug build this run rebuilds).
+  for (
+    const end = Date.now() + 120_000;
+    (otherAppsRunning().length || mcpPortHolder()) && Date.now() < end;
+  )
+    await sleep(5000);
   const others = otherAppsRunning();
   if (others.length)
     throw new Error(
       `another ArtDaddy is running (${others.map((o) => o.pid).join(", ")}): this run waits for it to close`,
+    );
+  if (mcpPortHolder())
+    throw new Error(
+      `port 19787 is held by process ${mcpPortHolder()}, not this run's app: not starting beside it`,
     );
   if (!existsSync(MODEL)) {
     report.notRun.push(
@@ -995,13 +1313,121 @@ async function main() {
   const clips = {};
   try {
     let d = await launchApp(app, "first start", standIn);
-    main = await newProject(d, "vad84 main");
-    const fps = Number(savedTimeline(main)?.canvas?.fps) || 30;
-    report.fps = fps;
+    let mcp = null;
+    /** V9, and V10 after a restart: the app started again with the filter's model missing from its install. */
+    const v9Rows = async () => {
+      await app.stop();
+      mcpCached = null;
+      renameSync(FILTER_MODEL, FILTER_MODEL_HIDDEN);
+      report.v9 = { hidden: FILTER_MODEL, absentAtLaunch: !existsSync(FILTER_MODEL) };
+      try {
+        d = await launchApp(app, "the filter's model missing", standIn);
+      } catch (e) {
+        // A start whose page never answers (seen once on this busy PC): stop it and start once more.
+        info("V9: the start failed; starting once more", String(e?.message ?? e));
+        await app.stop();
+        await sleep(5000);
+        d = await launchApp(app, "the filter's model missing, second try", standIn);
+      }
+      check(
+        "V9: the switch is on in this session (only the model is missing)",
+        (report.build.launches.at(-1).switchOnAfterAsking ??
+          report.build.launches.at(-1).switchOn) === true,
+        JSON.stringify({
+          stored: report.build.launches.at(-1).switchOn,
+          now: report.build.launches.at(-1).switchOnAfterAsking,
+        }),
+      );
+      nofilter = await newProject(d, "vad84 nofilter");
+      const r1 = await importAndKeep(d, nofilter, [inputs.nfMusic.file]);
+      const r2 = await importAndKeep(d, nofilter, [inputs.nfSpeech.file]);
+      const all = [...r1.launches, ...r2.launches];
+      report.launches.noFilter = all.map(brief);
+      check(
+        "V9: no launch carries the filter",
+        all.length >= 2 && all.every((l) => !filterAlone(l) && !l.args.includes("--vad")),
+        JSON.stringify(report.launches.noFilter),
+      );
+      const e1 = r1.fresh.map(entryFacts);
+      const e2 = r2.fresh.map(entryFacts);
+      report.kept = { ...(report.kept ?? {}), noFilter: [...e1, ...e2] };
+      check(
+        "V9: the music is decoded as before (kept without the filter's record)",
+        e1.length >= 1 && !e1[0].vad && e1[0].speech === null,
+        JSON.stringify(e1),
+      );
+      check(
+        "V9: the speech is decoded as before, with its words",
+        e2.length >= 1 && !e2[0].vad && e2[0].sentences > 0 && e2[0].language === "en",
+        JSON.stringify(e2),
+      );
+      await sleep(2000);
+      check("V9: no transcription failure card", !(await failureCard(d)), await failureCard(d));
+      const told = await d.eval("document.body.innerText.match(/voice filter[^\\n]*/i)?.[0] ?? ''");
+      info("V9: what the person is shown about the filter", told || "nothing");
+      // V10, after a restart: the main project's no-speech result is still there.
+      await openMenu(d, "File", "Close Project");
+      await d.waitFor("!location.pathname.startsWith('/p/')", 30_000);
+      if (mcpPortHolder() === app.pid) {
+        mcp = await mcp0(d, app);
+        const lb = (await launchesNow(d)).length;
+        await mcp.call("manage_project", { action: "open", id: main.id });
+        await d.waitFor(
+          "location.pathname.startsWith('/p/') && !!document.querySelector('[data-track-id]')",
+          120_000,
+        );
+        const tr = await untilReady(mcp, "get_transcript", { clip_id: clips.music?.id });
+        const m = (tr.json?.clips ?? [])[0];
+        check(
+          "V10: after an app restart, the music clip is still no speech",
+          m?.speech === "none",
+          JSON.stringify(tr.json).slice(0, 300),
+        );
+        await sleep(3000);
+        check(
+          "V10: after an app restart, nothing was transcribed again",
+          (await launchesNow(d)).length === lb,
+          JSON.stringify((await launchesNow(d)).slice(lb).map(brief)),
+        );
+      } else report.notRun.push("V10 after a restart: port 19787 not held by this app");
+    };
+    if (process.env.ARTDADDY_QA_VAD_ONLY === "V9") {
+      main = await newProject(d, "vad84 main");
+      await importAndKeep(d, main, [inputs.music.file]);
+      mcp = await mcp0(d, app);
+      if (!mcp) throw new Error("V9 alone needs this app on port 19787");
+      await mcp.call("add_track", { id: "a_music", kind: "audio" });
+      const lib = JSON.parse(
+        readFileSync(path.join(main.dir, "internals", "library.json"), "utf8"),
+      );
+      await place(
+        d,
+        main,
+        (lib.clips ?? []).find((c) => c.filename === inputs.music.name),
+        "a_music",
+        0,
+      );
+      clips.music =
+        (savedTimeline(main)?.tracks ?? []).find((t) => t.id === "a_music")?.clips?.[0] ?? null;
+      await v9Rows();
+      return;
+    }
     if (process.env.ARTDADDY_QA_VAD_ONLY === "V11b") {
+      main = await newProject(d, "vad84 main");
       await reloadRow(d, main, inputs, "V11b", "reloadPrepass", "prepass", "afterReload2");
       return;
     }
+    // ── Part A, first: the rows that failed on 3156e88e, in a session of their own ──
+    const redo = await newProject(d, "vad84 redo");
+    await redoRows(d, app, redo, inputs, Number(savedTimeline(redo)?.canvas?.fps) || 30);
+    if (process.env.ARTDADDY_QA_VAD_ONLY === "A") return;
+    // ── Part B: every other row, in a fresh session ──
+    await app.stop();
+    mcpCached = null;
+    d = await launchApp(app, "second start", standIn);
+    main = await newProject(d, "vad84 main");
+    const fps = Number(savedTimeline(main)?.canvas?.fps) || 30;
+    report.fps = fps;
 
     // ── T2: a 60 s speech file, the first transcription of the run ──
     {
@@ -1043,10 +1469,12 @@ async function main() {
       const r = await importAndKeep(d, main, [inputs.music.file]);
       const e = r.fresh.map(entryFacts);
       report.launches.music = r.launches.map(brief);
-      const ls = forFile(r.launches, inputs.music.name);
+      // Only this file is being transcribed: every launch since its import is its own (the filter's own launch carries
+      // no file label).
+      const ls = r.launches;
       check(
         "V1: the music cost ONE launch, the filter alone (no decode)",
-        r.launches.length === 1 && ls.length === 1 && filterAlone(ls[0]),
+        ls.length === 1 && filterAlone(ls[0]),
         JSON.stringify(report.launches.music),
       );
       check(
@@ -1106,6 +1534,28 @@ async function main() {
       check("V1b: no transcription failure card", !(await failureCard(d)), await failureCard(d));
     }
 
+    // ── V1c: the music as the builder's real-engine smoke encodes it (48 kHz stereo AAC 160k; the app extracts it) ──
+    {
+      const r = await importAndKeep(d, main, [inputs.music48.file]);
+      const e = r.fresh.map(entryFacts);
+      report.launches.music48 = r.launches.map(brief);
+      check(
+        "V1c: the 48 kHz stereo AAC music is kept as no speech in one launch, the filter alone",
+        r.launches.length === 1 &&
+          filterAlone(r.launches[0]) &&
+          e[0]?.speech?.found === false &&
+          e[0]?.language === null &&
+          e[0]?.sentences === 0,
+        JSON.stringify({ launches: report.launches.music48, kept: e }),
+      );
+      if (r.launches[0] && r.fresh[0])
+        time(
+          "captions: voice filter: transcription start to result, 32.8 s music, 48 kHz stereo AAC (dev build)",
+          Math.round(r.fresh[0].mtime - r.launches[0].at),
+        );
+      check("V1c: no transcription failure card", !(await failureCard(d)), await failureCard(d));
+    }
+
     // ── V2: the next speech file after the music (speech with long pauses: also V7) ──
     {
       const r = await importAndKeep(d, main, [inputs.pauses.file]);
@@ -1131,25 +1581,6 @@ async function main() {
         "V2: English is still this PC's language",
         (await remembered(d)) === "en",
         String(await remembered(d)),
-      );
-    }
-
-    // ── V12: a one-word answer ("yes"), said as usual and said quickly ──
-    for (const key of ["yesNormal", "yesShort"]) {
-      const input = inputs[key];
-      const r = await importAndKeep(d, main, [input.file]);
-      const e = r.fresh.map(entryFacts);
-      report.launches[key] = r.launches.map(brief);
-      report.kept = { ...(report.kept ?? {}), [key]: e };
-      const look = await mcp0(d, app).then((m) =>
-        m ? m.call("inspect_media", { media_ref: input.name, wait_seconds: 30 }) : null,
-      );
-      const said = look ? (look.json?.transcript?.segments ?? []).map((s) => s[0]).join(" ") : null;
-      report.replies[`${key}Look`] = look?.json?.transcript ?? null;
-      check(
-        `V12: a spoken "yes" (${input.voiceS} s of voice) is kept as speech, not as no speech`,
-        e.length >= 1 && e[0].speech?.found === true && /\byes\b/i.test(said ?? e[0].text),
-        JSON.stringify({ kept: e, said, launches: report.launches[key] }),
       );
     }
 
@@ -1197,67 +1628,63 @@ async function main() {
       const soupWords = words(SOUP);
       const score = (f) => inOrder(soupWords, words(f.text)) / soupWords.length;
       const x6 = facts.filter((f) => f.speech?.found).sort((a, b) => score(b) - score(a))[0];
-      const x6Launches = forFile(ls, inputs.x6.name);
+      // The filter's own launches carry no file label (a job of their own kind): X6, imported alone and first, has the one
+      // over one file; the batch has the one over three. A decode names its files.
+      const prepasses = ls.filter((l) => filterAlone(l));
+      const x6Prepass = prepasses.find((l) => filesOf(l).length === 1) ?? null;
+      const x6Decodes = forFile(ls, inputs.x6.name).filter((l) => !filterAlone(l));
       check(
         "V4: the long intro: the filter, then one decode",
-        JSON.stringify(x6Launches.map(filterAlone)) === "[true,false]",
-        JSON.stringify(x6Launches.map(brief)),
+        !!x6Prepass && x6Decodes.length === 1 && x6Prepass.at < x6Decodes[0].at,
+        JSON.stringify({ prepass: x6Prepass && brief(x6Prepass), decodes: x6Decodes.map(brief) }),
       );
       check(
-        "V4: the long intro is heard as English",
-        x6?.language === "en",
-        JSON.stringify({ language: x6?.language, heard: x6Launches.map((l) => brief(l).heard) }),
+        "V4: the long intro is heard as English, decoded greedily",
+        x6?.language === "en" && x6Decodes.every((l) => argOf(l, "-bs") === "1"),
+        JSON.stringify({ language: x6?.language, heard: x6Decodes.map((l) => brief(l).heard) }),
       );
       if (x6 && facts.length) info("V4: X6 import to kept (ms)", Math.round(x6.mtime - t0));
       const own = (n) => libraryNames.get(n) ?? n;
       const batchNames = [inputs.batchEn.name, inputs.batchMusic.name, inputs.batchOther.name].map(
         own,
       );
-      const batch = ls.filter((l) =>
-        labelsOf(l).some((x) => batchNames.some((n) => x.includes(n))),
+      const batchPrepass = prepasses.find((l) => filesOf(l).length === 3) ?? null;
+      const batchDecodes = ls.filter(
+        (l) => !filterAlone(l) && labelsOf(l).some((x) => batchNames.some((n) => x.includes(n))),
       );
-      info("V6: how the batch ran (a run over several files lists them all)", batch.map(brief));
-      // Which files a launch really handed the engine: a run's record lists every file it was made for, but a file the
-      // filter heard no voice in leaves the decode's -f list. The filter's launch lists them in the record's order.
-      const handed = (l, filterL) => {
-        const labels = labelsOf(l);
-        if (labels.length === 1) return labels;
-        const all = filesOf(filterL ?? l);
-        const mine = new Set(filesOf(l));
-        return labels.filter((_, i) => mine.has(all[i]));
-      };
-      const sharedFilter = batch.find((l) => filterAlone(l) && labelsOf(l).length > 1) ?? null;
-      const decodedNames = batch
-        .filter((l) => !filterAlone(l))
-        .flatMap((l) => handed(l, labelsOf(l).length > 1 ? sharedFilter : null));
-      const shared =
-        !!sharedFilter &&
-        labelsOf(sharedFilter).some((x) => x.includes(own(inputs.batchMusic.name)));
-      if (shared)
-        check(
-          "V6: the music shared a run with the speech files (one filter launch over the three)",
-          true,
-          JSON.stringify(
-            batch.map((l) => ({ labels: labelsOf(l), handed: handed(l, sharedFilter) })),
-          ),
-        );
-      else
+      const handed = new Set(batchDecodes.flatMap(filesOf));
+      const dropped = batchPrepass ? filesOf(batchPrepass).filter((w) => !handed.has(w)) : [];
+      info("V6: how the batch ran", {
+        prepass: batchPrepass && brief(batchPrepass),
+        decodes: batchDecodes.map(brief),
+        leftOutOfTheDecode: dropped.length,
+      });
+      if (!batchPrepass)
         report.notRun.push(
-          `V6 batch path: the three files did not share a run (${JSON.stringify(batch.map((l) => labelsOf(l)))}); the outcomes below are each file's own`,
+          `V6 batch path: no filter launch over the three files (${JSON.stringify(prepasses.map(brief))})`,
         );
       check(
-        "V6: the music in the middle is never decoded",
-        !decodedNames.some((x) => x.includes(own(inputs.batchMusic.name))),
-        JSON.stringify({ decoded: decodedNames }),
+        "V6: one filter launch over the three files (they shared a run)",
+        !!batchPrepass,
+        JSON.stringify(prepasses.map(brief)),
       );
       check(
-        "V6: both speech files are decoded",
-        [inputs.batchEn.name, inputs.batchOther.name].every((n) =>
-          decodedNames.some((x) => x.includes(own(n))),
-        ),
-        JSON.stringify({ decoded: decodedNames }),
+        "V6: one decode, handed only two of the three files (the music left out)",
+        batchDecodes.length === 1 && filesOf(batchDecodes[0]).length === 2 && dropped.length === 1,
+        JSON.stringify({ decodes: batchDecodes.map(brief), leftOut: dropped.length }),
       );
       const langs = facts.filter((f) => f !== x6).map((f) => f.language);
+      check(
+        "V6: both speech files are decoded, with their words",
+        facts.filter((f) => f !== x6 && f.speech?.found === true && f.sentences > 0).length === 2,
+        JSON.stringify(
+          facts.map((f) => ({
+            language: f.language,
+            found: f.speech?.found,
+            sentences: f.sentences,
+          })),
+        ),
+      );
       check(
         "V6: the music is kept as no speech (language null)",
         facts.some((f) => f.speech?.found === false && f.language === null),
@@ -1281,7 +1708,7 @@ async function main() {
       );
       return;
     }
-    let mcp = await mcp0(d, app);
+    mcp = await mcp0(d, app);
     const lib =
       JSON.parse(readFileSync(path.join(main.dir, "internals", "library.json"), "utf8")).clips ??
       [];
@@ -1483,13 +1910,6 @@ async function main() {
         `${said} of ${words(SOUP).length}`,
       );
     }
-    // ── V3w: word-by-word captions (max_words 1) hold every word the transcript gives (review finding 1). Judged in V8,
-    // against the same captions made without the filter (what staging's decode gives) ──
-    const oneWord = { on: {}, off: {} };
-    for (const key of ["x4", "pauses"]) {
-      oneWord.on[key] = await oneWordCaptions(mcp, main, clips[key], tracks[key], `words_${key}`);
-      report[`oneWord_${key}_filterOn`] = oneWord.on[key];
-    }
     // ── V4: captions on X6 (the long intro) ──
     {
       const cap = await untilReady(mcp, "add_captions", {
@@ -1632,50 +2052,6 @@ async function main() {
         worse.every((v) => v <= 0.3),
         JSON.stringify(worse),
       );
-      // V3w judged: the same word-by-word captions without the filter, what staging's decode gives.
-      for (const key of ["x4", "pauses"]) {
-        oneWord.off[key] = await oneWordCaptions(
-          mcp,
-          main,
-          clips[key],
-          tracks[key],
-          `words_${key}_off`,
-        );
-        report[`oneWord_${key}_filterOff`] = oneWord.off[key];
-        const on = oneWord.on[key];
-        const off = oneWord.off[key];
-        const lostOn = on.transcriptWords - on.inOrder;
-        const lostOff = off.transcriptWords - off.inOrder;
-        check(
-          `V3w: word-by-word captions on ${key} lose no more words with the filter than without it`,
-          on.transcriptWords > 0 && lostOn <= lostOff,
-          JSON.stringify({
-            filterOn: { lost: lostOn, missing: on.missing },
-            filterOff: { lost: lostOff, missing: off.missing },
-          }),
-        );
-        check(
-          `V3w: word-by-word captions on ${key} hold every word get_transcript gives, without the filter`,
-          off.transcriptWords > 0 && lostOff === 0,
-          JSON.stringify({
-            lost: lostOff,
-            missing: off.missing,
-            wordsSharingAStartFrame: off.wordsSharingAStartFrame,
-          }),
-          "Word-by-word captions (max_words 1) drop words that share a start time (shipped behaviour: it happens without the voice filter)",
-        );
-      }
-      // V12 without the filter: what the short "yes" gives when nothing is filtered.
-      const yesOff = await untilReady(mcp, "inspect_media", {
-        media_ref: inputs.yesShort.name,
-        wait_seconds: 60,
-      });
-      report.replies.yesShortFilterOff = yesOff.json?.transcript ?? yesOff.json;
-      info(
-        'V12: the quick "yes" with the filter OFF',
-        (yesOff.json?.transcript?.segments ?? []).map((s) => s[0]).join(" ") ||
-          JSON.stringify(yesOff.json).slice(0, 200),
-      );
       // On again: the filter's transcript is read again.
       const on = await serveSwitch(d, true);
       check("V8: the stand-in's answer turned the switch back on", on === true, String(on));
@@ -1692,58 +2068,9 @@ async function main() {
       );
     }
 
-    // ── V8b: the switch goes off while a filtered run is in flight (review finding 4) ──
-    {
-      const before = cacheNow();
-      const lb = (await launchesNow(d)).length;
-      await importInto(d, main, [inputs.inflight.file]);
-      let decoding = null;
-      for (const end = Date.now() + 300_000; Date.now() < end && !decoding; await sleep(100)) {
-        decoding = forFile((await launchesNow(d)).slice(lb), inputs.inflight.name).find(
-          (l) => !filterAlone(l) && !l.end,
-        );
-        if (!decoding && cacheNow().size !== before.size) break;
-      }
-      if (!decoding) {
-        report.notRun.push(
-          "V8b: the filtered decode had ended before the switch could be turned off",
-        );
-      } else {
-        const off = await serveSwitch(d, false);
-        const lb2 = (await launchesNow(d)).length;
-        const look = await untilReady(mcp, "inspect_media", {
-          media_ref: inputs.inflight.name,
-          wait_seconds: 60,
-        });
-        await settle(d, 3000);
-        const t = look.json?.transcript ?? {};
-        report.replies.inflightAfterOff = t;
-        report.launches.inflight = (await launchesNow(d)).slice(lb).map(brief);
-        const filtered = "no_speech" in t || "speech" in t;
-        check(
-          "V8b: a request made after the switch went off is not answered from the in-flight filtered run",
-          off === false && !filtered && (t.segments ?? []).length > 0,
-          JSON.stringify({
-            switchOff: off === false,
-            fieldsOfTheFilter: filtered,
-            segments: (t.segments ?? []).length,
-            launchesAfterTheSwitch: (await launchesNow(d)).slice(lb2).map(brief),
-          }),
-        );
-      }
-      await settle(d, 3000);
-      const on = await serveSwitch(d, true);
-      check("V8b: the switch is back on", on === true, String(on));
-    }
-
-    // ── V11, V11b: the page reloads during the decode, then during the filter's own launch (review finding 2). When the
-    // first leaves the session without the filter, the second is judged in that session: run it alone in a fresh one
-    // with ARTDADDY_QA_VAD_ONLY=V11b ──
-    for (const [row, key, when, next] of [
-      ["V11", "reloadDecode", "decode", "afterReload1"],
-      ["V11b", "reloadPrepass", "prepass", "afterReload2"],
-    ])
-      await reloadRow(d, main, inputs, row, key, when, next);
+    // ── V11b: the page reloads during the filter's own launch (review finding 2; V11, the reload during the decode, ran
+    // in Part A) ──
+    await reloadRow(d, main, inputs, "V11b", "reloadPrepass", "prepass", "afterReload2");
 
     // ── V10: close and reopen ──
     {
@@ -1781,70 +2108,7 @@ async function main() {
     }
 
     // ── V9: the filter cannot start: its model is not in the install ──
-    {
-      await app.stop();
-      mcpCached = null;
-      renameSync(FILTER_MODEL, FILTER_MODEL_HIDDEN);
-      report.v9 = { hidden: FILTER_MODEL, absentAtLaunch: !existsSync(FILTER_MODEL) };
-      d = await launchApp(app, "the filter's model missing", standIn);
-      check(
-        "V9: the switch is on in this session (only the model is missing)",
-        report.build.launches.at(-1).switchOn === true,
-        String(report.build.launches.at(-1).switchOn),
-      );
-      nofilter = await newProject(d, "vad84 nofilter");
-      const r1 = await importAndKeep(d, nofilter, [inputs.nfMusic.file]);
-      const r2 = await importAndKeep(d, nofilter, [inputs.nfSpeech.file]);
-      const all = [...r1.launches, ...r2.launches];
-      report.launches.noFilter = all.map(brief);
-      check(
-        "V9: no launch carries the filter",
-        all.length >= 2 && all.every((l) => !filterAlone(l) && !l.args.includes("--vad")),
-        JSON.stringify(report.launches.noFilter),
-      );
-      const e1 = r1.fresh.map(entryFacts);
-      const e2 = r2.fresh.map(entryFacts);
-      report.kept = { ...(report.kept ?? {}), noFilter: [...e1, ...e2] };
-      check(
-        "V9: the music is decoded as before (kept without the filter's record)",
-        e1.length >= 1 && !e1[0].vad && e1[0].speech === null,
-        JSON.stringify(e1),
-      );
-      check(
-        "V9: the speech is decoded as before, with its words",
-        e2.length >= 1 && !e2[0].vad && e2[0].sentences > 0 && e2[0].language === "en",
-        JSON.stringify(e2),
-      );
-      await sleep(2000);
-      check("V9: no transcription failure card", !(await failureCard(d)), await failureCard(d));
-      const told = await d.eval("document.body.innerText.match(/voice filter[^\\n]*/i)?.[0] ?? ''");
-      info("V9: what the person is shown about the filter", told || "nothing");
-      // V10, after a restart: the main project's no-speech result is still there.
-      await openMenu(d, "File", "Close Project");
-      await d.waitFor("!location.pathname.startsWith('/p/')", 30_000);
-      if (mcpPortHolder() === app.pid) {
-        mcp = await mcp0(d, app);
-        const lb = (await launchesNow(d)).length;
-        await mcp.call("manage_project", { action: "open", id: main.id });
-        await d.waitFor(
-          "location.pathname.startsWith('/p/') && !!document.querySelector('[data-track-id]')",
-          120_000,
-        );
-        const tr = await untilReady(mcp, "get_transcript", { clip_id: clips.music?.id });
-        const m = (tr.json?.clips ?? [])[0];
-        check(
-          "V10: after an app restart, the music clip is still no speech",
-          m?.speech === "none",
-          JSON.stringify(tr.json).slice(0, 300),
-        );
-        await sleep(3000);
-        check(
-          "V10: after an app restart, nothing was transcribed again",
-          (await launchesNow(d)).length === lb,
-          JSON.stringify((await launchesNow(d)).slice(lb).map(brief)),
-        );
-      } else report.notRun.push("V10 after a restart: port 19787 not held by this app");
-    }
+    await v9Rows();
   } finally {
     if (existsSync(FILTER_MODEL_HIDDEN)) {
       try {
@@ -1870,7 +2134,12 @@ async function main() {
           }, () => [])`,
             )
             .catch(() => [])) ?? [];
-        report.projectsRemoved = await removeProjects(app.d, mine);
+        // And any this lane's earlier runs left on disk (a run that ended badly): through the app as well.
+        const onDisk = existsSync(projectsRoot())
+          ? readdirSync(projectsRoot()).filter((n) => /^sweep_qa_export_vad84/.test(n))
+          : [];
+        report.projectsFound = { byTheApp: mine, onDisk };
+        report.projectsRemoved = await removeProjects(app.d, [...new Set([...mine, ...onDisk])]);
       } catch (e) {
         report.cleanupError = String(e?.message ?? e);
       }

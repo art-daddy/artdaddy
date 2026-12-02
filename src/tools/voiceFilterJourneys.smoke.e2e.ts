@@ -5,8 +5,8 @@
 //      add_captions puts no caption over the music, captions the first spoken word, and word-by-word captions
 //      (max_words 1) hold every word get_transcript gives (the #84 review's finding 1: words clamped onto one time).
 //   2. A long music intro (the design's X6: 32.8 s of music, then speech): heard as English, the words read right.
-//   3. A one-word answer ("yes") in room tone, said as usual and said quickly (under the filter's 250 ms shortest
-//      speech): kept as speech (the review's finding 5).
+//   3. One-word answers in room tone: "Yes." said as usual, and "Yes.", "No." and "Okay." said quickly (about 0.16 s of
+//      voice each, under the 250 ms the filter kept at first): kept as speech, with the word (the review's finding 5).
 //   4. Speech with long pauses (the design's S4 shape, shorter): the filter keeps at least 98% of the words the decode
 //      without it keeps (the switch off: what staging runs); captions after the pauses are as late as without the filter
 //      (a known residual: printed, not asserted).
@@ -334,9 +334,20 @@ describe.skipIf(!ready)("the voice filter's journeys on the shipped engine", () 
           .map((c) => [textOf(c), c.timeline_in, c.timeline_out]),
       )}`,
     );
+    expect
+      .soft(
+        inOrder(said, each),
+        `words lost: transcript ${said.join(" ")} | captions ${each.join(" ")}`,
+      )
+      .toBe(said.length);
+    // The default captions made first, above: every word the transcript gives is in them too.
+    const shownWords = words(shown.map((c) => c.text).join(" "));
+    console.log(
+      `[voice journeys] X4 default captions: ${shown.length} captions holding ${inOrder(said, shownWords)} of ${said.length} words`,
+    );
     expect(
-      inOrder(said, each),
-      `words lost: transcript ${said.join(" ")} | captions ${each.join(" ")}`,
+      inOrder(said, shownWords),
+      `words lost from the default captions: transcript ${said.join(" ")} | captions ${shownWords.join(" ")}`,
     ).toBe(said.length);
   }, 900_000);
 
@@ -362,69 +373,73 @@ describe.skipIf(!ready)("the voice filter's journeys on the shipped engine", () 
     expect(inOrder(script, got)).toBeGreaterThanOrEqual(Math.ceil(0.85 * script.length));
   }, 900_000);
 
+  /** A word said quickly by the system's voice, cut to about `maxVoiceS` of voice. */
+  const quickly = (text: string, name: string, maxVoiceS: number, aim = 0.9): string => {
+    const raw = speak(text, `${name}_raw`, 8);
+    const v = voice(raw);
+    if (v.offset - v.onset <= maxVoiceS) return raw;
+    const out = path.join(work, `${name}.wav`);
+    const factor = Math.min(4, (v.offset - v.onset) / (maxVoiceS * aim));
+    const tempo =
+      factor > 2 ? `atempo=2.0,atempo=${(factor / 2).toFixed(3)}` : `atempo=${factor.toFixed(3)}`;
+    ff(["-i", raw, "-af", tempo, out]);
+    return out;
+  };
+  /** The words of the one-word cases: name, what is said, the file said, and the word the transcript must hold. */
+  const answers: Array<{ name: string; spoken: () => string; said: RegExp }> = [
+    { name: "yes", spoken: () => speak("Yes.", "yes_raw"), said: /\byes\b/i },
+    { name: "yes_quick", spoken: () => quickly("Yes.", "yes_quick", 0.17), said: /\byes\b/i },
+    { name: "no_quick", spoken: () => quickly("No.", "no_quick", 0.17), said: /\bno\b/i },
+    { name: "no_154", spoken: () => quickly("No.", "no_154", 0.155, 1.045), said: /\bno\b/i },
+    {
+      name: "okay_quick",
+      spoken: () => quickly("Okay.", "okay_quick", 0.18),
+      said: /\b(okay|ok)\b/i,
+    },
+  ];
+
   it("a one-word answer is kept as speech, said as usual and said quickly", async () => {
-    const quick = speak("Yes.", "yes_quick_raw", 8);
-    let v = voice(quick);
-    let word = quick;
-    if (v.offset - v.onset > 0.17) {
-      word = path.join(work, "yes_quick.wav");
-      ff([
-        "-i",
-        quick,
-        "-af",
-        `atempo=${Math.min(2, (v.offset - v.onset) / 0.15).toFixed(3)}`,
-        word,
+    const lost: string[] = [];
+    for (const a of answers) {
+      const spoken = a.spoken();
+      const file = concat(`${a.name}_in_room`, [
+        roomTone(`${a.name}_a`, 1),
+        spoken,
+        roomTone(`${a.name}_b`, 1.5),
       ]);
-      v = voice(word);
-    }
-    const quickFile = concat("yes_quick_in_room", [
-      roomTone("yes_quick_a", 1),
-      word,
-      roomTone("yes_quick_b", 1.5),
-    ]);
-    for (const [name, spoken] of [
-      ["yes", speak("Yes.", "yes_raw")],
-      ["yes_quick", word],
-    ] as const) {
-      const file =
-        name === "yes_quick"
-          ? quickFile
-          : concat(`${name}_in_room`, [
-              roomTone(`${name}_a`, 1),
-              spoken,
-              roomTone(`${name}_b`, 1.5),
-            ]);
       const s = voice(spoken);
-      const ctx = await project(name);
+      const ctx = await project(a.name);
       await place(ctx, file);
       const tr = await settled(() => getTranscriptTool({}, ctx));
       const said = transcriptRows(tr)
         .map((r) => r[1])
         .join(" ");
       console.log(
-        `[voice journeys] "${name}" (${(s.offset - s.onset).toFixed(3)} s of voice): ${JSON.stringify(said)} ${JSON.stringify(tr.clips)}`,
+        `[voice journeys] "${a.name}" (${(s.offset - s.onset).toFixed(3)} s of voice): ${JSON.stringify(said)} ${JSON.stringify(tr.clips)}`,
       );
-      expect(said, `"yes" with ${(s.offset - s.onset).toFixed(3)} s of voice was not kept`).toMatch(
-        /\byes\b/i,
-      );
+      if (!a.said.test(said))
+        lost.push(`${a.name} (${(s.offset - s.onset).toFixed(3)} s of voice)`);
     }
+    expect(lost, "one-word answers kept as no speech").toEqual([]);
   }, 900_000);
 
-  it("the quick one-word answer without the filter (what staging hears; printed, the case above asserts)", async () => {
-    const quickFile = path.join(work, "yes_quick_in_room.wav");
-    if (!existsSync(quickFile)) return;
+  it("the quick one-word answers without the filter (what staging hears; printed, the case above asserts)", async () => {
     __setExportFlag("speech_voice_filter", false);
     try {
-      const ctx = await project("yes_quick_off");
-      await place(ctx, quickFile);
-      const tr = await settled(() => getTranscriptTool({}, ctx));
-      console.log(
-        `[voice journeys] "yes_quick" without the filter: ${JSON.stringify(
-          transcriptRows(tr)
-            .map((r) => r[1])
-            .join(" "),
-        )}`,
-      );
+      for (const a of answers.slice(1)) {
+        const quickFile = path.join(work, `${a.name}_in_room.wav`);
+        if (!existsSync(quickFile)) continue;
+        const ctx = await project(`${a.name}_off`);
+        await place(ctx, quickFile);
+        const tr = await settled(() => getTranscriptTool({}, ctx));
+        console.log(
+          `[voice journeys] "${a.name}" without the filter: ${JSON.stringify(
+            transcriptRows(tr)
+              .map((r) => r[1])
+              .join(" "),
+          )}`,
+        );
+      }
     } finally {
       __setExportFlag("speech_voice_filter", true);
     }
