@@ -30,7 +30,8 @@ const VID_RE = new RegExp(`\\.(${extAlternation("video")})$`, "i");
 
 /** What the app found out about a video it looked at for the first time, and what became of its preview copy: its codec, its
  *  size in pixels, its length and size (rounded to bands before they leave) and, when a copy had to be made, how long that took.
- *  Said once for a file, because this path only runs for one that has neither a copy nor the marker that says none is needed.
+ *  Said once for a file under one session's decode answers, because this path only runs for one with no marker for them: a
+ *  file copied while the H.264 check failed says "none" once more when its original is approved (art-daddy/backlog#294).
  *  Words and numbers only; never the file's name or where it is. */
 function reportMedia(
   store: ProjectStoreAccess,
