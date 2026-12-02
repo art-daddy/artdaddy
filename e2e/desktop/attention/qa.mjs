@@ -1439,15 +1439,44 @@ async function main() {
         `this page ${TAKES_BACK ? "takes the call back when the last wait ends" : "predates the take-back: the gone checks are only reported"}`,
       );
 
-      // A dialog closed by its own code.
+      // A box with only OK (lib/confirm.ts showMessage), opened behind: it waits on the person as long as it is open,
+      // so the call must stand until it is answered. (Under Tauri `window.alert` returns before the box is answered.)
       await toFront();
       await d.key("Escape");
       await behind();
       let t0 = Date.now();
+      await d.eval(
+        `import('/src/lib/confirm.ts').then((m) => { void m.showMessage('ArtDaddy QA: a message only you can close (attention check)'); return true; })`,
+      );
+      const mb = await waitBox("a message only you can close");
+      const openAt = Date.now();
+      await sleep(STOP_GRACE_MS + STOP_WATCH_MS);
+      let s = await said(t0);
+      const whileOpen = flashes(
+        openAt + STOP_GRACE_MS,
+        openAt + STOP_GRACE_MS + STOP_WATCH_MS,
+      ).length;
+      att(
+        "a box with only OK, opened behind another window: the taskbar flashes as long as it is open",
+        asked(s) && whileOpen > 0 && (!s.outcomes || !s.outcomes.includes("ended")),
+        {
+          ...s,
+          flashesWhileItIsOpen: whileOpen,
+          stillOpen: (box("list", app.pid).boxes ?? []).some((b) => b.hwnd === mb.hwnd),
+        },
+      );
+      answerBox(mb, 1);
+      await comeBack("box with only OK", t0);
+
+      // A dialog closed by its own code.
+      await toFront();
+      await d.key("Escape");
+      await behind();
+      t0 = Date.now();
       await raisePending();
       await d.waitFor(`document.body.innerText.includes('Save changes before closing?')`, 10_000);
       await sleep(SETTLE_MS);
-      let s = await said(t0);
+      s = await said(t0);
       att(
         "gone: 'Save changes before closing?' opens behind another window: asked, the taskbar flashes",
         asked(s) && s.flashes > 0,
