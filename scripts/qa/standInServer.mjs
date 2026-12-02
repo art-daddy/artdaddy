@@ -11,11 +11,15 @@
 // the owner is signed in the app sends HIS refresh token to POST /auth/desktop/refresh here, and a 401 makes it clear
 // that entry: his installed app would be signed out. 503 leaves it alone (the app goes offline and carries on).
 //
-//   node scripts/qa/standInServer.mjs [--port 8790] [--log <file>]
+//   node scripts/qa/standInServer.mjs [--port 8790] [--log <file>] [--flags <file>]
+//
+// With --flags, GET /client/export-flags answers 200 with that file's JSON (`{"v":1,"flags":{...}}`, the server's
+// shape), read again at every request so a run can turn a switch off and on by rewriting the file. Without it, that
+// route is refused like the others and the app keeps its compiled defaults (src/api/exportFlags.ts).
 //
 // Then serve the app's page with VITE_API_BASE_URL=http://127.0.0.1:<port> (scripts/qa/nightlyTiming.ps1 and the
 // desktop-e2e job in .github/workflows/ci.yml do both).
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import http from "node:http";
 
 const arg = (name, fallback) => {
@@ -24,6 +28,7 @@ const arg = (name, fallback) => {
 };
 const port = Number(arg("port", "8790"));
 const logFile = arg("log", "");
+const flagsFile = arg("flags", "");
 
 function cors(req, res) {
   // The dev app's page (served by vite) calls this from another origin, with its own headers.
@@ -66,6 +71,15 @@ const server = http.createServer((req, res) => {
       if (status === 200)
         reply(res, 200, { catalog_id: catalog, supported: true, required_update: false });
       else reply(res, 400, { detail: "catalog_id is required" });
+    } else if (req.method === "GET" && path === "/client/export-flags" && flagsFile) {
+      let answer = null;
+      try {
+        answer = JSON.parse(readFileSync(flagsFile, "utf8"));
+      } catch {
+        /* refused below, as with no file */
+      }
+      status = answer ? 200 : 503;
+      reply(res, status, answer ?? { detail: "QA stand-in: the flags file cannot be read" });
     } else {
       reply(res, 503, { detail: "QA stand-in: no service here" });
     }

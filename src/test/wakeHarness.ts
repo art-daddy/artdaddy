@@ -13,7 +13,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { vi } from "vitest";
 
-import { __resetExportFlags } from "../api/exportFlags";
+import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import {
   activateChatProject,
   deactivateChatProject,
@@ -198,6 +198,9 @@ class Harness implements WakeHarness, ModelRecorder {
     resetLiveWait();
     clearModelDownload();
     __resetExportFlags();
+    // The whisper-cli of this harness (wakeFs.ts) is an engine without the voice filter: it writes no record of it. What
+    // the harness measures is the wake, so the filter's switch is off (transcribe.voiceFilter.test.ts covers the filter).
+    __setExportFlag("speech_voice_filter", false);
     __resetJobNotes();
     __resetWakeHost();
     __resetComposer();

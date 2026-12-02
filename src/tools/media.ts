@@ -1,7 +1,8 @@
 // Client-side media tools (run on the desktop via the Tauri shell + fs plugins).
 // Ported from src/akaru/v4/tools/mechanical.py to match the server contracts.
-import { stderrExcerpt, type CommandRunner } from "./command";
+import { stderrExcerpt, stderrTail, type CommandRunner } from "./command";
 import type { ClientToolContext } from "./context";
+import { fillArgs, restorePlaceholders } from "./ffmpegArgs";
 import { AAC_SAMPLE_RATE, replacedRates } from "./ffmpegPolicy";
 import { shortHash } from "./hash";
 import { stillPicture } from "../media/stillPicture";
@@ -244,8 +245,6 @@ export async function probeMediaTool(
   return probePath(ctx.runner, path);
 }
 
-const PLACEHOLDER = /\{(\w+)\}/g;
-
 export async function runFfmpegTool(
   args: Record<string, unknown>,
   ctx: ClientToolContext | null,
@@ -292,34 +291,31 @@ export async function runFfmpegTool(
   // wrote, and no other call can replace it before it is in the library.
   const out = await prepareOwnedOutput(ctx.store, "ffmpeg", outputName);
   const outPath = out.path;
-  const subs: Record<string, string> = { out: outPath };
+  const files: Record<string, string> = { out: outPath };
   inPaths.forEach((p, i) => {
-    subs[`in${i}`] = p;
+    files[`in${i}`] = p;
   });
 
-  const bad: string[] = [];
-  const subArgs = (rawArgs as string[]).map((arg) =>
-    arg.replace(PLACEHOLDER, (m, k: string) => {
-      if (!(k in subs)) {
-        bad.push(k);
-        return m;
-      }
-      return subs[k];
-    }),
-  );
-  if (bad.length) {
+  // In a filtergraph a path is escaped for ffmpeg's two parsers (ffmpegArgs.ts): pasted in as it
+  // is, a Windows drive's colon ended the option and every such command failed with -22.
+  const filled = fillArgs(rawArgs as string[], files);
+  if (filled.unknown.length) {
     await dropOwnedOutput(ctx.store, out);
     return {
       ok: false,
-      error: `unknown placeholder(s) ${JSON.stringify([...new Set(bad)].sort())}; available: ${JSON.stringify(Object.keys(subs).sort())}.`,
+      error: `unknown placeholder(s) ${JSON.stringify(filled.unknown)}; available: ${JSON.stringify(Object.keys(files).sort())}.`,
     };
   }
   if (!(rawArgs as string[]).some((a) => a.includes("{out}"))) {
     await dropOwnedOutput(ctx.store, out);
     return { ok: false, error: "args must reference the output via {out} at least once." };
   }
+  if (filled.refused) {
+    await dropOwnedOutput(ctx.store, out);
+    return { ok: false, error: filled.refused };
+  }
 
-  const cmd = ["-y", "-nostdin", ...subArgs];
+  const cmd = ["-y", "-nostdin", ...filled.args];
   const r = await ctx.runner.run("ffmpeg", cmd);
   // The runner rewrites a command the agent cannot see. When it overrode a rate the agent asked
   // for, say so: QA watched an agent asked for 16 kHz AAC get 48 kHz back with no reason given and
@@ -330,14 +326,16 @@ export async function runFfmpegTool(
       `here, and no option changes that. To keep another sample rate, write a format that is not ` +
       `AAC, such as WAV, FLAC, MP3 or Opus.`
     : undefined;
-  const stderrTail = stderrExcerpt(r.stderr);
+  // The END of stderr, where ffmpeg says what stopped it, with each path put back as the placeholder
+  // the agent wrote: its own command, and no folder of the person's.
+  const tail = stderrTail(restorePlaceholders(r.stderr ?? "", filled.shown));
   const exists = await ctx.store.exists(outPath).catch(() => false);
   if (r.code !== 0 || !exists) {
     await dropOwnedOutput(ctx.store, out);
     return {
       ok: false,
       error: `ffmpeg failed (code=${r.code}). Read stderr_tail and fix your args.`,
-      stderr_tail: stderrTail,
+      stderr_tail: tail,
       ...(note ? { note } : {}),
     };
   }

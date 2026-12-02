@@ -10,7 +10,15 @@ import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 
 import { OpError } from "./errors";
-import { canvasFps, isNum, newId, parseTimestamp, toFrames, toSecondsView } from "./frames";
+import {
+  canvasFps,
+  frameAtSeconds,
+  isNum,
+  newId,
+  parseTimestamp,
+  toFrames,
+  toSecondsView,
+} from "./frames";
 import type { Timeline } from "./model";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -120,6 +128,52 @@ describe("canvasFps", () => {
       expect(canvasFps({ canvas: { fps: bad } } as Any)).toBe(30);
     }
     expect(canvasFps({} as Any)).toBe(30);
+  });
+});
+
+// The frame the stage shows at a playhead time. The picture, the timeline's playhead line and the transport's readout
+// all name the frame through this one rule, so a Pause between two frames cannot leave them disagreeing
+// (art-daddy/backlog#341).
+describe("frameAtSeconds", () => {
+  const frameArb = fc.integer({ min: 0, max: 10 * 3600 * 60 }); // ten hours at 60 fps
+
+  it("gives a frame's own time back as that frame, at every rate the app uses", () => {
+    fc.assert(
+      fc.property(frameArb, fpsArb, (n, fps) => {
+        expect(frameAtSeconds(n / fps, fps)).toBe(n);
+      }),
+      { numRuns: 500 },
+    );
+  });
+
+  it("shows the nearest frame: a moment less than half a frame from a frame is that frame, on either side", () => {
+    fc.assert(
+      fc.property(
+        frameArb,
+        fpsArb,
+        fc.double({ min: -0.499, max: 0.499, noNaN: true }),
+        (n, fps, off) => {
+          expect(frameAtSeconds((n + off) / fps, fps)).toBe(n);
+        },
+      ),
+      { numRuns: 500 },
+    );
+  });
+
+  it("is never negative and never goes back as the time moves on", () => {
+    fc.assert(
+      fc.property(
+        fc.double({ min: -10, max: 1e5, noNaN: true }),
+        fc.double({ min: 0, max: 100, noNaN: true }),
+        fpsArb,
+        (t, later, fps) => {
+          const here = frameAtSeconds(t, fps);
+          expect(here).toBeGreaterThanOrEqual(0);
+          expect(frameAtSeconds(t + later, fps)).toBeGreaterThanOrEqual(here);
+        },
+      ),
+      { numRuns: 500 },
+    );
   });
 });
 

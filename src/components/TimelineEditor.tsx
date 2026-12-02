@@ -9,6 +9,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 
 import { useChat } from "../store/chat";
 import { _zoomBounds, useEditor } from "../store/editor";
+import { frameAtSeconds } from "../timeline/frames";
 import {
   frameToX,
   snapFrame,
@@ -346,7 +347,7 @@ export default function TimelineEditor() {
   );
   const rowHFor = useCallback((kind: string) => LABEL_H + laneHFor(kind), [laneHFor]);
   const total = timeline ? totalFrames(timeline) : 0;
-  const playheadFrame = Math.round(playhead * fps);
+  const playheadFrame = frameAtSeconds(playhead, fps);
   // The gap is stored as a POINT and resolved here, by the same function the delete calls — so
   // the highlight cannot outlive the gap it is drawn over.
   const gapBox = useMemo(
@@ -806,7 +807,7 @@ export default function TimelineEditor() {
       } else if (hit(e, "split")) {
         if (!sel) return;
         e.preventDefault();
-        void splitClip(sel, Math.round(st.playhead * fps));
+        void splitClip(sel, frameAtSeconds(st.playhead, fps));
       } else if (hit(e, "snapping")) {
         e.preventDefault();
         setSnapping((v) => !v);
@@ -1352,7 +1353,7 @@ export default function TimelineEditor() {
             <div
               role="slider"
               aria-label="timeline scrubber"
-              aria-valuenow={Math.round(playhead)}
+              aria-valuenow={Math.round(playheadFrame / fps)}
               tabIndex={0}
               onPointerDown={onRulerDown}
               onContextMenu={(e) => {

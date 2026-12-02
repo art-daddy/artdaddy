@@ -316,13 +316,13 @@ async function verifyPhase7(page, app) {
   );
   const refused = await rpc("generate_image", {
     prompt: "Create a headshot",
-    model: "mai-image-2.5",
-    reference_images: ["first.png", "second.png"],
+    model: "mai-image-2.7",
+    reference_images: ["1.png", "2.png", "3.png", "4.png", "5.png", "6.png"],
   });
   assert.equal(refused.ok, false);
-  assert.match(refused.error, /1 reference image/);
+  assert.match(refused.error, /5 reference image/);
   const listed = await rpc("list_models", { type: "image" });
-  assert.equal(listed.models.find((model) => model.id === "mai-image-2.5").max_reference_images, 1);
+  assert.equal(listed.models.find((model) => model.id === "mai-image-2.7").max_reference_images, 5);
   const lookup = await rpc("inspect_media", { clip_id: "missing" });
   assert.equal(lookup.ok, false);
   assert.match(lookup.error, /media_ref/);

@@ -82,10 +82,12 @@ jobs:
         shell: bash
         run: |
           triple="$(rustc -vV | sed -n 's/^host: //p')"
-          mkdir -p reports/mac-rca src-tauri/binaries src-tauri/resources/ms-playwright src-tauri/resources/node_modules
+          mkdir -p reports/mac-rca src-tauri/binaries src-tauri/resources/ms-playwright src-tauri/resources/node_modules src-tauri/resources/speech
           for name in yt-dlp whisper-cli browser; do touch "src-tauri/binaries/artdaddy-$name-$triple"; done
           touch src-tauri/resources/artdaddy-browser.mjs src-tauri/resources/artdaddy.mcpb
           touch src-tauri/resources/ms-playwright/placeholder src-tauri/resources/node_modules/placeholder
+          # The voice filter's model (resources/speech/*): a stand-in for the bundle's glob, in this compile only.
+          touch src-tauri/resources/speech/placeholder
           cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --no-run
       - name: Browser disconnect outcomes
         id: transport
@@ -240,17 +242,22 @@ jobs:
         uses: actions/cache@v4
         with:
           path: whisper-out
-          key: whisper-${{ env.TRIPLE }}-${{ matrix.runner }}-${{ inputs.whisper_ref }}
+          # Also keyed on scripts/smoke-whisper.mjs, which holds the voice-filter JSON patch the build applies: keyed on
+          # the version alone, an engine patched differently, or not at all, came back from the cache as it was.
+          key: whisper-${{ env.TRIPLE }}-${{ matrix.runner }}-${{ inputs.whisper_ref }}-${{ hashFiles('scripts/smoke-whisper.mjs') }}
 
       # Cloned OUTSIDE the checkout: whisper.cpp carries its own *.spec.js, and vitest's default
       # include picks them up as if they were ours — the unit lane failed on an addon.node module
       # that has nothing to do with this project.
+      # Patched as every engine the app ships is (art-daddy/backlog#318): the app keeps no word from a run with the voice
+      # filter whose JSON lacks the patch's `speech` block, so an unpatched engine here would test the fallback instead.
       - name: Build whisper.cpp
         if: steps.whisper-cache.outputs.cache-hit != 'true'
         env:
           WHISPER_REF: ${{ inputs.whisper_ref }}
         run: |
           git clone --depth 1 --branch "$WHISPER_REF" https://github.com/ggml-org/whisper.cpp "$HOME/whisper.cpp"
+          node scripts/smoke-whisper.mjs --patch-vad-json "$HOME/whisper.cpp"
           cd "$HOME/whisper.cpp"
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_METAL=ON \
             -DGGML_METAL_EMBED_LIBRARY=ON -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF \

@@ -17,6 +17,7 @@ import { notifyLibraryChanged } from "../tools/import";
 import { makeTauriContext } from "../tools/tauri";
 import { useProjectNotice } from "../store/projectNotice";
 import { Button } from "./ui";
+import { useAskForAttention } from "./useAttention";
 
 type Phase = "idle" | "recording" | "saving";
 
@@ -221,6 +222,7 @@ export default function RecordDialog({
     stop(false);
     onClose();
   };
+  useAskForAttention(open);
 
   if (!open) return null;
   const recording = phase === "recording";

@@ -7,6 +7,7 @@ import { compatibilityAllowsWork, useCompatibility } from "../update/compatibili
 import { useNow } from "./useNow";
 import { wakingLine } from "./waking";
 import WakingLine from "./WakingLine";
+import { useAskForAttention } from "./useAttention";
 
 export default function CompatibilityGate({ children }: { children: ReactNode }) {
   const status = useCompatibility((state) => state.status);
@@ -32,6 +33,8 @@ export default function CompatibilityGate({ children }: { children: ReactNode })
     waitingOnServer: checking,
     launchedAtMs: activated.current ? waitStarted.current : undefined,
   });
+  // Update required, or the build could not be verified: nothing goes on until the person picks one of the buttons below.
+  useAskForAttention(!allowed && !checking);
   useEffect(() => {
     if (platform.name === "tauri" && auth !== "checking" && auth !== "locked") void check();
   }, [auth, check]);

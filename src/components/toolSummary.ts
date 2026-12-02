@@ -8,6 +8,7 @@
 // tool clamped, coerced or partially applied.
 import type { TranscriptPart } from "../api/types";
 import { isStoppedAnswer } from "../lib/stopped";
+import { SPEECH_NONE } from "../tools/noSpeechReply";
 
 type Args = Record<string, unknown>;
 type Result = Record<string, unknown>;
@@ -204,8 +205,18 @@ const PHRASES: Record<string, Phrase> = {
     bare: "read the transcript",
     ing: "Reading the transcript",
     done: (_a, r) => {
-      const n = count(r, ["segments", "clips"]);
-      return n ? `Read the transcript (${plural(n, "segment")})` : "Read the transcript";
+      // A clip where the voice filter heard no voice is listed with no words: it is told apart, not counted as words.
+      const clips: unknown[] = Array.isArray(r.clips) ? r.clips : [];
+      const silent = clips.filter((c) => (c as Result | null)?.speech === SPEECH_NONE).length;
+      const n =
+        r.segments === undefined && Array.isArray(r.clips)
+          ? clips.length - silent
+          : count(r, ["segments", "clips"]);
+      const parts = [
+        ...(n ? [plural(n, "segment")] : []),
+        ...(silent ? [`${plural(silent, "clip")} with no speech`] : []),
+      ];
+      return parts.length ? `Read the transcript (${parts.join(", ")})` : "Read the transcript";
     },
   },
   get_project_state: {

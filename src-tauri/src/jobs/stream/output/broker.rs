@@ -908,6 +908,12 @@ impl Broker {
     self.shared.statistics()
   }
 
+  /// The bytes written to the file so far: one counter, read without any lock, so the activity sampler can never wait
+  /// on a write that is slow to finish.
+  pub(super) fn written(&self) -> u64 {
+    self.shared.written.load(Ordering::Acquire)
+  }
+
   pub(super) fn finish(&mut self, complete: bool) -> Result<(), String> {
     self.shared.closing.store(true, Ordering::Release);
     if !complete {
@@ -1092,6 +1098,30 @@ mod tests {
       (0, 0, false)
     );
     std::fs::rename(&path, path.with_extension("settled")).unwrap();
+  }
+
+  // The activity sampler reads this count every few seconds to tell an export whose output is still being written from
+  // a hung one, so it must be what reached the file, and a writer stuck in a slow write must not hold the reading back.
+  #[test]
+  fn the_written_count_is_what_reached_the_file_and_a_held_file_does_not_hold_it_back() {
+    let (_directory, path, mut broker) = sink(65536);
+    let (control, mut data) = upload_peer(&broker);
+    assert_eq!(broker.written(), 0);
+    data.write_all(&[0x33; 12000]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while broker.written() < 12000 {
+      assert!(Instant::now() < deadline, "the upload never reached the file: {}", broker.written());
+      thread::sleep(Duration::from_millis(1));
+    }
+    let held = broker.shared.file.lock().unwrap();
+    assert_eq!(broker.written(), 12000);
+    drop(held);
+    control.get_ref().shutdown(Shutdown::Both).unwrap();
+    drop(control);
+    data.shutdown(Shutdown::Write).unwrap();
+    broker.finish(true).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 12000);
+    assert_eq!(broker.written(), 12000);
   }
 
   #[test]

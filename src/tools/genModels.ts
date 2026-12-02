@@ -97,17 +97,38 @@ export const IMAGE_MODELS: (GenModel & { max_reference_images: number })[] = [
     max_reference_images: 16,
   },
   {
-    id: "mai-image-2.5",
+    id: "mai-image-2.7",
     kind: "image",
     provider: "mai",
-    backend_id: "MAI-Image-2.5",
-    label: "MAI Image 2.5",
+    backend_id: "MAI-Image-2.7",
+    label: "MAI Image 2.7",
     aspect_ratios: ["9:16", "16:9", "1:1"],
+    resolutions: ["1K", "2K"],
     max_images: 4,
     supports_reference_images: true,
-    max_reference_images: 1,
+    max_reference_images: 5,
+  },
+  {
+    id: "mai-image-2.7-flash",
+    kind: "image",
+    provider: "mai",
+    backend_id: "MAI-Image-2.7-Flash",
+    label: "MAI Image 2.7 Flash",
+    aspect_ratios: ["9:16", "16:9", "1:1"],
+    resolutions: ["1K", "2K"],
+    max_images: 4,
+    supports_reference_images: true,
+    max_reference_images: 5,
   },
 ];
+
+/** Image models their vendor retired, by the id the app offered them under, and the model that makes their pictures now.
+ *  A call or a price quote that still names one (an agent's call, an outside agent's, a project's notes, an old eval case)
+ *  runs as its replacement instead of being refused; the server serves the old vendor id the same way. */
+export const RETIRED_IMAGE_MODELS: Readonly<Record<string, string>> = {
+  // Retired by Microsoft on 24 Nov 2026; MAI Image 2.7 and 2.7 Flash replace it (art-daddy/backlog#13).
+  "mai-image-2.5": "mai-image-2.7",
+};
 
 export const VIDEO_MODELS: GenModel[] = [
   {
@@ -402,14 +423,47 @@ export function audioModelsInfo(category?: string): Record<string, unknown>[] {
 // The tools and the approval bar's price quote (holdInputs.ts) both derive the inputs that move a call's price from
 // these functions, so the price shown cannot drift from the call that is sent.
 
-/** The model a generation call names (the default when it names none), or null when that is not a model of this kind. */
+/** A model name as retired names are compared, the way the server compares them: compatibility characters folded,
+ *  letter case folded, and each run of spaces, underscores or dashes one dash. So the id, the vendor id and the label
+ *  of a retired model ("mai-image-2.5", "MAI-Image-2.5", "MAI Image 2.5") are one name. */
+function canonicalModelName(name: string): string {
+  return name
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\s_-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+/** The model a generation call names (the default when it names none; its replacement when it names a retired one), or
+ *  null when that is not a model of this kind. */
 export function resolveGenModel(
   id: string,
   kind: "image" | "video",
   dflt: string,
 ): GenModel | null {
-  const m = GEN_BY_ID[(id || dflt).trim()];
+  const name = (id || dflt).trim();
+  const m = GEN_BY_ID[name] ?? GEN_BY_ID[RETIRED_IMAGE_MODELS[canonicalModelName(name)] ?? ""];
   return m && m.kind === kind ? m : null;
+}
+
+/** The prompt a generation call sends: what was asked, without the space around it. */
+export function callPrompt(raw: unknown): string {
+  return String(raw ?? "").trim();
+}
+
+/** The reference images an image call names, each without the space around it, or null when the list is not one the tool
+ *  takes (not a list, or an entry that is not a non-empty media_ref). */
+export function imageReferences(raw: unknown): string[] | null {
+  const supplied = raw ?? [];
+  if (!Array.isArray(supplied) || supplied.some((ref) => typeof ref !== "string" || !ref.trim()))
+    return null;
+  return supplied.map((ref: string) => ref.trim());
+}
+
+/** How long a text is in UTF-8 bytes, as the server measures a prompt for its hold: no token stands for less than one byte,
+ *  so in any language or script a prompt is at most this many tokens. */
+export function utf8Length(text: string): number {
+  return new TextEncoder().encode(text).length;
 }
 
 /** How many images a call asks for: at least one, never more than the model allows. */
@@ -442,6 +496,20 @@ export function callResolution(
   if (asked && !m.resolutions?.includes(asked)) return null;
   if (!asked && defaultToFirst && m.resolutions?.length) return m.resolutions[0];
   return asked || undefined;
+}
+
+/** The quality a call sends for a model, from what was asked: a string to send, `undefined` to send none (the model has no
+ *  quality lever, or none was asked and the vendor's own default applies), or `null` when the model does not offer the quality
+ *  asked for, which the tool refuses. */
+export function callQuality(m: GenModel, requested: unknown): string | undefined | null {
+  const asked = requested != null ? String(requested) : undefined;
+  if (!asked || !m.qualities?.length) return undefined;
+  return m.qualities.includes(asked) ? asked : null;
+}
+
+/** The aspect ratio an image call sends: what was asked, else vertical. */
+export function callAspect(requested: unknown): string {
+  return String(requested ?? "9:16");
 }
 
 /** Whether a video call asks for sound: yes, unless it says no. Sound is a dearer rate, so the price follows it. */

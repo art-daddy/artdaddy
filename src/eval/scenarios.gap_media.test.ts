@@ -1506,6 +1506,28 @@ describe("run_ffmpeg joins the case's footage the way the app files what it made
     expect(silent).toMatchObject({ ok: true, duration_s: CONCERT.seconds, audio: null });
   });
 
+  it("the film keeps where its parts' voice is, moved along with them; without the sound it has none", async () => {
+    // The head teacher welcomes the parents over the first minute of the first file and thanks them over the last
+    // 50 s of the third. None of it is written out as words: only where the voice is says she speaks.
+    const welcome: [number, number] = [0, 60];
+    const thanks: [number, number] = [352, 402];
+    const s = byId("lay_join_split_recording");
+    const clips = CONCERT_CLIPS.map((c, i) =>
+      i === 0 ? { ...c, voice: [welcome] } : i === 2 ? { ...c, voice: [thanks] } : c,
+    );
+    const look: ReferenceStep = { calls: (req) => [["inspect_media", { media_ref: madeIn(req) }]] };
+    const { requests } = await driveScripted(
+      { ...s, footage: { ...s.footage, clips } },
+      [joinCall(), look, joinCall(PARTS, false), look, say("Looked.")],
+      { workDir: WORK },
+    );
+    const before = CONCERT.parts[0].seconds + CONCERT.parts[1].seconds;
+    const film = repliesIn(requests, 2)[0].result.transcript;
+    expect(film).toMatchObject({ language: "en", no_speech: [[welcome[1], before + thanks[0]]] });
+    expect(film).not.toHaveProperty("speech");
+    expect(repliesIn(requests, 4)[0].result.transcript).toBeNull();
+  });
+
   it("a command it cannot read gets the plain studio's answer, word for word", async () => {
     const cut = {
       inputs: [PARTS[0]],

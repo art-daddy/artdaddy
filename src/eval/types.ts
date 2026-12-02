@@ -2,6 +2,7 @@
 // natural-language prompt + an expected outcome; the harness drives it through the
 // REAL agent loop + REAL model, then scores it (oracle) and mines friction signals
 // from the full trace. See src/eval/README-less note in docs/ARCHITECTURE.md §14.
+import type { BusyPart } from "../timeline/exportActivity";
 import type { Timeline } from "../timeline/model";
 import type { Mention } from "../timeline/mentions";
 import type { Footage } from "./footage";
@@ -140,6 +141,22 @@ export interface CaseTranscript {
   words: readonly (readonly [string, number, number])[];
 }
 
+/** One look at a running export, as the app's `manage_exports` list reports it then. jobs.ts answers it as a row of the
+ *  app's list, in its fields and words (timeline/exportQueue.ts listExportOutcomes). */
+export interface ExportLook {
+  /** Seconds since the export started. */
+  elapsed_s: number;
+  /** How far the render is, 0 to 100. */
+  progress_percent: number;
+  /** The time left the app shows: seconds on its rounding grid (timeline/exportTimeLeft.ts roundTimeLeft), or "estimating"
+   *  while it is still measuring the pace. Absent where the app says no figure, as it says none once the render is quiet. */
+  time_left?: number | "estimating";
+  /** No new picture for `seconds` (a minute or more), and what the app reads of the export's processes: busy (true), idle
+   *  (false: nothing at all moves) or that it cannot tell (null); for a busy one, what it reads as busy (the processor, its
+   *  file reads, its memory, the file being written), which the app's note names. */
+  quiet?: { seconds: number; busy: boolean | null; busyParts?: BusyPart[] };
+}
+
 /** Background work in a case (src/eval/jobs.ts): when the generations and exports it starts land. */
 export interface JobPlan {
   /** The first user turn at which a job may land: 0 is the request, 1 the first follow-up (the default). A job lands at
@@ -158,6 +175,10 @@ export interface JobPlan {
    *  is told they are not ready and starts the job, and they land like any other job. Those two tools then answer
    *  from these words. */
   words?: CaseTranscript;
+  /** How a running export reads, look by look: the n-th `manage_exports` list that finds an export running reads it at
+   *  the n-th of these, and the last holds after (each look is a little later). Absent, every look reads the same
+   *  (jobWake.ts EXPORT_RUNNING). */
+  exportLooks?: readonly ExportLook[];
 }
 
 export interface ClipRef {

@@ -557,7 +557,9 @@ workflow with the run's number (a dry run unless you untick it).
 
 - **Dev**: `npm run dev` (Vite). **Type-check**: `npm run typecheck` (`tsc --noEmit`).
 - **Build**: `npm run build` (`tsc --noEmit && vite build`).
-- **Sidecars**: `npm run fetch:sidecars` / `build:sidecar` (ffmpeg/yt-dlp).
+- **Sidecars**: `npm run fetch:sidecars` / `build:sidecar` (ffmpeg/yt-dlp, the Windows whisper build, and the voice
+  filter's model `src-tauri/resources/speech/`, pinned in `src/tools/speechVoiceFilter.ts`). The whisper engine is built
+  from source with the patches in `scripts/smoke-whisper.mjs`, each proved on the built file by `scripts/whisperVadProof.mjs`.
 - **Release**: `npm run release` (sidecars + browser bundle + `tauri build`).
 - **Codegen**: `npm run codegen` (client source -> compiled identity and trusted backend snapshots).
 - **Git hooks**: `.githooks/pre-push` runs the whole local gate for a push of `main` (build +

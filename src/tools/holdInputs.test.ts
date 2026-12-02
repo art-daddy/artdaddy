@@ -138,6 +138,20 @@ async function paidCall(tool: string, args: Args): Promise<{ name: string; args:
 
 const codePoints = (value: unknown): number => Array.from(String(value)).length;
 
+/** How the server measures each argument the app quotes as a number (quotedArgs.json, `measured`), worked out here with Node's
+ *  own UTF-8 encoder rather than the app's: a prompt by its UTF-8 bytes, a list of references by how many there are. */
+const MEASURES: Record<string, (value: unknown) => number> = {
+  prompt_bytes: (value) => Buffer.byteLength(String(value ?? ""), "utf8"),
+  reference_count: (value) => (Array.isArray(value) ? value.length : 0),
+};
+const measuredOf = (proxy: string): Record<string, string> =>
+  (contract.measured as Record<string, Record<string, string>>)[proxy] ?? {};
+/** The keys a quote for this proxy carries: the contracted arguments, each measured one replaced by its measure. */
+const quotedKeys = (proxy: string): string[] =>
+  (contract.args as Record<string, string[]>)[proxy]
+    .map((name) => measuredOf(proxy)[name] ?? name)
+    .sort();
+
 interface Row {
   label: string;
   tool: string;
@@ -145,6 +159,17 @@ interface Row {
   /** Whether the real tool should get as far as the paid call. Asserted, so a harness that stops short cannot pass. */
   call: boolean;
 }
+
+/** Image prompts whose length in bytes differs from their length in characters, and the edges of trimming. */
+const PROMPTS: [string, string][] = [
+  ["ascii", "a red car"],
+  ["padded", "   a red car   "],
+  ["japanese", "夕暮れの湖に浮かぶ紙の船"],
+  ["astral", "😀 a boat 𝒳 ".repeat(30)],
+  ["combining", "e\u0301 cafe\u0301 nai\u0308ve"],
+  ["a lone surrogate", `broken \ud800 prompt`],
+  ["long", "a very detailed prompt, ".repeat(900)],
+];
 
 function rows(): Row[] {
   const out: Row[] = [];
@@ -180,6 +205,37 @@ function rows(): Row[] {
       { prompt: "a red car", model: m.id, resolution: "8K" },
       !m.resolutions?.length, // a model with no lever drops it; one with a lever refuses it
     );
+    // An image's references and its prompt move its hold by how many and how long: none up to the model's cap (one over is
+    // refused, so nothing is quoted), and prompts in several scripts, padded, long, and with a lone surrogate.
+    for (let n = 0; n <= m.max_reference_images + 1; n++)
+      add(
+        `image ${m.id} with ${n} reference image(s)`,
+        "generate_image",
+        { prompt: "a red car", model: m.id, reference_images: Array(n).fill("ref.png") },
+        n <= m.max_reference_images,
+      );
+    for (const [name, prompt] of PROMPTS)
+      add(`image ${m.id} prompt ${name}`, "generate_image", { prompt, model: m.id });
+    // The quality and the aspect ratio size a GPT Image picture, so they are quoted as the call sends them: each the model
+    // offers, none (the vendor's default), and one it does not offer, which the tool refuses.
+    for (const quality of [undefined, ...(m.qualities ?? []), "ultra"])
+      add(
+        `image ${m.id} quality=${JSON.stringify(quality)}`,
+        "generate_image",
+        { prompt: "a red car", model: m.id, ...(quality === undefined ? {} : { quality }) },
+        quality !== "ultra" || !m.qualities?.length,
+      );
+    for (const aspect_ratio of [undefined, ...m.aspect_ratios, "21:9"])
+      add(
+        `image ${m.id} aspect_ratio=${JSON.stringify(aspect_ratio)}`,
+        "generate_image",
+        {
+          prompt: "a red car",
+          model: m.id,
+          ...(aspect_ratio === undefined ? {} : { aspect_ratio }),
+        },
+        aspect_ratio !== "21:9",
+      );
   }
   add("video: the default model, nothing else", "generate_video", { prompt: "a van" });
   for (const m of VIDEO_MODELS) {
@@ -286,10 +342,15 @@ describe("what the bar quotes is what the tool sends", () => {
       ).not.toBeNull();
       expect(quoted!.proxy).toBe(sent.name);
       const names = (contract.args as Record<string, string[]>)[sent.name];
-      expect(Object.keys(quoted!.args).sort()).toEqual([...names].sort());
+      expect(Object.keys(quoted!.args).sort()).toEqual(quotedKeys(sent.name));
       const lengthOnly = (contract.length_only as Record<string, string[]>)[sent.name] ?? [];
+      const measured = measuredOf(sent.name);
       for (const name of names) {
-        if (lengthOnly.includes(name)) {
+        if (measured[name]) {
+          expect(quoted!.args[measured[name]], `${name} as ${measured[name]}`).toBe(
+            MEASURES[measured[name]](sent.args[name]),
+          );
+        } else if (lengthOnly.includes(name)) {
           expect(codePoints(quoted!.args[name])).toBe(
             Math.min(codePoints(sent.args[name]), QUOTE_TEXT_CAP),
           );
@@ -299,6 +360,72 @@ describe("what the bar quotes is what the tool sends", () => {
       }
     });
   }
+});
+
+describe("what an image's quote measures is what the server measures", () => {
+  it("measures exactly the arguments this file knows how to measure", () => {
+    const named = Object.values(
+      contract.measured as Record<string, Record<string, string>>,
+    ).flatMap((byArg) => Object.values(byArg));
+    expect(named.sort()).toEqual(Object.keys(MEASURES).sort());
+  });
+
+  it("quotes a reference list the tool refuses (over the cap, or malformed) as nothing", async () => {
+    for (const m of IMAGE_MODELS) {
+      for (const refs of [
+        Array(m.max_reference_images + 1).fill("ref.png"),
+        "ref.png",
+        [""],
+        [7],
+      ]) {
+        const args = { prompt: "a red car", model: m.id, reference_images: refs };
+        expect(await paidCall("generate_image", args), `${m.id}: the tool refused`).toBeNull();
+        expect(holdInputs("generate_image", args), m.id).toBeNull();
+      }
+    }
+  });
+
+  it("quotes a quality or an aspect ratio the model does not offer as nothing", async () => {
+    for (const m of IMAGE_MODELS) {
+      const refused = [
+        { aspect_ratio: "21:9" },
+        ...(m.qualities?.length ? [{ quality: "ultra" }] : []),
+      ];
+      for (const asked of refused) {
+        const args = { prompt: "a red car", model: m.id, ...asked };
+        expect(await paidCall("generate_image", args), `${m.id}: the tool refused`).toBeNull();
+        expect(holdInputs("generate_image", args), `${m.id} ${JSON.stringify(asked)}`).toBeNull();
+      }
+    }
+  });
+});
+
+describe("a call that names a retired model is quoted as the model that makes it", () => {
+  // MAI Image 2.5 is retired and MAI Image 2.7 makes its pictures (genModels.ts, RETIRED_IMAGE_MODELS): the person is
+  // shown the price of 2.7, the model the call is sent to, never no price and never 2.5's.
+  it.each(["mai-image-2.5", "MAI-Image-2.5", "MAI Image 2.5"])(
+    "%j: the quote and the call both name MAI Image 2.7",
+    async (model) => {
+      for (const resolution of [undefined, "2K"]) {
+        const args = { prompt: "a red car", model, ...(resolution ? { resolution } : {}) };
+        const sent = await paidCall("generate_image", args);
+        expect(sent?.args.backend_id, "the call is sent to the replacement").toBe("MAI-Image-2.7");
+        expect(holdInputs("generate_image", args)).toEqual({
+          proxy: "generate_image",
+          args: {
+            backend_id: "MAI-Image-2.7",
+            count: 1,
+            resolution: resolution ?? "1K",
+            aspect_ratio: "9:16",
+            quality: undefined,
+            prompt_bytes: 9,
+            reference_count: 0,
+          },
+        });
+        expect(sent?.args.resolution).toBe(resolution ?? "1K");
+      }
+    },
+  );
 });
 
 describe("the quote follows what the registry does to the arguments before a tool runs", () => {
@@ -402,6 +529,18 @@ describe("the quote carries no content of the user's", () => {
       expect(JSON.stringify(holdInputs(tool, args)), tool).not.toContain(secret);
     }
   });
+
+  it("sends an image's prompt and references only as how long and how many", () => {
+    const quoted = holdInputs("generate_image", {
+      prompt: "my secret launch plan",
+      reference_images: ["media_secret_face"],
+    });
+    expect(quoted?.args.prompt_bytes).toBe(21);
+    expect(quoted?.args.reference_count).toBe(1);
+    expect(quoted?.args).not.toHaveProperty("prompt");
+    expect(quoted?.args).not.toHaveProperty("reference_images");
+    expect(JSON.stringify(quoted)).not.toMatch(/secret|launch|face/);
+  });
 });
 
 describe("holdInputs never throws, whatever the model sent", () => {
@@ -439,9 +578,9 @@ describe("holdInputs never throws, whatever the model sent", () => {
         (tool, args) => {
           const quoted = holdInputs(tool, args as Args);
           if (quoted === null) return true;
-          const names = (contract.args as Record<string, string[]>)[quoted.proxy];
           return (
-            JSON.stringify(Object.keys(quoted.args).sort()) === JSON.stringify([...names].sort())
+            JSON.stringify(Object.keys(quoted.args).sort()) ===
+            JSON.stringify(quotedKeys(quoted.proxy))
           );
         },
       ),

@@ -183,6 +183,13 @@ jobs:
           cmake --build whisper.cpp/build --config Release -j"$(nproc)"
           BIN="$(find whisper.cpp/build -name whisper-cli -type f -perm -111 | head -n1)"
           test -n "$BIN" || { echo "::error::no whisper-cli was produced"; exit 1; }
+          # The voice-filter JSON patch (art-daddy/backlog#318): the build above, as upstream ships it, is kept for the
+          # proof below, which compares the two; the rebuild recompiles only the two patched files, and the patch
+          # refuses unless every anchor is found exactly once.
+          mkdir -p whisper-reference
+          cp "$BIN" "whisper-reference/whisper-cli-${TRIPLE}"
+          node scripts/smoke-whisper.mjs --patch-vad-json whisper.cpp
+          cmake --build whisper.cpp/build --config Release -j"$(nproc)"
           mkdir -p src-tauri/binaries
           cp "$BIN" "src-tauri/binaries/artdaddy-whisper-cli-${TRIPLE}"
           chmod +x "src-tauri/binaries/artdaddy-whisper-cli-${TRIPLE}"
@@ -208,6 +215,30 @@ jobs:
 
       - name: Stage every Linux sidecar
         run: npm run fetch:sidecars
+
+      # On the BUILT engine these bundles ship and the model fetch:sidecars just staged for it, not "the patch step ran"
+      # (scripts/whisperVadProof.mjs says what each check is): with the filter, the first word after 20 s of silence at
+      # 20 s or later and music with no voice, no sentence and no language; without it, byte for byte what the build
+      # without the patch writes. Multilingual tiny with -l auto, as the app detects the language.
+      - name: Prove the voice filter's word times on the built engine
+        run: |
+          curl -fsSL -o tiny-multilingual.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin
+          node scripts/whisperVadProof.mjs --engine "src-tauri/binaries/artdaddy-whisper-cli-${TRIPLE}" \
+            --reference "whisper-reference/whisper-cli-${TRIPLE}" \
+            --model tiny-multilingual.bin --filter src-tauri/resources/speech/ggml-silero-v6.2.0.bin \
+            --speech whisper.cpp/samples/jfk.wav --out vad-proof \
+            || { echo "::error::the built engine fails the voice-filter proof"; exit 1; }
+
+      - name: Keep the voice-filter proof's runs
+        if: always()
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: whisper-vad-proof-linux
+          path: |
+            vad-proof/*.json
+            vad-proof/*.log
+          if-no-files-found: warn
 
       - name: Prove ffmpeg and ffprobe produce a real artifact
         run: |
@@ -296,6 +327,17 @@ jobs:
           SCRIPT="$(find squashfs-root -type f -path '*/resources/artdaddy-browser.mjs' | head -n1)"
           NODE="$(find squashfs-root -type f -name artdaddy-browser | head -n1)"
           test -n "$SCRIPT" || { echo "::error::browser script is missing"; exit 1; }
+          # The voice filter's model where the app looks for it, and the very bytes speechVoiceFilter.ts pins: read
+          # from that file, never restated here.
+          VF="$(node --input-type=module -e "import { voiceFilterPin } from './scripts/sidecarStaging.mjs'; import { readFileSync } from 'node:fs'; const p = voiceFilterPin(readFileSync('src/tools/speechVoiceFilter.ts', 'utf8')); console.log(p.resource, p.sha256);")"
+          VF_PATH="${VF%% *}"; VF_SHA="${VF##* }"
+          SHIPPED_VF="$(find squashfs-root -type f -path "*/$VF_PATH" | head -n1)"
+          test -n "$SHIPPED_VF" || { echo "::error::the voice filter's model $VF_PATH is missing from the AppImage"; exit 1; }
+          test "$(sha256sum "$SHIPPED_VF" | cut -d' ' -f1)" = "$VF_SHA" || {
+            echo "::error::the AppImage's $VF_PATH is not the pinned file"
+            exit 1
+          }
+          echo "voice filter model shipped: $SHIPPED_VF"
           BROWSER_RESULT="$("$NODE" "$SCRIPT" page --url https://example.com)"
           RESULT="$BROWSER_RESULT" node -e '
             const r = JSON.parse(process.env.RESULT);

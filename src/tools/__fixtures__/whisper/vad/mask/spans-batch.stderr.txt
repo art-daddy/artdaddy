@@ -1,0 +1,67 @@
+ggml_vulkan: Found 1 Vulkan devices:
+ggml_vulkan: 0 = AMD Radeon(TM) 780M (AMD proprietary driver) | uma: 1 | fp16: 1 | bf16: 1 | fp4: 0 | warp size: 64 | shared memory: 32768 | int dot: 1 | matrix cores: KHR_coopmat
+load_backend: loaded Vulkan backend from C:\Program Files\ArtDaddy\resources\whisper\ggml-vulkan.dll
+load_backend: loaded CPU backend from C:\Program Files\ArtDaddy\resources\whisper\ggml-cpu-cascadelake.dll
+whisper_vad_init_from_file_with_params: loading VAD model from 'C:\Program Files\ArtDaddy\resources\speech\ggml-silero-v6.2.0.bin'
+whisper_vad_init_with_params: model type: silero-16k
+whisper_vad_init_with_params: model version: 6.2.0
+whisper_vad_init_with_params: n_encoder_layers = 4
+whisper_vad_init_with_params: encoder_in_channels[0] = 129
+whisper_vad_init_with_params: encoder_in_channels[1] = 128
+whisper_vad_init_with_params: encoder_in_channels[2] = 64
+whisper_vad_init_with_params: encoder_in_channels[3] = 64
+whisper_vad_init_with_params: encoder_out_channels[0] = 128
+whisper_vad_init_with_params: encoder_out_channels[1] = 64
+whisper_vad_init_with_params: encoder_out_channels[2] = 64
+whisper_vad_init_with_params: encoder_out_channels[3] = 128
+whisper_vad_init_with_params: lstm_input_size = 128
+whisper_vad_init_with_params: lstm_hidden_size = 128
+whisper_vad_init_with_params: final_conv_in = 128
+whisper_vad_init_with_params: final_conv_out = 1
+whisper_vad_init_with_params:          CPU total size =     0.88 MB
+whisper_vad_init_with_params: model size    =    0.88 MB
+whisper_backend_init_gpu: no GPU found
+whisper_vad_init_context: compute buffer (VAD)   =    1.60 MB
+read_audio_data: reading audio data from 'C:\Users\me\AppData\Local\com.artdaddy.app\work\launch-1\transcribe\ad369e3ac309.wav' ...
+read_audio_data: trying to decode with miniaudio
+main: processing 'C:\Users\me\AppData\Local\com.artdaddy.app\work\launch-1\transcribe\ad369e3ac309.wav' (186160 samples, 11.6 sec), 1 threads, voice filter only
+whisper_vad_segments_from_samples: detecting speech timestamps in 186160 samples
+whisper_vad_detect_speech_no_reset: detecting speech in 186160 samples
+whisper_vad_detect_speech_no_reset: n_chunks: 364
+whisper_vad_detect_speech_no_reset: props size: 364
+whisper_vad_detect_speech_no_reset: chunk_len: 304 < n_window: 512
+whisper_vad_detect_speech_no_reset: vad time = 65.19 ms processing 186160 samples
+whisper_vad_segments_from_probs: detecting speech timestamps using 364 probabilities
+whisper_vad_segments_from_probs: Merged 0 adjacent segments, now have 3 segments
+whisper_vad_segments_from_probs: Final speech segments after filtering: 3
+whisper_vad_segments_from_probs: VAD segment 0: start = 0.52, end = 2.62 (duration: 2.10)
+whisper_vad_segments_from_probs: VAD segment 1: start = 4.13, end = 6.65 (duration: 2.52)
+whisper_vad_segments_from_probs: VAD segment 2: start = 8.17, end = 10.59 (duration: 2.42)
+run_vad_spans_only: saving output to 'C:\Users\me\AppData\Local\com.artdaddy.app\work\launch-1\transcribe\ad369e3ac309.7ced6.tmp.json'
+read_audio_data: reading audio data from 'C:\Users\me\AppData\Local\com.artdaddy.app\work\launch-1\transcribe\e8433f8f8eae.wav' ...
+read_audio_data: trying to decode with miniaudio
+main: processing 'C:\Users\me\AppData\Local\com.artdaddy.app\work\launch-1\transcribe\e8433f8f8eae.wav' (524971 samples, 32.8 sec), 1 threads, voice filter only
+whisper_vad_segments_from_samples: detecting speech timestamps in 524971 samples
+whisper_vad_detect_speech_no_reset: detecting speech in 524971 samples
+whisper_vad_detect_speech_no_reset: n_chunks: 1026
+whisper_vad_detect_speech_no_reset: props size: 1026
+whisper_vad_detect_speech_no_reset: chunk_len: 171 < n_window: 512
+whisper_vad_detect_speech_no_reset: vad time = 278.08 ms processing 524971 samples
+whisper_vad_segments_from_probs: detecting speech timestamps using 1026 probabilities
+whisper_vad_segments_from_probs: Final speech segments after filtering: 0
+run_vad_spans_only: saving output to 'C:\Users\me\AppData\Local\com.artdaddy.app\work\launch-1\transcribe\e8433f8f8eae.70da0.tmp.json'
+read_audio_data: reading audio data from 'C:\Users\me\AppData\Local\com.artdaddy.app\work\launch-1\transcribe\2b136f51c40d.wav' ...
+read_audio_data: trying to decode with miniaudio
+main: processing 'C:\Users\me\AppData\Local\com.artdaddy.app\work\launch-1\transcribe\2b136f51c40d.wav' (320000 samples, 20.0 sec), 1 threads, voice filter only
+whisper_vad_segments_from_samples: detecting speech timestamps in 320000 samples
+whisper_vad_detect_speech_no_reset: detecting speech in 320000 samples
+whisper_vad_detect_speech_no_reset: n_chunks: 625
+whisper_vad_detect_speech_no_reset: props size: 625
+whisper_vad_detect_speech_no_reset: vad time = 406.64 ms processing 320000 samples
+whisper_vad_segments_from_probs: detecting speech timestamps using 625 probabilities
+whisper_vad_segments_from_probs: Merged 0 adjacent segments, now have 2 segments
+whisper_vad_segments_from_probs: Final speech segments after filtering: 2
+whisper_vad_segments_from_probs: VAD segment 0: start = 1.77, end = 7.19 (duration: 5.42)
+whisper_vad_segments_from_probs: VAD segment 1: start = 7.37, end = 11.03 (duration: 3.66)
+run_vad_spans_only: saving output to 'C:\Users\me\AppData\Local\com.artdaddy.app\work\launch-1\transcribe\2b136f51c40d.60b05.tmp.json'
+whisper_print_timings:    total time =   426.90 ms

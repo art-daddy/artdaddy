@@ -3,6 +3,8 @@
 // job of the app process); the e2e runner applies the same function. No producer has to remember
 // them, and the agent's run_ffmpeg gets them too.
 //
+// No banner: every command runs with -hide_banner, so a failure's text starts with what ffmpeg did.
+//
 // AAC at 48 kHz. The shipped ffmpeg's AAC encoder stalls forever on 16 kHz audio that follows a
 // few seconds of digital silence (N-126655: 5 s, 7 s and 120 s of silence hang; 48 kHz never
 // does), so an export of a 16 kHz clip placed 5 s into the timeline ran until cancelled. An
@@ -103,9 +105,17 @@ function planAac(args: string[]): { args: string[]; replaced: string[] } {
   return { args: out, replaced };
 }
 
+/** ffmpeg prints a banner (its version, compiler and every configure flag, about 1.5 KB) before
+ *  anything else unless told not to, and a failure's text is cut to a budget wherever it is shown:
+ *  run_ffmpeg's agent was handed the banner and "I/O error", never the line that said what was wrong
+ *  (backlog #280). So no command prints it. */
+export function hideBanner(args: string[]): string[] {
+  return args.includes("-hide_banner") ? args : ["-hide_banner", ...args];
+}
+
 /** Every rule this module owns, for the runner to apply to an ffmpeg command before spawning. */
 export function ffmpegPolicy(program: string, args: string[]): string[] {
-  return program === "ffmpeg" ? aacAt48k(args) : args;
+  return program === "ffmpeg" ? hideBanner(aacAt48k(args)) : args;
 }
 
 /** The sample rates `args` asked for that `ffmpegPolicy` will replace, each as `<option> <value>`

@@ -434,7 +434,8 @@ describe("MenuBar", () => {
     fireEvent.click(screen.getByText("Open Project…"));
     expect(proj.refresh).toHaveBeenCalled();
     fireEvent.click(screen.getByTitle("Rename"));
-    expect(proj.rename).toHaveBeenCalledWith("p1", "Beta");
+    // The rename box opens once the system has been asked to call the person (lib/confirm.ts), a moment later.
+    await waitFor(() => expect(proj.rename).toHaveBeenCalledWith("p1", "Beta"));
     fireEvent.click(screen.getByTitle("Delete"));
     await waitFor(() => expect(proj.remove).toHaveBeenCalledWith("p1"));
     fireEvent.click(screen.getByText("Alpha"));

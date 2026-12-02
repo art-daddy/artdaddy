@@ -100,15 +100,21 @@ jobs:
 
       # Keyed on the whisper ref AND the build image, so a rebuild happens when the pinned version moves or
       # the image does (a binary built by another image's toolchain is not what this release is built by).
+      # AND on scripts/smoke-whisper.mjs, which holds the patch the build applies: keyed on the version alone, a
+      # build patched differently (or not at all) came back from the cache as it was, and every check below would
+      # have run on it. The proof below still reads what the cached engine writes, so a wrong one fails there too.
       - name: Cache the whisper binary
         id: whisper-cache
         uses: actions/cache@v4
         with:
           path: whisper-out
-          key: whisper-${{ env.TRIPLE }}-macos-15-${{ inputs.whisper_ref }}
+          key: whisper-${{ env.TRIPLE }}-macos-15-${{ inputs.whisper_ref }}-${{ hashFiles('scripts/smoke-whisper.mjs') }}
 
       # STATIC with the Metal shader embedded: the mac sidecar is ONE self-contained file.
       # The Windows build is dynamic, which is why that one ships 14 sibling DLLs.
+      # Built twice: as upstream ships it (kept in whisper-out/reference/ for the voice-filter proof, which compares
+      # the two), then with the voice-filter JSON patch (art-daddy/backlog#318); the second build recompiles only the
+      # two patched files, and the patch refuses unless every anchor is found exactly once.
       - name: Build whisper.cpp
         if: steps.whisper-cache.outputs.cache-hit != 'true'
         env:
@@ -127,7 +133,10 @@ jobs:
           cmake --build build -j"$(sysctl -n hw.ncpu)" --config Release
           BIN="$(find build -name whisper-cli -type f -perm +111 | head -n1)"
           test -n "$BIN" || { echo "::error::no whisper-cli was produced"; exit 1; }
-          mkdir -p ../whisper-out
+          mkdir -p ../whisper-out/reference
+          cp "$BIN" "../whisper-out/reference/whisper-cli-${TRIPLE}"
+          node ../scripts/smoke-whisper.mjs --patch-vad-json .
+          cmake --build build -j"$(sysctl -n hw.ncpu)" --config Release
           cp "$BIN" "../whisper-out/whisper-cli-${TRIPLE}"
 
       # Staged BEFORE fetch:sidecars, which skips anything already present — that is how the
@@ -159,6 +168,30 @@ jobs:
       # externalBin guard, so a missing sidecar fails here and not deep inside bundling.
       - run: npm run fetch:sidecars
 
+      # On the BUILT engine this dmg ships and the model fetch:sidecars just staged for it, not "the patch step ran"
+      # (scripts/whisperVadProof.mjs says what each check is): with the filter, the first word after 20 s of silence at
+      # 20 s or later and music with no voice, no sentence and no language; without it, byte for byte what the build
+      # without the patch writes. Run on a cache hit too: that is the case the cache key's trap was about.
+      - name: Prove the voice filter's word times on the built engine
+        run: |
+          test -d whisper.cpp || git clone --depth 1 --branch "${{ inputs.whisper_ref }}" https://github.com/ggml-org/whisper.cpp whisper.cpp
+          curl -fsSL -o tiny-multilingual.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin
+          node scripts/whisperVadProof.mjs --engine "src-tauri/binaries/artdaddy-whisper-cli-${TRIPLE}" \
+            --reference "whisper-out/reference/whisper-cli-${TRIPLE}" \
+            --model tiny-multilingual.bin --filter src-tauri/resources/speech/ggml-silero-v6.2.0.bin \
+            --speech whisper.cpp/samples/jfk.wav --out vad-proof \
+            || { echo "::error::the built engine fails the voice-filter proof"; exit 1; }
+
+      - name: Keep the voice-filter proof's runs
+        if: always()
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: whisper-vad-proof-macos
+          path: |
+            vad-proof/*.json
+            vad-proof/*.log
+          if-no-files-found: warn
       # Two ways a sidecar is present but unusable, and both are silent until a user hits the
       # feature. WRONG ARCH needs Rosetta, which a clean Mac does not have — that is how an
       # x86_64-only ffmpeg nearly shipped inside an arm64 app. NON-SYSTEM DYLIBS are files that
@@ -359,6 +392,16 @@ jobs:
               if [ -e "$APP/Contents/Resources/$p" ]; then echo "  $p: ok"; else
                 echo "::error::resource missing from the dmg: $p"; FAIL=1; fi
             done
+            # The voice filter's model where the app looks for it, and the very bytes speechVoiceFilter.ts pins: read
+            # from that file, never restated here.
+            VF="$(node --input-type=module -e "import { voiceFilterPin } from './scripts/sidecarStaging.mjs'; import { readFileSync } from 'node:fs'; const p = voiceFilterPin(readFileSync('src/tools/speechVoiceFilter.ts', 'utf8')); console.log(p.resource, p.sha256);")"
+            VF_PATH="${VF%% *}"; VF_SHA="${VF##* }"
+            if [ -n "$VF_PATH" ] && [ -f "$APP/Contents/Resources/$VF_PATH" ] && \
+               [ "$(shasum -a 256 "$APP/Contents/Resources/$VF_PATH" | cut -d' ' -f1)" = "$VF_SHA" ]; then
+              echo "  $VF_PATH: ok (the pinned bytes)"
+            else
+              echo "::error::the voice filter's model is missing from the dmg, or is not the pinned file: ${VF_PATH:-?}"; FAIL=1
+            fi
             # WKWebView does not expose navigator.mediaDevices AT ALL unless the bundle declares
             # why it wants the camera, so Record failed with "undefined is not an object" rather
             # than with a permission prompt. tauri.conf.json naming an Info.plist is not evidence

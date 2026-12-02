@@ -7,6 +7,7 @@ import type { ReactNode } from "react";
 import { useEditor } from "../store/editor";
 import { sampleAnim } from "../timeline/anim";
 import { MAX_EDGE, MIN_EDGE } from "../timeline/canvas";
+import { frameAtSeconds } from "../timeline/frames";
 import { findClip } from "../timeline/helpers";
 import {
   isAnimated,
@@ -243,7 +244,7 @@ export default function Inspector({ onHide }: { onHide?: () => void } = {}) {
   const fps = Number(canvas.fps) || 30;
   const tin = Number(clip.timeline_in) || 0;
   const dur = Math.max(0, (Number(clip.timeline_out) || 0) - tin);
-  const relFrame = Math.min(Math.max(0, Math.round(playhead * fps) - tin), dur);
+  const relFrame = Math.min(Math.max(0, frameAtSeconds(playhead, fps) - tin), dur);
   const kf = (p: Omit<KeyframeFieldProps, "relFrame" | "timelineIn" | "fps" | "setPlayhead">) => (
     <KeyframeField
       {...p}

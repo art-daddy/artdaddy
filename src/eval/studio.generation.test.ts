@@ -1,0 +1,180 @@
+// The generation stand-ins answer as the app's own tools do (tools/generation.ts): list_models from the app's catalog,
+// and generate_image's refusals before anything is spent, word for word. An agent that looks up a model, or asks for a
+// size or a list of references the app refuses, must be told here what the app would tell it, or a case about it
+// measures the rig (the stand-in once listed two models the app does not have, and made a 4K picture with a model
+// whose largest size is 2K).
+import { describe, expect, it, vi } from "vitest";
+
+// The app's tool reaches the provider, the image encoder and the job queue only after its checks; none of that runs
+// here (as tools/generation.test.ts does it).
+vi.mock("../api/ai", () => ({
+  callAiProxy: vi.fn(async () => {
+    throw new Error("no provider call in this test");
+  }),
+  toB64: () => "b64data",
+  fromB64: () => new Uint8Array([1, 2, 3]),
+}));
+vi.mock("../tools/geminiEncode", () => ({
+  encodeImageForGemini: vi.fn(async () => "C:/proj/internals/cache/vision/enc.jpg"),
+}));
+vi.mock("../tools/genJobs", () => ({
+  submitGeneration: vi.fn(async (spec: { count: number }) => ({
+    media_refs: Array.from({ length: spec.count }, (_, i) => `media_gen_${i}`),
+    job_id: "job_1",
+  })),
+}));
+
+import { registerGenerationTools } from "../tools/generation";
+import { IMAGE_MODELS } from "../tools/genModels";
+import { ClientToolRegistry } from "../tools/registry";
+import { joinPath, ProjectStoreAccess, type FsLike } from "../tools/store";
+import { registerJobStubs } from "./jobs";
+import { timeline } from "./scenarios/helpers";
+import { emptyStudioState, registerStudioStubs } from "./studio";
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Any = any;
+
+const DIR = "C:/proj";
+const LOOKS = ["look-0.png", "look-1.png", "look-2.png", "look-3.png", "look-4.png", "look-5.png"];
+
+/** A project folder holding the reference pictures, and the bytes the (mocked) encoder hands back. */
+function projectFs(): FsLike {
+  const files = new Set([
+    ...LOOKS.map((n) => joinPath(DIR, n)),
+    joinPath(DIR, "internals/cache/vision/enc.jpg"),
+  ]);
+  return {
+    exists: async (p) => files.has(joinPath(p)),
+    readTextFile: async () => {
+      throw new Error("ENOENT");
+    },
+    writeTextFile: async () => undefined,
+    mkdir: async () => undefined,
+    readBytes: async () => new Uint8Array([1, 2, 3]),
+  };
+}
+
+function appTools(): ClientToolRegistry {
+  const store = new ProjectStoreAccess(DIR, projectFs());
+  const reg = new ClientToolRegistry();
+  registerGenerationTools(
+    reg,
+    () => ({ store, runner: { run: async () => ({ code: 0, stdout: "", stderr: "" }) } }) as Any,
+  );
+  return reg;
+}
+function studioTools(): ClientToolRegistry {
+  const reg = new ClientToolRegistry();
+  registerStudioStubs(reg, emptyStudioState(), 30, async () => timeline([]));
+  return reg;
+}
+function jobTools(): ClientToolRegistry {
+  const reg = studioTools();
+  registerJobStubs(
+    reg,
+    emptyStudioState(),
+    {},
+    {
+      store: new ProjectStoreAccess(DIR, projectFs()),
+      timeline: async () => timeline([]),
+    },
+  );
+  return reg;
+}
+
+const app = appTools();
+const run = async (reg: ClientToolRegistry, name: string, args: Record<string, unknown>) =>
+  (await reg.run(name, args)) as Any;
+
+describe("list_models answers from the app's catalog", () => {
+  it.each([{}, { type: "image" }, { type: "video" }, { type: "audio" }, { type: "  IMAGE " }])(
+    "%j",
+    async (args) => {
+      expect(await run(studioTools(), "list_models", args)).toEqual(
+        await run(app, "list_models", args),
+      );
+    },
+  );
+
+  it("lists every image model the app offers, each with its sizes and reference limit", async () => {
+    const listed = (await run(studioTools(), "list_models", { type: "image" })).models as Any[];
+    expect(listed.map((m) => m.id)).toEqual(IMAGE_MODELS.map((m) => m.id));
+    expect(listed.find((m) => m.id === "mai-image-2.7-flash")).toMatchObject({
+      resolutions: ["1K", "2K"],
+      max_reference_images: 5,
+    });
+  });
+});
+
+describe("generate_image refuses what the app refuses, before anything is spent, in its words", () => {
+  const refused: [string, Record<string, unknown>][] = [
+    ["no prompt", { prompt: "  " }],
+    ["a model the app does not have", { prompt: "x", model: "mai-image-3" }],
+    ["a model named by its label", { prompt: "x", model: "MAI Image 2.7 Flash" }],
+    ["a video model", { prompt: "x", model: "veo-3.1" }],
+    ["4K from a MAI 2.7 model", { prompt: "x", model: "mai-image-2.7", resolution: "4K" }],
+    [
+      "a size written in lower case",
+      { prompt: "x", model: "mai-image-2.7-flash", resolution: "2k" },
+    ],
+    ["4K through the retired MAI name", { prompt: "x", model: "MAI-Image-2.5", resolution: "4K" }],
+    [
+      "six references to a MAI 2.7 model",
+      { prompt: "x", model: "mai-image-2.7", reference_images: LOOKS },
+    ],
+    [
+      "two references to a one-reference model",
+      { prompt: "x", model: "nano-banana-2-lite", reference_images: LOOKS.slice(0, 2) },
+    ],
+    ["a reference that is not a name", { prompt: "x", reference_images: ["look-0.png", ""] }],
+    ["references that are not a list", { prompt: "x", reference_images: "look-0.png" }],
+    ["a quality the model does not offer", { prompt: "x", model: "gpt-image-2", quality: "ultra" }],
+    ["a shape no model makes", { prompt: "x", aspect_ratio: "4:3" }],
+  ];
+
+  it.each(refused)("%s", async (_what, args) => {
+    const expected = await run(app, "generate_image", args);
+    expect(expected.ok, "the app refuses it").toBe(false);
+    expect(await run(studioTools(), "generate_image", args)).toEqual(expected);
+    expect(await run(jobTools(), "generate_image", args)).toEqual(expected);
+  });
+});
+
+describe("generate_image answers what the app makes of an accepted call", () => {
+  const accepted: [string, Record<string, unknown>][] = [
+    ["no model named: the default", { prompt: "x" }],
+    [
+      "MAI 2.7 Flash at 2K with five references",
+      {
+        prompt: "x",
+        model: "mai-image-2.7-flash",
+        resolution: "2K",
+        reference_images: LOOKS.slice(0, 5),
+      },
+    ],
+    [
+      "the retired MAI name, made by MAI 2.7",
+      { prompt: "x", model: "MAI Image 2.5", resolution: "2K" },
+    ],
+    [
+      "a quality a MAI model has no lever for, left out as the app does",
+      { prompt: "x", model: "mai-image-2.7", quality: "high" },
+    ],
+    ["more pictures than a call makes", { prompt: "x", count: 9 }],
+  ];
+
+  it.each(accepted)("%s", async (_what, args) => {
+    const expected = await run(app, "generate_image", args);
+    expect(expected.ok, String(expected.error)).toBe(true);
+    const fields = (r: Any) => ({
+      ok: r.ok,
+      model: r.model,
+      status: r.status,
+      count: r.count,
+      assets: r.assets.length,
+    });
+    expect(fields(await run(studioTools(), "generate_image", args))).toEqual(fields(expected));
+    expect(fields(await run(jobTools(), "generate_image", args))).toEqual(fields(expected));
+  });
+});
