@@ -39,10 +39,15 @@ export function webOkRel(source: string, answers: DecodeAnswers): string {
   return `${INTERNAL_DIR}/cache/proxies/${webOkName(source, answers)}`;
 }
 
-/** Marks a source looked at under `answers` whose original the preview cannot play: its copy is still needed. Kept
- *  so a source with a copy is looked at once per set of answers, not on every load. */
+/** Marks a source looked at under `answers` whose original the preview cannot play: its copy is needed. Written when
+ *  that is decided, so the preview stops trying the original while the copy is made, and kept so a source with a copy
+ *  is looked at once per set of answers, not on every load. */
 export function webNoName(source: string, answers: DecodeAnswers): string {
   return `${proxyKey(source)}.r${PROXY_REV}.${answersTag(answers)}.webno`;
+}
+
+export function webNoRel(source: string, answers: DecodeAnswers): string {
+  return `${INTERNAL_DIR}/cache/proxies/${webNoName(source, answers)}`;
 }
 
 // Bump when the proxy transcode RECIPE changes (codec/scale/GOP/…) so existing

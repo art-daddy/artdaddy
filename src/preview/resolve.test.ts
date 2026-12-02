@@ -16,7 +16,15 @@ import {
   setAssetAccessGrant,
   setAssetUrlConverter,
 } from "./resolve";
-import { animIndexRel, animPackRel, posterRel, proxyKey, proxyRel, webOkRel } from "./proxyPaths";
+import {
+  animIndexRel,
+  animPackRel,
+  posterRel,
+  proxyKey,
+  proxyRel,
+  webNoRel,
+  webOkRel,
+} from "./proxyPaths";
 import { shortHash } from "../tools/media";
 
 vi.mock("./h264Support", () => ({ highH264DecodesCorrectly: vi.fn() }));
@@ -262,6 +270,21 @@ describe("resolvePreviewUrl", () => {
       (p) => isCopy(p) || p === `/proj/${webOkRel(source, { h264: false })}`,
       (ref) => ref,
     );
+    expect(await resolvePreviewUrl(store, source)).toBe(`asset:///proj/${proxyRel(source)}`);
+  });
+
+  // A video looked at and found to need a copy is not tried from its original while the copy is made: the preview
+  // could only fail to decode it (and kept re-reading it to try), so the poster stands in until the copy lands.
+  it("withholds a video whose copy is decided but not made yet, then plays the copy", async () => {
+    const source = "/proj/library/phone.mp4";
+    const files = new Set([`/proj/${webNoRel(source, { h264: true })}`]);
+    const { store } = previewStore(
+      (p) => files.has(p),
+      (ref) => ref,
+    );
+    expect(await resolvePreviewUrl(store, source)).toBeNull();
+    files.add(`/proj/${proxyRel(source)}`);
+    announceMediaDerived(source);
     expect(await resolvePreviewUrl(store, source)).toBe(`asset:///proj/${proxyRel(source)}`);
   });
 

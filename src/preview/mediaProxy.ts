@@ -165,11 +165,12 @@ async function deriveArtifacts(
       `[mediaProxy] proxy check key=${key} codec=${codec || "?"} container=${container || "?"} needsProxy=${!!codec && !playable}`,
     );
     if (codec && !playable) {
-      // The copy it already has is the copy it needs: marked so, it is not looked at again under these answers.
-      if (copied) {
-        await markCopyNeeded(store, webNo);
-        return changed;
-      }
+      // Marked when it is decided: the preview then stops trying the original (decoding nothing, re-reading it on
+      // every frame) and shows the poster while the copy is made; and a copy, once there, is not looked at again
+      // under these answers.
+      const marked = await markCopyNeeded(store, webNo);
+      if (copied) return changed;
+      if (marked) changed = true;
       // The poster made a moment ago is on disk now and the copy is minutes away: the stage and the
       // library tile can show it NOW. Announcing only at the end of the job (as this once did) kept a
       // finished picture off the screen for as long as the slowest artifact of the same job took:
@@ -216,10 +217,7 @@ async function deriveArtifacts(
           ? (p) => onProgress({ outMs: p.outMs, totalMs, speed: p.speed, done: p.done })
           : undefined,
       );
-      if (made) {
-        changed = true;
-        await markCopyNeeded(store, webNo);
-      }
+      if (made) changed = true;
       if (!signal?.aborted)
         reportMedia(store, probe, made ? "built" : "failed", performance.now() - began);
     } else if (codec || (!video && probe.audio && WEB_CONTAINER_OK.test(container))) {
@@ -235,12 +233,13 @@ async function deriveArtifacts(
   return changed;
 }
 
-/** Best-effort: without the marker the source is only looked at again on the next load. */
-async function markCopyNeeded(store: ProjectStoreAccess, webNo: string): Promise<void> {
+/** Best-effort: without the marker the source is only looked at again on the next load. True when it was written. */
+async function markCopyNeeded(store: ProjectStoreAccess, webNo: string): Promise<boolean> {
   try {
     await store.writeText(webNo, "");
+    return true;
   } catch {
-    /* marker is best-effort */
+    return false;
   }
 }
 

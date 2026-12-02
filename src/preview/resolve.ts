@@ -14,6 +14,7 @@ import {
   imageProxyRel,
   posterRel,
   proxyRel,
+  webNoRel,
   webOkRel,
 } from "./proxyPaths";
 import { decodeAnswers, noCheckFailed } from "./nativeDecode";
@@ -173,17 +174,19 @@ async function resolvePreviewUrlUncached(
     if (PREVIEW_VID_RE.test(abs)) {
       const proxyAbs = joinPath(store.projectDir, proxyRel(abs));
       const answers = await decodeAnswers();
-      const approved = (): Promise<boolean> =>
-        store.exists(joinPath(store.projectDir, webOkRel(abs, answers)));
-      if (await store.exists(proxyAbs)) {
-        // A copy made while this web view was judged unable to play the original (a failing check,
-        // art-daddy/backlog#294) yields once the original is approved under this session's answers.
-        if (!(await approved())) {
+      const has = (rel: string): Promise<boolean> => store.exists(joinPath(store.projectDir, rel));
+      const copied = await store.exists(proxyAbs);
+      // An original approved under this session's answers plays as it is, over a copy made while this web view
+      // was judged unable to play it (a failing check, art-daddy/backlog#294). Otherwise:
+      if (!(await has(webOkRel(abs, answers)))) {
+        if (copied) {
           console.debug(`[resolve] preview via proxy ${proxyAbs}`);
           return resolveSourceUrl(store, proxyAbs);
         }
-      } else if (!noCheckFailed(answers) && !(await approved())) {
-        return null;
+        // Looked at, and the preview cannot play it: its copy is on its way, and the poster stands in.
+        if (await has(webNoRel(abs, answers))) return null;
+        // Not looked at yet: tried as it is only where no check failed.
+        if (!noCheckFailed(answers)) return null;
       }
       console.debug(`[resolve] using original ${s}`);
     } else if (needsPreviewProxy(abs)) {

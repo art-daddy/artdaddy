@@ -226,9 +226,14 @@ describe("preview proxy — what the WebView can actually decode", () => {
           return { code: 0, stdout: "", stderr: "" };
         },
       };
-      expect(await processImportedMedia(store, runner, source, undefined, abort.signal)).toBe(
-        false,
-      );
+      expect(await processImportedMedia(store, runner, source, undefined, abort.signal)).toBe(true);
+      // Nothing that plays is published: no copy, no approval, no half-written file. Only the decision that a
+      // copy is needed is kept, so the preview waits for one rather than trying the original.
+      expect(
+        [...fs.files.keys()]
+          .filter((file) => file.includes("/proxies/"))
+          .map((f) => f.split("/").pop()),
+      ).toEqual([webNoName(source, { h264: false })]);
       expect(await store.exists(`C:/proj/${proxyRel(source)}`)).toBe(false);
       expect(
         await store.exists(store.artifactPath(`proxies/${webOkName(source, { h264: false })}`)),
@@ -358,6 +363,41 @@ describe("a video looked at under other decode answers is looked at again", () =
     expect(await marker(webNoName(source, { h264: false }))).toBe(true);
     await look();
     expect(calls, "the copy it made is the one it needs").toEqual(["probe", "copy"]);
+  });
+
+  // Measured on a production build in Edge 158: while a 4K HEVC video's copy was made, the preview, handed the
+  // original it cannot decode, read it by range 250 to 305 times. Once its copy is decided, it is withheld instead.
+  it("a video that needs a copy is marked so before the copy is made, and the preview is told", async () => {
+    const source = "library/a.mp4";
+    const fs = new MemFs();
+    await fs.writeTextFile(`C:/proj/${source}`, "media");
+    const store = new ProjectStoreAccess("C:/proj", fs);
+    await fs.writeTextFile(store.artifactPath(`posters/${posterName(source)}`), "poster");
+    const webNo = store.artifactPath(`proxies/${webNoName(source, { h264: true })}`);
+    const log: string[] = [];
+    const off = onMediaDerived(() => log.push("told"));
+    const runner = {
+      run: async (program: string, args: string[]) => {
+        if (program === "ffprobe")
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              format: { format_name: "mov,mp4,m4a,3gp,3g2,mj2", duration: "30" },
+              streams: [{ codec_type: "video", codec_name: "hevc", width: 3840, height: 2160 }],
+            }),
+            stderr: "",
+          };
+        log.push(`copy (marked: ${await store.exists(webNo)})`);
+        await fs.writeTextFile(args[args.length - 1], "out");
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+    try {
+      await processImportedMedia(store, runner, source);
+    } finally {
+      off();
+    }
+    expect(log).toEqual(["told", "copy (marked: true)", "told"]);
   });
 });
 
@@ -600,8 +640,9 @@ describe("the preview copy says how far it is", () => {
         listener ? { onProgress: (p) => seen.push(p) } : undefined,
       );
       expect(changed, "the poster was still made").toBe(true);
+      // The marker that a copy is needed stays (the preview waits for the copy rather than trying the original).
       expect(
-        [...fs.files.keys()].filter((p) => /\/proxies\//.test(p)),
+        [...fs.files.keys()].filter((p) => /\/proxies\/[^/]*\.mp4$/.test(p)),
         "no copy, and no half-written one, is left behind",
       ).toEqual([]);
       expect(vi.mocked(recordMedia).mock.calls.at(-1)![0]).toMatchObject({ proxy: "failed" });
