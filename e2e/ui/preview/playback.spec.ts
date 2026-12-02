@@ -77,6 +77,32 @@ async function clickTransport(page: Page, fraction: number): Promise<void> {
   await page.mouse.click(box.x + box.width * fraction, box.y + box.height / 2);
 }
 
+/** Put the playhead at `seconds` through the editor's dev seam, the way a Pause leaves it: between two frames. */
+async function holdAt(page: Page, seconds: number): Promise<void> {
+  await page.evaluate((s) => {
+    (
+      window as unknown as {
+        __artdaddyTest: { editor: { getState(): { setPlayhead(t: number): void } } };
+      }
+    ).__artdaddyTest.editor
+      .getState()
+      .setPlayhead(s);
+  }, seconds);
+  await page.evaluate(
+    () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+  );
+}
+
+/** Where the timeline's playhead line stands, in pixels along the ruler. */
+async function lineAt(page: Page): Promise<number> {
+  const style = await page
+    .getByRole("slider", { name: "timeline scrubber" })
+    .locator("div")
+    .first()
+    .getAttribute("style");
+  return parseFloat(style?.match(/left:\s*([\d.]+)px/)?.[1] ?? "NaN");
+}
+
 test.describe("the live preview", () => {
   test.setTimeout(180_000);
 
@@ -257,6 +283,27 @@ test.describe("the live preview", () => {
         type: "known bug",
         description: `${PREVIEW_SOUND_TORN}: ${JSON.stringify(torn)}`,
       });
+    }
+  });
+
+  // A Pause leaves the playhead wherever the last animation frame put it, usually between two frames, and the stage
+  // shows the nearest frame. The readout must name that frame, and the timeline's playhead line mark it: going to the
+  // time the readout names changes neither the picture nor the line. Paused at 1.9834 s, just past the middle of the
+  // last green frame, the readout used to say "1.98s", a green moment, while the stage was blue (art-daddy/backlog#341).
+  test("paused between two frames, the readout names the frame on the stage and the timeline's line marks it", async ({
+    qa,
+  }) => {
+    await projectWithClip(qa);
+    await expectStage(qa.page, "red");
+    for (const t of [1.9834, 1.9832, 0.9834]) {
+      await holdAt(qa.page, t);
+      const reads = await playheadSeconds(qa.page);
+      await expectStage(qa.page, colourAt(reads));
+      const line = await lineAt(qa.page);
+      await holdAt(qa.page, reads);
+      expect(await playheadSeconds(qa.page), `paused at ${t} s`).toBe(reads);
+      expect(await lineAt(qa.page), `paused at ${t} s, then at the ${reads} s it read`).toBe(line);
+      await expectStage(qa.page, colourAt(reads));
     }
   });
 

@@ -2,6 +2,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
+import { buildScene } from "../preview/scene";
 import type { Timeline } from "../timeline/model";
 import { focusRef, frameAt } from "./proxyOrder";
 
@@ -84,5 +85,26 @@ describe("frameAt", () => {
     expect(frameAt(timeline(), -5)).toBe(0);
     expect(frameAt(null, 2)).toBe(60);
     expect(frameAt({ canvas: { width: 1, height: 1, fps: 24 }, tracks: [] } as Any, 2.5)).toBe(60);
+  });
+
+  // The person waits for the copy of the clip they are looking at, so the clip under the playhead must be the one the
+  // stage shows. Paused just past the middle of the last frame before a cut, the stage shows the clip after it
+  // (art-daddy/backlog#341).
+  it("is the frame the stage shows, so the copy built first is the one of the clip on the stage", () => {
+    const t = { ...timeline([clip("a", 0), clip("b", 60, 30)]), units: "frames" } as Timeline;
+    const onStage = (s: number) => buildScene(t, s, new Map()).layers.map((l) => l.source);
+    expect(onStage(1.9834)).toEqual(["b"]);
+    expect(focusRef(t, frameAt(t, 1.9834))).toBe("b");
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 89 }),
+        fc.double({ min: -0.4999, max: 0.4999, noNaN: true }),
+        (n, off) => {
+          const s = Math.max(0, (n + off) / 30);
+          expect(onStage(s)).toContain(focusRef(t, frameAt(t, s)));
+        },
+      ),
+      { numRuns: 400 },
+    );
   });
 });
