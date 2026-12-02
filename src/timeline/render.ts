@@ -3030,9 +3030,10 @@ export async function undecodableStill(
 }
 
 /** How far a one-pass render is, 0..1: the frames written against the frames the file will have (its whole length, the
- *  end card included, at its frame rate), which is the work done. The output time is what is left when the frame rate
- *  or the frame count is not known: it can run ahead of the pictures (it follows the stream furthest on, the sound
- *  included). */
+ *  end card included, at its frame rate), which is the work done. Nothing is made before the first picture, however far
+ *  the output time has got: that time follows the stream furthest on, and the sound runs ahead of the pictures (a slow
+ *  encoder's bar once read 16 % before its first picture and 2 % at it). The output time is what is left only when the
+ *  frame rate or the frame count is not known. */
 export function workFraction(
   report: Pick<RenderProgress, "frame" | "outMs">,
   durationSec: number,
@@ -3040,7 +3041,7 @@ export function workFraction(
 ): number {
   const frames =
     fps !== undefined && fps > 0 && durationSec > 0 ? Math.round(durationSec * fps) : 0;
-  if (frames > 0 && report.frame > 0) return Math.min(1, report.frame / frames);
+  if (frames > 0) return Math.min(1, Math.max(0, report.frame) / frames);
   return progressFraction(report.outMs, Math.max(0, durationSec * 1000));
 }
 
@@ -3055,6 +3056,7 @@ function progressReporter(durationSec: number, fps?: number): (chunk: string) =>
       speed: r.speed,
       frame: r.frame,
       bytes: r.bytes,
+      position: r.outMs,
     });
   });
 }
@@ -3069,6 +3071,7 @@ function sequenceProgressReporter(durations: readonly number[]): (chunk: string)
       speed: report.speed,
       frame: report.frame,
       bytes: report.bytes,
+      position: report.outMs,
       step: report.step ?? null,
       steps: report.steps ?? null,
     });

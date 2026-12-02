@@ -13,7 +13,12 @@ import {
   type ExportTraceValue,
   type TraceEvent,
 } from "../api/exportVocabulary";
-import { ActivityRing, BUSY_WINDOW_SECONDS, parseActivityMarks } from "./exportActivity";
+import {
+  ActivityRing,
+  BUSY_WINDOW_SECONDS,
+  parseActivityMarks,
+  type BusyPart,
+} from "./exportActivity";
 import { createProgressReader, type RenderProgress } from "./ffmpegProgress";
 
 /** Slots kept back for the end of the story, so a long run cannot crowd out how it ended. Enough for
@@ -331,6 +336,12 @@ export class RunWatch {
   busy(): boolean | null {
     const verdict = this.ring.verdict(this.clock() / 1000, BUSY_WINDOW_SECONDS);
     return verdict === "busy" ? true : verdict === "idle" ? false : null;
+  }
+
+  /** What made the export busy over the same window as {@link busy} (the processor, its file reads, its memory, the bytes
+   *  written to its output file): the words name it. Empty when it was not busy or that cannot be told. */
+  busyParts(): BusyPart[] {
+    return this.ring.busyParts(this.clock() / 1000, BUSY_WINDOW_SECONDS) ?? [];
   }
 
   private observe(mayStop: boolean): void {

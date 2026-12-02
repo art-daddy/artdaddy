@@ -264,6 +264,21 @@ function lastMovedAts(run: ReplayRun): number[] {
 const quietAt = (run: ReplayRun, index: number, moved: readonly number[]): boolean =>
   Math.round((run.samples[index][0] - moved[index]) / 1000) >= QUIET_SECONDS;
 
+/** When the share last rose above every share before it, at each report: what the time-left rule's withdrawal of a figure (nothing new made for
+ *  its 20-s window) counts from. */
+function lastMadeAts(run: ReplayRun): number[] {
+  let last = run.samples[0][0];
+  let best = 0;
+  return run.samples.map(([atMs, outMs]) => {
+    const fraction = Math.min(1, Math.max(0, fractionOf(run, outMs)));
+    if (fraction > best) {
+      best = fraction;
+      last = atMs;
+    }
+    return last;
+  });
+}
+
 /** Where a grid figure sits, counted in steps: 30 is 0, whole minutes to 10 are 1 to 10, 5 minutes to an hour, quarter hours after. */
 function gridRank(seconds: number): number {
   if (seconds <= 30) return 0;
@@ -785,6 +800,7 @@ describe("a frozen export: every report stops for 70 s while a figure is on scre
         frozenRuns[which]++;
         const { frozen, beats: all, ticks } = playFrozen(run, pivot, 70_000);
         const moved = lastMovedAts(frozen);
+        const made = lastMadeAts(frozen);
         const lastAt = frozen.samples[pivot][0];
         for (const { silence, reading } of ticks) {
           const quiet = Math.round((lastAt + silence - moved[pivot]) / 1000);
@@ -804,11 +820,16 @@ describe("a frozen export: every report stops for 70 s while a figure is on scre
               bad.push(
                 `${at}: time left is still said: "${reading.line}" / dialog "${reading.panel.timeLeft}" / ${reading.shown}`,
               );
-          } else if (
-            reading.said !== all[pivot].said ||
-            reading.panel.timeLeft !== all[pivot].said
-          ) {
-            bad.push(`${at}: before 60 s of silence the words changed: "${reading.said}"`);
+          } else {
+            // Before the minute the words stand, except that a figure is withdrawn to "Estimating time" once nothing new has been made for the
+            // rule's 20-s window: between two reports, by the clock.
+            const stale = (lastAt + silence - made[pivot]) / 1000 >= 20;
+            const expected =
+              stale && isFigureWords(all[pivot].said) ? ESTIMATING_WORDS : all[pivot].said;
+            if (reading.said !== expected || reading.panel.timeLeft !== expected)
+              bad.push(
+                `${at}: before 60 s of silence the words changed: "${reading.said}", expected "${expected}"`,
+              );
           }
         }
         // The reports resume: the words are the rule's again (a figure on the grid, or "taking longer" once the stop made the run late), never nothing and never 'No progress'.

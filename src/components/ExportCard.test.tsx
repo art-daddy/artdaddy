@@ -554,11 +554,16 @@ describe("ExportCard", () => {
         vi.advanceTimersByTime(10_000);
       });
       // The queue's own clock writes what its watch reads into the feed; this export has no watch, so it is set by hand.
-      act(() => useExportJob.getState().setLiveBusy(jobId, true));
+      act(() => useExportJob.getState().setLiveBusy(jobId, true, ["processor"]));
       expect(status()).toMatch(/^Still working · no new picture for 5 min/);
       expect(status()).not.toMatch(/No progress/);
       expect(screen.getByTestId("export-card-quiet-note").textContent).toBe(
         "The processor is busy on a heavy part. You can cancel at any time.",
+      );
+      // Only the file taking bytes: the line names the file, not the processor.
+      act(() => useExportJob.getState().setLiveBusy(jobId, true, ["writing"]));
+      expect(screen.getByTestId("export-card-quiet-note").textContent).toBe(
+        "The file is still being written. You can cancel at any time.",
       );
       act(() => useExportJob.getState().setLiveBusy(jobId, false));
       expect(status()).toMatch(/^No progress for 5 min/);

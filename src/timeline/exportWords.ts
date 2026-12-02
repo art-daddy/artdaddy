@@ -9,7 +9,15 @@ import {
   type DialogEstimate,
   type ExportMode,
 } from "./exportOptions";
-import { IMPLAUSIBLE_SECONDS, NO_TIME_LEFT, roundTimeLeft, type TimeLeft } from "./exportTimeLeft";
+import {
+  IMPLAUSIBLE_SECONDS,
+  NO_TIME_LEFT,
+  nothingMadeFor,
+  roundTimeLeft,
+  type PaceState,
+  type TimeLeft,
+} from "./exportTimeLeft";
+import type { BusyPart } from "./exportActivity";
 
 export type LiveStageName = "queued" | "preparing" | "rendering" | "checking" | "saving";
 
@@ -31,6 +39,12 @@ export interface LiveFacts {
   /** What may be said about the time left (exportTimeLeft.ts): the store advances it with every progress report of this
    *  export's own feed, so it carries the rule's memory of this run and no other. Absent where nothing feeds it: no time is said. */
   readonly timeLeft?: TimeLeft;
+  /** The rule's memory of this run, where the store keeps it: between two reports a figure is withdrawn by the clock once
+   *  nothing new has been made for the rule's window (exportTimeLeft.ts `nothingMadeFor`). */
+  readonly pace?: PaceState;
+  /** What was busy when `busy` is true, as the watch reads it (exportActivity.ts): the words name it. Absent or empty
+   *  when that is not known. */
+  readonly busyParts?: readonly BusyPart[];
 }
 
 /** A render that has not moved for this long is said to have made no progress (the same silence the
@@ -135,13 +149,17 @@ function inEarlierPart(live: Pick<LiveFacts, "step" | "steps">): boolean {
 }
 
 /** What may be said about the time left of an export right now: the rule's answer for this run (`live.timeLeft`, advanced by every report of the
- *  run's own feed), kept to the three things only a clock and the stage can know. It is said only while the render is under way (not while the file
+ *  run's own feed), kept to the things only a clock and the stage can know. It is said only while the render is under way (not while the file
  *  is checked or saved), not once the render has made no new picture for a minute (a figure from before the silence is no longer news), and not
- *  while a render made in parts is at a part before the last. The one answer the status line, the Export dialog and the assistant's export list share. */
+ *  while a render made in parts is at a part before the last; and a figure is "Estimating time" once nothing new has been made for the rule's
+ *  window, even when no report has come since to say so. The one answer the status line, the Export dialog and the assistant's export list share. */
 export function timeLeftNow(live: LiveFacts, now: number): TimeLeft {
   if (live.stage !== "rendering" || quietSeconds(live, now) >= QUIET_SECONDS) return NO_TIME_LEFT;
   if (inEarlierPart(live)) return NO_TIME_LEFT;
-  return readTimeLeft(live.timeLeft);
+  const said = readTimeLeft(live.timeLeft);
+  return said.kind === "left" && live.pace !== undefined && nothingMadeFor(live.pace, now)
+    ? { kind: "estimating" }
+    : said;
 }
 
 /** The figure of {@link timeLeftNow} in whole seconds (a value on the rounding grid), or null when what is said is not a figure ("Finishing", "taking
@@ -206,26 +224,54 @@ export function describeLiveStatus(live: LiveFacts, now: number): string {
 }
 
 /** The grey line that follows the status once a busy render has made no new picture for five minutes, or null. It says
- *  what the person can do, and the app stops such an export only at its ceilings. */
+ *  what is busy (the processor, its file reads, its memory, the file being written: what the watch measured, not a guess)
+ *  and what the person can do; the app stops such an export only at its ceilings. */
 export function describeQuietNote(live: LiveFacts, now: number): string | null {
-  return live.busy === true && quietSeconds(live, now) >= QUIET_BUSY_NOTE_SECONDS
-    ? "The processor is busy on a heavy part. You can cancel at any time."
-    : null;
+  if (live.busy !== true || quietSeconds(live, now) < QUIET_BUSY_NOTE_SECONDS) return null;
+  const busy = describeBusy(live.busyParts);
+  return `${busy.charAt(0).toUpperCase()}${busy.slice(1)}. You can cancel at any time.`;
 }
 
-/** What the assistant is told about a running export that has made no new picture for a while but whose processors are
- *  busy: it is working, and a cancel for that alone is the wrong answer. Model-facing, so lane L2 reviews the words. */
-export function busyNoteForAssistant(quietForSeconds: number): string {
+/** Each thing that can keep a quiet export busy, in words. */
+const BUSY_WORDS: Readonly<Record<BusyPart, string>> = {
+  processor: "the processor is busy on a heavy part",
+  reading: "it is still reading its files",
+  memory: "it is paging memory",
+  writing: "the file is still being written",
+};
+const BUSY_ORDER: readonly BusyPart[] = ["processor", "reading", "memory", "writing"];
+
+/** What keeps a quiet export busy, in words, naming only what the watch measured: "the processor is busy on a heavy
+ *  part", "the file is still being written", or several joined ("the processor is busy on a heavy part and the file is
+ *  still being written"); "its processes are busy" when what is busy is not known. */
+export function describeBusy(parts: readonly BusyPart[] | undefined): string {
+  const words = BUSY_ORDER.filter((part) => parts?.includes(part) === true).map(
+    (part) => BUSY_WORDS[part],
+  );
+  if (words.length === 0) return "its processes are busy";
+  return words.length === 1
+    ? words[0]
+    : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
+}
+
+/** What the assistant is told about a running export that has made no new picture for a while but whose processes are
+ *  busy: what is busy, as the watch measured it, and that a cancel for that alone is the wrong answer. Model-facing, so
+ *  lane L2 reviews the words. */
+export function busyNoteForAssistant(quietForSeconds: number, parts?: readonly BusyPart[]): string {
   const minutes = Math.max(1, Math.round(quietForSeconds / 60));
-  return `Still working: the processor is busy, it just has not finished a new picture for ${minutes} min. That is normal for a heavy project; do not cancel it for that alone.`;
+  return `Still working: ${describeBusy(parts)}, it just has not finished a new picture for ${minutes} min. That is normal for a heavy project or a slow PC; do not cancel it for that alone.`;
 }
 
 /** What the assistant is told about a running export that has made no new picture for `quietForSeconds`: busy (its
- *  processes are working) is {@link busyNoteForAssistant}; idle (nothing at all moves) and unknown (the app cannot read
- *  its processes) say how it stands. Every one of them tells the assistant not to cancel: the app stops an export that
- *  is really hung by itself, and the row then says so (`failure`). Model-facing. */
-export function quietNoteForAssistant(quietForSeconds: number, busy: boolean | null): string {
-  if (busy === true) return busyNoteForAssistant(quietForSeconds);
+ *  processes are working) is {@link busyNoteForAssistant}, naming what is busy; idle (nothing at all moves) and unknown
+ *  (the app cannot read its processes) say how it stands. Every one of them tells the assistant not to cancel: the app
+ *  stops an export that is really hung by itself, and the row then says so (`failure`). Model-facing. */
+export function quietNoteForAssistant(
+  quietForSeconds: number,
+  busy: boolean | null,
+  parts?: readonly BusyPart[],
+): string {
+  if (busy === true) return busyNoteForAssistant(quietForSeconds, parts);
   const minutes = Math.max(1, Math.round(quietForSeconds / 60));
   if (busy === false)
     return `Nothing has moved for ${minutes} min. Do not cancel it: if it stays stuck the app stops it by itself and the row says so in \`failure\`.`;

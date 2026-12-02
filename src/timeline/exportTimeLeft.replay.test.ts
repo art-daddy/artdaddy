@@ -111,7 +111,7 @@ const C6_HEALTHY_MAX_FALSE_ALARMS = 0;
 const STALL_FROM_SHARE = 0.4;
 const STALL_SECONDS = 22;
 const STALL_MIN_RENDER_SECONDS = 60;
-/** The stall must really leave a figure on screen with an unreadable pace for the claim to have bitten. */
+/** The stall must really leave a figure on screen just inside the 20-s window, with no progress in most of it, for the claim to have bitten. */
 const STALL_MIN_RUNS_WITH_FIGURE_AT_ITS_END = 10;
 
 // The fixture itself.
@@ -885,17 +885,24 @@ describe("the recorded runs", () => {
     ).toHaveLength(C6_HEALTHY_MAX_FALSE_ALARMS);
   });
 
-  it("C3 no flicker: a figure stays on screen when nothing moves for 22 s (the pace cannot be read)", () => {
+  it("C3 no flicker: a figure stays on screen while nothing moves for less than the 20-s window, and once nothing has moved for the whole window it is withdrawn to 'estimating', never to nothing", () => {
     const stalled = LONG.filter((f) => f.run.endMs / 1000 >= STALL_MIN_RENDER_SECONDS).map((f) => {
       const pivot = f.share.findIndex((s) => s >= STALL_FROM_SHARE);
       return { pivot, facts: factsOf(stalledFrom(f.run, STALL_FROM_SHARE, STALL_SECONDS)) };
     });
     expect(stalled.map((s) => s.facts).flatMap(basicViolations)).toEqual([]);
     expect(stalled.map((s) => s.facts).flatMap(longerViolations)).toEqual([]);
-    const bitten = stalled.filter(
-      (s) => s.facts.recs[s.pivot + STALL_SECONDS]?.value.kind === "left",
-    );
+    // The stall's reports come a second apart from the last that made something (the pivot): 19 s in, the figure is still said.
+    const bitten = stalled.filter((s) => s.facts.recs[s.pivot + 19]?.value.kind === "left");
     expect(bitten.length).toBeGreaterThanOrEqual(STALL_MIN_RUNS_WITH_FIGURE_AT_ITS_END);
+    // From 20 s in there is no pace to read: "estimating" (or the alarm, which outranks it), and never no answer at all.
+    const after = bitten.flatMap((s) =>
+      [20, 21, STALL_SECONDS]
+        .map((k) => s.facts.recs[s.pivot + k]?.value.kind)
+        .filter((kind) => kind !== "estimating" && kind !== "longer")
+        .map((kind) => `${s.facts.run.id}: ${kind}`),
+    );
+    expect(after).toEqual([]);
   });
 
   it("C9 the words do not flap: a figure that changes is not followed within 5 reports by the figure it left", () => {

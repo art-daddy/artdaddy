@@ -13,6 +13,7 @@ import { feedOf, Fs, startRun, steady, useKit } from "../test/exportRunKit";
 import { __resetFacts3c } from "../timeline/exportFacts3c";
 import { manageExportsTool, whenExportsSettle } from "../timeline/exportQueue";
 import { QUIET_SECONDS, quietNoteForAssistant } from "../timeline/exportWords";
+import type { BusyPart } from "../timeline/exportActivity";
 import { ClientToolRegistry } from "../tools/registry";
 import { ProjectStoreAccess } from "../tools/store";
 import { exportFailure } from "./jobWake";
@@ -51,13 +52,23 @@ async function standInRow(look: ExportLook, plan: { fail?: string } = {}): Promi
 }
 
 /** The facts of a running row, as a look: what the app's row says, with what the app read of the processes. */
-const lookOf = (row: Row, busy: boolean | null | undefined): ExportLook => ({
+const lookOf = (
+  row: Row,
+  busy: boolean | null | undefined,
+  busyParts?: BusyPart[],
+): ExportLook => ({
   elapsed_s: Number(row.elapsed_s),
   progress_percent: Number(row.progress_percent),
   ...(typeof row.time_left_s === "number" ? { time_left: row.time_left_s } : {}),
   ...(row.time_left === "estimating" ? { time_left: "estimating" as const } : {}),
   ...(busy !== undefined
-    ? { quiet: { seconds: Number(row.quiet_for_s ?? row.stalled_for_s), busy } }
+    ? {
+        quiet: {
+          seconds: Number(row.quiet_for_s ?? row.stalled_for_s),
+          busy,
+          ...(busyParts ? { busyParts } : {}),
+        },
+      }
     : {}),
 });
 
@@ -85,24 +96,37 @@ describe("the export stand-in's row is the app's own, state by state", () => {
   });
 
   it.each([
-    ["busy", true],
-    ["idle", false],
-    ["none", null],
-  ] as const)("with no new picture for over a minute, its processes %s", async (activity, busy) => {
-    __setExportFlag("stall_stop", false); // the app's own stop is held off, so the quiet row can be read
-    const run = await startRun();
-    const feed = feedOf(run, activity);
-    await feed.to(40, steady(1000));
-    await feed.wait(QUIET_SECONDS + 15);
-    const quiet = await appRow();
-    expect(quiet.state).toBe("running");
-    const look = lookOf(quiet, busy);
-    expect(look.quiet?.seconds).toBeGreaterThanOrEqual(QUIET_SECONDS);
-    const standIn = await standInRow(look);
-    sameRow(quiet, standIn);
-    expect(standIn.note).toBe(quietNoteForAssistant(look.quiet!.seconds, busy));
-    await run.end("finish");
-  });
+    // The kit's busy marks are processor time; its writing marks are bytes reaching the file with the processor all but idle.
+    ["busy", true, ["processor"]],
+    ["writing", true, ["writing"]],
+    ["idle", false, undefined],
+    ["none", null, undefined],
+  ] as const)(
+    "with no new picture for over a minute, its processes %s",
+    async (activity, busy, parts) => {
+      __setExportFlag("stall_stop", false); // the app's own stop is held off, so the quiet row can be read
+      const run = await startRun();
+      const feed = feedOf(run, activity);
+      await feed.to(40, steady(1000));
+      await feed.wait(QUIET_SECONDS + 15);
+      const quiet = await appRow();
+      expect(quiet.state).toBe("running");
+      const look = lookOf(quiet, busy, parts ? [...parts] : undefined);
+      expect(look.quiet?.seconds).toBeGreaterThanOrEqual(QUIET_SECONDS);
+      const standIn = await standInRow(look);
+      sameRow(quiet, standIn);
+      expect(standIn.note).toBe(
+        quietNoteForAssistant(look.quiet!.seconds, busy, look.quiet!.busyParts),
+      );
+      // The app's own note names what its watch measured as busy (QA, 2 Dec: a disk taking bytes was called a busy processor).
+      if (activity === "writing") {
+        expect(quiet.note).toMatch(/the file is still being written/);
+        expect(quiet.note).not.toMatch(/processor/);
+      }
+      if (activity === "busy") expect(quiet.note).toMatch(/the processor is busy/);
+      await run.end("finish");
+    },
+  );
 
   it("stopped by the app because nothing moved: the same failure, in the same words, as the case's message gives it", async () => {
     const run = await startRun();

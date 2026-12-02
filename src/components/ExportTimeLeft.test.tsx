@@ -352,9 +352,13 @@ describe("a render that makes no report", () => {
     toStage(run.sub.job_id, "rendering");
     for (let t = 1; t <= 160; t++) reportAt(t, t / 1000);
     expectSaid("about 15 min left", 900); // 840 s left: inside the cell of 15 min (750 s to 1,050 s) widened by a quarter
-    // 50 s of silence is not yet a stall.
-    idleTo(210);
+    // 15 s of silence: the figure stands, its pace still inside the rule's 20-s window.
+    idleTo(175);
     expectSaid("about 15 min left", 900);
+    // 50 s of silence is not yet a stall, but nothing new has been made for the whole window: no pace can be read, so the time is being worked out
+    // again on both surfaces, and the assistant is given no figure.
+    idleTo(210);
+    expectSaid("Estimating time");
     expect(cardLine()).not.toMatch(/No progress/);
     // 62 s of silence is: the card says so, and neither says a time.
     idleTo(222);

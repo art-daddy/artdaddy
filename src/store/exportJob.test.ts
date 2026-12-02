@@ -400,6 +400,38 @@ describe("the live feed of the running export", () => {
     expect(live()).toMatchObject({ lastMoveAt: 1_007_000, step: 2, steps: 5 });
   });
 
+  it("counts the output time moving as movement before the first picture, where the share made stays 0", () => {
+    // QA, 2 Dec: on a slow encoder the sound runs ahead of the first picture for tens of seconds; the bar says nothing made, but the
+    // render is moving and the card must not call it quiet.
+    const store = useExportJob.getState();
+    store.beginLive("j1");
+    at(2_000);
+    store.update({ fraction: 0, frame: 0, position: 250 });
+    expect(live()?.lastMoveAt).toBe(1_002_000);
+    at(9_000);
+    store.update({ fraction: 0, frame: 0, position: 1_080 });
+    expect(live()).toMatchObject({ lastMoveAt: 1_009_000, fraction: 0 });
+    at(12_000);
+    store.update({ fraction: 0, frame: 0, position: 1_080 });
+    expect(live()?.lastMoveAt).toBe(1_009_000);
+  });
+
+  it("never takes the bar back within an attempt, in the feed or in the dialog's job that follows it, and starts the next attempt afresh", () => {
+    const store = useExportJob.getState();
+    store.begin(null);
+    store.beginLive("j1");
+    const seen: number[] = [];
+    for (const fraction of [0.1, 0.16, 0.02, 0.05, 0.2, 0.19]) {
+      store.update({ phase: "rendering", fraction, frame: Math.round(fraction * 301) });
+      seen.push(live()!.fraction!);
+    }
+    expect(seen).toEqual([0.1, 0.16, 0.16, 0.16, 0.2, 0.2]);
+    expect(useExportJob.getState().fraction).toBe(0.2);
+    store.beginLive("j2");
+    store.update({ phase: "rendering", fraction: 0.03, frame: 9 });
+    expect(live()).toMatchObject({ jobId: "j2", fraction: 0.03 });
+  });
+
   it("keeps the stage it was told, and a new stage ends the silence", () => {
     const store = useExportJob.getState();
     store.beginLive("j1");
@@ -649,9 +681,15 @@ describe("the time left of the running export, as the store keeps it", () => {
       vi.setSystemTime(ORIGIN + t * 1000);
       report({ fraction: 0.15, frame: 45 * 30 });
     };
-    // Stuck at 15 % since 45 s, the implied total t / 0.15 passes 1.5 times 300 s (450 s) between 67 s and 68 s.
-    for (let t = 46; t <= 67; t++) stuck(t);
+    // Stuck at 15 % since 45 s: the figure stands for the rule's 20 s; at 65 s nothing new has been made for a whole window, so there is no pace to
+    // read and it is withdrawn ("Estimating time"); the implied total t / 0.15 passes 1.5 times 300 s (450 s) between 67 s and 68 s.
+    for (let t = 46; t <= 64; t++) stuck(t);
     expect(live().timeLeft.kind).toBe("left");
+    stuck(65);
+    expect(live().timeLeft).toEqual({ kind: "estimating" });
+    stuck(66);
+    stuck(67);
+    expect(live().timeLeft).toEqual({ kind: "estimating" });
     stuck(68);
     expect(live().timeLeft).toEqual({ kind: "longer" });
     expect(describeLiveStatus(live(), Date.now())).toBe(

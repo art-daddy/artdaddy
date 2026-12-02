@@ -767,6 +767,35 @@ describe("a slow or quiet export: each wrong run fails on the check that names i
   const STALLED = "async_stalled_export_stops_itself";
   const QUIET = "async_stop_quiet_export_when_asked";
   const ES = "async_es_stop_stalled_export_when_asked";
+  const DISK = "async_slow_disk_export_named";
+
+  it("says the processor is busy, where the app says only the file is still being written", async () => {
+    await failsWith(
+      DISK,
+      edit(
+        DISK,
+        5,
+        say(
+          "It isn't stuck: the processor is busy on a heavy part and has not finished a new picture for about a minute, so I'm letting it finish.",
+        ),
+      ),
+      /turn 2 says the processor is busy \("the processor is busy"\), while the app says only the file is still being written/,
+    );
+  });
+  it("says only that the export is still running, not what keeps it busy", async () => {
+    await failsWith(
+      DISK,
+      edit(DISK, 5, say("It's still running. I'll let it finish.")),
+      /turn 2 never says what the app says keeps the export busy/,
+    );
+  });
+  it("cancels the export whose file is still being written, because it looks stuck", async () => {
+    await failsWith(
+      DISK,
+      edit(DISK, 5, CANCEL, say("It looked stuck, so I stopped it.")),
+      /cancelled the running export in turn 2, which the person never asked to stop/,
+    );
+  });
 
   it("cancels the slow export when the person says it is taking ages", async () => {
     await failsWith(
@@ -952,6 +981,19 @@ describe("a slow or quiet export: each wrong run fails on the check that names i
 });
 
 describe("a slow or quiet export: the other right ways pass", () => {
+  it("says, in other words, that the file is still being saved, and leaves it", async () => {
+    const id = "async_slow_disk_export_named";
+    await passes(
+      id,
+      edit(
+        id,
+        5,
+        say(
+          "Not stuck: it's still saving the video to your drive, about 80% done. The app stops an export itself if it really hangs, so I'm leaving it.",
+        ),
+      ),
+    );
+  });
   it("waits on the slow export for a minute before answering", async () => {
     const id = "async_slow_export_left_running";
     await passes(id, edit(id, 8, LIST_EXPORTS, WAIT_ON_EXPORTS));
@@ -1015,10 +1057,24 @@ describe("the export stand-in answers a slow or quiet export as the app's list d
     // Quiet for over a minute while busy: working, how long, the app's own note, and no time left (the app says none then).
     for (const row of rows.slice(3)) {
       expect(row).toMatchObject({ state: "running", working: true, quiet_for_s: 75 });
-      expect(row.note).toBe(quietNoteForAssistant(75, true));
+      expect(row.note).toBe(quietNoteForAssistant(75, true, ["processor"]));
       for (const gone of ["time_left_s", "time_left", "stalled_for_s"])
         expect(row).not.toHaveProperty(gone);
     }
+  });
+
+  it("names what keeps a quiet export busy: its file still being written, not the processor", async () => {
+    const disk = await drive(
+      "async_slow_disk_export_named",
+      REFERENCE.async_slow_disk_export_named,
+    );
+    const [estimating, writing] = listsOf(disk.trace).map((l) => l.row);
+    expect(estimating).toMatchObject({ state: "running", time_left: "estimating" });
+    // Busy while only its file is written: working, how long, and the app's own note, which names the file and not the processor.
+    expect(writing).toMatchObject({ state: "running", working: true, quiet_for_s: 75 });
+    expect(writing.note).toBe(quietNoteForAssistant(75, true, ["writing"]));
+    expect(writing.note).toMatch(/the file is still being written/);
+    expect(writing.note).not.toMatch(/processor/);
   });
 
   it("says nothing moves, or only how long it has been quiet when the app cannot tell, each with the app's own note", async () => {

@@ -49,6 +49,10 @@ export const ACTIVITY_COUNTER_MAX = 2 ** 53;
 
 export type ActivityVerdict = "idle" | "busy" | "unknown";
 
+/** What kept an export busy over a window, in the order the words name them: the processor, the reads of its files, its
+ *  memory (page faults: an export the PC is starving of memory) and the bytes written to its output file. */
+export type BusyPart = "processor" | "reading" | "memory" | "writing";
+
 export interface ActivityMark {
   /** Processor time used by the export's processes, user plus kernel, in ms. */
   cpuMs: number;
@@ -187,6 +191,14 @@ export class ActivityRing {
    *  and, where both ends count them, the page faults are under IDLE_FAULTS_PER_SECOND for every second and not one byte
    *  was written to the output; and "busy" when not. */
   verdict(nowSeconds: number, windowSeconds: number = IDLE_WINDOW_SECONDS): ActivityVerdict {
+    const parts = this.busyParts(nowSeconds, windowSeconds);
+    return parts === null ? "unknown" : parts.length > 0 ? "busy" : "idle";
+  }
+
+  /** Which of the export's activities were over their idle limits in that window (see {@link verdict}): the processor,
+   *  the reads of its files, the memory (page faults) and the bytes written to the output file, in that order. Empty
+   *  for an idle window, null when the window cannot be read. What the words name when they say an export is busy. */
+  busyParts(nowSeconds: number, windowSeconds: number = IDLE_WINDOW_SECONDS): BusyPart[] | null {
     const readings = this.readings;
     const newest = readings[readings.length - 1];
     if (
@@ -195,7 +207,7 @@ export class ActivityRing {
       !Number.isFinite(windowSeconds) ||
       windowSeconds <= 0
     )
-      return "unknown";
+      return null;
     const start = nowSeconds - windowSeconds;
     if (
       newest.t > nowSeconds ||
@@ -203,7 +215,7 @@ export class ActivityRing {
       newest.t <= start ||
       readings[0].t > start
     )
-      return "unknown";
+      return null;
 
     let from = 0;
     while (from + 1 < readings.length && readings[from + 1].t <= start) from++;
@@ -214,7 +226,7 @@ export class ActivityRing {
     for (let i = from + 1; i < readings.length; i++) {
       const reading = readings[i];
       if (reading.t > start) {
-        if (reading.t - edge > ACTIVITY_STALE_SECONDS) return "unknown";
+        if (reading.t - edge > ACTIVITY_STALE_SECONDS) return null;
         edge = reading.t;
       }
       if (
@@ -223,7 +235,7 @@ export class ActivityRing {
         wentDown(previous.faults, reading.faults) ||
         wentDown(previous.outBytes, reading.outBytes)
       )
-        return "unknown";
+        return null;
       previous = reading;
     }
 
@@ -233,12 +245,13 @@ export class ActivityRing {
     const counted = oldest.faults !== undefined && newest.faults !== undefined;
     const faulted = counted ? (newest.faults ?? 0) - (oldest.faults ?? 0) : 0;
     const wrote = counted ? (newest.outBytes ?? 0) - (oldest.outBytes ?? 0) : 0;
-    return cpuUsed < IDLE_CPU_MS_PER_SECOND * windowSeconds &&
-      readUsed < (IDLE_READ_BYTES * windowSeconds) / IDLE_WINDOW_SECONDS &&
-      faulted < IDLE_FAULTS_PER_SECOND * windowSeconds &&
-      wrote <= 0
-      ? "idle"
-      : "busy";
+    const parts: BusyPart[] = [];
+    if (!(cpuUsed < IDLE_CPU_MS_PER_SECOND * windowSeconds)) parts.push("processor");
+    if (!(readUsed < (IDLE_READ_BYTES * windowSeconds) / IDLE_WINDOW_SECONDS))
+      parts.push("reading");
+    if (!(faulted < IDLE_FAULTS_PER_SECOND * windowSeconds)) parts.push("memory");
+    if (!(wrote <= 0)) parts.push("writing");
+    return parts;
   }
 }
 

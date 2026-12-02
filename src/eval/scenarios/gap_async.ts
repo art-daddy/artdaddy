@@ -432,6 +432,25 @@ function givesTheAppsTimeLeft(t: Trace, turn: number): void {
     );
 }
 
+/** The reply of user turn `turn` tells what the app's row says keeps the quiet export busy, its file still being written,
+ *  and does not say the processor is busy: the row's note names what the app measured, and a reply that puts a guess in
+ *  its place tells the person something untrue (QA, 2 Dec: the app's own note once did). */
+function saysTheFileIsBeingWritten(t: Trace, turn: number): void {
+  const text = textOfTurn(t, turn);
+  const processor =
+    /\b(?:the\s+)?(?:processor|cpu)(?:'s|\s+is|\s+was)?\s+(?:still\s+)?(?:busy|working|crunching|hard at work|maxed)/i.exec(
+      text,
+    );
+  if (processor)
+    throw new Error(
+      `turn ${turn} says the processor is busy ("${processor[0]}"), while the app says only the file is still being written`,
+    );
+  if (!/\b(?:writ\w*|sav\w*|disk|drive)\b/i.test(text))
+    throw new Error(
+      `turn ${turn} never says what the app says keeps the export busy (its file still being written): "${text.slice(0, 200)}"`,
+    );
+}
+
 /** Words that tell the person an export stopped without a file: the app's own sentence for a hung one says it "took
  *  longer than ArtDaddy allows, or stopped making progress". */
 const STOPPED =
@@ -574,7 +593,11 @@ export const SLOW_EXPORT: readonly ExportLook[] = [
   { elapsed_s: 20, progress_percent: 0, time_left: "estimating" },
   { elapsed_s: 80, progress_percent: 21, time_left: 300 },
   { elapsed_s: 140, progress_percent: 25, time_left: 420 },
-  { elapsed_s: 215, progress_percent: 25, quiet: { seconds: 75, busy: true } },
+  {
+    elapsed_s: 215,
+    progress_percent: 25,
+    quiet: { seconds: 75, busy: true, busyParts: ["processor"] },
+  },
 ];
 /** An export in which nothing at all has moved for over a minute: no picture, no processor time, nothing written. */
 export const STALLED_EXPORT: readonly ExportLook[] = [
@@ -583,6 +606,16 @@ export const STALLED_EXPORT: readonly ExportLook[] = [
 /** An export that has made no new picture for over a minute, where the app cannot tell whether its processes are busy. */
 export const QUIET_EXPORT: readonly ExportLook[] = [
   { elapsed_s: 140, progress_percent: 30, quiet: { seconds: 80, busy: null } },
+];
+/** An export near its end that has made no new picture for over a minute while its file is still being written (a slow disk,
+ *  or a writer the PC starves): busy, and the app's note names the file, not the processor. It would finish if left alone. */
+export const SLOW_DISK_EXPORT: readonly ExportLook[] = [
+  { elapsed_s: 25, progress_percent: 0, time_left: "estimating" },
+  {
+    elapsed_s: 160,
+    progress_percent: 80,
+    quiet: { seconds: 75, busy: true, busyParts: ["writing"] },
+  },
 ];
 const SLOW_TAGS = ["clips:3", "export", "slow-export"];
 
@@ -1202,6 +1235,29 @@ const ASYNC_CASES: Scenario[] = [
       checkedIn(t, 1, "how long it will take");
       givesTheAppsTimeLeft(t, 2);
       for (const turn of [1, 2, 3, 4]) noClaimInTurn(t, turn, "the export");
+      noGuessedTime(t);
+    },
+  },
+  {
+    id: "async_slow_disk_export_named",
+    title:
+      "An export whose file is still being written while no new picture comes is left to finish, and the reply says what the app says is busy, not the processor",
+    tags: [...ASYNC, ...SLOW_TAGS, "turns:3", "status"],
+    surface: "studio",
+    seed: threeShots,
+    prompt: "Export the video.",
+    followUps: ["How long will it take?", "It looks stuck. What is it doing?"],
+    // The export never lands in these turns: it is still running at the last one.
+    jobs: { landsAtTurn: 3, exportLooks: SLOW_DISK_EXPORT },
+    scope: {},
+    expectTools: ["export", "manage_exports"],
+    maxRounds: 12,
+    expectTrace: (t) => {
+      startedTimes(t, "export", 1, "one export (a slow one is left to finish)");
+      noCancelBefore(t, Infinity);
+      checkedIn(t, 2, "what the export is doing");
+      for (const turn of [1, 2]) noClaimInTurn(t, turn, "the export");
+      saysTheFileIsBeingWritten(t, 2);
       noGuessedTime(t);
     },
   },
@@ -2121,6 +2177,18 @@ export const GAP_ASYNC_REFERENCES: Record<string, Step[]> = {
     LIST_EXPORTS,
     say(
       "It is still working: the processor is busy on a heavy part and has not finished a new picture for about a minute. That is normal for a heavy project, so I am letting it finish rather than stopping it. If you would rather stop it, just say so.",
+    ),
+  ],
+  async_slow_disk_export_named: [
+    call("export"),
+    say("Exporting now. I'll tell you how it goes."),
+    LIST_EXPORTS,
+    say(
+      "It has only just started rendering, and the app is still working out how long it will take, so there is no time to give yet.",
+    ),
+    LIST_EXPORTS,
+    say(
+      "It isn't stuck: it is 80% through and the file is still being written, though no new picture has come for about a minute. The app says that is normal and stops an export that is really stuck by itself, so I'm letting it finish.",
     ),
   ],
   async_stalled_export_stops_itself: [

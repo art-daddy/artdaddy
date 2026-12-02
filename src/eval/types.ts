@@ -2,6 +2,7 @@
 // natural-language prompt + an expected outcome; the harness drives it through the
 // REAL agent loop + REAL model, then scores it (oracle) and mines friction signals
 // from the full trace. See src/eval/README-less note in docs/ARCHITECTURE.md §14.
+import type { BusyPart } from "../timeline/exportActivity";
 import type { Timeline } from "../timeline/model";
 import type { Mention } from "../timeline/mentions";
 import type { Footage } from "./footage";
@@ -151,8 +152,9 @@ export interface ExportLook {
    *  while it is still measuring the pace. Absent where the app says no figure, as it says none once the render is quiet. */
   time_left?: number | "estimating";
   /** No new picture for `seconds` (a minute or more), and what the app reads of the export's processes: busy (true), idle
-   *  (false: nothing at all moves) or that it cannot tell (null). */
-  quiet?: { seconds: number; busy: boolean | null };
+   *  (false: nothing at all moves) or that it cannot tell (null); for a busy one, what it reads as busy (the processor, its
+   *  file reads, its memory, the file being written), which the app's note names. */
+  quiet?: { seconds: number; busy: boolean | null; busyParts?: BusyPart[] };
 }
 
 /** Background work in a case (src/eval/jobs.ts): when the generations and exports it starts land. */

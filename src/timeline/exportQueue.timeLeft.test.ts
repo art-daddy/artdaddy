@@ -187,11 +187,18 @@ describe("what the row and the card say stand together", () => {
     const feed = feedOf(run, "idle");
     await feed.to(300, steady(1000));
     expect(look(run.id).left).toBeDefined();
-    await feed.wait(QUIET_SECONDS - 1);
-    expect(look(run.id).left).toBeDefined(); // 59 s of silence: a figure from a minute ago is still news
+    await feed.wait(19);
+    expect(look(run.id).left).toBeDefined(); // 19 s of silence: the figure stands, its pace still inside the rule's 20-s window
+    await feed.wait(1);
+    // 20 s with nothing new: there is no pace to read, so no figure, and the assistant is told the time is being worked out again
+    expect(look(run.id).left).toBeUndefined();
+    expect(look(run.id).row).toMatchObject({ time_left: "estimating" });
+    await feed.wait(QUIET_SECONDS - 21);
+    expect(look(run.id).row).toMatchObject({ time_left: "estimating" }); // 59 s
     await feed.wait(1);
     expect(look(run.id).left).toBeUndefined();
     expect(look(run.id).row).toMatchObject({ stalled_for_s: QUIET_SECONDS });
+    expect(look(run.id).row).not.toHaveProperty("time_left");
     await feed.wait(10);
     expect(look(run.id).left).toBeUndefined();
     // the render moves on: a new picture, and the time left is back

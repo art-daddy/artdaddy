@@ -684,7 +684,8 @@ export function listExportOutcomes(): Array<Record<string, unknown>> {
     const running = r.state === "running" ? liveFeedOf(feeds, r.job_id) : null;
     const rendering = running !== null && running.stage === "rendering";
     const quiet = running ? quietSeconds(running, now) : 0;
-    const busy = running ? (stories.get(r.job_id)?.watch?.busy() ?? null) : null;
+    const watch = running ? stories.get(r.job_id)?.watch : undefined;
+    const busy = watch?.busy() ?? null;
     const left = running ? shownTimeLeftSeconds(running, now) : null;
     const estimating = running !== null && timeLeftNow(running, now).kind === "estimating";
     const failure =
@@ -697,7 +698,7 @@ export function listExportOutcomes(): Array<Record<string, unknown>> {
     const quietFor = running && quiet >= QUIET_SECONDS ? quiet : 0;
     const notes = [
       ...(restartNote ? [restartNote] : []),
-      ...(quietFor ? [quietNoteForAssistant(quietFor, busy)] : []),
+      ...(quietFor ? [quietNoteForAssistant(quietFor, busy, watch?.busyParts())] : []),
       ...(slow ? [slow.note] : []),
     ];
     return {
@@ -2225,8 +2226,10 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
     watchTimer = setInterval(() => {
       story.watch?.tick();
       noteWatchTick3c(jobId);
-      // What the processors are doing, for the card's line.
-      useExportJob.getState().setLiveBusy(jobId, story.watch?.busy() ?? null);
+      // What the processors are doing, and what of them is busy, for the card's line.
+      useExportJob
+        .getState()
+        .setLiveBusy(jobId, story.watch?.busy() ?? null, story.watch?.busyParts() ?? []);
       // The slow banner reads the feed as it is now, including what the line above just said about the processors.
       noteHelpTick3c(jobId, {
         record: records.find((r) => r.job_id === jobId),

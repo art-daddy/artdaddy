@@ -103,7 +103,7 @@ function runningFields(look: ExportLook): Record<string, unknown> {
           ? { stalled_for_s: quiet.seconds }
           : { quiet_for_s: quiet.seconds }
       : {}),
-    ...(quiet ? { note: quietNoteForAssistant(quiet.seconds, quiet.busy) } : {}),
+    ...(quiet ? { note: quietNoteForAssistant(quiet.seconds, quiet.busy, quiet.busyParts) } : {}),
   };
 }
 

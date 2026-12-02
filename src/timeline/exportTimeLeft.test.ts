@@ -17,11 +17,13 @@ import {
   LONGER_REFERENCE_RENDERED_ALONE_SECONDS,
   LONGER_REFERENCE_RENDERED_SECONDS,
   NO_TIME_LEFT,
+  nothingMadeFor,
   notePace,
   PACE_MIN_SPAN_SECONDS,
   PACE_WINDOW_SECONDS,
   roundTimeLeft,
   startPace,
+  timeLeftAt,
   type PaceReport,
   type PaceState,
   type TimeLeft,
@@ -265,9 +267,10 @@ function modelRun(reps: readonly Rep[]): ModelRun {
       floor = f;
     }
     if (f > 0) {
+      // Only a report that made something new is a point of the curve: one that repeats the share is time passing.
       const last = samples[samples.length - 1];
       if (last !== undefined && last.ms === ms) samples[samples.length - 1] = { ms, f };
-      else samples.push({ ms, f });
+      else if (last === undefined || f > last.f) samples.push({ ms, f });
     }
     if (f >= 0.9) finishing = true;
     if (finishing) {
@@ -280,8 +283,8 @@ function modelRun(reps: readonly Rep[]): ModelRun {
 
     let raw: number | null = null;
     if (samples.length > 0) {
-      const last = samples[samples.length - 1];
-      const windowStart = last.ms - 20_000;
+      // The window ends now (the report's own time), whether or not this report made something.
+      const windowStart = ms - 20_000;
       while (lo + 1 < samples.length && samples[lo + 1].ms <= windowStart) lo += 1;
       let startMs = samples[0].ms;
       let startF = samples[0].f;
@@ -290,19 +293,19 @@ function modelRun(reps: readonly Rep[]): ModelRun {
         const after = samples[lo + 1];
         startMs = windowStart;
         startF =
-          before.ms === windowStart
+          before.ms === windowStart || after === undefined
             ? before.f
             : before.f +
               ((after.f - before.f) * (windowStart - before.ms)) / (after.ms - before.ms);
       }
-      const span = (last.ms - startMs) / 1000;
-      const made = last.f - startF;
+      const span = (ms - startMs) / 1000;
+      const made = f - startF;
       if (span >= 5 && made > 0) {
         let candidate = (1 - f) / (made / span);
         // Kept within 1.5 times either way of the time left at the whole run's pace since its first picture.
         const first = samples[0];
-        const wholeSpan = (last.ms - first.ms) / 1000;
-        const wholeMade = last.f - first.f;
+        const wholeSpan = (ms - first.ms) / 1000;
+        const wholeMade = f - first.f;
         if (wholeSpan >= 5 && wholeMade > 0) {
           const whole = (1 - f) / (wholeMade / wholeSpan);
           candidate = Math.min(whole * 1.5, Math.max(whole / 1.5, candidate));
@@ -339,10 +342,12 @@ function modelRun(reps: readonly Rep[]): ModelRun {
         }
       }
       // Not said when both halves of the last 20 s went at a pace that leaves more than twice the figure (once the feed
-      // covers the 20 s, when the first half holds a report of its own, and only when each half made something).
+      // covers the 20 s, when the first half holds a report that made something of its own, and only when each half made
+      // something), nor when nothing new has been made for the whole 20 s.
       const windowStart = ms - 20_000;
       const middle = ms - 10_000;
-      if (
+      if (ms - samples[samples.length - 1].ms >= 20_000) withdrawn = true;
+      else if (
         samples.length > 0 &&
         samples[0].ms <= windowStart &&
         samples.some((sample) => sample.ms > windowStart && sample.ms <= middle)
@@ -930,6 +935,51 @@ describe("R12 a render with no picture has no figure, and a slow one is not made
 
 // ── R3 ─────────────────────────────────────────────────────────────────────────────────────────
 
+describe("R19 a render whose pictures come in bursts (a starved encoder: QA's slow PC of 2 Dec)", () => {
+  it("withdraws a figure to 'estimating' once nothing new has been made for the whole 20 s, and says one again when the render makes something", () => {
+    // 0.002 a second from 1 s to 100 s, then nothing new for 30 s while the reports repeat the share, then 0.002 a second again.
+    const reps = [
+      ...steady(0.002, 1, 100),
+      ...line(101, 130, 1, 0.2, 0),
+      ...line(131, 140, 1, 0.202, 0.002),
+    ];
+    const vs = valuesOf(reps);
+    expect(vs.slice(6, 120).every((v) => v.kind === "left")).toBe(true);
+    expect(vs.slice(120, 131).every((v) => v.kind === "estimating")).toBe(true);
+    expect(vs[131].kind).toBe("left");
+  });
+
+  it("counts pictures that arrive in one burst after a quiet over the quiet they took, not over the last 20 s alone", () => {
+    // 0.001 a second from 1 s; nothing new from 340 s (34 %) while the reports repeat the share; at 400 s the 6 % made meanwhile arrive at
+    // once. The window at 400 s starts at 380 s, read between the reports that made 34 % (340 s) and 40 % (400 s): 0.38, so 0.02 made in
+    // 20 s, and the 0.6 left is 600 s, the render's own pace. Read off the reports that repeated 34 %, all 6 % would have been made in the
+    // last 20 s: 200 s, held up to 400 s by the whole run's pace, "7 min".
+    const reps = [...steady(0.001, 1, 340), ...line(341, 399, 1, 0.34, 0), { t: 400, f: 0.4 }];
+    const vs = valuesOf(reps);
+    expect(show(vs[339])).toBe("left 600");
+    expect(vs[360].kind).toBe("estimating");
+    expect(show(vs[400])).toBe("left 600");
+  });
+
+  it("withdraws a figure by the clock too, between two reports, once nothing new has been made for 20 s", () => {
+    const s = states(steady(0.002, 1, 100)).at(-1)!;
+    expect(s.value.kind).toBe("left");
+    const newest = BASE + 100_000;
+    expect(nothingMadeFor(s, newest + 19_999)).toBe(false);
+    expect(timeLeftAt(s, newest + 19_999)).toBe(s.value);
+    expect(nothingMadeFor(s, newest + 20_000)).toBe(true);
+    expect(timeLeftAt(s, newest + 20_000)).toEqual({ kind: "estimating" });
+    // A reader's clock behind the newest report reads as that report's time, and one that is not a number withdraws nothing.
+    expect(timeLeftAt(s, newest - 60_000)).toBe(s.value);
+    expect(timeLeftAt(s, Number.NaN)).toBe(s.value);
+    // Only a figure is withdrawn: "estimating", "taking longer" and "Finishing" are what they are.
+    const finishing = states([...steady(0.01, 1, 95)]).at(-1)!;
+    expect(timeLeftAt(finishing, BASE + 3600_000).kind).toBe("finishing");
+  });
+});
+
+// ── R3 ─────────────────────────────────────────────────────────────────────────────────────────
+
 describe("R3 the figure itself", () => {
   const paceArb = fc.oneof(
     fc.double({ min: 0.008, max: 0.044, noNaN: true }),
@@ -1101,12 +1151,14 @@ describe("R5 no flicker", () => {
     expect(reachedAFigure).toBeGreaterThan(40);
   });
 
-  it("keeps a figure through a stall until it says taking longer, and never says nothing", () => {
+  it("keeps a figure through the first 20 s of a stall, says 'estimating' once nothing new has been made for 20 s, then taking longer, and never says nothing", () => {
     // 0.001 a second: the first figure at 6 s (the first picture at 1 s); the reference of the alarm at 60 s (6 % made); then no progress at all.
+    // Nothing new is made from 60 s: at 80 s the whole 20-s window has made nothing, so there is no pace to read and the figure is withdrawn.
     // The average-pace total grows as t / 0.06, which passes 1.5 times its value at the reference (1000 s) after 90 s.
     const vs = valuesOf([...steady(0.001, 1, 60), ...line(61, 95, 1, 0.06, 0)]);
     expect(vs.slice(0, 6).every((v) => v.kind === "estimating")).toBe(true);
-    expect(vs.slice(6, 90).every((v) => v.kind === "left")).toBe(true);
+    expect(vs.slice(6, 80).every((v) => v.kind === "left")).toBe(true);
+    expect(vs.slice(80, 91).every((v) => v.kind === "estimating")).toBe(true);
     expect(vs.slice(91).every((v) => v.kind === "longer")).toBe(true);
   });
 
@@ -1114,7 +1166,9 @@ describe("R5 no flicker", () => {
     // A 256 s render at 1/256 a second: the first picture at 1 s, the first figure at 6 s (250 s left, 4 min). It makes nothing from second 12 to second 27 and then goes
     // on at the same pace. The alarm's reference point (20 s rendered and 15 % made) is reached at second 54, so the alarm cannot act before it. In the stall the 20-s pace
     // drops and the time left grows with it: 5 min at second 14, and at second 27 the 976 s left are held to 8 min, twice the 4 min said within the minute before. The
-    // stall leaves the window at second 47, where the pace is the render's own again (224 s left, 4 min).
+    // stall leaves the window at second 47, where the pace is the render's own again (224 s left, 4 min). At second 30 the 20 s since second 10 made 5 pictures, read
+    // across the stall (the picture of second 28 spread over the 16 s it took) as 2.5 in each half: the 241 left at that pace is 964 s, just over twice the 8 min
+    // said, so that one report says "estimating" rather than hide the slow phase; from second 31 the figure is back.
     const reps: Rep[] = [
       ...Array.from({ length: 13 }, (_, t) => ({ t, f: t / 256 })),
       ...Array.from({ length: 15 }, (_, k) => ({ t: 13 + k, f: 12 / 256 })),
@@ -1130,7 +1184,10 @@ describe("R5 no flicker", () => {
     expect(stalled).toEqual([...stalled].sort((a, b) => a - b));
     expect(show(vs[47])).toBe("left 240");
     expect(show(vs[53])).toBe("left 240");
-    expect(vs.slice(6).every((v) => v.kind === "left")).toBe(true);
+    expect(vs[30].kind).toBe("estimating");
+    expect(vs.slice(6).every((v, i) => v.kind === (i + 6 === 30 ? "estimating" : "left"))).toBe(
+      true,
+    );
   });
 });
 

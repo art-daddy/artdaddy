@@ -11,10 +11,12 @@ import {
   REASONS_WITHOUT_TEXT,
 } from "../test/failureTexts";
 import { totalExpectation, type Expectation } from "./exportOptions";
+import type { BusyPart } from "./exportActivity";
 import { NO_TIME_LEFT, type TimeLeft } from "./exportTimeLeft";
 import { STALL_LOG_SECONDS } from "./exportTrace";
 import {
   canSaveElsewhere,
+  describeBusy,
   describeChipFailure,
   describeDialogProgress,
   describeEncoder,
@@ -163,7 +165,10 @@ describe("the status line", () => {
 
   it("adds the grey line only for a render that is busy and has been quiet for five minutes, and promises nothing about the outcome", () => {
     const note = (busy: boolean | null | undefined, quietSeconds: number) =>
-      describeQuietNote(live({ lastMoveAt: T0, busy }), T0 + quietSeconds * 1000);
+      describeQuietNote(
+        live({ lastMoveAt: T0, busy, busyParts: ["processor"] }),
+        T0 + quietSeconds * 1000,
+      );
     expect(note(true, QUIET_BUSY_NOTE_SECONDS - 1)).toBeNull();
     expect(note(true, QUIET_BUSY_NOTE_SECONDS)).toBe(
       "The processor is busy on a heavy part. You can cancel at any time.",
@@ -173,6 +178,37 @@ describe("the status line", () => {
       describeQuietNote(live({ stage: "checking", lastMoveAt: T0, busy: true }), T0 + 3600_000),
     ).toBeNull(); // checking the file and saving are not the render standing still
     expect(note(true, 3600)).not.toMatch(/pixel|picture|same|identical|faster/i);
+  });
+
+  it("names what is busy, as the watch measured it, and never the processor when only the disk or the memory worked", () => {
+    // QA, 2 Dec: a slow end whose only activity was the file taking bytes was told "the processor is busy".
+    const grey = (busyParts: BusyPart[] | undefined) =>
+      describeQuietNote(live({ lastMoveAt: T0, busy: true, busyParts }), T0 + 3600_000);
+    expect(grey(["writing"])).toBe("The file is still being written. You can cancel at any time.");
+    expect(grey(["reading"])).toBe("It is still reading its files. You can cancel at any time.");
+    expect(grey(["memory"])).toBe("It is paging memory. You can cancel at any time.");
+    expect(grey(["writing", "processor"])).toBe(
+      "The processor is busy on a heavy part and the file is still being written. You can cancel at any time.",
+    );
+    expect(grey(undefined)).toBe("Its processes are busy. You can cancel at any time.");
+    for (const parts of [["writing"], ["reading"], ["memory"], [], undefined] as const) {
+      const said = quietNoteForAssistant(7 * 60, true, parts ? [...parts] : undefined);
+      expect(said).not.toMatch(/processor/);
+      expect(said).toMatch(/do not cancel/i);
+      expect(said).toMatch(/7 min/);
+    }
+    expect(quietNoteForAssistant(7 * 60, true, ["writing"])).toMatch(
+      /^Still working: the file is still being written, /,
+    );
+    expect(quietNoteForAssistant(7 * 60, true, ["memory", "reading"])).toMatch(
+      /^Still working: it is still reading its files and it is paging memory, /,
+    );
+    expect(quietNoteForAssistant(7 * 60, true, ["processor"])).toMatch(
+      /^Still working: the processor is busy on a heavy part, /,
+    );
+    expect(describeBusy(["processor", "reading", "memory", "writing"])).toBe(
+      "the processor is busy on a heavy part, it is still reading its files, it is paging memory and the file is still being written",
+    );
   });
 
   it("tells the assistant not to cancel a quiet export whatever its processes are doing, and says which it is", () => {

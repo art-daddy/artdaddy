@@ -77,36 +77,38 @@ const FILM: Points = [
 ];
 
 describe("the time left on the feeds the assistant read on 24 and 25 Nov", () => {
-  it.each([
-    ["the 136.6 s section", SECTION, 120],
-    ["the 13:42 film", FILM, 322],
-  ] as const)(
-    "never steps by more than 2 times between two looks a minute apart on %s",
-    (_name, points, until) => {
-      const all = steps(replay(points, until));
-      // The feed has figures to compare: a rule that said nothing would pass.
-      expect(all.length).toBeGreaterThan(20);
-      expect(all.filter((step) => step.ratio > 2)).toEqual([]);
-    },
-  );
+  it("never steps by more than 2 times between two looks a minute apart on the 13:42 film", () => {
+    const all = steps(replay(FILM, 322));
+    // The feed has figures to compare: a rule that said nothing would pass.
+    expect(all.length).toBeGreaterThan(20);
+    expect(all.filter((step) => step.ratio > 2)).toEqual([]);
+  });
 
-  it("gives the section's two looks figures of the same order: no 1 h 15 min at 56 % made in 43 s", () => {
+  it("gives the section's two looks no jump: 2 min at 14 %, and no figure at all at 56 % made in 43 s once it has stood still for 32 s, not 1 h 15 min", () => {
     const said = replay(SECTION, 120);
     // 17 s in, 14 % made: 2 min, as the assistant was told.
     expect(said.get(17)).toEqual({ kind: "left", seconds: 120 });
-    // 74 s in, 56 % made in the 42 s it moved (it had stood still for 32 s): at most twice the figure of the look before.
-    const second = figure(said.get(74));
-    expect(second).not.toBeNull();
-    expect(second!).toBeLessThanOrEqual(240);
+    // 74 s in, 56 % made in the 42 s it moved and nothing in the 32 s since: no pace can be read over the last 20 s, so the time is
+    // still being worked out ("Estimating time"); the assistant was told 4,500 s here, and cancelled.
+    expect(said.get(74)).toEqual({ kind: "estimating" });
+    // While it moved, its figures within any minute never stepped by more than 2 times, and it said one for most of that time.
+    const figures = [...said].filter(([, value]) => value.kind === "left");
+    expect(figures.length).toBeGreaterThan(40);
+    for (const [a, from] of figures)
+      for (const [b, to] of figures)
+        if (a < b && b - a <= 60) expect(figure(to)! / figure(from)!).toBeLessThanOrEqual(2);
   });
 
-  it("gives the film's third look a figure at most twice its second: no 22 h at 20 % made in 135 s", () => {
+  it("gives the film's third look no figure twice its second: no 22 h at 20 % made in 135 s", () => {
     const said = replay(FILM, 322);
     expect(said.get(26)).toEqual({ kind: "left", seconds: 900 });
     expect(said.get(98)).toEqual({ kind: "left", seconds: 480 });
-    const third = figure(said.get(169));
-    expect(third).not.toBeNull();
-    expect(third!).toBeLessThanOrEqual(960);
+    // 169 s in, it had stood still for 35 s: "Estimating time", not a figure, and certainly not 22 h.
+    expect(said.get(169)).toEqual({ kind: "estimating" });
+    // 19 s after it last moved, the figure said is at most twice the second look's.
+    const held = figure(said.get(153));
+    expect(held).not.toBeNull();
+    expect(held!).toBeLessThanOrEqual(960);
   });
 });
 

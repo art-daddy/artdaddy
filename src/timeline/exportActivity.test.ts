@@ -120,6 +120,25 @@ describe("ActivityRing on a scripted process", () => {
     expect(paged.verdict(400)).toBe("busy");
     expect(written.verdict(400)).toBe("busy");
     expect(hung.verdict(400)).toBe("idle");
+    // What was busy is named by what crossed its limit, so the words never call a disk or the memory a busy processor.
+    expect(paged.busyParts(400)).toEqual(["memory"]);
+    expect(written.busyParts(400)).toEqual(["writing"]);
+    expect(hung.busyParts(400)).toEqual([]);
+    expect(new ActivityRing().busyParts(400)).toBeNull();
+    const all = new ActivityRing();
+    for (let t = 0; t <= 60; t += 5)
+      all.push(t, {
+        cpuMs: 600 * t,
+        readBytes: 100 * 1024 * t,
+        faults: 50 * t,
+        outBytes: 4096 * t,
+      });
+    expect(all.busyParts(60, BUSY_WINDOW_SECONDS)).toEqual([
+      "processor",
+      "reading",
+      "memory",
+      "writing",
+    ]);
   });
 
   it("calls a steady reader busy over the half minute, the minute and the three minutes alike", () => {
