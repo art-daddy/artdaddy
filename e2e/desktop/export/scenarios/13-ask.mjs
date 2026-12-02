@@ -570,6 +570,7 @@ export const scenarios = [
         shimPinned(true);
         await cancelLeftovers(t);
         if (h) writeFileSync(path.join(t.dir, "looks.json"), JSON.stringify(h.looks, null, 1));
+        writeFileSync(path.join(t.dir, "attention.json"), JSON.stringify(attention.seen, null, 1));
         await attention.stop();
         taskbar.stop();
       }
@@ -616,6 +617,52 @@ export const scenarios = [
         shimPinned(true);
         await cancelLeftovers(t);
         writeFileSync(path.join(t.dir, "looks.json"), JSON.stringify(looks, null, 1));
+      }
+    },
+  },
+  {
+    // J4 (probe): does the app's request for the person's attention reach the taskbar on this PC, in the window states a person
+    // leaves it in? The app's own askForAttention (src/lib/attention.ts) and the window API under it, each with the taskbar
+    // witness listening: the window minimized, then shown again but not in front.
+    name: "ask-taskbar-probe",
+    group: "ask-taskbar",
+    named: true,
+    async run(t) {
+      const taskbar = startTaskbarWatch(t);
+      let hwnd = null;
+      const label = "window.__TAURI_INTERNALS__.metadata?.currentWindow?.label ?? 'main'";
+      const APP_ASK = "import('/src/lib/attention.ts').then((m) => m.askForAttention()).then(() => 'asked (no error)', (e) => 'threw: ' + e)";
+      const RAW = (type) => `window.__TAURI_INTERNALS__.invoke('plugin:window|request_user_attention', { label: ${label}, value: { type: '${type}' } }).then(() => 'ok', (e) => 'refused: ' + e)`;
+      const results = [];
+      const probe = async (what, call) => {
+        await sleep(1500);
+        const focused = await isFocused(t.d);
+        const at = Date.now();
+        const answer = await t.d.eval(call).catch((e) => `threw: ${e.message}`);
+        await sleep(6000);
+        const flashes = taskbar.flashes(t.pid).filter((f) => f.at >= at - 500);
+        results.push({ what, focused, answer, flashes: flashes.length });
+        t.note(`${what}: focused ${focused}; the call: ${JSON.stringify(answer)}; the shell flashed the app's button ${flashes.length} time(s)`);
+        return flashes.length;
+      };
+      try {
+        await sleep(2000);
+        t.check("the taskbar witness is listening", taskbar.ready(), taskbar.log);
+        hwnd = showWindow(t.pid, 6).hwnd;
+        const appMin = await probe("minimized: the app's own askForAttention", APP_ASK);
+        const infoMin = await probe("minimized: requestUserAttention Informational", RAW("Informational"));
+        const critMin = await probe("minimized: requestUserAttention Critical", RAW("Critical"));
+        showWindow(t.pid, 4, hwnd);
+        const appBehind = await probe("shown but not in front: the app's own askForAttention", APP_ASK);
+        const infoBehind = await probe("shown but not in front: requestUserAttention Informational", RAW("Informational"));
+        writeFileSync(path.join(t.dir, "probe.json"), JSON.stringify(results, null, 1));
+        t.check("minimized, the app's own request for attention flashes its taskbar button", appMin > 0, JSON.stringify(results[0]));
+        t.check("shown but not in front, the app's own request for attention flashes its taskbar button", results[3]?.focused === true || appBehind > 0, JSON.stringify(results[3]));
+        t.note(`the window API alone: Informational minimized ${infoMin}, Critical minimized ${critMin}, Informational behind ${infoBehind}`);
+      } finally {
+        if (hwnd) showWindow(t.pid, 4, hwnd);
+        await t.d.eval(`window.__TAURI_INTERNALS__.invoke('plugin:window|request_user_attention', { label: ${label}, value: null }).then(() => 'stopped', (e) => String(e))`).catch(() => {});
+        taskbar.stop();
       }
     },
   },
@@ -727,6 +774,7 @@ export const scenarios = [
           writeFileSync(path.join(t.dir, "looks.json"), JSON.stringify(h.looks, null, 1));
         }
         slowPc(t, "open");
+        writeFileSync(path.join(t.dir, "attention.json"), JSON.stringify(attention.seen, null, 1));
         await attention.stop();
         taskbar.stop();
       }
@@ -932,6 +980,7 @@ export const scenarios = [
       } finally {
         slowPc(t, "open");
         writeFileSync(path.join(t.dir, "looks.json"), JSON.stringify(looks, null, 1));
+        writeFileSync(path.join(t.dir, "attention.json"), JSON.stringify(attention.seen, null, 1));
         await attention.stop();
         taskbar.stop();
         await reloadPage(t).catch((e) => t.note(`reload after the fake clock: ${e.message}`));
