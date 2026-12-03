@@ -12,7 +12,7 @@
 //   node --experimental-websocket e2e/desktop/attention/qa.mjs [--page pr|round2|staging|broken] [--page-commit <sha>]
 //                                                             [--only a,b] [--src-change <what was changed on purpose>]
 //                                                             [--runask stall,clock]
-//                                                             [--runaskqa finish,clock,card,dialog,two] [--runaskqa-ref <mp4>]
+//                                                             [--runaskqa finish,clock,card,min,dialog,two] [--runaskqa-ref <mp4>]
 //
 // Groups, in the order they run (--only picks some; a group that needs a clip on the timeline places one):
 //   canvas    a clip that does not fit the project's chosen canvas: the box in front (Keep Current), then behind

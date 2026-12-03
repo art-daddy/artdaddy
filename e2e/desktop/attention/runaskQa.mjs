@@ -6,7 +6,7 @@
 // HSHELL_FLASH), a question's coming and going from the page's own feed (a probe on the export store, on the real clock).
 //
 //   python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket
-//     e2e/desktop/attention/qa.mjs --only runaskqa [--page staging --page-commit <sha>] [--runaskqa finish,clock,card,dialog,two]
+//     e2e/desktop/attention/qa.mjs --only runaskqa [--page staging --page-commit <sha>] [--runaskqa finish,clock,card,min,dialog,two]
 //     [--runaskqa-ref <the finish part's file from another run>]
 //
 // Parts and the rows of the QA receipt they cover (R…), in the order they run:
@@ -17,10 +17,12 @@
 //                    export's watch ticking every 250 ms), the encoder held and the no-progress switch off meanwhile: the
 //                    four-hour question flashes behind; the switch on, the no-progress question takes its place (the call
 //                    must go on); it moves again, the four-hour question comes back, and the export finishes by itself
-//   card    R1a R1b R2a R4 R6b R2d  a long export (fifteen copies of the clip), its card in the chat: the question goes as
-//                    the export moves again, behind another window and minimised; Keep waiting on the card; the question
-//                    coming back after another interval calls once more; left unanswered it stops nothing; a cancel through
-//                    MCP (manage_exports, from a local client on port 19787) ends it
+//   card    R1a R2a R4 R6b R2d  a long export (fifteen copies of the clip), its card in the chat: the question goes as the
+//                    export moves again, behind another window; Keep waiting on the card; the question coming back after
+//                    another interval calls once more; left unanswered it stops nothing; a cancel through MCP
+//                    (manage_exports, from a local client on port 19787) ends it
+//   min     R1b      the person minimises the app and goes on in another window: the question asks, then the export moves
+//                    again (the app stays minimised throughout)
 //   dialog  R2b R1c R2c  the Export dialog left open (a person who started the export there): Keep waiting in the dialog,
 //                    the export moving again, the queue's cancel (x). The open dialog is a wait of its own, so the call
 //                    lasts until it closes (art-daddy/backlog#354, a bug outside this change: marked as expected failures);
@@ -98,7 +100,9 @@ const arg = (name, fallback = "") => {
   const i = argv.indexOf(`--${name}`);
   return i >= 0 && argv[i + 1] ? argv[i + 1] : fallback;
 };
-const PARTS = new Set(arg("runaskqa", "finish,clock,card,dialog,two").split(",").filter(Boolean));
+const PARTS = new Set(
+  arg("runaskqa", "finish,clock,card,min,dialog,two").split(",").filter(Boolean),
+);
 const REF = arg("runaskqa-ref");
 
 /** The group: `ctx` is qa.mjs's app, page, test window and helpers, read once the app is up. */
@@ -438,6 +442,19 @@ export async function runaskQa(ctx) {
     );
     return /True/.test(r.stdout || "");
   };
+  /** Whether the app's window is minimised now. */
+  const iconic = () =>
+    /True/.test(
+      spawnSync(
+        "powershell",
+        [
+          "-NoProfile",
+          "-Command",
+          `Add-Type -Namespace QaWin2 -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr h);'; [QaWin2.U]::IsIconic([System.IntPtr]${appHwnd})`,
+        ],
+        { encoding: "utf8", windowsHide: true },
+      ).stdout || "",
+    );
   /** File > Export Video, Export, Save As; once its render moves, the dialog is put away (Hide) unless `keepDialog`. */
   const exportNow = async (name, { keepDialog = false } = {}) => {
     await toFront();
@@ -1009,7 +1026,7 @@ export async function runaskQa(ctx) {
     }
   });
 
-  if (["card", "dialog", "two"].some((p) => PARTS.has(p))) await longTimeline();
+  if (["card", "min", "dialog", "two"].some((p) => PARTS.has(p))) await longTimeline();
 
   // -------------------------------------------------------------------------------------------------------------
   // card: R1a, R1b, R2a, R4, R6b, R2d.
@@ -1047,35 +1064,7 @@ export async function runaskQa(ctx) {
         Date.parse(r1a.goneAt) - resumedAt,
       );
 
-      // R1b: the person comes back, leaves the app minimised; it stands still again, then moves again.
-      await toFront();
-      note(`card R1b: minimised ${minimise()}`);
-      sinceReal = await realNow();
-      sincePage = await pageNow();
-      stillAt = await standStill("card R1b");
-      up = await comesUp("R1b", "the no-progress question, the window minimised", {
-        away: "minimised",
-        sinceReal,
-        sincePage,
-      });
-      if (!up.l) throw new Error("the no-progress question never came while minimised");
-      recordTime(
-        "export: encoder stood still to the no-progress question (real app)",
-        up.upAt - stillAt,
-      );
-      const r1b = await goes(
-        "R1b",
-        "the export moves again (minimised)",
-        async () => {
-          resumedAt = Date.now();
-          moveAgain("card R1b");
-        },
-        (x) => !x.asking && !x.card,
-      );
-      recordTime(
-        "export: encoder resumed to the no-progress question gone (real app)",
-        Date.parse(r1b.goneAt) - resumedAt,
-      );
+      // R1b runs in its own part (min), below.
 
       // R2a (second witness) and R4: Keep waiting on the card; it still stands; the question comes back after a whole
       // interval more and calls once.
@@ -1164,6 +1153,65 @@ export async function runaskQa(ctx) {
       );
     } finally {
       await stopExport(A.jobId);
+      await toFront();
+    }
+  });
+
+  // -------------------------------------------------------------------------------------------------------------
+  // min: R1b. The person leaves the app minimised and goes on in another window (that window has the front, the app stays
+  // minimised); the export stands still, asks, then moves again. Minimised from another process with nothing activated
+  // after it, Windows can leave the minimised window active, which no person's minimise does: so the other window takes
+  // the front, and the app must still be minimised.
+  await part("min", async () => {
+    const M = await exportNow("runaskqa minimised.mp4");
+    try {
+      let away = false;
+      for (let i = 0; i < 3 && !away; i++) {
+        await toFront();
+        minimise();
+        await behindOnce().catch((e) =>
+          note(`min R1b: turning away: ${String(e?.message ?? e).slice(0, 120)}`),
+        );
+        const f = await focusState();
+        away = iconic() && f.page !== true && f.system !== true;
+        note(`min R1b: minimised ${iconic()}, focus ${JSON.stringify(f)}`);
+      }
+      if (!away)
+        throw new Error("the app could not be left minimised with another window in front");
+      const sinceReal = await realNow();
+      const sincePage = await pageNow();
+      const stillAt = await standStill("min R1b");
+      const up = await comesUp(
+        "R1b",
+        "the no-progress question, the window minimised (another window in front)",
+        {
+          away: "minimised",
+          sinceReal,
+          sincePage,
+        },
+      );
+      if (!up.l) throw new Error("the no-progress question never came while minimised");
+      recordTime(
+        "export: encoder stood still to the no-progress question (real app)",
+        up.upAt - stillAt,
+      );
+      let resumedAt = 0;
+      const r1b = await goes(
+        "R1b",
+        "the export moves again (minimised)",
+        async () => {
+          resumedAt = Date.now();
+          moveAgain("min R1b");
+        },
+        (x) => !x.asking && !x.card,
+      );
+      note(`min R1b: still minimised when judged: ${iconic()}`);
+      recordTime(
+        "export: encoder resumed to the no-progress question gone (real app)",
+        Date.parse(r1b.goneAt) - resumedAt,
+      );
+    } finally {
+      await stopExport(M.jobId);
       await toFront();
     }
   });
