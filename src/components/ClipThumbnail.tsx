@@ -77,7 +77,7 @@ export function ClipThumbnail({
       let u = thumb ? await resolveSourceUrl(store, thumb) : null;
       // Imported clips have no library thumbnail — use the generated poster.
       if (!u) u = await resolveSourceUrl(store, posterRel(resolved));
-      // A still the browser can draw is its own thumbnail; one it cannot (TIFF/HEIC)
+      // A still the browser can draw is its own thumbnail; one it cannot (TIFF/HEIC), or an SVG,
       // falls back to the generated PNG rather than showing nothing.
       if (!u && kindOf(resolved) === "image")
         u = await resolveSourceUrl(

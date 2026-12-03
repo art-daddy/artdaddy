@@ -242,6 +242,56 @@ describe("relinkMedia", () => {
     expect(fs.files.get(CATALOG)).toBe(before);
   });
 
+  // Whether a file is an SVG is told from what is in it, and every reader tells an SVG by its file's name
+  // (art-daddy/backlog#338): a relink must never point a row at a file whose name and content disagree.
+  describe("an SVG", () => {
+    const SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>`;
+    // The agent gave one a name of its own, which says no kind; the file it came from still does.
+    const brand = () => {
+      const p = project(
+        [
+          linked("media_logo", "D:/brand/logo.svg", "Logo", "image"),
+          linked("media_mark", "D:/brand/mark.svg", "mark.svg", "image"),
+        ],
+        [],
+      );
+      p.fs.files.set(joinPath("E:/moved/logo"), SVG); // an SVG whose name does not say so
+      p.fs.files.set(joinPath("E:/moved/fake.svg"), "<html><body>404</body></html>"); // named as one, and not one
+      p.fs.files.set(joinPath("E:/moved/sting.mp3"), "ID3");
+      return p;
+    };
+
+    it("is refused a file whose name does not end in .svg, or one named as an SVG that is not one, in words", async () => {
+      const { fs, store } = brand();
+      const before = fs.files.get(CATALOG);
+      expect(await relinkMedia(store, "media_logo", "E:/moved/logo")).toEqual({
+        ok: false,
+        error:
+          "'logo' is an SVG picture, but its file name does not end in .svg, so it would not be read as one. Rename it " +
+          "to end in .svg, then relink it.",
+      });
+      expect(await relinkMedia(store, "media_logo", "E:/moved/fake.svg")).toEqual({
+        ok: false,
+        error: "'fake.svg' is named as an SVG picture, but what is in it is not one.",
+      });
+      expect((await relinkMedia(store, "media_logo", "E:/moved/sting.mp3")).ok).toBe(false);
+      expect(fs.files.get(CATALOG)).toBe(before);
+    });
+
+    it("is relinked to an SVG named as one, and the folder sweep passes over a file named otherwise", async () => {
+      const { fs, store } = brand();
+      fs.files.set(joinPath("E:/moved/mark.svg"), SVG);
+      fs.files.set(joinPath("E:/moved/Logo"), SVG); // what the sweep would match for the row named "Logo"
+      expect(await relinkMedia(store, "media_mark", "E:/moved/mark.svg")).toEqual({
+        ok: true,
+        relinked: ["media_mark"],
+        remaining: 1,
+      });
+      expect(row(fs, "media_mark")?.path).toBe("E:/moved/mark.svg");
+      expect(row(fs, "media_logo")?.path).toBe("D:/brand/logo.svg");
+    });
+  });
+
   // The other library writers commit through the project's gate; a relink beside them must not
   // lose their row, or have its own lost.
   it("keeps an import that lands at the same moment, and the import keeps the relink", async () => {

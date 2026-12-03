@@ -57,7 +57,8 @@ import { decideRung, type RungDecision } from "./exportRung";
 import { exportFlag } from "../api/exportFlags";
 import { clipKind, rendersAsStill } from "./helpers";
 import { extOf, kindOf, REPLAYED_STILL_EXTS } from "../media/formats";
-import { isHeifStill, stillPicture } from "../media/stillPicture";
+import { isHeifStill, isMadeStill, stillPicture } from "../media/stillPicture";
+import { isSvgStill } from "../media/svgPicture";
 import { probeStillFacts, probeStillTiming } from "../media/stillProbe";
 import { stillFrameShown, type StillTiming } from "../media/stillFrames";
 import {
@@ -2688,11 +2689,12 @@ export async function resolveClipSources(
         clip.kind = "image";
       // A HEIF-family still renders as its decoded picture (media/stillPicture.ts): opened directly,
       // a tiled iPhone photo is its first tile, and a thumbnail stored first is taken for the photo.
-      // One that cannot be decoded keeps its path, and runRenderPlan refuses it by name.
+      // An SVG renders as the PNG drawn from it: ffmpeg on a Mac cannot read SVG at all.
+      // One that cannot be decoded or drawn keeps its path, and runRenderPlan refuses it by name.
       if (
         clipKind(clip) === "image" &&
         typeof clip.media_ref === "string" &&
-        isHeifStill(clip.media_ref)
+        isMadeStill(clip.media_ref)
       ) {
         const picture = await stillPicture(ctx.store, ctx.runner, clip.media_ref, ctx.signal);
         if ("path" in picture) clip.media_ref = picture.path;
@@ -2995,6 +2997,16 @@ export async function undecodableStill(
         stderr:
           `render aborted: '${path.split(/[\\/]/).pop()}' could not be decoded into a picture. It may ` +
           `be damaged or not fully downloaded; replace it, or convert it to JPEG or PNG and import that.`,
+      };
+    // ...and the PNG drawn from every SVG it can draw. One named here could not be drawn, and ffmpeg would read the
+    // SVG itself, which the macOS ffmpeg cannot do at all.
+    if (isSvgStill(path))
+      return {
+        code: -1,
+        stdout: "",
+        stderr:
+          `render aborted: '${path.split(/[\\/]/).pop()}' could not be drawn into a picture. It may have ` +
+          `been changed or damaged since it was imported; replace it.`,
       };
     let reason: string | null = null;
     try {
