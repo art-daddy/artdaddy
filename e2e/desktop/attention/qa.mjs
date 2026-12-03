@@ -12,6 +12,7 @@
 //   node --experimental-websocket e2e/desktop/attention/qa.mjs [--page pr|round2|staging|broken] [--page-commit <sha>]
 //                                                             [--only a,b] [--src-change <what was changed on purpose>]
 //                                                             [--runask stall,clock]
+//                                                             [--runaskqa finish,clock,card,min,dialog,two] [--runaskqa-ref <mp4>]
 //
 // Groups, in the order they run (--only picks some; a group that needs a clip on the timeline places one):
 //   canvas    a clip that does not fit the project's chosen canvas: the box in front (Keep Current), then behind
@@ -33,6 +34,9 @@
 //             suspended, then resumed) and four hours (a fake clock in the page). Each comes up behind another window
 //             and minimised and flashes; the flash stops when the export moves again and when the question is answered
 //             elsewhere, the person still away. Staging before #359 keeps flashing: those rows fail there
+//   runaskqa  the QA of #359 (runaskQa.mjs beside this file, its header lists its parts): every way those questions go
+//             (the card, the Export dialog, the queue, MCP, the switch, the four-hour one making way or the export
+//             ending), the person at the window, a question coming back, two exports at once, the delivered file
 //   quit      an export runs; the app is closed from the taskbar while behind (Cancel), then by its X in front (OK)
 //
 // The app is built from THIS worktree under its own identity (com.artdaddy.qa.attention-qa, its own link scheme, the
@@ -63,6 +67,7 @@ import {
 } from "../export/journey.mjs";
 import { busyClip, partialsIn } from "../export/media.mjs";
 import { projectsRoot } from "../webdriver.mjs";
+import { runaskQa } from "./runaskQa.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..", "..", "..");
@@ -430,7 +435,9 @@ function startWindow() {
     child,
     ready: () => next((e) => e.event === "ready", 60_000),
     async command(line, event) {
-      const since = Date.now() - 1;
+      // The test window stamps its answers with .NET Framework's clock, which follows the system timer tick (up to 15.6 ms
+      // behind node's precise clock): an answer that comes at once can carry a time just before the command was sent.
+      const since = Date.now() - 50;
       child.stdin.write(`${line}\n`);
       return next((e) => e.event === event && e.t >= since);
     },
@@ -2345,6 +2352,33 @@ async function main() {
       }
       made.out = out;
     });
+
+    // ---------------------------------------------------------------------------------------------------------
+    // The QA of #359: every way an export's question goes, each flash timed from the shell (runaskQa.mjs).
+    await group("runaskqa", () =>
+      runaskQa({
+        d,
+        app,
+        appHwnd,
+        hasRecord,
+        win,
+        report,
+        runDir,
+        check,
+        note,
+        toFront,
+        behind,
+        focusState,
+        flashes,
+        keepRecord,
+        ensureClip,
+        ref,
+        waitBox,
+        answerBox,
+        shot,
+        made,
+      }),
+    );
 
     // ---------------------------------------------------------------------------------------------------------
     await group("quit", async () => {
