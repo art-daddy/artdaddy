@@ -240,14 +240,14 @@ describe("the slow banner: the owner's copy", () => {
     ]);
   });
 
-  it("says it has stopped moving, for how long, and what ArtDaddy will do about it", () => {
+  it("says it has stopped moving, for how long, and that ArtDaddy will ask what to do, never stop it", () => {
     expect(
       describeQuietBanner({ quietSeconds: 75, quickSeconds: 540, quick: "helps", idle: true }),
     ).toEqual([
       "This export has stopped moving",
       "No progress for 75 s.",
       "Quick export would take about 9 min, starting over.",
-      "ArtDaddy stops it if nothing moves for 3 minutes.",
+      "If nothing moves for 3 minutes, ArtDaddy will ask you what to do.",
     ]);
     expect(
       describeQuietBanner({ quietSeconds: 75, quickSeconds: 540, quick: "helps", idle: false }),
@@ -256,6 +256,16 @@ describe("the slow banner: the owner's copy", () => {
       "No progress for 75 s.",
       "Quick export would take about 9 min, starting over.",
     ]);
+    // With the question's switches off nothing will ask, and nothing on the banner promises it.
+    expect(
+      describeQuietBanner({
+        quietSeconds: 75,
+        quickSeconds: null,
+        quick: "none",
+        idle: true,
+        asks: false,
+      }),
+    ).toEqual(["This export has stopped moving", "No progress for 75 s."]);
     // Counted as the card counts a silence: seconds under two minutes, minutes after.
     expect(
       describeQuietBanner({ quietSeconds: 119, quickSeconds: null, quick: "none", idle: false })[1],

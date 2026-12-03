@@ -27,8 +27,8 @@ import { near, outDir, projectWith } from "./01-dialog.mjs";
 import { encoderGone } from "./02-cancel.mjs";
 
 const SLOW = STAGED_EXE ? path.join(path.dirname(STAGED_EXE), "slowpc") : null;
-const FIXTURES = path.join(root, "reports", "qa", "export", "fixtures");
-const shimmed = () => !!SLOW && existsSync(path.join(SLOW, "config.txt"));
+export const FIXTURES = path.join(root, "reports", "qa", "export", "fixtures");
+export const shimmed = () => !!SLOW && existsSync(path.join(SLOW, "config.txt"));
 /** The shim looks at the control file once a second, so a change takes effect up to this long after slowPc() wrote it. */
 const SHIM_LOOK_SECONDS = 1;
 /** The card and the dialog redrew on a 10 s clock, so for up to 10 s they said what the rule had already withdrawn (a
@@ -47,13 +47,13 @@ function fixed331() {
 }
 
 /** What the relay and the encoder do from now on (ffmpegShim.cs). */
-function slowPc(t, mode, at) {
+export function slowPc(t, mode, at) {
   writeFileSync(path.join(SLOW, "control.txt"), `${mode}\n`);
   t.note(`slow PC: ${mode}${at !== undefined ? ` at ${at.toFixed(1)} s` : ""}`);
 }
 
 /** The shim's log of the newest export (what it relayed to the app's writer, and when). */
-function shimLog() {
+export function shimLog() {
   const dir = path.join(SLOW, "logs");
   const logs = readdirSync(dir)
     .map((n) => path.join(dir, n))
@@ -109,7 +109,7 @@ const rowTimeLeft = (row) =>
       ? { kind: "estimating" }
       : { kind: "none" };
 
-const percentOf = (text) => {
+export const percentOf = (text) => {
   const m = /(\d+)%/.exec(text ?? "");
   return m ? Number(m[1]) : null;
 };
@@ -117,7 +117,7 @@ const STALL_WORDS = /No progress|No new picture|stopped moving/;
 
 /** Start an export of a new project holding `file`, through the dialog and Save As, and answer a heads-up the app may
  *  put first ("This export will take a while": an earlier slow run on this PC makes it). */
-async function startExport(t, label, file) {
+export async function startExport(t, label, file) {
   await projectWith(t, label, [{ file, at: 0 }]);
   const name = `${label.replaceAll(" ", "-")}.mp4`;
   const out = path.join(outDir(t), name);
@@ -141,7 +141,7 @@ const NOTICE = `(() => { const shown = (e) => { const r = e.getBoundingClientRec
   const box = b.closest('[role=dialog],[role=alertdialog],[aria-label="export question"]') ?? b.parentElement;
   return (box?.innerText ?? '').replace(/\\s+/g, ' ').trim().slice(0, 300) || 'a question'; })()`;
 
-async function waitNotice(d, ms) {
+export async function waitNotice(d, ms) {
   const end = Date.now() + ms;
   while (Date.now() < end) {
     const n = await d.eval(NOTICE).catch(() => null);
@@ -154,7 +154,7 @@ async function waitNotice(d, ms) {
 }
 
 /** The assistant's row for this export, as another program reads it over MCP. */
-async function rowOf(mcp, name) {
+export async function rowOf(mcp, name) {
   const t0 = performance.now();
   const r = await mcp.call("manage_exports", { action: "list" });
   const row = (r?.exports ?? []).find((e) => e.filename === name || String(e.filename ?? "").endsWith(name)) ?? null;
@@ -317,7 +317,7 @@ function neverBack(t, looks) {
   t.check("while it rendered, the percentage never went back", drops.length === 0, drops.slice(0, 3).join("; "));
 }
 
-function fileChecks(t, out, seconds, w, h) {
+export function fileChecks(t, out, seconds, w, h) {
   if (!t.check("the file was delivered", !!fileState(out), out)) return;
   const info = probe(out);
   t.check("the file is the whole timeline plus the end card", near(info.duration, seconds + endCardSeconds(w, h), 0.2), `${info.duration} s`);
@@ -329,7 +329,7 @@ function fileChecks(t, out, seconds, w, h) {
 /** The processor, not the graphics chip: the Graphics chip switch (Advanced settings) at Off, as this PC remembers it
  *  (chipPref.ts; the setup 11-turning-photos.mjs uses). The field's frozen exports ran on the processor, and a stop on the
  *  chip is followed by the app's own restart on the processor (a stall cannot be told from a chip fault). */
-async function onTheProcessor(t) {
+export async function onTheProcessor(t) {
   await t.d.eval(`localStorage.setItem('artdaddy.chipPref.v1', 'off')`);
 }
 
@@ -373,7 +373,7 @@ async function slowRun(t, { label, seconds, at, mode, initial = "open", holdS = 
 }
 
 /** What a person saw, by stage (numbers left out), in order. */
-function stages(looks, key) {
+export function stages(looks, key) {
   const out = [];
   for (const l of looks) {
     const s = String(l[key] ?? "").replace(/\d+(\.\d+)?/g, "#");
@@ -407,7 +407,7 @@ function stopChecks(t, run, kind) {
 /** The reports the app hands its reporter (src/api/exportEvents.ts reportExport), as it hands them: a debugger pause on
  *  the function's entry reads its argument and goes on. The QA app has no account, so a report is built but never
  *  queued or sent; this reads the same object the server would get. */
-async function watchReports(d) {
+export async function watchReports(d) {
   const { cdp } = d;
   await cdp.send("Debugger.enable");
   const fn = await cdp.send("Runtime.evaluate", { expression: "import('/src/api/exportEvents.ts').then((m) => m.reportExport)", awaitPromise: true });

@@ -1185,10 +1185,11 @@ describe("what the estimate learns when a run ends", () => {
     expect(paceEntries()).toHaveLength(2);
   });
 
-  it("learns nothing from a run the app stopped as hung: no processor work, no new picture, however far it had got", async () => {
+  it("learns nothing from a run that stood still, hung, and was stopped by the person on the no-progress question, however far it had got", async () => {
+    // Since 2 Dec 2026 the app asks instead of stopping a hung run (art-daddy/backlog#286): the run ends as the person's cancel,
+    // and is a hang all the same.
     const { record } = await run({ seconds: 300, fraction: 0.5, end: "cancel", activity: "idle" });
-    // the app stopped it for standing still, so it ended failed rather than cancelled
-    expect(record.state).toBe("failed");
+    expect(record.state).toBe("cancelled");
     expect(paceEntries()).toEqual([]);
   });
 

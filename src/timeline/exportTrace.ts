@@ -22,11 +22,19 @@ import {
 import { createProgressReader, type RenderProgress } from "./ffmpegProgress";
 
 /** Slots kept back for the end of the story, so a long run cannot crowd out how it ended. Enough for
- *  every kind of ending a story can hold: the stalls (capped below), a guard, a retry, a cancel and the outcome. */
+ *  every kind of ending a story can hold: the stalls (capped below), a guard, a retry, the Stop that answered the
+ *  no-progress question, a cancel and the outcome. */
 export const ENDING_RESERVE = 8;
 /** Stalls recorded in one story, so a run that stalls again and again cannot use the slots kept back
  *  for how it ended; the longest silence is still reported once, at the end. */
 export const MAX_STALLS_LOGGED = 3;
+/** No-progress questions recorded in one story (each as it was shown and as it went), so a run that stands still, moves
+ *  and stands still again cannot fill the story with them. Every question is still put to the person, and a Stop is
+ *  always told: it is how the story ends. */
+export const MAX_ASKS_LOGGED = 3;
+/** Who answered a question, or ended it, as the number a trace event carries (`dialog_choice`'s `m`): the Export
+ *  dialog, the chat card, the assistant, or the app itself (the question went by itself, or the app quit). */
+export const ANSWERER_CODE = { dialog: 1, card: 2, assistant: 3, app: 4 } as const;
 const ENDINGS: ReadonlySet<ExportTraceEvent> = new Set([
   "outcome",
   "cancelled",
@@ -57,12 +65,17 @@ export class ExportTrace {
   }
 
   /** Add a state. The first events fill the list up to a reserve; the last slots are for how it ended
-   *  (`outcome`, `cancelled`, a guard or a stall), so a long story never hides its ending. Returns
-   *  false when there was no room. */
-  record(e: ExportTraceEvent, v: ExportTraceValue | "" = "", n = 0, m = 0): boolean {
-    const room = ENDINGS.has(e)
-      ? EXPORT_TRACE_MAX_EVENTS
-      : EXPORT_TRACE_MAX_EVENTS - ENDING_RESERVE;
+   *  (`outcome`, `cancelled`, a guard or a stall), so a long story never hides its ending. `ending` gives
+   *  an event of another kind those slots when it is how this story ends (the Stop that answered the
+   *  no-progress question). Returns false when there was no room. */
+  record(
+    e: ExportTraceEvent,
+    v: ExportTraceValue | "" = "",
+    n = 0,
+    m = 0,
+    ending: boolean = ENDINGS.has(e),
+  ): boolean {
+    const room = ending ? EXPORT_TRACE_MAX_EVENTS : EXPORT_TRACE_MAX_EVENTS - ENDING_RESERVE;
     if (this.events.length >= room) {
       this.dropped++;
       return false;
@@ -135,8 +148,13 @@ export class ExportStory {
   cancelNoted = false;
   /** Set when the app stopped the export for standing still and that stop was accepted before any cancel.
    *  The export then ends as a failure (a time limit), and a cancel pressed afterwards adds nothing: whichever
-   *  stop is accepted first is the one the story tells. */
+   *  stop is accepted first is the one the story tells. Nothing in this build sets it: since 2 Dec 2026 the app
+   *  asks the person instead of stopping (RunWatch, art-daddy/backlog#286). Its readers stay, so a story with
+   *  such a stop is still told the way it always was. */
   stalledOut: { kind: StallKind; seconds: number } | undefined;
+  /** The no-progress question a cancel answered (the person's Stop, or any cancel accepted while it was up). An idle one tells
+   *  that the run was hung, which teaches the estimate nothing, as the app's own stop for standing still did. */
+  stoppedOnQuestion: NoProgressQuestion | undefined;
   /** Told of every stage entered (the chat card follows the run through it). */
   onEnter: ((stage: ExportStage) => void) | undefined;
 
@@ -172,25 +190,34 @@ export class ExportStory {
  *  stall. Log only: nothing is stopped. A quiet run that is working is not. */
 export const STALL_LOG_SECONDS = 60;
 /** A render that has moved before and then makes no progress for this long, while its processes are idle (no processor
- *  time to speak of, nothing read, nothing paged and nothing written), is stopped (when the switch is on): that export
- *  is truly hung. The lab saw a frozen export sit at zero CPU for over three minutes and a spinning one go past a
- *  hundred seconds of CPU with no result; no heavy frame in the lab took anywhere near this long. An export that is slow,
- *  or starved for memory or disk, is not idle and is given the ceilings below. Without a reading of the activity
- *  (`idle_rule` off) this long is the whole rule, as in 0.27.0. */
+ *  time to speak of, nothing read, nothing paged and nothing written), is truly hung: the person is asked whether to keep
+ *  waiting or stop it (when the switch is on). Until 2 Dec 2026 the app stopped it here by itself; the owner chose to ask
+ *  instead (art-daddy/backlog#286), so the names of these limits still say "stop". The lab saw a frozen export sit at zero
+ *  CPU for over three minutes and a spinning one go past a hundred seconds of CPU with no result; no heavy frame in the lab
+ *  took anywhere near this long. An export that is slow, or starved for memory or disk, is not idle and is given the
+ *  ceilings below. Without a reading of the activity (`idle_rule` off) this long is the whole rule, as in 0.27.0. */
 export const STALL_STOP_SECONDS = 180;
-/** An export that has not made its first progress by this long after its turn began, and is idle, is stopped:
+/** An export that has not made its first progress by this long after its turn began, and is idle, is asked about:
  *  opening hundreds of inputs is slow, but not this slow. */
 export const SLOW_START_SECONDS = 300;
 /** A BUSY export (its processors working or its disk reading) is given this long for its first picture, counted again
- *  from every step that starts, and this long between pictures, before it is stopped for making none (the owner's 30
+ *  from every step that starts, and this long between pictures, before it is asked about for making none (the owner's 30
  *  and 15 minutes): the encoder holds its first picture back for dozens of frames and a heavy frame takes seconds, so
  *  a healthy export can be silent far longer than the idle limits above. */
 export const BUSY_START_CEILING_SECONDS = 1800;
 export const BUSY_RUN_CEILING_SECONDS = 900;
-/** How the no-progress rule ended a run: `frozen` and `slow_start` are the idle stops (the idle limits above; also the
- *  names the 0.27.0 rule gave its two stops), `spinning` the stop of a busy export at its ceiling between pictures
- *  (a busy one that never made its first picture is a `slow_start` at the longer ceiling). The seconds tell an idle stop
- *  (below the busy ceilings) from a ceiling stop. */
+/** An export that has been running this long is asked about once: "Still exporting after 4 hours: Keep going / Stop" (the
+ *  owner, 2 Dec 2026). Its running only, as the no-progress rule counts it: never its time in the queue, nor a time the PC
+ *  slept. It keeps running whatever the answer: until 2 Dec 2026 the native runner stopped every export 8 hours after it
+ *  started (src-tauri/src/jobs.rs), and nothing stops one for running long any more. */
+export const LONG_RUN_SECONDS = 4 * 3600;
+/** Four-hour questions recorded in one story. It is asked once, but a no-progress question takes its place while that one is
+ *  up, and it comes back after. */
+export const MAX_LONG_ASKS_LOGGED = 2;
+/** Which limit of the no-progress rule a run reached: `frozen` and `slow_start` are the idle limits above (also the names
+ *  the 0.27.0 rule gave its two stops), `spinning` a busy export at its ceiling between pictures (a busy one that never
+ *  made its first picture is a `slow_start` at the longer ceiling). The seconds tell an idle limit (below the busy
+ *  ceilings) from a ceiling. */
 export type StallKind = "frozen" | "slow_start" | "spinning";
 /** What the app process prints on a job's output besides ffmpeg's own progress (src-tauri/src/jobs.rs): a step of a
  *  multi-step render has begun, and the sources are still being checked (`VERIFY_BEAT`). */
@@ -201,16 +228,53 @@ const SLEEP_GAP_SECONDS = 30;
 /** A longest gap shorter than this is not worth a line in the story. */
 const GAP_WORTH_RECORDING_SECONDS = 10;
 
-/** What to do about a stall, given by the queue. Absent, the watch only logs (an adopted export has none). */
+/** What to do about a stall, given by the queue. Absent, the watch only logs (an adopted export has none). Nothing here
+ *  ever stops an export: when the rule fires the person is asked, and only a cancel (theirs, the assistant's on their
+ *  word, or the app quitting) ends it. */
 export interface StallPolicy {
-  /** Whether a stall stops the export (`stall_stop`). Read at every tick, so a switch changed mid-run applies at once. */
+  /** Whether a stall puts the question to the person (in the queue: `stall_stop` and `idle_rule` both on). Off, a stall is
+   *  only logged, and a question that is up goes. Read at every tick, so a switch changed mid-run applies at once. */
   readonly enforce: () => boolean;
-  /** Whether the stop reads the PC's activity (`idle_rule`): an export is stopped early only when it is idle, and a busy
-   *  one is given the ceilings. Off, the 0.27.0 rule runs exactly: the idle limits are the whole rule, whatever the
+  /** Whether the rule reads the PC's activity (`idle_rule`): an export is asked about early only when it is idle, and a
+   *  busy one at the ceilings. Off, the 0.27.0 timing runs exactly: the idle limits are the whole rule, whatever the
    *  processor and the disk are doing. Read at every tick. */
   readonly idleRule: () => boolean;
-  /** Told once, when the export has stood still long enough to stop. See {@link StallKind}. */
+  /** Told when the export has stood still long enough to ask the person: the question is up. See {@link StallKind}. Told
+   *  again only after that question has gone (the export moved, or the person said Keep waiting) and the export has then
+   *  stood still for the whole interval once more. */
   readonly onStall: (kind: StallKind, seconds: number, percent: number) => void;
+  /** Told when the question that was up has gone, however it went: the export moved again, it was answered, the switch
+   *  was turned off, or the run ended. */
+  readonly onCleared?: () => void;
+  /** The four-hour question ({@link LONG_RUN_SECONDS}). Absent, a long run is never asked about. It has no switch of its own
+   *  and none of the no-progress rule's: it only asks. */
+  readonly longRun?: LongRunPolicy;
+}
+
+/** How the four-hour question is asked of one run. The run is one attempt; an export the app started again is the same
+ *  export to the person, so the queue carries what its earlier attempts did. */
+export interface LongRunPolicy {
+  /** How long the earlier attempts of the same export ran, in ms, counted as this watch counts: toward the four hours. */
+  readonly ranBeforeMs?: number;
+  /** The person said Keep going to an earlier attempt of the same export: it is never asked again. */
+  readonly keptGoing?: boolean;
+  /** Told when the question is up: the export has run `seconds` in all, and got to `percent`. */
+  readonly onAsk: (seconds: number, percent: number) => void;
+  /** Told when the question that was up has gone, however it went. */
+  readonly onCleared?: () => void;
+}
+
+/** Which question a caller answers: the no-progress one, or the four-hour one. */
+export type RunQuestion = "no_progress" | "long_run";
+
+/** The question that is up for one run: the limit it reached, how long the run had then made no progress (seconds), when it
+ *  came up, and whether it was the idle limit that asked (nothing moved and its processes did nothing, or the 0.27.0 timing),
+ *  not a busy ceiling. */
+export interface NoProgressQuestion {
+  readonly kind: StallKind;
+  readonly seconds: number;
+  readonly askedAt: number;
+  readonly idle: boolean;
 }
 
 /** Watches one running export for movement.
@@ -223,11 +287,18 @@ export interface StallPolicy {
  *  STALL_LOG_SECONDS in which the processes were not busy.
  *
  *  What the processors, the disk and the memory are doing arrives as marks in the same stream and is kept in a ring: it
- *  never counts as progress (a spinning export must reach its ceiling), it only says whether a silent export is idle. A
- *  silent export is stopped when it has been quiet for the idle limit AND the ring shows it idle for the whole of that
- *  time, or when it has been quiet for a ceiling whatever the ring says. No reading, or one that cannot be trusted, is
- *  never idle: only the ceilings can stop it. Each time a step starts (a part of a streamed render, a step of a
- *  file-sequence render) a new first picture is awaited. */
+ *  never counts as progress (a spinning export must reach its ceiling), it only says whether a silent export is idle. The
+ *  person is asked about a silent export (No progress for N min: Keep waiting / Stop) when it has been quiet for the idle
+ *  limit AND the ring shows it idle for the whole of that time, or when it has been quiet for a ceiling whatever the ring
+ *  says. No reading, or one that cannot be trusted, is never idle: only the ceilings can ask. Each time a step starts (a
+ *  part of a streamed render, a step of a file-sequence render) a new first picture is awaited. The watch never stops
+ *  the export: the question goes by itself when the export moves again, and after Keep waiting it comes back only once
+ *  the export has stood still for the whole interval again.
+ *
+ *  With a four-hour policy it also asks, once, about an export that has been running for {@link LONG_RUN_SECONDS}
+ *  (Still exporting after 4 hours: Keep going / Stop), counting its running as the rule above counts silence: the PC
+ *  asleep is not running. Only one question is up at a time; the no-progress one takes the four-hour one's place, which
+ *  comes back once it has gone, until the person says Keep going. */
 export class RunWatch {
   private lastFrame = -1;
   private lastOutMs = -1;
@@ -243,7 +314,20 @@ export class RunWatch {
   /** A picture (a frame counted) has been made since the last step began: the first picture of this step is no longer
    *  awaited, so the shorter ceiling applies. */
   private pictured = false;
-  private stopped = false;
+  /** The question that is up, and whether the story told it was shown (so it tells how it went). */
+  private question: (NoProgressQuestion & { logged: boolean }) | null = null;
+  /** When the person last said Keep waiting: the rule counts its interval from then while the export has not moved
+   *  since, so a question comes back only after a whole interval more. */
+  private keptWaitingAt = Number.NEGATIVE_INFINITY;
+  private asksLogged = 0;
+  /** When this run began, moved on by every time the PC slept: the four-hour question counts the running from here. */
+  private runStart: number;
+  /** The four-hour question that is up, and whether the story told it was shown. At most one question is up at a time:
+   *  the no-progress one takes this one's place, and this one comes back once that one has gone. */
+  private longQuestion: { seconds: number; askedAt: number; logged: boolean } | null = null;
+  /** The four-hour question is over for good: the person said Keep going (to this run, or an earlier attempt of it). */
+  private keptGoing: boolean;
+  private longAsksLogged = 0;
   private readonly marks: { verify?: number; step?: number } = {};
   private readonly ring = new ActivityRing();
   private readonly reader: (chunk: string) => void;
@@ -255,11 +339,13 @@ export class RunWatch {
     private readonly clock: () => number = Date.now,
     /** Told once, when the run first moves. Without it the watch records the rendering stage itself. */
     private readonly onFirstMovement?: () => void,
-    /** What a long stall does: stop the export. Without it a stall is only logged. */
+    /** What a long stall does: put the question to the person. Without it a stall is only logged. */
     private readonly policy?: StallPolicy,
   ) {
     this.lastMove = clock();
     this.lastTick = this.lastMove;
+    this.runStart = this.lastMove;
+    this.keptGoing = policy?.longRun?.keptGoing === true;
     this.reader = createProgressReader((record) => this.progress(record));
   }
 
@@ -295,6 +381,7 @@ export class RunWatch {
     this.longestGapMs = Math.max(this.longestGapMs, now - this.lastMove);
     this.lastMove = now;
     this.loggedThisGap = false;
+    this.withdraw();
   }
 
   progress(record: Pick<RenderProgress, "frame" | "outMs"> & { bytes?: number }): void {
@@ -316,6 +403,7 @@ export class RunWatch {
       this.loggedThisGap = false;
       if (this.totalMs > 0)
         this.percent = Math.min(100, Math.max(0, Math.round((record.outMs / this.totalMs) * 100)));
+      this.withdraw();
       if (!this.moving) {
         this.moving = true;
         if (this.onFirstMovement) this.onFirstMovement();
@@ -344,13 +432,16 @@ export class RunWatch {
     return this.ring.busyParts(this.clock() / 1000, BUSY_WINDOW_SECONDS) ?? [];
   }
 
-  private observe(mayStop: boolean): void {
+  private observe(mayAsk: boolean): void {
     const now = this.clock();
     // With a policy the watch counts only the time it was watching: a gap between two ticks far longer
     // than the ticks' own rhythm is the PC asleep or the page frozen, not the export standing still. What was
-    // read before it says nothing about what happened after, so an idle stop needs a fresh window.
+    // read before it says nothing about what happened after, so an idle question needs a fresh window.
     if (this.policy && now - this.lastTick > SLEEP_GAP_SECONDS * 1000) {
-      this.lastMove += now - this.lastTick;
+      const slept = now - this.lastTick;
+      this.lastMove += slept;
+      this.keptWaitingAt += slept;
+      this.runStart += slept;
       this.loggedThisGap = false;
       this.ring.clear();
     }
@@ -371,38 +462,163 @@ export class RunWatch {
         this.trace.record("stall_detected", "", Math.round(gap / 1000), this.percent);
       }
     }
-    if (mayStop) this.stopIfStalled(gap);
+    if (mayAsk) {
+      this.askIfStalled();
+      this.askIfLong();
+    }
   }
 
-  /** The stop is decided here, in one synchronous block with the call that makes it: the activity is read at the
-   *  moment of the stop, not before. */
-  private stopIfStalled(gapMs: number): void {
-    if (this.stopped || !this.policy || !this.policy.enforce()) return;
+  /** The rule is read here, in one synchronous block with the question it puts: the activity is read at the moment of
+   *  the question, not before. It counts the silence from the last movement, or from the person's Keep waiting when that
+   *  came later, so each question needs a whole interval of its own. It never stops anything. */
+  private askIfStalled(): void {
+    const policy = this.policy;
+    if (!policy) return;
+    if (!policy.enforce()) return this.withdraw();
+    if (this.question) return;
+    const now = this.clock();
+    const gapMs = now - Math.max(this.lastMove, this.keptWaitingAt);
     const idleKind: StallKind = this.moving ? "frozen" : "slow_start";
     const idleLimit = this.moving ? STALL_STOP_SECONDS : SLOW_START_SECONDS;
     let kind: StallKind | null = null;
-    if (!this.policy.idleRule()) {
+    let idle = true;
+    if (!policy.idleRule()) {
       if (gapMs >= idleLimit * 1000) kind = idleKind;
-    } else if (gapMs >= idleLimit * 1000 && this.ring.verdict(this.clock() / 1000) === "idle") {
+    } else if (gapMs >= idleLimit * 1000 && this.ring.verdict(now / 1000) === "idle") {
       kind = idleKind;
     } else if (
       gapMs >=
       (this.pictured ? BUSY_RUN_CEILING_SECONDS : BUSY_START_CEILING_SECONDS) * 1000
     ) {
       kind = this.pictured ? "spinning" : "slow_start";
+      idle = false;
     }
     if (kind === null) return;
-    this.stopped = true;
-    const seconds = Math.round(gapMs / 1000);
-    // An ending: it has slots of its own, so earlier stalls cannot crowd it out.
-    this.trace.record("stall_detected", kind, seconds, this.percent);
-    this.policy.onStall(kind, seconds, this.percent);
+    // One question at a time: the four-hour one makes way for this one, which says more, and comes back once it has gone.
+    this.closeLong("dismiss", ANSWERER_CODE.app);
+    // How long the export has made no progress, which is what the person is told: the whole silence, not only the part
+    // since Keep waiting.
+    const seconds = Math.round((now - this.lastMove) / 1000);
+    const logged =
+      this.asksLogged < MAX_ASKS_LOGGED &&
+      this.trace.record("dialog_shown", kind, seconds, this.percent);
+    if (logged) this.asksLogged++;
+    this.question = { kind, seconds, askedAt: now, idle, logged };
+    try {
+      policy.onStall(kind, seconds, this.percent);
+    } catch {
+      /* a listener must never disturb an export */
+    }
+  }
+
+  /** The four-hour question: once the run has gone on for {@link LONG_RUN_SECONDS} (with its earlier attempts, and as the
+   *  no-progress rule counts time: the PC asleep is not running), the person is asked whether to keep going or stop. It is
+   *  never asked while the no-progress question is up, and never again once they said Keep going. It stops nothing. */
+  private askIfLong(): void {
+    const long = this.policy?.longRun;
+    if (!long || this.keptGoing || this.longQuestion || this.question) return;
+    const now = this.clock();
+    const ranMs = this.ranMs() + Math.max(0, long.ranBeforeMs ?? 0);
+    if (ranMs < LONG_RUN_SECONDS * 1000) return;
+    const seconds = Math.round(ranMs / 1000);
+    const logged =
+      this.longAsksLogged < MAX_LONG_ASKS_LOGGED &&
+      this.trace.record("dialog_shown", "clock", seconds, this.percent);
+    if (logged) this.longAsksLogged++;
+    this.longQuestion = { seconds, askedAt: now, logged };
+    try {
+      long.onAsk(seconds, this.percent);
+    } catch {
+      /* a listener must never disturb an export */
+    }
+  }
+
+  /** The question that is up, or null: what the card, the Export dialog and the assistant's export list say. */
+  asking(): NoProgressQuestion | null {
+    const q = this.question;
+    return q ? { kind: q.kind, seconds: q.seconds, askedAt: q.askedAt, idle: q.idle } : null;
+  }
+
+  /** The four-hour question when it is up, or null: how long the export had run when it was asked (seconds) and when. */
+  askingLong(): { seconds: number; askedAt: number } | null {
+    const q = this.longQuestion;
+    return q ? { seconds: q.seconds, askedAt: q.askedAt } : null;
+  }
+
+  /** How long this run has been running, in ms, as the four-hour question counts it: from its start, without the time the
+   *  PC slept (a sleep is counted once a tick has come after it). */
+  ranMs(): number {
+    return Math.max(0, this.clock() - this.runStart);
+  }
+
+  /** The person's answer to the question that is up: `continue` is Keep waiting on the no-progress question (the question
+   *  goes, and the rule counts a whole interval again from now) or Keep going on the four-hour one (it never comes back
+   *  for this run), `cancel` is a cancel accepted while it was up (Stop, or any other door's cancel; the caller ends the
+   *  export). `who` is an {@link ANSWERER_CODE}. `which` names the question the answer was given to: an answer to one that
+   *  has since made way for the other answers nothing. False when no such question is up: it went by itself (the export
+   *  moved) or was answered already, and the answer counts for nothing. */
+  answer(choice: "continue" | "cancel", who: number, which?: RunQuestion): boolean {
+    if (this.question && which !== "long_run") {
+      if (choice === "continue") this.keptWaitingAt = this.clock();
+      this.close(choice, who);
+      return true;
+    }
+    if (this.longQuestion && which !== "no_progress") {
+      if (choice === "continue") this.keptGoing = true;
+      this.closeLong(choice, who);
+      return true;
+    }
+    return false;
+  }
+
+  /** The question goes without an answer: the export moved again, the switch was turned off, or the run ended. */
+  private withdraw(): void {
+    if (this.question) this.close("dismiss", ANSWERER_CODE.app);
+  }
+
+  private close(choice: "continue" | "cancel" | "dismiss", who: number): void {
+    const q = this.question;
+    if (!q) return;
+    this.question = null;
+    this.told(q, choice, who);
+    try {
+      this.policy?.onCleared?.();
+    } catch {
+      /* a listener must never disturb an export */
+    }
+  }
+
+  private closeLong(choice: "continue" | "cancel" | "dismiss", who: number): void {
+    const q = this.longQuestion;
+    if (!q) return;
+    this.longQuestion = null;
+    this.told(q, choice, who);
+    try {
+      this.policy?.longRun?.onCleared?.();
+    } catch {
+      /* a listener must never disturb an export */
+    }
+  }
+
+  /** How a question went, in the story. A Stop is how the story ends: it is told in the slots kept for endings whatever was
+   *  logged before it. The other answers are told for the questions the story showed. */
+  private told(
+    q: { askedAt: number; logged: boolean },
+    choice: "continue" | "cancel" | "dismiss",
+    who: number,
+  ): void {
+    const up = Math.round(Math.max(0, this.clock() - q.askedAt) / 1000);
+    if (choice === "cancel") this.trace.record("dialog_choice", "cancel", up, who, true);
+    else if (q.logged) this.trace.record("dialog_choice", choice, up, who);
   }
 
   /** The run ended: the longest gap is final. Records it when it is worth a line. The end of a run is never
-   *  a stall stop: a render that finished on its own just after the limit finished. */
+   *  a reason to ask: a render that finished on its own just after the limit finished, and a question still up goes
+   *  with the run. */
   finish(): number {
     this.observe(false);
+    this.withdraw();
+    this.closeLong("dismiss", ANSWERER_CODE.app);
     const seconds = Math.round(this.longestGapMs / 1000);
     if (seconds >= GAP_WORTH_RECORDING_SECONDS)
       this.trace.record("heartbeat_gap", "", seconds, this.percent);
