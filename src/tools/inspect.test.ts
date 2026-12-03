@@ -2650,6 +2650,24 @@ describe("a look reports what it did", () => {
     };
     const args = { start_frame: 0, end_frame: 60, max_frames: 3 };
 
+    // art-daddy/backlog#273: a timeline look of 12 frames was stopped at 5 minutes with nothing on its row but a spinner.
+    it("tells the call's row how many of its frames are made, one at a time, up to all of them", async () => {
+      const fs = setup(new StatFs());
+      const told: Array<{ done: number; total: number; unit: string }> = [];
+      const r = (await inspectTimelineTool(args, {
+        ...ctxWith(frameRunner(fs), fs),
+        lookDecode: createLookDecoder({ os: () => "linux", storage: null, now: () => 1 }),
+        progress: (p) => told.push({ ...p }),
+      })) as Any;
+      expect(r.frames_attached).toBe(3);
+      expect(told.map((t) => [t.done, t.total, t.unit])).toEqual([
+        [0, 3, "frames"],
+        [1, 3, "frames"],
+        [2, 3, "frames"],
+        [3, 3, "frames"],
+      ]);
+    });
+
     it("says each frame was decoded on the GPU, with the source's facts, and that the time was real", async () => {
       const fs = setup(new StatFs());
       const { ctx, reports } = watched({
