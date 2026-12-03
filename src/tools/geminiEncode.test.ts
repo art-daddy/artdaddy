@@ -710,6 +710,29 @@ describe("encodeImageForGemini", () => {
     expect(a).not.toBe(b);
   });
 
+  // Whether a picture has transparency is asked once and shared (media/seenPicture.ts): the Stop of the turn that first
+  // asked must neither end the probe for everyone nor leave its failure standing for the rest of the session.
+  it("lays a picture on its background when it is asked again after a Stop ended the turn that first asked", async () => {
+    const { ctx, runs } = makeCtx({ probe: DARK_ON_CLEAR_PROBE });
+    // The desktop's runner: whatever runs under a Stopped turn's signal is killed.
+    const desktop: ClientToolContext = {
+      ...ctx,
+      runner: {
+        run: (program, args, signal, ...rest) =>
+          signal?.aborted
+            ? Promise.resolve({ code: 1, stdout: "", stderr: "killed" })
+            : ctx.runner.run(program, args, signal, ...rest),
+      },
+    };
+    const stopped = new AbortController();
+    stopped.abort();
+    await encodeImageForGemini(agentToolContext(desktop, stopped.signal), "/src/logo.png");
+    const turn = agentToolContext(desktop, new AbortController().signal);
+    await encodeImageForGemini(turn, "/src/logo.png");
+    const args = runs[runs.length - 1].args;
+    expect(args[args.indexOf("-filter_complex") + 1]).toContain("drawbox=c=white:t=fill:replace=1");
+  });
+
   // An SVG is read as the PNG drawn from it (art-daddy/backlog#338), and that picture, usually drawn on nothing, goes
   // like any other: laid on its background, as a JPEG, never as the SVG and never as a PNG of its own.
   it("sends an SVG as a JPEG of the picture drawn from it, laid on its background", async () => {

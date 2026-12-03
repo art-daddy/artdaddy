@@ -188,7 +188,7 @@ export async function stillWithGrid(
   sizeKey: string,
 ): Promise<string | null> {
   const grid = { name: `grid_${dims.w}x${dims.h}.ass`, content: gridAss(dims.w, dims.h) };
-  const background = await seenBackgroundOf(ctx.store, ctx.runner, src);
+  const background = await seenBackgroundOf(ctx, src);
   const key = shortHash(
     `${src}|${sizeKey}|still|${dims.w}x${dims.h}|g${OVERLAY_REV}${background ? `|on ${background}` : ""}`,
   );

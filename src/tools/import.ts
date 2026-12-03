@@ -19,7 +19,7 @@ import {
 import { encodeVideoForGemini } from "./geminiEncode";
 import { undecodableImageReason } from "./imageDims";
 import { missingIndexReason } from "../media/mp4Index";
-import { drawSvgBytes, keepSvgPicture } from "../media/stillPicture";
+import { drawSvgBytes, stillPicturePath } from "../media/stillPicture";
 import type { DrawnSvg } from "../media/svgDraw";
 import {
   isSvgStill,
@@ -643,10 +643,15 @@ async function registerLibraryClipInner(
     !(svg && !isSvgStill(externalPath));
   const rel = external ? externalPath!.replace(/\\/g, "/") : `library/${id}${ext}`;
   const dest = external ? null : joinPath(store.projectDir, rel);
-  // An SVG's picture is kept AFTER its row is published (below), for the file the row names: a row that is never
-  // published leaves no picture behind (art-daddy/backlog#348), and one whose picture is not there yet (the app stopped
-  // between the two) has it drawn on first use (media/stillPicture.ts).
-  const picture: { of: string | null } = { of: null };
+  if (svg) {
+    // The picture before the row, as the bytes are: a row is never published for an SVG whose picture is not there.
+    try {
+      await store.writeBytesAtomic(await stillPicturePath(store, dest ?? rel), svg.drawn.png);
+    } catch (e) {
+      await staged?.discard();
+      throw e;
+    }
+  }
   // Stage the bytes FIRST (content-addressed, lock-free — no two writers contend on a hash path); the
   // authoritative catalog row is published through the gated commit below. `wroteBytes` tracks whether
   // THIS call created the file, so a rejected publish cleans up only its own staged bytes.
@@ -723,17 +728,14 @@ async function registerLibraryClipInner(
               );
           }
         }
-        if (already) {
-          const path = String(already.path ?? rel);
-          picture.of = already.external ? path : joinPath(store.projectDir, path);
+        if (already)
           return {
             id,
-            path,
+            path: String(already.path ?? rel),
             filename: String(already.filename ?? filename),
             kind,
             existed: true,
           };
-        }
 
         cat.clips.push({
           id,
@@ -753,15 +755,10 @@ async function registerLibraryClipInner(
         if (!committed)
           throw new ProjectClosingError("library.import abandoned — the project session ended");
         gctx?.markCommitted(); // a real catalog change advances the document revision
-        picture.of = dest ?? rel;
         return { id, path: rel, filename: filename || `${id}${ext}`, kind, existed: false };
       },
       { origin: opts?.origin, signal: opts?.signal },
     );
-    // The picture of the file the row names, now that there is one: a second link to the same drawing (the row it
-    // already has names another file) makes none of its own.
-    if (svg && picture.of && isSvgStill(picture.of))
-      await keepSvgPicture(store, picture.of, svg.drawn.png);
     return entry;
   } catch (e) {
     // Rejected/abandoned late publish (closing / superseded / aborted / stale session): the catalog was

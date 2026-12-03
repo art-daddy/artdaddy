@@ -52,13 +52,13 @@ describe("whether a still is laid on a background before a model sees it", () =>
       bytes: encodePng({ w: 4, h: 4, rgb: new Uint8Array(48) }),
       mtimeMs: 1,
     });
-    expect(await seenBackgroundOf(store, runner, "/a/frame.png")).toBeNull();
+    expect(await seenBackgroundOf({ store, runner }, "/a/frame.png")).toBeNull();
     expect(runs).toEqual([]);
     // One with an alpha channel is asked, whatever its pixels turn out to be.
     const rgba = encodePng({ w: 4, h: 4, rgb: new Uint8Array(48) });
     rgba[25] = 6;
     files.set("/a/logo.png", { bytes: rgba, mtimeMs: 1 });
-    expect(await seenBackgroundOf(store, runner, "/a/logo.png")).toBe("white");
+    expect(await seenBackgroundOf({ store, runner }, "/a/logo.png")).toBe("white");
     expect(runs).toHaveLength(1);
   });
 
@@ -66,7 +66,7 @@ describe("whether a still is laid on a background before a model sees it", () =>
     const { store, runner, runs, put } = rig(() => ({ code: 0, probe: DARK_ON_CLEAR_PROBE }));
     for (const p of ["/a/photo.jpg", "/a/PHOTO.JPEG", "/a/clip.mp4", "/a/song.mp3", "/a/notes"]) {
       put(p);
-      expect(await seenBackgroundOf(store, runner, p), p).toBeNull();
+      expect(await seenBackgroundOf({ store, runner }, p), p).toBeNull();
     }
     expect(runs).toEqual([]);
   });
@@ -75,21 +75,21 @@ describe("whether a still is laid on a background before a model sees it", () =>
     const { store, runner, runs, put } = rig(() => ({ code: 0, probe: DARK_ON_CLEAR_PROBE }));
     put("/a/logo.png");
     const together = await Promise.all([
-      seenBackgroundOf(store, runner, "/a/logo.png"),
-      seenBackgroundOf(store, runner, "/a/logo.png"),
+      seenBackgroundOf({ store, runner }, "/a/logo.png"),
+      seenBackgroundOf({ store, runner }, "/a/logo.png"),
     ]);
     expect(together).toEqual(["white", "white"]);
-    expect(await seenBackgroundOf(store, runner, "/a/logo.png")).toBe("white");
+    expect(await seenBackgroundOf({ store, runner }, "/a/logo.png")).toBe("white");
     expect(runs).toHaveLength(1);
     put("/a/logo.png", 9_000); // written again
-    await seenBackgroundOf(store, runner, "/a/logo.png");
+    await seenBackgroundOf({ store, runner }, "/a/logo.png");
     expect(runs).toHaveLength(2);
   });
 
   it("is no for a picture every part of which shows", async () => {
     const { store, runner, put } = rig(() => ({ code: 0, probe: OPAQUE_PROBE }));
     put("/a/screen.png");
-    expect(await seenBackgroundOf(store, runner, "/a/screen.png")).toBeNull();
+    expect(await seenBackgroundOf({ store, runner }, "/a/screen.png")).toBeNull();
   });
 
   it("is no, and the picture is sent as before, when the probe fails or makes something else", async () => {
@@ -102,14 +102,42 @@ describe("whether a still is laid on a background before a model sees it", () =>
       _resetSeenBackgrounds();
       const { store, runner, put } = rig(answer);
       put("/a/logo.png");
-      expect(await seenBackgroundOf(store, runner, "/a/logo.png")).toBeNull();
+      expect(await seenBackgroundOf({ store, runner }, "/a/logo.png")).toBeNull();
     }
+  });
+
+  // Its answer is shared by every caller and kept for the session: a failure (a Stop killed it, the disk hiccupped) must
+  // be neither, or the picture went to models black where it is clear until the app was restarted.
+  it("forgets a probe that failed, so the next ask probes again and finds the answer", async () => {
+    let failing = true;
+    const { store, runner, runs, put } = rig(() =>
+      failing ? { code: 1 } : { code: 0, probe: DARK_ON_CLEAR_PROBE },
+    );
+    put("/a/logo.png");
+    expect(await seenBackgroundOf({ store, runner }, "/a/logo.png")).toBeNull();
+    failing = false;
+    expect(await seenBackgroundOf({ store, runner }, "/a/logo.png")).toBe("white");
+    expect(await seenBackgroundOf({ store, runner }, "/a/logo.png")).toBe("white");
+    expect(runs).toHaveLength(2);
+  });
+
+  it("runs on the tool's detached runner, so the turn that asks first cannot end it for the others", async () => {
+    const { store, runner, runs, put } = rig(() => ({ code: 0, probe: DARK_ON_CLEAR_PROBE }));
+    put("/a/logo.png");
+    const turn = { run: async () => ({ code: 1, stdout: "", stderr: "killed" }) };
+    expect(
+      await seenBackgroundOf(
+        { store, runner: turn, detach: () => ({ store, runner }) },
+        "/a/logo.png",
+      ),
+    ).toBe("white");
+    expect(runs).toHaveLength(1);
   });
 
   it("leaves nothing of the probe behind", async () => {
     const { store, runner, files, put } = rig(() => ({ code: 0, probe: DARK_ON_CLEAR_PROBE }));
     put("/a/logo.png");
-    await seenBackgroundOf(store, runner, "/a/logo.png");
+    await seenBackgroundOf({ store, runner }, "/a/logo.png");
     expect([...files.keys()]).toEqual(["/a/logo.png"]);
   });
 });
