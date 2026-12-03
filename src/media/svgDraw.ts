@@ -57,9 +57,11 @@ const XHTML_NS = "http://www.w3.org/1999/xhtml";
 const PARSE_ERROR_NS = new Set([XHTML_NS, "http://www.mozilla.org/newlayout/xml/parsererror.xml"]);
 
 /** An SVG ready to draw: its markup, set to draw at `width` x `height` pixels. `kept` when its drawing goes through a
- *  filter, a mask, a clip or a pattern: WebKit draws those at the size the picture first says it is and keeps them, so a
- *  smaller drawing of the same image costs what the full one does (measured), and a trial of one must be an image of
- *  its own at the trial's size. */
+ *  filter, a mask, a pattern, or a clip of more than one plain shape: WebKit draws those at the size the picture first
+ *  says it is and keeps them, so a smaller drawing of the same image costs what the full one does (drawsKeptWhole),
+ *  and there a trial of one must be an image of its own at the trial's size. A clip of one plain shape, which most
+ *  design files wrap their drawing in, costs what the size drawn says (measured alike), so such a file is read once,
+ *  not once a trial. */
 export interface PreparedSvg {
   markup: string;
   width: number;
@@ -238,11 +240,14 @@ class DrawRefs {
     }
   }
 
-  /** Whether anything is drawn through a filter, a mask, a clip or a pattern (PreparedSvg `kept`). */
+  /** Whether anything is drawn through a filter, a mask, a pattern or a clip of more than one plain shape (PreparedSvg
+   *  `kept`). */
   kept(): boolean {
     for (const el of [this.root, ...Array.from(this.root.getElementsByTagName("*"))]) {
       const own = this.declared(el);
-      if (own.has("filter") || own.has("mask") || own.has("clip-path")) return true;
+      if (own.has("filter") || own.has("mask")) return true;
+      const clip = own.get("clip-path");
+      if (clip !== undefined && !this.plainClip(clip)) return true;
       const got = this.inherited.get(el) ?? own;
       for (const p of ["fill", "stroke"]) {
         const id = got.get(p);
@@ -250,6 +255,19 @@ class DrawRefs {
       }
     }
     return false;
+  }
+
+  /** Whether the clip a `clip-path` names is one a browser clips by as a path, at the size it is drawing: CSS's own
+   *  shapes, and a <clipPath> of one plain shape that is not itself clipped. */
+  private plainClip(id: string): boolean {
+    const clip = id ? this.byId.get(id) : undefined;
+    if (!clip || clip.localName !== "clipPath") return true;
+    const shapes = Array.from(clip.children);
+    return (
+      shapes.length <= 1 &&
+      !this.declared(clip).has("clip-path") &&
+      shapes.every((s) => PLAIN_CLIP.has(s.localName) && !this.declared(s).has("clip-path"))
+    );
   }
 
   /** Whether drawing the element sets a layer aside first: see-through, blended, isolated, filtered, masked, clipped. */
@@ -425,6 +443,8 @@ const SHAPES = new Set([
   "tspan",
   "textPath",
 ]);
+/** What a clip may hold and still be clipped by as a path. */
+const PLAIN_CLIP = new Set(["rect", "circle", "ellipse", "line", "polyline", "polygon", "path"]);
 /** What markers are drawn on. */
 const MARKED = new Set(["path", "line", "polyline", "polygon"]);
 /** Filter steps that make what they make of nothing they read. */
@@ -483,8 +503,8 @@ function selects(selector: string, el: Element): boolean {
 
 /** Why the drawing would take too long however it is drawn, from what it comes to (media/svgPicture.ts): more
  *  elements drawn than SVG_MAX_ELEMENTS, effects of more work than SVG_MAX_EFFECT_WORK, a filter of more blurs than
- *  SVG_MAX_BLURS, or layers deeper than SVG_MAX_LAYER_DEPTH; else whether anything of it is drawn through a filter, a
- *  mask, a clip or a pattern. */
+ *  SVG_MAX_BLURS, or layers deeper than SVG_MAX_LAYER_DEPTH; else whether WebKit would draw any of it at the picture's
+ *  own size (PreparedSvg `kept`). */
 function work(root: Element): SvgProblem | { kept: boolean } {
   const refs = new DrawRefs(root);
   const known = new Map<Element | StepNode, [Element | StepNode, number][]>();
@@ -634,8 +654,11 @@ export async function rasterizeSvg(svg: PreparedSvg): Promise<Uint8Array> {
 
 /** Trial drawings, each this share of the picture's full size on each edge, smallest first, so the first costs next to
  *  nothing however heavy the picture is, and each is drawn only while what the ones before predict of it stays within
- *  SVG_TRIAL_LIMIT_MS. The last two drawn tell how the drawing grows (media/svgPicture.ts drawPlan). */
-const TRIALS = [1 / 64, 1 / 32, 1 / 16, 1 / 8, 1 / 4] as const;
+ *  SVG_TRIAL_LIMIT_MS. The last two drawn tell how the drawing grows (media/svgPicture.ts drawPlan): the closer they come
+ *  to the full size, the less a few milliseconds of a busy computer weigh in what they predict of it (from trials at an
+ *  eighth and a quarter, 10 ms more of the second reads as 0.7 s more of the full drawing; at a quarter and a half, as
+ *  0.09 s), so a picture that draws at once is not refused for them. */
+const TRIALS = [1 / 64, 1 / 32, 1 / 16, 1 / 8, 1 / 4, 1 / 2] as const;
 /** The longest a trial drawing is let take, as predicted before it is drawn. */
 const SVG_TRIAL_LIMIT_MS = 2000;
 
@@ -666,20 +689,30 @@ function sizeAt(svg: PreparedSvg, scale: number): { width: number; height: numbe
   };
 }
 
+/** Whether this web view draws a filter, a mask or a pattern of an SVG image at the image's own size whatever size it
+ *  is drawn at, as WebKit does (measured: a filter over 20,000 shapes took 2.4 s drawn at 64 pixels from the full
+ *  image, 0.17 s from an image of its own at that size); Chromium draws them at the size asked (0.05 s either way), so
+ *  there a large design file is read once rather than once a trial. Told from the name it gives itself: every Chromium
+ *  says Chrome, WebKit's web views never do, and any other browser is taken to draw as WebKit does. */
+function drawsKeptWhole(): boolean {
+  return !/Chrome\//.test(navigator.userAgent);
+}
+
 /** Draw prepared markup at the largest size, up to its own, that small trial drawings predict draws within
  *  SVG_DRAW_BUDGET_MS, its long edge at least SVG_MIN_EDGE (media/svgPicture.ts drawPlan); why not when not even
  *  that would. A drawing cannot be stopped once it has started, so the time is told before, never after. A picture
- *  that draws within the time is drawn at its own size, exactly as it always was. A trial, and a drawing smaller than
- *  the picture's own size, of a drawing that goes through a filter, a mask, a clip or a pattern (`kept`) is an image
- *  of its own at that size: WebKit would draw those parts at the full size, whatever size is asked. Browser-only. */
+ *  that draws within the time is drawn at its own size, exactly as it always was. In WebKit, a trial, and a drawing
+ *  smaller than the picture's own size, of a drawing WebKit would draw parts of at the full size whatever size is asked
+ *  (`kept`) is an image of its own at that size. Browser-only. */
 export async function drawPrepared(svg: PreparedSvg): Promise<DrawnSvg | SvgProblem> {
   const opened: string[] = [];
+  const ownImages = !!svg.kept && drawsKeptWhole();
   /** An image of the picture to draw at `size`: the full image, or one of its own at that size. */
   const imageAt = async (
     full: HTMLImageElement,
     size: { width: number; height: number },
   ): Promise<HTMLImageElement | SvgProblem> => {
-    if (!svg.kept || (size.width === svg.width && size.height === svg.height)) return full;
+    if (!ownImages || (size.width === svg.width && size.height === svg.height)) return full;
     const own = await decoded(markupAt(svg, size.width, size.height));
     if ("why" in own) return own;
     opened.push(own.url);

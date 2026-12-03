@@ -523,27 +523,6 @@ export function drawnWork<T>(
   });
 }
 
-/** How many elements a drawing comes to once every <use> in it is copied out (drawnWork, with each <use> drawing the
- *  element it points at once). `kids` gives an element's children, `uses` the element a <use> points at (or null). */
-export function drawnElementCount<T>(
-  root: T,
-  kids: (node: T) => Iterable<T>,
-  uses: (node: T) => T | null,
-  limit = SVG_MAX_ELEMENTS,
-): number {
-  return drawnWork(
-    root,
-    {
-      kids,
-      refs: (node) => {
-        const target = uses(node);
-        return target === null ? [] : [[target, 1] as const];
-      },
-    },
-    limit,
-  );
-}
-
 /** How deep layers sit inside one another as the drawing is drawn, along children and references alike: each node that
  *  `layer` says is drawn aside first (see-through, filtered, masked, clipped) adds one. Counted only until it passes
  *  `limit`. */
@@ -627,7 +606,7 @@ export function filterRegionShare(
   region: { units: string | null; width: string | null; height: string | null },
   picture: { w: number; h: number },
 ): number {
-  const inUserSpace = region.units?.trim() === "userSpaceOnUse";
+  const inUserSpace = region.units === "userSpaceOnUse";
   const share = (value: string | null, whole: number): number => {
     const v = value?.trim() ?? "";
     const n = Math.abs(Number.parseFloat(v));

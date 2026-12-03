@@ -27,7 +27,7 @@ import {
 } from "../media/formats";
 import { setSvgDrawer, stillPicture } from "../media/stillPicture";
 import { prepareSvg } from "../media/svgDraw";
-import { SVG_MAX_BYTES } from "../media/svgPicture";
+import { SVG_MAX_BYTES, SVG_TOO_SLOW } from "../media/svgPicture";
 import { importFileByReference } from "../lib/upload";
 import { imageProxyName } from "../preview/proxyPaths";
 import { encodePng } from "../test/png";
@@ -1683,6 +1683,55 @@ describe("an SVG brought in through any door", () => {
     expect(error).toBe(
       "'logo.svg' can't be used as a picture: it could not be drawn as a picture.",
     );
+  });
+
+  // Drawing an SVG ends within its time (art-daddy/backlog#347): one whose effects or layers come to more than may be
+  // drawn, or that its trial drawings find too slow, is refused in words, and reported as too large.
+  it("refuses, in words and as too large, an SVG whose effects or layers would take too long, or that its trials find too slow", async () => {
+    const NS = 'xmlns="http://www.w3.org/2000/svg"';
+    const blurs = await refused(
+      `<svg ${NS} width="64" height="64"><filter id="f">${'<feGaussianBlur stdDeviation="1"/>'.repeat(17)}</filter>` +
+        `<rect width="64" height="64" filter="url(#f)"/></svg>`,
+    );
+    expect(blurs.error).toBe(
+      "'logo.svg' can't be used as a picture: its effects ask for so much work that it would take too long to draw.",
+    );
+    const deep = await refused(
+      `<svg ${NS} width="64" height="64">${'<g opacity=".5">'.repeat(100)}<rect width="9" height="9"/>${"</g>".repeat(100)}</svg>`,
+    );
+    expect(deep.error).toBe(
+      "'logo.svg' can't be used as a picture: it stacks so many see-through, masked or filtered layers inside one " +
+        "another that it would take too long to draw.",
+    );
+    setSvgDrawer(async () => SVG_TOO_SLOW);
+    const slow = await refused(SVG);
+    expect(slow.error).toBe(
+      "'logo.svg' can't be used as a picture: it would take too long to draw, even at the smallest size a picture " +
+        "is drawn at.",
+    );
+    expect(reasons()).toEqual(["image_too_large", "image_too_large", "image_too_large"]);
+  });
+
+  // What a file is is told from all of it when its notes run long (art-daddy/backlog#350): one that only starts like an
+  // SVG is refused under a picture's name as what it is, a file ArtDaddy cannot use, not as one too large.
+  it("refuses a file that starts like an SVG and is none, under a picture's name, as unusable rather than too large", async () => {
+    const fs = new MockFs();
+    let error = "";
+    try {
+      await registerLibraryClip(
+        new ProjectStoreAccess(DIR, fs),
+        utf8(`<!--${"n".repeat(70 * 1024)}--><html><body>busy</body></html>`),
+        "page.png",
+        "image",
+      );
+    } catch (e) {
+      error = String((e as Error).message);
+    }
+    expect(error).toBe(
+      "'page.png' can't be used as a picture: it starts like an SVG picture, but what is in it is not one.",
+    );
+    expect(await rows(fs)).toEqual([]);
+    expect(reasons()).toEqual(["other"]);
   });
 
   it("judges a staged file by its size before reading it, so an oversized one never enters the web view", async () => {

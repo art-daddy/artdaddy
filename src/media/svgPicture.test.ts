@@ -7,7 +7,6 @@ import fc from "fast-check";
 import {
   asLinkRead,
   convolutionCells,
-  drawnElementCount,
   drawnWork,
   drawPlan,
   filterInputs,
@@ -179,17 +178,16 @@ describe("the size an SVG says it is", () => {
   });
 });
 
-/** An element, as drawnElementCount sees it: its children and the element a <use> points at. */
+/** An element, as the count of a drawing sees it (drawnWork): its children and the element a <use> points at. */
 interface Node {
   kids: Node[];
   target: Node | null;
 }
 const node = (kids: Node[] = [], target: Node | null = null): Node => ({ kids, target });
 const count = (root: Node, limit = SVG_MAX_ELEMENTS): number =>
-  drawnElementCount(
+  drawnWork(
     root,
-    (n) => n.kids,
-    (n) => n.target,
+    { kids: (n) => n.kids, refs: (n) => (n.target ? [[n.target, 1] as const] : []) },
     limit,
   );
 
@@ -390,6 +388,15 @@ describe("how much drawing a file comes to, counted before any of it is drawn", 
         { reads: ["a", "nobody", ""] },
       ]),
     ).toEqual([[], [], [1, 1, 1]]);
+    // ...even when steps come between: the shape a drop shadow lays its picture back over, read by name four steps on.
+    expect(
+      filterInputs([
+        { result: "outline", reads: ["SourceAlpha"] },
+        { result: "blurred", reads: [""] },
+        { reads: ["blurred"] },
+        { reads: ["", "outline"] },
+      ]),
+    ).toEqual([[], [0], [1], [2, 0]]);
     // Only what the last step reads is drawn.
     expect(stepsWork([{ result: "x", reads: [] }, { reads: [] }])).toBe(1);
     // A step heavier than the limit (a noise of a million octaves) is past it on its own.
@@ -430,7 +437,10 @@ describe("how much drawing a file comes to, counted before any of it is drawn", 
   it("weighs a convolution by its kernel's cells and a noise by its octaves", () => {
     expect(convolutionCells(null)).toBe(9);
     expect(convolutionCells("3")).toBe(9);
+    expect(convolutionCells("1")).toBe(1);
     expect(convolutionCells(" 5 3 ")).toBe(15);
+    expect(convolutionCells(" 5 7 ")).toBe(35);
+    expect(convolutionCells("5  7")).toBe(35);
     expect(convolutionCells("5,3")).toBe(15);
     expect(convolutionCells("1000")).toBe(1_000_000);
     for (const nonsense of ["", "0", "-4", "abc", "2.9"])
@@ -449,6 +459,7 @@ describe("how much drawing a file comes to, counted before any of it is drawn", 
     // The region a filter has when it gives none: 120% of the shape each way.
     expect(share(null, null)).toBeCloseTo(1.44);
     expect(share("150%", "150%")).toBeCloseTo(2.25);
+    expect(share(" 150% ", "150%")).toBeCloseTo(2.25);
     expect(share("2", "3")).toBe(6);
     // A shadow under a thin line: many times its height, as wide as it.
     expect(share("100%", "1100%")).toBeCloseTo(11);
@@ -459,6 +470,8 @@ describe("how much drawing a file comes to, counted before any of it is drawn", 
     expect(share("25600", "12800", "userSpaceOnUse")).toBe(64 * 64);
     expect(share("200%", "100%", "userSpaceOnUse")).toBe(2);
     expect(share("100cm", "200", "userSpaceOnUse")).toBeCloseTo((100 * 96) / 2.54 / 400);
+    // The browsers read the units' name exactly: anything else is the shape's own box, the default.
+    expect(share("400", "200", " userSpaceOnUse ")).toBe(400 * 200);
     // What no browser reads as a size is the region a filter has when it gives none; a negative one, its size.
     expect(share("wide", "-300%")).toBeCloseTo(1.2 * 3);
     // Never less than once, and never less for a larger region.
@@ -577,6 +590,65 @@ describe("the size a picture is drawn at, from small trial drawings", () => {
         0.25,
       ),
     ).toBeNull();
+  });
+
+  it("predicts a drawing of a fixed cost and one that grows with the cube of its size exactly, from two trials in either order", () => {
+    fc.assert(
+      fc.property(
+        fc.double({ min: 0, max: 3000, noNaN: true }),
+        fc.double({ min: 0, max: 1e6, noNaN: true }),
+        trialPairs,
+        fc.double({ min: 0, max: 1, noNaN: true }),
+        (fixed, cube, [s1, s2], at) => {
+          const t = (s: number) => fixed + cube * s ** 3;
+          const a = { scale: s1, ms: t(s1) };
+          const b = { scale: s2, ms: t(s2) };
+          expect(Math.abs(predictDraw([a, b], at) - t(at))).toBeLessThanOrEqual(
+            1e-9 * Math.max(1, t(at)),
+          );
+          expect(predictDraw([b, a], at)).toBe(predictDraw([a, b], at));
+        },
+      ),
+      { numRuns: 500 },
+    );
+    // A trial that took no number of milliseconds (a clock that failed) predicts no drawing ends in time.
+    for (const ms of [NaN, Infinity, -Infinity])
+      expect(
+        predictDraw(
+          [
+            { scale: 1 / 8, ms },
+            { scale: 1 / 4, ms: 1 },
+          ],
+          1,
+        ),
+        String(ms),
+      ).toBe(Infinity);
+    expect(
+      predictDraw(
+        [
+          { scale: 1 / 8, ms: 1 },
+          { scale: 1 / 4, ms: 2 },
+        ],
+        NaN,
+      ),
+    ).toBe(Infinity);
+  });
+
+  it("draws at the largest size predicted to end in time, not merely one that does", () => {
+    fc.assert(
+      fc.property(costs, trialPairs, minScales, (c, [s1, s2], min) => {
+        const t = cost(c);
+        const trials = [
+          { scale: s1, ms: t(s1) },
+          { scale: s2, ms: t(s2) },
+        ] as const;
+        const scale = drawPlan(trials, BUDGET, min);
+        if (scale === null || scale === 1) return;
+        expect(predictDraw(trials, scale)).toBeLessThanOrEqual(BUDGET);
+        expect(predictDraw(trials, Math.min(1, scale * (1 + 1e-6)))).toBeGreaterThan(BUDGET);
+      }),
+      { numRuns: 1000 },
+    );
   });
 
   it("draws a trial only while those before predict it ends within the trial's own limit", () => {
@@ -841,6 +913,27 @@ describe("what a file's first bytes say it is", () => {
     for (const c of s) out.push(...(le ? [c.charCodeAt(0), 0] : [0, c.charCodeAt(0)]));
     return new Uint8Array(out);
   };
+
+  it("text before any markup is no SVG's, and a DOCTYPE that declares nothing, or is cut off, reads as the XML reader reads it", () => {
+    // However it goes on, and from a head too short to hold an element's name.
+    expect(sniff("svg is not markup")).toBe("not-svg");
+    expect(sniff("ab", false)).toBe("not-svg");
+    // A DOCTYPE that names its DTD and declares nothing of its own.
+    const named =
+      `<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">\n` +
+      `<svg xmlns="http://www.w3.org/2000/svg"/>`;
+    expect(sniff(named)).toBe("svg");
+    expect(svgTextProblem(named)).toBeNull();
+    // Cut off inside its declarations: not known from a head, no SVG when that is all of the file.
+    const cut = `<!DOCTYPE svg [<!ENTITY a "b">`;
+    expect(sniff(cut, false)).toBe("unknown");
+    expect(sniff(cut)).toBe("not-svg");
+    // A declaration written in the document's own notes declares nothing: what refers to it is the parser's to refuse.
+    const noted =
+      `<!DOCTYPE svg [ ]><svg xmlns="http://www.w3.org/2000/svg"><!-- <!ENTITY a "${"a".repeat(1000)}">` +
+      `<!ENTITY b "${"&a;".repeat(2000)}"> --><text>&b;</text></svg>`;
+    expect(svgTextProblem(noted)).toBeNull();
+  });
 
   it("an SVG, after whatever XML lets come before its first element", () => {
     for (const text of [

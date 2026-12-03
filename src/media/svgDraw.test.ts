@@ -409,6 +409,48 @@ describe("what it refuses as too much drawing, before a stroke of it is drawn", 
     ).toBeUndefined();
   });
 
+  it("reads a design file wrapped in one plain clip once, and draws trials of its own only of what WebKit keeps", () => {
+    const art = '<rect width="90" height="90"/>'.repeat(50);
+    const clipped = (clip: string, use = 'clip-path="url(#c)"') =>
+      prepared(
+        `<svg ${NS} width="100" height="100"><clipPath id="c">${clip}</clipPath><g ${use}>${art}</g></svg>`,
+      );
+    // WebKit clips by a path at the size it draws: measured, a clip costs what the size drawn says.
+    expect(clipped('<rect width="100" height="100" rx="8"/>').kept).toBeUndefined();
+    expect(
+      clipped('<path d="M0 0h100v100z"/>', 'style="clip-path: circle(40%)"').kept,
+    ).toBeUndefined();
+    // Two shapes, text or a clip of its own: drawn aside, as a mask is.
+    expect(
+      clipped('<rect width="50" height="50"/><rect x="50" width="50" height="50"/>').kept,
+    ).toBe(true);
+    expect(clipped("<text>Logo</text>").kept).toBe(true);
+    expect(clipped('<rect width="9" height="9" clip-path="url(#c)"/>').kept).toBe(true);
+    for (const [what, defs, on] of [
+      [
+        "a filter",
+        `<filter id="x"><feGaussianBlur stdDeviation="2"/></filter>`,
+        'filter="url(#x)"',
+      ],
+      [
+        "a mask",
+        `<mask id="x"><rect width="100" height="100" fill="#fff"/></mask>`,
+        'mask="url(#x)"',
+      ],
+      [
+        "a pattern",
+        `<pattern id="x" width="4" height="4"><rect width="2" height="2"/></pattern>`,
+        'fill="url(#x)"',
+      ],
+    ])
+      expect(
+        prepared(
+          `<svg ${NS} width="100" height="100"><defs>${defs}</defs><g ${on}>${art}</g></svg>`,
+        ).kept,
+        what,
+      ).toBe(true);
+  });
+
   it("takes the effects design tools write: five shadows on a card, ten, a shadow under a thin line, a glow", () => {
     for (const [what, svg] of DESIGN_EFFECTS) {
       const p = prepareSvg(svg);
