@@ -2776,7 +2776,9 @@ async function elementShares(t, selector, name) {
 }
 
 /** Place `row` on the lowest video track at `at` for 30 frames (over MCP when the door was MCP's, else the editor's
- *  own addClip), and return the saved clip. */
+ *  own addClip), and return the saved clip: the one add_clips says it made. The app saves a clip under the library row
+ *  its file resolves to, so a second row of the same linked file is placed as the first of them (#102, on staging):
+ *  the clip is found by the id add_clips gives, never by the row asked for, and a clip naming another row is said. */
 async function placeAt(t, row, at) {
   const v1 = await t.app.d.eval(
     "(window.__artdaddyTest.editor.getState().timeline?.tracks ?? []).filter((tr) => (tr.kind ?? 'video') === 'video').sort((a, b) => (a.z ?? 0) - (b.z ?? 0))[0]?.id ?? null",
@@ -2788,11 +2790,20 @@ async function placeAt(t, row, at) {
   });
   if (add.payload?.ok === false || add.isError)
     throw new Error(`add_clips ${row.filename}: ${brief(add.text, 200)}`);
-  return eventually(
-    () => allClips(t.state.id).find((c) => c.media_ref === row.id && c.timeline_in === at) ?? null,
+  const made = add.payload?.created?.[0]?.clip_id ?? null;
+  const clip = await eventually(
+    () =>
+      allClips(t.state.id).find((c) =>
+        made ? c.id === made : c.media_ref === row.id && c.timeline_in === at,
+      ) ?? null,
     20_000,
     150,
   );
+  if (clip && clip.media_ref !== row.id)
+    t.note(
+      `${row.filename}: add_clips of ${row.id} saved clip ${clip.id} naming ${clip.media_ref} (the first row of that file)`,
+    );
+  return clip;
 }
 const nextFree = (t) =>
   Math.max(0, ...allClips(t.state.id).map((c) => Number(c.timeline_out) || 0)) + 15;
@@ -2896,7 +2907,7 @@ async function judgeBlue(t, label, row, clip, { known = KNOWN_STALE, all = false
     !!lastTile && lastTile.blue > 0.3 && lastTile.red < 0.05,
     JSON.stringify(lastTile),
   );
-  if (clip) {
+  if (t.check(`${label}: a clip of it is on the timeline`, !!clip, JSON.stringify(clip))) {
     const onTimeline = await elementShares(
       t,
       `[data-clip-id="${clip.id}"] img`,
@@ -3569,6 +3580,7 @@ const reimportScenario = (door, what) => ({
       )
       .catch(() => null);
     writeFileSync(file, swapSvg("blue", door));
+    const clipsBefore = new Set(allClips(t.state.id).map((c) => c.id));
     const blue = await importBy(t, door, file);
     if (
       !t.check(
@@ -3584,12 +3596,13 @@ const reimportScenario = (door, what) => ({
       JSON.stringify(blue),
     );
     // Placed where nothing else is, so nothing drawn above it can hide what it shows (a drop on a track lands its clip
-    // where the pointer let go, perhaps under another).
+    // where the pointer let go, perhaps under another). The drop's clip is the one that was not there before it (it may
+    // name the first row of the file: see placeAt).
     if (door === "track")
       t.check(
         `${door}: the drop put a clip of it on a track`,
         !!(await eventually(
-          () => allClips(t.state.id).find((c) => c.media_ref === blue.id) ?? null,
+          () => allClips(t.state.id).find((c) => !clipsBefore.has(c.id)) ?? null,
           20_000,
           150,
         )),
@@ -3677,9 +3690,16 @@ const leftoverExport = [
       const toastSays = (words) =>
         t.app.d
           .waitFor(
-            `[...document.querySelectorAll('button,div,span,p')].map((e) => (e.textContent ?? '').trim()).find((x) => x === ${JSON.stringify(words)}) ?? null`,
+            `[...document.querySelectorAll('button,div,span,p')].map((e) => (e.textContent ?? '').trim()).find((x) => ${words instanceof RegExp ? `${words}.test(x)` : `x === ${JSON.stringify(words)}`}) ?? null`,
             20_000,
             100,
+          )
+          .catch(() => null);
+      // What the library's message says now, for a check that did not find its words.
+      const toastNow = () =>
+        t.app.d
+          .eval(
+            `[...document.querySelectorAll('[data-artdaddy-drop="library"] button')].map((e) => (e.textContent ?? '').trim()).filter((x) => /^(Relinked|'|Copied)/.test(x))`,
           )
           .catch(() => null);
       for (const [file, words] of [
@@ -3689,7 +3709,7 @@ const leftoverExport = [
         ],
         [
           path.join(dir, "bad", "notes-page.svg"),
-          "'notes-page.svg' is named as an SVG picture, but what is in it is not one.",
+          "'notes-page.svg' can't be used: it starts like an SVG picture, but what is in it is not one.",
         ],
       ]) {
         const before = readFileSync(catalog);
@@ -3698,7 +3718,7 @@ const leftoverExport = [
         t.check(
           `relinked to ${path.basename(file)} (notes past 64 KiB): refused in words, exactly`,
           shown === words,
-          shown,
+          shown ?? JSON.stringify(await toastNow()),
         );
         await sleep(500);
         t.check(
@@ -3707,8 +3727,13 @@ const leftoverExport = [
         );
       }
       await relinkTo(path.join(dir, "new", "cr-logo.svg"));
-      const done = await toastSays("Relinked 1; 1 still offline.");
-      t.check("relinked to the right file: one relinked, one still offline", !!done, done);
+      // Other scenarios of this project may have left their own media offline: the count is theirs too.
+      const done = await toastSays(/^Relinked 1; \d+ still offline\.$/);
+      t.check(
+        "relinked to the right file: one relinked, the rest still offline",
+        !!done,
+        done ?? JSON.stringify(await toastNow()),
+      );
       const markNow = rows(t.state.id).find((r) => r.id === markRow.id);
       t.check(
         "the folder sweep passed over cr-mark.svg in the new folder (a page after 70 KiB of notes): the other entry still points where it did",
