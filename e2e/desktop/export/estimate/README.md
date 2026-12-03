@@ -45,9 +45,10 @@ In a worktree you already have, skip `new` and `finish`: `git -C $wt fetch origi
 - **A RED run** on a commit that does not carry the lane (an older staging): check it out in a second worktree that has
   `node_modules` and add `-PageSource <that worktree>`. The shell is still built from the lane's worktree, so the two
   must have the same `src-tauri`.
-- Times on the lab PC: `stall` about 5 min, `nearstall` about 5 min, `shortstall` about 2 min, `heavy` about 2 min, and
-  about 40 s more for each row, which starts the app again on a fresh history of its own. `-WebviewDir <folder>` runs
-  every row on that one web view folder instead (the history goes from row to row, and stays).
+- Times on the lab PC: `stall` about 6 min, `nearstall` about 5 min, `shortstall` about 2 min, `heavy` about 2 min,
+  `underrule` about 2 min, and about 40 s more for each row, which starts the app again on a fresh history of its own.
+  `-WebviewDir <folder>` runs every row on that one web view folder instead (the history goes from row to row, and stays).
+  The first run on 1571f1b9 took 19 min in the slot, builds included.
 
 ## The rows
 
@@ -55,9 +56,10 @@ P is 3 s of 720p, Q the same kind (picture, rate, layers) 400 times longer; ever
 
 | Row | What it does | PASS means |
 | --- | --- | --- |
-| `stall` | P's encoder suspended past 10 %: the no-progress question, Keep waiting, it moves, Done; then P again, then Q | asked 175 to 240 s after the stand-still, same words on card and dialog, never again once it moved; P's next card expects "under a minute"; Q is not asked "This export will take many hours" |
-| `shortstall` | P held about 50 s before its first picture (no question: the rule waits 5 min there), then two normal exports of P | the held time does not count afterwards; both later cards expect "under a minute" |
-| `nearstall` | P held 240 s before its first picture, then Q | no question during the hold; Q is not asked "This export will take many hours" |
+| `stall` | one normal export of P; then P's encoder suspended past 10 %: the no-progress question, Keep waiting, it moves, Done; then P again, then Q | asked 175 to 240 s after the stand-still, same words on card and dialog, never again once it moved; P's next card expects "under a minute"; Q is not asked "This export will take many hours", and what Q is told is under an hour |
+| `shortstall` | one normal export of P; P held 36 to 50 s before its first picture (more than 8 times P's own time; no question: the rule waits 5 min there); then two normal exports of P | the held time does not count afterwards; both later cards expect "under a minute" |
+| `nearstall` | one normal export of P; P held 240 s before its first picture; then Q | no question during the hold; Q is not asked "This export will take many hours", and what Q is told is under an hour |
+| `underrule` | a probe, not in the default rows: one normal export of P; P held 15 s before its first picture (under the 20 s a standstill must last to count); two normal exports of P; then Q | no question during the hold; what Q is told is under an hour (the report says what was learned and whether it still counts) |
 | `heavy` | an old saved history (the heavy project's sample on the gentle rung, with a peak the normal rung cannot fit, shaped on one export of P by the build under test, or on `--seed-template`), a real lighter export of the same shape, then the heavy project again | its card is not absurd, it runs on the gentle rung ("Using a gentler setting to fit this PC's memory") and finishes, and the old peak stays saved |
 | `normal` | three exports of P | each is learned as a real span of its run; the third card expects "under a minute" |
 | `look`, `backstop` | a history another build left (run them with `-WebviewDir` on a folder that build's run used), then two exports of P | the page loads and Export opens; the second card is not over two minutes |
@@ -74,5 +76,6 @@ P is 3 s of 720p, Q the same kind (picture, rate, layers) 400 times longer; ever
   can reach a model or a vendor.
 - Projects are named `sweep_qa115 …` and removed at the end through the app (Open Project, Delete), then from the
   Recycle Bin by their exact ids. The projects folder is shared with every other app on the PC: nothing else is touched.
-  The link scheme's registry key is removed again when the run made it.
+  The link scheme's registry key is removed again when the run made it, and `rerun.ps1` removes the test identity's own
+  app folder (`%LOCALAPPDATA%\com.artdaddy.qa.estimate`) after keeping its log with the report.
 - The app opens its MCP door on port 19787 while it runs, as any ArtDaddy does; the lane never calls it.

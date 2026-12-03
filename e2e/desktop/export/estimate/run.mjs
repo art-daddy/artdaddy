@@ -24,11 +24,13 @@
 //   normal      three exports of P: what each learned, and what the third one's card expects
 //   shortstall  an export of P whose encoder is held for under a minute before its first picture (no question: the rule waits 5
 //               min there): what is learned of it, and do the exports of P after it expect P's own time (under a minute)?
-//   nearstall   an export of P held 4 min before its first picture (no question: the rule waits 5 min there), then Q:
-//               is it asked "This export will take many hours"?
-//   stall       the owner's case: an export of P whose encoder stands still (the slow-PC shim suspends it), the
-//               no-progress question, Keep waiting, it moves again and finishes; then Export again for P, and for Q,
-//               pressing Export to see whether "This export will take many hours" is asked
+//   nearstall   after one normal export of P, an export of P held 4 min before its first picture (no question: the rule waits
+//               5 min there), then Q: is it asked "This export will take many hours", and is its estimate hours?
+//   underrule   a probe of what the rule leaves: after one normal export of P, P held 15 s before its first picture (under the
+//               20 s a standstill must last), two normal exports of P, then Q: what is learned, does it count, what is Q told?
+//   stall       the owner's case: after one normal export of P, an export of P whose encoder stands still (the slow-PC shim
+//               suspends it), the no-progress question, Keep waiting, it moves again and finishes; then Export again for P,
+//               and for Q, pressing Export to see whether "This export will take many hours" is asked
 //   heavy       an old saved history (a build before the rule): the heavy project's sample, gentle rung, a memory peak the
 //               normal rung cannot fit; then a real export of a lighter project of the same shape; then the heavy project
 //               exported again: is its estimate sane, which rung did the planner pick, did it finish?
@@ -261,6 +263,17 @@ function secondsSaid(text) {
   const m = /about (?:(\d+) h)?\s*(?:(\d+) min)?/.exec(text);
   return m && (m[1] || m[2]) ? (Number(m[1] ?? 0) * 60 + Number(m[2] ?? 0)) * 60 : null;
 }
+/** The first time a card or a question names ("about 13 h 4 min", "about 19 min"), in seconds: a size named first is skipped. */
+function timeSaid(text) {
+  if (!text) return null;
+  if (/under a minute/.test(text)) return 30;
+  for (const m of text.matchAll(/about (?:(\d+) h)?\s*(?:(\d+) min)?/g)) if (m[1] || m[2]) return (Number(m[1] ?? 0) * 60 + Number(m[2] ?? 0)) * 60;
+  return null;
+}
+/** What Q is told before it runs, held to the card's done-when (art-daddy/backlog#366): one bad sample no longer turns a later
+ *  estimate into hours. Q is 400 times P, so P's own pace (about 3 s on the lab PC) makes it about 20 min. */
+const Q_HOURS_NOT = (row, long) =>
+  check(row, "Q's estimate is not hours: what the card or the question says is under an hour", (timeSaid(long.asked ? long.asked.text : long.card?.expected) ?? Infinity) < 3600, long.asked ? `${long.asked.title}: ${long.asked.text}` : `card "${long.card?.expected}"`);
 
 // ---- a person's steps ----
 let app;
@@ -499,10 +512,12 @@ async function rowNormal(d) {
 async function rowShortStall(d) {
   const p = await projectWith(d, "shortstall", P());
   const base = await exportOnce(d, "shortstall", "short-base.mp4");
-  // Held long enough that the run takes more than 8 times a normal one, short enough that what it teaches stays under a
-  // minute (past a minute the app picks the faster setting for P, another encoder, and the next run is of another kind).
-  const holdS = Math.round(Math.min(50, Math.max(20, 8 * base.took + 12 - base.took)));
   const before = await historyOf(d);
+  // Held long enough that the run takes more than 8 times a normal one and stands still past the rule's 20 s, short enough
+  // that what it teaches stays under a minute (past a minute the app picks the faster setting for P, another encoder, and
+  // the next run is of another kind). A normal one is P's learned time: Save-to-Done reads near 0 for an export this short.
+  const normal = before.at(-1)?.elapsedSeconds ?? base.fromPress ?? 3;
+  const holdS = Math.round(Math.min(50, Math.max(36, 8 * normal + 12)));
   control("suspend");
   await expected(d);
   const file = path.join(outDir, "short-held.mp4");
@@ -524,17 +539,19 @@ async function rowShortStall(d) {
   const held = mid.slice(before.length);
   const heldNow = held.length === 1 ? after.find((c) => c.elapsedSeconds === held[0].elapsedSeconds) : undefined;
   const counted = !!heldNow && heldNow.timing !== "disproved";
-  report.rowsRun.shortstall = { project: p.id, base: { took: base.took, said: base.said }, holdS, heldCard: heldCard?.expected ?? null, took, status: end.status, asked: looks.some(stalled), learned: brief(held), next: { took: next.took, said: next.said }, last: { took: last.took, said: last.said }, heldAfter: brief(heldNow ? [heldNow] : []), counted, after: brief(after) };
+  report.rowsRun.shortstall = { project: p.id, base: { took: base.took, said: base.said, learned: round1(normal) }, holdS, heldCard: heldCard?.expected ?? null, took, status: end.status, asked: looks.some(stalled), learned: brief(held), next: { took: next.took, said: next.said }, last: { took: last.took, said: last.said }, heldAfter: brief(heldNow ? [heldNow] : []), counted, after: brief(after) };
   check("shortstall", "the held export finished without a question (the rule waits 5 min before the first picture)", end.status === "Done" && !looks.some(stalled), `${took} s`);
-  note("shortstall", `held ${holdS} s: learned ${JSON.stringify(brief(held))}; the next export's card said "${next.said}" (took ${next.took} s); afterwards the held sample is ${heldNow ? `kept, its time ${counted ? "STILL COUNTED" : "disproved"}` : "gone"}; the export after that: card "${last.said}" (took ${last.took} s)`);
+  note("shortstall", `held ${holdS} s (P's learned time ${round1(normal)} s; the held run took ${round1(took / normal)} times it): learned ${JSON.stringify(brief(held))}; the next export's card said "${next.said}" (took ${next.took} s); afterwards the held sample is ${heldNow ? `kept, its time ${counted ? "STILL COUNTED" : "disproved"}` : "gone"}; the export after that: card "${last.said}" (took ${last.took} s)`);
   // What the estimate keeps after the held export (art-daddy/backlog#366, row N): P's own time, not the hold's.
   check("shortstall", "after the next normal export of P the held one's time does not count (it was not learned, or that export disproved it)", !counted, `the held export taught ${JSON.stringify(brief(held))}; afterwards ${heldNow ? JSON.stringify(brief([heldNow])) : "no sample of it"}`);
   check("shortstall", "the two exports of P after the held one expect P's own time (under a minute), from this PC's exports", [next, last].every((r) => /^Expected: under a minute.*from earlier exports on this PC\.$/.test(r.said ?? "")), `cards "${next.said}", "${last.said}"`);
 }
 
 async function rowStall(d) {
-  const before = await historyOf(d);
   const p = await projectWith(d, "stall", P());
+  // A PC that has exported P before, as the owner's had: after the stall the card can then say what P takes, not a guess.
+  const base = await exportOnce(d, "stall", "stall-base.mp4");
+  const before = await historyOf(d);
   await expected(d);
   const file = path.join(outDir, "stalled.mp4");
   control("duty 50 1000");
@@ -584,7 +601,7 @@ async function rowStall(d) {
   // Export again for the same project: what the card expects now (and whether the app asks first), and what it then takes.
   const again = await exportOnce(d, "stall", "again.mp4");
   const afterAgain = await historyOf(d);
-  const out = { project: p.id, heads, heldAt, askedAfter, question: l.dialogStall, keptAt, movedAt, took, added: brief(added), again, againLearned: brief(afterAgain.slice(after.length)) };
+  const out = { project: p.id, base: { took: base.took, said: base.said }, heads, heldAt, askedAfter, question: l.dialogStall, keptAt, movedAt, took, added: brief(added), again, againLearned: brief(afterAgain.slice(after.length)) };
   report.rowsRun.stall = out;
   note("stall", `held at ${heldAt} s, asked ${askedAfter} s later, Keep waiting at ${keptAt} s, moved at ${movedAt} s, Done at ${took} s; the history gained ${JSON.stringify(brief(added))}; exported again: the card said "${again.said}"${again.question ? `, asked first "${again.question.title}"` : ""}, it took ${again.took} s, learned under ${JSON.stringify(brief(afterAgain.slice(after.length)))}`);
   check("stall", "exported again, the same project's card expects a time near its real one (under a minute)", /^Expected: under a minute/.test(again.said ?? "") && !again.question, `card "${again.said}", took ${again.took} s${again.question ? `; asked "${again.question.title}"` : ""}`);
@@ -609,6 +626,7 @@ async function rowStall(d) {
   out.long = { project: q.id, asked, card };
   note("stall", `Q (1200 s, the same kind): after Save As ${asked ? `the app asked "${asked.title}": ${asked.text}` : `no question; the card said "${card?.expected}"`}`);
   check("stall", 'Q is not asked "This export will take many hours"', !asked || !/many hours/.test(asked.title), asked ? `${asked.title}: ${asked.text}` : `card "${card?.expected}"`);
+  Q_HOURS_NOT("stall", out.long);
 }
 
 /** The heavy project's old measurement, as a build from before the rule saved it (no `timing`): P's own shape and length, run
@@ -933,8 +951,10 @@ async function rowFourHours(d) {
  *  learned as this PC working. Then Q, the same kind 400 times longer: is it asked "This export will take many hours"? */
 async function rowNearStall(d) {
   const HOLD_S = 240;
-  const before = await historyOf(d);
   const p = await projectWith(d, "nearstall", P());
+  // A PC that has exported P before, as row N's had: Q's estimate then reads P's own time, not a guess.
+  const base = await exportOnce(d, "nearstall", "near-base.mp4");
+  const before = await historyOf(d);
   control("suspend");
   await expected(d);
   const { savedAt } = await startExport(d, path.join(outDir, "near-held.mp4"));
@@ -972,9 +992,68 @@ async function rowNearStall(d) {
   await sleep(1500);
   await pressInDialog(d, "Close").catch(() => {});
   await d.key("Escape");
-  report.rowsRun.nearstall = { project: p.id, holdS: HOLD_S, took, status: end.status, added: brief(added), long: { project: q.id, asked, card } };
+  report.rowsRun.nearstall = { project: p.id, base: { took: base.took, said: base.said }, holdS: HOLD_S, took, status: end.status, added: brief(added), long: { project: q.id, asked, card } };
   note("nearstall", `Q (1200 s, the same kind): after Save As ${asked ? `the app asked "${asked.title}": ${asked.text}` : `no question; the card said "${card?.expected}"`}`);
   check("nearstall", 'after a hold shorter than the rule, Q is not asked "This export will take many hours"', !asked || !/many hours/.test(asked.title), asked ? `${asked.title}: ${asked.text}` : `card "${card?.expected}"`);
+  Q_HOURS_NOT("nearstall", { asked, card });
+}
+
+/** Q exported up to its Save As and stopped there: the question the app asks first, or what its card expects. */
+async function longOnce(d, row, name) {
+  const q = await projectWith(d, `${row} long`, Q());
+  await openExportDialog(d);
+  await watchCard(d);
+  await pressInDialog(d, "Export");
+  const answer = saveAs(app.pid, path.join(outDir, name), { timeoutMs: 180_000 });
+  if (!answer.ok) throw new Error(`Save As: ${answer.reason ?? JSON.stringify(answer)}`);
+  const asked = await questionWithin(d, 10_000);
+  let card = null;
+  if (asked) await answerQuestion(d, asked, "Cancel");
+  else {
+    card = await cardOf(d, name);
+    await pressInDialog(d, "Cancel render").catch((e) => note(row, `the long export's cancel: ${e.message}`));
+    await encoderGone(30_000);
+  }
+  await sleep(1500);
+  await pressInDialog(d, "Close").catch(() => {});
+  await d.key("Escape");
+  return { project: q.id, asked, card };
+}
+
+/** Under the rule: after one normal export of P, P held 15 s before its first picture (its processes idle), less than the 20 s
+ *  a standstill must last to count (exportTrace.ts STANDSTILL_SECONDS); then two normal exports of P, then Q. A probe of what
+ *  the rule leaves, not one of art-daddy/artdaddy#121's rows: what is learned of the held run, whether it still counts, and what
+ *  Q is told, held to the card's done-when. */
+async function rowUnderRule(d) {
+  const HOLD_S = 15;
+  const p = await projectWith(d, "underrule", P());
+  const base = await exportOnce(d, "underrule", "under-base.mp4");
+  const before = await historyOf(d);
+  control("suspend");
+  await expected(d);
+  const { savedAt } = await startExport(d, path.join(outDir, "under-held.mp4"));
+  const looks = [];
+  while ((performance.now() - savedAt) / 1000 < HOLD_S) {
+    looks.push(await look(d, savedAt));
+    await sleep(1000);
+  }
+  control("open");
+  const end = await waitEnd(d, savedAt, 300_000, looks);
+  const took = round1((performance.now() - savedAt) / 1000);
+  await pressInDialog(d, "Close").catch(() => {});
+  await sleep(1500);
+  const mid = await historyOf(d);
+  const next = await exportOnce(d, "underrule", "under-next.mp4");
+  const last = await exportOnce(d, "underrule", "under-last.mp4");
+  const after = await historyOf(d);
+  const held = mid.slice(before.length);
+  const heldNow = held.length === 1 ? after.find((c) => c.elapsedSeconds === held[0].elapsedSeconds) : undefined;
+  const long = await longOnce(d, "underrule", "under-long.mp4");
+  report.rowsRun.underrule = { project: p.id, base: { took: base.took, said: base.said, learned: brief(before.slice(-1)) }, holdS: HOLD_S, took, status: end.status, learned: brief(held), next: { took: next.took, said: next.said }, last: { took: last.took, said: last.said }, heldAfter: brief(heldNow ? [heldNow] : []), after: brief(after), long };
+  check("underrule", `the export held ${HOLD_S} s before its first picture finished, with no question`, end.status === "Done" && !looks.some(stalled), `${end.status}, ${took} s`);
+  note("underrule", `P's own time ${JSON.stringify(brief(before.slice(-1)))}; the held run learned ${JSON.stringify(brief(held))}; after two normal exports of P (cards "${next.said}", "${last.said}") it is ${heldNow ? (heldNow.timing === "disproved" ? "kept, its time disproved" : "kept, its time STILL COUNTED") : "not in the history"}`);
+  note("underrule", `Q (1200 s, the same kind): ${long.asked ? `asked "${long.asked.title}": ${long.asked.text}` : `no question; the card said "${long.card?.expected}"`}`);
+  Q_HOURS_NOT("underrule", long);
 }
 
 // ---- clean-up ----
@@ -1044,7 +1123,7 @@ async function main() {
     note("start", `history at start: ${JSON.stringify(report.histories.atStart)}`);
     // The processor, not the graphics chip (Advanced settings > Graphics chip: Off, as this PC remembers it).
     await d.eval(`localStorage.setItem('artdaddy.chipPref.v1', 'off')`);
-    const table = { look: rowLook, backstop: rowBackstop, normal: rowNormal, shortstall: rowShortStall, nearstall: rowNearStall, stall: rowStall, heavy: rowHeavy, sleep: rowSleep, reload: rowReload, relaunch: rowRelaunch, minimised: rowMinimised, fourhours: rowFourHours };
+    const table = { look: rowLook, backstop: rowBackstop, normal: rowNormal, shortstall: rowShortStall, nearstall: rowNearStall, underrule: rowUnderRule, stall: rowStall, heavy: rowHeavy, sleep: rowSleep, reload: rowReload, relaunch: rowRelaunch, minimised: rowMinimised, fourhours: rowFourHours };
     for (const [index, row] of rows.entries()) {
       console.log(`\n▶ ${row}`);
       const t0 = performance.now();

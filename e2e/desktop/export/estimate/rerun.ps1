@@ -13,12 +13,14 @@
 # staging); the shell is still built from this worktree, so both must have the same src-tauri. -WebviewDir <folder> runs every
 # row on that one web view folder (its history goes from row to row and stays after the run) instead of a fresh one per row.
 param(
-  [string]$Rows = 'stall,shortstall,nearstall,heavy',
+  [string[]]$Rows = @('stall', 'shortstall', 'nearstall', 'heavy'),
   [string]$Label = 'rerun',
   [string]$PageSource = '',
   [string]$WebviewDir = ''
 )
 $ErrorActionPreference = 'Continue'
+# -Rows a,b arrives as one string through -File and as a list through &: either way the lane gets "a,b".
+$rowList = ($Rows | ForEach-Object { $_ -split ',' } | Where-Object { $_ }) -join ','
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path
 Set-Location $root
 
@@ -34,13 +36,13 @@ $source = if ($PageSource) { (Resolve-Path $PageSource).Path } else { $root }
 $work = Join-Path $root 'reports\qa\export\estimate\work'
 New-Item -ItemType Directory -Force $work | Out-Null
 foreach ($x in 'dist', 'shell') { if (Test-Path (Join-Path $work $x)) { Remove-Item -LiteralPath (Join-Path $work $x) -Recurse -Force } }
-Write-Output "rows $Rows; lane and shell from $root at $(git rev-parse HEAD) (changes: $((git status --short --untracked-files=no) -join ' ; ')); page from $source at $(git -C $source rev-parse HEAD); cargo target $env:CARGO_TARGET_DIR"
+Write-Output "rows $rowList; lane and shell from $root at $(git rev-parse HEAD) (changes: $((git status --short --untracked-files=no) -join ' ; ')); page from $source at $(git -C $source rev-parse HEAD); cargo target $env:CARGO_TARGET_DIR"
 
 node e2e/desktop/export/estimate/run.mjs build-page --source $source --out (Join-Path $work 'dist')
 if ($LASTEXITCODE -ne 0) { Write-Output 'the page did not build'; exit 2 }
 node e2e/desktop/export/estimate/run.mjs stage-shell --out (Join-Path $work 'shell')
 if ($LASTEXITCODE -ne 0) { Write-Output 'the shell did not build'; exit 2 }
-$lane = @('--experimental-websocket', 'e2e/desktop/export/estimate/run.mjs', 'run', '--label', $Label, '--dist', (Join-Path $work 'dist'), '--shell', (Join-Path $work 'shell'), '--rows', $Rows)
+$lane = @('--experimental-websocket', 'e2e/desktop/export/estimate/run.mjs', 'run', '--label', $Label, '--dist', (Join-Path $work 'dist'), '--shell', (Join-Path $work 'shell'), '--rows', $rowList)
 if ($WebviewDir) { $lane += @('--profile', $WebviewDir) }
 node @lane
 $code = $LASTEXITCODE
@@ -51,10 +53,16 @@ $code = $LASTEXITCODE
 $estimate = Join-Path $root 'reports\qa\export\estimate'
 foreach ($x in (Join-Path $work 'dist'), (Join-Path $work 'shell'), (Join-Path $estimate 'fixtures')) { if (Test-Path $x) { Remove-Item -LiteralPath $x -Recurse -Force } }
 $run = Get-ChildItem $estimate -Directory -Filter "$Label-*" | Sort-Object Name | Select-Object -Last 1
+# The test identity's own app folder (its logs, caches and export journal; the app has quit): its log goes with the report.
+$identity = Join-Path $env:LOCALAPPDATA 'com.artdaddy.qa.estimate'
+if (Test-Path $identity) {
+  if ($run -and (Test-Path (Join-Path $identity 'logs\artdaddy.log'))) { Copy-Item (Join-Path $identity 'logs\artdaddy.log') (Join-Path $run.FullName 'artdaddy.log') }
+  Remove-Item -LiteralPath $identity -Recurse -Force
+}
 if ($run) {
   Get-ChildItem $run.FullName -Directory | Where-Object { $_.Name -in 'out', 'webview', 'journal-before' -or $_.Name -like 'profile-*' } |
     ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
   $verdict = Join-Path $run.FullName 'verdict.json'
-  if (Test-Path $verdict) { Write-Output "verdict file: $verdict"; Get-Content $verdict }
+  if (Test-Path $verdict) { Get-Content $verdict }
 }
 exit $code
