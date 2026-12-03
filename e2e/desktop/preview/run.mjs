@@ -369,6 +369,18 @@ async function smoothness(file, len) {
     ...sum,
     shownPerExpected:
       sum.distinct && ph1 > ph0 ? +(sum.distinct / ((ph1 - ph0) * 30)).toFixed(3) : null,
+    // Where the picture stood still: [ms after Play, frame shown, how long it stayed] for every stay of 150 ms or more.
+    stays: frames
+      .filter((f) => f.n !== null)
+      .reduce((acc, f) => {
+        const last = acc[acc.length - 1];
+        if (last && last.n === f.n) last.until = f.t;
+        else acc.push({ n: f.n, t: f.t, until: f.t });
+        return acc;
+      }, [])
+      .filter((s) => s.until - s.t >= 150)
+      .map((s) => [Math.round(s.t - pp), s.n, Math.round(s.until - s.t)])
+      .slice(0, 40),
     memory: memWindow(memFile, T1, Date.now()),
   };
   if (GIVEN.length) out.given = await givenFrames(file, len);
@@ -398,6 +410,12 @@ async function givenFrames(file, len, fps = 30) {
   await sleep(1500);
   const out = [];
   for (const k of frames) {
+    // A click on the transport's thumb does not move it: a target within a second of where the playhead stands is
+    // reached from the far side of the clip.
+    if (Math.abs((await S.playhead(d)) - k / fps) < 1) {
+      await S.clickTransport(d, k / fps < len / 2 ? len - 2 : 1);
+      await sleep(400);
+    }
     const p = await S.pageNow(d);
     const at = await clickExact(k / fps);
     const want = Math.round(at * fps);
@@ -1165,6 +1183,94 @@ const scenarios = {
       }
     }
     return { perFile: out };
+  },
+
+  // #104 round 2, its stated residual: a video not looked at yet is tried from its original, so a fragmented one shows
+  // only its first fragments until it is looked at. Staged as a phone's videos imported together: two 4K HEVC copies
+  // keep the media queue busy, then a fragmented H.264 is placed and the transport clicked at 5 s (past its first
+  // fragment) at once. With no click after that one: what the stage shows until the clip's copy plays, and whether
+  // the right picture comes back by itself.
+  async fragwindow() {
+    const f = "frag_h264_1080.mp4";
+    const id = await newProject(`${PREFIX}-${tag}-fragwindow`);
+    PARTIAL.project = id;
+    for (const h of ["hv8_hvc1_4k.mp4", "hv10_4k.mp4"]) await importFile(media(h));
+    const T0 = Date.now();
+    const ref = await importFile(media(f));
+    await place({ entries: [{ media_ref: ref, timeline_in: 0 }] });
+    await lengthAtLeast(11.5);
+    const placedMs = Date.now() - T0;
+    const p0 = await S.pageNow(d);
+    const at = await S.clickTransport(d, 5);
+    const want = Math.round(at * 30);
+    const clickedMs = Date.now() - T0;
+    const mine = () => byFile(proxies(id))[f] ?? { webok: [], webno: [], copy: false };
+    const firstSeen = {};
+    let copyAt = null;
+    const end = Date.now() + 240_000;
+    while (Date.now() < end && copyAt === null) {
+      const m = mine();
+      if (m.webok.length) {
+        // Approved: its original is all it will play, and no copy comes.
+        firstSeen.webok ??= Date.now() - T0;
+        break;
+      }
+      if (m.webno.length) firstSeen.webno ??= Date.now() - T0;
+      if (m.copy) {
+        firstSeen.copy = Date.now() - T0;
+        copyAt = await S.pageNow(d);
+      }
+      await sleep(100);
+    }
+    const hit = await S.waitN(d, want - 1, want + 1, p0, copyAt === null ? 5_000 : 60_000);
+    await sleep(1500);
+    const frames = await S.framesSince(d, p0);
+    const states = frames.reduce((acc, x) => {
+      const k = x.mean < 12 ? "black" : x.n === null ? "unreadable" : `n${x.n}`;
+      if (acc[acc.length - 1]?.k !== k) acc.push({ k, ms: Math.round(x.t - p0) });
+      else acc[acc.length - 1].until = Math.round(x.t - p0);
+      return acc;
+    }, []);
+    const lit = frames.findIndex((x) => x.mean >= 12);
+    const r = {
+      project: id,
+      placedMs,
+      clickedMs,
+      clickedAt: at,
+      want,
+      filesSeenMs: firstSeen,
+      markers: mine(),
+      rightPictureMs: hit ? Math.round(hit.t - p0) : null,
+      afterCopyMs: hit && copyAt !== null ? Math.round(hit.t - copyAt) : null,
+      recoveredByItself: !!hit,
+      blackAfterLit: lit >= 0 ? frames.slice(lit).filter((x) => x.mean < 12).length : null,
+      states: states.slice(0, 40),
+      resolve: app
+        .lines(/\[resolve\]/)
+        .filter((l) => l.includes(ref))
+        .slice(0, 8),
+      failures: app
+        .lines(/not decodable|no sample index|unsupported/)
+        .filter((l) => l.includes(ref))
+        .slice(0, 4),
+    };
+    check(
+      `${f}, shown before it is looked at: the right picture comes back by itself`,
+      r.recoveredByItself,
+      {
+        rightPictureMs: r.rightPictureMs,
+        afterCopyMs: r.afterCopyMs,
+        filesSeenMs: firstSeen,
+        states: states.slice(0, 12).map((s) => `${s.k}@${s.ms}`),
+      },
+    );
+    console.log(
+      `  ${f}: placed ${placedMs} ms, clicked 5 s at ${clickedMs} ms; marker ${JSON.stringify(firstSeen)}; right picture at ${r.rightPictureMs} ms (${r.afterCopyMs} ms after the copy); states ${states
+        .slice(0, 10)
+        .map((s) => `${s.k}@${s.ms}`)
+        .join(" ")}`,
+    );
+    return r;
   },
 
   // 7. Rotated phone videos: upright at the right display size. Each 2-frame fixture in a project of its own, at the

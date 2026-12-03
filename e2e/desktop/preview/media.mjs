@@ -272,6 +272,19 @@ export const CLIPS = [
       params: "scenecut=0",
     }),
   },
+  // The same screen recording without B-frames: whether a long seek's cost comes from the GOP's length or its B-frames.
+  {
+    name: "screen1080_g300_bf0.mp4",
+    args: x264({
+      ...HD,
+      d: 30,
+      bg: testsrc(1920, 1080, 30, 30),
+      gop: 300,
+      bf: 0,
+      rate: "6M",
+      params: "scenecut=0",
+    }),
+  },
   { name: "phone1080_g30.mov", from: "phone1080_g30.mp4", mux: "mov" },
   { name: "phone4k_g30_45m.mov", from: "phone4k_g30_45m.mp4", mux: "mov" },
   { name: "screen1080_g300.mov", from: "screen1080_g300.mp4", mux: "mov" },

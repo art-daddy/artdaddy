@@ -54,6 +54,10 @@ For #104:
   frame numbers no neighbour or poster shares, so a black or foreign picture at a cut is seen.
 - `frag`: fragmented MP4s (`+empty_moov+frag_keyframe`; H.264 1080p and 4K, HEVC, and an H.264 whose first fragment
   starts 3 MiB in), each played from its first frame to its end and scrubbed across its later fragments.
+- `fragwindow`: the moment before a fragmented H.264 is looked at, made long by two 4K HEVC copies in the media queue:
+  the clip is placed and the transport clicked past its first fragment at once, then nothing more is clicked; what the
+  stage shows until the copy plays, and whether the right picture comes back by itself.
+- `first --smooth` also records `stays`: where the picture stood still during the 20 s of playback (150 ms or more).
 - `export --export-files a,b`: which two clips the export holds.
 - `old-create` / `old-reopen --set frag`: a fragmented H.264 approved under one build, reopened under another; `--set
 main` (the default) holds an approved H.264, an H.264 and two HEVC with copies, and a VP9.
