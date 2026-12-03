@@ -77,6 +77,21 @@ export const SVG_NOT_ONE: SvgProblem = {
   why: "it is named as an SVG picture, but what is in it is not one",
   tooBig: false,
 };
+/** A file that starts as an SVG does, with XML's notes (svgByContent), and turns out not to be one. */
+export const SVG_OPENS_LIKE_ONE: SvgProblem = {
+  why: "it starts like an SVG picture, but what is in it is not one",
+  tooBig: false,
+};
+/** A file that starts as an SVG does, with notes too long to see past in its first bytes, and is larger than an SVG may
+ *  be, so whatever it turns out to be, ArtDaddy cannot use it. */
+export function svgTooBigToTell(bytes: number): SvgProblem {
+  return {
+    why:
+      `it starts like an SVG picture, and at ${mb(bytes)} MB it is larger than an SVG picture can be ` +
+      `(at most ${mb(SVG_MAX_BYTES)} MB)`,
+    tooBig: true,
+  };
+}
 export const SVG_UNDRAWABLE: SvgProblem = {
   why: "it could not be drawn as a picture",
   tooBig: false,
@@ -108,24 +123,30 @@ export function svgTextOf(bytes: Uint8Array): string {
 export function svgSniff(bytes: Uint8Array, whole: boolean): "svg" | "not-svg" | "unknown" {
   const open = whole ? "not-svg" : "unknown";
   const text = svgTextOf(bytes);
-  let i = 0;
-  for (;;) {
-    while (XML_SPACE.has(text.charCodeAt(i))) i++;
-    if (i >= text.length) return open;
-    if (text[i] !== "<") return "not-svg";
-    let end: number;
-    if (text.startsWith("<?", i)) end = after(text, "?>", i + 2);
-    else if (text.startsWith("<!--", i)) end = after(text, "-->", i + 4);
-    else if (text.startsWith("<!DOCTYPE", i)) end = doctypeEnd(text, i);
-    else {
-      NAME.lastIndex = i + 1;
-      const name = NAME.exec(text)![0];
-      if (i + 1 + name.length >= text.length) return open; // the name may go on past these bytes
-      return name.slice(name.indexOf(":") + 1) === "svg" ? "svg" : "not-svg";
-    }
-    if (end === -1) return open;
-    i = end;
-  }
+  const { root } = prolog(text);
+  if (root === ENDS) return open;
+  if (root === NOT_MARKUP) return "not-svg";
+  NAME.lastIndex = root + 1;
+  const name = NAME.exec(text)![0];
+  if (root + 1 + name.length >= text.length) return open; // the name may go on past these bytes
+  return name.slice(name.indexOf(":") + 1) === "svg" ? "svg" : "not-svg";
+}
+
+/** How a door tells, from what is in a file, whether it is an SVG (svgSniff): from its `head` (its first bytes, which
+ *  hold all of it when they are `size` long), and when its opening notes run past those, from all of it, which
+ *  `readAll` reads. Nothing ArtDaddy takes but an SVG opens with XML's notes, so a file whose notes run past its head
+ *  is an SVG or nothing ArtDaddy can use: refused (a problem) when it is larger than an SVG may be, or when all of it
+ *  shows it is not one. `bytes` is all of it, when it had to be read. */
+export async function svgByContent(
+  head: Uint8Array,
+  size: number,
+  readAll: () => Promise<Uint8Array>,
+): Promise<{ sniff: "svg" | "not-svg"; bytes: Uint8Array | null } | SvgProblem> {
+  const first = svgSniff(head, head.length >= size);
+  if (first !== "unknown") return { sniff: first, bytes: null };
+  if (size > SVG_MAX_BYTES) return svgTooBigToTell(size);
+  const bytes = await readAll();
+  return svgSniff(bytes, true) === "svg" ? { sniff: "svg", bytes } : SVG_OPENS_LIKE_ONE;
 }
 
 /** The characters XML counts as white space. */
@@ -139,19 +160,62 @@ function after(text: string, close: string, from: number): number {
   return at === -1 ? -1 : at + close.length;
 }
 
-/** Where the DOCTYPE that starts at `at` ends (just past its `>`), stepping over quoted literals and over its internal
- *  subset, whose declarations and comments hold `>`s of their own; -1 when the text ends first. */
-function doctypeEnd(text: string, at: number): number {
-  let inSubset = false;
+/** `prolog`'s root when the text ends before its first element... */
+const ENDS = -1;
+/** ...and when something that is not markup comes first. */
+const NOT_MARKUP = -2;
+
+interface Subset {
+  /** The declarations between the DOCTYPE's brackets. */
+  body: string;
+  /** Where the DOCTYPE ends: the rest of the file is the document. */
+  end: number;
+}
+
+/** What comes before an XML text's first element, read as an XML reader reads it: white space, a declaration,
+ *  comments, processing instructions and one DOCTYPE. `root` is where the first element's `<` is (or ENDS or
+ *  NOT_MARKUP); `subset` the DOCTYPE's internal subset, when it has one. The import door's sniff and the entity check
+ *  read the same DOCTYPE through this, the one the parser reads: not text that only looks like one, inside a comment. */
+function prolog(text: string): { root: number; subset: Subset | null } {
+  let subset: Subset | null = null;
+  let doctype = false;
+  let i = 0;
+  for (;;) {
+    while (XML_SPACE.has(text.charCodeAt(i))) i++;
+    if (i >= text.length) return { root: ENDS, subset };
+    if (text[i] !== "<") return { root: NOT_MARKUP, subset };
+    let end: number;
+    if (text.startsWith("<?", i)) end = after(text, "?>", i + 2);
+    else if (text.startsWith("<!--", i)) end = after(text, "-->", i + 4);
+    else if (!doctype && text.startsWith("<!DOCTYPE", i)) {
+      // A second DOCTYPE is no XML's: it is taken as the first element, which is not an SVG.
+      doctype = true;
+      const d = doctypeAt(text, i);
+      end = d ? d.end : -1;
+      if (d && d.body !== null) subset = { body: d.body, end: d.end };
+    } else return { root: i, subset };
+    if (end === -1) return { root: ENDS, subset };
+    i = end;
+  }
+}
+
+/** The DOCTYPE that starts at `at`: where it ends (just past its `>`) and the body of its internal subset (null when it
+ *  has none), stepping over quoted literals, and over the comments and processing instructions of its subset, whose
+ *  text may hold `]`s and `>`s of their own. Null when the text ends first. */
+function doctypeAt(text: string, at: number): { end: number; body: string | null } | null {
+  let open = -1; // where the subset's body starts, once its `[` is read
+  let body: string | null = null;
   for (let i = at + 9; ;) {
     const c = text[i];
-    if (c === undefined) return -1;
+    if (c === undefined) return null;
+    const inSubset = open >= 0 && body === null;
     if (c === '"' || c === "'") i = after(text, c, i + 1);
     else if (inSubset && text.startsWith("<!--", i)) i = after(text, "-->", i + 4);
-    else if (c === ">" && !inSubset) return i + 1;
+    else if (inSubset && text.startsWith("<?", i)) i = after(text, "?>", i + 2);
+    else if (c === ">" && !inSubset) return { end: i + 1, body };
     else {
-      if (c === "[") inSubset = true;
-      else if (c === "]") inSubset = false;
+      if (c === "[" && open < 0) open = i + 1;
+      else if (c === "]" && inSubset) body = text.slice(open, i);
       i++;
     }
   }
@@ -168,60 +232,13 @@ function nameStart(code: number): boolean {
   );
 }
 
-/** Where a quoted literal that opens at `at` ends (the index after its closing quote), or -1. */
-function pastQuote(text: string, at: number): number {
-  const end = text.indexOf(text[at], at + 1);
-  return end < 0 ? -1 : end + 1;
-}
-
-interface Subset {
-  /** The declarations between the DOCTYPE's brackets. */
-  body: string;
-  /** Where the DOCTYPE ends: the rest of the file is the document. */
-  end: number;
-}
-
-/** The internal subset of the file's DOCTYPE (`<!DOCTYPE svg [ ... ]>`), or null when it has none. Quoted literals are
- *  stepped over, so a `[` or `>` inside one changes nothing. */
-function internalSubset(text: string): Subset | null {
-  const start = text.indexOf("<!DOCTYPE");
-  if (start < 0) return null;
-  let i = start + 9;
-  while (i < text.length) {
-    const c = text[i];
-    if (c === '"' || c === "'") {
-      i = pastQuote(text, i);
-      if (i < 0) return null;
-    } else if (c === ">") return null;
-    else if (c === "[") break;
-    else i++;
-  }
-  const open = i + 1;
-  i = open;
-  while (i < text.length) {
-    const c = text[i];
-    if (c === '"' || c === "'") {
-      i = pastQuote(text, i);
-      if (i < 0) return null;
-    } else if (text.startsWith("<!--", i)) {
-      const end = text.indexOf("-->", i + 4);
-      if (end < 0) return null;
-      i = end + 3;
-    } else if (c === "]") {
-      const close = text.indexOf(">", i);
-      return { body: text.slice(open, i), end: close < 0 ? text.length : close + 1 };
-    } else i++;
-  }
-  return null;
-}
-
 const ENTITY_REF = /&([A-Za-z_:][\w.:-]*);/g;
 
 /** What a file's declared XML entities would grow it to, and whether it declares any that read from outside it. A
  *  "billion laughs" file declares ten entities that each repeat the one before ten times: a few hundred bytes that
  *  write out to gigabytes before anything is drawn. */
 function entityProblem(text: string): SvgProblem | null {
-  const subset = internalSubset(text);
+  const { subset } = prolog(text);
   if (!subset) return null;
   const values = new Map<string, string>();
   const decl = /<!ENTITY\s+(%\s+)?([^\s"']+)\s*(?:"([^"]*)"|'([^']*)'|(\w+))/g;

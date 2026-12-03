@@ -9,11 +9,14 @@ import {
   drawnElementCount,
   isSvgStill,
   linksDocument,
+  svgByContent,
   svgSniff,
+  SVG_MAX_BYTES,
   SVG_MAX_EDGE,
   SVG_MAX_ELEMENTS,
   SVG_MAX_STATED_EDGE,
   SVG_MIN_EDGE,
+  SVG_OPENS_LIKE_ONE,
   SVG_READS_OUTSIDE,
   SVG_TEXT_GROWS,
   SVG_TOO_MANY,
@@ -24,6 +27,7 @@ import {
   svgTextOf,
   svgTextProblem,
   svgTooBig,
+  svgTooBigToTell,
   svgViewBox,
 } from "./svgPicture";
 
@@ -314,6 +318,25 @@ describe("what the text alone says before anything parses it", () => {
     expect(svgTextProblem(`<!DOCTYPE svg PUBLIC "a" "b"><svg>&x;&x;</svg>`)).toBeNull();
   });
 
+  // The declarations measured are the ones the XML reader reads (art-daddy/backlog#350): the DOCTYPE the sniff found, read
+  // the way it is.
+  it("reads the declarations past processing instructions that hold its brackets, and not a DOCTYPE inside a comment", () => {
+    const outside = `<!ENTITY x SYSTEM "f">`;
+    expect(svgTextProblem(`<!DOCTYPE svg [<?pi ] > ?>${outside}]><svg/>`)).toBe(SVG_READS_OUTSIDE);
+    const laughs = LAUGHS.replace("<!DOCTYPE svg [", "<!DOCTYPE svg [<?editor ]>?>");
+    expect(laughs).not.toBe(LAUGHS);
+    expect(svgTextProblem(laughs)).toBe(SVG_TEXT_GROWS);
+    // A comment that holds what looks like a DOCTYPE is a comment: the real one after it is the one read...
+    const decoy = LAUGHS.replace(
+      "<!DOCTYPE svg [",
+      `<!-- <!DOCTYPE svg [<!ENTITY lol0 "x">]> -->\n<!DOCTYPE svg [`,
+    );
+    expect(decoy).not.toBe(LAUGHS);
+    expect(svgTextProblem(decoy)).toBe(SVG_TEXT_GROWS);
+    // ...and with no real one, there are no declarations to refuse.
+    expect(svgTextProblem(`<!-- <!DOCTYPE svg [${outside}]> --><svg>&x;</svg>`)).toBeNull();
+  });
+
   it("measures what entities write out, as XML writes them", () => {
     const doc = (decls: string, body: string) =>
       `<!DOCTYPE svg [${decls}]><svg xmlns="http://www.w3.org/2000/svg"><text>${body}</text></svg>`;
@@ -478,6 +501,9 @@ describe("what a file's first bytes say it is", () => {
       `<?xml-stylesheet href="a.css"?><svg:svg xmlns:svg="http://www.w3.org/2000/svg"/>`,
       `<!DOCTYPE svg [<!ENTITY a "]>"><!-- ]> ' --><!ENTITY b '>'>]><svg/>`,
       `<!DOCTYPE svg [<!--]>-->]><svg/>`, // a comment shorter than its own markers
+      // A processing instruction in the declarations holds brackets of its own (art-daddy/backlog#350).
+      `<!DOCTYPE svg [<?editor value ] > still-inside-pi?>]><svg/>`,
+      `<!DOCTYPE svg [<?a "?><!ENTITY b ']>'>]><svg/>`, // and a quote in one opens no literal
       `<svg width="10" height="10"><path d="M0 0h10"/></svg>`, // copied out of a web page
     ])
       expect(sniff(text), text).toBe("svg");
@@ -500,6 +526,8 @@ describe("what a file's first bytes say it is", () => {
       "<!-- never closed",
       "<?xml never closed",
       `<!DOCTYPE svg [<!ENTITY a "b">`,
+      // XML has one DOCTYPE: a second is no prolog of an SVG (and its declarations are none the check would read).
+      `<!DOCTYPE svg><!DOCTYPE svg [<!ENTITY a "b">]><svg/>`,
     ])
       expect(sniff(text), JSON.stringify(text)).toBe("not-svg");
     for (const bytes of [
@@ -541,6 +569,7 @@ describe("what a file's first bytes say it is", () => {
       text.map((s) => `<!ENTITY e "${s}>]'">`),
       text.map((s) => `<!ENTITY e '${s}>]"'>`),
       text.map((s) => `<!--${s} ]> -->`),
+      text.map((s) => `<?pi ${s} ]> '"?>`),
     );
     const doctype = fc.array(decl, { maxLength: 4 }).map((ds) => `<!DOCTYPE svg [${ds.join("")}]>`);
     fc.assert(
@@ -561,6 +590,93 @@ describe("what a file's first bytes say it is", () => {
         },
       ),
       { numRuns: 300 },
+    );
+  });
+});
+
+// What a door makes of a file from what is in it (art-daddy/backlog#350): its first bytes, and all of it when its notes
+// run on past those, so an SVG is never taken for something else because of how much a door looked at first.
+describe("what a file is, told from as much of it as that takes", () => {
+  const utf8 = (s: string) => new TextEncoder().encode(s);
+  const SVG = `<svg xmlns="http://www.w3.org/2000/svg"/>`;
+  const told = async (file: string, headBytes: number) => {
+    const bytes = utf8(file);
+    let reads = 0;
+    const verdict = await svgByContent(bytes.subarray(0, headBytes), bytes.length, async () => {
+      reads++;
+      return bytes;
+    });
+    return { verdict, reads };
+  };
+
+  it("reads no further than the first bytes when they say what it is", async () => {
+    expect(await told(SVG, 8)).toEqual({ verdict: { sniff: "svg", bytes: null }, reads: 0 });
+    expect(await told("hello, world", 4)).toEqual({
+      verdict: { sniff: "not-svg", bytes: null },
+      reads: 0,
+    });
+  });
+
+  it("reads all of one whose notes run past its first bytes, and tells an SVG from it", async () => {
+    const file = `<!--${"n".repeat(100)}-->${SVG}`;
+    expect(await told(file, 50)).toEqual({
+      verdict: { sniff: "svg", bytes: utf8(file) },
+      reads: 1,
+    });
+    expect(await told(`<!--${"n".repeat(100)}--><html/>`, 50)).toEqual({
+      verdict: SVG_OPENS_LIKE_ONE,
+      reads: 1,
+    });
+  });
+
+  it("refuses, without reading on, one that starts like an SVG and is larger than one may be", async () => {
+    const head = utf8(`<!--${"n".repeat(100)}`);
+    let reads = 0;
+    const readAll = async () => {
+      reads++;
+      return head;
+    };
+    expect(await svgByContent(head, SVG_MAX_BYTES + 1, readAll)).toEqual(
+      svgTooBigToTell(SVG_MAX_BYTES + 1),
+    );
+    expect(reads).toBe(0);
+    expect(svgTooBigToTell(SVG_MAX_BYTES + 1).tooBig).toBe(true);
+    // At the limit it may still be an SVG, so all of it is read.
+    expect(await svgByContent(head, SVG_MAX_BYTES, readAll)).toBe(SVG_OPENS_LIKE_ONE);
+    expect(reads).toBe(1);
+  });
+
+  // The rule wherever the first look ends: an SVG is told as one, and nothing else is.
+  it("calls an SVG one and nothing else one, wherever the first look ends", async () => {
+    const text = fc.stringMatching(/^[a-zA-Z0-9 .,;:=#/]*$/);
+    const misc = fc.oneof(
+      fc.constantFrom(" ", "\n"),
+      text.map((s) => `<!--${s}-->`),
+      text.map((s) => `<?pi ${s}?>`),
+    );
+    const doctype = fc.constantFrom("", `<!DOCTYPE svg [<?pi ]> ?><!ENTITY e "]>">]>`);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(misc, { maxLength: 3 }),
+        doctype,
+        fc.array(misc, { maxLength: 3 }),
+        fc.constantFrom("svg", "svg:svg", "svgx", "html"),
+        fc.nat(),
+        async (before, dt, after, root, at) => {
+          const file = `${before.join("")}${dt}${after.join("")}<${root} width="1"/>`;
+          const bytes = utf8(file);
+          const head = bytes.subarray(0, at % (bytes.length + 1));
+          const verdict = await svgByContent(head, bytes.length, async () => bytes);
+          const firstLook = svgSniff(head, head.length >= bytes.length);
+          if (root === "svg" || root === "svg:svg")
+            return "sniff" in verdict && verdict.sniff === "svg";
+          // Not one: said so, or refused in words when the first look could not say.
+          return "sniff" in verdict
+            ? verdict.sniff === "not-svg"
+            : verdict === SVG_OPENS_LIKE_ONE && firstLook === "unknown";
+        },
+      ),
+      { numRuns: 400 },
     );
   });
 });

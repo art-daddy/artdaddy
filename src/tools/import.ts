@@ -19,12 +19,13 @@ import {
 import { encodeVideoForGemini } from "./geminiEncode";
 import { undecodableImageReason } from "./imageDims";
 import { missingIndexReason } from "../media/mp4Index";
-import { drawSvgBytes, stillPicturePath } from "../media/stillPicture";
+import { drawSvgBytes, keepSvgPicture } from "../media/stillPicture";
 import type { DrawnSvg } from "../media/svgDraw";
 import {
   isSvgStill,
   SVG_MAX_BYTES,
   SVG_NOT_ONE,
+  svgByContent,
   svgSniff,
   svgTooBig,
   type SvgProblem,
@@ -88,9 +89,15 @@ function kindOf(ext: string): MediaKind | null {
   return null;
 }
 /** The kind a file's first bytes say, for a file whose name says none: an SVG is a picture whatever it is called
- *  (media/svgPicture.ts svgSniff). The door decides again from all of it. */
+ *  (media/svgPicture.ts svgSniff), and so is a file whose first bytes may still be one's. The door decides again from
+ *  all of it, and refuses one that is not an SVG after all (svgByContent). */
 function kindByContent(head: Uint8Array, whole: boolean): MediaKind | null {
-  return svgSniff(head, whole) === "svg" ? "image" : null;
+  return svgSniff(head, whole) === "not-svg" ? null : "image";
+}
+/** kindByContent of a file on disk, from its first bytes (all of it when it is shorter than those). */
+async function kindOfFile(store: ProjectStoreAccess, path: string): Promise<MediaKind | null> {
+  const head = await store.readHead(path, HEAD_BYTES);
+  return head ? kindByContent(head, head.length < HEAD_BYTES) : null;
 }
 function baseName(p: string): string {
   return p.replace(/\\/g, "/").split("/").filter(Boolean).pop() || "";
@@ -536,11 +543,12 @@ export async function registerLibraryClip(
   }
 }
 
-/** Whether what the door was handed is an SVG, decided ONCE, here, from what is in it (media/svgPicture.ts svgSniff),
- *  never from its name or its type, which a caller chooses. An SVG is drawn now, or refused with why. A file whose name
- *  or type says SVG but whose content is not one is refused too: every reader tells an SVG by the name of the file it
- *  reads (media/stillPicture.ts), so a name and a content that disagree would be read two ways. Null when it is not an
- *  SVG and nothing calls it one. */
+/** Whether what the door was handed is an SVG, decided ONCE, here, from what is in it (media/svgPicture.ts
+ *  svgByContent), never from its name or its type, which a caller chooses. An SVG is drawn now, or refused with why. A
+ *  file whose name or type says SVG but whose content is not one is refused too: every reader tells an SVG by the name
+ *  of the file it reads (media/stillPicture.ts), so a name and a content that disagree would be read two ways. So is
+ *  one that starts like an SVG, with notes that run past its first bytes, and is not one, or is too large to be one:
+ *  nothing else ArtDaddy takes starts that way. Null when it is not an SVG and nothing calls it one. */
 async function svgAtDoor(
   store: ProjectStoreAccess,
   staged: StagedFile | null,
@@ -568,17 +576,12 @@ async function svgAtDoor(
     }
   };
   const head = staged ? staged.head : raw!.subarray(0, HEAD_BYTES);
-  let sniff = svgSniff(head, head.length >= size);
-  let bytes: Uint8Array | null = null;
-  if (sniff === "unknown") {
-    // Only a file that opens with more than HEAD_BYTES of XML comments and declarations gets here.
-    if (size > SVG_MAX_BYTES) return called ? refuse(svgTooBig(size)) : null;
-    bytes = await whole();
-    sniff = svgSniff(bytes, true);
-  }
-  if (sniff === "not-svg") return called ? refuse(SVG_NOT_ONE) : null;
+  const told = await svgByContent(head, size, whole);
+  // A file named as an SVG is refused in the words for one; any other only when it starts like one and is not.
+  if ("why" in told) return refuse(called ? (told.tooBig ? svgTooBig(size) : SVG_NOT_ONE) : told);
+  if (told.sniff === "not-svg") return called ? refuse(SVG_NOT_ONE) : null;
   if (size > SVG_MAX_BYTES) return refuse(svgTooBig(size));
-  bytes ??= await whole();
+  const bytes = told.bytes ?? (await whole());
   const drawn = await drawSvgBytes(bytes);
   if ("why" in drawn) return refuse(drawn);
   return { bytes, drawn };
@@ -631,23 +634,19 @@ async function registerLibraryClipInner(
   const id = `media_${staged ? staged.id12 : await sha256Hex12(raw!)}`;
   // Every reader tells an SVG by the name of the file it reads, so an SVG is always kept under a name that says so.
   const ext = svg ? ".svg" : extOf(filename) || defaultExt(kind);
-  // EXTERNAL (referenced-in-place): record the absolute source path, copy nothing. A linked SVG whose own name does not
-  // end in .svg would be read as something else, so it is copied in under a name that does.
+  // EXTERNAL (referenced-in-place): record the absolute source path, copy nothing. A linked SVG that the readers would
+  // not take for one by its own name (media/svgPicture.ts isSvgStill: a name ending in .svg, `.svg` alone is none) is
+  // copied in under a name that does.
   const external =
     typeof externalPath === "string" &&
     externalPath.trim().length > 0 &&
-    !(svg && extOf(externalPath) !== ".svg");
+    !(svg && !isSvgStill(externalPath));
   const rel = external ? externalPath!.replace(/\\/g, "/") : `library/${id}${ext}`;
   const dest = external ? null : joinPath(store.projectDir, rel);
-  if (svg) {
-    // The picture before the row, as the bytes are: a row is never published for an SVG whose picture is not there.
-    try {
-      await store.writeBytesAtomic(await stillPicturePath(store, dest ?? rel), svg.drawn.png);
-    } catch (e) {
-      await staged?.discard();
-      throw e;
-    }
-  }
+  // An SVG's picture is kept AFTER its row is published (below), for the file the row names: a row that is never
+  // published leaves no picture behind (art-daddy/backlog#348), and one whose picture is not there yet (the app stopped
+  // between the two) has it drawn on first use (media/stillPicture.ts).
+  const picture: { of: string | null } = { of: null };
   // Stage the bytes FIRST (content-addressed, lock-free — no two writers contend on a hash path); the
   // authoritative catalog row is published through the gated commit below. `wroteBytes` tracks whether
   // THIS call created the file, so a rejected publish cleans up only its own staged bytes.
@@ -724,14 +723,17 @@ async function registerLibraryClipInner(
               );
           }
         }
-        if (already)
+        if (already) {
+          const path = String(already.path ?? rel);
+          picture.of = already.external ? path : joinPath(store.projectDir, path);
           return {
             id,
-            path: String(already.path ?? rel),
+            path,
             filename: String(already.filename ?? filename),
             kind,
             existed: true,
           };
+        }
 
         cat.clips.push({
           id,
@@ -750,10 +752,15 @@ async function registerLibraryClipInner(
         if (!committed)
           throw new ProjectClosingError("library.import abandoned — the project session ended");
         gctx?.markCommitted(); // a real catalog change advances the document revision
+        picture.of = dest ?? rel;
         return { id, path: rel, filename: filename || `${id}${ext}`, kind, existed: false };
       },
       { origin: opts?.origin, signal: opts?.signal },
     );
+    // The picture of the file the row names, now that there is one: a second link to the same drawing (the row it
+    // already has names another file) makes none of its own.
+    if (svg && picture.of && isSvgStill(picture.of))
+      await keepSvgPicture(store, picture.of, svg.drawn.png);
     return entry;
   } catch (e) {
     // Rejected/abandoned late publish (closing / superseded / aborted / stale session): the catalog was
@@ -861,7 +868,9 @@ export async function finalizePendingClip(
   const kind = String(row.kind ?? "video");
   // Whether a file is an SVG is told from what is in it, and every reader tells an SVG by its file's name: a generation
   // that came back as an SVG would sit under this row's name and be read as something it is not.
-  if (svgSniff(bytes.subarray(0, HEAD_BYTES), bytes.length <= HEAD_BYTES) === "svg")
+  const told = await svgByContent(bytes.subarray(0, HEAD_BYTES), bytes.length, async () => bytes);
+  if ("why" in told) throw new Error(`the generated ${kind} can't be used as media: ${told.why}.`);
+  if (told.sniff === "svg")
     throw new Error(
       `the generated ${kind} can't be used as media: it came back as an SVG drawing, which ArtDaddy does not take from a generation.`,
     );
@@ -1046,7 +1055,7 @@ async function importFromPath(
       explicitKind ??
       kindOf(extOf(filename)) ??
       kindOf(extOf(path)) ??
-      kindByContent((await store.readHead(path, HEAD_BYTES)) ?? new Uint8Array(), false);
+      (await kindOfFile(store, path));
     if (!kind) {
       return { ok: false, error: unsupportedMediaMessage(filename) };
     }

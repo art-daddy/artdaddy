@@ -25,7 +25,7 @@ import {
   unsupportedTypeText,
   VIDEO_EXTS,
 } from "../media/formats";
-import { setSvgDrawer } from "../media/stillPicture";
+import { setSvgDrawer, stillPicture } from "../media/stillPicture";
 import { prepareSvg } from "../media/svgDraw";
 import { SVG_MAX_BYTES } from "../media/svgPicture";
 import { importFileByReference } from "../lib/upload";
@@ -947,6 +947,36 @@ describe("pending (still-generating) media", () => {
     expect(await fs.exists(joinPath(DIR, `library/${id}.png`))).toBe(false);
   });
 
+  // A file can start with more notes than a first look holds (art-daddy/backlog#350): what it is is told from all of it.
+  it("tells an SVG whose notes run past the first look, and refuses what starts like one under the picture's name", async () => {
+    const fs = new MockFs();
+    const store = new ProjectStoreAccess(DIR, fs);
+    const notes = `<!--${"n".repeat(70 * 1024)}-->`;
+    const cases: [string, string][] = [
+      [
+        `${notes}<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>`,
+        "it came back as an SVG drawing, which ArtDaddy does not take from a generation",
+      ],
+      [
+        `${notes}<html><body>busy</body></html>`,
+        "it starts like an SVG picture, but what is in it is not one",
+      ],
+      [
+        `<!--${"n".repeat(17 * 1024 * 1024)}-->`,
+        "it starts like an SVG picture, and at 17.0 MB it is larger than an SVG picture can be (at most 16.0 MB)",
+      ],
+    ];
+    for (const [text, why] of cases) {
+      const id = newPendingMediaId();
+      await registerPendingClip(store, { id, filename: "shot.png", kind: "image" });
+      await expect(finalizePendingClip(store, id, new TextEncoder().encode(text))).rejects.toThrow(
+        `the generated image can't be used as media: ${why}.`,
+      );
+      expect((await rows(fs)).find((r) => r.id === id)?.status).toBe("generating");
+      expect(await fs.exists(joinPath(DIR, `library/${id}.png`))).toBe(false);
+    }
+  });
+
   it("refuses to finalize a generated video that has no index", async () => {
     const fs = new MockFs();
     const store = new ProjectStoreAccess(DIR, fs);
@@ -1230,10 +1260,10 @@ describe("what an agent's import says about the words", () => {
   });
 });
 
-// An SVG comes in as a picture (art-daddy/backlog#338): the door draws it into a PNG BEFORE its row exists, where every
-// consumer reads pictures from (media/stillPicture.ts), or refuses it with why. The drawing itself needs a browser
-// (src/media/svgPicture.smoke.e2e.ts), so here the drawer is the real one up to the canvas: the real checks on the real
-// text, then a PNG of the size they chose.
+// An SVG comes in as a picture (art-daddy/backlog#338): the door draws it into a PNG, kept once its row is published,
+// where every consumer reads pictures from (media/stillPicture.ts), or refuses it with why. The drawing itself needs a
+// browser (src/media/svgPicture.smoke.e2e.ts), so here the drawer is the real one up to the canvas: the real checks on
+// the real text, then a PNG of the size they chose.
 describe("an SVG brought in through any door", () => {
   const SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="50" height="50" fill="#f00"/></svg>`;
   const utf8 = (s: string) => new TextEncoder().encode(s);
@@ -1459,6 +1489,111 @@ describe("an SVG brought in through any door", () => {
       expect(fs.moved).not.toContain(joinPath("D:/Brand/mark"));
       expect(fs.bytes.get(joinPath("D:/Brand/mark"))).toEqual(utf8(SVG));
       expect(fs.bytes.get(joinPath(DIR, "library/media_0123456789ab.svg"))).toEqual(utf8(SVG));
+    });
+  });
+
+  // A row that is never published leaves no picture behind (art-daddy/backlog#348): the picture is kept once the row is,
+  // for the file the row names, and one the app had no time to keep is drawn on first use.
+  describe("keeps its picture for a published row only", () => {
+    const pictures = (fs: MockFs) => [...fs.bytes.keys()].filter((k) => k.includes("/proxies/"));
+    const LINKED = "D:/Brand/logo.svg";
+
+    for (const [how, linked] of [
+      ["linked", LINKED],
+      ["copied in", undefined],
+    ] as const) {
+      it(`${how}: a publish the closed project abandons leaves no picture`, async () => {
+        const fs = new MockFs();
+        fs.bytes.set(joinPath(LINKED), utf8(SVG));
+        const store = new ProjectStoreAccess(DIR, fs);
+        endProjectSession(DIR);
+        await expect(
+          registerLibraryClip(store, utf8(SVG), "logo.svg", "image", undefined, linked),
+        ).rejects.toBeInstanceOf(ProjectClosingError);
+        expect(drawn).toEqual([SVG]); // drawn at the door, and not kept
+        expect(await rows(fs)).toEqual([]);
+        expect(pictures(fs)).toEqual([]);
+      });
+
+      it(`${how}: a publish a Stop turned back leaves no picture`, async () => {
+        const fs = new MockFs();
+        fs.bytes.set(joinPath(LINKED), utf8(SVG));
+        registerTestDocument(DIR);
+        const stopped = new AbortController();
+        stopped.abort();
+        await expect(
+          registerLibraryClip(
+            new ProjectStoreAccess(DIR, fs),
+            utf8(SVG),
+            "logo.svg",
+            "image",
+            undefined,
+            linked,
+            { signal: stopped.signal },
+          ),
+        ).rejects.toBeInstanceOf(MutationAbortedError);
+        expect(await rows(fs)).toEqual([]);
+        expect(pictures(fs)).toEqual([]);
+      });
+
+      it(`${how}: a catalog the disk will not write leaves no picture`, async () => {
+        class FullDisk extends MockFs {
+          async writeTextFile(p: string, c: string): Promise<void> {
+            if (p.includes("library.json")) throw new Error("ENOSPC: no space left on device");
+            return super.writeTextFile(p, c);
+          }
+        }
+        const fs = new FullDisk();
+        fs.bytes.set(joinPath(LINKED), utf8(SVG));
+        await expect(
+          registerLibraryClip(
+            new ProjectStoreAccess(DIR, fs),
+            utf8(SVG),
+            "logo.svg",
+            "image",
+            undefined,
+            linked,
+          ),
+        ).rejects.toThrow(/ENOSPC/);
+        expect(pictures(fs)).toEqual([]);
+      });
+    }
+
+    it("a second link to the same drawing makes no picture of its own: the row names the first file", async () => {
+      const fs = new MockFs();
+      fs.bytes.set(joinPath(LINKED), utf8(SVG));
+      fs.bytes.set(joinPath("E:/Copies/logo-2.svg"), utf8(SVG));
+      const first = (await importMediaTool({ source: { path: LINKED } }, ctxWith(fs))) as Any;
+      const again = (await importMediaTool(
+        { source: { path: "E:/Copies/logo-2.svg" } },
+        ctxWith(fs),
+      )) as Any;
+      expect(again).toMatchObject({ ok: true, media_ref: first.media_ref, existed: true });
+      expect(pictures(fs)).toEqual([pictureOf(LINKED)]);
+    });
+
+    it("a picture the app had no time to keep once the row was published is drawn on first use", async () => {
+      class StopsAtPictures extends MockFs {
+        stopped = true;
+        async writeBytes(p: string, b: Uint8Array): Promise<void> {
+          if (this.stopped && p.includes("/proxies/")) throw new Error("the app stopped here");
+          return super.writeBytes(p, b);
+        }
+      }
+      const fs = new StopsAtPictures();
+      fs.bytes.set(joinPath(LINKED), utf8(SVG));
+      const r = (await importMediaTool({ source: { path: LINKED } }, ctxWith(fs))) as Any;
+      expect(r).toMatchObject({ ok: true, kind: "image", external: true });
+      expect(pictures(fs)).toEqual([]);
+      // The next launch: the first consumer asks for the picture.
+      fs.stopped = false;
+      const runner = { run: vi.fn() } as Any;
+      expect(await stillPicture(new ProjectStoreAccess(DIR, fs), runner, LINKED)).toEqual({
+        path: pictureOf(LINKED),
+      });
+      expect(pngSize(fs, pictureOf(LINKED))).toEqual([1024, 512]);
+      expect(drawn).toEqual([SVG, SVG]);
+      expect(runner.run).not.toHaveBeenCalled();
     });
   });
 

@@ -543,7 +543,7 @@ describe("an SVG's pixels are read only through the PNG drawn from it", () => {
   // The same walk over SVGs brought in by import_media however the agent named or typed them. Whether a file is an SVG
   // is decided once, at the door, from what is in it, and every reader tells one by the name of the file it reads: each
   // reader must read the PNG drawn from the very file the library row names, and never the SVG, wherever it is kept.
-  const IMPORTS: [string, string, Record<string, unknown>][] = [
+  const IMPORTS: [string, string, Record<string, unknown>, string?][] = [
     [
       "an .svg path under a name of the agent's own",
       "D:/Footage/brand-logo.svg",
@@ -559,16 +559,31 @@ describe("an SVG's pixels are read only through the PNG drawn from it", () => {
       "D:/Footage/brand-badge",
       { source: { path: "D:/Footage/brand-badge", mimeType: "image/svg+xml" } },
     ],
+    // art-daddy/backlog#350: a file named only ".svg" (no reader takes that for an SVG's name), and one whose notes run
+    // past the door's first look.
+    [
+      "a path whose file is named only '.svg'",
+      "D:/Footage/.svg",
+      { source: { path: "D:/Footage/.svg" } },
+    ],
+    [
+      "a path with no extension, whose notes run past the door's first look",
+      "D:/Footage/brand-seal",
+      { source: { path: "D:/Footage/brand-seal" } },
+      `<!--${"n".repeat(70 * 1024)}-->${SVG_TEXT}`,
+    ],
   ];
-  /** Import `args` (the SVG at `original` first), then run the call the import's ref makes, on the same project. The
-   *  calls the import made are not the reader's. Returns where the SVG is now, and where its picture is. */
+  /** Import `args` (the SVG at `original` first, `text` or the usual one), then run the call the import's ref makes, on
+   *  the same project. The calls the import made are not the reader's. Returns where the SVG is now, and where its
+   *  picture is. */
   async function importThenRun(
     original: string,
     args: Record<string, unknown>,
     call: Call,
+    text = SVG_TEXT,
   ): Promise<{ svgs: string[]; picture: string }> {
     const store = seed();
-    fs.put(original, SVG_TEXT);
+    fs.put(original, text);
     registerTestDocument(DIR);
     const registry = createToolRegistry(() => agentToolContext({ store, runner }));
     const imported = (await registry.run("import_media", args)) as Any;
@@ -588,12 +603,12 @@ describe("an SVG's pixels are read only through the PNG drawn from it", () => {
       picture: joinPath(DIR, "internals/cache/proxies", imageProxyName(file)).toLowerCase(),
     };
   }
-  for (const [what, original, args] of IMPORTS) {
+  for (const [what, original, args, text] of IMPORTS) {
     for (const [param, spec] of Object.entries(PARAMS)) {
       if (spec.kind !== "library-ref" || !spec.call) continue;
       const call = spec.call;
       it(`${what}: ${param} never hands the SVG itself to ffmpeg or ffprobe`, async () => {
-        const { svgs } = await importThenRun(original, args, call);
+        const { svgs } = await importThenRun(original, args, call, text);
         const raw = calls.filter(
           (c) =>
             !blindProbe(c) && c.slice(1).some((a) => svgs.some((s) => a.toLowerCase().includes(s))),
@@ -603,8 +618,8 @@ describe("an SVG's pixels are read only through the PNG drawn from it", () => {
     }
     for (const param of PIXEL_READERS) {
       it(`${what}: ${param} reads the PNG drawn from it`, async () => {
-        const { picture } = await importThenRun(original, args, PARAMS[param].call!);
-        expect(drawn).toContain(SVG_TEXT);
+        const { picture } = await importThenRun(original, args, PARAMS[param].call!, text);
+        expect(drawn).toContain(text ?? SVG_TEXT);
         const read = calls.some(
           (c) =>
             (c[0] === "ffmpeg" || c[0] === "ffprobe") &&
