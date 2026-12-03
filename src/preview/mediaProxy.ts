@@ -20,6 +20,7 @@ import {
 } from "./proxyPaths";
 import { decodeAnswers, decodesHere } from "./nativeDecode";
 import type { StreamFacts } from "./decodeKinds";
+import { fragmentedMp4 } from "./mp4Fragments";
 import { announceMediaDerived } from "./mediaDerived";
 import { makeStillFramePack } from "./stillFramePack";
 
@@ -176,10 +177,19 @@ async function deriveArtifacts(
       color_transfer: said("color_transfer"),
       color_primaries: said("color_primaries"),
     };
-    const playable =
+    const decodable =
       WEB_VIDEO_OK.has(codec) && WEB_CONTAINER_OK.test(container) && decodesHere(stream, answers);
+    // ...and its whole sample index sits where the preview's reader takes it from, its moov. A fragmented MP4 keeps its
+    // index in movie fragments through the file, of which the reader read only those in the first megabyte: the
+    // picture stopped there, or never came (mp4Fragments.ts, art-daddy/backlog#294). Such a file is copied whatever
+    // its codec, and so is one whose layout cannot be read: it is not known to be readable.
+    const fragmented = decodable
+      ? await fragmentedMp4((offset, length) => store.readRange(abs, offset, length))
+      : null;
+    if (signal?.aborted) return changed;
+    const playable = decodable && fragmented === false;
     console.debug(
-      `[mediaProxy] proxy check key=${key} codec=${codec || "?"} container=${container || "?"} needsProxy=${!!codec && !playable}`,
+      `[mediaProxy] proxy check key=${key} codec=${codec || "?"} container=${container || "?"} fragmented=${fragmented ?? "?"} needsProxy=${!!codec && !playable}`,
     );
     if (codec && !playable) {
       // Marked when it is decided: the preview then stops trying the original (decoding nothing, re-reading it on

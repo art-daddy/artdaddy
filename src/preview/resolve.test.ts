@@ -278,17 +278,31 @@ describe("resolvePreviewUrl", () => {
     expect(await resolvePreviewUrl(store, source)).toBe(`asset:///proj/${proxyRel(source)}`);
   });
 
-  // 6bebf115 approved any H.264 under a passing check, a 10-bit one included, and named its marker without the rule's
-  // revision: under the narrower rule that marker approves nothing, so the copy stays in use until the file is looked at
-  // again (mediaProxy.ts).
-  it("...and keeps the copy where only a marker written under the older, wider rule approved the original", async () => {
-    const source = "/proj/library/ten-bit.mp4";
-    const { store } = previewStore(
-      (p) => isCopy(p) || p === `/proj/internals/cache/proxies/${proxyKey(source)}.r4.h264-1.webok`,
-      (ref) => ref,
-    );
-    expect(await resolvePreviewUrl(store, source)).toBe(`asset:///proj/${proxyRel(source)}`);
-  });
+  // A marker written under an older, wider rule approves nothing under the narrower one, so the copy stays in use until
+  // the file is looked at again (mediaProxy.ts). 6bebf115 approved any H.264 under a passing check, a 10-bit one included,
+  // and named its marker without the rule's revision; m2 (#101 in staging, and earlier heads of #104) approved a
+  // fragmented MP4, whose picture stopped after the fragments the reader had read.
+  it.each([
+    ["6bebf115", "r4.h264-1.webok", { h264: true, hevc: false }],
+    ["#101 in staging (m2)", "r4.m2.h264-1.webok", { h264: true, hevc: false }],
+    [
+      "an earlier head of #104 (m2), both checks passing",
+      "r4.m2.h264-1.hevc-1.webok",
+      { h264: true, hevc: true },
+    ],
+  ] as const)(
+    "...and keeps the copy where only a marker written under an older, wider rule approved the original: %s",
+    async (_name, marker, answers) => {
+      vi.mocked(hevcDecodesCorrectly).mockResolvedValue(answers.hevc);
+      vi.mocked(hevcRefused).mockResolvedValue(!answers.hevc);
+      const source = "/proj/library/fragmented.mp4";
+      const { store } = previewStore(
+        (p) => isCopy(p) || p === `/proj/internals/cache/proxies/${proxyKey(source)}.${marker}`,
+        (ref) => ref,
+      );
+      expect(await resolvePreviewUrl(store, source)).toBe(`asset:///proj/${proxyRel(source)}`);
+    },
+  );
 
   // The HEVC check: an HEVC copied where it failed plays from its original in a session where it passes, as an H.264
   // copied while the H.264 check failed does; a session where it fails keeps the copy.

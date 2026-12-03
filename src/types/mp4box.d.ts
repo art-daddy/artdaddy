@@ -18,6 +18,8 @@ declare module "mp4box" {
     videoTracks: MP4VideoTrackInfo[];
     duration: number;
     timescale: number;
+    /** The moov declares movie fragments (an `mvex`). */
+    isFragmented: boolean;
   }
   export interface MP4Sample {
     is_sync: boolean;
