@@ -162,43 +162,6 @@ export function stillPicturePath(store: ProjectStoreAccess, abs: string): Promis
   return store.prepareArtifact(`proxies/${imageProxyName(abs)}`);
 }
 
-/** Keep `png`, the picture the import door drew from the SVG at `abs`, where every consumer looks for it, unless it is
- *  there or being made already. `abs` is a library copy, and the library names an SVG's copy by its bytes
- *  (tools/import.ts), so a picture already kept under its name was drawn from those very bytes. A consumer asking
- *  meanwhile shares this write, so the SVG is not drawn twice. Never throws: a picture that could not be kept is drawn on
- *  first use instead. */
-export async function keepSvgPicture(
-  store: ProjectStoreAccess,
-  abs: string,
-  png: Uint8Array,
-): Promise<void> {
-  let path: string;
-  try {
-    path = await stillPicturePath(store, abs);
-  } catch {
-    return;
-  }
-  const key = `${store.projectDir}\u0000${path}`;
-  const making = inFlight.get(key);
-  if (making) {
-    await making;
-    return;
-  }
-  const job = (async (): Promise<StillPicture> => {
-    if (await store.exists(path).catch(() => false)) return { path };
-    try {
-      await store.writeBytesAtomic(path, png);
-      return { path };
-    } catch {
-      return {
-        error: `'${abs.split(/[\\/]/).pop()}' was drawn, but its picture could not be saved`,
-      };
-    }
-  })().finally(() => inFlight.delete(key));
-  inFlight.set(key, job);
-  await job;
-}
-
 /** The upright, whole picture of `abs` as a PNG path, made on first use. Anything that is not a
  *  HEIF-family still or an SVG is its own picture and comes back unchanged. */
 export async function stillPicture(

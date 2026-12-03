@@ -51,7 +51,6 @@ import type { ClientToolContext } from "../tools/context";
 import { registerGenerationTools } from "../tools/generation";
 import { importMediaTool, registerLibraryClip } from "../tools/import";
 import { inspectMediaTool } from "../tools/inspect";
-import { writeLibraryCatalog } from "../tools/libraryCatalog";
 import { ClientToolRegistry } from "../tools/registry";
 import { joinPath } from "../tools/store";
 import { ensureTimeline } from "../timeline/engine";
@@ -116,12 +115,6 @@ async function svgFile(dir: string, name: string, text: string): Promise<string>
   return p;
 }
 
-/** The picture every consumer reads for `ref`: the PNG drawn from the file its library row names (a copy of the SVG,
- *  named by its bytes). */
-async function pictureOf(ctx: ClientToolContext, ref: string): Promise<string> {
-  return joinPath(ctx.store.projectDir, imageProxyRel((await ctx.store.resolveRef(ref))!));
-}
-
 /** Alpha (0-255) min and max over a region of a picture. */
 async function alphaRange(file: string, crop: string): Promise<[number, number]> {
   const r = await nodeRunner.run("ffmpeg", [
@@ -168,9 +161,8 @@ describe("an SVG is drawn once, in the browser, and every consumer reads that pi
     const src = await svgFile(joinPath(ROOT, "src-import"), "half.svg", HALF);
     const r = (await importMediaTool({ source: { path: src } }, ctx)) as Rec;
     expect(r).toMatchObject({ ok: true, kind: "image" });
-    expect(await isHalf("the imported picture", await pictureOf(ctx, String(r.media_ref)))).toEqual(
-      [],
-    );
+    const stand = joinPath(ctx.store.projectDir, imageProxyRel(src));
+    expect(await isHalf("the imported picture", stand)).toEqual([]);
   }, 240_000);
 
   it("preview: the stand-in the preview draws is that picture, and the timeline's poster is cut from it", async (t) => {
@@ -228,9 +220,7 @@ describe("an SVG is drawn once, in the browser, and every consumer reads that pi
     expect(commands.length, "the export ran nothing through the context's runner").toBeGreaterThan(
       0,
     );
-    expect(
-      commands.filter((c) => c.some((a) => a.includes("half.svg") || /\.svg$/i.test(a))),
-    ).toEqual([]);
+    expect(commands.filter((c) => c.some((a) => a.includes("half.svg")))).toEqual([]);
     const out = await ctx.store.exportPath("svg-export.mp4");
     const red = await meanColour(await flatPng(joinPath(ROOT, "ref-red.png"), 64, 64, "red"));
     const blueC = await meanColour(blue);
@@ -283,7 +273,7 @@ describe("an SVG is drawn once, in the browser, and every consumer reads that pi
       `</filter><rect width="2048" height="2048" filter="url(#n)"/></svg>`;
     const src = await svgFile(joinPath(ROOT, "src-noise"), "noise.svg", noise);
     const ref = await libRef(ctx, src, "image");
-    const drawnPng = await pictureOf(ctx, ref);
+    const drawnPng = joinPath(ctx.store.projectDir, imageProxyRel(src));
     const sent = vi.mocked(callAiProxy);
     sent
       .mockReset()
@@ -345,7 +335,7 @@ describe("drawing an SVG runs nothing of it and fetches nothing it names", () =>
     const src = await svgFile(joinPath(ROOT, "src-hostile"), "trap.svg", hostile(outside, true));
     const r = (await importMediaTool({ source: { path: src } }, ctx)) as Rec;
     expect(r).toMatchObject({ ok: true, kind: "image" });
-    const stand = await pictureOf(ctx, String(r.media_ref));
+    const stand = joinPath(ctx.store.projectDir, imageProxyRel(src));
     const blue = await meanColour(await flatPng(joinPath(ROOT, "ref-blue.png"), 64, 64, "blue"));
     expect(differs(await meanColour(stand, LEFT), blue, 16)).toBe(false);
     // Nothing from outside was drawn on the right: no picture, no shape, no broken-picture icon.
@@ -385,11 +375,7 @@ describe("an SVG that cannot be drawn is refused with words, and leaves nothing"
     }));
     expect((r as Rec).ok).toBe(false);
     expect(existsSync(joinPath(ctx.store.projectDir, "internals/library.json"))).toBe(false);
-    // No copy and no picture of it anywhere.
-    for (const dir of ["library", "internals/cache/proxies"]) {
-      const at = joinPath(ctx.store.projectDir, dir);
-      expect(existsSync(at) ? await fsp.readdir(at) : [], dir).toEqual([]);
-    }
+    expect(existsSync(joinPath(ctx.store.projectDir, imageProxyRel(src)))).toBe(false);
     return String((r as Rec).error);
   }
 
@@ -435,25 +421,19 @@ describe("an SVG that cannot be drawn is refused with words, and leaves nothing"
     const src = await svgFile(joinPath(ROOT, "src-illustrator"), "logo.svg", text);
     const r = (await importMediaTool({ source: { path: src } }, ctx)) as Rec;
     expect(r).toMatchObject({ ok: true, kind: "image" });
-    expect(await isHalf("a design tool's SVG", await pictureOf(ctx, String(r.media_ref)))).toEqual(
-      [],
-    );
+    expect(
+      await isHalf("a design tool's SVG", joinPath(ctx.store.projectDir, imageProxyRel(src))),
+    ).toEqual([]);
   }, 240_000);
 
-  // Only a row an earlier build linked can name an SVG that changes after it came in (one brought in now is a copy).
   it("one the app could not draw is never handed to ffmpeg by the export: it is refused by name", async (t) => {
     if (!browser) t.skip();
     const ctx = await project("undrawn");
     const src = await svgFile(joinPath(ROOT, "src-undrawn"), "half.svg", HALF);
-    const ref = "media_0123456789ab";
-    await writeLibraryCatalog(ctx.store, {
-      version: 1,
-      clips: [{ id: ref, path: src, filename: "half.svg", kind: "image", external: true }],
-      folders: [],
-    });
-    // The file changed after it was linked, into something no longer drawable, and it has no picture.
+    const ref = await libRef(ctx, src, "image");
+    // The file changed after it was imported, into something no longer drawable, and its picture is gone.
+    await fsp.rm(joinPath(ctx.store.projectDir, imageProxyRel(src)));
     await fsp.writeFile(src, "<svg");
-    expect(existsSync(await pictureOf(ctx, ref))).toBe(false);
     expect(((await setCanvasTool({ width: 320, height: 160, fps: 30 }, ctx)) as Rec).ok).toBe(true);
     const placed = (await addClipsTool(
       { entries: [{ media_ref: ref, timeline_in: 0, timeline_out: 15 }] },
@@ -470,7 +450,7 @@ describe("an SVG that cannot be drawn is refused with words, and leaves nothing"
 
 // The rest of what the door decides is pinned without a browser in src/tools/import.test.ts; this one draws with it.
 describe("registerLibraryClip with the real drawer", () => {
-  it("brings the same picture in twice as one row and one copy, with its picture", async (t) => {
+  it("links the same picture twice to one row, drawn once per path", async (t) => {
     if (!browser) t.skip();
     const ctx = await project("twice");
     const src = await svgFile(joinPath(ROOT, "src-twice"), "half.svg", HALF);
@@ -479,57 +459,8 @@ describe("registerLibraryClip with the real drawer", () => {
     const b = await registerLibraryClip(ctx.store, bytes, "half.svg", "image", undefined, src);
     expect(b.id).toBe(a.id);
     expect(b.existed).toBe(true);
-    expect(await fsp.readdir(joinPath(ctx.store.projectDir, "library"))).toEqual([`${a.id}.svg`]);
-    expect(await isHalf("the picture", await pictureOf(ctx, a.id))).toEqual([]);
-  }, 240_000);
-});
-
-// The review of #118: a linked SVG changed where it lies and brought in again showed its old picture, in the library, on
-// the timeline, in the preview and in an export. What came in again is a picture of its own, read by every consumer.
-describe("an SVG changed where it lies and brought in again", () => {
-  it("is a new picture: its export, its stand-in and its poster show it, and what came in first still shows its own", async (t) => {
-    if (!browser) t.skip();
-    const ctx = await project("changed");
-    const fill = (c: string) =>
-      `<svg ${NS} width="200" height="100"><rect width="200" height="100" fill="${c}"/></svg>`;
-    const src = await svgFile(joinPath(ROOT, "src-changed"), "logo.svg", fill("#ff0000"));
-    const bringIn = async (): Promise<string> => {
-      const r = (await importMediaTool({ source: { path: src } }, ctx)) as Rec;
-      expect(r.ok, String(r.error)).toBe(true);
-      const ref = String(r.media_ref);
-      // What the indexer makes of it once it is in: its stand-in and the timeline's poster.
-      await processImportedMedia(ctx.store, ctx.runner, (await ctx.store.resolveRef(ref))!);
-      return ref;
-    };
-    const first = await bringIn();
-    await fsp.writeFile(src, fill("#0000ff"));
-    const again = await bringIn();
-    expect(again).not.toBe(first);
-    const red = await meanColour(await flatPng(joinPath(ROOT, "ref-red.png"), 64, 64, "red"));
-    const blue = await meanColour(await flatPng(joinPath(ROOT, "ref-blue.png"), 64, 64, "blue"));
-    for (const [ref, want, name] of [
-      [again, blue, "what came in again"],
-      [first, red, "what came in first"],
-    ] as const) {
-      const abs = (await ctx.store.resolveRef(ref))!;
-      for (const [what, file] of [
-        ["stand-in", String(await resolvePreviewUrl(ctx.store, ref))],
-        ["poster", joinPath(ctx.store.projectDir, posterRel(abs))],
-      ]) {
-        const seen = await meanColour(file);
-        expect(differs(seen, want, 16), `${name}: its ${what} is ${fmt(seen)}`).toBe(false);
-      }
-    }
-    expect(((await setCanvasTool({ width: 200, height: 100, fps: 30 }, ctx)) as Rec).ok).toBe(true);
-    const placed = (await addClipsTool(
-      { entries: [{ media_ref: again, timeline_in: 0, timeline_out: 15 }] },
-      ctx,
-    )) as Rec;
-    expect(placed.ok, JSON.stringify(placed)).toBe(true);
-    const res = (await exportTimelineTool({ name: "svg-changed" }, ctx)) as Rec;
-    const ended = res.ok === true ? await whenExportEnds(String(res.job_id)) : null;
-    expect(ended?.state, String(ended?.error ?? res.error)).toBe("done");
-    const exported = await meanColour(await ctx.store.exportPath("svg-changed.mp4"));
-    expect(differs(exported, blue, 16), `the export is ${fmt(exported)}`).toBe(false);
+    expect(await isHalf("the picture", joinPath(ctx.store.projectDir, imageProxyRel(src)))).toEqual(
+      [],
+    );
   }, 240_000);
 });

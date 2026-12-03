@@ -3,8 +3,7 @@
 // model never has to pass a filesystem path downstream. Three sources: an HTTPS
 // `url` or base64 `bytes` are COPIED into the content-addressed library; a local
 // `path` (a file, or a directory of media) is LINKED in place — read-only, never
-// copied, deletion/GC never follow it (NLE-style referenced media); an SVG is the one
-// exception, always copied in (registerLibraryClip). The id is
+// copied, deletion/GC never follow it (NLE-style referenced media). The id is
 // `media_<sha256(bytes)[:12]>`, matching the backend library so the desktop client
 // + server agree on ids (byte-identical media dedups to one entry/file).
 import { isWebUrl } from "../../scripts/webUrl.mjs";
@@ -18,10 +17,9 @@ import {
   type MutationOrigin,
 } from "../project/MutationGate";
 import { encodeVideoForGemini } from "./geminiEncode";
-import { mediaIdOf } from "./hash";
 import { undecodableImageReason } from "./imageDims";
 import { missingIndexReason } from "../media/mp4Index";
-import { drawSvgBytes, keepSvgPicture } from "../media/stillPicture";
+import { drawSvgBytes, stillPicturePath } from "../media/stillPicture";
 import type { DrawnSvg } from "../media/svgDraw";
 import {
   isSvgStill,
@@ -633,23 +631,27 @@ async function registerLibraryClipInner(
       );
     }
   }
-  const id = svg
-    ? // Named by the very bytes that were drawn and are kept, read once at the door.
-      await mediaIdOf(svg.bytes)
-    : `media_${staged ? staged.id12 : await sha256Hex12(raw!)}`;
+  const id = `media_${staged ? staged.id12 : await sha256Hex12(raw!)}`;
   // Every reader tells an SVG by the name of the file it reads, so an SVG is always kept under a name that says so.
   const ext = svg ? ".svg" : extOf(filename) || defaultExt(kind);
-  // EXTERNAL (referenced-in-place): record the absolute source path, copy nothing. An SVG is never linked: it is copied
-  // in, named by what is in it (`library/media_<sha256>.svg`), so its drawn picture and everything made from that (the
-  // poster, a model's copy, the preview's) are named by its content too (preview/proxyPaths.ts keys them by the file a row
-  // names). Linked, an SVG changed where it lies and brought in again was shown with what had been made of it before.
-  const external = typeof externalPath === "string" && externalPath.trim().length > 0 && !svg;
+  // EXTERNAL (referenced-in-place): record the absolute source path, copy nothing. A linked SVG that the readers would
+  // not take for one by its own name (media/svgPicture.ts isSvgStill: a name ending in .svg, `.svg` alone is none) is
+  // copied in under a name that does.
+  const external =
+    typeof externalPath === "string" &&
+    externalPath.trim().length > 0 &&
+    !(svg && !isSvgStill(externalPath));
   const rel = external ? externalPath!.replace(/\\/g, "/") : `library/${id}${ext}`;
   const dest = external ? null : joinPath(store.projectDir, rel);
-  // An SVG's picture is kept AFTER its row is published (below), for the copy the row names: a row that is never
-  // published leaves no picture behind (art-daddy/backlog#348), and one whose picture is not there yet (the app stopped
-  // between the two) has it drawn on first use (media/stillPicture.ts).
-  const picture: { of: string | null } = { of: null };
+  if (svg) {
+    // The picture before the row, as the bytes are: a row is never published for an SVG whose picture is not there.
+    try {
+      await store.writeBytesAtomic(await stillPicturePath(store, dest ?? rel), svg.drawn.png);
+    } catch (e) {
+      await staged?.discard();
+      throw e;
+    }
+  }
   // Stage the bytes FIRST (content-addressed, lock-free — no two writers contend on a hash path); the
   // authoritative catalog row is published through the gated commit below. `wroteBytes` tracks whether
   // THIS call created the file, so a rejected publish cleans up only its own staged bytes.
@@ -726,25 +728,14 @@ async function registerLibraryClipInner(
               );
           }
         }
-        if (already) {
-          if (svg && already.external) {
-            // An earlier build linked these very bytes: the row now names their copy, written above, like every SVG.
-            already.path = rel;
-            delete already.external;
-            if (!(await writeLibraryCatalog(store, cat)))
-              throw new ProjectClosingError("library.import abandoned — the project session ended");
-            gctx?.markCommitted();
-          }
-          const path = String(already.path ?? rel);
-          picture.of = already.external ? null : joinPath(store.projectDir, path);
+        if (already)
           return {
             id,
-            path,
+            path: String(already.path ?? rel),
             filename: String(already.filename ?? filename),
             kind,
             existed: true,
           };
-        }
 
         cat.clips.push({
           id,
@@ -764,15 +755,10 @@ async function registerLibraryClipInner(
         if (!committed)
           throw new ProjectClosingError("library.import abandoned — the project session ended");
         gctx?.markCommitted(); // a real catalog change advances the document revision
-        picture.of = dest ?? rel;
         return { id, path: rel, filename: filename || `${id}${ext}`, kind, existed: false };
       },
       { origin: opts?.origin, signal: opts?.signal },
     );
-    // The picture of the copy the row names, now that there is one. A copy is named by its bytes, so the picture already
-    // kept for one (the same bytes brought in again) was drawn from them and stays.
-    if (svg && picture.of && isSvgStill(picture.of))
-      await keepSvgPicture(store, picture.of, svg.drawn.png);
     return entry;
   } catch (e) {
     // Rejected/abandoned late publish (closing / superseded / aborted / stale session): the catalog was
@@ -1033,8 +1019,7 @@ function joinExternal(dir: string, name: string): string {
 }
 
 /** import_media `source.path`: LINK a local file — or every media file in a local
- *  directory — into the library IN PLACE (read-only reference, never copied; an SVG is copied
- *  in, registerLibraryClip). Bytes
+ *  directory — into the library IN PLACE (read-only reference, never copied). Bytes
  *  are read ONLY to compute the content-hash id; the recorded path stays the external
  *  source, so deletion/GC never follow it. import is the ONLY tool allowed to read a
  *  path OUTSIDE the project (store.readBytes/readDir pass straight to fs); resolveWritable
@@ -1091,7 +1076,7 @@ async function importFromPath(
         return { ok: false, error: "link: not written — the project is closing" };
       throw e;
     }
-    // An SVG is copied in rather than linked (registerLibraryClip); one whose own name does not end in .svg says why.
+    // An SVG whose own file name does not end in .svg is copied in rather than linked (registerLibraryClip).
     const linked = !entry.path.startsWith("library/");
     const copied =
       !linked && isSvgStill(entry.path) && !isSvgStill(path)

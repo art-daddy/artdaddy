@@ -6,8 +6,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { copyIntoProject, offlineUnderPlayhead, relinkMedia } from "./mediaLink";
-import { setSvgDrawer, stillPicture } from "../media/stillPicture";
-import { imageProxyRel } from "../preview/proxyPaths";
 import { endProjectSession } from "../tools/coordinator";
 import { registerLibraryClip } from "../tools/import";
 import { writeLibraryCatalog } from "../tools/libraryCatalog";
@@ -49,14 +47,6 @@ const linked = (id: string, path: string, filename: string, kind = "video") => (
   kind,
   external: true,
 });
-
-/** The library's id for a file holding `text`: media_ and the first 12 hex digits of its SHA-256. */
-const idOf = async (text: string): Promise<string> => {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-  return `media_${Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0"))
-    .join("")
-    .slice(0, 12)}`;
-};
 
 /** A project whose catalog holds `clips`; `onDisk` are the absolute paths that exist. */
 function project(clips: Record<string, unknown>[], onDisk: string[]) {
@@ -289,23 +279,15 @@ describe("relinkMedia", () => {
     });
 
     it("is relinked to an SVG named as one, and the folder sweep passes over a file named otherwise", async () => {
-      const mark = await idOf(SVG);
-      const { fs, store } = project(
-        [
-          linked("media_logo", "D:/brand/logo.svg", "Logo", "image"),
-          linked(mark, "D:/brand/mark.svg", "mark.svg", "image"),
-        ],
-        [],
-      );
+      const { fs, store } = brand();
       fs.files.set(joinPath("E:/moved/mark.svg"), SVG);
       fs.files.set(joinPath("E:/moved/Logo"), SVG); // what the sweep would match for the row named "Logo"
-      expect(await relinkMedia(store, mark, "E:/moved/mark.svg")).toEqual({
+      expect(await relinkMedia(store, "media_mark", "E:/moved/mark.svg")).toEqual({
         ok: true,
-        relinked: [mark],
+        relinked: ["media_mark"],
         remaining: 1,
       });
-      // As the library's copy of it, like every SVG ("an SVG an earlier build linked", below).
-      expect(row(fs, mark)?.path).toBe(`library/${mark}.svg`);
+      expect(row(fs, "media_mark")?.path).toBe("E:/moved/mark.svg");
       expect(row(fs, "media_logo")?.path).toBe("D:/brand/logo.svg");
     });
 
@@ -342,11 +324,10 @@ describe("relinkMedia", () => {
       });
 
       it("is relinked under a name that says SVG", async () => {
-        const mark = await idOf(NOTES + SVG);
-        const { fs, store } = project([linked(mark, "D:/brand/mark.svg", "mark.svg", "image")], []);
+        const { fs, store } = brand();
         fs.files.set(joinPath("E:/moved/mark.svg"), NOTES + SVG);
-        expect((await relinkMedia(store, mark, "E:/moved/mark.svg")).ok).toBe(true);
-        expect(row(fs, mark)?.path).toBe(`library/${mark}.svg`);
+        expect((await relinkMedia(store, "media_mark", "E:/moved/mark.svg")).ok).toBe(true);
+        expect(row(fs, "media_mark")?.path).toBe("E:/moved/mark.svg");
       });
 
       it("is refused, in words, when it is no SVG after all or is larger than one may be", async () => {
@@ -604,128 +585,5 @@ describe("offlineUnderPlayhead", () => {
   it("is inert with nothing offline or no timeline", () => {
     expect(offlineUnderPlayhead(tl({ clips: [clip("media_a", 0, 100)] }), 50, [])).toEqual([]);
     expect(offlineUnderPlayhead(null, 50, ["media_a"])).toEqual([]);
-  });
-});
-
-// An SVG in the library is a copy of the bytes it was brought in with, named by them (tools/import.ts), so everything made
-// from it (its drawn picture, the poster, a model's copy) is named by its content and can never be another file's. A row
-// an earlier build LINKED to an SVG (only unreleased builds did) is pointed by a relink, the folder sweep or Copy into
-// project only at those very bytes, kept as such a copy: a changed SVG is a new picture, brought in by import.
-describe("an SVG an earlier build linked", () => {
-  const drawingIn = (fill: string) =>
-    `<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="${fill}"/></svg>`;
-  const RED = drawingIn("#ff0000");
-  const BLUE = drawingIn("#0000ff");
-  const GREEN = drawingIn("#00ff00");
-  const runner = { run: async () => ({ code: 1, stdout: "", stderr: "" }) };
-
-  beforeEach(() =>
-    // A picture that says what it was drawn from (this disk keeps text).
-    setSvgDrawer(async (text) => ({
-      png: new TextEncoder().encode(`picture of ${/fill="(#[0-9a-f]{6})"/.exec(text)?.[1]}`),
-      width: 10,
-      height: 10,
-    })),
-  );
-  afterEach(() => setSvgDrawer(null));
-
-  /** What every consumer reads for `id`: the picture drawn from the file its row names. */
-  async function pictureFor(store: ProjectStoreAccess, fs: DiskFs, id: string): Promise<string> {
-    const abs = await store.resolveRef(id);
-    if (!abs) return "offline";
-    const still = await stillPicture(store, runner, abs);
-    return "path" in still ? (fs.files.get(joinPath(still.path)) ?? "none") : still.error;
-  }
-  /** A picture drawn from other bytes under `file`'s name, as one made for a link to it before. */
-  const stalePictureUnder = (fs: DiskFs, file: string, fill: string) =>
-    fs.files.set(joinPath(DIR, imageProxyRel(file)), `picture of ${fill}`);
-
-  it("relinked to its own bytes where they moved: kept as a copy named by them, and shows them", async () => {
-    const id = await idOf(RED);
-    const { fs, store } = project([linked(id, "D:/brand/logo.svg", "logo.svg", "image")], []);
-    fs.files.set(joinPath("E:/moved/logo.svg"), RED);
-    stalePictureUnder(fs, "E:/moved/logo.svg", "#0000ff");
-    expect(await relinkMedia(store, id, "E:/moved/logo.svg")).toEqual({
-      ok: true,
-      relinked: [id],
-      remaining: 0,
-    });
-    expect(await pictureFor(store, fs, id)).toBe("picture of #ff0000");
-    expect(row(fs, id)).toMatchObject({ path: `library/${id}.svg` });
-    expect(row(fs, id)?.external).toBeUndefined();
-    expect(fs.files.get(joinPath(DIR, `library/${id}.svg`))).toBe(RED);
-    expect(fs.files.get(joinPath("E:/moved/logo.svg"))).toBe(RED); // the person's file stays where it is
-  });
-
-  it("is refused, in words, a file holding another picture, and nothing changes", async () => {
-    const id = await idOf(RED);
-    const { fs, store } = project([linked(id, "D:/brand/logo.svg", "logo.svg", "image")], []);
-    fs.files.set(joinPath("D:/brand/logo.svg"), BLUE); // changed where it was
-    stalePictureUnder(fs, "D:/brand/logo.svg", "#ff0000");
-    fs.files.set(joinPath("E:/moved/logo.svg"), BLUE);
-    const before = fs.files.get(CATALOG);
-    for (const picked of ["D:/brand/logo.svg", "E:/moved/logo.svg"])
-      expect(await relinkMedia(store, id, picked), picked).toEqual({
-        ok: false,
-        error:
-          "'logo.svg' holds another picture than the one 'logo.svg' was brought in with. An SVG is kept as a copy " +
-          "of what it held then, so import the changed file as a new picture.",
-      });
-    expect(fs.files.get(CATALOG)).toBe(before);
-    expect([...fs.files.keys()].filter((k) => k.includes("/library/"))).toEqual([]);
-  });
-
-  it("an image linked as another kind of picture is not pointed at an SVG", async () => {
-    const { fs, store } = project(
-      [linked("media_0123456789ab", "D:/brand/logo.png", "logo.png", "image")],
-      [],
-    );
-    fs.files.set(joinPath("E:/moved/logo.svg"), RED);
-    const before = fs.files.get(CATALOG);
-    expect((await relinkMedia(store, "media_0123456789ab", "E:/moved/logo.svg")).ok).toBe(false);
-    expect(fs.files.get(CATALOG)).toBe(before);
-  });
-
-  it("in the folder sweep: one holding its own bytes is copied in and shows them, one holding others stays offline", async () => {
-    const [a, b, c] = await Promise.all([RED, BLUE, GREEN].map(idOf));
-    const { fs, store } = project(
-      [
-        linked(a, "D:/brand/a.svg", "a.svg", "image"),
-        linked(b, "D:/brand/b.svg", "b.svg", "image"),
-        linked(c, "D:/brand/c.svg", "c.svg", "image"),
-      ],
-      [],
-    );
-    fs.files.set(joinPath("E:/moved/a.svg"), RED);
-    fs.files.set(joinPath("E:/moved/b.svg"), BLUE);
-    stalePictureUnder(fs, "E:/moved/b.svg", "#00ff00");
-    fs.files.set(joinPath("E:/moved/c.svg"), RED); // c.svg was changed after it was brought in
-    const swept = await relinkMedia(store, a, "E:/moved/a.svg");
-    expect(await pictureFor(store, fs, b)).toBe("picture of #0000ff");
-    expect(await pictureFor(store, fs, c)).toBe("offline");
-    expect(swept).toEqual({ ok: true, relinked: [a, b], remaining: 1 });
-    expect(row(fs, b)).toMatchObject({ path: `library/${b}.svg` });
-    expect(row(fs, c)).toMatchObject({ path: "D:/brand/c.svg", external: true });
-  });
-
-  it("copied into the project only while it holds the bytes it was brought in with", async () => {
-    const id = await idOf(RED);
-    const { fs, store } = project([linked(id, "D:/brand/logo.svg", "logo.svg", "image")], []);
-    fs.files.set(joinPath("D:/brand/logo.svg"), BLUE);
-    const before = fs.files.get(CATALOG);
-    const res = await copyIntoProject(store, id);
-    // No SVG is kept under a name that is not its own bytes'.
-    expect(fs.files.get(joinPath(DIR, `library/${id}.svg`)) ?? RED).toBe(RED);
-    expect(res).toEqual({
-      ok: false,
-      error:
-        "'logo.svg' has changed since it was brought in, so it is no longer the picture this item shows. Import " +
-        "it as a new picture.",
-    });
-    expect(fs.files.get(CATALOG)).toBe(before);
-    expect([...fs.files.keys()].filter((k) => k.includes("/library/"))).toEqual([]);
-    fs.files.set(joinPath("D:/brand/logo.svg"), RED);
-    expect(await copyIntoProject(store, id)).toEqual({ ok: true, path: `library/${id}.svg` });
-    expect(await pictureFor(store, fs, id)).toBe("picture of #ff0000");
   });
 });
