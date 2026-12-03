@@ -594,8 +594,11 @@ export function splitClipAt(track: Track, clip: Clip, at: number, newGroup: stri
   const right = JSON.parse(JSON.stringify(clip)) as Clip;
   right.id = newId("clip");
   if ("source_in" in clip && "source_out" in clip) {
+    // The source frame on screen at `at`: a slowed clip shows each frame for several timeline frames,
+    // so it is the frame at or before the exact position (floor), never the next one. Rounding to the
+    // nearest started a slowed piece half a frame ahead, so its window could end past its footage.
     const speed = Number(clip.speed ?? 1.0) || 1.0;
-    const srcAt = (clip.source_in as number) + Math.round((at - tin) * speed);
+    const srcAt = (clip.source_in as number) + Math.floor((at - tin) * speed + 1e-9);
     clip.timeline_out = at;
     clip.source_out = srcAt;
     right.timeline_in = at;
@@ -611,6 +614,43 @@ export function splitClipAt(track: Track, clip: Clip, at: number, newGroup: stri
   return right;
 }
 
+/** The cutter one edit uses for every cut it makes, so no piece starts past its clip's footage.
+ *
+ *  splitClipAt rounds a cut's source frame from the piece it is given. A piece that an earlier cut of
+ *  the same edit made already starts on a rounded frame, so cutting it again rounds twice: at 0.5x,
+ *  three cuts made earliest first walked the last piece off the end of its footage. So an edit cuts
+ *  each clip from its LAST cut to its first: every cut then lands on the piece that still starts where
+ *  the clip started, and is rounded once, from that origin. The cutter also remembers where each
+ *  clip's footage ended before the edit's first cut on it: a cut in the last half frame of slowed
+ *  footage would start its piece exactly there, with nothing to show, so it takes the last frame. */
+export function footageCutter(): (
+  track: Track,
+  clip: Clip,
+  at: number,
+  newGroup: string | null,
+) => Clip {
+  const footageEnd = new Map<Clip, number>();
+  return (track, clip, at, newGroup) => {
+    const linear =
+      typeof clip.source_in === "number" &&
+      typeof clip.source_out === "number" &&
+      clip.loop !== true &&
+      clip.stretch !== true;
+    if (linear && !footageEnd.has(clip)) footageEnd.set(clip, clip.source_out as number);
+    const right = splitClipAt(track, clip, at, newGroup);
+    if (linear) {
+      const end = footageEnd.get(clip) as number;
+      if ((right.source_in as number) >= end) {
+        const last = Math.max(clip.source_in as number, end - 1);
+        clip.source_out = last;
+        right.source_in = last;
+      }
+      footageEnd.set(right, end);
+    }
+    return right;
+  };
+}
+
 /** Open a `span`-frame gap at `at` on `track`: split a straddling clip (+ its
  *  linked partner), then shift clips at/after `at` right (carrying partners). */
 export function rippleOpenGap(
@@ -620,18 +660,19 @@ export function rippleOpenGap(
   span: number,
   syncTracks: Track[] = [],
 ): void {
+  const cut = footageCutter();
   for (const c of [...(track.clips ?? [])]) {
     const ci = c.timeline_in;
     const co = c.timeline_out;
     if (typeof ci === "number" && typeof co === "number" && ci < at && at < co) {
       const newGroup = c.link_group ? newId("lg") : null;
       const partners = linkPartners(timeline, c);
-      splitClipAt(track, c, at, newGroup);
+      cut(track, c, at, newGroup);
       for (const [pt, pc] of partners) {
         const pci = pc.timeline_in;
         const pco = pc.timeline_out;
         if (typeof pci === "number" && typeof pco === "number" && pci < at && at < pco)
-          splitClipAt(pt, pc, at, newGroup);
+          cut(pt, pc, at, newGroup);
       }
     }
   }
@@ -670,20 +711,22 @@ export function rippleDeleteRange(
 ): void {
   const span = e - s;
   if (span <= 0) return;
-  // 1. Cut every clip that straddles a boundary so nothing crosses s or e.
-  for (const at of [s, e]) {
+  // 1. Cut every clip that straddles a boundary so nothing crosses s or e: at e first, so a clip
+  //    that spans the whole range is cut both times on the piece that keeps its origin (footageCutter).
+  const cut = footageCutter();
+  for (const at of [e, s]) {
     for (const c of [...(track.clips ?? [])]) {
       const ci = c.timeline_in;
       const co = c.timeline_out;
       if (typeof ci === "number" && typeof co === "number" && ci < at && at < co) {
         const newGroup = c.link_group ? newId("lg") : null;
         const partners = linkPartners(timeline, c);
-        splitClipAt(track, c, at, newGroup);
+        cut(track, c, at, newGroup);
         for (const [pt, pc] of partners) {
           const pci = pc.timeline_in;
           const pco = pc.timeline_out;
           if (typeof pci === "number" && typeof pco === "number" && pci < at && at < pco)
-            splitClipAt(pt, pc, at, newGroup);
+            cut(pt, pc, at, newGroup);
         }
       }
     }
@@ -793,14 +836,16 @@ export function clearRegion(
   const broken = new Set<string>(); // groups this overwrite desyncs
   // 1. Cut every clip ON THIS TRACK straddling a boundary so nothing crosses s or e
   //    (source_in/out mapped through the cut). Both halves stay in the original group;
-  //    step 3 breaks it.
-  for (const at of [s, e]) {
+  //    step 3 breaks it. At e first, so a clip spanning the whole region is cut both times on the
+  //    piece that keeps its origin (footageCutter).
+  const cut = footageCutter();
+  for (const at of [e, s]) {
     for (const c of [...(track.clips ?? [])]) {
       const ci = c.timeline_in;
       const co = c.timeline_out;
       if (typeof ci === "number" && typeof co === "number" && ci < at && at < co) {
         if (c.link_group) broken.add(c.link_group);
-        const right = splitClipAt(track, c, at, null);
+        const right = cut(track, c, at, null);
         if (typeof c.id === "string" && typeof right.id === "string") {
           const was = wasSpan.get(c.id);
           if (was) wasSpan.set(right.id, was);

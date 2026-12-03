@@ -5,7 +5,8 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 
-import { findClip } from "./helpers";
+import { applyTimelineTransition } from "./engine";
+import { clearRegion, findClip } from "./helpers";
 import type { Timeline } from "./model";
 import {
   duplicateClipsToPositions,
@@ -395,6 +396,212 @@ describe("splitting", () => {
         { clip_id: "v", at: 300 },
       ]),
     ).toThrow("repeats a cut");
+  });
+});
+
+// Cuts in a SLOWED clip (review of art-daddy/artdaddy#113, round 2). A clip at 0.5x shows each source
+// frame for two timeline frames, so a cut mid-frame has no whole source frame of its own. Each piece
+// must start on the frame the uncut clip had on screen there, rounded once from the clip's own origin:
+// rounding again from a piece an earlier cut had made grew the error cut by cut, and three cuts
+// walked the last piece off its footage. Every rule below is read from the document: what the pieces
+// tile, where each starts, and that nothing plays past the footage.
+describe("cutting a slowed clip", () => {
+  interface Slow {
+    tin: number;
+    len: number;
+    speed: number;
+    fps: number;
+    pictureFrom: number;
+    soundFrom: number;
+  }
+  /** A picture and its linked sound over the same frames at `speed`, each with the footage the model
+   *  derives for that span (source_out = source_in + round(span * speed)). */
+  const slowPair = (s: Slow): Timeline => {
+    const used = Math.round(s.len * s.speed);
+    const clip = (id: string, kind: string, from: number) => ({
+      id,
+      kind,
+      media_ref: `${id}.mp4`,
+      timeline_in: s.tin,
+      timeline_out: s.tin + s.len,
+      source_in: from,
+      source_out: from + used,
+      speed: s.speed,
+      link_group: "g",
+    });
+    return {
+      units: "frames",
+      canvas: { width: 1920, height: 1080, fps: s.fps },
+      tracks: [
+        track("v1", "video", [clip("v", "video", s.pictureFrom)]),
+        track("a1", "audio", [clip("s", "audio", s.soundFrom)]),
+      ],
+    } as Timeline;
+  };
+  /** The source frame a clip has on screen at timeline frame `t`: the export retimes each source frame
+   *  to 1/speed timeline frames, so it is the last frame that started at or before `t`. */
+  const shownAt = (s: Slow, from: number, t: number): number =>
+    from + Math.floor((t - s.tin) * s.speed + 1e-9);
+  const pieces = (t: Timeline, trackId: string): Any[] =>
+    [...(t.tracks.find((x) => x.id === trackId)?.clips ?? [])].sort(
+      (a, b) => a.timeline_in - b.timeline_in,
+    );
+  /** The rules a cut set must keep on one track, read from the clips the op left. */
+  const keepsFootage = (t: Timeline, s: Slow, trackId: string, from: number): void => {
+    const ps = pieces(t, trackId);
+    const end = from + Math.round(s.len * s.speed);
+    expect(ps[0].timeline_in).toBe(s.tin);
+    expect(ps[ps.length - 1].timeline_out).toBe(s.tin + s.len);
+    // The pieces tile the clip's footage exactly, in order: each starts where the one before ends.
+    expect(ps[0].source_in).toBe(from);
+    expect(ps[ps.length - 1].source_out).toBe(end);
+    for (let k = 1; k < ps.length; k++) {
+      expect(ps[k].timeline_in).toBe(ps[k - 1].timeline_out);
+      expect(ps[k].source_in).toBe(ps[k - 1].source_out);
+    }
+    for (const p of ps) {
+      // None starts at or after the end of the footage, and each starts on the frame the uncut clip
+      // had on screen at its first frame (its last frame, where the clip's own window ends sooner).
+      expect(p.source_in).toBeLessThan(end);
+      expect(p.source_in).toBe(Math.min(shownAt(s, from, p.timeline_in), end - 1));
+    }
+  };
+
+  const REPRO: Slow = { tin: 0, len: 12, speed: 0.5, fps: 30, pictureFrom: 0, soundFrom: 0 };
+
+  it("three cuts in a 0.5x clip, earliest first, leave every piece inside its footage (the review's case)", () => {
+    // A 6-frame source over 12 timeline frames. Rounding from each cut piece gave the last piece the
+    // window [6, 8]: it started at the end of the footage and showed nothing.
+    for (const order of [
+      [3, 6, 9],
+      [9, 6, 3],
+      [6, 3, 9],
+    ]) {
+      const done = applyTimelineTransition(slowPair(REPRO), "split_clips", (tl) =>
+        splitClips(
+          tl,
+          order.map((at) => ({ clip_id: "v", at })),
+        ),
+      );
+      expect(done.ok, order.join(",")).toBe(true);
+      if (!done.ok) continue;
+      // What is saved: each window derived from its own span, as the engine stores it.
+      for (const trackId of ["v1", "a1"]) {
+        const saved = pieces(done.next, trackId).map((c) => [c.source_in, c.source_out]);
+        expect(saved, `${trackId} after ${order.join(",")}`).toEqual([
+          [0, 2],
+          [1, 3],
+          [3, 5],
+          [4, 6],
+        ]);
+      }
+    }
+  });
+
+  it("any cuts, in any order, at any speed and frame rate: pieces tile the footage, sound with picture (property)", () => {
+    const slow = fc.record({
+      tin: fc.integer({ min: 0, max: 50 }),
+      len: fc.integer({ min: 2, max: 240 }),
+      speed: fc.constantFrom(0.25, 0.4, 0.5, 0.75, 1, 1.25, 1.5, 2, 3),
+      fps: fc.constantFrom(12, 24, 25, 30, 60),
+      pictureFrom: fc.integer({ min: 0, max: 400 }),
+      soundFrom: fc.integer({ min: 0, max: 400 }),
+    });
+    fc.assert(
+      fc.property(
+        slow.chain((s) =>
+          fc.record({
+            s: fc.constant(s),
+            cuts: fc.uniqueArray(fc.integer({ min: s.tin + 1, max: s.tin + s.len - 1 }), {
+              minLength: 1,
+              maxLength: 8,
+            }),
+            key: fc.func(fc.integer()),
+          }),
+        ),
+        ({ s, cuts, key }) => {
+          const order = [...cuts].sort((a, b) => key(a) - key(b) || a - b);
+          const t = slowPair(s);
+          const r = splitClips(
+            t,
+            order.map((at) => ({ clip_id: "v", at })),
+          ) as { new_clip_ids: string[] };
+          keepsFootage(t, s, "v1", s.pictureFrom);
+          keepsFootage(t, s, "a1", s.soundFrom);
+          expect(r.new_clip_ids.map((id) => at(t, id)[0])).toEqual(order);
+          // The same cuts in another order make the same pieces.
+          const sorted = slowPair(s);
+          splitClips(
+            sorted,
+            [...cuts].sort((a, b) => a - b).map((at) => ({ clip_id: "v", at })),
+          );
+          for (const trackId of ["v1", "a1"])
+            expect(
+              pieces(t, trackId).map((c) => [c.timeline_in, c.source_in, c.source_out]),
+            ).toEqual(pieces(sorted, trackId).map((c) => [c.timeline_in, c.source_in, c.source_out]));
+          // Saved, each window is derived from its own span: none may run past the footage either.
+          const done = applyTimelineTransition(slowPair(s), "split_clips", (tl) =>
+            splitClips(
+              tl,
+              order.map((at) => ({ clip_id: "v", at })),
+            ),
+          );
+          if (!done.ok) {
+            expect(done.error).toMatch(/rejected by validation/);
+            return;
+          }
+          for (const [trackId, from] of [
+            ["v1", s.pictureFrom],
+            ["a1", s.soundFrom],
+          ] as const) {
+            const end = from + Math.round(s.len * s.speed);
+            for (const c of pieces(done.next, trackId)) {
+              expect(c.source_in).toBeGreaterThanOrEqual(from);
+              expect(c.source_in).toBeLessThan(end);
+              expect(c.source_out).toBeLessThanOrEqual(end);
+            }
+          }
+        },
+      ),
+      { numRuns: 300 },
+    );
+  });
+
+  it("a cut whose frame the clip's own window rounded away starts on the clip's last frame", () => {
+    // 16 frames at 0.4x hold 6.4 frames of footage, stored as 6: frame 15 shows source frame 6, past it.
+    const s: Slow = { tin: 0, len: 16, speed: 0.4, fps: 30, pictureFrom: 0, soundFrom: 40 };
+    const t = slowPair(s);
+    splitClips(t, [{ clip_id: "v", at: 15 }]);
+    keepsFootage(t, s, "v1", 0);
+    keepsFootage(t, s, "a1", 40);
+    expect(pieces(t, "v1")[1].source_in).toBe(5);
+  });
+
+  it("a ripple delete inside a slowed clip keeps the tail on the frame the clip showed there", () => {
+    // Cut at 3 then at 8 rounded twice and moved the tail a frame ahead of the footage it replaced.
+    const t = slowPair(REPRO);
+    rippleDelete(t, { track_id: "v1", start: 3, end: 8 });
+    for (const [trackId, from] of [
+      ["v1", 0],
+      ["a1", 0],
+    ] as const) {
+      const ps = pieces(t, trackId);
+      expect(ps.map((c) => [c.timeline_in, c.timeline_out])).toEqual([
+        [0, 3],
+        [3, 7],
+      ]);
+      expect(ps.map((c) => c.source_in)).toEqual([from, shownAt(REPRO, from, 8)]);
+    }
+  });
+
+  it("an overwrite inside a slowed clip keeps the tail on the frame the clip showed there", () => {
+    const t = slowPair(REPRO);
+    clearRegion(t, t.tracks[0], 3, 8);
+    const ps = pieces(t, "v1");
+    expect(ps.map((c) => [c.timeline_in, c.timeline_out, c.source_in])).toEqual([
+      [0, 3, 0],
+      [8, 12, shownAt(REPRO, 0, 8)],
+    ]);
   });
 });
 

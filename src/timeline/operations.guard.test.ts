@@ -15,6 +15,7 @@ const MUTATORS = [
   "appendMediaClip",
   "clearRegion",
   "dragLinkPartners",
+  "footageCutter",
   "insertClipClone",
   "rippleDeleteRange",
   "rippleOpenGap",

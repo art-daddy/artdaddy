@@ -29,6 +29,7 @@ import {
   emptyOverwriteReport,
   findClip,
   findTrack,
+  footageCutter,
   insertClipClone,
   linkPartners,
   overwroteAnything,
@@ -38,7 +39,6 @@ import {
   rippleDeleteRange,
   rippleOpenGap,
   spanFrames,
-  splitClipAt,
   syncLockedTracks,
   type MediaKind,
   type MediaSpec,
@@ -843,45 +843,41 @@ export function setClipEnabled(
 
 /** Cut clips at a frame, carrying any linked partner that spans the same frame.
  *
- *  A cut is addressed to the clip the caller named as that clip stood when the call began, so
- *  several cuts in one clip land whatever the order of the list. The left half keeps the id, so
- *  after "cut at 150" the id names only the part before 150; a later "cut at 300" in the same
- *  clip goes to the piece that holds frame 300 now. Entry i's new id is the piece that starts
- *  at its cut. */
+ *  A cut is addressed to the clip the caller named, as that clip stood when the call began, so
+ *  several cuts in one clip land whatever the order of the list. They are made from the last frame
+ *  to the first: every cut then lands on the piece that still starts where its clip started, so its
+ *  source frame is rounded once, from the clip's own origin (footageCutter), and its linked sound is
+ *  cut from the sound's origin the same way. The left-most piece keeps the id; entry i's new id is
+ *  the piece that starts at its cut. */
 export function splitClips(timeline: Timeline, splits: Args[]): OperationResult {
   const fps = canvasFps(timeline);
-  const newIds: string[] = [];
-  // Every piece cut off in this call -> the id its clip had when the call began.
-  const cutFrom = new Map<string, string>();
-  const keep = (right: Clip, left: Clip): void => {
-    const root = cutFrom.get(String(left.id)) ?? String(left.id);
-    cutFrom.set(String(right.id), root);
-  };
-  for (const sp of splits) {
-    const [track, named] = requireClip(timeline, sp.clip_id);
+  // Every entry is checked against its clip as the call found it before anything is cut.
+  const cuts = splits.map((sp, i) => {
+    const [track, clip] = requireClip(timeline, sp.clip_id);
     const at = toFrames(sp.at, fps);
-    const pieces = (track.clips ?? []).filter(
-      (c) => c === named || (c.id !== undefined && cutFrom.get(c.id) === named.id),
-    );
-    const tin = Math.min(...pieces.map((c) => c.timeline_in));
-    const tout = Math.max(...pieces.map((c) => c.timeline_out));
+    const tin = clip.timeline_in;
+    const tout = clip.timeline_out;
     if (!(tin < at && at < tout))
       throw new OpError(`split 'at' (${at}f) must be strictly inside the clip (${tin}..${tout}f)`);
-    const clip = pieces.find((c) => c.timeline_in < at && at < c.timeline_out);
-    if (!clip)
+    return { i, track, clip, at };
+  });
+  const cut = footageCutter();
+  const newIds: string[] = [];
+  for (const { i, track, clip, at } of [...cuts].sort((a, b) => b.at - a.at)) {
+    // Cutting from the end, the named clip still holds every frame of its own that is left to cut;
+    // one it no longer holds was cut already by an earlier entry of this call.
+    if (!(clip.timeline_in < at && at < clip.timeline_out))
       throw new OpError(
-        `split 'at' (${at}f) repeats a cut this call already makes in clip '${named.id}'; give each cut point once`,
+        `split 'at' (${at}f) repeats a cut this call already makes in clip '${clip.id}'; give each cut point once`,
       );
     const newGroup = clip.link_group ? newId("lg") : null;
     const partners = linkPartners(timeline, clip);
-    const right = splitClipAt(track, clip, at, newGroup);
-    keep(right, clip);
-    newIds.push(right.id as string);
+    newIds[i] = cut(track, clip, at, newGroup).id as string;
     for (const [pt, pc] of partners) {
       const pci = pc.timeline_in;
       const pco = pc.timeline_out;
       if (typeof pci === "number" && typeof pco === "number" && pci < at && at < pco)
-        keep(splitClipAt(pt, pc, at, newGroup), pc);
+        cut(pt, pc, at, newGroup);
     }
   }
   return { new_clip_ids: newIds };
