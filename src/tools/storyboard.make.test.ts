@@ -144,6 +144,25 @@ describe("makeStoryboard", () => {
     expect(compose.labels).toContain("PlayResY: 160");
   });
 
+  it("makes a short span's seeks in four processes, each candidate once, and the same sheet as one process would", async () => {
+    // art-daddy/backlog#273: a 25 s span was one process of 25 seeks. The tiles are the keyframes each seek lands on,
+    // whichever process made them, so the sheet is the same; only the time it takes changes.
+    const { ctx, runs } = rig();
+    const board = await makeStoryboard(ctx, SOURCE, 0, 25, LANDSCAPE);
+    const batches = runs.filter((r) => r.args.includes("-filter_complex"));
+    expect(batches).toHaveLength(OVERVIEW.lanes);
+    const seeks = batches.flatMap((r) =>
+      r.args.flatMap((a, i) => (a === "-ss" ? [Number(r.args[i + 1])] : [])),
+    );
+    expect(seeks.sort((a, b) => a - b)).toEqual(Array.from({ length: 25 }, (_, i) => i + 0.5));
+    expect(board.tile_times).toEqual([0, 10, 20]);
+    const compose = runs[runs.length - 1];
+    expect(compose.tiles!.split("\n")).toHaveLength(3);
+    expect(compose.args).toContain(
+      `tile=3x1:color=black,ass=f=storyboard_labels.ass:fontsdir=fonts`,
+    );
+  });
+
   it("answers the same span of the same file from its cache, without running ffmpeg again", async () => {
     const { ctx, runs } = rig();
     const first = await makeStoryboard(ctx, SOURCE, ...SPAN, LANDSCAPE);

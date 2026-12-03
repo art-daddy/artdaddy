@@ -13,6 +13,7 @@ import type { LookDecoder } from "./lookDecode";
 import {
   displaySize,
   mediaFrameDims,
+  laneThreads,
   MEDIA_FRAME_EDGE,
   sampleFrames,
   stillWithGrid,
@@ -427,5 +428,82 @@ describe("stillWithGrid: a still the agent is handed with the grid on it", () =>
     const { cwd, staged } = runs[0];
     expect(staged).toContain(`${cwd}/grid_${DIMS.w}x${DIMS.h}.ass`);
     expect(staged).toContain(`${cwd}/fonts/${OVERLAY_FONT_FILE}`);
+  });
+});
+
+// The frame lanes share the PC's processors (art-daddy/backlog#273). Left to ffmpeg, each of the four lanes took up to 16
+// decoder threads, and a decoder keeps as many frames in flight as it has threads, so a 4K look also decoded frames past
+// the ones it wanted. Decoding is exact at any thread count: the time changes, the pictures do not (the real-ffmpeg bytes
+// are compared in src/tools/inspectMedia.smoke.e2e.ts).
+describe("laneThreads: the decoder threads of each frame lane", () => {
+  it("shares the processors between the lanes that run at once", () => {
+    expect(laneThreads(4, 16)).toEqual(["-threads", "4"]);
+    expect(laneThreads(4, 6)).toEqual(["-threads", "2"]);
+    expect(laneThreads(4, 2)).toEqual(["-threads", "1"]);
+    expect(laneThreads(1, 8)).toEqual(["-threads", "8"]);
+  });
+
+  it("never asks for more than ffmpeg would pick itself, or for none", () => {
+    expect(laneThreads(1, 64)).toEqual(["-threads", "16"]);
+    expect(laneThreads(4, 1)).toEqual(["-threads", "1"]);
+  });
+
+  it("leaves the choice to ffmpeg when the PC does not say how many processors it has", () => {
+    for (const cores of [Number.NaN, 0, -4, Number.POSITIVE_INFINITY])
+      expect(laneThreads(4, cores), String(cores)).toEqual([]);
+    expect(laneThreads(0, 16)).toEqual([]);
+  });
+
+  it("for any machine: between 1 and 16 threads, and all the lanes together about the machine, never far over it", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 12 }),
+        fc.integer({ min: 1, max: 256 }),
+        (lanes, cores) => {
+          const [flag, n] = laneThreads(lanes, cores);
+          expect(flag).toBe("-threads");
+          const each = Number(n);
+          expect(each).toBeGreaterThanOrEqual(1);
+          expect(each).toBeLessThanOrEqual(16);
+          // Rounded up: the lanes may use a few more threads than there are processors, never a lane's worth more.
+          expect(each * lanes).toBeLessThan(Math.max(cores, lanes) + lanes);
+        },
+      ),
+    );
+  });
+
+  it("is what each frame of a look decodes with, before the source it reads, beside the GPU's flags", async () => {
+    vi.stubGlobal("navigator", { hardwareConcurrency: 12 });
+    try {
+      const store = memoryStore();
+      const { runner, runs } = ffmpeg(store);
+      const gpu: LookDecoder = {
+        ...software,
+        run: async (_runner, _src, _video, _signal, attempt, onMode) => {
+          onMode?.("gpu");
+          return (await attempt(["-hwaccel", "d3d11va"])).value;
+        },
+      };
+      const ctx = { ...context(store, runner), lookDecode: gpu } as ClientToolContext;
+      await sampleFrames(ctx, SRC, [1, 3, 5, 7, 9, 11], DIMS, "k");
+      expect(runs).toHaveLength(6);
+      for (const { args } of runs) {
+        const at = args.indexOf("-threads");
+        expect(args.slice(at, at + 2)).toEqual(["-threads", "3"]); // 12 processors, 4 lanes
+        expect(at).toBeLessThan(args.indexOf("-i"));
+        expect(args.indexOf("-hwaccel")).toBeLessThan(args.indexOf("-i"));
+      }
+      // A look of one frame has the machine to itself.
+      const alone = memoryStore();
+      const one = ffmpeg(alone);
+      await sampleFrames(context(alone, one.runner), SRC, [2], DIMS, "k");
+      const solo = one.runs[0].args;
+      expect(solo.slice(solo.indexOf("-threads"), solo.indexOf("-threads") + 2)).toEqual([
+        "-threads",
+        "12",
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -254,6 +254,106 @@ describe("frames and stills carry the grid", () => {
   });
 });
 
+// art-daddy/backlog#273: each frame lane decodes with its share of the PC's processors (mediaFrames.ts laneThreads)
+// instead of up to 16 threads each. That is only allowed because decoding is exact at any thread count: the frames the
+// assistant is sent, and the sharpness and noise read from them, must be the same bytes either way. Both of a phone's
+// 4K shapes, small: HEVC Main10 with no B-frames, and H.264 with B-frames, each looked at inside a 2 s GOP.
+describe("frames are the same bytes whatever the decoder's thread count", () => {
+  const clip = async (name: string, codec: string[]): Promise<string> => {
+    const out = media(name);
+    await ff([
+      "-y",
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=size=640x360:rate=30",
+      "-t",
+      "4",
+      "-vf",
+      "noise=alls=12:allf=t",
+      ...codec,
+      out,
+    ]);
+    return out;
+  };
+  const hasEncoder = async (name: string): Promise<boolean> =>
+    new RegExp(`\\s${name}\\s`).test(
+      (await nodeRunner.run("ffmpeg", ["-hide_banner", "-encoders"])).stdout,
+    );
+  /** One look, from a cold cache, with the PC reporting `cores` processors (none: ffmpeg picks its own threads).
+   *  Returns each frame file's bytes and the thread arguments the frame runs were given. */
+  const lookWith = async (ref: string, cores: number | null) => {
+    await fsp.rm(path.join(proj, "internals", "cache", "inspect"), {
+      recursive: true,
+      force: true,
+    });
+    if (cores === null) vi.stubGlobal("navigator", undefined);
+    else vi.stubGlobal("navigator", { hardwareConcurrency: cores });
+    const threads: string[] = [];
+    const runner: CommandRunner = {
+      run: (program, args, signal, cwd, onStdout) => {
+        if (program === "ffmpeg" && args.includes("rawvideo")) {
+          const at = args.indexOf("-threads");
+          threads.push(at < 0 ? "ffmpeg's own" : args[at + 1]);
+        }
+        return nodeRunner.run(program, args, signal, cwd, onStdout);
+      },
+    };
+    try {
+      const r = (await inspectMediaTool(
+        { media_ref: ref, max_frames: 4 },
+        { ...ctx, runner },
+      )) as Any;
+      expect(r.frames_attached).toBe(4);
+      const files = (r._attachments as Array<{ path: string }>).map((a) => a.path);
+      return {
+        threads,
+        bytes: await Promise.all(files.map((f) => fsp.readFile(f))),
+        numbers: [r.sharpness, r.noise_sigma],
+      };
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  };
+
+  for (const [name, encoder, codec] of [
+    [
+      "hevc10.mp4",
+      "libx265",
+      [
+        "-c:v",
+        "libx265",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p10le",
+        "-x265-params",
+        "keyint=60:min-keyint=60:bframes=0:log-level=error",
+      ],
+    ],
+    [
+      "h264b.mp4",
+      "libx264",
+      ["-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-bf", "2", "-pix_fmt", "yuv420p"],
+    ],
+  ] as const) {
+    it(`${name}: four lanes of 4 threads give the frames ffmpeg's own threads give`, async (t) => {
+      if (!(await hasEncoder(encoder))) t.skip();
+      const ref = await libRef(ctx, await clip(name, [...codec]), "video");
+      const own = await lookWith(ref, null);
+      const shared = await lookWith(ref, 16);
+      expect(own.threads).toEqual(Array(4).fill("ffmpeg's own"));
+      expect(shared.threads).toEqual(Array(4).fill("4"));
+      expect(shared.bytes).toHaveLength(4);
+      shared.bytes.forEach((b, i) => expect(b.equals(own.bytes[i]), `frame ${i}`).toBe(true));
+      expect(shared.numbers).toEqual(own.numbers);
+    });
+  }
+});
+
 describe("loudness", () => {
   it("reads the EBU calibration tone as -23 LUFS, and a clip at half volume 6 dB lower", async () => {
     const out = media("tone.mov");
