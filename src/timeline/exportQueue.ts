@@ -125,6 +125,7 @@ import {
   BUSY_RUN_CEILING_SECONDS,
   ExportStory,
   RunWatch,
+  SleepWatch,
   STAGE_CODES,
   type StallKind,
 } from "./exportTrace";
@@ -1453,6 +1454,9 @@ async function reportSettledExport(
     recovered?: boolean;
     /** How much of the project had been produced when it ended, 0 to 100 (read only when the held disclosure is on). */
     percentDone?: number;
+    /** The run's time, as `elapsedMs` measures it, was the export working: its watch saw it working until the render ended
+     *  (RunWatch.timedWork) and the PC did not sleep through the check and the saving after it (art-daddy/backlog#366). */
+    timed?: boolean;
   },
 ): Promise<void> {
   try {
@@ -1475,13 +1479,18 @@ async function reportSettledExport(
       outcome.status === "done"
         ? (outcome.finalSizeBytes ?? (await spec.store.byteSize(spec.destPath)) ?? 0)
         : 0;
-    // A recovered export's elapsed time spans however long the app was closed. The estimator keeps
-    // the MAXIMUM of the matching samples, so one such run would make every later estimate for
-    // that kind of project read as days.
+    // What the estimate learns: this run's time, as this PC's pace for that kind of project. The estimator keeps the MAXIMUM
+    // of the matching samples, so one run whose time was not the export working would make every later estimate for that
+    // kind of project read as hours or days (art-daddy/backlog#366). Only a run this page watched from its start to its end,
+    // and saw working all along, teaches it (`timed`): not one that stood still long enough to be asked about, one past the
+    // four-hour question or one the PC slept through (the check and the saving included), and not one a later launch finished
+    // (`recovered`: its elapsed time spans however long the app was closed) or a reloaded page took over (no watch saw its run).
+    // What it learns says so (`timing`), so a later export never takes its time for one an older build learned.
     if (
       outcome.status === "done" &&
       !spec.copyOf &&
       !outcome.recovered &&
+      outcome.timed === true &&
       spec.meta?.calibration &&
       size > 0
     ) {
@@ -1492,6 +1501,7 @@ async function reportSettledExport(
         finalBytes: size,
         memoryBytes: facts.residentPeakBytes ?? null,
         temporaryBytes: facts.temporaryPeakBytes ?? null,
+        timing: "watched",
       });
     }
     // Which limit ended a failed export, and how it ended: the last lines of the story.
@@ -2358,8 +2368,13 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
   let unfollow: (() => void) | undefined;
   let watchTimer: ReturnType<typeof setInterval> | undefined;
   let begun = false;
-  // When the render ended, however it ended: the estimate is taught that, and not the file's check and saving after it, which no watch sees.
+  // When the render ended, however it ended: the held-off honest estimate is taught that (estimateAdmission.ts), and not the file's
+  // check and saving after it.
   let renderEndedAt: number | undefined;
+  // From the render's end to the settling, which the estimate of earlier exports learns as part of the export's time: whether the PC
+  // slept through it (art-daddy/backlog#366). Only for a run a watch followed; its timer goes when the export has settled.
+  let afterRender: SleepWatch | undefined;
+  let afterTimer: ReturnType<typeof setInterval> | undefined;
   // The export's turn has come (the supervisor started it, or it runs in the page): the story says
   // how long it waited, and a watch on its run starts. Once.
   const begin = (): void => {
@@ -2433,6 +2448,12 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
     endHelp3c(jobId);
     if (story?.watch && story.longestGapS === undefined) {
       story.longestGapS = story.watch.finish();
+      // What the estimate may learn from this run, as far as the render: the check and the saving that follow are part of the
+      // export's time, and from here only a sleep of the PC is watched for in them.
+      story.timedWork = story.watch.timedWork();
+      const watching = new SleepWatch();
+      afterRender = watching;
+      afterTimer = setInterval(() => watching.tick(), WATCH_TICK_MS);
       // The hours this attempt ran count for the next attempt of the same export, should the app start it again.
       const key = longRunKey(jobId);
       const before = longRuns.get(key);
@@ -2511,25 +2532,30 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
     endWatch();
     finishActivity?.();
   }
-  await settle({
-    jobId,
-    key,
-    store: spec.store,
-    destPath: spec.destPath,
-    stagePath: spec.stagePath,
-    filename: spec.filename,
-    meta: spec.meta,
-    owner: spec.owner,
-    startedBy,
-    startedAt,
-    ledger,
-    supervisor: spec.supervisor,
-    copyOf: spec.copyOf,
-    batch: spec.batch,
-    run,
-    story,
-    renderEndedAt,
-  });
+  try {
+    await settle({
+      jobId,
+      key,
+      store: spec.store,
+      destPath: spec.destPath,
+      stagePath: spec.stagePath,
+      filename: spec.filename,
+      meta: spec.meta,
+      owner: spec.owner,
+      startedBy,
+      startedAt,
+      ledger,
+      supervisor: spec.supervisor,
+      copyOf: spec.copyOf,
+      batch: spec.batch,
+      run,
+      story,
+      renderEndedAt,
+      afterRender,
+    });
+  } finally {
+    if (afterTimer !== undefined) clearInterval(afterTimer);
+  }
 }
 
 interface Settle {
@@ -2557,6 +2583,9 @@ interface Settle {
   recovered?: boolean;
   /** When the render ended (absent for an adopted export, which only knows when it settles). */
   renderEndedAt?: number;
+  /** Watches the PC from the render's end through the check and the saving, which the estimate learns as part of the export's time
+   *  (absent for an export no watch followed). */
+  afterRender?: SleepWatch;
 }
 
 /** Commit the file, then the project's records. The one path for an export this page ran and for
@@ -2657,7 +2686,8 @@ async function settle(x: Settle): Promise<void> {
   // A failure only a chip can explain sets that chip aside for a day and is told once, in the story, before its end.
   const chipFailure = error && !cancelled ? chipFailureOf(x.meta?.choice, error) : null;
   // What the estimate learns from this run, whatever its end: done, failed or cancelled. A run that stood still while idle is a
-  // hang and teaches nothing, whether the app stopped it (no rule does since 2 Dec 2026) or the person stopped it when asked.
+  // hang and teaches nothing, whether the app stopped it (no rule does since 2 Dec 2026) or the person stopped it when asked; nor
+  // does any run whose time was not the export working, as its watch saw it (art-daddy/backlog#366).
   learnFromRun3c({
     jobId: x.jobId,
     ended: error ? (cancelled ? "cancelled" : "failed") : "done",
@@ -2672,6 +2702,7 @@ async function settle(x: Settle): Promise<void> {
         (records.find((r) => r.job_id === x.jobId)?.ranAt ?? x.startedAt)) /
       1000,
     beforeFirstPicture: !!error && cancelled && !(live && live.frame >= 1),
+    timed: x.story?.timedWork === true,
   });
   if (chipFailure) {
     if (x.meta?.choice?.adapter) markChipSuspect(x.meta.choice.adapter);
@@ -2744,6 +2775,8 @@ async function settle(x: Settle): Promise<void> {
       error: error && !cancelled ? error : "",
       recovered: x.recovered,
       percentDone: error ? (live ? Math.round(producedFraction(live) * 100) : 0) : 100,
+      // Read with the elapsed time above: the watch's word on the render, and no sleep of the PC since it ended.
+      timed: x.story?.timedWork === true && x.afterRender?.slept() === false,
     });
     beacons.add(beacon);
     void beacon.finally(() => beacons.delete(beacon));

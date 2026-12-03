@@ -2182,7 +2182,20 @@ describe("what an export reports about how it ended when the app was not running
     expect(reported.at(-1)).toMatchObject({ status: "done", recovered: false, active_ms: 60_000 });
   });
 
-  it("an export the app finished after only the PAGE died is not recovered, and still teaches the estimator", async () => {
+  it("an export the page saw to its end teaches the estimator its time: the control for the two below", async () => {
+    const t = await setup();
+    useExportJob.setState({ calibrations: [] });
+    const a = await t.exportNow();
+    await flush();
+    t.jobs.exit(a.job_id, 0);
+    expect((await whenExportEnds(a.job_id))?.state).toBe("done");
+    await whenExportsSettle();
+    // This export DOES leave a timing sample, so a missing one below means the run was recognised as one no page
+    // watched, not that exports never record one.
+    expect(useExportJob.getState().calibrations).toHaveLength(1);
+  });
+
+  it("an export the app finished after only the PAGE died is not recovered, and teaches the estimator nothing: no watch saw its run", async () => {
     const t = await setup();
     useExportJob.setState({ calibrations: [] });
     const a = await t.exportNow();
@@ -2194,9 +2207,10 @@ describe("what an export reports about how it ended when the app was not running
     await whenExportsSettle();
     await whenExportTelemetrySettles();
     expect(reported.at(-1)).toMatchObject({ status: "done", recovered: false });
-    // The control for the next test: this export DOES leave a timing sample, so a missing one
-    // below means the recovery was recognised, not that exports never record one.
-    expect(useExportJob.getState().calibrations).toHaveLength(1);
+    // The page that watched it died with it, and the page that took it over saw only its end: whether its time was the
+    // export working (not standing still, not the PC asleep) is not known, and the estimate keeps the slowest time it
+    // learned, so it learns none (art-daddy/backlog#366).
+    expect(useExportJob.getState().calibrations).toHaveLength(0);
   });
 
   it("an export a LATER LAUNCH of the app finishes is reported as recovered, and its elapsed time teaches the estimator nothing", async () => {

@@ -4,7 +4,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { liveFeedOf, useExportJob } from "./exportJob";
 import { COST_FEATURES } from "../timeline/costShape";
 import { ENCODER_IDS } from "../timeline/exportEncoder";
-import { EXPORT_SPEED_REVISION, type ExportCalibration } from "../timeline/exportOptions";
+import {
+  EXPORT_SPEED_REVISION,
+  estimateExportFromHistory,
+  type ExportCalibration,
+} from "../timeline/exportOptions";
+import { GIB } from "../timeline/exportPlan";
+import { decideRung } from "../timeline/exportRung";
 import { NO_TIME_LEFT, startPace, type TimeLeft } from "../timeline/exportTimeLeft";
 
 /** What the rule says from a run's first report until it can read a pace. */
@@ -188,6 +194,7 @@ describe("local export calibration records", () => {
       rung: 2,
       revision: 3,
       cost: { crossfade: { frames: 90, windowFrames: 30, mp: 2.07 } },
+      timing: "watched",
     };
     useExportJob.getState().rememberCalibration(everything);
     const stored = useExportJob.getState().calibrations.at(-1)!;
@@ -336,6 +343,133 @@ describe("the cost summary a history record may carry", () => {
       }),
       { numRuns: 40 },
     );
+  });
+});
+
+// The estimate keeps the slowest matching time, so a measurement whose time was not the PC working (it waited: a stall, a sleep, a
+// question), which builds before art-daddy/backlog#366 learned, would hold every later estimate of its kind. A later measurement of the
+// same kind that shows it more than eight times too slow disproves its TIME, as it is remembered and as a saved history is read. Nothing
+// else of it goes: the memory peak and the rung it ran at are what the plan decides the rung on.
+describe("a measurement a later one shows many times too slow", () => {
+  it("has its time disproved when the later one is remembered, and keeps the rest; nothing else is touched (art-daddy/backlog#366)", async () => {
+    localStorage.clear();
+    const measured = { ...sample, encoder: "x264-crf" as const };
+    const waited = { ...measured, elapsedSeconds: 16 * 8 + 1, memoryBytes: 2e9 };
+    const slowButWorking = { ...measured, elapsedSeconds: 16 * 8 };
+    const otherKind = { ...measured, quality: "high", elapsedSeconds: 16 * 100 };
+    // Learned under the rule: its watch saw it working, so no later export takes its time away.
+    const watched = { ...measured, elapsedSeconds: 16 * 100, timing: "watched" as const };
+    const learned = { ...measured, timing: "watched" as const };
+    for (const entry of [waited, slowButWorking, otherKind, watched, learned])
+      useExportJob.getState().rememberCalibration(entry);
+    const judged = [
+      { ...waited, timing: "disproved" },
+      slowButWorking,
+      otherKind,
+      watched,
+      learned,
+    ];
+    expect(useExportJob.getState().calibrations).toEqual(judged);
+    vi.resetModules();
+    const reopened = (await import("./exportJob")).useExportJob;
+    expect(reopened.getState().calibrations).toEqual(judged);
+  });
+
+  it("has its time disproved in a history an older build saved, as the next session reads it; read alone it is kept as it was", async () => {
+    localStorage.clear();
+    const measured = { ...sample, encoder: "x264-crf" as const };
+    const stalled = { ...measured, elapsedSeconds: 4 * 3600 + 16 };
+    localStorage.setItem(
+      "artdaddy-export-calibration-v4",
+      JSON.stringify([stalled, { ...measured, quality: "low" }, measured]),
+    );
+    vi.resetModules();
+    const reopened = (await import("./exportJob")).useExportJob;
+    expect(reopened.getState().calibrations).toEqual([
+      { ...stalled, timing: "disproved" },
+      { ...measured, quality: "low" },
+      measured,
+    ]);
+    // Until a later one shows it wrong, it is read as it was: nothing else tells a wait from a heavy project.
+    localStorage.setItem("artdaddy-export-calibration-v4", JSON.stringify([measured, stalled]));
+    vi.resetModules();
+    const alone = (await import("./exportJob")).useExportJob;
+    expect(alone.getState().calibrations).toEqual([measured, stalled]);
+  });
+
+  // The review's case (art-daddy/backlog#366): a heavy project measured at both rungs, then a lighter project of the same shape, all
+  // saved by an older build. The light one shows the heavy one's times more than eight times too slow; the peaks the heavy one measured
+  // still decide its rung, so with 6 GiB free (a 4.5 GiB ceiling) it runs gentle (3.6 GiB) and not normal (6 GiB, over the
+  // ceiling): a normal rung planned from the light project's 0.5 GiB would be stopped by the app process's memory limit.
+  it("still plans a heavy project's rung from the memory it measured once its times are disproved", async () => {
+    localStorage.clear();
+    const shape = {
+      workload: {
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        durationSeconds: 120,
+        visualClips: 4,
+        captionClips: 0,
+        audioClips: 1,
+        peakVisualLayers: 1,
+        peakMediaLayers: 1,
+      },
+      output: { width: 1920, height: 1080, fps: 30 },
+      quality: "medium",
+      engine: "file-sequence-v1" as const,
+      encoder: "x264-crf" as const,
+      revision: EXPORT_SPEED_REVISION,
+      finalBytes: 90_000_000,
+      temporaryBytes: null,
+    };
+    const heavy = { ...shape, elapsedSeconds: 600, memoryBytes: 6 * GIB };
+    const heavyGentle = { ...shape, elapsedSeconds: 600, memoryBytes: 3.6 * GIB, rung: 1 as const };
+    const light = { ...shape, elapsedSeconds: 60, memoryBytes: 0.5 * GIB };
+    localStorage.setItem(
+      "artdaddy-export-calibration-v4",
+      JSON.stringify([heavy, heavyGentle, light]),
+    );
+    vi.resetModules();
+    const history = (await import("./exportJob")).useExportJob.getState().calibrations;
+    const decision = await decideRung({
+      workload: shape.workload,
+      output: shape.output,
+      quality: shape.quality,
+      engine: shape.engine,
+      encoder: shape.encoder,
+      history,
+      destPath: "C:/out/heavy.mp4",
+      enabled: true,
+      resolve: async () => ({
+        total_memory_bytes: 16 * GIB,
+        available_memory_bytes: 6 * GIB,
+        scratch_free_bytes: 100 * GIB,
+        destination_free_bytes: 100 * GIB,
+        budgets: { memoryBytes: 8 * GIB, temporaryBytes: 18 * GIB, executionSeconds: null },
+      }),
+    });
+    expect(decision.rung).toBe(1);
+    expect(decision.plan).toMatchObject({
+      predictedBytes: 3.6 * GIB,
+      basis: "measured",
+      fits: true,
+    });
+    // What was disproved is the heavy project's time, and only that: the estimate reads the light one's.
+    expect(history).toEqual([
+      { ...heavy, timing: "disproved" },
+      { ...heavyGentle, timing: "disproved" },
+      light,
+    ]);
+    const estimate = estimateExportFromHistory(
+      shape.workload,
+      shape.output,
+      shape.quality,
+      shape.engine,
+      history,
+      shape.encoder,
+    );
+    expect(estimate).toMatchObject({ seconds: 60, memoryBytes: 6 * GIB });
   });
 });
 

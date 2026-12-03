@@ -117,7 +117,18 @@ export interface ExportCalibration {
   /** A compact summary of the project it measured: its features by the frames they ran on. Absent on every measurement made before there were
    *  summaries, which are valid as they are. Nothing reads it yet. */
   readonly cost?: FeatureLoads;
+  /** What its TIME is worth to the estimate (art-daddy/backlog#366); everything else it measured (the memory peak and the rung the plan
+   *  reads, the temporary space, the file's size) is worth the same whatever this says. `watched`: the run's watch saw it working from its
+   *  start to its end, so its time is this PC's pace (every measurement learned since that rule). `disproved`: it was saved before that
+   *  rule, and a later export of its kind took less than an {@link OUTRUN_FACTOR}th of the time it says, so the estimate does not read its
+   *  time. Absent: saved before that rule, and nothing has disproved it. */
+  readonly timing?: CalibrationTiming;
 }
+
+export type CalibrationTiming = "watched" | "disproved";
+
+/** Whether the estimate reads a measurement's time ({@link ExportCalibration.timing}). */
+const timeCounts = (sample: ExportCalibration): boolean => sample.timing !== "disproved";
 
 /** The earlier exports a measurement may speak for: the same picture, layers, rate, quality, engine and
  *  encoder, under the current speed revision. The ONE filter, so the estimate and the plan's peak
@@ -190,7 +201,11 @@ export function estimateExportFromHistory(
       workload.audioClips / Math.max(1, sample.workload.audioClips),
     );
   return {
-    seconds: maximum(samples.map((sample) => sample.elapsedSeconds * scale(sample))),
+    // The time is read only from measurements whose time counts (a disproved one's does not, art-daddy/backlog#366); the sizes and the
+    // memory from every match, so a disproved time never takes what else a measurement measured from an estimate.
+    seconds: maximum(
+      samples.filter(timeCounts).map((sample) => sample.elapsedSeconds * scale(sample)),
+    ),
     finalBytes: maximum(
       samples.map(
         (sample) =>
@@ -215,6 +230,59 @@ export function estimateExportFromHistory(
 
 /** What counts as a long export: past this the person is asked, measured or guessed. */
 export const LONG_EXPORT_SECONDS = 20 * 60;
+
+/** How many times longer than a later export of the same kind took an earlier measurement may say it would take, before the later
+ *  one shows that the earlier one's time was not this PC working: it waited (a stall, a sleep, a question, a closed app), which builds
+ *  before the rule of art-daddy/backlog#366 learned. The estimate keeps the slowest matching time, so without this one such time would
+ *  hold every later estimate of its kind until 24 newer exports pushed it out. Generous on purpose: two projects of one kind can differ
+ *  several times over in their effects, and the slower one is kept. */
+export const OUTRUN_FACTOR = 8;
+
+/** Whether `later` disproves `earlier`'s time: `earlier` was saved before the rule of art-daddy/backlog#366 (no `timing`) and says
+ *  more than {@link OUTRUN_FACTOR} times what `later` took for `later`'s project, read the way the estimate reads it, so the two cannot
+ *  disagree about what matches or how a measurement scales. A measurement learned under the rule (`watched`) is never disproved: its watch
+ *  saw it working. Only a time the estimate itself reads (the current speed revision, not disproved) can disprove another one. */
+function disproves(later: ExportCalibration, earlier: ExportCalibration): boolean {
+  if (earlier.timing !== undefined) return false;
+  if (later.timing === "disproved" || later.revision !== EXPORT_SPEED_REVISION) return false;
+  if (!Number.isFinite(later.elapsedSeconds) || later.elapsedSeconds <= 0) return false;
+  const said = estimateExportFromHistory(
+    later.workload,
+    later.output,
+    later.quality,
+    later.engine,
+    [earlier],
+    later.encoder ?? "x264-crf",
+  ).seconds;
+  return said !== null && said > OUTRUN_FACTOR * later.elapsedSeconds;
+}
+
+/** The history once a finished export's measurement is learned: the measurement last, the time of each earlier one it disproves
+ *  ({@link disproves}) marked `disproved` and the rest of it kept as it was (the memory peak and the rung the plan reads, the sizes),
+ *  and the newest `limit` kept. Nothing else changes: another kind of export (another picture, layers, rate, quality, engine, encoder or
+ *  speed revision: what the estimate does not match) or a measurement learned under the rule is never touched. Pure. */
+export function withLearned(
+  history: readonly ExportCalibration[],
+  sample: ExportCalibration,
+  limit: number,
+): ExportCalibration[] {
+  const judged = history.map((earlier) =>
+    disproves(sample, earlier) ? { ...earlier, timing: "disproved" as const } : earlier,
+  );
+  return [...judged, sample].slice(-limit);
+}
+
+/** A history as it was saved, read the way it is learned: each measurement in turn, oldest first ({@link withLearned}). So the time of
+ *  a measurement an older build kept stops counting once a later one in the same history disproves it. Pure. */
+export function learnedHistory(
+  samples: readonly ExportCalibration[],
+  limit: number,
+): ExportCalibration[] {
+  return samples.reduce<ExportCalibration[]>(
+    (history, sample) => withLearned(history, sample, limit),
+    [],
+  );
+}
 
 const HD30_PIXELS_PER_SECOND = 1920 * 1080 * 30;
 

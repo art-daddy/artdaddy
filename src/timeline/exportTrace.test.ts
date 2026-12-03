@@ -19,6 +19,8 @@ import {
   MAX_ASKS_LOGGED,
   MAX_STALLS_LOGGED,
   RunWatch,
+  SLEEP_GAP_SECONDS,
+  SleepWatch,
   SLOW_START_SECONDS,
   STALL_LOG_SECONDS,
   STALL_STOP_SECONDS,
@@ -1079,6 +1081,200 @@ describe("RunWatch's four-hour question: asked once, never a stop", () => {
     }
     expect(w.askingLong()).toBeNull();
     expect(trace.snapshot().some((e) => e.e === "dialog_shown")).toBe(false);
+  });
+});
+
+describe("RunWatch.timedWork: a run's time is the export working only when the watch saw it work throughout (art-daddy/backlog#366)", () => {
+  /** A watch as the queue runs it (the idle rule on, the four-hour question with what earlier attempts carried), or with no
+   *  policy at all (a run in the page alone). `pass` plays the run on in the watch's five-second ticks: the render makes a
+   *  picture at each, or stands still with its processes doing `activity`. */
+  function run(
+    over: {
+      policy?: false;
+      enforce?: () => boolean;
+      ranBeforeMs?: number;
+      keptGoing?: boolean;
+    } = {},
+  ) {
+    const t = clockAt(0);
+    const trace = new ExportTrace(t.clock);
+    const w = new RunWatch(
+      trace,
+      60_000,
+      t.clock,
+      undefined,
+      over.policy === false
+        ? undefined
+        : {
+            enforce: over.enforce ?? (() => true),
+            idleRule: () => true,
+            onStall: () => undefined,
+            longRun: {
+              ranBeforeMs: over.ranBeforeMs ?? 0,
+              keptGoing: over.keptGoing === true,
+              onAsk: () => undefined,
+            },
+          },
+    );
+    let frame = 0;
+    let cpu = 0;
+    const mark = () => w.chunk(formatActivityMark({ cpuMs: cpu, readBytes: 0 }));
+    mark();
+    const pass = (seconds: number, activity: Activity | "moving" = "moving") => {
+      for (let s = 0; s < seconds; s += 5) {
+        t.advance(5000);
+        if (activity === "moving") {
+          frame++;
+          w.chunk(block(frame, frame * 33));
+        }
+        // The app process prints its activity marks whether or not the render moves.
+        const doing = activity === "moving" ? BUSY : activity;
+        if (doing !== "none") {
+          cpu += 5 * doing.cpuMsPerSecond;
+          mark();
+        }
+        w.tick();
+      }
+    };
+    /** The PC asleep, or the page not running: no tick for `seconds`, then the clock has moved on. */
+    const unseen = (seconds: number) => t.advance(seconds * 1000);
+    const ends = () => {
+      w.finish();
+      return w.timedWork();
+    };
+    return { w, pass, unseen, ends };
+  }
+
+  it("is true for a run that moved all along, with the queue's policy or with none", () => {
+    for (const over of [{}, { policy: false as const }]) {
+      const { pass, ends } = run(over);
+      pass(20 * 60);
+      expect(ends()).toBe(true);
+    }
+  });
+
+  it("is false once the run stood still long enough for the rule, even when it moved again and finished", () => {
+    const { w, pass, ends } = run();
+    pass(60);
+    pass(STALL_STOP_SECONDS, IDLE);
+    expect(w.asking()).not.toBeNull();
+    pass(60); // it moves again: the question goes by itself
+    expect(w.asking()).toBeNull();
+    expect(ends()).toBe(false);
+  });
+
+  it("is false for a stall the switch kept the question from, and for a busy one at its ceiling", () => {
+    const off = run({ enforce: () => false });
+    off.pass(60);
+    off.pass(STALL_STOP_SECONDS, IDLE);
+    expect(off.w.asking()).toBeNull(); // nothing was asked
+    off.pass(60);
+    expect(off.ends()).toBe(false);
+
+    const busy = run();
+    busy.pass(60);
+    busy.pass(BUSY_RUN_CEILING_SECONDS, BUSY);
+    expect(busy.w.asking()).toMatchObject({ kind: "spinning" });
+    busy.pass(60);
+    expect(busy.ends()).toBe(false);
+  });
+
+  it("is true for a stall shorter than the rule: it was never one to ask about", () => {
+    const { w, pass, ends } = run();
+    pass(60);
+    pass(STALL_STOP_SECONDS - 5, IDLE);
+    pass(60);
+    expect(w.asking()).toBeNull();
+    expect(ends()).toBe(true);
+  });
+
+  it("is false once the run reached four hours: its own, those its earlier attempts ran, or after a Keep going they carried", () => {
+    const own = run();
+    own.pass(LONG_RUN_SECONDS);
+    expect(own.w.askingLong()).not.toBeNull();
+    expect(own.ends()).toBe(false);
+
+    const carried = run({ ranBeforeMs: (LONG_RUN_SECONDS - 600) * 1000 });
+    carried.pass(600);
+    expect(carried.ends()).toBe(false);
+
+    const keptGoing = run({ ranBeforeMs: (LONG_RUN_SECONDS - 600) * 1000, keptGoing: true });
+    keptGoing.pass(600);
+    expect(keptGoing.w.askingLong()).toBeNull(); // never asked again, and still not a time to learn
+    expect(keptGoing.ends()).toBe(false);
+
+    const under = run({ ranBeforeMs: (LONG_RUN_SECONDS - 600) * 1000 });
+    under.pass(595);
+    expect(under.ends()).toBe(true);
+  });
+
+  it("is false for a run the watch did not see for a while (the PC asleep, the page not running), with or without a policy", () => {
+    for (const over of [{}, { policy: false as const }]) {
+      const slept = run(over);
+      slept.pass(60);
+      slept.unseen(SLEEP_GAP_SECONDS + 1);
+      slept.pass(60);
+      expect(slept.ends()).toBe(false);
+
+      // The run ended in the gap, before another tick came: the end sees it too.
+      const endedAsleep = run(over);
+      endedAsleep.pass(60);
+      endedAsleep.unseen(2 * 3600);
+      expect(endedAsleep.ends()).toBe(false);
+
+      // A gap within the ticks' rhythm is not one.
+      const late = run(over);
+      late.pass(60);
+      late.unseen(SLEEP_GAP_SECONDS - 5); // and the next tick's own 5 s make it the whole limit, not more
+      late.pass(60);
+      expect(late.ends()).toBe(true);
+    }
+  });
+});
+
+describe("SleepWatch: whether the PC slept after the render, while the file was checked and saved (art-daddy/backlog#366)", () => {
+  /** A watch on a fake clock, ticked every 5 s as the queue ticks it after a render. */
+  function watching() {
+    const t = clockAt(0);
+    const watch = new SleepWatch(t.clock);
+    const pass = (seconds: number) => {
+      for (let s = 0; s < seconds; s += 5) {
+        t.advance(5000);
+        watch.tick();
+      }
+    };
+    return { t, watch, pass };
+  }
+
+  it("has not slept while its ticks come in their rhythm, however long that goes on", () => {
+    const { watch, pass } = watching();
+    pass(3600);
+    expect(watch.slept()).toBe(false);
+  });
+
+  it("has slept after a gap between two ticks longer than the rhythm, and says so from then on", () => {
+    const { t, watch, pass } = watching();
+    pass(20);
+    t.advance((SLEEP_GAP_SECONDS + 1) * 1000);
+    pass(5);
+    pass(600);
+    expect(watch.slept()).toBe(true);
+  });
+
+  it("has slept when the reading comes after a gap with no tick since: the PC woke and the export settled at once", () => {
+    const { t, watch, pass } = watching();
+    pass(20);
+    t.advance((SLEEP_GAP_SECONDS + 1) * 1000);
+    expect(watch.slept()).toBe(true);
+  });
+
+  it("has not slept over a gap just within the limit", () => {
+    const { t, watch, pass } = watching();
+    pass(20);
+    t.advance(SLEEP_GAP_SECONDS * 1000);
+    expect(watch.slept()).toBe(false);
+    pass(5);
+    expect(watch.slept()).toBe(false);
   });
 });
 

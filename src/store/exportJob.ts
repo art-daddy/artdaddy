@@ -8,7 +8,12 @@ import { create } from "zustand";
 import { COST_FEATURES, type FeatureLoads } from "../timeline/costShape";
 import { attempts } from "../timeline/exportAttempts";
 import { ENCODER_IDS, type ExportEncoder } from "../timeline/exportEncoder";
-import type { ExportCalibration, ExportEngine } from "../timeline/exportOptions";
+import {
+  learnedHistory,
+  withLearned,
+  type ExportCalibration,
+  type ExportEngine,
+} from "../timeline/exportOptions";
 import {
   NO_TIME_LEFT,
   notePace,
@@ -22,6 +27,8 @@ import type { LiveFacts, LiveStageName } from "../timeline/exportWords";
 const ENGINE_KEY = "artdaddy-export-routing-v2";
 // Not per release: a measurement stays usable until EXPORT_SPEED_REVISION says the pipeline changed.
 const CALIBRATION_KEY = "artdaddy-export-calibration-v4";
+/** The finished exports remembered: the newest, all kinds together. */
+const CALIBRATIONS_KEPT = 24;
 
 /** A guard against garbage, not a limit of the product (the cost shape's own). */
 const MAX_COST_LOAD = 1e9;
@@ -98,6 +105,8 @@ function calibration(value: unknown): ExportCalibration | null {
   const rung = raw.rung === 1 || raw.rung === 2 ? raw.rung : null;
   // A summary that is damaged is dropped and the measurement stays: it is worth more without it than not at all.
   const cost = Object.prototype.hasOwnProperty.call(raw, "cost") ? costOf(raw.cost) : null;
+  // What its time is worth (exportOptions.ts): anything but the two words is a measurement saved before them, judged afresh as it is read.
+  const timing = raw.timing === "watched" || raw.timing === "disproved" ? raw.timing : null;
   return {
     workload: Object.fromEntries(
       keys.map((key) => [key, workload[key]]),
@@ -112,6 +121,7 @@ function calibration(value: unknown): ExportCalibration | null {
     ...(revision === null ? {} : { revision }),
     ...(rung === null ? {} : { rung }),
     ...(cost === null ? {} : { cost }),
+    ...(timing === null ? {} : { timing }),
     elapsedSeconds: Number(raw.elapsedSeconds),
     finalBytes: Number(raw.finalBytes),
     memoryBytes: number(raw.memoryBytes),
@@ -122,11 +132,16 @@ function calibration(value: unknown): ExportCalibration | null {
 function savedCalibrations(): ExportCalibration[] {
   try {
     const raw: unknown = JSON.parse(localStorage.getItem(CALIBRATION_KEY) ?? "[]");
+    // Read the way the samples were learned, so the time of one an older build kept stops counting once a later one disproves it
+    // (what else it measured, the memory peak the plan reads among it, is kept).
     return Array.isArray(raw)
-      ? raw
-          .slice(-24)
-          .map(calibration)
-          .filter((sample): sample is ExportCalibration => sample !== null)
+      ? learnedHistory(
+          raw
+            .slice(-CALIBRATIONS_KEPT)
+            .map(calibration)
+            .filter((sample): sample is ExportCalibration => sample !== null),
+          CALIBRATIONS_KEPT,
+        )
       : [];
   } catch {
     return [];
@@ -263,7 +278,7 @@ export const useExportJob = create<ExportState>((set, get) => ({
   rememberCalibration: (value) => {
     const sample = calibration(value);
     if (!sample) return;
-    const calibrations = [...get().calibrations, sample].slice(-24);
+    const calibrations = withLearned(get().calibrations, sample, CALIBRATIONS_KEPT);
     try {
       localStorage.setItem(CALIBRATION_KEY, JSON.stringify(calibrations));
     } catch {}
