@@ -79,6 +79,8 @@ const CONFIRM_Q = "[data-export-question] [role=dialog]";
 const SHORT = { available_memory_bytes: 50_000_000 };
 const BUG_354 =
   "art-daddy/backlog#354: The taskbar keeps flashing after the question ends if a dialog the person opened (Help > About) is still open";
+/** Where the app keeps what earlier exports on this PC took, for its time estimate (store/exportJob.ts). */
+const CALIBRATION_KEY = "artdaddy-export-calibration-v4";
 /** The Export dialog the person opened is a wait of its own while it is open (ExportDialog.tsx, useAskForAttention(open)):
  *  #354 applies to a flash judged while it is still open, and to nothing else. */
 const whileDialogOpen = (l) => (l?.dialogOpen ? BUG_354 : null);
@@ -156,10 +158,25 @@ export async function runaskQa(ctx) {
         prev = now;
       }
     });
-    window.__qaRunask = { log };
+    // Where the page thinks the person is: its focus events, and document.hasFocus() read four times a second (what
+    // lib/attention.ts asks first), each change kept with its real time.
+    const focus = [];
+    const said = (what) => { focus.push({ t: real(), what }); if (focus.length > 400) focus.shift(); };
+    window.addEventListener('focus', () => said('window focus'));
+    window.addEventListener('blur', () => said('window blur'));
+    document.addEventListener('visibilitychange', () => said('visibility ' + document.visibilityState));
+    let had = document.hasFocus();
+    said('hasFocus ' + had);
+    setInterval(() => { const has = document.hasFocus(); if (has !== had) { had = has; said('hasFocus ' + has); } }, 250);
+    window.__qaRunask = { log, focus };
     return 'in';
   })()`;
   const installProbe = async () => note(`runaskqa: the question probe is ${await d.eval(PROBE)}`);
+  /** The page's own focus changes between two real times. */
+  const focusBetween = async (from, to) =>
+    ((await d.eval("window.__qaRunask?.focus ?? []").catch(() => [])) ?? [])
+      .filter((e) => e.t >= from && e.t <= to)
+      .map((e) => `${iso(e.t)?.slice(11, 23)} ${e.what}`);
   const realNow = () => d.eval("performance.timeOrigin + performance.now()");
   const pageNow = () => d.eval("Date.now()");
   /** When the page's feed first turned to `pred` at or after `since` (real clock), or null. */
@@ -493,6 +510,7 @@ export async function runaskQa(ctx) {
       firstFlashMs: since.length ? Math.max(0, since[0].t - upAt) : null,
       flashesSinceUp: since.length,
       outcomes: said,
+      pageFocus: await focusBetween(upAt - 10_000, Date.now()),
     };
     mine.rows.push(r);
     if (expect === "none") {
@@ -567,11 +585,24 @@ export async function runaskQa(ctx) {
       stillAway: activated === 0 && focus.page !== true,
       focus,
       outcomes: said,
+      pageFocus: await focusBetween(actedAt - 5_000, Date.now()),
     };
     mine.rows.push(r);
     // A bug outside this change is named only where it applies: the Export dialog still open when the flash is judged.
     const bugNow = typeof bug === "function" ? bug(await look().catch(() => null)) : bug;
     r.knownBug = bugNow;
+    if (!flashingBefore) {
+      // Nothing was flashing when the question went (the page had found the person at the window): there is no flash to
+      // stop, so the row says nothing either way.
+      report.checks.push({
+        name: `${id} ${label}: not judged, nothing was flashing before`,
+        ok: false,
+        info: true,
+        ...r,
+      });
+      console.log(`NOT JUDGED ${id} ${label}: nothing was flashing before ${JSON.stringify(r)}`);
+      return r;
+    }
     if (expect === "stop") {
       const ok =
         r.questionGone &&
@@ -705,6 +736,10 @@ export async function runaskQa(ctx) {
   // only the four-hour question can ask); then the no-progress question takes its place; then it finishes by itself.
   await part("clock", async () => {
     await toFront();
+    // The export made on the fake clock teaches the time estimate a pace sixty times too slow ("from earlier exports on
+    // this PC", kept in this run's own web view storage: store/exportJob.ts CALIBRATION_KEY): what it knew before is put
+    // back after, or every later export of this run asks "This export will take many hours" first.
+    const calibration = await d.eval(`localStorage.getItem('${CALIBRATION_KEY}')`);
     note(
       `clock: ${await d.eval(`(() => {
         if (window.__qaClock) return 'already in';
@@ -772,6 +807,7 @@ export async function runaskQa(ctx) {
         flashesAroundMs: around.map((e) => Math.round(e.t - swapAt)),
         longestGapMs: gaps.length ? Math.max(...gaps) : null,
         outcomes: said,
+        pageFocus: await focusBetween(swapAt - 5_000, Date.now()),
       };
       mine.rows.push(r3c);
       check(
@@ -822,6 +858,12 @@ export async function runaskQa(ctx) {
     } finally {
       await setSwitch(true).catch(() => {});
       await stopExport(E?.jobId);
+      // The record of this part's asks (timed on the fake clock) is kept before the reload wipes it.
+      await keepRecord().catch(() => {});
+      mine.clockFocus = await focusBetween(0, Date.now() + 60_000);
+      note(
+        `clock: the time estimate's history put back as it was: ${await d.eval(`(() => { const v = ${JSON.stringify(calibration)}; if (v === null) localStorage.removeItem('${CALIBRATION_KEY}'); else localStorage.setItem('${CALIBRATION_KEY}', v); return localStorage.getItem('${CALIBRATION_KEY}') === v; })()`)}`,
+      );
       // The fake clock goes with a reload of the page.
       await d.eval("location.reload()").catch(() => {});
       await sleep(2_000);
