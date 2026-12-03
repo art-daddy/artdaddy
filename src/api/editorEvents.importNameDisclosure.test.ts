@@ -1,9 +1,9 @@
 // The own name and type of a file that did not come in are a data practice a build may send only while both privacy documents
-// say so (art-daddy/backlog#340; the owner's yes to recording them, 2 Dec 2026). The words below are the DRAFT that waits for
-// his approval: this pins that the app's PRIVACY.txt says them in the item on what you do in the editor, right after that
-// item's promise of words and numbers only, which stays word for word; and that the website's privacy page says the same
-// words wherever a build sends them, or wherever ARTDADDY_LANDING_DIR names a checkout to hold to them. If he changes the
-// words, this test changes with them; the switch (IMPORT_NAMES_SHIPPED) is turned on in a later commit of its own.
+// say so (art-daddy/backlog#340; the owner's yes to recording them, 2 Dec 2026). The words below are the ones he approved as
+// written on 2 Dec 2026: this pins that the app's PRIVACY.txt says them in the item on what you do in the editor, right after
+// that item's promise of words and numbers only, which stays word for word; and that the website's privacy page says the same
+// words wherever a build sends them, or wherever ARTDADDY_LANDING_DIR names a checkout to hold to them. They are his to change,
+// and this test changes with them; the switch (IMPORT_NAMES_SHIPPED) is turned on in a later commit of its own.
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -21,7 +21,7 @@ const SITE = path.join(LANDING, "landing", "privacy.html");
 /** The editor item's promise, as it was before the owner's decision of 2 Dec 2026: it stays, word for word. */
 const PROMISE =
   "Words and numbers only, never a file name, a folder path, what you typed or what the media shows.";
-/** The one sentence that discloses the practice, every word of it (draft of 2 Dec 2026, for the owner's approval). */
+/** The one sentence that discloses the practice, every word of it (approved as written by the owner, 2 Dec 2026). */
 const SENTENCE = [
   "The one exception: when a file (or a folder you drop) does not come in, its name and its type (the letters after the",
   "last dot, such as docx or braw) are recorded too, never the folder it is in, so that we can see what people try to",
