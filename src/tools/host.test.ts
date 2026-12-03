@@ -15,6 +15,7 @@ import {
 import type { LookReport } from "./lookReport";
 import { agentCallOf } from "./agentCall";
 import { useAuth } from "../store/auth";
+import { resetLiveWait, useLiveWait } from "../store/liveWait";
 import { WITHDRAWN_TOOLS } from "../contract/withdrawn";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -551,5 +552,58 @@ describe("a look's report is tied to the call that made it", () => {
     await host.run("get_timeline", {}, { surface: "app", trace: traceOf("third") });
     toolCtx.look(report());
     expect(looks(await posted()).map((e) => e.call_id)).toEqual(["first", "second", "third"]);
+  });
+});
+
+// How far a running call is reaches the chat row of THAT call (its id in the live record), and only a row the chat shows.
+describe("a call's progress is tied to the call that made it", () => {
+  const live = () => useLiveWait.getState();
+  const progressOf = (id: string) => live().calls.find((c) => c.id === id)?.progress;
+  const frames = (done: number, total: number) => ({ done, total, unit: "frames" as const });
+  const traceOf = (id: string, surface: "app" | "mcp" = "app") =>
+    createToolTrace("get_timeline", {}, { ...agentEventContext(), surface, project_id: "p1" }, id);
+  afterEach(() => resetLiveWait());
+
+  it("lands on the in-app call's own row while it runs, and on no other", async () => {
+    const host = openToolHost("p1");
+    await host.ready;
+    let release!: (value: unknown) => void;
+    toolGate = new Promise((resolve) => {
+      release = resolve;
+    });
+    live().callStarted("first", "inspect_media", 1);
+    live().callStarted("second", "inspect_media", 2);
+    const first = host.run("get_timeline", {}, { surface: "app", trace: traceOf("first") });
+    await vi.waitFor(() => expect(toolCtx).not.toBeNull());
+    const firstCtx = toolCtx;
+    toolCtx = null;
+    const second = host.run("get_timeline", {}, { surface: "app", trace: traceOf("second") });
+    await vi.waitFor(() => expect(toolCtx).not.toBeNull());
+    const secondCtx = toolCtx;
+    firstCtx.progress(frames(1, 4));
+    secondCtx.progress(frames(3, 6));
+    expect(progressOf("first")).toEqual(frames(1, 4));
+    expect(progressOf("second")).toEqual(frames(3, 6));
+    release({ ok: true });
+    await Promise.all([first, second]);
+  });
+
+  it("gives an outside agent's call no row to write to", async () => {
+    const host = openToolHost("p1");
+    await host.ready;
+    live().callStarted("rpc-7", "inspect_media", 1); // even were an id to collide with a row
+    await host.run("get_timeline", {}, { surface: "mcp", trace: traceOf("rpc-7", "mcp") });
+    expect(toolCtx.progress).toBeUndefined();
+    expect(progressOf("rpc-7")).toBeUndefined();
+  });
+
+  it("writes nothing once the call has ended in the chat, whatever the tool still says", async () => {
+    const host = openToolHost("p1");
+    await host.ready;
+    live().callStarted("done", "inspect_media", 1);
+    await host.run("get_timeline", {}, { surface: "app", trace: traceOf("done") });
+    live().callEnded("done");
+    toolCtx.progress(frames(4, 4)); // a lane that went on after the answer
+    expect(live().calls).toEqual([]);
   });
 });

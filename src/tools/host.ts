@@ -21,6 +21,7 @@ import {
   type AgentEventContext,
   type ToolTrace,
 } from "../api/agentEvents";
+import { useLiveWait } from "../store/liveWait";
 
 export interface ToolRunOptions {
   surface: "app" | "mcp";
@@ -81,6 +82,8 @@ class ProjectToolHost implements ToolHost {
   private currentSurface: ToolRunOptions["surface"] | undefined;
   // Where the running tool's look reports go: tied to this call and to who made it (tools/lookReport.ts).
   private currentLook: ClientToolContext["look"];
+  // Where the running tool says how far it is: the row of this call in the chat (store/liveWait.ts).
+  private currentProgress: ClientToolContext["progress"];
   // The running tool call, which its edits are made in the name of (timeline/agentUndo.ts).
   private currentCall: AgentEditCall | undefined;
   constructor(readonly projectId: string) {
@@ -100,6 +103,7 @@ class ProjectToolHost implements ToolHost {
         exportRoute: this.currentExportRoute,
         surface: this.currentSurface,
         look: this.currentLook,
+        progress: this.currentProgress,
       },
       this.currentSignal,
       this.currentOrigin,
@@ -195,6 +199,12 @@ class ProjectToolHost implements ToolHost {
     this.currentExportRoute = exportRoute;
     this.currentSurface = surface;
     this.currentLook = (report) => recordLook(report, trace.callId ?? "", trace.context);
+    // Only the in-app chat shows a call's row; an outside agent's call has none to update.
+    const callId = trace.callId ?? "";
+    this.currentProgress =
+      surface === "app" && callId
+        ? (progress) => useLiveWait.getState().callProgress(callId, progress)
+        : undefined;
     this.currentCall = { tool: name, callId: trace.callId ?? "", labels: trace.context };
     try {
       return await this.registry.run(name, args, trace.context, trace);
@@ -204,6 +214,7 @@ class ProjectToolHost implements ToolHost {
       this.currentExportRoute = undefined;
       this.currentSurface = undefined;
       this.currentLook = undefined;
+      this.currentProgress = undefined;
       this.currentCall = undefined;
     }
   }

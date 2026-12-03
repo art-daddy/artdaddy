@@ -569,6 +569,35 @@ describe("ChatView", () => {
       expect(screen.getByTestId("status-line").textContent).toContain("Waiting for your OK…");
     });
 
+    it("puts the running call's own time and progress on its row, as the look reports frames", () => {
+      vi.useFakeTimers();
+      try {
+        state.streaming = true;
+        state.turns = [
+          {
+            id: "t1",
+            userText: "look at it",
+            attachments: [],
+            parts: [{ kind: "tool_call", call_id: "c1", name: "inspect_media", args: {} }],
+            status: "streaming",
+          },
+        ];
+        useLiveWait.getState().callStarted("c1", "inspect_media", Date.now() - 13_000);
+        render(<ChatView />);
+        const row = screen.getByRole("button", { name: /Looking at media/ });
+        expect(row.textContent).toContain("0:13");
+        expect(row.textContent).not.toContain("frames");
+        act(() => {
+          useLiveWait.getState().callProgress("c1", { done: 1, total: 4, unit: "frames" });
+          vi.advanceTimersByTime(2_000);
+        });
+        expect(row.textContent).toContain("— 1 of 4 frames");
+        expect(row.textContent).toContain("0:15");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("is not shown for a turn that has finished, even if a stale record is left behind", () => {
       state.turns = [runningTurn("done")];
       useLiveWait.getState().callStarted("c1", "add_captions", Date.now());

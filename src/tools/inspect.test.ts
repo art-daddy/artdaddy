@@ -2994,3 +2994,50 @@ describe("inspectMediaTool reports where the voice filter heard no voice", () =>
     expect(r.transcript).not.toHaveProperty("speech");
   });
 });
+
+// A look's row in the chat hears how many of its frames are made, as they are made (art-daddy/backlog#273: 4K looks of
+// 13 s and timeline looks stopped at 5 minutes showed nothing but a spinner). Through the real tool, on fake ffmpeg.
+describe("a look says how far it is while it runs", () => {
+  type Told = { done: number; total: number; unit: string };
+  const project = (): MockFs => {
+    const fs = new MockFs();
+    fs.touch(joinPath(DIR, "vid.mp4"));
+    fs.putBytes("C:/res/fonts/Poppins-Regular.ttf", new Uint8Array([1]));
+    return fs;
+  };
+  const watchedLook = (fs: MockFs, failFrame?: (t: number) => boolean) => {
+    const told: Told[] = [];
+    const ctx: ClientToolContext = {
+      ...ctxWith(mediaRunner(fs, { probe: VIDEO_PROBE, failFrame }), fs),
+      progress: (p) => told.push({ ...p }),
+    };
+    return { ctx, told };
+  };
+
+  it("inspect_media: from none of its frames to all of them, one at a time, never past the count", async () => {
+    const fs = project();
+    const { ctx, told } = watchedLook(fs);
+    const r = (await inspectMediaTool({ media_ref: "vid.mp4", max_frames: 4 }, ctx)) as Any;
+    expect(r.frames_attached).toBe(4);
+    expect(told[0]).toEqual({ done: 0, total: 4, unit: "frames" });
+    expect(told.at(-1)).toEqual({ done: 4, total: 4, unit: "frames" });
+    expect(told.map((t) => t.done)).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  it("counts a frame that could not be read as finished, so the count still reaches the end", async () => {
+    const fs = project();
+    const { ctx, told } = watchedLook(fs, (t) => t > 6);
+    const r = (await inspectMediaTool({ media_ref: "vid.mp4", max_frames: 4 }, ctx)) as Any;
+    expect(r.frames.some((f: Any) => f.error)).toBe(true);
+    expect(told.at(-1)).toEqual({ done: 4, total: 4, unit: "frames" });
+  });
+
+  it("works the same with nobody listening (an outside agent, the eval lane)", async () => {
+    const fs = project();
+    const r = (await inspectMediaTool(
+      { media_ref: "vid.mp4", max_frames: 4 },
+      ctxWith(mediaRunner(fs, { probe: VIDEO_PROBE }), fs),
+    )) as Any;
+    expect(r.frames_attached).toBe(4);
+  });
+});

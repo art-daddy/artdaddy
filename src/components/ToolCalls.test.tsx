@@ -1,11 +1,12 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { CreditLimitError } from "../api/usage";
 import { DISCORD_URL } from "../lib/community";
+import { resetLiveWait, useLiveWait } from "../store/liveWait";
 import { ClientToolRegistry } from "../tools/registry";
 import ToolCalls from "./ToolCalls";
-import { summarizeCall, type SummaryContext, type ToolCallView } from "./toolSummary";
+import { buildRows, summarizeCall, type SummaryContext, type ToolCallView } from "./toolSummary";
 
 const ctx: SummaryContext = { trackLabel: (id) => (id === "trk_a" ? "v1" : id) };
 
@@ -57,6 +58,71 @@ describe("a call the turn never answered", () => {
   it("is not counted as a failure — nothing reported an error", () => {
     render(<ToolCalls calls={[deadCall("export")]} ctx={ctx} />);
     expect(screen.queryByText("✗")).toBeNull();
+  });
+});
+
+describe("a call that is still running says how long, and how far", () => {
+  // Reported from the field (art-daddy/backlog#273): looks of 13 s to 5 minutes sat behind a spinner and a
+  // sentence, with no sign of how long they had been going or whether they were moving.
+  const live = () => useLiveWait.getState();
+  /** The row as the chat builds it from the turn's parts while the turn is live. */
+  const rowOf = (...ids: string[]) => {
+    const rows = buildRows(
+      ids.map((id) => ({ kind: "tool_call", call_id: id, name: "inspect_media", args: {} })),
+      ctx,
+      true,
+    );
+    return rows[0].kind === "tools" ? rows[0].calls : [];
+  };
+  const clock = () => screen.queryByTestId("tool-clock")?.textContent ?? null;
+  afterEach(() => {
+    resetLiveWait();
+    vi.useRealTimers();
+  });
+
+  it("shows no clock for a quick call, then the time the call has been running, ticking", () => {
+    vi.useFakeTimers();
+    live().callStarted("c1", "inspect_media", Date.now());
+    render(<ToolCalls calls={rowOf("c1")} ctx={ctx} />);
+    expect(screen.getByText("Looking at media")).toBeInTheDocument();
+    expect(clock()).toBeNull();
+    act(() => vi.advanceTimersByTime(3_000));
+    expect(clock()).toBe("0:03");
+    act(() => vi.advanceTimersByTime(62_000));
+    expect(clock()).toBe("1:05");
+  });
+
+  it("shows how many of its frames the look has made, beside the time", () => {
+    vi.useFakeTimers();
+    live().callStarted("c1", "inspect_media", Date.now() - 7_000);
+    live().callProgress("c1", { done: 2, total: 4, unit: "frames" });
+    render(<ToolCalls calls={rowOf("c1")} ctx={ctx} />);
+    expect(screen.getByText("— 2 of 4 frames")).toBeInTheDocument();
+    expect(clock()).toBe("0:07");
+    act(() => live().callProgress("c1", { done: 3, total: 4, unit: "frames" }));
+    expect(screen.getByText("— 3 of 4 frames")).toBeInTheDocument();
+  });
+
+  it("stops the clock the moment the call has its answer", () => {
+    vi.useFakeTimers();
+    live().callStarted("c1", "inspect_media", Date.now() - 9_000);
+    const { rerender } = render(<ToolCalls calls={rowOf("c1")} ctx={ctx} />);
+    expect(clock()).toBe("0:09");
+    act(() => live().callEnded("c1"));
+    rerender(<ToolCalls calls={[answered("inspect_media", { ok: true })]} ctx={ctx} />);
+    expect(clock()).toBeNull();
+    expect(screen.getByText("✓")).toBeInTheDocument();
+  });
+
+  it("never times a call the live turn is not running: a row from history keeps still", () => {
+    vi.useFakeTimers();
+    // A stale record of another call, and the row's own call never announced (a reloaded history).
+    live().callStarted("other", "inspect_media", Date.now() - 90_000);
+    render(<ToolCalls calls={rowOf("c1")} ctx={ctx} />);
+    act(() => vi.advanceTimersByTime(10_000));
+    expect(clock()).toBeNull();
+    render(<ToolCalls calls={[deadCall("inspect_media")]} ctx={ctx} />);
+    expect(clock()).toBeNull();
   });
 });
 

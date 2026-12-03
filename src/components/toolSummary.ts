@@ -479,6 +479,8 @@ export interface ToolCallView {
   name: string;
   args: Args;
   result?: Result;
+  /** The call's id in the turn (its `tool_call` part), which the live record of a running call is keyed by. */
+  callId?: string;
   /** One line, already inflected for running / done / failed. */
   text: string;
   running: boolean;
@@ -638,6 +640,7 @@ export function buildRows(
         name,
         args,
         result,
+        ...(s(p.call_id) ? { callId: s(p.call_id) } : {}),
         text,
         running,
         ok,
