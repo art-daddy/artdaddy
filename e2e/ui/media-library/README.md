@@ -37,6 +37,21 @@ File > Import Media says only "Linked 0 file(s)" (art-daddy/backlog#143), and a 
 later failure in the same drop (one notice at a time). The real-app half (a drag from the shell, a folder included, the
 Windows Open dialog's name box, `import_media` over MCP) is `e2e/desktop/media-library/unsupported.mjs`.
 
+## A file the agent brings in from a link
+
+`linkImport.spec.ts` (art-daddy/backlog#238, art-daddy/artdaddy#113) has the agent's `import_media` fetch links from a
+web server the test starts on this machine (`lib/linkServer.ts`): each link answers with the type its row needs (the
+right one, `application/octet-stream`, none, `text/html`, `text/plain`), a redirect, a 404, a body held after its first
+KiB, cut off midway or empty, and the server notes how much of each body went out and whether the app hung up first.
+A photo, a song, a video and a picture named by the agent without an extension must come in as what they are and open;
+a web page must be refused from its headers, unread, whatever the agent calls it; a 40 MB video must come in whole, and
+Stop pressed midway must leave nothing. The 40 MB file is the test clip followed by a `free` box, made as it is sent.
+Five expected failures: a subtitle link sent as `text/plain` and a redirect to a file sent as
+`application/octet-stream`, each named without an extension (the class #113 fixes, two members it does not reach);
+Stop does not stop the download (it runs to its end, then is thrown away); a download cut off midway leaves its part in
+the project's cache until the project closes; and an empty answer is told it is over the 5 GB limit. Copies are shown
+in the library as `media_<id>.<ext>` until art-daddy/backlog#145 is fixed, so its tiles are found by either name.
+
 ## How it works
 
 They run on the agent lane's rig (`../agent-and-models/lib/qa.ts`: a fake ArtDaddy server and a QA shell standing in
@@ -79,5 +94,7 @@ One known bug comes and goes with timing, so it cannot be an expected failure:
 
 Recorded with the shared helper (`e2e/lib/timing`): `import: one video linked to its library tile`, `import: a dropped
 video to its library tile`, `preview: open a project to its first picture`, `preview: seek to a new picture`,
-`preview: an HEVC clip to its first true picture`, `run_ffmpeg: ffmpeg's end to the model's next round, a 90 MB join` and
-`import: a refused file's message after a drop`, each with the browser in its name.
+`preview: an HEVC clip to its first true picture`, `run_ffmpeg: ffmpeg's end to the model's next round, a 90 MB join`,
+`import: a refused file's message after a drop`, `import_media: four links named without an extension to their library
+tiles`, `import_media: four web pages refused, to the model's next turn` and `import_media: a 40 MB link to its library
+tile`, each with the browser in its name.
