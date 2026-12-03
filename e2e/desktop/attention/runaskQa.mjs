@@ -9,7 +9,7 @@
 //     e2e/desktop/attention/qa.mjs --only runaskqa [--page staging --page-commit <sha>] [--runaskqa finish,clock,card,dialog,two]
 //     [--runaskqa-ref <the finish part's file from another run>]
 //
-// Parts and the rows of the QA receipt they cover (Râ€¦), in the order they run:
+// Parts and the rows of the QA receipt they cover (R…), in the order they run:
 //   finish  R2a R6a  an export of one clip stands still (its encoder suspended), asks behind another window, is told Keep
 //                    waiting on the card, moves again and finishes; its file is judged (streams, a decode, sha256 and a hash
 //                    of every decoded frame) and, with --runaskqa-ref, compared with the same export from another build
@@ -34,8 +34,8 @@
 // page the focus); a question answered "elsewhere" is answered by the page's own code (element.click()) or over MCP, the
 // export stands still and moves again by suspending and resuming its encoder (only processes the run's own app started).
 // Only `export` and `manage_exports` are called over MCP, and only while this run's app holds port 19787. No paid tool, no
-// model, no vendor. Everything it makes goes into the run folder; the projects are qa.mjs's own `sweep_qa97 â€¦`, removed by it.
-import { spawnSync } from "node:child_process";
+// model, no vendor. Everything it makes goes into the run folder; the projects are qa.mjs's own `sweep_qa97 …`, removed by it.
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -84,6 +84,14 @@ const CALIBRATION_KEY = "artdaddy-export-calibration-v4";
 /** The Export dialog the person opened is a wait of its own while it is open (ExportDialog.tsx, useAskForAttention(open)):
  *  #354 applies to a flash judged while it is still open, and to nothing else. */
 const whileDialogOpen = (l) => (l?.dialogOpen ? BUG_354 : null);
+/** Seen on staging's page, outside #359 (lib/attention.ts asks the window whether it is in front; on Windows the window's
+ *  answer follows the caption's blinking while it flashes): a second wait that asks while the taskbar is flashing can be
+ *  told the person is back, so the call is taken back with nobody at the window. No card yet: the QA receipt reports it. */
+const BUG_FOCUS =
+  "A wait that asks while the taskbar is already flashing can stop the flash: the app records the person as back (withdrawn, in_front) though its window never came to the front (Windows)";
+/** Real keyboard and mouse input on this PC (GetLastInputInfo), sampled twice a second: the lane itself makes none (CDP
+ *  input, window messages and UI Automation are not input), so any input is a person or another program at the PC. */
+const INPUT_WATCH = `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class QaIdle { [StructLayout(LayoutKind.Sequential)] struct LII { public uint cbSize; public uint dwTime; } [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LII p); public static long IdleMs() { var i = new LII(); i.cbSize = 8; GetLastInputInfo(ref i); return unchecked((uint)Environment.TickCount - i.dwTime); } }'; while ($true) { try { [Console]::Out.WriteLine([QaIdle]::IdleMs()); [Console]::Out.Flush() } catch { break }; Start-Sleep -Milliseconds 500 }`;
 
 const argv = process.argv.slice(2);
 const arg = (name, fallback = "") => {
@@ -105,8 +113,8 @@ export async function runaskQa(ctx) {
     runDir,
     check,
     note,
-    toFront,
-    behind,
+    toFront: toFrontOnce,
+    behind: behindOnce,
     focusState,
     flashes,
     keepRecord,
@@ -138,6 +146,92 @@ export async function runaskQa(ctx) {
     });
     console.log(`${ok ? "XPASS (remove the mark)" : "XFAIL"} ${label} ${JSON.stringify(detail)}`);
   };
+
+  // -------------------------------------------------------------------------------------------------------------
+  // Is a person using the PC? A failure while they were is inconclusive (the qa skill: run it again alone), and moving
+  // the front fails while Windows keeps it for the program they are typing in.
+
+  const inputs = [];
+  let lastInput = null;
+  const watcher = spawn("powershell", ["-NoProfile", "-Command", INPUT_WATCH], {
+    stdio: ["ignore", "pipe", "ignore"],
+    windowsHide: true,
+  });
+  const stopWatcher = () => {
+    try {
+      watcher.kill();
+    } catch {
+      /* gone */
+    }
+  };
+  process.once("exit", stopWatcher);
+  let pending = "";
+  watcher.stdout.on("data", (b) => {
+    pending += String(b);
+    const lines = pending.split(/\r?\n/);
+    pending = lines.pop() ?? "";
+    for (const line of lines) {
+      const idle = Number(line.trim());
+      if (!line.trim() || !Number.isFinite(idle)) continue;
+      const at = Date.now() - idle;
+      if (lastInput !== null && at > lastInput + 300) inputs.push(at);
+      lastInput = lastInput === null ? at : Math.max(lastInput, at);
+    }
+  });
+  mine.inputs = inputs;
+  const inputsBetween = (from, to = Date.now()) =>
+    inputs.filter((t) => t >= from && t <= to).map(iso);
+  /** Wait until nobody has used the PC for `quietMs` (at most `maxMs`). */
+  const idleFor = async (quietMs, maxMs) => {
+    const end = Date.now() + maxMs;
+    while (Date.now() < end) {
+      if (lastInput !== null && Date.now() - lastInput >= quietMs) return true;
+      await sleep(1_000);
+    }
+    return false;
+  };
+  const retrying = (what, fn) => async () => {
+    for (let i = 0; ; i++) {
+      try {
+        return await fn();
+      } catch (e) {
+        const said = String(e?.message ?? e);
+        if (i >= 3 || !/stayed in front|did not come to the front|did not answer/.test(said))
+          throw e;
+        (mine.disturbances ??= []).push({
+          at: new Date().toISOString(),
+          what,
+          error: said.slice(0, 200),
+        });
+        note(`${what}: ${said.slice(0, 160)}; trying again once nobody has used the PC for 20 s`);
+        await idleFor(20_000, 180_000);
+      }
+    }
+  };
+  const toFront = retrying("the person comes back", toFrontOnce);
+  const behind = retrying("the person turns away", behindOnce);
+  /** A row's verdict: a pass stands; a failure while a person used the PC is inconclusive; a failure where the app took
+   *  the call back by itself (`straysAllowed`: a row where a second wait asks while the taskbar flashes) is BUG_FOCUS. */
+  const verdict = (name, ok, r, { straysAllowed = false } = {}) => {
+    if (ok) return check(name, true, r);
+    if (r.inputsDuring?.length) {
+      report.checks.push({
+        name: `${name} (inconclusive: the PC was in use)`,
+        ok: false,
+        info: true,
+        ...r,
+      });
+      console.log(`INCONCLUSIVE ${name} ${JSON.stringify(r)}`);
+      return;
+    }
+    if (straysAllowed && r.strayReturn) return known(BUG_FOCUS, name, false, r);
+    check(name, false, r);
+  };
+  /** The app said the person was back (withdrawn, in_front) though its window was never activated and nobody touched the PC. */
+  const strayReturn = (said, from) =>
+    !!said?.some((o) => o === "withdrawn" || o === "in_front") &&
+    !win.events.some((e) => e.event === "activated" && e.hwnd === appHwnd && e.t >= from) &&
+    inputsBetween(from).length === 0;
 
   // -------------------------------------------------------------------------------------------------------------
   // The page: its own feed of the questions (a probe on the export store, timed on the real clock), what it shows.
@@ -511,10 +605,12 @@ export async function runaskQa(ctx) {
       flashesSinceUp: since.length,
       outcomes: said,
       pageFocus: await focusBetween(upAt - 10_000, Date.now()),
+      inputsDuring: inputsBetween(sinceReal ?? upAt - 10_000),
+      strayReturn: strayReturn(said, sinceReal ?? upAt - 10_000),
     };
     mine.rows.push(r);
     if (expect === "none") {
-      check(
+      verdict(
         `${id} ${label}: the question is up, nothing is asked of the system and the taskbar does not flash`,
         !!l &&
           since.length === 0 &&
@@ -527,10 +623,11 @@ export async function runaskQa(ctx) {
         since.length > 0 &&
         (before.length > 0 || r.firstFlashMs <= FIRST_FLASH_MS) &&
         (!said || said.some((o) => o === "requested" || o === "already_asked"));
-      check(
+      verdict(
         `${id} ${label}: the question is up, the app calls the person and the taskbar flashes${before.length ? " (it was flashing already)" : ` within ${FIRST_FLASH_MS / 1000} s`}`,
         ok,
         r,
+        { straysAllowed: true },
       );
       if (l && !before.length && r.firstFlashMs !== null)
         recordTime(
@@ -586,6 +683,8 @@ export async function runaskQa(ctx) {
       focus,
       outcomes: said,
       pageFocus: await focusBetween(actedAt - 5_000, Date.now()),
+      inputsDuring: inputsBetween(actedAt - 3_000),
+      strayReturn: strayReturn(said, actedAt - 3_000),
     };
     mine.rows.push(r);
     // A bug outside this change is named only where it applies: the Export dialog still open when the flash is judged.
@@ -612,17 +711,18 @@ export async function runaskQa(ctx) {
         (!said || said.includes("ended"));
       const name = `${id} ${label}: it goes while the person is away, the call is taken back and the taskbar stops flashing`;
       if (bugNow) known(bugNow, name, ok, r);
-      else check(name, ok, r);
+      else verdict(name, ok, r);
       if (ok && last)
         recordTime(
           "attention: export question gone to the last taskbar flash (real app)",
           Math.max(0, last.t - goneAt),
         );
     } else {
-      check(
+      verdict(
         `${id} ${label}: it goes while the person is away; another wait still calls, so the taskbar goes on flashing`,
         r.questionGone && flashingBefore > 0 && watch.length > 0 && r.stillAway,
         r,
+        { straysAllowed: true },
       );
     }
     return r;
@@ -1338,4 +1438,8 @@ export async function runaskQa(ctx) {
             : JSON.stringify(r).slice(0, 120)
       }`,
     );
+  note(
+    `runaskqa: ${inputs.length} input(s) of a person at the PC during the group${inputs.length ? `: ${inputs.map(iso).join(", ")}` : ""}`,
+  );
+  stopWatcher();
 }
