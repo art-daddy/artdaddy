@@ -119,10 +119,15 @@ export interface ExportCalibration {
   readonly cost?: FeatureLoads;
   /** What its TIME is worth to the estimate (art-daddy/backlog#366); everything else it measured (the memory peak and the rung the plan
    *  reads, the temporary space, the file's size) is worth the same whatever this says. `watched`: the run's watch saw it working from its
-   *  start to its end, so its time is this PC's pace (every measurement learned since that rule). `disproved`: it was saved before that
-   *  rule, and a later export of its kind took less than an {@link OUTRUN_FACTOR}th of the time it says, so the estimate does not read its
-   *  time. Absent: saved before that rule, and nothing has disproved it. */
+   *  start to its end, so its time is this PC's pace (every measurement learned since that rule). `disproved`: a later export of its kind
+   *  took less than an {@link OUTRUN_FACTOR}th of the time it says, and nothing it measured explains that (see {@link disproves}), so the
+   *  estimate does not read its time. Absent: saved before that rule, and nothing has disproved it. */
   readonly timing?: CalibrationTiming;
+  /** For a measurement learned under that rule: its run's longest standstill, in seconds, when it stood still that long at all
+   *  (exportTrace.ts `STANDSTILL_SECONDS`; the time before its first picture counts), its processes busy or unread. A standstill can
+   *  be waiting the watch could not prove, so a later export of its kind can disprove the time it explains ({@link disproves}). Absent:
+   *  its run never stood still that long, or it was saved before such stretches were recorded. */
+  readonly standstillSeconds?: number;
 }
 
 export type CalibrationTiming = "watched" | "disproved";
@@ -233,34 +238,47 @@ export const LONG_EXPORT_SECONDS = 20 * 60;
 
 /** How many times longer than a later export of the same kind took an earlier measurement may say it would take, before the later
  *  one shows that the earlier one's time was not this PC working: it waited (a stall, a sleep, a question, a closed app), which builds
- *  before the rule of art-daddy/backlog#366 learned. The estimate keeps the slowest matching time, so without this one such time would
- *  hold every later estimate of its kind until 24 newer exports pushed it out. Generous on purpose: two projects of one kind can differ
- *  several times over in their effects, and the slower one is kept. */
+ *  before the rule of art-daddy/backlog#366 learned, or stood still in a way its watch could not prove was waiting. The estimate keeps
+ *  the slowest matching time, so without this one such time would hold every later estimate of its kind until 24 newer exports pushed
+ *  it out. Generous on purpose: two projects of one kind can differ several times over in their effects, and the slower one is kept. */
 export const OUTRUN_FACTOR = 8;
 
-/** Whether `later` disproves `earlier`'s time: `earlier` was saved before the rule of art-daddy/backlog#366 (no `timing`) and says
- *  more than {@link OUTRUN_FACTOR} times what `later` took for `later`'s project, read the way the estimate reads it, so the two cannot
- *  disagree about what matches or how a measurement scales. A measurement learned under the rule (`watched`) is never disproved: its watch
- *  saw it working. Only a time the estimate itself reads (the current speed revision, not disproved) can disprove another one. */
+/** Whether `later` disproves `earlier`'s time: `earlier` says more than {@link OUTRUN_FACTOR} times what `later` took for `later`'s
+ *  project, read the way the estimate reads it (so the two cannot disagree about what matches or how a measurement scales), and
+ *  nothing `earlier` measured explains that. A measurement saved before the rule of art-daddy/backlog#366 (no `timing`) has nothing to
+ *  explain it. One learned under the rule (`watched`) was seen working, except for its longest standstill (`standstillSeconds`): its
+ *  time is disproved only when its run stood still at least as long as it moved, and without that standstill it would not say more
+ *  than that. One that never stood still, a heavy project that moved all along, is never disproved by a lighter one. Only a time the
+ *  estimate itself reads (the current speed revision, not disproved) can disprove another one. */
 function disproves(later: ExportCalibration, earlier: ExportCalibration): boolean {
-  if (earlier.timing !== undefined) return false;
+  if (earlier.timing === "disproved") return false;
   if (later.timing === "disproved" || later.revision !== EXPORT_SPEED_REVISION) return false;
   if (!Number.isFinite(later.elapsedSeconds) || later.elapsedSeconds <= 0) return false;
-  const said = estimateExportFromHistory(
-    later.workload,
-    later.output,
-    later.quality,
-    later.engine,
-    [earlier],
-    later.encoder ?? "x264-crf",
-  ).seconds;
-  return said !== null && said > OUTRUN_FACTOR * later.elapsedSeconds;
+  const limit = OUTRUN_FACTOR * later.elapsedSeconds;
+  const reading = (sample: ExportCalibration) =>
+    estimateExportFromHistory(
+      later.workload,
+      later.output,
+      later.quality,
+      later.engine,
+      [sample],
+      later.encoder ?? "x264-crf",
+    ).seconds;
+  const said = reading(earlier);
+  if (said === null || said <= limit) return false;
+  if (earlier.timing === undefined) return true;
+  const standstill = earlier.standstillSeconds ?? 0;
+  const moving = earlier.elapsedSeconds - standstill;
+  if (!(standstill > 0) || moving > standstill) return false;
+  if (!(moving > 0)) return true;
+  const without = reading({ ...earlier, elapsedSeconds: moving });
+  return without !== null && without <= limit;
 }
 
 /** The history once a finished export's measurement is learned: the measurement last, the time of each earlier one it disproves
  *  ({@link disproves}) marked `disproved` and the rest of it kept as it was (the memory peak and the rung the plan reads, the sizes),
  *  and the newest `limit` kept. Nothing else changes: another kind of export (another picture, layers, rate, quality, engine, encoder or
- *  speed revision: what the estimate does not match) or a measurement learned under the rule is never touched. Pure. */
+ *  speed revision: what the estimate does not match) is never touched, and nor is a measurement whose own time explains it. Pure. */
 export function withLearned(
   history: readonly ExportCalibration[],
   sample: ExportCalibration,

@@ -18,7 +18,7 @@ import { fresh, metaOf, startRun, steady, useKit, type Report } from "../test/ex
 import { __resetFacts3c } from "./exportFacts3c";
 import { keepGoingOnLongExport, listExportRecords } from "./exportQueue";
 import { EXPORT_SPEED_REVISION, type ExportCalibration } from "./exportOptions";
-import { LONG_RUN_SECONDS, STALL_STOP_SECONDS } from "./exportTrace";
+import { LONG_RUN_SECONDS, STALL_STOP_SECONDS, STANDSTILL_SECONDS } from "./exportTrace";
 import { PACE_LOG_KEY } from "./paceLog";
 
 vi.mock("../api/exportEvents", () => ({ reportExport: vi.fn(async () => undefined) }));
@@ -38,11 +38,11 @@ const WORK = 240;
 const STALL = 30 * 60;
 const HOUR = 3600;
 const nothing = () => null;
-/** The render's own pace with `paused` seconds of standing still from `from` on: it moves on from where it stopped. */
+/** A render of `render` seconds with `paused` seconds of standing still from `from` on: it moves on from where it stopped. */
 const resumed =
-  (from: number, paused: number) =>
+  (from: number, paused: number, render = WORK) =>
   (t: number): Report =>
-    steady(WORK)(t <= from ? t : Math.max(from, t - paused));
+    steady(render)(t <= from ? t : Math.max(from, t - paused));
 const asking = (id: string): boolean => liveFeedOf(useExportJob.getState(), id)?.asking === true;
 const askingLong = (id: string): boolean =>
   liveFeedOf(useExportJob.getState(), id)?.askingLong === true;
@@ -73,6 +73,14 @@ async function nextExport(kit: Kit): Promise<{ seconds: number; guessed: boolean
 async function cleanRun(kit: Kit): Promise<void> {
   const run = await startRun({ kit, dest: `C:/out/clean-${++nextDest}.mp4` });
   await run.to(WORK, steady(WORK));
+  await run.end("finish");
+  expect(stateOf(run.id)).toBe("done");
+}
+
+/** A run of the project rendered in `seconds` with nothing in its way: learned, at its own time. */
+async function fastRun(kit: Kit, seconds: number): Promise<void> {
+  const run = await startRun({ kit, dest: `C:/out/fast-${++nextDest}.mp4` });
+  await run.to(seconds, steady(seconds));
   await run.end("finish");
   expect(stateOf(run.id)).toBe("done");
 }
@@ -136,7 +144,7 @@ describe("an export that stood still and then finished does not teach the estima
     nearRealPace((await nextExport(kit)).seconds);
   });
 
-  it("a stall shorter than the question teaches the estimate as it did before: the person was not asked, so the run counts", async () => {
+  it("a stall shorter than the question, the processes idle, teaches nothing either: nothing was asked, but the run waited", async () => {
     const kit = await fresh();
     const run = await startRun({ kit });
     await run.to(60, steady(WORK));
@@ -145,10 +153,84 @@ describe("an export that stood still and then finished does not teach the estima
     expect(asking(run.id)).toBe(false);
     await run.to(short + WORK, resumed(60, short));
     await run.end("finish");
+    expect(stateOf(run.id)).toBe("done");
+
+    nearRealPace((await nextExport(kit)).seconds);
+  });
+
+  it("a pause shorter than a standstill is learned as it was, the pause in its time", async () => {
+    const kit = await fresh();
+    const run = await startRun({ kit });
+    await run.to(60, steady(WORK));
+    // The kit reports each step's progress as the step begins, so the render stands still 5 s longer than this.
+    const pause = STANDSTILL_SECONDS / 2;
+    await run.to(60 + pause, nothing, "idle");
+    await run.to(pause + WORK, resumed(60, pause));
+    await run.end("finish");
 
     const after = await nextExport(kit);
     expect(after.guessed).toBe(false);
-    expect(after.seconds).toBeGreaterThanOrEqual(WORK + short);
+    expect(after.seconds).toBeGreaterThanOrEqual(WORK + pause);
+  });
+});
+
+// QA's row N on 9cb8f35e (art-daddy/backlog#366): an export held before its first picture, under the 5 minutes the rule waits
+// there, was learned as this PC's pace (246.9 s for 3 s of video), and a later long export of its kind was asked "This export
+// will take many hours". A hold of 50 s did the same, and nothing disproved either: a learned time was never disproved.
+describe("an export held before its first picture, under the rule, teaches nothing (row N)", () => {
+  it.each([
+    ["four minutes", 240],
+    ["half a minute", 30],
+  ])(
+    "held %s before its first picture: nothing asked, nothing learned, the project still expected at the 20 s it renders in",
+    async (_name, held) => {
+      const kit = await fresh();
+      await fastRun(kit, 20); // this PC renders the project in 20 s
+      const run = await startRun({ kit, dest: `C:/out/held-${++nextDest}.mp4` });
+      await run.to(held, nothing, "idle");
+      expect(asking(run.id)).toBe(false); // the rule waits 5 minutes before the first picture
+      await run.to(held + 20, resumed(0, held, 20));
+      await run.end("finish");
+      expect(stateOf(run.id)).toBe("done");
+
+      const after = await nextExport(kit);
+      expect(after.guessed).toBe(false);
+      expect(after.seconds).toBeLessThan(25);
+      expect(after.asked).not.toMatch(/many hours|take a long time/);
+    },
+  );
+});
+
+describe("a standstill the watch could not call waiting is disproved by a faster run of the same kind, a heavy run never by a lighter one", () => {
+  it("ten minutes busy with no picture, then a run of the same project in 20 s: the busy run's time stops counting, its memory peak stays", async () => {
+    const kit = await fresh();
+    const run = await startRun({ kit });
+    await run.to(5, steady(20));
+    await run.to(605, nothing, "busy"); // its processes busy: not waiting the watch can prove, and under the 15-min ceiling
+    expect(asking(run.id)).toBe(false);
+    await run.to(620, resumed(5, 600, 20));
+    await run.end("finish");
+    expect(useExportJob.getState().calibrations.at(-1)).toMatchObject({
+      timing: "watched",
+      standstillSeconds: expect.any(Number),
+    });
+    expect((await nextExport(kit)).seconds).toBeGreaterThan(600); // until a faster run shows it wrong
+
+    await fastRun(kit, 20);
+    const after = await nextExport(kit);
+    expect(after.guessed).toBe(false);
+    expect(after.seconds).toBeLessThan(30);
+    expect(useExportJob.getState().calibrations[0]).toMatchObject({ timing: "disproved" });
+  });
+
+  it("a heavy run that moved all along keeps its time after a run of the same kind ten times faster", async () => {
+    const kit = await fresh();
+    await fastRun(kit, 400);
+    await fastRun(kit, 40);
+    const history = useExportJob.getState().calibrations;
+    expect(history.map((sample) => sample.timing)).toEqual(["watched", "watched"]);
+    expect(history[0]).not.toHaveProperty("standstillSeconds");
+    expect((await nextExport(kit)).seconds).toBeGreaterThanOrEqual(400); // the slower one is kept, as it always was
   });
 });
 

@@ -53,6 +53,8 @@ const measurement: fc.Arbitrary<ExportCalibration> = fc
       "watched",
       "disproved",
     ),
+    // For a watched one: its run's longest standstill, as a share of its time (more than all of it: rounding).
+    standstill: fc.option(fc.double({ min: 0.01, max: 1.2, noNaN: true }), { nil: undefined }),
   })
   .map((m): ExportCalibration => ({
     workload: {
@@ -77,10 +79,15 @@ const measurement: fc.Arbitrary<ExportCalibration> = fc
     temporaryBytes: m.temporaryBytes,
     ...(m.rung === 0 ? {} : { rung: m.rung as 1 | 2 }),
     ...(m.timing === undefined ? {} : { timing: m.timing }),
+    ...(m.timing === "watched" && m.standstill !== undefined
+      ? { standstillSeconds: m.standstill * m.elapsedSeconds }
+      : {}),
   }));
 
 /** A measurement saved before the rule: no `timing`. */
-const legacy = measurement.map(({ timing: _timing, ...rest }): ExportCalibration => rest);
+const legacy = measurement.map(
+  ({ timing: _timing, standstillSeconds: _standstill, ...rest }): ExportCalibration => rest,
+);
 
 /** What the estimate says `of`'s own project will take, from `history` alone. */
 const said = (of: ExportCalibration, history: readonly ExportCalibration[]) =>
@@ -163,13 +170,11 @@ describe("withLearned: the history once a finished export is learned", () => {
       fc.property(history, measurement, (earlier, sample) => {
         const after = withLearned(earlier, sample, LIMIT);
         earlier.forEach((entry, index) => {
+          if (entry.timing !== undefined) return;
           const of = said(sample, [entry]);
           const shownWrong =
-            entry.timing === undefined &&
-            canDisprove(sample) &&
-            of !== null &&
-            of > OUTRUN_FACTOR * sample.elapsedSeconds;
-          expect(after[index].timing).toBe(shownWrong ? "disproved" : entry.timing);
+            canDisprove(sample) && of !== null && of > OUTRUN_FACTOR * sample.elapsedSeconds;
+          expect(after[index].timing).toBe(shownWrong ? "disproved" : undefined);
         });
       }),
       { numRuns: 500 },
@@ -188,13 +193,71 @@ describe("withLearned: the history once a finished export is learned", () => {
     );
   });
 
-  it("never touches a measurement learned under the rule, nor one already disproved", () => {
+  // QA's row N and the review's heavy project (art-daddy/backlog#366): a learned time its run's standstill explains is disproved by a
+  // faster run of its kind; one its run's work explains (a heavy project that moved for longer than it stood still, or whose moving
+  // alone says more than eight times the faster run's time) never is.
+  it("never touches one already disproved, nor a learned one whose run's moving explains its time", () => {
     fc.assert(
       fc.property(history, measurement, (earlier, sample) => {
         const after = withLearned(earlier, sample, LIMIT);
         earlier.forEach((entry, index) => {
-          if (entry.timing !== undefined) expect(after[index]).toBe(entry);
+          const standstill = entry.standstillSeconds ?? 0;
+          const moving = entry.elapsedSeconds - standstill;
+          const work =
+            moving > standstill ||
+            (moving > 0 &&
+              (said(sample, [{ ...entry, elapsedSeconds: moving }]) ?? 0) >
+                OUTRUN_FACTOR * sample.elapsedSeconds);
+          if (entry.timing === "disproved" || (entry.timing === "watched" && work))
+            expect(after[index]).toBe(entry);
         });
+      }),
+      { numRuns: 400 },
+    );
+  });
+
+  it("right after an export, a learned time that still counts and says more than eight times what it took is its run's work", () => {
+    fc.assert(
+      fc.property(history, measurement, (earlier, sample) => {
+        fc.pre(canDisprove(sample));
+        const after = withLearned(earlier, sample, LIMIT);
+        const limit = OUTRUN_FACTOR * sample.elapsedSeconds;
+        after.slice(0, -1).forEach((entry) => {
+          if (entry.timing !== "watched") return;
+          const of = said(sample, [entry]);
+          if (of === null || of <= limit) return;
+          const standstill = entry.standstillSeconds ?? 0;
+          const moving = entry.elapsedSeconds - standstill;
+          // It moved for longer than it stood still, or its moving alone says more than that.
+          const work =
+            moving > standstill ||
+            (moving > 0 && (said(sample, [{ ...entry, elapsedSeconds: moving }]) ?? 0) > limit);
+          expect(work).toBe(true);
+        });
+      }),
+      { numRuns: 500 },
+    );
+  });
+
+  it("disproves a learned time that its run's standstill explains, when a run of its kind took less than an eighth of it", () => {
+    fc.assert(
+      fc.property(measurement, fc.double({ min: 0.93, max: 1, noNaN: true }), (sample, share) => {
+        fc.pre(canDisprove(sample));
+        // Of its very kind, standing still for `share` of a time a hundred times the new one's.
+        const elapsedSeconds = sample.elapsedSeconds * 100;
+        const waited: ExportCalibration = {
+          ...measured(sample),
+          timing: "watched",
+          elapsedSeconds,
+          standstillSeconds: elapsedSeconds * share,
+        };
+        const moving = elapsedSeconds * (1 - share);
+        fc.pre(
+          moving <= 0 ||
+            (said(sample, [{ ...waited, elapsedSeconds: moving }]) ?? 0) <=
+              OUTRUN_FACTOR * sample.elapsedSeconds,
+        );
+        expect(withLearned([waited], sample, LIMIT)[0].timing).toBe("disproved");
       }),
       { numRuns: 300 },
     );
@@ -308,6 +371,21 @@ describe("learnedHistory: a saved history read the way it was learned", () => {
     const unnamed = ({ encoder: _encoder, ...rest }: ExportCalibration): ExportCalibration => rest;
     expect(said(project, learnedHistory([unnamed(waited), project], LIMIT))).toBe(240);
     expect(said(project, learnedHistory([waited, unnamed(project)], LIMIT))).toBe(240);
+
+    // Learned under the rule: a run that stood still for three quarters of its time is disproved by one 10 times faster when its
+    // moving is within 8 times of it; one whose moving alone is 10 times slower keeps its time, as does one that never stood still.
+    const learned = (elapsedSeconds: number, standstillSeconds?: number): ExportCalibration => ({
+      ...project,
+      timing: "watched",
+      elapsedSeconds,
+      ...(standstillSeconds === undefined ? {} : { standstillSeconds }),
+    });
+    const fast = learned(24);
+    expect(withLearned([learned(240, 180)], fast, LIMIT)[0].timing).toBe("disproved");
+    expect(withLearned([learned(240, 241)], fast, LIMIT)[0].timing).toBe("disproved"); // all of it, rounded up
+    expect(withLearned([learned(960, 720)], fast, LIMIT)[0].timing).toBe("watched");
+    expect(withLearned([learned(240)], fast, LIMIT)[0].timing).toBe("watched");
+    expect(withLearned([learned(240, 100)], fast, LIMIT)[0].timing).toBe("watched");
   });
 });
 
