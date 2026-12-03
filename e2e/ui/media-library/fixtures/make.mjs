@@ -9,7 +9,9 @@
 //   rgb_3s.mp4       3 s, 160x90, 30 fps, H.264 Constrained Baseline: red for the first second, green for the second,
 //                    blue for the third (one colour per second, so a picture says which second is on screen), with a
 //                    440 Hz tone in AAC. A keyframe every second.
-//   rgb_3s.hevc.mp4  the same picture in HEVC (hvc1), no sound: the kind of file the preview needs a copy of.
+//   rgb_3s.hevc.mp4  the same picture in 8-bit HEVC (Main, hvc1), no sound, a phone's kind of video: it plays from its
+//                    original where the web view passes the HEVC check, and from a preview copy where it does not
+//                    (art-daddy/backlog#294).
 //   tone_2s.wav      2 s of 440 Hz, mono, 8 kHz.
 //   orange.png       a 64x36 picture, all orange.
 //   no_index.mp4     what a recorder that died mid-write leaves: an ftyp box, then an mdat box whose size is 0 ("runs
