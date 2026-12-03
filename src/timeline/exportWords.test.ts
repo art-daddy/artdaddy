@@ -25,6 +25,7 @@ import {
   describeFailureHere,
   describeLiveStatus,
   describeModeLines,
+  describeNoProgressQuestion,
   describeQuietNote,
   describeResult,
   describeRung,
@@ -43,6 +44,7 @@ import {
   quietSeconds,
   SAVE_ELSEWHERE_LINE,
   timeLeftSeconds,
+  waitingNoteForAssistant,
   type LiveFacts,
   type ModeView,
 } from "./exportWords";
@@ -218,13 +220,52 @@ describe("the status line", () => {
     for (const note of notes) {
       expect(note).toMatch(/do not cancel/i);
       expect(note).toMatch(/7 min/);
+      // The app never stops an export for making no progress (art-daddy/backlog#286): no note may say it does.
+      expect(note).not.toMatch(/stops (it|an export|the export) by itself|says so in `failure`/);
     }
     const [busy, idle, unknown] = notes;
     expect(busy).toMatch(/busy/);
     expect(idle).toMatch(/nothing has moved/i);
-    expect(idle).toMatch(/stops it by itself/);
+    expect(idle).toMatch(/only the person decides/);
     expect(unknown).toMatch(/cannot tell/);
     expect(new Set(notes).size).toBe(3);
+    // While the question can come it says the app will put it to the person; with its switches off it promises nothing.
+    for (const busy of [false, null]) {
+      expect(quietNoteForAssistant(7 * 60, busy)).toMatch(
+        /the app asks them on its export card whether to keep waiting or stop/,
+      );
+      expect(quietNoteForAssistant(7 * 60, busy, undefined, false)).not.toMatch(/asks/);
+    }
+  });
+
+  it("tells the assistant an export it is asking the person about waits for their answer, in the card's own count, and never to cancel it unasked", () => {
+    expect(waitingNoteForAssistant(3 * 60 + 25, false)).toBe(
+      "Waiting for your answer: no progress for 3 min. ArtDaddy is asking on the export card, in its window, whether to keep waiting or stop; it does not stop the export by itself. Pass this on to the person, and do not cancel the export unless their latest message asks you to stop it.",
+    );
+    // A busy export at its ceiling, or one whose processes cannot be read, has made "no new picture", never "no progress".
+    expect(waitingNoteForAssistant(15 * 60 + 40, true, ["writing"])).toMatch(
+      /^Waiting for your answer: no new picture for 15 min \(the file is still being written\)\. /,
+    );
+    expect(waitingNoteForAssistant(15 * 60, null)).toMatch(
+      /^Waiting for your answer: no new picture for 15 min\. /,
+    );
+    // The minutes are the card's: whole minutes gone, as its line counts them.
+    for (const seconds of [180, 239, 600, 1799]) {
+      const at = live({ stage: "rendering", lastMoveAt: T0, busy: false, asking: true });
+      const minutes = Math.floor(seconds / 60);
+      expect(describeNoProgressQuestion(at, T0 + seconds * 1000)).toBe(
+        `No progress for ${minutes} min`,
+      );
+      expect(waitingNoteForAssistant(seconds, false)).toMatch(
+        new RegExp(`^Waiting for your answer: no progress for ${minutes} min\\.`),
+      );
+    }
+    expect(
+      describeNoProgressQuestion(
+        live({ stage: "rendering", lastMoveAt: T0, busy: true }),
+        T0 + 900_000,
+      ),
+    ).toBe("No new picture for 15 min");
   });
 
   it("gives no percentage outside the render", () => {

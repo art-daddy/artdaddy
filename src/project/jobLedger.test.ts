@@ -5,6 +5,7 @@ import {
   JobLedgerUnreadableError,
   JobRecordError,
   jobsPath,
+  newJobId,
   type JobRecord,
 } from "./jobLedger";
 import { DIR, MemFs } from "../test/timelineKit";
@@ -96,6 +97,27 @@ describe("job ledger", () => {
     expect(rec.id).toBe(id);
     expect(rec.status).toBe("running");
     expect(rec.session).toBe(APP_SESSION);
+  });
+
+  // An export an outside assistant was answered for before the person said yes is admitted under the id the assistant
+  // already holds (timeline/exportAwaiting.ts): the record has exactly that id, and a second job is never given one in use.
+  it("keeps a job id that was given out before its record, and never gives one in use to a second job", async () => {
+    const { fs, store } = make();
+    seed(fs, [{ id: "taken", status: "done", ended_at: 2000 }]);
+    const ledger = await JobLedger.open(store);
+    const given = newJobId();
+
+    const id = await ledger.begin({ kind: "export", tool: "export", label: "a video", id: given });
+
+    expect(id).toBe(given);
+    expect(onDisk(fs).map((r) => r.id)).toEqual([given, "taken"]);
+    for (const used of [given, "taken", ""])
+      await expect(
+        ledger.begin({ kind: "export", tool: "export", label: "another", id: used }),
+      ).rejects.toThrow(/empty or already on record/);
+    expect(onDisk(fs).map((r) => r.id)).toEqual([given, "taken"]);
+    // Ids made by the ledger's rule do not repeat.
+    expect(new Set(Array.from({ length: 200 }, newJobId)).size).toBe(200);
   });
 
   it("refuses a late completion for a job already settled", async () => {

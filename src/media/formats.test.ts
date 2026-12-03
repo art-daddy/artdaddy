@@ -109,10 +109,11 @@ describe("supported media formats", () => {
     expect(needsPreviewProxy("a.webm")).toBe(true);
     expect(needsPreviewProxy("a.mkv")).toBe(true);
     expect(needsPreviewProxy("a.avi")).toBe(true);
-    // createImageBitmap has no TIFF/HEIC decoder.
+    // createImageBitmap has no TIFF/HEIC decoder, and an SVG is drawn once into a PNG every consumer reads.
     expect(needsPreviewProxy("a.png")).toBe(false);
     expect(needsPreviewProxy("a.heic")).toBe(true);
     expect(needsPreviewProxy("a.tiff")).toBe(true);
+    expect(needsPreviewProxy("logo.SVG")).toBe(true);
     // Audio is conformed per clip window by ffmpeg, so no container needs a stand-in.
     expect(AUDIO_EXTS.every((e) => !needsPreviewProxy(`a.${e}`))).toBe(true);
   });
@@ -195,15 +196,23 @@ describe("what import_media says about a file it cannot import", () => {
       for (const e of list) expect(kindOf(`file.${e}`), e).not.toBeNull();
   });
 
-  it("says why a colour LUT, an SVG, a document and a Lottie animation are not accepted", () => {
+  it("says why a colour LUT, a document and a Lottie animation are not accepted", () => {
     expect(unsupportedMediaMessage("grade.cube")).toMatch(
       /\.cube file.*colour lookup table.*cannot be imported yet/,
     );
-    expect(unsupportedMediaMessage("logo.svg")).toMatch(/\.svg file.*convert it to PNG/);
     expect(unsupportedMediaMessage("README.md")).toMatch(/\.md file.*text document/);
     expect(unsupportedMediaMessage("spin.lottie")).toMatch(
       /\.lottie file.*Lottie animations are not supported/,
     );
+  });
+
+  // An SVG was refused here, with "convert it to PNG first", until art-daddy/backlog#338: it is a picture now, drawn
+  // into a PNG at import (media/svgPicture.ts), so nothing may still call it unsupported.
+  it("takes an SVG as a picture, and no longer has words for refusing one", () => {
+    expect(kindOf("logo.svg")).toBe("image");
+    expect(kindOf("C:\\Art\\LOGO.SVG")).toBe("image");
+    expect(isKnownUnsupported("logo.svg")).toBe(false);
+    expect(acceptedMediaSummary()).toMatch(/images: [^;]*\bsvg\b/);
   });
 
   it("says a name with no extension has none, and how to fix it", () => {
@@ -326,8 +335,8 @@ describe("what a person is told about a type ArtDaddy does not take", () => {
     }
   });
 
-  it("tells a document, a LUT or a vector image what it is and what ArtDaddy takes, never to use an MP4", () => {
-    for (const name of ["notes.txt", "shot list.pdf", "look.cube", "logo.svg", "README.md"]) {
+  it("tells a document, a LUT or an animation file what it is and what ArtDaddy takes, never to use an MP4", () => {
+    for (const name of ["notes.txt", "shot list.pdf", "look.cube", "spin.lottie", "README.md"]) {
       const text = unsupportedTypeText(name);
       expect(text, name).toContain(`.${extOf(name)} files are not supported yet.`);
       expect(text, name).toContain(`ArtDaddy takes ${TAKES}`);

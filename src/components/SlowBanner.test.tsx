@@ -58,7 +58,7 @@ describe("the slow banner", () => {
     expect(within(group).getByText("This export has stopped moving")).toBeVisible();
     expect(within(group).getByText("No progress for 75 s.")).toBeVisible();
     expect(
-      within(group).getByText("ArtDaddy stops it if nothing moves for 3 minutes."),
+      within(group).getByText("If nothing moves for 3 minutes, ArtDaddy will ask you what to do."),
     ).toBeVisible();
   });
 

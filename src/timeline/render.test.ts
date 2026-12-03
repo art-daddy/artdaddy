@@ -3389,6 +3389,31 @@ describe("runRenderPlan ΓÇö undecodable still backstop", () => {
     expect(spawned).toEqual(["ffmpeg"]);
   });
 
+  // resolveClipSources hands the renderer the PNG drawn from every SVG it can draw (art-daddy/backlog#338). One still
+  // named here as an SVG could not be drawn, and ffmpeg must not be handed it: the macOS ffmpeg cannot read SVG at all.
+  it("refuses to launch ffmpeg on an SVG whose picture could not be drawn, and says which file", async () => {
+    const fs = new BytesFs();
+    fs.bin.set(joinPath("C:/proj/library/logo.svg"), new TextEncoder().encode("<svg"));
+    const spawned: string[] = [];
+    const ctx: ClientToolContext = {
+      store: new ProjectStoreAccess("C:/proj", fs),
+      runner: makeRunner((program) => {
+        spawned.push(program);
+        return { code: 0, stdout: "", stderr: "" };
+      }),
+    };
+    const plan = buildRenderCommand(
+      tl([{ media_ref: "C:/proj/library/logo.svg", timeline_in: 0, timeline_out: 3 }]),
+      "C:/proj/out.mp4",
+    );
+    expect(plan.stillImages).toEqual(["C:/proj/library/logo.svg"]);
+    const r = await runRenderPlan(ctx, plan);
+    expect(spawned).toEqual([]);
+    expect(r.code).not.toBe(0);
+    expect(r.stderr).toContain("'logo.svg' could not be drawn into a picture");
+    expect(r.stderr).not.toContain("C:/proj");
+  });
+
   it("still spawns when the still is unreadable ΓÇö ffmpeg names a missing file better", async () => {
     const spawned: string[] = [];
     const ctx: ClientToolContext = {

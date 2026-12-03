@@ -193,7 +193,8 @@ async function resolvePreviewUrlUncached(
       }
       console.debug(`[resolve] using original ${s}`);
     } else if (needsPreviewProxy(abs)) {
-      // A still with no browser decoder (TIFF/HEIC): the original would draw nothing.
+      // A still with no browser decoder (TIFF/HEIC) draws nothing from its original, and an SVG
+      // is shown as the PNG drawn from it, the one picture every consumer reads.
       const pngAbs = joinPath(store.projectDir, imageProxyRel(abs));
       if (await store.exists(pngAbs)) return resolveSourceUrl(store, pngAbs);
       console.debug(`[resolve] no image proxy (looked ${pngAbs}); using original ${s}`);

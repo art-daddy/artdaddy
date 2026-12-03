@@ -291,7 +291,7 @@ mod tests {
     Worker { tracked, _input: input, _errors: errors, _output: output }
   }
 
-  fn control() -> Arc<Control> { Arc::new(Control::new(deadline(), None).unwrap()) }
+  fn control() -> Arc<Control> { Arc::new(Control::new(Some(deadline()), None).unwrap()) }
 
   fn sample(control: &Control, tally: &mut Tally) -> Used {
     read_use(control, tally).expect("a live export's use can be read on this platform")
@@ -600,7 +600,7 @@ mod tests {
   #[test]
   fn a_sampler_that_never_returns_cannot_hold_back_the_memory_guard() {
     let dir = tempfile::Builder::new().prefix("artdaddy-memory-qa-").tempdir().unwrap();
-    let mut control = Control::new(deadline(), None).unwrap();
+    let mut control = Control::new(Some(deadline()), None).unwrap();
     control.resident_limit = 32 * 1024 * 1024;
     let control = Arc::new(control);
     let args = ["--exact", "jobs::stream::tests::resident_allocator_child", "--ignored", "--nocapture"].iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
@@ -685,6 +685,28 @@ mod tests {
     assert_eq!(watches, 2, "the single engine and the streamed engine each start a watch");
   }
 
+  // Since 2 Dec 2026 nothing stops an export for the time it has run (the owner: "No hard stop: ask at 4 hours"): the
+  // supervisor gives an export no deadline (jobs.rs `start_step`), and a job with none runs to its end. Any other job it
+  // starts keeps its deadline, and is still stopped there. The worker is this test binary, resting 1.2 s.
+  #[test]
+  fn an_export_runs_to_its_end_with_no_deadline_while_a_job_given_one_is_stopped_there() {
+    let run = |limit_ms: Option<u64>| -> i32 {
+      let dir = directory("pause");
+      let mut spec = JobSpec { id: "no-deadline".into(), lane: "export".into(), program: "ffmpeg".into(),
+        args: CHILD.iter().map(|arg| (*arg).to_owned()).collect(), steps: vec![],
+        cwd: Some(dir.path().to_string_lossy().into_owned()), meta: serde_json::json!({}) };
+      if let Some(limit) = limit_ms {
+        spec.meta["_native_execution_deadline"] = serde_json::json!(super::super::super::now_ms() + limit);
+      }
+      let (sender, receiver) = mpsc::channel();
+      let observer: Observer = Arc::new(move |event| if let ProcEvent::Exit(code) = event { let _ = sender.send(code.unwrap_or(-1)); });
+      spawn_single(&std::env::current_exe().unwrap(), &spec, observer, Arc::default(), super::super::super::Workspace::new(20_000_000_000)).unwrap();
+      receiver.recv_timeout(Duration::from_secs(60)).expect("the job settled")
+    };
+    assert_eq!(run(None), 0, "an export with no deadline is stopped before its end");
+    assert_ne!(run(Some(500)), 0, "a job past its deadline was not stopped");
+  }
+
   #[test]
   fn mach_time_is_brought_to_milliseconds_on_either_kind_of_mac() {
     // Intel counts nanoseconds (1/1); Apple silicon counts 24 MHz ticks (125/3 ns each).
@@ -764,7 +786,7 @@ mod tests {
       cwd: None, meta: serde_json::json!({ "_native_final_stage": stage.to_string_lossy(), "_native_execution_deadline": deadline() }) };
     let mut args = vec![stage.to_string_lossy().into_owned()];
     let output = super::super::FinalOutput::open(&spec, &mut args, workspace.clone()).unwrap().unwrap();
-    let control = Arc::new(Control::new(deadline(), Some(output)).unwrap());
+    let control = Arc::new(Control::new(Some(deadline()), Some(output)).unwrap());
     let lines = Arc::new(Mutex::new(Vec::<String>::new()));
     let kept = lines.clone();
     let sampler = {

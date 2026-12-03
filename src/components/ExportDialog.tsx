@@ -604,6 +604,7 @@ function Progress({
       {running && jobId && (
         <ExportHelpBanner
           jobId={jobId}
+          from="dialog"
           onCancel={() => (abort ? abort() : cancelExport(jobId, "person_dialog"))}
         />
       )}

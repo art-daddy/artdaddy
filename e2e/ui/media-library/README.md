@@ -21,6 +21,29 @@ ways out (ffmpeg failing, a cancel, a close, a catalog another program holds, th
 npm run e2e:ui -- e2e/ui/media-library e2e/ui/preview
 ```
 
+## An SVG, drawn in the browser
+
+`svgDraw.spec.ts` (art-daddy/backlog#338) runs the app's SVG drawer (`src/media/svgDraw.ts`) in the page, in Chromium and
+in WebKit, the engine of the macOS web view: an SVG is drawn at its own size scaled to a 1024-pixel long edge,
+transparent where nothing is drawn; a scripted SVG that names a stylesheet, a font, a DTD, pictures and shapes on a web
+address and a file on this computer draws only its own shapes, runs nothing and asks this file's own web server for
+nothing, with and without what the drawer takes out first; a damaged one and a `<use>` bomb are refused in words, by
+the engine's own parser. It needs no rig: the drawer is a module of the page. Every consumer reading the PNG it makes is
+checked in the Node lanes (`src/media/svgPicture.smoke.e2e.ts`, in the Chromium the app ships).
+
+Its real-app twin is `e2e/desktop/media-library/svg.mjs`, with its files written by hand in `svgFiles.mjs` (nothing is
+downloaded). `svgKinds.spec.ts` draws those same files with the drawer in both engines: each kind at its size with
+pixels known from its shapes, each hostile one refused in words or drawn without anything run or fetched. The lane covers
+every door an SVG comes in by (the + button, File > Import Media, a drag from the shell onto the library,
+a track, the chat box and the start screen, `import_media` over MCP), each judged on the PNG drawn from it (its size by
+the 1024-to-4096 rule and pixels known from its shapes), its PNG poster and tile, and the stage; kinds of real SVG (a
+logo, a black icon on nothing, text, gradients, a viewBox alone, mm, pt and %, a 16-pixel icon, a photo inside, an
+Inkscape file, `.svgz`); hostile files against a web server on this PC that counts what it is asked (it must be asked
+nothing); the local tools over MCP; other imports; undo and remove; exports through the Export dialog with the
+Automatic and the Standard engine, against the same timeline with PNG twins and against the drawn PNG composited by
+ffmpeg; the drawn PNG deleted; and an SVG told by its content rather than its name. It moves the PC's mouse for its
+drops: run it inside the real-app slot (its header says how).
+
 ## A file of a type ArtDaddy does not take
 
 `unsupported.spec.ts` (art-daddy/backlog#269, art-daddy/artdaddy#64 and #80) brings in what the app refuses: a camera's raw
