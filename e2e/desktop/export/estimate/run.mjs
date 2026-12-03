@@ -271,9 +271,19 @@ function timeSaid(text) {
   return null;
 }
 /** What Q is told before it runs, held to the card's done-when (art-daddy/backlog#366): one bad sample no longer turns a later
- *  estimate into hours. Q is 400 times P, so P's own pace (about 3 s on the lab PC) makes it about 20 min. */
-const Q_HOURS_NOT = (row, long) =>
-  check(row, "Q's estimate is not hours: what the card or the question says is under an hour", (timeSaid(long.asked ? long.asked.text : long.card?.expected) ?? Infinity) < 3600, long.asked ? `${long.asked.title}: ${long.asked.text}` : `card "${long.card?.expected}"`);
+ *  estimate into hours. Q is 400 times P, so P's own pace makes it tens of minutes. When that is over twice Q's length the app
+ *  picks the faster setting for Q ("Using light compression to save time"), another kind with no sample yet, so the card shows
+ *  no time at all: nothing is said of hours, and the detail says so. */
+const Q_HOURS_NOT = (row, long) => {
+  const seconds = timeSaid(long.asked ? long.asked.text : long.card?.expected);
+  const lighter = !long.asked && !long.card?.expected && /light compression/.test(long.card?.text ?? "");
+  return check(
+    row,
+    "Q is not told hours: the time its question or card names is under an hour (on the faster setting no time is shown)",
+    seconds !== null ? seconds < 3600 : lighter,
+    long.asked ? `${long.asked.title}: ${long.asked.text}` : long.card?.expected ? `card "${long.card.expected}"` : `card "${long.card?.text ?? null}"`,
+  );
+};
 
 // ---- a person's steps ----
 let app;
@@ -597,6 +607,7 @@ async function rowStall(d) {
   await sleep(2000);
   const after = await historyOf(d);
   const added = after.slice(before.length);
+  check("stall", "the stalled run's time does not count (it was not learned, or it is disproved)", added.every((c) => c.timing === "disproved"), `learned ${JSON.stringify(brief(added))}`);
   writeFileSync(path.join(runDir, "stall-looks.json"), JSON.stringify(looks, null, 1));
   // Export again for the same project: what the card expects now (and whether the app asks first), and what it then takes.
   const again = await exportOnce(d, "stall", "again.mp4");
@@ -974,6 +985,7 @@ async function rowNearStall(d) {
   const added = after.slice(before.length);
   writeFileSync(path.join(runDir, "nearstall-looks.json"), JSON.stringify(looks, null, 1));
   check("nearstall", `the export held ${HOLD_S} s before its first picture finished, with no question (the rule waits 5 min there)`, end.status === "Done" && !looks.some(stalled), `${end.status}, ${took} s`);
+  check("nearstall", "the held run's time does not count (it was not learned, or it is disproved)", added.every((c) => c.timing === "disproved"), `learned ${JSON.stringify(brief(added))}; P's own time ${JSON.stringify(brief(before.slice(-1)))}`);
   note("nearstall", `learned ${JSON.stringify(brief(added))}`);
   const q = await projectWith(d, "nearstall long", Q());
   await openExportDialog(d);
@@ -992,7 +1004,7 @@ async function rowNearStall(d) {
   await sleep(1500);
   await pressInDialog(d, "Close").catch(() => {});
   await d.key("Escape");
-  report.rowsRun.nearstall = { project: p.id, base: { took: base.took, said: base.said }, holdS: HOLD_S, took, status: end.status, added: brief(added), long: { project: q.id, asked, card } };
+  report.rowsRun.nearstall = { project: p.id, base: { took: base.took, said: base.said, learned: brief(before.slice(-1)) }, holdS: HOLD_S, took, status: end.status, added: brief(added), long: { project: q.id, asked, card } };
   note("nearstall", `Q (1200 s, the same kind): after Save As ${asked ? `the app asked "${asked.title}": ${asked.text}` : `no question; the card said "${card?.expected}"`}`);
   check("nearstall", 'after a hold shorter than the rule, Q is not asked "This export will take many hours"', !asked || !/many hours/.test(asked.title), asked ? `${asked.title}: ${asked.text}` : `card "${card?.expected}"`);
   Q_HOURS_NOT("nearstall", { asked, card });
