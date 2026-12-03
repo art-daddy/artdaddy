@@ -637,7 +637,7 @@ async function rowRelaunch(d) {
   const start = await app.launch("relaunch: after quit");
   time("relaunch.to-menu", start.ms);
   d = app.d;
-  await d.clickText(p.name, { sel: "button", ms: 30_000 });
+  if (!(await d.eval("location.pathname.startsWith('/p/')"))) await d.clickText(p.name, { sel: "button", ms: 30_000 });
   await d.waitFor("!!document.querySelector('[data-track-id]')", 60_000);
   await sleep(6000);
   await openExportDialog(d);
@@ -721,7 +721,7 @@ const FAST_CLOCK = `(() => { if (window.__qaClock) return 'already in'; const re
 async function rowFourHours(d) {
   const before = await historyOf(d);
   const p = await projectWith(d, "fourhours", LONG());
-  control("duty 20 1000");
+  control("duty 10 1000");
   const said = await expected(d);
   note("fourhours", await d.eval(FAST_CLOCK));
   const { savedAt } = await startExport(d, path.join(outDir, "fourhours.mp4"));
