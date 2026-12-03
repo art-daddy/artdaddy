@@ -1016,12 +1016,29 @@ export function keepWaitingOnExport(jobId: string, from: "card" | "dialog"): boo
   return waited;
 }
 
-/** The no-progress question is up for this export (exportTrace.ts RunWatch): its stall rule fired and it has not moved,
- *  been answered or ended since. The card says so and flashes the taskbar; the assistant's list says it is waiting for the
- *  person's answer. */
-function askedNoProgress(jobId: string): void {
-  useExportJob.getState().setLiveAsking(jobId, true);
-  void askForAttention().catch(() => undefined);
+/** A question the app puts to the person about a running export (exportTrace.ts RunWatch): the no-progress question, when
+ *  its stall rule fired and the export has not moved, been answered or ended since, or the four-hour question, when it has
+ *  been running for four hours. While it is up the card says so (`show`), the assistant's list says it waits for their
+ *  answer, and the person is called to the window (lib/attention.ts: the taskbar flashes while the window is behind). The
+ *  call is a wait on the person that ends when the question goes, however it goes: an answer on the card, in the Export
+ *  dialog or from the assistant (in the app or over MCP), the export moving again, the switch turned off, the four-hour
+ *  question making way for the no-progress one, the run ending. So the taskbar stops calling the person to a question that
+ *  is no longer there (art-daddy/backlog#359). A question that comes back is a new wait. */
+function runQuestion(show: (up: boolean) => void): { up: () => void; gone: () => void } {
+  let wait: AbortController | null = null;
+  return {
+    up: () => {
+      wait?.abort();
+      wait = new AbortController();
+      show(true);
+      void askForAttention(wait.signal).catch(() => undefined);
+    },
+    gone: () => {
+      wait?.abort();
+      wait = null;
+      show(false);
+    },
+  };
 }
 
 /** The person's Keep going on the four-hour question (Still exporting after 4 hours), on the chat card or in the Export
@@ -1038,13 +1055,6 @@ export function keepGoingOnLongExport(jobId: string, from: "card" | "dialog"): b
     longRuns.set(key, { ranMs: longRuns.get(key)?.ranMs ?? 0, keptGoing: true });
   }
   return kept;
-}
-
-/** The four-hour question is up for this export (exportTrace.ts RunWatch): it has been running for four hours. The card
- *  asks, the taskbar flashes, and the assistant's list says it is waiting for the person's answer. The export runs on. */
-function askedLongRun(jobId: string): void {
-  useExportJob.getState().setLiveAskingLong(jobId, true);
-  void askForAttention().catch(() => undefined);
 }
 
 /** What the app says about an export it stopped for standing still (the words the failure is read from, see
@@ -2375,17 +2385,19 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
     // export for running long either: at four hours of running the person is asked once whether to keep going (the owner,
     // 2 Dec 2026), and it runs on whatever they answer.
     const carried = longRuns.get(longRunKey(jobId));
+    const noProgress = runQuestion((up) => useExportJob.getState().setLiveAsking(jobId, up));
+    const fourHours = runQuestion((up) => useExportJob.getState().setLiveAskingLong(jobId, up));
     const stallPolicy = spec.supervisor
       ? {
           enforce: noProgressQuestionOn,
           idleRule: () => exportFlag("idle_rule"),
-          onStall: () => askedNoProgress(jobId),
-          onCleared: () => useExportJob.getState().setLiveAsking(jobId, false),
+          onStall: noProgress.up,
+          onCleared: noProgress.gone,
           longRun: {
             ranBeforeMs: carried?.ranMs ?? 0,
             keptGoing: carried?.keptGoing === true,
-            onAsk: () => askedLongRun(jobId),
-            onCleared: () => useExportJob.getState().setLiveAskingLong(jobId, false),
+            onAsk: fourHours.up,
+            onCleared: fourHours.gone,
           },
         }
       : undefined;
