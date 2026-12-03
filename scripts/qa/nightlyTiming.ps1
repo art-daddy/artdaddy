@@ -4,8 +4,12 @@
   e2e/timing-budgets.json and write a short report.
 
 .DESCRIPTION
-  1. -Refresh first moves this checkout to the newest origin/staging (only when no tracked file is changed) and
-     reinstalls the packages from the npm cache when package-lock.json changed.
+  1. -Refresh first moves this checkout to the newest origin/staging (only when no tracked file is changed),
+     reinstalls the packages from the npm cache when package-lock.json changed, and then, unless -SkipDesktop, runs
+     scripts/fetch-sidecars.mjs: the build the desktop lanes time bundles sidecars git does not hold, and a newer
+     staging can need new ones. It skips what is staged at its pin; when it fails, the desktop lanes are not run.
+     The run itself is the script as it was before the move: a change to this file is pulled by one night's refresh
+     and runs from the next night on.
   2. -ReadyCheck names a gate script that must print READY: a time taken on a busy or battery-powered PC is noise.
   3. Desktop lanes (the timed e2e/desktop/*.desktop.mjs). They start the real app, so the script belongs inside the
      real-app slot (qa skill rule 8; see the examples); -LockFile also takes the older lock file, for a run that
@@ -19,8 +23,14 @@
      started, and reports a problem if the artdaddy:// link changed meanwhile.
   4. Browser lane (the timed e2e/ui specs): Playwright starts its own page server; no lock. @playwright/test is not in
      package.json, so right after step 1 it is installed the way CI installs it: the version CI pins in
-     .github/workflows/ci.yml (npm i --no-save) and the browsers CI installs there, each only when missing. When that
-     fails (offline, say), the lane is not run and the report says why.
+     .github/workflows/ci.yml (npm i --no-save) and the browsers CI installs there, each only when missing. The
+     package comes from the npm cache, else the registry, else three tarballs of that version in -PackageDir
+     (playwright-test-, playwright- and playwright-core-<version>.tgz, made with npm pack; by default
+     %LOCALAPPDATA%\ArtDaddyQa\packages\playwright-<version>). When none works, the lane is not run and the report
+     says why. The lane runs once a night, whatever -Runs says: its specs time each wait in Chromium and in WebKit,
+     one round takes about 35 minutes on the lab PC, and nothing else heavy may run while the lanes measure, so it
+     runs once and its one step may take 60 minutes. -Calibrate still runs it -Runs times, since a budget needs 3
+     measurements.
   5. Compares with the budgets and writes <ReportRoot>\<date_time>\report.txt (also latest.txt and the console), with
      results.jsonl and run.log beside it.
   Exit 0 only when every budgeted wait was measured within its budget and every lane ran; 1 otherwise.
@@ -45,6 +55,7 @@ param(
   [string]$EdgeDriver = $env:MSEDGEDRIVER,
   [ValidateRange(1024, 65535)][int]$ServicePort = 8790,
   [string]$ReportRoot = '',
+  [string]$PackageDir = '',
   [switch]$Refresh,
   [switch]$SkipBrowser,
   [switch]$SkipDesktop,
@@ -118,14 +129,16 @@ function Get-InstalledVersion([string]$Manifest) {
   try { return [string](Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json).version } catch { return $null }
 }
 
-# Why an install failed, from its output: npm's last failed request or its reason, Playwright's error, else the last
-# line; said plainly first when that is a network failure.
-function Get-Reason($Lines, [string]$Server) {
+# Why a step failed, from its output: the first line matching $First when given, else npm's last failed request or
+# its reason, Playwright's error, else the last line; said plainly first when that is a network failure.
+function Get-Reason($Lines, [string]$Server, [string]$First = '') {
   $why = 'it printed nothing'
   $last = @($Lines | Where-Object { $_.Trim() } | Select-Object -Last 1)
   if ($last.Count) { $why = $last[0].Trim() }
+  $lead = @()
+  if ($First) { $lead = @($Lines | Where-Object { $_ -match $First } | Select-Object -First 1) }
   $retry = @($Lines | Where-Object { $_ -match 'attempt \d+ failed with' } | Select-Object -Last 1)
-  if ($retry.Count) { $why = $retry[0].Trim() } else {
+  if ($lead.Count) { $why = $lead[0].Trim() } elseif ($retry.Count) { $why = $retry[0].Trim() } else {
     foreach ($pattern in @('reason:', 'No matching version', '^Error: ', '^npm (ERR!|error) code ')) {
       $hit = @($Lines | Where-Object { $_ -match $pattern } | Select-Object -First 1)
       if ($hit.Count) {
@@ -138,6 +151,20 @@ function Get-Reason($Lines, [string]$Server) {
     return "the PC could not reach $Server ($why)"
   }
   return $why
+}
+
+# One npm i --no-save of Playwright from $From. npm has exited 0 after a failed download, so what counts is the
+# version it left. Returns why it did not install that version, or $null when it did.
+function Install-PlaywrightFrom([string]$Pin, [string]$From, [string[]]$Specs, [string[]]$Flags) {
+  Write-Log "installing it from $($From): npm i --no-save $(($Specs | ForEach-Object { if (Test-Path -LiteralPath $_) { Split-Path $_ -Leaf } else { $_ } }) -join ' ') $($Flags -join ' ')"
+  $npm = Invoke-Native 'cmd.exe' (@('/c', 'npm', 'i', '--no-save') + $Specs + @('--os=win32', '--cpu=x64', '--no-audit', '--no-fund') + $Flags)
+  $have = Get-InstalledVersion (Join-Path $repo 'node_modules\@playwright\test\package.json')
+  if ($npm.Code -eq 0 -and $have -eq $Pin -and (Test-Path -LiteralPath (Join-Path $repo 'node_modules\@playwright\test\cli.js'))) {
+    Write-Log "Playwright $Pin is installed, from $From"
+    return $null
+  }
+  $state = if ($npm.Code -ne 0) { "npm exited $($npm.Code)" } elseif ($have) { "npm left version $have" } else { 'npm installed nothing' }
+  return "$($state): $(Get-Reason $npm.Lines 'the npm registry')"
 }
 
 # The browser lane needs @playwright/test, which package.json leaves out: CI installs it in each run with --no-save,
@@ -164,20 +191,23 @@ function Install-Playwright {
   if ($have -eq $pin -and (Test-Path -LiteralPath $cli)) {
     Write-Log "Playwright $pin (CI's version) is installed"
   } else {
-    # From the npm cache first, as the refresh installs; from the registry when the cache lacks that version, with
-    # the retries this PC's connection to it needs. npm has exited 0 after a failed download, so what counts is the
-    # version it left.
-    $npm = $null
-    foreach ($source in @(@('--offline'), @('--fetch-retries=8', '--maxsockets=2', '--loglevel=http'))) {
-      Write-Log "installing Playwright $pin, CI's version (this checkout has $(if ($have) { $have } else { 'none' })): npm i --no-save $($source -join ' ')"
-      $npm = Invoke-Native 'cmd.exe' (@('/c', 'npm', 'i', '--no-save', "@playwright/test@$pin", '--os=win32', '--cpu=x64',
-          '--no-audit', '--no-fund') + $source)
-      $have = Get-InstalledVersion $manifest
-      if ($npm.Code -eq 0 -and $have -eq $pin -and (Test-Path -LiteralPath $cli)) { break }
+    # From the npm cache first, as the refresh installs; then from the registry, with the retries this PC's connection
+    # to it needs; last, offline from three tarballs of that version kept on this PC, for the nights the registry
+    # refuses the connection.
+    Write-Log "Playwright $pin (CI's version) is not installed (this checkout has $(if ($have) { $have } else { 'none' }))"
+    $failed = Install-PlaywrightFrom $pin 'the npm cache' @("@playwright/test@$pin") @('--offline')
+    if ($failed) {
+      $failed = Install-PlaywrightFrom $pin 'the npm registry' @("@playwright/test@$pin") @('--fetch-retries=8', '--maxsockets=2', '--loglevel=http')
     }
-    if ($npm.Code -ne 0 -or $have -ne $pin -or -not (Test-Path -LiteralPath $cli)) {
-      $state = if ($npm.Code -ne 0) { "npm exited $($npm.Code)" } elseif ($have) { "npm left version $have" } else { 'npm installed nothing' }
-      return "Playwright $pin could not be installed, $($state): $(Get-Reason $npm.Lines 'the npm registry')"
+    if ($failed) {
+      $registry = $failed
+      $folder = if ($PackageDir) { $PackageDir } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "ArtDaddyQa\packages\playwright-$pin" } else { '' }
+      if (-not $folder) { return "Playwright $pin could not be installed: from the registry, $registry; and no -PackageDir was given" }
+      $tarballs = @("playwright-test-$pin.tgz", "playwright-$pin.tgz", "playwright-core-$pin.tgz")
+      $absent = @($tarballs | Where-Object { -not (Test-Path -LiteralPath (Join-Path $folder $_)) })
+      if ($absent.Count) { return "Playwright $pin could not be installed: from the registry, $registry; from $folder, it lacks $($absent -join ', ')" }
+      $failed = Install-PlaywrightFrom $pin $folder @($tarballs | ForEach-Object { Join-Path $folder $_ }) @('--offline')
+      if ($failed) { return "Playwright $pin could not be installed: from the registry, $registry; from $folder, $failed" }
     }
   }
   Write-Log "the browsers CI installs for the lane, $($browsers -join ', '): playwright install fetches only those missing"
@@ -195,7 +225,7 @@ function Install-Playwright {
   return $null
 }
 
-Write-Log "nightly timing in $repo, $Runs run(s) per test$(if ($Calibrate) { ', calibrating' })"
+Write-Log "nightly timing in $repo, $Runs run(s) per test$(if ($Calibrate) { ', calibrating' } else { ', the browser lane once' })"
 
 # --- 1. the checkout -------------------------------------------------------------------------------------------
 Push-Location $repo
@@ -215,6 +245,18 @@ try {
         $install = Invoke-Native 'cmd.exe' @('/c', 'npm', 'ci', '--os=win32', '--cpu=x64', '--offline')
         if ($install.Code -ne 0 -or -not (Test-Path (Join-Path $repo 'node_modules\.package-lock.json'))) {
           $problems.Add('refresh: npm ci did not finish; the lanes ran on the packages that were there')
+        }
+      }
+      # The build the desktop lanes time bundles sidecars git does not hold, and the moved checkout can need new ones.
+      # fetch-sidecars.mjs skips what is staged at its pin; when it fails, the desktop lanes are not run.
+      if (-not $SkipDesktop) {
+        Write-Log 'sidecars: node scripts/fetch-sidecars.mjs'
+        $sidecars = Invoke-Native 'node' @((Join-Path $repo 'scripts\fetch-sidecars.mjs'))
+        if ($sidecars.Code -ne 0) {
+          $SkipDesktop = $true
+          $why = Get-Reason $sidecars.Lines 'the sidecar downloads' '\bFAILED\b|MISSING|is not the pinned|unusable'
+          $problems.Add("desktop lanes not run: the sidecars could not be fetched, fetch-sidecars.mjs exited $($sidecars.Code): $why")
+          Write-Log "desktop lanes not run: the sidecars could not be fetched, fetch-sidecars.mjs exited $($sidecars.Code): $why"
         }
       }
     }
@@ -378,7 +420,9 @@ try {
   # --- 4. browser lane ------------------------------------------------------------------------------------------
   if (-not $SkipBrowser) {
     Write-Log 'browser lane'
-    Invoke-Timing @($(if ($Calibrate) { 'calibrate' } else { 'run' }), '--lanes', 'browser', '--runs', "$Runs", '--results', $results)
+    # Once a night, with up to 60 minutes for its one step (the header says why); -Calibrate needs -Runs rounds.
+    $browserRuns = if ($Calibrate) { $Runs } else { 1 }
+    Invoke-Timing @($(if ($Calibrate) { 'calibrate' } else { 'run' }), '--lanes', 'browser', '--runs', "$browserRuns", '--timeout-min', '60', '--results', $results)
   }
 
   # --- 5. compare and report ------------------------------------------------------------------------------------
