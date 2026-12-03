@@ -127,6 +127,7 @@ import {
   RunWatch,
   SleepWatch,
   STAGE_CODES,
+  STANDSTILL_SECONDS,
   type StallKind,
 } from "./exportTrace";
 import {
@@ -1482,10 +1483,11 @@ async function reportSettledExport(
     // What the estimate learns: this run's time, as this PC's pace for that kind of project. The estimator keeps the MAXIMUM
     // of the matching samples, so one run whose time was not the export working would make every later estimate for that
     // kind of project read as hours or days (art-daddy/backlog#366). Only a run this page watched from its start to its end,
-    // and saw working all along, teaches it (`timed`): not one that stood still long enough to be asked about, one past the
-    // four-hour question or one the PC slept through (the check and the saving included), and not one a later launch finished
-    // (`recovered`: its elapsed time spans however long the app was closed) or a reloaded page took over (no watch saw its run).
-    // What it learns says so (`timing`), so a later export never takes its time for one an older build learned.
+    // and saw working all along, teaches it (`timed`): not one that stood still long enough to be asked about or waited (a
+    // shorter standstill with its processes idle), one past the four-hour question or one the PC slept through (the check and
+    // the saving included), and not one a later launch finished (`recovered`: its elapsed time spans however long the app was
+    // closed) or a reloaded page took over (no watch saw its run). What it learns says so (`timing`), with its longest
+    // standstill, when it had one the watch could not call waiting: a later export of its kind can disprove the time that explains.
     if (
       outcome.status === "done" &&
       !spec.copyOf &&
@@ -1495,6 +1497,7 @@ async function reportSettledExport(
       size > 0
     ) {
       const queuedMs = native?.started_at ? Math.max(0, native.started_at - native.queued_at) : 0;
+      const standstill = spec.story?.longestGapS ?? 0;
       useExportJob.getState().rememberCalibration({
         ...spec.meta.calibration,
         elapsedSeconds: Math.max(0, outcome.elapsedMs - queuedMs) / 1000,
@@ -1502,6 +1505,7 @@ async function reportSettledExport(
         memoryBytes: facts.residentPeakBytes ?? null,
         temporaryBytes: facts.temporaryPeakBytes ?? null,
         timing: "watched",
+        ...(standstill >= STANDSTILL_SECONDS ? { standstillSeconds: standstill } : {}),
       });
     }
     // Which limit ended a failed export, and how it ended: the last lines of the story.

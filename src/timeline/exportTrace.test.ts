@@ -24,6 +24,7 @@ import {
   SLOW_START_SECONDS,
   STALL_LOG_SECONDS,
   STALL_STOP_SECONDS,
+  STANDSTILL_SECONDS,
   type StallKind,
 } from "./exportTrace";
 
@@ -1179,13 +1180,43 @@ describe("RunWatch.timedWork: a run's time is the export working only when the w
     expect(busy.ends()).toBe(false);
   });
 
-  it("is true for a stall shorter than the rule: it was never one to ask about", () => {
-    const { w, pass, ends } = run();
-    pass(60);
-    pass(STALL_STOP_SECONDS - 5, IDLE);
-    pass(60);
-    expect(w.asking()).toBeNull();
-    expect(ends()).toBe(true);
+  // QA's row N (art-daddy/backlog#366): a run held before its first picture, under the rule's 5 minutes there, was learned as
+  // this PC's pace, and a later long export of its kind was asked "This export will take many hours".
+  it("is false for a standstill shorter than the rule while the processes did nothing: before the first picture and after it, with a policy or none", () => {
+    for (const over of [{}, { policy: false as const }]) {
+      const held = run(over);
+      held.pass(240, IDLE); // held before its first picture: nothing asked, the rule waits 5 min there
+      held.pass(60);
+      expect(held.w.asking()).toBeNull();
+      expect(held.ends()).toBe(false);
+
+      const paused = run(over);
+      paused.pass(60);
+      paused.pass(STANDSTILL_SECONDS, IDLE);
+      paused.pass(60);
+      expect(paused.ends()).toBe(false);
+    }
+  });
+
+  it("is true for a shorter idle standstill, for a standstill with the processes busy, and for one whose activity could not be read", () => {
+    const short = run();
+    short.pass(60);
+    short.pass(STANDSTILL_SECONDS - 5, IDLE);
+    short.pass(60);
+    expect(short.ends()).toBe(true);
+
+    const busy = run();
+    busy.pass(60);
+    busy.pass(STALL_STOP_SECONDS, BUSY); // heavy frames: a standstill, not waiting
+    busy.pass(60);
+    expect(busy.w.asking()).toBeNull();
+    expect(busy.ends()).toBe(true);
+
+    const unread = run();
+    unread.pass(60);
+    unread.pass(STALL_STOP_SECONDS - 5, "none");
+    unread.pass(60);
+    expect(unread.ends()).toBe(true);
   });
 
   it("is false once the run reached four hours: its own, those its earlier attempts ran, or after a Keep going they carried", () => {

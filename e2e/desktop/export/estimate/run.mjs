@@ -18,8 +18,8 @@
 //   backstop    then two exports of P (the app picks the encoder): what they learned, what the history keeps, and what the
 //               second one's card expects
 //   normal      three exports of P: what each learned, and what the third one's card expects
-//   shortstall  an export of P whose encoder is held for under a minute (no question: the rule waits 3 min) is learned;
-//               does the next normal export of P, more than 8 times faster, take its time out of the estimate?
+//   shortstall  an export of P whose encoder is held for under a minute before its first picture (no question: the rule waits 5
+//               min there): what is learned of it, and do the exports of P after it expect P's own time (under a minute)?
 //   nearstall   an export of P held 4 min before its first picture (no question: the rule waits 5 min there), then Q:
 //               is it asked "This export will take many hours"?
 //   stall       the owner's case: an export of P whose encoder stands still (the slow-PC shim suspends it), the
@@ -518,8 +518,11 @@ async function rowShortStall(d) {
   const heldNow = held.length === 1 ? after.find((c) => c.elapsedSeconds === held[0].elapsedSeconds) : undefined;
   const counted = !!heldNow && heldNow.timing !== "disproved";
   report.rowsRun.shortstall = { project: p.id, base: { took: base.took, said: base.said }, holdS, heldCard: heldCard?.expected ?? null, took, status: end.status, asked: looks.some(stalled), learned: brief(held), next: { took: next.took, said: next.said }, last: { took: last.took, said: last.said }, heldAfter: brief(heldNow ? [heldNow] : []), counted, after: brief(after) };
-  check("shortstall", "the held export finished without a question (the rule waits 3 min)", end.status === "Done" && !looks.some(stalled), `${took} s`);
+  check("shortstall", "the held export finished without a question (the rule waits 5 min before the first picture)", end.status === "Done" && !looks.some(stalled), `${took} s`);
   note("shortstall", `held ${holdS} s: learned ${JSON.stringify(brief(held))}; the next export's card said "${next.said}" (took ${next.took} s); afterwards the held sample is ${heldNow ? `kept, its time ${counted ? "STILL COUNTED" : "disproved"}` : "gone"}; the export after that: card "${last.said}" (took ${last.took} s)`);
+  // What the estimate keeps after the held export (art-daddy/backlog#366, row N): P's own time, not the hold's.
+  check("shortstall", "after the next normal export of P the held one's time does not count (it was not learned, or that export disproved it)", !counted, `the held export taught ${JSON.stringify(brief(held))}; afterwards ${heldNow ? JSON.stringify(brief([heldNow])) : "no sample of it"}`);
+  check("shortstall", "the two exports of P after the held one expect P's own time (under a minute), from this PC's exports", [next, last].every((r) => /^Expected: under a minute.*from earlier exports on this PC\.$/.test(r.said ?? "")), `cards "${next.said}", "${last.said}"`);
 }
 
 async function rowStall(d) {

@@ -107,6 +107,13 @@ function calibration(value: unknown): ExportCalibration | null {
   const cost = Object.prototype.hasOwnProperty.call(raw, "cost") ? costOf(raw.cost) : null;
   // What its time is worth (exportOptions.ts): anything but the two words is a measurement saved before them, judged afresh as it is read.
   const timing = raw.timing === "watched" || raw.timing === "disproved" ? raw.timing : null;
+  // Its run's longest standstill, kept only as a time: a damaged one is none, and none never makes a time easier to disprove.
+  const standstill =
+    typeof raw.standstillSeconds === "number" &&
+    Number.isFinite(raw.standstillSeconds) &&
+    raw.standstillSeconds > 0
+      ? raw.standstillSeconds
+      : null;
   return {
     workload: Object.fromEntries(
       keys.map((key) => [key, workload[key]]),
@@ -122,6 +129,7 @@ function calibration(value: unknown): ExportCalibration | null {
     ...(rung === null ? {} : { rung }),
     ...(cost === null ? {} : { cost }),
     ...(timing === null ? {} : { timing }),
+    ...(standstill === null ? {} : { standstillSeconds: standstill }),
     elapsedSeconds: Number(raw.elapsedSeconds),
     finalBytes: Number(raw.finalBytes),
     memoryBytes: number(raw.memoryBytes),

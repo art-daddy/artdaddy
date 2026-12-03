@@ -203,6 +203,11 @@ export const STALL_STOP_SECONDS = 180;
 /** An export that has not made its first progress by this long after its turn began, and is idle, is asked about:
  *  opening hundreds of inputs is slow, but not this slow. */
 export const SLOW_START_SECONDS = 300;
+/** A standstill: a stretch this long with no movement. One while the export's processes are idle is the export waiting,
+ *  under the limits above, so nothing is asked, but its time is not this PC working: the estimate does not learn the run
+ *  (art-daddy/backlog#366). Every other one is recorded with what the estimate learns, as the run's longest standstill. A
+ *  healthy render moves twice a second, and its start (the inputs opened) keeps its processes busy. */
+export const STANDSTILL_SECONDS = 20;
 /** A BUSY export (its processors working or its disk reading) is given this long for its first picture, counted again
  *  from every step that starts, and this long between pictures, before it is asked about for making none (the owner's 30
  *  and 15 minutes): the encoder holds its first picture back for dozens of frames and a heavy frame takes seconds, so
@@ -362,6 +367,9 @@ export class RunWatch {
   /** A stretch of this run went unwatched: a gap between two ticks far longer than their rhythm (the PC asleep, the page not
    *  running). Seen with or without a policy. */
   private unwatched = false;
+  /** The run waited: it stood still for {@link STANDSTILL_SECONDS} while its processes were idle, however short of the
+   *  no-progress rule's limits. Seen with or without a policy. See {@link timedWork}. */
+  private waited = false;
   private readonly marks: { verify?: number; step?: number } = {};
   private readonly ring = new ActivityRing();
   private readonly reader: (chunk: string) => void;
@@ -486,6 +494,14 @@ export class RunWatch {
     this.lastTick = now;
     const gap = now - this.lastMove;
     this.longestGapMs = Math.max(this.longestGapMs, gap);
+    // A standstill while the processes did nothing is the export waiting ({@link timedWork}): read over the standstill's last
+    // stretch, so the processes' work before it does not hide it.
+    if (
+      !this.waited &&
+      gap >= STANDSTILL_SECONDS * 1000 &&
+      this.ring.verdict(now / 1000, STANDSTILL_SECONDS) === "idle"
+    )
+      this.waited = true;
     // The stall signal: quiet for a minute, and not working over that minute. A quiet export whose processes are busy
     // (heavy frames, a starved encoder still paging or writing) has not stalled and is not logged as one; where the
     // activity cannot be read the quiet is logged as it always was.
@@ -594,11 +610,12 @@ export class RunWatch {
   }
 
   /** Whether this run's time, from its start until now, was the export working: what the estimate may learn as this PC's pace
-   *  (art-daddy/backlog#366). It was not when the run stood still long enough for the no-progress rule (asked or not), reached
-   *  the four-hour mark (with its earlier attempts, as the question counts it, asked or not), or went on while the watch could
-   *  not see it (the PC asleep, the page not running). Read when the run has ended. */
+   *  (art-daddy/backlog#366). It was not when the run stood still long enough for the no-progress rule (asked or not), waited
+   *  (a standstill while its processes were idle, shorter than the rule), reached the four-hour mark (with its earlier
+   *  attempts, as the question counts it, asked or not), or went on while the watch could not see it (the PC asleep, the page
+   *  not running). Read when the run has ended. */
   timedWork(): boolean {
-    if (this.stood || this.unwatched) return false;
+    if (this.stood || this.waited || this.unwatched) return false;
     const before = Math.max(0, this.policy?.longRun?.ranBeforeMs ?? 0);
     return this.ranMs() + before < LONG_RUN_SECONDS * 1000;
   }

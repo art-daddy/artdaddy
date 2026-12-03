@@ -195,6 +195,7 @@ describe("local export calibration records", () => {
       revision: 3,
       cost: { crossfade: { frames: 90, windowFrames: 30, mp: 2.07 } },
       timing: "watched",
+      standstillSeconds: 25,
     };
     useExportJob.getState().rememberCalibration(everything);
     const stored = useExportJob.getState().calibrations.at(-1)!;
@@ -395,6 +396,34 @@ describe("a measurement a later one shows many times too slow", () => {
     vi.resetModules();
     const alone = (await import("./exportJob")).useExportJob;
     expect(alone.getState().calibrations).toEqual([measured, stalled]);
+  });
+
+  // QA's row N (art-daddy/backlog#366): a learned time that its run's standstill explains is disproved by a faster run of its kind,
+  // so the standstill must survive the store; a damaged one is none, which never makes a time easier to disprove.
+  it("keeps a learned measurement's longest standstill, here and in the next session, and reads a damaged one as none", async () => {
+    localStorage.clear();
+    const measured = { ...sample, encoder: "x264-crf" as const, timing: "watched" as const };
+    useExportJob.getState().rememberCalibration({ ...measured, standstillSeconds: 42 });
+    expect(useExportJob.getState().calibrations).toEqual([{ ...measured, standstillSeconds: 42 }]);
+    localStorage.setItem(
+      "artdaddy-export-calibration-v4",
+      JSON.stringify([
+        { ...measured, standstillSeconds: 42 },
+        { ...measured, standstillSeconds: -5 },
+        { ...measured, standstillSeconds: 0 },
+        { ...measured, standstillSeconds: "42" },
+        { ...measured, standstillSeconds: null },
+      ]),
+    );
+    vi.resetModules();
+    const reopened = (await import("./exportJob")).useExportJob;
+    expect(reopened.getState().calibrations).toEqual([
+      { ...measured, standstillSeconds: 42 },
+      measured,
+      measured,
+      measured,
+      measured,
+    ]);
   });
 
   // The review's case (art-daddy/backlog#366): a heavy project measured at both rungs, then a lighter project of the same shape, all
