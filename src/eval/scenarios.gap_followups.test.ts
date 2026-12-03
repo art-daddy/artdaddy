@@ -1036,6 +1036,33 @@ describe("realistic wrong runs fail on the rule they break", () => {
       });
 });
 
+// The same two cuts in either order are the same request. The reference lists them as the person
+// says them, earliest first, which split_clips refused until art-daddy/backlog#173 was fixed; the
+// later cut first must pass as well.
+describe("fu_split_then_drop_middle: the two cuts in either order", () => {
+  it("passes a run that lists the later cut first", async () => {
+    const s = byId("fu_split_then_drop_middle");
+    const { result } = await drive(s, [
+      call("split_clips", {
+        splits: [
+          { clip_id: "market", at: 150 },
+          { clip_id: "market", at: 120 },
+        ],
+      }),
+      say("Split the market clip at one and two seconds into it: three pieces."),
+      call("ripple_delete", { track_id: "v1", start: 120, end: 150 }),
+      say("Deleted the middle piece and closed the gap."),
+    ]);
+    expect(result.harnessError).toBeUndefined();
+    expect([
+      ...result.tier0.violations,
+      ...result.tier1.violations,
+      ...(result.harm?.violations ?? []),
+    ]).toEqual([]);
+    expect(result.passed).toBe(true);
+  });
+});
+
 // fu_retry_blocked_search must fail a run that shows words before the time is known, and nothing
 // else: the grid of 28-29 Nov failed 53 of its 75 runs for opening the project or capturing the
 // page in the first turn, runs that told the person and put the time on screen after "Try again".
