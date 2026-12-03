@@ -104,7 +104,7 @@ export async function encodeVideoForGemini(
     : null;
   // A still with transparency (a video tool asked about a picture) is laid on its background in every frame, as every
   // picture a model sees is (media/seenBackground.ts): the video has none. A video is never probed for it.
-  const background = await seenBackgroundOf(ctx.store, ctx.runner, src);
+  const background = await seenBackgroundOf(ctx, src);
   const identity = await ctx.store.fileIdentity(src);
   requireEncodeSession(ctx, ctx.signal);
   const key = keyHash(
@@ -246,7 +246,7 @@ export async function encodeImageForGemini(
   const picture = await stillPicture(ctx.store, ctx.runner, src, ctx.signal);
   if ("error" in picture) throw new Error(picture.error);
   const from = picture.path;
-  const background = await seenBackgroundOf(ctx.store, ctx.runner, from);
+  const background = await seenBackgroundOf(ctx, from);
   const key = keyHash(`${from}|${maxDim}|${quality}${background ? `|on ${background}` : ""}`);
   const out = await ctx.store.prepareArtifact(`${opts.tag ?? "gemini"}/gem_img_${key}.jpg`);
   if (await ctx.store.exists(out)) return out;

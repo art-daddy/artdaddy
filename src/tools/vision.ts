@@ -331,7 +331,7 @@ async function findContent(
   const picture = await stillPicture(ctx.store, ctx.runner, resolved, ctx.signal);
   if ("error" in picture) return { ok: false, error: picture.error, prompt, media_ref: mediaRef };
   const abs = picture.path;
-  const background = await seenBackgroundOf(ctx.store, ctx.runner, abs);
+  const background = await seenBackgroundOf(ctx, abs);
 
   const { w: fullW, h: fullH } = await imageDims(ctx, abs);
   if (!fullW || !fullH)

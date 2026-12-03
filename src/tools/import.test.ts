@@ -29,8 +29,17 @@ import { setSvgDrawer, stillPicture } from "../media/stillPicture";
 import { prepareSvg } from "../media/svgDraw";
 import { SVG_MAX_BYTES, SVG_TOO_SLOW } from "../media/svgPicture";
 import { importFileByReference } from "../lib/upload";
-import { imageProxyName } from "../preview/proxyPaths";
-import { encodePng } from "../test/png";
+import { imageProxyName, imageProxyRel, posterRel } from "../preview/proxyPaths";
+import {
+  _resetAssetAccess,
+  clearSourceUrlCache,
+  resolvePreviewUrl,
+  setAssetAccessGrant,
+  setAssetUrlConverter,
+} from "../preview/resolve";
+import { encodeImageForGemini } from "./geminiEncode";
+import { mediaIdOf } from "./hash";
+import { decodePng, encodePng } from "../test/png";
 import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1294,14 +1303,24 @@ describe("an SVG brought in through any door", () => {
     fs.files.has(joinPath(DIR, "internals/library.json"))
       ? JSON.parse(await fs.readTextFile(joinPath(DIR, "internals/library.json"))).clips
       : [];
+  /** The file the row `id` names, where its picture is made from. */
+  const fileOf = async (fs: MockFs, id: string): Promise<string> =>
+    joinPath(DIR, (await rows(fs)).find((c) => c.id === id).path);
 
-  it("linked by import_media's path: a picture row, and its PNG drawn at its own size scaled to 1024", async () => {
+  // Brought in by a path an SVG is copied in, never linked (tools/import.ts): named by its bytes, as a copy of them, so
+  // what is made from it is named by its content (the "changed where it lies" cases below).
+  it("brought in by import_media's path: a picture row, a copy named by its bytes, and its PNG drawn at its own size scaled to 1024", async () => {
     const fs = new MockFs();
     const abs = "D:/Brand/logo.svg";
     fs.bytes.set(joinPath(abs), utf8(SVG));
     const r = (await importMediaTool({ source: { path: abs } }, ctxWith(fs))) as Any;
-    expect(r).toMatchObject({ ok: true, kind: "image", filename: "logo.svg", external: true });
-    expect(pngSize(fs, pictureOf(abs))).toEqual([1024, 512]);
+    expect(r).toMatchObject({ ok: true, kind: "image", filename: "logo.svg", external: false });
+    expect(r.media_ref).toBe(await mediaIdOf(utf8(SVG)));
+    const copy = await fileOf(fs, r.media_ref);
+    expect(copy).toBe(joinPath(DIR, `library/${r.media_ref}.svg`));
+    expect(fs.bytes.get(copy)).toEqual(utf8(SVG));
+    expect(fs.bytes.get(joinPath(abs))).toEqual(utf8(SVG)); // the person's file stays where it is
+    expect(pngSize(fs, pictureOf(copy))).toEqual([1024, 512]);
     expect((await rows(fs)).map((c) => [c.filename, c.kind])).toEqual([["logo.svg", "image"]]);
     expect(drawn).toEqual([SVG]);
   });
@@ -1347,17 +1366,19 @@ describe("an SVG brought in through any door", () => {
       ["logo.svg", "image"],
       ["sting.wav", "audio"],
     ]);
-    expect(pngSize(fs, pictureOf("D:/Brand/logo.svg"))).toEqual([1024, 512]);
+    const logo = r.imported.find((i: Any) => i.filename === "logo.svg").media_ref;
+    expect(pngSize(fs, pictureOf(await fileOf(fs, logo)))).toEqual([1024, 512]);
   });
 
-  it("dropped or picked by the person, linked in place: the same door, the same picture", async () => {
+  it("dropped or picked by the person: the same door, the same picture", async () => {
     const fs = new MockFs();
     const abs = "E:/Art/mark.svg";
     fs.bytes.set(joinPath(abs), utf8(SVG));
     const store = new ProjectStoreAccess(DIR, fs);
     const up = await importFileByReference("p1", abs, store);
     expect(up.name).toBe("mark.svg");
-    expect(pngSize(fs, pictureOf(abs))).toEqual([1024, 512]);
+    expect(up.rel).toBe(`library/${up.id}.svg`);
+    expect(pngSize(fs, pictureOf(await fileOf(fs, up.id)))).toEqual([1024, 512]);
     expect((await rows(fs))[0].kind).toBe("image");
   });
 
@@ -1374,13 +1395,14 @@ describe("an SVG brought in through any door", () => {
         error: String((e as Error).message),
       }));
 
-    it("linked by a path that ends in .svg, under a name of the agent's own: drawn at the door and linked", async () => {
+    it("brought in by a path that ends in .svg, under a name of the agent's own: drawn at the door and copied in", async () => {
       const fs = new MockFs();
       fs.bytes.set(joinPath("D:/Brand/logo.svg"), utf8(SVG));
       const r = await tried({ source: { path: "D:/Brand/logo.svg" }, name: "Logo" }, fs);
-      expect(r).toMatchObject({ ok: true, kind: "image", filename: "Logo", external: true });
-      expect((await rowOf(fs, r.media_ref)).path).toBe("D:/Brand/logo.svg");
-      expect(pngSize(fs, pictureOf("D:/Brand/logo.svg"))).toEqual([1024, 512]);
+      expect(r).toMatchObject({ ok: true, kind: "image", filename: "Logo", external: false });
+      expect(r.note).toBeUndefined();
+      expect((await rowOf(fs, r.media_ref)).path).toBe(`library/${r.media_ref}.svg`);
+      expect(pngSize(fs, pictureOf(await fileOf(fs, r.media_ref)))).toEqual([1024, 512]);
       expect(drawn).toEqual([SVG]);
     });
 
@@ -1485,22 +1507,25 @@ describe("an SVG brought in through any door", () => {
       const fs = new StagingFs();
       fs.bytes.set(joinPath("D:/Brand/mark"), utf8(SVG));
       const r = await tried({ source: { path: "D:/Brand/mark" }, name: "mark.svg" }, fs);
-      expect(r).toMatchObject({ ok: true, external: false, media_ref: "media_0123456789ab" });
+      // Named by the bytes it holds, read whole to draw it, whatever the platform's streaming probe said before.
+      const id = await mediaIdOf(utf8(SVG));
+      expect(r).toMatchObject({ ok: true, external: false, media_ref: id });
       expect(fs.moved).not.toContain(joinPath("D:/Brand/mark"));
       expect(fs.bytes.get(joinPath("D:/Brand/mark"))).toEqual(utf8(SVG));
-      expect(fs.bytes.get(joinPath(DIR, "library/media_0123456789ab.svg"))).toEqual(utf8(SVG));
+      expect(fs.bytes.get(joinPath(DIR, `library/${id}.svg`))).toEqual(utf8(SVG));
     });
   });
 
   // A row that is never published leaves no picture behind (art-daddy/backlog#348): the picture is kept once the row is,
-  // for the file the row names, and one the app had no time to keep is drawn on first use.
+  // for the copy the row names, and one the app had no time to keep is drawn on first use.
   describe("keeps its picture for a published row only", () => {
     const pictures = (fs: MockFs) => [...fs.bytes.keys()].filter((k) => k.includes("/proxies/"));
+    const copies = (fs: MockFs) => [...fs.bytes.keys()].filter((k) => k.includes("/library/"));
     const LINKED = "D:/Brand/logo.svg";
 
     for (const [how, linked] of [
-      ["linked", LINKED],
-      ["copied in", undefined],
+      ["by a path", LINKED],
+      ["from bytes", undefined],
     ] as const) {
       it(`${how}: a publish the closed project abandons leaves no picture`, async () => {
         const fs = new MockFs();
@@ -1513,6 +1538,7 @@ describe("an SVG brought in through any door", () => {
         expect(drawn).toEqual([SVG]); // drawn at the door, and not kept
         expect(await rows(fs)).toEqual([]);
         expect(pictures(fs)).toEqual([]);
+        expect(copies(fs)).toEqual([]);
       });
 
       it(`${how}: a publish a Stop turned back leaves no picture`, async () => {
@@ -1534,6 +1560,7 @@ describe("an SVG brought in through any door", () => {
         ).rejects.toBeInstanceOf(MutationAbortedError);
         expect(await rows(fs)).toEqual([]);
         expect(pictures(fs)).toEqual([]);
+        expect(copies(fs)).toEqual([]);
       });
 
       it(`${how}: a catalog the disk will not write leaves no picture`, async () => {
@@ -1556,10 +1583,11 @@ describe("an SVG brought in through any door", () => {
           ),
         ).rejects.toThrow(/ENOSPC/);
         expect(pictures(fs)).toEqual([]);
+        expect(copies(fs)).toEqual([]);
       });
     }
 
-    it("a second link to the same drawing makes no picture of its own: the row names the first file", async () => {
+    it("the same drawing brought in again from another place is the same picture: one row, one copy, one picture", async () => {
       const fs = new MockFs();
       fs.bytes.set(joinPath(LINKED), utf8(SVG));
       fs.bytes.set(joinPath("E:/Copies/logo-2.svg"), utf8(SVG));
@@ -1569,7 +1597,33 @@ describe("an SVG brought in through any door", () => {
         ctxWith(fs),
       )) as Any;
       expect(again).toMatchObject({ ok: true, media_ref: first.media_ref, existed: true });
-      expect(pictures(fs)).toEqual([pictureOf(LINKED)]);
+      expect(await rows(fs)).toHaveLength(1);
+      expect(copies(fs)).toEqual([await fileOf(fs, first.media_ref)]);
+      expect(pictures(fs)).toEqual([pictureOf(await fileOf(fs, first.media_ref))]);
+    });
+
+    // A project an earlier build made can hold a LINK to an SVG: bringing the same bytes in again makes that row name
+    // their copy, as every SVG's, so its picture is named by them too and no copy is left that nothing names.
+    it("the same bytes brought in again for a row an earlier build linked: the row now names their copy", async () => {
+      const fs = new MockFs();
+      fs.bytes.set(joinPath(LINKED), utf8(SVG));
+      const id = await mediaIdOf(utf8(SVG));
+      fs.files.set(
+        joinPath(DIR, "internals/library.json"),
+        JSON.stringify({
+          version: 1,
+          clips: [{ id, path: LINKED, filename: "logo.svg", kind: "image", external: true }],
+          folders: [],
+        }),
+      );
+      registerTestDocument(DIR);
+      const r = (await importMediaTool({ source: { path: LINKED } }, ctxWith(fs))) as Any;
+      expect(r).toMatchObject({ ok: true, media_ref: id, existed: true, external: false });
+      const [row] = await rows(fs);
+      expect(row).toMatchObject({ id, path: `library/${id}.svg` });
+      expect(row.external).toBeUndefined();
+      expect(copies(fs)).toEqual([joinPath(DIR, `library/${id}.svg`)]);
+      expect(pictures(fs)).toEqual([pictureOf(joinPath(DIR, `library/${id}.svg`))]);
     });
 
     it("a picture the app had no time to keep once the row was published is drawn on first use", async () => {
@@ -1583,18 +1637,141 @@ describe("an SVG brought in through any door", () => {
       const fs = new StopsAtPictures();
       fs.bytes.set(joinPath(LINKED), utf8(SVG));
       const r = (await importMediaTool({ source: { path: LINKED } }, ctxWith(fs))) as Any;
-      expect(r).toMatchObject({ ok: true, kind: "image", external: true });
+      expect(r).toMatchObject({ ok: true, kind: "image", external: false });
       expect(pictures(fs)).toEqual([]);
       // The next launch: the first consumer asks for the picture.
       fs.stopped = false;
       const runner = { run: vi.fn() } as Any;
-      expect(await stillPicture(new ProjectStoreAccess(DIR, fs), runner, LINKED)).toEqual({
-        path: pictureOf(LINKED),
+      const copy = await fileOf(fs, r.media_ref);
+      expect(await stillPicture(new ProjectStoreAccess(DIR, fs), runner, copy)).toEqual({
+        path: pictureOf(copy),
       });
-      expect(pngSize(fs, pictureOf(LINKED))).toEqual([1024, 512]);
+      expect(pngSize(fs, pictureOf(copy))).toEqual([1024, 512]);
       expect(drawn).toEqual([SVG, SVG]);
       expect(runner.run).not.toHaveBeenCalled();
     });
+  });
+
+  // The review of #118: an SVG changed where it lies and brought in again came back showing its OLD picture, in the
+  // library, on the timeline, in the preview and in an export, because what was made from it was named by where it lies.
+  // Every consumer of the media the door returns must read the drawing of the bytes it was brought in with.
+  describe("changed where it lies and brought in again", () => {
+    const RED = "#ff0000";
+    const BLUE = "#0000ff";
+    const drawingIn = (fill: string) =>
+      `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="100" height="50" fill="${fill}"/></svg>`;
+    const rgbOf = (fill: string) => [1, 3, 5].map((i) => parseInt(fill.slice(i, i + 2), 16));
+
+    beforeEach(() => {
+      setClipDrawer();
+      setAssetUrlConverter((p) => `asset://${p}`);
+      setAssetAccessGrant(async () => undefined);
+      clearSourceUrlCache();
+    });
+    afterEach(() => {
+      _resetAssetAccess();
+      clearSourceUrlCache();
+    });
+    /** A drawer that paints the picture in the colour the SVG fills it with, so a picture says what it was drawn from. */
+    function setClipDrawer(): void {
+      setSvgDrawer(async (text) => {
+        drawn.push(text);
+        const p = prepareSvg(text);
+        if ("why" in p) return p;
+        const [r, g, b] = rgbOf(/fill="(#[0-9a-f]{6})"/.exec(text)?.[1] ?? "#000000");
+        const rgb = new Uint8Array(p.width * p.height * 3);
+        for (let i = 0; i < rgb.length; i += 3) rgb.set([r, g, b], i);
+        return {
+          png: encodePng({ w: p.width, h: p.height, rgb }),
+          width: p.width,
+          height: p.height,
+        };
+      });
+    }
+    /** The colour of the picture in the file at `path`. */
+    const colourIn = (fs: MockFs, path: string): string => {
+      const b = fs.bytes.get(joinPath(path));
+      if (!b) return `nothing at ${path}`;
+      const { rgb } = decodePng(b);
+      return `#${[...rgb.subarray(0, 3)].map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+    };
+    /** ffmpeg as the model's encoder runs it, made a copy: what it is handed is what it makes. */
+    const copier = (fs: MockFs) => ({
+      run: vi.fn(async (_program: string, args: string[]) => {
+        const from = fs.bytes.get(joinPath(args[args.indexOf("-i") + 1]));
+        if (from) fs.bytes.set(joinPath(args[args.length - 1]), from);
+        return { code: from ? 0 : 1, stdout: "", stderr: "" };
+      }),
+    });
+
+    /** What each consumer shows of `ref`: the export's still (timeline/render.ts reads stillPicture), a model's
+     *  reference (encodeImageForGemini), the preview's stage (preview/resolve.ts), and the library tile and timeline
+     *  clip (components/ClipThumbnail.tsx: the poster, else the picture). */
+    async function seenAs(fs: MockFs, ref: string): Promise<Record<string, string>> {
+      const store = new ProjectStoreAccess(DIR, fs);
+      const runner = copier(fs);
+      const abs = (await store.resolveRef(ref))!;
+      const still = await stillPicture(store, runner, abs);
+      const model = await encodeImageForGemini({ store, runner } as Any, abs);
+      const url = (await resolvePreviewUrl(store, ref)) ?? "";
+      const poster = joinPath(DIR, posterRel(abs));
+      const tile = fs.bytes.has(poster) ? poster : joinPath(DIR, imageProxyRel(abs));
+      return {
+        export: "path" in still ? colourIn(fs, still.path) : still.error,
+        model: colourIn(fs, model),
+        stage: colourIn(fs, url.replace(/^asset:\/\//, "")),
+        tile: colourIn(fs, tile),
+      };
+    }
+    const all = (fill: string) => ({ export: fill, model: fill, stage: fill, tile: fill });
+
+    const doors: [string, (fs: MockFs, path: string) => Promise<string>][] = [
+      [
+        "import_media with the file's path",
+        async (fs, path) =>
+          ((await importMediaTool({ source: { path } }, ctxWith(fs))) as Any).media_ref,
+      ],
+      [
+        "import_media with its folder",
+        async (fs, path) =>
+          (
+            (await importMediaTool(
+              { source: { path: path.slice(0, path.lastIndexOf("/")) } },
+              ctxWith(fs),
+            )) as Any
+          ).imported[0].media_ref,
+      ],
+      [
+        "the person's pick or drop",
+        async (fs, path) =>
+          (await importFileByReference("p1", path, new ProjectStoreAccess(DIR, fs))).id,
+      ],
+    ];
+    for (const [door, bringIn] of doors)
+      for (const [first, then] of [
+        [RED, BLUE],
+        [BLUE, RED],
+      ])
+        it(`${door}: ${first} then ${then} at the same path, each shows its own picture everywhere`, async () => {
+          const fs = new MockFs();
+          const path = "D:/Brand/logo.svg";
+          fs.bytes.set(joinPath(path), utf8(drawingIn(first)));
+          const before = await bringIn(fs, path);
+          expect(await seenAs(fs, before)).toEqual(all(first));
+          // The timeline's poster, cut from that picture as the indexer cuts it (preview/mediaProxy.ts).
+          const shown = (await new ProjectStoreAccess(DIR, fs).resolveRef(before))!;
+          fs.bytes.set(
+            joinPath(DIR, posterRel(shown)),
+            fs.bytes.get(joinPath(DIR, imageProxyRel(shown)))!,
+          );
+
+          fs.bytes.set(joinPath(path), utf8(drawingIn(then)));
+          const after = await bringIn(fs, path);
+          expect(after).not.toBe(before);
+          expect(await seenAs(fs, after)).toEqual(all(then));
+          // And what was brought in first still shows what it was brought in with.
+          expect(await seenAs(fs, before)).toEqual(all(first));
+        });
   });
 
   /** A file that cannot be drawn: what the caller is told, and that nothing of it stayed. */

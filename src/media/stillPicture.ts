@@ -163,8 +163,10 @@ export function stillPicturePath(store: ProjectStoreAccess, abs: string): Promis
 }
 
 /** Keep `png`, the picture the import door drew from the SVG at `abs`, where every consumer looks for it, unless it is
- *  there or being made already. A consumer asking meanwhile shares this write, so the SVG is not drawn twice. Never
- *  throws: a picture that could not be kept is drawn on first use instead. */
+ *  there or being made already. `abs` is a library copy, and the library names an SVG's copy by its bytes
+ *  (tools/import.ts), so a picture already kept under its name was drawn from those very bytes. A consumer asking
+ *  meanwhile shares this write, so the SVG is not drawn twice. Never throws: a picture that could not be kept is drawn on
+ *  first use instead. */
 export async function keepSvgPicture(
   store: ProjectStoreAccess,
   abs: string,

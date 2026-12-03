@@ -5,6 +5,7 @@
 import { kindOf } from "../media/formats";
 import { isSvgStill, SVG_MAX_BYTES, svgByContent } from "../media/svgPicture";
 import { isMutationRejected, runProjectMutation } from "../tools/coordinator";
+import { mediaIdOf } from "../tools/hash";
 import { libraryCatalogPath, writeLibraryCatalog } from "../tools/libraryCatalog";
 import type { LibraryClip, ProjectStoreAccess } from "../tools/store";
 import { joinPath } from "../tools/store";
@@ -57,6 +58,36 @@ async function svgNameMismatch(store: ProjectStoreAccess, path: string): Promise
   return null;
 }
 
+/** Where a row may point at the SVG `file`: the library's copy of it (`library/<id>.svg`, written here when it is not
+ *  there), when it holds the very bytes the row `id` was brought in with; else null. The library keeps every SVG as a
+ *  copy named by its bytes (tools/import.ts), so its drawn picture and everything made from that are named by its
+ *  content: a changed SVG is a new picture, brought in by import. */
+async function svgCopyFor(
+  store: ProjectStoreAccess,
+  file: string,
+  id: string,
+): Promise<string | null> {
+  const size = await store.byteSize(file);
+  if (size !== null && size > SVG_MAX_BYTES) return null; // larger than the door lets any SVG in
+  let bytes: Uint8Array;
+  try {
+    bytes = await store.readBytes(file);
+  } catch {
+    return null;
+  }
+  if ((await mediaIdOf(bytes)) !== id) return null;
+  const rel = `library/${id}.svg`;
+  const dest = joinPath(store.projectDir, rel);
+  if (!(await store.exists(dest))) await store.writeBytesAtomic(dest, bytes);
+  return rel;
+}
+
+/** Point `clip` at `where`: a linked file, or the library's copy of an SVG (svgCopyFor), which links nothing. */
+function pointAt(clip: LibraryClip, where: string): void {
+  clip.path = where;
+  if (where.startsWith("library/")) delete clip.external;
+}
+
 /** The offline media under the playhead, so the stage can say WHY it is black.
  *  Without this a clip whose source walked away is pixel-identical to a gap, and the
  *  only place that says otherwise is a panel the user has to think to open. */
@@ -94,7 +125,9 @@ export type RelinkResult =
 
 /** Point `mediaId` at `newPath`, then sweep every OTHER offline clip against the folder
  *  `newPath` came from, matching on filename. One dialog fixes a moved folder. The picked file must
- *  be there and of the same kind: an audio track pointed at a photo would fail every render. */
+ *  be there and of the same kind: an audio track pointed at a photo would fail every render. An SVG
+ *  must hold the very bytes the row was brought in with, and the row then names their copy in the
+ *  library, as every SVG's (svgCopyFor). */
 export async function relinkMedia(
   store: ProjectStoreAccess,
   mediaId: string,
@@ -119,12 +152,21 @@ export async function relinkMedia(
           ok: false,
           error: `'${baseName(picked)}' is not ${want === "audio" || want === "image" ? "an" : "a"} ${want} file, so it cannot stand in for '${name}'.`,
         } as const;
+      // An SVG stands in only for the bytes the row was brought in with, as their copy in the library.
+      const pickedAs = isSvgStill(picked) ? await svgCopyFor(store, picked, target.id) : picked;
+      if (pickedAs === null)
+        return {
+          ok: false,
+          error:
+            `'${baseName(picked)}' holds another picture than the one '${name}' was brought in with. An SVG is kept ` +
+            "as a copy of what it held then, so import the changed file as a new picture.",
+        } as const;
 
       const relinked: string[] = [];
       const folder = dirName(picked);
       for (const clip of clips) {
         if (clip === target) {
-          clip.path = picked;
+          pointAt(clip, pickedAs);
           relinked.push(clip.id);
           continue;
         }
@@ -137,7 +179,12 @@ export async function relinkMedia(
           isSvgStill(candidate) === isSvgStill(clip.path) &&
           !(await svgNameMismatch(store, candidate))
         ) {
-          clip.path = candidate;
+          // ...and an SVG only by the bytes it was brought in with: one holding others stays offline.
+          const found = isSvgStill(candidate)
+            ? await svgCopyFor(store, candidate, clip.id)
+            : candidate;
+          if (found === null) continue;
+          pointAt(clip, found);
           relinked.push(clip.id);
         }
       }
@@ -167,9 +214,22 @@ export async function copyIntoProject(
     return { ok: false, error: `'${baseName(src)}' is offline — relink it before copying it in` };
 
   const ext = (/\.[a-z0-9]+$/i.exec(baseName(src)) ?? [""])[0].toLowerCase();
-  const rel = `library/${clip.id}${ext}`;
-  const dest = joinPath(store.projectDir, rel);
-  if (!(await store.exists(dest))) await store.copyFile(src, dest);
+  let rel = `library/${clip.id}${ext}`;
+  if (isSvgStill(src)) {
+    // Kept only as the copy of the bytes it was brought in with, named by them (svgCopyFor).
+    const copy = await svgCopyFor(store, src, clip.id);
+    if (!copy)
+      return {
+        ok: false,
+        error:
+          `'${baseName(src)}' has changed since it was brought in, so it is no longer the picture this item ` +
+          "shows. Import it as a new picture.",
+      };
+    rel = copy;
+  } else {
+    const dest = joinPath(store.projectDir, rel);
+    if (!(await store.exists(dest))) await store.copyFile(src, dest);
+  }
   try {
     return await runProjectMutation(store.projectDir, "library.copy_in", async (_doc, gctx) => {
       const cat = await readCatalog(store);

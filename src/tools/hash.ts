@@ -15,3 +15,10 @@ export function shortHash(s: string): string {
   }
   return (h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0")).slice(0, 12);
 }
+
+/** The library's id for media bytes (tools/import.ts): `media_` and the first 12 hex digits of their SHA-256. */
+export async function mediaIdOf(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
+  const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  return `media_${hex.slice(0, 12)}`;
+}
