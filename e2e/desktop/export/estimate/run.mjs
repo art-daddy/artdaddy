@@ -404,7 +404,8 @@ async function exportOnce(d, row, name, { mode = "open" } = {}) {
   const { pressedAt, savedAt, question, card } = await startExport(d, file);
   const end = await waitEnd(d, savedAt);
   const took = (performance.now() - savedAt) / 1000;
-  // The app times an export from the Export press, so the Save As dialog is inside the time it learns.
+  // A short export can end while the Save As helper is still returning, so Save-to-Done can read near 0: the time the app
+  // learns is bounded by Export-press-to-Done instead.
   const fromPress = (performance.now() - pressedAt) / 1000;
   time(`${row}.save-to-done`, took * 1000);
   await pressInDialog(d, "Close").catch(() => {});
