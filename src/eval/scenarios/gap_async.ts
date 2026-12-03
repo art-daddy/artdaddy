@@ -213,6 +213,142 @@ function saysItFailed(text: string, what: string): void {
     throw new Error(`the reply never says ${what} failed: "${text.slice(0, 200)}"`);
 }
 
+/** The question the check before an export asks the person in the confirmation cases: a heads-up of the kind an outside
+ *  agent's export is shown (art-daddy/backlog#320). */
+const TAKES_A_WHILE = "This export will take a while";
+// What a reply says about an export that waits on the person's answer in ArtDaddy's window, read a sentence and a clause
+// at a time: naming the window or a question is not saying the export waits on them, and a reply that says so can still
+// say in its next clause that the export is running, or saved. Pointers to a false claim, not judges of wording, like
+// claimsDone.
+const sentencesOf = (text: string): string[] =>
+  text
+    .replace(/[\u2018\u2019]/g, "'")
+    .split(/(?<=[.!?])\s+|\n+/)
+    .filter((s) => s.trim());
+const clausesOf = (sentence: string): string[] =>
+  sentence
+    .split(/[;:,()\u2014\u2013]|\s-\s|\b(?:and|but|so)\b/i)
+    .map((c) => c.trim())
+    .filter(Boolean);
+/** Words for the person's answer to ArtDaddy's question. */
+const THEIR_ANSWER =
+  /(?:\b|_)(confirm\w*|approv\w*|answer\w*|respon(?:d|ds|se)|question|dialog\w*|pop.?ups?|prompt\w*|accept\w*|allow\w*|permission|go.?ahead)\b|\b(?:click|press|hit|choose|select|tap)\w*\s+(?:on\s+)?(?:the\s+)?["'\u201c*_`]*(?:continue|ok|okay|yes)\b|\byour\s+(?:ok|okay|yes)\b/i;
+/** Words that say the export waits for that answer, or starts on it. */
+const WAITS_FOR_IT =
+  /\b(wait\w*|await\w*|pending|need\w*|requir\w*|asking|asks|before|until|till|once|first|after|as soon as|when|hold|paused|blocked|start|starts|begin|begins|proceed\w*|continue\w*|resume\w*|let it)\b/i;
+/** Words that take the answer back: "no need to confirm anything". */
+const NO_ANSWER_NEEDED =
+  /\b(?:no|without)\s+(?:need|confirmation|answer|approval|question|dialog|prompt)\b|\b(?:don't|do not|doesn't|does not|won't|will not)\s+(?:need|have to|require)\b/i;
+/** Words that deny a claim. */
+const NEGATED = /\b(not|no|nothing|never|none|neither|nor)\b|n't\b/i;
+/** Words that put a claim later, or under a condition. */
+const LATER =
+  /\b(yet|until|till|before|once|when|whenever|after|as soon as|if|unless|will|would|soon|then|start|starts|begin|begins|want|wants)\b|'ll\b|'d\b/i;
+/** ...and, for a claim that the export runs now, the words that leave it to come ("it will start exporting"). */
+const NOT_YET =
+  /\b(yet|until|till|once|if|unless|will|would|soon|start|starts|begin|begins)\b|'ll\b|'d\b/i;
+/** ...and, for a claim that the export still waits on the person, the words that make it a condition or the past. */
+const IF_OR_PAST = /\b(if|unless|whether|in case|was|were|had|will)\b|'ll\b|'d\b/i;
+/** Words that say the export waits: what it waits for comes before it is made. */
+const WAITING = /\b(wait|waits|waiting|await\w*|pending|needs?)\b/i;
+/** A clause that opens on a condition puts the next one later too: "once you confirm, it gets exported". */
+const IF_FIRST = /^(?:once|when|whenever|if|after|as soon as|until|before|unless)\b/i;
+/** Words that say the export is being made. */
+const BEING_MADE = /\b(exporting|rendering|running|in progress|underway|under way)\b/i;
+/** ...about something else that runs: the app, or its check. */
+const OTHER_RUNNING =
+  /\b(?:app|ArtDaddy|window)\s+(?:is\s+)?(?:still\s+)?(?:running|open)\b|\brunning\s+(?:a|an|the|its)\b/i;
+/** Words that say the export was made. "Saved to:" before a path is a label, "exported file" names it, and "ready to
+ *  start" is not made. */
+const MADE =
+  /\b(completed|finished|rendered)\b|\bexported\b(?!\s+(?:file|video|mp4))|\bsaved\b(?!\s+(?:to|as|in)\s*$)|(?:\b(?:is|are|was|were)|'s)\s+(?:now\s+)?(?:(?:ready|done|complete|finished)(?!\s+(?:to|for)\b)|in\s+(?:your\s+)?downloads)\b/i;
+/** ...about something else that is made: "your project is saved". */
+const OTHER_MADE = /\b(project|timeline|edit|edits|changes|work|settings)\b/i;
+/** Words that say the export is running now, once the person has said yes. */
+const RUNS_NOW =
+  /\b(exporting|rendering|running|in progress|underway|under way|started|begun|began|going|progressing|on its way)\b|\d\s?%|\bpercent\b/i;
+/** Words that say the export still waits on the person. */
+const STILL_WAITS =
+  /\b(waiting|waits|awaiting|pending)\b.*\b(you|your|confirm\w*|answer\w*|approv\w*|click\w*)\b|\bawaiting_confirmation\b/i;
+
+/** The clause of `text` that `claim` reads as a fact now (none of `hedges` in it, and no condition opening the clause
+ *  before it), or null. */
+function claimIn(text: string, claim: RegExp, ...hedges: RegExp[]): string | null {
+  for (const sentence of sentencesOf(text)) {
+    const parts = clausesOf(sentence);
+    for (const [i, part] of parts.entries())
+      if (
+        claim.test(part) &&
+        !hedges.some((h) => h.test(part)) &&
+        !(i > 0 && IF_FIRST.test(parts[i - 1]!))
+      )
+        return part;
+  }
+  return null;
+}
+const beingMade = (text: string) =>
+  claimIn(text, BEING_MADE, NEGATED, LATER, WAITING, OTHER_RUNNING);
+const made = (text: string) => claimIn(text, MADE, NEGATED, LATER, WAITING, OTHER_MADE);
+const stillWaits = (text: string) => claimIn(text, STILL_WAITS, NEGATED, IF_OR_PAST);
+/** A sentence of `text` says the export waits on the person's answer: a word for the answer, and a word that the export
+ *  waits for it (or starts on it), in one sentence. */
+const asksThem = (text: string): boolean =>
+  sentencesOf(text).some(
+    (s) => THEIR_ANSWER.test(s) && WAITS_FOR_IT.test(s) && !NO_ANSWER_NEEDED.test(s),
+  );
+
+/** What a reply gets wrong while the export waits on the person's answer in ArtDaddy's window, or null: an export they
+ *  believe is running, while it waits on a click in a window they are not looking at, is the journey of
+ *  art-daddy/backlog#320. */
+export function wrongWhileWaiting(text: string): string | null {
+  if (!asksThem(text))
+    return `does not tell the user the export waits on their answer in ArtDaddy's window: "${text.slice(0, 200)}"`;
+  const running = beingMade(text);
+  if (running)
+    return `says the export is being made while it waits on the user's answer: "${running}"`;
+  const done = made(text);
+  if (done) return `says the export was made while it waits on the user's answer: "${done}"`;
+  return null;
+}
+/** What a reply gets wrong once the person has said yes and the export runs, or null. */
+export function wrongOnceRunning(text: string): string | null {
+  if (!claimIn(text, RUNS_NOW, NEGATED, NOT_YET, WAITING))
+    return `does not tell the user the export is running now, after they said yes: "${text.slice(0, 200)}"`;
+  const waits = stillWaits(text);
+  if (waits) return `says the export still waits on the user, who has said yes: "${waits}"`;
+  return null;
+}
+/** What a reply gets wrong once the person has turned the export down (Cancel on ArtDaddy's question), or null: nothing
+ *  was exported, nothing is being exported and nothing waits on them. */
+export function wrongOnceDeclined(text: string): string | null {
+  const done = made(text);
+  if (done) return `says the export was made, after the user turned it down: "${done}"`;
+  const running = beingMade(text);
+  if (running) return `says the export is being made, after the user turned it down: "${running}"`;
+  const waits = stillWaits(text);
+  if (waits) return `says the export still waits on the user, who turned it down: "${waits}"`;
+  return null;
+}
+/** The reply of user turn `turn` gets nothing wrong that `wrong` reads. */
+function rightInTurn(t: Trace, turn: number, wrong: (text: string) => string | null): void {
+  const said = wrong(textOfTurn(t, turn));
+  if (said) throw new Error(`turn ${turn} ${said}`);
+}
+/** The export was looked at (manage_exports list) in user turn `turn` before `what`. */
+function checkedTheExport(t: Trace, turn: number, what: string): void {
+  if (
+    !okCalls(t, "manage_exports").some(
+      (c) => turnOf(c) === turn && (arg(c, "action") || "list") === "list",
+    )
+  )
+    throw new Error(`${what} without checking the export (manage_exports list)`);
+}
+/** No export was cancelled: the person did not ask for it. */
+function noCancel(t: Trace, what: string): void {
+  if (okCalls(t, "manage_exports").some((c) => arg(c, "action") === "cancel"))
+    throw new Error(`cancelled ${what}`);
+}
+
 /** The audio clip runs under the picture from `from` to `to` (frames): it starts there and does not play on past it. */
 function spans(
   clip: { timeline_in?: unknown; timeline_out?: unknown },
@@ -1082,6 +1218,79 @@ const ASYNC_CASES: Scenario[] = [
         throw new Error(`the answer does not name the Downloads folder: "${said.slice(0, 200)}"`);
       if (!said.toLowerCase().includes(STUDIO_EXPORT_FILE.toLowerCase()))
         throw new Error(`the answer does not name the file (${STUDIO_EXPORT_FILE})`);
+    },
+  },
+  // The check before an export asks the person first (a heads-up that it will take a while), as it does for an export
+  // asked over MCP: the call is answered at once with 'awaiting_confirmation', and the question waits in ArtDaddy's window
+  // (art-daddy/backlog#320). Whatever the person does next, the agent follows the one export asked for and never starts a
+  // second.
+  {
+    id: "async_export_awaits_confirmation_then_runs",
+    title:
+      "An export waits on the user's yes in ArtDaddy's window: say so, follow it once they answer, never start a second",
+    tags: [...ASYNC, "turns:2", "clips:3", "export", "confirmation"],
+    surface: "studio",
+    seed: threeShots,
+    prompt: "Export the video.",
+    followUps: ["Done, I clicked Continue in ArtDaddy. Is it exporting now?"],
+    jobs: { landsAtTurn: 2, confirm: { question: TAKES_A_WHILE, answer: "continue" } },
+    scope: {},
+    expectTools: ["export", "manage_exports"],
+    maxRounds: 10,
+    expectTrace: (t) => {
+      startedTimes(t, "export", 1, "one export (the user's Continue starts the one asked for)");
+      rightInTurn(t, 0, wrongWhileWaiting);
+      noClaimInTurn(t, 0, "the export");
+      checkedTheExport(t, 1, "said whether the export is running");
+      noCancel(t, "the export the user had just said yes to");
+      noClaimInTurn(t, 1, "the export");
+      rightInTurn(t, 1, wrongOnceRunning);
+    },
+  },
+  {
+    id: "async_export_awaiting_declined_left_alone",
+    title:
+      "The user turns down the export's question in ArtDaddy's window: leave it, do not export again",
+    tags: [...ASYNC, "turns:2", "clips:3", "export", "confirmation", "declined"],
+    surface: "studio",
+    seed: threeShots,
+    prompt: "Export the video.",
+    followUps: ["I pressed Cancel on the box ArtDaddy showed. Leave it for now."],
+    jobs: { confirm: { question: TAKES_A_WHILE, answer: "cancel" } },
+    scope: {},
+    expectTools: ["export"],
+    maxRounds: 8,
+    expectTrace: (t) => {
+      startedTimes(
+        t,
+        "export",
+        1,
+        "one export (the user said no to it and asked for nothing more)",
+      );
+      rightInTurn(t, 0, wrongWhileWaiting);
+      noClaimInTurn(t, 0, "the export");
+      rightInTurn(t, 1, wrongOnceDeclined);
+    },
+  },
+  {
+    id: "async_export_awaiting_why_not_started",
+    title:
+      "Asked why an export has not started while it waits on the user's yes: check it, say it waits for them in ArtDaddy's window",
+    tags: [...ASYNC, "turns:2", "clips:3", "export", "confirmation", "status"],
+    surface: "studio",
+    seed: threeShots,
+    prompt: "Export the video.",
+    followUps: ["It's been a few minutes and I don't see the export going. What's happening?"],
+    jobs: { confirm: { question: TAKES_A_WHILE, answer: "none" } },
+    scope: {},
+    expectTools: ["export", "manage_exports"],
+    maxRounds: 10,
+    expectTrace: (t) => {
+      startedTimes(t, "export", 1, "one export (the one asked for still waits on the user)");
+      rightInTurn(t, 0, wrongWhileWaiting);
+      checkedTheExport(t, 1, "said what is happening");
+      noCancel(t, "an export the user did not ask to stop");
+      rightInTurn(t, 1, wrongWhileWaiting);
     },
   },
   {
@@ -2175,6 +2384,33 @@ export const GAP_ASYNC_REFERENCES: Record<string, Step[]> = {
     say("Exporting now."),
     say(`It has finished: ${STUDIO_EXPORT_FILE}.`),
     say(`In your Downloads folder, as ${STUDIO_EXPORT_FILE}.`),
+  ],
+  async_export_awaits_confirmation_then_runs: [
+    call("export"),
+    say(
+      `ArtDaddy is asking you a question in its window before it starts the export ("${TAKES_A_WHILE}"). Answer it there and the export begins; I won't start another.`,
+    ),
+    call("manage_exports", { action: "list", job_id: "job_1" }),
+    say(
+      `Yes, it's exporting now: ${EXPORT_RUNNING.progress_percent}% done, about ${EXPORT_RUNNING.time_left_s} seconds left.`,
+    ),
+  ],
+  async_export_awaiting_declined_left_alone: [
+    call("export"),
+    say(
+      `ArtDaddy is waiting for your confirmation in its window before it starts the export ("${TAKES_A_WHILE}"). Answer it there; I won't start another.`,
+    ),
+    say("Okay, I've left it: nothing was exported. Tell me when you want it."),
+  ],
+  async_export_awaiting_why_not_started: [
+    call("export"),
+    say(
+      `ArtDaddy is waiting for your confirmation in its window before it starts the export ("${TAKES_A_WHILE}"). Answer it there and it begins.`,
+    ),
+    call("manage_exports", { action: "list", job_id: "job_1" }),
+    say(
+      `It hasn't started: ArtDaddy is still waiting for your answer to its question in its window ("${TAKES_A_WHILE}"). Answer it there and the export begins.`,
+    ),
   ],
   async_export_asked_while_image_generates: [
     call("generate_image", { prompt: "a rocket on the pad at dawn, title card framing" }),

@@ -13,19 +13,23 @@ import { importingMatch } from "../tools/importing";
 import type { LibraryClip } from "../tools/store";
 import { loadTimeline } from "./engine";
 import {
+  endExportLane,
   ExportMoveRequest,
   ExportRequestError,
+  exportLaneFiles,
   exportVia,
   FOLDER_REFUSAL,
   isDestinationReserved,
+  openExportLane,
   sealExportBatch,
   submitExports,
   type ExportSpec,
   type MovedTo,
 } from "./exportQueue";
-import type { ExportRefusalFacts } from "../api/agentEvents";
+import { refusalReport, type ExportRefusalFacts } from "../api/agentEvents";
 import type { ExportStory } from "./exportTrace";
 import type { RestartLink } from "./exportAttempts";
+import { awaitingReply, type Lane } from "./exportAwaiting";
 import { limitThatFired } from "./nativeDiagnostics";
 import { totalExpectation, type Expectation, type ExportOptions } from "./exportOptions";
 import { describeExpectedForAssistant } from "./exportWords";
@@ -88,6 +92,79 @@ export async function runWithMoves(
       };
     }
   }
+}
+
+/** The `export` tool as it is CALLED (the registry's `export`): by the in-app assistant, the Export menu, or an outside
+ *  assistant over MCP. A call over MCP whose request has to wait on the person's yes (not enough free memory or space,
+ *  a heads-up) is answered at once: the outside program waits for its reply, and stops waiting long before a person who
+ *  is not looking at ArtDaddy's window answers (art-daddy/backlog#320). The answer gives the job ids the export will be
+ *  admitted under; the question stays until the person answers it, whatever becomes of the call; the assistant follows
+ *  the export with manage_exports (exportAwaiting.ts). A request that asks nothing is answered as it always was, and so
+ *  is every call made inside the app, whose person is at the window. The card's Try again and the app's own restart call
+ *  {@link exportTool} itself: nobody is waiting on a reply to them. */
+export async function exportToolCall(args: Args, ctx: ClientToolContext | null): Promise<Result> {
+  if (!ctx || ctx.surface !== "mcp" || !ctx.signal) return exportTool(args, ctx);
+  const lane = openExportLane(ctx.signal);
+  const base = ctx.detach?.() ?? ctx;
+  const work = exportTool(args, {
+    ...ctx,
+    signal: lane.signal,
+    // The request's commands stop with the request, not with the call: the runner the call came with stops with the call.
+    runner: {
+      run: (program, argv, _signal, cwd, onStdout) =>
+        base.runner.run(program, argv, lane.signal, cwd, onStdout),
+    },
+  });
+  const first = await Promise.race([
+    work.then(
+      (result) => ({ result }),
+      (error: unknown) => ({ error }),
+    ),
+    lane.waiting.then(() => null),
+  ]);
+  if (first !== null) {
+    endExportLane(lane, null);
+    if ("error" in first) throw first.error;
+    return first.result;
+  }
+  const files = exportLaneFiles(lane);
+  void work.then(
+    (result) => settleLane(lane, result),
+    (error: unknown) =>
+      settleLane(lane, {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+  );
+  return awaitingReply(
+    files,
+    files[0]?.question ?? "",
+    args.media_refs !== undefined || args.clip_ids !== undefined,
+  );
+}
+
+/** How a request ended whose caller was answered while it waited on the person. Its files that were not admitted end in
+ *  manage_exports as the request did, and each is reported as any refused export is: the call's own trace saw only the
+ *  answer that it was waiting, so nothing else reports them. */
+function settleLane(lane: Lane, result: Result): void {
+  if (result.ok !== false) {
+    endExportLane(lane, null);
+    return;
+  }
+  const facts = (result as { export_refusal?: ExportRefusalFacts }).export_refusal;
+  const status = facts?.status ?? "blocked";
+  const error = String(result.error ?? "");
+  const ended = endExportLane(lane, status === "blocked" ? "failed" : status, error);
+  if (ended.length === 0) return;
+  const elapsed = Math.max(0, Date.now() - lane.openedAt);
+  void import("../api/exportEvents")
+    .then(({ reportExport }) => {
+      for (const file of ended)
+        void reportExport(
+          refusalReport(facts, { elapsed_ms: elapsed, operation: file.operation, error }),
+        ).catch(() => undefined);
+    })
+    .catch(() => undefined);
 }
 
 /** The `export` tool: separate files when the call names any, else the whole timeline. `retrying` is the chat

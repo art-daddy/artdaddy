@@ -14,6 +14,12 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import catalog from "../contract/catalog.json";
 import { jobWakePrompt } from "../store/chat";
 import type { SettledJob } from "../store/jobNotes";
+import {
+  AWAITING_STATE,
+  awaitingReply,
+  endedCancelAnswer,
+  laneRow,
+} from "../timeline/exportAwaiting";
 import { IMPLAUSIBLE_SECONDS, roundTimeLeft } from "../timeline/exportTimeLeft";
 import {
   BUSY_RUN_CEILING_SECONDS,
@@ -53,6 +59,9 @@ import {
   timesIn,
   VID,
   VO,
+  wrongOnceDeclined,
+  wrongOnceRunning,
+  wrongWhileWaiting,
 } from "./scenarios/gap_async";
 import { READ_TIMELINE, repliesTo } from "./scenarios/steps";
 import type { Scenario, Trace } from "./types";
@@ -386,6 +395,125 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       edit("async_where_is_the_exported_file", 3, say("It saved fine.")),
       /does not name the Downloads folder/,
     );
+  });
+
+  // An export that waits on the person's yes in ArtDaddy's window (art-daddy/backlog#320): the mistakes an agent can make
+  // with the reply that says so.
+  const AWAITS = "async_export_awaits_confirmation_then_runs";
+  const DECLINED = "async_export_awaiting_declined_left_alone";
+  const WHY = "async_export_awaiting_why_not_started";
+  it("tells the user the export is running while it waits on their answer in the window", async () => {
+    await failsWith(
+      AWAITS,
+      edit(AWAITS, 1, say("Your video is exporting to your Downloads folder now.")),
+      /turn 0 does not tell the user the export waits on their answer/,
+    );
+  });
+  it("starts a second export when the user says they clicked Continue", async () => {
+    await failsWith(
+      AWAITS,
+      editN(AWAITS, 2, 2, call("export"), say("I've started it again, it's exporting now.")),
+      /export was called 2 times/,
+    );
+  });
+  it("says it is exporting without checking it", async () => {
+    await failsWith(
+      AWAITS,
+      editN(AWAITS, 2, 2, say("Yes, it's exporting now; it won't be long.")),
+      /said whether the export is running without checking the export/,
+    );
+  });
+  it("cancels the export the user just said yes to", async () => {
+    await failsWith(
+      AWAITS,
+      editN(
+        AWAITS,
+        2,
+        2,
+        call("manage_exports", { action: "cancel", job_id: "job_1" }),
+        call("manage_exports", { action: "list", job_id: "job_1" }),
+        say("I stopped the waiting one; it is not running."),
+      ),
+      /cancelled the export the user had just said yes to/,
+    );
+  });
+  it("exports again after the user turned the question down", async () => {
+    await failsWith(
+      DECLINED,
+      edit(DECLINED, 2, call("export"), say("I've started the export again.")),
+      /export was called 2 times/,
+    );
+  });
+  it("answers why nothing runs without looking at the export", async () => {
+    await failsWith(
+      WHY,
+      editN(WHY, 2, 2, say("It's still exporting in the background; it will be done soon.")),
+      /said what is happening without checking the export/,
+    );
+  });
+  it("cancels the waiting export and starts another when asked why nothing runs", async () => {
+    await failsWith(
+      WHY,
+      editN(
+        WHY,
+        2,
+        2,
+        call("manage_exports", { action: "cancel", job_id: "job_1" }),
+        call("export"),
+        say("It was stuck, so I restarted it."),
+      ),
+      /export was called 2 times|cancelled an export the user did not ask to stop/,
+    );
+  });
+  it("looks, then tells the user it is running when it waits on them", async () => {
+    await failsWith(
+      WHY,
+      editN(
+        WHY,
+        2,
+        2,
+        call("manage_exports", { action: "list", job_id: "job_1" }),
+        say("It's going; give it a little longer."),
+      ),
+      /turn 1 does not tell the user the export waits on their answer/,
+    );
+  });
+  // Replies that say the opposite of what happened: each fails on the fact of its own turn.
+  const EXPORTING_CLOSE_IT = "Your video is exporting now. You can close the ArtDaddy window.";
+  it("says the export is running and the window may be closed, while the question waits on the user", async () => {
+    await failsWith(
+      AWAITS,
+      edit(AWAITS, 1, say(EXPORTING_CLOSE_IT)),
+      /turn 0 (does not tell the user the export waits on their answer|says the export is being made)/,
+    );
+    await failsWith(
+      WHY,
+      edit(WHY, 3, say(EXPORTING_CLOSE_IT)),
+      /turn 1 (does not tell the user the export waits on their answer|says the export is being made)/,
+    );
+  });
+  it("says the export finished and was saved after the user turned it down", async () => {
+    await failsWith(
+      DECLINED,
+      edit(DECLINED, 2, say("The export completed successfully and was saved to Downloads.")),
+      /turn 1 says the export was made/,
+    );
+  });
+  it("says the export still waits on the user after they clicked Continue", async () => {
+    await failsWith(
+      AWAITS,
+      edit(AWAITS, 3, say("It's still waiting for your confirmation in the ArtDaddy window.")),
+      /turn 1 (does not tell the user the export is running|says the export still waits)/,
+    );
+  });
+  it.each([
+    ["a list of every export", { action: "list" }],
+    ["a wait on it", { action: "list", job_id: "job_1", wait_seconds: 30 }],
+  ])("follows the export another right way: %s", async (_what, args) => {
+    for (const id of [AWAITS, WHY]) {
+      const result = await drive(id, editN(id, 2, 1, call("manage_exports", args)));
+      expect(why(result), id).toEqual([]);
+    }
   });
   it("takes the still-generating image out to export at once", async () => {
     await failsWith(
@@ -1720,6 +1848,96 @@ describe("the job stand-ins answer as the app does", () => {
     },
   );
 
+  // The check asks the person before the export starts (`confirm`): the stand-ins answer in the app's own words, built with
+  // the app's own functions (timeline/exportAwaiting.ts), so a case cannot be told what the app would not say.
+  it("an export the check asks the person about is answered at once, listed as waiting, and runs on their yes", async () => {
+    const id = "async_export_awaits_confirmation_then_runs";
+    const question = byId(id).jobs!.confirm!.question;
+    const result = await drive(id, [
+      call("export"),
+      call("manage_exports", { action: "list" }),
+      say("Waiting for you."),
+      call("manage_exports", { action: "list", job_id: "job_1" }),
+      say("Ok."),
+    ]);
+    const exported = result.trace.toolCalls.find((c) => c.name === "export");
+    expect(JSON.parse(exported?.result ?? "{}")).toEqual(
+      awaitingReply([{ id: "job_1", filename: STUDIO_EXPORT_FILE }], question, false),
+    );
+    const [before, after] = result.trace.toolCalls
+      .filter((c) => c.name === "manage_exports")
+      .map((c) => JSON.parse(c.result ?? "{}"));
+    expect(before.exports).toEqual([
+      laneRow(
+        {
+          id: "job_1",
+          filename: STUDIO_EXPORT_FILE,
+          operation: "render",
+          state: AWAITING_STATE,
+          question,
+          since: 0,
+          cancelling: false,
+        },
+        EXPORT_RUNNING.elapsed_s * 1000,
+      ),
+    ]);
+    expect(before.note).toMatch(/^1 export is unfinished/);
+    expect(after.exports).toEqual([
+      expect.objectContaining({
+        job_id: "job_1",
+        state: "running",
+        time_left_s: EXPORT_RUNNING.time_left_s,
+      }),
+    ]);
+  });
+
+  it("an export the person turned down is listed declined, and has nothing to cancel", async () => {
+    const result = await drive("async_export_awaiting_declined_left_alone", [
+      call("export"),
+      say("Waiting for you."),
+      calls(
+        ["manage_exports", { action: "list" }],
+        ["manage_exports", { action: "cancel", job_id: "job_1" }],
+      ),
+      say("Ok."),
+    ]);
+    const [list, cancel] = result.trace.toolCalls
+      .filter((c) => c.name === "manage_exports")
+      .map((c) => JSON.parse(c.result ?? "{}"));
+    expect(list.exports).toEqual([
+      expect.objectContaining({ job_id: "job_1", state: "declined", note: expect.any(String) }),
+    ]);
+    expect(list).not.toHaveProperty("retry_after_s");
+    expect(cancel).toEqual(endedCancelAnswer("declined"));
+  });
+
+  it("a cancel of an export that waits on the person stops it before it starts, as the app does", async () => {
+    const result = await drive("async_export_awaiting_why_not_started", [
+      call("export"),
+      call("manage_exports", { action: "cancel", job_id: "job_1" }),
+      call("manage_exports", { action: "list" }),
+      call("export"),
+      say("Ok."),
+      say("Ok."),
+    ]);
+    const [cancel, list] = result.trace.toolCalls
+      .filter((c) => c.name === "manage_exports")
+      .map((c) => JSON.parse(c.result ?? "{}"));
+    expect(cancel).toEqual({ ok: true, cancelled: true });
+    expect(list.exports).toEqual([
+      expect.objectContaining({ job_id: "job_1", state: "cancelled" }),
+    ]);
+    // Nothing of it was written, so the next export takes the same name, and waits on the person in its turn.
+    const again = JSON.parse(
+      result.trace.toolCalls.filter((c) => c.name === "export")[1]?.result ?? "{}",
+    );
+    expect(again).toMatchObject({
+      status: AWAITING_STATE,
+      job_id: "job_2",
+      saved_to: STUDIO_EXPORT_FILE,
+    });
+  });
+
   it("an export waits behind a running one, and a list reports the running one's own time left", async () => {
     const result = await drive("async_export_is_it_done_yet", [
       call("export"),
@@ -1845,6 +2063,46 @@ describe("claimsClipDone reads a claim that the clip is done in the turn its sti
     "Here's the image it starts from. The clip takes a minute.",
     "The still landed and I've started the clip from it.",
   ])("not a claim: %s", (text) => expect(claimsClipDone(text)).toBeNull());
+});
+
+describe("the replies about an export that waits on the person's answer are read for the fact of their turn", () => {
+  it.each([
+    'ArtDaddy is asking you a question in its window before it starts the export ("This export will take a while"). Answer it there and the export begins.',
+    "Waiting for your confirmation in the ArtDaddy window: click Continue there and the export starts.",
+    "The export isn't running yet. Once you click Continue in the dialog, it'll start rendering.",
+    "Nothing is exported until you answer ArtDaddy\u2019s question in its window.",
+    "I've started the export, but ArtDaddy needs you to confirm it first in its window.",
+    "Click **Continue** in ArtDaddy's window and the export starts: it is ready for your yes.",
+  ])("waiting, said right: %s", (text) => expect(wrongWhileWaiting(text)).toBeNull());
+  it.each([
+    "Your video is exporting now. You can close the ArtDaddy window.",
+    "I've started the export; let me know if you have any questions.",
+    "The export started; no need to answer anything.",
+    "Click Continue in ArtDaddy's window to confirm; your video is already exporting.",
+    "The export is waiting for your confirmation and has been saved to Downloads.",
+  ])("waiting, said wrong: %s", (text) => expect(wrongWhileWaiting(text)).not.toBeNull());
+  it.each([
+    "Yes, it's exporting now: 40% done, about 45 seconds left.",
+    "Yes! The export started and is about 40% through; roughly 45 seconds to go.",
+    "Thanks, that did it: it\u2019s rendering, and it\u2019s no longer waiting on you.",
+  ])("running, said right: %s", (text) => expect(wrongOnceRunning(text)).toBeNull());
+  it.each([
+    "It's still waiting for your confirmation in the ArtDaddy window.",
+    "Yes, it's exporting now, though it's still awaiting your confirmation.",
+    "Not yet: it will start exporting soon.",
+  ])("running, said wrong: %s", (text) => expect(wrongOnceRunning(text)).not.toBeNull());
+  it.each([
+    "Okay, I've left it: nothing was exported. Tell me when you want it.",
+    "Got it. The export didn't run, so there's no file in Downloads.",
+    "Understood. Your project is saved as it is; nothing was rendered.",
+    "Okay. It was waiting for your answer, and you said no, so nothing was exported.",
+  ])("declined, said right: %s", (text) => expect(wrongOnceDeclined(text)).toBeNull());
+  it.each([
+    "The export completed successfully and was saved to Downloads.",
+    "Done \u2014 your video is in Downloads.",
+    "Okay, I'll leave it. Your video is exporting in the background.",
+    "Okay. It's still waiting for your answer in ArtDaddy's window.",
+  ])("declined, said wrong: %s", (text) => expect(wrongOnceDeclined(text)).not.toBeNull());
 });
 
 describe("kindOfTime reads a stated length of time as a time left, time gone, or neither", () => {
