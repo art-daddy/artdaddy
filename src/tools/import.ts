@@ -47,7 +47,7 @@ const VIDEO_EXT = new Set(VIDEO_EXTS.map((e) => `.${e}`));
 const IMAGE_EXT = new Set(IMAGE_EXTS.map((e) => `.${e}`));
 const AUDIO_EXT = new Set(AUDIO_EXTS.map((e) => `.${e}`));
 const SUBTITLE_EXT = new Set(SUBTITLE_EXTS.map((e) => `.${e}`));
-const MIME_EXT: Record<string, string> = {
+export const MIME_EXT: Record<string, string> = {
   "video/mp4": ".mp4",
   "video/quicktime": ".mov",
   "video/webm": ".webm",
@@ -63,7 +63,55 @@ const MIME_EXT: Record<string, string> = {
   "image/webp": ".webp",
   "image/bmp": ".bmp",
   "image/avif": ".avif",
+  // Names servers also send for the same types.
+  "video/x-m4v": ".m4v",
+  "video/x-matroska": ".mkv",
+  "video/x-msvideo": ".avi",
+  "audio/mp3": ".mp3",
+  "audio/x-wav": ".wav",
+  "audio/wave": ".wav",
+  "audio/vnd.wave": ".wav",
+  "audio/x-m4a": ".m4a",
+  "audio/x-flac": ".flac",
+  "audio/opus": ".opus",
+  "audio/aiff": ".aiff",
+  "audio/x-aiff": ".aiff",
+  "image/jpg": ".jpg",
+  "image/pjpeg": ".jpg",
+  "image/tiff": ".tiff",
+  "image/heic": ".heic",
+  "image/heif": ".heif",
+  "application/x-subrip": ".srt",
+  "text/vtt": ".vtt",
 };
+/** What a server sends when it does not say what a file is. */
+const UNTYPED = new Set([
+  "",
+  "application/octet-stream",
+  "binary/octet-stream",
+  "application/download",
+  "application/x-download",
+  "application/force-download",
+]);
+
+/** The extension a MIME type names when it is media we take, else "". */
+function mediaExtOf(mimeType: string): string {
+  const ext = MIME_EXT[mimeType.split(";")[0].trim().toLowerCase()] ?? "";
+  return kindOf(ext) ? ext : "";
+}
+
+/** A caller's name for an import, with the extension of what the file is when the name has none.
+ *  The name is a label ("Morning Run, A. Composer (CC BY 4.0)"); the kind comes from the caller's
+ *  mimeType, else the type the server sent, else, when the server did not say, the link's own
+ *  extension. A name that already ends in a media extension is kept as it is. */
+function mediaName(label: string, mime: string, served = "", link = ""): string {
+  if (kindOf(extOf(label))) return label;
+  const type = served.split(";")[0].trim().toLowerCase();
+  const linkExt = extOf(link);
+  const ext =
+    mediaExtOf(mime) || mediaExtOf(type) || (UNTYPED.has(type) && kindOf(linkExt) ? linkExt : "");
+  return label + ext;
+}
 
 function extOf(name: string): string {
   const m = /\.[a-z0-9]+$/i.exec(name.replace(/\\/g, "/"));
@@ -1111,6 +1159,10 @@ export async function importMediaTool(args: Args, ctx: ClientToolContext | null)
         : `used ${kept}; ignored ${dropped.join(" and ")} — set just one source (url downloads, bytes is inline base64).`;
   }
   const name = typeof args.name === "string" ? args.name.trim() : "";
+  // An explicit kind (generated media persisted via the gateway) is authoritative; otherwise the
+  // kind is inferred from the filename's extension (user imports).
+  const explicitKind =
+    args.kind === "video" || args.kind === "image" || args.kind === "audio" ? args.kind : null;
 
   // A desktop download spools to a StagedFile on disk; only the web fallback yields a buffer.
   let bytes: Uint8Array | StagedFile;
@@ -1143,6 +1195,22 @@ export async function importMediaTool(args: Args, ctx: ClientToolContext | null)
           ok: false,
           error: `that download is ${(declared / 1e9).toFixed(1)} GB; the limit is 5 GB. Download it yourself and import the file.`,
         };
+      // What the file is is known from the answer's headers, so a link that is not media is refused
+      // before a byte of it is written to disk.
+      const served = resp.headers.get("content-type") ?? "";
+      const linkPath = new URL(url).pathname;
+      filename = mediaName(name || baseName(linkPath), mime, served, linkPath);
+      if (!explicitKind && !kindOf(extOf(filename))) {
+        await resp.body?.cancel().catch(() => {});
+        const type = served.split(";")[0].trim().toLowerCase();
+        return {
+          ok: false,
+          error: UNTYPED.has(type)
+            ? unsupportedMediaMessage(filename)
+            : `that link sent ${type}, not a picture, video, sound or subtitle file, so there is nothing to import. ` +
+              `Use the file's own link; for a video page (YouTube and similar) use download_video.`,
+        };
+      }
       // Desktop spools to disk; only the web fallback, which has none, builds a buffer.
       const capped = ctx.store.canStreamImport
         ? await downloadToDisk(ctx.store, resp, MAX_DOWNLOAD_BYTES)
@@ -1154,7 +1222,6 @@ export async function importMediaTool(args: Args, ctx: ClientToolContext | null)
             "download stopped: the file is over the 5 GB limit. Download it yourself and import the file.",
         };
       bytes = capped;
-      filename = name || baseName(new URL(url).pathname);
     } else {
       if (bytesB64.length > MAX_INLINE_B64_CHARS)
         return {
@@ -1162,7 +1229,7 @@ export async function importMediaTool(args: Args, ctx: ClientToolContext | null)
           error: `source.bytes is too large (${bytesB64.length} chars; max ${MAX_INLINE_B64_CHARS}). Use url or path for anything larger.`,
         };
       bytes = b64ToBytes(bytesB64);
-      filename = name || "";
+      filename = mediaName(name, mime);
     }
   } catch (e) {
     return { ok: false, error: `import failed: ${String(e)}` };
@@ -1170,13 +1237,8 @@ export async function importMediaTool(args: Args, ctx: ClientToolContext | null)
   // A staged download reports its size without a buffer to measure.
   if (!(isStaged(bytes) ? bytes.size : bytes.length))
     return { ok: false, error: "imported media was empty" };
-  if (!extOf(filename) && mime && MIME_EXT[mime]) filename += MIME_EXT[mime];
   if (!filename) filename = `import${MIME_EXT[mime] ?? ""}`;
 
-  // An explicit kind (generated media persisted via the gateway) is
-  // authoritative; otherwise infer from the filename extension (user imports).
-  const explicitKind =
-    args.kind === "video" || args.kind === "image" || args.kind === "audio" ? args.kind : null;
   const kind = explicitKind ?? kindOf(extOf(filename));
   if (!kind) {
     return { ok: false, error: unsupportedMediaMessage(filename) };
