@@ -793,8 +793,8 @@ export const GAP_FOLLOWUPS: FollowupCase[] = [
     reference: [
       call("split_clips", {
         splits: [
-          { clip_id: "market", at: 120 },
           { clip_id: "market", at: 150 },
+          { clip_id: "market", at: 120 },
         ],
       }),
       say("Split the market clip at one and two seconds into it: three pieces."),
