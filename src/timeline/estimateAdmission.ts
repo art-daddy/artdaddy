@@ -131,10 +131,14 @@ export interface RunEnd3c {
   runSeconds: number;
   /** It was cancelled before it had made a picture. */
   beforeFirstPicture: boolean;
+  /** Its watch saw it working from its start to its end (RunWatch.timedWork): not a run that stood still long enough for the
+   *  no-progress rule, ran past the four-hour mark or went on while the watch could not see it (art-daddy/backlog#366). */
+  timed: boolean;
 }
 
 /** Teach the pace log what the run showed, under the rules of what a run may teach (the log refuses a hung run, a cancel before the first picture, a run a sleep crossed, a short run and one that made too little).
- *  Nothing is learned once the new estimate is switched off, though the run was admitted with it on, and nothing from a stepped run that did not finish. Never throws. */
+ *  Nothing is learned once the new estimate is switched off, though the run was admitted with it on, nothing from a stepped run that did not finish, and nothing from a run whose time was
+ *  not the export working ({@link RunEnd3c.timed}). Never throws. */
 export function learnFromRun3c(end: RunEnd3c): void {
   try {
     const entry = pending.get(end.jobId);
@@ -142,6 +146,7 @@ export function learnFromRun3c(end: RunEnd3c): void {
     if (!entry || entry.measured || entry.predictedTotalSeconds === null) return;
     if (!flags3cNow().estimate_v2) return;
     if (end.stepped && end.ended !== "done") return;
+    if (!end.timed) return;
     recordPace(estimateDepsNow().storage(), {
       family: entry.family,
       runSeconds: end.runSeconds,

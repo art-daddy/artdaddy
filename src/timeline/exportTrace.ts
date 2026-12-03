@@ -155,6 +155,9 @@ export class ExportStory {
   /** The no-progress question a cancel answered (the person's Stop, or any cancel accepted while it was up). An idle one tells
    *  that the run was hung, which teaches the estimate nothing, as the app's own stop for standing still did. */
   stoppedOnQuestion: NoProgressQuestion | undefined;
+  /** Whether the run's time was the export working, read when the render ended ({@link RunWatch.timedWork}): only such a run
+   *  teaches the estimate this PC's pace. Absent for a run no watch followed to its end. */
+  timedWork: boolean | undefined;
   /** Told of every stage entered (the chat card follows the run through it). */
   onEnter: ((stage: ExportStage) => void) | undefined;
 
@@ -224,7 +227,7 @@ export type StallKind = "frozen" | "slow_start" | "spinning";
 const PROCESS_MARKS = /artdaddy_(verify|step)=(\d+)/g;
 /** Ticks come every few seconds; a gap this long between two means the page was not running (the PC slept),
  *  and the time is not the export standing still. */
-const SLEEP_GAP_SECONDS = 30;
+export const SLEEP_GAP_SECONDS = 30;
 /** A longest gap shorter than this is not worth a line in the story. */
 const GAP_WORTH_RECORDING_SECONDS = 10;
 
@@ -328,6 +331,12 @@ export class RunWatch {
   /** The four-hour question is over for good: the person said Keep going (to this run, or an earlier attempt of it). */
   private keptGoing: boolean;
   private longAsksLogged = 0;
+  /** The no-progress rule fired in this run: it stood still long enough to be asked about, whether or not the question was
+   *  put (the switch can be off). See {@link timedWork}. */
+  private stood = false;
+  /** A stretch of this run went unwatched: a gap between two ticks far longer than their rhythm (the PC asleep, the page not
+   *  running). Seen with or without a policy. */
+  private unwatched = false;
   private readonly marks: { verify?: number; step?: number } = {};
   private readonly ring = new ActivityRing();
   private readonly reader: (chunk: string) => void;
@@ -434,16 +443,20 @@ export class RunWatch {
 
   private observe(mayAsk: boolean): void {
     const now = this.clock();
-    // With a policy the watch counts only the time it was watching: a gap between two ticks far longer
-    // than the ticks' own rhythm is the PC asleep or the page frozen, not the export standing still. What was
-    // read before it says nothing about what happened after, so an idle question needs a fresh window.
-    if (this.policy && now - this.lastTick > SLEEP_GAP_SECONDS * 1000) {
-      const slept = now - this.lastTick;
-      this.lastMove += slept;
-      this.keptWaitingAt += slept;
-      this.runStart += slept;
-      this.loggedThisGap = false;
-      this.ring.clear();
+    // A gap between two ticks far longer than the ticks' own rhythm is the PC asleep or the page frozen, not the export
+    // standing still, and the watch did not see what the export did in it ({@link timedWork}). With a policy the watch counts
+    // only the time it was watching. What was read before it says nothing about what happened after, so an idle question
+    // needs a fresh window.
+    const slept = now - this.lastTick;
+    if (slept > SLEEP_GAP_SECONDS * 1000) {
+      this.unwatched = true;
+      if (this.policy) {
+        this.lastMove += slept;
+        this.keptWaitingAt += slept;
+        this.runStart += slept;
+        this.loggedThisGap = false;
+        this.ring.clear();
+      }
     }
     this.lastTick = now;
     const gap = now - this.lastMove;
@@ -470,30 +483,17 @@ export class RunWatch {
 
   /** The rule is read here, in one synchronous block with the question it puts: the activity is read at the moment of
    *  the question, not before. It counts the silence from the last movement, or from the person's Keep waiting when that
-   *  came later, so each question needs a whole interval of its own. It never stops anything. */
+   *  came later, so each question needs a whole interval of its own. It never stops anything. With the switch off the rule
+   *  is still read, and puts nothing: a run that stood still is not the PC working ({@link timedWork}). */
   private askIfStalled(): void {
     const policy = this.policy;
     if (!policy) return;
-    if (!policy.enforce()) return this.withdraw();
-    if (this.question) return;
     const now = this.clock();
-    const gapMs = now - Math.max(this.lastMove, this.keptWaitingAt);
-    const idleKind: StallKind = this.moving ? "frozen" : "slow_start";
-    const idleLimit = this.moving ? STALL_STOP_SECONDS : SLOW_START_SECONDS;
-    let kind: StallKind | null = null;
-    let idle = true;
-    if (!policy.idleRule()) {
-      if (gapMs >= idleLimit * 1000) kind = idleKind;
-    } else if (gapMs >= idleLimit * 1000 && this.ring.verdict(now / 1000) === "idle") {
-      kind = idleKind;
-    } else if (
-      gapMs >=
-      (this.pictured ? BUSY_RUN_CEILING_SECONDS : BUSY_START_CEILING_SECONDS) * 1000
-    ) {
-      kind = this.pictured ? "spinning" : "slow_start";
-      idle = false;
-    }
-    if (kind === null) return;
+    const fired = this.stallRule(policy, now);
+    if (fired) this.stood = true;
+    if (!policy.enforce()) return this.withdraw();
+    if (this.question || !fired) return;
+    const { kind, idle } = fired;
     // One question at a time: the four-hour one makes way for this one, which says more, and comes back once it has gone.
     this.closeLong("dismiss", ANSWERER_CODE.app);
     // How long the export has made no progress, which is what the person is told: the whole silence, not only the part
@@ -509,6 +509,23 @@ export class RunWatch {
     } catch {
       /* a listener must never disturb an export */
     }
+  }
+
+  /** The no-progress rule as it reads now: the limit the run has reached and whether it was the idle one, or null. It counts
+   *  the silence from the last movement, or from the person's Keep waiting when that came later. With `idleRule` off the idle
+   *  limits are the whole rule (the 0.27.0 timing); with it on an idle limit needs the processes idle for the window, and a busy
+   *  run is asked about at the ceilings. Reads only: it changes nothing. */
+  private stallRule(policy: StallPolicy, now: number): { kind: StallKind; idle: boolean } | null {
+    const gapMs = now - Math.max(this.lastMove, this.keptWaitingAt);
+    const idleKind: StallKind = this.moving ? "frozen" : "slow_start";
+    const idleLimit = this.moving ? STALL_STOP_SECONDS : SLOW_START_SECONDS;
+    if (!policy.idleRule())
+      return gapMs >= idleLimit * 1000 ? { kind: idleKind, idle: true } : null;
+    if (gapMs >= idleLimit * 1000 && this.ring.verdict(now / 1000) === "idle")
+      return { kind: idleKind, idle: true };
+    if (gapMs >= (this.pictured ? BUSY_RUN_CEILING_SECONDS : BUSY_START_CEILING_SECONDS) * 1000)
+      return { kind: this.pictured ? "spinning" : "slow_start", idle: false };
+    return null;
   }
 
   /** The four-hour question: once the run has gone on for {@link LONG_RUN_SECONDS} (with its earlier attempts, and as the
@@ -549,6 +566,16 @@ export class RunWatch {
    *  PC slept (a sleep is counted once a tick has come after it). */
   ranMs(): number {
     return Math.max(0, this.clock() - this.runStart);
+  }
+
+  /** Whether this run's time, from its start until now, was the export working: what the estimate may learn as this PC's pace
+   *  (art-daddy/backlog#366). It was not when the run stood still long enough for the no-progress rule (asked or not), reached
+   *  the four-hour mark (with its earlier attempts, as the question counts it, asked or not), or went on while the watch could
+   *  not see it (the PC asleep, the page not running). Read when the run has ended. */
+  timedWork(): boolean {
+    if (this.stood || this.unwatched) return false;
+    const before = Math.max(0, this.policy?.longRun?.ranBeforeMs ?? 0);
+    return this.ranMs() + before < LONG_RUN_SECONDS * 1000;
   }
 
   /** The person's answer to the question that is up: `continue` is Keep waiting on the no-progress question (the question

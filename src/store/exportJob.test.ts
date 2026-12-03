@@ -339,6 +339,43 @@ describe("the cost summary a history record may carry", () => {
   });
 });
 
+// The estimate keeps the slowest matching measurement, so one whose time was not the PC working (it waited: a stall, a sleep,
+// a question) would hold every later estimate of its kind (art-daddy/backlog#366). A later measurement of the same kind that
+// shows it more than eight times too slow drops it, as it is remembered and as a history saved by an older build is read.
+describe("a measurement a later one shows many times too slow", () => {
+  it("is dropped when the later one is remembered, and nothing else is: another kind, or one within eight times (art-daddy/backlog#366)", async () => {
+    localStorage.clear();
+    const measured = { ...sample, encoder: "x264-crf" as const };
+    const waited = { ...measured, elapsedSeconds: 16 * 8 + 1 };
+    const slowButWorking = { ...measured, elapsedSeconds: 16 * 8 };
+    const otherKind = { ...measured, quality: "high", elapsedSeconds: 16 * 100 };
+    for (const entry of [waited, slowButWorking, otherKind, measured])
+      useExportJob.getState().rememberCalibration(entry);
+    expect(useExportJob.getState().calibrations).toEqual([slowButWorking, otherKind, measured]);
+    vi.resetModules();
+    const reopened = (await import("./exportJob")).useExportJob;
+    expect(reopened.getState().calibrations).toEqual([slowButWorking, otherKind, measured]);
+  });
+
+  it("is dropped from a history an older build saved, as the next session reads it; read alone it is kept", async () => {
+    localStorage.clear();
+    const measured = { ...sample, encoder: "x264-crf" as const };
+    const stalled = { ...measured, elapsedSeconds: 4 * 3600 + 16 };
+    localStorage.setItem(
+      "artdaddy-export-calibration-v4",
+      JSON.stringify([stalled, { ...measured, quality: "low" }, measured]),
+    );
+    vi.resetModules();
+    const reopened = (await import("./exportJob")).useExportJob;
+    expect(reopened.getState().calibrations).toEqual([{ ...measured, quality: "low" }, measured]);
+    // Until a later one shows it wrong, it is read as it was: nothing else tells a wait from a heavy project.
+    localStorage.setItem("artdaddy-export-calibration-v4", JSON.stringify([measured, stalled]));
+    vi.resetModules();
+    const alone = (await import("./exportJob")).useExportJob;
+    expect(alone.getState().calibrations).toEqual([measured, stalled]);
+  });
+});
+
 // The feed of the export that is running, for the chat card. The job above belongs to the Export
 // dialog: only the menu begins it, so an export an assistant started never moved it. This feed belongs
 // to the queue instead, begun when an export's turn comes, for ANY export.

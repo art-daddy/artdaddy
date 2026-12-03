@@ -1465,13 +1465,17 @@ async function reportSettledExport(
       outcome.status === "done"
         ? (outcome.finalSizeBytes ?? (await spec.store.byteSize(spec.destPath)) ?? 0)
         : 0;
-    // A recovered export's elapsed time spans however long the app was closed. The estimator keeps
-    // the MAXIMUM of the matching samples, so one such run would make every later estimate for
-    // that kind of project read as days.
+    // What the estimate learns: this run's time, as this PC's pace for that kind of project. The estimator keeps the MAXIMUM
+    // of the matching samples, so one run whose time was not the export working would make every later estimate for that
+    // kind of project read as hours or days (art-daddy/backlog#366). Only a run this page watched from its start to its end,
+    // and saw working all along, teaches it (RunWatch.timedWork): not one that stood still long enough to be asked about, one
+    // past the four-hour question or one the PC slept through, and not one a later launch finished (`recovered`: its elapsed
+    // time spans however long the app was closed) or a reloaded page took over (no watch saw its run).
     if (
       outcome.status === "done" &&
       !spec.copyOf &&
       !outcome.recovered &&
+      spec.story?.timedWork === true &&
       spec.meta?.calibration &&
       size > 0
     ) {
@@ -2421,6 +2425,9 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
     endHelp3c(jobId);
     if (story?.watch && story.longestGapS === undefined) {
       story.longestGapS = story.watch.finish();
+      // What the estimate may learn from this run, read now that the render has ended (the check and the saving that follow
+      // are part of the export's time and no watch sees them).
+      story.timedWork = story.watch.timedWork();
       // The hours this attempt ran count for the next attempt of the same export, should the app start it again.
       const key = longRunKey(jobId);
       const before = longRuns.get(key);
@@ -2645,7 +2652,8 @@ async function settle(x: Settle): Promise<void> {
   // A failure only a chip can explain sets that chip aside for a day and is told once, in the story, before its end.
   const chipFailure = error && !cancelled ? chipFailureOf(x.meta?.choice, error) : null;
   // What the estimate learns from this run, whatever its end: done, failed or cancelled. A run that stood still while idle is a
-  // hang and teaches nothing, whether the app stopped it (no rule does since 2 Dec 2026) or the person stopped it when asked.
+  // hang and teaches nothing, whether the app stopped it (no rule does since 2 Dec 2026) or the person stopped it when asked; nor
+  // does any run whose time was not the export working, as its watch saw it (art-daddy/backlog#366).
   learnFromRun3c({
     jobId: x.jobId,
     ended: error ? (cancelled ? "cancelled" : "failed") : "done",
@@ -2660,6 +2668,7 @@ async function settle(x: Settle): Promise<void> {
         (records.find((r) => r.job_id === x.jobId)?.ranAt ?? x.startedAt)) /
       1000,
     beforeFirstPicture: !!error && cancelled && !(live && live.frame >= 1),
+    timed: x.story?.timedWork === true,
   });
   if (chipFailure) {
     if (x.meta?.choice?.adapter) markChipSuspect(x.meta.choice.adapter);

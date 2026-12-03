@@ -216,6 +216,53 @@ export function estimateExportFromHistory(
 /** What counts as a long export: past this the person is asked, measured or guessed. */
 export const LONG_EXPORT_SECONDS = 20 * 60;
 
+/** How many times longer than a later export of the same kind took an earlier measurement may say it would take, before the later
+ *  one shows that the earlier was not this PC working: it waited (a stall, a sleep, a question, a closed app; an older build learned
+ *  such runs). The estimate keeps the slowest matching measurement, so without this one such sample would hold every later estimate
+ *  of its kind until 24 newer exports pushed it out (art-daddy/backlog#366). Generous on purpose: two projects of one kind can differ
+ *  several times over in their effects, and the slower one is kept. */
+export const OUTRUN_FACTOR = 8;
+
+/** Whether `later` took less than an {@link OUTRUN_FACTOR}th of what `earlier` says it would take: the estimate's own reading of
+ *  `earlier` for `later`'s project, so the two cannot disagree about what matches or how a measurement scales. Only a measurement the
+ *  estimate itself reads (the current speed revision) can show another one wrong. */
+function outruns(later: ExportCalibration, earlier: ExportCalibration): boolean {
+  if (later.revision !== EXPORT_SPEED_REVISION) return false;
+  if (!Number.isFinite(later.elapsedSeconds) || later.elapsedSeconds <= 0) return false;
+  const said = estimateExportFromHistory(
+    later.workload,
+    later.output,
+    later.quality,
+    later.engine,
+    [earlier],
+    later.encoder ?? "x264-crf",
+  ).seconds;
+  return said !== null && said > OUTRUN_FACTOR * later.elapsedSeconds;
+}
+
+/** The history once a finished export's measurement is learned: the measurement last, each earlier one it outruns
+ *  ({@link OUTRUN_FACTOR}) dropped, and the newest `limit` kept. An earlier measurement of another kind (another picture, layers,
+ *  rate, quality, engine, encoder or speed revision: what the estimate does not match) is never touched. Pure. */
+export function withLearned(
+  history: readonly ExportCalibration[],
+  sample: ExportCalibration,
+  limit: number,
+): ExportCalibration[] {
+  return [...history.filter((earlier) => !outruns(sample, earlier)), sample].slice(-limit);
+}
+
+/** A history as it was saved, read the way it is learned: each measurement in turn, oldest first ({@link withLearned}). So a
+ *  measurement an older build kept is dropped once a later one in the same history outruns it. Pure. */
+export function learnedHistory(
+  samples: readonly ExportCalibration[],
+  limit: number,
+): ExportCalibration[] {
+  return samples.reduce<ExportCalibration[]>(
+    (history, sample) => withLearned(history, sample, limit),
+    [],
+  );
+}
+
 const HD30_PIXELS_PER_SECOND = 1920 * 1080 * 30;
 
 /** What an encoder does to the processor's time before it has run on this PC: the gain the lab saw, taken cautiously

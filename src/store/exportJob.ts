@@ -8,7 +8,12 @@ import { create } from "zustand";
 import { COST_FEATURES, type FeatureLoads } from "../timeline/costShape";
 import { attempts } from "../timeline/exportAttempts";
 import { ENCODER_IDS, type ExportEncoder } from "../timeline/exportEncoder";
-import type { ExportCalibration, ExportEngine } from "../timeline/exportOptions";
+import {
+  learnedHistory,
+  withLearned,
+  type ExportCalibration,
+  type ExportEngine,
+} from "../timeline/exportOptions";
 import {
   NO_TIME_LEFT,
   notePace,
@@ -22,6 +27,8 @@ import type { LiveFacts, LiveStageName } from "../timeline/exportWords";
 const ENGINE_KEY = "artdaddy-export-routing-v2";
 // Not per release: a measurement stays usable until EXPORT_SPEED_REVISION says the pipeline changed.
 const CALIBRATION_KEY = "artdaddy-export-calibration-v4";
+/** The finished exports remembered: the newest, all kinds together. */
+const CALIBRATIONS_KEPT = 24;
 
 /** A guard against garbage, not a limit of the product (the cost shape's own). */
 const MAX_COST_LOAD = 1e9;
@@ -122,11 +129,15 @@ function calibration(value: unknown): ExportCalibration | null {
 function savedCalibrations(): ExportCalibration[] {
   try {
     const raw: unknown = JSON.parse(localStorage.getItem(CALIBRATION_KEY) ?? "[]");
+    // Read the way the samples were learned, so one an older build kept is dropped once a later one outruns it.
     return Array.isArray(raw)
-      ? raw
-          .slice(-24)
-          .map(calibration)
-          .filter((sample): sample is ExportCalibration => sample !== null)
+      ? learnedHistory(
+          raw
+            .slice(-CALIBRATIONS_KEPT)
+            .map(calibration)
+            .filter((sample): sample is ExportCalibration => sample !== null),
+          CALIBRATIONS_KEPT,
+        )
       : [];
   } catch {
     return [];
@@ -263,7 +274,7 @@ export const useExportJob = create<ExportState>((set, get) => ({
   rememberCalibration: (value) => {
     const sample = calibration(value);
     if (!sample) return;
-    const calibrations = [...get().calibrations, sample].slice(-24);
+    const calibrations = withLearned(get().calibrations, sample, CALIBRATIONS_KEPT);
     try {
       localStorage.setItem(CALIBRATION_KEY, JSON.stringify(calibrations));
     } catch {}
