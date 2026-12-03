@@ -124,6 +124,35 @@ test.describe("kinds of real SVG, and hostile ones, through the app's drawer", (
     }
   });
 
+  // How long a drawing will take is told from small trial drawings first (art-daddy/backlog#347): an ordinary one comes
+  // out exactly as the browser draws it whole, at the same size, byte for byte.
+  test("each kind comes out exactly as the browser draws it whole, byte for byte", async ({
+    page,
+  }) => {
+    for (const [name, spec] of Object.entries(kinds)) {
+      if (!name.endsWith(".svg")) continue;
+      const same = await page.evaluate(
+        async (text) => {
+          const m = await import("/src/media/svgDraw.ts");
+          const p = m.prepareSvg(text);
+          if ("why" in p) return `refused: ${p.why}`;
+          const drawn = await m.drawSvg(text);
+          if ("why" in drawn) return `refused: ${drawn.why}`;
+          if (drawn.width !== p.width || drawn.height !== p.height)
+            return `drawn at ${drawn.width}x${drawn.height}, not ${p.width}x${p.height}`;
+          const whole = await m.rasterizeSvg(p);
+          if (drawn.png.length !== whole.length)
+            return `${drawn.png.length} bytes, not ${whole.length}`;
+          for (let i = 0; i < whole.length; i++)
+            if (drawn.png[i] !== whole[i]) return `byte ${i} differs`;
+          return "same";
+        },
+        readFileSync(spec.file, "utf8"),
+      );
+      expect.soft(same, `${name} (${spec.what})`).toBe("same");
+    }
+  });
+
   test("each hostile one is refused in words, or drawn without running or fetching anything", async ({
     page,
   }) => {

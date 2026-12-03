@@ -3,7 +3,7 @@
 // moved folder — you locate ONE file and the rest are matched by name in the folder you picked.
 // Both writes here commit through the project's mutation gate like every other catalog change.
 import { kindOf } from "../media/formats";
-import { isSvgStill, svgSniff } from "../media/svgPicture";
+import { isSvgStill, SVG_MAX_BYTES, svgByContent } from "../media/svgPicture";
 import { isMutationRejected, runProjectMutation } from "../tools/coordinator";
 import { libraryCatalogPath, writeLibraryCatalog } from "../tools/libraryCatalog";
 import type { LibraryClip, ProjectStoreAccess } from "../tools/store";
@@ -32,14 +32,27 @@ const CLOSING = "the project is closing, so nothing was changed";
 const HEAD_BYTES = 64 * 1024;
 
 /** Why the file at `path` would be read as something it is not, or null. Whether a file is an SVG is told from what is
- *  in it (media/svgPicture.ts svgSniff), and every reader tells an SVG by its file's name, so the two must agree. */
+ *  in it (media/svgPicture.ts svgByContent), and every reader tells an SVG by its file's name, so the two must agree. */
 async function svgNameMismatch(store: ProjectStoreAccess, path: string): Promise<string | null> {
   const head = await store.readHead(path, HEAD_BYTES);
   if (!head) return null; // unreadable: the checks that open it say so
-  const sniff = svgSniff(head, head.length < HEAD_BYTES);
-  if (sniff === "svg" && !isSvgStill(path))
+  // All of it, when its notes run past its head: bounded by what an SVG may be (a file whose size cannot be told is read
+  // no further than that, which is all of any SVG).
+  const size = head.length < HEAD_BYTES ? head.length : await store.byteSize(path);
+  let told: Awaited<ReturnType<typeof svgByContent>>;
+  try {
+    told = await svgByContent(head, size ?? SVG_MAX_BYTES, async () =>
+      size === null
+        ? ((await store.readHead(path, SVG_MAX_BYTES)) ?? new Uint8Array())
+        : store.readBytes(path),
+    );
+  } catch {
+    return `'${baseName(path)}' cannot be read.`;
+  }
+  if ("why" in told) return `'${baseName(path)}' can't be used: ${told.why}.`;
+  if (told.sniff === "svg" && !isSvgStill(path))
     return `'${baseName(path)}' is an SVG picture, but its file name does not end in .svg, so it would not be read as one. Rename it to end in .svg, then relink it.`;
-  if (sniff === "not-svg" && isSvgStill(path))
+  if (told.sniff === "not-svg" && isSvgStill(path))
     return `'${baseName(path)}' is named as an SVG picture, but what is in it is not one.`;
   return null;
 }

@@ -11,6 +11,8 @@ import { lookDecoder } from "./lookDecode";
 import type { FrameMode, LookStats } from "./lookReport";
 import { quarterTurn, shortHash } from "./media";
 import { STOPPED_ERROR } from "../lib/stopped";
+import { seenGraph } from "../media/seenBackground";
+import { seenBackgroundOf } from "../media/seenPicture";
 
 /** Longest edge of a frame inspect_media attaches. */
 export const MEDIA_FRAME_EDGE = 512;
@@ -176,7 +178,9 @@ export async function sampleFrames(
 }
 
 /** A still fitted into `dims` with the grid drawn on, as a JPEG; null when ffmpeg cannot read it
- *  (the caller then falls back to the plain downscale). Cached like the frames. */
+ *  (the caller then falls back to the plain downscale). Cached like the frames. A still with
+ *  transparency is laid on its background first, as every picture a model sees is
+ *  (media/seenBackground.ts): a JPEG has none. */
 export async function stillWithGrid(
   ctx: ClientToolContext,
   src: string,
@@ -184,10 +188,14 @@ export async function stillWithGrid(
   sizeKey: string,
 ): Promise<string | null> {
   const grid = { name: `grid_${dims.w}x${dims.h}.ass`, content: gridAss(dims.w, dims.h) };
-  const key = shortHash(`${src}|${sizeKey}|still|${dims.w}x${dims.h}|g${OVERLAY_REV}`);
+  const background = await seenBackgroundOf(ctx, src);
+  const key = shortHash(
+    `${src}|${sizeKey}|still|${dims.w}x${dims.h}|g${OVERLAY_REV}${background ? `|on ${background}` : ""}`,
+  );
   const jpg = await ctx.store.prepareArtifact(`inspect/mi_${key}.jpg`);
   if (await ctx.store.exists(jpg)) return jpg;
   const tmp = ctx.store.canRename ? jpg.replace(/\.jpg$/, `.${token()}.tmp.jpg`) : jpg;
+  const fitted = `scale=${dims.w}:${dims.h},setsar=1,${gridFilter(grid.name)}`;
   const r = await withAssScratch(ctx, [grid], [OVERLAY_FONT_FILE], (cwd) =>
     ctx.runner.run(
       "ffmpeg",
@@ -199,7 +207,7 @@ export async function stillWithGrid(
         "-i",
         src,
         "-filter_complex",
-        `[0:v]scale=${dims.w}:${dims.h},setsar=1,${gridFilter(grid.name)}[g]`,
+        background ? seenGraph(background, fitted, "g") : `[0:v]${fitted}[g]`,
         "-map",
         "[g]",
         "-frames:v",

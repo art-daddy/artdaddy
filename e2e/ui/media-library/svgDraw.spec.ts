@@ -7,6 +7,8 @@ import { createServer, type Server } from "node:http";
 
 import { expect, test, type Page } from "@playwright/test";
 
+import { DESIGN_EFFECTS } from "../../../src/test/svgSamples";
+
 let server: Server;
 let base = "";
 /** Every request this file's own web server was asked for: anything an SVG fetched. */
@@ -184,5 +186,206 @@ test.describe("an SVG drawn into the PNG every consumer reads", () => {
           why: "it has another SVG picture or a style sheet written inside it, which ArtDaddy does not draw",
         },
       );
+  });
+});
+
+// A few kilobytes of SVG made to keep the web view drawing (art-daddy/backlog#347): most held Chromium, WebKit or both
+// for 10 s to minutes with the drawer as it was; the last are the heaviest it still takes. The drawer tells how much
+// drawing a file comes to before any of it is drawn, and how long the drawing takes from small trials, so each now ends
+// within the time: refused in words, or drawn smaller.
+const box = (n: number, body: string) =>
+  `<svg ${NS} xmlns:xlink="http://www.w3.org/1999/xlink" width="${n}" height="${n}" viewBox="0 0 ${n} ${n}">${body}</svg>`;
+const nest = (n: number, open: string, close: string, inner: string) => {
+  let g = inner;
+  for (let i = 0; i < n; i++) g = `${open}${g}${close}`;
+  return g;
+};
+const CRAFTED: [string, () => string][] = [
+  [
+    "a morphology as wide as the picture",
+    () =>
+      box(
+        4096,
+        `<filter id="m"><feMorphology operator="dilate" radius="2000"/></filter><rect x="100" y="100" width="3896" height="3896" filter="url(#m)"/>`,
+      ),
+  ],
+  [
+    "noise of 255 octaves",
+    () =>
+      box(
+        4096,
+        `<filter id="n" x="0" y="0" width="100%" height="100%"><feTurbulence baseFrequency="0.05" numOctaves="255"/></filter><rect width="4096" height="4096" filter="url(#n)"/>`,
+      ),
+  ],
+  [
+    "the picture moved by noise",
+    () =>
+      box(
+        4096,
+        `<filter id="d" x="0" y="0" width="100%" height="100%"><feTurbulence baseFrequency="0.01" numOctaves="32" result="t"/><feDisplacementMap in="SourceGraphic" in2="t" scale="500"/></filter><rect width="4096" height="4096" fill="#09f" filter="url(#d)"/>`,
+      ),
+  ],
+  [
+    "five thousand shapes blurred over the whole picture",
+    () =>
+      box(
+        4096,
+        `<filter id="b" x="-1000%" y="-1000%" width="2100%" height="2100%"><feGaussianBlur stdDeviation="50"/></filter>${'<rect width="400" height="400" filter="url(#b)"/>'.repeat(5000)}`,
+      ),
+  ],
+  [
+    "a marker of a hundred shapes at fifty thousand corners",
+    () =>
+      box(
+        4096,
+        `<defs><marker id="m" markerWidth="200" markerHeight="200" markerUnits="userSpaceOnUse">${'<circle r="50" fill="red" opacity=".5"/>'.repeat(100)}</marker></defs><polyline points="${Array.from({ length: 50_000 }, (_, i) => `${(i * 7) % 4096},${(i * 13) % 4096}`).join(" ")}" fill="none" stroke="black" marker-mid="url(#m)"/>`,
+      ),
+  ],
+  [
+    "an effect that shows one drawn through another, twice over, twenty times",
+    () => {
+      let defs = `<g id="e20"><rect width="100" height="100" fill="red"/></g>`;
+      for (let i = 19; i >= 0; i--)
+        defs += `<filter id="f${i}" x="0" y="0" width="4096" height="4096" filterUnits="userSpaceOnUse"><feImage href="#e${i + 1}" result="a"/><feImage href="#e${i + 1}" x="50" result="b"/><feMerge><feMergeNode in="a"/><feMergeNode in="b"/></feMerge></filter><g id="e${i}"><rect width="4096" height="4096" filter="url(#f${i})"/></g>`;
+      return box(4096, `<defs>${defs}</defs><use href="#e0"/>`);
+    },
+  ],
+  [
+    "a filter of 32 steps, each reading the one before twice",
+    () =>
+      box(
+        512,
+        `<filter id="c"><feFlood flood-color="red" result="r0"/>${Array.from({ length: 32 }, (_, i) => `<feMerge result="r${i + 1}"><feMergeNode in="r${i}"/><feMergeNode in="r${i}"/></feMerge>`).join("")}</filter><rect width="512" height="512" filter="url(#c)"/>`,
+      ),
+  ],
+  [
+    "see-through groups three thousand deep",
+    () =>
+      box(
+        4096,
+        nest(3000, `<g opacity=".999">`, "</g>", `<rect width="4096" height="4096" fill="red"/>`),
+      ),
+  ],
+  [
+    "masks two hundred deep",
+    () => {
+      let defs = `<mask id="k0"><rect width="4096" height="4096" fill="white"/></mask>`;
+      for (let i = 1; i < 200; i++)
+        defs += `<mask id="k${i}"><rect width="4096" height="4096" fill="white" mask="url(#k${i - 1})"/></mask>`;
+      return box(4096, `<defs>${defs}</defs><rect width="4096" height="4096" mask="url(#k199)"/>`);
+    },
+  ],
+  // What WebKit works out at full cost however small the picture is drawn: a heavy step, or a region far past the shape.
+  [
+    "noise of a hundred thousand octaves",
+    () =>
+      box(
+        4096,
+        `<filter id="n" x="0" y="0" width="100%" height="100%"><feTurbulence baseFrequency="0.05" numOctaves="100000"/></filter><rect width="4096" height="4096" filter="url(#n)"/>`,
+      ),
+  ],
+  [
+    "a kernel of a thousand by a thousand",
+    () =>
+      box(
+        4096,
+        `<filter id="c" x="0" y="0" width="100%" height="100%"><feTurbulence baseFrequency="0.05" result="t"/><feConvolveMatrix in="t" order="1000" kernelMatrix="${"1 ".repeat(1_000_000)}"/></filter><rect width="4096" height="4096" filter="url(#c)"/>`,
+      ),
+  ],
+  [
+    "noise over a region sixty-four times the picture",
+    () =>
+      box(
+        1024,
+        `<filter id="n" x="-3150%" y="-3150%" width="6400%" height="6400%"><feTurbulence baseFrequency="0.01" numOctaves="64"/></filter><rect width="1024" height="1024" filter="url(#n)"/>`,
+      ),
+  ],
+  [
+    "noise over a region sixty-four times a large picture",
+    () =>
+      box(
+        4096,
+        `<filter id="n" x="-3150%" y="-3150%" width="6400%" height="6400%"><feTurbulence baseFrequency="0.01" numOctaves="64"/></filter><rect width="4096" height="4096" filter="url(#n)"/>`,
+      ),
+  ],
+  // Long chains of steps: past what may be drawn at once, refused; the most that may, judged by its trials.
+  [
+    "ninety blurs in a row",
+    () =>
+      box(
+        4096,
+        `<filter id="c" x="0" y="0" width="100%" height="100%"><feTurbulence baseFrequency="0.01"/>${'<feGaussianBlur stdDeviation="3"/>'.repeat(90)}</filter><rect width="4096" height="4096" filter="url(#c)"/>`,
+      ),
+  ],
+  [
+    "a thousand blurs in a row",
+    () =>
+      box(
+        4096,
+        `<filter id="c" x="0" y="0" width="100%" height="100%"><feTurbulence baseFrequency="0.01"/>${'<feGaussianBlur stdDeviation="3"/>'.repeat(1000)}</filter><rect width="4096" height="4096" filter="url(#c)"/>`,
+      ),
+  ],
+  [
+    "sixteen blurs in a row, the most one filter may take",
+    () =>
+      box(
+        4096,
+        `<filter id="c" x="0" y="0" width="100%" height="100%"><feTurbulence baseFrequency="0.01"/>${'<feGaussianBlur stdDeviation="3"/>'.repeat(16)}</filter><rect width="4096" height="4096" filter="url(#c)"/>`,
+      ),
+  ],
+  [
+    "three hundred colour steps in a row",
+    () =>
+      box(
+        4096,
+        `<filter id="c" x="0" y="0" width="100%" height="100%"><feTurbulence baseFrequency="0.01"/>${'<feColorMatrix type="saturate" values="0.99"/>'.repeat(300)}</filter><rect width="4096" height="4096" filter="url(#c)"/>`,
+      ),
+  ],
+];
+
+test.describe("an SVG made to keep the web view drawing", () => {
+  test.beforeEach(async ({ page }) => {
+    await page.goto("/");
+  });
+
+  for (const [what, make] of CRAFTED)
+    test(`ends within the time, refused in words or drawn smaller: ${what}`, async ({ page }) => {
+      test.setTimeout(120_000);
+      const r = await page.evaluate(async (svg) => {
+        const m = await import("/src/media/svgDraw.ts");
+        const started = performance.now();
+        const drawn = await m.drawSvg(svg);
+        const ms = performance.now() - started;
+        return "why" in drawn
+          ? { ms, why: drawn.why }
+          : { ms, edge: Math.max(drawn.width, drawn.height) };
+      }, make());
+      expect(r.ms, JSON.stringify(r)).toBeLessThan(12_000);
+      if ("why" in r) expect(r.why).toMatch(/would take too long to draw/);
+      else expect(r.edge).toBeGreaterThanOrEqual(1024);
+    });
+
+  // The other side: what design tools write, effects and all, comes out exactly as the browser draws it whole.
+  test("effects as design tools write them come out exactly as the browser draws them whole, byte for byte", async ({
+    page,
+  }) => {
+    for (const [what, svg] of DESIGN_EFFECTS) {
+      const same = await page.evaluate(async (text) => {
+        const m = await import("/src/media/svgDraw.ts");
+        const p = m.prepareSvg(text);
+        if ("why" in p) return `refused: ${p.why}`;
+        const drawn = await m.drawSvg(text);
+        if ("why" in drawn) return `refused: ${drawn.why}`;
+        if (drawn.width !== p.width || drawn.height !== p.height)
+          return `drawn at ${drawn.width}x${drawn.height}, not ${p.width}x${p.height}`;
+        const whole = await m.rasterizeSvg(p);
+        if (drawn.png.length !== whole.length)
+          return `${drawn.png.length} bytes, not ${whole.length}`;
+        for (let i = 0; i < whole.length; i++)
+          if (drawn.png[i] !== whole[i]) return `byte ${i} differs`;
+        return "same";
+      }, svg);
+      expect.soft(same, what).toBe("same");
+    }
   });
 });

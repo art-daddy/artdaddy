@@ -8,8 +8,9 @@
 import { stderrExcerpt } from "./command";
 import { currentProjectSession, withProjectLock } from "./coordinator";
 import type { ClientToolContext } from "./context";
+import { seenGraph, type SeenBackground } from "../media/seenBackground";
+import { seenBackgroundOf } from "../media/seenPicture";
 import { stillPicture } from "../media/stillPicture";
-import { isSvgStill } from "../media/svgPicture";
 
 export interface GeminiEncodeOpts {
   /** Output frame rate (frames sampled per second). */
@@ -101,10 +102,13 @@ export async function encodeVideoForGemini(
   const kbps = recipe.budget
     ? bitrateForBudget(recipe.budget.maxBytes, recipe.budget.durationS)
     : null;
+  // A still with transparency (a video tool asked about a picture) is laid on its background in every frame, as every
+  // picture a model sees is (media/seenBackground.ts): the video has none. A video is never probed for it.
+  const background = await seenBackgroundOf(ctx, src);
   const identity = await ctx.store.fileIdentity(src);
   requireEncodeSession(ctx, ctx.signal);
   const key = keyHash(
-    `${src}|${identity ?? ""}|${recipe.start ?? ""}|${recipe.end ?? ""}|${recipe.fps}|${recipe.maxDim}|${recipe.keepAudio}|${kbps ?? ""}|${recipe.budget?.maxBytes ?? ""}|${recipe.budget?.durationS ?? ""}|r${GEMINI_VIDEO_ENCODE_REV}`,
+    `${src}|${identity ?? ""}|${recipe.start ?? ""}|${recipe.end ?? ""}|${recipe.fps}|${recipe.maxDim}|${recipe.keepAudio}|${kbps ?? ""}|${recipe.budget?.maxBytes ?? ""}|${recipe.budget?.durationS ?? ""}|r${GEMINI_VIDEO_ENCODE_REV}${background ? `|on ${background}` : ""}`,
   );
   const rel = `${recipe.tag ?? "gemini"}/gem_vid_${key}.mp4`;
   const out = ctx.store.artifactPath(rel);
@@ -117,7 +121,7 @@ export async function encodeVideoForGemini(
       controller,
       waiters: 0,
       result: Promise.resolve().then(() =>
-        encodeVideo(work, src, recipe, rel, out, kbps, controller.signal),
+        encodeVideo(work, src, recipe, rel, out, kbps, background, controller.signal),
       ),
     };
     created.result = created.result.finally(() => {
@@ -152,6 +156,7 @@ async function encodeVideo(
   rel: string,
   out: string,
   kbps: number | null,
+  background: SeenBackground | null,
   signal: AbortSignal,
 ): Promise<string> {
   requireEncodeSession(ctx, signal);
@@ -167,9 +172,17 @@ async function encodeVideo(
   if (opts.start !== undefined) cmd.push("-ss", Math.max(0, start).toFixed(3));
   cmd.push("-i", src);
   if (opts.end !== undefined) cmd.push("-t", Math.max(0.1, opts.end - start).toFixed(3));
+  const fit = `scale=-2:${opts.maxDim}`;
   cmd.push(
-    "-vf",
-    `scale=-2:${opts.maxDim}`,
+    ...(background
+      ? [
+          "-filter_complex",
+          seenGraph(background, fit),
+          "-map",
+          "[seen]",
+          ...(opts.keepAudio ? ["-map", "0:a?"] : []),
+        ]
+      : ["-vf", fit]),
     "-r",
     String(Math.max(0.1, opts.fps)),
     "-c:v",
@@ -216,11 +229,13 @@ async function encodeVideo(
  *  Every still uploaded to a model passes here (generation references and frames, vision), so a
  *  HEIF-family still is read as its decoded picture HERE (media/stillPicture.ts): on a tiled iPhone
  *  photo the `-vf` below fails, and the fallback then sent the raw HEIC bytes, labelled .jpg, to a
- *  paid model. One that cannot be decoded is refused before anything is sent.
+ *  paid model. One that cannot be decoded is refused before anything is sent. An SVG is read as the
+ *  PNG drawn from it, the same way.
  *
- *  An SVG goes as the PNG drawn from it, scaled down but never up, and never as a JPEG: an SVG is
- *  usually drawn on nothing, and a JPEG turns the clear parts black, so a dark logo would arrive as
- *  a black square. The vendor gets the picture, transparency and all, as the person sees it. */
+ *  A JPEG has no transparency, so a picture with any is laid on its background first
+ *  (media/seenBackground.ts): its clear parts came out as whatever the file keeps under them, mostly
+ *  black, and a dark logo on nothing arrived as a black square (art-daddy/backlog#346). It is still a
+ *  JPEG of the same size as any other picture's. A picture with none is encoded exactly as before. */
 export async function encodeImageForGemini(
   ctx: ClientToolContext,
   src: string,
@@ -231,30 +246,13 @@ export async function encodeImageForGemini(
   const picture = await stillPicture(ctx.store, ctx.runner, src, ctx.signal);
   if ("error" in picture) throw new Error(picture.error);
   const from = picture.path;
-  const key = keyHash(`${from}|${maxDim}|${quality}`);
-  if (isSvgStill(src)) {
-    const png = await ctx.store.prepareArtifact(`${opts.tag ?? "gemini"}/gem_img_${key}.png`);
-    if (await ctx.store.exists(png)) return png;
-    const fit = `scale='min(${maxDim},iw)':'min(${maxDim},ih)':force_original_aspect_ratio=decrease`;
-    const r = await ctx.runner.run("ffmpeg", [
-      "-y",
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      "-i",
-      from,
-      "-vf",
-      fit,
-      "-frames:v",
-      "1",
-      png,
-    ]);
-    return r.code === 0 && (await ctx.store.exists(png)) ? png : from;
-  }
+  const background = await seenBackgroundOf(ctx, from);
+  const key = keyHash(`${from}|${maxDim}|${quality}${background ? `|on ${background}` : ""}`);
   const out = await ctx.store.prepareArtifact(`${opts.tag ?? "gemini"}/gem_img_${key}.jpg`);
   if (await ctx.store.exists(out)) return out;
   // mjpeg -q:v runs 2 (best) .. 31 (worst); map a 0-100 quality onto that band.
   const qv = Math.max(2, Math.min(31, Math.round((100 - quality) / 3)));
+  const fit = `scale=${maxDim}:${maxDim}:force_original_aspect_ratio=decrease`;
   const r = await ctx.runner.run("ffmpeg", [
     "-y",
     "-hide_banner",
@@ -262,8 +260,9 @@ export async function encodeImageForGemini(
     "error",
     "-i",
     from,
-    "-vf",
-    `scale=${maxDim}:${maxDim}:force_original_aspect_ratio=decrease`,
+    ...(background
+      ? ["-filter_complex", seenGraph(background, fit), "-map", "[seen]"]
+      : ["-vf", fit]),
     "-frames:v",
     "1",
     "-q:v",

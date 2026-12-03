@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { __resetExportFlags, __setHeldOffByBuild } from "../api/exportFlags";
 import { setSvgDrawer } from "../media/stillPicture";
 import { prepareSvg } from "../media/svgDraw";
+import { isSvgStill } from "../media/svgPicture";
 import { imageProxyName } from "../preview/proxyPaths";
 import { useAuth } from "../store/auth";
 import { useExportJob } from "../store/exportJob";
@@ -164,7 +165,9 @@ function expectThePngOnly(
 }
 
 describe("an SVG brought in by import_media however it is named is exported from its PNG, whole or streamed", () => {
-  const CASES: [string, string, Record<string, unknown>][] = [
+  // A file can start with more notes than the door's first look holds (art-daddy/backlog#350).
+  const NOTES = `<!--${"n".repeat(70 * 1024)}-->`;
+  const CASES: [string, string, Record<string, unknown>, string?][] = [
     [
       "a path that ends in .svg, under a name of the agent's own",
       "D:/Brand/logo.svg",
@@ -180,14 +183,31 @@ describe("an SVG brought in by import_media however it is named is exported from
       "D:/Brand/badge",
       { source: { path: "D:/Brand/badge", mimeType: "image/svg+xml" } },
     ],
+    [
+      "a path whose file is named only '.svg', which no reader takes for an SVG's name",
+      "D:/Brand/.svg",
+      { source: { path: "D:/Brand/.svg" } },
+    ],
+    [
+      "a path with no extension, whose notes run past the door's first look",
+      "D:/Brand/seal",
+      { source: { path: "D:/Brand/seal" } },
+      NOTES + SVG,
+    ],
+    [
+      "a path under a picture's name, whose notes run past the door's first look",
+      "D:/Brand/stamp.png",
+      { source: { path: "D:/Brand/stamp.png" } },
+      NOTES + SVG,
+    ],
   ];
-  for (const [what, original, args] of CASES)
+  for (const [what, original, args, text] of CASES)
     for (const engine of ENGINES)
       it(`${what}: ${engine}`, async () => {
-        const { row, parts } = await exported(engine, { [original]: SVG }, args);
+        const { row, parts } = await exported(engine, { [original]: text ?? SVG }, args);
         expect(row.kind).toBe("image");
         // Read by every reader as what it is: a linked SVG keeps a name that says so, anything else was copied in under one.
-        expect(row.external ? row.path : joinPath(DIR, row.path)).toMatch(/\.svg$/);
+        expect(isSvgStill(row.external ? row.path : joinPath(DIR, row.path)), row.path).toBe(true);
         expectThePngOnly(parts, row, original, engine);
       });
 
@@ -227,5 +247,38 @@ describe("an SVG brought in by import_media however it is named is exported from
       : [];
     expect(rows).toEqual([]);
     expect([...t.fs.files.keys()].filter((k) => k.includes("/proxies/"))).toEqual([]);
+  });
+
+  it("a file that starts like an SVG and is no SVG after all, or is too large to be one, is refused in words under any name", async () => {
+    const t = await setupExport();
+    jobs = t.jobs;
+    desktopDisk(t.fs);
+    await t.fs.writeTextFile("D:/Brand/page.png", NOTES + "<html><body>404</body></html>");
+    await t.fs.writeTextFile(
+      "D:/Brand/big.png",
+      `<!--${"n".repeat(Math.round(16.8 * 1024 * 1024))}-->${SVG}`,
+    );
+    const ctx = agentToolContext(t.nextPage(), new AbortController().signal);
+    const tryImport = (path: string) =>
+      importMediaTool({ source: { path } }, ctx).catch((e: unknown) => ({
+        ok: false,
+        error: String((e as Error).message),
+      }));
+    expect(await tryImport("D:/Brand/page.png")).toEqual({
+      ok: false,
+      error:
+        "'page.png' can't be used as a picture: it starts like an SVG picture, but what is in it is not one.",
+    });
+    expect(await tryImport("D:/Brand/big.png")).toEqual({
+      ok: false,
+      error:
+        "'big.png' can't be used as a picture: it starts like an SVG picture, and at 16.8 MB it is larger than an " +
+        "SVG picture can be (at most 16.0 MB).",
+    });
+    const catalog = joinPath(DIR, "internals/library.json");
+    const rows = (await t.fs.exists(catalog))
+      ? JSON.parse(await t.fs.readTextFile(catalog)).clips
+      : [];
+    expect(rows).toEqual([]);
   });
 });

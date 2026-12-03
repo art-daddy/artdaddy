@@ -2,9 +2,11 @@
 // files it is handed, the sharpness and noise beside each, and what it is told when a frame cannot be had. ffmpeg is a
 // stand-in that writes (or fails to write) the files a real run would; the store is in memory.
 import fc from "fast-check";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { STOPPED_ERROR } from "../lib/stopped";
+import { _resetSeenBackgrounds } from "../media/seenPicture";
+import { DARK_ON_CLEAR_PROBE, OPAQUE_PROBE } from "../test/seenProbe";
 import { useFontDirOutsideTauri } from "./assScratch";
 import type { ClientToolContext } from "./context";
 import { laplacianVariance, noiseSigma } from "./frameMeasures";
@@ -31,9 +33,12 @@ function memoryStore(canRename = true) {
   return {
     files,
     canRename,
+    projectDir: "C:/proj",
     prepareArtifact: async (rel: string) => `C:/proj/internals/cache/${rel}`,
     prepareWork: async (rel: string) => `C:/proj/internals/work/${rel}`,
     exists: async (p: string) => [...files.keys()].some((k) => k === p || k.startsWith(`${p}/`)),
+    fileIdentity: async (p: string) => `file:${p}`,
+    byteSize: async (p: string) => files.get(p)?.length ?? null,
     remove: async (p: string) => {
       for (const k of [...files.keys()]) if (k === p || k.startsWith(`${p}/`)) files.delete(k);
     },
@@ -70,7 +75,8 @@ interface Run {
   cwd?: string;
   staged: string[];
 }
-/** An ffmpeg that writes the frame files a run names (the JPEG after -q:v, the grey copy last), unless told not to. */
+/** An ffmpeg that writes the frame files a run names (the JPEG after -q:v, the grey copy last), unless told not to. A
+ *  probe for transparency (media/seenPicture.ts) is answered with `probe`, and kept apart from the runs. */
 function ffmpeg(
   store: Store,
   how: (args: string[]) => {
@@ -79,10 +85,17 @@ function ffmpeg(
     jpg?: boolean;
     grey?: Uint8Array | null;
   } = () => ({}),
+  probe: Uint8Array = OPAQUE_PROBE,
 ) {
   const runs: Run[] = [];
+  const probes: string[][] = [];
   const runner = {
     run: vi.fn(async (_cmd: string, args: string[], _signal?: AbortSignal, cwd?: string) => {
+      if (args.some((a) => a.includes("alphaextract"))) {
+        probes.push(args);
+        store.files.set(args.at(-1)!, probe);
+        return { code: 0, stdout: "", stderr: "" };
+      }
       runs.push({
         args,
         cwd,
@@ -96,7 +109,7 @@ function ffmpeg(
       return { code: said.code ?? 0, stdout: "", stderr: said.stderr ?? "" };
     }),
   };
-  return { runner, runs };
+  return { runner, runs, probes };
 }
 
 function context(store: Store, runner: Any, signal?: AbortSignal): ClientToolContext {
@@ -393,6 +406,8 @@ describe("sampleFrames: the frames inspect_media hands the agent", () => {
 });
 
 describe("stillWithGrid: a still the agent is handed with the grid on it", () => {
+  beforeEach(() => _resetSeenBackgrounds());
+
   it("is the finished file, made once and then reused", async () => {
     const store = memoryStore();
     const { runner, runs } = ffmpeg(store);
@@ -427,5 +442,33 @@ describe("stillWithGrid: a still the agent is handed with the grid on it", () =>
     const { cwd, staged } = runs[0];
     expect(staged).toContain(`${cwd}/grid_${DIMS.w}x${DIMS.h}.ass`);
     expect(staged).toContain(`${cwd}/fonts/${OVERLAY_FONT_FILE}`);
+  });
+
+  // A JPEG has no transparency (art-daddy/backlog#346): a still with any is laid on its background before the grid,
+  // and one with none is drawn on exactly as before. Its pixels are judged in src/media/seenPicture.smoke.e2e.ts.
+  it("lays a still with transparency on its background before the grid, and keeps it apart from one without", async () => {
+    const plain = memoryStore();
+    const before = ffmpeg(plain);
+    const kept = await stillWithGrid(
+      context(plain, before.runner),
+      "C:/proj/media/logo.png",
+      DIMS,
+      "k",
+    );
+    const graph = (r: Run) => r.args[r.args.indexOf("-filter_complex") + 1];
+    expect(graph(before.runs[0])).toMatch(/^\[0:v\]scale=/);
+    _resetSeenBackgrounds();
+    const clear = memoryStore();
+    const laid = ffmpeg(clear, () => ({}), DARK_ON_CLEAR_PROBE);
+    const shown = await stillWithGrid(
+      context(clear, laid.runner),
+      "C:/proj/media/logo.png",
+      DIMS,
+      "k",
+    );
+    expect(laid.probes).toHaveLength(1);
+    expect(graph(laid.runs[0])).toContain("drawbox=c=white:t=fill:replace=1");
+    expect(graph(laid.runs[0])).toMatch(/,scale=\d+:\d+,setsar=1,.*\[g\]$/);
+    expect(shown).not.toBe(kept);
   });
 });

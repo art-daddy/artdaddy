@@ -56,6 +56,10 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
   "src/store/transcriptFile.ts": { calls: 2, why: "a chat the person deleted, and its summary" },
   "src/store/speechWake.ts": { calls: 1, why: "an entry of an in-memory list, not a file" },
   "src/media/recordSave.ts": { calls: 4, why: "a recording's own raw and converted files" },
+  "src/media/seenPicture.ts": {
+    calls: 1,
+    why: "its own probe output in the work folder, once read or failed",
+  },
   "src/media/transcode.ts": { calls: 2, why: "its own output, when the conversion failed" },
   "src/tools/assScratch.ts": { calls: 1, why: "a caption run's own scratch folder" },
   "src/tools/geminiEncode.ts": { calls: 2, why: "its own temporary and staged encodes" },
