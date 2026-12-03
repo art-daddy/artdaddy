@@ -841,26 +841,47 @@ export function setClipEnabled(
   return { updated: n, enabled };
 }
 
-/** Cut clips at a frame, carrying any linked partner that spans the same frame. */
+/** Cut clips at a frame, carrying any linked partner that spans the same frame.
+ *
+ *  A cut is addressed to the clip the caller named as that clip stood when the call began, so
+ *  several cuts in one clip land whatever the order of the list. The left half keeps the id, so
+ *  after "cut at 150" the id names only the part before 150; a later "cut at 300" in the same
+ *  clip goes to the piece that holds frame 300 now. Entry i's new id is the piece that starts
+ *  at its cut. */
 export function splitClips(timeline: Timeline, splits: Args[]): OperationResult {
   const fps = canvasFps(timeline);
   const newIds: string[] = [];
+  // Every piece cut off in this call -> the id its clip had when the call began.
+  const cutFrom = new Map<string, string>();
+  const keep = (right: Clip, left: Clip): void => {
+    const root = cutFrom.get(String(left.id)) ?? String(left.id);
+    cutFrom.set(String(right.id), root);
+  };
   for (const sp of splits) {
-    const [track, clip] = requireClip(timeline, sp.clip_id);
+    const [track, named] = requireClip(timeline, sp.clip_id);
     const at = toFrames(sp.at, fps);
-    const tin = clip.timeline_in as number;
-    const tout = clip.timeline_out as number;
+    const pieces = (track.clips ?? []).filter(
+      (c) => c === named || (c.id !== undefined && cutFrom.get(c.id) === named.id),
+    );
+    const tin = Math.min(...pieces.map((c) => c.timeline_in));
+    const tout = Math.max(...pieces.map((c) => c.timeline_out));
     if (!(tin < at && at < tout))
       throw new OpError(`split 'at' (${at}f) must be strictly inside the clip (${tin}..${tout}f)`);
+    const clip = pieces.find((c) => c.timeline_in < at && at < c.timeline_out);
+    if (!clip)
+      throw new OpError(
+        `split 'at' (${at}f) repeats a cut this call already makes in clip '${named.id}'; give each cut point once`,
+      );
     const newGroup = clip.link_group ? newId("lg") : null;
     const partners = linkPartners(timeline, clip);
     const right = splitClipAt(track, clip, at, newGroup);
+    keep(right, clip);
     newIds.push(right.id as string);
     for (const [pt, pc] of partners) {
       const pci = pc.timeline_in;
       const pco = pc.timeline_out;
       if (typeof pci === "number" && typeof pco === "number" && pci < at && at < pco)
-        splitClipAt(pt, pc, at, newGroup);
+        keep(splitClipAt(pt, pc, at, newGroup), pc);
     }
   }
   return { new_clip_ids: newIds };

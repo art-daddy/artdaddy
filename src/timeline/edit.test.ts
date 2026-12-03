@@ -368,6 +368,48 @@ describe("splitClipsTool", () => {
     ).toBe(false);
     expect(((await splitClipsTool({ splits: "x" }, ctx)) as Any).ok).toBe(false);
   });
+  // The call people's agents made in the field (art-daddy/backlog#173): one clip, cut at even steps,
+  // the earliest cut first. Read back from the saved project, not from the reply.
+  it("cuts one clip in several places in one call, earliest cut first, and saves every piece", async () => {
+    const { ctx, store, videoId, audioId } = await withVideoAudio();
+    const r = (await splitClipsTool(
+      { splits: [12, 24, 36, 48].map((at) => ({ clip_id: videoId, at })) },
+      ctx,
+    )) as Any;
+    expect(r.ok, r.error).toBe(true);
+    expect(r.new_clip_ids).toHaveLength(4);
+    const tl = await loadTimeline(store);
+    const spans = (kind: string) =>
+      tl.tracks
+        .filter((t) => t.kind === kind && t.id !== "music")
+        .flatMap((t) => t.clips ?? [])
+        .map((c) => [c.timeline_in, c.timeline_out])
+        .sort((a, b) => a[0] - b[0]);
+    const pieces = [
+      [0, 12],
+      [12, 24],
+      [24, 36],
+      [36, 48],
+      [48, 60],
+    ];
+    expect(spans("video")).toEqual(pieces);
+    expect(spans("audio")).toEqual(pieces);
+    expect([
+      findClipById(tl, videoId).timeline_out,
+      findClipById(tl, audioId).timeline_out,
+    ]).toEqual([12, 12]);
+  });
+  it("a bad cut later in the list leaves the project as it was: no cut is half made", async () => {
+    const { ctx, store, videoId } = await withVideoAudio();
+    const before = JSON.stringify(await loadTimeline(store));
+    const r = (await splitClipsTool(
+      { splits: [12, 24, 99].map((at) => ({ clip_id: videoId, at })) },
+      ctx,
+    )) as Any;
+    expect(r.ok).toBe(false);
+    expect(String(r.error)).toContain("(0..60f)");
+    expect(JSON.stringify(await loadTimeline(store))).toBe(before);
+  });
   it("partitions keyframes across a split (right half rebased to its own origin)", async () => {
     const { ctx, store, videoId } = await withVideoAudio();
     await setKeyframesTool(

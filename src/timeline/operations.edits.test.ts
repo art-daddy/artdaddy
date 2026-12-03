@@ -3,6 +3,7 @@
 // switches. Mutation testing (26 Nov) showed these lines RUN under the existing tests while many of
 // their planted bugs went unnoticed; each case below pins a result a person would notice if it broke.
 import { describe, expect, it } from "vitest";
+import fc from "fast-check";
 
 import { findClip } from "./helpers";
 import type { Timeline } from "./model";
@@ -296,6 +297,104 @@ describe("splitting", () => {
     const rightSound = (t.tracks[1].clips ?? []).find((c) => c.timeline_in === 20)!;
     expect(rightSound.link_group).toBe(right.link_group);
     expect(right.link_group).not.toBe(clipOf(t, "v").link_group);
+  });
+
+  // art-daddy/backlog#173, and the split_clips failure that reached the most people in the field
+  // (17 Oct to 2 Dec: 11 people, 11 refused calls, every one this shape): cuts named in the order a
+  // person says them, earliest first, all in one clip. The left half keeps the id, so after the first
+  // cut the id named only the part before it and every later cut was "not inside the clip".
+  it("several cuts in one clip, earliest first, are all made, each piece with its own footage and sound", () => {
+    const t = pair(0, 900);
+    const cuts = [150, 300, 450, 600, 750];
+    const { new_clip_ids } = splitClips(
+      t,
+      cuts.map((at) => ({ clip_id: "v", at })),
+    ) as { new_clip_ids: string[] };
+    const pieces: Array<[number, number]> = [0, ...cuts].map((s, i) => [s, [...cuts, 900][i]]);
+    expect(lane(t, "v1")).toEqual(pieces);
+    expect(lane(t, "a1")).toEqual(pieces);
+    // The left-most piece keeps the clip's id; entry i's new id is the piece that starts at its cut.
+    expect(at(t, "v")).toEqual([0, 150]);
+    expect(new_clip_ids.map((id) => at(t, id)[0])).toEqual(cuts);
+    // The footage runs on without a gap or a repeat: each piece plays the frames under it.
+    for (const c of t.tracks[0].clips ?? [])
+      expect([c.source_in, c.source_out]).toEqual([100 + c.timeline_in, 100 + c.timeline_out]);
+    // Each picture piece is paired with the sound piece under it, and with no other.
+    for (const c of t.tracks[0].clips ?? []) {
+      const sound = (t.tracks[1].clips ?? []).filter((s) => s.link_group === c.link_group);
+      expect(sound.map((s) => [s.timeline_in, s.timeline_out])).toEqual([
+        [c.timeline_in, c.timeline_out],
+      ]);
+    }
+  });
+
+  it("whatever the order of the list, the same cuts make the same pieces (property)", () => {
+    fc.assert(
+      fc.property(
+        fc.uniqueArray(fc.integer({ min: 1, max: 599 }), { minLength: 1, maxLength: 8 }),
+        fc.func(fc.integer()),
+        (cuts, key) => {
+          const order = [...cuts].sort((a, b) => key(a) - key(b) || a - b);
+          const t = pair(0, 600);
+          const r = splitClips(
+            t,
+            order.map((at) => ({ clip_id: "v", at })),
+          ) as { new_clip_ids: string[] };
+          const sorted = [...cuts].sort((a, b) => a - b);
+          const edges = [0, ...sorted];
+          const pieces = [...sorted, 600].map((end, i) => [edges[i], end]);
+          expect(lane(t, "v1")).toEqual(pieces);
+          expect(lane(t, "a1")).toEqual(pieces);
+          for (const c of t.tracks[0].clips ?? [])
+            expect([c.source_in, c.source_out]).toEqual([
+              100 + c.timeline_in,
+              100 + c.timeline_out,
+            ]);
+          expect(r.new_clip_ids.map((id) => at(t, id)[0])).toEqual(order);
+          expect(at(t, "v")).toEqual([0, sorted[0]]);
+        },
+      ),
+      { numRuns: 200 },
+    );
+  });
+
+  it("a second cut named on the sound lands after the picture's cut already cut that sound", () => {
+    const t = pair(0, 60);
+    splitClips(t, [
+      { clip_id: "v", at: 20 },
+      { clip_id: "s", at: 40 },
+    ]);
+    const pieces = [
+      [0, 20],
+      [20, 40],
+      [40, 60],
+    ];
+    expect(lane(t, "v1")).toEqual(pieces);
+    expect(lane(t, "a1")).toEqual(pieces);
+  });
+
+  it("a cut outside the clip as it stood is refused, naming the clip's whole span", () => {
+    const t = pair(0, 900);
+    expect(() =>
+      splitClips(t, [
+        { clip_id: "v", at: 150 },
+        { clip_id: "v", at: 950 },
+      ]),
+    ).toThrow("split 'at' (950f) must be strictly inside the clip (0..900f)");
+    expect(() => splitClips(pair(0, 900), [{ clip_id: "v", at: 900 }])).toThrow(
+      "must be strictly inside the clip (0..900f)",
+    );
+  });
+
+  it("the same cut point twice is refused as a repeat, never read as a cut outside the clip", () => {
+    const t = pair(0, 900);
+    expect(() =>
+      splitClips(t, [
+        { clip_id: "v", at: 300 },
+        { clip_id: "v", at: 150 },
+        { clip_id: "v", at: 300 },
+      ]),
+    ).toThrow("repeats a cut");
   });
 });
 
