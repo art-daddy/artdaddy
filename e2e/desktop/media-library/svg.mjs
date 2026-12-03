@@ -7,8 +7,18 @@
 //
 //   python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/media-library/svg.mjs [filter]
 //
-// `filter` picks scenarios by name, comma-separated (door, kinds, svgz, hostile, heavy, tools, others, undo, export,
-// missing, relink, named). ARTDADDY_QA_SVG_HEAVY_DIR names a folder of further SVG files whose draw time is measured (scenario 5).
+// `filter` picks the scenarios whose name holds one of its words, comma-separated (door, kinds, svgz, hostile, heavy,
+// tools, others, undo, export, missing, relink, named; and the SVG leftovers' of art-daddy/artdaddy#118: corners, seen,
+// seen-stop, slow, gc, reimport). ARTDADDY_QA_SVG_HEAVY_DIR names a folder of further SVG files whose draw time is
+// measured (scenario 5).
+//
+// `reimport` is the review's finding on #118: a linked SVG imported red, turned blue where it lies and imported again by
+// each door (MCP, the + button, File > Import Media, drops on the library, a track and the chat box) and relinked; what
+// came in must show blue in the picture drawn from it, in what inspect_media shows a model and in an exported frame.
+// Its tile, a clip's thumbnail and a generation reference's bytes may keep the red one (#102's known issue
+// art-daddy/backlog#390), and so may the stage until the project is opened again (found pre-existing by the QA of #118):
+// each marked as such. Its files and project stand alone, so
+// `node --experimental-websocket e2e/desktop/media-library/svg.mjs reimport` re-runs only it.
 //
 // It MOVES THE PC'S MOUSE and holds its button for about two seconds per drop (five drops): run it only inside the
 // real-app slot. The drop helper lets go only over this run's own window (by process id).
@@ -68,8 +78,17 @@ import {
   startPage,
   WINDOW_TITLE,
 } from "../mcp/app.mjs";
-import { doorAnswers, mcpClient, NotOurPort } from "../mcp/client.mjs";
+import { doorAnswers, MCP_URL, mcpClient, NotOurPort } from "../mcp/client.mjs";
 import { judgeDrawn, rgbaOf, writeHostile, writeKinds } from "./svgFiles.mjs";
+import {
+  png,
+  SAYS,
+  swapSvg,
+  writeBigNotes,
+  writeCorners,
+  writeSeen,
+  writeSlow,
+} from "./svgLeftoverFiles.mjs";
 
 const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 const wanted = (process.argv[2] ?? "")
@@ -300,6 +319,53 @@ function makeFiles() {
   writeFileSync(path.join(relink, "bad", "picture.png"), relinkLogo);
   writeFileSync(path.join(relink, "new", "relink-logo.svg"), relinkLogo);
   copyFileSync(purplePng, path.join(relink, "new", "relink-mark.svg"));
+  // The SVG leftovers (art-daddy/artdaddy#118): #350's corners, #346's pictures with clear parts, #347's slow files.
+  const corners = writeCorners(path.join(filesDir, "corners"), {
+    port: listener.port,
+    secret,
+  });
+  const seen = writeSeen(path.join(filesDir, "seen"), TOOLS);
+  const slow = writeSlow(path.join(filesDir, "slow"));
+  // #350 at relink: a linked SVG (and a second) whose folder goes away; an SVG named .png and a page named .svg, each
+  // with notes past the first 64 KiB read; then the right file beside a page named as the second SVG.
+  const crDir = path.join(filesDir, "corners-relink");
+  for (const sub of ["orig", "bad", "new"]) mkdirSync(path.join(crDir, sub), { recursive: true });
+  const crLogo = logo.replace("</svg>", "<!-- corners relink --></svg>");
+  writeFileSync(path.join(crDir, "orig", "cr-logo.svg"), crLogo);
+  writeFileSync(
+    path.join(crDir, "orig", "cr-mark.svg"),
+    readFileSync(mark, "utf8").replace("</svg>", "<!-- corners relink --></svg>"),
+  );
+  copyFileSync(corners.notesSvgAsPng.file, path.join(crDir, "bad", "notes-svg.png"));
+  copyFileSync(corners.notesHtmlSvg.file, path.join(crDir, "bad", "notes-page.svg"));
+  writeFileSync(path.join(crDir, "new", "cr-logo.svg"), crLogo);
+  copyFileSync(corners.notesHtmlSvg.file, path.join(crDir, "new", "cr-mark.svg"));
+  // #348: one drawing linked from two places (the same bytes).
+  const twins = path.join(filesDir, "twins");
+  for (const sub of ["a", "b"]) {
+    mkdirSync(path.join(twins, sub), { recursive: true });
+    writeFileSync(
+      path.join(twins, sub, "twin.svg"),
+      logo.replace("</svg>", "<!-- one drawing, two places --></svg>"),
+    );
+  }
+  // The review's finding: a red drawing linked by each door that re-imports, turned blue where it lies; and two for
+  // relink (the second is the one turned blue, and the first is relinked to it).
+  const reimport = { doors: {}, relink: {} };
+  for (const door of ["mcp", "plus", "menu", "drop", "track", "chat"]) {
+    const dir = path.join(filesDir, "reimport", door);
+    mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `swap-${door}.svg`);
+    writeFileSync(file, swapSvg("red", door));
+    reimport.doors[door] = file;
+  }
+  for (const sub of ["a", "b"]) {
+    const dir = path.join(filesDir, "reimport", "relink", sub);
+    mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, "swap-relink.svg");
+    writeFileSync(file, swapSvg("red", `relink-${sub}`));
+    reimport.relink[sub] = file;
+  }
   return {
     secret,
     kinds,
@@ -310,6 +376,12 @@ function makeFiles() {
     orange,
     named: { logoNamed, mark, mark2, pngAsSvg, textAsSvg, dotSvg, logoBytes },
     relink,
+    corners,
+    crDir,
+    seen,
+    slow,
+    twins,
+    reimport,
   };
 }
 
@@ -2531,6 +2603,1308 @@ const scenarios = [
 ];
 
 // ---------------------------------------------------------------------------------------------------------------
+// The SVG leftovers (art-daddy/artdaddy#118: art-daddy/backlog#346, #347, #348, #350) and its review's finding.
+
+/** What is under the project's library/ and its pictures cache (proxies, posters), with sizes. */
+const libraryAndPictures = (id) =>
+  projectFiles(id).filter((f) =>
+    /^library[\\/]|^internals[\\/]cache[\\/](proxies|posters)[\\/]/.test(f),
+  );
+/** The pictures an MCP reply carries (what an outside agent's model is shown), written out as files. */
+function imagesOf(out, name) {
+  const blocks = (out.json?.result?.content ?? []).filter((c) => c?.type === "image");
+  const dir = path.join(runDir, "seen");
+  mkdirSync(dir, { recursive: true });
+  return blocks.map((b, i) => {
+    const bytes = Buffer.from(String(b.data ?? ""), "base64");
+    const ext = b.mimeType === "image/png" ? "png" : b.mimeType === "image/jpeg" ? "jpg" : "bin";
+    const file = path.join(dir, `${name}-${i}.${ext}`);
+    writeFileSync(file, bytes);
+    return { file, mime: b.mimeType, bytes: bytes.length };
+  });
+}
+/** The mean colour of the square of half-size `r` about (fx, fy), as fractions of the picture. */
+function patch(pic, fx, fy, r = 3) {
+  const cx = Math.round(fx * (pic.width - 1));
+  const cy = Math.round(fy * (pic.height - 1));
+  const sum = [0, 0, 0];
+  let n = 0;
+  for (let y = cy - r; y <= cy + r; y++)
+    for (let x = cx - r; x <= cx + r; x++) {
+      if (x < 0 || y < 0 || x >= pic.width || y >= pic.height) continue;
+      const p = pic.at(x, y);
+      sum[0] += p[0];
+      sum[1] += p[1];
+      sum[2] += p[2];
+      n++;
+    }
+  return sum.map((s) => Math.round(s / Math.max(1, n)));
+}
+const grey = (c) => (c[0] + c[1] + c[2]) / 3;
+const isJpeg = (file) => {
+  const b = readFileSync(file);
+  return b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
+};
+/** Judge a picture a model is shown of one of the seen files (svgLeftoverFiles.mjs writeSeen): a JPEG, its clear part
+ *  shown on the background the rule gives (white, black for a light logo), its logo visible, no colour a file keeps
+ *  under its clear part. The patches sit between the lines of inspect_media's grid. */
+function judgeSeen(t, label, img, spec) {
+  if (!t.check(`${label}: there is one`, !!img && existsSync(img.file), JSON.stringify(img)))
+    return null;
+  const pic = rgbaOf(img.file, TOOLS);
+  const corner = patch(pic, 0.075, 0.075);
+  const logo = patch(pic, 0.425, 0.425);
+  const on = spec.on ?? "white";
+  t.check(`${label}: a JPEG (nothing clear left in it)`, isJpeg(img.file), img.mime);
+  t.check(
+    `${label}: where the picture is clear, ${on}${spec.opaque ? " (its own)" : ""}`,
+    on === "white" ? corner.every((v) => v >= 225) : corner.every((v) => v <= 30),
+    `rgb(${corner.join(", ")}) (${pic.width} x ${pic.height}, ${img.file})`,
+  );
+  t.check(
+    `${label}: the logo shows (grey ${spec.logo})`,
+    Math.abs(grey(logo) - spec.logo) <= (spec.tol ?? 35),
+    `rgb(${logo.join(", ")})`,
+  );
+  if (spec.noRed) {
+    const red = share(pic, (r, g, b) => r > 120 && g < 90 && b < 90);
+    t.check(`${label}: none of the red its clear part stores`, red < 0.001, red.toFixed(4));
+  }
+  return { pic, corner, logo };
+}
+/** What staging sent for a still (encodeImageForGemini before art-daddy/backlog#346): the picture fitted into `maxDim`
+ *  as a JPEG with nothing laid under it, run by hand with the shipped ffmpeg. */
+function oldEncode(from, maxDim, quality, name) {
+  const qv = Math.max(2, Math.min(31, Math.round((100 - quality) / 3)));
+  const out = path.join(runDir, "seen", `${name}-old-${maxDim}.jpg`);
+  mkdirSync(path.dirname(out), { recursive: true });
+  spawnSync(
+    TOOLS.ffmpeg,
+    [
+      "-y",
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-i",
+      from,
+      "-vf",
+      `scale=${maxDim}:${maxDim}:force_original_aspect_ratio=decrease`,
+      "-frames:v",
+      "1",
+      "-q:v",
+      String(qv),
+      out,
+    ],
+    { windowsHide: true },
+  );
+  return out;
+}
+/** The generation reference encoder (tools/generation.ts: 2048 px, quality 90), run in the app's own page on this
+ *  project's store: it makes the bytes a reference would carry, and sends nothing anywhere. */
+const referenceBytes = (t, ref) =>
+  t.app.d.eval(`(async () => {
+    const { projectDirFor } = await import('/src/tools/dataRoot.ts');
+    const { makeTauriContext } = await import('/src/tools/tauri.ts');
+    const { encodeImageForGemini } = await import('/src/tools/geminiEncode.ts');
+    const { stillPicture } = await import('/src/media/stillPicture.ts');
+    const ctx = makeTauriContext(await projectDirFor(${JSON.stringify(t.state.id)}));
+    const abs = await ctx.store.resolveMediaRef(${JSON.stringify(ref)});
+    if (!abs) return { error: 'no such media' };
+    const pic = await stillPicture(ctx.store, ctx.runner, abs);
+    const t0 = performance.now();
+    const out = await encodeImageForGemini(ctx, abs, { maxDim: 2048, quality: 90, tag: 'genref' });
+    return { abs, from: pic.path ?? null, out, ms: performance.now() - t0 };
+  })().catch((e) => ({ error: String(e?.message ?? e) }))`);
+
+/** The newest library row named `name` that is not among `known`, once it is there. */
+const newRow = (t, name, known, ms = 60_000) =>
+  eventually(
+    () =>
+      rows(t.state.id)
+        .filter((r) => r.filename === name && !known.has(r.id))
+        .pop() ?? null,
+    ms,
+    150,
+  );
+/** Bring `file` in by `door`, as a person (or an outside agent) does; resolves with the row it made. */
+async function importBy(t, door, file) {
+  const name = path.basename(file);
+  const known = new Set(rows(t.state.id).map((r) => r.id));
+  if (door === "mcp") {
+    const out = await t.state.call("import_media", { source: { path: file } });
+    if (out.payload?.ok !== true) throw new Error(`import_media: ${brief(out.text, 300)}`);
+    return eventually(
+      () => rows(t.state.id).find((r) => r.id === out.payload.media_ref) ?? null,
+      20_000,
+    );
+  }
+  if (door === "plus") await pick(t, plusButton(t), "Import media", file);
+  else if (door === "menu")
+    await pick(t, () => openMenu(t.app.d, "File", "Import Media…"), "Link media*", file);
+  else {
+    const zone = { drop: "library", track: "track", chat: "chat" }[door];
+    const drop = await shellDrop(t.app, [file], zone);
+    t.note(`drag helper (${door}): ${drop.out}`);
+    if (!drop.ok) throw new NotRun(`the shell drag did not complete: ${drop.out}`);
+  }
+  const row = await newRow(t, name, known);
+  if (door === "chat")
+    await t.app.d.eval(
+      `[...document.querySelectorAll('[aria-label="remove attachment"]')].forEach((b) => b.click()); true`,
+    );
+  return row;
+}
+/** The share of blue and of red in the picture a file holds. */
+const colourShares = (file) => {
+  const pic = rgbaOf(file, TOOLS);
+  return { blue: share(pic, isBlue), red: share(pic, isRed), size: `${pic.width}x${pic.height}` };
+};
+const blueNotRed = (s) => s.blue > 0.5 && s.red < 0.02;
+/** On screen a tile or a clip draws its picture dimmed and shaded: a colour is told by which channel leads. */
+const blueish = (r, g, b) => b > r + 60 && b > g + 20;
+const reddish = (r, g, b) => r > b + 60 && r > g + 60;
+/** A screenshot of the element `selector` matches (the app's window raised first), and its blue and red shares. */
+async function elementShares(t, selector, name) {
+  helper(["-ProcessId", String(t.app.pid), "-Raise"]);
+  await sleep(500);
+  const rect = await t.app.d
+    .eval(`(() => { const e = document.querySelector(${JSON.stringify(selector)});
+    if (!e) return null; e.scrollIntoView({ block: 'nearest', inline: 'nearest' }); const r = e.getBoundingClientRect();
+    return r.width > 4 && r.height > 4 ? { x: r.x, y: r.y, width: r.width, height: r.height } : null; })()`);
+  if (!rect) return null;
+  const shot = await shotOf(t.app.d, rect, name);
+  return { blue: share(shot.pic, blueish), red: share(shot.pic, reddish), file: shot.file };
+}
+
+/** Place `row` on the lowest video track at `at` for 30 frames (over MCP when the door was MCP's, else the editor's
+ *  own addClip), and return the saved clip: the one add_clips says it made. The app saves a clip under the library row
+ *  its file resolves to, so a second row of the same linked file is placed as the first of them (#102, on staging):
+ *  the clip is found by the id add_clips gives, never by the row asked for, and a clip naming another row is said. */
+async function placeAt(t, row, at) {
+  const v1 = await t.app.d.eval(
+    "(window.__artdaddyTest.editor.getState().timeline?.tracks ?? []).filter((tr) => (tr.kind ?? 'video') === 'video').sort((a, b) => (a.z ?? 0) - (b.z ?? 0))[0]?.id ?? null",
+  );
+  const add = await t.state.call("add_clips", {
+    entries: [
+      { media_ref: row.id, timeline_in: at, duration: 30, ...(v1 ? { track_id: v1 } : {}) },
+    ],
+  });
+  if (add.payload?.ok === false || add.isError)
+    throw new Error(`add_clips ${row.filename}: ${brief(add.text, 200)}`);
+  const made = add.payload?.created?.[0]?.clip_id ?? null;
+  const clip = await eventually(
+    () =>
+      allClips(t.state.id).find((c) =>
+        made ? c.id === made : c.media_ref === row.id && c.timeline_in === at,
+      ) ?? null,
+    20_000,
+    150,
+  );
+  if (clip && clip.media_ref !== row.id)
+    t.note(
+      `${row.filename}: add_clips of ${row.id} saved clip ${clip.id} naming ${clip.media_ref} (the first row of that file)`,
+    );
+  return clip;
+}
+const nextFree = (t) =>
+  Math.max(0, ...allClips(t.state.id).map((c) => Number(c.timeline_out) || 0)) + 15;
+
+/** The picture every consumer of media `ref` reads, as the app's own still-picture owner gives it now
+ *  (media/stillPicture.ts), asked in the app's page: no path worked out here, so however a fix keys its pictures, this
+ *  is the one the app uses. */
+const appPicture = (t, ref) =>
+  t.app.d.eval(`(async () => {
+    const { projectDirFor } = await import('/src/tools/dataRoot.ts');
+    const { makeTauriContext } = await import('/src/tools/tauri.ts');
+    const { stillPicture } = await import('/src/media/stillPicture.ts');
+    const ctx = makeTauriContext(await projectDirFor(${JSON.stringify(t.state.id)}));
+    const abs = await ctx.store.resolveMediaRef(${JSON.stringify(ref)});
+    if (!abs) return { error: 'no such media' };
+    return await stillPicture(ctx.store, ctx.runner, abs);
+  })().catch((e) => ({ error: String(e?.message ?? e) }))`);
+
+/** A known issue of art-daddy/artdaddy#102 (art-daddy/backlog#390), already on staging and kept by #118 as narrowed for
+ *  0.30.0 (the scrum master, 3 Dec): what is made from a linked SVG's picture is named by the file's path, so after the file changes where it
+ *  lies and is brought in again, the tile, a clip's thumbnail and the pictures a model is shown may keep the old one.
+ *  Marked, not failed: the mark shows the day it is fixed. */
+const KNOWN_STALE =
+  "art-daddy/backlog#390: a linked SVG changed where it lies and brought in again keeps its old tile, clip thumbnail and the pictures a model is shown (#102, pre-existing)";
+/** The same, for relink: an SVG relinked to a file that changed after its picture was drawn shows the old picture. */
+const KNOWN_STALE_RELINK =
+  "art-daddy/backlog#390: an SVG relinked to a file that changed after its picture was drawn shows the old picture (#102, pre-existing)";
+/** Found by the QA of #118 on its narrowed head (52e37890, 3 Dec), and on staging by its code: what #118 changes leaves
+ *  the import's picture write, placement and the preview as staging has them. A clip of the second row of a linked file
+ *  is saved under the first row (timeline/placement.ts stores toMediaRef of the file), and the preview keeps the picture
+ *  it loaded for a row while the row's picture keeps its path (preview/previewRuntime.ts), so a picture redrawn in place
+ *  is not loaded again. For the scrum master to file, or to fold into art-daddy/backlog#390. */
+const KNOWN_STALE_STAGE =
+  "pre-existing (#102, to file or fold into art-daddy/backlog#390): the stage keeps showing the old picture of a linked SVG changed where it lies and brought in again, for a clip placed before and one placed after";
+
+/** The review's finding: after a linked SVG turned from red to blue where it lies, what a second import of it by
+ *  `door` brings in (`row`, placed as `clip`) must show blue in the picture the app draws from it, in what inspect_media
+ *  shows a model (asked once before the change too) and (reimport-export) in an exported frame; the preview, its tile,
+ *  its clip's thumbnail and a generation reference's bytes (made once before the change) are judged too, marked where
+ *  #118 as narrowed keeps #102's behaviour (KNOWN_STALE, KNOWN_STALE_STAGE). `known` set for everything (relink) marks
+ *  every check. Each is judged on what comes out, never on where a cache file is expected to be. */
+async function judgeBlue(t, label, row, clip, { known = KNOWN_STALE, all = false } = {}) {
+  const must = (what, ok, detail) =>
+    all ? t.knownBug(known, what, ok, detail) : t.check(what, ok, detail);
+  const mark = (what, ok, detail) => t.knownBug(known, what, ok, detail);
+  const pic = await appPicture(t, row.id);
+  if (
+    t.check(
+      `${label}: the app has a picture for it`,
+      !!pic?.path && existsSync(pic.path),
+      JSON.stringify(pic),
+    )
+  ) {
+    const s = colourShares(pic.path);
+    must(
+      `${label}: the picture the app draws from it (what the preview and an export read) is blue`,
+      blueNotRed(s),
+      JSON.stringify(s),
+    );
+  }
+  const im = await t.state.call("inspect_media", { media_ref: row.id });
+  const shown = imagesOf(im, `reimport-${label.replace(/\W+/g, "-")}`)[0];
+  if (
+    t.check(`${label}: inspect_media shows a model a picture of it`, !!shown, brief(im.text, 200))
+  ) {
+    const s = colourShares(shown.file);
+    must(
+      `${label}: what inspect_media shows a model is blue`,
+      s.blue > 0.4 && s.red < 0.02,
+      JSON.stringify(s),
+    );
+  }
+  // The bytes a generation reference would carry, made by the app's own encoder in its page; nothing is sent.
+  const enc = await referenceBytes(t, row.id);
+  if (
+    t.check(
+      `${label}: a generation reference's bytes are made (nothing sent)`,
+      !enc?.error && !!enc?.out && existsSync(enc.out),
+      JSON.stringify(enc),
+    )
+  ) {
+    const s = colourShares(enc.out);
+    mark(
+      `${label}: a generation reference's bytes are blue`,
+      s.blue > 0.5 && s.red < 0.02,
+      JSON.stringify(s),
+    );
+  }
+  const tiles = await t.app.d.eval(
+    `[...document.querySelectorAll('[data-artdaddy-drop="library"] button[title=${JSON.stringify(row.filename)}] img')].length`,
+  );
+  helper(["-ProcessId", String(t.app.pid), "-Raise"]);
+  await sleep(500);
+  const lastTile =
+    tiles > 0
+      ? await (async () => {
+          const rect = await t.app.d
+            .eval(`(() => { const all = [...document.querySelectorAll('[data-artdaddy-drop="library"] button[title=${JSON.stringify(row.filename)}] img')];
+            const e = all[all.length - 1]; if (!e) return null; e.scrollIntoView({ block: 'nearest' }); const r = e.getBoundingClientRect();
+            return r.width > 4 ? { x: r.x, y: r.y, width: r.width, height: r.height } : null; })()`);
+          if (!rect) return null;
+          const shot = await shotOf(t.app.d, rect, `tile-${label.replace(/\W+/g, "-")}`);
+          return { blue: share(shot.pic, blueish), red: share(shot.pic, reddish), file: shot.file };
+        })()
+      : null;
+  mark(
+    `${label}: on screen, its library tile (the newest of ${tiles} named ${row.filename}) shows blue`,
+    !!lastTile && lastTile.blue > 0.3 && lastTile.red < 0.05,
+    JSON.stringify(lastTile),
+  );
+  if (t.check(`${label}: a clip of it is on the timeline`, !!clip, JSON.stringify(clip))) {
+    const onTimeline = await elementShares(
+      t,
+      `[data-clip-id="${clip.id}"] img`,
+      `clip-${label.replace(/\W+/g, "-")}`,
+    );
+    mark(
+      `${label}: on screen, its clip's thumbnail on the timeline shows blue`,
+      !!onTimeline && onTimeline.blue > 0.3 && onTimeline.red < 0.05,
+      JSON.stringify(onTimeline),
+    );
+    const seen = await stageAt(
+      t,
+      clip.timeline_in + 10,
+      (pic) => share(pic, isBlue) > 0.5 && share(pic, isRed) < 0.02,
+      `stage-${label.replace(/\W+/g, "-")}`,
+      20_000,
+    );
+    t.knownBug(
+      all ? known : KNOWN_STALE_STAGE,
+      `${label}: the preview shows it blue`,
+      seen.ok,
+      seen.pic
+        ? `blue ${share(seen.pic, isBlue).toFixed(3)} red ${share(seen.pic, isRed).toFixed(3)}${seen.frozen ? " (the stage was not redrawing)" : ""}`
+        : "no stage",
+    );
+    (t.state.reimportExport ??= []).push({
+      label,
+      at: clip.timeline_in,
+      known: all ? known : null,
+    });
+  }
+}
+const leftoverMain = [
+  {
+    name: "corners",
+    what: "#350: what a file is, from what is in it, over MCP and at the + button: processing instructions holding ]> in a DOCTYPE, an example DOCTYPE in a comment, notes past 64 KiB as .svg and as .png, a page after such notes as .svg and as .png, 17 MB of notes as .png, a file named just .svg, an Illustrator file, an outside DTD, DOCTYPE tricks, and a file that is not an SVG named .svg under any name",
+    async run(t) {
+      const c = t.state.files.corners;
+      const hitsFrom = listener.hits.length;
+      const netFrom = t.state.net.length;
+      let at = nextFree(t);
+      for (const spec of Object.values(c)) {
+        const name = path.basename(spec.file);
+        const before = rows(t.state.id).length;
+        const filesBefore = libraryAndPictures(t.state.id);
+        const hashBefore = sha(spec.file);
+        await t.app.d.eval(BEAT);
+        const out = await t.state.call("import_media", { source: { path: spec.file } });
+        const gap = await beatGap(t.app.d);
+        const p = out.payload ?? {};
+        t.check(
+          `${name}: answered over MCP in ${Math.round(out.ms)} ms, the page never still for 3 s (longest ${gap} ms)`,
+          out.ms < 15_000 && gap >= 0 && gap < 3000,
+        );
+        if (spec.refused) {
+          const words = `'${name}' can't be used as a picture: ${spec.refused}.`;
+          t.check(
+            `${name} (${spec.what}): refused over MCP in exactly the words "${words}"`,
+            p.ok === false && String(p.error).includes(words),
+            brief(p.error ?? out.text, 400),
+          );
+          t.check(`${name}: no row`, rows(t.state.id).length === before);
+          const added = libraryAndPictures(t.state.id).filter((f) => !filesBefore.includes(f));
+          t.check(
+            `${name}: nothing left in the project's library/ or its pictures cache`,
+            added.length === 0,
+            JSON.stringify(added),
+          );
+          continue;
+        }
+        if (
+          !t.check(
+            `${name} (${spec.what}): taken over MCP as a picture`,
+            p.ok === true && p.kind === "image",
+            brief(out.text, 400),
+          )
+        )
+          continue;
+        t.check(
+          `${name}: the person's file is left where and as it was`,
+          existsSync(spec.file) && sha(spec.file) === hashBefore,
+        );
+        const row = rows(t.state.id).find((r) => r.id === p.media_ref);
+        if (!t.check(`${name}: its row is in the library`, !!row, p.media_ref)) continue;
+        if (spec.copied) {
+          t.check(
+            `${name}: copied into the project's library under .svg, not linked`,
+            /^library\/media_[0-9a-f]{12}\.svg$/.test(String(row.path)) &&
+              !row.external &&
+              p.external === false,
+            `${row.path} external ${row.external} reply.external ${p.external}`,
+          );
+          t.check(
+            `${name}: the reply says it was copied in, and why`,
+            /copied into the project's library instead of being linked where it is/.test(
+              String(p.note ?? ""),
+            ),
+            p.note,
+          );
+          t.note(`${name}: the reply's note: ${p.note}`);
+        } else
+          t.check(
+            `${name}: linked where it lies`,
+            row.external === true && path.resolve(String(row.path)) === path.resolve(spec.file),
+            JSON.stringify(row),
+          );
+        const png = path.join(
+          projectDir(t.state.id),
+          await appRel(t.app.d, "imageProxyRel", row.path),
+        );
+        if (
+          t.check(
+            `${name}: its PNG is drawn`,
+            await eventually(() => existsSync(png), 20_000, 200),
+            png,
+          )
+        ) {
+          const pic = rgbaOf(png, TOOLS);
+          t.check(
+            `${name}: its PNG shows ${spec.colours.join(" and ")}, at least 1,024 on its long edge`,
+            Math.max(pic.width, pic.height) >= 1024 &&
+              spec.colours.every((k) => share(pic, COLOUR[k] ?? isOrange) > 0.05),
+            `${pic.width}x${pic.height} ${spec.colours.map((k) => `${k} ${share(pic, COLOUR[k] ?? isOrange).toFixed(3)}`).join(" ")}`,
+          );
+        }
+        const clip = await placeAt(t, row, at);
+        const seen = await stageAt(
+          t,
+          at + 10,
+          (pic) => spec.colours.every((k) => share(pic, COLOUR[k] ?? isOrange) > 0.03),
+          `stage-corners-${spec.key}`,
+        );
+        t.check(
+          `${name}: the preview shows it (${spec.colours.join(" and ")})`,
+          seen.ok,
+          seen.pic
+            ? spec.colours
+                .map((k) => `${k} ${share(seen.pic, COLOUR[k] ?? isOrange).toFixed(3)}`)
+                .join(" ")
+            : "no stage",
+        );
+        if (clip) (t.state.cornersPlaced ??= []).push({ label: name, at, colours: spec.colours });
+        at += 45;
+      }
+      // A file that is not an SVG, named .svg, under any name a caller gives it.
+      const named = t.state.files.named;
+      for (const [file, what] of [
+        [named.pngAsSvg, "a PNG named notsvg.svg"],
+        [c.notesHtmlSvg.file, "a page after 70 KiB of notes, named notes70k-html.svg"],
+      ])
+        for (const given of ["Logo", "photo.png", null]) {
+          const before = rows(t.state.id).length;
+          const out = await t.state.call("import_media", {
+            source: { path: file },
+            ...(given ? { name: given } : {}),
+          });
+          const shownAs = given ?? path.basename(file);
+          const words = `'${shownAs}' can't be used as a picture: ${SAYS.notOne}.`;
+          t.check(
+            `${what}, ${given ? `given the name "${given}"` : "with no name"}: refused in exactly the words "${words}"`,
+            out.payload?.ok === false && String(out.payload?.error).includes(words),
+            brief(out.payload?.error ?? out.text, 300),
+          );
+          t.check(`${what}, ${given ?? "no name"}: no row`, rows(t.state.id).length === before);
+        }
+      // 17 MB of notes that start like an SVG, under a PNG's name: refused before it is read whole.
+      const big = writeBigNotes(path.join(filesDir, "corners-big", "notes17mb.png"));
+      try {
+        const size = statSync(big).size;
+        await t.app.d.eval(BEAT);
+        const out = await t.state.call("import_media", { source: { path: big } });
+        const gap = await beatGap(t.app.d);
+        const words = `'notes17mb.png' can't be used as a picture: it starts like an SVG picture, and at ${(size / 1048576).toFixed(1)} MB it is larger than an SVG picture can be (at most 16.0 MB).`;
+        t.check(
+          `17 MB of notes named .png: refused in exactly the words "${words}"`,
+          out.payload?.ok === false && String(out.payload?.error).includes(words),
+          brief(out.payload?.error ?? out.text, 300),
+        );
+        t.check(
+          `17 MB of notes named .png: answered in ${Math.round(out.ms)} ms, the page never still for 3 s (longest ${gap} ms)`,
+          out.ms < 15_000 && gap < 3000,
+        );
+      } finally {
+        rmSync(big, { force: true });
+      }
+      // The person's door, the + button: three taken, two refused, with the words it shows.
+      try {
+        for (const spec of [c.piDoctype, c.dotSvg, c.notesSvg, c.notesHtmlSvg, c.notesHtmlPng]) {
+          const name = path.basename(spec.file);
+          await dismiss(t.app.d);
+          await t.app.d.eval(WATCH_NOTICE);
+          const known = new Set(rows(t.state.id).map((r) => r.id));
+          const before = rows(t.state.id).length;
+          // The same file again: no second row; a copy of it under its own bytes would be a new row.
+          await pick(t, plusButton(t), "Import media", spec.file);
+          if (spec.refused) {
+            const shown = await t.app.d
+              .waitFor(
+                `(window.__qaNotices ?? []).find((n) => n.text.includes(${JSON.stringify(name)}))`,
+                20_000,
+                100,
+              )
+              .catch(() => null);
+            const words = `Couldn't import ${name}: '${name}' can't be used as a picture: ${spec.refused}.`;
+            t.check(
+              `+ button, ${name}: refused in exactly the words "${words}"`,
+              shown?.text === words,
+              shown?.text,
+            );
+            t.check(`+ button, ${name}: no row`, rows(t.state.id).length === before);
+          } else {
+            await sleep(2500);
+            const seen = (await noticesSeen(t.app.d)).map((n) => n.text);
+            t.check(
+              `+ button, ${name}: no word of refusal`,
+              !seen.some((s) => /Couldn't import|not supported|can't be used/.test(s)),
+              JSON.stringify(seen),
+            );
+            const again = rows(t.state.id).filter((r) => !known.has(r.id));
+            t.check(
+              `+ button, ${name}: the same media as over MCP (no second row for the same bytes)`,
+              again.length === 0,
+              JSON.stringify(again.map((r) => [r.filename, r.path])),
+            );
+          }
+        }
+      } catch (e) {
+        if (!e?.notRun) throw e;
+        t.note(`+ button part not run: ${e.message}`);
+      }
+      await sleep(1500);
+      t.check(
+        `the listener the outside DTD names (port ${listener.port}) got no request`,
+        listener.hits.length === hitsFrom,
+        JSON.stringify(listener.hits.slice(hitsFrom).map((h) => h.line)),
+      );
+      t.check(
+        "the page asked nothing of anything but this PC's app, page and stand-in",
+        leftThePc(t.state, netFrom).length === 0,
+        JSON.stringify(leftThePc(t.state, netFrom).slice(0, 10)),
+      );
+      // One export of what was taken: each at its own time, in its own colours.
+      const placed = t.state.cornersPlaced ?? [];
+      if (!placed.length) return;
+      await exportAndJudge(t, "corners-automatic", placed);
+    },
+  },
+  {
+    name: "seen",
+    what: "#346: pictures with clear parts as a model is shown them, judged on the bytes: inspect_color's picture (the encoder of every reference and vision tool), inspect_media's gridded still, and the generation reference encoder run in the app's page (nothing sent): dark, light, a clear part storing red, half-clear, a palette, WebP, GIF, SVG; opaque ones exactly as before",
+    async run(t) {
+      const results = {};
+      for (const [name, spec] of Object.entries(t.state.files.seen)) {
+        const out = await t.state.call("import_media", { source: { path: spec.file } });
+        const ref = out.payload?.media_ref;
+        if (
+          !t.check(
+            `${name} (${spec.what}): imported`,
+            out.payload?.ok === true && !!ref,
+            brief(out.text, 200),
+          )
+        )
+          continue;
+        const ic = await t.state.call("inspect_color", { media_ref: ref });
+        t.time("mcp: inspect_color of a picture with clear parts answered (dev build)", ic.ms);
+        judgeSeen(
+          t,
+          `${name}: inspect_color's picture`,
+          imagesOf(ic, `${name}-inspect_color`)[0],
+          spec,
+        );
+        const im = await t.state.call("inspect_media", { media_ref: ref });
+        judgeSeen(
+          t,
+          `${name}: inspect_media's picture`,
+          imagesOf(im, `${name}-inspect_media`)[0],
+          spec,
+        );
+        const enc = await referenceBytes(t, ref);
+        if (
+          !t.check(
+            `${name}: the reference encoder ran in the page`,
+            !enc?.error && !!enc?.out,
+            JSON.stringify(enc),
+          )
+        )
+          continue;
+        t.time("reference: a picture with clear parts encoded for a model (dev build)", enc.ms);
+        const ours = judgeSeen(
+          t,
+          `${name}: a generation reference's bytes`,
+          { file: enc.out, mime: "image/jpeg" },
+          spec,
+        );
+        const old = oldEncode(enc.from, 2048, 90, name.replace(/\W+/g, "-"));
+        if (spec.opaque)
+          t.check(
+            `${name}: opaque, so its reference bytes are the old command's, byte for byte`,
+            existsSync(old) && sha(old) === sha(enc.out),
+            `${sha(enc.out).slice(0, 12)} vs ${existsSync(old) ? sha(old).slice(0, 12) : "none"}`,
+          );
+        else if (existsSync(old)) {
+          const was = patch(rgbaOf(old, TOOLS), 0.075, 0.075);
+          results[name] = { before: was, now: ours?.corner ?? null };
+          t.note(
+            `${name}: where it is clear, staging's command sent rgb(${was.join(", ")}); now rgb(${(ours?.corner ?? []).join(", ")})`,
+          );
+        }
+      }
+      report.seen = results;
+    },
+  },
+  {
+    name: "slow",
+    what: "#347 in the app's own web view: files made to keep it drawing, and a big map, over MCP; the heaviest also through the + button: each answered within the time, refused in words or drawn at 1,024 or more, the page never held still for long, the app answering afterwards",
+    async run(t) {
+      const out = [];
+      for (const [name, spec] of Object.entries(t.state.files.slow)) {
+        await t.app.d.eval(BEAT);
+        const r = await t.state.call("import_media", { source: { path: spec.file } });
+        const gap = await beatGap(t.app.d);
+        const p = r.payload ?? {};
+        let drawn = null;
+        if (p.ok === true) {
+          const row = rows(t.state.id).find((x) => x.id === p.media_ref);
+          const png = row
+            ? path.join(projectDir(t.state.id), await appRel(t.app.d, "imageProxyRel", row.path))
+            : null;
+          if (png && (await eventually(() => existsSync(png), 20_000, 200))) {
+            const m = rgbaOf(png, TOOLS);
+            drawn = [m.width, m.height];
+          }
+        }
+        out.push({
+          name,
+          replyMs: Math.round(r.ms),
+          longestStillMs: gap,
+          ok: p.ok === true,
+          drawn,
+          error: p.error,
+        });
+        t.time(
+          `import: an SVG made to keep the web view drawing, over MCP (${name}) (dev build)`,
+          r.ms,
+        );
+        t.note(
+          `${name}: answered in ${Math.round(r.ms)} ms, the page still for at most ${gap} ms, ${p.ok ? `drawn ${drawn?.join("x")}` : `refused: ${p.error}`}`,
+        );
+        t.check(
+          `${name} (${spec.what}): answered within 12 s`,
+          r.ms < 12_000,
+          `${Math.round(r.ms)} ms`,
+        );
+        t.check(
+          `${name}: the app's page never held still for 8 s or more`,
+          gap >= 0 && gap < 8000,
+          `${gap} ms`,
+        );
+        if (spec.legit) {
+          t.check(`${name}: drawn, never refused`, p.ok === true, brief(p.error ?? r.text, 300));
+          t.check(
+            `${name}: drawn at its own size (${spec.size.join("x")}) or, on a busy computer, at least 1,024`,
+            !!drawn && (drawn.join("x") === spec.size.join("x") || Math.max(...drawn) >= 1024),
+            JSON.stringify(drawn),
+          );
+          if (drawn)
+            t.note(`${name}: drawn at ${drawn.join("x")} (its own size: ${spec.size.join("x")})`);
+        } else
+          t.check(
+            `${name}: refused in plain words, or drawn at 1,024 or more`,
+            p.ok === true
+              ? !!drawn && Math.max(...drawn) >= 1024
+              : plainWords(p.error) &&
+                  /would take too long|too many|too large/.test(String(p.error)),
+            p.ok ? JSON.stringify(drawn) : p.error,
+          );
+        t.check(`${name}: the app answers afterwards`, (await t.app.d.eval("1 + 1")) === 2);
+      }
+      report.slow = out;
+      // The person's door with the one that held the page longest in the browser lane: a copy of it with its own bytes,
+      // so its own row says when the import is done.
+      const source = t.state.files.slow["blurs-40x15.svg"].file;
+      const file = path.join(path.dirname(source), "plus", "blurs-40x15-plus.svg");
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, readFileSync(source, "utf8").replace("</svg>", "<!-- plus --></svg>"));
+      const name = path.basename(file);
+      await dismiss(t.app.d);
+      await t.app.d.eval(WATCH_NOTICE);
+      const known = new Set(rows(t.state.id).map((r) => r.id));
+      await t.app.d.eval(BEAT);
+      let pressed;
+      try {
+        pressed = await pick(t, plusButton(t), "Import media", file);
+      } catch (e) {
+        if (!e?.notRun) throw e;
+        t.note(`+ button part not run: ${e.message}`);
+        return;
+      }
+      const landedOrWords = await eventually(
+        async () =>
+          rows(t.state.id).some((r) => r.filename === name && !known.has(r.id)) ||
+          (await noticesSeen(t.app.d)).some((n) => n.text.includes(name)),
+        90_000,
+        200,
+      );
+      const gap = await beatGap(t.app.d);
+      t.time(
+        "import: the heaviest SVG through the + button to its row or its words (dev build)",
+        Date.now() - pressed,
+      );
+      t.check(
+        `+ button, ${name}: the app's page never held still for 8 s or more`,
+        gap >= 0 && gap < 8000,
+        `${gap} ms`,
+      );
+      t.check(`+ button, ${name}: it ended (a row, or words)`, !!landedOrWords);
+    },
+  },
+  {
+    name: "seen-stop",
+    what: "#346 with the probe fix: an outside agent's Stop (notifications/cancelled) a little after it asks inspect_media of a picture with clear parts, during its first transparency probe; used again, what a model is shown, and a generation reference's bytes, are still laid on white",
+    async run(t) {
+      const dir = path.join(filesDir, "seen-stop");
+      mkdirSync(dir, { recursive: true });
+      const tries = [];
+      for (const delay of [0, 120, 300, 700]) {
+        // 2,400 px square, a black disc on nothing; one clear pixel keeps a value of its own, so each try is its own
+        // file and its first probe is this one.
+        const file = path.join(dir, `stop-${delay}.png`);
+        writeFileSync(
+          file,
+          png(2400, 2400, (x, y) =>
+            (x - 1199.5) ** 2 + (y - 1199.5) ** 2 <= 700 ** 2
+              ? [0, 0, 0, 255]
+              : x === 0 && y === 0
+                ? [delay & 255, 1, 2, 0]
+                : [0, 0, 0, 0],
+          ),
+        );
+        const imp = await t.state.call("import_media", { source: { path: file } });
+        const ref = imp.payload?.media_ref;
+        if (
+          !t.check(
+            `stop after ${delay} ms: imported`,
+            imp.payload?.ok === true && !!ref,
+            brief(imp.text, 200),
+          )
+        )
+          continue;
+        if (!verifyPort(t.app).ours)
+          throw new NotOurPort(`port ${MCP_PORT} is not held by this run's app`);
+        const id = 930000 + delay;
+        const headers = {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "mcp-session-id": t.state.client.session,
+        };
+        const asked = fetch(MCP_URL, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            method: "tools/call",
+            params: { name: "inspect_media", arguments: { media_ref: ref } },
+          }),
+        }).then(
+          async (r) => ({ status: r.status, text: await r.text() }),
+          (e) => ({ error: String(e) }),
+        );
+        await sleep(delay);
+        const stop = await fetch(MCP_URL, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            method: "notifications/cancelled",
+            params: { requestId: id, reason: "QA: the person pressed Stop" },
+          }),
+        }).then(
+          (r) => r.status,
+          (e) => String(e),
+        );
+        const answer = await Promise.race([asked, sleep(60_000).then(() => ({ timedOut: true }))]);
+        const said = brief(answer.text ?? JSON.stringify(answer), 240);
+        t.note(
+          `stop after ${delay} ms: the Stop was answered HTTP ${stop}; the stopped call answered: ${said}`,
+        );
+        const again = await t.state.call("inspect_media", { media_ref: ref });
+        judgeSeen(
+          t,
+          `stop after ${delay} ms, then inspect_media again`,
+          imagesOf(again, `stop-${delay}-again`)[0],
+          { on: "white", logo: 0 },
+        );
+        const enc = await referenceBytes(t, ref);
+        if (
+          t.check(
+            `stop after ${delay} ms, then a reference's bytes are made (nothing sent)`,
+            !enc?.error && !!enc?.out,
+            JSON.stringify(enc),
+          )
+        )
+          judgeSeen(
+            t,
+            `stop after ${delay} ms, then a generation reference's bytes`,
+            { file: enc.out, mime: "image/jpeg" },
+            { on: "white", logo: 0 },
+          );
+        tries.push({ delay, stopStatus: stop, stoppedAnswer: said });
+      }
+      report.seenStop = tries;
+    },
+  },
+  {
+    name: "gc",
+    what: "#102 regression: the media GC at close keeps what the project uses (an SVG copied in, a linked one, their pictures and posters) and collects what nothing uses (a stray picture); reopened, a used SVG shows without being drawn again",
+    async run(t) {
+      const dir = projectDir(t.state.id);
+      const used = rows(t.state.id).filter(
+        (r) =>
+          /\.svg$/i.test(String(r.path)) && allClips(t.state.id).some((c) => c.media_ref === r.id),
+      );
+      if (!used.length) throw new NotRun("no SVG placed in this project to keep");
+      const keep = [];
+      for (const r of used.slice(0, 6)) {
+        for (const fn of ["imageProxyRel", "posterRel"]) {
+          const f = path.join(dir, await appRel(t.app.d, fn, r.path));
+          if (existsSync(f)) keep.push({ file: f, mtime: statSync(f).mtimeMs, of: r.filename });
+        }
+        if (!r.external)
+          keep.push({
+            file: path.join(dir, r.path),
+            mtime: statSync(path.join(dir, r.path)).mtimeMs,
+            of: r.filename,
+          });
+      }
+      const stray = path.join(dir, "internals", "cache", "proxies", "0123456789ab.r2.png");
+      copyFileSync(keep.find((k) => /proxies/.test(k.file))?.file ?? t.state.files.orange, stray);
+      const clip = allClips(t.state.id).find((c) => c.media_ref === used[0].id);
+      await openMenu(t.app.d, "File", "Close Project");
+      await t.app.d.waitFor("!location.pathname.startsWith('/p/')", 20_000);
+      const gone = await eventually(() => !existsSync(stray), 15_000, 200);
+      t.check("closed: the stray picture nothing uses is collected", gone, stray);
+      const lost = keep.filter((k) => !existsSync(k.file));
+      t.check(
+        `closed: everything the project uses is kept (${keep.length} files: copies, pictures, posters)`,
+        lost.length === 0,
+        JSON.stringify(lost.map((k) => path.relative(dir, k.file))),
+      );
+      const t0 = performance.now();
+      await t.app.d.clickText(PROJECT, { sel: "li > button", exact: false, ms: 15_000 });
+      await t.app.d.waitFor(
+        `decodeURIComponent(location.pathname) === ${JSON.stringify(`/p/${t.state.id}`)}`,
+        60_000,
+      );
+      await t.app.d.waitFor("!!document.querySelector('[data-track-id]')", 60_000);
+      t.time("project: reopened after its close-time GC (dev build)", performance.now() - t0);
+      if (clip) {
+        const colours = used[0].filename.startsWith("logo") ? ["red", "blue"] : null;
+        const seen = await stageAt(
+          t,
+          clip.timeline_in + 5,
+          (pic) =>
+            colours
+              ? colours.every((k) => share(pic, COLOUR[k]) > 0.004)
+              : share(pic, isBlack) < 0.97,
+          "stage-gc-reopened",
+          30_000,
+        );
+        t.check(
+          `reopened: the preview shows ${used[0].filename}`,
+          seen.ok,
+          seen.frozen ? "the stage was not redrawing" : "",
+        );
+      }
+      const redrawn = keep.filter(
+        (k) => existsSync(k.file) && statSync(k.file).mtimeMs !== k.mtime,
+      );
+      t.check(
+        "reopened: nothing kept had to be made again",
+        redrawn.length === 0,
+        JSON.stringify(redrawn.map((k) => path.relative(dir, k.file))),
+      );
+    },
+  },
+];
+
+/** Export the open project through the Export dialog (Automatic) and judge one frame per entry of `placed`: its
+ *  colours at frame `at + 15`. */
+async function exportAndJudge(t, label, placed, judge = null) {
+  await t.app.d.eval(`window.__artdaddyTest.exportJob.getState().setEngine("auto"); true`);
+  const file = path.join(exportsDir, `${label}.mp4`);
+  await openExportDialog(t.app.d);
+  await pressInDialog(t.app.d, "Export");
+  const answer = saveAs(t.app.pid, file);
+  if (!answer.ok) throw new Error(`Save As: ${answer.reason ?? JSON.stringify(answer)}`);
+  const t0 = performance.now();
+  const end = await waitForEnd(t.app.d, { ms: 600_000 });
+  await t.app.d.key("Escape");
+  t.time(`export: ${label}, Save to Done (dev build)`, performance.now() - t0);
+  if (
+    !t.check(
+      `${label}: the export finished`,
+      end.status === "Done" && existsSync(file),
+      end.error ?? end.status,
+    )
+  )
+    return null;
+  for (const c of placed) {
+    const raw = spawnSync(
+      TOOLS.ffmpeg,
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        file,
+        "-vf",
+        `select=eq(n\\,${c.at + 15})`,
+        "-fps_mode",
+        "passthrough",
+        "-frames:v",
+        "1",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-",
+      ],
+      { maxBuffer: 1920 * 1080 * 4 + 1024, windowsHide: true },
+    ).stdout;
+    const pic = { width: 1920, height: 1080, data: raw };
+    if (judge) judge(c, pic, raw.length >= 1920 * 1080 * 4);
+    else {
+      const got = c.colours.map((k) => [k, share(pic, COLOUR[k] ?? isOrange)]);
+      t.check(
+        `${label}: ${c.label} shows in the export at frame ${c.at + 15} (${c.colours.join(" and ")})`,
+        raw.length >= 1920 * 1080 * 4 && got.every(([, v]) => v > 0.03),
+        got.map(([k, v]) => `${k} ${v.toFixed(3)}`).join(" "),
+      );
+    }
+  }
+  return file;
+}
+
+/** The review's finding, one scenario per door: red imported, turned blue where it lies, imported again by the same
+ *  door; the second import must show blue everywhere. */
+const reimportScenario = (door, what) => ({
+  name: `reimport-${door}`,
+  what: `The review's finding (art-daddy/artdaddy#118): a linked SVG imported red ${what}, turned blue where it lies, imported again the same way: the picture drawn from it and what inspect_media shows a model are blue (an export: reimport-export); the preview, its tile, a clip's thumbnail and a reference's bytes are judged against the known stale pictures (art-daddy/backlog#390); a clip placed before is recorded`,
+  exportProject: true,
+  async run(t) {
+    const file = t.state.files.reimport.doors[door];
+    const red = await importBy(t, door, file);
+    if (!t.check(`${door}: the red one came in`, !!red, path.basename(file))) return;
+    const first = await appPicture(t, red.id);
+    t.check(
+      `${door}: first, the picture the app reads for it is red`,
+      !!first?.path && existsSync(first.path) && colourShares(first.path).red > 0.5,
+      JSON.stringify(first),
+    );
+    // A clip of the first import, placed before the file changes: what it shows after is recorded.
+    const oldClip = await placeAt(t, red, nextFree(t));
+    // Its tile's picture is made in the background: let it be there before the file changes.
+    await t.app.d
+      .waitFor(
+        `[...document.querySelectorAll('[data-artdaddy-drop="library"] button[title=${JSON.stringify(red.filename)}] img')].some((i) => i.complete && i.naturalWidth > 0)`,
+        30_000,
+        200,
+      )
+      .catch(() => null);
+    // A model shown it before the file changes (inspect_media, and a generation reference's bytes made in the page, sent
+    // nowhere): what a model is shown of the second import is then judged against what was made of the first.
+    const shownBefore = imagesOf(
+      await t.state.call("inspect_media", { media_ref: red.id }),
+      `reimport-${door}-before`,
+    )[0];
+    const encBefore = await referenceBytes(t, red.id);
+    t.note(
+      `${door}: before the change, inspect_media showed ${shownBefore ? JSON.stringify(colourShares(shownBefore.file)) : "no picture"}, a reference's bytes ${encBefore?.out && existsSync(encBefore.out) ? JSON.stringify(colourShares(encBefore.out)) : JSON.stringify(encBefore)}`,
+    );
+    writeFileSync(file, swapSvg("blue", door));
+    const clipsBefore = new Set(allClips(t.state.id).map((c) => c.id));
+    const blue = await importBy(t, door, file);
+    if (
+      !t.check(
+        `${door}: imported again, a row for the blue drawing`,
+        !!blue && blue.id !== red.id,
+        JSON.stringify(blue),
+      )
+    )
+      return;
+    t.check(
+      `${door}: the second row is linked where the file lies, as the first`,
+      blue.external === true && path.resolve(String(blue.path)) === path.resolve(file),
+      JSON.stringify(blue),
+    );
+    // Placed where nothing else is, so nothing drawn above it can hide what it shows (a drop on a track lands its clip
+    // where the pointer let go, perhaps under another). The drop's clip is the one that was not there before it (it may
+    // name the first row of the file: see placeAt).
+    if (door === "track")
+      t.check(
+        `${door}: the drop put a clip of it on a track`,
+        !!(await eventually(
+          () => allClips(t.state.id).find((c) => !clipsBefore.has(c.id)) ?? null,
+          20_000,
+          150,
+        )),
+      );
+    const clip = await placeAt(t, blue, nextFree(t));
+    await judgeBlue(t, `${door}: imported again`, blue, clip);
+    // The first row names the same file, now blue, and has a clip placed before the change: what it shows is recorded,
+    // not judged (it was imported red; #102 draws one picture per path).
+    const firstNow = await appPicture(t, red.id);
+    if (firstNow?.path && existsSync(firstNow.path))
+      t.note(
+        `${door}: the first row's picture now: ${JSON.stringify(colourShares(firstNow.path))}`,
+      );
+    if (oldClip) {
+      const old = await stageAt(
+        t,
+        oldClip.timeline_in + 10,
+        (pic) => share(pic, isRed) > 0.5 || share(pic, isBlue) > 0.5,
+        `stage-reimport-${door}-old-clip`,
+        20_000,
+      );
+      t.note(
+        `${door}: the clip placed before the change now shows ${old.pic ? `red ${share(old.pic, isRed).toFixed(3)} blue ${share(old.pic, isBlue).toFixed(3)}` : "no stage"}`,
+      );
+      (t.state.reimportOld ??= []).push({
+        label: `${door}: the clip placed before the change`,
+        at: oldClip.timeline_in,
+      });
+    }
+  },
+});
+
+const leftoverExport = [
+  {
+    name: "corners-relink",
+    what: "#350 at relink: an offline SVG relinked to an SVG named .png and to a page named .svg, each with notes past the first 64 KiB read: refused in exact words, the catalog unchanged; then the right file, the folder sweep passing over a page named as the other SVG",
+    exportProject: true,
+    async run(t) {
+      const dir = t.state.files.crDir;
+      const imp = async (file) => {
+        const out = await t.state.call("import_media", { source: { path: file } });
+        if (out.payload?.ok !== true)
+          throw new Error(`import ${path.basename(file)}: ${brief(out.text, 200)}`);
+        return rows(t.state.id).find((r) => r.id === out.payload.media_ref);
+      };
+      const logoRow = await imp(path.join(dir, "orig", "cr-logo.svg"));
+      const markRow = await imp(path.join(dir, "orig", "cr-mark.svg"));
+      const at = nextFree(t);
+      await placeAt(t, logoRow, at);
+      renameSync(path.join(dir, "orig"), path.join(dir, "orig-gone"));
+      const tile = (name) => `[data-artdaddy-drop="library"] button[title=${JSON.stringify(name)}]`;
+      await t.app.d
+        .click('[data-artdaddy-drop="library"] button[title="Refresh files"]')
+        .catch(() => {});
+      const offline = await t.app.d
+        .waitFor(
+          `["cr-logo.svg", "cr-mark.svg"].every((n) => (document.querySelector(${JSON.stringify('[data-artdaddy-drop="library"] button[title="')} + n + '"]')?.innerText ?? '').includes('Media Offline'))`,
+          20_000,
+          200,
+        )
+        .catch(() => false);
+      t.check("both show Media Offline in the library", !!offline);
+      const catalog = path.join(projectDir(t.state.id), "internals", "library.json");
+      const relinkTo = async (file) => {
+        await rightClick(t.app.d, tile("cr-logo.svg"));
+        await t.app.d.clickText("Relink…", { ms: 5000 });
+        const answered = nativeDialog(t.app.pid, [
+          "-Kind",
+          "save",
+          "-Title",
+          "Locate*",
+          "-Path",
+          file,
+          "-TimeoutMs",
+          "60000",
+        ]);
+        await sleep(400);
+        if (!answered.ok) {
+          nativeDialog(t.app.pid, ["-Kind", "sweep", "-TimeoutMs", "5000"]);
+          throw new NotRun(
+            `the Locate dialog did not take the name typed into its box: ${JSON.stringify(answered)}`,
+          );
+        }
+      };
+      const toastSays = (words) =>
+        t.app.d
+          .waitFor(
+            `[...document.querySelectorAll('button,div,span,p')].map((e) => (e.textContent ?? '').trim()).find((x) => ${words instanceof RegExp ? `${words}.test(x)` : `x === ${JSON.stringify(words)}`}) ?? null`,
+            20_000,
+            100,
+          )
+          .catch(() => null);
+      // What the library's message says now, for a check that did not find its words.
+      const toastNow = () =>
+        t.app.d
+          .eval(
+            `[...document.querySelectorAll('[data-artdaddy-drop="library"] button')].map((e) => (e.textContent ?? '').trim()).filter((x) => /^(Relinked|'|Copied)/.test(x))`,
+          )
+          .catch(() => null);
+      for (const [file, words] of [
+        [
+          path.join(dir, "bad", "notes-svg.png"),
+          "'notes-svg.png' is an SVG picture, but its file name does not end in .svg, so it would not be read as one. Rename it to end in .svg, then relink it.",
+        ],
+        [
+          path.join(dir, "bad", "notes-page.svg"),
+          "'notes-page.svg' can't be used: it starts like an SVG picture, but what is in it is not one.",
+        ],
+      ]) {
+        const before = readFileSync(catalog);
+        await relinkTo(file);
+        const shown = await toastSays(words);
+        t.check(
+          `relinked to ${path.basename(file)} (notes past 64 KiB): refused in words, exactly`,
+          shown === words,
+          shown ?? JSON.stringify(await toastNow()),
+        );
+        await sleep(500);
+        t.check(
+          `relinked to ${path.basename(file)}: the catalog is unchanged, byte for byte`,
+          readFileSync(catalog).equals(before),
+        );
+      }
+      await relinkTo(path.join(dir, "new", "cr-logo.svg"));
+      // Other scenarios of this project may have left their own media offline: the count is theirs too.
+      const done = await toastSays(/^Relinked 1; \d+ still offline\.$/);
+      t.check(
+        "relinked to the right file: one relinked, the rest still offline",
+        !!done,
+        done ?? JSON.stringify(await toastNow()),
+      );
+      const markNow = rows(t.state.id).find((r) => r.id === markRow.id);
+      t.check(
+        "the folder sweep passed over cr-mark.svg in the new folder (a page after 70 KiB of notes): the other entry still points where it did",
+        path.resolve(String(markNow?.path)) === path.resolve(String(markRow.path)),
+        markNow?.path,
+      );
+      const again = await stageAt(
+        t,
+        at + 10,
+        (pic) => share(pic, isRed) > 0.03 && share(pic, isBlue) > 0.03,
+        "stage-corners-relinked",
+        30_000,
+      );
+      t.check("the entry works again: the preview shows it", again.ok);
+    },
+  },
+  reimportScenario("mcp", "over MCP (import_media)"),
+  reimportScenario("plus", "with the library's + button"),
+  reimportScenario("menu", "with File > Import Media"),
+  reimportScenario("drop", "by a drag from the shell onto the library"),
+  reimportScenario("track", "by a drag from the shell onto a track"),
+  reimportScenario("chat", "by a drag from the shell onto the chat box (never sent)"),
+  {
+    name: "reimport-relink",
+    what: "The review's finding at relink: an offline SVG relinked to a file it shares a picture with that has turned blue since it was imported red: the relinked entry's picture, poster, tile, clip and preview show blue",
+    exportProject: true,
+    async run(t) {
+      const { a, b } = t.state.files.reimport.relink;
+      const ra = await importBy(t, "mcp", a);
+      const rb = await importBy(t, "mcp", b);
+      const at = nextFree(t);
+      const clip = await placeAt(t, ra, at);
+      const before = await appPicture(t, rb.id);
+      t.check(
+        "first, the picture the app reads for the second file is red",
+        !!before?.path && existsSync(before.path) && colourShares(before.path).red > 0.5,
+        JSON.stringify(before),
+      );
+      writeFileSync(b, swapSvg("blue", "relink-b"));
+      renameSync(path.dirname(a), `${path.dirname(a)}-gone`);
+      await t.app.d
+        .click('[data-artdaddy-drop="library"] button[title="Refresh files"]')
+        .catch(() => {});
+      await sleep(1500);
+      // Both rows are named swap-relink.svg: the offline one is the tile that says so.
+      const offlineTile = `[data-artdaddy-drop="library"] button[title="swap-relink.svg"]`;
+      const where = await t.app.d
+        .eval(`(() => { const all = [...document.querySelectorAll(${JSON.stringify(offlineTile)})];
+        const i = all.findIndex((e) => (e.innerText ?? '').includes('Media Offline')); if (i < 0) return null;
+        all[i].setAttribute('data-qa-offline', '1'); return i; })()`);
+      if (where === null) throw new NotRun("no offline swap-relink.svg tile to relink");
+      await rightClick(t.app.d, '[data-qa-offline="1"]');
+      await t.app.d.clickText("Relink…", { ms: 5000 });
+      const answered = nativeDialog(t.app.pid, [
+        "-Kind",
+        "save",
+        "-Title",
+        "Locate*",
+        "-Path",
+        b,
+        "-TimeoutMs",
+        "60000",
+      ]);
+      await sleep(400);
+      if (!answered.ok) {
+        nativeDialog(t.app.pid, ["-Kind", "sweep", "-TimeoutMs", "5000"]);
+        throw new NotRun(
+          `the Locate dialog did not take the name typed into its box: ${JSON.stringify(answered)}`,
+        );
+      }
+      const now = await eventually(
+        () => {
+          const r = rows(t.state.id).find((x) => x.id === ra.id);
+          return r && path.resolve(String(r.path)) === path.resolve(b) ? r : null;
+        },
+        20_000,
+        200,
+      );
+      if (!t.check("relinked: the entry points at the blue file now", !!now, JSON.stringify(now)))
+        return;
+      // Relink is no import: as on staging (#102), the picture drawn for that file before it changed may stay.
+      await judgeBlue(t, "relink: relinked to the file turned blue", now, clip, {
+        known: KNOWN_STALE_RELINK,
+        all: true,
+      });
+      const other = await appPicture(t, rb.id);
+      if (other?.path && existsSync(other.path))
+        t.note(
+          `relink: the other row of that file (imported red, edited in place) shows ${JSON.stringify(colourShares(other.path))}`,
+        );
+    },
+  },
+  {
+    name: "reimport-export",
+    what: "The review's finding in an exported file: every re-imported (and relinked) SVG blue at its own time",
+    exportProject: true,
+    async run(t) {
+      const placed = t.state.reimportExport ?? [];
+      const old = t.state.reimportOld ?? [];
+      if (!placed.length) throw new NotRun("no re-import placed a clip");
+      await exportAndJudge(t, "reimport-automatic", [...placed, ...old], (c, pic, whole) => {
+        const blue = share(pic, isBlue);
+        const red = share(pic, isRed);
+        const said = `blue ${blue.toFixed(3)} red ${red.toFixed(3)}`;
+        if (old.includes(c)) t.note(`export: ${c.label} shows ${said} at frame ${c.at + 15}`);
+        else if (c.known)
+          t.knownBug(
+            c.known,
+            `export: ${c.label} is blue at frame ${c.at + 15}`,
+            whole && blue > 0.5 && red < 0.02,
+            said,
+          );
+        else
+          t.check(
+            `export: ${c.label} is blue at frame ${c.at + 15}`,
+            whole && blue > 0.5 && red < 0.02,
+            said,
+          );
+      });
+      // What the stage shows of them once the project is opened again (its preview starts afresh): recorded.
+      await openMenu(t.app.d, "File", "Close Project");
+      await t.app.d.waitFor("!location.pathname.startsWith('/p/')", 20_000);
+      await t.app.d.clickText(EXPORT_PROJECT, { sel: "li > button", exact: false, ms: 15_000 });
+      await t.app.d.waitFor(
+        `decodeURIComponent(location.pathname) === ${JSON.stringify(`/p/${t.state.id}`)}`,
+        60_000,
+      );
+      await t.app.d.waitFor("!!document.querySelector('[data-track-id]')", 60_000);
+      for (const c of [...placed, ...old]) {
+        const s = await stageAt(
+          t,
+          c.at + 10,
+          (pic) => share(pic, isBlue) > 0.5 || share(pic, isRed) > 0.5,
+          `stage-reopened-${c.label.replace(/\W+/g, "-")}`,
+          20_000,
+        );
+        t.note(
+          `reopened: the stage shows ${c.label} ${s.pic ? `blue ${share(s.pic, isBlue).toFixed(3)} red ${share(s.pic, isRed).toFixed(3)}` : "nothing"}`,
+        );
+      }
+    },
+  },
+];
+
+scenarios.splice(
+  scenarios.findIndex((s) => s.name === "export"),
+  0,
+  ...leftoverMain,
+);
+scenarios.push(...leftoverExport);
+
+// ---------------------------------------------------------------------------------------------------------------
 
 async function startStandIn() {
   const log = path.join(runDir, "stand-in.log");
@@ -2708,6 +4082,7 @@ async function main() {
       version: "1.0.0",
       guard: () => portVerifiedFor !== null && portVerifiedFor === app.pid,
     });
+    state.client = client;
     const guarded = async (send) => {
       if (!verifyPort(app).ours)
         throw new NotOurPort(`port ${MCP_PORT} is not held by this run's app (pid ${app.pid})`);
