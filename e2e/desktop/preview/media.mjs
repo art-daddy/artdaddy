@@ -14,6 +14,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -118,11 +119,13 @@ function x264(o) {
   ];
 }
 
-function x265({ w, h, r = 30, d, bg, pix, profile, rate }) {
+/** An HEVC clip: `entry` is the sample entry (`hvc1`, or `hev1` with its parameter sets in band), `tag` the colour tags
+ *  (this ffmpeg's libx265 writes them into the stream's VUI too). x265 makes open GOPs (CRA keyframes) by default. */
+function x265({ w, h, r = 30, d, bg, pix, profile, rate, entry = "hvc1", tag = BT709 }) {
   return [
     ...sine(d),
     "-filter_complex",
-    withBar({ w, h, r, d, bg, post: tagFrames(BT709) }),
+    withBar({ w, h, r, d, bg, post: tagFrames(tag) }),
     "-map",
     "[v]",
     ...AAC,
@@ -135,12 +138,12 @@ function x265({ w, h, r = 30, d, bg, pix, profile, rate }) {
     "-pix_fmt",
     pix,
     "-tag:v",
-    "hvc1",
+    entry,
     "-b:v",
     rate,
     "-x265-params",
     "log-level=error:keyint=30:min-keyint=30",
-    ...BT709,
+    ...tag,
     "-t",
     String(d),
   ];
@@ -148,6 +151,76 @@ function x265({ w, h, r = 30, d, bg, pix, profile, rate }) {
 
 const HD = { w: 1920, h: 1080 };
 const UHD = { w: 3840, h: 2160 };
+const HLG = tags("bt2020nc", "bt2020", "arib-std-b67", "tv");
+const PQ = tags("bt2020nc", "bt2020", "smpte2084", "tv");
+/** A 10 s HEVC clip of one kind, at 1080p or 4K. */
+const hv = (name, size, o) => ({
+  name,
+  args: x265({
+    ...size,
+    d: 10,
+    bg: testsrc(size.w, size.h, 30, 10, size.w > 2000 ? 10 : 6),
+    rate: size.w > 2000 ? "20M" : "6M",
+    ...o,
+  }),
+});
+/** The HEVC kinds of art-daddy/artdaddy#104: only 8-bit 4:2:0 Main in an `hvc1` entry, SDR, can be approved where the
+ *  web view passes the HEVC check; 8-bit `hev1`, Main 10, HLG and PQ (10-bit, and an 8-bit stream tagged HLG) keep
+ *  their copy everywhere. On a PC whose web view refuses HEVC, every one keeps its copy. */
+export const HEVC_KINDS = [
+  hv("hv8_hvc1_1080.mp4", HD, { pix: "yuv420p", profile: "main" }),
+  hv("hv8_hev1_1080.mp4", HD, { pix: "yuv420p", profile: "main", entry: "hev1" }),
+  hv("hv10_1080.mp4", HD, { pix: "yuv420p10le", profile: "main10" }),
+  hv("hv_hlg10_1080.mov", HD, { pix: "yuv420p10le", profile: "main10", tag: HLG }),
+  hv("hv_hlg8_1080.mp4", HD, { pix: "yuv420p", profile: "main", tag: HLG }),
+  hv("hv8_hvc1_4k.mp4", UHD, { pix: "yuv420p", profile: "main" }),
+  hv("hv8_hev1_4k.mp4", UHD, { pix: "yuv420p", profile: "main", entry: "hev1" }),
+  hv("hv10_4k.mp4", UHD, { pix: "yuv420p10le", profile: "main10" }),
+  hv("hv_pq10_4k.mp4", UHD, { pix: "yuv420p10le", profile: "main10", tag: PQ }),
+  hv("hv_hlg10_4k.mov", UHD, { pix: "yuv420p10le", profile: "main10", tag: HLG }),
+];
+/** Fragmented MP4 (`-movflags +empty_moov+frag_keyframe`, as some cameras, screen recorders and web exports write it):
+ *  an empty moov, then a moof and an mdat per keyframe, so every sample past the first fragment is listed only in a
+ *  moof further into the file. A reader that stops at the first moof sees the first second. */
+const FRAG = "+empty_moov+frag_keyframe";
+export const FRAGMENTED = [
+  {
+    name: "frag_h264_1080.mp4",
+    movflags: FRAG,
+    args: x264({ ...HD, d: 12, bg: testsrc(1920, 1080, 30, 12, 6), rate: "10M" }),
+  },
+  {
+    name: "frag_h264_4k.mp4",
+    movflags: FRAG,
+    args: x264({
+      ...UHD,
+      d: 12,
+      bg: testsrc(3840, 2160, 30, 12, 12),
+      rate: "45M",
+      extra: ["-level", "5.1"],
+    }),
+  },
+  {
+    name: "frag_hevc_1080.mp4",
+    movflags: FRAG,
+    args: x265({
+      ...HD,
+      d: 12,
+      bg: testsrc(1920, 1080, 30, 12, 6),
+      pix: "yuv420p",
+      profile: "main",
+      rate: "10M",
+    }),
+  },
+  // The same H.264 with its first fragment 3 MiB into the file: a free box between the moov and the first moof. Data
+  // offsets are relative to each moof and there is no mfra index, so nothing in the file points across the gap.
+  {
+    name: "frag_h264_late.mp4",
+    movflags: `${FRAG}+default_base_moof+skip_trailer`,
+    args: x264({ ...HD, d: 12, bg: testsrc(1920, 1080, 30, 12, 6), rate: "10M" }),
+    post: (file) => insertFreeAfterMoov(file, 3 << 20),
+  },
+];
 /** A 5 s 1080p colour-bar clip of one H.264 kind. */
 const kind = (name, o) => ({
   name,
@@ -318,6 +391,22 @@ export const CLIPS = [
       params: "open-gop=1:b-pyramid=normal:scenecut=0",
     }),
   },
+  // The same open GOPs over 30 s, long enough for the smoothness walk (seeks, a 10 s scrub, 20 s of playback). A fixed
+  // P B B B pattern (b-adapt=0) puts three B-frames before each keyframe that are decoded after it: its leading
+  // pictures (57 to 59 before 60, 117 to 119 before 120...), which refer to the GOP before.
+  {
+    name: "bframes_opengop30.mp4",
+    args: x264({
+      ...HD,
+      d: 30,
+      bg: testsrc(1920, 1080, 30, 30, 4),
+      gop: 60,
+      bf: 3,
+      params: "open-gop=1:b-adapt=0:b-pyramid=normal:scenecut=0",
+    }),
+  },
+  ...HEVC_KINDS,
+  ...FRAGMENTED,
 ];
 
 /** The clip named `name` from `CLIPS`. */
@@ -362,9 +451,10 @@ export function ensureMedia(dir, names = CLIPS.map((c) => c.name), log = console
       const fmt = MUX[path.extname(name)];
       run(
         ffmpegPath(),
-        [...head, ...c.args, "-movflags", "+faststart", "-f", fmt, tmp],
+        [...head, ...c.args, "-movflags", c.movflags ?? "+faststart", "-f", fmt, tmp],
         `make ${name}`,
       );
+      if (c.post) c.post(tmp);
     }
     renameSync(tmp, target);
     out[name] = { made: true, ms: Date.now() - t0, bytes: statSync(target).size };
@@ -617,4 +707,108 @@ export function rgbDiff(a, b, w = 320, h = 180, skipTop = 1 / 10) {
   let worst = 0;
   for (const [s, n] of blocks.values()) worst = Math.max(worst, s / n);
   return { mean: +(sum / count).toFixed(2), worstBlock: +worst.toFixed(1) };
+}
+
+/** The top-level boxes of an ISO base media file (MP4, MOV): type, where it starts and its size. */
+export function topBoxes(file) {
+  const buf = readFileSync(file);
+  const out = [];
+  let at = 0;
+  while (at + 8 <= buf.length) {
+    let size = buf.readUInt32BE(at);
+    const type = buf.toString("latin1", at + 4, at + 8);
+    if (size === 1) size = Number(buf.readBigUInt64BE(at + 8));
+    else if (size === 0) size = buf.length - at;
+    if (size < 8) break;
+    out.push({ type, at, size });
+    at += size;
+  }
+  return out;
+}
+
+/** How a file is laid out in fragments: how many moof boxes, where the first starts, the largest mdat. */
+export function fragInfo(file) {
+  const boxes = topBoxes(file);
+  const moofs = boxes.filter((b) => b.type === "moof");
+  const mdats = boxes.filter((b) => b.type === "mdat");
+  return {
+    order: [...new Set(boxes.map((b) => b.type))],
+    moofs: moofs.length,
+    firstMoofAt: moofs[0]?.at ?? null,
+    secondMoofAt: moofs[1]?.at ?? null,
+    lastMoofAt: moofs[moofs.length - 1]?.at ?? null,
+    moovSize: boxes.find((b) => b.type === "moov")?.size ?? null,
+    largestMdat: Math.max(0, ...mdats.map((b) => b.size)),
+    bytes: statSync(file).size,
+  };
+}
+
+/** Rewrite `file` with a `free` box of `bytes` right after its moov. Valid only where nothing in the file addresses
+ *  the bytes after the moov absolutely (moof-relative data offsets and no mfra, as `+default_base_moof+skip_trailer`
+ *  writes it). */
+export function insertFreeAfterMoov(file, bytes) {
+  const buf = readFileSync(file);
+  const moov = topBoxes(file).find((b) => b.type === "moov");
+  if (!moov) throw new Error(`no moov in ${file}`);
+  const cut = moov.at + moov.size;
+  const free = Buffer.alloc(bytes);
+  free.writeUInt32BE(bytes, 0);
+  free.write("free", 4, "latin1");
+  writeFileSync(file, Buffer.concat([buf.subarray(0, cut), free, buf.subarray(cut)]));
+}
+
+/** An open GOP's leading pictures: each frame (by its index in presentation order) decoded after a keyframe but shown
+ *  before it, with that keyframe. Read from ffprobe's packets, which come in decode order. */
+export function leadingFrames(file) {
+  const r = run(
+    ffprobePath(),
+    [
+      "-v",
+      "error",
+      "-select_streams",
+      "v:0",
+      "-show_entries",
+      "packet=pts,dts,flags",
+      "-of",
+      "csv=p=0",
+      file,
+    ],
+    `ffprobe packets ${file}`,
+  );
+  const packets = r.stdout
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => {
+      const [pts, dts, flags = ""] = line.split(",");
+      return { pts: Number(pts), dts: Number(dts), key: flags.includes("K") };
+    });
+  const order = new Map(
+    [...packets].sort((a, b) => a.pts - b.pts).map((p, index) => [p.pts, index]),
+  );
+  const out = [];
+  let key = null;
+  for (const p of packets) {
+    if (p.key) key = p;
+    else if (key && p.pts < key.pts) out.push({ frame: order.get(p.pts), key: order.get(key.pts) });
+  }
+  return out;
+}
+
+/** ffmpeg's decode of frame `index` of `file`, decoded from the file's start (an accurate seek with -ss starts at the
+ *  keyframe after an open GOP's leading pictures and drops them, so at 1.9 s of bframes_opengop30.mp4 it gives frame
+ *  60, not 57): its barcode and its picture as RGB24 of 320x180, kept in `.ref/` beside the file for the next run. */
+export function frameRef(file, index) {
+  const dir = path.join(path.dirname(file), ".ref");
+  const base = path.join(dir, `${path.basename(file)}.${index}`);
+  if (existsSync(`${base}.json`))
+    return {
+      n: JSON.parse(readFileSync(`${base}.json`, "utf8")).n,
+      rgb: existsSync(`${base}.rgb`) ? readFileSync(`${base}.rgb`) : null,
+    };
+  mkdirSync(dir, { recursive: true });
+  const rgb = ffmpegFrameRgb(file, { index });
+  const n = ffmpegFrameNumber(file, { index });
+  if (rgb) writeFileSync(`${base}.rgb`, rgb);
+  writeFileSync(`${base}.json`, JSON.stringify({ n }));
+  return { n, rgb };
 }

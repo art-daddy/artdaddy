@@ -2,6 +2,9 @@
 
 QA of art-daddy/backlog#294 in the real app, on this PC's WebView2 and graphics chip: an H.264 video of the kind the
 preview's check clip proves plays from its original in a RELEASE build, and every other kind keeps its preview copy.
+Since art-daddy/artdaddy#104 it also covers the HEVC check (an 8-bit `hvc1` HEVC plays from its original only where the
+web view decodes the HEVC check clip right; everywhere else every HEVC keeps its copy), the reader's seek into an open
+GOP, and fragmented MP4s.
 
 A dev server cannot show that bug: only a production build (`vite build`, what `tauri build` bundles) inlines the small
 H.264 check clip as a `data:` URL. So this lane never runs `tauri dev`. It serves a built page (`vite build --mode e2e`)
@@ -35,6 +38,27 @@ and `VideoDecoder.isConfigSupported` for each), `window` (what the stage shows b
 page, then with the probe, then with screenshots, the app's life checked after each step), `kinds16` (all sixteen kinds
 on one timeline), `cleanup`.
 
+For #104:
+
+- `proof` also imports an 8-bit HEVC and asks the web view about HEVC (`VideoDecoder.isConfigSupported`); a page with
+  the HEVC check (its bundle inlines a second clip, with an `hvcC` box) names that answer in every marker
+  (`<key>.r4.m2.h264-1.hevc-0.webok`).
+- `hevckinds`: every HEVC kind (8-bit `hvc1` and `hev1`, Main 10, PQ, HLG 10-bit in a `.mov`, an 8-bit stream tagged
+  HLG), 1080p and 4K, each in a project of its own: its copy, the poster until the copy's picture, the marker, and the
+  copy's bytes (`copySha`), so two builds can be compared.
+- `first --smooth --given 57,60,117,177,297`: also the frame the stage settles on at each given frame, set by a click on
+  the transport at that frame's own time, against ffmpeg's decode of that frame from the file's start
+  (`media.mjs` `frameRef`; an `-ss` seek drops an open GOP's leading pictures). `bframes_opengop30.mp4` has three
+  leading pictures before every keyframe (57 to 59 before 60, and so on).
+- `mixed`: H.264 originals and HEVC copies cut together every 2.5 s, played across every cut; each clip is a span whose
+  frame numbers no neighbour or poster shares, so a black or foreign picture at a cut is seen.
+- `frag`: fragmented MP4s (`+empty_moov+frag_keyframe`; H.264 1080p and 4K, HEVC, and an H.264 whose first fragment
+  starts 3 MiB in), each played from its first frame to its end and scrubbed across its later fragments.
+- `export --export-files a,b`: which two clips the export holds.
+- `old-create` / `old-reopen --set frag`: a fragmented H.264 approved under one build, reopened under another; `--set
+main` (the default) holds an approved H.264, an H.264 and two HEVC with copies, and a VP9.
+- `--prefix sweep_<item>` names the projects (default `sweep_qa101`); the lane removes only its own.
+
 A scenario that loses the app keeps what it found, and the next one starts the app again. Each launch records how the
 process ended.
 
@@ -60,5 +84,6 @@ report says `lab` READY.
 
 The page talks only to the export lane's stand-in server (`../export/backend.mjs`: 503 for everything but the build
 check, `/auth/` included). No model and no paid tool is called. The web view is muted (the clips carry a tone).
-Projects are named `sweep_qa101-...` and removed at the end. The lane refuses to run while another ArtDaddy holds the
+Projects are named `sweep_<item>-...` (`--prefix`) and removed at the end. The lane refuses to run while another
+ArtDaddy holds the
 MCP port (19787); when another program holds it, the app's MCP door opens on the lane's side port (19791).

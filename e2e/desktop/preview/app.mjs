@@ -104,19 +104,27 @@ export function buildPage(outDir, log) {
   return info;
 }
 
-/** Whether a built page inlines the H.264 check clip as a data: URL (a production build does; a dev server never). */
+/** Whether a built page inlines the decode check clips as data: URLs (a production build does; a dev server never), and
+ *  which codec each inlined clip carries (its avcC or hvcC box): staging since #101 inlines the H.264 clip, #104 adds
+ *  the HEVC one (src/preview/hevcCheck.mp4). */
 export function inspectDist(outDir) {
   const assets = path.join(outDir, "assets");
   let inlined = 0;
   let fileClip = [];
+  const checkClips = [];
   for (const name of existsSync(assets) ? readdirSync(assets) : []) {
-    if (/h264Calibration.*\.mp4$/.test(name)) fileClip.push(name);
+    if (/(h264Calibration|hevcCheck).*\.mp4$/.test(name)) fileClip.push(name);
     if (!name.endsWith(".js")) continue;
     // The clip's ftyp box, base64: "AAAAIGZ0eXBpc29t" (size 32, "ftypisom") follows "data:video/mp4;base64,".
     const text = readFileSync(path.join(assets, name), "utf8");
     inlined += text.split("data:video/mp4;base64,").length - 1;
+    for (const m of text.matchAll(/data:video\/mp4;base64,([A-Za-z0-9+/=]+)/g)) {
+      const bytes = Buffer.from(m[1], "base64");
+      const box = ["avcC", "hvcC"].find((b) => bytes.includes(Buffer.from(b, "latin1"))) ?? null;
+      checkClips.push({ asset: name, bytes: bytes.length, box });
+    }
   }
-  return { dataUrlClips: inlined, clipFiles: fileClip };
+  return { dataUrlClips: inlined, clipFiles: fileClip, checkClips };
 }
 
 /** Compile the shell with this lane's identity into the shared cargo target, then stage it (exe copied, sidecars and
