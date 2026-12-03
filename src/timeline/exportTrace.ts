@@ -280,6 +280,31 @@ export interface NoProgressQuestion {
   readonly idle: boolean;
 }
 
+/** Whether the PC slept while it watched: a gap between two of its ticks, or between the last one and the reading, far longer than
+ *  their rhythm ({@link SLEEP_GAP_SECONDS}), as a {@link RunWatch} sees one. It watches the stretch after a render (the file's check and
+ *  its saving), which the estimate learns as part of the export's time and no RunWatch sees (art-daddy/backlog#366). */
+export class SleepWatch {
+  private last: number;
+  private seen = false;
+
+  constructor(private readonly clock: () => number = Date.now) {
+    this.last = clock();
+  }
+
+  /** Call every few seconds. */
+  tick(): void {
+    const now = this.clock();
+    if (now - this.last > SLEEP_GAP_SECONDS * 1000) this.seen = true;
+    this.last = now;
+  }
+
+  /** Whether the PC slept from the watch's start until now. */
+  slept(): boolean {
+    this.tick();
+    return this.seen;
+  }
+}
+
 /** Watches one running export for movement.
  *
  *  Feed it the progress the process prints (`chunk`) and call `tick` every few seconds. Movement is what ffmpeg really

@@ -1,8 +1,9 @@
-// What the history of finished exports keeps as each one is learned (withLearned, learnedHistory in exportOptions.ts), over
-// generated histories. The estimate says an export will take what the slowest matching earlier one took (scaled to its size), so
-// one measurement whose time was not this PC working would hold every later estimate of its kind: on the QA build of 3 Dec a
-// project read "about 66 h 34 min (from earlier exports on this PC)" (art-daddy/backlog#366). Every rule here is read through
-// the estimate itself, the figure a person is shown.
+// What the history of finished exports keeps as each one is learned (withLearned, learnedHistory in exportOptions.ts), and what the
+// estimate reads of it, over generated histories. The estimate says an export will take what the slowest matching earlier one took
+// (scaled to its size), so one measurement whose time was not this PC working would hold every later estimate of its kind: on the QA
+// build of 3 Dec a project read "about 66 h 34 min (from earlier exports on this PC)" (art-daddy/backlog#366). A later export can
+// disprove such a TIME; nothing else a measurement measured goes with it, because the plan decides an export's rung on the memory
+// peaks of the same history (exportRung.ts). Every rule here is read through what the app reads: the estimate and the plan.
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
@@ -12,13 +13,17 @@ import {
   OUTRUN_FACTOR,
   estimateExportFromHistory,
   learnedHistory,
+  peakSamples,
   withLearned,
+  type CalibrationTiming,
   type ExportCalibration,
 } from "./exportOptions";
+import { GIB, planRung } from "./exportPlan";
 
 /** A finished export as the store keeps it, from a few kinds so that many share one: the picture, layers, quality, engine,
- *  encoder and speed revision are what the estimate matches on; the length, the clips and the time are what vary. A
- *  measurement may name no encoder, as every one made before encoders were recorded does: it is the processor's normal one. */
+ *  encoder and speed revision are what the estimate matches on; the length, the clips, the time, the memory peak and its rung are
+ *  what vary. A measurement may name no encoder, as every one made before encoders were recorded does (the processor's normal one),
+ *  and no `timing`, as every one saved before the rule does; or it was learned under the rule (`watched`), or disproved since. */
 const measurement: fc.Arbitrary<ExportCalibration> = fc
   .record({
     picture: fc.constantFrom(
@@ -39,9 +44,17 @@ const measurement: fc.Arbitrary<ExportCalibration> = fc
       fc.double({ min: 0.5, max: 300_000, noNaN: true }),
     ),
     finalBytes: fc.integer({ min: 1, max: 4_000_000_000 }),
-    memoryBytes: fc.option(fc.integer({ min: 1, max: 32_000_000_000 }), { nil: null }),
+    memoryBytes: fc.option(fc.integer({ min: 1, max: 12 * GIB }), { nil: null }),
+    temporaryBytes: fc.option(fc.integer({ min: 0, max: 40 * GIB }), { nil: null }),
+    rung: fc.constantFrom(0, 1, 2),
+    timing: fc.constantFrom<CalibrationTiming | undefined>(
+      undefined,
+      undefined,
+      "watched",
+      "disproved",
+    ),
   })
-  .map((m) => ({
+  .map((m): ExportCalibration => ({
     workload: {
       width: m.picture.width,
       height: m.picture.height,
@@ -61,8 +74,13 @@ const measurement: fc.Arbitrary<ExportCalibration> = fc
     elapsedSeconds: m.elapsedSeconds,
     finalBytes: m.finalBytes,
     memoryBytes: m.memoryBytes,
-    temporaryBytes: null,
+    temporaryBytes: m.temporaryBytes,
+    ...(m.rung === 0 ? {} : { rung: m.rung as 1 | 2 }),
+    ...(m.timing === undefined ? {} : { timing: m.timing }),
   }));
+
+/** A measurement saved before the rule: no `timing`. */
+const legacy = measurement.map(({ timing: _timing, ...rest }): ExportCalibration => rest);
 
 /** What the estimate says `of`'s own project will take, from `history` alone. */
 const said = (of: ExportCalibration, history: readonly ExportCalibration[]) =>
@@ -75,97 +93,158 @@ const said = (of: ExportCalibration, history: readonly ExportCalibration[]) =>
     of.encoder ?? "x264-crf",
   ).seconds;
 
-const isSubsequence = <T>(part: readonly T[], whole: readonly T[]) => {
-  let at = 0;
-  for (const item of whole) if (at < part.length && part[at] === item) at++;
-  return at === part.length;
+/** Everything the estimate and the plan read of `history` for `of`'s project except the time: the sizes, the memory, the temporary
+ *  space, and the rung the plan picks at a few amounts of free memory. */
+const resourcesRead = (of: ExportCalibration, history: readonly ExportCalibration[]) => {
+  const encoder = of.encoder ?? "x264-crf";
+  const { finalBytes, memoryBytes, temporaryBytes } = estimateExportFromHistory(
+    of.workload,
+    of.output,
+    of.quality,
+    of.engine,
+    history,
+    encoder,
+  );
+  const samples = peakSamples(of.workload, of.output, of.quality, of.engine, history, encoder);
+  return {
+    finalBytes,
+    memoryBytes,
+    temporaryBytes,
+    samples,
+    rungs: [0.5, 2, 6, 16].map((free) => planRung({ samples, freeBytes: free * GIB }).rung),
+  };
 };
+
+/** A measurement without its `timing`: what is left once the word on its time is set aside. */
+const measured = ({ timing: _timing, ...rest }: ExportCalibration) => rest;
+
+/** Whether `later` is a time the estimate reads that can disprove another: the current speed revision, not itself disproved, a time. */
+const canDisprove = (later: ExportCalibration) =>
+  later.revision === EXPORT_SPEED_REVISION &&
+  later.timing !== "disproved" &&
+  Number.isFinite(later.elapsedSeconds) &&
+  later.elapsedSeconds > 0;
 
 const LIMIT = 24;
 const history = fc.array(measurement, { maxLength: LIMIT - 1 });
 
 describe("withLearned: the history once a finished export is learned", () => {
-  it("keeps the new measurement last, the earlier ones in their order, nothing invented, at most the limit", () => {
+  it("keeps every earlier measurement in its order and the new one last, up to the limit, and changes nothing of one but the word on its time", () => {
     fc.assert(
       fc.property(fc.array(measurement, { maxLength: 40 }), measurement, (earlier, sample) => {
         const after = withLearned(earlier, sample, LIMIT);
         expect(after.at(-1)).toBe(sample);
-        expect(after.length).toBeLessThanOrEqual(LIMIT);
-        expect(isSubsequence(after.slice(0, -1), earlier)).toBe(true);
+        const kept = earlier.slice(-(LIMIT - 1));
+        expect(after.length).toBe(kept.length + 1);
+        after.slice(0, -1).forEach((entry, index) => {
+          expect(measured(entry)).toEqual(measured(kept[index]));
+          if (entry.timing !== kept[index].timing) expect(entry.timing).toBe("disproved");
+        });
       }),
       { numRuns: 300 },
     );
   });
 
-  it("right after an export, the estimate of its own project is at most eight times what it took", () => {
+  it("never changes what the estimate's sizes and memory, or the plan's rung, read for any project", () => {
     fc.assert(
-      fc.property(history, measurement, (earlier, sample) => {
-        fc.pre(sample.revision === EXPORT_SPEED_REVISION);
-        const seconds = said(sample, withLearned(earlier, sample, LIMIT));
-        expect(seconds).not.toBeNull();
-        expect(seconds!).toBeLessThanOrEqual(Math.ceil(OUTRUN_FACTOR * sample.elapsedSeconds));
+      fc.property(history, measurement, measurement, (earlier, sample, other) => {
+        const before = [...earlier, sample];
+        const after = withLearned(earlier, sample, LIMIT);
+        // Every kind in the history, where a time can be disproved, and one that may be in it or not.
+        for (const project of [sample, ...earlier, other])
+          expect(resourcesRead(project, after)).toEqual(resourcesRead(project, before));
       }),
       { numRuns: 500 },
     );
   });
 
-  it("drops only measurements that say more than eight times what the new one took: another kind, or a slower one within that, stays", () => {
+  it("disproves the time of a measurement saved before the rule exactly when the new one took less than an eighth of it", () => {
     fc.assert(
       fc.property(history, measurement, (earlier, sample) => {
         const after = withLearned(earlier, sample, LIMIT);
-        for (const entry of earlier) {
+        earlier.forEach((entry, index) => {
           const of = said(sample, [entry]);
           const shownWrong =
-            sample.revision === EXPORT_SPEED_REVISION &&
+            entry.timing === undefined &&
+            canDisprove(sample) &&
             of !== null &&
             of > OUTRUN_FACTOR * sample.elapsedSeconds;
-          expect(after.includes(entry)).toBe(!shownWrong);
-        }
+          expect(after[index].timing).toBe(shownWrong ? "disproved" : entry.timing);
+        });
       }),
       { numRuns: 500 },
     );
   });
 
-  it("drops nothing for a measurement the estimate does not read (an older speed revision)", () => {
+  it("right after an export, no time saved before the rule that still counts says more than eight times what it took", () => {
     fc.assert(
-      fc.property(history, measurement, (earlier, sample) => {
-        const old = { ...sample, revision: EXPORT_SPEED_REVISION - 1 };
-        expect(withLearned(earlier, old, LIMIT)).toEqual([...earlier, old]);
+      fc.property(fc.array(legacy, { maxLength: LIMIT - 1 }), measurement, (earlier, sample) => {
+        fc.pre(canDisprove(sample));
+        const counted = said(sample, withLearned(earlier, sample, LIMIT));
+        expect(counted).not.toBeNull();
+        expect(counted!).toBeLessThanOrEqual(Math.ceil(OUTRUN_FACTOR * sample.elapsedSeconds));
       }),
-      { numRuns: 200 },
+      { numRuns: 500 },
     );
   });
 
-  it("drops nothing for a measurement with no time to compare (none, negative, not a number)", () => {
+  it("never touches a measurement learned under the rule, nor one already disproved", () => {
+    fc.assert(
+      fc.property(history, measurement, (earlier, sample) => {
+        const after = withLearned(earlier, sample, LIMIT);
+        earlier.forEach((entry, index) => {
+          if (entry.timing !== undefined) expect(after[index]).toBe(entry);
+        });
+      }),
+      { numRuns: 300 },
+    );
+  });
+
+  it("changes nothing for a new measurement whose time the estimate does not read: an older revision, a disproved one, none at all", () => {
     fc.assert(
       fc.property(
         history,
         measurement,
-        fc.constantFrom(0, -1, Number.NaN, Number.POSITIVE_INFINITY),
-        (earlier, sample, elapsedSeconds) => {
-          // An earlier measurement of its very kind is always there to be dropped.
-          const sameKind = { ...sample, revision: EXPORT_SPEED_REVISION, elapsedSeconds: 60 };
+        fc.constantFrom<Partial<ExportCalibration>>(
+          { revision: EXPORT_SPEED_REVISION - 1 },
+          { timing: "disproved" },
+          { elapsedSeconds: 0 },
+          { elapsedSeconds: -1 },
+          { elapsedSeconds: Number.NaN },
+          { elapsedSeconds: Number.POSITIVE_INFINITY },
+        ),
+        (earlier, sample, unread) => {
+          // An earlier measurement of its very kind, saved before the rule and far slower, is always there to be disproved.
+          const sameKind: ExportCalibration = {
+            ...measured(sample),
+            revision: EXPORT_SPEED_REVISION,
+            elapsedSeconds: 1e9,
+          };
           const before = [...earlier, sameKind];
-          const timeless = { ...sameKind, elapsedSeconds };
+          const timeless = {
+            ...sample,
+            revision: EXPORT_SPEED_REVISION,
+            timing: undefined,
+            ...unread,
+          };
           expect(withLearned(before, timeless, LIMIT)).toEqual([...before, timeless]);
         },
       ),
-      { numRuns: 200 },
+      { numRuns: 300 },
     );
   });
 });
 
 describe("learnedHistory: a saved history read the way it was learned", () => {
-  it("keeps no measurement that a later kept one shows more than eight times too slow, and always the newest", () => {
+  it("leaves no time saved before the rule counting that a later counted time shows more than eight times too slow", () => {
     fc.assert(
       fc.property(fc.array(measurement, { maxLength: 40 }), (saved) => {
-        const kept = learnedHistory(saved, LIMIT);
-        if (saved.length > 0) expect(kept.at(-1)).toBe(saved.at(-1));
-        expect(isSubsequence(kept, saved)).toBe(true);
-        expect(kept.length).toBeLessThanOrEqual(LIMIT);
-        kept.forEach((later, j) => {
-          if (later.revision !== EXPORT_SPEED_REVISION) return;
-          for (const earlier of kept.slice(0, j)) {
+        const read = learnedHistory(saved, LIMIT);
+        expect(read.length).toBe(Math.min(saved.length, LIMIT));
+        read.forEach((later, j) => {
+          if (!canDisprove(later)) return;
+          for (const earlier of read.slice(0, j)) {
+            if (earlier.timing !== undefined) continue;
             const of = said(later, [earlier]);
             if (of !== null) expect(of).toBeLessThanOrEqual(OUTRUN_FACTOR * later.elapsedSeconds);
           }
@@ -175,17 +254,28 @@ describe("learnedHistory: a saved history read the way it was learned", () => {
     );
   });
 
-  it("reads a history it kept back unchanged: what is saved is what the next session reads", () => {
+  it("never changes what the plan and the sizes read of a saved history", () => {
+    fc.assert(
+      fc.property(fc.array(measurement, { maxLength: LIMIT }), measurement, (saved, other) => {
+        const read = learnedHistory(saved, LIMIT);
+        for (const project of [...saved, other])
+          expect(resourcesRead(project, read)).toEqual(resourcesRead(project, saved));
+      }),
+      { numRuns: 400 },
+    );
+  });
+
+  it("reads a history it read before back unchanged: what is saved is what the next session reads", () => {
     fc.assert(
       fc.property(fc.array(measurement, { maxLength: 40 }), (saved) => {
-        const kept = learnedHistory(saved, LIMIT);
-        expect(learnedHistory(kept, LIMIT)).toEqual(kept);
+        const read = learnedHistory(saved, LIMIT);
+        expect(learnedHistory(read, LIMIT)).toEqual(read);
       }),
       { numRuns: 300 },
     );
   });
 
-  it("one export that waited hours is dropped by the next export of the same project that did not", () => {
+  it("one export that waited hours stops counting at the next export of the same project that did not, and keeps the rest", () => {
     const project: ExportCalibration = {
       workload: {
         width: 1920,
@@ -205,16 +295,39 @@ describe("learnedHistory: a saved history read the way it was learned", () => {
       revision: EXPORT_SPEED_REVISION,
       elapsedSeconds: 240,
       finalBytes: 90_000_000,
-      memoryBytes: null,
+      memoryBytes: 1.2 * GIB,
       temporaryBytes: null,
     };
-    const waited = { ...project, elapsedSeconds: 66 * 3600 + 34 * 60 };
+    const waited = { ...project, elapsedSeconds: 66 * 3600 + 34 * 60, memoryBytes: 2.5 * GIB };
     expect(said(project, learnedHistory([waited], LIMIT))).toBe(waited.elapsedSeconds);
-    expect(said(project, learnedHistory([waited, project], LIMIT))).toBe(240);
+    const read = learnedHistory([waited, project], LIMIT);
+    expect(said(project, read)).toBe(240);
+    expect(read).toEqual([{ ...waited, timing: "disproved" }, project]);
     // A measurement that names no encoder (every one made before encoders were recorded) is the processor's normal one, on
     // either side.
     const unnamed = ({ encoder: _encoder, ...rest }: ExportCalibration): ExportCalibration => rest;
     expect(said(project, learnedHistory([unnamed(waited), project], LIMIT))).toBe(240);
     expect(said(project, learnedHistory([waited, unnamed(project)], LIMIT))).toBe(240);
+  });
+});
+
+describe("estimateExportFromHistory: a disproved time", () => {
+  it("never counts toward the time, and takes nothing else from the estimate", () => {
+    fc.assert(
+      fc.property(
+        fc.array(fc.tuple(legacy, fc.boolean()), { maxLength: LIMIT }),
+        measurement,
+        (marked, project) => {
+          const saved = marked.map(([entry]) => entry);
+          const judged = marked.map(([entry, disproved]) =>
+            disproved ? { ...entry, timing: "disproved" as const } : entry,
+          );
+          const counted = marked.filter(([, disproved]) => !disproved).map(([entry]) => entry);
+          expect(said(project, judged)).toBe(said(project, counted));
+          expect(resourcesRead(project, judged)).toEqual(resourcesRead(project, saved));
+        },
+      ),
+      { numRuns: 400 },
+    );
   });
 });

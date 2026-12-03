@@ -105,6 +105,8 @@ function calibration(value: unknown): ExportCalibration | null {
   const rung = raw.rung === 1 || raw.rung === 2 ? raw.rung : null;
   // A summary that is damaged is dropped and the measurement stays: it is worth more without it than not at all.
   const cost = Object.prototype.hasOwnProperty.call(raw, "cost") ? costOf(raw.cost) : null;
+  // What its time is worth (exportOptions.ts): anything but the two words is a measurement saved before them, judged afresh as it is read.
+  const timing = raw.timing === "watched" || raw.timing === "disproved" ? raw.timing : null;
   return {
     workload: Object.fromEntries(
       keys.map((key) => [key, workload[key]]),
@@ -119,6 +121,7 @@ function calibration(value: unknown): ExportCalibration | null {
     ...(revision === null ? {} : { revision }),
     ...(rung === null ? {} : { rung }),
     ...(cost === null ? {} : { cost }),
+    ...(timing === null ? {} : { timing }),
     elapsedSeconds: Number(raw.elapsedSeconds),
     finalBytes: Number(raw.finalBytes),
     memoryBytes: number(raw.memoryBytes),
@@ -129,7 +132,8 @@ function calibration(value: unknown): ExportCalibration | null {
 function savedCalibrations(): ExportCalibration[] {
   try {
     const raw: unknown = JSON.parse(localStorage.getItem(CALIBRATION_KEY) ?? "[]");
-    // Read the way the samples were learned, so one an older build kept is dropped once a later one outruns it.
+    // Read the way the samples were learned, so the time of one an older build kept stops counting once a later one disproves it
+    // (what else it measured, the memory peak the plan reads among it, is kept).
     return Array.isArray(raw)
       ? learnedHistory(
           raw
