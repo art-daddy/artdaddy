@@ -586,12 +586,12 @@ describe("ChatView", () => {
         render(<ChatView />);
         const row = screen.getByRole("button", { name: /Looking at media/ });
         expect(row.textContent).toContain("0:13");
-        expect(row.textContent).not.toContain("frames");
+        expect(screen.queryByTestId("tool-progress")).toBeNull();
         act(() => {
           useLiveWait.getState().callProgress("c1", { done: 1, total: 4, unit: "frames" });
           vi.advanceTimersByTime(2_000);
         });
-        expect(row.textContent).toContain("— 1 of 4 frames");
+        expect(screen.getByTestId("tool-progress").textContent).toBe("1 of 4 frames");
         expect(row.textContent).toContain("0:15");
       } finally {
         vi.useRealTimers();

@@ -13,8 +13,9 @@ const NOTHING_LIVE: readonly LiveCall[] = [];
 /** A folded run of tool calls: one sentence about what changed, with the raw arguments and
  *  results one click away. The payloads are not hidden, just not the story — a user reading
  *  their own edit history should not have to parse `set_clip_properties`. While a call of the
- *  run is going, the line also says how long it has been going and, when the tool says so, how
- *  far it is ("— 2 of 4 frames 0:07"), so a long look never sits there silent. */
+ *  run is going, the line also says how long it has been going ("Looking at media 0:07") and,
+ *  when the tool counts its own work, how far it is on a small line under it ("2 of 4 frames"),
+ *  so a long look never sits there silent. */
 export default function ToolCalls({ calls, ctx }: { calls: ToolCallView[]; ctx: SummaryContext }) {
   const [open, setOpen] = useState(false);
   const running = calls.some((c) => c.running);
@@ -58,19 +59,19 @@ export default function ToolCalls({ calls, ctx }: { calls: ToolCallView[]; ctx: 
         )}
         <span className="min-w-0 truncate">{summary}</span>
         {clock?.showElapsed && (
-          <>
-            {/* The count gives way first in a narrow pane: the words say what is happening. */}
-            {clock.progress && (
-              <span className="min-w-0 shrink-[100] truncate text-neutral-500">
-                — {clock.progress}
-              </span>
-            )}
-            <span className="shrink-0 tabular-nums text-neutral-500" data-testid="tool-clock">
-              {clockText(clock.elapsedS)}
-            </span>
-          </>
+          <span className="shrink-0 tabular-nums text-neutral-500" data-testid="tool-clock">
+            {clockText(clock.elapsedS)}
+          </span>
         )}
       </button>
+
+      {/* How far the tool says it is, on a line of its own: the chat pane is narrow, and beside the
+          words and the time it was cut off first. */}
+      {clock?.showElapsed && clock.progress && (
+        <div className="mt-0.5 pl-5 text-neutral-500" data-testid="tool-progress">
+          {clock.progress}
+        </div>
+      )}
 
       {/* The first failure's real message, without expanding: a summary that only said
           "Couldn't export the video" would leave the user with nowhere to go. */}

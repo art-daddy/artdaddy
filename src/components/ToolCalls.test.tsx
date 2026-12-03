@@ -97,10 +97,10 @@ describe("a call that is still running says how long, and how far", () => {
     live().callStarted("c1", "inspect_media", Date.now() - 7_000);
     live().callProgress("c1", { done: 2, total: 4, unit: "frames" });
     render(<ToolCalls calls={rowOf("c1")} ctx={ctx} />);
-    expect(screen.getByText("— 2 of 4 frames")).toBeInTheDocument();
+    expect(screen.getByTestId("tool-progress").textContent).toBe("2 of 4 frames");
     expect(clock()).toBe("0:07");
     act(() => live().callProgress("c1", { done: 3, total: 4, unit: "frames" }));
-    expect(screen.getByText("— 3 of 4 frames")).toBeInTheDocument();
+    expect(screen.getByTestId("tool-progress").textContent).toBe("3 of 4 frames");
   });
 
   it("stops the clock the moment the call has its answer", () => {
