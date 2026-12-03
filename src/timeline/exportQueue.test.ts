@@ -374,10 +374,13 @@ describe("required export preflight", () => {
       expect(result).toBe("started");
     });
 
-    it("asks with the warning wording when even the guess passes the time limit", async () => {
+    it("asks with the warning wording when even the guess passes the time limit, and never says it would be stopped", async () => {
       const { shown } = await submitAsked({ duration: 20_000 });
       expect(shown?.warning).toBe(true);
-      expect(shown?.message).toContain("longer than the longest an export may run");
+      expect(shown?.message).toContain("It is estimated to take longer than 8 h");
+      // Nothing stops an export for running long since 2 Dec 2026: the words say what happens instead.
+      expect(shown?.message).toContain("after 4 hours it asks you whether to keep going");
+      expect(shown?.message).not.toMatch(/\bstopped\b/);
       expect(shown?.message).toContain("rough guess");
     });
 
@@ -2283,10 +2286,10 @@ describe("the questions an export asks before it starts", () => {
   });
 
   it("still asks the Export menu about a known problem, in a notice", async () => {
-    const run = await scene({ via: "menu", history: { elapsedSeconds: 40_000 } }); // longer than any export may run
+    const run = await scene({ via: "menu", history: { elapsedSeconds: 40_000 } }); // longer than an export is planned for
     await vi.waitFor(() => expect(shown()?.kind).toBe("notice"));
     expect(shown()?.warning).toBe(true);
-    expect(shown()?.lines.join(" ")).toContain("about 8 h");
+    expect(shown()?.lines.join(" ")).toContain("longer than 8 h.");
     answer("cancel");
     expect(((await run.pending) as ExportRequestError).status).toBe("declined");
     leftNothing();
@@ -2965,7 +2968,12 @@ describe("what a running export publishes for the chat card", () => {
         await whenExportsSettle();
         // 40 s into a render of 160 s: 120 s left, which is exactly 2 min on the grid of whole minutes
         expect(before[0]).toMatchObject({ time_left_s: 120 });
-        expect(rows[0]).toMatchObject({ state: "running", stalled_for_s: 75 });
+        // Nothing reads the processes here, so it is not said to have stalled: only how long it has been quiet, and not
+        // to cancel it (the app stops a hung one by itself).
+        expect(rows[0]).toMatchObject({ state: "running", quiet_for_s: 75 });
+        expect(rows[0]).not.toHaveProperty("stalled_for_s");
+        expect(rows[0]).not.toHaveProperty("working");
+        expect(rows[0].note).toMatch(/Do not cancel it/);
         // The card says "no progress" and no time left (a render that is not moving has no ETA worth
         // reading), and the list says the same.
         expect(rows[0]).not.toHaveProperty("time_left_s");
@@ -3029,8 +3037,9 @@ describe("what a running export publishes for the chat card", () => {
         expect(seen.filter((s) => !onTheGrid(s.time_left_s))).toEqual([]);
         // nothing before the sane render: garbage and an absurd pace make no figure, even after a minute and a half of rendering
         expect(seen.filter((s) => s.at <= 91 && s.time_left_s !== undefined)).toEqual([]);
-        // the sane render does: 0.1 made over the last 20 s at 0.005 a second leaves 0.9 / 0.005 = 180 s, which is 3 min on the grid
-        expect(seen.at(-1)).toEqual({ at: 111, time_left_s: 180 });
+        // the sane render does: 0.1 made over the last 20 s at 0.005 a second leaves 180 s; the whole run since its first picture (5 s) made
+        // 0.1 in 106 s, 954 s left, and the figure stays within 1.5 times of that: 636 s, 10 min on the grid
+        expect(seen.at(-1)).toEqual({ at: 111, time_left_s: 600 });
       } finally {
         vi.useRealTimers();
       }
@@ -3576,32 +3585,20 @@ describe("what happened to an export, as its report tells it", () => {
     }
   });
 
-  describe("an export that makes no progress (the stall stop)", () => {
+  describe("an export that makes no progress (the no-progress question: asked, never stopped)", () => {
     /** A supervised export whose process prints some progress and then goes quiet: it only ends when it is
-     *  aborted, as a killed ffmpeg would. `cancel` wraps the delivery owner's cancel, to hold, refuse or
-     *  break the app's own stop. `activity` is what the app process says the processors are doing, as its sampler does:
-     *  a mark at the start and one every five seconds ("idle" by default: a frozen export, "busy": a heavy one, "none":
-     *  no reading). */
+     *  aborted, as a killed ffmpeg would. `activity` is what the app process says the processors are doing, as its sampler
+     *  does: a mark at the start and one every five seconds ("idle" by default: a frozen export, "busy": a heavy one,
+     *  "none": no reading). Since 2 Dec 2026 the app never stops such an export by itself (art-daddy/backlog#286): where its
+     *  rule fires it asks the person, and only a cancel ends the run. */
     async function frozenExport(
       over: {
         progress?: boolean;
         activity?: "idle" | "busy" | "none";
-        cancel?: (
-          real: (id: string) => Promise<boolean>,
-          calls: string[],
-        ) => (id: string) => Promise<boolean>;
       } = {},
     ) {
       const { fs, store, jobs } = await fresh();
-      const delivery = localDeliveryPort(store);
-      const cancelCalls: string[] = [];
-      const real = delivery.cancel.bind(delivery);
-      const wrapped = over.cancel ? over.cancel(real, cancelCalls) : real;
-      delivery.cancel = async (id) => {
-        cancelCalls.push(id);
-        return wrapped(id);
-      };
-      jobs.delivery = delivery;
+      jobs.delivery = localDeliveryPort(store);
       const submitted = await submitExport({
         store,
         supervisor: jobs,
@@ -3632,45 +3629,61 @@ describe("what happened to an export, as its report tells it", () => {
           throw new Error("ffmpeg render failed (code=255)");
         },
       });
-      return { submitted, jobs, fs, cancelCalls, real };
+      return { submitted, jobs, fs };
+    }
+    const asking = (): boolean => useExportJob.getState().live?.asking === true;
+    const row = async (): Promise<Any> =>
+      ((await manageExportsTool({ action: "list" })) as Any).exports[0];
+    /** The person ends the run, as the question's Stop does, and its report is read. */
+    async function personStops(jobId: string): Promise<Any> {
+      expect(cancelExport(jobId, "person_card")).toBe(true);
+      await whenExportsSettle();
+      await whenExportTelemetrySettles();
+      return lastReport();
     }
 
-    it("does not stop a busy export after three minutes or five: its processors are working, so it gets the ceilings, and the stop at the ceiling says the PC stayed busy", async () => {
+    it("does not ask about a busy export at three minutes or five, and asks at its ceiling without stopping it, in words that do not call it stuck", async () => {
       vi.useFakeTimers({ now: 1_000_000 });
       try {
-        const { fs } = await frozenExport({ activity: "busy" });
+        const { submitted, jobs } = await frozenExport({ activity: "busy" });
         await vi.advanceTimersByTimeAsync(600_000); // ten minutes without a new picture
         expect(listExportRecords()[0].state).toBe("running"); // 0.27.0 stopped it at three
+        expect(asking()).toBe(false);
         await vi.advanceTimersByTimeAsync(295_000);
-        expect(listExportRecords()[0].state).toBe("running");
+        expect(asking()).toBe(false);
         await vi.advanceTimersByTimeAsync(10_000); // the 15 minutes between pictures
-        await whenExportsSettle();
-        await whenExportTelemetrySettles();
-        const record = listExportRecords()[0];
-        expect(record.state).toBe("failed");
-        expect(record.error).toMatch(
-          /no new picture for 15 min although the PC stayed busy \(stalled\)/,
+        expect(asking()).toBe(true);
+        expect(listExportRecords()[0].state).toBe("running"); // 0.29.1 stopped it here
+        expect(jobs.killed).toEqual([]);
+        const asked = await row();
+        expect(asked).toMatchObject({ state: "running", working: true });
+        expect(asked.note).toMatch(
+          /^Waiting for your answer: no new picture for 15 min \(the processor is busy on a heavy part\)\./,
         );
-        expect(await fs.exists(STAGE)).toBe(false);
-        const row = ((await manageExportsTool({ action: "list" })) as Any).exports[0];
-        expect(row).toMatchObject({ state: "failed", failure_code: "time_limit" });
-        const stop = lastReport().trace.find((e: Any) => e.v === "spinning");
-        expect(stop).toMatchObject({ e: "stall_detected", n: 900 });
+        const report = await personStops(submitted.job_id);
+        expect(report.trace.find((e: Any) => e.v === "spinning")).toMatchObject({
+          e: "dialog_shown",
+          n: 900,
+        });
+        expect(story(report)).not.toContain("stall_detected:spinning");
+        expect(report.status).toBe("cancelled");
       } finally {
         vi.useRealTimers();
       }
     });
 
-    it("tells the assistant a quiet export is working once its processors have been busy for the whole three minutes, so it does not cancel a heavy one", async () => {
+    it("tells the assistant a quiet export is working as soon as its processors have been busy for half a minute, never that it stalled, so it does not cancel a heavy one", async () => {
       vi.useFakeTimers({ now: 1_000_000 });
       try {
         const { submitted } = await frozenExport({ activity: "busy" });
         await vi.advanceTimersByTimeAsync(90_000);
-        // The readings do not cover three minutes yet, so nothing is known about the processors: said as it always was.
+        // 0.29.1 said stalled_for_s here: the readings did not cover three minutes, so nothing was known (25 Nov: the agent read
+        // a 'stalled' working export). Half a minute of readings is enough to say it is working now.
         const [early] = ((await manageExportsTool({ action: "list" })) as Any).exports;
-        expect(early).toMatchObject({ state: "running" });
-        expect(early.stalled_for_s).toBeGreaterThanOrEqual(60);
-        expect(early).not.toHaveProperty("working");
+        expect(early).toMatchObject({ state: "running", working: true });
+        expect(early.quiet_for_s).toBeGreaterThanOrEqual(60);
+        expect(early).not.toHaveProperty("stalled_for_s");
+        expect(early.note).toMatch(/do not cancel it for that alone/);
         await vi.advanceTimersByTimeAsync(110_000);
         const [working] = ((await manageExportsTool({ action: "list" })) as Any).exports;
         expect(working).toMatchObject({ state: "running", working: true });
@@ -3685,19 +3698,18 @@ describe("what happened to an export, as its report tells it", () => {
       }
     });
 
-    it("gives a busy export that has made no picture at all thirty minutes, not five", async () => {
+    it("gives a busy export that has made no picture at all thirty minutes before it asks, not five, and keeps it running", async () => {
       vi.useFakeTimers({ now: 1_000_000 });
       try {
-        await frozenExport({ progress: false, activity: "busy" });
+        const { submitted } = await frozenExport({ progress: false, activity: "busy" });
         await vi.advanceTimersByTimeAsync(1_790_000);
-        expect(listExportRecords()[0].state).toBe("running");
+        expect(asking()).toBe(false);
         await vi.advanceTimersByTimeAsync(15_000);
-        await whenExportsSettle();
-        expect(listExportRecords()[0].state).toBe("failed");
-        expect(listExportRecords()[0].error).toMatch(
-          /made no picture in 30 min although the PC stayed busy \(stalled\)/,
-        );
-        expect(lastReport().trace.find((e: Any) => e.v === "slow_start")).toMatchObject({
+        expect(asking()).toBe(true);
+        expect(listExportRecords()[0].state).toBe("running");
+        const report = await personStops(submitted.job_id);
+        expect(report.trace.find((e: Any) => e.v === "slow_start")).toMatchObject({
+          e: "dialog_shown",
           n: 1800,
         });
       } finally {
@@ -3705,88 +3717,87 @@ describe("what happened to an export, as its report tells it", () => {
       }
     });
 
-    it("never stops early on an export it has no reading for, and stops it at the ceiling", async () => {
+    it("never asks early about an export it has no reading for, and asks at the ceiling", async () => {
       vi.useFakeTimers({ now: 1_000_000 });
       try {
         await frozenExport({ activity: "none" });
         await vi.advanceTimersByTimeAsync(895_000);
-        expect(listExportRecords()[0].state).toBe("running");
+        expect(asking()).toBe(false);
         await vi.advanceTimersByTimeAsync(10_000);
-        await whenExportsSettle();
-        expect(listExportRecords()[0].state).toBe("failed");
-        expect(listExportRecords()[0].error).toMatch(/although the PC stayed busy/);
+        expect(asking()).toBe(true);
+        expect(listExportRecords()[0].state).toBe("running");
+        // The app cannot read its processes: it has made no new picture, which is not called "no progress".
+        expect((await row()).note).toMatch(/^Waiting for your answer: no new picture for 15 min\./);
       } finally {
         vi.useRealTimers();
       }
     });
 
-    it("is today's rule when the idle rule is switched off: a busy export is stopped after three minutes", async () => {
+    it("asks nothing and stops nothing while the idle rule is switched off: a hung export runs on, its stall only logged", async () => {
       vi.useFakeTimers({ now: 1_000_000 });
       __setExportFlag("idle_rule", false);
       try {
-        await frozenExport({ activity: "busy" });
-        await vi.advanceTimersByTimeAsync(185_000);
-        await whenExportsSettle();
-        expect(listExportRecords()[0].state).toBe("failed");
-        expect(listExportRecords()[0].error).toMatch(/no progress for 3 min \(stalled\)/);
+        const { submitted, jobs } = await frozenExport();
+        await vi.advanceTimersByTimeAsync(185_000); // 0.29.1 stopped it here as 0.27.0 did
+        expect(listExportRecords()[0].state).toBe("running");
+        await vi.advanceTimersByTimeAsync(30 * 60_000);
+        expect(listExportRecords()[0].state).toBe("running");
+        expect(asking()).toBe(false);
+        expect(jobs.killed).toEqual([]);
+        expect((await row()).note).not.toMatch(/Waiting for your answer/);
+        const report = await personStops(submitted.job_id);
+        expect(story(report)).toContain("stall_detected"); // logged
+        expect(story(report).some((s) => s.startsWith("dialog_shown"))).toBe(false); // never asked
+        expect(report.status).toBe("cancelled");
       } finally {
         __setExportFlag("idle_rule", true);
         vi.useRealTimers();
       }
     });
 
-    it("stops it after three minutes without progress, and says so as a time limit in plain words", async () => {
+    it("asks after three minutes without progress and keeps the export running, telling the assistant it waits for the person's answer", async () => {
       vi.useFakeTimers({ now: 1_000_000 });
       try {
-        const { fs } = await frozenExport();
+        const { submitted, jobs } = await frozenExport();
         await vi.advanceTimersByTimeAsync(170_000);
-        expect(listExportRecords()[0].state).toBe("running"); // not yet
+        expect(asking()).toBe(false); // not yet
         await vi.advanceTimersByTimeAsync(15_000);
-        await whenExportsSettle();
-        await whenExportTelemetrySettles();
-        const record = listExportRecords()[0];
-        expect(record.state).toBe("failed");
-        expect(record.error).toMatch(/no progress for 3 min \(stalled\)/);
-        expect(await fs.exists(DEST)).toBe(false); // nothing was delivered
-        expect(await fs.exists(STAGE)).toBe(false); // and nothing half-made is left
-        const row = ((await manageExportsTool({ action: "list" })) as Any).exports[0];
-        expect(row).toMatchObject({
-          state: "failed",
-          failure_code: "time_limit",
-          failure:
-            "The export took longer than ArtDaddy allows, or stopped making progress. On this PC a lower picture size or frame rate, or a shorter section, is faster.",
-        });
-        const report = lastReport();
-        expect(report).toMatchObject({ status: "failed", started_by: "chat" });
-        expect(story(report)).toEqual(
-          expect.arrayContaining(["stall_detected", "stall_detected:frozen", "outcome:failed"]),
-        );
-        expect(story(report)).not.toContain("cancelled:app"); // it is a failure, not someone's cancel
-        const stop = report.trace.find((e: Any) => e.v === "frozen");
-        expect(stop).toMatchObject({ n: 180, m: 50 }); // three minutes, halfway through the render
+        expect(asking()).toBe(true);
+        expect(listExportRecords()[0].state).toBe("running"); // 0.29.1 stopped it here as a time limit
+        expect(jobs.killed).toEqual([]);
+        const asked = await row();
+        expect(asked).toMatchObject({ state: "running" });
+        expect(asked.stalled_for_s).toBeGreaterThanOrEqual(180);
+        expect(asked).not.toHaveProperty("failure_code");
+        expect(asked.note).toMatch(/^Waiting for your answer: no progress for 3 min\./);
+        expect(asked.note).toMatch(/does not stop the export by itself/);
+        const report = await personStops(submitted.job_id);
+        expect(report).toMatchObject({ status: "cancelled", started_by: "chat" });
+        const shown = report.trace.find((e: Any) => e.v === "frozen");
+        expect(shown).toMatchObject({ e: "dialog_shown", n: 180, m: 50 }); // three minutes, halfway through the render
+        expect(story(report)).not.toContain("stall_detected:frozen"); // the app stopped nothing
+        expect(story(report)).not.toContain("outcome:failed");
       } finally {
         vi.useRealTimers();
       }
     });
 
-    it("stops an export that never made its first progress, after the longer allowance", async () => {
+    it("asks about an export that never made its first progress after the longer allowance", async () => {
       vi.useFakeTimers({ now: 1_000_000 });
       try {
         await frozenExport({ progress: false });
         await vi.advanceTimersByTimeAsync(290_000);
-        expect(listExportRecords()[0].state).toBe("running");
+        expect(asking()).toBe(false);
         await vi.advanceTimersByTimeAsync(15_000);
-        await whenExportsSettle();
-        expect(listExportRecords()[0]).toMatchObject({ state: "failed" });
-        expect(listExportRecords()[0].error).toMatch(
-          /not started making progress after 5 min \(stalled\)/,
-        );
+        expect(asking()).toBe(true);
+        expect(listExportRecords()[0].state).toBe("running");
+        expect((await row()).note).toMatch(/^Waiting for your answer: no progress for 5 min\./);
       } finally {
         vi.useRealTimers();
       }
     });
 
-    it("does not stop an export whose sources are still being checked: the app process's beats are life, and the stop comes after they end", async () => {
+    it("does not ask about an export whose sources are still being checked: the app process's beats are life, and the question comes after they end", async () => {
       vi.useFakeTimers({ now: 1_000_000 });
       try {
         const { submitted, jobs } = await frozenExport({ progress: false });
@@ -3795,14 +3806,13 @@ describe("what happened to an export, as its report tells it", () => {
           jobs.stdout(submitted.job_id, `artdaddy_verify=${i}\n`);
           await vi.advanceTimersByTimeAsync(5_000);
         }
-        expect(listExportRecords()[0].state).toBe("running");
+        expect(asking()).toBe(false);
         // The beats end and nothing follows: the longer allowance counts from the last one.
         await vi.advanceTimersByTimeAsync(290_000);
-        expect(listExportRecords()[0].state).toBe("running");
+        expect(asking()).toBe(false);
         await vi.advanceTimersByTimeAsync(15_000);
-        await whenExportsSettle();
-        expect(listExportRecords()[0]).toMatchObject({ state: "failed" });
-        expect(listExportRecords()[0].error).toMatch(/\(stalled\)/);
+        expect(asking()).toBe(true);
+        expect(listExportRecords()[0].state).toBe("running");
       } finally {
         vi.useRealTimers();
       }
@@ -3815,6 +3825,7 @@ describe("what happened to an export, as its report tells it", () => {
         const { submitted, jobs } = await frozenExport();
         await vi.advanceTimersByTimeAsync(600_000);
         expect(listExportRecords()[0].state).toBe("running"); // ten minutes of silence, and it is left alone
+        expect(asking()).toBe(false); // and nobody is asked
         expect(jobs.killed).toEqual([]);
         expect(cancelExport(submitted.job_id, "person_card")).toBe(true); // the person ends it
         await whenExportsSettle();
@@ -3822,6 +3833,7 @@ describe("what happened to an export, as its report tells it", () => {
         const report = lastReport();
         expect(story(report)).toContain("stall_detected"); // logged
         expect(story(report)).not.toContain("stall_detected:frozen"); // never stopped
+        expect(story(report).some((s) => s.startsWith("dialog_shown"))).toBe(false); // never asked
         expect(report.status).toBe("cancelled");
       } finally {
         __setExportFlag("stall_stop", true);
@@ -3829,96 +3841,7 @@ describe("what happened to an export, as its report tells it", () => {
       }
     });
 
-    it("tells the story of whichever stop is accepted first: the person's cancel, when it gets there before the app's", async () => {
-      vi.useFakeTimers({ now: 1_000_000 });
-      try {
-        let release!: () => void;
-        const held = new Promise<void>((resolve) => (release = resolve));
-        const { submitted, cancelCalls } = await frozenExport({
-          cancel: (real, calls) => async (id) => {
-            if (calls.length > 1) return real(id); // the person's cancel is answered at once
-            await held; // the app's own stop is answered a moment later, and says yes as well
-            await real(id);
-            return true;
-          },
-        });
-        await vi.advanceTimersByTimeAsync(185_000);
-        expect(cancelCalls).toHaveLength(1);
-        expect(cancelExport(submitted.job_id, "person_card")).toBe(true);
-        release();
-        await whenExportsSettle();
-        await whenExportTelemetrySettles();
-        expect(listExportRecords()[0].state).toBe("cancelled");
-        expect(lastReport().status).toBe("cancelled");
-        expect(story(lastReport())).toContain("cancelled:person_card");
-        expect(story(lastReport())).not.toContain("outcome:failed");
-      } finally {
-        vi.useRealTimers();
-      }
-    });
-
-    it("tells the story of whichever stop is accepted first: the app's, when the person's cancel gets there after", async () => {
-      vi.useFakeTimers({ now: 1_000_000 });
-      try {
-        let release!: () => void;
-        const held = new Promise<void>((resolve) => (release = resolve));
-        const { submitted } = await frozenExport({
-          cancel: (real) => async (id) => {
-            await held; // both stops are on their way, the app's first, and both are told yes
-            await real(id);
-            return true;
-          },
-        });
-        await vi.advanceTimersByTimeAsync(185_000);
-        expect(cancelExport(submitted.job_id, "person_card")).toBe(true);
-        release();
-        await whenExportsSettle();
-        await whenExportTelemetrySettles();
-        expect(listExportRecords()[0].state).toBe("failed");
-        const report = lastReport();
-        expect(report.status).toBe("failed");
-        expect(story(report)).toContain("stall_detected:frozen");
-        expect(story(report)).not.toContain("cancelled:person_card"); // one ending, told once
-      } finally {
-        vi.useRealTimers();
-      }
-    });
-
-    it("leaves the export alone when its owner refuses the stop (the file is already being saved), and asks once", async () => {
-      vi.useFakeTimers({ now: 1_000_000 });
-      try {
-        const { submitted, jobs, cancelCalls, real } = await frozenExport({
-          cancel: () => async () => false,
-        });
-        await vi.advanceTimersByTimeAsync(600_000);
-        expect(cancelCalls).toHaveLength(1); // not once every few seconds
-        expect(listExportRecords()[0].state).toBe("running");
-        jobs.delivery!.cancel = real; // now let the person end it, so the test ends
-        expect(cancelExport(submitted.job_id, "person_card")).toBe(true);
-        await whenExportsSettle();
-        expect(listExportRecords()[0].state).toBe("cancelled");
-      } finally {
-        vi.useRealTimers();
-      }
-    });
-
-    it("still ends a stalled export when the stop itself cannot be asked for", async () => {
-      vi.useFakeTimers({ now: 1_000_000 });
-      try {
-        await frozenExport({
-          cancel: () => async () => {
-            throw new Error("the app process did not answer");
-          },
-        });
-        await vi.advanceTimersByTimeAsync(185_000);
-        await whenExportsSettle();
-        expect(listExportRecords()[0]).toMatchObject({ state: "failed" });
-        expect(listExportRecords()[0].error).toMatch(/\(stalled\)/);
-      } finally {
-        vi.useRealTimers();
-      }
-    });
-    it("never stops an export it gets no progress feed for: one that runs in the page alone is only watched", async () => {
+    it("never asks about an export it gets no progress feed for: one that runs in the page alone is only watched", async () => {
       vi.useFakeTimers({ now: 1_000_000 });
       try {
         const { fs, store } = await fresh();
@@ -3934,7 +3857,9 @@ describe("what happened to an export, as its report tells it", () => {
             return {};
           },
         });
-        await vi.advanceTimersByTimeAsync(20 * 60_000 + 1000);
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(asking()).toBe(false);
+        await vi.advanceTimersByTimeAsync(10 * 60_000 + 1000);
         await whenExportsSettle();
         expect(listExportRecords()[0].state).toBe("done");
       } finally {

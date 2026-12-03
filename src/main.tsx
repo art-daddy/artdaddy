@@ -68,10 +68,16 @@ void import("./timeline/estimateStart").catch(() => undefined);
 // Reaching the store through a dynamic import gets a different module instance once HMR has
 // versioned it, which silently tests the wrong store.
 if (import.meta.env.DEV) {
-  void Promise.all([import("./store/editor"), import("./store/exportJob")]).then(([ed, ex]) => {
+  void Promise.all([
+    import("./store/editor"),
+    import("./store/exportJob"),
+    import("./lib/attention"),
+  ]).then(([ed, ex, attention]) => {
     (window as unknown as { __artdaddyTest?: unknown }).__artdaddyTest = {
       editor: ed.useEditor,
       exportJob: ex.useExportJob,
+      // What each ask for the person's attention came to (lib/attention.ts), for the real-app check of art-daddy/backlog#333.
+      attention: attention.attentionRecord,
     };
   });
 }

@@ -17,6 +17,7 @@
 //   one owner    - a destination already queued is REFUSED rather than raced, so two exports
 //                  cannot interleave writes to one path.
 import { openProjectJobs } from "../tools/genJobs";
+import { newJobId } from "../project/jobLedger";
 import { joinPath, type ProjectStoreAccess } from "../tools/store";
 import type { ClientToolContext } from "../tools/context";
 import {
@@ -57,6 +58,7 @@ import {
   __resetHelp3c,
   endHelp3c,
   helpRowOf3c,
+  keepGoing3c,
   noteHelpTick3c,
   withLowerAdvice3c,
 } from "./exportHelpWatch";
@@ -65,6 +67,15 @@ import type { ChoiceFacts } from "./exportChoice";
 import type { LeanRecord } from "./leanRecord";
 import { CHIP_MAKERS, type ChipMaker, type ModeReason, type SizeClass } from "./exportEncoder";
 import { askQuestion, hostMounted, type QuestionOutcome } from "../store/exportQuestionHost";
+import {
+  AWAITING_STATE,
+  createAwaitingRegistry,
+  endedCancelAnswer,
+  laneRow,
+  type Lane,
+  type LaneFile,
+  type LaneOutcome,
+} from "./exportAwaiting";
 import {
   assessExport,
   estimateExport,
@@ -88,6 +99,8 @@ import {
   type Rung,
 } from "./exportPlan";
 import { exportFlag, refreshExportFlags } from "../api/exportFlags";
+import { askForAttention } from "../lib/attention";
+import { noProgressQuestionOn } from "./noProgressQuestion";
 import {
   bandOf,
   driveOf,
@@ -108,6 +121,7 @@ import type {
   ExportTraceValue,
 } from "../api/exportVocabulary";
 import {
+  ANSWERER_CODE,
   BUSY_RUN_CEILING_SECONDS,
   ExportStory,
   RunWatch,
@@ -116,12 +130,16 @@ import {
 } from "./exportTrace";
 import {
   QUIET_SECONDS,
-  busyNoteForAssistant,
   describeChipFailure,
   expectationForAssistant,
   failureOf,
+  longRunNoteForAssistant,
+  quietNoteForAssistant,
   quietSeconds,
+  savedBesideNote,
   shownTimeLeftSeconds,
+  timeLeftNow,
+  waitingNoteForAssistant,
 } from "./exportWords";
 import { limitThatFired, mibBand, parseNativeDiagnostics } from "./nativeDiagnostics";
 import { attempts, type Restarted, type RestartLink } from "./exportAttempts";
@@ -145,11 +163,27 @@ export type ExportCanceller = Extract<
   "person_dialog" | "person_card" | "person_queue" | "assistant" | "app"
 >;
 
+/** Who answered the no-progress question with a cancel, as the trace says it (`dialog_choice`'s `m`): the queue's pane is
+ *  a person outside the dialog, as the card is. */
+const ANSWERED_BY: Readonly<Record<ExportCanceller, number>> = {
+  person_dialog: ANSWERER_CODE.dialog,
+  person_card: ANSWERER_CODE.card,
+  person_queue: ANSWERER_CODE.card,
+  assistant: ANSWERER_CODE.assistant,
+  app: ANSWERER_CODE.app,
+};
+
 /** Destinations with an export queued or running, so a second one is refused rather than raced. */
 const reserved = new Set<string>();
 
 /** The story of each export in flight, by job id: what happened to it so far (see exportTrace.ts). */
 const stories = new Map<string, ExportStory>();
+
+/** The four-hour question across the attempts of one export (exportAttempts.ts), by the id of its first attempt: how long
+ *  its attempts that have ended ran (as the watch counts it), and whether the person said Keep going. An attempt the app
+ *  started again is the same export to the person, so its hours go on from there, and a Keep going holds for it. */
+const longRuns = new Map<string, { ranMs: number; keptGoing: boolean }>();
+const longRunKey = (jobId: string): string => attempts.chainOf(jobId)[0] ?? jobId;
 
 /** Serializes encodes across every project in the process. */
 let queueTail: Promise<unknown> = Promise.resolve();
@@ -200,6 +234,34 @@ const restartGaps = new Map<string, AbortController>();
 /** Exports a Cancel was asked of and that have not settled. Noted at once, before the delivery owner answers, so the
  *  decision to start an export again never misses a Cancel that is still on its way. */
 const cancelAsked = new Set<string>();
+
+/** Requests asked over MCP that wait on the person's yes, and those that ended without being admitted
+ *  (exportAwaiting.ts). manage_exports lists and cancels them under the job ids their callers were given, which are the
+ *  ids they are admitted under, so the same id follows the export from the question to its end. */
+const awaiting = createAwaitingRegistry({
+  newId: newJobId,
+  now: () => Date.now(),
+  changed: () => changed(),
+});
+
+/** A request is about to be made over MCP: its lane, whose signal the request is made with. The call's cancel reaches the
+ *  request through it until the request waits on the person; from then on only a cancel of the export does. Its
+ *  `waiting` resolves at that moment, which is when the caller is answered (exportItems.ts `exportToolCall`). */
+export function openExportLane(call: AbortSignal | undefined): Lane {
+  return awaiting.open(call);
+}
+
+/** The files of a lane's request as its caller is told of them: the ids they are admitted under, their names and the
+ *  question the person is asked. */
+export function exportLaneFiles(lane: Lane): LaneFile[] {
+  return awaiting.filesOf(lane);
+}
+
+/** A lane's request is over (its caller had the answer to it, or was answered while it waited): the files of it that were
+ *  not admitted end as `outcome`, and are returned. */
+export function endExportLane(lane: Lane, outcome: LaneOutcome | null, error?: string): LaneFile[] {
+  return awaiting.end(lane, outcome, error);
+}
 
 const RESTART_LOG_LIMIT = 50;
 /** What each decision to start an export again came to, newest last: a local record for a bug report. Nothing is sent.
@@ -517,6 +579,7 @@ function forgetChainWithoutRows(id: string): void {
   const chain = attempts.chainOf(id);
   if (!chain.some((attempt) => records.some((r) => r.job_id === attempt))) {
     for (const attempt of chain) forgetAdmission3c(attempt);
+    longRuns.delete(chain[0] ?? id);
     attempts.forget(id);
   }
 }
@@ -674,7 +737,7 @@ export function listExportOutcomes(): Array<Record<string, unknown>> {
   const now = Date.now();
   const feeds = useExportJob.getState();
   const waiting = records.filter((r) => r.state === "queued" && !r.cancelling);
-  return records.map((r) => {
+  const rows = records.map((r) => {
     // The assistant holds the export's first attempt's id for as long as the export lasts, so that is the id it is shown
     // whichever attempt is the live one (exportAttempts.ts).
     const attempt = attempts.describe(r.job_id);
@@ -683,8 +746,10 @@ export function listExportOutcomes(): Array<Record<string, unknown>> {
     const running = r.state === "running" ? liveFeedOf(feeds, r.job_id) : null;
     const rendering = running !== null && running.stage === "rendering";
     const quiet = running ? quietSeconds(running, now) : 0;
-    const busy = running ? (stories.get(r.job_id)?.watch?.busy() ?? null) : null;
+    const watch = running ? stories.get(r.job_id)?.watch : undefined;
+    const busy = watch?.busy() ?? null;
     const left = running ? shownTimeLeftSeconds(running, now) : null;
+    const estimating = running !== null && timeLeftNow(running, now).kind === "estimating";
     const failure =
       r.state === "failed" ? failureForAssistant(r.error, r.chipFailed === true) : null;
     const restartNote = attempt.attempt > 1 ? restartNoteOf(r.job_id) : null;
@@ -692,9 +757,21 @@ export function listExportOutcomes(): Array<Record<string, unknown>> {
     const slow = r.state === "running" && !r.cancelling ? helpRowOf3c(r.job_id) : null;
     // What was expected of it, as an assistant may be told (expectationForAssistant): while it is going, and only a time worked out from this PC's own earlier exports.
     const told = isOpen(r) ? expectationForAssistant(r.expected) : null;
+    const quietFor = running && quiet >= QUIET_SECONDS ? quiet : 0;
+    // The person is being asked whether to keep waiting or stop it (the no-progress question): the row says it waits for
+    // their answer, in the card's own count, in place of the quiet note. Or whether to keep going after four hours of
+    // running (the four-hour question, never up beside the other): the row says that.
+    const asking = running !== null && (watch?.asking() ?? null) !== null;
+    const askingLong = running !== null && !asking && (watch?.askingLong() ?? null) !== null;
     const notes = [
       ...(restartNote ? [restartNote] : []),
-      ...(busy === true && quiet >= QUIET_SECONDS ? [busyNoteForAssistant(quiet)] : []),
+      ...(asking
+        ? [waitingNoteForAssistant(quiet, busy, watch?.busyParts())]
+        : askingLong
+          ? [longRunNoteForAssistant()]
+          : quietFor
+            ? [quietNoteForAssistant(quietFor, busy, watch?.busyParts(), noProgressQuestionOn())]
+            : []),
       ...(slow ? [slow.note] : []),
     ];
     return {
@@ -737,15 +814,19 @@ export function listExportOutcomes(): Array<Record<string, unknown>> {
         ? { progress_percent: Math.round(Math.min(1, Math.max(0, running.fraction)) * 100) }
         : {}),
       // The figure the card says, on its rounding grid, in whole seconds: absent where the card says no figure (before the rule has one, "Finishing", "taking
-      // longer than expected", a render that has stopped moving or is not at its render).
+      // longer than expected", a render that has stopped moving or is not at its render). While the rule is still measuring the pace it says so.
       ...(left !== null ? { time_left_s: Math.round(left) } : {}),
+      ...(estimating ? { time_left: "estimating" } : {}),
       ...(slow ? slow.fields : {}),
-      // No new picture for a minute or more: idle (or unreadable) is said as it always was; busy is said as working, so the
-      // assistant does not cancel an export that is only heavy.
-      ...(quiet >= QUIET_SECONDS
+      // No new picture for a minute or more. Working (the processes busy now) is said as working; stalled only when
+      // nothing at all moves (idle: no processor time, reads, paging or output); when the app cannot tell, only how long
+      // it has been quiet. None of them is a reason for the assistant to cancel (the note says so).
+      ...(quietFor
         ? busy === true
-          ? { working: true, quiet_for_s: quiet }
-          : { stalled_for_s: quiet }
+          ? { working: true, quiet_for_s: quietFor }
+          : busy === false
+            ? { stalled_for_s: quietFor }
+            : { quiet_for_s: quietFor }
         : {}),
       ...(notes.length ? { note: notes.join(" ") } : {}),
       // A waiting export: its place in line (1 is next).
@@ -754,6 +835,23 @@ export function listExportOutcomes(): Array<Record<string, unknown>> {
       ...(failure ? { ...failure, ...(r.chipFailed ? { chip_failed: true } : {}) } : {}),
     };
   });
+  // Requests asked over MCP that wait on the person's yes, or ended without being admitted (exportAwaiting.ts), in the
+  // order they started waiting among the exports that were admitted.
+  const lanes = awaiting.views();
+  if (lanes.length === 0) return rows;
+  return [
+    ...rows.map((row, index) => ({ at: records[index].startedAt, row })),
+    ...lanes.map((file) => ({
+      at: file.since,
+      row: laneRow(
+        file,
+        now,
+        file.state === "failed" ? failureForAssistant(file.error, false) : undefined,
+      ),
+    })),
+  ]
+    .sort((a, b) => a.at - b.at)
+    .map((entry) => entry.row);
 }
 
 /** What the assistant is told about a failed export, in `manage_exports` and in the wake alike: 0.27.0's sentence (the chip's, when the chip
@@ -841,7 +939,8 @@ function markCancelling(jobId: string): void {
 
 /** What a cancel will say in the export's story: who, and where the export was at the moment it was asked
  *  (queued, or which stage and how far). Taken now, said later: the story must only tell a cancel that
- *  was accepted, and once, however many times the button is pressed. */
+ *  was accepted, and once, however many times the button is pressed. A cancel accepted while the no-progress
+ *  question is up answers it, so the story tells that the cancel followed the question. */
 function captureCancel(jobId: string, by: ExportCanceller): (() => void) | null {
   const story = stories.get(jobId);
   if (!story || story.cancelNoted || story.stalledOut) return null;
@@ -851,6 +950,8 @@ function captureCancel(jobId: string, by: ExportCanceller): (() => void) | null 
   return () => {
     if (story.cancelNoted || story.stalledOut) return;
     story.cancelNoted = true;
+    const asked = story.watch?.asking() ?? undefined;
+    if (story.watch?.answer("cancel", ANSWERED_BY[by])) story.stoppedOnQuestion = asked;
     story.trace.record("cancelled", by, stage, percent);
   };
 }
@@ -864,6 +965,8 @@ function noteCancelled(jobId: string, by: ExportCanceller): void {
  *  `by` says who stopped it, for the report's story: the person (in the export dialog, on the card,
  *  in the queue), the assistant, or the app itself (quitting). */
 export function cancelExport(jobId: string, by: ExportCanceller = "app"): boolean {
+  // A request that waits on the person's yes has no job yet (exportAwaiting.ts): it stops, and its question is put away.
+  if (awaiting.cancel(jobId)) return true;
   // A Cancel that reaches the gap between an attempt's end and the next one's start (exportAttempts.ts): the restart must
   // not start, and the export ends cancelled. Looked at before anything else, because the ended attempt has no controller.
   if (attempts.cancelPending(jobId)) {
@@ -899,31 +1002,55 @@ export function cancelExport(jobId: string, by: ExportCanceller = "app"): boolea
   return true;
 }
 
-/** Stop an export whose render has stood still, through the delivery owner like every cancel: it ends the
- *  process and discards the staged file. A stop it refuses (the file is already being saved) leaves the export
- *  alone. One that cannot be asked at all still ends the export: nobody is helped by waiting on it. The stop
- *  that is accepted first tells the story: a person's cancel accepted earlier keeps it a cancel. */
-function stopStalledExport(
-  jobId: string,
-  story: ExportStory,
-  stall: NonNullable<ExportStory["stalledOut"]>,
-): void {
-  const c = controllers.get(jobId);
-  if (!c) return;
-  const stop = () => {
-    if (!story.cancelNoted) story.stalledOut = stall;
-    c.abort();
-  };
-  const port = deliveryPorts.get(jobId);
-  if (!port) return stop();
-  void port.cancel(jobId).then((cancelled) => {
-    if (cancelled) stop();
-  }, stop);
+/** The person's Keep waiting on the no-progress question, on the chat card or in the Export dialog: the question goes and
+ *  the export carries on; it comes back only if the export then stands still for the whole interval again. Stop is the
+ *  person's cancel ({@link cancelExport}), through the same door as every other cancel. Read at the click: a question
+ *  that has already gone (the export moved again, it was answered elsewhere, the run ended) is not answered, and false
+ *  says so. The id given is any attempt's of the export. */
+export function keepWaitingOnExport(jobId: string, from: "card" | "dialog"): boolean {
+  const live = attempts.current(jobId);
+  const waited =
+    stories.get(live)?.watch?.answer("continue", ANSWERER_CODE[from], "no_progress") === true;
+  // The stopped-moving banner says much the same: one Keep waiting answers both, so it does not come straight back.
+  if (waited) keepGoing3c(live, "quiet", "rendering");
+  return waited;
+}
+
+/** The no-progress question is up for this export (exportTrace.ts RunWatch): its stall rule fired and it has not moved,
+ *  been answered or ended since. The card says so and flashes the taskbar; the assistant's list says it is waiting for the
+ *  person's answer. */
+function askedNoProgress(jobId: string): void {
+  useExportJob.getState().setLiveAsking(jobId, true);
+  void askForAttention().catch(() => undefined);
+}
+
+/** The person's Keep going on the four-hour question (Still exporting after 4 hours), on the chat card or in the Export
+ *  dialog: the question goes for good, for this export and any attempt of it the app starts again, and the export carries
+ *  on as it always does. Stop is the person's cancel ({@link cancelExport}). Read at the click: a question that is not up
+ *  (answered elsewhere, made way for the no-progress question, the run ended) is not answered, and false says so. The id
+ *  given is any attempt's of the export. */
+export function keepGoingOnLongExport(jobId: string, from: "card" | "dialog"): boolean {
+  const live = attempts.current(jobId);
+  const kept =
+    stories.get(live)?.watch?.answer("continue", ANSWERER_CODE[from], "long_run") === true;
+  if (kept) {
+    const key = longRunKey(live);
+    longRuns.set(key, { ranMs: longRuns.get(key)?.ranMs ?? 0, keptGoing: true });
+  }
+  return kept;
+}
+
+/** The four-hour question is up for this export (exportTrace.ts RunWatch): it has been running for four hours. The card
+ *  asks, the taskbar flashes, and the assistant's list says it is waiting for the person's answer. The export runs on. */
+function askedLongRun(jobId: string): void {
+  useExportJob.getState().setLiveAskingLong(jobId, true);
+  void askForAttention().catch(() => undefined);
 }
 
 /** What the app says about an export it stopped for standing still (the words the failure is read from, see
  *  exportReason.ts: a time limit). A stop at a ceiling, where the PC stayed busy, says so; the idle limits are under
- *  the ceilings, so the length tells the two apart. */
+ *  the ceilings, so the length tells the two apart. Nothing in this build stops an export for that (the person is asked
+ *  instead, art-daddy/backlog#286); the words stay for a story that has such a stop (ExportStory.stalledOut). */
 function stalledMessage(kind: StallKind, seconds: number): string {
   const minutes = Math.max(1, Math.round(seconds / 60));
   if (kind === "spinning" || seconds >= BUSY_RUN_CEILING_SECONDS)
@@ -963,6 +1090,7 @@ export function waitForExports(
   signal?: AbortSignal,
 ): Promise<void> {
   const open = (): boolean =>
+    awaiting.isWaiting(jobId) ||
     records.some((r) => (jobId === null || r.job_id === attempts.current(jobId)) && isOpen(r));
   if (ms <= 0 || signal?.aborted || !open()) return Promise.resolve();
   return new Promise((resolve) => {
@@ -1003,7 +1131,7 @@ export async function manageExportsTool(
   const action = String(args.action ?? "list").trim() || "list";
   if (action === "list") {
     const only = String(args.job_id ?? "").trim() || null;
-    if (only && !records.some((r) => r.job_id === attempts.current(only)))
+    if (only && !awaiting.view(only) && !records.some((r) => r.job_id === attempts.current(only)))
       return {
         ok: false,
         error: `no export with job_id '${only}' in this session; manage_exports action='list' shows them`,
@@ -1013,7 +1141,10 @@ export async function manageExportsTool(
     const rows = listExportOutcomes().filter(
       (r) => only === null || r.job_id === attempts.publicId(only),
     );
-    const open = rows.filter((r) => r.state === "running" || r.state === "queued").length;
+    // One that waits on the person's yes is not finished either (exportAwaiting.ts).
+    const open = rows.filter(
+      (r) => r.state === "running" || r.state === "queued" || r.state === AWAITING_STATE,
+    ).length;
     return { ok: true, exports: rows, ...(open > 0 ? unfinishedHint(open, waitedMs) : {}) };
   }
   if (action !== "cancel")
@@ -1021,6 +1152,11 @@ export async function manageExportsTool(
 
   const askedId = String(args.job_id ?? "").trim();
   if (!askedId) return { ok: false, error: "job_id is required to cancel an export" };
+  // A request that waits on the person's yes (exportAwaiting.ts): it stops before anything is admitted, and its question is
+  // put away. One that already ended that way says how.
+  if (awaiting.cancel(askedId)) return { ok: true, cancelled: true };
+  const unadmitted = awaiting.view(askedId);
+  if (unadmitted && unadmitted.state !== AWAITING_STATE) return endedCancelAnswer(unadmitted.state);
   // The id the assistant holds is the export's first attempt's: a Cancel in the gap before the app's restart, or after
   // it, reaches the live attempt (exportAttempts.ts).
   if (attempts.hasPending(askedId))
@@ -1246,11 +1382,13 @@ function normalizeDest(p: string): string {
  *  on disk and the user has it, so a catalog failure must not turn a good export into a failed one.
  *  Committed WITHOUT the asking turn's origin: the export belongs to the queue (UJ-022), so it is
  *  catalogued even when it finishes after that turn was stopped or retired by the next message,
- *  which the gate's origin fence would refuse. The close fence still applies. */
+ *  which the gate's origin fence would refuse. The close fence still applies. `notes` is what the library says about the
+ *  file (an export saved beside a file that was already at its name says why). */
 async function registerExportInLibrary(
   store: ProjectStoreAccess,
   spec: Pick<ExportSpec, "destPath" | "filename"> & { jobId: string },
   identity: ExportDelivery["identity"],
+  notes?: string,
 ): Promise<string | null> {
   try {
     const { registerLibraryClip, stageByPath } = await import("../tools/import");
@@ -1264,6 +1402,7 @@ async function registerExportInLibrary(
       "video",
       { kind: "export", job_id: spec.jobId, identity },
       spec.destPath,
+      notes ? { notes } : undefined,
     );
     return entry.id;
   } catch {
@@ -1417,6 +1556,7 @@ async function reportSettledExport(
 /** Tests only. */
 export function __resetExportQueue(): void {
   stories.clear();
+  longRuns.clear();
   retries.clear();
   reserved.clear();
   inflight.clear();
@@ -1427,6 +1567,7 @@ export function __resetExportQueue(): void {
   cancelAsked.clear();
   restartLog.length = 0;
   attempts.reset();
+  awaiting.reset();
   __resetAdmission3c();
   __resetHelp3c();
   records.length = 0;
@@ -1687,9 +1828,6 @@ function noteNoticeContinued(specs: readonly ExportSpec[], question: ExportQuest
       noticesContinued.set(spec.story, (noticesContinued.get(spec.story) ?? 0) | question.bands.m);
 }
 
-/** Who answered, as the number a trace event carries. */
-const ANSWERER_CODE = { dialog: 1, card: 2, assistant: 3, app: 4 } as const;
-
 /** One signal for a request of several exports: it aborts when any of theirs does. */
 function requestSignal(specs: readonly ExportSpec[]): AbortSignal | undefined {
   const signals = specs
@@ -1766,8 +1904,10 @@ async function askNatively(
  *  enough free memory, not enough room on a drive, a heads-up. One question at a time, and after
  *  *Continue* on a memory or space question the PC is measured again, so closing programs or freeing
  *  space really counts and a repeat is the same question with the new numbers. Resolves with whether the
- *  room for the files is established; throws {@link ExportRequestError} when nothing may start. */
-async function confirmExportRequest(specs: readonly ExportSpec[]): Promise<boolean> {
+ *  room for the files is established; throws {@link ExportRequestError} when nothing may start. A request asked over
+ *  MCP (`lane`) has its caller answered the moment it first asks the person, and goes on waiting without the call
+ *  (exportAwaiting.ts). */
+async function confirmExportRequest(specs: readonly ExportSpec[], lane?: Lane): Promise<boolean> {
   const refuse = async (status: "cancelled" | "declined" | "blocked"): Promise<never> => {
     throw new ExportRequestError(
       status === "blocked"
@@ -1781,6 +1921,19 @@ async function confirmExportRequest(specs: readonly ExportSpec[]): Promise<boole
   };
   const stopped = () =>
     specs.some((spec) => spec.submissionSignal?.aborted || !spec.store.sessionLive());
+  // Over MCP, the person is about to be asked: the caller is answered now with the ids its files will be admitted under,
+  // and from here the request no longer follows the call, so the question stays until the person answers it.
+  const waitOnPerson = (question: ExportQuestion): void => {
+    if (!lane) return;
+    awaiting.ask(
+      lane,
+      specs.map((spec) => ({
+        filename: spec.filename,
+        operation: spec.copyOf ? ("copy" as const) : ("render" as const),
+      })),
+      question.title,
+    );
+  };
   // The plan's choice is part of every export's story, once, before anything is asked.
   for (const spec of specs) {
     const plan = spec.meta?.plan;
@@ -1813,6 +1966,7 @@ async function confirmExportRequest(specs: readonly ExportSpec[]): Promise<boole
     }
     if (!hostMounted()) {
       for (const question of questions) {
+        waitOnPerson(question);
         const decision = await askNatively(specs, question);
         if (stopped()) return refuse("cancelled");
         if (decision === "cancel") return refuse("declined");
@@ -1822,6 +1976,7 @@ async function confirmExportRequest(specs: readonly ExportSpec[]): Promise<boole
       return storageReady;
     }
     const question = questions[0];
+    waitOnPerson(question);
     const outcome = await askInDialog(specs, question);
     if (stopped()) return refuse("cancelled");
     switch (outcome.answer) {
@@ -1909,10 +2064,17 @@ export async function submitExports(request: readonly ExportSpec[]): Promise<Exp
   }
   // The request is being asked its questions: the PC's speed check stops, and does not start, until it is admitted or refused.
   const asking = beginExportAsk();
-  const storageReady = await confirmExportRequest(specs).finally(asking);
+  // A request asked over MCP (exportAwaiting.ts): every file of it carries its lane's signal.
+  const lane = awaiting.laneOf(specs.map((spec) => spec.submissionSignal));
+  const storageReady = await confirmExportRequest(specs, lane).finally(asking);
   const submitted: ExportSubmission[] = [];
   try {
-    for (const spec of specs) submitted.push(await admitExport(spec, storageReady));
+    for (let index = 0; index < specs.length; index++) {
+      // Admitted under the id its caller was given while it waited on the person, when it was given one.
+      const given = lane ? awaiting.idOf(lane, index) : undefined;
+      submitted.push(await admitExport(specs[index], storageReady, given));
+      if (lane) awaiting.admitted(lane, index);
+    }
   } catch (error) {
     const failed = specs[submitted.length];
     throw new ExportRequestError(
@@ -1926,7 +2088,13 @@ export async function submitExports(request: readonly ExportSpec[]): Promise<Exp
   return submitted;
 }
 
-async function admitExport(spec: ExportSpec, storageReady: boolean): Promise<ExportSubmission> {
+/** Admit one confirmed export. `given` is the job id its caller already holds (a request asked over MCP that waited on the
+ *  person's yes, exportAwaiting.ts): the export is admitted under exactly that id, or not at all. */
+async function admitExport(
+  spec: ExportSpec,
+  storageReady: boolean,
+  given?: string,
+): Promise<ExportSubmission> {
   spec = {
     ...spec,
     dependencies: [...spec.dependencies],
@@ -1997,7 +2165,10 @@ async function admitExport(spec: ExportSpec, storageReady: boolean): Promise<Exp
           tool: "export",
           label: `the export ${spec.filename}`,
           ...(session ? { session } : {}),
+          ...(given ? { id: given } : {}),
         });
+        if (given && jobId !== given)
+          throw new Error("the export could not be admitted under the job id its caller was given");
         const copyPath = spec.copyOf ? await spec.store.resolveMediaRef(spec.copyOf) : null;
         if (spec.copyOf && !copyPath) throw new Error("copy export source is unavailable");
         lease?.assertCanCommit();
@@ -2197,13 +2368,25 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
     useExportJob.getState().beginLive(jobId);
     story.onEnter = (stage) => useExportJob.getState().setLiveStage(jobId, stage);
     // Only a run the supervisor follows has progress to watch; one that runs in the page alone is never
-    // stopped for silence, because its silence is the page's not reporting, not the render standing still.
+    // asked about, because its silence is the page's not reporting, not the render standing still. The app never
+    // stops an export for making no progress: when the rule fires it asks the person (No progress for N min: Keep
+    // waiting / Stop), and only their cancel ends it (the owner, 2 Dec 2026, art-daddy/backlog#286). With
+    // `stall_stop` or `idle_rule` off nothing is asked and nothing is stopped; the stall is only logged. Nothing stops an
+    // export for running long either: at four hours of running the person is asked once whether to keep going (the owner,
+    // 2 Dec 2026), and it runs on whatever they answer.
+    const carried = longRuns.get(longRunKey(jobId));
     const stallPolicy = spec.supervisor
       ? {
-          enforce: () => exportFlag("stall_stop"),
+          enforce: noProgressQuestionOn,
           idleRule: () => exportFlag("idle_rule"),
-          onStall: (kind: StallKind, seconds: number) =>
-            stopStalledExport(jobId, story, { kind, seconds }),
+          onStall: () => askedNoProgress(jobId),
+          onCleared: () => useExportJob.getState().setLiveAsking(jobId, false),
+          longRun: {
+            ranBeforeMs: carried?.ranMs ?? 0,
+            keptGoing: carried?.keptGoing === true,
+            onAsk: () => askedLongRun(jobId),
+            onCleared: () => useExportJob.getState().setLiveAskingLong(jobId, false),
+          },
         }
       : undefined;
     story.watch = new RunWatch(
@@ -2218,8 +2401,10 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
     watchTimer = setInterval(() => {
       story.watch?.tick();
       noteWatchTick3c(jobId);
-      // What the processors are doing, for the card's line.
-      useExportJob.getState().setLiveBusy(jobId, story.watch?.busy() ?? null);
+      // What the processors are doing, and what of them is busy, for the card's line.
+      useExportJob
+        .getState()
+        .setLiveBusy(jobId, story.watch?.busy() ?? null, story.watch?.busyParts() ?? []);
       // The slow banner reads the feed as it is now, including what the line above just said about the processors.
       noteHelpTick3c(jobId, {
         record: records.find((r) => r.job_id === jobId),
@@ -2234,7 +2419,16 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
     watchTimer = undefined;
     if (renderEndedAt === undefined) renderEndedAt = Date.now();
     endHelp3c(jobId);
-    if (story?.watch && story.longestGapS === undefined) story.longestGapS = story.watch.finish();
+    if (story?.watch && story.longestGapS === undefined) {
+      story.longestGapS = story.watch.finish();
+      // The hours this attempt ran count for the next attempt of the same export, should the app start it again.
+      const key = longRunKey(jobId);
+      const before = longRuns.get(key);
+      longRuns.set(key, {
+        ranMs: (before?.ranMs ?? 0) + story.watch.ranMs(),
+        keptGoing: before?.keptGoing === true,
+      });
+    }
   };
   try {
     // Cancelled while still queued: never start an encode nobody is waiting for.
@@ -2370,7 +2564,9 @@ async function settle(x: Settle): Promise<void> {
   let { error } = x.run;
   let publishedIdentity: ExportDelivery["identity"] = null;
   let publicationPending = false;
-  const { cancelled, stderrTail, warnings } = x.run;
+  const { cancelled, stderrTail } = x.run;
+  let warnings = x.run.warnings;
+  let besideNote: string | undefined;
   if (!error && staged) {
     try {
       const port = deliveryPorts.get(x.jobId);
@@ -2391,6 +2587,18 @@ async function settle(x: Settle): Promise<void> {
       publishedIdentity = published.identity;
       publicationPending = false;
       await releaseStaging(x.stagePath);
+      // A recovery (a later launch than the one that admitted the export) that found a file at the destination left it as
+      // it was and saved the export beside it (src-tauri jobs.rs `recovered_publication_target`): from here the export is
+      // the file it was saved as, and the person, the assistant and the library are told why its name is not the one asked.
+      const savedAs = published.dest_path.split(/[\\/]/).pop() ?? "";
+      const cut = Math.max(x.destPath.lastIndexOf("/"), x.destPath.lastIndexOf("\\"));
+      const asked = x.destPath.slice(cut + 1);
+      if (savedAs && asked && savedAs !== asked) {
+        besideNote = savedBesideNote(asked, savedAs);
+        x = { ...x, filename: savedAs, destPath: `${x.destPath.slice(0, cut + 1)}${savedAs}` };
+        warnings = [...warnings, besideNote];
+        patch(x.jobId, { filename: x.filename, destPath: x.destPath, note: besideNote });
+      }
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     }
@@ -2436,11 +2644,14 @@ async function settle(x: Settle): Promise<void> {
   useExportJob.getState().endLive(x.jobId);
   // A failure only a chip can explain sets that chip aside for a day and is told once, in the story, before its end.
   const chipFailure = error && !cancelled ? chipFailureOf(x.meta?.choice, error) : null;
-  // What the estimate learns from this run, whatever its end: done, failed or cancelled. A run stopped for standing still while idle is a hang and teaches nothing.
+  // What the estimate learns from this run, whatever its end: done, failed or cancelled. A run that stood still while idle is a
+  // hang and teaches nothing, whether the app stopped it (no rule does since 2 Dec 2026) or the person stopped it when asked.
   learnFromRun3c({
     jobId: x.jobId,
     ended: error ? (cancelled ? "cancelled" : "failed") : "done",
-    hung: x.story?.stalledOut !== undefined && !isCeilingStop(error ?? undefined),
+    hung:
+      (x.story?.stalledOut !== undefined && !isCeilingStop(error ?? undefined)) ||
+      x.story?.stoppedOnQuestion?.idle === true,
     produced: error ? (live ? producedFraction(live) : 0) : 1,
     // The bar of a render made in steps covers its parts only (see producedFraction), so one that stopped part-way cannot say how long the whole takes.
     stepped: typeof live?.steps === "number" && live.steps > 1,
@@ -2486,7 +2697,7 @@ async function settle(x: Settle): Promise<void> {
   // file is that file's bytes, so it is that file's ref.
   const mediaRef = error
     ? null
-    : (x.copyOf ?? (await registerExportInLibrary(x.store, x, publishedIdentity)));
+    : (x.copyOf ?? (await registerExportInLibrary(x.store, x, publishedIdentity, besideNote)));
   if (mediaRef) patch(x.jobId, { mediaRef });
   if (!publicationPending) reserved.delete(x.key);
 
@@ -2808,7 +3019,9 @@ function exportMeta(v: JobView): ExportJobMeta | null {
  *  (a step marker first for a render made in parts, so that block is read as the part it belongs to). Not the whole of that output: it holds minutes of a long render, and read in one instant it
  *  would look like progress made in no time (ffmpegProgress.ts, `newestProgressBlock`). */
 export async function joinedProgressReader(
-  plan: Pick<import("./render").ExportJobPlan, "duration" | "stepDurations">,
+  plan: Pick<import("./render").ExportJobPlan, "duration" | "stepDurations"> & {
+    output?: Pick<import("./render").ExportJobPlan["output"], "fps">;
+  },
   v: Pick<JobView, "stdout_tail" | "step">,
 ): Promise<(chunk: string) => void> {
   const { exportProgressReporter } = await import("./render");
@@ -3017,7 +3230,7 @@ async function finishAdopted(
   if (done && useExportJob.getState().abort && done.state !== "running" && done.state !== "queued")
     useExportJob.getState().finish({
       phase: done.state === "done" ? "done" : done.state === "cancelled" ? "cancelled" : "failed",
-      savedTo: done.state === "done" ? m.destPath : null,
+      savedTo: done.state === "done" ? done.destPath : null,
       error: done.error ?? null,
     });
 }

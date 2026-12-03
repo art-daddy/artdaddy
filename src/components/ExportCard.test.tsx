@@ -373,7 +373,7 @@ describe("ExportCard", () => {
       );
       // Before the rule has a time to say, when it says one, and when it says "Finishing" (95 s in is a minute in): the card is alive each time and the guess is never back.
       playRender(100, 1, 5);
-      expect(status()).toBe("Rendering and encoding · 5%");
+      expect(status()).toBe("Rendering and encoding · 5% · Estimating time");
       expect(expectedLine()).toBeNull();
       playRender(100, 6, 40);
       expect(status()).toBe("Rendering and encoding · 40% · about 1 min left");
@@ -501,8 +501,8 @@ describe("ExportCard", () => {
       act(() =>
         useExportJob.getState().setLiveStage(useExportJob.getState().live!.jobId, "rendering"),
       );
-      // One report is not a pace: the rule says nothing about the time left yet, only how far it is.
-      expect(status()).toBe("Rendering and encoding · 20%");
+      // One report is not a pace: the rule only says it is estimating the time left, and how far it is.
+      expect(status()).toBe("Rendering and encoding · 20% · Estimating time");
       // It keeps moving, a block every 20 s, for three minutes.
       for (let second = 20; second <= 190; second += 20) {
         vi.setSystemTime(5_000_000 + second * 1000);
@@ -533,7 +533,8 @@ describe("ExportCard", () => {
         report({ fraction: 0.38, etaSec: 100, frame: 100 });
       }
       act(() => void vi.advanceTimersByTime(10_000));
-      expect(status()).toMatch(/^No progress for 8\d s · Rendering and encoding · 38%$/);
+      // Nothing here reads the processes: the card says only how long it has been quiet, never that it stalled.
+      expect(status()).toMatch(/^No new picture for 8\d s · Rendering and encoding · 38%$/);
       expect(status()).not.toMatch(/retry|gentler/i);
       vi.setSystemTime(5_000_000 + 90_000);
       report({ fraction: 0.39, etaSec: 99, frame: 101 }); // it moved
@@ -553,17 +554,22 @@ describe("ExportCard", () => {
         vi.advanceTimersByTime(10_000);
       });
       // The queue's own clock writes what its watch reads into the feed; this export has no watch, so it is set by hand.
-      act(() => useExportJob.getState().setLiveBusy(jobId, true));
+      act(() => useExportJob.getState().setLiveBusy(jobId, true, ["processor"]));
       expect(status()).toMatch(/^Still working · no new picture for 5 min/);
       expect(status()).not.toMatch(/No progress/);
       expect(screen.getByTestId("export-card-quiet-note").textContent).toBe(
         "The processor is busy on a heavy part. You can cancel at any time.",
       );
+      // Only the file taking bytes: the line names the file, not the processor.
+      act(() => useExportJob.getState().setLiveBusy(jobId, true, ["writing"]));
+      expect(screen.getByTestId("export-card-quiet-note").textContent).toBe(
+        "The file is still being written. You can cancel at any time.",
+      );
       act(() => useExportJob.getState().setLiveBusy(jobId, false));
       expect(status()).toMatch(/^No progress for 5 min/);
       expect(screen.queryByTestId("export-card-quiet-note")).toBeNull();
-      act(() => useExportJob.getState().setLiveBusy(jobId, null)); // not readable: as it always was
-      expect(status()).toMatch(/^No progress for 5 min/);
+      act(() => useExportJob.getState().setLiveBusy(jobId, null)); // not readable: only how long it has been quiet
+      expect(status()).toMatch(/^No new picture for 5 min/);
       expect(screen.queryByTestId("export-card-quiet-note")).toBeNull();
       g.open();
     });

@@ -3,21 +3,26 @@ import { describe, expect, it } from "vitest";
 import { EXPORT_TRACE_EVENTS, EXPORT_TRACE_MAX_EVENTS, cleanTrace } from "../api/exportVocabulary";
 import {
   ACTIVITY_STALE_SECONDS,
+  BUSY_WINDOW_SECONDS,
   IDLE_CPU_MS_PER_SECOND,
   IDLE_READ_BYTES,
   IDLE_WINDOW_SECONDS,
   formatActivityMark,
 } from "./exportActivity";
 import {
+  ANSWERER_CODE,
   BUSY_RUN_CEILING_SECONDS,
   BUSY_START_CEILING_SECONDS,
   ENDING_RESERVE,
   ExportTrace,
+  LONG_RUN_SECONDS,
+  MAX_ASKS_LOGGED,
   MAX_STALLS_LOGGED,
   RunWatch,
   SLOW_START_SECONDS,
   STALL_LOG_SECONDS,
   STALL_STOP_SECONDS,
+  type StallKind,
 } from "./exportTrace";
 
 function clockAt(start = 1_000_000) {
@@ -98,17 +103,19 @@ describe("ExportTrace", () => {
   });
 });
 
-describe("RunWatch stopping a stalled export", () => {
-  // These pin the 0.27.0 rule, which is what the switch `idle_rule` restores: the idle limits alone, whatever the
-  // processor and the disk are doing. The rule that reads the activity is in the next block.
+describe("RunWatch asking about a stalled export, on the 0.27.0 timing", () => {
+  // These pin the 0.27.0 timing (`idleRule` off): the idle limits alone, whatever the processor and the disk are doing.
+  // `asked` holds each moment the person is asked (the policy's onStall): since 2 Dec 2026 the app asks instead of
+  // stopping the export, and the queue asks nothing at all while `idle_rule` is off (backlog#286), so in the app this
+  // timing is the watch's own lever. The rule that reads the activity is in the next block.
   function enforced(over: { enforce?: () => boolean; totalMs?: number } = {}) {
     const t = clockAt();
     const trace = new ExportTrace(t.clock);
-    const stops: Array<[string, number, number]> = [];
+    const asked: Array<[string, number, number]> = [];
     const w = new RunWatch(trace, over.totalMs ?? 60_000, t.clock, undefined, {
       enforce: over.enforce ?? (() => true),
       idleRule: () => false,
-      onStall: (kind, seconds, percent) => stops.push([kind, seconds, percent]),
+      onStall: (kind, seconds, percent) => asked.push([kind, seconds, percent]),
     });
     /** Time passes in the 5 s steps the queue's timer takes. */
     const pass = (seconds: number) => {
@@ -117,97 +124,113 @@ describe("RunWatch stopping a stalled export", () => {
         w.tick();
       }
     };
-    return { t, trace, w, stops, pass };
+    return { t, trace, w, asked, pass };
   }
 
-  it("stops a run that has made no progress for as long as the tier allows, and not before", () => {
-    const { w, stops, pass } = enforced();
+  it("asks about a run that has made no progress for as long as the tier allows, and not before", () => {
+    const { w, asked, pass } = enforced();
     w.chunk(block(100, 3300));
     pass(STALL_STOP_SECONDS - 5);
-    expect(stops).toEqual([]);
+    expect(asked).toEqual([]);
     pass(5);
-    expect(stops).toEqual([["frozen", STALL_STOP_SECONDS, 6]]); // 3300 ms of 60 s: where it got to
+    expect(asked).toEqual([["frozen", STALL_STOP_SECONDS, 6]]); // 3300 ms of 60 s: where it got to
   });
 
-  it("stops an export that never started moving after the longer allowance for a slow start", () => {
-    const { stops, pass } = enforced();
+  it("asks about an export that never started moving after the longer allowance for a slow start", () => {
+    const { asked, pass } = enforced();
     pass(SLOW_START_SECONDS - 5);
-    expect(stops).toEqual([]);
+    expect(asked).toEqual([]);
     pass(5);
-    expect(stops).toEqual([["slow_start", SLOW_START_SECONDS, 0]]);
+    expect(asked).toEqual([["slow_start", SLOW_START_SECONDS, 0]]);
     expect(SLOW_START_SECONDS).toBeGreaterThan(STALL_STOP_SECONDS);
   });
 
-  it("never stops an export that keeps moving, however slowly: a block that differs is life", () => {
-    const { w, stops, pass } = enforced({ totalMs: 3_600_000 });
+  it("never asks about an export that keeps moving, however slowly: a block that differs is life", () => {
+    const { w, asked, pass } = enforced({ totalMs: 3_600_000 });
     for (let i = 1; i <= 400; i++) {
       pass(STALL_STOP_SECONDS - 10); // nearly as long as the allowance, every time
       w.chunk(block(i, i * 33));
     }
-    expect(stops).toEqual([]);
+    expect(asked).toEqual([]);
   });
 
-  it("does not take a repeated block for life, and does stop on it", () => {
-    const { w, stops, pass } = enforced();
+  it("does not take a repeated block for life, and does ask on it", () => {
+    const { w, asked, pass } = enforced();
     w.chunk(block(100, 3300));
     for (let s = 0; s < STALL_STOP_SECONDS + 10; s += 5) {
       w.chunk(block(100, 3300)); // ffmpeg prints the same block again while it is stuck
       pass(5);
     }
-    expect(stops).toHaveLength(1);
+    expect(asked).toHaveLength(1);
   });
 
-  it("stops once, however long the process takes to die", () => {
-    const { w, stops, pass } = enforced();
+  it("asks once, however long nothing then moves", () => {
+    const { w, asked, pass } = enforced();
     w.chunk(block(1, 100));
     pass(STALL_STOP_SECONDS * 5);
-    expect(stops).toHaveLength(1);
+    expect(asked).toHaveLength(1);
   });
 
   it("does not count the time the PC was asleep as the export standing still", () => {
-    const { t, w, stops, pass } = enforced();
+    const { t, w, asked, pass } = enforced();
     w.chunk(block(100, 3300));
     pass(30);
     t.advance(2 * 3600_000); // the lid was closed for two hours: no tick ran
     w.tick();
-    expect(stops).toEqual([]);
+    expect(asked).toEqual([]);
     pass(STALL_STOP_SECONDS - 60); // awake again, and still not long enough
-    expect(stops).toEqual([]);
+    expect(asked).toEqual([]);
     pass(70);
-    expect(stops).toHaveLength(1); // it only counts the time it was watched
+    expect(asked).toHaveLength(1); // it only counts the time it was watched
   });
 
-  it("only logs, as before, when the switch is off, and starts stopping the moment it is switched on", () => {
+  it("only logs, as before, when the switch is off, and asks the moment it is switched on", () => {
     let on = false;
-    const { w, trace, stops, pass } = enforced({ enforce: () => on });
+    const { w, trace, asked, pass } = enforced({ enforce: () => on });
     w.chunk(block(100, 3300));
     pass(STALL_STOP_SECONDS + 20);
-    expect(stops).toEqual([]);
+    expect(asked).toEqual([]);
     expect(trace.snapshot().filter((e) => e.e === "stall_detected")).toHaveLength(1); // the 60 s log
     on = true;
     pass(5);
-    expect(stops).toHaveLength(1);
+    expect(asked).toHaveLength(1);
   });
 
-  it("tells the story of the stop, in the slots kept back for endings, even after many logged stalls", () => {
-    const { w, trace, pass } = enforced({ enforce: () => false });
+  it("tells the story of the question after many logged stalls, and a Stop on it in the slots kept back for endings even when the rest is full", () => {
+    let on = false;
+    const { w, trace, pass } = enforced({ enforce: () => on });
     for (let i = 1; i <= MAX_STALLS_LOGGED + 4; i++) {
       w.chunk(block(i, i * 100));
       pass(STALL_LOG_SECONDS + 5);
     }
     const before = trace.snapshot().filter((e) => e.e === "stall_detected").length;
     expect(before).toBe(MAX_STALLS_LOGGED);
-    const again = enforced();
-    again.w.chunk(block(1, 100));
-    again.pass(STALL_STOP_SECONDS);
-    expect(again.trace.snapshot().at(-1)).toMatchObject({
-      e: "stall_detected",
+    on = true;
+    w.chunk(block(99, 9_900));
+    pass(STALL_STOP_SECONDS);
+    // The question is told as a question (the kind of limit, how long nothing moved, how far it got), never as a stop.
+    expect(trace.snapshot().at(-1)).toMatchObject({
+      e: "dialog_shown",
       v: "frozen",
       n: STALL_STOP_SECONDS,
     });
+    expect(trace.snapshot().some((e) => e.e === "stall_detected" && e.v !== "")).toBe(false);
+    // A story whose ordinary slots are full cannot show the question, but the Stop that answers it is how it ends.
+    const full = enforced();
+    for (let i = 0; i < EXPORT_TRACE_MAX_EVENTS; i++) full.trace.record("stage", "rendering", i);
+    full.w.chunk(block(1, 100));
+    full.pass(STALL_STOP_SECONDS);
+    expect(full.w.asking()).toMatchObject({ kind: "frozen" });
+    expect(full.trace.snapshot().some((e) => e.e === "dialog_shown")).toBe(false);
+    expect(full.w.answer("cancel", ANSWERER_CODE.card)).toBe(true);
+    full.trace.record("cancelled", "person_card", 2, 5);
+    expect(full.trace.snapshot().slice(-2)).toMatchObject([
+      { e: "dialog_choice", v: "cancel", m: ANSWERER_CODE.card },
+      { e: "cancelled", v: "person_card" },
+    ]);
   });
 
-  it("is told nothing by a watch with no policy (an adopted export has none): it logs and never stops", () => {
+  it("is told nothing by a watch with no policy (an adopted export has none): it logs and never asks", () => {
     const t = clockAt();
     const trace = new ExportTrace(t.clock);
     const w = new RunWatch(trace, 60_000, t.clock);
@@ -221,13 +244,13 @@ describe("RunWatch stopping a stalled export", () => {
     expect(stalls[0].v ?? "").toBe(""); // and no stop: that event names its kind
   });
 
-  it("does not take the end of the run for a stall: finishing a render that was just under the limit stops nothing", () => {
-    const { t, w, trace, stops, pass } = enforced();
+  it("does not take the end of the run for a stall: finishing a render that was just under the limit asks nothing", () => {
+    const { t, w, trace, asked, pass } = enforced();
     w.chunk(block(100, 3300));
     pass(STALL_STOP_SECONDS - 5);
     t.advance(8_000); // the process exits on its own, between two ticks, past the limit
     const longest = w.finish();
-    expect(stops).toEqual([]);
+    expect(asked).toEqual([]);
     expect(trace.snapshot().some((e) => e.e === "stall_detected" && e.v)).toBe(false);
     expect(longest).toBeGreaterThanOrEqual(STALL_STOP_SECONDS); // but the silence is still reported
   });
@@ -235,39 +258,39 @@ describe("RunWatch stopping a stalled export", () => {
   // Found by review: before ffmpeg starts, and at every step, the app process hashes every source, which prints no
   // progress. On a big project on a slow drive that is minutes of silence from a job that is working.
   it("takes the app process's word that it is still checking the sources as life, before the first frame and between steps", () => {
-    const { w, stops, pass } = enforced();
+    const { w, asked, pass } = enforced();
     for (let i = 1; i <= 120; i++) {
       w.chunk(`artdaddy_verify=${i * 40}\n`); // ten minutes of checking, a beat every five seconds
       pass(5);
     }
-    expect(stops).toEqual([]);
+    expect(asked).toEqual([]);
     // Then ffmpeg starts and moves: still nothing to stop, and the slow-start clock was measured from the last beat.
     w.chunk(block(10, 400));
     pass(STALL_STOP_SECONDS - 5);
-    expect(stops).toEqual([]);
+    expect(asked).toEqual([]);
   });
 
-  it("still stops a job whose checking says nothing for as long as the tier allows, and one whose beats stop", () => {
+  it("still asks about a job whose checking says nothing for as long as the tier allows, and one whose beats stop", () => {
     const first = enforced();
     first.pass(SLOW_START_SECONDS); // no beat at all
-    expect(first.stops).toEqual([["slow_start", SLOW_START_SECONDS, 0]]);
+    expect(first.asked).toEqual([["slow_start", SLOW_START_SECONDS, 0]]);
     const second = enforced();
     for (let i = 1; i <= 10; i++) {
       second.w.chunk(`artdaddy_verify=${i}\n`);
       second.pass(5);
     }
     second.pass(SLOW_START_SECONDS); // the beats end, and the silence that follows counts from the last one
-    expect(second.stops).toHaveLength(1);
+    expect(second.asked).toHaveLength(1);
   });
 
   it("takes the marker of a new step as life, and a repeat of the same beat as none", () => {
-    const { w, stops, pass } = enforced();
+    const { w, asked, pass } = enforced();
     w.chunk(block(100, 3300));
     for (let step = 1; step <= 5; step++) {
       pass(STALL_STOP_SECONDS - 20); // the last step's work
       w.chunk(`artdaddy_step=${step}\n`); // the next step starts: the clock starts again
     }
-    expect(stops).toEqual([]);
+    expect(asked).toEqual([]);
     // The same count again and again is not a heartbeat: it says nothing happened.
     const repeated = enforced();
     repeated.w.chunk(block(100, 3300));
@@ -275,7 +298,7 @@ describe("RunWatch stopping a stalled export", () => {
       repeated.w.chunk("artdaddy_verify=7\n");
       repeated.pass(5);
     }
-    expect(repeated.stops).toHaveLength(1);
+    expect(repeated.asked).toHaveLength(1);
   });
 });
 
@@ -286,7 +309,7 @@ const IDLE: Activity = { cpuMsPerSecond: 1 }; // waiting for something that neve
 const BUSY: Activity = { cpuMsPerSecond: 1500 };
 const DISK: Activity = { cpuMsPerSecond: 3, readBytesPerSecond: 200_000 }; // the processor waits, the drive reads
 
-describe("RunWatch stopping a stalled export only when it is idle (the idle rule)", () => {
+describe("RunWatch asking about a stalled export early only when it is idle (the idle rule)", () => {
   /** Time passes in the 5 s steps of the queue's timer; at every step the app process's mark arrives, then the tick.
    *  The sampler's first mark comes with the start, as the native one does. */
   function watched(
@@ -294,11 +317,11 @@ describe("RunWatch stopping a stalled export only when it is idle (the idle rule
   ) {
     const t = clockAt(0);
     const trace = new ExportTrace(t.clock);
-    const stops: Array<[string, number]> = [];
+    const asked: Array<[string, number]> = [];
     const w = new RunWatch(trace, 60_000, t.clock, undefined, {
       enforce: over.enforce ?? (() => true),
       idleRule: over.idleRule ?? (() => true),
-      onStall: (kind, seconds) => stops.push([kind, seconds]),
+      onStall: (kind, seconds) => asked.push([kind, seconds]),
     });
     let cpu = 0;
     let read = 0;
@@ -315,54 +338,54 @@ describe("RunWatch stopping a stalled export only when it is idle (the idle rule
         w.tick();
       }
     };
-    return { t, trace, w, stops, pass };
+    return { t, trace, w, asked, pass };
   }
 
-  it("does not stop a busy export at the old limits: seven minutes without a picture, the processors full, is a heavy project and not a hang", () => {
-    const { w, stops, pass } = watched();
+  it("does not ask about a busy export at the old limits: seven minutes without a picture, the processors full, is a heavy project and not a hang", () => {
+    const { w, asked, pass } = watched();
     pass(5, BUSY);
     w.chunk(block(0, 0)); // ffmpeg's first report, with no picture yet
     pass(420, BUSY); // the encoder holds its first picture back (0.27.0 stopped it 180 s after the first report)
-    expect(stops).toEqual([]);
+    expect(asked).toEqual([]);
     w.chunk(block(1, 33)); // the first picture
     pass(STALL_STOP_SECONDS + 100, BUSY); // and a long silence after it (0.27.0 stopped it at 180 s again)
-    expect(stops).toEqual([]);
+    expect(asked).toEqual([]);
   });
 
-  it("stops an idle export at the old limits, no sooner and no later: 5 minutes before its first report, 3 after", () => {
+  it("asks about an idle export at the old limits, no sooner and no later: 5 minutes before its first report, 3 after", () => {
     const never = watched();
     never.pass(SLOW_START_SECONDS - 5, IDLE);
-    expect(never.stops).toEqual([]);
+    expect(never.asked).toEqual([]);
     never.pass(5, IDLE);
-    expect(never.stops).toEqual([["slow_start", SLOW_START_SECONDS]]);
+    expect(never.asked).toEqual([["slow_start", SLOW_START_SECONDS]]);
     const frozen = watched();
     frozen.pass(60, BUSY);
     frozen.w.chunk(block(100, 3300)); // it moved, and then froze
     frozen.pass(STALL_STOP_SECONDS - 5, IDLE);
-    expect(frozen.stops).toEqual([]);
+    expect(frozen.asked).toEqual([]);
     frozen.pass(5, IDLE);
-    expect(frozen.stops).toEqual([["frozen", STALL_STOP_SECONDS]]); // the busy time before the freeze does not count
+    expect(frozen.asked).toEqual([["frozen", STALL_STOP_SECONDS]]); // the busy time before the freeze does not count
   });
 
   it("does not take a slow drive for idle: the processor waits and the disk reads", () => {
-    const { w, stops, pass } = watched();
+    const { w, asked, pass } = watched();
     w.chunk(block(0, 0));
     pass(SLOW_START_SECONDS + 300, DISK);
-    expect(stops).toEqual([]);
+    expect(asked).toEqual([]);
   });
 
-  it("stops a spinning export at the ceiling: 30 minutes for its first picture, 15 between pictures (the owner's numbers)", () => {
+  it("asks about a spinning export at the ceiling: 30 minutes for its first picture, 15 between pictures (the owner's numbers)", () => {
     const never = watched();
     never.pass(30 * 60 - 5, BUSY);
-    expect(never.stops).toEqual([]);
+    expect(never.asked).toEqual([]);
     never.pass(5, BUSY);
-    expect(never.stops).toEqual([["slow_start", 30 * 60]]);
+    expect(never.asked).toEqual([["slow_start", 30 * 60]]);
     const spinning = watched();
     spinning.w.chunk(block(10, 330));
     spinning.pass(15 * 60 - 5, BUSY);
-    expect(spinning.stops).toEqual([]);
+    expect(spinning.asked).toEqual([]);
     spinning.pass(5, BUSY);
-    expect(spinning.stops).toEqual([["spinning", 15 * 60]]);
+    expect(spinning.asked).toEqual([["spinning", 15 * 60]]);
     expect(BUSY_START_CEILING_SECONDS).toBe(30 * 60);
     expect(BUSY_RUN_CEILING_SECONDS).toBe(15 * 60);
   });
@@ -375,103 +398,103 @@ describe("RunWatch stopping a stalled export only when it is idle (the idle rule
     expect(trace.snapshot().find((e) => e.e === "heartbeat_gap")).toMatchObject({ n: 400 });
   });
 
-  it("never stops early without a reading, or on one that is too old; only the ceilings can", () => {
+  it("never asks early without a reading, or on one that is too old; only the ceilings can", () => {
     const dark = watched({ startMark: false });
     dark.w.chunk(block(100, 3300));
     dark.pass(BUSY_RUN_CEILING_SECONDS - 5, "none");
-    expect(dark.stops).toEqual([]); // no mark ever: not idle, only unknown
+    expect(dark.asked).toEqual([]); // no mark ever: not idle, only unknown
     dark.pass(5, "none");
-    expect(dark.stops).toEqual([["spinning", BUSY_RUN_CEILING_SECONDS]]);
+    expect(dark.asked).toEqual([["spinning", BUSY_RUN_CEILING_SECONDS]]);
     const died = watched();
     died.pass(60, IDLE);
     died.w.chunk(block(100, 3300));
     died.pass(40, IDLE); // marks for a while, then the reader dies
     died.pass(BUSY_RUN_CEILING_SECONDS - 40 - 5, "none");
-    expect(died.stops).toEqual([]);
+    expect(died.asked).toEqual([]);
     died.pass(5, "none");
-    expect(died.stops).toEqual([["spinning", BUSY_RUN_CEILING_SECONDS]]);
+    expect(died.asked).toEqual([["spinning", BUSY_RUN_CEILING_SECONDS]]);
     const unseen = watched({ startMark: false });
     unseen.pass(BUSY_START_CEILING_SECONDS, "none");
-    expect(unseen.stops).toEqual([["slow_start", BUSY_START_CEILING_SECONDS]]);
+    expect(unseen.asked).toEqual([["slow_start", BUSY_START_CEILING_SECONDS]]);
   });
 
   it("waits for the whole window: a reading that started late cannot call the export idle sooner than three minutes in", () => {
-    const { w, stops, pass } = watched({ startMark: false });
+    const { w, asked, pass } = watched({ startMark: false });
     w.chunk(block(100, 3300));
     pass(SLOW_START_SECONDS - 5, "none"); // the reader started only now
     pass(STALL_STOP_SECONDS - 5, IDLE);
-    expect(stops).toEqual([]);
+    expect(asked).toEqual([]);
     pass(10, IDLE);
-    expect(stops).toHaveLength(1);
+    expect(asked).toHaveLength(1);
   });
 
   it("starts the wait for a first picture again at every step, and only a counted frame ends it", () => {
-    const { w, stops, pass } = watched();
+    const { w, asked, pass } = watched();
     w.chunk(block(5, 200)); // a picture
     w.chunk("artdaddy_step=1\n"); // the next step starts: its first picture is still to come
     pass(BUSY_RUN_CEILING_SECONDS + 100, BUSY);
-    expect(stops).toEqual([]); // not the 15 minutes after a picture: the 30 of a first one
+    expect(asked).toEqual([]); // not the 15 minutes after a picture: the 30 of a first one
     w.chunk(block(0, 400)); // the output time moves, no picture is counted
     pass(BUSY_RUN_CEILING_SECONDS + 100, BUSY);
-    expect(stops).toEqual([]);
+    expect(asked).toEqual([]);
     w.chunk(block(3, 600)); // a picture
     pass(BUSY_RUN_CEILING_SECONDS - 5, BUSY);
-    expect(stops).toEqual([]);
+    expect(asked).toEqual([]);
     pass(5, BUSY);
-    expect(stops).toEqual([["spinning", BUSY_RUN_CEILING_SECONDS]]);
+    expect(asked).toEqual([["spinning", BUSY_RUN_CEILING_SECONDS]]);
   });
 
-  it("stops an idle export at the idle limit after a step starts too: a step is life, not a reason to wait longer", () => {
-    const { w, stops, pass } = watched();
+  it("asks about an idle export at the idle limit after a step starts too: a step is life, not a reason to wait longer", () => {
+    const { w, asked, pass } = watched();
     w.chunk(block(5, 200));
     w.chunk("artdaddy_step=1\n");
     pass(STALL_STOP_SECONDS, IDLE);
-    expect(stops).toEqual([["frozen", STALL_STOP_SECONDS]]);
+    expect(asked).toEqual([["frozen", STALL_STOP_SECONDS]]);
   });
 
   it("needs a fresh window after the PC slept: what was read before it says nothing about what came after", () => {
-    const { t, w, stops, pass } = watched();
+    const { t, w, asked, pass } = watched();
     w.chunk(block(100, 3300));
     pass(100, IDLE);
     t.advance(2 * 3600_000); // the lid was closed for two hours: no tick ran
     w.chunk(formatActivityMark({ cpuMs: 0, readBytes: 0 }));
     w.tick();
-    expect(stops).toEqual([]);
+    expect(asked).toEqual([]);
     pass(STALL_STOP_SECONDS - 100, IDLE); // 0.27.0 would stop here: its quiet clock only lost the sleep
-    expect(stops).toEqual([]);
+    expect(asked).toEqual([]);
     pass(100, IDLE); // three minutes of readings since the wake, which the ring does not yet cover
-    expect(stops).toEqual([]);
+    expect(asked).toEqual([]);
     pass(5, IDLE);
-    expect(stops).toEqual([["frozen", 285]]);
+    expect(asked).toEqual([["frozen", 285]]);
   });
 
-  it("is the 0.27.0 rule exactly when the idle rule is off, whatever the processors do, and only logs when the stop is off", () => {
+  it("is the 0.27.0 timing exactly when the idle rule is off, whatever the processors do, and only logs when the switch is off", () => {
     const off = watched({ idleRule: () => false });
     off.w.chunk(block(100, 3300));
     off.pass(STALL_STOP_SECONDS, BUSY);
-    expect(off.stops).toEqual([["frozen", STALL_STOP_SECONDS]]);
+    expect(off.asked).toEqual([["frozen", STALL_STOP_SECONDS]]);
     const never = watched({ idleRule: () => false });
     never.pass(SLOW_START_SECONDS, BUSY);
-    expect(never.stops).toEqual([["slow_start", SLOW_START_SECONDS]]);
+    expect(never.asked).toEqual([["slow_start", SLOW_START_SECONDS]]);
     let on = false;
     const logged = watched({ enforce: () => on });
     logged.w.chunk(block(100, 3300));
     logged.pass(STALL_STOP_SECONDS + 100, IDLE);
-    expect(logged.stops).toEqual([]);
+    expect(logged.asked).toEqual([]);
     expect(logged.trace.snapshot().filter((e) => e.e === "stall_detected")).toHaveLength(1);
     on = true;
     logged.pass(5, IDLE);
-    expect(logged.stops).toHaveLength(1);
+    expect(logged.asked).toHaveLength(1);
   });
 
   it("reads the switch at every tick: one flipped mid-run applies at once", () => {
     let rule = false;
-    const { w, stops, pass } = watched({ idleRule: () => rule });
+    const { w, asked, pass } = watched({ idleRule: () => rule });
     w.chunk(block(100, 3300));
     pass(STALL_STOP_SECONDS - 5, BUSY);
     rule = true; // the server turned the idle rule on while the export ran: it is busy, so it is left alone
     pass(60, BUSY);
-    expect(stops).toEqual([]);
+    expect(asked).toEqual([]);
   });
 
   it("says whether the export is busy, idle or unknown, for the card's line", () => {
@@ -484,9 +507,113 @@ describe("RunWatch stopping a stalled export only when it is idle (the idle rule
     const idle = watched({ enforce: () => false });
     idle.pass(IDLE_WINDOW_SECONDS + 5, IDLE);
     expect(idle.w.busy()).toBe(false);
+    // Whether it is working NOW is read over the last half minute: a busy export is said to be working a minute in, not
+    // only after three minutes of readings (0.29.1 said "no progress" and "stalled" all that time), and one that has just
+    // stopped is not called busy for minutes on what it did before.
     const early = watched();
-    early.pass(60, BUSY);
-    expect(early.w.busy()).toBeNull(); // not yet three minutes of readings
+    early.pass(25, BUSY);
+    expect(early.w.busy()).toBeNull(); // not yet half a minute of readings
+    early.pass(35, BUSY);
+    expect(early.w.busy()).toBe(true);
+    early.pass(BUSY_WINDOW_SECONDS + 5, IDLE);
+    expect(early.w.busy()).toBe(false);
+  });
+
+  it("logs no stall for a quiet export that is working, and logs one for a quiet export that is not", () => {
+    const busy = watched({ enforce: () => false });
+    busy.w.chunk(block(100, 3300));
+    busy.pass(STALL_LOG_SECONDS + 60, BUSY);
+    expect(busy.trace.snapshot().filter((e) => e.e === "stall_detected")).toEqual([]);
+    const idle = watched({ enforce: () => false });
+    idle.w.chunk(block(100, 3300));
+    idle.pass(STALL_LOG_SECONDS + 60, IDLE);
+    expect(idle.trace.snapshot().filter((e) => e.e === "stall_detected")).toHaveLength(1);
+  });
+
+  /** An export the way the newer app reports it: page faults and the bytes written to its output, beside the processor. */
+  function counted() {
+    const t = clockAt(0);
+    const trace = new ExportTrace(t.clock);
+    const asked: Array<[string, number]> = [];
+    const w = new RunWatch(trace, 60_000, t.clock, undefined, {
+      enforce: () => true,
+      idleRule: () => true,
+      onStall: (kind, seconds) => asked.push([kind, seconds]),
+    });
+    const used = { cpuMs: 0, readBytes: 0, faults: 0, outBytes: 0 };
+    const mark = () => w.chunk(formatActivityMark(used));
+    mark();
+    const pass = (seconds: number, per: Partial<typeof used>) => {
+      for (let s = 0; s < seconds; s += 5) {
+        t.advance(5000);
+        used.cpuMs += 5 * (per.cpuMs ?? 0);
+        used.readBytes += 5 * (per.readBytes ?? 0);
+        used.faults += 5 * (per.faults ?? 0);
+        used.outBytes += 5 * (per.outBytes ?? 0);
+        mark();
+        w.tick();
+      }
+    };
+    return { t, trace, w, asked, pass, used };
+  }
+
+  it("takes bytes reaching the output as movement: an encoder waiting on a slow writer is not asked about, and is asked about once nothing moves", () => {
+    // The 25 Nov stops: the progress lines stood still for three minutes with the processor near zero. When ffmpeg waits
+    // for its output to be written, the file still grows; that is the export moving, slowly.
+    const { w, trace, asked, pass } = counted();
+    w.chunk(block(100, 3300));
+    pass(STALL_STOP_SECONDS + 120, { cpuMs: 0.5, outBytes: 2048 });
+    expect(asked).toEqual([]);
+    expect(trace.snapshot().filter((e) => e.e === "stall_detected")).toEqual([]);
+    // and when nothing reaches the file any more, nothing moves: three minutes later it is stopped as frozen
+    pass(STALL_STOP_SECONDS - 5, { cpuMs: 0.5 });
+    expect(asked).toEqual([]);
+    pass(5, { cpuMs: 0.5 });
+    expect(asked).toEqual([["frozen", STALL_STOP_SECONDS]]);
+  });
+
+  it("calls a steady reader working, so neither the card, the assistant nor the stall log hear it has stalled", () => {
+    // The review of #86: 10,000 bytes a second read, 1 ms of processor a second, nothing written yet, no new picture. The
+    // 3-minute stop called it busy, but the half minute the card and the assistant read and the minute the stall log reads
+    // called it idle: "No progress", stalled_for_s and a logged stall, while the reads went on.
+    const { w, trace, asked, pass } = counted();
+    w.chunk(block(100, 3300));
+    pass(STALL_LOG_SECONDS + 30, { cpuMs: 1, readBytes: 10_000 });
+    expect(w.busy()).toBe(true);
+    pass(STALL_STOP_SECONDS, { cpuMs: 1, readBytes: 10_000 });
+    expect(w.busy()).toBe(true);
+    expect(trace.snapshot().filter((e) => e.e === "stall_detected")).toEqual([]);
+    expect(asked).toEqual([]);
+  });
+
+  it("takes ffmpeg's own total_size growing as movement", () => {
+    const { w, asked, pass } = counted();
+    w.chunk(block(100, 3300));
+    for (let i = 1; i <= 60; i += 1) {
+      pass(10, { cpuMs: 0.5 });
+      w.chunk(block(100, 3300).replace("progress=", `total_size=${1000 + i}\nprogress=`));
+    }
+    expect(asked).toEqual([]);
+  });
+
+  it("does not ask about an export the PC is starving (a little processor, paging) before its ceiling; a hung one with nothing at all is asked about at 3 minutes", () => {
+    const starved = counted();
+    starved.w.chunk(block(100, 3300));
+    starved.pass(BUSY_RUN_CEILING_SECONDS - 10, { cpuMs: 2, faults: 60 });
+    expect(starved.asked).toEqual([]);
+    starved.pass(10, { cpuMs: 2, faults: 60 });
+    expect(starved.asked).toEqual([["spinning", BUSY_RUN_CEILING_SECONDS]]);
+    // The same quiet with a sliver of processor and nothing else is what 0.29.1 stopped: under 2 % of a core, a working
+    // process the PC gives little time to. It is not idle now either.
+    const sliver = counted();
+    sliver.w.chunk(block(100, 3300));
+    sliver.pass(STALL_STOP_SECONDS + 60, { cpuMs: 12 });
+    expect(sliver.asked).toEqual([]);
+    // A suspended process uses nothing at all: it is stopped at the idle limit, as before.
+    const suspended = counted();
+    suspended.w.chunk(block(100, 3300));
+    suspended.pass(STALL_STOP_SECONDS, {});
+    expect(suspended.asked).toEqual([["frozen", STALL_STOP_SECONDS]]);
   });
 
   // The invariant of the whole change, as a test: the new rule never stops an export EARLIER than 0.27.0 would have, on
@@ -664,7 +791,7 @@ describe("RunWatch stopping a stalled export only when it is idle (the idle rule
     steps: fc.array(stepArb, { maxLength: 40 }),
   });
 
-  it("never stops an export sooner than 0.27.0 would have, on any stream of events (the monotone property)", () => {
+  it("never asks about an export sooner than 0.27.0 would have stopped it, on any stream of events (the monotone property)", () => {
     fc.assert(
       fc.property(scenarioArb, (scenario) => {
         const stop = playNew(scenario, true).stop;
@@ -676,7 +803,7 @@ describe("RunWatch stopping a stalled export only when it is idle (the idle rule
     );
   });
 
-  it("stops early only on readings that show the export idle for the whole window, and otherwise only at a ceiling", () => {
+  it("asks early only on readings that show the export idle for the whole window, and otherwise only at a ceiling", () => {
     fc.assert(
       fc.property(scenarioArb, (scenario) => {
         const { stop, marks } = playNew(scenario, true);
@@ -691,7 +818,7 @@ describe("RunWatch stopping a stalled export only when it is idle (the idle rule
     );
   });
 
-  it("is the 0.27.0 rule exactly, on any stream of events, when the idle rule is off", () => {
+  it("is the 0.27.0 timing exactly, on any stream of events, when the idle rule is off", () => {
     fc.assert(
       fc.property(scenarioArb, (scenario) => {
         const stop = playNew(scenario, false).stop;
@@ -702,6 +829,256 @@ describe("RunWatch stopping a stalled export only when it is idle (the idle rule
       }),
       { numRuns: 400 },
     );
+  });
+});
+
+describe("RunWatch's no-progress question: asked, never a stop", () => {
+  /** A watch with the rule as the app runs it (the idle rule on), the app process's mark at the start and at every 5 s step,
+   *  and a record of each question put and each one taken away. */
+  function asking(over: { enforce?: () => boolean } = {}) {
+    const t = clockAt(0);
+    const trace = new ExportTrace(t.clock);
+    const asked: Array<{ kind: string; seconds: number; at: number }> = [];
+    let cleared = 0;
+    const w = new RunWatch(trace, 60_000, t.clock, undefined, {
+      enforce: over.enforce ?? (() => true),
+      idleRule: () => true,
+      onStall: (kind, seconds) => asked.push({ kind, seconds, at: t.clock() / 1000 }),
+      onCleared: () => cleared++,
+    });
+    let cpu = 0;
+    const mark = () => w.chunk(formatActivityMark({ cpuMs: cpu, readBytes: 0 }));
+    mark();
+    const pass = (seconds: number, activity: Activity) => {
+      for (let s = 0; s < seconds; s += 5) {
+        t.advance(5000);
+        if (activity !== "none") {
+          cpu += 5 * activity.cpuMsPerSecond;
+          mark();
+        }
+        w.tick();
+      }
+    };
+    const at = () => t.clock() / 1000;
+    const choices = () => trace.snapshot().filter((e) => e.e === "dialog_choice");
+    return { t, trace, w, asked, cleared: () => cleared, pass, at, choices };
+  }
+
+  it("puts one question to a frozen export and keeps it up at 3, 10 and 30 minutes: nothing ends the run", () => {
+    const { w, asked, pass, trace } = asking();
+    w.chunk(block(100, 3300));
+    pass(STALL_STOP_SECONDS - 5, IDLE);
+    expect(w.asking()).toBeNull();
+    pass(5, IDLE);
+    expect(w.asking()).toMatchObject({ kind: "frozen", seconds: STALL_STOP_SECONDS });
+    pass(10 * 60 - STALL_STOP_SECONDS, IDLE);
+    expect(w.asking()).toMatchObject({ kind: "frozen" });
+    pass(20 * 60, IDLE);
+    expect(w.asking()).toMatchObject({ kind: "frozen" });
+    expect(asked).toEqual([
+      { kind: "frozen", seconds: STALL_STOP_SECONDS, at: STALL_STOP_SECONDS },
+    ]);
+    // Told once as a question, with the limit, the silence and how far it got; never as the app's stop.
+    expect(trace.snapshot().filter((e) => e.e === "dialog_shown")).toMatchObject([
+      { v: "frozen", n: STALL_STOP_SECONDS, m: 6 },
+    ]);
+    expect(trace.snapshot().some((e) => e.e === "stall_detected" && e.v !== "")).toBe(false);
+  });
+
+  it("takes the question away by itself the moment the export moves again, and tells that the app dismissed it", () => {
+    const { w, pass, cleared, choices } = asking();
+    w.chunk(block(100, 3300));
+    pass(STALL_STOP_SECONDS + 40, IDLE);
+    expect(w.asking()).not.toBeNull();
+    w.chunk(block(101, 3333)); // a new picture
+    expect(w.asking()).toBeNull();
+    expect(cleared()).toBe(1);
+    expect(choices()).toMatchObject([{ v: "dismiss", n: 40, m: ANSWERER_CODE.app }]);
+    // Bytes reaching the file are movement too.
+    const writing = asking();
+    writing.w.chunk(block(100, 3300));
+    writing.w.chunk(formatActivityMark({ cpuMs: 0, readBytes: 0, faults: 0, outBytes: 10 }));
+    writing.pass(STALL_STOP_SECONDS + 5, IDLE);
+    expect(writing.w.asking()).not.toBeNull();
+    writing.w.chunk(formatActivityMark({ cpuMs: 0, readBytes: 0, faults: 0, outBytes: 8_192 }));
+    expect(writing.w.asking()).toBeNull();
+  });
+
+  // Each limit the rule has, with what makes an export reach it: Keep waiting takes the question away, and it comes back
+  // only after the export has made no progress for that whole interval again, counted from the answer.
+  it.each<[StallKind, number, Activity, boolean]>([
+    ["frozen", STALL_STOP_SECONDS, IDLE, true],
+    ["slow_start", SLOW_START_SECONDS, IDLE, false],
+    ["spinning", BUSY_RUN_CEILING_SECONDS, BUSY, true],
+    ["slow_start", BUSY_START_CEILING_SECONDS, BUSY, false],
+  ])(
+    "asks about %s at %i s, and after Keep waiting only a whole interval later",
+    (kind, limit, activity, pictured) => {
+      const { w, asked, pass, at, choices } = asking();
+      if (pictured) w.chunk(block(10, 330));
+      pass(limit, activity);
+      expect(asked).toEqual([{ kind, seconds: limit, at: limit }]);
+      pass(20, activity);
+      expect(w.answer("continue", ANSWERER_CODE.card)).toBe(true);
+      expect(w.asking()).toBeNull();
+      expect(choices()).toMatchObject([{ v: "continue", n: 20, m: ANSWERER_CODE.card }]);
+      const answeredAt = at();
+      pass(limit - 5, activity);
+      expect(asked).toHaveLength(1); // not before the whole interval
+      pass(5, activity);
+      // The person is told the whole silence, not only the part since Keep waiting.
+      expect(asked).toEqual([
+        { kind, seconds: limit, at: limit },
+        { kind, seconds: answeredAt + limit, at: answeredAt + limit },
+      ]);
+    },
+  );
+
+  it("counts an answer to a question that has gone for nothing", () => {
+    const { w, pass, choices } = asking();
+    expect(w.answer("continue", ANSWERER_CODE.card)).toBe(false);
+    expect(w.answer("cancel", ANSWERER_CODE.card)).toBe(false);
+    w.chunk(block(100, 3300));
+    pass(STALL_STOP_SECONDS, IDLE);
+    w.chunk(block(101, 3333)); // it moved: the question went by itself
+    expect(w.answer("continue", ANSWERER_CODE.dialog)).toBe(false);
+    expect(choices().map((e) => e.v)).toEqual(["dismiss"]);
+    // And a Keep waiting that came to nothing does not hold the next question back.
+    pass(STALL_STOP_SECONDS, IDLE);
+    expect(w.asking()).toMatchObject({ kind: "frozen", seconds: STALL_STOP_SECONDS });
+  });
+
+  it("takes the question away when its switch is turned off, asks nothing while it is off, and asks again once it is back on", () => {
+    let on = true;
+    const { w, asked, pass, cleared, choices } = asking({ enforce: () => on });
+    w.chunk(block(100, 3300));
+    pass(STALL_STOP_SECONDS, IDLE);
+    expect(w.asking()).not.toBeNull();
+    on = false;
+    pass(5, IDLE);
+    expect(w.asking()).toBeNull();
+    expect(cleared()).toBe(1);
+    expect(choices()).toMatchObject([{ v: "dismiss", m: ANSWERER_CODE.app }]);
+    pass(20 * 60, IDLE);
+    expect(asked).toHaveLength(1);
+    on = true;
+    pass(5, IDLE);
+    expect(asked).toHaveLength(2);
+  });
+
+  it("takes the question away with the run when it ends, and tells it", () => {
+    const { w, pass, cleared, trace } = asking();
+    w.chunk(block(100, 3300));
+    pass(STALL_STOP_SECONDS + 10, IDLE);
+    w.finish();
+    expect(w.asking()).toBeNull();
+    expect(cleared()).toBe(1);
+    const events = trace.snapshot().map((e) => `${e.e}:${e.v}`);
+    expect(events.slice(-2)).toEqual(["dialog_choice:dismiss", "heartbeat_gap:"]);
+  });
+
+  it(`tells at most ${MAX_ASKS_LOGGED} questions in one story, and still puts every one to the person`, () => {
+    const { w, asked, pass, trace } = asking();
+    for (let i = 1; i <= MAX_ASKS_LOGGED + 3; i++) {
+      w.chunk(block(i * 10, i * 330));
+      pass(STALL_STOP_SECONDS, IDLE);
+    }
+    expect(asked).toHaveLength(MAX_ASKS_LOGGED + 3);
+    const shown = trace.snapshot().filter((e) => e.e === "dialog_shown");
+    const gone = trace.snapshot().filter((e) => e.e === "dialog_choice");
+    expect(shown).toHaveLength(MAX_ASKS_LOGGED);
+    expect(gone).toHaveLength(MAX_ASKS_LOGGED); // each told question also tells how it went
+    expect(trace.snapshot().length).toBeLessThanOrEqual(EXPORT_TRACE_MAX_EVENTS);
+  });
+});
+
+describe("RunWatch's four-hour question: asked once, never a stop", () => {
+  /** A watch whose render keeps moving, with the four-hour question as the queue asks it. */
+  function longRun(over: { ranBeforeMs?: number; keptGoing?: boolean } = {}) {
+    const t = clockAt(0);
+    const trace = new ExportTrace(t.clock);
+    const asked: number[] = [];
+    let cleared = 0;
+    const w = new RunWatch(trace, 60_000, t.clock, undefined, {
+      enforce: () => true,
+      idleRule: () => true,
+      onStall: () => undefined,
+      longRun: {
+        ...over,
+        onAsk: (seconds) => asked.push(seconds),
+        onCleared: () => cleared++,
+      },
+    });
+    let frame = 0;
+    /** `seconds` of running in the watch's own five-second ticks, a new picture at each. */
+    const pass = (seconds: number) => {
+      for (let s = 0; s < seconds; s += 5) {
+        t.advance(5000);
+        frame++;
+        w.chunk(block(frame, frame * 33));
+        w.tick();
+      }
+    };
+    return { t, trace, w, asked, cleared: () => cleared, pass };
+  }
+
+  it("counts the hours earlier attempts of the same export ran", () => {
+    const { w, asked, pass } = longRun({ ranBeforeMs: 3 * 3600_000 });
+    pass(3600 - 5);
+    expect(w.askingLong()).toBeNull();
+    pass(5);
+    expect(asked).toEqual([LONG_RUN_SECONDS]);
+    expect(w.askingLong()).toMatchObject({ seconds: LONG_RUN_SECONDS });
+    expect(w.ranMs()).toBe(3600_000); // its own running only
+  });
+
+  it("never asks an export the person already said Keep going to, in an earlier attempt", () => {
+    const { w, asked, pass, trace } = longRun({ keptGoing: true, ranBeforeMs: 5 * 3600_000 });
+    pass(3600);
+    expect(asked).toEqual([]);
+    expect(w.askingLong()).toBeNull();
+    expect(trace.snapshot().some((e) => e.e === "dialog_shown")).toBe(false);
+  });
+
+  it("answers only the question it was meant for, and Keep going holds for the rest of the run", () => {
+    const { w, asked, pass, cleared } = longRun({ ranBeforeMs: LONG_RUN_SECONDS * 1000 });
+    pass(5);
+    expect(w.askingLong()).not.toBeNull();
+    expect(w.answer("continue", ANSWERER_CODE.card, "no_progress")).toBe(false);
+    expect(w.askingLong()).not.toBeNull();
+    expect(w.answer("continue", ANSWERER_CODE.card, "long_run")).toBe(true);
+    expect(cleared()).toBe(1);
+    pass(10 * 3600);
+    expect(asked).toHaveLength(1);
+  });
+
+  it("takes the question away with the run when it ends, and tells that the app ended it", () => {
+    const { w, pass, cleared, trace } = longRun({ ranBeforeMs: LONG_RUN_SECONDS * 1000 });
+    pass(5);
+    w.finish();
+    expect(w.askingLong()).toBeNull();
+    expect(cleared()).toBe(1);
+    expect(trace.snapshot().filter((e) => e.e.startsWith("dialog_"))).toMatchObject([
+      { e: "dialog_shown", v: "clock", n: LONG_RUN_SECONDS + 5 },
+      { e: "dialog_choice", v: "dismiss", m: ANSWERER_CODE.app },
+    ]);
+  });
+
+  it("is never asked without the queue's four-hour policy", () => {
+    const t = clockAt(0);
+    const trace = new ExportTrace(t.clock);
+    const w = new RunWatch(trace, 60_000, t.clock, undefined, {
+      enforce: () => true,
+      idleRule: () => true,
+      onStall: () => undefined,
+    });
+    for (let s = 0; s < 5 * 3600; s += 5) {
+      t.advance(5000);
+      w.chunk(block(s, s * 33));
+      w.tick();
+    }
+    expect(w.askingLong()).toBeNull();
+    expect(trace.snapshot().some((e) => e.e === "dialog_shown")).toBe(false);
   });
 });
 

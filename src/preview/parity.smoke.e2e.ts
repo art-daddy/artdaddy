@@ -25,7 +25,14 @@ import {
   type ParityMedia,
   referenceName,
 } from "./__parityCases";
-import { type Picture, describe as told, difference, pool, within } from "../test/frameParity";
+import {
+  EXPORT_TOLERANCE,
+  type Picture,
+  describe as told,
+  difference,
+  pool,
+  within,
+} from "../test/frameParity";
 import { decodePng, encodePng } from "../test/png";
 import { ensureTimeline, loadTimeline, replaceTimeline } from "../timeline/engine";
 import { whenExportEnds } from "../timeline/exportQueue";
@@ -45,16 +52,6 @@ import { joinPath } from "../tools/store";
 
 type Rec = Record<string, unknown>;
 
-/** How close the export must come to its own frozen reference. The references are Windows (x64)
- *  exports, and an x64 ffmpeg exports them to the bit (Windows, and the Linux runners): there the
- *  tolerance only absorbs an encoder thread-count change. The macOS (arm64) ffmpeg lands a level or
- *  two away, most at a sharp colour edge: measured on macos-15 (26 Nov) mean 0.99 to 1.93 and max 6
- *  to 21. A look that changed moves blocks by tens: a missing caption by 190, another frame of the
- *  clip by 187 (mean 4.5). */
-export const EXPORT_TOLERANCE = {
-  x64: { mean: 1.5, max: 12 },
-  arm64: { mean: 2.5, max: 24 },
-} as const;
 const TOLERANCE = process.arch === "arm64" ? EXPORT_TOLERANCE.arm64 : EXPORT_TOLERANCE.x64;
 
 const WRITE = process.env.ARTDADDY_PARITY_WRITE === "1";

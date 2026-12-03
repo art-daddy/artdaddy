@@ -9,6 +9,7 @@ import { stderrExcerpt } from "./command";
 import { currentProjectSession, withProjectLock } from "./coordinator";
 import type { ClientToolContext } from "./context";
 import { stillPicture } from "../media/stillPicture";
+import { isSvgStill } from "../media/svgPicture";
 
 export interface GeminiEncodeOpts {
   /** Output frame rate (frames sampled per second). */
@@ -215,7 +216,11 @@ async function encodeVideo(
  *  Every still uploaded to a model passes here (generation references and frames, vision), so a
  *  HEIF-family still is read as its decoded picture HERE (media/stillPicture.ts): on a tiled iPhone
  *  photo the `-vf` below fails, and the fallback then sent the raw HEIC bytes, labelled .jpg, to a
- *  paid model. One that cannot be decoded is refused before anything is sent. */
+ *  paid model. One that cannot be decoded is refused before anything is sent.
+ *
+ *  An SVG goes as the PNG drawn from it, scaled down but never up, and never as a JPEG: an SVG is
+ *  usually drawn on nothing, and a JPEG turns the clear parts black, so a dark logo would arrive as
+ *  a black square. The vendor gets the picture, transparency and all, as the person sees it. */
 export async function encodeImageForGemini(
   ctx: ClientToolContext,
   src: string,
@@ -227,6 +232,25 @@ export async function encodeImageForGemini(
   if ("error" in picture) throw new Error(picture.error);
   const from = picture.path;
   const key = keyHash(`${from}|${maxDim}|${quality}`);
+  if (isSvgStill(src)) {
+    const png = await ctx.store.prepareArtifact(`${opts.tag ?? "gemini"}/gem_img_${key}.png`);
+    if (await ctx.store.exists(png)) return png;
+    const fit = `scale='min(${maxDim},iw)':'min(${maxDim},ih)':force_original_aspect_ratio=decrease`;
+    const r = await ctx.runner.run("ffmpeg", [
+      "-y",
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-i",
+      from,
+      "-vf",
+      fit,
+      "-frames:v",
+      "1",
+      png,
+    ]);
+    return r.code === 0 && (await ctx.store.exists(png)) ? png : from;
+  }
   const out = await ctx.store.prepareArtifact(`${opts.tag ?? "gemini"}/gem_img_${key}.jpg`);
   if (await ctx.store.exists(out)) return out;
   // mjpeg -q:v runs 2 (best) .. 31 (worst); map a 0-100 quality onto that band.

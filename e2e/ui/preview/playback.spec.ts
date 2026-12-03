@@ -27,8 +27,8 @@ import {
   openProject,
   osDrop,
   playheadSeconds,
-  PREVIEW_SOUND_TORN,
   previewCannotDrawHere,
+  previewSoundRuns,
   stage,
   stageCanvas,
   stageColour,
@@ -75,6 +75,47 @@ async function clickTransport(page: Page, fraction: number): Promise<void> {
   const box = await slider(page).boundingBox();
   if (!box) throw new Error("the transport is not on screen");
   await page.mouse.click(box.x + box.width * fraction, box.y + box.height / 2);
+}
+
+/** Wait until the transport's readout passes `seconds`, checked inside the page on every frame. A look from outside
+ *  the page can take most of a second on a slow machine, and the clip is only 3 s long. */
+async function waitPast(page: Page, seconds: number): Promise<void> {
+  await page.waitForFunction(
+    (s) => {
+      const reads = [...document.querySelectorAll("span")]
+        .map((e) => e.textContent?.trim() ?? "")
+        .find((text) => /^\d+\.\d\ds \/ \d+\.\d\ds$/.test(text));
+      return reads !== undefined && Number(reads.split("s")[0]) > s;
+    },
+    seconds,
+    { polling: "raf", timeout: 15_000 },
+  );
+}
+
+/** Put the playhead at `seconds` through the editor's dev seam, the way a Pause leaves it: between two frames. */
+async function holdAt(page: Page, seconds: number): Promise<void> {
+  await page.evaluate((s) => {
+    (
+      window as unknown as {
+        __artdaddyTest: { editor: { getState(): { setPlayhead(t: number): void } } };
+      }
+    ).__artdaddyTest.editor
+      .getState()
+      .setPlayhead(s);
+  }, seconds);
+  await page.evaluate(
+    () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+  );
+}
+
+/** Where the timeline's playhead line stands, in pixels along the ruler. */
+async function lineAt(page: Page): Promise<number> {
+  const style = await page
+    .getByRole("slider", { name: "timeline scrubber" })
+    .locator("div")
+    .first()
+    .getAttribute("style");
+  return parseFloat(style?.match(/left:\s*([\d.]+)px/)?.[1] ?? "NaN");
 }
 
 test.describe("the live preview", () => {
@@ -193,7 +234,8 @@ test.describe("the live preview", () => {
     const pause = transport.getByRole("button", { name: "pause" });
 
     await play.click();
-    await expect.poll(() => playheadSeconds(qa.page), { timeout: 15_000 }).toBeGreaterThan(1.2);
+    // Pause as soon as the readout passes 1.2 s, into the green second.
+    await waitPast(qa.page, 1.2);
     await pause.click();
     const held = await playheadSeconds(qa.page);
     await expectStage(qa.page, colourAt(held));
@@ -205,14 +247,15 @@ test.describe("the live preview", () => {
       .poll(meter, { timeout: 10_000, message: "the meter kept moving when paused" })
       .toBe(0);
 
-    // The space bar, on the timeline, plays and pauses too.
+    // The space bar, on the timeline, plays and pauses too. From the start, so there is clip left to play however
+    // late a slow machine let the Pause above land.
     const ruler = qa.page.getByRole("slider", { name: "timeline scrubber" });
     await ruler.focus();
+    await qa.page.keyboard.press("Home");
+    await expect.poll(() => playheadSeconds(qa.page)).toBe(0);
     await qa.page.keyboard.press("Space");
     await expect(pause).toBeVisible();
-    await expect
-      .poll(() => playheadSeconds(qa.page), { timeout: 15_000 })
-      .toBeGreaterThan(held + 0.2);
+    await expect.poll(() => playheadSeconds(qa.page), { timeout: 15_000 }).toBeGreaterThan(0.2);
     await qa.page.keyboard.press("Space");
     await expect(play).toBeVisible();
 
@@ -246,17 +289,43 @@ test.describe("the live preview", () => {
         description: `this machine plays no sound: ${JSON.stringify(sound)}`,
       });
     } else {
-      // Silence is the known bug only when the app was seen reading the sound while ffmpeg still wrote it. The bug
-      // comes and goes with timing, so it cannot be an expected failure; any other silence fails here.
-      const torn = tornPreviewSound(qa);
-      if (torn.length === 0)
-        throw new Error(
-          `no sound reached the meter while the clip played, though this browser plays a tone: ${JSON.stringify(sound)}`,
-        );
-      test.info().annotations.push({
-        type: "known bug",
-        description: `${PREVIEW_SOUND_TORN}: ${JSON.stringify(torn)}`,
-      });
+      // Any silence fails. What the app read of the clip's sound, and how many ffmpeg runs wrote it, say why.
+      throw new Error(
+        `no sound reached the meter while the clip played, though this browser plays a tone: ${JSON.stringify(sound)}; ` +
+          `sound read while it was not what it is now: ${JSON.stringify(tornPreviewSound(qa))}; ` +
+          `ffmpeg runs per sound file: ${JSON.stringify(previewSoundRuns(qa))}`,
+      );
+    }
+    // art-daddy/backlog#146: the clip's sound file is written by one ffmpeg run, and nothing reads it before it is whole.
+    // Two runs writing it at once is how the preview came to read it torn and stay silent for the session.
+    const runs = previewSoundRuns(qa);
+    expect(Object.keys(runs), "no ffmpeg run made the clip's sound").not.toHaveLength(0);
+    for (const [file, n] of Object.entries(runs))
+      expect(n, `${file} was written by ${n} ffmpeg runs`).toBe(1);
+    expect(
+      tornPreviewSound(qa),
+      "the app read the clip's sound while it was being written",
+    ).toEqual([]);
+  });
+
+  // A Pause leaves the playhead wherever the last animation frame put it, usually between two frames, and the stage
+  // shows the nearest frame. The readout must name that frame, and the timeline's playhead line mark it: going to the
+  // time the readout names changes neither the picture nor the line. Paused at 1.9834 s, just past the middle of the
+  // last green frame, the readout used to say "1.98s", a green moment, while the stage was blue (art-daddy/backlog#341).
+  test("paused between two frames, the readout names the frame on the stage and the timeline's line marks it", async ({
+    qa,
+  }) => {
+    await projectWithClip(qa);
+    await expectStage(qa.page, "red");
+    for (const t of [1.9834, 1.9832, 0.9834]) {
+      await holdAt(qa.page, t);
+      const reads = await playheadSeconds(qa.page);
+      await expectStage(qa.page, colourAt(reads));
+      const line = await lineAt(qa.page);
+      await holdAt(qa.page, reads);
+      expect(await playheadSeconds(qa.page), `paused at ${t} s`).toBe(reads);
+      expect(await lineAt(qa.page), `paused at ${t} s, then at the ${reads} s it read`).toBe(line);
+      await expectStage(qa.page, colourAt(reads));
     }
   });
 
@@ -293,7 +362,9 @@ test.describe("the live preview", () => {
     // read the copy), a click shows the moment clicked. The known bug "a click made just as a phone video's preview
     // copy comes in can leave the clip's first picture on the stage" (art-daddy/backlog#147) comes and goes with timing: not tested here.
     const copyReads = () =>
-      assetReadsOf(qa.page).filter((r) => /\/cache\/proxies\/[^/]+\.mp4$/.test(r.shown)).length;
+      assetReadsOf(qa.page).filter(
+        (r) => r.status < 400 && /\/cache\/proxies\/[^/]+\.mp4$/.test(r.shown),
+      ).length;
     await expect
       .poll(copyReads, { timeout: 90_000, message: "the preview never used a preview copy" })
       .toBeGreaterThan(1);

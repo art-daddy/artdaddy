@@ -12,6 +12,7 @@ import { StallGate } from "../preview/stallGate";
 import { useChat } from "../store/chat";
 import { useEditor } from "../store/editor";
 import { useProjects } from "../store/projects";
+import { frameAtSeconds } from "../timeline/frames";
 import { totalFrames } from "../timeline/geometry";
 import type { Timeline as SceneTimeline } from "../timeline/model";
 import { AudioMeter } from "./AudioMeter";
@@ -46,6 +47,9 @@ export default function StagePanel({ projectId }: { projectId: string }) {
 
   const canvas = timeline?.canvas;
   const fps = Number(canvas?.fps) || 30;
+  // The frame on the stage. The readout under the picture, the timeline's playhead line and the notices about the
+  // clip under the playhead all name this frame, never the raw time a Pause left between two frames.
+  const frame = frameAtSeconds(playhead, fps);
   const total = timeline ? totalFrames(timeline) : 0;
   const timelineDuration = total / fps;
   // A new project already HAS a timeline — empty v1/a1 tracks — so "no timeline" is not what
@@ -55,8 +59,8 @@ export default function StagePanel({ projectId }: { projectId: string }) {
   // A clip whose referenced source walked away composites to nothing, which is pixel-identical
   // to a gap. Name it here or the user reads an intact project as lost work.
   const offlineHere = useMemo(
-    () => offlineUnderPlayhead(timeline, Math.floor(playhead * fps), mediaOffline),
-    [timeline, playhead, fps, mediaOffline],
+    () => offlineUnderPlayhead(timeline, frame, mediaOffline),
+    [timeline, frame, mediaOffline],
   );
 
   const finalMp4 = session?.final_mp4 || active?.manifest?.final_mp4 || "";
@@ -292,11 +296,7 @@ export default function StagePanel({ projectId }: { projectId: string }) {
 
       {/* Preview: the rendered video (scrubbed by the timeline) or the WebGL composite. */}
       <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-black p-2">
-        <PreparingPill
-          importing={importing}
-          timeline={timeline}
-          frame={Math.floor(playhead * fps)}
-        />
+        <PreparingPill importing={importing} timeline={timeline} frame={frame} />
         {showRendered ? (
           <video
             key={String(finalMp4)}
@@ -364,8 +364,10 @@ export default function StagePanel({ projectId }: { projectId: string }) {
             aria-label="preview time"
             className="flex-1 accent-accent"
           />
+          {/* Rendered mode plays the exported file in the browser's own player, which picks its own frame: its clock
+              is shown as it is. */}
           <span className="w-24 text-right text-[11px] tabular-nums text-neutral-500">
-            {playhead.toFixed(2)}s / {duration.toFixed(2)}s
+            {(showRendered ? playhead : frame / fps).toFixed(2)}s / {duration.toFixed(2)}s
           </span>
           <AudioMeter
             channel={MASTER}

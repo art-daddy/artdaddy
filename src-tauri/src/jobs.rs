@@ -655,6 +655,30 @@ pub enum DeliverySource {
 }
 impl Default for DeliverySource { fn default() -> Self { Self::Render { paths: Vec::new() } } }
 
+/// Whether nothing is at `path`: an entry of any kind, and one that cannot be read, is something.
+fn nothing_at(path: &Path) -> bool {
+  matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// A name beside `dest`, in the same folder, that no entry has and no open export holds (`taken`, as `export_path_key`s):
+/// "name 2.mp4", "name 3.mp4"..., the way the page numbers a default destination. A name that already ends in a number
+/// keeps it ("Episode 3 2.mp4"), so the new name cannot be read as another episode or year.
+fn beside_destination(dest: &Path, taken: &[String]) -> Result<String, String> {
+  let parent = dest.parent().ok_or("export destination has no parent")?;
+  let name = dest.file_name().and_then(|name| name.to_str()).ok_or("export destination has no usable name")?;
+  let (stem, extension) = match name.rfind('.') { Some(dot) if dot > 0 => (&name[..dot], &name[dot..]), _ => (name, "") };
+  for number in 2..=1000 {
+    let candidate = parent.join(format!("{stem} {number}{extension}"));
+    if taken.contains(&export_path_key(&candidate)) { continue; }
+    match std::fs::symlink_metadata(&candidate) {
+      Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate.to_string_lossy().into_owned()),
+      Err(error) => return Err(error.to_string()),
+      Ok(_) => {}
+    }
+  }
+  Err("no free name beside the export's destination".into())
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ExportDelivery {
   pub version: u32,
@@ -691,6 +715,10 @@ pub struct ExportDelivery {
   pub copy_scratch: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub stage_ownership: Option<InitialEntryOwnership>,
+  /// The launch of the app that admitted the export (`Supervisor::launch_id`): a publication in another launch is a recovery.
+  /// Absent in a journal written before 2 Dec 2026, which makes every publication of it a recovery.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub admitted_launch: Option<String>,
 }
 
 impl ExportDelivery {
@@ -750,32 +778,34 @@ impl ExportDelivery {
     Ok(Some(path))
   }
 
-  fn execution_deadline_ms(&self, at: u64) -> Result<u64, String> {
+  /// The export's execution clock (journals of version 2 and 3): when it was admitted, and how long it has waited in the
+  /// page's queue. Checked wherever the export moves on, so a journal whose clock cannot be trusted (an older version, a
+  /// clock that ran backwards, a wait longer than the export's life) is refused as it always was. It never ends an export
+  /// for the time it has run: until 2 Dec 2026 it did, eight hours after admission with the queue not counted (the owner:
+  /// "No hard stop: ask at 4 hours, the export keeps going"; the page asks the person at four hours of running).
+  fn check_execution_clock(&self, at: u64) -> Result<(), String> {
     if !matches!(self.version, 2 | 3) { return Err("retained export has no supported execution clock; export again".into()); }
     if at < self.created_at { return Err("export execution clock moved before admission".into()); }
     let pending = self.execution_queued_at_ms.map(|queued| at.checked_sub(queued).ok_or("export queue clock regressed")).transpose()?.unwrap_or(0);
     let queued = self.execution_queued_ms.checked_add(pending).ok_or("export queue clock overflow")?;
     let elapsed = at - self.created_at;
     if queued > elapsed { return Err("export queued duration exceeds its lifetime".into()); }
-    let deadline = self.created_at.checked_add(queued).and_then(|start| start.checked_add(EXPORT_EXECUTION_LIMIT_MS))
-      .ok_or("export execution deadline overflow")?;
-    if at >= deadline { return Err("export exceeded its eight-hour execution budget".into()); }
-    Ok(deadline)
+    Ok(())
   }
 
   fn enqueue_execution(&mut self, at: u64) -> Result<(), String> {
-    self.execution_deadline_ms(at)?;
+    self.check_execution_clock(at)?;
     if self.execution_queued_at_ms.is_none() { self.execution_queued_at_ms = Some(at); }
     Ok(())
   }
 
-  fn resume_execution(&mut self, at: u64) -> Result<u64, String> {
-    self.execution_deadline_ms(at)?;
+  fn resume_execution(&mut self, at: u64) -> Result<(), String> {
+    self.check_execution_clock(at)?;
     if let Some(queued) = self.execution_queued_at_ms.take() {
       self.execution_queued_ms = self.execution_queued_ms.checked_add(at.checked_sub(queued).ok_or("export queue clock regressed")?)
         .ok_or("export queue clock overflow")?;
     }
-    self.execution_deadline_ms(at)
+    self.check_execution_clock(at)
   }
 }
 
@@ -1007,6 +1037,9 @@ const EXPORT_WORKSPACE_PAYLOAD_BYTES: u64 = EXPORT_SCRATCH_LIMIT_BYTES - 2_000_0
 /// a few KiB each) is never refused while it runs: 64 MiB admits far more queued exports than a person
 /// can ask for, on a volume of any ordinary cluster size.
 const EXPORT_ADMISSION_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
+/// Eight hours: what the page plans an export against (`budgets.execution_seconds`: its notice before an export expected to
+/// take longer), and how long any ffmpeg job that is not an export may run before it is stopped. No export is stopped at it
+/// (the owner, 2 Dec 2026: "No hard stop: ask at 4 hours, the export keeps going").
 const EXPORT_EXECUTION_LIMIT_MS: u64 = 8 * 60 * 60 * 1000;
 /// While a job's sources are checked (hashed) before it starts, and again at every step, nothing is printed. A project on
 /// a slow drive can take minutes. The app process says it is still checking this often, so the page's watch for an export
@@ -1405,7 +1438,7 @@ impl Supervisor {
       self.journal()?.validate_delivery(entry)?;
       entry.require_confirmed_initial_entries()?;
       if entry.state != "prepared" || entry.producer_complete { return Err("output intent is no longer eligible while waiting for temporary capacity".into()); }
-      entry.execution_deadline_ms(now_ms())?;
+      entry.check_execution_clock(now_ms())?;
       if self.lock().jobs.get(id).is_some_and(|job| job.kill_requested ||
         (matches!(entry.source, DeliverySource::Render { .. }) && job.state == JobState::Exited)) {
         return Err("output was cancelled or superseded while waiting for temporary capacity".into());
@@ -1468,7 +1501,7 @@ impl Supervisor {
     let charge = InitialEntryCharge(Some(charge));
     #[cfg(test)]
     if let Some(hook) = &self.initial_entry_hook { hook(kind, InitialEntryPoint::IntentPersisted, &path)?; }
-    planned.execution_deadline_ms(now_ms())?;
+    planned.check_execution_clock(now_ms())?;
     self.infrastructure.authorize_path(&path, operation)?;
     let created = match kind {
       InitialEntryKind::Stage => {
@@ -1589,7 +1622,7 @@ impl Supervisor {
     let owned = PathBuf::from(&path);
     let mut written_bytes = 0u64;
     for file in files {
-      current.execution_deadline_ms(now_ms())?;
+      current.check_execution_clock(now_ms())?;
       let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(owned.join(file.name)).map_err(|error| error.to_string())?;
       output.write_all(file.content.as_bytes()).map_err(|error| error.to_string())?;
       written_bytes = written_bytes.checked_add(file.content.len() as u64).ok_or("render staging write size overflow")?;
@@ -1599,7 +1632,7 @@ impl Supervisor {
       let font_root = self.export_font_root.as_ref().ok_or("bundled render font root is unavailable")?;
       std::fs::create_dir(owned.join("fonts")).map_err(|error| error.to_string())?;
       for font in fonts {
-        current.execution_deadline_ms(now_ms())?;
+        current.check_execution_clock(now_ms())?;
         let source = font_root.join(&font);
         let metadata = std::fs::symlink_metadata(&source).map_err(|error| error.to_string())?;
         if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 32 * 1024 * 1024 {
@@ -1612,7 +1645,7 @@ impl Supervisor {
         let mut remaining = expected;
         let mut buffer = vec![0u8; 1024 * 1024];
         while remaining > 0 {
-          current.execution_deadline_ms(now_ms())?;
+          current.check_execution_clock(now_ms())?;
           let take = remaining.min(buffer.len() as u64) as usize;
           let count = input.read(&mut buffer[..take]).map_err(|error| error.to_string())?;
           if count == 0 { return Err("bundled font changed while staging".into()); }
@@ -1663,7 +1696,7 @@ impl Supervisor {
       if std::fs::metadata(&path).map_err(|error| error.to_string())?.len() != expected.size {
         return Err("render staged input changed before worker admission".into());
       }
-      let identity = artifact_identity_checked(&path, &|| delivery.execution_deadline_ms(now_ms()).map(|_| ()))?;
+      let identity = artifact_identity_checked(&path, &|| delivery.check_execution_clock(now_ms()))?;
       if identity.sha256 != expected.sha256 || identity.size != expected.size { return Err("render staged input changed before worker admission".into()); }
     }
     Ok(())
@@ -1710,7 +1743,8 @@ impl Supervisor {
     let delivery = ExportDelivery { version: 3, id: id.clone(), project_dir, stage_path, dest_path,
       state: "failed".into(), identity: None, created_at: admitted_at, render_job: None, sources, recovery_attempts: 0, source, followups_done: false,
       command_sha256: None, worker_identity: None, producer_complete: false, execution_queued_at_ms, execution_queued_ms: 0,
-      render_scratch: None, copy_scratch: None, stage_ownership: Some(InitialEntryOwnership::Planned) };
+      render_scratch: None, copy_scratch: None, stage_ownership: Some(InitialEntryOwnership::Planned),
+      admitted_launch: Some(self.launch_id.to_string()) };
     self.require_unleased_path(Path::new(&delivery.dest_path), deliveries.values().chain(std::iter::once(&delivery)), PathLeaseOperation::Mutation)?;
     let delivery = self.create_initial_entry(&mut deliveries, delivery, InitialEntryKind::Stage)?;
     let queued = if matches!(delivery.source, DeliverySource::Copy { .. }) { Some(self.retain_copy_job(&delivery, JobState::Queued)?) } else { None };
@@ -1759,7 +1793,7 @@ impl Supervisor {
     let delivery = self.deliveries.lock().map_err(|error| error.to_string())?.get(id).cloned().ok_or("unknown export intent")?;
     if delivery.state != "prepared" && delivery.state != "verified" { return Err("export intent cannot be verified".into()); }
     if delivery.execution_queued_at_ms.is_some() { return Err("queued export cannot be verified".into()); }
-    let check = || delivery.execution_deadline_ms(now_ms()).map(|_| ());
+    let check = || delivery.check_execution_clock(now_ms());
     check()?;
     self.require_completed_producer(&delivery)?;
     for (path, expected) in &delivery.sources {
@@ -1777,11 +1811,27 @@ impl Supervisor {
     let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
     let current = deliveries.get_mut(id).ok_or("export intent vanished")?;
     if current.state != "prepared" && current.state != "verified" { return Err("export intent was cancelled or superseded during verification".into()); }
-    current.execution_deadline_ms(now_ms())?;
+    current.check_execution_clock(now_ms())?;
     self.require_completed_producer(current)?;
     persist_delivery(root, &next)?;
     *current = next;
     Ok(current.clone())
+  }
+
+  /// Where an export may be published, when it is published in a later launch of the app than the one that admitted it (a
+  /// recovery, after a crash or a quit, possibly days later now that nothing stops an export for its age): `None` for its
+  /// own destination when nothing is there, otherwise a free name beside it. A recovery never replaces anything: whatever
+  /// is at the destination when the app reopens is kept, even the file the person chose to replace, because a newer file
+  /// can have the same size and times. In the launch that admitted it the destination is used as admitted (`None`), as it
+  /// always was.
+  fn recovered_publication_target<'a>(&self, owner: &ExportDelivery, deliveries: impl Iterator<Item = &'a ExportDelivery>)
+    -> Result<Option<String>, String> {
+    if owner.admitted_launch.as_deref() == Some(&*self.launch_id) || nothing_at(Path::new(&owner.dest_path)) { return Ok(None); }
+    let taken = deliveries
+      .filter(|other| other.id != owner.id && !matches!(other.state.as_str(), "published" | "cancelled" | "failed"))
+      .flat_map(|other| [other.dest_path.as_str(), other.stage_path.as_str()])
+      .map(|path| export_path_key(Path::new(path))).collect::<Vec<_>>();
+    beside_destination(Path::new(&owner.dest_path), &taken).map(Some)
   }
 
   pub fn publish_delivery(&self, id: &str) -> Result<ExportDelivery, String> {
@@ -1792,15 +1842,25 @@ impl Supervisor {
     let checked_stage = Path::new(&captured.stage_path).exists() && captured.state != "published";
     let checked_path = if checked_stage { &captured.stage_path } else { &captured.dest_path };
     let actual = artifact_identity_checked(Path::new(checked_path), &|| {
-      if checked_stage { captured.execution_deadline_ms(now_ms())?; }
+      if checked_stage { captured.check_execution_clock(now_ms())?; }
       Ok(())
     })?;
     let expected = captured.identity.as_ref().ok_or("export has no verified identity")?;
     if actual.sha256 != expected.sha256 || actual.size != expected.size { return Err("export artifact identity differs at publication".into()); }
     let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
+    // Where the file goes: its destination, or, for a recovery that finds anything there, a free name beside it (decided
+    // here, under the lock, before anything is moved).
+    let mut beside = None;
     if checked_stage {
       let owner = deliveries.get(id).ok_or("unknown export intent")?;
+      // The admitted destination stays held to every rule it always was, whether or not the file then goes beside it.
       self.require_unleased_path(Path::new(&owner.dest_path), deliveries.values(), PathLeaseOperation::ExportDestination(owner))?;
+      if let Some(path) = self.recovered_publication_target(owner, deliveries.values())? {
+        let mut moved = owner.clone();
+        moved.dest_path = path;
+        self.require_unleased_path(Path::new(&moved.dest_path), deliveries.values(), PathLeaseOperation::ExportDestination(&moved))?;
+        beside = Some(moved.dest_path);
+      }
     }
     let delivery = deliveries.get_mut(id).ok_or("unknown export intent")?;
     self.require_completed_producer(delivery)?;
@@ -1814,14 +1874,17 @@ impl Supervisor {
     }
     if delivery.state != "published" && delivery.state != "verified" && delivery.state != "publishing" { return Err("export intent is not verified or was cancelled".into()); }
     let expected = delivery.identity.as_ref().ok_or("verified export has no artifact identity")?;
-    let staged = Path::new(&delivery.stage_path);
+    let stage_path = delivery.stage_path.clone();
+    let staged = Path::new(&stage_path);
     if staged.exists() {
-      delivery.execution_deadline_ms(now_ms())?;
+      delivery.check_execution_clock(now_ms())?;
       if actual.sha256 != expected.sha256 || actual.size != expected.size { return Err("staged export changed after verification".into()); }
       let mut publishing = delivery.clone();
       publishing.state = "publishing".into();
+      // Recorded before the move, so a crash between the two finishes at the same name, or beside it if that is taken by then.
+      if let Some(path) = beside { publishing.dest_path = path; }
       persist_delivery(root, &publishing)?;
-      delivery.state = "publishing".into();
+      *delivery = publishing;
       if let Err(error) = std::fs::rename(staged, &delivery.dest_path) {
         let mut retryable = delivery.clone();
         retryable.state = "verified".into();
@@ -1984,7 +2047,7 @@ impl Supervisor {
       if current.state != "prepared" || current.producer_complete {
         return Err("export was cancelled or superseded during dependency checks".into());
       }
-      current.execution_deadline_ms(now_ms())?;
+      current.check_execution_clock(now_ms())?;
       Ok(())
     };
     check()?;
@@ -2033,7 +2096,7 @@ impl Supervisor {
     if serde_json::to_vec(current).map_err(|error| error.to_string())? != before {
       return Err("export intent changed before dependency binding; retry refused".into());
     }
-    current.execution_deadline_ms(now_ms())?;
+    current.check_execution_clock(now_ms())?;
     self.require_unleased_path(Path::new(&next.dest_path), deliveries.values().chain(std::iter::once(&next)),
       PathLeaseOperation::ExportDestination(&next))?;
     if first_binding {
@@ -2321,7 +2384,7 @@ impl Supervisor {
       !self.copying.lock().map_err(|error| error.to_string())?.contains(&delivery.id) {
       return Err("copy output has no active admitted producer".into());
     }
-    current.execution_deadline_ms(now_ms())?;
+    current.check_execution_clock(now_ms())?;
     let key = Self::workspace_key(Path::new(&current.stage_path));
     if let Some(path) = current.copy_scratch_path()? {
       let previous = match std::fs::metadata(path) {
@@ -2357,7 +2420,7 @@ impl Supervisor {
     let root = self.journal()?;
     let DeliverySource::Copy { path, .. } = &delivery.source else { return Err("copy source unavailable".into()) };
     let expected = delivery.sources.first().ok_or("copy source has no identity")?;
-    let check = || delivery.execution_deadline_ms(now_ms()).map(|_| ());
+    let check = || delivery.check_execution_clock(now_ms());
     let actual = artifact_identity_checked(Path::new(path), &check)?;
     if actual.sha256 != expected.1.sha256 || actual.size != expected.1.size { return Err("copy source changed before execution".into()); }
     let mut source = std::fs::File::open(path).map_err(|error| error.to_string())?;
@@ -2381,7 +2444,7 @@ impl Supervisor {
     };
     let Some(entry) = entries.get_mut(id) else { return Err(destination.abort("copy intent vanished before completion".into())) };
     if entry.state != "prepared" { return Err(destination.abort("copy was cancelled before completion".into())); }
-    if let Err(error) = entry.execution_deadline_ms(now_ms()) { return Err(destination.abort(error)); }
+    if let Err(error) = entry.check_execution_clock(now_ms()) { return Err(destination.abort(error)); }
     destination.finish(Some(0))?;
     before_completion_record()?;
     let mut next = entry.clone();
@@ -2524,10 +2587,12 @@ impl Supervisor {
       return;
     }
     let delivery = self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).get(&spec.id).cloned();
+    // An export is given no execution deadline: nothing stops it for the time it has run (the owner, 2 Dec 2026). Every
+    // other ffmpeg job keeps the one below.
+    let exporting = delivery.is_some();
     if let Some(delivery) = delivery {
-      match delivery.execution_deadline_ms(now_ms()) {
-        Ok(deadline) => { spec.meta["_native_execution_deadline"] = serde_json::json!(deadline); }
-        Err(error) => { self.finish(&spec.id, step, Some(-1), Some(error)); return; }
+      if let Err(error) = delivery.check_execution_clock(now_ms()) {
+        self.finish(&spec.id, step, Some(-1), Some(error)); return;
       }
       if matches!(&delivery.source, DeliverySource::Render { .. }) {
         if let (Some(cwd), Some(work_root)) = (&spec.cwd, &self.export_work_root) {
@@ -2566,7 +2631,7 @@ impl Supervisor {
         }
       }
     }
-    if spec.program == "ffmpeg" && spec.meta.get("_native_execution_deadline").is_none() {
+    if spec.program == "ffmpeg" && !exporting && spec.meta.get("_native_execution_deadline").is_none() {
       spec.meta["_native_execution_deadline"] = serde_json::json!(now_ms().saturating_add(EXPORT_EXECUTION_LIMIT_MS));
     }
     let me = self.clone();
@@ -2657,7 +2722,7 @@ impl Supervisor {
               return Err("render intent was cancelled or superseded before completion".into());
             }
             let root = self.journal()?;
-            delivery.execution_deadline_ms(now_ms())?;
+            delivery.check_execution_clock(now_ms())?;
             let mut next = delivery.clone();
             next.producer_complete = true;
             persist_delivery(root, &next)?;
@@ -5048,25 +5113,26 @@ mod export_delivery_tests {
   }
 
   #[test]
-  fn execution_clock_charges_active_work_but_not_queue_wait_across_serialization() {
+  fn execution_clock_keeps_its_queue_accounting_across_serialization_and_never_expires() {
     let dir = tempfile::tempdir().unwrap();
     let jobs = owner(&dir.path().join("journal"));
     let mut delivery = intent(&jobs, dir.path(), "execution-clock");
     delivery.created_at = 1000;
     delivery.execution_queued_at_ms = None;
-    let admitted = delivery.execution_deadline_ms(1000).unwrap();
+    delivery.check_execution_clock(1000).unwrap();
     delivery.enqueue_execution(2000).unwrap();
     delivery.enqueue_execution(3000).unwrap();
     let encoded = serde_json::to_vec(&delivery).unwrap();
     let mut reopened: ExportDelivery = serde_json::from_slice(&encoded).unwrap();
-    let resumed = reopened.resume_execution(100_000).unwrap();
-    assert_eq!(resumed - admitted, 98_000, "queue time must not consume execution budget");
-    assert_eq!(reopened.execution_deadline_ms(resumed - 1).unwrap(), resumed);
-    assert!(reopened.execution_deadline_ms(resumed).unwrap_err().contains("eight-hour"));
-    reopened.enqueue_execution(resumed - 1).unwrap();
-    let delayed = reopened.resume_execution(resumed + 100_000).unwrap();
-    assert_eq!(delayed, resumed + 100_001);
-    assert!(reopened.execution_deadline_ms(delayed).is_err(), "retry cannot reset active work already consumed");
+    reopened.resume_execution(100_000).unwrap();
+    assert_eq!(reopened.execution_queued_ms, 98_000, "the wait in the queue is still counted, and only once");
+    // Eight hours and a minute of running after it left the queue, and then as long again: the clock never says stop.
+    let past = 100_000 + EXPORT_EXECUTION_LIMIT_MS + 60_000;
+    reopened.check_execution_clock(past).unwrap();
+    reopened.enqueue_execution(past).unwrap();
+    reopened.resume_execution(past + 100_000).unwrap();
+    assert_eq!(reopened.execution_queued_ms, 198_000);
+    reopened.check_execution_clock(2 * past).unwrap();
   }
 
   #[test]
@@ -5076,58 +5142,73 @@ mod export_delivery_tests {
     let mut delivery = intent(&jobs, dir.path(), "invalid-clock");
     delivery.created_at = 1000;
     delivery.execution_queued_at_ms = None;
-    assert!(delivery.execution_deadline_ms(999).is_err());
+    assert!(delivery.check_execution_clock(999).is_err());
     delivery.execution_queued_ms = 2000;
-    assert!(delivery.execution_deadline_ms(2000).is_err());
+    assert!(delivery.check_execution_clock(2000).is_err());
     delivery.execution_queued_ms = 0;
     delivery.execution_queued_at_ms = Some(3000);
     assert!(delivery.resume_execution(2000).is_err());
     delivery.version = 1;
-    assert!(delivery.execution_deadline_ms(4000).unwrap_err().contains("no supported execution clock"));
+    assert!(delivery.check_execution_clock(4000).unwrap_err().contains("no supported execution clock"));
+  }
+
+  /// What recovering one interrupted export at the next launch leaves: the failures recovery reports, the job's last state,
+  /// the intent's own state, and the files (the destination, the source, the staged file's length if it is still there).
+  /// The export was admitted `ran_ms` of running ago, after `queued_ms` in the page's queue, in a journal of `version`.
+  #[allow(clippy::type_complexity)]
+  fn recovered_after(copy: bool, version: u32, queued_ms: u64, ran_ms: u64)
+    -> (Vec<String>, (JobState, Option<i32>), (String, bool, u32), Vec<u8>, Vec<u8>, Option<u64>) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("journal");
+    let source = dir.path().join("source.bin");
+    std::fs::write(&source, b"unchanged source").unwrap();
+    let jobs = owner(&root);
+    let delivery = jobs.prepare_delivery("expired".into(), "isolated-project".into(), dir.path().join("stage.partial").to_string_lossy().into(),
+      dir.path().join("delivered.mp4").to_string_lossy().into(), if copy {
+        DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_original".into() }
+      } else { DeliverySource::Render { paths: vec![source.to_string_lossy().into()] } }).unwrap();
+    if !copy {
+      jobs.retain_render_job(&JobSpec { id: delivery.id.clone(), lane: "export".into(), program: "ffmpeg".into(),
+        args: vec![delivery.stage_path.clone()], steps: vec![], cwd: None, meta: serde_json::json!({ "kind": "export" }) }).unwrap();
+    }
+    std::fs::write(&delivery.dest_path, b"previous complete destination").unwrap();
+    let mut retained = jobs.delivery_list().pop().unwrap();
+    retained.version = version;
+    retained.execution_queued_at_ms = None;
+    retained.execution_queued_ms = queued_ms;
+    retained.created_at = now_ms() - ran_ms - queued_ms;
+    persist_delivery(jobs.journal().unwrap(), &retained).unwrap();
+    drop(jobs);
+    let reopened = owner(&root);
+    assert_eq!(serde_json::to_value(reopened.delivery_list()).unwrap(), serde_json::json!([retained]));
+    let failures = reopened.recover_exports().into_iter().map(|(_, error)| error).collect();
+    let (jobs, intents) = (reopened.list(), reopened.delivery_list());
+    let (job, intent) = (&jobs[0], &intents[0]);
+    (failures, (job.state, job.code), (intent.state.clone(), intent.producer_complete, intent.recovery_attempts),
+      std::fs::read(&delivery.dest_path).unwrap(), std::fs::read(&source).unwrap(),
+      std::fs::metadata(&delivery.stage_path).ok().map(|metadata| metadata.len()))
   }
 
   #[test]
-  fn restart_refuses_expired_and_legacy_render_and_copy_execution_without_replacing_output() {
+  fn restart_refuses_a_legacy_clock_and_never_the_time_an_export_ran() {
+    let eight_hours_and_a_minute = EXPORT_EXECUTION_LIMIT_MS + 60_000;
     for copy in [false, true] {
-      for (version, queued_ms) in [(1, 0), (1, 60_000), (2, 0), (2, 60_000)] {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("journal");
-        let source = dir.path().join("source.bin");
-        std::fs::write(&source, b"unchanged source").unwrap();
-        let jobs = owner(&root);
-        let delivery = jobs.prepare_delivery("expired".into(), "isolated-project".into(), dir.path().join("stage.partial").to_string_lossy().into(),
-          dir.path().join("delivered.mp4").to_string_lossy().into(), if copy {
-            DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_original".into() }
-          } else { DeliverySource::Render { paths: vec![source.to_string_lossy().into()] } }).unwrap();
-        if !copy {
-          jobs.retain_render_job(&JobSpec { id: delivery.id.clone(), lane: "export".into(), program: "ffmpeg".into(),
-            args: vec![delivery.stage_path.clone()], steps: vec![], cwd: None, meta: serde_json::json!({ "kind": "export" }) }).unwrap();
-        }
-        std::fs::write(&delivery.dest_path, b"previous complete destination").unwrap();
-        let mut retained = jobs.delivery_list().pop().unwrap();
-        retained.version = version;
-        retained.execution_queued_at_ms = None;
-        retained.execution_queued_ms = queued_ms;
-        retained.created_at = now_ms() - EXPORT_EXECUTION_LIMIT_MS - queued_ms - 1;
-        assert!(retained.execution_deadline_ms(now_ms()).is_err(), "restart fixture must already be expired or unsupported");
-        persist_delivery(jobs.journal().unwrap(), &retained).unwrap();
-        drop(jobs);
-        let reopened = owner(&root);
-        assert_eq!(serde_json::to_value(reopened.delivery_list()).unwrap(), serde_json::json!([retained]));
-        let before_recovery = serde_json::to_string(&reopened.delivery_list()).unwrap();
-        let failures = reopened.recover_exports();
-        let expected = if version == 1 { "supported execution clock" } else { "eight-hour execution budget" };
-        assert!(failures.iter().any(|(_, error)| error.contains(expected)),
-          "copy={copy} version={version} queued_ms={queued_ms} failures={failures:?} before={before_recovery} after={}",
-          serde_json::to_string(&reopened.delivery_list()).unwrap());
-        assert_eq!(reopened.list()[0].state, JobState::Exited);
-        assert_ne!(reopened.list()[0].code, Some(0));
-        assert!(!reopened.delivery_list()[0].producer_complete);
-        assert!(reopened.verify_delivery(&delivery.id).is_err());
-        assert!(reopened.publish_delivery(&delivery.id).is_err());
-        assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"previous complete destination");
-        assert_eq!(std::fs::read(&source).unwrap(), b"unchanged source");
-        assert_eq!(std::fs::metadata(&delivery.stage_path).unwrap().len(), 0);
+      for queued_ms in [0, 60_000] {
+        // A journal of version 1 has no execution clock to trust: refused, and nothing is replaced.
+        let (failures, (state, code), (_, complete, _), destination, source, stage) =
+          recovered_after(copy, 1, queued_ms, eight_hours_and_a_minute);
+        assert!(failures.iter().any(|error| error.contains("supported execution clock")), "copy={copy} {failures:?}");
+        assert_eq!(state, JobState::Exited);
+        assert_ne!(code, Some(0));
+        assert!(!complete);
+        assert_eq!(destination, b"previous complete destination");
+        assert_eq!(source, b"unchanged source");
+        assert_eq!(stage, Some(0));
+        // Since 2 Dec 2026 the time an export has run never refuses it (the owner: no hard stop): one interrupted after eight
+        // hours and a minute of running is recovered exactly as one interrupted a moment after it began.
+        let late = recovered_after(copy, 2, queued_ms, eight_hours_and_a_minute);
+        assert_eq!(late, recovered_after(copy, 2, queued_ms, 1), "copy={copy} queued_ms={queued_ms}");
+        assert!(!late.0.iter().any(|error| error.contains("budget") || error.contains("deadline")), "{:?}", late.0);
       }
     }
   }
@@ -5173,6 +5254,205 @@ mod export_delivery_tests {
     jobs.verify_delivery(&delivery.id).unwrap();
     jobs.publish_delivery(&delivery.id).unwrap();
     assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"complete output after legitimate queue wait");
+  }
+
+  // The owner, 2 Dec 2026: "No hard stop: ask at 4 hours, the export keeps going". An export admitted eight hours and a
+  // minute ago, none of it spent in the page's queue, renders, is checked and is saved: the time it ran stops nothing.
+  #[test]
+  fn an_export_that_has_run_eight_hours_and_a_minute_is_not_stopped_for_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("journal");
+    let jobs = owner(&root);
+    let delivery = intent(&jobs, dir.path(), "eight-hours-and-a-minute");
+    {
+      let mut entries = jobs.deliveries.lock().unwrap();
+      let retained = entries.get_mut(&delivery.id).unwrap();
+      retained.created_at -= EXPORT_EXECUTION_LIMIT_MS + 60_000;
+      persist_delivery(jobs.journal().unwrap(), retained).unwrap();
+    }
+    render_bytes(&jobs, &delivery, b"complete output after eight hours of running");
+    let current = jobs.delivery_list().pop().unwrap();
+    assert!(current.producer_complete);
+    assert!(current.execution_queued_ms < 60_000, "the fixture is running time, not time in the queue");
+    jobs.verify_delivery(&delivery.id).unwrap();
+    jobs.publish_delivery(&delivery.id).unwrap();
+    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"complete output after eight hours of running");
+  }
+
+  // Which job is given a time limit, read from what the supervisor hands the worker: an export none (whatever its clock
+  // says), every other ffmpeg job its own eight hours from when it starts.
+  #[test]
+  fn an_export_is_given_no_deadline_and_every_other_ffmpeg_job_keeps_its_eight_hours() {
+    struct Recording(Mutex<Vec<JobSpec>>);
+    impl Spawner for Recording {
+      fn identity(&self, program: &str) -> Result<ArtifactIdentity, String> { NoSpawn.identity(program) }
+      fn spawn(&self, spec: &JobSpec, notify: Arc<dyn Fn(ProcEvent) + Send + Sync>, _: Arc<Workspace>) -> Result<u32, String> {
+        self.0.lock().unwrap().push(spec.clone());
+        if spec.lane == "export" { std::fs::write(spec.args.last().ok_or("fixture output missing")?, b"rendered").map_err(|error| error.to_string())?; }
+        notify(ProcEvent::Exit(Some(0)));
+        Ok(7)
+      }
+      fn kill(&self, _: &str, _: u32) {}
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = owner(&dir.path().join("journal"));
+    let delivery = intent(&jobs, dir.path(), "no-deadline");
+    {
+      let mut entries = jobs.deliveries.lock().unwrap();
+      let retained = entries.get_mut(&delivery.id).unwrap();
+      retained.created_at -= EXPORT_EXECUTION_LIMIT_MS + 60_000;
+      persist_delivery(jobs.journal().unwrap(), retained).unwrap();
+    }
+    let recording = Arc::new(Recording(Mutex::new(Vec::new())));
+    let runner = Supervisor { spawner: recording.clone(), ..jobs.clone() };
+    runner.submit(JobSpec { id: delivery.id.clone(), lane: "export".into(), program: "ffmpeg".into(),
+      args: vec![delivery.stage_path.clone()], steps: Vec::new(), cwd: None, meta: serde_json::json!({ "kind": "export" }) }).unwrap();
+    let before = now_ms();
+    runner.submit(JobSpec { id: "thumbnail".into(), lane: "media".into(), program: "ffmpeg".into(),
+      args: vec!["-i".into(), "in.mp4".into(), "out.png".into()], steps: Vec::new(), cwd: None, meta: serde_json::json!({}) }).unwrap();
+    let after = now_ms();
+    let seen = recording.0.lock().unwrap().clone();
+    let export = seen.iter().find(|spec| spec.id == delivery.id).expect("the export was started");
+    assert!(export.meta.get("_native_execution_deadline").is_none(), "{}", export.meta);
+    assert_eq!(runner.list().iter().find(|job| job.id == delivery.id).unwrap().code, Some(0));
+    let other = seen.iter().find(|spec| spec.id == "thumbnail").expect("the other job was started");
+    let deadline = other.meta.get("_native_execution_deadline").and_then(|value| value.as_u64()).expect("its deadline");
+    assert!((before + EXPORT_EXECUTION_LIMIT_MS..=after + EXPORT_EXECUTION_LIMIT_MS).contains(&deadline), "{deadline}");
+  }
+
+  /// How an export interrupted by a crash is finished at the next launch, for each kind there is: a render whose file was
+  /// made and checked (recovery publishes it), a render whose file was made (the page checks and publishes it once it
+  /// takes it over), and a copy of a library file (recovery copies, checks and publishes it).
+  #[derive(Clone, Copy, Debug)]
+  enum Interrupted { Verified, Rendered, Copy }
+
+  /// An export of `kind` admitted while `before` was at its destination (None: nothing), interrupted, then `between` done to
+  /// the destination while the app was closed, and finished by the next launch. Returns the files of the folder afterwards
+  /// (name to bytes) and the name the intent ended at.
+  fn recovered_destination(kind: Interrupted, before: Option<&[u8]>, between: impl FnOnce(&Path))
+    -> (std::collections::BTreeMap<String, Vec<u8>>, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("journal");
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let source = dir.path().join("library.mp4");
+    std::fs::write(&source, b"export bytes").unwrap();
+    let dest = out.join("film.mp4");
+    if let Some(bytes) = before { std::fs::write(&dest, bytes).unwrap(); }
+    let jobs = owner(&root);
+    let delivery = jobs.prepare_delivery("interrupted".into(), "isolated-project".into(), out.join(".film.mp4.partial").to_string_lossy().into(),
+      dest.to_string_lossy().into(), match kind {
+        Interrupted::Copy => DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_film".into() },
+        _ => DeliverySource::Render { paths: Vec::new() },
+      }).unwrap();
+    if !matches!(kind, Interrupted::Copy) { render_bytes(&jobs, &delivery, b"export bytes"); }
+    if matches!(kind, Interrupted::Verified) { jobs.verify_delivery(&delivery.id).unwrap(); }
+    drop(jobs);
+    between(&dest);
+    let reopened = owner(&root);
+    let failures = reopened.recover_exports();
+    assert!(failures.is_empty(), "{kind:?}: {failures:?}");
+    if matches!(kind, Interrupted::Rendered) {
+      reopened.verify_delivery(&delivery.id).unwrap();
+      reopened.publish_delivery(&delivery.id).unwrap();
+    }
+    let finished = reopened.delivery_list().into_iter().find(|entry| entry.id == delivery.id).unwrap();
+    assert_eq!(finished.state, "published", "{kind:?}");
+    let files = std::fs::read_dir(&out).unwrap().map(|entry| entry.unwrap())
+      .map(|entry| (entry.file_name().to_string_lossy().into_owned(), std::fs::read(entry.path()).unwrap())).collect();
+    (files, Path::new(&finished.dest_path).file_name().unwrap().to_string_lossy().into_owned())
+  }
+
+  const KINDS: [Interrupted; 3] = [Interrupted::Verified, Interrupted::Rendered, Interrupted::Copy];
+
+  // The review of #98: now that nothing stops an export for its age, one interrupted yesterday is finished at today's
+  // launch, and its publication replaced whatever was at its destination. A file saved there after the export was admitted
+  // (newer work) is kept, and the export is saved beside it under the next free name.
+  #[test]
+  fn a_file_saved_at_the_destination_after_admission_survives_a_recovery() {
+    for kind in KINDS {
+      for before in [None, Some(&b"the file the person chose to replace"[..])] {
+        let (files, name) = recovered_destination(kind, before, |dest| std::fs::write(dest, b"newer work").unwrap());
+        assert_eq!(files.get("film.mp4").map(Vec::as_slice), Some(&b"newer work"[..]), "{kind:?} {before:?}: {files:?}");
+        assert_eq!(name, "film 2.mp4", "{kind:?} {before:?}");
+        assert_eq!(files.get("film 2.mp4").map(Vec::as_slice), Some(&b"export bytes"[..]), "{kind:?} {before:?}: {files:?}");
+        assert_eq!(files.len(), 2, "{kind:?} {before:?}: nothing else is left in the folder: {files:?}");
+      }
+    }
+  }
+
+  // The review of #98, round 3: while the app is closed, the file the person chose to replace can be swapped for different
+  // work with the same size and the same times, which no record short of the bytes tells apart. So a recovery replaces
+  // nothing: both files stay as they are and the export is saved beside them.
+  #[test]
+  fn a_different_file_with_the_same_size_and_times_survives_a_recovery() {
+    let (chosen, newer) = (b"the file the person chose to replace", b"newer work with the very same length");
+    assert_eq!(chosen.len(), newer.len());
+    for kind in KINDS {
+      let (files, name) = recovered_destination(kind, Some(&chosen[..]), |dest| {
+        let was = std::fs::metadata(dest).unwrap();
+        std::fs::write(dest, newer).unwrap();
+        let times = std::fs::FileTimes::new().set_modified(was.modified().unwrap());
+        #[cfg(windows)]
+        let times = { use std::os::windows::fs::FileTimesExt; times.set_created(was.created().unwrap()) };
+        std::fs::File::options().write(true).open(dest).unwrap().set_times(times).unwrap();
+        let now = std::fs::metadata(dest).unwrap();
+        assert_eq!((now.is_file(), now.len(), now.modified().unwrap(), now.created().ok()),
+          (was.is_file(), was.len(), was.modified().unwrap(), was.created().ok()), "the fixture is the same size and times");
+      });
+      assert_eq!(files.get("film.mp4").map(Vec::as_slice), Some(&newer[..]), "{kind:?}: {files:?}");
+      assert_eq!(name, "film 2.mp4", "{kind:?}");
+      assert_eq!(files.get("film 2.mp4").map(Vec::as_slice), Some(&b"export bytes"[..]), "{kind:?}: {files:?}");
+      assert_eq!(files.len(), 2, "{kind:?}: nothing else is left in the folder: {files:?}");
+    }
+  }
+
+  // The same, untouched: in a later launch even the file the person chose to replace is kept, and the export saved beside it.
+  #[test]
+  fn the_file_the_person_chose_to_replace_is_kept_by_a_recovery() {
+    let chosen = b"the file the person chose to replace";
+    for kind in KINDS {
+      let (files, name) = recovered_destination(kind, Some(&chosen[..]), |_| {});
+      assert_eq!(name, "film 2.mp4", "{kind:?}");
+      assert_eq!(files, [("film.mp4".to_owned(), chosen.to_vec()), ("film 2.mp4".to_owned(), b"export bytes".to_vec())].into(),
+        "{kind:?}");
+    }
+  }
+
+  // What must not change: a destination that was empty and still is gets the export at its own name, exactly as before.
+  #[test]
+  fn an_empty_destination_still_recovers_at_its_own_name() {
+    for kind in KINDS {
+      let (files, name) = recovered_destination(kind, None, |_| {});
+      assert_eq!(name, "film.mp4", "{kind:?}");
+      assert_eq!(files, [("film.mp4".to_owned(), b"export bytes".to_vec())].into(), "{kind:?}");
+    }
+  }
+
+  // A destination emptied in the meantime holds nothing to keep: the export is published at its own name.
+  #[test]
+  fn a_destination_deleted_in_between_still_publishes() {
+    for kind in KINDS {
+      let (files, name) = recovered_destination(kind, Some(b"the file the person chose to replace"),
+        |dest| std::fs::remove_file(dest).unwrap());
+      assert_eq!(name, "film.mp4", "{kind:?}");
+      assert_eq!(files, [("film.mp4".to_owned(), b"export bytes".to_vec())].into(), "{kind:?}");
+    }
+  }
+
+  // The name beside a destination is the page's numbering, past every entry and every open export's files.
+  #[test]
+  fn the_name_beside_a_destination_skips_taken_names_and_keeps_a_number_the_name_already_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("Episode 3.mp4");
+    std::fs::write(&dest, b"newer").unwrap();
+    std::fs::write(dir.path().join("Episode 3 2.mp4"), b"taken").unwrap();
+    let held = export_path_key(&dir.path().join("Episode 3 3.mp4"));
+    let beside = beside_destination(&dest, &[held]).unwrap();
+    assert_eq!(Path::new(&beside).file_name().unwrap(), "Episode 3 4.mp4");
+    assert_eq!(Path::new(&beside).parent().unwrap(), dir.path());
+    let bare = beside_destination(&dir.path().join("notes"), &[]).unwrap();
+    assert_eq!(Path::new(&bare).file_name().unwrap(), "notes 2");
   }
 
   fn render_bytes(owner: &Supervisor, delivery: &ExportDelivery, bytes: &[u8]) {
@@ -5552,9 +5832,14 @@ mod export_delivery_tests {
     let verified = jobs.verify_delivery(&delivery.id).unwrap();
     std::fs::create_dir(&delivery.dest_path).unwrap();
     std::fs::write(Path::new(&delivery.dest_path).join("keep.txt"), b"blocking content").unwrap();
+    // A recovery saves beside whatever is at the destination (a_file_saved_at_the_destination_after_admission_survives_a_recovery):
+    // with every name beside it taken as well, it has nowhere to publish.
+    for number in 2..=1000 { std::fs::create_dir(dir.path().join(format!("blocked {number}.wav"))).unwrap(); }
     drop(jobs);
     let reopened = owner(&root);
-    assert_eq!(reopened.recover_exports().len(), 1);
+    let failures = reopened.recover_exports();
+    assert_eq!(failures.len(), 1);
+    assert!(failures[0].1.contains("no free name"), "{failures:?}");
     assert_eq!(reopened.list()[0].code, Some(0));
     assert!(reopened.delivery_list()[0].producer_complete);
     assert_eq!(reopened.delivery_list()[0].identity.as_ref().unwrap().sha256, verified.identity.unwrap().sha256);
@@ -6401,7 +6686,11 @@ mod export_delivery_tests {
     drop(jobs);
     let recovered = owner(&directory.path().join("journal"));
     assert!(recovered.recover_exports().is_empty());
-    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), vec![37u8; 32]);
+    // The file the person chose to replace stays where it is: a recovery saves beside whatever is at the destination.
+    let published = recovered.delivery_list()[0].dest_path.clone();
+    assert_eq!(Path::new(&published).file_name().unwrap(), "delivered 2.wav");
+    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"previous complete file");
+    assert_eq!(std::fs::read(&published).unwrap(), vec![37u8; 32]);
     assert_eq!(std::fs::read(directory.path().join("source.wav")).unwrap(), vec![37u8; 32]);
     assert!(!temporary.exists());
     assert_eq!(recovered.delivery_list()[0].state, "published");
@@ -7269,7 +7558,7 @@ mod export_delivery_tests {
     assert!(fixture.status.success(), "{}", String::from_utf8_lossy(&fixture.stderr));
     let original = Supervisor::new(Arc::new(RealSpawner(binary.clone())), Arc::new(|_| {})).with_export_root(root.clone()).unwrap();
     let delivery = intent(&original, dir.path(), "real-recovery");
-    std::fs::write(&delivery.dest_path, b"old destination must survive until publication").unwrap();
+    std::fs::write(&delivery.dest_path, b"a file at the destination survives the recovery").unwrap();
     let spec = JobSpec { id: delivery.id.clone(), lane: "export".into(), program: "ffmpeg".into(),
       args: vec!["-y".into(), "-nostdin".into(), "-loglevel".into(), "error".into(), "-i".into(), source.to_string_lossy().into(),
         "-c".into(), "copy".into(), "-f".into(), "mp4".into(), delivery.stage_path.clone()], steps: vec![], cwd: None,
@@ -7279,7 +7568,7 @@ mod export_delivery_tests {
     let recovered = Supervisor::new(Arc::new(RealSpawner(binary.clone())), Arc::new(|_| {})).with_export_root(root.clone()).unwrap();
     assert!(recovered.recover_exports().is_empty());
     assert_eq!(recovered.list()[0].code, Some(0));
-    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"old destination must survive until publication");
+    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"a file at the destination survives the recovery");
     // The staged ffprobe beside the staged ffmpeg, on whichever system this runs (artdaddy-ffmpeg-<triple>[.exe]).
     let probe = binary.with_file_name(binary.file_name().unwrap().to_string_lossy().replacen("ffmpeg", "ffprobe", 1));
     let output = std::process::Command::new(probe).args(["-v", "error", "-count_frames", "-select_streams", "v:0",
@@ -7290,8 +7579,11 @@ mod export_delivery_tests {
     assert_eq!(metadata["streams"][0]["height"], 180);
     assert_eq!(metadata["streams"][0]["nb_read_frames"], "30");
     let verified = recovered.verify_delivery(&delivery.id).unwrap();
-    recovered.publish_delivery(&delivery.id).unwrap();
-    assert_eq!(artifact_identity(Path::new(&delivery.dest_path)).unwrap().sha256, verified.identity.unwrap().sha256);
+    // The recovery keeps the file at the destination and saves the export beside it.
+    let published = recovered.publish_delivery(&delivery.id).unwrap();
+    assert_eq!(Path::new(&published.dest_path).file_name().unwrap(), "real-recovery 2.mp4");
+    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"a file at the destination survives the recovery");
+    assert_eq!(artifact_identity(Path::new(&published.dest_path)).unwrap().sha256, verified.identity.unwrap().sha256);
     assert!(!Path::new(&delivery.stage_path).exists());
     let original_identity = artifact_identity(&source).unwrap();
     let protected = recovered.prepare_delivery("real-source-protection".into(), "original-project".into(),

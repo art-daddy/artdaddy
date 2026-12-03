@@ -35,6 +35,7 @@ export const MIME_EXT: Record<string, string> = {
   "image/webp": ".webp",
   "image/bmp": ".bmp",
   "image/avif": ".avif",
+  "image/svg+xml": ".svg",
   "video/mp4": ".mp4",
   "video/quicktime": ".mov",
   "video/webm": ".webm",

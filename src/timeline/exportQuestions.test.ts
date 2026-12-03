@@ -238,11 +238,11 @@ describe("the numbers on the screen", () => {
     expect(many.lines.join(" ")).toContain("together");
   });
 
-  it("names how long the longest allowed export is, when it knows", () => {
+  it("names the limit an export is planned against, when it knows", () => {
     const [known] = planQuestions(picture(["execution_limit"], { executionLimitSeconds: 28_800 }));
-    expect(known.lines.join(" ")).toContain("about 8 h");
+    expect(known.lines.join(" ")).toContain("longer than 8 h.");
     const [unknown] = planQuestions(picture(["execution_limit"], { executionLimitSeconds: null }));
-    expect(unknown.lines.join(" ")).not.toMatch(/\(\)|null|NaN/);
+    expect(unknown.lines.join(" ")).not.toMatch(/\(\)|null|NaN|undefined/);
   });
 
   it("says a time is a rough guess when it is one, and does not claim a measurement it has not got", () => {

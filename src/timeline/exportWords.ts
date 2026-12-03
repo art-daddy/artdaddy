@@ -9,7 +9,17 @@ import {
   type DialogEstimate,
   type ExportMode,
 } from "./exportOptions";
-import { IMPLAUSIBLE_SECONDS, NO_TIME_LEFT, roundTimeLeft, type TimeLeft } from "./exportTimeLeft";
+import {
+  figureWithdrawnAt,
+  IMPLAUSIBLE_SECONDS,
+  NO_TIME_LEFT,
+  nothingMadeFor,
+  roundTimeLeft,
+  type PaceState,
+  type TimeLeft,
+} from "./exportTimeLeft";
+import type { BusyPart } from "./exportActivity";
+import { LONG_RUN_SECONDS } from "./exportTrace";
 
 export type LiveStageName = "queued" | "preparing" | "rendering" | "checking" | "saving";
 
@@ -31,6 +41,18 @@ export interface LiveFacts {
   /** What may be said about the time left (exportTimeLeft.ts): the store advances it with every progress report of this
    *  export's own feed, so it carries the rule's memory of this run and no other. Absent where nothing feeds it: no time is said. */
   readonly timeLeft?: TimeLeft;
+  /** The rule's memory of this run, where the store keeps it: between two reports a figure is withdrawn by the clock once
+   *  nothing new has been made for the rule's window (exportTimeLeft.ts `nothingMadeFor`). */
+  readonly pace?: PaceState;
+  /** What was busy when `busy` is true, as the watch reads it (exportActivity.ts): the words name it. Absent or empty
+   *  when that is not known. */
+  readonly busyParts?: readonly BusyPart[];
+  /** The no-progress question is up for this export (exportTrace.ts RunWatch): the card asks the person whether to keep
+   *  waiting or stop it. Absent or false when it is not. */
+  readonly asking?: boolean;
+  /** The four-hour question is up for this export (exportTrace.ts RunWatch, LONG_RUN_SECONDS): the card asks the person
+   *  whether to keep going or stop it. Absent or false when it is not. Never up beside `asking`. */
+  readonly askingLong?: boolean;
 }
 
 /** A render that has not moved for this long is said to have made no progress (the same silence the
@@ -53,6 +75,33 @@ const whole = (value: number): number =>
 export function quietSeconds(live: LiveFacts, now: number): number {
   if (live.stage !== "preparing" && live.stage !== "rendering") return 0;
   return whole((now - live.lastMoveAt) / 1000);
+}
+
+/** A silence the way the card counts it: "75 s" under two minutes, "3 min" after (whole minutes gone). */
+function quietLength(seconds: number): string {
+  return seconds < 120 ? `${seconds} s` : `${Math.floor(seconds / 60)} min`;
+}
+
+/** The two answers to the no-progress question, as its buttons say them. */
+export const KEEP_WAITING_WORDS = "Keep waiting";
+export const STOP_WORDS = "Stop";
+
+/** What the no-progress question says above its two buttons (Keep waiting, Stop): how long the export has made no
+ *  progress, counted as the line under the bar counts it. "No progress" is said only when nothing at all moves, as
+ *  there; a quiet export whose processes are busy (a heavy part at its ceiling) or cannot be read has made "No new
+ *  picture". The owner's words, 2 Dec 2026: "No progress for 3 min: Keep waiting / Stop". */
+export function describeNoProgressQuestion(live: LiveFacts, now: number): string {
+  const length = quietLength(quietSeconds(live, now));
+  return live.busy === false ? `No progress for ${length}` : `No new picture for ${length}`;
+}
+
+/** The answer to the four-hour question that lets the export run on, as its button says it (the owner's words). */
+export const KEEP_GOING_WORDS = "Keep going";
+
+/** What the four-hour question says above its two buttons (Keep going, Stop). The owner's words, 2 Dec 2026: "Still
+ *  exporting after 4 hours: Keep going / Stop". The hours are the rule's, whenever it is read: the question is put once. */
+export function describeLongRunQuestion(): string {
+  return `Still exporting after ${Math.round(LONG_RUN_SECONDS / 3600)} hours`;
 }
 
 export function describeStage(live: LiveFacts): string {
@@ -99,13 +148,14 @@ export function timeLeftSeconds(live: LiveFacts, now: number): number | null {
 /** What a person is told about the time left, in each of the rule's answers (the rule itself is exportTimeLeft.ts). Written here and nowhere else. */
 export const FINISHING_WORDS = "Finishing";
 export const LONGER_WORDS = "taking longer than expected";
+export const ESTIMATING_WORDS = "Estimating time";
 
-/** A stored answer, read as one of the four the rule gives. Anything else (not an object, a kind the rule does not have, a figure that is not on the
+/** A stored answer, read as one of the five the rule gives. Anything else (not an object, a kind the rule does not have, a figure that is not on the
  *  rounding grid or cannot be a time) reads as none: what the rule would not show is never said. */
 function readTimeLeft(value: unknown): TimeLeft {
   if (typeof value !== "object" || value === null) return NO_TIME_LEFT;
   const { kind, seconds } = value as { kind?: unknown; seconds?: unknown };
-  if (kind === "finishing" || kind === "longer") return { kind };
+  if (kind === "finishing" || kind === "longer" || kind === "estimating") return { kind };
   if (
     kind === "left" &&
     typeof seconds === "number" &&
@@ -134,13 +184,17 @@ function inEarlierPart(live: Pick<LiveFacts, "step" | "steps">): boolean {
 }
 
 /** What may be said about the time left of an export right now: the rule's answer for this run (`live.timeLeft`, advanced by every report of the
- *  run's own feed), kept to the three things only a clock and the stage can know. It is said only while the render is under way (not while the file
+ *  run's own feed), kept to the things only a clock and the stage can know. It is said only while the render is under way (not while the file
  *  is checked or saved), not once the render has made no new picture for a minute (a figure from before the silence is no longer news), and not
- *  while a render made in parts is at a part before the last. The one answer the status line, the Export dialog and the assistant's export list share. */
+ *  while a render made in parts is at a part before the last; and a figure is "Estimating time" once nothing new has been made for the rule's
+ *  window, even when no report has come since to say so. The one answer the status line, the Export dialog and the assistant's export list share. */
 export function timeLeftNow(live: LiveFacts, now: number): TimeLeft {
   if (live.stage !== "rendering" || quietSeconds(live, now) >= QUIET_SECONDS) return NO_TIME_LEFT;
   if (inEarlierPart(live)) return NO_TIME_LEFT;
-  return readTimeLeft(live.timeLeft);
+  const said = readTimeLeft(live.timeLeft);
+  return said.kind === "left" && live.pace !== undefined && nothingMadeFor(live.pace, now)
+    ? { kind: "estimating" }
+    : said;
 }
 
 /** The figure of {@link timeLeftNow} in whole seconds (a value on the rounding grid), or null when what is said is not a figure ("Finishing", "taking
@@ -150,13 +204,37 @@ export function shownTimeLeftSeconds(live: LiveFacts, now: number): number | nul
   return said.kind === "left" ? said.seconds : null;
 }
 
-/** An answer of the rule in words: "about 4 min left", "under a minute left", "Finishing", "taking longer than expected", or nothing. */
+/** The next moment after `now` at which what is said of this export changes by the clock alone, with no report: a figure
+ *  withdrawn to "Estimating time" once nothing new has been made for the rule's window, the time left given up (and the
+ *  quiet said) once the render has not moved for a minute, the grey line at five. Null when none is due. The card and
+ *  the Export dialog redraw then as well as on their ten-second clock, so they say what the rule says at that moment, as
+ *  the assistant's list, worked out at the call, does. */
+export function nextWordsChangeAt(live: LiveFacts, now: number): number | null {
+  if (live.stage !== "preparing" && live.stage !== "rendering") return null;
+  // `quietSeconds` rounds to the nearest second: a quiet of N s begins half a second before N whole seconds have passed.
+  const quietReaches = (seconds: number): number => live.lastMoveAt + seconds * 1000 - 500;
+  const due = [quietReaches(QUIET_SECONDS), quietReaches(QUIET_BUSY_NOTE_SECONDS)];
+  if (
+    live.stage === "rendering" &&
+    live.pace !== undefined &&
+    readTimeLeft(live.timeLeft).kind === "left"
+  ) {
+    const withdrawn = figureWithdrawnAt(live.pace);
+    if (withdrawn !== null) due.push(withdrawn);
+  }
+  const next = due.filter((at) => Number.isFinite(at) && at > now);
+  return next.length > 0 ? Math.min(...next) : null;
+}
+
+/** An answer of the rule in words: "about 4 min left", "under a minute left", "Estimating time", "Finishing", "taking longer than expected", or nothing. */
 export function describeTimeLeft(timeLeft: TimeLeft): string {
   switch (timeLeft.kind) {
     case "left": {
       const time = describeExportTime(timeLeft.seconds);
       return time ? `${time} left` : "";
     }
+    case "estimating":
+      return ESTIMATING_WORDS;
     case "finishing":
       return FINISHING_WORDS;
     case "longer":
@@ -175,10 +253,12 @@ export function describeStageLine(live: LiveFacts, now: number): string {
   const quiet = quietSeconds(live, now);
   const parts: string[] = [];
   if (quiet >= QUIET_SECONDS) {
-    const length = quiet < 120 ? `${quiet} s` : `${Math.floor(quiet / 60)} min`;
-    // A quiet render whose processors are busy is working on something heavy, and is not said to have made no progress.
+    const length = quietLength(quiet);
+    // A quiet render whose processes are working is working on something heavy, and one whose activity cannot be read
+    // is only said to be quiet: "No progress" is said only when nothing at all moves.
     if (live.busy === true) parts.push("Still working", `no new picture for ${length}`);
-    else parts.push(`No progress for ${length}`);
+    else if (live.busy === false) parts.push(`No progress for ${length}`);
+    else parts.push(`No new picture for ${length}`);
   } else {
     // Checking the file and saving go on for minutes on a long export, and a line that never changed
     // would look as stuck as one that is.
@@ -201,18 +281,94 @@ export function describeLiveStatus(live: LiveFacts, now: number): string {
 }
 
 /** The grey line that follows the status once a busy render has made no new picture for five minutes, or null. It says
- *  what the person can do, and the app stops such an export only at its ceilings. */
+ *  what is busy (the processor, its file reads, its memory, the file being written: what the watch measured, not a guess)
+ *  and what the person can do; the app asks them about such an export only at its ceilings, and never stops it. */
 export function describeQuietNote(live: LiveFacts, now: number): string | null {
-  return live.busy === true && quietSeconds(live, now) >= QUIET_BUSY_NOTE_SECONDS
-    ? "The processor is busy on a heavy part. You can cancel at any time."
-    : null;
+  if (live.busy !== true || quietSeconds(live, now) < QUIET_BUSY_NOTE_SECONDS) return null;
+  const busy = describeBusy(live.busyParts);
+  return `${busy.charAt(0).toUpperCase()}${busy.slice(1)}. You can cancel at any time.`;
 }
 
-/** What the assistant is told about a running export that has made no new picture for a while but whose processors are
- *  busy: it is working, and a cancel for that alone is the wrong answer. Model-facing, so lane L2 reviews the words. */
-export function busyNoteForAssistant(quietForSeconds: number): string {
+/** Each thing that can keep a quiet export busy, in words. */
+const BUSY_WORDS: Readonly<Record<BusyPart, string>> = {
+  processor: "the processor is busy on a heavy part",
+  reading: "it is still reading its files",
+  memory: "it is paging memory",
+  writing: "the file is still being written",
+};
+const BUSY_ORDER: readonly BusyPart[] = ["processor", "reading", "memory", "writing"];
+
+/** What keeps a quiet export busy, in words, naming only what the watch measured: "the processor is busy on a heavy
+ *  part", "the file is still being written", or several joined ("the processor is busy on a heavy part and the file is
+ *  still being written"); "its processes are busy" when what is busy is not known. */
+export function describeBusy(parts: readonly BusyPart[] | undefined): string {
+  const words = BUSY_ORDER.filter((part) => parts?.includes(part) === true).map(
+    (part) => BUSY_WORDS[part],
+  );
+  if (words.length === 0) return "its processes are busy";
+  return words.length === 1
+    ? words[0]
+    : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
+}
+
+/** What the assistant is told about a running export that has made no new picture for a while but whose processes are
+ *  busy: what is busy, as the watch measured it, and that a cancel for that alone is the wrong answer. Model-facing, so
+ *  lane L2 reviews the words. */
+export function busyNoteForAssistant(quietForSeconds: number, parts?: readonly BusyPart[]): string {
   const minutes = Math.max(1, Math.round(quietForSeconds / 60));
-  return `Still working: the processor is busy, it just has not finished a new picture for ${minutes} min. That is normal for a heavy project; do not cancel it for that alone.`;
+  return `Still working: ${describeBusy(parts)}, it just has not finished a new picture for ${minutes} min. That is normal for a heavy project or a slow PC; do not cancel it for that alone.`;
+}
+
+/** What the assistant is told about a running export that has made no new picture for `quietForSeconds`: busy (its
+ *  processes are working) is {@link busyNoteForAssistant}, naming what is busy; idle (nothing at all moves) and unknown
+ *  (the app cannot read its processes) say how it stands. Every one of them tells the assistant not to cancel: the app
+ *  does not stop such an export, the person decides, and while the no-progress question can come (`asks`: its switches
+ *  are on) the note says the app will put it to them. Model-facing. */
+export function quietNoteForAssistant(
+  quietForSeconds: number,
+  busy: boolean | null,
+  parts?: readonly BusyPart[],
+  asks: boolean = true,
+): string {
+  if (busy === true) return busyNoteForAssistant(quietForSeconds, parts);
+  const minutes = Math.max(1, Math.round(quietForSeconds / 60));
+  const then = asks
+    ? " If it stays stuck, the app asks them on its export card whether to keep waiting or stop."
+    : "";
+  if (busy === false)
+    return `Nothing has moved for ${minutes} min. Do not cancel it for that: only the person decides to stop it.${then}`;
+  return `No new picture for ${minutes} min; the app cannot tell from here whether the processor is busy. Do not cancel it for that: only the person decides to stop it.${then}`;
+}
+
+/** What the assistant is told about an export the app is asking the person about (it made no progress for the rule's
+ *  interval, and the export card asks: Keep waiting or Stop). It opens with the status to pass on, the card's own count
+ *  ("Waiting for your answer: no progress for 3 min"), and adds no instruction to cancel: the rule stays that a running
+ *  export is cancelled only when the person's latest message asks. Model-facing. */
+export function waitingNoteForAssistant(
+  quietForSeconds: number,
+  busy: boolean | null,
+  parts?: readonly BusyPart[],
+): string {
+  const minutes = Math.max(1, Math.floor(quietForSeconds / 60));
+  const what =
+    busy === false
+      ? `no progress for ${minutes} min`
+      : `no new picture for ${minutes} min${busy === true ? ` (${describeBusy(parts)})` : ""}`;
+  return `Waiting for your answer: ${what}. ArtDaddy is asking on the export card, in its window, whether to keep waiting or stop; it does not stop the export by itself. Pass this on to the person, and do not cancel the export unless their latest message asks you to stop it.`;
+}
+
+/** What the assistant is told about an export the app is asking the person about because it has been running for four hours
+ *  (the export card asks: Keep going or Stop). It opens with the status to pass on, in the card's own words, says the export
+ *  runs on whatever the answer, and adds no instruction to cancel. Model-facing. */
+export function longRunNoteForAssistant(): string {
+  return `Waiting for your answer: ${describeLongRunQuestion().toLowerCase()}. ArtDaddy is asking on the export card, in its window, whether to keep going or stop; the export keeps running meanwhile, and the app does not stop it by itself. Pass this on to the person, and do not cancel the export unless their latest message asks you to stop it.`;
+}
+
+/** What the card, the assistant and the library are told when an export finished after the app was started again (a crash
+ *  or a quit interrupted it) found a file at its destination. A recovery replaces nothing, whatever the file is: it is left
+ *  as it was, and the export is saved beside it under the next free name, as a default destination is numbered. */
+export function savedBesideNote(asked: string, savedAs: string): string {
+  return `A file was already at “${asked}” when ArtDaddy reopened, so this export was saved beside it as “${savedAs}”. That file was not touched.`;
 }
 
 /** What an export is expected to take: one sentence for the Export dialog before the click and for the chat card while it runs (the card leaves a guess out).

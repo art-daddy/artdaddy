@@ -3,6 +3,7 @@
 // moved folder — you locate ONE file and the rest are matched by name in the folder you picked.
 // Both writes here commit through the project's mutation gate like every other catalog change.
 import { kindOf } from "../media/formats";
+import { isSvgStill, svgSniff } from "../media/svgPicture";
 import { isMutationRejected, runProjectMutation } from "../tools/coordinator";
 import { libraryCatalogPath, writeLibraryCatalog } from "../tools/libraryCatalog";
 import type { LibraryClip, ProjectStoreAccess } from "../tools/store";
@@ -26,6 +27,22 @@ async function readCatalog(store: ProjectStoreAccess): Promise<Catalog> {
 }
 
 const CLOSING = "the project is closing, so nothing was changed";
+
+/** Leading bytes read to tell whether a file is an SVG. */
+const HEAD_BYTES = 64 * 1024;
+
+/** Why the file at `path` would be read as something it is not, or null. Whether a file is an SVG is told from what is
+ *  in it (media/svgPicture.ts svgSniff), and every reader tells an SVG by its file's name, so the two must agree. */
+async function svgNameMismatch(store: ProjectStoreAccess, path: string): Promise<string | null> {
+  const head = await store.readHead(path, HEAD_BYTES);
+  if (!head) return null; // unreadable: the checks that open it say so
+  const sniff = svgSniff(head, head.length < HEAD_BYTES);
+  if (sniff === "svg" && !isSvgStill(path))
+    return `'${baseName(path)}' is an SVG picture, but its file name does not end in .svg, so it would not be read as one. Rename it to end in .svg, then relink it.`;
+  if (sniff === "not-svg" && isSvgStill(path))
+    return `'${baseName(path)}' is named as an SVG picture, but what is in it is not one.`;
+  return null;
+}
 
 /** The offline media under the playhead, so the stage can say WHY it is black.
  *  Without this a clip whose source walked away is pixel-identical to a gap, and the
@@ -80,7 +97,10 @@ export async function relinkMedia(
       const name = String(target.filename || baseName(target.path));
       if (!(await store.exists(picked)))
         return { ok: false, error: `'${baseName(picked)}' is not there any more` } as const;
-      const want = kindOf(name);
+      const mismatch = await svgNameMismatch(store, picked);
+      if (mismatch) return { ok: false, error: mismatch } as const;
+      // A name the person gave it may say no kind ("Logo"): the file it was imported from still does.
+      const want = kindOf(name) ?? kindOf(target.path);
       if (want && kindOf(picked) !== want)
         return {
           ok: false,
@@ -98,7 +118,12 @@ export async function relinkMedia(
         if (!(await store.isOffline(clip))) continue; // online, copied in, or not made yet
         // The name the file had when it was imported is the only handle we have on it.
         const candidate = `${folder}/${baseName(String(clip.filename || clip.path))}`;
-        if (await store.exists(candidate)) {
+        // An SVG is matched only by a file that is one and is named as one, and anything else only by a file that is not.
+        if (
+          (await store.exists(candidate)) &&
+          isSvgStill(candidate) === isSvgStill(clip.path) &&
+          !(await svgNameMismatch(store, candidate))
+        ) {
           clip.path = candidate;
           relinked.push(clip.id);
         }

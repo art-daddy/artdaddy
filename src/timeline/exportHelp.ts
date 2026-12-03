@@ -71,6 +71,9 @@ export interface HelpInput {
   };
   /** The remote switch `export_help`. */
   flagOn: boolean;
+  /** The no-progress question can come (`stall_stop` and `idle_rule` on): the stopped-moving banner says the app will ask.
+   *  Absent, it can. */
+  asks?: boolean;
 }
 
 export interface HelpView {
@@ -169,8 +172,9 @@ function help(input: HelpInput): HelpView {
     switchable && left !== null && quick !== null && quick <= left * (1 - QUICK_MIN_SAVING_OF_LEFT);
 
   if (quiet >= QUIET_SECONDS) {
-    // A busy processor is the stall rule's "still working": that line stands and this adds no text.
-    if (verdict === "busy" || input.shown?.quietShown === true) return none();
+    // Only an export where nothing at all moves (its processes idle) has stopped moving. A busy one is the stall rule's
+    // "still working", and one whose activity cannot be read is not called stopped: that line stands and this adds no text.
+    if (verdict !== "idle" || input.shown?.quietShown === true) return none();
     const left = projected !== null ? Math.max(0, projected - elapsed) : expected;
     const offer = helps(left);
     return viewOf(
@@ -180,6 +184,7 @@ function help(input: HelpInput): HelpView {
         quickSeconds: quick,
         quick: offer ? "helps" : "none",
         idle: verdict === "idle",
+        asks: input.asks !== false,
       }),
       offer,
       quick,

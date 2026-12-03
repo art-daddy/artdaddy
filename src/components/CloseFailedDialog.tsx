@@ -8,6 +8,7 @@ import { confirmDestructive } from "../lib/confirm";
 import { projectDocuments } from "../project/documentRegistry";
 import { asProjectId } from "../project/types";
 import { projectPath, useCloseCoordinator } from "../store/closeCoordinator";
+import { useAskForAttention } from "./useAttention";
 
 export default function CloseFailedDialog() {
   const nav = useNavigate();
@@ -17,6 +18,8 @@ export default function CloseFailedDialog() {
   const setPending = useCloseCoordinator((s) => s.setPending);
   const clearPending = useCloseCoordinator((s) => s.clearPending);
   const exitHandler = useCloseCoordinator((s) => s.exitHandler);
+  // A close from the taskbar, while another window is in front, can stop here.
+  useAskForAttention(pending !== null);
 
   if (!pending) return null;
   const { failedId, target, exit, kind } = pending;

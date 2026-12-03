@@ -9,7 +9,8 @@
 // whole file instead is what crashed the app on a 1.84 GB recording — and on desktop the
 // asset fetch is served by the Rust process, which read_to_end's the file, so the fatal
 // allocation happened before any JS could catch it. Range requests are capped at ~1 MB by
-// Tauri's asset protocol, so every read here is inherently bounded.
+// Tauri's asset protocol, so every read here is inherently bounded; an answer that ignores
+// the range (a `data:` URL) is read only as far as the span asked for (rangeRead.ts).
 //
 // A fresh decoder per frameAt (decode keyframe->target each call) keeps this
 // simple + correct; a persistent forward-decoding decoder is a later optimisation.
@@ -17,7 +18,9 @@ import MP4Box, { type MP4ArrayBuffer, type MP4Info } from "mp4box";
 
 import type { PreviewFailure } from "../api/editorEvents";
 import { codecFamily, PreviewFailureError } from "./previewFailure";
+import { provenToReader } from "./decodeKinds";
 import { type Orientation, UPRIGHT, displaySize, mp4Orientation } from "./orientation";
+import { readRange } from "./rangeRead";
 
 interface Sample {
   cts: number; // timescale units
@@ -71,6 +74,18 @@ export function indexedVideoSamples(
 export interface VideoDims {
   w: number;
   h: number;
+}
+
+/** False only when the web view itself answers that it cannot decode `config`. No answer (no WebCodecs check here,
+ *  or one that throws) is not a no: the decoder is tried, as before. */
+async function decodable(config: VideoDecoderConfig): Promise<boolean> {
+  if (typeof VideoDecoder === "undefined" || typeof VideoDecoder.isConfigSupported !== "function")
+    return true;
+  try {
+    return (await VideoDecoder.isConfigSupported(config)).supported !== false;
+  } catch {
+    return true;
+  }
 }
 
 interface Pending {
@@ -138,6 +153,11 @@ export class VideoSource {
 
   private load(): Promise<void> {
     return new Promise<void>((resolve, reject) => {
+      // Kept here until the source is known to be decodable and wholly set up: the draw loop pumps a source as soon
+      // as it has a config and samples, and a source it pumps half set up (its start time not yet known, its ready
+      // still pending) could be left showing its first frame after a seek.
+      let config = null as VideoDecoderConfig | null; // set by onReady, which TypeScript cannot follow
+      let samples: Sample[] = [];
       const file = MP4Box.createFile();
       file.onError = (e) =>
         reject(new PreviewFailureError("unsupported", `mp4box(${this.url}): ${e}`));
@@ -152,7 +172,7 @@ export class VideoSource {
         this.orientation = mp4Orientation(file, track);
         this.dims = displaySize({ w: track.video.width, h: track.video.height }, this.orientation);
         this.duration = track.duration / track.timescale;
-        this.config = {
+        config = {
           codec: track.codec,
           codedWidth: track.video.width,
           codedHeight: track.video.height,
@@ -160,7 +180,7 @@ export class VideoSource {
         };
         // The moov alone carries the sample table (mp4box fills offsets/sizes from stco+stsz
         // before onReady), so the index costs a few numbers per frame and NO media bytes.
-        this.samples = indexedVideoSamples(file, track.id);
+        samples = indexedVideoSamples(file, track.id);
       };
       void (async () => {
         try {
@@ -169,7 +189,7 @@ export class VideoSource {
           // moov-at-the-end recording costs two reads, not the file.
           let pos = 0;
           let read = 0;
-          while (!this.samples.length && read < INDEX_BUDGET) {
+          while (!samples.length && read < INDEX_BUDGET) {
             const chunk = await this.readRange(pos, pos + INDEX_CHUNK - 1);
             if (!chunk.bytes.length) break;
             read += chunk.bytes.length;
@@ -183,14 +203,38 @@ export class VideoSource {
             if (pos >= chunk.total) break;
           }
           file.flush();
-          if (!this.samples.length) {
+          if (!samples.length || !config) {
             reject(new PreviewFailureError("no_index", "no sample index found (no moov)"));
             return;
           }
-          this.startCts = this.samples.reduce((m, s) => Math.min(m, s.cts), Infinity);
+          // Only the kind of stream a decode check proves is decoded from the file itself (decodeKinds.ts). A file not
+          // looked at yet is tried as it is, and an H.264 of another profile (High 10, 4:2:2, 4:4:4) the web view does
+          // decode would show colours nobody checked until its copy came. It fails here instead, as one the web view
+          // refuses does, and its copy stands in (art-daddy/backlog#294).
+          if (!provenToReader(config.codec, config.description as Uint8Array | undefined)) {
+            reject(
+              new PreviewFailureError(
+                "unsupported",
+                `the preview plays ${config.codec} from its copy: no check proves its kind`,
+              ),
+            );
+            return;
+          }
+          // A stream this web view says it cannot decode fails here, once, and reads nothing more. Handed on, every
+          // frame of the draw loop started a decoder that failed and re-read the file to feed it: a 4K HEVC original
+          // was read by range 250 to 305 times while its preview copy was made (Edge 158, art-daddy/backlog#294).
+          if (!(await decodable(config))) {
+            reject(
+              new PreviewFailureError("unsupported", `this web view cannot decode ${config.codec}`),
+            );
+            return;
+          }
+          this.config = config;
+          this.samples = samples;
+          this.startCts = samples.reduce((m, s) => Math.min(m, s.cts), Infinity);
           // A muxer may leave the last sample's duration at 0; it still shows for a frame.
-          const frameTicks = this.samples.find((s) => s.duration > 0)?.duration ?? 0;
-          const endCts = this.samples.reduce(
+          const frameTicks = samples.find((s) => s.duration > 0)?.duration ?? 0;
+          const endCts = samples.reduce(
             (m, s) => Math.max(m, s.cts + (s.duration > 0 ? s.duration : frameTicks)),
             -Infinity,
           );
@@ -208,42 +252,11 @@ export class VideoSource {
     });
   }
 
-  /** Read [start,end] inclusive. Ranges come back SHORT by design — Tauri's asset protocol
-   *  caps a range response at ~1 MB — so this loops until the span is complete rather than
-   *  silently decoding a truncated sample. */
-  private async readRange(
+  private readRange(
     start: number,
     end: number,
   ): Promise<{ bytes: Uint8Array; start: number; total: number }> {
-    const out: Uint8Array[] = [];
-    let at = start;
-    let total = Number.POSITIVE_INFINITY;
-    while (at <= end) {
-      const resp = await fetch(this.url, { headers: { Range: `bytes=${at}-${end}` } });
-      if (!resp.ok && resp.status !== 206)
-        throw new PreviewFailureError("read_failed", `range read failed: ${resp.status}`);
-      const cr = resp.headers.get("content-range");
-      const slash = cr?.lastIndexOf("/") ?? -1;
-      if (slash >= 0) total = Number(cr!.slice(slash + 1)) || total;
-      const part = new Uint8Array(await resp.arrayBuffer());
-      if (!part.length) break;
-      out.push(part);
-      at += part.length;
-      // A server that ignores Range answers with the WHOLE file (200): one part is all of it.
-      if (resp.status !== 206) {
-        total = part.length;
-        break;
-      }
-      if (Number.isFinite(total) && at >= total) break;
-    }
-    if (out.length === 1) return { bytes: out[0], start, total };
-    const merged = new Uint8Array(out.reduce((n, p) => n + p.length, 0));
-    let o = 0;
-    for (const p of out) {
-      merged.set(p, o);
-      o += p.length;
-    }
-    return { bytes: merged, start, total };
+    return readRange(this.url, start, end);
   }
 
   private description(file: ReturnType<typeof MP4Box.createFile>, trackId: number): Uint8Array {

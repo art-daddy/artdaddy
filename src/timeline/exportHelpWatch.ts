@@ -18,6 +18,7 @@ import { producedFraction } from "./exportRestart";
 import type { EstimateBasis } from "./exportTypes3c";
 import { timeLeftSeconds, type LiveFacts } from "./exportWords";
 import { describeLower } from "./lowerWords";
+import { noProgressQuestionOn } from "./noProgressQuestion";
 import { quickAvailable } from "./quickAvailable";
 import {
   ASSISTANT_SLOW_NOTE,
@@ -188,6 +189,7 @@ function inputOf(facts: HelpTickFacts, nowMs: number): Entry["input"] | null {
     quietSeconds: rendering ? quiet_for_s : 0,
     verdict,
     canSwitch: rendering && facts.record?.canRetry === true && quickAvailable(),
+    asks: noProgressQuestionOn(),
   };
 }
 

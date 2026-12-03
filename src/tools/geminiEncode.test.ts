@@ -11,6 +11,7 @@ import { agentToolContext } from "./agentStore";
 import { toolParams } from "../contract/params";
 import { endProjectSession } from "./coordinator";
 import { _pendingVideoEncodes, encodeImageForGemini, encodeVideoForGemini } from "./geminiEncode";
+import { setSvgDrawer } from "../media/stillPicture";
 
 type Run = { program: string; args: string[] };
 
@@ -621,5 +622,46 @@ describe("encodeImageForGemini", () => {
     await encodeImageForGemini(ctx, "/src/a.png");
     expect(spy).not.toHaveBeenCalled();
     expect(runs).toHaveLength(1);
+  });
+
+  // An SVG goes to a model or a generation vendor as the PNG drawn from it (art-daddy/backlog#338): a JPEG turns the
+  // clear parts of a logo black. Its pixels, sent, are checked in src/media/svgPicture.smoke.e2e.ts.
+  it("sends an SVG as the PNG drawn from it, scaled down but never up, never as a JPEG and never as the SVG", async () => {
+    const files = new Map<string, Uint8Array>([
+      ["/art/logo.svg", new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"/>')],
+    ]);
+    const runs: Run[] = [];
+    const fs: FsLike = {
+      exists: async (p) => files.has(p),
+      readTextFile: async () => "",
+      writeTextFile: async () => undefined,
+      mkdir: async () => undefined,
+      readBytes: async (p) => files.get(p) ?? Promise.reject(new Error(`ENOENT ${p}`)),
+      writeBytes: async (p, b) => void files.set(p, b),
+    };
+    const ctx: ClientToolContext = {
+      store: new ProjectStoreAccess("/proj", fs),
+      runner: {
+        run: async (program: string, args: string[]) => {
+          runs.push({ program, args });
+          files.set(args[args.length - 1], new Uint8Array(1));
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      },
+    };
+    setSvgDrawer(async () => ({ png: new Uint8Array([0x89, 0x50]), width: 1024, height: 512 }));
+    try {
+      const out = await encodeImageForGemini(ctx, "/art/logo.svg", { maxDim: 2048, quality: 90 });
+      expect(out).toMatch(/gem_img_[0-9a-f]{8}\.png$/);
+      expect(runs).toHaveLength(1);
+      const args = runs[0].args;
+      expect(args[args.indexOf("-i") + 1]).toMatch(/internals\/cache\/proxies\/.*\.png$/);
+      expect(args[args.indexOf("-vf") + 1]).toBe(
+        "scale='min(2048,iw)':'min(2048,ih)':force_original_aspect_ratio=decrease",
+      );
+      expect(args).not.toContain("-q:v");
+    } finally {
+      setSvgDrawer(null);
+    }
   });
 });

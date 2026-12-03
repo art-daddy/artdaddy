@@ -234,7 +234,13 @@ export interface Run {
 /** A supervised export that is running (rendering, no report yet), as a person's or an assistant's click makes one. With `history` the PC has an earlier export of
  *  that many seconds, so the export is admitted with an expectation from it; without it the expectation is a guess. */
 export async function startRun(
-  over: { history?: number | null; dest?: string; kit?: Awaited<ReturnType<typeof fresh>> } = {},
+  over: {
+    history?: number | null;
+    dest?: string;
+    kit?: Awaited<ReturnType<typeof fresh>>;
+    /** What the export's own record says beyond the defaults (metaOf): its project, the encoder it was given. */
+    meta?: Record<string, unknown>;
+  } = {},
 ): Promise<Run> {
   const { fs, store, jobs } = over.kit ?? (await fresh());
   if (over.history) useExportJob.setState({ calibrations: [earlier(over.history)] });
@@ -246,7 +252,11 @@ export async function startRun(
   let wake!: () => void;
   const gate = new Promise<void>((resolve) => (wake = resolve));
   const sub = await submitExport({
-    ...described(store, { destPath: dest, stagePath: stage }),
+    ...described(store, {
+      destPath: dest,
+      stagePath: stage,
+      ...(over.meta ? { meta: metaOf(over.meta) } : {}),
+    }),
     supervisor: jobs,
     via: "chat",
     origin: AGENT,
@@ -362,10 +372,11 @@ export interface Feed {
 
 export function feedOf(
   run: { id: string; jobs: FakeJobs },
-  activity: "busy" | "idle" | "none" = "busy",
+  activity: "busy" | "idle" | "none" | "writing" = "busy",
 ): Feed {
   let played = 0;
   let cpuMs = 0;
+  let outBytes = 0;
   const say = (said: Said | null): void => {
     if (said === null) return;
     const share = Number.isFinite(said.fraction) ? Math.min(1, Math.max(0, said.fraction)) : 0;
@@ -385,8 +396,15 @@ export function feedOf(
       await vi.advanceTimersByTimeAsync(1000);
       played++;
       if (activity !== "none" && played % 5 === 0) {
-        cpuMs += activity === "idle" ? 5 : 7_500;
-        run.jobs.stdout(run.id, formatActivityMark({ cpuMs, readBytes: 0 }));
+        if (activity === "writing") {
+          // Only the file takes bytes: the processor all but idle, nothing read or paged.
+          cpuMs += 5;
+          outBytes += 65_536;
+          run.jobs.stdout(run.id, formatActivityMark({ cpuMs, readBytes: 0, faults: 0, outBytes }));
+        } else {
+          cpuMs += activity === "idle" ? 5 : 7_500;
+          run.jobs.stdout(run.id, formatActivityMark({ cpuMs, readBytes: 0 }));
+        }
       }
     }
   };

@@ -80,6 +80,9 @@ export interface FileNode {
   children?: FileNode[];
   /** Referenced-in-place media whose source file is gone (Premiere's "Media Offline"). */
   offline?: boolean;
+  /** What the library says about referenced-in-place media (its `notes`), shown on hover: an export saved beside a file
+   *  that was already at its name says why. */
+  note?: string;
 }
 
 export interface TranscriptPart {

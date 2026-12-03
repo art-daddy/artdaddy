@@ -448,21 +448,19 @@ describe("with the verdict of the stall rule (B6)", () => {
     expect(state.keptGoing).toBe(false);
   });
 
-  it("says it has stopped moving for a quiet render whose processors are idle, with the stop it will meet, and without Quick", () => {
+  it("says it has stopped moving for a quiet render whose processors are idle, with the question it will meet, and without Quick", () => {
     const view = tick(200, quiet(200, 75, false))!.view;
     expect(view.kind).toBe("quiet");
     expect(view.lines).toEqual([
       "This export has stopped moving",
       "No progress for 75 s.",
-      "ArtDaddy stops it if nothing moves for 3 minutes.",
+      "If nothing moves for 3 minutes, ArtDaddy will ask you what to do.",
     ]);
     expect(view.buttons).toEqual(["keep_going", "cancel"]);
   });
 
-  it("says it has stopped moving, without the stop, when what the processors are doing cannot be read", () => {
-    const view = tick(200, quiet(200, 75, null))!.view;
-    expect(view.kind).toBe("quiet");
-    expect(view.lines).toEqual(["This export has stopped moving", "No progress for 75 s."]);
+  it("says nothing of a stop when what the processors are doing cannot be read: unknown is not evidence that nothing moves", () => {
+    expect(tick(200, quiet(200, 75, null))!.view.kind).toBe("none");
   });
 
   it("waits for a minute of silence, and goes when the render moves again", () => {

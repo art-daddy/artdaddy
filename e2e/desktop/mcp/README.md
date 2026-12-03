@@ -63,3 +63,90 @@ agent's calls as its runtime recorded them, not its own summary). Its rules are 
 sent unless this run's app holds port 19787, the stand-in server, only free tools. It creates only `sweep_qa-numtext …`
 projects, checks before every edit that one of them is open, and removes them through the app at the end. Output:
 `reports/qa/mcp/numtext-<label>-<stamp>/report.json`.
+
+## run_ffmpeg and Windows paths (`ffmpegPaths.mjs`)
+
+What an outside agent's `run_ffmpeg` calls do when a filter names a file (art-daddy/backlog#279, #280,
+art-daddy/artdaddy#99): on Windows the drive's colon in the path the app put in for `{out}` or `{inN}` ended the
+filter's option, so the call failed with -22, and a failed call's reply showed the agent ffmpeg's banner instead of the
+line that said why. The lane makes the field's calls, and the other filters that name a file, through the real door,
+on media it makes with the shipped ffmpeg, and judges what the app made: the text a measuring filter wrote (read back
+with `read_file`, and on disk in the open project's folder), the media it filed in `internals/library.json` (with the
+pixels of a burned-in subtitle), the decoded output of commands that must not change, and what a failed call tells the
+agent.
+
+```
+python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/mcp/ffmpegPaths.mjs [filter] [--label L] [--baseline <report.json>] [--other-drive]
+```
+
+The project starts in the app's projects folder (a drive path and nothing else: the field's case), then File > Save
+Project As… moves it into a folder named `QA paths [it's], a;b=c ü日本` (Windows' own dialog, answered by
+`../export/nativeDialog.ps1`), with inputs linked from a folder named the same way and one tone copied in as bytes.
+
+| Scenario | The calls | Checked on |
+| --- | --- | --- |
+| `plain-silences`, `plain-beat-analysis` | in the projects folder: silences into `{out}`; the field's failing astats call, and its retry with `file='{out}'` | the text `read_file` returns and the file in the project's folder |
+| `save-as-special-folder` | File > Save Project As… into the special folder | the project list, where the app resolves the project, the library there |
+| `special-silences`, `special-ebur128`, `special-loudnorm`, `special-mix-difference`, `special-blackdetect`, `copied-input-amovie` | measurements into `{out}` (one output named with the special characters, graphs ending in a label, an input read by `amovie`) | as above, in the special folder |
+| `special-subtitles`, `special-ass`, `special-amovie` | `subtitles={in1}` with a linked .srt; .srt to .ass by run_ffmpeg, then `ass={in1}` on that `output_ref`; `-f lavfi -i amovie={in0}` | the media_ref filed in `library.json`, the text in the frame's pixels, the length |
+| `error-no-such-filter`, `error-amerge`, `error-unparseable-graph` | a filter that does not exist; the field's amerge null test; a graph cut short | the reply names ffmpeg's cause, shows `{in0}`/`{out}`, and holds no banner, drive path, account name or folder name |
+| `plain-transcode`, `time-colons`, `ratio-16-9`, `expression-filter` | commands with no file in a filter, colons of the agent's own | the decoded video and sound, shape and length; with `--baseline`, the same as the earlier run's |
+| `crop-image`, `clip-video-withdrawn` | a frame by run_ffmpeg, then `crop_image`; `clip_video` (withdrawn) | the crop's pixels against the source's; the door refuses `clip_video` by name |
+| `other-drive` (with `--other-drive`) | inputs linked from a free drive letter mapped with `subst` (removed at the end), read by `amovie` and `subtitles` | as above |
+
+To see the bug, run it once with the four files the fix changed put back to `staging` (`git checkout origin/staging --
+src/tools/media.ts src/tools/command.ts src/tools/ffmpegPolicy.ts src/tools/tauri.ts`, then `git checkout HEAD --` the
+same files), label it, and pass its report as `--baseline` to the run on the fix. The rules are run.mjs's: the
+real-app slot, nothing sent unless this run's app holds port 19787, the stand-in server, only free tools. It creates
+only `sweep_qa-ffpaths …` projects, checks before every call that one of them is open, and removes them through the app
+at the end, with the folder Save As leaves in the projects folder. Output: `reports/qa/mcp/ffpaths-<label>-<stamp>/`
+(`report.json`, and `evidence/` with each measured text, each failed reply, the subtitled frames and the saved project
+files).
+
+## An export that has to ask the person (`exportConfirm.mjs`)
+
+What an outside agent and the person at the window get when an export asked for over MCP must first ask the person
+(not enough free memory or space, or a heads-up), art-daddy/backlog#320 and art-daddy/artdaddy#93: the call is answered
+at once with a job id and "Waiting for your confirmation in the ArtDaddy window."; the question stays open with no time
+limit whatever the outside program does with its call; the taskbar flashes; `manage_exports` follows it under that job
+id. The lane builds the app under its own identity (`com.artdaddy.qa.mcpconfirm`, window "ArtDaddy QA (test): MCP
+export confirm"), serves the in-app agent's replies from the generation lane's stand-in (`../generation/standIn.mjs`,
+nothing reaches a model or a vendor), and makes the check ask by rewriting the PC's free memory on its way to the page
+(`../export/journey.mjs` `pcSays`); taking the rewrite away is the person freeing memory. The outside agent is a plain
+JSON-RPC client in the file (its own request ids, its own give-up timer, `notifications/cancelled`), calling only
+`export` and `manage_exports`.
+
+```
+python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/mcp/exportConfirm.mjs [filter] [--label L]
+```
+
+| Scenario | What happens | Checked on |
+| --- | --- | --- |
+| `calibrate` | the person exports once from File > Export Video (setup, so this PC's estimate does not call the edit slow) | the file |
+| `no-question` | the agent exports when nothing needs asking | the reply as before (kept normalised in the report, to compare builds), no question, `done`, the file |
+| `cancel-during-check` | the agent sends `notifications/cancelled` while the check is still measuring (its answer held over CDP) | the call answered cancelled, no question, nothing encoded or written, nothing listed as running |
+| `continue` | the check asks with the window minimized; the agent lists and waits (`wait_seconds`); the person comes back, frees memory, presses Continue | the reply at once (`awaiting_confirmation`, job id, question, the agreed words), Windows' taskbar flash for the app's window (`taskbarFlash.ps1`, a shell hook), the list row, `done` under the same job id, the file, the job ledger |
+| `decline-cancel` / `decline-escape` | the person presses Cancel / Escape | `declined` (the agent's wait answers at once), a cancel after it says so, the file already at the destination untouched, nothing encoded |
+| `manage-cancel` | the agent cancels it with `manage_exports` while it waits | `cancelled: true`, the question gone, the row `cancelled`, a second cancel says so, nothing written |
+| `separate-files` | the agent exports one clip on its own (`clip_ids`, `output_dir`) while the check asks | the answer at once with `exports: [{job_id, saved_to}]`, that job id waiting, then `done` under it, one file of the clip's length in the folder |
+| `second-export-while-waiting` | the agent exports again while the first waits (its note says not to) | both answered at once and listed waiting, one question on screen at a time, both delivered under their own job ids |
+| `client-gives-up` | the agent cancels its answered call at once and again when its own timer runs out (180 s, `ARTDADDY_QA_CONFIRM_GIVE_UP_S`; `ARTDADDY_QA_CONFIRM_LONG_S` keeps the question open longer, 660 passes the app's 600 s bound on a call) | the question still open, the row still waiting, then Continue delivers the file under the same job id |
+| `in-app-stop` | the in-app assistant's export asks (one pre-written reply); the person puts the question in the chat and presses Stop | the turn waits (Stop shown, no reply sent to the model), Stop puts the question away, nothing written |
+| `menu-asks` | File > Export Video while the check asks; the person frees memory and presses Continue | the question before anything starts, then Done and the file |
+| `try-again` | an MCP export fails (its file held open by another program); the person presses the card's Try again while the check asks | the failure, Try again asking in the window as before, the file delivered |
+| `restart-while-waiting` | the person closes the window with its X while the question waits, and starts the app again | the app closes, nothing written, no question at the next start, nothing listed as running or waiting |
+
+To see a check fail without the fix, put the app sources back as they were before it (for #93: `git checkout 81d834d3
+-- src/timeline/exportQueue.ts src/timeline/exportItems.ts src/timeline/ops.ts src/project/jobLedger.ts`; the shell is
+the same, the page is served from the worktree), run with `--label red`, and `git checkout HEAD --` them again. The
+report says which door the page served (`build.pageHasFix`). When another program holds port 19787 (an eval batch's
+host, the owner's app), nothing is sent to it: the rows that need no MCP (`calibrate`, `in-app-stop`, `menu-asks`) still
+run, on an app that comes up without its door, and the others are reported "waiting for the port". The lane refuses to
+start when one of its own ports (page 5739, debugging 9739 to 9741, stand-in 8739; `ARTDADDY_QA_CONFIRM_*_PORT`) is
+taken. Before every removal of its project the lane lets every export end (a minute at most): an export still being
+delivered when its project goes never ends its follow-ups, and the app takes it over at every later launch and teaches
+its estimate the whole time since the export was asked for, so this edit then reads as slow and the rows that expect no
+question get one. A run that finds such a leftover of an earlier run of this lane (under
+`%LOCALAPPDATA%\com.artdaddy.qa.mcpconfirm\exports\intents-v1`) moves it into its own folder before the app starts and
+reports it (`leftoverExportsSetAside`). Output:
+`reports/qa/mcp/confirm-<label>-<stamp>/report.json`; waits go to the shared timing file as `mcp: … [real app]`.

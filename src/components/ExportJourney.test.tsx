@@ -240,13 +240,12 @@ describe("an assistant's export on a PC that is short of memory", () => {
     }
     act(() => void vi.advanceTimersByTime(10_000));
     expect(screen.getByTestId("export-card-status").textContent).toMatch(
-      /^No progress for 8\d s · Rendering and encoding · 38%$/,
+      /^No new picture for 8\d s · Rendering and encoding · 38%$/,
     );
-    expect(
-      (((await manageExportsTool({ action: "list" })) as Any).exports as Any[])[0],
-    ).toMatchObject({
-      stalled_for_s: expect.any(Number),
-    });
+    // Nothing reads the processes in this replay, so the list says how long it has been quiet, never that it stalled.
+    const quiet = (((await manageExportsTool({ action: "list" })) as Any).exports as Any[])[0];
+    expect(quiet).toMatchObject({ quiet_for_s: expect.any(Number) });
+    expect(quiet).not.toHaveProperty("stalled_for_s");
 
     // 6. It runs out of memory. The card says so in plain words, with no ffmpeg in them, and so does the
     //    assistant's list. The export that was waiting still runs.

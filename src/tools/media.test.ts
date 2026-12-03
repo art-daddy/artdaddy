@@ -12,6 +12,8 @@ import {
   cropImageTool,
 } from "./media";
 import { ProjectStoreAccess, joinPath, type FsLike } from "./store";
+import { scrubAbsolutePaths } from "../agent/scrubPaths";
+import { parseGraph } from "../test/ffmpegGraphModel";
 
 class MockFs implements FsLike {
   files = new Map<string, string>();
@@ -101,6 +103,51 @@ describe("parseProbe", () => {
     expect(r.video.width).toBe(1080);
     expect(r.video.fps).toBe(30);
     expect(r.audio.codec).toBe("aac");
+  });
+
+  // The preview's decode approval reads three more facts of the same ffprobe run (art-daddy/backlog#294). The tools'
+  // returns are documented in the tool catalog, which probe_media's description spells out key by key: those facts
+  // must not leak into them.
+  describe("the decode facts the preview's approval reads", () => {
+    const tagged = JSON.stringify({
+      format: { format_name: "mov,mp4,m4a" },
+      streams: [
+        {
+          codec_type: "video",
+          codec_name: "h264",
+          profile: "High 10",
+          pix_fmt: "yuv420p10le",
+          field_order: "progressive",
+          color_range: "pc",
+        },
+      ],
+    });
+
+    it("are added when asked for, as ffprobe says them, and null where it does not", () => {
+      expect(parseProbe("/x.mp4", tagged, { decodeFacts: true })).toMatchObject({
+        video: { profile: "High 10", field_order: "progressive", color_range: "pc" },
+      });
+      expect(parseProbe("/x.mp4", PROBE_JSON, { decodeFacts: true })).toMatchObject({
+        video: { profile: null, field_order: null, color_range: null },
+      });
+    });
+
+    it("and probe_media returns exactly the video keys its catalog description documents", async () => {
+      const catalog = JSON.parse(
+        (await import("node:fs")).readFileSync("src/contract/catalog.json", "utf8"),
+      ) as { tools: Array<{ name: string; description: string }> };
+      const described = catalog.tools
+        .find((tool) => tool.name === "probe_media")
+        ?.description.match(/Returns `[^`]*?video:\{([^}]*)\}/);
+      expect(
+        described,
+        "probe_media's description no longer spells out its video keys",
+      ).toBeTruthy();
+      const documented = described![1].split(",").map((key) => key.trim());
+      const runner = mockRunner(() => ({ code: 0, stdout: tagged, stderr: "" }));
+      const video = (await probePath(runner, "/x.mp4")).video as Record<string, unknown>;
+      expect(Object.keys(video).sort()).toEqual([...documented].sort());
+    });
   });
   it("handles audio-only and bad json", () => {
     const a = parseProbe(
@@ -492,6 +539,126 @@ describe("runFfmpegTool", () => {
     )) as Any;
     expect(r.ok).toBe(false);
     expect(String(r.stderr_tail)).toContain("bad args");
+  });
+
+  // backlog #279. The mock ffmpeg reads its filtergraph with a model of ffmpeg's own parser
+  // (src/test/ffmpegGraphModel.ts, held to the shipped binary by ffmpegArgs.smoke.e2e.ts) and writes
+  // the text file where THAT reading says, as ametadata does; a graph it cannot read fails with -22.
+  function filterWritingRunner(fs: MockFs, seen: string[][]): CommandRunner {
+    return mockRunner((program, args) => {
+      if (program !== "ffmpeg") return { code: 0, stdout: PROBE_JSON, stderr: "" };
+      seen.push(args);
+      try {
+        const graph = parseGraph(args[args.indexOf("-af") + 1]);
+        for (const f of graph.flat())
+          for (const [key, value] of f.options ?? [])
+            if (key === "file") fs.set(value, "lavfi.x=1");
+        return { code: 0, stdout: "", stderr: "" };
+      } catch (e) {
+        return {
+          code: -22,
+          stdout: "",
+          stderr: `${String(e)}\nError opening output files: Invalid argument`,
+        };
+      }
+    });
+  }
+
+  it("a filter that writes to {out} on Windows writes the file there (the drive colon no longer breaks the graph)", async () => {
+    const fs = new MockFs();
+    fs.touch(joinPath(DIR, "it's [take 1], v2; final=ok.wav"));
+    const seen: string[][] = [];
+    const r = (await runFfmpegTool(
+      {
+        inputs: ["it's [take 1], v2; final=ok.wav"],
+        args: [
+          "-i",
+          "{in0}",
+          "-vn",
+          "-af",
+          "silencedetect=d=0.04,ametadata=mode=print:file={out}",
+          "-f",
+          "null",
+          "-",
+        ],
+        output_name: "silences.txt",
+      },
+      ctxWith(filterWritingRunner(fs, seen), fs),
+    )) as Any;
+    expect(r.ok, JSON.stringify(r)).toBe(true);
+    expect(String(r.output_ref)).toMatch(
+      /^internals\/cache\/ffmpeg\/run-[0-9a-z]+\/silences\.txt$/,
+    );
+    // The input stays a plain argument: ffmpeg opens it by exactly that path.
+    expect(seen[0][seen[0].indexOf("-i") + 1]).toBe(
+      joinPath(DIR, "it's [take 1], v2; final=ok.wav"),
+    );
+  });
+
+  it("a failed run's reply says why at its end, with no banner and each path as the agent's placeholder", async () => {
+    const fs = new MockFs();
+    fs.touch(joinPath(DIR, "in.mp4"));
+    const banner = [
+      "ffmpeg version N-127021-ge0c94b2d1c-20260930 Copyright (c) 2000-2026 the FFmpeg developers",
+      "  built with gcc 16.2.0 (crosstool-NG 1.29.0.7_b1a94f6)",
+      `  configuration: ${"--enable-libfoo ".repeat(60)}`,
+    ].join("\r\n");
+    const inputs = Array.from(
+      { length: 8 },
+      (_, i) =>
+        `  Stream #0:${i}[0x${i + 1}](und): Audio: aac (LC), 44100 Hz, stereo, fltp (default)\r\n    Metadata:\r\n      handler_name    : SoundHandler`,
+    ).join("\r\n");
+    const stops = Array.from(
+      { length: 4 },
+      (_, i) =>
+        `[aost#0:${i}/pcm_s16le @ 000001d0] Task finished with error code: -22 (Invalid argument)\r\n[aost#0:${i}/pcm_s16le @ 000001d0] Terminating thread with return code -22 (Invalid argument)`,
+    ).join("\r\n");
+    const runner = mockRunner((program, args) => {
+      if (program !== "ffmpeg") return { code: 0, stdout: PROBE_JSON, stderr: "" };
+      const graph = args[args.indexOf("-filter_complex") + 1];
+      return {
+        code: -22,
+        stdout: "",
+        stderr: [
+          banner,
+          `Input #0, mov,mp4,m4a,3gp,3g2,mj2, from '${args[args.indexOf("-i") + 1]}':`,
+          inputs,
+          "[AVFilterGraph @ 0000021b] Mismatched '[' found in the following: \"[qc\".",
+          `[AVFilterGraph @ 0000021b] Error parsing filterchain '${graph}' around: [qc`,
+          stops,
+          "Conversion failed!",
+        ].join("\r\n"),
+      };
+    });
+    const r = (await runFfmpegTool(
+      {
+        inputs: ["in.mp4"],
+        args: [
+          "-i",
+          "{in0}",
+          "-filter_complex",
+          "[0:a]ametadata=mode=print:file={out}[qc",
+          "-map",
+          "[qc]",
+          "-f",
+          "null",
+          "-",
+        ],
+        output_name: "qc.txt",
+      },
+      ctxWith(runner, fs),
+    )) as Any;
+    expect(r.ok).toBe(false);
+    // What the agent reads, after the boundary every tool result crosses.
+    const seen = String((scrubAbsolutePaths(r) as Any).stderr_tail);
+    expect(seen).toContain("Mismatched '[' found in the following");
+    expect(seen).toContain(
+      "Error parsing filterchain '[0:a]ametadata=mode=print:file={out}[qc' around: [qc",
+    );
+    expect(seen).toContain("Conversion failed!");
+    expect(seen).not.toContain("configuration:");
+    expect(seen).not.toContain("proj");
+    expect(seen.length).toBeLessThanOrEqual(1600);
   });
 
   // QA, slice 3d: asked for 16 kHz AAC, the agent got 48 kHz back with no reason given and spent

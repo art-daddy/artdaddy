@@ -222,14 +222,14 @@ describe("the stopped-moving banner and the stall rule's verdict", () => {
       ...over,
     });
 
-  it("shows after 60 s with no progress when the processor is idle, with the words of the copy and the stall rule's promise", () => {
+  it("shows after 60 s with no progress when the processor is idle, with the words of the copy and the question the stall rule will put", () => {
     expect(stopped({ verdict: "idle" })).toEqual({
       kind: "quiet",
       lines: [
         "This export has stopped moving",
         "No progress for 75 s.",
         "Quick export would take about 9 min, starting over.",
-        "ArtDaddy stops it if nothing moves for 3 minutes.",
+        "If nothing moves for 3 minutes, ArtDaddy will ask you what to do.",
       ],
       buttons: ["switch_to_quick", "keep_going", "cancel"],
       quickAvailable: true,
@@ -238,14 +238,11 @@ describe("the stopped-moving banner and the stall rule's verdict", () => {
     });
   });
 
-  it("shows for a verdict that is not known, without the promise that ArtDaddy will stop it", () => {
-    const view = stopped({ verdict: "unknown" });
-    expect(view.kind).toBe("quiet");
-    expect(view.lines).toEqual([
-      "This export has stopped moving",
-      "No progress for 75 s.",
-      "Quick export would take about 9 min, starting over.",
-    ]);
+  it("shows nothing for a verdict that is not known: an export whose processes cannot be read is not called stopped", () => {
+    // 25 Nov: a 40 s section, 66 s quiet in its first minute, was shown as stopped while what its processes did could not
+    // be told yet, and the person cancelled it. Only an export where nothing moves has stopped moving.
+    for (const quietSeconds of [60, 75, 400])
+      expect(stopped({ verdict: "unknown", quietSeconds }).kind).toBe("none");
   });
 
   it("adds no text of its own while the processor is busy: the card's own 'Still working' stands", () => {
@@ -357,9 +354,10 @@ describe("the view is a plain function of its input, and fails soft", () => {
       expect(() => exportHelp(junk as unknown as HelpInput)).not.toThrow();
       expect(exportHelp(junk as unknown as HelpInput).kind).toBe("none");
     }
-    // A verdict, a shown record or a basis that is not one reads as the cautious thing.
+    // A verdict, a shown record or a basis that is not one reads as the cautious thing: a verdict that is not one is not
+    // evidence that nothing moves, so it says nothing.
     expect(help({ verdict: "weird" as never, quietSeconds: 90, renderEtaSeconds: null }).kind).toBe(
-      "quiet",
+      "none",
     );
     expect(help({ shown: undefined as never }).kind).toBe("slow");
     // An unknown basis is not a measured estimate: only the 30-minute bound applies, so 25 minutes projected is not slow
@@ -803,15 +801,15 @@ describe("exportHelp: over every combination of facts", () => {
     );
   });
 
-  it("is quiet exactly when the render has stood still for 60 s on an idle or unknown processor, and is never anything else then", () => {
+  it("is quiet exactly when the render has stood still for 60 s on an idle processor, and is never anything else then", () => {
     fc.assert(
       fc.property(input, (facts) => {
         const view = exportHelp(facts);
         const stood = Number.isFinite(facts.quietSeconds) && facts.quietSeconds >= QUIET_SECONDS;
         const over = facts.producedFraction >= 1;
-        if (stood && facts.flagOn && !over && !facts.shown.quietShown && facts.verdict !== "busy")
+        if (stood && facts.flagOn && !over && !facts.shown.quietShown && facts.verdict === "idle")
           expect(view.kind).toBe("quiet");
-        if (stood && facts.verdict === "busy") expect(view.kind).toBe("none");
+        if (stood && facts.verdict !== "idle") expect(view.kind).toBe("none");
         if (stood) expect(view.kind).not.toBe("slow");
         if (view.kind === "quiet") expect(stood).toBe(true);
       }),

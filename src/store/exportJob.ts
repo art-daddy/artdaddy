@@ -16,6 +16,7 @@ import {
   type PaceState,
   type TimeLeft,
 } from "../timeline/exportTimeLeft";
+import type { BusyPart } from "../timeline/exportActivity";
 import type { LiveFacts, LiveStageName } from "../timeline/exportWords";
 
 const ENGINE_KEY = "artdaddy-export-routing-v2";
@@ -187,6 +188,11 @@ export interface ExportLive extends LiveFacts {
   readonly jobId: string;
   readonly speed: number;
   readonly frame: number;
+  /** The output's size as ffmpeg last said it (`total_size`), when it has said it. */
+  readonly bytes?: number;
+  /** How much of the output ffmpeg has written, in ms of its time (`out_time`), when it has said: it moves with the sound
+   *  before the first picture, so it is movement, and it is never the share made (the pictures are). */
+  readonly position?: number;
   /** What may be said about the time left of THIS attempt: the rule's answer after the last report (exportTimeLeft.ts). */
   readonly timeLeft: TimeLeft;
   /** The rule's memory of this attempt. A new attempt is a new object (`beginLive`), so nothing of an earlier one's latches is carried into it. */
@@ -195,8 +201,15 @@ export interface ExportLive extends LiveFacts {
 
 /** What a caller may change of the job: everything but the time-left rule's answer and memory, which only a progress report moves. */
 type JobPatch = Partial<Omit<ExportJob, "timeLeft" | "pace">>;
-/** A progress report: the job's fields it names, and for a render made in parts which part (0-based) of how many. */
-type ProgressPatch = JobPatch & { step?: number | null; steps?: number | null };
+/** A progress report: the job's fields it names, for a render made in parts which part (0-based) of how many, the
+ *  bytes ffmpeg says the output has grown to (`total_size`) and how far its output time has got (`out_time`, ms): output
+ *  that grows is movement as much as a new frame is. */
+type ProgressPatch = JobPatch & {
+  step?: number | null;
+  steps?: number | null;
+  bytes?: number;
+  position?: number;
+};
 
 interface ExportState extends ExportJob {
   /** The export that is rendering right now: progress reports are about this one. */
@@ -226,9 +239,19 @@ interface ExportState extends ExportJob {
   reset: () => void;
   beginLive: (jobId: string) => void;
   setLiveStage: (jobId: string, stage: LiveStageName) => void;
-  /** What the export's processors are doing, as the watch reads it (true busy, false idle, null unknown): the card's line
-   *  says "Still working" for a quiet but busy render. Only a change is a change. */
-  setLiveBusy: (jobId: string, busy: boolean | null) => void;
+  /** What the export's processors are doing, as the watch reads it (true busy, false idle, null unknown), and what was
+   *  busy (the processor, its file reads, its memory, the file being written) so the words can name it: the card's line
+   *  says "Still working" for a quiet but busy render. Only a change is a change. The quiet itself is ffmpeg's own (no
+   *  new picture, position or size): bytes that still reach the file while its lines stand still make the processes
+   *  busy here, and keep the watch from stopping the export, but they are not a new picture and do not keep a time
+   *  left on screen. */
+  setLiveBusy: (jobId: string, busy: boolean | null, parts?: readonly BusyPart[]) => void;
+  /** Whether the no-progress question is up for this export (exportTrace.ts RunWatch, through the queue): the card and the
+   *  Export dialog ask the person, Keep waiting or Stop. Only a change is a change. */
+  setLiveAsking: (jobId: string, asking: boolean) => void;
+  /** Whether the four-hour question is up for this export (exportTrace.ts RunWatch, through the queue): the card and the
+   *  Export dialog ask the person, Keep going or Stop. Only a change is a change. */
+  setLiveAskingLong: (jobId: string, askingLong: boolean) => void;
   endLive: (jobId: string) => void;
 }
 
@@ -265,13 +288,16 @@ export const useExportJob = create<ExportState>((set, get) => ({
   // after the process exits, and a bar that jumps back to 90% after saying "done" reads as a bug.
   update: (patch) =>
     set((s) => {
-      const { step, steps, ...job } = patch;
+      const { step, steps, bytes, position, ...job } = patch;
       const now = Date.now();
+      const live = s.live ? advanced(s.live, patch, now) : null;
+      // The dialog's job follows the export that is rendering: its bar is that feed's, which never goes back.
+      const share = live && job.fraction !== undefined ? { fraction: live.fraction } : {};
       const moved =
         s.phase === "preparing" || s.phase === "rendering"
-          ? { ...s, ...job, ...jobPaced(s, patch, now) }
+          ? { ...s, ...job, ...share, ...jobPaced(s, patch, now) }
           : s;
-      return s.live ? { ...moved, live: advanced(s.live, patch, now) } : moved;
+      return live ? { ...moved, live } : moved;
     }),
   finish: (patch) => set((s) => ({ ...s, ...patch, abort: null })),
   reset: () => set({ ...IDLE, abort: null }),
@@ -341,13 +367,36 @@ export const useExportJob = create<ExportState>((set, get) => ({
         ...(ending ? { timeLeft: NO_TIME_LEFT, pace: startPace() } : {}),
       };
     }),
-  setLiveBusy: (jobId, busy) =>
+  setLiveBusy: (jobId, busy, parts = []) =>
+    set((s) => {
+      const busyParts = busy === true ? [...parts] : [];
+      const same = (feed: ExportLive): boolean =>
+        feed.busy === busy && (feed.busyParts ?? []).join() === busyParts.join();
+      if (s.live && s.live.jobId === jobId)
+        return same(s.live) ? s : { live: { ...s.live, busy, busyParts } };
+      const other = s.finishing[jobId];
+      return other && !same(other)
+        ? { finishing: { ...s.finishing, [jobId]: { ...other, busy, busyParts } } }
+        : s;
+    }),
+  setLiveAsking: (jobId, asking) =>
     set((s) => {
       if (s.live && s.live.jobId === jobId)
-        return s.live.busy === busy ? s : { live: { ...s.live, busy } };
+        return (s.live.asking === true) === asking ? s : { live: { ...s.live, asking } };
       const other = s.finishing[jobId];
-      return other && other.busy !== busy
-        ? { finishing: { ...s.finishing, [jobId]: { ...other, busy } } }
+      return other && (other.asking === true) !== asking
+        ? { finishing: { ...s.finishing, [jobId]: { ...other, asking } } }
+        : s;
+    }),
+  setLiveAskingLong: (jobId, askingLong) =>
+    set((s) => {
+      if (s.live && s.live.jobId === jobId)
+        return (s.live.askingLong === true) === askingLong
+          ? s
+          : { live: { ...s.live, askingLong } };
+      const other = s.finishing[jobId];
+      return other && (other.askingLong === true) !== askingLong
+        ? { finishing: { ...s.finishing, [jobId]: { ...other, askingLong } } }
         : s;
     }),
 }));
@@ -363,23 +412,35 @@ export function liveFeedOf(
   return state.finishing[id] ?? null;
 }
 
-/** The live feed after a progress report. Movement is a change in the frame count, the output position
- *  or the part being made: ffmpeg prints a block every half second even when it is stuck, and a stuck
- *  one repeats the same numbers, so a block arriving is not a sign of life, a block that differs is.
+/** The live feed after a progress report. Movement is a change in the frame count, the output position, the output's
+ *  size or the part being made: ffmpeg prints a block every half second even when it is stuck, and a stuck one repeats
+ *  the same numbers, so a block arriving is not a sign of life, a block that differs is. The share shown (the bar) never
+ *  goes back within an attempt: a report of less is the share already made, as the time-left rule reads it.
  *  The time-left rule (exportTimeLeft.ts) takes every report, moved or not, at the moment it landed: a report that
  *  says nothing new is the rule's evidence that the pace has dropped. */
 function advanced(live: ExportLive, patch: ProgressPatch, now: number): ExportLive {
+  const bytes = patch.bytes !== undefined && patch.bytes > 0 ? patch.bytes : live.bytes;
+  const position =
+    patch.position !== undefined && Number.isFinite(patch.position)
+      ? patch.position
+      : live.position;
   const next: ExportLive = {
     ...live,
-    fraction: patch.fraction !== undefined ? patch.fraction : live.fraction,
+    fraction: patch.fraction !== undefined ? forward(live.fraction, patch.fraction) : live.fraction,
     etaSec: patch.etaSec !== undefined ? patch.etaSec : live.etaSec,
     speed: patch.speed !== undefined ? patch.speed : live.speed,
     frame: patch.frame !== undefined ? patch.frame : live.frame,
     step: patch.step !== undefined ? patch.step : live.step,
     steps: patch.steps !== undefined ? patch.steps : live.steps,
+    ...(bytes !== undefined ? { bytes } : {}),
+    ...(position !== undefined ? { position } : {}),
   };
   const moved =
-    next.frame !== live.frame || next.fraction !== live.fraction || next.step !== live.step;
+    next.frame !== live.frame ||
+    next.fraction !== live.fraction ||
+    next.step !== live.step ||
+    next.bytes !== live.bytes ||
+    next.position !== live.position;
   const pace = notePace(live.pace ?? startPace(), {
     at: now,
     fraction: next.fraction ?? Number.NaN,
@@ -388,6 +449,13 @@ function advanced(live: ExportLive, patch: ProgressPatch, now: number): ExportLi
   });
   const reported = { ...next, pace, timeLeft: pace.value };
   return moved ? { ...reported, lastMoveAt: now } : reported;
+}
+
+/** The share to show after a report of `reported`: never less than the share already shown. A report with no share
+ *  (null) leaves a share already shown as it is. */
+function forward(shown: number | null, reported: number | null): number | null {
+  if (reported === null || !Number.isFinite(reported)) return shown ?? reported;
+  return shown !== null && Number.isFinite(shown) ? Math.max(shown, reported) : reported;
 }
 
 /** What a report does to the dialog's own job: its time-left rule takes the report (its share, and the part it names) at the moment it landed.

@@ -15,6 +15,7 @@ import {
   gpuMakerOf,
   whisperLanguageCalls,
   whisperRunFacts,
+  whisperVoicedSeconds,
   type GpuMaker,
 } from "./whisperFacts";
 
@@ -22,6 +23,34 @@ const fixture = (name: string): string =>
   readFileSync(path.join(__dirname, "__fixtures__", "whisper", `${name}.stderr.txt`), "utf8");
 const lf = (s: string): string => s.replace(/\r\n/g, "\n");
 const both = (s: string): string[] => [lf(s), lf(s).replace(/\n/g, "\r\n")];
+
+describe("how much audio the engine decoded after its voice filter", () => {
+  /** The filter's own count, as whisper.cpp v1.9.2 prints it (src/whisper.cpp, `whisper_vad`). */
+  const reduced = (from: number, to: number): string =>
+    `whisper_vad: Reduced audio from ${from} to ${to} samples (${(100 * (1 - to / from)).toFixed(1)}% reduction)`;
+
+  it("is what the filter left of the audio, at 16 kHz, and the sum over the files of a run", () => {
+    const one = [
+      "main: processing 'C:\\w\\a.wav' (1033600 samples, 64.6 sec), 6 threads, 1 processors, 1 beams + best of 1, lang = auto, task = transcribe, timestamps = 1 ...",
+      "whisper_vad: VAD is enabled, processing speech segments only",
+      reduced(1033600, 320000),
+      "whisper_full_with_state: auto-detected language: en (p = 0.991)",
+    ].join("\n");
+    for (const s of both(one)) expect(whisperVoicedSeconds(s)).toBe(20);
+    for (const s of both([one, reduced(524800, 80000)].join("\n")))
+      expect(whisperVoicedSeconds(s)).toBe(25);
+  });
+
+  it("is not known for a run that printed no count: no filter, no voice heard, or the line dropped", () => {
+    for (const s of [fixture("vulkan"), fixture("cpu"), fixture("music"), ""])
+      expect(whisperVoicedSeconds(s)).toBeNull();
+  });
+
+  it("is never read from a file name that spells the line", () => {
+    const named = `main: processing 'C:\\w\\${reduced(1, 999999)}.wav' (16000 samples, 1.0 sec), 6 threads`;
+    expect(whisperVoicedSeconds(named)).toBeNull();
+  });
+});
 
 describe("what a run of whisper says about itself", () => {
   it("on the GPU: Vulkan, the audio's length and its own time", () => {

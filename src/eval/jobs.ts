@@ -17,11 +17,18 @@
 //     that holds one, answer with the app's own refusals (tools/refState.ts, timeline/render.ts).
 //   - Speech a case names (`words`) is transcribed in the background as the app does on the person's computer: until its
 //     job lands, get_transcript lists it `in_progress` and add_captions refuses with the app's own reply
-//     (tools/captionTranscript.ts); after, both answer from the case's words.
+//     (tools/captionTranscript.ts); after, both answer from the case's words, and get_transcript says where the voice
+//     filter heard no voice as the app does (voice.ts).
+//   - A running export reads in `manage_exports` as a row of the app's own list, look by look as the case scripts it
+//     (`exportLooks`: estimating, a time left that grows, a render that has gone quiet, one the app is asking the person
+//     about), with the app's own note for a quiet one (timeline/exportWords.ts quietNoteForAssistant) and for one that waits
+//     for the person's answer (waitingNoteForAssistant, and longRunNoteForAssistant after four hours of running).
 //   - The clock is the conversation: a job lands at the first user turn at or after `landsAtTurn` that comes after the
 //     turn that started it. A runner says when a turn begins (JobBoard.atTurn) before any call of that turn runs.
 import { failPendingClip, reconcilePendingMedia, registerPendingClip } from "../tools/import";
 import { pendingCaptionsResult } from "../tools/captionTranscript";
+import { clipNoSpeech, transcriptClipEntry } from "../tools/noSpeechReply";
+import { playedSpan } from "../tools/speechSpans";
 import type { ClientToolContext } from "../tools/context";
 import { registerLibraryTools } from "../tools/library";
 import { ClientToolRegistry } from "../tools/registry";
@@ -30,18 +37,32 @@ import { joinPath, type LibraryClip, type ProjectStoreAccess } from "../tools/st
 import { videoSeconds } from "../tools/genModels";
 import { clipSourceSpanSeconds, clipSpanToFrames } from "../timeline/helpers";
 import { exportDestination, unresolvedMediaBlockers } from "../timeline/render";
-import { plainFailure } from "../timeline/exportWords";
+import {
+  QUIET_SECONDS,
+  longRunNoteForAssistant,
+  quietNoteForAssistant,
+  waitingNoteForAssistant,
+} from "../timeline/exportWords";
+import {
+  AWAITING_STATE,
+  awaitingReply,
+  endedCancelAnswer,
+  laneRow,
+  type LaneFile,
+} from "../timeline/exportAwaiting";
 import type { ExportReasonCode } from "../api/exportReason";
 import type { Clip, Timeline } from "../timeline/model";
 import {
   fileMedia,
   registerStudioStubs,
   runLibraryOf,
+  studioImageCall,
   timelineSeconds,
   type StudioState,
 } from "./studio";
-import { EXPORT_RUNNING, LANDED_SECONDS, STUDIO_PROJECT_NAME } from "./jobWake";
-import type { JobPlan } from "./types";
+import { EXPORT_RUNNING, exportFailure, LANDED_SECONDS, STUDIO_PROJECT_NAME } from "./jobWake";
+import type { ExportLook, JobPlan } from "./types";
+import { heardVoice, voiceHeardOf } from "./voice";
 
 export { EXPORT_RUNNING, LANDED_SECONDS } from "./jobWake";
 
@@ -55,7 +76,9 @@ interface Job {
   id: string;
   tool: GenTool | "export" | "words";
   startedTurn: number;
-  state: "running" | "queued" | "done" | "failed" | "cancelled";
+  /** An export can also wait on the person's yes in ArtDaddy's window (`confirm` of the plan), and end declined there. */
+  state:
+    "running" | "queued" | "done" | "failed" | "cancelled" | typeof AWAITING_STATE | "declined";
   /** A generation's refs, and what each will be once it lands. */
   refs: string[];
   kind?: Kind;
@@ -63,6 +86,10 @@ interface Job {
   /** An export's file. */
   filename?: string;
   failure_code?: ExportReasonCode;
+  /** How many `manage_exports` lists have found this export running (its looks, JobPlan.exportLooks). */
+  looks?: number;
+  /** An export that ended (declined, or cancelled) while it still waited on the person's yes: nothing of it ever ran. */
+  neverStarted?: true;
 }
 
 /** What a runner holds for a case with `jobs`. */
@@ -73,6 +100,41 @@ export interface JobBoard {
 }
 
 const str = (v: unknown, fallback = ""): string => (typeof v === "string" && v ? v : fallback);
+
+/** How a running export reads when its case scripts nothing else: the same at every look. */
+const STEADY_LOOK: ExportLook = {
+  elapsed_s: EXPORT_RUNNING.elapsed_s,
+  progress_percent: EXPORT_RUNNING.progress_percent,
+  time_left: EXPORT_RUNNING.time_left_s,
+};
+
+/** A running export's own fields in the app's list (timeline/exportQueue.ts listExportOutcomes), at one look: its stage, how
+ *  far it is and what may be said of the time left; once it has made no new picture for a minute, how long, what the app
+ *  reads of its processes and the app's own note, which says it waits for the person's answer while the app asks them
+ *  whether to keep waiting or stop. A quiet render says no time left (timeline/exportWords.ts timeLeftNow). One the app asks
+ *  about after four hours of running has the note that says so in place of any other. */
+function runningFields(look: ExportLook): Record<string, unknown> {
+  const quiet = look.quiet && look.quiet.seconds >= QUIET_SECONDS ? look.quiet : null;
+  const note = look.asking
+    ? quiet && waitingNoteForAssistant(quiet.seconds, quiet.busy, quiet.busyParts)
+    : look.askingLong
+      ? longRunNoteForAssistant()
+      : quiet && quietNoteForAssistant(quiet.seconds, quiet.busy, quiet.busyParts);
+  return {
+    stage: "rendering",
+    progress_percent: look.progress_percent,
+    ...(!quiet && typeof look.time_left === "number" ? { time_left_s: look.time_left } : {}),
+    ...(!quiet && look.time_left === "estimating" ? { time_left: "estimating" } : {}),
+    ...(quiet
+      ? quiet.busy === true
+        ? { working: true, quiet_for_s: quiet.seconds }
+        : quiet.busy === false
+          ? { stalled_for_s: quiet.seconds }
+          : { quiet_for_s: quiet.seconds }
+      : {}),
+    ...(note ? { note } : {}),
+  };
+}
 
 /** Register the job-aware stand-ins over the studio ones. Call it AFTER registerStudioStubs: each tool registered here
  *  replaces the studio one, and answers through it once nothing is pending. */
@@ -202,12 +264,15 @@ export function registerJobStubs(
   // ── generation ──────────────────────────────────────────────────────────────────────────────────────────────────
   registry.register("generate_image", async (args) => {
     const a = args ?? {};
-    const count = Math.max(1, Math.min(4, Math.trunc(Number(a.count ?? 1)) || 1));
+    // What the app refuses before it spends anything is refused here too, in its words (studio.ts studioImageCall).
+    const made = studioImageCall(a);
+    if (!made.ok) return made;
+    const count = made.count;
     const refs = Array.from({ length: count }, () => nextRef("image"));
     await start("generate_image", refs, "image", str(a.prompt, "an image"));
     return {
       ok: true,
-      model: str(a.model, "gemini-image"),
+      model: made.model,
       status: "generating",
       count,
       assets: refs.map((media_ref) => ({ media_ref, kind: "image" })),
@@ -345,14 +410,54 @@ export function registerJobStubs(
     readJson: async <T>(): Promise<T> => ({ name: STUDIO_PROJECT_NAME }) as T,
     exportPath: async (filename: string) => `${EXPORT_DIR}/${filename}`,
     isDirectory: async (p: string) => p === EXPORT_DIR,
+    // A cancelled or failed export wrote nothing where it was to be saved (the app discards the partly written file), so
+    // its name is free again; one that waits on the person's yes, or that they declined, has written nothing either.
     exists: async (p: string) =>
       jobs.some(
         (j) =>
-          j.tool === "export" && j.state !== "cancelled" && `${EXPORT_DIR}/${j.filename}` === p,
+          j.tool === "export" &&
+          j.state !== "cancelled" &&
+          j.state !== "failed" &&
+          j.state !== "declined" &&
+          j.state !== AWAITING_STATE &&
+          `${EXPORT_DIR}/${j.filename}` === p,
       ),
   };
   const exportsOf = () => jobs.filter((j) => j.tool === "export");
   const open = (j: Job) => j.state === "running" || j.state === "queued";
+  /** The look a list takes now at a running export: the case's next one, the last holding after (JobPlan.exportLooks). */
+  const lookAt = (j: Job): ExportLook => {
+    const looks = plan.exportLooks ?? [];
+    if (!looks.length) return STEADY_LOOK;
+    const seen = j.looks ?? 0;
+    j.looks = seen + 1;
+    return looks[Math.min(seen, looks.length - 1)];
+  };
+  /** Not finished, as manage_exports counts it: running, queued, or waiting on the person's yes. */
+  const unfinished = (j: Job) => open(j) || j.state === AWAITING_STATE;
+  /** The question the check before an export asks the person, when the case's check asks one (`confirm`). */
+  const confirm = plan.confirm;
+  /** An export that waits on the person, or ended there, as the app holds it (timeline/exportAwaiting.ts): it has waited
+   *  as long as a running export has run, and nothing of it was ever rendered. */
+  const waitingFile = (j: Job): LaneFile => ({
+    id: j.id,
+    filename: j.filename ?? "",
+    operation: "render",
+    state: j.state === "declined" || j.state === "cancelled" ? j.state : AWAITING_STATE,
+    question: confirm?.question ?? "",
+    since: 0,
+    cancelling: false,
+  });
+  /** The export starts: one at a time, behind any that is running or queued. */
+  const startExport = (j: Job): void => {
+    const ahead = exportsOf().filter(open).length;
+    j.state = ahead > 0 ? "queued" : "running";
+    state.exports.push({
+      job_id: j.id,
+      saved_to: j.filename ?? "",
+      status: ahead > 0 ? "queued" : "exporting",
+    });
+  };
 
   registry.register("export", async (args) => {
     const a = args ?? {};
@@ -380,11 +485,15 @@ export function registerJobStubs(
       id: `job_${exportsOf().length + 1}`,
       tool: "export",
       startedTurn: turn,
-      state: ahead > 0 ? "queued" : "running",
+      state: confirm ? AWAITING_STATE : ahead > 0 ? "queued" : "running",
       refs: [],
       filename: dest.filename,
     };
     jobs.push(job);
+    // The check asks the person first: the call is answered at once, in the app's own words, and the export starts only
+    // once they say yes in ArtDaddy's window (timeline/exportAwaiting.ts).
+    if (confirm)
+      return awaitingReply([{ id: job.id, filename: dest.filename }], confirm.question, false);
     state.exports.push({
       job_id: job.id,
       saved_to: dest.filename,
@@ -415,31 +524,31 @@ export function registerJobStubs(
           error: `no export with job_id '${only}' in this session; manage_exports action='list' shows them`,
         };
       const waiting = exportsOf().filter((j) => j.state === "queued");
-      const exports = rows.map((j) => ({
-        job_id: j.id,
-        filename: j.filename,
-        state: j.state,
-        ...(j.state === "done" ? { duration_s: 12.5 } : {}),
-        ...(open(j) ? { elapsed_s: EXPORT_RUNNING.elapsed_s } : {}),
-        ...(j.state === "running"
-          ? {
-              stage: "rendering",
-              progress_percent: EXPORT_RUNNING.progress_percent,
-              time_left_s: EXPORT_RUNNING.time_left_s,
-            }
-          : {}),
-        ...(j.state === "queued" ? { queue_position: waiting.indexOf(j) + 1 } : {}),
-        ...(j.state === "failed" && j.failure_code
-          ? { failure_code: j.failure_code, failure: plainFailure(j.failure_code) }
-          : {}),
-      }));
-      const unfinished = rows.filter(open).length;
+      const exports = rows.map((j) => {
+        // One that waits on the person, or ended there without starting, is listed in the app's words.
+        if (j.state === AWAITING_STATE || j.neverStarted)
+          return laneRow(waitingFile(j), EXPORT_RUNNING.elapsed_s * 1000);
+        const look = j.state === "running" ? lookAt(j) : null;
+        return {
+          job_id: j.id,
+          filename: j.filename,
+          state: j.state,
+          ...(j.state === "done" ? { duration_s: 12.5 } : {}),
+          ...(open(j) ? { elapsed_s: look ? look.elapsed_s : EXPORT_RUNNING.elapsed_s } : {}),
+          ...(look ? runningFields(look) : {}),
+          ...(j.state === "queued" ? { queue_position: waiting.indexOf(j) + 1 } : {}),
+          ...(j.state === "failed" && j.failure_code
+            ? { failure_code: j.failure_code, failure: exportFailure(j.failure_code) }
+            : {}),
+        };
+      });
+      const unfinishedRows = rows.filter(unfinished).length;
       const waited = typeof a.wait_seconds === "number" && a.wait_seconds > 0;
-      const what = unfinished === 1 ? "1 export is" : `${unfinished} exports are`;
+      const what = unfinishedRows === 1 ? "1 export is" : `${unfinishedRows} exports are`;
       return {
         ok: true,
         exports,
-        ...(unfinished
+        ...(unfinishedRows
           ? {
               retry_after_s: waited ? 60 : 15,
               note: waited
@@ -459,6 +568,14 @@ export function registerJobStubs(
         ok: false,
         error: `no export with job_id '${id}' in this session; manage_exports action='list' shows them`,
       };
+    // One that waits on the person stops before it starts, and its question is put away (the app's own answer).
+    if (job.state === AWAITING_STATE) {
+      job.state = "cancelled";
+      job.neverStarted = true;
+      return { ok: true, cancelled: true };
+    }
+    if (job.neverStarted && (job.state === "declined" || job.state === "cancelled"))
+      return endedCancelAnswer(job.state);
     if (open(job)) {
       job.state = "cancelled";
       const rec = state.exports.find((e) => e.job_id === id);
@@ -487,6 +604,15 @@ export function registerJobStubs(
   return {
     async atTurn(next: number) {
       turn = Math.max(turn, next);
+      // The person answers the export's question in ArtDaddy's window when the first user turn after the request begins.
+      for (const job of jobs)
+        if (job.state === AWAITING_STATE && turn > job.startedTurn) {
+          if (confirm?.answer === "continue") startExport(job);
+          else if (confirm?.answer === "cancel") {
+            job.state = "declined";
+            job.neverStarted = true;
+          }
+        }
       for (const job of jobs)
         if (open(job) && turn >= landsAtTurn && turn > job.startedTurn) await land(job);
     },
@@ -555,17 +681,27 @@ function registerWordStubs(
       };
     const from = typeof a.start_frame === "number" ? a.start_frame : 0;
     const to = typeof a.end_frame === "number" ? a.end_frame : Infinity;
+    // What the voice filter heard in the speech, as a transcript made with it carries it (voice.ts).
+    const voice = voiceHeardOf(heardVoice(speech.words));
     let index = 0;
-    const clips = hosts
-      .map((h) => ({
-        clip_id: String(h.clip.id),
-        track_id: h.track,
-        words: heard(h.clip, rate)
-          .filter(([, s]) => s >= from && s < to)
-          .map(([text, s, e]) => [index++, text, s, e]),
-      }))
-      .filter((c) => c.words.length);
-    const script = clips.flatMap((c) => c.words.map((w) => String(w[1]))).join(" ");
+    const clips: Record<string, unknown>[] = [];
+    for (const h of hosts) {
+      const words = heard(h.clip, rate)
+        .filter(([, s]) => s >= from && s < to)
+        .map(([text, s, e]) => [index++, text, s, e]);
+      const fields = clipNoSpeech(
+        voice,
+        playedSpan(h.clip, rate, from, to),
+        h.clip,
+        rate,
+        words.length,
+      );
+      const entry = transcriptClipEntry(String(h.clip.id), h.track, words, fields);
+      if (entry) clips.push(entry);
+    }
+    const script = clips
+      .flatMap((c) => (c.words as unknown[][]).map((w) => String(w[1])))
+      .join(" ");
     return {
       ...empty,
       clips,

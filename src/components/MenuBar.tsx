@@ -25,6 +25,7 @@ import { usePanes, type PaneId } from "../store/panes";
 import { useProjectNotice } from "../store/projectNotice";
 import { withImportBatch, withImportJob } from "../store/importJobs";
 import { useProjects } from "../store/projects";
+import { frameAtSeconds } from "../timeline/frames";
 import { summarizeRenderWorkload, type RenderWorkload } from "../timeline/renderPlan";
 import ExportDialog, { type ExportSettings } from "./ExportDialog";
 import { DiscordIcon } from "./DiscordIcon";
@@ -119,7 +120,7 @@ export default function MenuBar() {
     const s = ed();
     if (!s.selection) return;
     const fps = Number(s.timeline?.canvas?.fps) || 30;
-    void s.splitClip(s.selection, Math.round(s.playhead * fps));
+    void s.splitClip(s.selection, frameAtSeconds(s.playhead, fps));
   };
   const resetLayout = () => usePanes.getState().resetLayout();
 

@@ -32,6 +32,7 @@ import {
   takeFirstFootage,
   takeFirstPrompt,
 } from "../store/firstPrompt";
+import { frameAtSeconds } from "../timeline/frames";
 import { mentionKey, mentionLabel } from "../timeline/mentions";
 import {
   buildMentionOptions,
@@ -280,7 +281,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     const options = buildMentionOptions(
       {
         timeline: ed.timeline,
-        playheadFrame: ed.timeline ? Math.max(0, Math.round(ed.playhead * fps)) : null,
+        playheadFrame: ed.timeline ? frameAtSeconds(ed.playhead, fps) : null,
         selectedRange: ed.selectedRange,
         selectedGap: ed.selectedGap,
         media,

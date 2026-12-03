@@ -19,6 +19,7 @@ import { inspectMediaTool } from "./inspect";
 import { measureLoudness } from "./loudness";
 import { currentPaceModel, recordSpeechRun } from "./speechPace";
 import { CAP_S } from "./speechPlan";
+import { SPANS_ONLY_FLAG } from "./speechVoiceFilter";
 import { joinPath } from "./store";
 import { getTranscriptTool, runWhisper, transcriptRunning, whisperModelPath } from "./transcribe";
 import { registerBackgroundTranscriber } from "./transcriptQueue";
@@ -530,6 +531,52 @@ describe("transcript: never waited on when long", () => {
     return r;
   }
 
+  /** One launch of the speech engine: how many seconds of audio it was handed, and whether it was the voice filter's
+   *  own launch, which reads the same audio before the decode while the filter is on (the app's default). */
+  type Launch = { seconds: number; filterAlone: boolean };
+  /** A runner that runs everything for real and notes each launch of the speech engine in `launches`. */
+  function watchingEngine(launches: Launch[]): CommandRunner {
+    return {
+      async run(program, args, signal, cwd, onStdout) {
+        if (program === "whisper-cli") {
+          // The same ffprobe the tool runs (any platform), not a hard-coded Windows binary.
+          const p = await nodeRunner.run("ffprobe", [
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+            args[args.indexOf("-f") + 1],
+          ]);
+          launches.push({
+            seconds: Number(p.stdout.trim()),
+            filterAlone: args.includes(SPANS_ONLY_FLAG),
+          });
+        }
+        return nodeRunner.run(program, args, signal, cwd, onStdout);
+      },
+    };
+  }
+  /** Every launch was handed only the audio asked for (more than `min` and under `max` seconds), and it was decoded
+   *  once, after at most the filter's own launch. Without speech the filter may hear no voice, and then nothing is
+   *  decoded. */
+  function onlyThatAudio(launches: Launch[], min: number, max: number, speech: boolean): void {
+    const all = JSON.stringify(launches);
+    expect(launches.length, all).toBeGreaterThan(0);
+    for (const { seconds } of launches) {
+      expect(seconds, all).toBeGreaterThan(min);
+      expect(seconds, all).toBeLessThan(max);
+    }
+    const decodes = launches.filter((l) => !l.filterAlone).length;
+    expect(
+      launches.length - decodes,
+      `the filter's own launch, at most one: ${all}`,
+    ).toBeLessThanOrEqual(1);
+    expect(decodes, `decoded once: ${all}`).toBeLessThanOrEqual(1);
+    if (speech) expect(decodes, `decoded once: ${all}`).toBe(1);
+  }
+
   /** What S2-11 changed for a whole file longer than ten minutes. With the remote switch `speech_cpu_cap` ON the limit
    *  follows this PC's own measured pace: a file it can do inside the cap runs now (the look waits at most its bound and
    *  says in_progress), one it cannot is refused at once with what would fit, and nothing is started or queued for it.
@@ -763,34 +810,13 @@ describe("transcript: never waited on when long", () => {
     async () => {
       const { file, speech } = await longTalk();
       const ref = await libRef(ctx, file, "audio");
-      const wavSeconds: number[] = [];
-      const watching: CommandRunner = {
-        async run(program, args, signal, cwd, onStdout) {
-          if (program === "whisper-cli") {
-            const wav = args[args.indexOf("-f") + 1];
-            // The same ffprobe the tool runs (any platform), not a hard-coded Windows binary.
-            const p = await nodeRunner.run("ffprobe", [
-              "-v",
-              "error",
-              "-show_entries",
-              "format=duration",
-              "-of",
-              "csv=p=0",
-              wav,
-            ]);
-            wavSeconds.push(Number(p.stdout.trim()));
-          }
-          return nodeRunner.run(program, args, signal, cwd, onStdout);
-        },
-      };
+      const launches: Launch[] = [];
       const r = await lookForWords(
         { media_ref: ref, start_seconds: 355, end_seconds: 380, word_timestamps: true },
-        { ...ctx, runner: watching },
+        { ...ctx, runner: watchingEngine(launches) },
       );
       expect(r.ok, JSON.stringify(r).slice(0, 400)).toBe(true);
-      expect(wavSeconds).toHaveLength(1);
-      expect(wavSeconds[0]).toBeGreaterThan(24);
-      expect(wavSeconds[0]).toBeLessThan(26); // the window, not 12 minutes
+      onlyThatAudio(launches, 24, 26, speech); // the window, not 12 minutes
       if (speech) {
         const words = (r.transcript.words as Array<[string, number, number]>) ?? [];
         console.log("[inspect_media] window words:", words.slice(0, 8)); // eslint-disable-line no-console
@@ -831,24 +857,7 @@ describe("transcript: never waited on when long", () => {
     async () => {
       const { file, speech } = await longTalk();
       const ref = await libRef(ctx, file, "audio");
-      const wavSeconds: number[] = [];
-      const watching: CommandRunner = {
-        async run(program, args, signal, cwd, onStdout) {
-          if (program === "whisper-cli") {
-            const p = await nodeRunner.run("ffprobe", [
-              "-v",
-              "error",
-              "-show_entries",
-              "format=duration",
-              "-of",
-              "csv=p=0",
-              args[args.indexOf("-f") + 1],
-            ]);
-            wavSeconds.push(Number(p.stdout.trim()));
-          }
-          return nodeRunner.run(program, args, signal, cwd, onStdout);
-        },
-      };
+      const launches: Launch[] = [];
       // One clip playing 5:55-6:20 of the file, placed 2 s into the timeline.
       const FPS = 30;
       await nodeFs.writeTextFile(
@@ -877,16 +886,14 @@ describe("transcript: never waited on when long", () => {
           failures: [],
         }),
       );
-      const at = { ...ctx, runner: watching };
+      const at = { ...ctx, runner: watchingEngine(launches) };
       let r = (await getTranscriptTool({}, at)) as Any;
       // Under the whole e2e lane at once the minute a call waits can pass before whisper is done:
       // then the clip is in progress and calling again is the contract. The run is not repeated.
       for (let i = 0; r.in_progress && i < 9; i++) r = (await getTranscriptTool({}, at)) as Any;
       expect(r.ok, JSON.stringify(r).slice(0, 400)).toBe(true);
       expect(r.in_progress).toBeUndefined();
-      expect(wavSeconds).toHaveLength(1);
-      expect(wavSeconds[0]).toBeGreaterThan(26); // 25 s played + 1 s either side
-      expect(wavSeconds[0]).toBeLessThan(28); // not 12 minutes
+      onlyThatAudio(launches, 26, 28, speech); // 25 s played + 1 s either side, not 12 minutes
       if (speech) {
         const rows = r.clips[0].words as Array<[number, string, number, number]>;
         console.log("[get_transcript] clip words:", rows.slice(0, 6)); // eslint-disable-line no-console
@@ -915,19 +922,27 @@ describe("transcript: never waited on when long", () => {
       let wholeStarted!: () => void;
       const started = new Promise<void>((r) => (wholeStarted = r));
       let firstWhisper = true;
+      let held = "";
+      let ended = false;
       const ffInputs: string[] = [];
       const whisperInputs: string[] = [];
       const runner: CommandRunner = {
         async run(program, args, signal, cwd, onStdout) {
           if (program === "ffmpeg") ffInputs.push(args[args.indexOf("-i") + 1]);
           if (program === "whisper-cli") {
-            whisperInputs.push(args[args.indexOf("-f") + 1]);
+            const input = args[args.indexOf("-f") + 1];
+            whisperInputs.push(input);
             if (firstWhisper) {
               firstWhisper = false;
+              held = input;
               wholeStarted();
               await holding;
+              ended = true;
               return { code: 1, stdout: "", stderr: "stopped" };
             }
+            // With the voice filter on (the app's default) the launch held above is the filter's own, and a run whose
+            // filter launch failed is decoded without it: that decode of the extract fails too, so the run ends.
+            if (ended && input === held) return { code: 1, stdout: "", stderr: "stopped" };
           }
           return nodeRunner.run(program, args, signal, cwd, onStdout);
         },
