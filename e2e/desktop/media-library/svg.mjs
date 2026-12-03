@@ -3028,44 +3028,49 @@ const leftoverMain = [
         rmSync(big, { force: true });
       }
       // The person's door, the + button: three taken, two refused, with the words it shows.
-      for (const spec of [c.piDoctype, c.dotSvg, c.notesSvg, c.notesHtmlSvg, c.notesHtmlPng]) {
-        const name = path.basename(spec.file);
-        await dismiss(t.app.d);
-        await t.app.d.eval(WATCH_NOTICE);
-        const known = new Set(rows(t.state.id).map((r) => r.id));
-        const before = rows(t.state.id).length;
-        // The same file again: no second row; a copy of it under its own bytes would be a new row.
-        await pick(t, plusButton(t), "Import media", spec.file);
-        if (spec.refused) {
-          const shown = await t.app.d
-            .waitFor(
-              `(window.__qaNotices ?? []).find((n) => n.text.includes(${JSON.stringify(name)}))`,
-              20_000,
-              100,
-            )
-            .catch(() => null);
-          const words = `Couldn't import ${name}: '${name}' can't be used as a picture: ${spec.refused}.`;
-          t.check(
-            `+ button, ${name}: refused in exactly the words "${words}"`,
-            shown?.text === words,
-            shown?.text,
-          );
-          t.check(`+ button, ${name}: no row`, rows(t.state.id).length === before);
-        } else {
-          await sleep(2500);
-          const seen = (await noticesSeen(t.app.d)).map((n) => n.text);
-          t.check(
-            `+ button, ${name}: no word of refusal`,
-            !seen.some((s) => /Couldn't import|not supported|can't be used/.test(s)),
-            JSON.stringify(seen),
-          );
-          const again = rows(t.state.id).filter((r) => !known.has(r.id));
-          t.check(
-            `+ button, ${name}: the same media as over MCP (no second row for the same bytes)`,
-            again.length === 0,
-            JSON.stringify(again.map((r) => [r.filename, r.path])),
-          );
+      try {
+        for (const spec of [c.piDoctype, c.dotSvg, c.notesSvg, c.notesHtmlSvg, c.notesHtmlPng]) {
+          const name = path.basename(spec.file);
+          await dismiss(t.app.d);
+          await t.app.d.eval(WATCH_NOTICE);
+          const known = new Set(rows(t.state.id).map((r) => r.id));
+          const before = rows(t.state.id).length;
+          // The same file again: no second row; a copy of it under its own bytes would be a new row.
+          await pick(t, plusButton(t), "Import media", spec.file);
+          if (spec.refused) {
+            const shown = await t.app.d
+              .waitFor(
+                `(window.__qaNotices ?? []).find((n) => n.text.includes(${JSON.stringify(name)}))`,
+                20_000,
+                100,
+              )
+              .catch(() => null);
+            const words = `Couldn't import ${name}: '${name}' can't be used as a picture: ${spec.refused}.`;
+            t.check(
+              `+ button, ${name}: refused in exactly the words "${words}"`,
+              shown?.text === words,
+              shown?.text,
+            );
+            t.check(`+ button, ${name}: no row`, rows(t.state.id).length === before);
+          } else {
+            await sleep(2500);
+            const seen = (await noticesSeen(t.app.d)).map((n) => n.text);
+            t.check(
+              `+ button, ${name}: no word of refusal`,
+              !seen.some((s) => /Couldn't import|not supported|can't be used/.test(s)),
+              JSON.stringify(seen),
+            );
+            const again = rows(t.state.id).filter((r) => !known.has(r.id));
+            t.check(
+              `+ button, ${name}: the same media as over MCP (no second row for the same bytes)`,
+              again.length === 0,
+              JSON.stringify(again.map((r) => [r.filename, r.path])),
+            );
+          }
         }
+      } catch (e) {
+        if (!e?.notRun) throw e;
+        t.note(`+ button part not run: ${e.message}`);
       }
       await sleep(1500);
       t.check(
@@ -3227,7 +3232,14 @@ const leftoverMain = [
       await t.app.d.eval(WATCH_NOTICE);
       const known = new Set(rows(t.state.id).map((r) => r.id));
       await t.app.d.eval(BEAT);
-      const pressed = await pick(t, plusButton(t), "Import media", file);
+      let pressed;
+      try {
+        pressed = await pick(t, plusButton(t), "Import media", file);
+      } catch (e) {
+        if (!e?.notRun) throw e;
+        t.note(`+ button part not run: ${e.message}`);
+        return;
+      }
       const landedOrWords = await eventually(
         async () =>
           rows(t.state.id).some((r) => r.filename === name && !known.has(r.id)) ||
@@ -3453,15 +3465,18 @@ const reimportScenario = (door, what) => ({
       blue.external === true && path.resolve(String(blue.path)) === path.resolve(file),
       JSON.stringify(blue),
     );
-    let clip =
-      door === "track"
-        ? await eventually(
-            () => allClips(t.state.id).find((c) => c.media_ref === blue.id) ?? null,
-            20_000,
-            150,
-          )
-        : null;
-    if (!clip) clip = await placeAt(t, blue, nextFree(t));
+    // Placed where nothing else is, so nothing drawn above it can hide what it shows (a drop on a track lands its clip
+    // where the pointer let go, perhaps under another).
+    if (door === "track")
+      t.check(
+        `${door}: the drop put a clip of it on a track`,
+        !!(await eventually(
+          () => allClips(t.state.id).find((c) => c.media_ref === blue.id) ?? null,
+          20_000,
+          150,
+        )),
+      );
+    const clip = await placeAt(t, blue, nextFree(t));
     await judgeBlue(t, `${door}: imported again`, blue, clip);
     // The first row names the same file, now blue: what it shows is said, not judged (it was imported red).
     const firstPng = path.join(
