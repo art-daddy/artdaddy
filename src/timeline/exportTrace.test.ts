@@ -20,6 +20,7 @@ import {
   MAX_STALLS_LOGGED,
   RunWatch,
   SLEEP_GAP_SECONDS,
+  SleepWatch,
   SLOW_START_SECONDS,
   STALL_LOG_SECONDS,
   STALL_STOP_SECONDS,
@@ -1228,6 +1229,52 @@ describe("RunWatch.timedWork: a run's time is the export working only when the w
       late.pass(60);
       expect(late.ends()).toBe(true);
     }
+  });
+});
+
+describe("SleepWatch: whether the PC slept after the render, while the file was checked and saved (art-daddy/backlog#366)", () => {
+  /** A watch on a fake clock, ticked every 5 s as the queue ticks it after a render. */
+  function watching() {
+    const t = clockAt(0);
+    const watch = new SleepWatch(t.clock);
+    const pass = (seconds: number) => {
+      for (let s = 0; s < seconds; s += 5) {
+        t.advance(5000);
+        watch.tick();
+      }
+    };
+    return { t, watch, pass };
+  }
+
+  it("has not slept while its ticks come in their rhythm, however long that goes on", () => {
+    const { watch, pass } = watching();
+    pass(3600);
+    expect(watch.slept()).toBe(false);
+  });
+
+  it("has slept after a gap between two ticks longer than the rhythm, and says so from then on", () => {
+    const { t, watch, pass } = watching();
+    pass(20);
+    t.advance((SLEEP_GAP_SECONDS + 1) * 1000);
+    pass(5);
+    pass(600);
+    expect(watch.slept()).toBe(true);
+  });
+
+  it("has slept when the reading comes after a gap with no tick since: the PC woke and the export settled at once", () => {
+    const { t, watch, pass } = watching();
+    pass(20);
+    t.advance((SLEEP_GAP_SECONDS + 1) * 1000);
+    expect(watch.slept()).toBe(true);
+  });
+
+  it("has not slept over a gap just within the limit", () => {
+    const { t, watch, pass } = watching();
+    pass(20);
+    t.advance(SLEEP_GAP_SECONDS * 1000);
+    expect(watch.slept()).toBe(false);
+    pass(5);
+    expect(watch.slept()).toBe(false);
   });
 });
 

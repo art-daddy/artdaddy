@@ -4,8 +4,9 @@
 // the QA build of 3 Dec a project read "about 66 h 34 min (from earlier exports on this PC)" (art-daddy/backlog#366). Since #98 an
 // export that stands still asks the person and, when it moves again, finishes, so its minutes of standing still were learned as the
 // PC's pace. A run teaches the estimate only when a watch saw it working from its start to its end: not one that stood still long
-// enough for the no-progress rule (asked or not), not one past the four-hour question, not one the PC slept through. And a run that a
-// later one of the same kind outruns many times over is dropped, so one bad sample cannot hold every later estimate. Every test
+// enough for the no-progress rule (asked or not), not one past the four-hour question, not one the PC slept through (its file's check
+// and saving included). And the time of a measurement an older build saved stops counting once a later one of the same kind outruns
+// it many times over (what else it measured stays, for the plan), so one bad sample cannot hold every later estimate. Every test
 // reads what the next export of the same project is told it will take (the card, the assistant and the pre-start check all read that
 // one figure) and the questions put before it starts.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -45,6 +46,7 @@ const resumed =
 const asking = (id: string): boolean => liveFeedOf(useExportJob.getState(), id)?.asking === true;
 const askingLong = (id: string): boolean =>
   liveFeedOf(useExportJob.getState(), id)?.askingLong === true;
+const stageOf = (id: string) => liveFeedOf(useExportJob.getState(), id)?.stage;
 const stateOf = (id: string) => listExportRecords().find((r) => r.job_id === id)?.state;
 
 let nextDest = 0;
@@ -178,6 +180,38 @@ describe("nor an export past the four-hour question, nor one the PC slept throug
 
     nearRealPace((await nextExport(kit)).seconds);
   });
+
+  // The time the estimate learns runs until the export has settled: the file's check and its saving after the render are in it.
+  it("an export the PC slept through while its file was being checked: the same project is expected near its real pace", async () => {
+    const kit = await fresh();
+    const run = await startRun({ kit });
+    await run.to(WORK, steady(WORK));
+    const release = run.holdTheCheck();
+    const finished = run.end("finish");
+    await vi.waitFor(() => expect(stageOf(run.id)).toBe("checking"));
+    vi.setSystemTime(Date.now() + 2 * HOUR * 1000); // the PC sleeps during the check
+    release();
+    await finished;
+    expect(stateOf(run.id)).toBe("done");
+
+    nearRealPace((await nextExport(kit)).seconds);
+  });
+
+  it("an export whose check took a minute, with the PC awake: learned with its check, as before", async () => {
+    const kit = await fresh();
+    const run = await startRun({ kit });
+    await run.to(WORK, steady(WORK));
+    const release = run.holdTheCheck();
+    const finished = run.end("finish");
+    await vi.waitFor(() => expect(stageOf(run.id)).toBe("checking"));
+    await vi.advanceTimersByTimeAsync(60_000);
+    release();
+    await finished;
+
+    const after = await nextExport(kit);
+    expect(after.guessed).toBe(false);
+    expect(after.seconds).toBeGreaterThanOrEqual(WORK + 60);
+  });
 });
 
 describe("one bad sample cannot hold every later estimate", () => {
@@ -187,11 +221,11 @@ describe("one bad sample cannot hold every later estimate", () => {
     revision: EXPORT_SPEED_REVISION,
     elapsedSeconds: 4 * HOUR + WORK,
     finalBytes: 90_000_000,
-    memoryBytes: null,
+    memoryBytes: 3_000_000_000,
     temporaryBytes: null,
   };
 
-  it("the next clean run of the same project drops it: the estimate is then the clean run's time, not hours", async () => {
+  it("the next clean run of the same project disproves its time: the estimate is then the clean run's, and its memory peak stays", async () => {
     const kit = await fresh();
     useExportJob.getState().rememberCalibration(learnedByAnOlderBuild);
     const before = await nextExport(kit);
@@ -201,6 +235,13 @@ describe("one bad sample cannot hold every later estimate", () => {
     const after = await nextExport(kit);
     expect(after.guessed).toBe(false);
     expect(after.seconds).toBeLessThan(WORK * 1.1);
+    // Only its time stopped counting: what the plan reads of it (its memory peak) is still there.
+    expect(useExportJob.getState().calibrations[0]).toMatchObject({
+      elapsedSeconds: 4 * HOUR + WORK,
+      memoryBytes: 3_000_000_000,
+      timing: "disproved",
+    });
+    expect(useExportJob.getState().calibrations.at(-1)).toMatchObject({ timing: "watched" });
   });
 });
 
