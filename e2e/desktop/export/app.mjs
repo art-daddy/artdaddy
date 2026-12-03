@@ -38,9 +38,14 @@ export const PAGE_ROOT = path.resolve(process.env.ARTDADDY_QA_EXPORT_PAGE_ROOT |
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export function tauriConfig() {
+  // ARTDADDY_QA_EXPORT_WINDOW_TITLE names the window (the shipped window otherwise), so a person at this PC can tell the
+  // test app from theirs (the qa skill's rule 7).
+  const title = process.env.ARTDADDY_QA_EXPORT_WINDOW_TITLE;
+  const shipped = () => JSON.parse(readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8")).app.windows[0];
   return {
     identifier: IDENTIFIER,
     build: { devUrl: PAGE_URL, beforeDevCommand: "", beforeBuildCommand: "" },
+    ...(title ? { app: { windows: [{ ...shipped(), title }] } } : {}),
     plugins: { "deep-link": { desktop: { schemes: [LINK_SCHEME] } } },
   };
 }
