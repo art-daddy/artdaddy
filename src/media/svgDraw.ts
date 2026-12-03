@@ -9,19 +9,44 @@
 //
 // prepareSvg needs only DOMParser and XMLSerializer; the drawing needs a canvas, so it runs in the app (and, in tests,
 // in a real browser: src/test/svgBrowser.ts), never in Node.
+//
+// A drawing cannot be stopped once the browser has started it: it runs on the web view's own thread, and a few
+// kilobytes of SVG can ask for minutes of work (art-daddy/backlog#347). So how much drawing an SVG comes to is told
+// before any of it is drawn: what its references draw out to, how much work its effects ask for, how deep its layers
+// sit (prepareSvg); then how long it takes, from small trial drawings, which set the size it is drawn at, or say it
+// cannot be drawn in time (drawPrepared).
 import {
-  drawnElementCount,
+  convolutionCells,
+  drawnWork,
+  drawPlan,
+  filterInputs,
+  filterRegionShare,
+  layerDepth,
   linksDocument,
+  noiseOctaves,
   SVG_DAMAGED,
+  SVG_DECODE_LIMIT_MS,
+  SVG_DRAW_BUDGET_MS,
+  SVG_EFFECTS_TOO_LONG,
+  SVG_MAX_BLURS,
+  SVG_MAX_EFFECT_WORK,
   SVG_MAX_ELEMENTS,
+  SVG_MAX_LAYER_DEPTH,
+  SVG_MIN_EDGE,
   SVG_NESTED,
+  SVG_TOO_DEEP,
   SVG_TOO_MUCH_WORK,
+  SVG_TOO_SLOW,
   SVG_UNDRAWABLE,
   svgDrawSize,
   svgOwnSize,
   svgSizeProblem,
   svgTextProblem,
   svgViewBox,
+  trialAllowed,
+  type DrawGraph,
+  type DrawTrial,
+  type FilterStep,
   type SvgProblem,
 } from "./svgPicture";
 
@@ -31,11 +56,15 @@ const XHTML_NS = "http://www.w3.org/1999/xhtml";
 /** Where a browser puts the element that says the XML did not parse (Firefox has its own). */
 const PARSE_ERROR_NS = new Set([XHTML_NS, "http://www.mozilla.org/newlayout/xml/parsererror.xml"]);
 
-/** An SVG ready to draw: its markup, set to draw at `width` x `height` pixels. */
+/** An SVG ready to draw: its markup, set to draw at `width` x `height` pixels. `kept` when its drawing goes through a
+ *  filter, a mask, a clip or a pattern: WebKit draws those at the size the picture first says it is and keeps them, so a
+ *  smaller drawing of the same image costs what the full one does (measured), and a trial of one must be an image of
+ *  its own at the trial's size. */
 export interface PreparedSvg {
   markup: string;
   width: number;
   height: number;
+  kept?: boolean;
 }
 
 /** The drawn picture: a PNG of `width` x `height` pixels, transparent where the drawing is. */
@@ -108,19 +137,399 @@ function hasNestedDocument(root: Element): boolean {
   return false;
 }
 
-/** How many elements the drawing comes to with every <use> copied out (media/svgPicture.ts drawnElementCount). */
-function drawnElements(root: Element): number {
-  const byId = new Map<string, Element>();
-  for (const el of Array.from(root.getElementsByTagName("*"))) {
-    const id = el.getAttribute("id");
-    if (id && !byId.has(id)) byId.set(id, el);
+/** What drawing an element draws besides its children (media/svgPicture.ts DrawGraph): the element a <use> shows; the
+ *  filter, mask, clip and patterns it is drawn through; the markers at its corners, once at each; a filter's last step
+ *  and each step's inputs (svgPicture.ts filterInputs), and the element an feImage shows. Read from its attributes, its
+ *  `style` and the file's style sheets, as a browser reads them, but on the safe side: every declaration that applies
+ *  counts, whichever would win, and a rule whose selector is more than a name, a class or an id applies to everything. */
+class DrawRefs {
+  private readonly byId = new Map<string, Element>();
+  private readonly sheet: { match: (el: Element) => boolean; decls: Map<string, string> }[] = [];
+  private readonly own = new Map<Element, Map<string, string>>();
+  private readonly inherited = new Map<Element, Map<string, string>>();
+  private readonly steps = new Map<Element, StepNode[]>();
+  private readonly shares = new Map<Element, number>();
+  /** The most blurs a filter written in CSS's own words (`blur(2px) blur(2px)`) takes on any element read so far. */
+  cssBlurs = 0;
+  /** The picture's own space, which a filter region in `userSpaceOnUse` is measured against. */
+  private readonly picture: { w: number; h: number };
+
+  constructor(readonly root: Element) {
+    this.picture =
+      svgViewBox(root.getAttribute("viewBox")) ??
+      svgOwnSize({ width: root.getAttribute("width"), height: root.getAttribute("height") });
+    const all = [root, ...Array.from(root.getElementsByTagName("*"))];
+    for (const el of all) {
+      const id = el.getAttribute("id");
+      if (id && !this.byId.has(id)) this.byId.set(id, el);
+    }
+    for (const el of all) if (el.localName === "style") this.readSheet(el.textContent ?? "");
+    // Fill, stroke and markers are inherited: what each element gets from those it sits in, with its own. Walked
+    // without recursion, however deep the file nests; an element that declares none of them shares its parent's.
+    const stack: [Element, Map<string, string>][] = [[root, new Map()]];
+    while (stack.length) {
+      const [el, from] = stack.pop()!;
+      let mine = from;
+      for (const [p, id] of this.declared(el))
+        if (INHERITED.has(p)) {
+          if (mine === from) mine = new Map(from);
+          mine.set(p, id);
+        }
+      this.inherited.set(el, mine);
+      for (const kid of Array.from(el.children)) stack.push([kid, mine]);
+    }
   }
-  const target = (el: Element): Element | null => {
-    if (el.localName !== "use") return null;
-    const href = hrefOf(el)?.trim();
-    return href?.startsWith("#") ? (byId.get(href.slice(1)) ?? null) : null;
+
+  /** The `url(#id)` each property of an element names, and its opacity, blending and isolation, from every source
+   *  that applies to it. */
+  private declared(el: Element): Map<string, string> {
+    let decls = this.own.get(el);
+    if (decls) return decls;
+    const found = new Map<string, string>();
+    const add = (prop: string, value: string) => {
+      const p = prop.trim().toLowerCase();
+      if (LAYER_PROPS.has(p)) {
+        found.set(p, value.trim());
+        return;
+      }
+      if (p === "mask-image") {
+        if (!NONE.test(value)) found.set("mask", "");
+        return;
+      }
+      if (p !== "marker" && !REF_PROPS.has(p)) return;
+      // A blur in CSS's own words is a step like any other, and is counted with them (blursOf).
+      if (p === "filter")
+        this.cssBlurs = Math.max(this.cssBlurs, value.match(BLUR_FUNCTION)?.length ?? 0);
+      const id = /url\(\s*["']?#([^"')\s]+)["']?\s*\)/i.exec(value)?.[1];
+      if (!id) {
+        // A filter, a mask or a clip in CSS's own words (`blur(4px)`, `circle(50%)`) names nothing to draw, but sets
+        // a layer aside all the same.
+        if (LAYERED.has(p) && !NONE.test(value)) found.set(p, "");
+        return;
+      }
+      if (p === "marker") for (const m of MARKERS) found.set(m, id);
+      else found.set(p, id);
+    };
+    for (const attr of Array.from(el.attributes))
+      if (attr.localName === "style") for (const [p, v] of declarations(attr.value)) add(p, v);
+      else add(attr.localName, attr.value);
+    for (const rule of this.sheet) if (rule.match(el)) for (const [p, v] of rule.decls) add(p, v);
+    decls = found;
+    this.own.set(el, decls);
+    return decls;
+  }
+
+  private readSheet(css: string): void {
+    const text = css.replace(/\/\*[\s\S]*?\*\//g, "");
+    for (const m of text.matchAll(/([^{}]*)\{([^{}]*)\}/g)) {
+      // Only what a count of the work reads: a link to another part of the file, or what sets a layer aside.
+      const decls = new Map(
+        [...declarations(m[2])].filter(
+          ([p, v]) =>
+            LAYER_PROPS.has(p) || LAYERED.has(p) || p === "mask-image" || /url\(/i.test(v),
+        ),
+      );
+      if (!decls.size) continue;
+      const selectors = m[1]
+        .replace(/^[\s\S]*@[^{}]*$/, "*")
+        .split(",")
+        .map((s) => s.trim());
+      this.sheet.push({ match: (el) => selectors.some((s) => selects(s, el)), decls });
+    }
+  }
+
+  /** Whether anything is drawn through a filter, a mask, a clip or a pattern (PreparedSvg `kept`). */
+  kept(): boolean {
+    for (const el of [this.root, ...Array.from(this.root.getElementsByTagName("*"))]) {
+      const own = this.declared(el);
+      if (own.has("filter") || own.has("mask") || own.has("clip-path")) return true;
+      const got = this.inherited.get(el) ?? own;
+      for (const p of ["fill", "stroke"]) {
+        const id = got.get(p);
+        if (id && this.byId.get(id)?.localName === "pattern") return true;
+      }
+    }
+    return false;
+  }
+
+  /** Whether drawing the element sets a layer aside first: see-through, blended, isolated, filtered, masked, clipped. */
+  layer(el: Element): boolean {
+    const d = this.declared(el);
+    const opacity = d.get("opacity");
+    return (
+      d.has("filter") ||
+      d.has("mask") ||
+      d.has("clip-path") ||
+      (opacity !== undefined && !(Number(opacity) >= 1)) ||
+      (d.has("mix-blend-mode") && d.get("mix-blend-mode") !== "normal") ||
+      d.get("isolation") === "isolate"
+    );
+  }
+
+  kids(node: Element | StepNode): Element[] {
+    if (node instanceof StepNode || node.localName === "filter") return [];
+    return Array.from(node.children);
+  }
+
+  refs(node: Element | StepNode): [Element | StepNode, number][] {
+    if (node instanceof StepNode) {
+      const out: [Element | StepNode, number][] = node.reads.map((from) => [node.of[from], 1]);
+      if (node.shows) out.push([node.shows, 1]);
+      return out;
+    }
+    const target = (id: string | undefined): Element | null =>
+      id ? (this.byId.get(id) ?? null) : null;
+    const out: [Element | StepNode, number][] = [];
+    if (node.localName === "filter") {
+      const steps = this.stepsOf(node);
+      if (steps.length) out.push([steps[steps.length - 1], 1]);
+      return out;
+    }
+    const href = hrefOf(node)?.trim();
+    const linked = href?.startsWith("#") ? target(href.slice(1)) : null;
+    if (linked && (node.localName === "use" || node.localName === "pattern")) out.push([linked, 1]);
+    const own = this.declared(node);
+    for (const p of ["filter", "mask", "clip-path"]) {
+      const el = target(own.get(p));
+      if (el) out.push([el, 1]);
+    }
+    const got = this.inherited.get(node) ?? own;
+    if (SHAPES.has(node.localName))
+      for (const p of ["fill", "stroke"]) {
+        const el = target(got.get(p));
+        if (el?.localName === "pattern") out.push([el, 1]);
+      }
+    if (MARKED.has(node.localName)) {
+      let corners = 0;
+      for (const m of MARKERS) {
+        const el = target(got.get(m));
+        if (el?.localName !== "marker") continue;
+        if (m === "marker-mid") corners ||= cornersOf(node);
+        out.push([el, m === "marker-mid" ? corners : 1]);
+      }
+    }
+    return out;
+  }
+
+  /** A filter's steps, in order, each with the steps it reads, the element it shows and how heavy it is. */
+  stepsOf(filter: Element): StepNode[] {
+    let nodes = this.steps.get(filter);
+    if (nodes) return nodes;
+    const steps: FilterStep[] = [];
+    const shown: (Element | null)[] = [];
+    const weights: number[] = [];
+    const blurs: boolean[] = [];
+    for (const el of Array.from(filter.children)) {
+      if (el.namespaceURI !== SVG_NS || !el.localName.startsWith("fe")) continue;
+      steps.push({ result: el.getAttribute("result") ?? undefined, reads: readsOf(el) });
+      blurs.push(el.localName === "feGaussianBlur" || el.localName === "feDropShadow");
+      const href = hrefOf(el)?.trim();
+      shown.push(
+        el.localName === "feImage" && href?.startsWith("#")
+          ? (this.byId.get(href.slice(1)) ?? null)
+          : null,
+      );
+      weights.push(
+        el.localName === "feConvolveMatrix"
+          ? convolutionCells(el.getAttribute("order"))
+          : el.localName === "feTurbulence"
+            ? noiseOctaves(el.getAttribute("numOctaves"))
+            : 1,
+      );
+    }
+    const inputs = filterInputs(steps);
+    const made: StepNode[] = [];
+    steps.forEach((step, at) =>
+      made.push(new StepNode(step, made, inputs[at], shown[at], weights[at], blurs[at])),
+    );
+    nodes = made;
+    this.steps.set(filter, nodes);
+    return nodes;
+  }
+
+  /** How many blurs drawing through a filter once takes, each worked out anew wherever it is read; counted only until it
+   *  passes SVG_MAX_BLURS. */
+  blursOf(filter: Element): number {
+    const steps = this.stepsOf(filter);
+    if (!steps.length) return 0;
+    const graph: DrawGraph<StepNode> = {
+      kids: () => [],
+      refs: (step) => step.reads.map((from) => [step.of[from], 1] as const),
+    };
+    return drawnWork(steps[steps.length - 1], graph, SVG_MAX_BLURS, (step) => (step.blur ? 1 : 0));
+  }
+
+  /** How many times over a filter is worked out for the shape it is drawn on (media/svgPicture.ts filterRegionShare),
+   *  its region read from it or, where it gives none, from the filter it names in its `href`. */
+  regionShare(filter: Element): number {
+    let share = this.shares.get(filter);
+    if (share !== undefined) return share;
+    const read = (name: string): string | null => {
+      let el: Element | undefined = filter;
+      for (let hops = 0; el && hops < 16; hops++) {
+        const value = el.getAttribute(name);
+        if (value !== null) return value;
+        const href: string | undefined = hrefOf(el)?.trim();
+        const next: Element | undefined = href?.startsWith("#")
+          ? this.byId.get(href.slice(1))
+          : undefined;
+        el = next?.localName === "filter" ? next : undefined;
+      }
+      return null;
+    };
+    share = filterRegionShare(
+      { units: read("filterUnits"), width: read("width"), height: read("height") },
+      this.picture,
+    );
+    this.shares.set(filter, share);
+    return share;
+  }
+}
+
+/** One step of a filter, as a node of the drawing: the steps of its filter, which of them it reads, the element it
+ *  shows (an feImage of a part of the file), how heavy it is beside a plain step (media/svgPicture.ts
+ *  SVG_MAX_EFFECT_WORK), and whether it blurs. */
+class StepNode {
+  constructor(
+    readonly step: FilterStep,
+    readonly of: StepNode[],
+    readonly reads: readonly number[],
+    readonly shows: Element | null,
+    readonly weight: number,
+    readonly blur: boolean,
+  ) {}
+}
+
+const MARKERS = ["marker-start", "marker-mid", "marker-end"] as const;
+/** Properties that name another part of the file to draw with. */
+const REF_PROPS = new Set<string>(["filter", "mask", "clip-path", "fill", "stroke", ...MARKERS]);
+/** Of those, the ones that set a layer aside, whether they name a part of the file or say it in CSS's own words. */
+const LAYERED = new Set(["filter", "mask", "clip-path"]);
+/** A blur in a filter written in CSS's own words. */
+const BLUR_FUNCTION = /\b(?:blur|drop-shadow)\s*\(/gi;
+/** A value that sets nothing. */
+const NONE = /^\s*(?:none)?\s*$/i;
+/** Properties that set a layer aside when they are anything but their default. */
+const LAYER_PROPS = new Set(["opacity", "mix-blend-mode", "isolation"]);
+const INHERITED = new Set<string>(["fill", "stroke", ...MARKERS]);
+/** What a fill or a stroke is drawn on. */
+const SHAPES = new Set([
+  "path",
+  "rect",
+  "circle",
+  "ellipse",
+  "line",
+  "polyline",
+  "polygon",
+  "text",
+  "tspan",
+  "textPath",
+]);
+/** What markers are drawn on. */
+const MARKED = new Set(["path", "line", "polyline", "polygon"]);
+/** Filter steps that make what they make of nothing they read. */
+const MAKERS = new Set(["feFlood", "feImage", "feTurbulence"]);
+/** Filter steps that read two inputs. */
+const TWO_INPUTS = new Set(["feBlend", "feComposite", "feDisplacementMap"]);
+
+/** What a filter step reads (media/svgPicture.ts FilterStep). */
+function readsOf(el: Element): string[] {
+  if (MAKERS.has(el.localName)) return [];
+  if (el.localName === "feMerge")
+    return Array.from(el.children)
+      .filter((n) => n.localName === "feMergeNode")
+      .map((n) => n.getAttribute("in") ?? "");
+  const reads = [el.getAttribute("in") ?? ""];
+  if (TWO_INPUTS.has(el.localName)) reads.push(el.getAttribute("in2") ?? "");
+  return reads;
+}
+
+/** At most how many corners a line has, each of which a marker is drawn at: a number at least every corner needs, and
+ *  each closing of a path. */
+function cornersOf(el: Element): number {
+  if (el.localName === "line") return 2;
+  const text = el.getAttribute(el.localName === "path" ? "d" : "points") ?? "";
+  const numbers = text.match(/[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/g)?.length ?? 0;
+  const closes = el.localName === "path" ? (text.match(/[zZ]/g)?.length ?? 0) : 0;
+  return numbers + closes + 1;
+}
+
+/** The declarations of a `style` attribute or a rule, by property. */
+function declarations(text: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const part of text.split(";")) {
+    const colon = part.indexOf(":");
+    if (colon > 0) out.set(part.slice(0, colon).trim().toLowerCase(), part.slice(colon + 1));
+  }
+  return out;
+}
+
+/** Whether a selector picks `el`: a name, a class, an id, a name with a class, or `*`; anything else picks everything,
+ *  which is the safe side for a count of work. */
+function selects(selector: string, el: Element): boolean {
+  if (selector === "*") return true;
+  let m = /^([A-Za-z][\w-]*)$/.exec(selector);
+  if (m) return el.localName === m[1];
+  m = /^#([\w-]+)$/.exec(selector);
+  if (m) return el.getAttribute("id") === m[1];
+  m = /^([A-Za-z][\w-]*)?\.([\w-]+)$/.exec(selector);
+  if (m)
+    return (
+      (!m[1] || el.localName === m[1]) &&
+      (el.getAttribute("class") ?? "").split(/\s+/).includes(m[2])
+    );
+  return true;
+}
+
+/** Why the drawing would take too long however it is drawn, from what it comes to (media/svgPicture.ts): more
+ *  elements drawn than SVG_MAX_ELEMENTS, effects of more work than SVG_MAX_EFFECT_WORK, a filter of more blurs than
+ *  SVG_MAX_BLURS, or layers deeper than SVG_MAX_LAYER_DEPTH; else whether anything of it is drawn through a filter, a
+ *  mask, a clip or a pattern. */
+function work(root: Element): SvgProblem | { kept: boolean } {
+  const refs = new DrawRefs(root);
+  const known = new Map<Element | StepNode, [Element | StepNode, number][]>();
+  const graph: DrawGraph<Element | StepNode> = {
+    kids: (n) => refs.kids(n),
+    refs: (n) => {
+      let r = known.get(n);
+      if (!r) known.set(n, (r = refs.refs(n)));
+      return r;
+    },
   };
-  return drawnElementCount(root, (el) => Array.from(el.children), target, SVG_MAX_ELEMENTS);
+  const isStep = (n: Element | StepNode): n is StepNode => n instanceof StepNode;
+  if (
+    drawnWork<Element | StepNode>(root, graph, SVG_MAX_ELEMENTS, (n) => (isStep(n) ? 0 : 1)) >
+    SVG_MAX_ELEMENTS
+  )
+    return SVG_TOO_MUCH_WORK;
+  // The same drawing, weighing only the steps of its effects, each drawing through a filter as many times over as its
+  // region is larger than its shape.
+  const effects: DrawGraph<Element | StepNode> = {
+    kids: graph.kids,
+    refs: (n) =>
+      Array.from(graph.refs(n), ([to, times]) =>
+        !isStep(to) && to.localName === "filter"
+          ? ([to, times * refs.regionShare(to)] as const)
+          : ([to, times] as const),
+      ),
+  };
+  if (
+    drawnWork<Element | StepNode>(root, effects, SVG_MAX_EFFECT_WORK, (n) =>
+      isStep(n) ? n.weight : 0,
+    ) > SVG_MAX_EFFECT_WORK
+  )
+    return SVG_EFFECTS_TOO_LONG;
+  if (refs.cssBlurs > SVG_MAX_BLURS) return SVG_EFFECTS_TOO_LONG;
+  // Each filter something is drawn through: every reference the walks above followed.
+  const drawnFilters = new Set<Element>();
+  for (const followed of known.values())
+    for (const [to] of followed) if (!isStep(to) && to.localName === "filter") drawnFilters.add(to);
+  for (const filter of drawnFilters)
+    if (refs.blursOf(filter) > SVG_MAX_BLURS) return SVG_EFFECTS_TOO_LONG;
+  const layer = (n: Element | StepNode) => !isStep(n) && refs.layer(n);
+  if (layerDepth<Element | StepNode>(root, graph, layer, SVG_MAX_LAYER_DEPTH) > SVG_MAX_LAYER_DEPTH)
+    return SVG_TOO_DEEP;
+  return { kept: refs.kept() };
 }
 
 /** Read an SVG's text, hold it to the rules (media/svgPicture.ts), take out what is not drawn, and set it to draw at
@@ -137,7 +546,8 @@ export function prepareSvg(text: string): PreparedSvg | SvgProblem {
   const root = doc.documentElement;
   stripOutside(root);
   if (hasNestedDocument(root)) return SVG_NESTED;
-  if (drawnElements(root) > SVG_MAX_ELEMENTS) return SVG_TOO_MUCH_WORK;
+  const how = work(root);
+  if ("why" in how) return how;
   const own = svgOwnSize({
     width: root.getAttribute("width"),
     height: root.getAttribute("height"),
@@ -151,28 +561,190 @@ export function prepareSvg(text: string): PreparedSvg | SvgProblem {
     root.setAttribute("viewBox", `0 0 ${own.w} ${own.h}`);
   root.setAttribute("width", String(width));
   root.setAttribute("height", String(height));
-  return { markup: new XMLSerializer().serializeToString(root), width, height };
+  const markup = new XMLSerializer().serializeToString(root);
+  return how.kept ? { markup, width, height, kept: true } : { markup, width, height };
 }
 
-/** Draw prepared markup as an image onto a transparent canvas of its size and encode it as a PNG. Browser-only. */
-export async function rasterizeSvg(svg: PreparedSvg): Promise<Uint8Array> {
-  const url = URL.createObjectURL(new Blob([svg.markup], { type: "image/svg+xml" }));
+/** The markup of a prepared SVG set to draw at `width` x `height` instead: its root's own size, which the serializer
+ *  wrote with every `>` in a value escaped, so the root's tag ends at its first `>`. */
+function markupAt(svg: PreparedSvg, width: number, height: number): string {
+  return svg.markup.replace(/^<svg\b[^>]*>/, (tag) =>
+    tag
+      .replace(/(\s)width="[^"]*"/, `$1width="${width}"`)
+      .replace(/(\s)height="[^"]*"/, `$1height="${height}"`),
+  );
+}
+
+/** Draw `img` onto a transparent canvas of `width` x `height` and encode it as a PNG. */
+async function drawAt(img: HTMLImageElement, width: number, height: number): Promise<Uint8Array> {
   const canvas = document.createElement("canvas");
   try {
-    const img = new Image();
-    img.src = url;
-    await img.decode();
-    canvas.width = svg.width;
-    canvas.height = svg.height;
+    canvas.width = width;
+    canvas.height = height;
     const g = canvas.getContext("2d");
     if (!g) throw new Error("no 2D canvas");
-    g.drawImage(img, 0, 0, svg.width, svg.height);
+    g.drawImage(img, 0, 0, width, height);
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
     if (!blob) throw new Error("the canvas made no PNG");
     return new Uint8Array(await blob.arrayBuffer());
   } finally {
-    URL.revokeObjectURL(url);
     canvas.width = 0; // let the 64 MB a 4096-pixel canvas holds go now, not at the next collection
+  }
+}
+
+/** The browser's image of `markup`, read and ready to draw, and the URL it is read from (revoke it when done with the
+ *  image); why not when reading it takes longer than SVG_DECODE_LIMIT_MS. */
+async function decoded(
+  markup: string,
+): Promise<{ img: HTMLImageElement; url: string } | SvgProblem> {
+  const url = URL.createObjectURL(new Blob([markup], { type: "image/svg+xml" }));
+  const img = new Image();
+  img.src = url;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<"late">((resolve) => {
+    timer = setTimeout(() => resolve("late"), SVG_DECODE_LIMIT_MS);
+  });
+  try {
+    const read = await Promise.race([img.decode().then(() => "read" as const), late]);
+    if (read === "read") return { img, url };
+    img.src = "";
+    URL.revokeObjectURL(url);
+    return SVG_TOO_SLOW;
+  } catch (e) {
+    URL.revokeObjectURL(url);
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Draw prepared markup as an image onto a transparent canvas of its size and encode it as a PNG, however long that
+ *  takes: the browser's own image sandbox, with none of drawSvg's checks of the time. Browser-only. */
+export async function rasterizeSvg(svg: PreparedSvg): Promise<Uint8Array> {
+  const url = URL.createObjectURL(new Blob([svg.markup], { type: "image/svg+xml" }));
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    return await drawAt(img, svg.width, svg.height);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+/** Trial drawings, each this share of the picture's full size on each edge, smallest first, so the first costs next to
+ *  nothing however heavy the picture is, and each is drawn only while what the ones before predict of it stays within
+ *  SVG_TRIAL_LIMIT_MS. The last two drawn tell how the drawing grows (media/svgPicture.ts drawPlan). */
+const TRIALS = [1 / 64, 1 / 32, 1 / 16, 1 / 8, 1 / 4] as const;
+/** The longest a trial drawing is let take, as predicted before it is drawn. */
+const SVG_TRIAL_LIMIT_MS = 2000;
+
+/** How long drawing `img` at `width` x `height` takes. A drawing is done only once a pixel of it is read, so one is read
+ *  before the time is taken. The PNG is not part of it: the browser makes one when it is idle, so the time a PNG takes to
+ *  come back says how busy the page was, not how much work the drawing is. */
+function timeDrawing(img: HTMLImageElement, width: number, height: number): number {
+  const canvas = document.createElement("canvas");
+  try {
+    canvas.width = width;
+    canvas.height = height;
+    const g = canvas.getContext("2d");
+    if (!g) throw new Error("no 2D canvas");
+    const started = performance.now();
+    g.drawImage(img, 0, 0, width, height);
+    g.getImageData(0, 0, 1, 1);
+    return performance.now() - started;
+  } finally {
+    canvas.width = 0;
+  }
+}
+
+/** The picture's size at `scale` of its full size. */
+function sizeAt(svg: PreparedSvg, scale: number): { width: number; height: number } {
+  return {
+    width: Math.max(1, Math.round(svg.width * scale)),
+    height: Math.max(1, Math.round(svg.height * scale)),
+  };
+}
+
+/** Draw prepared markup at the largest size, up to its own, that small trial drawings predict draws within
+ *  SVG_DRAW_BUDGET_MS, its long edge at least SVG_MIN_EDGE (media/svgPicture.ts drawPlan); why not when not even
+ *  that would. A drawing cannot be stopped once it has started, so the time is told before, never after. A picture
+ *  that draws within the time is drawn at its own size, exactly as it always was. A trial, and a drawing smaller than
+ *  the picture's own size, of a drawing that goes through a filter, a mask, a clip or a pattern (`kept`) is an image
+ *  of its own at that size: WebKit would draw those parts at the full size, whatever size is asked. Browser-only. */
+export async function drawPrepared(svg: PreparedSvg): Promise<DrawnSvg | SvgProblem> {
+  const opened: string[] = [];
+  /** An image of the picture to draw at `size`: the full image, or one of its own at that size. */
+  const imageAt = async (
+    full: HTMLImageElement,
+    size: { width: number; height: number },
+  ): Promise<HTMLImageElement | SvgProblem> => {
+    if (!svg.kept || (size.width === svg.width && size.height === svg.height)) return full;
+    const own = await decoded(markupAt(svg, size.width, size.height));
+    if ("why" in own) return own;
+    opened.push(own.url);
+    return own.img;
+  };
+  try {
+    const full = await decoded(svg.markup);
+    if ("why" in full) return full;
+    opened.push(full.url);
+    const long = Math.max(svg.width, svg.height);
+    const done: DrawTrial[] = [];
+    /** Draw a trial at `scale`; why not, when it alone already takes longer than a drawing may. */
+    const trialAt = async (scale: number): Promise<SvgProblem | null> => {
+      const size = sizeAt(svg, scale);
+      const img = await imageAt(full.img, size);
+      if ("why" in img) return img;
+      const ms = timeDrawing(img, size.width, size.height);
+      // Drawing larger never takes less: a trial already over the time says no.
+      if (ms > SVG_DRAW_BUDGET_MS) return SVG_TOO_SLOW;
+      done.push({ scale, ms });
+      done.sort((a, b) => a.scale - b.scale);
+      return null;
+    };
+    // The first drawing of a picture also reads what is written into it (a photo) and readies the browser's own stores,
+    // which a trial that paid for it would read as a drawing that grows: the first trial is drawn again, warm, unless
+    // it already took longer than a trial may.
+    const cold = await trialAt(TRIALS[0]);
+    if (cold) return cold;
+    if (done[0].ms <= SVG_TRIAL_LIMIT_MS) {
+      done.length = 0;
+      const first = await trialAt(TRIALS[0]);
+      if (first) return first;
+    }
+    for (const scale of TRIALS.slice(1)) {
+      if (!trialAllowed(done, scale, SVG_TRIAL_LIMIT_MS)) {
+        // One slow trial may be all fixed cost (a map of many shapes), which a larger one would cost no more of: a trial
+        // at half its size tells that from a drawing that grows.
+        if (done.length !== 1) break;
+        const smaller = await trialAt(TRIALS[0] / 2);
+        if (smaller) return smaller;
+        if (!trialAllowed(done, scale, SVG_TRIAL_LIMIT_MS)) break;
+      }
+      const next = await trialAt(scale);
+      if (next) return next;
+    }
+    if (done.length < 2) return SVG_TOO_SLOW;
+    const scale = drawPlan(
+      [done[done.length - 2], done[done.length - 1]],
+      SVG_DRAW_BUDGET_MS,
+      Math.min(1, SVG_MIN_EDGE / long),
+    );
+    if (scale === null) return SVG_TOO_SLOW;
+    const edge = scale >= 1 ? long : Math.max(SVG_MIN_EDGE, Math.floor(long * scale));
+    const size =
+      edge === long
+        ? { width: svg.width, height: svg.height }
+        : {
+            width: Math.max(1, Math.round((svg.width * edge) / long)),
+            height: Math.max(1, Math.round((svg.height * edge) / long)),
+          };
+    const img = await imageAt(full.img, size);
+    if ("why" in img) return img;
+    return { png: await drawAt(img, size.width, size.height), ...size };
+  } finally {
+    for (const url of opened) URL.revokeObjectURL(url);
   }
 }
 
@@ -181,7 +753,7 @@ export async function drawSvg(text: string): Promise<DrawnSvg | SvgProblem> {
   try {
     const prepared = prepareSvg(text);
     if ("why" in prepared) return prepared;
-    return { png: await rasterizeSvg(prepared), width: prepared.width, height: prepared.height };
+    return await drawPrepared(prepared);
   } catch {
     return SVG_UNDRAWABLE;
   }

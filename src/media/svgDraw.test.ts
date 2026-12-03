@@ -3,10 +3,13 @@
 // drawing itself needs a real browser and is checked there (src/media/svgPicture.smoke.e2e.ts); DOMParser is enough here.
 import { describe, expect, it } from "vitest";
 
+import { DESIGN_EFFECTS } from "../test/svgSamples";
 import { drawSvg, prepareSvg, type PreparedSvg } from "./svgDraw";
 import {
   SVG_DAMAGED,
+  SVG_EFFECTS_TOO_LONG,
   SVG_NESTED,
+  SVG_TOO_DEEP,
   SVG_TOO_MUCH_WORK,
   SVG_UNDRAWABLE,
   type SvgProblem,
@@ -183,5 +186,233 @@ describe("what it refuses, and the words it uses", () => {
     // happy-dom has no 2D canvas: the drawer's last step fails, as it would in any web view that cannot draw.
     expect(await drawSvg(`<svg ${NS} width="10" height="10"/>`)).toEqual(SVG_UNDRAWABLE);
     expect(await drawSvg("not an svg")).toBe(SVG_DAMAGED);
+  });
+});
+
+// What a few kilobytes of SVG can ask a browser to draw, told before any of it is drawn (art-daddy/backlog#347): each
+// file here is, or is written like, one measured holding the web view in Chromium or WebKit for 10 s to minutes; each
+// limit sits past what design tools write, and the drawings they write, with their effects, markers, patterns, masks and
+// style sheets, are taken as before. How long a drawing takes is judged in a real browser
+// (src/media/svgPicture.smoke.e2e.ts, e2e/ui/media-library/svgDraw.spec.ts).
+describe("what it refuses as too much drawing, before a stroke of it is drawn", () => {
+  const box = (n: number, body: string) =>
+    `<svg ${NS} ${XLINK} width="${n}" height="${n}" viewBox="0 0 ${n} ${n}">${body}</svg>`;
+  const nest = (n: number, open: string, close: string, inner: string) => {
+    let g = inner;
+    for (let i = 0; i < n; i++) g = `${open}${g}${close}`;
+    return g;
+  };
+  const corners = (n: number) =>
+    Array.from({ length: n }, (_, i) => `${(i * 7) % 4096},${(i * 13) % 4096}`).join(" ");
+  const MARKER = `<marker id="m" markerWidth="200" markerHeight="200">${'<circle r="50" opacity=".5"/>'.repeat(100)}</marker>`;
+
+  it("refuses a marker drawn at every corner of a long line, however the line is given it", () => {
+    for (const shape of [
+      `<polyline points="${corners(50_000)}" marker-mid="url(#m)"/>`,
+      `<polyline points="${corners(50_000)}" style="marker: url(#m)"/>`,
+      `<g marker-mid="url(#m)"><polyline points="${corners(50_000)}"/></g>`, // markers are inherited
+      `<style>* { marker-mid: url(#m) }</style><polyline points="${corners(50_000)}"/>`,
+      `<style>polyline:not(.x) { marker-mid: url(#m) }</style><polyline points="${corners(50_000)}"/>`,
+      `<path d="M0 0${" h1 v1".repeat(25_000)}" marker-mid="url(#m)"/>`,
+    ])
+      expect(prepareSvg(box(4096, `<defs>${MARKER}</defs>${shape}`)), shape.slice(0, 60)).toBe(
+        SVG_TOO_MUCH_WORK,
+      );
+  });
+
+  it("refuses an effect that shows one drawn through another, twice over, twenty times", () => {
+    let defs = `<g id="e20"><rect width="100" height="100"/></g>`;
+    for (let i = 19; i >= 0; i--)
+      defs +=
+        `<filter id="f${i}"><feImage href="#e${i + 1}" result="a"/><feImage xlink:href="#e${i + 1}" result="b"/>` +
+        `<feMerge><feMergeNode in="a"/><feMergeNode in="b"/></feMerge></filter>` +
+        `<g id="e${i}"><rect width="4096" height="4096" filter="url(#f${i})"/></g>`;
+    expect(prepareSvg(box(4096, `<defs>${defs}</defs><use href="#e0"/>`))).toBe(SVG_TOO_MUCH_WORK);
+  });
+
+  it("refuses a pattern of thousands of shapes painted on hundreds", () => {
+    const pattern = `<pattern id="p" width="8" height="8">${'<circle r="3"/>'.repeat(2000)}</pattern>`;
+    for (const painted of [
+      `<g fill="url(#p)">${'<rect width="4096" height="4096"/>'.repeat(200)}</g>`, // a fill is inherited
+      `<style>.t { stroke: url(#p) }</style>${'<rect class="t" width="9" height="9"/>'.repeat(200)}`,
+    ])
+      expect(prepareSvg(box(4096, `<defs>${pattern}</defs>${painted}`))).toBe(SVG_TOO_MUCH_WORK);
+  });
+
+  it("refuses effects that ask for more work than may be drawn, before a stroke of them is drawn", () => {
+    const fan = Array.from(
+      { length: 32 },
+      (_, i) =>
+        `<feMerge result="r${i + 1}"><feMergeNode in="r${i}"/><feMergeNode in="r${i}"/></feMerge>`,
+    ).join("");
+    const filtered = (steps: string, region = "") =>
+      box(
+        4096,
+        `<filter id="f"${region}>${steps}</filter><rect width="4096" height="4096" filter="url(#f)"/>`,
+      );
+    const noise64 = `<feTurbulence baseFrequency="0.01" numOctaves="64"/>`;
+    for (const [what, svg] of [
+      ["steps that each read the one before twice", filtered(`<feFlood result="r0"/>${fan}`)],
+      [
+        "a kernel of 300 x 300",
+        filtered(
+          `<feTurbulence result="t"/><feConvolveMatrix in="t" order="300" kernelMatrix="${"1 ".repeat(90_000)}"/>`,
+        ),
+      ],
+      ["a noise of 100,000 octaves", filtered(`<feTurbulence numOctaves="100000"/>`)],
+      [
+        "a region 64 times the shape",
+        filtered(noise64, ` x="-3150%" y="-3150%" width="6400%" height="6400%"`),
+      ],
+      [
+        "a region 64 times the picture",
+        filtered(noise64, ` filterUnits="userSpaceOnUse" width="262144" height="262144"`),
+      ],
+      [
+        "a region taken from the filter it names",
+        box(
+          4096,
+          `<filter id="big" width="6400%" height="6400%"/><filter id="f" href="#big">${noise64}</filter>` +
+            `<rect width="4096" height="4096" filter="url(#f)"/>`,
+        ),
+      ],
+      [
+        "five thousand shapes blurred over twenty times their size",
+        box(
+          4096,
+          `<filter id="b" x="-1000%" y="-1000%" width="2100%" height="2100%"><feGaussianBlur stdDeviation="50"/></filter>` +
+            '<rect width="400" height="400" filter="url(#b)"/>'.repeat(5000),
+        ),
+      ],
+    ])
+      expect(prepareSvg(svg), what).toBe(SVG_EFFECTS_TOO_LONG);
+  });
+
+  it("refuses a filter of more blurs than may be drawn at once, however they are written, and takes as many as may", () => {
+    const blurs = (n: number) => '<feGaussianBlur stdDeviation="3"/>'.repeat(n);
+    const on = (filter: string) =>
+      box(
+        1024,
+        `<filter id="f">${filter}</filter><rect width="1024" height="1024" filter="url(#f)"/>`,
+      );
+    for (const [what, svg] of [
+      ["17 blurs in a row", on(`<feTurbulence/>${blurs(17)}`)],
+      [
+        "17 shadows in a row",
+        on(`<feTurbulence/>${'<feDropShadow stdDeviation="3"/>'.repeat(17)}`),
+      ],
+      [
+        "one blur read 17 times",
+        on(
+          `<feGaussianBlur stdDeviation="3" result="b"/><feMerge>${'<feMergeNode in="b"/>'.repeat(17)}</feMerge>`,
+        ),
+      ],
+      [
+        "17 blurs in CSS's own words",
+        box(1024, `<rect width="1024" height="1024" style="filter: ${"blur(1px) ".repeat(17)}"/>`),
+      ],
+      [
+        "17 blurs in a style sheet",
+        box(
+          1024,
+          `<style>.b { filter: ${"blur(1px) ".repeat(17)} }</style><rect class="b" width="1024" height="1024"/>`,
+        ),
+      ],
+    ])
+      expect(prepareSvg(svg), what).toBe(SVG_EFFECTS_TOO_LONG);
+    for (const [what, svg] of [
+      ["16 blurs in a row", on(`<feTurbulence/>${blurs(16)}`)],
+      [
+        "16 blurs in CSS's own words",
+        box(1024, `<rect width="1024" height="1024" style="filter: ${"blur(1px) ".repeat(16)}"/>`),
+      ],
+      // A filter nothing is drawn through is never drawn.
+      [
+        "17 blurs in a filter no shape uses",
+        box(
+          1024,
+          `<filter id="f"><feTurbulence/>${blurs(17)}</filter><rect width="9" height="9"/>`,
+        ),
+      ],
+    ]) {
+      const p = prepareSvg(svg);
+      expect("why" in p ? p.why : "", what).toBe("");
+    }
+  });
+
+  it("refuses see-through, masked or filtered layers stacked thousands deep, through groups or masks", () => {
+    const rect = `<rect width="512" height="512"/>`;
+    expect(prepareSvg(box(512, nest(3000, `<g opacity=".999">`, "</g>", rect)))).toBe(SVG_TOO_DEEP);
+    expect(
+      prepareSvg(box(512, nest(100, `<g style="mix-blend-mode: multiply">`, "</g>", rect))),
+    ).toBe(SVG_TOO_DEEP);
+    // A filter or a clip in CSS's own words sets a layer aside as well, though it names nothing in the file.
+    expect(prepareSvg(box(512, nest(100, `<g style="filter: blur(0.1px)">`, "</g>", rect)))).toBe(
+      SVG_TOO_DEEP,
+    );
+    expect(
+      prepareSvg(
+        box(512, `<style>g { clip-path: circle(50%) }</style>${nest(100, "<g>", "</g>", rect)}`),
+      ),
+    ).toBe(SVG_TOO_DEEP);
+    let masks = `<mask id="k0">${rect}</mask>`;
+    for (let i = 1; i < 200; i++)
+      masks += `<mask id="k${i}"><rect width="512" height="512" mask="url(#k${i - 1})"/></mask>`;
+    expect(
+      prepareSvg(box(512, `<defs>${masks}</defs><rect width="9" height="9" mask="url(#k199)"/>`)),
+    ).toBe(SVG_TOO_DEEP);
+    // Groups alone set nothing aside, however deep, nor does a filter of none.
+    expect("why" in prepareSvg(box(512, nest(1000, "<g>", "</g>", rect)))).toBe(false);
+    expect(
+      "why" in prepareSvg(box(512, nest(1000, `<g style="filter: none">`, "</g>", rect))),
+    ).toBe(false);
+  });
+
+  // What design tools write: classes and gradients in a style sheet, a drop shadow on every card, arrowheads on lines,
+  // a pattern, masks and clips a few deep, see-through groups inside one another.
+  it("takes the drawings design tools write, effects, markers, patterns and masks included, as before", () => {
+    const sheet =
+      `<style>.cls-1{fill:url(#grad);}.cls-2{fill:#fff;opacity:.8}.card{filter:url(#shadow)}` +
+      `g.arrows line{marker-end:url(#arrow)}</style>`;
+    const defs =
+      `<defs><linearGradient id="grad"><stop offset="0" stop-color="#09f"/><stop offset="1" stop-color="#f90"/>` +
+      `</linearGradient><filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">` +
+      `<feGaussianBlur in="SourceAlpha" stdDeviation="6"/><feOffset dx="2" dy="4" result="o"/>` +
+      `<feComponentTransfer><feFuncA type="linear" slope=".4"/></feComponentTransfer>` +
+      `<feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>` +
+      `<marker id="arrow" markerWidth="10" markerHeight="10" refX="5" refY="5" orient="auto"><path d="M0 0L10 5L0 10z"/></marker>` +
+      `<pattern id="dots" width="10" height="10" patternUnits="userSpaceOnUse"><circle cx="5" cy="5" r="2"/></pattern>` +
+      `<clipPath id="clip"><rect width="900" height="600" rx="24"/></clipPath>` +
+      `<mask id="fade"><rect width="900" height="600" fill="url(#grad)"/></mask></defs>`;
+    const cards = Array.from(
+      { length: 300 },
+      (_, i) =>
+        `<rect class="card cls-1" x="${(i % 20) * 45}" y="${Math.floor(i / 20) * 40}" width="40" height="30" rx="4"/>`,
+    ).join("");
+    const arrows = `<g class="arrows">${Array.from({ length: 200 }, (_, i) => `<line x1="${i}" y1="0" x2="${i}" y2="50" stroke="#000"/>`).join("")}</g>`;
+    const map = `<path fill="url(#dots)" d="M0 0${Array.from({ length: 5000 }, (_, i) => ` L${i % 900} ${(i * 7) % 600}`).join("")}z"/>`;
+    const layered = nest(
+      8,
+      `<g opacity=".9">`,
+      "</g>",
+      `<g clip-path="url(#clip)" mask="url(#fade)">${cards}</g>`,
+    );
+    const p = prepareSvg(
+      `<svg ${NS} width="900" height="600">${sheet}${defs}${layered}${arrows}${map}</svg>`,
+    );
+    expect("why" in p ? p.why : "").toBe("");
+    // It goes through effects WebKit keeps at the size it is first drawn at, so its trials are drawn as images of
+    // their own.
+    expect((p as PreparedSvg).kept).toBe(true);
+    expect(
+      prepared(`<svg ${NS} width="10" height="10"><rect width="5" height="5"/></svg>`).kept,
+    ).toBeUndefined();
+  });
+
+  it("takes the effects design tools write: five shadows on a card, ten, a shadow under a thin line, a glow", () => {
+    for (const [what, svg] of DESIGN_EFFECTS) {
+      const p = prepareSvg(svg);
+      expect("why" in p ? p.why : "", what).toBe("");
+    }
   });
 });

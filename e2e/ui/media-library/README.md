@@ -31,6 +31,18 @@ nothing, with and without what the drawer takes out first; a damaged one and a `
 the engine's own parser. It needs no rig: the drawer is a module of the page. Every consumer reading the PNG it makes is
 checked in the Node lanes (`src/media/svgPicture.smoke.e2e.ts`, in the Chromium the app ships).
 
+A drawing cannot be stopped once the browser has started it, so the drawer tells how much drawing an SVG comes to before
+it draws any of it, and how long it will take from small trial drawings (art-daddy/backlog#347). `svgDraw.spec.ts` holds
+it to that with SVGs made to keep the web view drawing, most of which held Chromium, WebKit or both for 10 s to minutes
+with the drawer as it was (a morphology as wide as the picture, noise of 255 and of 100,000 octaves, a kernel of a
+thousand by a thousand, noise over a region 64 times the picture, five thousand blurred shapes, a marker at fifty
+thousand corners, an effect shown through itself twice over twenty times, a filter whose steps read each other twice,
+ninety and a thousand blurs in a row, see-through groups and masks hundreds deep), and with the heaviest it still takes
+(sixteen blurs in a row, three hundred colour steps): each ends within 12 s, refused in words or drawn smaller. The other
+side: effects as design tools write them (a card with five and with ten shadows, shadows under thin lines, glows:
+`src/test/svgSamples.ts`), and in `svgKinds.spec.ts` every kind, come out exactly as the browser draws them whole, at the
+same size, byte for byte.
+
 Its real-app twin is `e2e/desktop/media-library/svg.mjs`, with its files written by hand in `svgFiles.mjs` (nothing is
 downloaded). `svgKinds.spec.ts` draws those same files with the drawer in both engines: each kind at its size with
 pixels known from its shapes, each hostile one refused in words or drawn without anything run or fetched. The lane covers

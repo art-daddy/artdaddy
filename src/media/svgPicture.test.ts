@@ -6,14 +6,24 @@ import fc from "fast-check";
 
 import {
   asLinkRead,
+  convolutionCells,
   drawnElementCount,
+  drawnWork,
+  drawPlan,
+  filterInputs,
+  filterRegionShare,
   isSvgStill,
+  layerDepth,
   linksDocument,
+  noiseOctaves,
+  predictDraw,
   svgByContent,
   svgSniff,
   SVG_MAX_BYTES,
   SVG_MAX_EDGE,
+  SVG_MAX_EFFECT_WORK,
   SVG_MAX_ELEMENTS,
+  SVG_MAX_LAYER_DEPTH,
   SVG_MAX_STATED_EDGE,
   SVG_MIN_EDGE,
   SVG_OPENS_LIKE_ONE,
@@ -29,6 +39,8 @@ import {
   svgTooBig,
   svgTooBigToTell,
   svgViewBox,
+  trialAllowed,
+  type FilterStep,
 } from "./svgPicture";
 
 const own = (w: number, h: number) => ({ w, h });
@@ -244,6 +256,345 @@ describe("how many elements a drawing comes to with every <use> copied out", () 
       }),
       { numRuns: 300 },
     );
+  });
+});
+
+// How much drawing a file comes to once every part of it that draws another is drawn out, how deep its layers sit, and
+// how much work its filters ask for (art-daddy/backlog#347): each walked against working the same out by hand, on any
+// drawing whose references point backwards.
+describe("how much drawing a file comes to, counted before any of it is drawn", () => {
+  interface G {
+    kids: G[];
+    refs: [G, number][];
+    layer: boolean;
+    weight: number;
+  }
+  const g = (kids: G[] = [], refs: [G, number][] = [], layer = false, weight = 1): G => ({
+    kids,
+    refs,
+    layer,
+    weight,
+  });
+  const graph = { kids: (n: G) => n.kids, refs: (n: G) => n.refs };
+  /** A drawing of a few definitions, each of a few shapes and references (weighted) to definitions before it. */
+  const drawing = fc.array(
+    fc.record({
+      plain: fc.nat(3),
+      refs: fc.array(fc.tuple(fc.nat(), fc.nat(5)), { maxLength: 3 }),
+      layer: fc.boolean(),
+      weight: fc.nat(4),
+    }),
+    { maxLength: 8 },
+  );
+  const build = (
+    defs: { plain: number; refs: [number, number][]; layer: boolean; weight: number }[],
+  ): G => {
+    const made: G[] = [];
+    for (const d of defs) {
+      const refs: [G, number][] = made.length
+        ? d.refs.map(([at, times]) => [made[at % made.length], times])
+        : [];
+      made.push(
+        g(
+          Array.from({ length: d.plain }, () => g()),
+          refs,
+          d.layer,
+          d.weight,
+        ),
+      );
+    }
+    return g(made);
+  };
+
+  it("draws out every reference as many times as it is drawn, up to just past the limit", () => {
+    const byHand = (n: G, weight: (n: G) => number): number =>
+      weight(n) +
+      n.kids.reduce((s, k) => s + byHand(k, weight), 0) +
+      n.refs.reduce((s, [t, k]) => s + k * byHand(t, weight), 0);
+    fc.assert(
+      fc.property(drawing, fc.integer({ min: 1, max: 5000 }), (defs, limit) => {
+        const root = build(defs);
+        expect(drawnWork(root, graph, limit)).toBe(
+          Math.min(
+            byHand(root, () => 1),
+            limit + 1,
+          ),
+        );
+        // Each node weighing what it is given: the work of a filter's steps, where a plain element weighs nothing.
+        const weight = (n: G) => n.weight;
+        expect(drawnWork(root, graph, limit, weight)).toBe(
+          Math.min(byHand(root, weight), limit + 1),
+        );
+      }),
+      { numRuns: 300 },
+    );
+    // A marker of a hundred shapes at each of fifty thousand corners: five million, told at once.
+    const marker = g(Array.from({ length: 100 }, () => g()));
+    expect(drawnWork(g([marker, g([], [[marker, 50_000]])]), graph)).toBe(SVG_MAX_ELEMENTS + 1);
+    // A weight past the limit is past it at once; one that is no number is taken as past it.
+    expect(drawnWork(g([], [], false, 10 ** 12), graph, 100, (n) => n.weight)).toBe(101);
+    expect(drawnWork(g(), graph, 100, () => Number.NaN)).toBe(101);
+  });
+
+  it("counts layers by the deepest way down, through children and references alike", () => {
+    const byHand = (n: G): number =>
+      (n.layer ? 1 : 0) +
+      Math.max(
+        0,
+        ...n.kids.map(byHand),
+        ...n.refs.filter(([, k]) => k > 0).map(([t]) => byHand(t)),
+      );
+    fc.assert(
+      fc.property(drawing, fc.integer({ min: 1, max: 10 }), (defs, limit) => {
+        const root = build(defs);
+        expect(layerDepth(root, graph, (n) => n.layer, limit)).toBe(
+          Math.min(byHand(root), limit + 1),
+        );
+      }),
+      { numRuns: 300 },
+    );
+    let deep = g([], [], true);
+    for (let i = 0; i < 100_000; i++) deep = g([deep], [], true);
+    expect(layerDepth(deep, graph, (n) => n.layer)).toBe(SVG_MAX_LAYER_DEPTH + 1);
+  });
+
+  // A filter's steps as svgDraw.ts walks them: each step reads the steps filterInputs finds for it.
+  const stepsWork = (steps: FilterStep[], limit = 10 ** 9, weights: number[] = []): number => {
+    const inputs = filterInputs(steps);
+    const byInputs = {
+      kids: () => [],
+      refs: (at: number) => inputs[at].map((from) => [from, 1] as const),
+    };
+    return drawnWork(steps.length - 1, byInputs, limit, (at) => weights[at] ?? 1);
+  };
+
+  it("works out a filter's steps anew wherever each is read, as the browsers do", () => {
+    const fan = (n: number): FilterStep[] => [
+      { result: "r0", reads: [] },
+      ...Array.from({ length: n }, (_, i) => ({ result: `r${i + 1}`, reads: [`r${i}`, `r${i}`] })),
+    ];
+    expect(stepsWork(fan(3))).toBe(15); // 1 + 2 + 4 + 8
+    expect(stepsWork(fan(32), SVG_MAX_EFFECT_WORK)).toBe(SVG_MAX_EFFECT_WORK + 1); // 2^33 - 1
+    // A drop shadow: blur the outline, move it, lay the picture over it.
+    const shadow: FilterStep[] = [
+      { reads: ["SourceAlpha"] },
+      { result: "moved", reads: [""] },
+      { reads: ["moved", "SourceGraphic"] },
+    ];
+    expect(stepsWork(shadow)).toBe(3);
+    // A name is the closest step before that gives it; an unknown name, or none, is the step before.
+    expect(
+      filterInputs([
+        { result: "a", reads: [] },
+        { result: "a", reads: [] },
+        { reads: ["a", "nobody", ""] },
+      ]),
+    ).toEqual([[], [], [1, 1, 1]]);
+    // Only what the last step reads is drawn.
+    expect(stepsWork([{ result: "x", reads: [] }, { reads: [] }])).toBe(1);
+    // A step heavier than the limit (a noise of a million octaves) is past it on its own.
+    expect(stepsWork([{ reads: [] }], SVG_MAX_EFFECT_WORK, [1_000_000])).toBe(
+      SVG_MAX_EFFECT_WORK + 1,
+    );
+    expect(stepsWork([{ reads: [] }], SVG_MAX_EFFECT_WORK, [SVG_MAX_EFFECT_WORK])).toBe(
+      SVG_MAX_EFFECT_WORK,
+    );
+  });
+
+  it("works out a filter's steps as reading each by hand does, on any filter", () => {
+    const steps = fc.array(
+      fc.record({
+        result: fc.option(fc.constantFrom("a", "b", "c"), { nil: undefined }),
+        reads: fc.array(fc.constantFrom("", "a", "b", "c", "SourceGraphic"), { maxLength: 3 }),
+        weight: fc.integer({ min: 1, max: 50 }),
+      }),
+      { minLength: 1, maxLength: 10 },
+    );
+    fc.assert(
+      fc.property(steps, (s) => {
+        const inputs = filterInputs(s);
+        const byHand = (at: number): number =>
+          s[at].weight + inputs[at].reduce((t, i) => t + byHand(i), 0);
+        expect(
+          stepsWork(
+            s,
+            10 ** 9,
+            s.map((step) => step.weight),
+          ),
+        ).toBe(byHand(s.length - 1));
+      }),
+      { numRuns: 300 },
+    );
+  });
+
+  it("weighs a convolution by its kernel's cells and a noise by its octaves", () => {
+    expect(convolutionCells(null)).toBe(9);
+    expect(convolutionCells("3")).toBe(9);
+    expect(convolutionCells(" 5 3 ")).toBe(15);
+    expect(convolutionCells("5,3")).toBe(15);
+    expect(convolutionCells("1000")).toBe(1_000_000);
+    for (const nonsense of ["", "0", "-4", "abc", "2.9"])
+      expect(convolutionCells(nonsense), nonsense).toBe(nonsense === "2.9" ? 4 : 9);
+    expect(noiseOctaves(null)).toBe(1);
+    expect(noiseOctaves("4")).toBe(4);
+    expect(noiseOctaves("100000")).toBe(100_000);
+    for (const nonsense of ["", "0", "-3", "many"])
+      expect(noiseOctaves(nonsense), nonsense).toBe(1);
+  });
+
+  it("weighs a filter by how much larger its region is than the shape, or the picture", () => {
+    const picture = { w: 400, h: 200 };
+    const share = (width: string | null, height: string | null, units: string | null = null) =>
+      filterRegionShare({ units, width, height }, picture);
+    // The region a filter has when it gives none: 120% of the shape each way.
+    expect(share(null, null)).toBeCloseTo(1.44);
+    expect(share("150%", "150%")).toBeCloseTo(2.25);
+    expect(share("2", "3")).toBe(6);
+    // A shadow under a thin line: many times its height, as wide as it.
+    expect(share("100%", "1100%")).toBeCloseTo(11);
+    // Smaller than the shape still counts the shape once.
+    expect(share("50%", "10%")).toBe(1);
+    // In the picture's own space: against the picture.
+    expect(share("400", "200", "userSpaceOnUse")).toBe(1);
+    expect(share("25600", "12800", "userSpaceOnUse")).toBe(64 * 64);
+    expect(share("200%", "100%", "userSpaceOnUse")).toBe(2);
+    expect(share("100cm", "200", "userSpaceOnUse")).toBeCloseTo((100 * 96) / 2.54 / 400);
+    // What no browser reads as a size is the region a filter has when it gives none; a negative one, its size.
+    expect(share("wide", "-300%")).toBeCloseTo(1.2 * 3);
+    // Never less than once, and never less for a larger region.
+    fc.assert(
+      fc.property(
+        fc.double({ min: 0, max: 1e6, noNaN: true }),
+        fc.double({ min: 0, max: 1e6, noNaN: true }),
+        fc.double({ min: 1, max: 4, noNaN: true }),
+        fc.boolean(),
+        (w, h, grow, user) => {
+          const units = user ? "userSpaceOnUse" : null;
+          const at = share(String(w), String(h), units);
+          expect(at).toBeGreaterThanOrEqual(1);
+          expect(share(String(w * grow), String(h), units)).toBeGreaterThanOrEqual(at);
+        },
+      ),
+      { numRuns: 300 },
+    );
+  });
+});
+
+// How large a picture is drawn so the drawing ends within its time (art-daddy/backlog#347): trial drawings at small
+// sizes predict the full one, and the picture is drawn at the largest size predicted to end in time.
+describe("the size a picture is drawn at, from small trial drawings", () => {
+  const BUDGET = 5000;
+  /** A drawing's true cost at `s` of its full size: fixed, growing with its area, and with the cube of its size. */
+  const cost = (c: { fixed: number; area: number; cube: number }) => (s: number) =>
+    c.fixed + c.area * s * s + c.cube * s ** 3;
+  const costs = fc.record({
+    fixed: fc.double({ min: 0, max: 3000, noNaN: true }),
+    area: fc.double({ min: 0, max: 1e6, noNaN: true }),
+    cube: fc.double({ min: 0, max: 1e6, noNaN: true }),
+  });
+  const trialPairs = fc.constantFrom<[number, number]>(
+    [1 / 64, 1 / 32],
+    [1 / 32, 1 / 16],
+    [1 / 16, 1 / 8],
+    [1 / 8, 1 / 4],
+  );
+  const minScales = fc.constantFrom(1, 0.5, 0.25);
+
+  it("never draws at a size whose drawing takes longer than the time, for any drawing that grows no faster than a cube", () => {
+    fc.assert(
+      fc.property(costs, trialPairs, minScales, (c, [s1, s2], min) => {
+        const t = cost(c);
+        const scale = drawPlan(
+          [
+            { scale: s1, ms: t(s1) },
+            { scale: s2, ms: t(s2) },
+          ],
+          BUDGET,
+          min,
+        );
+        if (scale === null) return;
+        expect(scale).toBeGreaterThanOrEqual(min);
+        expect(scale).toBeLessThanOrEqual(1);
+        expect(t(scale)).toBeLessThanOrEqual(BUDGET * (1 + 1e-9));
+      }),
+      { numRuns: 1000 },
+    );
+  });
+
+  it("draws at full size, exactly as before, a drawing that takes a fraction of the time", () => {
+    fc.assert(
+      fc.property(costs, fc.double({ min: 0, max: 1, noNaN: true }), (c, share) => {
+        // However its cost splits between fixed and area, a drawing taking under a quarter of the time at full size.
+        const t = cost({ fixed: c.fixed, area: c.area, cube: 0 });
+        const full = t(1);
+        if (!(full > 1e-3)) return;
+        const k = ((BUDGET / 4) * share) / full;
+        const fit = (s: number) => t(s) * k;
+        expect(
+          drawPlan(
+            [
+              { scale: 1 / 8, ms: fit(1 / 8) },
+              { scale: 1 / 4, ms: fit(1 / 4) },
+            ],
+            BUDGET,
+            0.25,
+          ),
+        ).toBe(1);
+      }),
+      { numRuns: 500 },
+    );
+  });
+
+  it("draws no larger for slower trials, and refuses only when not even the smallest size would end in time", () => {
+    fc.assert(
+      fc.property(
+        fc.double({ min: 0, max: 4000, noNaN: true }),
+        fc.double({ min: 0, max: 8000, noNaN: true }),
+        fc.double({ min: 0, max: 2000, noNaN: true }),
+        minScales,
+        (a, b, more, min) => {
+          const pair = (x: number, y: number) =>
+            [
+              { scale: 1 / 16, ms: x },
+              { scale: 1 / 8, ms: y },
+            ] as const;
+          const fast = drawPlan(pair(a, b), BUDGET, min);
+          const slow = drawPlan(pair(a + more, b + more), BUDGET, min);
+          if (fast === null) expect(slow).toBeNull();
+          else if (slow !== null) expect(slow).toBeLessThanOrEqual(fast);
+          if (fast === null) expect(predictDraw(pair(a, b), min)).toBeGreaterThan(BUDGET);
+        },
+      ),
+      { numRuns: 500 },
+    );
+    expect(
+      drawPlan(
+        [
+          { scale: 1 / 8, ms: NaN },
+          { scale: 1 / 4, ms: 1 },
+        ],
+        BUDGET,
+        0.25,
+      ),
+    ).toBeNull();
+  });
+
+  it("draws a trial only while those before predict it ends within the trial's own limit", () => {
+    // The first always; the second as an area grows from the first; later ones as the last two predict.
+    expect(trialAllowed([], 1 / 64, 2000)).toBe(true);
+    expect(trialAllowed([{ scale: 1 / 64, ms: 500 }], 1 / 32, 2000)).toBe(true); // 2,000
+    expect(trialAllowed([{ scale: 1 / 64, ms: 501 }], 1 / 32, 2000)).toBe(false);
+    // One slow trial of all fixed cost, and one at half its size as slow: the next is as slow, and is drawn.
+    const fixed = [
+      { scale: 1 / 128, ms: 600 },
+      { scale: 1 / 64, ms: 600 },
+    ];
+    expect(trialAllowed(fixed, 1 / 32, 2000)).toBe(true);
+    const growing = [
+      { scale: 1 / 128, ms: 75 },
+      { scale: 1 / 64, ms: 600 },
+    ];
+    expect(trialAllowed(growing, 1 / 32, 2000)).toBe(false);
   });
 });
 
