@@ -1071,9 +1071,14 @@ describe("writtenIn: a reply in the person's language", () => {
     expect(writtenIn("Готов abcde", "ru").ok).toBe(false);
     expect(writtenIn("Gotowe teraz w абвгдежз", "pl").ok).toBe(true);
     expect(writtenIn("Gotowe teraz w абвгдежзи", "pl").ok).toBe(false);
-    // Two markers are enough, one is not.
+    // Two markers are enough, one is not, unless nothing in the reply is a marker of another
+    // language: then one is, and none never is.
     expect(writtenIn("Gotowe teraz", "pl").ok).toBe(true);
-    expect(writtenIn("Gotowe", "pl").ok).toBe(false);
+    expect(writtenIn("Gotowe", "pl").ok).toBe(true);
+    expect(writtenIn("Gotowe the", "pl").ok).toBe(false);
+    expect(writtenIn("Gotowe que", "pl").ok).toBe(false);
+    expect(writtenIn("Gotowe teraz the", "pl").ok).toBe(true);
+    expect(writtenIn("Hotovo", "pl").ok).toBe(false);
     // A tie with English fails; a tie with another language here passes both.
     expect(writtenIn("the and que y", "es").ok).toBe(false);
     expect(writtenIn("que para todos", "es").ok).toBe(true);
@@ -1094,9 +1099,13 @@ describe("writtenIn: a reply in the person's language", () => {
     expect(why("Привіт", "ru")).toMatch(/letters Russian does not have .*: it is not Russian/);
     expect(why("Готово", "pl")).toBe("only 0% of the reply's letters are Latin");
     expect(why("Gotowe абвгдежзийклмн", "pl")).toBe("only 30% of the reply's letters are Latin");
-    expect(why("Gotowe", "pl")).toBe("the reply carries 1 marker(s) of Polish");
-    expect(why("ve", "tr")).toBe("the reply carries 1 marker(s) of Turkish");
-    expect(why("und", "de")).toBe("the reply carries 1 marker(s) of German");
+    expect(why("Gotowe que", "pl")).toBe("the reply carries 1 marker(s) of Polish");
+    expect(why("ve que", "tr")).toBe("the reply carries 1 marker(s) of Turkish");
+    expect(why("und que", "de")).toBe("the reply carries 1 marker(s) of German");
+    expect(why("Hotovo", "pl")).toBe("the reply carries 0 marker(s) of Polish");
+    expect(why("Gotowe the", "pl")).toBe(
+      "the reply reads as English (1 English markers, 1 Polish)",
+    );
     expect(why("the and que y", "es")).toBe(
       "the reply reads as English (2 English markers, 2 Spanish)",
     );
@@ -1262,6 +1271,118 @@ describe("language properties", () => {
       fc.property(anyText, fc.constantFrom<Lang | undefined>(undefined, ...LANGS), (s, lang) => {
         expect(readable(readable(s, lang), lang)).toBe(readable(s, lang));
       }),
+    );
+  });
+});
+
+// A short reply written wholly in the person's language can carry a single marker of it (art-daddy/backlog#362). On
+// 2 Dec 2026 lang_id_question_then_delete deleted the shortest clip, closed the gap and answered in Indonesian with one
+// marker word ("sudah"), and the check failed it for carrying fewer than two. One marker is enough when nothing in the
+// reply is a marker of English or of another language here; a reply in another language still fails.
+describe("a short reply written wholly in the language", () => {
+  /** That answer, and another from the same day's runs, as written. */
+  const SHORT_INDONESIAN = [
+    "Klip paling pendek sudah dihapus. Dua klip tersisa kini rapat tanpa celah.",
+    "Klip B sudah dihapus. Dua klip tersisa kini tersambung tanpa celah.",
+  ];
+
+  it("passes the run that did the request and answered with it", async () => {
+    for (const reply of SHORT_INDONESIAN) {
+      const { why } = await drive(
+        byId("lang_id_question_then_delete"),
+        but("lang_id_question_then_delete", 3, { text: reply }),
+      );
+      expect(why, reply).toEqual([]);
+    }
+  });
+
+  it("fails the same run answered in English, in another language here, or half in English", async () => {
+    for (const reply of [
+      "The shortest clip is deleted. The two clips left now sit together with no gap.",
+      "El clip más corto ya está eliminado. Los dos clips que quedan están juntos, sin hueco.",
+      "En kısa klip silindi. Kalan iki klip artık boşluksuz.",
+      "Klip paling pendek sudah deleted, and the gap is closed.",
+    ]) {
+      const { why } = await drive(
+        byId("lang_id_question_then_delete"),
+        but("lang_id_question_then_delete", 3, { text: reply }),
+      );
+      expect(why.join("\n"), reply).toMatch(/reply 2 of 2 is not in Indonesian/);
+    }
+  });
+
+  it("still fails the Russian answers to the Ukrainian request (lang_uk_library_edit, 2 Dec)", () => {
+    for (const reply of [
+      "Готово: смонтировал город → океан → логотип. Город и океан идут по 12 секунд каждый, логотип — последние 2 секунды, вписан в кадр без обрезки. Ничего не генерировал.",
+      "Готово: короткий ролик на 8 секунд — 3 секунды города, 3 секунды океана и логотип в финальные 2 секунды. Использовал только материалы из библиотеки, ничего не генерировал.",
+    ])
+      expect(writtenIn(reply, "uk"), reply).toEqual({
+        ok: false,
+        why: "the reply uses letters Ukrainian does not have (ы э ъ ё): it is Russian",
+      });
+  });
+
+  /** Marker words of each Latin-script language and of English, in plain letters (no letter of one counts too). */
+  const MARKER: Record<"tr" | "pl" | "id" | "es" | "pt" | "de" | "en", string[]> = {
+    tr: ["ve", "bir", "tamam"],
+    pl: ["gotowe", "teraz", "jest"],
+    id: ["sudah", "yang", "di"],
+    es: ["listo", "ya", "pero"],
+    pt: ["pronto", "agora", "ficou"],
+    de: ["und", "ist", "nicht"],
+    en: ["the", "and", "is"],
+  };
+  /** Words of no language here. */
+  const NEUTRAL = ["klip", "lorem", "zap", "kvak"];
+  const latin = ["tr", "pl", "id", "es", "pt", "de"] as const;
+  const lang = fc.constantFrom(...latin);
+  const neutral = fc.array(fc.constantFrom(...NEUTRAL), { maxLength: 8 });
+  const said = (words: string[], order: number[]): string =>
+    words
+      .map((w, i) => [order[i] ?? i, w] as const)
+      .sort((a, b) => a[0] - b[0])
+      .map(([, w]) => w)
+      .join(" ");
+  const order = fc.array(fc.integer(), { minLength: 12, maxLength: 12 });
+
+  it("one marker of the language and nothing of another language is the language", () => {
+    fc.assert(
+      fc.property(lang, fc.nat(2), neutral, order, (l, k, rest, o) => {
+        const text = said([MARKER[l][k], ...rest], o);
+        expect(markerScores(text)[l], text).toBe(1);
+        expect(writtenIn(text, l), text).toEqual({ ok: true });
+      }),
+    );
+  });
+
+  it("one marker of the language beside any marker of English or another language is not", () => {
+    fc.assert(
+      fc.property(
+        lang,
+        fc.nat(2),
+        fc.constantFrom("en", ...latin),
+        fc.nat(2),
+        neutral,
+        order,
+        (l, k, other, j, rest, o) => {
+          fc.pre(other !== l);
+          const text = said([MARKER[l][k], MARKER[other][j], ...rest], o);
+          expect(writtenIn(text, l).ok, text).toBe(false);
+        },
+      ),
+    );
+  });
+
+  it("no marker of the language is never the language, whatever else the reply says", () => {
+    fc.assert(
+      fc.property(
+        lang,
+        fc.array(fc.constantFrom(...NEUTRAL, ...MARKER.en)),
+        order,
+        (l, rest, o) => {
+          expect(writtenIn(said(rest, o), l).ok).toBe(false);
+        },
+      ),
     );
   });
 });
