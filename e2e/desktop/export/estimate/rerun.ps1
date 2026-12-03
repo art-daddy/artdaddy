@@ -49,10 +49,12 @@ $code = $LASTEXITCODE
 
 # What a run leaves that is big goes: the built page, the staged shell (a copy, and links to src-tauri\binaries), the made
 # clips, the exported files and the web view folders it made. The reports stay (report.json, verdict.json, the looks, the
-# screenshots, the app's logs).
+# screenshots, the app's logs, and the slow-PC shim's own log of every ffmpeg it ran: what it was told and when).
 $estimate = Join-Path $root 'reports\qa\export\estimate'
-foreach ($x in (Join-Path $work 'dist'), (Join-Path $work 'shell'), (Join-Path $estimate 'fixtures')) { if (Test-Path $x) { Remove-Item -LiteralPath $x -Recurse -Force } }
 $run = Get-ChildItem $estimate -Directory -Filter "$Label-*" | Sort-Object Name | Select-Object -Last 1
+$shimLogs = Join-Path $work 'shell\slowpc\logs'
+if ($run -and (Test-Path $shimLogs)) { Copy-Item -LiteralPath $shimLogs -Destination (Join-Path $run.FullName 'shim-logs') -Recurse }
+foreach ($x in (Join-Path $work 'dist'), (Join-Path $work 'shell'), (Join-Path $estimate 'fixtures')) { if (Test-Path $x) { Remove-Item -LiteralPath $x -Recurse -Force } }
 # The test identity's own app folder (its logs, caches and export journal; the app has quit): its log goes with the report.
 $identity = Join-Path $env:LOCALAPPDATA 'com.artdaddy.qa.estimate'
 if (Test-Path $identity) {

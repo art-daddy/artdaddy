@@ -565,18 +565,26 @@ async function rowStall(d) {
   await expected(d);
   const file = path.join(outDir, "stalled.mp4");
   control("duty 50 1000");
-  // The card is read later: the export must be caught near its start, before its first tenth is done.
+  // The card is read later: the export must be caught near its start. It is held at the first progress the page shows while
+  // rendering (its first picture is out, so the rule after the first picture applies): on 3 Dec that progress trailed the
+  // encoder's own by most of a 3 s clip (the page at 20 % as the encoder finished), so a later hold can come too late.
   const { savedAt, question: heads } = await startExport(d, file, { readCard: false });
   const looks = [];
   let l;
   for (;;) {
     l = await look(d, savedAt);
     looks.push(l);
-    if ((percentOf(l.status) ?? 0) >= 10 || ended(l)) break;
-    if (l.at > 600) throw new Error("the export never reached 10 %");
+    if ((/Rendering and encoding/.test(l.status ?? "") && (percentOf(l.status) ?? 0) > 0) || ended(l)) break;
+    if (l.at > 600) throw new Error("the export showed no rendering progress in 10 min");
     await sleep(250);
   }
-  if (ended(l)) throw new Error(`it ended before it could be held: ${l.status}`);
+  /** The hold came after the encoder's work: the progress the page shows lags the encoder's own (seen on 3 Dec, the page at 20 %
+   *  as the encoder finished), so this attempt reached nothing the row tests and the lane runs it again (main). */
+  const missed = (what) => {
+    writeFileSync(path.join(runDir, "stall-looks-missed.json"), JSON.stringify(looks, null, 1));
+    return Object.assign(new Error(`the export ${what}: the hold came after the encoder's work, so this attempt tested nothing`), { retry: true });
+  };
+  if (ended(l)) throw missed(`ended before it could be held (${l.status})`);
   control("suspend");
   const heldAt = l.at;
   note("stall", `encoder suspended at ${heldAt} s (${l.status})`);
@@ -586,6 +594,7 @@ async function rowStall(d) {
     if (stalled(l) || ended(l) || l.at - heldAt > 480) break;
     await sleep(2000);
   }
+  if (ended(l) && l.at - heldAt < 30) throw missed(`ended ${round1(l.at - heldAt)} s after its encoder was to be held (${l.status})`);
   const askedAfter = round1(l.at - heldAt);
   time("stall.stood-still-to-question", askedAfter * 1000);
   check("stall", "the no-progress question came 175 to 240 s after the export stood still", stalled(l) && askedAfter >= 175 && askedAfter <= 240, `${askedAfter} s`);
@@ -1139,25 +1148,38 @@ async function main() {
     for (const [index, row] of rows.entries()) {
       console.log(`\n▶ ${row}`);
       const t0 = performance.now();
-      try {
-        if (!table[row]) throw new Error(`no row named ${row}`);
-        if (!profile && index > 0) {
-          // A fresh history for this row: the app is quit and started again on a web view folder of its own.
-          await quitApp();
-          app.webviewDir = profileOf(row);
-          mkdirSync(app.webviewDir, { recursive: true });
-          await app.launch(`${row}: a fresh history`);
-          await app.d.eval(`localStorage.setItem('artdaddy.chipPref.v1', 'off')`);
-        }
-        await table[row](await app.alive());
-      } catch (e) {
-        report.checks.push({ row, name: "the row ran to its end", ok: false, detail: String(e?.stack ?? e).slice(0, 1500) });
-        console.log(`  threw: ${String(e?.message ?? e)}`);
-        await app.d?.screenshot(path.join(runDir, `${row}-error.png`)).catch(() => {});
-        control("open");
-        if (exportProcesses().length) {
-          await pressInDialog(app.d, "Cancel render").catch(() => {});
-          await encoderGone(30_000);
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        const mark = report.checks.length;
+        try {
+          if (!table[row]) throw new Error(`no row named ${row}`);
+          if (!profile && (index > 0 || attempt > 1)) {
+            // A fresh history for this row (or this attempt): the app is quit and started again on a web view folder of its own.
+            await quitApp();
+            app.webviewDir = profileOf(attempt > 1 ? `${row}-${attempt}` : row);
+            mkdirSync(app.webviewDir, { recursive: true });
+            await app.launch(`${row}: a fresh history`);
+            await app.d.eval(`localStorage.setItem('artdaddy.chipPref.v1', 'off')`);
+          }
+          await table[row](await app.alive());
+          break;
+        } catch (e) {
+          await app.d?.screenshot(path.join(runDir, `${row}${attempt > 1 ? `-${attempt}` : ""}-error.png`)).catch(() => {});
+          control("open");
+          if (exportProcesses().length) {
+            await pressInDialog(app.d, "Cancel render").catch(() => {});
+            await encoderGone(30_000);
+          }
+          if (e?.retry && !profile && attempt < 2) {
+            // The attempt never reached what the row tests (a timing the lane missed): its checks are set aside and the row
+            // runs once more on a fresh history. The report keeps them under `retried`.
+            const dropped = report.checks.splice(mark);
+            report.retried = [...(report.retried ?? []), { row, attempt, reason: e.message, dropped }];
+            note(row, `attempt ${attempt} tested nothing (${e.message}); the row runs again on a fresh history`);
+            continue;
+          }
+          report.checks.push({ row, name: "the row ran to its end", ok: false, detail: String(e?.stack ?? e).slice(0, 1500) });
+          console.log(`  threw: ${String(e?.message ?? e)}`);
+          break;
         }
       }
       report.rowsRun[`${row}.ms`] = Math.round(performance.now() - t0);
@@ -1230,6 +1252,8 @@ writeFileSync(
       verdict,
       rows: byRow,
       failed: fails.map((c) => `[${c.row}] ${c.name}: ${c.detail.slice(0, 400)}`),
+      // A row the lane ran again because an attempt tested nothing (its timing missed), and why.
+      retried: (report.retried ?? []).map((r) => `[${r.row}] attempt ${r.attempt}: ${r.reason}`),
       error: report.error ?? null,
       page: report.build.page?.head ?? null,
       shell: report.build.shell?.head ?? null,

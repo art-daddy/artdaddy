@@ -40,15 +40,18 @@ In a worktree you already have, skip `new` and `finish`: `git -C $wt fetch origi
 
   It also names the page's and the shell's commits (`page`, `shell`) and the app's version: check they are the commit
   you meant. FAIL lists each failed check under `"failed"` (exit code 1). Exit code 2 means the page or the shell did
-  not build (no run). No verdict file means the lane stopped before its end: the console says why.
-- `report.json` beside it has every check, wait, card line and saved history; a row that threw leaves a screenshot.
+  not build (no run). No verdict file means the lane stopped before its end: the console says why. `"retried"` names a
+  row the lane ran once more on a fresh history because an attempt tested nothing (stall: the encoder finished before
+  the hold took, the progress the page shows lagging the encoder's own); its verdict is the second attempt's.
+- `report.json` beside it has every check, wait, card line and saved history; a row that threw leaves a screenshot;
+  `shim-logs` holds the slow-PC shim's log of every ffmpeg it ran (when it was told to hold or run, and what it relayed).
 - **A RED run** on a commit that does not carry the lane (an older staging): check it out in a second worktree that has
   `node_modules` and add `-PageSource <that worktree>`. The shell is still built from the lane's worktree, so the two
   must have the same `src-tauri`.
 - Times on the lab PC: `stall` about 6 min, `nearstall` about 5 min, `shortstall` about 2 min, `heavy` about 2 min,
   `underrule` about 2 min, and about 40 s more for each row, which starts the app again on a fresh history of its own.
   `-WebviewDir <folder>` runs every row on that one web view folder instead (the history goes from row to row, and stays).
-  The first run on 1571f1b9 took 19 min in the slot, builds included.
+  The four default rows take about 20 to 25 min in the slot, builds included (one more stall attempt adds about 6).
 
 ## The rows
 
@@ -56,9 +59,9 @@ P is 3 s of 720p, Q the same kind (picture, rate, layers) 400 times longer; ever
 
 | Row | What it does | PASS means |
 | --- | --- | --- |
-| `stall` | one normal export of P; then P's encoder suspended past 10 %: the no-progress question, Keep waiting, it moves, Done; then P again, then Q | asked 175 to 240 s after the stand-still, same words on card and dialog, never again once it moved; P's next card expects "under a minute"; Q is not asked "This export will take many hours", and what Q is told is under an hour |
+| `stall` | one normal export of P; then P's encoder suspended at the first rendering progress the page shows: the no-progress question, Keep waiting, it moves, Done; then P again, then Q | asked 175 to 240 s after the stand-still, same words on card and dialog, never again once it moved; the stalled run's time does not count; P's next card expects "under a minute"; Q is not asked "This export will take many hours", and what Q is told is under an hour |
 | `shortstall` | one normal export of P; P held 36 to 50 s before its first picture (more than 8 times P's own time; no question: the rule waits 5 min there); then two normal exports of P | the held time does not count afterwards; both later cards expect "under a minute" |
-| `nearstall` | one normal export of P; P held 240 s before its first picture; then Q | no question during the hold; Q is not asked "This export will take many hours", and what Q is told is under an hour |
+| `nearstall` | one normal export of P; P held 240 s before its first picture; then Q | no question during the hold; the held run's time does not count; Q is not asked "This export will take many hours", and what Q is told is under an hour |
 | `underrule` | a probe, not in the default rows: one normal export of P; P held 15 s before its first picture (under the 20 s a standstill must last to count); two normal exports of P; then Q | no question during the hold; what Q is told is under an hour (the report says what was learned and whether it still counts) |
 | `heavy` | an old saved history (the heavy project's sample on the gentle rung, with a peak the normal rung cannot fit, shaped on one export of P by the build under test, or on `--seed-template`), a real lighter export of the same shape, then the heavy project again | its card is not absurd, it runs on the gentle rung ("Using a gentler setting to fit this PC's memory") and finishes, and the old peak stays saved |
 | `normal` | three exports of P | each is learned as a real span of its run; the third card expects "under a minute" |
