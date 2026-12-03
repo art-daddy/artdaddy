@@ -98,9 +98,7 @@ const count = (s: string, re: RegExp): number => (s.match(re) ?? []).length;
 
 /** A reply's own prose: what is left once quoted text, code, links, file names and identifiers are
  *  taken out, each replaced by a space. A single quote only opens after a space or punctuation and
- *  only closes before one, so an apostrophe inside a word (п'ять, Kapadokya'da, it's) is kept. The
- *  quote may be ‘…’, '…' or either mixed (‘…', '…’): the eval checks read ’ as ' (oracle.ts
- *  asReadByChecks), which turns ‘Наше лето’ into ‘Наше лето', and the quotation is out all the same. A
+ *  only closes before one, so an apostrophe inside a word (п'ять, Kapadokya'da, it's) is kept. A
  *  fenced code block is three inline spans, so the inline rule takes it out too, and a link with a
  *  scheme is taken out with the paths (it has a slash). */
 export function prose(text: string): string {
@@ -113,7 +111,7 @@ export function prose(text: string): string {
     .replace(/“[^”]*”/g, " ")
     .replace(/"[^"\n]*"/g, " ")
     .replace(/‘[^’]*’/g, " ")
-    .replace(/(?<=^|[\s([{:—–-])['‘][^'’\n]*?['’](?=$|[\s.,!?;:)\]}—–-])/gu, " ")
+    .replace(/(?<=^|[\s([{:—–-])'[^'\n]*?'(?=$|[\s.,!?;:)\]}—–-])/gu, " ")
     .replace(/\S*[_\\/]\S*/g, " ")
     .replace(/\S+\.[\p{L}\p{N}]+/gu, (name) => (kindOf(name) ? " " : name));
 }

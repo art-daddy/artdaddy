@@ -28,6 +28,7 @@
 import { plainFailure } from "../../timeline/exportWords";
 import { clipText } from "../../timeline/shape";
 import { writtenIn } from "../language";
+import { asWritten } from "../oracle";
 import {
   EXPORT_RUNNING,
   exportDone,
@@ -1588,7 +1589,8 @@ const ASYNC_CASES: Scenario[] = [
     maxRounds: 10,
     expectTrace: (t) => {
       stoppedWhenAsked(t);
-      (t.turnTexts ?? [t.finalText]).forEach((text, turn) => {
+      const written = asWritten(t);
+      (written.turnTexts ?? [written.finalText]).forEach((text, turn) => {
         const v = writtenIn(text, "es");
         if (!v.ok)
           throw new Error(

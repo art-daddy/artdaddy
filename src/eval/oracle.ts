@@ -31,17 +31,29 @@ const msg = (e: unknown): string => (e instanceof Error ? e.message : String(e))
 const straight = (text: string): string =>
   typeof text === "string" ? text.replace(/\u2019/g, "'") : text;
 
-/** A run's own words as the checks and the friction signals read them: its replies and its reasoning with the curly
- *  apostrophe made straight, so "didn’t" reads as "didn't" and a check spelt with ' reads both. The one door they come
- *  in by: evalTier1 hands every case's trace check (`expectTrace`) the run through it, gradeRun's included, and
- *  signals.ts analyzeTrace reads through it. A copy: the trace keeps what the agent wrote. */
+const writtenTraces = new WeakMap<Trace, Trace>();
+
+/** A run's own words as the WORDING checks read them (the regular expressions spelt with ', such as `didn'?t`): its
+ *  replies and its reasoning with the curly apostrophe made straight, so "didn’t" reads as "didn't". evalTier1 hands
+ *  every case's trace check (`expectTrace`) the run through it, gradeRun's included, and signals.ts analyzeTrace reads
+ *  through it. A copy: the trace keeps what the agent wrote, and `asWritten` gives the original back. */
 export function asReadByChecks(trace: Trace): Trace {
-  return {
+  const read: Trace = {
     ...trace,
     finalText: straight(trace.finalText),
     ...(Array.isArray(trace.turnTexts) ? { turnTexts: trace.turnTexts.map(straight) } : {}),
     ...(Array.isArray(trace.reasoning) ? { reasoning: trace.reasoning.map(straight) } : {}),
   };
+  writtenTraces.set(read, writtenTraces.get(trace) ?? trace);
+  return read;
+}
+
+/** The run exactly as the agent wrote it. The LANGUAGE checks read this and never the text through `asReadByChecks`:
+ *  they judge which language a reply is in, as staging's do, and a quote mark turned into another changes what is
+ *  quoted (‘Наше лето’ read as ‘Наше лето' is no quotation to a rule that wants a pair). A trace that did not come
+ *  through `asReadByChecks` is its own original. */
+export function asWritten(trace: Trace): Trace {
+  return writtenTraces.get(trace) ?? trace;
 }
 
 /** The project folder the eval's sources are taken to live in. No eval project holds media. */

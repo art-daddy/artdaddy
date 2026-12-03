@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 
 import {
+  asReadByChecks,
   asResolvedForRender,
+  asWritten,
   EVAL_PROJECT_DIR,
   evalHarm,
   evalTier0,
@@ -284,6 +286,23 @@ describe("the checks read the agent's words with the curly apostrophe as the str
           expect(JSON.stringify(trace)).toBe(written);
         },
       ),
+    );
+  });
+
+  it("gives the language checks the run as the agent wrote it, whatever copy the wording checks were handed", () => {
+    fc.assert(
+      fc.property(words, fc.array(words, { maxLength: 4 }), (finalText, turnTexts) => {
+        const trace: Trace = { ...emptyTrace(), finalText, turnTexts };
+        const seen: Trace[] = [];
+        const s = recording(seen);
+        evalTier1(s, s.seed(), trace);
+        expect(seen[0].finalText).toBe(straight(finalText));
+        expect(asWritten(seen[0]).finalText).toBe(finalText);
+        expect(asWritten(seen[0]).turnTexts).toEqual(turnTexts);
+        // Read twice, it still leads back to the agent's words; a trace nobody read is its own original.
+        expect(asWritten(asReadByChecks(seen[0])).finalText).toBe(finalText);
+        expect(asWritten(trace)).toBe(trace);
+      }),
     );
   });
 

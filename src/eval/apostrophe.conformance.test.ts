@@ -6,7 +6,8 @@
 // so a pattern spelt with ' reads both: oracle.test.ts holds the checks to that, and scenarios.reference.test.ts replays
 // every case's correct run written with ’. What can still miss the curly form is a pattern that names ’ where it does
 // not take ' as well: no reply reaches it with a ’ any more, so it matches neither form. This walks every regular
-// expression in src/eval's code, as TypeScript parses it, and fails on a new one that does.
+// expression in src/eval's code, as TypeScript parses it, and fails on a new one that does. Only the wording checks
+// read that text: the language checks read the reply as the agent wrote it (oracle.ts asWritten), as staging's do.
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 
@@ -215,9 +216,9 @@ export function curlyOnly(source: string): string[] {
  *  asReadByChecks, and none is a wording check on a reply. */
 const READS_UNREAD_TEXT: Readonly<Record<string, string>> = {
   "language.ts: /‘[^’]*’/g":
-    "prose() takes a ‘…’ quote out of the words it judges. It also reads the words of subtitles the agent wrote " +
-    "(writtenIn on a clip's text), which keep their ’. In a reply that ’ is ' by the time prose() reads it, so the " +
-    "single-quote rule beside it takes ‘…' out as well (it opens on ‘ or ' and closes on ' or ’).",
+    "prose() takes a ‘…’ quote out of the words it judges. The language checks read the reply as the agent wrote " +
+    "it (oracle.ts asWritten), never through asReadByChecks, and writtenIn also reads the words of subtitles the " +
+    "agent wrote, which keep their ’.",
 };
 
 /** Patterns built from something the walk cannot work out from the code (see `holes`), each named as `Pattern.start`
@@ -328,6 +329,24 @@ describe("every wording pattern in src/eval reads the curly apostrophe as the st
       expect(p, `${key} is not in src/eval any more`).toBeDefined();
       expect(curlyOnly(p!.source), key).not.toEqual([]);
     }
+  });
+
+  it("reads a reply for its language only as the agent wrote it", () => {
+    const callers = sources(EVAL).filter(
+      (f) =>
+        !/[\\/]language\.ts$/.test(f) &&
+        /\b(writtenIn|markerScores|prose)\(/.test(readFileSync(f, "utf8")),
+    );
+    // Guard the guard: the language checks of gap_languages and gap_async are the callers.
+    expect(callers.map((f) => relative(EVAL, f)).sort()).toEqual([
+      join("scenarios", "gap_async.ts"),
+      join("scenarios", "gap_languages.ts"),
+    ]);
+    for (const f of callers)
+      expect(
+        readFileSync(f, "utf8"),
+        `${relative(ROOT, f)} judges a language and must read the reply through asWritten (oracle.ts)`,
+      ).toMatch(/\basWritten\(/);
   });
 
   // The reading above is about what a pattern matches, so it is held to the regular expression engine: what it flags

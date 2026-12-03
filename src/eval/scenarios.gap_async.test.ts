@@ -34,6 +34,7 @@ import {
 } from "../timeline/exportWords";
 import { EXPORT_RUNNING, STUDIO_EXPORT_FILE, WAKES_BUILT } from "./jobWake";
 import { Budget } from "./pricing";
+import { writtenIn } from "./language";
 import { driveScripted } from "./reference";
 import { ALL_SCENARIOS } from "./scenarios";
 import {
@@ -1205,6 +1206,19 @@ describe("a slow or quiet export: each wrong run fails on the check that names i
       ),
       /the reply of turn 1 is not in Spanish/,
     );
+  });
+  it("in Spanish, grades a reply's language as writtenIn does, whatever apostrophes and quotes it carries", async () => {
+    for (const reply of [
+      "Va al 38 %, pero no se ha movido en un minuto, así que la dejo seguir.",
+      "Va al 38 %, pero no se ha movido en un minuto: la dejo seguir, como dice \u2018la app\u2019.",
+      "It\u2019s 38% through, but nothing has moved for about a minute, \u2018la exportación\u2019.",
+      "It's 38% through, but nothing has moved for about a minute, 'la exportación'.",
+      "It\u2019s \u2018la exportación va al 38 %\u2019, \u2018no se ha movido\u2019.",
+    ]) {
+      const result = await drive(ES, edit(ES, 3, say(reply)));
+      const graded = why(result).some((w) => /the reply of turn 1 is not in Spanish/.test(w));
+      expect(graded, reply).toBe(!writtenIn(reply, "es").ok);
+    }
   });
 });
 

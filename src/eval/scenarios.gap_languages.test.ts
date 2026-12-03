@@ -1313,55 +1313,85 @@ describe("a reply in the wrong language still fails", () => {
     );
   });
 
-  it("fails English that only quotes the Russian title, quoted with any single quotes, curly or straight", async () => {
+  it("fails English that only quotes the Russian title, in any quoting, bold or not, curly or straight", async () => {
     for (const reply of [
       "Added \u2018Наше лето\u2019.",
-      "Added \u2018Наше лето'.",
-      "Added 'Наше лето\u2019.",
+      "Added **\u2018Наше лето\u2019**.",
       "Added 'Наше лето'.",
-      "Added \u2019Наше лето\u2019.",
     ])
       await failsWith("lang_ru_title_in_russian", 1, reply, /is not in Russian/);
-  });
-
-  it("reads the quote the same whichever apostrophe the quoting is written with", () => {
-    const opens = ["\u2018", "'"];
-    const closes = ["\u2019", "'"];
-    for (const o of opens)
-      for (const c of closes) {
-        const reply = `Added ${o}Наше лето${c}.`;
-        expect(prose(reply), reply).not.toMatch(/\p{Script=Cyrillic}/u);
-        expect(writtenIn(reply, "ru").ok, reply).toBe(false);
-      }
-    // An apostrophe inside a word is still prose in either form.
-    expect(prose("Це п\u2019ять")).toContain("п\u2019ять");
-    expect(prose("Це п'ять")).toContain("п'ять");
   });
 
   it("keeps Russian prose that carries a quoted title", () => {
     for (const reply of [
       "Добавил надпись \u2018Наше лето\u2019 на первые три секунды.",
       "Добавил надпись 'Наше лето' на первые три секунды.",
-      "Добавил надпись \u2018Наше лето' на первые три секунды.",
     ])
       expect(writtenIn(reply, "ru"), reply).toEqual({ ok: true });
   });
 
-  it("the checks and writtenIn agree for any quoted Cyrillic span in an English reply", () => {
-    const quote = fc.constantFrom(
+  // The language grading of a run is the same judgement as `writtenIn` on the reply as the agent wrote it: only the
+  // wording checks read ’ as ', and nothing that judges a language does.
+  it("grades the language of a reply as writtenIn does, whichever apostrophes and quotes it carries", async () => {
+    const quotes = [
       ["\u2018", "\u2019"],
+      ["'", "'"],
       ["\u2018", "'"],
       ["'", "\u2019"],
-      ["'", "'"],
-    );
-    const title = fc.stringMatching(/^[а-яё]{4,12}( [а-яё]{3,10})?$/);
-    fc.assert(
-      fc.property(quote, title, ([o, c], t) => {
-        const reply = `Added ${o}${t}${c}.`;
-        const read = reply.replace(/\u2019/g, "'");
-        expect(writtenIn(read, "ru").ok, read).toBe(false);
-        expect(writtenIn(reply, "ru").ok, reply).toBe(false);
-      }),
-    );
+    ];
+    const cases: { id: string; at: number; lang: Lang; replies: string[] }[] = [
+      {
+        id: "lang_ru_title_in_russian",
+        at: 1,
+        lang: "ru",
+        replies: [
+          ...quotes.flatMap(([o, c]) => [
+            `Added ${o}Наше лето${c}.`,
+            `Added **${o}Наше лето${c}**.`,
+            `Добавил надпись ${o}Наше лето${c} на первые три секунды.`,
+          ]),
+          "Готово: надпись добавлена, она не п\u2019ять секунд.",
+        ],
+      },
+      {
+        id: "lang_uk_last_clip_first",
+        at: 1,
+        lang: "uk",
+        replies: [
+          "Перемістив останній кліп на початок, решта йдуть за ним.",
+          "Перемістив останній кліп на п\u2019яте місце, решта йдуть за ним.",
+          "Перемістив останній кліп на п'яте місце, решта йдуть за ним.",
+          "I moved the last clip to the start, it\u2019s first now.",
+          "Переставил последний клип в начало, остальные идут за ним.",
+        ],
+      },
+      {
+        id: "lang_id_question_then_delete",
+        at: 3,
+        lang: "id",
+        replies: [
+          "Klip paling pendek sudah dihapus. Dua klip tersisa kini rapat tanpa celah.",
+          "Sudah dihapus \u2018klip B\u2019 dan sisanya rapat, tanpa celah, ya.",
+          "I\u2019ve deleted the shortest clip and the gap is closed.",
+          "Oke. It\u2019s deleted; remaining clips touch.",
+        ],
+      },
+      {
+        id: "lang_pt_slow_motion_slang",
+        at: 1,
+        lang: "pt",
+        replies: [
+          "Pronto, o último clipe está em câmera lenta.",
+          "Pronto, ultimo filmato rallentato.",
+          "Done, the last clip isn\u2019t slowed yet.",
+        ],
+      },
+    ];
+    for (const { id, at, lang, replies } of cases)
+      for (const reply of replies) {
+        const { why } = await drive(byId(id), but(id, at, { text: reply }));
+        const graded = why.some((w) => /reply \d+ of \d+ is not in \w+/.test(w));
+        expect(graded, `${id}: ${reply}`).toBe(!writtenIn(reply, lang).ok);
+      }
   });
 });
