@@ -538,7 +538,9 @@ describe("cutting a slowed clip", () => {
           for (const trackId of ["v1", "a1"])
             expect(
               pieces(t, trackId).map((c) => [c.timeline_in, c.source_in, c.source_out]),
-            ).toEqual(pieces(sorted, trackId).map((c) => [c.timeline_in, c.source_in, c.source_out]));
+            ).toEqual(
+              pieces(sorted, trackId).map((c) => [c.timeline_in, c.source_in, c.source_out]),
+            );
           // Saved, each window is derived from its own span: none may run past the footage either.
           const done = applyTimelineTransition(slowPair(s), "split_clips", (tl) =>
             splitClips(

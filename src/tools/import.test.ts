@@ -902,7 +902,10 @@ describe("import_media", () => {
     it("refuses a web page whatever the caller's mimeType, the name or a kind claims, before reading it", async () => {
       for (const claim of [
         { source: { url: "https://example.test/track", mimeType: "audio/mp3" }, name: "Track" },
-        { source: { url: "https://example.test/track", mimeType: "audio/mpeg" }, name: "Track.mp3" },
+        {
+          source: { url: "https://example.test/track", mimeType: "audio/mpeg" },
+          name: "Track.mp3",
+        },
         { source: { url: "https://example.test/track.mp3" }, kind: "audio" },
       ]) {
         const page = answerPage();
