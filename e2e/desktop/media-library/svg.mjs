@@ -14,10 +14,11 @@
 //
 // `reimport` is the review's finding on #118: a linked SVG imported red, turned blue where it lies and imported again by
 // each door (MCP, the + button, File > Import Media, drops on the library, a track and the chat box) and relinked; what
-// came in must show blue in the picture drawn from it, the preview and an exported frame. Its tile, a clip's thumbnail
-// and the pictures a model is shown may keep the red one: #102's known issue art-daddy/backlog#390, marked as such. Its
-// files and project stand alone, so `node --experimental-websocket e2e/desktop/media-library/svg.mjs reimport` re-runs
-// only it.
+// came in must show blue in the picture drawn from it, in what inspect_media shows a model and in an exported frame.
+// Its tile, a clip's thumbnail and a generation reference's bytes may keep the red one (#102's known issue
+// art-daddy/backlog#390), and so may the stage until the project is opened again (found pre-existing by the QA of #118):
+// each marked as such. Its files and project stand alone, so
+// `node --experimental-websocket e2e/desktop/media-library/svg.mjs reimport` re-runs only it.
 //
 // It MOVES THE PC'S MOUSE and holds its button for about two seconds per drop (five drops): run it only inside the
 // real-app slot. The drop helper lets go only over this run's own window (by process id).
@@ -2840,11 +2841,11 @@ const KNOWN_STALE_STAGE =
   "pre-existing (#102, to file or fold into art-daddy/backlog#390): the stage keeps showing the old picture of a linked SVG changed where it lies and brought in again, for a clip placed before and one placed after";
 
 /** The review's finding: after a linked SVG turned from red to blue where it lies, what a second import of it by
- *  `door` brings in (`row`, placed as `clip`) must show blue in the picture the app draws from it and (reimport-export)
- *  an exported frame; the preview, its tile, its clip's thumbnail, what inspect_media shows a model and a generation
- *  reference's bytes (each made once before the change) are judged too, marked where #118 as narrowed keeps #102's
- *  behaviour (KNOWN_STALE, KNOWN_STALE_STAGE). `known` set for everything (relink) marks every check. Each is judged on
- *  what comes out, never on where a cache file is expected to be. */
+ *  `door` brings in (`row`, placed as `clip`) must show blue in the picture the app draws from it, in what inspect_media
+ *  shows a model (asked once before the change too) and (reimport-export) in an exported frame; the preview, its tile,
+ *  its clip's thumbnail and a generation reference's bytes (made once before the change) are judged too, marked where
+ *  #118 as narrowed keeps #102's behaviour (KNOWN_STALE, KNOWN_STALE_STAGE). `known` set for everything (relink) marks
+ *  every check. Each is judged on what comes out, never on where a cache file is expected to be. */
 async function judgeBlue(t, label, row, clip, { known = KNOWN_STALE, all = false } = {}) {
   const must = (what, ok, detail) =>
     all ? t.knownBug(known, what, ok, detail) : t.check(what, ok, detail);
@@ -2870,7 +2871,7 @@ async function judgeBlue(t, label, row, clip, { known = KNOWN_STALE, all = false
     t.check(`${label}: inspect_media shows a model a picture of it`, !!shown, brief(im.text, 200))
   ) {
     const s = colourShares(shown.file);
-    mark(
+    must(
       `${label}: what inspect_media shows a model is blue`,
       s.blue > 0.4 && s.red < 0.02,
       JSON.stringify(s),
@@ -3565,7 +3566,7 @@ async function exportAndJudge(t, label, placed, judge = null) {
  *  door; the second import must show blue everywhere. */
 const reimportScenario = (door, what) => ({
   name: `reimport-${door}`,
-  what: `The review's finding (art-daddy/artdaddy#118): a linked SVG imported red ${what}, turned blue where it lies, imported again the same way: the picture drawn from it and the preview show blue (an export: reimport-export); its tile, a clip's thumbnail and what a model is shown are judged against #102's known stale pictures; a clip placed before is recorded`,
+  what: `The review's finding (art-daddy/artdaddy#118): a linked SVG imported red ${what}, turned blue where it lies, imported again the same way: the picture drawn from it and what inspect_media shows a model are blue (an export: reimport-export); the preview, its tile, a clip's thumbnail and a reference's bytes are judged against the known stale pictures (art-daddy/backlog#390); a clip placed before is recorded`,
   exportProject: true,
   async run(t) {
     const file = t.state.files.reimport.doors[door];

@@ -80,9 +80,10 @@ MCP and the + button (scenario `corners`); pictures with clear parts as a model 
 an outside agent's Stop during a picture's first transparency probe, then the picture used again (`seen-stop`); the slow
 files in the app's own web view (`slow`); the close-time GC (`gc`); and the review's finding (`reimport-*`): a linked
 SVG imported red, turned blue where it lies, and imported again by each door. What the second import brings in must show
-blue in the picture drawn from it, the stage and an exported frame; its tile, a clip's thumbnail and the pictures a
-model is shown may keep the red one (art-daddy/backlog#390, marked as that known issue), and what a clip placed before
-the change shows is recorded.
+blue in the picture drawn from it, in what `inspect_media` shows a model and in an exported frame; its tile, a clip's
+thumbnail and a generation reference's bytes may keep the red one (art-daddy/backlog#390), and so may the stage until the
+project is opened again (found on #118's narrowed head and the same on staging by its code), each marked as that known
+issue. What a clip placed before the change shows is recorded, and what the stage shows once the project is opened again.
 
 To run them again on another commit, from the QA worktree with that commit merged in (no agent needed):
 
