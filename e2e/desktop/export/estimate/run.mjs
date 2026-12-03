@@ -11,7 +11,11 @@
 //   node e2e/desktop/export/estimate/run.mjs build-page --source <worktree> --out <dist>
 //   node e2e/desktop/export/estimate/run.mjs stage-shell --out <folder>
 //   node --experimental-websocket e2e/desktop/export/estimate/run.mjs run --label <name> --dist <dist> --shell <folder>
-//        --profile <web view folder> --rows <rows> [--seed-template <sample.json>]
+//        --rows <rows> [--profile <web view folder>] [--seed-template <sample.json>]
+//
+// rerun.ps1 beside this file does all three inside the real-app slot, and README.md says how to repeat a run on a commit.
+// Without --profile each row starts on a fresh history of its own. The run folder (reports/qa/export/estimate/<label>-<time>)
+// gets report.json (every check, time and history) and verdict.json ("verdict": "PASS" when every row asked for passed).
 //
 // Rows (comma-separated, run in the order given; P is 3 s of 720p, Q the same kind 400 times longer):
 //   look        a history left by another build loads: the page works and Export opens
@@ -137,7 +141,9 @@ if (cmd !== "run") {
 
 const label = arg("label", "run");
 const dist = path.resolve(arg("dist"));
-const profile = path.resolve(arg("profile"));
+// One web view folder for every row (--profile), or, without it, a fresh one for each row (the app is started again on it), so
+// no row's history depends on the rows before it.
+const profile = arg("profile") ? path.resolve(arg("profile")) : null;
 const rows = arg("rows", "normal").split(",").filter(Boolean);
 const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 const estimateRoot = path.join(root, "reports", "qa", "export", "estimate");
@@ -186,6 +192,8 @@ const brief = (h) =>
         mem: c?.memoryBytes ? round1(c.memoryBytes / GIB) : null,
         // What its time is worth to the estimate (round 2 of art-daddy/artdaddy#115): watched, disproved, or absent (saved before).
         ...(c?.timing ? { timing: c.timing } : {}),
+        // Its run's longest standstill the watch could not call waiting (art-daddy/artdaddy#121), when it had one.
+        ...(c?.standstillSeconds ? { still: round1(c.standstillSeconds) } : {}),
       }))
     : h;
 const ESTIMATE = `${DIALOG} [aria-label="export estimate"]`;
@@ -486,7 +494,6 @@ async function rowNormal(d) {
   const learned = added.map((c) => round1(c.elapsedSeconds));
   check("normal", "each learned time is a real span of that export (more than 0, at most Export-press-to-Done)", learned.length === 3 && learned.every((e, i) => e > 0 && e <= runs[i].fromPress + 0.5), { learned, fromPress: runs.map((r) => r.fromPress), saveToDone: runs.map((r) => r.took) });
   check("normal", "the third export's card expects a time near the real one, from this PC's exports", /^Expected: under a minute.*from earlier exports on this PC\.$/.test(runs[2].said ?? ""), `card "${runs[2].said}"; first "${runs[0].said}", second "${runs[1].said}"`);
-  if (added[0]) writeFileSync(path.join(estimateRoot, "p-sample.json"), JSON.stringify(added[0], null, 1));
 }
 
 async function rowShortStall(d) {
@@ -609,7 +616,7 @@ async function rowStall(d) {
  *  rung, over the 8 GiB an export may use whatever the PC has free: the memory is tight), in 60 s. 60 s is the most it can
  *  say without the app picking the faster setting for P (another encoder, so another kind). */
 function heavyOld(template) {
-  const { timing: _timing, ...rest } = template;
+  const { timing: _timing, standstillSeconds: _still, ...rest } = template;
   return { ...rest, elapsedSeconds: 60, memoryBytes: Math.round(2.5 * GIB), rung: 1 };
 }
 
@@ -636,12 +643,16 @@ async function exportWatched(d, name) {
 }
 
 async function rowHeavy(d) {
-  const tplFile = path.resolve(arg("seed-template", path.join(estimateRoot, "p-sample.json")));
-  let template = existsSync(tplFile) ? JSON.parse(readFileSync(tplFile, "utf8")) : null;
+  // The seed's shape comes from the build under test (one export of P), unless --seed-template names a saved sample.
+  const tplFile = arg("seed-template") ? path.resolve(arg("seed-template")) : null;
+  let template = tplFile ? JSON.parse(readFileSync(tplFile, "utf8")) : null;
   if (!template) {
+    const before = (await historyOf(d)).length;
     await projectWith(d, "template", P());
     await exportOnce(d, "heavy", "template.mp4");
-    template = (await historyOf(d)).at(-1);
+    const made = await historyOf(d);
+    if (made.length <= before) throw new Error("the template export of P was not learned: no sample to shape the old one on");
+    template = made.at(-1);
     note("heavy", `made a template sample: ${JSON.stringify(brief([template]))}`);
   }
   const seeded = [heavyOld(template)];
@@ -1005,16 +1016,19 @@ async function main() {
   if (!existsSync(path.join(dist, "index.html"))) throw new Error(`no built page in ${dist}`);
   const shellInfo = JSON.parse(readFileSync(path.join(shellDir, "build.json"), "utf8"));
   const pageInfo = JSON.parse(readFileSync(path.join(dist, "qa-build.json"), "utf8"));
-  report.build = { page: pageInfo, shell: { head: shellInfo.head, clean: shellInfo.clean, identifier: shellInfo.identifier, exeSha256: shellInfo.exeSha256, builtAt: shellInfo.builtAt, shim: !!shellInfo.shim }, profile };
+  report.build = { page: pageInfo, shell: { head: shellInfo.head, clean: shellInfo.clean, identifier: shellInfo.identifier, exeSha256: shellInfo.exeSha256, builtAt: shellInfo.builtAt, shim: !!shellInfo.shim }, profile: profile ?? "a fresh one per row" };
   const linkBefore = signInLinkTarget();
+  const linkKey = `HKCU\\Software\\Classes\\${process.env.ARTDADDY_QA_EXPORT_LINK_SCHEME}`;
+  const linkKeyBefore = spawnSync("reg", ["query", linkKey], { encoding: "utf8" }).status === 0;
   report.journalSetAside = clearJournal(path.join(runDir, "journal-before"));
   control("open");
   const backend = await startBackend(API_PORT);
   const { preview } = await import("vite");
   const server = await preview({ root, configFile: false, logLevel: "warn", build: { outDir: dist }, preview: { host: "127.0.0.1", port: PAGE_PORT, strictPort: true } });
+  const profileOf = (row) => profile ?? path.join(runDir, `profile-${row}`);
   app = new App(runDir);
-  app.webviewDir = profile;
-  mkdirSync(profile, { recursive: true });
+  app.webviewDir = profileOf(rows[0] ?? "run");
+  mkdirSync(app.webviewDir, { recursive: true });
   try {
     const boot = await app.launch("first launch");
     time("app.launch.to-menu", boot.ms);
@@ -1031,10 +1045,19 @@ async function main() {
     // The processor, not the graphics chip (Advanced settings > Graphics chip: Off, as this PC remembers it).
     await d.eval(`localStorage.setItem('artdaddy.chipPref.v1', 'off')`);
     const table = { look: rowLook, backstop: rowBackstop, normal: rowNormal, shortstall: rowShortStall, nearstall: rowNearStall, stall: rowStall, heavy: rowHeavy, sleep: rowSleep, reload: rowReload, relaunch: rowRelaunch, minimised: rowMinimised, fourhours: rowFourHours };
-    for (const row of rows) {
+    for (const [index, row] of rows.entries()) {
       console.log(`\n▶ ${row}`);
       const t0 = performance.now();
       try {
+        if (!table[row]) throw new Error(`no row named ${row}`);
+        if (!profile && index > 0) {
+          // A fresh history for this row: the app is quit and started again on a web view folder of its own.
+          await quitApp();
+          app.webviewDir = profileOf(row);
+          mkdirSync(app.webviewDir, { recursive: true });
+          await app.launch(`${row}: a fresh history`);
+          await app.d.eval(`localStorage.setItem('artdaddy.chipPref.v1', 'off')`);
+        }
         await table[row](await app.alive());
       } catch (e) {
         report.checks.push({ row, name: "the row ran to its end", ok: false, detail: String(e?.stack ?? e).slice(0, 1500) });
@@ -1068,8 +1091,23 @@ async function main() {
     await server.close();
     report.standIn = backend.seen;
     await backend.close();
+    // The test identity's link scheme, registered by its shell: removed again when this run made it.
+    if (!linkKeyBefore && spawnSync("reg", ["query", linkKey], { encoding: "utf8" }).status === 0)
+      spawnSync("reg", ["delete", linkKey, "/f"], { encoding: "utf8" });
     report.signInLink = { before: linkBefore, after: signInLinkTarget() };
     report.launches = app.launches;
+  }
+}
+
+/** Quit the app the way a person does (File > Exit), so its web view writes its storage away; a stop if it will not go. */
+async function quitApp() {
+  try {
+    const d = await app.alive();
+    await closeProject(d);
+    await openMenu(d, "File", "Exit");
+    if (!(await app.waitExit(30_000))) await app.stop();
+  } catch {
+    await app.stop();
   }
 }
 
@@ -1085,4 +1123,33 @@ report.ended = new Date().toISOString();
 writeFileSync(path.join(runDir, "report.json"), JSON.stringify(report, null, 2));
 const fails = report.checks.filter((c) => !c.ok);
 console.log(`\n${report.checks.length - fails.length} passed, ${fails.length} failed; report ${path.join(runDir, "report.json")}`);
-process.exit(failed || fails.length ? 1 : 0);
+// The verdict, for a person or a script: PASS only when every row asked for ran and every one of its checks passed.
+const byRow = Object.fromEntries(
+  rows.map((row) => {
+    const mine = report.checks.filter((c) => c.row === row);
+    return [row, mine.length === 0 ? "NOT RUN" : mine.every((c) => c.ok) ? "PASS" : "FAIL"];
+  }),
+);
+const verdict = !failed && rows.length > 0 && rows.every((row) => byRow[row] === "PASS") ? "PASS" : "FAIL";
+const verdictFile = path.join(runDir, "verdict.json");
+writeFileSync(
+  verdictFile,
+  JSON.stringify(
+    {
+      verdict,
+      rows: byRow,
+      failed: fails.map((c) => `[${c.row}] ${c.name}: ${c.detail.slice(0, 400)}`),
+      error: report.error ?? null,
+      page: report.build.page?.head ?? null,
+      shell: report.build.shell?.head ?? null,
+      version: report.build.version ?? null,
+      started: report.started,
+      ended: report.ended,
+      report: path.join(runDir, "report.json"),
+    },
+    null,
+    2,
+  ),
+);
+console.log(`VERDICT ${verdict} ${JSON.stringify(byRow)}\nverdict file: ${verdictFile}`);
+process.exit(verdict === "PASS" ? 0 : 1);
