@@ -1,26 +1,35 @@
 // QA of the export time estimate after a stall (art-daddy/backlog#366, art-daddy/artdaddy#115), in the REAL app with the
 // page as a release build serves it (`vite build --mode e2e`, served at the shell's devUrl: no dev server, no dev seam).
-// Judged on what a person sees (the Export dialog's "Expected: …" line, the questions) and on what the app keeps: the
-// export history in the web view's own storage (localStorage `artdaddy-export-calibration-v4`), the delivered file and
-// the export's command line. Every export runs on the processor (the Graphics chip switch at Off, as the export lane's
-// stall journeys do), so the encoder a run is learned under does not depend on when the chip's test ends.
+// Judged on what a person sees and on what the app keeps. In the shipped dialog (the new settings view) nothing is said of
+// the time before the click: a person reads it on the export card above the chat ("Expected: …, from earlier exports on
+// this PC", shown only when it is not a guess, and "Using a gentler setting to fit this PC's memory" for the gentle rung)
+// and in the questions Export asks ("This export will take many hours"). What the app keeps is the export history in the
+// web view's own storage (localStorage `artdaddy-export-calibration-v4`) and the delivered file. Every export runs on the
+// processor (the Graphics chip switch at Off, as the export lane's stall journeys do), so the encoder a run is learned
+// under does not depend on when the chip's test ends.
 //
 //   node e2e/desktop/export/estimate/run.mjs build-page --source <worktree> --out <dist>
 //   node e2e/desktop/export/estimate/run.mjs stage-shell --out <folder>
 //   node --experimental-websocket e2e/desktop/export/estimate/run.mjs run --label <name> --dist <dist> --shell <folder>
 //        --profile <web view folder> --rows <rows> [--seed-template <sample.json>]
 //
-// Rows (comma-separated, run in the order given):
-//   look        a history left by another build loads: open Export for a project of kind P and read what it expects
-//   backstop    then one export of P (the app picks the encoder): what it learned, and what the history keeps
-//   normal      two exports of P (3 s of 720p), then what Export expects for a third
+// Rows (comma-separated, run in the order given; P is 3 s of 720p, Q the same kind 400 times longer):
+//   look        a history left by another build loads: the page works and Export opens
+//   backstop    then two exports of P (the app picks the encoder): what they learned, what the history keeps, and what the
+//               second one's card expects
+//   normal      three exports of P: what each learned, and what the third one's card expects
 //   shortstall  an export of P whose encoder is held for under a minute (no question: the rule waits 3 min) is learned;
 //               does the next normal export of P, more than 8 times faster, take its time out of the estimate?
+//   nearstall   an export of P held 4 min before its first picture (no question: the rule waits 5 min there), then Q:
+//               is it asked "This export will take many hours"?
 //   stall       the owner's case: an export of P whose encoder stands still (the slow-PC shim suspends it), the
-//               no-progress question, Keep waiting, it moves again and finishes; then Export again for P, and for Q (the
-//               same kind, 400 times longer), pressing Export to see whether "This export will take many hours" is asked
-//   heavy       a saved history: a heavy project's sample (gentle rung, high memory peak, slow) and a later light one of the
-//               same shape that outruns it; the page loads it; then P is exported: which rung did the planner pick?
+//               no-progress question, Keep waiting, it moves again and finishes; then Export again for P, and for Q,
+//               pressing Export to see whether "This export will take many hours" is asked
+//   heavy       an old saved history (a build before the rule): the heavy project's sample, gentle rung, a memory peak the
+//               normal rung cannot fit; then a real export of a lighter project of the same shape; then the heavy project
+//               exported again: is its estimate sane, which rung did the planner pick, did it finish?
+//   sleep       the page stops running for 40 s (the debugger holds it: what a PC asleep looks like to the export's watch)
+//               (a) while the export renders, (b) while its file is checked and saved: is either run learned?
 //   reload      an export taken over by a reloaded page: does the history learn it?
 //   relaunch    art-daddy/backlog#87's journey: the same edit exported twice, quit, start again: does the restart teach it?
 //   minimised   an export that runs while the window is minimised for more than five minutes: learned or not, and how long
@@ -181,7 +190,8 @@ const brief = (h) =>
     : h;
 const ESTIMATE = `${DIALOG} [aria-label="export estimate"]`;
 
-/** Open Export and read the line under the settings once it has settled (the same words four looks running). */
+/** Open Export and read the line under the settings once it has settled (the same words four looks running). Only the
+ *  0.28.0 dialog has that line (the server's `quick_route` off); the shipped settings view has none, and this is null. */
 async function expected(d) {
   await openExportDialog(d);
   let last = null;
@@ -189,7 +199,7 @@ async function expected(d) {
   const end = Date.now() + 12_000;
   while (Date.now() < end) {
     const now = await d.eval(`document.querySelector(${JSON.stringify(ESTIMATE)})?.innerText?.trim() ?? null`);
-    same = now !== null && now === last ? same + 1 : 0;
+    same = now === last ? same + 1 : 0;
     last = now;
     if (same >= 4) break;
     await sleep(250);
@@ -207,7 +217,7 @@ async function questionWithin(d, ms) {
     const q = await d.eval(QUESTION).catch(() => null);
     if (q) return q;
     const s = await dialogState(d);
-    if (/Rendering|%/.test(s.status ?? "")) return null;
+    if (/Rendering|%/.test(s.status ?? "") || ["Done", "Failed", "Cancelled"].includes(s.status ?? "")) return null;
     await sleep(250);
   }
   return null;
@@ -315,15 +325,64 @@ async function projectWith(d, name, file) {
   return p;
 }
 
-/** Press Export, answer Save As, and answer a heads-up if one comes (its words kept). */
-async function startExport(d, file, { onQuestion = "Continue" } = {}) {
+/** Press Export, answer Save As, and answer a heads-up if one comes (its words kept). Then what the export card above the chat
+ *  says of it: in the shipped dialog (the new settings view) nothing is said before the click, so the card's "Expected: …" line
+ *  (shown only when it comes from this PC's earlier exports, never for a guess) and its rung line are where a person reads it. */
+async function startExport(d, file, { onQuestion = "Continue", readCard = true } = {}) {
+  await watchCard(d);
+  const pressedAt = performance.now();
   await pressInDialog(d, "Export");
   const answer = saveAs(app.pid, file, { timeoutMs: 180_000 });
   if (!answer.ok) throw new Error(`Save As: ${answer.reason ?? JSON.stringify(answer)}`);
   const savedAt = performance.now();
-  const question = await questionWithin(d, 8000);
+  const question = readCard ? await questionWithin(d, 8000) : null;
   if (question) await answerQuestion(d, question, onQuestion);
-  return { savedAt, question };
+  const card = readCard ? await cardOf(d, path.basename(file)) : null;
+  return { pressedAt, savedAt, question, card };
+}
+
+/** Every line the export card shows for an export, kept by the page as it appears (a short export's row is gone again
+ *  within a second or two, often before Save As has even closed on our side). */
+const WATCH_CARD = `(() => { window.__qaSeen = []; const seen = new Set();
+  const scan = () => { const card = document.querySelector('${CARD}'); if (!card) return;
+    for (const row of [...card.querySelectorAll('[data-testid=export-card-status]')].map((s) => s.parentElement)) {
+      if (!row) continue;
+      const name = ((row.innerText ?? '').match(/Exporting \\u201c([^\\u201d]+)\\u201d/) ?? [])[1] ?? null;
+      const expected = row.querySelector('[data-testid=export-card-expected]')?.innerText?.trim() ?? null;
+      const rung = [...row.querySelectorAll('div')].map((x) => (x.innerText ?? '').trim()).find((t) => /gentle(r|st) setting to fit/.test(t)) ?? null;
+      const key = name + '|' + expected + '|' + rung;
+      if (!seen.has(key)) { seen.add(key); window.__qaSeen.push({ at: Date.now(), name, expected, rung, text: (row.innerText ?? '').replace(/\\s+/g, ' ').trim().slice(0, 400) }); } } };
+  if (window.__qaObs) window.__qaObs.disconnect();
+  window.__qaObs = new MutationObserver(scan);
+  window.__qaObs.observe(document.body, { subtree: true, childList: true, characterData: true });
+  scan(); return 'watching'; })()`;
+const watchCard = (d) => d.eval(WATCH_CARD).catch(() => null);
+
+/** What the card showed for `name` (kept by WATCH_CARD): its "Expected" line and its rung line, once they have come (up to
+ *  `ms` while the export runs). */
+async function cardOf(d, name, ms = 6000) {
+  const end = Date.now() + ms;
+  let best = null;
+  let endedAt = null;
+  while (Date.now() < end) {
+    const rows = (await d.eval("window.__qaSeen ?? []").catch(() => [])).filter((r) => r.name === name);
+    if (rows.length) {
+      best = {
+        expected: rows.map((r) => r.expected).find(Boolean) ?? null,
+        rung: rows.map((r) => r.rung).find(Boolean) ?? null,
+        text: rows.at(-1).text,
+      };
+      if (best.expected && best.rung) return best;
+    }
+    const s = await dialogState(d);
+    if (["Done", "Failed", "Cancelled"].includes(s.status ?? "")) {
+      // The export is over: the card has said all it will about it.
+      endedAt ??= Date.now();
+      if (rows.length || Date.now() - endedAt > 1000) return best;
+    }
+    await sleep(150);
+  }
+  return best;
 }
 
 async function waitEnd(d, savedAt, ms = 900_000, looks = null) {
@@ -337,18 +396,20 @@ async function waitEnd(d, savedAt, ms = 900_000, looks = null) {
   }
 }
 
-/** One export of the open project to `name`, start to end, with what the dialog said first. */
+/** One export of the open project to `name`, start to end, with what the card said of it. */
 async function exportOnce(d, row, name, { mode = "open" } = {}) {
   control(mode);
-  const said = await expected(d);
+  await expected(d);
   const file = path.join(outDir, name);
-  const { savedAt, question } = await startExport(d, file);
+  const { pressedAt, savedAt, question, card } = await startExport(d, file);
   const end = await waitEnd(d, savedAt);
   const took = (performance.now() - savedAt) / 1000;
+  // The app times an export from the Export press, so the Save As dialog is inside the time it learns.
+  const fromPress = (performance.now() - pressedAt) / 1000;
   time(`${row}.save-to-done`, took * 1000);
   await pressInDialog(d, "Close").catch(() => {});
   await sleep(1500);
-  return { said, question, took: round1(took), status: end.status, file };
+  return { said: card?.expected ?? null, rungLine: card?.rung ?? null, card: card?.text ?? null, question, took: round1(took), fromPress: round1(fromPress), status: end.status, file };
 }
 
 async function encoderGone(ms = 30_000) {
@@ -381,50 +442,49 @@ async function reloadPage(d) {
 
 // ---- the rows ----
 const P = () => busyClip(fixtures, { seconds: 3, width: 1280, height: 720 });
+const LIGHT = () => busyClip(fixtures, { seconds: 1, width: 1280, height: 720 });
 const Q = () => colourClip(fixtures, { colour: "red", seconds: 1200, width: 1280, height: 720 });
 const LONG = () => busyClip(fixtures, { seconds: 30, width: 1280, height: 720 });
 
 async function rowLook(d) {
   const p = await projectWith(d, "look", P());
-  const said = await expected(d);
+  await openExportDialog(d);
+  const shown = (await dialogState(d)).all;
   await d.key("Escape");
   const page = await d.eval(`({ error: /Something went wrong/.test(document.body.innerText), path: location.pathname })`);
-  check("look", "a history saved by the other build loads: the page works and the dialog says an expectation", said !== null && !page.error, { said, page });
-  report.rowsRun.look = { project: p.id, said, history: brief(await historyOf(d)) };
+  check("look", "a history saved by the other build loads: the page works and Export opens", !!shown && !page.error, { page });
+  report.rowsRun.look = { project: p.id, dialog: shown, history: brief(await historyOf(d)) };
 }
 
 async function rowBackstop(d) {
   const before = await historyOf(d);
   const p = await projectWith(d, "backstop", P());
   const run = await exportOnce(d, "backstop", "backstop.mp4");
+  const mid = await historyOf(d);
+  const again = await exportOnce(d, "backstop", "backstop-again.mp4");
   const after = await historyOf(d);
-  const saidAfter = await expected(d);
-  const dialogAfter = (await dialogState(d)).all;
-  await d.key("Escape");
-  const worst = (h) => Math.max(0, ...h.filter((c) => (c.encoder ?? "x264-crf") === "x264-crf" && Math.round(c.workload?.durationSeconds ?? 0) === 3).map((c) => c.elapsedSeconds));
-  report.rowsRun.backstop = { project: p.id, run, before: brief(before), after: brief(after), saidAfter, dialogAfter };
-  check("backstop", "the export finished", run.status === "Done", run.status);
-  check("backstop", "Export then expects a sane time for P (under two minutes)", (secondsSaid(saidAfter) ?? Infinity) <= 120, saidAfter);
-  note("backstop", `the run was learned under ${after.length > before.length ? after.at(-1).encoder ?? "x264-crf" : "nothing"}; the slowest x264-crf sample of P: ${round1(worst(before))} s before, ${round1(worst(after))} s after`);
+  const worst = (h) => Math.max(0, ...h.filter((c) => (c.encoder ?? "x264-crf") === "x264-crf" && Math.round(c.workload?.durationSeconds ?? 0) === 3 && c.timing !== "disproved").map((c) => c.elapsedSeconds));
+  report.rowsRun.backstop = { project: p.id, run, again, before: brief(before), mid: brief(mid), after: brief(after) };
+  check("backstop", "both exports finished", run.status === "Done" && again.status === "Done", `${run.status}, ${again.status}`);
+  check("backstop", "the second export's card expects a sane time (not over two minutes for seconds)", (secondsSaid(again.said) ?? 0) <= 120, `card "${again.said}" (first: "${run.said}"); took ${run.took} s and ${again.took} s`);
+  note("backstop", `learned under ${JSON.stringify(brief(after.slice(before.length)))}; the slowest counted x264-crf time of P: ${round1(worst(before))} s before, ${round1(worst(after))} s after`);
 }
 
 async function rowNormal(d) {
   const before = await historyOf(d);
   const p = await projectWith(d, "normal", P());
   const runs = [];
-  for (const n of [1, 2]) runs.push(await exportOnce(d, "normal", `normal-${n}.mp4`));
-  const third = await expected(d);
-  await d.key("Escape");
+  for (const n of [1, 2, 3]) runs.push(await exportOnce(d, "normal", `normal-${n}.mp4`));
   const after = await historyOf(d);
   const added = after.slice(before.length);
   const files = [];
   for (const r of runs) files.push({ name: path.basename(r.file), sha256: await sha256(r.file), duration: probe(r.file).duration, decodes: decodesCleanly(r.file).ok });
-  report.rowsRun.normal = { project: p.id, clip: p.clip, runs, third, added: brief(added), files };
-  check("normal", "both exports finished", runs.every((r) => r.status === "Done"), runs.map((r) => r.status).join(", "));
-  check("normal", "each export added one sample to the history", added.length === 2, `${before.length} -> ${after.length}`);
+  report.rowsRun.normal = { project: p.id, clip: p.clip, runs, added: brief(added), files };
+  check("normal", "the exports finished", runs.every((r) => r.status === "Done"), runs.map((r) => r.status).join(", "));
+  check("normal", "each export added one sample to the history", added.length === 3, `${before.length} -> ${after.length}`);
   const learned = added.map((c) => round1(c.elapsedSeconds));
-  check("normal", "each learned time is the export's own (at most its Save-to-Done, and within 3 s of it)", learned.length === 2 && learned.every((e, i) => e <= runs[i].took + 0.5 && e >= runs[i].took - 3), { learned, took: runs.map((r) => r.took) });
-  check("normal", "Export then expects a time near the real one", (secondsSaid(third) ?? Infinity) <= 60, third);
+  check("normal", "each learned time is a real span of that export (more than 0, at most Export-press-to-Done)", learned.length === 3 && learned.every((e, i) => e > 0 && e <= runs[i].fromPress + 0.5), { learned, fromPress: runs.map((r) => r.fromPress), saveToDone: runs.map((r) => r.took) });
+  check("normal", "the third export's card expects a time near the real one, from this PC's exports", /^Expected: under a minute.*from earlier exports on this PC\.$/.test(runs[2].said ?? ""), `card "${runs[2].said}"; first "${runs[0].said}", second "${runs[1].said}"`);
   if (added[0]) writeFileSync(path.join(estimateRoot, "p-sample.json"), JSON.stringify(added[0], null, 1));
 }
 
@@ -436,9 +496,9 @@ async function rowShortStall(d) {
   const holdS = Math.round(Math.min(50, Math.max(20, 8 * base.took + 12 - base.took)));
   const before = await historyOf(d);
   control("suspend");
-  const said = await expected(d);
+  await expected(d);
   const file = path.join(outDir, "short-held.mp4");
-  const { savedAt } = await startExport(d, file);
+  const { savedAt, card: heldCard } = await startExport(d, file);
   const looks = [];
   while ((performance.now() - savedAt) / 1000 < holdS) {
     looks.push(await look(d, savedAt));
@@ -450,27 +510,25 @@ async function rowShortStall(d) {
   await pressInDialog(d, "Close").catch(() => {});
   await sleep(1500);
   const mid = await historyOf(d);
-  const saidMid = await expected(d);
-  await d.key("Escape");
   const next = await exportOnce(d, "shortstall", "short-next.mp4");
   const after = await historyOf(d);
-  const saidAfter = await expected(d);
-  await d.key("Escape");
+  const last = await exportOnce(d, "shortstall", "short-last.mp4");
   const held = mid.slice(before.length);
   const heldNow = held.length === 1 ? after.find((c) => c.elapsedSeconds === held[0].elapsedSeconds) : undefined;
   const counted = !!heldNow && heldNow.timing !== "disproved";
-  report.rowsRun.shortstall = { project: p.id, base: base.took, holdS, said, took, status: end.status, asked: looks.some(stalled), learned: brief(held), saidMid, next: next.took, saidAfter, heldAfter: brief(heldNow ? [heldNow] : []), counted, after: brief(after) };
+  report.rowsRun.shortstall = { project: p.id, base: { took: base.took, said: base.said }, holdS, heldCard: heldCard?.expected ?? null, took, status: end.status, asked: looks.some(stalled), learned: brief(held), next: { took: next.took, said: next.said }, last: { took: last.took, said: last.said }, heldAfter: brief(heldNow ? [heldNow] : []), counted, after: brief(after) };
   check("shortstall", "the held export finished without a question (the rule waits 3 min)", end.status === "Done" && !looks.some(stalled), `${took} s`);
-  note("shortstall", `held ${holdS} s: learned ${JSON.stringify(brief(held))}; Export then said "${saidMid}"; the next normal export took ${next.took} s; afterwards the held sample is ${heldNow ? `kept, its time ${counted ? "STILL COUNTED" : "disproved"}` : "gone"}; Export now says "${saidAfter}"`);
+  note("shortstall", `held ${holdS} s: learned ${JSON.stringify(brief(held))}; the next export's card said "${next.said}" (took ${next.took} s); afterwards the held sample is ${heldNow ? `kept, its time ${counted ? "STILL COUNTED" : "disproved"}` : "gone"}; the export after that: card "${last.said}" (took ${last.took} s)`);
 }
 
 async function rowStall(d) {
   const before = await historyOf(d);
   const p = await projectWith(d, "stall", P());
-  const saidBefore = await expected(d);
+  await expected(d);
   const file = path.join(outDir, "stalled.mp4");
   control("duty 50 1000");
-  const { savedAt, question: heads } = await startExport(d, file);
+  // The card is read later: the export must be caught near its start, before its first tenth is done.
+  const { savedAt, question: heads } = await startExport(d, file, { readCard: false });
   const looks = [];
   let l;
   for (;;) {
@@ -511,43 +569,66 @@ async function rowStall(d) {
   await sleep(2000);
   const after = await historyOf(d);
   const added = after.slice(before.length);
-  const saidAfter = await expected(d);
-  const dialogAfter = (await dialogState(d)).all;
-  await d.key("Escape");
   writeFileSync(path.join(runDir, "stall-looks.json"), JSON.stringify(looks, null, 1));
-  const out = { project: p.id, saidBefore, heads, heldAt, askedAfter, question: l.dialogStall, keptAt, movedAt, took, added: brief(added), saidAfter, dialogAfter };
+  // Export again for the same project: what the card expects now (and whether the app asks first), and what it then takes.
+  const again = await exportOnce(d, "stall", "again.mp4");
+  const afterAgain = await historyOf(d);
+  const out = { project: p.id, heads, heldAt, askedAfter, question: l.dialogStall, keptAt, movedAt, took, added: brief(added), again, againLearned: brief(afterAgain.slice(after.length)) };
   report.rowsRun.stall = out;
-  note("stall", `held at ${heldAt} s, asked ${askedAfter} s later, Keep waiting at ${keptAt} s, moved at ${movedAt} s, Done at ${took} s; the history gained ${JSON.stringify(brief(added))}; Export for the same project then said "${saidAfter}" (before the stall: "${saidBefore}")`);
+  note("stall", `held at ${heldAt} s, asked ${askedAfter} s later, Keep waiting at ${keptAt} s, moved at ${movedAt} s, Done at ${took} s; the history gained ${JSON.stringify(brief(added))}; exported again: the card said "${again.said}"${again.question ? `, asked first "${again.question.title}"` : ""}, it took ${again.took} s, learned under ${JSON.stringify(brief(afterAgain.slice(after.length)))}`);
+  check("stall", "exported again, the same project's card expects a time near its real one (under a minute)", /^Expected: under a minute/.test(again.said ?? "") && !again.question, `card "${again.said}", took ${again.took} s${again.question ? `; asked "${again.question.title}"` : ""}`);
   // Q: the same kind, 400 times longer.
   const q = await projectWith(d, "long", Q());
-  const saidLong = await expected(d);
+  await openExportDialog(d);
+  await watchCard(d);
   await pressInDialog(d, "Export");
   const answer = saveAs(app.pid, path.join(outDir, "long.mp4"), { timeoutMs: 180_000 });
   if (!answer.ok) throw new Error(`Save As: ${answer.reason ?? JSON.stringify(answer)}`);
   const asked = await questionWithin(d, 10_000);
+  let card = null;
   if (asked) await answerQuestion(d, asked, "Cancel");
   else {
-    await sleep(1500);
+    card = await cardOf(d, "long.mp4");
     await pressInDialog(d, "Cancel render").catch((e) => note("stall", `the long export's cancel: ${e.message}`));
     await encoderGone(30_000);
   }
   await sleep(1500);
   await pressInDialog(d, "Close").catch(() => {});
   await d.key("Escape");
-  out.long = { project: q.id, saidLong, asked };
-  note("stall", `Q (1200 s, the same kind): Export said "${saidLong}"; after Save As: ${asked ? `"${asked.title}": ${asked.text}` : "no question"}`);
+  out.long = { project: q.id, asked, card };
+  note("stall", `Q (1200 s, the same kind): after Save As ${asked ? `the app asked "${asked.title}": ${asked.text}` : `no question; the card said "${card?.expected}"`}`);
+  check("stall", 'Q is not asked "This export will take many hours"', !asked || !/many hours/.test(asked.title), asked ? `${asked.title}: ${asked.text}` : `card "${card?.expected}"`);
 }
 
-/** A saved history: a heavy project's sample (gentle rung, a high memory peak, slow) and a later light one of the same shape
- *  that took less than an eighth of its time. Their time per second of video stays under the line where the app picks the
- *  faster setting for P, so P's export is of this kind. */
-function heavyHistory(template) {
-  const workload = { ...template.workload, durationSeconds: 300 };
-  const base = { ...template, workload, finalBytes: template.finalBytes * 100 };
-  return [
-    { ...base, elapsedSeconds: 590, memoryBytes: Math.round(2.5 * GIB), rung: 1 },
-    { ...base, elapsedSeconds: 60, memoryBytes: Math.round(0.3 * GIB), rung: 1 },
-  ];
+/** The heavy project's old measurement, as a build from before the rule saved it (no `timing`): P's own shape and length, run
+ *  on the gentle rung with a memory peak the normal rung could never fit (2.5 GiB there converts to 11.25 GiB at the normal
+ *  rung, over the 8 GiB an export may use whatever the PC has free: the memory is tight), in 60 s. 60 s is the most it can
+ *  say without the app picking the faster setting for P (another encoder, so another kind). */
+function heavyOld(template) {
+  const { timing: _timing, ...rest } = template;
+  return { ...rest, elapsedSeconds: 60, memoryBytes: Math.round(2.5 * GIB), rung: 1 };
+}
+
+/** One export of the open project, with every export command it ran (the thread counts tell the rung). */
+async function exportWatched(d, name) {
+  await expected(d);
+  const { savedAt, card, question } = await startExport(d, path.join(outDir, name));
+  const commands = [];
+  const stop = Date.now() + 600_000;
+  let end;
+  for (;;) {
+    for (const proc of exportProcesses())
+      if (!commands.some((c) => c.pid === proc.pid)) commands.push({ pid: proc.pid, cmd: String(proc.cmd).replace(/ftp:\/\/export:[^@\s"]+@/g, "ftp://export:…@") });
+    end = await look(d, savedAt);
+    if (ended(end)) break;
+    if (Date.now() > stop) throw new Error(`${name} did not end`);
+    await sleep(150);
+  }
+  const took = round1((performance.now() - savedAt) / 1000);
+  await pressInDialog(d, "Close").catch(() => {});
+  await sleep(2000);
+  const threads = commands.map((c) => [...c.cmd.matchAll(/-threads(?::v)?\s+(\d+)|threads=(\d+)/g)].map((m) => m[1] ?? m[2]).join("/"));
+  return { said: card?.expected ?? null, rungLine: card?.rung ?? null, card: card?.text ?? null, question, status: end.status, took, threads, commands };
 }
 
 async function rowHeavy(d) {
@@ -559,36 +640,111 @@ async function rowHeavy(d) {
     template = (await historyOf(d)).at(-1);
     note("heavy", `made a template sample: ${JSON.stringify(brief([template]))}`);
   }
-  const seeded = heavyHistory(template);
+  const seeded = [heavyOld(template)];
   await closeProject(d);
   await d.eval(`localStorage.setItem('${KEY}', ${JSON.stringify(JSON.stringify(seeded))}), 'seeded'`);
   // The page reads the saved history as it loads.
   d = await reloadPage(d);
+  // A lighter project of the same shape, exported later (a real export: 1 s of the same picture).
+  await projectWith(d, "light", LIGHT());
+  const light = await exportWatched(d, "light.mp4");
+  const mid = await historyOf(d);
+  // The heavy project, exported again.
   const p = await projectWith(d, "heavy", P());
-  const said = await expected(d);
-  const { savedAt } = await startExport(d, path.join(outDir, "heavy.mp4"));
-  const commands = [];
-  const stop = Date.now() + 600_000;
-  let end;
-  for (;;) {
-    for (const proc of exportProcesses())
-      if (!commands.some((c) => c.pid === proc.pid)) commands.push({ pid: proc.pid, cmd: String(proc.cmd).replace(/ftp:\/\/export:[^@\s"]+@/g, "ftp://export:…@") });
-    end = await look(d, savedAt);
-    if (ended(end)) break;
-    if (Date.now() > stop) throw new Error("the heavy-shaped export did not end");
-    await sleep(150);
-  }
-  await pressInDialog(d, "Close").catch(() => {});
-  await sleep(2000);
+  const heavy = await exportWatched(d, "heavy.mp4");
   const after = await historyOf(d);
   const newest = after.at(-1);
-  const threads = commands.map((c) => [...c.cmd.matchAll(/-threads(?::v)?\s+(\d+)|threads=(\d+)/g)].map((m) => m[1] ?? m[2]).join("/"));
-  report.rowsRun.heavy = { project: p.id, seeded: brief(seeded), said, status: end.status, after: brief(after), threads };
-  writeFileSync(path.join(runDir, "heavy-commands.json"), JSON.stringify(commands, null, 1));
-  check("heavy", "the heavy-shaped export finished (no memory stop)", end.status === "Done", end.status);
-  check("heavy", "the planner picked the gentle rung (the run's own sample says rung 1)", (newest?.rung ?? 0) === 1, JSON.stringify(brief([newest])));
-  check("heavy", "the heavy project's memory peak is still in the saved history afterwards", after.some((c) => (c.memoryBytes ?? 0) >= 2 * GIB), JSON.stringify(brief(after)));
-  note("heavy", `the export's thread counts (-threads per command): ${threads.join(" | ")}`);
+  const old = after.find((c) => (c.memoryBytes ?? 0) >= 2 * GIB);
+  report.rowsRun.heavy = {
+    project: p.id,
+    seeded: brief(seeded),
+    light: { said: light.said, rungLine: light.rungLine, status: light.status, took: light.took, threads: light.threads },
+    afterLight: brief(mid),
+    heavy: { said: heavy.said, rungLine: heavy.rungLine, card: heavy.card, question: heavy.question, status: heavy.status, took: heavy.took, threads: heavy.threads },
+    after: brief(after),
+  };
+  writeFileSync(path.join(runDir, "heavy-commands.json"), JSON.stringify({ light: light.commands, heavy: heavy.commands }, null, 1));
+  check("heavy", "the light export finished", light.status === "Done", `${light.status}, ${light.took} s, card said "${light.said}"`);
+  note("heavy", `after the light export the old heavy sample is ${old ? `kept (timing: ${old.timing ?? "none"})` : "GONE"}: ${JSON.stringify(brief(mid))}`);
+  check("heavy", "the heavy project's estimate is not absurd (the card's Expected line is not over two minutes for an export of seconds)", (secondsSaid(heavy.said) ?? Infinity) <= 120, `card "${heavy.said}", took ${heavy.took} s`);
+  check("heavy", "the heavy project's export finished (no memory stop)", heavy.status === "Done", heavy.status);
+  check("heavy", "the planner still picked the gentle rung for it (its own sample says rung 1, the card says so)", (newest?.rung ?? 0) === 1 && /gentler setting/.test(heavy.rungLine ?? ""), `${JSON.stringify(brief([newest]))}; card "${heavy.rungLine}"`);
+  check("heavy", "the old heavy sample's memory peak is still in the saved history", !!old, JSON.stringify(brief(after)));
+  note("heavy", `thread counts per export command: light ${light.threads.join(" | ")}; heavy ${heavy.threads.join(" | ")}`);
+}
+
+/** The page stops running for `seconds`: the debugger holds its JavaScript, so no timer of the page fires. To the export's
+ *  watch that is what a PC asleep looks like (a gap between its ticks); the export's own processes go on. */
+async function pausePage(d, seconds) {
+  await d.cdp.send("Debugger.enable");
+  await d.cdp.send("Debugger.pause");
+  await sleep(seconds * 1000);
+  await d.cdp.send("Debugger.resume").catch(() => {});
+  await d.cdp.send("Debugger.disable").catch(() => {});
+}
+
+async function rowSleep(d) {
+  const PAUSE_S = 40;
+  // (a) while it renders.
+  let before = await historyOf(d);
+  await projectWith(d, "sleep render", LONG());
+  control("duty 100 1000");
+  const saidA = await expected(d);
+  const a = await startExport(d, path.join(outDir, "sleep-render.mp4"));
+  let l;
+  for (;;) {
+    l = await look(d, a.savedAt);
+    if ((percentOf(l.status) ?? 0) >= 10 || ended(l)) break;
+    await sleep(500);
+  }
+  if (ended(l)) throw new Error(`the export ended before the page could be stopped: ${l.status}`);
+  const pausedA = l.at;
+  await pausePage(d, PAUSE_S);
+  control("open");
+  const endA = await waitEnd(d, a.savedAt, 600_000);
+  const tookA = round1((performance.now() - a.savedAt) / 1000);
+  await pressInDialog(d, "Close").catch(() => {});
+  await sleep(2000);
+  let after = await historyOf(d);
+  const addedA = after.slice(before.length);
+  check("sleep", "(a) the export the page stopped watching for 40 s while it rendered finished", endA.status === "Done", endA.status);
+  check("sleep", "(a) and taught the estimate nothing", addedA.length === 0, `stopped at ${pausedA} s, took ${tookA} s; learned ${JSON.stringify(brief(addedA))}`);
+  // (b) after the render, while the file is checked and saved (round 2's SleepWatch).
+  const tries = [];
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    before = await historyOf(d);
+    await projectWith(d, `sleep check ${attempt}`, LONG());
+    control("open");
+    const said = await expected(d);
+    const b = await startExport(d, path.join(outDir, `sleep-check-${attempt}.mp4`), { readCard: false });
+    let caught = null;
+    for (;;) {
+      const s = await dialogState(d);
+      if (/Checking the file/.test(s.status ?? "")) {
+        caught = round1((performance.now() - b.savedAt) / 1000);
+        break;
+      }
+      if (["Done", "Failed", "Cancelled"].includes(s.status ?? "") || (performance.now() - b.savedAt) / 1000 > 600) break;
+      await sleep(80);
+    }
+    if (caught !== null) await pausePage(d, PAUSE_S);
+    const end = await waitEnd(d, b.savedAt, 300_000);
+    const took = round1((performance.now() - b.savedAt) / 1000);
+    await pressInDialog(d, "Close").catch(() => {});
+    await sleep(2000);
+    after = await historyOf(d);
+    const added = after.slice(before.length);
+    tries.push({ attempt, said, caught, took, status: end.status, added: brief(added) });
+    if (caught === null) {
+      note("sleep", `(b) attempt ${attempt}: the file check went by before it could be caught (took ${took} s); learned ${JSON.stringify(brief(added))}`);
+      continue;
+    }
+    check("sleep", "(b) the export whose page stopped for 40 s during the file check finished", end.status === "Done", end.status);
+    check("sleep", "(b) and taught the estimate nothing", added.length === 0, `stopped at ${caught} s ("Checking the file"), took ${took} s; learned ${JSON.stringify(brief(added))}`);
+    break;
+  }
+  report.rowsRun.sleep = { a: { said: saidA, pausedAt: pausedA, took: tookA, status: endA.status, added: brief(addedA) }, b: tries };
+  if (!tries.some((t) => t.caught !== null)) note("sleep", "(b) NOT RUN: the check stage was never caught on screen");
 }
 
 async function rowReload(d) {
@@ -758,6 +914,54 @@ async function rowFourHours(d) {
   await reloadPage(d);
 }
 
+/** A hold shorter than the no-progress rule (before the first picture the rule waits 5 min): nothing is asked, and the run is
+ *  learned as this PC working. Then Q, the same kind 400 times longer: is it asked "This export will take many hours"? */
+async function rowNearStall(d) {
+  const HOLD_S = 240;
+  const before = await historyOf(d);
+  const p = await projectWith(d, "nearstall", P());
+  control("suspend");
+  await expected(d);
+  const { savedAt } = await startExport(d, path.join(outDir, "near-held.mp4"));
+  const looks = [];
+  while ((performance.now() - savedAt) / 1000 < HOLD_S) {
+    const l = await look(d, savedAt);
+    looks.push(l);
+    if (stalled(l) || ended(l)) break;
+    await sleep(3000);
+  }
+  control("open");
+  const end = await waitEnd(d, savedAt, 300_000, looks);
+  const took = round1((performance.now() - savedAt) / 1000);
+  await pressInDialog(d, "Close").catch(() => {});
+  await sleep(2000);
+  const after = await historyOf(d);
+  const added = after.slice(before.length);
+  writeFileSync(path.join(runDir, "nearstall-looks.json"), JSON.stringify(looks, null, 1));
+  check("nearstall", `the export held ${HOLD_S} s before its first picture finished, with no question (the rule waits 5 min there)`, end.status === "Done" && !looks.some(stalled), `${end.status}, ${took} s`);
+  note("nearstall", `learned ${JSON.stringify(brief(added))}`);
+  const q = await projectWith(d, "nearstall long", Q());
+  await openExportDialog(d);
+  await watchCard(d);
+  await pressInDialog(d, "Export");
+  const answer = saveAs(app.pid, path.join(outDir, "near-long.mp4"), { timeoutMs: 180_000 });
+  if (!answer.ok) throw new Error(`Save As: ${answer.reason ?? JSON.stringify(answer)}`);
+  const asked = await questionWithin(d, 10_000);
+  let card = null;
+  if (asked) await answerQuestion(d, asked, "Cancel");
+  else {
+    card = await cardOf(d, "near-long.mp4");
+    await pressInDialog(d, "Cancel render").catch((e) => note("nearstall", `the long export's cancel: ${e.message}`));
+    await encoderGone(30_000);
+  }
+  await sleep(1500);
+  await pressInDialog(d, "Close").catch(() => {});
+  await d.key("Escape");
+  report.rowsRun.nearstall = { project: p.id, holdS: HOLD_S, took, status: end.status, added: brief(added), long: { project: q.id, asked, card } };
+  note("nearstall", `Q (1200 s, the same kind): after Save As ${asked ? `the app asked "${asked.title}": ${asked.text}` : `no question; the card said "${card?.expected}"`}`);
+  check("nearstall", 'after a hold shorter than the rule, Q is not asked "This export will take many hours"', !asked || !/many hours/.test(asked.title), asked ? `${asked.title}: ${asked.text}` : `card "${card?.expected}"`);
+}
+
 // ---- clean-up ----
 /** The Delete button on this project's row of Open Project (the list holds the owner's projects too: only this exact name). */
 const DELETE_OF = (name) => `[...document.querySelectorAll('button[title="Delete"]')].find((x) => [...(x.parentElement?.querySelectorAll('button') ?? [])].some((b) => (b.innerText ?? '').trim() === ${JSON.stringify(name)}))`;
@@ -822,7 +1026,7 @@ async function main() {
     note("start", `history at start: ${JSON.stringify(report.histories.atStart)}`);
     // The processor, not the graphics chip (Advanced settings > Graphics chip: Off, as this PC remembers it).
     await d.eval(`localStorage.setItem('artdaddy.chipPref.v1', 'off')`);
-    const table = { look: rowLook, backstop: rowBackstop, normal: rowNormal, shortstall: rowShortStall, stall: rowStall, heavy: rowHeavy, reload: rowReload, relaunch: rowRelaunch, minimised: rowMinimised, fourhours: rowFourHours };
+    const table = { look: rowLook, backstop: rowBackstop, normal: rowNormal, shortstall: rowShortStall, nearstall: rowNearStall, stall: rowStall, heavy: rowHeavy, sleep: rowSleep, reload: rowReload, relaunch: rowRelaunch, minimised: rowMinimised, fourhours: rowFourHours };
     for (const row of rows) {
       console.log(`\n▶ ${row}`);
       const t0 = performance.now();
