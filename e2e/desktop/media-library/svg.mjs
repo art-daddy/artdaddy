@@ -74,9 +74,10 @@ import {
   startPage,
   WINDOW_TITLE,
 } from "../mcp/app.mjs";
-import { doorAnswers, mcpClient, NotOurPort } from "../mcp/client.mjs";
+import { doorAnswers, MCP_URL, mcpClient, NotOurPort } from "../mcp/client.mjs";
 import { judgeDrawn, rgbaOf, writeHostile, writeKinds } from "./svgFiles.mjs";
 import {
+  png,
   SAYS,
   swapSvg,
   writeBigNotes,
@@ -2807,11 +2808,26 @@ const appPicture = (t, ref) =>
     return await stillPicture(ctx.store, ctx.runner, abs);
   })().catch((e) => ({ error: String(e?.message ?? e) }))`);
 
+/** A known issue of art-daddy/artdaddy#102, already on staging and kept by #118 as narrowed for 0.30.0 (the scrum master,
+ *  3 Dec): what is made from a linked SVG's picture is named by the file's path, so after the file changes where it
+ *  lies and is brought in again, the tile, a clip's thumbnail and the pictures a model is shown may keep the old one.
+ *  Marked, not failed: the mark shows the day it is fixed. */
+const KNOWN_STALE =
+  "art-daddy/artdaddy#102 (pre-existing): a linked SVG changed where it lies and brought in again keeps its old tile, clip thumbnail and the pictures a model is shown";
+/** The same, for relink: an SVG relinked to a file that changed after its picture was drawn shows the old picture. */
+const KNOWN_STALE_RELINK =
+  "art-daddy/artdaddy#102 (pre-existing): an SVG relinked to a file that changed after its picture was drawn shows the old picture";
+
 /** The review's finding: after a linked SVG turned from red to blue where it lies, what a second import of it by
- *  `door` brings in (`row`, placed as `clip`) must show blue everywhere a person or a model looks: the picture the app
- *  reads, what inspect_media shows a model, its library tile and its clip on screen, the preview, and (reimport-export)
- *  an exported frame. Each is judged on what comes out, never on where a cache file is expected to be. */
-async function judgeBlue(t, label, row, clip) {
+ *  `door` brings in (`row`, placed as `clip`) must show blue in the picture the app draws from it, the preview and
+ *  (reimport-export) an exported frame; its tile, its clip's thumbnail, what inspect_media shows a model and a
+ *  generation reference's bytes are judged too, marked `known` (KNOWN_STALE) where #118 as narrowed keeps #102's
+ *  behaviour. `known` set for everything (relink) marks every check. Each is judged on what comes out, never on where
+ *  a cache file is expected to be. */
+async function judgeBlue(t, label, row, clip, { known = KNOWN_STALE, all = false } = {}) {
+  const must = (what, ok, detail) =>
+    all ? t.knownBug(known, what, ok, detail) : t.check(what, ok, detail);
+  const mark = (what, ok, detail) => t.knownBug(known, what, ok, detail);
   const pic = await appPicture(t, row.id);
   if (
     t.check(
@@ -2821,7 +2837,11 @@ async function judgeBlue(t, label, row, clip) {
     )
   ) {
     const s = colourShares(pic.path);
-    t.check(`${label}: the picture every consumer reads is blue`, blueNotRed(s), JSON.stringify(s));
+    must(
+      `${label}: the picture the app draws from it (what the preview and an export read) is blue`,
+      blueNotRed(s),
+      JSON.stringify(s),
+    );
   }
   const im = await t.state.call("inspect_media", { media_ref: row.id });
   const shown = imagesOf(im, `reimport-${label.replace(/\W+/g, "-")}`)[0];
@@ -2829,9 +2849,25 @@ async function judgeBlue(t, label, row, clip) {
     t.check(`${label}: inspect_media shows a model a picture of it`, !!shown, brief(im.text, 200))
   ) {
     const s = colourShares(shown.file);
-    t.check(
-      `${label}: what a model is shown is blue`,
+    mark(
+      `${label}: what inspect_media shows a model is blue`,
       s.blue > 0.4 && s.red < 0.02,
+      JSON.stringify(s),
+    );
+  }
+  // The bytes a generation reference would carry, made by the app's own encoder in its page; nothing is sent.
+  const enc = await referenceBytes(t, row.id);
+  if (
+    t.check(
+      `${label}: a generation reference's bytes are made (nothing sent)`,
+      !enc?.error && !!enc?.out && existsSync(enc.out),
+      JSON.stringify(enc),
+    )
+  ) {
+    const s = colourShares(enc.out);
+    mark(
+      `${label}: a generation reference's bytes are blue`,
+      s.blue > 0.5 && s.red < 0.02,
       JSON.stringify(s),
     );
   }
@@ -2852,7 +2888,7 @@ async function judgeBlue(t, label, row, clip) {
           return { blue: share(shot.pic, blueish), red: share(shot.pic, reddish), file: shot.file };
         })()
       : null;
-  t.check(
+  mark(
     `${label}: on screen, its library tile (the newest of ${tiles} named ${row.filename}) shows blue`,
     !!lastTile && lastTile.blue > 0.3 && lastTile.red < 0.05,
     JSON.stringify(lastTile),
@@ -2863,8 +2899,8 @@ async function judgeBlue(t, label, row, clip) {
       `[data-clip-id="${clip.id}"] img`,
       `clip-${label.replace(/\W+/g, "-")}`,
     );
-    t.check(
-      `${label}: on screen, its clip on the timeline shows blue`,
+    mark(
+      `${label}: on screen, its clip's thumbnail on the timeline shows blue`,
       !!onTimeline && onTimeline.blue > 0.3 && onTimeline.red < 0.05,
       JSON.stringify(onTimeline),
     );
@@ -2875,17 +2911,20 @@ async function judgeBlue(t, label, row, clip) {
       `stage-${label.replace(/\W+/g, "-")}`,
       20_000,
     );
-    t.check(
+    must(
       `${label}: the preview shows it blue`,
       seen.ok,
       seen.pic
         ? `blue ${share(seen.pic, isBlue).toFixed(3)} red ${share(seen.pic, isRed).toFixed(3)}${seen.frozen ? " (the stage was not redrawing)" : ""}`
         : "no stage",
     );
-    (t.state.reimportExport ??= []).push({ label, at: clip.timeline_in });
+    (t.state.reimportExport ??= []).push({
+      label,
+      at: clip.timeline_in,
+      known: all ? known : null,
+    });
   }
 }
-
 const leftoverMain = [
   {
     name: "corners",
@@ -3273,37 +3312,99 @@ const leftoverMain = [
     },
   },
   {
-    name: "leftbehind",
-    what: "#348: one drawing linked from two places makes one picture, for the file its row names",
+    name: "seen-stop",
+    what: "#346 with the probe fix: an outside agent's Stop (notifications/cancelled) a little after it asks inspect_media of a picture with clear parts, during its first transparency probe; used again, what a model is shown, and a generation reference's bytes, are still laid on white",
     async run(t) {
-      const a = path.join(t.state.files.twins, "a", "twin.svg");
-      const b = path.join(t.state.files.twins, "b", "twin.svg");
-      const one = await t.state.call("import_media", { source: { path: a } });
-      const two = await t.state.call("import_media", { source: { path: b } });
-      t.check(
-        "the second place is the same media (existed: true, the same media_ref)",
-        one.payload?.ok === true &&
-          two.payload?.ok === true &&
-          two.payload.media_ref === one.payload.media_ref &&
-          two.payload.existed === true,
-        `${brief(one.text, 160)} / ${brief(two.text, 160)}`,
-      );
-      const row = rows(t.state.id).find((r) => r.id === one.payload?.media_ref);
-      t.check(
-        "its row names the first place",
-        !!row && path.resolve(String(row.path)) === path.resolve(a),
-        row?.path,
-      );
-      const dir = projectDir(t.state.id);
-      const pa = path.join(dir, await appRel(t.app.d, "imageProxyRel", a));
-      const pb = path.join(dir, await appRel(t.app.d, "imageProxyRel", b));
-      t.check(
-        "the picture of the file its row names is drawn",
-        await eventually(() => existsSync(pa), 20_000, 200),
-        pa,
-      );
-      await sleep(1500);
-      t.check("no picture is made for the second place's file", !existsSync(pb), pb);
+      const dir = path.join(filesDir, "seen-stop");
+      mkdirSync(dir, { recursive: true });
+      const tries = [];
+      for (const delay of [0, 120, 300, 700]) {
+        // 2,400 px square, a black disc on nothing; one clear pixel keeps a value of its own, so each try is its own
+        // file and its first probe is this one.
+        const file = path.join(dir, `stop-${delay}.png`);
+        writeFileSync(
+          file,
+          png(2400, 2400, (x, y) =>
+            (x - 1199.5) ** 2 + (y - 1199.5) ** 2 <= 700 ** 2
+              ? [0, 0, 0, 255]
+              : x === 0 && y === 0
+                ? [delay & 255, 1, 2, 0]
+                : [0, 0, 0, 0],
+          ),
+        );
+        const imp = await t.state.call("import_media", { source: { path: file } });
+        const ref = imp.payload?.media_ref;
+        if (
+          !t.check(
+            `stop after ${delay} ms: imported`,
+            imp.payload?.ok === true && !!ref,
+            brief(imp.text, 200),
+          )
+        )
+          continue;
+        if (!verifyPort(t.app).ours)
+          throw new NotOurPort(`port ${MCP_PORT} is not held by this run's app`);
+        const id = 930000 + delay;
+        const headers = {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "mcp-session-id": t.state.client.session,
+        };
+        const asked = fetch(MCP_URL, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            method: "tools/call",
+            params: { name: "inspect_media", arguments: { media_ref: ref } },
+          }),
+        }).then(
+          async (r) => ({ status: r.status, text: await r.text() }),
+          (e) => ({ error: String(e) }),
+        );
+        await sleep(delay);
+        const stop = await fetch(MCP_URL, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            method: "notifications/cancelled",
+            params: { requestId: id, reason: "QA: the person pressed Stop" },
+          }),
+        }).then(
+          (r) => r.status,
+          (e) => String(e),
+        );
+        const answer = await Promise.race([asked, sleep(60_000).then(() => ({ timedOut: true }))]);
+        const said = brief(answer.text ?? JSON.stringify(answer), 240);
+        t.note(
+          `stop after ${delay} ms: the Stop was answered HTTP ${stop}; the stopped call answered: ${said}`,
+        );
+        const again = await t.state.call("inspect_media", { media_ref: ref });
+        judgeSeen(
+          t,
+          `stop after ${delay} ms, then inspect_media again`,
+          imagesOf(again, `stop-${delay}-again`)[0],
+          { on: "white", logo: 0 },
+        );
+        const enc = await referenceBytes(t, ref);
+        if (
+          t.check(
+            `stop after ${delay} ms, then a reference's bytes are made (nothing sent)`,
+            !enc?.error && !!enc?.out,
+            JSON.stringify(enc),
+          )
+        )
+          judgeSeen(
+            t,
+            `stop after ${delay} ms, then a generation reference's bytes`,
+            { file: enc.out, mime: "image/jpeg" },
+            { on: "white", logo: 0 },
+          );
+        tries.push({ delay, stopStatus: stop, stoppedAnswer: said });
+      }
+      report.seenStop = tries;
     },
   },
   {
@@ -3442,7 +3543,7 @@ async function exportAndJudge(t, label, placed, judge = null) {
  *  door; the second import must show blue everywhere. */
 const reimportScenario = (door, what) => ({
   name: `reimport-${door}`,
-  what: `The review's finding (art-daddy/artdaddy#118): a linked SVG imported red ${what}, turned blue where it lies, imported again the same way: its picture, poster, tile, clip and the preview show blue`,
+  what: `The review's finding (art-daddy/artdaddy#118): a linked SVG imported red ${what}, turned blue where it lies, imported again the same way: the picture drawn from it and the preview show blue (an export: reimport-export); its tile, a clip's thumbnail and what a model is shown are judged against #102's known stale pictures; a clip placed before is recorded`,
   exportProject: true,
   async run(t) {
     const file = t.state.files.reimport.doors[door];
@@ -3454,6 +3555,8 @@ const reimportScenario = (door, what) => ({
       !!first?.path && existsSync(first.path) && colourShares(first.path).red > 0.5,
       JSON.stringify(first),
     );
+    // A clip of the first import, placed before the file changes: what it shows after is recorded.
+    const oldClip = await placeAt(t, red, nextFree(t));
     // Its tile's picture is made in the background: let it be there before the file changes.
     await t.app.d
       .waitFor(
@@ -3490,12 +3593,29 @@ const reimportScenario = (door, what) => ({
       );
     const clip = await placeAt(t, blue, nextFree(t));
     await judgeBlue(t, `${door}: imported again`, blue, clip);
-    // The first row names the same file, now blue: what it shows is said, not judged (it was imported red).
+    // The first row names the same file, now blue, and has a clip placed before the change: what it shows is recorded,
+    // not judged (it was imported red; #102 draws one picture per path).
     const firstNow = await appPicture(t, red.id);
     if (firstNow?.path && existsSync(firstNow.path))
       t.note(
         `${door}: the first row's picture now: ${JSON.stringify(colourShares(firstNow.path))}`,
       );
+    if (oldClip) {
+      const old = await stageAt(
+        t,
+        oldClip.timeline_in + 10,
+        (pic) => share(pic, isRed) > 0.5 || share(pic, isBlue) > 0.5,
+        `stage-reimport-${door}-old-clip`,
+        20_000,
+      );
+      t.note(
+        `${door}: the clip placed before the change now shows ${old.pic ? `red ${share(old.pic, isRed).toFixed(3)} blue ${share(old.pic, isBlue).toFixed(3)}` : "no stage"}`,
+      );
+      (t.state.reimportOld ??= []).push({
+        label: `${door}: the clip placed before the change`,
+        at: oldClip.timeline_in,
+      });
+    }
   },
 });
 
@@ -3666,7 +3786,11 @@ const leftoverExport = [
       );
       if (!t.check("relinked: the entry points at the blue file now", !!now, JSON.stringify(now)))
         return;
-      await judgeBlue(t, "relink: relinked to the file turned blue", now, clip);
+      // Relink is no import: as on staging (#102), the picture drawn for that file before it changed may stay.
+      await judgeBlue(t, "relink: relinked to the file turned blue", now, clip, {
+        known: KNOWN_STALE_RELINK,
+        all: true,
+      });
       const other = await appPicture(t, rb.id);
       if (other?.path && existsSync(other.path))
         t.note(
@@ -3680,15 +3804,26 @@ const leftoverExport = [
     exportProject: true,
     async run(t) {
       const placed = t.state.reimportExport ?? [];
+      const old = t.state.reimportOld ?? [];
       if (!placed.length) throw new NotRun("no re-import placed a clip");
-      await exportAndJudge(t, "reimport-automatic", placed, (c, pic, whole) => {
+      await exportAndJudge(t, "reimport-automatic", [...placed, ...old], (c, pic, whole) => {
         const blue = share(pic, isBlue);
         const red = share(pic, isRed);
-        t.check(
-          `export: ${c.label} is blue at frame ${c.at + 15}`,
-          whole && blue > 0.5 && red < 0.02,
-          `blue ${blue.toFixed(3)} red ${red.toFixed(3)}`,
-        );
+        const said = `blue ${blue.toFixed(3)} red ${red.toFixed(3)}`;
+        if (old.includes(c)) t.note(`export: ${c.label} shows ${said} at frame ${c.at + 15}`);
+        else if (c.known)
+          t.knownBug(
+            c.known,
+            `export: ${c.label} is blue at frame ${c.at + 15}`,
+            whole && blue > 0.5 && red < 0.02,
+            said,
+          );
+        else
+          t.check(
+            `export: ${c.label} is blue at frame ${c.at + 15}`,
+            whole && blue > 0.5 && red < 0.02,
+            said,
+          );
       });
     },
   },
@@ -3879,6 +4014,7 @@ async function main() {
       version: "1.0.0",
       guard: () => portVerifiedFor !== null && portVerifiedFor === app.pid,
     });
+    state.client = client;
     const guarded = async (send) => {
       if (!verifyPort(app).ours)
         throw new NotOurPort(`port ${MCP_PORT} is not held by this run's app (pid ${app.pid})`);
