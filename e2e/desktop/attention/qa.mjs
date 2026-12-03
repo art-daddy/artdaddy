@@ -435,7 +435,9 @@ function startWindow() {
     child,
     ready: () => next((e) => e.event === "ready", 60_000),
     async command(line, event) {
-      const since = Date.now() - 1;
+      // The test window stamps its answers with .NET Framework's clock, which follows the system timer tick (up to 15.6 ms
+      // behind node's precise clock): an answer that comes at once can carry a time just before the command was sent.
+      const since = Date.now() - 50;
       child.stdin.write(`${line}\n`);
       return next((e) => e.event === event && e.t >= since);
     },

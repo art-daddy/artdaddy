@@ -9,7 +9,7 @@
 //     e2e/desktop/attention/qa.mjs --only runaskqa [--page staging --page-commit <sha>] [--runaskqa finish,clock,card,dialog,two]
 //     [--runaskqa-ref <the finish part's file from another run>]
 //
-// Parts and the rows of the QA receipt they cover (R…), in the order they run:
+// Parts and the rows of the QA receipt they cover (Râ€¦), in the order they run:
 //   finish  R2a R6a  an export of one clip stands still (its encoder suspended), asks behind another window, is told Keep
 //                    waiting on the card, moves again and finishes; its file is judged (streams, a decode, sha256 and a hash
 //                    of every decoded frame) and, with --runaskqa-ref, compared with the same export from another build
@@ -34,7 +34,7 @@
 // page the focus); a question answered "elsewhere" is answered by the page's own code (element.click()) or over MCP, the
 // export stands still and moves again by suspending and resuming its encoder (only processes the run's own app started).
 // Only `export` and `manage_exports` are called over MCP, and only while this run's app holds port 19787. No paid tool, no
-// model, no vendor. Everything it makes goes into the run folder; the projects are qa.mjs's own `sweep_qa97 …`, removed by it.
+// model, no vendor. Everything it makes goes into the run folder; the projects are qa.mjs's own `sweep_qa97 â€¦`, removed by it.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
@@ -476,8 +476,9 @@ export async function runaskQa(ctx) {
       l?.real ??
       Date.now();
     await sleep(Math.max(0, upAt + (expect === "none" ? FRONT_WATCH_MS : SETTLE_MS) - Date.now()));
-    const before = flashes(upAt - 3_000, upAt - 1);
-    const since = flashes(upAt);
+    // The shell's times come from the test window's clock, which can run a timer tick (15.6 ms) behind the page's.
+    const before = flashes(upAt - 3_000, upAt - 20);
+    const since = flashes(upAt - 20);
     const said = await outcomes(sincePage);
     const r = {
       id,
@@ -489,7 +490,7 @@ export async function runaskQa(ctx) {
       upAt: iso(upAt),
       flashingBefore: before.length,
       firstFlashAt: iso(since[0]?.t),
-      firstFlashMs: since.length ? since[0].t - upAt : null,
+      firstFlashMs: since.length ? Math.max(0, since[0].t - upAt) : null,
       flashesSinceUp: since.length,
       outcomes: said,
     };
