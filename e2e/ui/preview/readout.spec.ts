@@ -20,7 +20,6 @@ import type { AgentRig } from "../agent-and-models/lib/qa";
 import { callTools, say, type Round } from "../agent-and-models/lib/reply";
 import {
   fileMenu,
-  fixture,
   moveFolder,
   openProject,
   osDrop,
@@ -932,10 +931,12 @@ test.describe("at a cut, the stage's notices and the copy made first follow the 
   }) => {
     const fps = 30;
     const copies = await holdCopies(qa);
+    // 10-bit HEVC: every web view waits for a copy of it. An 8-bit HEVC plays from its original where the HEVC check
+    // passes (art-daddy/backlog#294), so no copy would begin there.
     const doc = await projectWith(
       qa,
       tl,
-      await onShellDisk(qa, { "a.mp4": "frames_30.hevc.mp4", "b.mp4": fixture("rgb_3s.hevc.mp4") }),
+      await onShellDisk(qa, { "a.mp4": "frames_30.hevc10.mp4", "b.mp4": "frames_24.hevc10.mp4" }),
     );
     expect(spans(doc, "v1")).toEqual([
       [0, 90],
@@ -986,10 +987,10 @@ test.describe("at a cut, the stage's notices and the copy made first follow the 
       qa,
       tl,
       await onShellDisk(qa, {
-        "a.mp4": "frames_30.hevc.mp4",
-        "b.mp4": fixture("rgb_3s.hevc.mp4"),
-        "c.mp4": "frames_25.hevc.mp4",
-        "d.mp4": "frames_60.hevc.mp4",
+        "a.mp4": "frames_30.hevc10.mp4",
+        "b.mp4": "frames_24.hevc10.mp4",
+        "c.mp4": "frames_25.hevc10.mp4",
+        "d.mp4": "frames_60.hevc10.mp4",
       }),
     );
     expect(spans(doc, "v1")).toEqual([

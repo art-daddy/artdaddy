@@ -20,6 +20,7 @@ import {
 } from "./proxyPaths";
 import { decodeAnswers, decodesHere } from "./nativeDecode";
 import type { StreamFacts } from "./decodeKinds";
+import { fragmentedMp4 } from "./mp4Fragments";
 import { announceMediaDerived } from "./mediaDerived";
 import { makeStillFramePack } from "./stillFramePack";
 
@@ -60,8 +61,10 @@ function reportMedia(
   }
 }
 // Video codecs the in-app WebCodecs preview can decode in the WebView; one with a runtime check
-// (nativeDecode.ts: H.264) only where that check passed, and only of the kind its clip proves (decodeKinds.ts).
-const WEB_VIDEO_OK = new Set(["h264", "vp8", "vp9", "av1"]);
+// (nativeDecode.ts: H.264, HEVC) only where that check passed, and only of the kind its clip proves (decodeKinds.ts).
+// HEVC is here for the web views that decode it (a Mac's, a Windows PC with a licensed HEVC Video Extension): its
+// check fails everywhere else, and there it keeps its copy.
+const WEB_VIDEO_OK = new Set(["h264", "hevc", "vp8", "vp9", "av1"]);
 // ...and the containers our demuxer reads. mp4box parses ISOBMFF ONLY, so h264-in-Matroska
 // is undecodable here despite the codec being fine — which is exactly what a screen recording
 // named ".mp4" turned out to be. Judged from ffprobe's format, never the filename: that file
@@ -170,11 +173,23 @@ async function deriveArtifacts(
       pix_fmt: said("pix_fmt"),
       field_order: said("field_order"),
       color_range: said("color_range"),
+      codec_tag: said("codec_tag"),
+      color_transfer: said("color_transfer"),
+      color_primaries: said("color_primaries"),
     };
-    const playable =
+    const decodable =
       WEB_VIDEO_OK.has(codec) && WEB_CONTAINER_OK.test(container) && decodesHere(stream, answers);
+    // ...and its whole sample index sits where the preview's reader takes it from, its moov. A fragmented MP4 keeps its
+    // index in movie fragments through the file, of which the reader read only those in the first megabyte: the
+    // picture stopped there, or never came (mp4Fragments.ts, art-daddy/backlog#294). Such a file is copied whatever
+    // its codec, and so is one whose layout cannot be read: it is not known to be readable.
+    const fragmented = decodable
+      ? await fragmentedMp4((offset, length) => store.readRange(abs, offset, length))
+      : null;
+    if (signal?.aborted) return changed;
+    const playable = decodable && fragmented === false;
     console.debug(
-      `[mediaProxy] proxy check key=${key} codec=${codec || "?"} container=${container || "?"} needsProxy=${!!codec && !playable}`,
+      `[mediaProxy] proxy check key=${key} codec=${codec || "?"} container=${container || "?"} fragmented=${fragmented ?? "?"} needsProxy=${!!codec && !playable}`,
     );
     if (codec && !playable) {
       // Marked when it is decided: the preview then stops trying the original (decoding nothing, re-reading it on

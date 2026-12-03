@@ -18,6 +18,8 @@ declare module "mp4box" {
     videoTracks: MP4VideoTrackInfo[];
     duration: number;
     timescale: number;
+    /** The moov declares movie fragments (an `mvex`). */
+    isFragmented: boolean;
   }
   export interface MP4Sample {
     is_sync: boolean;
@@ -37,6 +39,10 @@ declare module "mp4box" {
   }
   export interface CodecBox {
     write(stream: DataStream): void;
+    /** Where the box begins in the file, its header's length and its whole length, as mp4box parsed it. */
+    start: number;
+    hdr_size: number;
+    size: number;
   }
   export interface StsdEntry {
     avcC?: CodecBox;

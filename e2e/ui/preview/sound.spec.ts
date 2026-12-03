@@ -937,7 +937,8 @@ test.describe("the preview's sound", () => {
       "a preview copy was made of H.264",
     ).toEqual([]);
     expect(
-      proxies.some((n) => n.endsWith(".h264-1.webok")),
+      // Approved under a passing H.264 check, whatever the other checks answered (nativeDecode.ts names them all).
+      proxies.some((n) => /\.h264-1\.(?:[a-z0-9]+-[01]\.)*webok$/.test(n)),
       `${proxies}`,
     ).toBe(true);
     expect(

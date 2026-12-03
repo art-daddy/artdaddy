@@ -17,7 +17,7 @@ import {
   webNoRel,
   webOkRel,
 } from "./proxyPaths";
-import { decodeAnswers, noCheckFailed } from "./nativeDecode";
+import { decodeAnswers, unexaminedMayPlay } from "./nativeDecode";
 import { onMediaDerived } from "./mediaDerived";
 import type { StillAnimation } from "./protocol";
 
@@ -145,7 +145,7 @@ const PREVIEW_VID_RE = new RegExp(`\\.(${extAlternation("video")})$`, "i");
  *  when one exists (for sources the WebCodecs preview can't decode, e.g. HEVC),
  *  unless this session's decode answers approve the original; and null (the
  *  poster stands in) for a video whose copy is decided but not made yet, or not
- *  looked at yet where a decode check failed.
+ *  looked at yet where a decode check failed in a way that could show a wrong picture.
  *  The timeline's clip source is unchanged — this only changes what the preview
  *  fetches; the server still renders from the original. */
 export async function resolvePreviewUrl(
@@ -188,8 +188,8 @@ async function resolvePreviewUrlUncached(
         }
         // Looked at, and the preview cannot play it: its copy is on its way, and the poster stands in.
         if (await has(webNoRel(abs, answers))) return null;
-        // Not looked at yet: tried as it is only where no check failed.
-        if (!noCheckFailed(answers)) return null;
+        // Not looked at yet: tried as it is only where no check failed in a way that could show a wrong picture.
+        if (!(await unexaminedMayPlay(answers))) return null;
       }
       console.debug(`[resolve] using original ${s}`);
     } else if (needsPreviewProxy(abs)) {

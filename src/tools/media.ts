@@ -33,10 +33,13 @@ interface FfStream {
   r_frame_rate?: string;
   avg_frame_rate?: string;
   codec_name?: string;
+  codec_tag_string?: string;
   profile?: string;
   pix_fmt?: string;
   field_order?: string;
   color_range?: string;
+  color_transfer?: string;
+  color_primaries?: string;
   sample_aspect_ratio?: string;
   display_aspect_ratio?: string;
   nb_frames?: string;
@@ -65,8 +68,9 @@ export function quarterTurn(rotation: number | null): boolean {
 
 /** What a caller of the probe may ask for beyond the tools' contract. */
 export interface ProbeOptions {
-  /** Add ffprobe's `profile`, `field_order` and `color_range` to `video`: the facts the preview's decode approval
-   *  reads (preview/decodeKinds.ts). Off for the tools, whose returns the tool catalog documents. */
+  /** Add ffprobe's `profile`, `field_order`, `color_range`, `color_transfer`, `color_primaries` and the sample entry's
+   *  tag (`codec_tag`, from codec_tag_string) to `video`: the facts the preview's decode approval reads
+   *  (preview/decodeKinds.ts). Off for the tools, whose returns the tool catalog documents. */
   decodeFacts?: boolean;
 }
 
@@ -124,6 +128,9 @@ export function parseProbe(path: string, raw: string, options: ProbeOptions = {}
             profile: v.profile ?? null,
             field_order: v.field_order ?? null,
             color_range: v.color_range ?? null,
+            color_transfer: v.color_transfer ?? null,
+            color_primaries: v.color_primaries ?? null,
+            codec_tag: v.codec_tag_string ?? null,
           }
         : {}),
     };
