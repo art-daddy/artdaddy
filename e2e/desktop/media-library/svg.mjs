@@ -7,14 +7,17 @@
 //
 //   python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/media-library/svg.mjs [filter]
 //
-// `filter` picks scenarios by name, comma-separated (door, kinds, svgz, hostile, heavy, tools, others, undo, export,
-// missing, relink, named; and the SVG leftovers' of art-daddy/artdaddy#118: corners, seen, slow, leftbehind, gc, reimport).
-// ARTDADDY_QA_SVG_HEAVY_DIR names a folder of further SVG files whose draw time is measured (scenario 5).
+// `filter` picks the scenarios whose name holds one of its words, comma-separated (door, kinds, svgz, hostile, heavy,
+// tools, others, undo, export, missing, relink, named; and the SVG leftovers' of art-daddy/artdaddy#118: corners, seen,
+// seen-stop, slow, gc, reimport). ARTDADDY_QA_SVG_HEAVY_DIR names a folder of further SVG files whose draw time is
+// measured (scenario 5).
 //
 // `reimport` is the review's finding on #118: a linked SVG imported red, turned blue where it lies and imported again by
 // each door (MCP, the + button, File > Import Media, drops on the library, a track and the chat box) and relinked; what
-// came in must show blue in its picture, poster, tile, clip, the preview and an exported frame. Its files and project
-// stand alone, so `node --experimental-websocket e2e/desktop/media-library/svg.mjs reimport` re-runs only it.
+// came in must show blue in the picture drawn from it, the preview and an exported frame. Its tile, a clip's thumbnail
+// and the pictures a model is shown may keep the red one: #102's known issue art-daddy/backlog#390, marked as such. Its
+// files and project stand alone, so `node --experimental-websocket e2e/desktop/media-library/svg.mjs reimport` re-runs
+// only it.
 //
 // It MOVES THE PC'S MOUSE and holds its button for about two seconds per drop (five drops): run it only inside the
 // real-app slot. The drop helper lets go only over this run's own window (by process id).
@@ -2808,15 +2811,15 @@ const appPicture = (t, ref) =>
     return await stillPicture(ctx.store, ctx.runner, abs);
   })().catch((e) => ({ error: String(e?.message ?? e) }))`);
 
-/** A known issue of art-daddy/artdaddy#102, already on staging and kept by #118 as narrowed for 0.30.0 (the scrum master,
- *  3 Dec): what is made from a linked SVG's picture is named by the file's path, so after the file changes where it
+/** A known issue of art-daddy/artdaddy#102 (art-daddy/backlog#390), already on staging and kept by #118 as narrowed for
+ *  0.30.0 (the scrum master, 3 Dec): what is made from a linked SVG's picture is named by the file's path, so after the file changes where it
  *  lies and is brought in again, the tile, a clip's thumbnail and the pictures a model is shown may keep the old one.
  *  Marked, not failed: the mark shows the day it is fixed. */
 const KNOWN_STALE =
-  "art-daddy/artdaddy#102 (pre-existing): a linked SVG changed where it lies and brought in again keeps its old tile, clip thumbnail and the pictures a model is shown";
+  "art-daddy/backlog#390: a linked SVG changed where it lies and brought in again keeps its old tile, clip thumbnail and the pictures a model is shown (#102, pre-existing)";
 /** The same, for relink: an SVG relinked to a file that changed after its picture was drawn shows the old picture. */
 const KNOWN_STALE_RELINK =
-  "art-daddy/artdaddy#102 (pre-existing): an SVG relinked to a file that changed after its picture was drawn shows the old picture";
+  "art-daddy/backlog#390: an SVG relinked to a file that changed after its picture was drawn shows the old picture (#102, pre-existing)";
 
 /** The review's finding: after a linked SVG turned from red to blue where it lies, what a second import of it by
  *  `door` brings in (`row`, placed as `clip`) must show blue in the picture the app draws from it, the preview and

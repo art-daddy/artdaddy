@@ -56,6 +56,44 @@ Automatic and the Standard engine, against the same timeline with PNG twins and 
 ffmpeg; the drawn PNG deleted; and an SVG told by its content rather than its name. It moves the PC's mouse for its
 drops: run it inside the real-app slot (its header says how).
 
+## The SVG leftovers (QA of art-daddy/artdaddy#118)
+
+`svgLeftovers.spec.ts` draws, with the app's drawer in Chromium and WebKit, files the builder's specs do not have: the
+least typical members of each class the change claims (art-daddy/backlog#347, #350). Files made to keep the web view
+drawing (blurs written in CSS on five thousand shapes, forty filters of fifteen blurs each, patterns six deep, a cycle of
+references, millions of dashes, a megabyte of text, lighting over the whole picture, masks thirty deep) must each end
+within 12 s without holding the page still for 8 s, refused in words or drawn at 1,024 or more. One is only measured, not
+held to the limits, in a Chromium that draws without a GPU (this lane's, and a PC without a usable one): forty filters of
+fifteen blurs each, drawn there at about 1,250 px in 14 to 28 s where the app's web view on a PC with a GPU refuses it in
+2 s; its time is written in the test's notes. The limits are tried at their edges (16 blurs written in CSS taken, 17
+refused; layers 64 deep taken, 65 refused, CSS `clip-path` words included). Ordinary files must come out byte for byte
+as the browser draws them whole (an Illustrator file with its own entities, a DOCTYPE holding processing instructions
+with `]>`, a comment holding an example DOCTYPE with an entity bomb, 70 KiB of notes, gradients, text, clips, a mask, a
+pattern, a sprite and an embedded PNG), a big map of 20,000 shapes is never refused, and DOCTYPE tricks are refused in
+the words for what they are. Its files are written in `../../desktop/media-library/svgLeftoverFiles.mjs`, shared with the
+real-app lane. `QA_SVG_DRAWER` points the page at another copy of the drawer (a version's `svgDraw.ts` and
+`svgPicture.ts` copied under `reports/`), for the run that shows each check red on it.
+
+The real-app lane `e2e/desktop/media-library/svg.mjs` gains, for the same change: what a file is, from what is in it, at
+MCP and the + button (scenario `corners`); pictures with clear parts as a model is shown them, judged on the bytes of
+`inspect_color`, `inspect_media` and the generation reference encoder run in the app's page, with nothing sent (`seen`);
+an outside agent's Stop during a picture's first transparency probe, then the picture used again (`seen-stop`); the slow
+files in the app's own web view (`slow`); the close-time GC (`gc`); and the review's finding (`reimport-*`): a linked
+SVG imported red, turned blue where it lies, and imported again by each door. What the second import brings in must show
+blue in the picture drawn from it, the stage and an exported frame; its tile, a clip's thumbnail and the pictures a
+model is shown may keep the red one (art-daddy/backlog#390, marked as that known issue), and what a clip placed before
+the change shows is recorded.
+
+To run them again on another commit, from the QA worktree with that commit merged in (no agent needed):
+
+    node node_modules/@playwright/test/cli.js test e2e/ui/media-library/svgLeftovers.spec.ts e2e/ui/media-library/svgDraw.spec.ts e2e/ui/media-library/svgKinds.spec.ts
+    python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/media-library/svg.mjs door,corners,seen,reimport
+
+The first prints `N passed` when every check holds. The second writes `reports/qa/svg/run-<stamp>/report.json` and ends
+with a count of scenarios by status. It passes with exit code 0: each scenario `pass`, or `expected failure` where only
+the marked stale pictures are seen; `not run` only for the chat's attach button (it needs a signed-in, reachable server)
+or a drag the shell could not make. Without a filter it runs every scenario (about 40 minutes).
+
 ## A file of a type ArtDaddy does not take
 
 `unsupported.spec.ts` (art-daddy/backlog#269, art-daddy/artdaddy#64 and #80) brings in what the app refuses: a camera's raw
