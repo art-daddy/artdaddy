@@ -2831,13 +2831,20 @@ const KNOWN_STALE =
 /** The same, for relink: an SVG relinked to a file that changed after its picture was drawn shows the old picture. */
 const KNOWN_STALE_RELINK =
   "art-daddy/backlog#390: an SVG relinked to a file that changed after its picture was drawn shows the old picture (#102, pre-existing)";
+/** Found by the QA of #118 on its narrowed head (52e37890, 3 Dec), and on staging by its code: what #118 changes leaves
+ *  the import's picture write, placement and the preview as staging has them. A clip of the second row of a linked file
+ *  is saved under the first row (timeline/placement.ts stores toMediaRef of the file), and the preview keeps the picture
+ *  it loaded for a row while the row's picture keeps its path (preview/previewRuntime.ts), so a picture redrawn in place
+ *  is not loaded again. For the scrum master to file, or to fold into art-daddy/backlog#390. */
+const KNOWN_STALE_STAGE =
+  "pre-existing (#102, to file or fold into art-daddy/backlog#390): the stage keeps showing the old picture of a linked SVG changed where it lies and brought in again, for a clip placed before and one placed after";
 
 /** The review's finding: after a linked SVG turned from red to blue where it lies, what a second import of it by
- *  `door` brings in (`row`, placed as `clip`) must show blue in the picture the app draws from it, the preview and
- *  (reimport-export) an exported frame; its tile, its clip's thumbnail, what inspect_media shows a model and a
- *  generation reference's bytes are judged too, marked `known` (KNOWN_STALE) where #118 as narrowed keeps #102's
- *  behaviour. `known` set for everything (relink) marks every check. Each is judged on what comes out, never on where
- *  a cache file is expected to be. */
+ *  `door` brings in (`row`, placed as `clip`) must show blue in the picture the app draws from it and (reimport-export)
+ *  an exported frame; the preview, its tile, its clip's thumbnail, what inspect_media shows a model and a generation
+ *  reference's bytes (each made once before the change) are judged too, marked where #118 as narrowed keeps #102's
+ *  behaviour (KNOWN_STALE, KNOWN_STALE_STAGE). `known` set for everything (relink) marks every check. Each is judged on
+ *  what comes out, never on where a cache file is expected to be. */
 async function judgeBlue(t, label, row, clip, { known = KNOWN_STALE, all = false } = {}) {
   const must = (what, ok, detail) =>
     all ? t.knownBug(known, what, ok, detail) : t.check(what, ok, detail);
@@ -2925,7 +2932,8 @@ async function judgeBlue(t, label, row, clip, { known = KNOWN_STALE, all = false
       `stage-${label.replace(/\W+/g, "-")}`,
       20_000,
     );
-    must(
+    t.knownBug(
+      all ? known : KNOWN_STALE_STAGE,
       `${label}: the preview shows it blue`,
       seen.ok,
       seen.pic
@@ -3579,6 +3587,16 @@ const reimportScenario = (door, what) => ({
         200,
       )
       .catch(() => null);
+    // A model shown it before the file changes (inspect_media, and a generation reference's bytes made in the page, sent
+    // nowhere): what a model is shown of the second import is then judged against what was made of the first.
+    const shownBefore = imagesOf(
+      await t.state.call("inspect_media", { media_ref: red.id }),
+      `reimport-${door}-before`,
+    )[0];
+    const encBefore = await referenceBytes(t, red.id);
+    t.note(
+      `${door}: before the change, inspect_media showed ${shownBefore ? JSON.stringify(colourShares(shownBefore.file)) : "no picture"}, a reference's bytes ${encBefore?.out && existsSync(encBefore.out) ? JSON.stringify(colourShares(encBefore.out)) : JSON.stringify(encBefore)}`,
+    );
     writeFileSync(file, swapSvg("blue", door));
     const clipsBefore = new Set(allClips(t.state.id).map((c) => c.id));
     const blue = await importBy(t, door, file);
@@ -3853,6 +3871,27 @@ const leftoverExport = [
             said,
           );
       });
+      // What the stage shows of them once the project is opened again (its preview starts afresh): recorded.
+      await openMenu(t.app.d, "File", "Close Project");
+      await t.app.d.waitFor("!location.pathname.startsWith('/p/')", 20_000);
+      await t.app.d.clickText(EXPORT_PROJECT, { sel: "li > button", exact: false, ms: 15_000 });
+      await t.app.d.waitFor(
+        `decodeURIComponent(location.pathname) === ${JSON.stringify(`/p/${t.state.id}`)}`,
+        60_000,
+      );
+      await t.app.d.waitFor("!!document.querySelector('[data-track-id]')", 60_000);
+      for (const c of [...placed, ...old]) {
+        const s = await stageAt(
+          t,
+          c.at + 10,
+          (pic) => share(pic, isBlue) > 0.5 || share(pic, isRed) > 0.5,
+          `stage-reopened-${c.label.replace(/\W+/g, "-")}`,
+          20_000,
+        );
+        t.note(
+          `reopened: the stage shows ${c.label} ${s.pic ? `blue ${share(s.pic, isBlue).toFixed(3)} red ${share(s.pic, isRed).toFixed(3)}` : "nothing"}`,
+        );
+      }
     },
   },
 ];
