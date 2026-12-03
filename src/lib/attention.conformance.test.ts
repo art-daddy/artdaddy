@@ -13,12 +13,17 @@
 // - a box of the system's own (confirm, alert or prompt of the window, however it is reached: called, passed on,
 //   destructured, kept under another name, looked up by name; the dialog plugin's ask, confirm or message, imported,
 //   re-exported or invoked by its command) may be opened only in lib/confirm.ts, whose every function asks first
-//   (confirm.attention.test.ts runs each of them).
+//   (confirm.attention.test.ts runs each of them);
+// - a wait reported straight to lib/attention.ts (askForAttention: the approval bar, an export's question, the questions
+//   an export asks while it runs) says when it ends: every call passes the wait's own end, so the call is taken back once
+//   nothing waits on the person any more (art-daddy/backlog#359). The function passed on, kept under another name or
+//   re-exported is refused, since its calls could not be read.
 //
 // Not caught here, so covered by their own tests: a wait that is a line in a larger screen rather than a dialog (the
 // approval bar and Continue in store/chat.ts, the export question's card in store/exportQuestionHost.ts, the launch
 // and sign-in screens), which ask where the wait begins. Nor what reading cannot see: classes computed at run time or
-// imported from another file (so a look kept in a constant must stay in its file: an exported one is refused).
+// imported from another file (so a look kept in a constant must stay in its file: an exported one is refused), or an
+// end passed in a name that holds no signal when the call runs.
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -731,6 +736,133 @@ const MIGHT_OPEN_A_BOX = /alert|prompt|confirm|plugin-dialog|plugin:dialog/;
 const mightBeADialog = (text: string) =>
   MIGHT_BE_A_DIALOG.test(text) || [...SHEET_SCRIMS].some((name) => text.includes(name));
 
+/** The door every wait on the person is reported through, and its one function for it. */
+const ATTENTION = "lib/attention";
+const ASK = "askForAttention";
+
+/** Whether a module specifier of `file` (named from src) is lib/attention.ts. */
+function isAttention(file: string, spec: ts.Node | string | undefined): boolean {
+  const text =
+    typeof spec === "string" ? spec : spec && ts.isStringLiteralLike(spec) ? spec.text : "";
+  if (!text.startsWith(".")) return false;
+  const target = path.posix.normalize(path.posix.join(path.posix.dirname(file), text));
+  return target.replace(/\.tsx?$/, "") === ATTENTION;
+}
+
+/** Whether an expression is `import("<lib/attention>")`, or that awaited. */
+function isAttentionImport(file: string, node: ts.Expression): boolean {
+  const at = bare(
+    ts.isAwaitExpression(bare(node)) ? (bare(node) as ts.AwaitExpression).expression : node,
+  );
+  return (
+    ts.isCallExpression(at) &&
+    at.expression.kind === ts.SyntaxKind.ImportKeyword &&
+    isAttention(file, at.arguments[0])
+  );
+}
+
+/** The value a destructured name was taken from: the initializer of its declaration, or for a parameter the call it is a
+ *  callback of (`import(...).then(({ askForAttention }) => ...)`). */
+function destructuredFrom(element: ts.BindingElement): ts.Expression | undefined {
+  let at: ts.Node = element.parent;
+  while (ts.isObjectBindingPattern(at) || ts.isBindingElement(at)) at = at.parent;
+  if (ts.isVariableDeclaration(at)) return at.initializer;
+  if (ts.isParameter(at) && (ts.isArrowFunction(at.parent) || ts.isFunctionExpression(at.parent))) {
+    const call = at.parent.parent;
+    if (
+      ts.isCallExpression(call) &&
+      ts.isPropertyAccessExpression(call.expression) &&
+      call.expression.name.text === "then"
+    )
+      return call.expression.expression;
+  }
+  return undefined;
+}
+
+/** Whether an expression is lib/attention's askForAttention: imported under any name, read off a namespace import or an
+ *  import() of the module, or taken apart from one. A function of that name from anywhere else is not it. */
+function isAskForAttention(file: string, node: ts.Expression): boolean {
+  const at = bare(node);
+  if (ts.isIdentifier(at)) {
+    const own = declarationOf(at);
+    if (!own) return false;
+    if (ts.isImportSpecifier(own))
+      return (own.propertyName ?? own.name).text === ASK && isAttention(file, moduleOf(own));
+    if (ts.isBindingElement(own)) {
+      const from = destructuredFrom(own);
+      return (
+        (own.propertyName ?? own.name).getText() === ASK &&
+        from !== undefined &&
+        isAttentionImport(file, from)
+      );
+    }
+    return false;
+  }
+  if (ts.isPropertyAccessExpression(at) && at.name.text === ASK) {
+    const base = bare(at.expression);
+    if (ts.isIdentifier(base)) {
+      const space = declarationOf(base);
+      return (
+        space !== undefined && ts.isNamespaceImport(space) && isAttention(file, moduleOf(space))
+      );
+    }
+    return isAttentionImport(file, base);
+  }
+  return false;
+}
+
+/** An argument that is never a signal: the wait it reports cannot end before the person is back. */
+const noEnd = (arg: ts.Expression | undefined): boolean => {
+  if (arg === undefined) return true;
+  const at = bare(arg);
+  return (
+    at.kind === ts.SyntaxKind.NullKeyword ||
+    (ts.isIdentifier(at) && at.text === "undefined") ||
+    ts.isVoidExpression(at)
+  );
+};
+
+/** Each reach of lib/attention's askForAttention in a file, as `line: what`, and whether it says when its wait ends. A
+ *  call must pass its wait's own end (`until`): a wait reported without one is held until the person is next at the
+ *  window, so the taskbar goes on calling them to something that is no longer there (art-daddy/backlog#359). The function
+ *  passed on or kept under another name is refused too, since its calls could not be read; so is a re-export. */
+export function attentionCalls(file: string, text: string): Array<{ at: string; ended: boolean }> {
+  const source = parse(file, text);
+  const out: Array<{ at: string; ended: boolean }> = [];
+  const visit = (node: ts.Node) => {
+    if (
+      ts.isExportDeclaration(node) &&
+      isAttention(file, node.moduleSpecifier) &&
+      (node.exportClause === undefined ||
+        ts.isNamespaceExport(node.exportClause) ||
+        node.exportClause.elements.some((el) => (el.propertyName ?? el.name).text === ASK))
+    )
+      out.push({ at: `${lineOf(node)}: re-exports ${ASK}`, ended: false });
+    const reach =
+      (ts.isIdentifier(node) && isReference(node)) ||
+      (ts.isPropertyAccessExpression(node) && node.name.text === ASK);
+    if (reach && isAskForAttention(file, node as ts.Expression)) {
+      let callee: ts.Node = node;
+      while (ts.isParenthesizedExpression(callee.parent) || ts.isNonNullExpression(callee.parent))
+        callee = callee.parent;
+      const call = ts.isCallExpression(callee.parent) && callee.parent.expression === callee;
+      if (call) {
+        const args = (callee.parent as ts.CallExpression).arguments;
+        out.push({
+          at: `${lineOf(node)}: ${ASK}(${args.map((a) => a.getText()).join(", ")})`,
+          ended: !noEnd(args[0]),
+        });
+      } else out.push({ at: `${lineOf(node)}: ${ASK} passed on or kept`, ended: false });
+    }
+    if (!ts.isPropertyAccessExpression(node) || node.name.text !== ASK)
+      ts.forEachChild(node, visit);
+    else visit(node.expression);
+  };
+  visit(source);
+  return out;
+}
+const MIGHT_REPORT_A_WAIT = new RegExp(ASK);
+
 /** Each source file of the app with what it holds: its dialogs, those drawn by a component that does not ask, and
  *  the system boxes it opens. Each file is parsed once, and only when a word a mark needs is in it. */
 const files = walk(
@@ -745,6 +877,7 @@ const files = walk(
     dialogs: dialog ? modalMarks(name, text) : [],
     silent: dialog ? silentDialogs(name, text) : [],
     boxes: MIGHT_OPEN_A_BOX.test(text) ? nativeBoxes(name, text) : [],
+    waits: MIGHT_REPORT_A_WAIT.test(text) ? attentionCalls(name, text) : [],
   };
 });
 
@@ -779,6 +912,28 @@ describe("every place that waits on the person asks for their attention", () => 
         "prompt() of the window",
         "alert() of the window",
         "confirm() of the window",
+      ]),
+    );
+  });
+
+  it("reports every wait to lib/attention.ts with its end, so the call is taken back when nothing waits any more", () => {
+    const unended = files.flatMap(({ name, waits }) =>
+      waits
+        .filter(({ ended }) => !ended)
+        .map(({ at }) => `${name}:${at}; pass the wait's end (askForAttention(until))`),
+    );
+    expect(unended).toEqual([]);
+  });
+
+  it("finds the places that report a wait (a walk that finds none would pass every file)", () => {
+    const reporting = files.filter(({ waits }) => waits.length > 0).map(({ name }) => name);
+    expect(reporting).toEqual(
+      expect.arrayContaining([
+        "components/useAttention.ts",
+        "lib/confirm.ts",
+        "store/chat.ts",
+        "store/exportQuestionHost.ts",
+        "timeline/exportQueue.ts",
       ]),
     );
   });
@@ -1053,5 +1208,90 @@ describe("what counts as a box of the system's own", () => {
     ['const help = "javascript:alert(1)";'],
   ])("leaves %s alone", (code) => {
     expect(boxes(code)).toEqual([]);
+  });
+});
+
+describe("what counts as a wait reported without its end", () => {
+  const FROM_STORE = "store/probe.ts";
+  const IMPORT = `import { askForAttention } from "../lib/attention";\n`;
+  const unended = (code: string, file = FROM_STORE) =>
+    attentionCalls(file, code)
+      .filter(({ ended }) => !ended)
+      .map(({ at }) => at.replace(/^\d+: /, ""));
+
+  it.each([
+    ["the call with nothing", `${IMPORT}void askForAttention();`, "askForAttention()"],
+    ["undefined", `${IMPORT}void askForAttention(undefined);`, "askForAttention(undefined)"],
+    ["null", `${IMPORT}void askForAttention(null as never);`, "askForAttention(null as never)"],
+    [
+      "the function under another name",
+      `import { askForAttention as call } from "../lib/attention";\nvoid call();`,
+      "askForAttention(",
+    ],
+    [
+      "a namespace import",
+      `import * as attention from "../lib/attention";\nvoid attention.askForAttention();`,
+      "askForAttention()",
+    ],
+    [
+      "an import() taken apart",
+      `async function f() { const { askForAttention: ask } = await import("../lib/attention"); await ask(); }`,
+      "askForAttention()",
+    ],
+    [
+      "an import() then",
+      `void import("../lib/attention").then(({ askForAttention }) => askForAttention());`,
+      "askForAttention()",
+    ],
+    [
+      "an import() read off",
+      `async function f() { await (await import("../lib/attention")).askForAttention(); }`,
+      "askForAttention()",
+    ],
+    ["the function passed on", `${IMPORT}setTimeout(askForAttention, 0);`, "passed on or kept"],
+    ["the function kept", `${IMPORT}const ask = askForAttention; void ask;`, "passed on or kept"],
+    [
+      "a re-export",
+      `export { askForAttention } from "../lib/attention";`,
+      "re-exports askForAttention",
+    ],
+  ])("finds %s", (_what, code, found) => {
+    expect(unended(code).join(" | ")).toContain(found);
+  });
+
+  it.each([
+    [
+      "a call with its wait's end",
+      `${IMPORT}const wait = new AbortController(); void askForAttention(wait.signal);`,
+    ],
+    [
+      "a call from the module's own folder",
+      `import { askForAttention } from "./attention";\nconst w = new AbortController(); void askForAttention(w.signal);`,
+      "lib/probe.ts",
+    ],
+    [
+      "a function of that name from elsewhere",
+      `import { askForAttention } from "./other";\nvoid askForAttention();`,
+    ],
+    [
+      "a function of that name of the file's own",
+      `function askForAttention() {}\naskForAttention();`,
+    ],
+    ["the name in a comment or a string", `// askForAttention()\nconst s = "askForAttention()";`],
+    [
+      "the hook, which ends its own wait",
+      `import { useAskForAttention } from "../components/useAttention";\nuseAskForAttention(true);`,
+    ],
+  ])("leaves %s alone", (_what, code, file = FROM_STORE) => {
+    expect(unended(code, file)).toEqual([]);
+  });
+
+  it("names each call with its end as ended, so the walk can tell it found them", () => {
+    expect(
+      attentionCalls(
+        FROM_STORE,
+        `${IMPORT}const w = new AbortController(); void askForAttention(w.signal);`,
+      ),
+    ).toEqual([{ at: "2: askForAttention(w.signal)", ended: true }]);
   });
 });
