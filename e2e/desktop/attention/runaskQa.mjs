@@ -91,6 +91,10 @@ const whileDialogOpen = (l) => (l?.dialogOpen ? BUG_354 : null);
  *  told the person is back, so the call is taken back with nobody at the window. No card yet: the QA receipt reports it. */
 const BUG_FOCUS =
   "A wait that asks while the taskbar is already flashing can stop the flash: the app records the person as back (withdrawn, in_front) though its window never came to the front (Windows)";
+/** Seen on the branch's page, outside #359: after the window is minimised the system can go on saying it is focused, so a
+ *  question that comes up while it is minimised asks "in front" and the taskbar does not flash. No card yet. */
+const BUG_MINIMISED =
+  "A question that comes up while ArtDaddy is minimised may not flash the taskbar: the minimised window still says it is focused, so the app records the person as in front (Windows)";
 /** Real keyboard and mouse input on this PC (GetLastInputInfo), sampled twice a second: the lane itself makes none (CDP
  *  input, window messages and UI Automation are not input), so any input is a person or another program at the PC. */
 const INPUT_WATCH = `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class QaIdle { [StructLayout(LayoutKind.Sequential)] struct LII { public uint cbSize; public uint dwTime; } [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LII p); public static long IdleMs() { var i = new LII(); i.cbSize = 8; GetLastInputInfo(ref i); return unchecked((uint)Environment.TickCount - i.dwTime); } }'; while ($true) { try { [Console]::Out.WriteLine([QaIdle]::IdleMs()); [Console]::Out.Flush() } catch { break }; Start-Sleep -Milliseconds 500 }`;
@@ -247,7 +251,7 @@ export async function runaskQa(ctx) {
   };
   /** A row's verdict: a pass stands; a failure while a person used the PC is inconclusive; a failure where the app took
    *  the call back by itself (`straysAllowed`: a row where a second wait asks while the taskbar flashes) is BUG_FOCUS. */
-  const verdict = (name, ok, r, { straysAllowed = false } = {}) => {
+  const verdict = (name, ok, r, { straysAllowed = false, bug = BUG_FOCUS } = {}) => {
     if (ok) return check(name, true, r);
     if (r.inputsDuring?.length) {
       report.checks.push({
@@ -259,7 +263,7 @@ export async function runaskQa(ctx) {
       console.log(`INCONCLUSIVE ${name} ${JSON.stringify(r)}`);
       return;
     }
-    if (straysAllowed && r.strayReturn) return known(BUG_FOCUS, name, false, r);
+    if (straysAllowed && r.strayReturn) return known(bug, name, false, r);
     check(name, false, r);
   };
   /** The app said the person was back (withdrawn, in_front) though its window was never activated and nobody touched the PC. */
@@ -451,6 +455,19 @@ export async function runaskQa(ctx) {
           "-NoProfile",
           "-Command",
           `Add-Type -Namespace QaWin2 -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr h);'; [QaWin2.U]::IsIconic([System.IntPtr]${appHwnd})`,
+        ],
+        { encoding: "utf8", windowsHide: true },
+      ).stdout || "",
+    );
+  /** The app minimised by its own minimise command (WM_SYSCOMMAND SC_MINIMIZE), as its title bar's button does it. */
+  const minimiseByButton = () =>
+    /True/.test(
+      spawnSync(
+        "powershell",
+        [
+          "-NoProfile",
+          "-Command",
+          `Add-Type -Namespace QaWin3 -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessage(System.IntPtr h, uint m, System.IntPtr w, System.IntPtr l); [DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr h);'; [void][QaWin3.U]::PostMessage([System.IntPtr]${appHwnd}, 0x0112, [System.IntPtr]0xF020, [System.IntPtr]0); Start-Sleep -Milliseconds 800; [QaWin3.U]::IsIconic([System.IntPtr]${appHwnd})`,
         ],
         { encoding: "utf8", windowsHide: true },
       ).stdout || "",
@@ -675,7 +692,7 @@ export async function runaskQa(ctx) {
         `${id} ${label}: the question is up, the app calls the person and the taskbar flashes${before.length ? " (it was flashing already)" : ` within ${FIRST_FLASH_MS / 1000} s`}`,
         ok,
         r,
-        { straysAllowed: true },
+        { straysAllowed: true, bug: away === "minimised" ? BUG_MINIMISED : BUG_FOCUS },
       );
       if (l && !before.length && r.firstFlashMs !== null)
         recordTime(
@@ -1165,19 +1182,17 @@ export async function runaskQa(ctx) {
   await part("min", async () => {
     const M = await exportNow("runaskqa minimised.mp4");
     try {
-      let away = false;
-      for (let i = 0; i < 3 && !away; i++) {
-        await toFront();
-        minimise();
-        await behindOnce().catch((e) =>
-          note(`min R1b: turning away: ${String(e?.message ?? e).slice(0, 120)}`),
-        );
-        const f = await focusState();
-        away = iconic() && f.page !== true && f.system !== true;
-        note(`min R1b: minimised ${iconic()}, focus ${JSON.stringify(f)}`);
-      }
-      if (!away)
-        throw new Error("the app could not be left minimised with another window in front");
+      // Minimised the way its title bar's button does it (the window's own SC_MINIMIZE), then the person goes on in
+      // another window; the app stays minimised. What the page and the window then say is kept: a window that still says
+      // it is focused will make the question ask "in front" (BUG_MINIMISED).
+      await toFront();
+      note(`min R1b: minimised by its own minimise command: ${minimiseByButton()}`);
+      await win.command("front", "front");
+      await sleep(1_500);
+      const f = await focusState();
+      mine.minimisedFocus = { iconic: iconic(), focus: f, foreground: await foreground() };
+      note(`min R1b: after another window took the front: ${JSON.stringify(mine.minimisedFocus)}`);
+      if (!mine.minimisedFocus.iconic) throw new Error("the app did not stay minimised");
       const sinceReal = await realNow();
       const sincePage = await pageNow();
       const stillAt = await standStill("min R1b");
