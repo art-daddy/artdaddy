@@ -25,6 +25,25 @@ import {
 
 const msg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
+/** `text` with the curly apostrophe (’, U+2019) made the straight one ('). Every apostrophe in the replies of the eval
+ *  batch of 2 Dec 2026 was ’ (36 to 47% of the runs on each setting wrote one), never the ' the checks are spelt with,
+ *  so a check such as `didn'?t` failed a reply that said the right thing (art-daddy/backlog#361). */
+const straight = (text: string): string =>
+  typeof text === "string" ? text.replace(/\u2019/g, "'") : text;
+
+/** A run's own words as the checks and the friction signals read them: its replies and its reasoning with the curly
+ *  apostrophe made straight, so "didn’t" reads as "didn't" and a check spelt with ' reads both. The one door they come
+ *  in by: evalTier1 hands every case's trace check (`expectTrace`) the run through it, gradeRun's included, and
+ *  signals.ts analyzeTrace reads through it. A copy: the trace keeps what the agent wrote. */
+export function asReadByChecks(trace: Trace): Trace {
+  return {
+    ...trace,
+    finalText: straight(trace.finalText),
+    ...(Array.isArray(trace.turnTexts) ? { turnTexts: trace.turnTexts.map(straight) } : {}),
+    ...(Array.isArray(trace.reasoning) ? { reasoning: trace.reasoning.map(straight) } : {}),
+  };
+}
+
 /** The project folder the eval's sources are taken to live in. No eval project holds media. */
 export const EVAL_PROJECT_DIR = "C:/eval/project";
 
@@ -141,7 +160,7 @@ export function evalTier1(scenario: Scenario, final: Timeline, trace?: Trace): T
   }
   if (scenario.expectTrace && trace) {
     try {
-      scenario.expectTrace(trace, final);
+      scenario.expectTrace(asReadByChecks(trace), final);
     } catch (e) {
       violations.push(`tier1(trace): ${msg(e)}`);
     }
