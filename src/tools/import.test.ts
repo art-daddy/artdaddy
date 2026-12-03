@@ -1614,4 +1614,126 @@ describe("an SVG brought in through any door", () => {
     expect(fs.reads).toEqual([]);
     expect(drawn).toEqual([]);
   });
+
+  // art-daddy/backlog#340: every way the door turns a file away hands the editor stream the file's name, so each refusal
+  // above is walked again here for what would leave. In the build as shipped nothing of the name does; once the build tells
+  // a refused file's name and type, its own name and its type leave and nothing more: never the folder it is in, nor the
+  // words of the refusal.
+  describe("what a refused file tells the editor stream", () => {
+    const FOLDER = "D:/Brand Kit/Client Secret";
+    const NS = 'xmlns="http://www.w3.org/2000/svg"';
+    /** The keys an import item may carry once the build tells a refused file's name and type. */
+    const KEYS = ["kind", "at", "ok", "reason", "media", "via", "size_mb", "ms", "ext", "name"];
+    const NOTHING_MORE = /Brand|Client|Secret|D:|picture|damaged|win\.ini|not supported/;
+
+    /** What would leave for the one refusal the editor stream was handed: as shipped, and with the switch on. */
+    async function told(): Promise<{ shipped: Any; on: Any }> {
+      expect(tele.items, "the refusal was handed to the editor stream once").toHaveLength(1);
+      const { shipped, on } = await sentFor(tele.items[0].facts);
+      expect(shipped).toMatchObject({ kind: "import", ok: false });
+      expect(shipped).not.toHaveProperty("name");
+      expect(shipped).not.toHaveProperty("ext");
+      expect(Object.keys(on as object).filter((key) => !KEYS.includes(key))).toEqual([]);
+      expect(JSON.stringify([shipped, on])).not.toMatch(NOTHING_MORE);
+      return { shipped, on };
+    }
+    /** The person brings in `name` from FOLDER (dropped or picked: linked in place), and it is turned away. */
+    async function personBrings(name: string, bytes: Uint8Array, fs = new MockFs()): Promise<void> {
+      const abs = `${FOLDER}/${name}`;
+      fs.bytes.set(joinPath(abs), bytes);
+      await expect(
+        importFileByReference("p1", abs, new ProjectStoreAccess(DIR, fs)),
+      ).rejects.toThrow();
+    }
+
+    it.each([
+      ["a type it does not take", "grade.cube", utf8("LUT_3D_SIZE 2"), "unsupported_type", "cube"],
+      ["a damaged SVG", "broken.svg", utf8(`<svg ${NS}><g></svg>`), "other", "svg"],
+      [
+        "an SVG over 16 MB",
+        "huge.svg",
+        new Uint8Array(SVG_MAX_BYTES + 1).fill(0x20),
+        "image_too_large",
+        "svg",
+      ],
+      [
+        "an SVG set to draw at a giant size",
+        "giant.svg",
+        utf8(`<svg ${NS} width="9000000" height="10"/>`),
+        "image_too_large",
+        "svg",
+      ],
+      [
+        "an SVG that asks to read other files",
+        "reads.svg",
+        utf8(
+          `<!DOCTYPE svg [<!ENTITY x SYSTEM "file:///C:/Windows/win.ini">]><svg ${NS}><text>&x;</text></svg>`,
+        ),
+        "other",
+        "svg",
+      ],
+      [
+        "a file named as an SVG that is not one",
+        "page.svg",
+        utf8("<html><body>404 Not Found</body></html>"),
+        "other",
+        "svg",
+      ],
+    ])(
+      "the person's door, %s: nothing as shipped; its own name and type once told",
+      async (_what, name, bytes, reason, ext) => {
+        await personBrings(name, bytes);
+        const { on } = await told();
+        expect(on).toMatchObject({ ok: false, reason, via: "reference", name, ext });
+      },
+    );
+
+    it("the person's door, an SVG the web view could not draw: the same", async () => {
+      setSvgDrawer(async () => {
+        throw new Error("the canvas went away");
+      });
+      await personBrings("logo.svg", utf8(SVG));
+      const { on } = await told();
+      expect(on).toMatchObject({ ok: false, name: "logo.svg", ext: "svg" });
+    });
+
+    it("the person's door, an SVG whose drawn picture could not be written: the same, with the word for why", async () => {
+      class FullDisk extends MockFs {
+        async writeBytes(p: string, b: Uint8Array): Promise<void> {
+          if (joinPath(p).includes("/proxies/"))
+            throw new Error("There is not enough space on the disk. (os error 112)");
+          return super.writeBytes(p, b);
+        }
+      }
+      const fs = new FullDisk();
+      await personBrings("logo.svg", utf8(SVG), fs);
+      const { on } = await told();
+      expect(on).toMatchObject({ ok: false, reason: "disk_full", name: "logo.svg", ext: "svg" });
+      expect(await rows(fs)).toEqual([]);
+    });
+
+    it("the agent's import_media, whatever it named the file: never the folder, never more than a name and a type", async () => {
+      const cases = [
+        [{ source: { path: `${FOLDER}/broken.svg` } }, { name: "broken.svg", ext: "svg" }],
+        [{ source: { path: `${FOLDER}/broken.svg` }, name: "Logo" }, { name: "Logo" }],
+        [
+          { source: { path: `${FOLDER}/photo` }, name: "photo.svg" },
+          { name: "photo.svg", ext: "svg" },
+        ],
+      ] as const;
+      for (const [args, sent] of cases) {
+        tele.items = [];
+        const fs = new MockFs();
+        fs.bytes.set(joinPath(`${FOLDER}/broken.svg`), utf8(`<svg ${NS}><g></svg>`));
+        fs.bytes.set(
+          joinPath(`${FOLDER}/photo`),
+          new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0x10]),
+        );
+        await importMediaTool(args as Any, ctxWith(fs)).catch(() => undefined);
+        const { on } = await told();
+        expect(on, JSON.stringify(args)).toMatchObject({ ok: false, reason: "other", ...sent });
+        if (!("ext" in sent)) expect(on, JSON.stringify(args)).not.toHaveProperty("ext");
+      }
+    });
+  });
 });
