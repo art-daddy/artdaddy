@@ -12,6 +12,8 @@
 //   rgb_3s.hevc.mp4  the same picture in HEVC (hvc1), no sound: the kind of file the preview needs a copy of.
 //   tone_2s.wav      2 s of 440 Hz, mono, 8 kHz.
 //   orange.png       a 64x36 picture, all orange.
+//   photo.jpg        a 96x54 JPEG, all teal: a photo a link points at (linkImport.spec.ts).
+//   tone_3s.mp3      3 s of 660 Hz, mono, MP3: a song a link points at (linkImport.spec.ts).
 //   no_index.mp4     what a recorder that died mid-write leaves: an ftyp box, then an mdat box whose size is 0 ("runs
 //                    to the end of the file") and no index after it. ffmpeg cannot open it either.
 //   notes.pdf        a document the app does not import.
@@ -86,6 +88,18 @@ run([
 run([
   ...["-f", "lavfi", "-i", "color=c=orange:s=64x36", "-frames:v", "1"],
   path.join(out, "orange.png"),
+]);
+
+run([
+  ...["-f", "lavfi", "-i", "color=c=teal:s=96x54", "-frames:v", "1"],
+  ...["-pix_fmt", "yuvj420p", "-q:v", "3"],
+  path.join(out, "photo.jpg"),
+]);
+
+run([
+  ...["-f", "lavfi", "-i", "sine=frequency=660:sample_rate=44100:duration=3"],
+  ...["-c:a", "libmp3lame", "-b:a", "64k", "-ac", "1"],
+  path.join(out, "tone_3s.mp3"),
 ]);
 
 // ftyp (24 bytes: major brand isom, minor version 0x200, compatible brands isom and iso2), then an mdat of size 0.
