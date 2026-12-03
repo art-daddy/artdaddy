@@ -86,13 +86,18 @@ const CALIBRATION_KEY = "artdaddy-export-calibration-v4";
 /** The Export dialog the person opened is a wait of its own while it is open (ExportDialog.tsx, useAskForAttention(open)):
  *  #354 applies to a flash judged while it is still open, and to nothing else. */
 const whileDialogOpen = (l) => (l?.dialogOpen ? BUG_354 : null);
-/** Seen on staging's page, outside #359 (lib/attention.ts asks the window whether it is in front; on Windows the window's
- *  answer follows the caption's blinking while it flashes): a second wait that asks while the taskbar is flashing can be
- *  told the person is back, so the call is taken back with nobody at the window. No card yet: the QA receipt reports it. */
+/** Seen in this lane on staging's page, outside #359 (lib/attention.ts asks the window whether it is in front; on Windows
+ *  the window's answer follows the caption's blinking while it flashes): a second wait that asks while the taskbar is
+ *  flashing can be told the person is back, so the call is taken back with nobody at the window. Not confirmed with a
+ *  person's own click: the lane moves the front from its test window, which joins the app's input thread for it
+ *  (window.ps1, AttachThreadInput), and that may leave the window's own focus answer stale. No card yet: the QA receipt
+ *  reports it. */
 const BUG_FOCUS =
   "A wait that asks while the taskbar is already flashing can stop the flash: the app records the person as back (withdrawn, in_front) though its window never came to the front (Windows)";
-/** Seen on the branch's page, outside #359: after the window is minimised the system can go on saying it is focused, so a
- *  question that comes up while it is minimised asks "in front" and the taskbar does not flash. No card yet. */
+/** Seen in this lane on the branch's page, outside #359: after the window is minimised the system can go on saying it is
+ *  focused, so a question that comes up while it is minimised asks "in front" and the taskbar does not flash. Seen before
+ *  the app had made any call to the system, so not caused by #359; not confirmed with a person's own click either (see
+ *  BUG_FOCUS). No card yet. */
 const BUG_MINIMISED =
   "A question that comes up while ArtDaddy is minimised may not flash the taskbar: the minimised window still says it is focused, so the app records the person as in front (Windows)";
 /** Real keyboard and mouse input on this PC (GetLastInputInfo), sampled twice a second: the lane itself makes none (CDP
