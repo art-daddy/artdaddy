@@ -7,6 +7,8 @@ import { stderrExcerpt } from "./command";
 import type { ClientToolContext } from "./context";
 import { probePath, shortHash } from "./media";
 import { encodeImageForGemini } from "./geminiEncode";
+import { seenGraph, type SeenBackground } from "../media/seenBackground";
+import { seenBackgroundOf } from "../media/seenPicture";
 import { stillPicture } from "../media/stillPicture";
 import { unresolvedRefError } from "./refState";
 import type { ClientToolRegistry } from "./registry";
@@ -245,10 +247,19 @@ function parseTileBbox(
   return { tile: tileN, box: boxN, contents, label };
 }
 
-async function downsamplePng(ctx: ClientToolContext, src: string, factor: number): Promise<string> {
+async function downsamplePng(
+  ctx: ClientToolContext,
+  src: string,
+  factor: number,
+  background: SeenBackground | null,
+): Promise<string> {
   if (factor <= 1) return src;
-  const out = await ctx.store.prepareArtifact(`vision/ds_${shortHash(`${src}|${factor}`)}.png`);
+  const on = background ? `|on ${background}` : "";
+  const out = await ctx.store.prepareArtifact(
+    `vision/ds_${shortHash(`${src}|${factor}${on}`)}.png`,
+  );
   if (await ctx.store.exists(out)) return out;
+  const fit = `scale=iw/${factor}:ih/${factor}:flags=lanczos`;
   const r = await ctx.runner.run("ffmpeg", [
     "-y",
     "-hide_banner",
@@ -256,8 +267,9 @@ async function downsamplePng(ctx: ClientToolContext, src: string, factor: number
     "error",
     "-i",
     src,
-    "-vf",
-    `scale=iw/${factor}:ih/${factor}:flags=lanczos`,
+    ...(background
+      ? ["-filter_complex", seenGraph(background, fit), "-map", "[seen]"]
+      : ["-vf", fit]),
     out,
   ]);
   if (r.code !== 0 || !(await ctx.store.exists(out))) {
@@ -273,11 +285,14 @@ async function cropTile(
   h: number,
   y0: number,
   i: number,
+  background: SeenBackground | null,
 ): Promise<string> {
+  const on = background ? `|on ${background}` : "";
   const out = await ctx.store.prepareArtifact(
-    `vision/tile_${shortHash(`${src}|${i}|${y0}|${h}`)}.png`,
+    `vision/tile_${shortHash(`${src}|${i}|${y0}|${h}${on}`)}.png`,
   );
   if (await ctx.store.exists(out)) return out;
+  const crop = `crop=${w}:${h}:0:${y0}`;
   const r = await ctx.runner.run("ffmpeg", [
     "-y",
     "-hide_banner",
@@ -285,8 +300,9 @@ async function cropTile(
     "error",
     "-i",
     src,
-    "-vf",
-    `crop=${w}:${h}:0:${y0}`,
+    ...(background
+      ? ["-filter_complex", seenGraph(background, crop), "-map", "[seen]"]
+      : ["-vf", crop]),
     out,
   ]);
   if (r.code !== 0 || !(await ctx.store.exists(out))) {
@@ -309,10 +325,13 @@ async function findContent(
       ...(await unresolvedRefError(ctx, mediaRef, `image not found: ${mediaRef}`)),
       prompt,
     };
-  // A HEIF-family still is measured and sliced as its decoded picture (media/stillPicture.ts).
+  // A HEIF-family still is measured and sliced as its decoded picture (media/stillPicture.ts), and one with
+  // transparency is laid on its background as it is first read (media/seenBackground.ts), as every picture a model
+  // sees is.
   const picture = await stillPicture(ctx.store, ctx.runner, resolved, ctx.signal);
   if ("error" in picture) return { ok: false, error: picture.error, prompt, media_ref: mediaRef };
   const abs = picture.path;
+  const background = await seenBackgroundOf(ctx.store, ctx.runner, abs);
 
   const { w: fullW, h: fullH } = await imageDims(ctx, abs);
   if (!fullW || !fullH)
@@ -324,7 +343,7 @@ async function findContent(
   let dsH = fullH;
   try {
     if (df > 1) {
-      dsPath = await downsamplePng(ctx, abs, df);
+      dsPath = await downsamplePng(ctx, abs, df, background);
       const d = await imageDims(ctx, dsPath);
       dsW = d.w || Math.floor(fullW / df);
       dsH = d.h || Math.floor(fullH / df);
@@ -344,7 +363,8 @@ async function findContent(
   try {
     for (let i = 0; i < offsets.length; i += 1) {
       const { y0, y1 } = offsets[i];
-      const tilePath = await cropTile(ctx, dsPath, dsW, y1 - y0, y0, i);
+      // The background is laid by whichever step reads the picture itself: the downsample, else the crop.
+      const tilePath = await cropTile(ctx, dsPath, dsW, y1 - y0, y0, i, df > 1 ? null : background);
       const key = `tile${i}`;
       media[key] = { b64: toB64(await ctx.store.readBytes(tilePath)), ext: ".png" };
       keys.push(key);

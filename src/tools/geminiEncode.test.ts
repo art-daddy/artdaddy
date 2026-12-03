@@ -12,12 +12,29 @@ import { toolParams } from "../contract/params";
 import { endProjectSession } from "./coordinator";
 import { _pendingVideoEncodes, encodeImageForGemini, encodeVideoForGemini } from "./geminiEncode";
 import { setSvgDrawer } from "../media/stillPicture";
+import { _resetSeenBackgrounds } from "../media/seenPicture";
+import { DARK_ON_CLEAR_PROBE, LIGHT_ON_CLEAR_PROBE, OPAQUE_PROBE } from "../test/seenProbe";
 
 type Run = { program: string; args: string[] };
 
-function makeCtx(opts: { code?: number; producesOutput?: boolean; outputBytes?: number } = {}) {
+/** A probe for whether a picture has transparency (media/seenPicture.ts), as opposed to an encode. */
+const isProbe = (args: string[]) => args.some((a) => a.includes("alphaextract"));
+
+function makeCtx(
+  opts: {
+    code?: number;
+    producesOutput?: boolean;
+    outputBytes?: number;
+    /** What the picture's probe finds: every picture shows wholly unless a test says otherwise. */
+    probe?: Uint8Array;
+    /** Files on the disk with what is in them. */
+    files?: Record<string, string>;
+  } = {},
+) {
   const runs: Run[] = [];
-  const written = new Set<string>();
+  const probes: Run[] = [];
+  const written = new Set<string>(Object.keys(opts.files ?? {}));
+  const probed = new Map<string, Uint8Array>();
   const code = opts.code ?? 0;
   const produces = opts.producesOutput ?? true;
   const fs: FsLike = {
@@ -27,7 +44,19 @@ function makeCtx(opts: { code?: number; producesOutput?: boolean; outputBytes?: 
       written.add(p);
     },
     mkdir: async () => {},
-    stat: async () => ({ size: opts.outputBytes ?? 1024, mtimeMs: 1, isDirectory: false }),
+    readBytes: async (p) => {
+      const text = opts.files?.[p];
+      if (text !== undefined) return new TextEncoder().encode(text);
+      return probed.get(p) ?? Promise.reject(new Error(`ENOENT ${p}`));
+    },
+    writeBytes: async (p) => {
+      written.add(p);
+    },
+    stat: async (p) => ({
+      size: probed.get(p)?.length ?? opts.outputBytes ?? 1024,
+      mtimeMs: 1,
+      isDirectory: false,
+    }),
     copyFile: async (from, to) => {
       if (!written.has(from)) throw new Error("source missing");
       written.add(to);
@@ -39,12 +68,18 @@ function makeCtx(opts: { code?: number; producesOutput?: boolean; outputBytes?: 
     },
     remove: async (p) => {
       written.delete(p);
+      probed.delete(p);
     },
   };
   const ctx: ClientToolContext = {
     store: new ProjectStoreAccess("/proj", fs),
     runner: {
       run: (program: string, args: string[]) => {
+        if (program === "ffmpeg" && isProbe(args)) {
+          probes.push({ program, args });
+          probed.set(args[args.length - 1], opts.probe ?? OPAQUE_PROBE);
+          return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+        }
         runs.push({ program, args });
         if (program !== "ffmpeg")
           return Promise.resolve({ code: 1, stdout: "", stderr: "unknown executable" });
@@ -53,12 +88,13 @@ function makeCtx(opts: { code?: number; producesOutput?: boolean; outputBytes?: 
       },
     },
   };
-  return { ctx, runs, written };
+  return { ctx, runs, probes, written };
 }
 
 const VIDEO = { fps: 1, maxDim: 512, keepAudio: false };
 
 afterEach(async () => {
+  _resetSeenBackgrounds();
   await vi.waitFor(() => expect(_pendingVideoEncodes()).toBe(0));
 });
 
@@ -624,44 +660,93 @@ describe("encodeImageForGemini", () => {
     expect(runs).toHaveLength(1);
   });
 
-  // An SVG goes to a model or a generation vendor as the PNG drawn from it (art-daddy/backlog#338): a JPEG turns the
-  // clear parts of a logo black. Its pixels, sent, are checked in src/media/svgPicture.smoke.e2e.ts.
-  it("sends an SVG as the PNG drawn from it, scaled down but never up, never as a JPEG and never as the SVG", async () => {
-    const files = new Map<string, Uint8Array>([
-      ["/art/logo.svg", new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"/>')],
-    ]);
-    const runs: Run[] = [];
-    const fs: FsLike = {
-      exists: async (p) => files.has(p),
-      readTextFile: async () => "",
-      writeTextFile: async () => undefined,
-      mkdir: async () => undefined,
-      readBytes: async (p) => files.get(p) ?? Promise.reject(new Error(`ENOENT ${p}`)),
-      writeBytes: async (p, b) => void files.set(p, b),
-    };
-    const ctx: ClientToolContext = {
-      store: new ProjectStoreAccess("/proj", fs),
-      runner: {
-        run: async (program: string, args: string[]) => {
-          runs.push({ program, args });
-          files.set(args[args.length - 1], new Uint8Array(1));
-          return { code: 0, stdout: "", stderr: "" };
-        },
-      },
-    };
+  // A JPEG has no transparency: a picture with any is laid on its background first (art-daddy/backlog#346), and one with
+  // none is encoded with exactly the arguments it always was. What is sent, decoded, is judged in
+  // src/media/seenPicture.smoke.e2e.ts.
+  it("lays a picture with transparency on the background its probe found, in the same JPEG of the same size", async () => {
+    for (const [probe, background] of [
+      [DARK_ON_CLEAR_PROBE, "white"],
+      [LIGHT_ON_CLEAR_PROBE, "black"],
+    ] as const) {
+      _resetSeenBackgrounds();
+      const { ctx, runs, probes } = makeCtx({ probe });
+      const out = await encodeImageForGemini(ctx, "/src/logo.png", { maxDim: 2048, quality: 90 });
+      expect(out).toMatch(/gem_img_[0-9a-f]{8}\.jpg$/);
+      expect(probes).toHaveLength(1);
+      expect(runs).toHaveLength(1);
+      const args = runs[0].args;
+      expect(args[args.indexOf("-i") + 1]).toBe("/src/logo.png");
+      expect(args).not.toContain("-vf");
+      const graph = args[args.indexOf("-filter_complex") + 1];
+      expect(graph).toContain(`drawbox=c=${background}:t=fill:replace=1`);
+      expect(graph).toContain("scale=2048:2048:force_original_aspect_ratio=decrease[seen]");
+      expect(args[args.indexOf("-map") + 1]).toBe("[seen]");
+      expect(args.slice(args.indexOf("-frames:v"))).toEqual(["-frames:v", "1", "-q:v", "3", out]);
+    }
+  });
+
+  it("encodes a picture with no transparency exactly as before, and never probes a JPEG", async () => {
+    for (const src of ["/src/a.png", "/src/a.jpg"]) {
+      _resetSeenBackgrounds();
+      const { ctx, runs, probes } = makeCtx({ probe: OPAQUE_PROBE });
+      const out = await encodeImageForGemini(ctx, src, { maxDim: 2048, quality: 90 });
+      expect(probes).toHaveLength(src.endsWith(".png") ? 1 : 0);
+      expect(runs.map((r) => r.args)).toEqual([
+        [
+          ...["-y", "-hide_banner", "-loglevel", "error", "-i", src],
+          ...["-vf", "scale=2048:2048:force_original_aspect_ratio=decrease"],
+          ...["-frames:v", "1", "-q:v", "3", out],
+        ],
+      ]);
+    }
+  });
+
+  it("never shares a cached encode between a picture laid on a background and one sent as it is", async () => {
+    const plain = makeCtx({ probe: OPAQUE_PROBE });
+    const a = await encodeImageForGemini(plain.ctx, "/src/a.png");
+    _resetSeenBackgrounds();
+    const laid = makeCtx({ probe: DARK_ON_CLEAR_PROBE });
+    const b = await encodeImageForGemini(laid.ctx, "/src/a.png");
+    expect(a).not.toBe(b);
+  });
+
+  // An SVG is read as the PNG drawn from it (art-daddy/backlog#338), and that picture, usually drawn on nothing, goes
+  // like any other: laid on its background, as a JPEG, never as the SVG and never as a PNG of its own.
+  it("sends an SVG as a JPEG of the picture drawn from it, laid on its background", async () => {
+    const { ctx, runs, probes } = makeCtx({
+      probe: DARK_ON_CLEAR_PROBE,
+      files: { "/art/logo.svg": '<svg xmlns="http://www.w3.org/2000/svg"/>' },
+    });
     setSvgDrawer(async () => ({ png: new Uint8Array([0x89, 0x50]), width: 1024, height: 512 }));
     try {
       const out = await encodeImageForGemini(ctx, "/art/logo.svg", { maxDim: 2048, quality: 90 });
-      expect(out).toMatch(/gem_img_[0-9a-f]{8}\.png$/);
+      expect(out).toMatch(/gem_img_[0-9a-f]{8}\.jpg$/);
+      const picture = /internals\/cache\/proxies\/.*\.png$/;
+      expect(probes[0].args[probes[0].args.indexOf("-i") + 1]).toMatch(picture);
       expect(runs).toHaveLength(1);
       const args = runs[0].args;
-      expect(args[args.indexOf("-i") + 1]).toMatch(/internals\/cache\/proxies\/.*\.png$/);
-      expect(args[args.indexOf("-vf") + 1]).toBe(
-        "scale='min(2048,iw)':'min(2048,ih)':force_original_aspect_ratio=decrease",
+      expect(args[args.indexOf("-i") + 1]).toMatch(picture);
+      expect(args[args.indexOf("-filter_complex") + 1]).toContain(
+        "drawbox=c=white:t=fill:replace=1",
       );
-      expect(args).not.toContain("-q:v");
+      expect(args).toContain("-q:v");
     } finally {
       setSvgDrawer(null);
     }
+  });
+
+  it("lays every frame of a still with transparency on its background when a video tool asks about it", async () => {
+    const { ctx, runs } = makeCtx({ probe: DARK_ON_CLEAR_PROBE });
+    await encodeVideoForGemini(ctx, "/src/sticker.png", VIDEO);
+    const args = runs[0].args;
+    expect(args).not.toContain("-vf");
+    expect(args[args.indexOf("-filter_complex") + 1]).toContain("drawbox=c=white:t=fill:replace=1");
+    expect(args[args.indexOf("-filter_complex") + 1]).toMatch(/scale=-2:512\[seen\]$/);
+    // A video is never probed for it, and is encoded as before.
+    _resetSeenBackgrounds();
+    const video = makeCtx({ probe: DARK_ON_CLEAR_PROBE });
+    await encodeVideoForGemini(video.ctx, "/src/clip.mp4", VIDEO);
+    expect(video.probes).toEqual([]);
+    expect(video.runs[0].args[video.runs[0].args.indexOf("-vf") + 1]).toBe("scale=-2:512");
   });
 });

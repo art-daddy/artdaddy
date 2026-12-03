@@ -230,7 +230,9 @@ describe("an SVG is drawn once, in the browser, and every consumer reads that pi
     expect(differs(right, blueC, 16), `clear half ${fmt(right)}, want ${fmt(blueC)}`).toBe(false);
   }, 240_000);
 
-  it("reference: generate_image sends the PNG, transparency and all, never the SVG and never a JPEG", async (t) => {
+  // A reference reaches the vendor as every picture does (art-daddy/backlog#346): a JPEG of the same size, the picture
+  // drawn from the SVG laid on its background, so its clear half is white, not the black a JPEG would make of nothing.
+  it("reference: generate_image sends the picture laid on white, as a JPEG like any picture's, never the SVG", async (t) => {
     if (!browser) t.skip();
     const ctx = await project("reference");
     const src = await svgFile(joinPath(ROOT, "src-reference"), "half.svg", HALF);
@@ -245,16 +247,49 @@ describe("an SVG is drawn once, in the browser, and every consumer reads that pi
     expect(sent).toHaveBeenCalledTimes(1);
     const media = (sent.mock.calls[0][1] as { media: Record<string, { b64: string; ext: string }> })
       .media;
-    expect(media.ref0.ext).toBe(".png");
+    expect(media.ref0.ext).toBe(".jpg");
     const bytes = Buffer.from(media.ref0.b64, "base64");
-    expect(bytes.subarray(0, 8)).toEqual(
-      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    );
-    const picture = decodePng(bytes);
-    expect([picture.w, picture.h]).toEqual([1024, 512]);
-    const at = joinPath(ROOT, "sent-ref0.png");
+    expect([...bytes.subarray(0, 3)]).toEqual([0xff, 0xd8, 0xff]);
+    const at = joinPath(ROOT, "sent-ref0.jpg");
     await fsp.writeFile(at, bytes);
-    expect(await isHalf("the reference sent", at)).toEqual([]);
+    expect(await dims(at)).toEqual([2048, 1024]);
+    // A JPEG's colours are full range: red is a high Cr and a dark Y, white a Y near 255 and no colour.
+    const left = await meanColour(at, LEFT);
+    const right = await meanColour(at, RIGHT);
+    expect(left.v > 200 && left.y < 120, `drawn half ${fmt(left)}, want red`).toBe(true);
+    expect(
+      right.y > 240 && Math.abs(right.u - 128) < 6 && Math.abs(right.v - 128) < 6,
+      fmt(right),
+    ).toBe(true);
+  }, 240_000);
+
+  // The byte budget the review of #102 measured: a 294-byte SVG of noise drew at 2048 x 2048 into a 12.7 MB PNG, and
+  // four such references outgrew the server's 64 MiB request. As a JPEG it is the size any picture's is.
+  it("reference: a drawing of noise is sent as a JPEG of a few megabytes, not a PNG four times that", async (t) => {
+    if (!browser) t.skip();
+    const ctx = await project("noise");
+    const noise =
+      `<svg ${NS} width="2048" height="2048"><filter id="n"><feTurbulence baseFrequency="0.9" numOctaves="4"/>` +
+      `</filter><rect width="2048" height="2048" filter="url(#n)"/></svg>`;
+    const src = await svgFile(joinPath(ROOT, "src-noise"), "noise.svg", noise);
+    const ref = await libRef(ctx, src, "image");
+    const drawnPng = joinPath(ctx.store.projectDir, imageProxyRel(src));
+    const sent = vi.mocked(callAiProxy);
+    sent
+      .mockReset()
+      .mockResolvedValue({ result: { ok: false, error: "the test stops here" } } as never);
+    const reg = new ClientToolRegistry();
+    registerGenerationTools(reg, () => ctx);
+    await reg.run("generate_image", { prompt: "this texture", reference_images: [ref] });
+    const media = (sent.mock.calls[0][1] as { media: Record<string, { b64: string; ext: string }> })
+      .media;
+    const bytes = Buffer.from(media.ref0.b64, "base64");
+    expect(media.ref0.ext).toBe(".jpg");
+    expect([...bytes.subarray(0, 3)]).toEqual([0xff, 0xd8, 0xff]);
+    const png = (await fsp.stat(drawnPng)).size;
+    expect(png).toBeGreaterThan(8 * 1024 * 1024); // the picture drawn is the review's
+    expect(bytes.length).toBeLessThan(png / 2.5);
+    expect(bytes.length).toBeLessThan(5 * 1024 * 1024);
   }, 240_000);
 
   it("the agent's own look (inspect_media) measures the picture, not the SVG's text", async (t) => {

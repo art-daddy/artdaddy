@@ -2087,7 +2087,12 @@ describe("inspectColorTool", () => {
     const r = (await inspectColorTool({ clip_id: "c1", at_frame: 40 }, ctxWith(runner, fs))) as Any;
     expect(r.ok).toBe(true);
     const calls = ((runner.run as Any).mock.calls as Any[][]).filter((c) => c[0] === "ffmpeg");
-    const renders = calls.filter((c) => (c[1] as string[]).includes("-filter_complex"));
+    // A probe of the frame for transparency (media/seenPicture.ts) reads it, renders nothing.
+    const renders = calls.filter(
+      (c) =>
+        (c[1] as string[]).includes("-filter_complex") &&
+        !(c[1] as string[]).some((a) => a.includes("alphaextract")),
+    );
     expect(renders).toHaveLength(1);
     const args = renders[0][1] as string[];
     expect(args[args.indexOf("-frames:v") + 1]).toBe("1");
