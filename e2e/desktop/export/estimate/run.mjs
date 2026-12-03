@@ -11,7 +11,11 @@
 //   node e2e/desktop/export/estimate/run.mjs build-page --source <worktree> --out <dist>
 //   node e2e/desktop/export/estimate/run.mjs stage-shell --out <folder>
 //   node --experimental-websocket e2e/desktop/export/estimate/run.mjs run --label <name> --dist <dist> --shell <folder>
-//        --profile <web view folder> --rows <rows> [--seed-template <sample.json>]
+//        --rows <rows> [--profile <web view folder>] [--seed-template <sample.json>]
+//
+// rerun.ps1 beside this file does all three inside the real-app slot, and README.md says how to repeat a run on a commit.
+// Without --profile each row starts on a fresh history of its own. The run folder (reports/qa/export/estimate/<label>-<time>)
+// gets report.json (every check, time and history) and verdict.json ("verdict": "PASS" when every row asked for passed).
 //
 // Rows (comma-separated, run in the order given; P is 3 s of 720p, Q the same kind 400 times longer):
 //   look        a history left by another build loads: the page works and Export opens
@@ -20,11 +24,13 @@
 //   normal      three exports of P: what each learned, and what the third one's card expects
 //   shortstall  an export of P whose encoder is held for under a minute before its first picture (no question: the rule waits 5
 //               min there): what is learned of it, and do the exports of P after it expect P's own time (under a minute)?
-//   nearstall   an export of P held 4 min before its first picture (no question: the rule waits 5 min there), then Q:
-//               is it asked "This export will take many hours"?
-//   stall       the owner's case: an export of P whose encoder stands still (the slow-PC shim suspends it), the
-//               no-progress question, Keep waiting, it moves again and finishes; then Export again for P, and for Q,
-//               pressing Export to see whether "This export will take many hours" is asked
+//   nearstall   after one normal export of P, an export of P held 4 min before its first picture (no question: the rule waits
+//               5 min there), then Q: is it asked "This export will take many hours", and is its estimate hours?
+//   underrule   a probe of what the rule leaves: after one normal export of P, P held 15 s before its first picture (under the
+//               20 s a standstill must last), two normal exports of P, then Q: what is learned, does it count, what is Q told?
+//   stall       the owner's case: after one normal export of P, an export of P whose encoder stands still (the slow-PC shim
+//               suspends it), the no-progress question, Keep waiting, it moves again and finishes; then Export again for P,
+//               and for Q, pressing Export to see whether "This export will take many hours" is asked
 //   heavy       an old saved history (a build before the rule): the heavy project's sample, gentle rung, a memory peak the
 //               normal rung cannot fit; then a real export of a lighter project of the same shape; then the heavy project
 //               exported again: is its estimate sane, which rung did the planner pick, did it finish?
@@ -137,7 +143,9 @@ if (cmd !== "run") {
 
 const label = arg("label", "run");
 const dist = path.resolve(arg("dist"));
-const profile = path.resolve(arg("profile"));
+// One web view folder for every row (--profile), or, without it, a fresh one for each row (the app is started again on it), so
+// no row's history depends on the rows before it.
+const profile = arg("profile") ? path.resolve(arg("profile")) : null;
 const rows = arg("rows", "normal").split(",").filter(Boolean);
 const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 const estimateRoot = path.join(root, "reports", "qa", "export", "estimate");
@@ -186,6 +194,8 @@ const brief = (h) =>
         mem: c?.memoryBytes ? round1(c.memoryBytes / GIB) : null,
         // What its time is worth to the estimate (round 2 of art-daddy/artdaddy#115): watched, disproved, or absent (saved before).
         ...(c?.timing ? { timing: c.timing } : {}),
+        // Its run's longest standstill the watch could not call waiting (art-daddy/artdaddy#121), when it had one.
+        ...(c?.standstillSeconds ? { still: round1(c.standstillSeconds) } : {}),
       }))
     : h;
 const ESTIMATE = `${DIALOG} [aria-label="export estimate"]`;
@@ -253,6 +263,27 @@ function secondsSaid(text) {
   const m = /about (?:(\d+) h)?\s*(?:(\d+) min)?/.exec(text);
   return m && (m[1] || m[2]) ? (Number(m[1] ?? 0) * 60 + Number(m[2] ?? 0)) * 60 : null;
 }
+/** The first time a card or a question names ("about 13 h 4 min", "about 19 min"), in seconds: a size named first is skipped. */
+function timeSaid(text) {
+  if (!text) return null;
+  if (/under a minute/.test(text)) return 30;
+  for (const m of text.matchAll(/about (?:(\d+) h)?\s*(?:(\d+) min)?/g)) if (m[1] || m[2]) return (Number(m[1] ?? 0) * 60 + Number(m[2] ?? 0)) * 60;
+  return null;
+}
+/** What Q is told before it runs, held to the card's done-when (art-daddy/backlog#366): one bad sample no longer turns a later
+ *  estimate into hours. Q is 400 times P, so P's own pace makes it tens of minutes. When that is over twice Q's length the app
+ *  picks the faster setting for Q ("Using light compression to save time"), another kind with no sample yet, so the card shows
+ *  no time at all: nothing is said of hours, and the detail says so. */
+const Q_HOURS_NOT = (row, long) => {
+  const seconds = timeSaid(long.asked ? long.asked.text : long.card?.expected);
+  const lighter = !long.asked && !long.card?.expected && /light compression/.test(long.card?.text ?? "");
+  return check(
+    row,
+    "Q is not told hours: the time its question or card names is under an hour (on the faster setting no time is shown)",
+    seconds !== null ? seconds < 3600 : lighter,
+    long.asked ? `${long.asked.title}: ${long.asked.text}` : long.card?.expected ? `card "${long.card.expected}"` : `card "${long.card?.text ?? null}"`,
+  );
+};
 
 // ---- a person's steps ----
 let app;
@@ -486,16 +517,17 @@ async function rowNormal(d) {
   const learned = added.map((c) => round1(c.elapsedSeconds));
   check("normal", "each learned time is a real span of that export (more than 0, at most Export-press-to-Done)", learned.length === 3 && learned.every((e, i) => e > 0 && e <= runs[i].fromPress + 0.5), { learned, fromPress: runs.map((r) => r.fromPress), saveToDone: runs.map((r) => r.took) });
   check("normal", "the third export's card expects a time near the real one, from this PC's exports", /^Expected: under a minute.*from earlier exports on this PC\.$/.test(runs[2].said ?? ""), `card "${runs[2].said}"; first "${runs[0].said}", second "${runs[1].said}"`);
-  if (added[0]) writeFileSync(path.join(estimateRoot, "p-sample.json"), JSON.stringify(added[0], null, 1));
 }
 
 async function rowShortStall(d) {
   const p = await projectWith(d, "shortstall", P());
   const base = await exportOnce(d, "shortstall", "short-base.mp4");
-  // Held long enough that the run takes more than 8 times a normal one, short enough that what it teaches stays under a
-  // minute (past a minute the app picks the faster setting for P, another encoder, and the next run is of another kind).
-  const holdS = Math.round(Math.min(50, Math.max(20, 8 * base.took + 12 - base.took)));
   const before = await historyOf(d);
+  // Held long enough that the run takes more than 8 times a normal one and stands still past the rule's 20 s, short enough
+  // that what it teaches stays under a minute (past a minute the app picks the faster setting for P, another encoder, and
+  // the next run is of another kind). A normal one is P's learned time: Save-to-Done reads near 0 for an export this short.
+  const normal = before.at(-1)?.elapsedSeconds ?? base.fromPress ?? 3;
+  const holdS = Math.round(Math.min(50, Math.max(36, 8 * normal + 12)));
   control("suspend");
   await expected(d);
   const file = path.join(outDir, "short-held.mp4");
@@ -517,32 +549,42 @@ async function rowShortStall(d) {
   const held = mid.slice(before.length);
   const heldNow = held.length === 1 ? after.find((c) => c.elapsedSeconds === held[0].elapsedSeconds) : undefined;
   const counted = !!heldNow && heldNow.timing !== "disproved";
-  report.rowsRun.shortstall = { project: p.id, base: { took: base.took, said: base.said }, holdS, heldCard: heldCard?.expected ?? null, took, status: end.status, asked: looks.some(stalled), learned: brief(held), next: { took: next.took, said: next.said }, last: { took: last.took, said: last.said }, heldAfter: brief(heldNow ? [heldNow] : []), counted, after: brief(after) };
+  report.rowsRun.shortstall = { project: p.id, base: { took: base.took, said: base.said, learned: round1(normal) }, holdS, heldCard: heldCard?.expected ?? null, took, status: end.status, asked: looks.some(stalled), learned: brief(held), next: { took: next.took, said: next.said }, last: { took: last.took, said: last.said }, heldAfter: brief(heldNow ? [heldNow] : []), counted, after: brief(after) };
   check("shortstall", "the held export finished without a question (the rule waits 5 min before the first picture)", end.status === "Done" && !looks.some(stalled), `${took} s`);
-  note("shortstall", `held ${holdS} s: learned ${JSON.stringify(brief(held))}; the next export's card said "${next.said}" (took ${next.took} s); afterwards the held sample is ${heldNow ? `kept, its time ${counted ? "STILL COUNTED" : "disproved"}` : "gone"}; the export after that: card "${last.said}" (took ${last.took} s)`);
+  note("shortstall", `held ${holdS} s (P's learned time ${round1(normal)} s; the held run took ${round1(took / normal)} times it): learned ${JSON.stringify(brief(held))}; the next export's card said "${next.said}" (took ${next.took} s); afterwards the held sample is ${heldNow ? `kept, its time ${counted ? "STILL COUNTED" : "disproved"}` : "gone"}; the export after that: card "${last.said}" (took ${last.took} s)`);
   // What the estimate keeps after the held export (art-daddy/backlog#366, row N): P's own time, not the hold's.
   check("shortstall", "after the next normal export of P the held one's time does not count (it was not learned, or that export disproved it)", !counted, `the held export taught ${JSON.stringify(brief(held))}; afterwards ${heldNow ? JSON.stringify(brief([heldNow])) : "no sample of it"}`);
   check("shortstall", "the two exports of P after the held one expect P's own time (under a minute), from this PC's exports", [next, last].every((r) => /^Expected: under a minute.*from earlier exports on this PC\.$/.test(r.said ?? "")), `cards "${next.said}", "${last.said}"`);
 }
 
 async function rowStall(d) {
-  const before = await historyOf(d);
   const p = await projectWith(d, "stall", P());
+  // A PC that has exported P before, as the owner's had: after the stall the card can then say what P takes, not a guess.
+  const base = await exportOnce(d, "stall", "stall-base.mp4");
+  const before = await historyOf(d);
   await expected(d);
   const file = path.join(outDir, "stalled.mp4");
   control("duty 50 1000");
-  // The card is read later: the export must be caught near its start, before its first tenth is done.
+  // The card is read later: the export must be caught near its start. It is held at the first progress the page shows while
+  // rendering (its first picture is out, so the rule after the first picture applies): on 3 Dec that progress trailed the
+  // encoder's own by most of a 3 s clip (the page at 20 % as the encoder finished), so a later hold can come too late.
   const { savedAt, question: heads } = await startExport(d, file, { readCard: false });
   const looks = [];
   let l;
   for (;;) {
     l = await look(d, savedAt);
     looks.push(l);
-    if ((percentOf(l.status) ?? 0) >= 10 || ended(l)) break;
-    if (l.at > 600) throw new Error("the export never reached 10 %");
+    if ((/Rendering and encoding/.test(l.status ?? "") && (percentOf(l.status) ?? 0) > 0) || ended(l)) break;
+    if (l.at > 600) throw new Error("the export showed no rendering progress in 10 min");
     await sleep(250);
   }
-  if (ended(l)) throw new Error(`it ended before it could be held: ${l.status}`);
+  /** The hold came after the encoder's work: the progress the page shows lags the encoder's own (seen on 3 Dec, the page at 20 %
+   *  as the encoder finished), so this attempt reached nothing the row tests and the lane runs it again (main). */
+  const missed = (what) => {
+    writeFileSync(path.join(runDir, "stall-looks-missed.json"), JSON.stringify(looks, null, 1));
+    return Object.assign(new Error(`the export ${what}: the hold came after the encoder's work, so this attempt tested nothing`), { retry: true });
+  };
+  if (ended(l)) throw missed(`ended before it could be held (${l.status})`);
   control("suspend");
   const heldAt = l.at;
   note("stall", `encoder suspended at ${heldAt} s (${l.status})`);
@@ -552,6 +594,7 @@ async function rowStall(d) {
     if (stalled(l) || ended(l) || l.at - heldAt > 480) break;
     await sleep(2000);
   }
+  if (ended(l) && l.at - heldAt < 30) throw missed(`ended ${round1(l.at - heldAt)} s after its encoder was to be held (${l.status})`);
   const askedAfter = round1(l.at - heldAt);
   time("stall.stood-still-to-question", askedAfter * 1000);
   check("stall", "the no-progress question came 175 to 240 s after the export stood still", stalled(l) && askedAfter >= 175 && askedAfter <= 240, `${askedAfter} s`);
@@ -573,11 +616,12 @@ async function rowStall(d) {
   await sleep(2000);
   const after = await historyOf(d);
   const added = after.slice(before.length);
+  check("stall", "the stalled run's time does not count (it was not learned, or it is disproved)", added.every((c) => c.timing === "disproved"), `learned ${JSON.stringify(brief(added))}`);
   writeFileSync(path.join(runDir, "stall-looks.json"), JSON.stringify(looks, null, 1));
   // Export again for the same project: what the card expects now (and whether the app asks first), and what it then takes.
   const again = await exportOnce(d, "stall", "again.mp4");
   const afterAgain = await historyOf(d);
-  const out = { project: p.id, heads, heldAt, askedAfter, question: l.dialogStall, keptAt, movedAt, took, added: brief(added), again, againLearned: brief(afterAgain.slice(after.length)) };
+  const out = { project: p.id, base: { took: base.took, said: base.said }, heads, heldAt, askedAfter, question: l.dialogStall, keptAt, movedAt, took, added: brief(added), again, againLearned: brief(afterAgain.slice(after.length)) };
   report.rowsRun.stall = out;
   note("stall", `held at ${heldAt} s, asked ${askedAfter} s later, Keep waiting at ${keptAt} s, moved at ${movedAt} s, Done at ${took} s; the history gained ${JSON.stringify(brief(added))}; exported again: the card said "${again.said}"${again.question ? `, asked first "${again.question.title}"` : ""}, it took ${again.took} s, learned under ${JSON.stringify(brief(afterAgain.slice(after.length)))}`);
   check("stall", "exported again, the same project's card expects a time near its real one (under a minute)", /^Expected: under a minute/.test(again.said ?? "") && !again.question, `card "${again.said}", took ${again.took} s${again.question ? `; asked "${again.question.title}"` : ""}`);
@@ -602,6 +646,7 @@ async function rowStall(d) {
   out.long = { project: q.id, asked, card };
   note("stall", `Q (1200 s, the same kind): after Save As ${asked ? `the app asked "${asked.title}": ${asked.text}` : `no question; the card said "${card?.expected}"`}`);
   check("stall", 'Q is not asked "This export will take many hours"', !asked || !/many hours/.test(asked.title), asked ? `${asked.title}: ${asked.text}` : `card "${card?.expected}"`);
+  Q_HOURS_NOT("stall", out.long);
 }
 
 /** The heavy project's old measurement, as a build from before the rule saved it (no `timing`): P's own shape and length, run
@@ -609,7 +654,7 @@ async function rowStall(d) {
  *  rung, over the 8 GiB an export may use whatever the PC has free: the memory is tight), in 60 s. 60 s is the most it can
  *  say without the app picking the faster setting for P (another encoder, so another kind). */
 function heavyOld(template) {
-  const { timing: _timing, ...rest } = template;
+  const { timing: _timing, standstillSeconds: _still, ...rest } = template;
   return { ...rest, elapsedSeconds: 60, memoryBytes: Math.round(2.5 * GIB), rung: 1 };
 }
 
@@ -636,12 +681,16 @@ async function exportWatched(d, name) {
 }
 
 async function rowHeavy(d) {
-  const tplFile = path.resolve(arg("seed-template", path.join(estimateRoot, "p-sample.json")));
-  let template = existsSync(tplFile) ? JSON.parse(readFileSync(tplFile, "utf8")) : null;
+  // The seed's shape comes from the build under test (one export of P), unless --seed-template names a saved sample.
+  const tplFile = arg("seed-template") ? path.resolve(arg("seed-template")) : null;
+  let template = tplFile ? JSON.parse(readFileSync(tplFile, "utf8")) : null;
   if (!template) {
+    const before = (await historyOf(d)).length;
     await projectWith(d, "template", P());
     await exportOnce(d, "heavy", "template.mp4");
-    template = (await historyOf(d)).at(-1);
+    const made = await historyOf(d);
+    if (made.length <= before) throw new Error("the template export of P was not learned: no sample to shape the old one on");
+    template = made.at(-1);
     note("heavy", `made a template sample: ${JSON.stringify(brief([template]))}`);
   }
   const seeded = [heavyOld(template)];
@@ -922,8 +971,10 @@ async function rowFourHours(d) {
  *  learned as this PC working. Then Q, the same kind 400 times longer: is it asked "This export will take many hours"? */
 async function rowNearStall(d) {
   const HOLD_S = 240;
-  const before = await historyOf(d);
   const p = await projectWith(d, "nearstall", P());
+  // A PC that has exported P before, as row N's had: Q's estimate then reads P's own time, not a guess.
+  const base = await exportOnce(d, "nearstall", "near-base.mp4");
+  const before = await historyOf(d);
   control("suspend");
   await expected(d);
   const { savedAt } = await startExport(d, path.join(outDir, "near-held.mp4"));
@@ -943,6 +994,7 @@ async function rowNearStall(d) {
   const added = after.slice(before.length);
   writeFileSync(path.join(runDir, "nearstall-looks.json"), JSON.stringify(looks, null, 1));
   check("nearstall", `the export held ${HOLD_S} s before its first picture finished, with no question (the rule waits 5 min there)`, end.status === "Done" && !looks.some(stalled), `${end.status}, ${took} s`);
+  check("nearstall", "the held run's time does not count (it was not learned, or it is disproved)", added.every((c) => c.timing === "disproved"), `learned ${JSON.stringify(brief(added))}; P's own time ${JSON.stringify(brief(before.slice(-1)))}`);
   note("nearstall", `learned ${JSON.stringify(brief(added))}`);
   const q = await projectWith(d, "nearstall long", Q());
   await openExportDialog(d);
@@ -961,9 +1013,68 @@ async function rowNearStall(d) {
   await sleep(1500);
   await pressInDialog(d, "Close").catch(() => {});
   await d.key("Escape");
-  report.rowsRun.nearstall = { project: p.id, holdS: HOLD_S, took, status: end.status, added: brief(added), long: { project: q.id, asked, card } };
+  report.rowsRun.nearstall = { project: p.id, base: { took: base.took, said: base.said, learned: brief(before.slice(-1)) }, holdS: HOLD_S, took, status: end.status, added: brief(added), long: { project: q.id, asked, card } };
   note("nearstall", `Q (1200 s, the same kind): after Save As ${asked ? `the app asked "${asked.title}": ${asked.text}` : `no question; the card said "${card?.expected}"`}`);
   check("nearstall", 'after a hold shorter than the rule, Q is not asked "This export will take many hours"', !asked || !/many hours/.test(asked.title), asked ? `${asked.title}: ${asked.text}` : `card "${card?.expected}"`);
+  Q_HOURS_NOT("nearstall", { asked, card });
+}
+
+/** Q exported up to its Save As and stopped there: the question the app asks first, or what its card expects. */
+async function longOnce(d, row, name) {
+  const q = await projectWith(d, `${row} long`, Q());
+  await openExportDialog(d);
+  await watchCard(d);
+  await pressInDialog(d, "Export");
+  const answer = saveAs(app.pid, path.join(outDir, name), { timeoutMs: 180_000 });
+  if (!answer.ok) throw new Error(`Save As: ${answer.reason ?? JSON.stringify(answer)}`);
+  const asked = await questionWithin(d, 10_000);
+  let card = null;
+  if (asked) await answerQuestion(d, asked, "Cancel");
+  else {
+    card = await cardOf(d, name);
+    await pressInDialog(d, "Cancel render").catch((e) => note(row, `the long export's cancel: ${e.message}`));
+    await encoderGone(30_000);
+  }
+  await sleep(1500);
+  await pressInDialog(d, "Close").catch(() => {});
+  await d.key("Escape");
+  return { project: q.id, asked, card };
+}
+
+/** Under the rule: after one normal export of P, P held 15 s before its first picture (its processes idle), less than the 20 s
+ *  a standstill must last to count (exportTrace.ts STANDSTILL_SECONDS); then two normal exports of P, then Q. A probe of what
+ *  the rule leaves, not one of art-daddy/artdaddy#121's rows: what is learned of the held run, whether it still counts, and what
+ *  Q is told, held to the card's done-when. */
+async function rowUnderRule(d) {
+  const HOLD_S = 15;
+  const p = await projectWith(d, "underrule", P());
+  const base = await exportOnce(d, "underrule", "under-base.mp4");
+  const before = await historyOf(d);
+  control("suspend");
+  await expected(d);
+  const { savedAt } = await startExport(d, path.join(outDir, "under-held.mp4"));
+  const looks = [];
+  while ((performance.now() - savedAt) / 1000 < HOLD_S) {
+    looks.push(await look(d, savedAt));
+    await sleep(1000);
+  }
+  control("open");
+  const end = await waitEnd(d, savedAt, 300_000, looks);
+  const took = round1((performance.now() - savedAt) / 1000);
+  await pressInDialog(d, "Close").catch(() => {});
+  await sleep(1500);
+  const mid = await historyOf(d);
+  const next = await exportOnce(d, "underrule", "under-next.mp4");
+  const last = await exportOnce(d, "underrule", "under-last.mp4");
+  const after = await historyOf(d);
+  const held = mid.slice(before.length);
+  const heldNow = held.length === 1 ? after.find((c) => c.elapsedSeconds === held[0].elapsedSeconds) : undefined;
+  const long = await longOnce(d, "underrule", "under-long.mp4");
+  report.rowsRun.underrule = { project: p.id, base: { took: base.took, said: base.said, learned: brief(before.slice(-1)) }, holdS: HOLD_S, took, status: end.status, learned: brief(held), next: { took: next.took, said: next.said }, last: { took: last.took, said: last.said }, heldAfter: brief(heldNow ? [heldNow] : []), after: brief(after), long };
+  check("underrule", `the export held ${HOLD_S} s before its first picture finished, with no question`, end.status === "Done" && !looks.some(stalled), `${end.status}, ${took} s`);
+  note("underrule", `P's own time ${JSON.stringify(brief(before.slice(-1)))}; the held run learned ${JSON.stringify(brief(held))}; after two normal exports of P (cards "${next.said}", "${last.said}") it is ${heldNow ? (heldNow.timing === "disproved" ? "kept, its time disproved" : "kept, its time STILL COUNTED") : "not in the history"}`);
+  note("underrule", `Q (1200 s, the same kind): ${long.asked ? `asked "${long.asked.title}": ${long.asked.text}` : `no question; the card said "${long.card?.expected}"`}`);
+  Q_HOURS_NOT("underrule", long);
 }
 
 // ---- clean-up ----
@@ -1005,16 +1116,19 @@ async function main() {
   if (!existsSync(path.join(dist, "index.html"))) throw new Error(`no built page in ${dist}`);
   const shellInfo = JSON.parse(readFileSync(path.join(shellDir, "build.json"), "utf8"));
   const pageInfo = JSON.parse(readFileSync(path.join(dist, "qa-build.json"), "utf8"));
-  report.build = { page: pageInfo, shell: { head: shellInfo.head, clean: shellInfo.clean, identifier: shellInfo.identifier, exeSha256: shellInfo.exeSha256, builtAt: shellInfo.builtAt, shim: !!shellInfo.shim }, profile };
+  report.build = { page: pageInfo, shell: { head: shellInfo.head, clean: shellInfo.clean, identifier: shellInfo.identifier, exeSha256: shellInfo.exeSha256, builtAt: shellInfo.builtAt, shim: !!shellInfo.shim }, profile: profile ?? "a fresh one per row" };
   const linkBefore = signInLinkTarget();
+  const linkKey = `HKCU\\Software\\Classes\\${process.env.ARTDADDY_QA_EXPORT_LINK_SCHEME}`;
+  const linkKeyBefore = spawnSync("reg", ["query", linkKey], { encoding: "utf8" }).status === 0;
   report.journalSetAside = clearJournal(path.join(runDir, "journal-before"));
   control("open");
   const backend = await startBackend(API_PORT);
   const { preview } = await import("vite");
   const server = await preview({ root, configFile: false, logLevel: "warn", build: { outDir: dist }, preview: { host: "127.0.0.1", port: PAGE_PORT, strictPort: true } });
+  const profileOf = (row) => profile ?? path.join(runDir, `profile-${row}`);
   app = new App(runDir);
-  app.webviewDir = profile;
-  mkdirSync(profile, { recursive: true });
+  app.webviewDir = profileOf(rows[0] ?? "run");
+  mkdirSync(app.webviewDir, { recursive: true });
   try {
     const boot = await app.launch("first launch");
     time("app.launch.to-menu", boot.ms);
@@ -1030,20 +1144,42 @@ async function main() {
     note("start", `history at start: ${JSON.stringify(report.histories.atStart)}`);
     // The processor, not the graphics chip (Advanced settings > Graphics chip: Off, as this PC remembers it).
     await d.eval(`localStorage.setItem('artdaddy.chipPref.v1', 'off')`);
-    const table = { look: rowLook, backstop: rowBackstop, normal: rowNormal, shortstall: rowShortStall, nearstall: rowNearStall, stall: rowStall, heavy: rowHeavy, sleep: rowSleep, reload: rowReload, relaunch: rowRelaunch, minimised: rowMinimised, fourhours: rowFourHours };
-    for (const row of rows) {
+    const table = { look: rowLook, backstop: rowBackstop, normal: rowNormal, shortstall: rowShortStall, nearstall: rowNearStall, underrule: rowUnderRule, stall: rowStall, heavy: rowHeavy, sleep: rowSleep, reload: rowReload, relaunch: rowRelaunch, minimised: rowMinimised, fourhours: rowFourHours };
+    for (const [index, row] of rows.entries()) {
       console.log(`\n▶ ${row}`);
       const t0 = performance.now();
-      try {
-        await table[row](await app.alive());
-      } catch (e) {
-        report.checks.push({ row, name: "the row ran to its end", ok: false, detail: String(e?.stack ?? e).slice(0, 1500) });
-        console.log(`  threw: ${String(e?.message ?? e)}`);
-        await app.d?.screenshot(path.join(runDir, `${row}-error.png`)).catch(() => {});
-        control("open");
-        if (exportProcesses().length) {
-          await pressInDialog(app.d, "Cancel render").catch(() => {});
-          await encoderGone(30_000);
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        const mark = report.checks.length;
+        try {
+          if (!table[row]) throw new Error(`no row named ${row}`);
+          if (!profile && (index > 0 || attempt > 1)) {
+            // A fresh history for this row (or this attempt): the app is quit and started again on a web view folder of its own.
+            await quitApp();
+            app.webviewDir = profileOf(attempt > 1 ? `${row}-${attempt}` : row);
+            mkdirSync(app.webviewDir, { recursive: true });
+            await app.launch(`${row}: a fresh history`);
+            await app.d.eval(`localStorage.setItem('artdaddy.chipPref.v1', 'off')`);
+          }
+          await table[row](await app.alive());
+          break;
+        } catch (e) {
+          await app.d?.screenshot(path.join(runDir, `${row}${attempt > 1 ? `-${attempt}` : ""}-error.png`)).catch(() => {});
+          control("open");
+          if (exportProcesses().length) {
+            await pressInDialog(app.d, "Cancel render").catch(() => {});
+            await encoderGone(30_000);
+          }
+          if (e?.retry && !profile && attempt < 2) {
+            // The attempt never reached what the row tests (a timing the lane missed): its checks are set aside and the row
+            // runs once more on a fresh history. The report keeps them under `retried`.
+            const dropped = report.checks.splice(mark);
+            report.retried = [...(report.retried ?? []), { row, attempt, reason: e.message, dropped }];
+            note(row, `attempt ${attempt} tested nothing (${e.message}); the row runs again on a fresh history`);
+            continue;
+          }
+          report.checks.push({ row, name: "the row ran to its end", ok: false, detail: String(e?.stack ?? e).slice(0, 1500) });
+          console.log(`  threw: ${String(e?.message ?? e)}`);
+          break;
         }
       }
       report.rowsRun[`${row}.ms`] = Math.round(performance.now() - t0);
@@ -1068,8 +1204,23 @@ async function main() {
     await server.close();
     report.standIn = backend.seen;
     await backend.close();
+    // The test identity's link scheme, registered by its shell: removed again when this run made it.
+    if (!linkKeyBefore && spawnSync("reg", ["query", linkKey], { encoding: "utf8" }).status === 0)
+      spawnSync("reg", ["delete", linkKey, "/f"], { encoding: "utf8" });
     report.signInLink = { before: linkBefore, after: signInLinkTarget() };
     report.launches = app.launches;
+  }
+}
+
+/** Quit the app the way a person does (File > Exit), so its web view writes its storage away; a stop if it will not go. */
+async function quitApp() {
+  try {
+    const d = await app.alive();
+    await closeProject(d);
+    await openMenu(d, "File", "Exit");
+    if (!(await app.waitExit(30_000))) await app.stop();
+  } catch {
+    await app.stop();
   }
 }
 
@@ -1085,4 +1236,35 @@ report.ended = new Date().toISOString();
 writeFileSync(path.join(runDir, "report.json"), JSON.stringify(report, null, 2));
 const fails = report.checks.filter((c) => !c.ok);
 console.log(`\n${report.checks.length - fails.length} passed, ${fails.length} failed; report ${path.join(runDir, "report.json")}`);
-process.exit(failed || fails.length ? 1 : 0);
+// The verdict, for a person or a script: PASS only when every row asked for ran and every one of its checks passed.
+const byRow = Object.fromEntries(
+  rows.map((row) => {
+    const mine = report.checks.filter((c) => c.row === row);
+    return [row, mine.length === 0 ? "NOT RUN" : mine.every((c) => c.ok) ? "PASS" : "FAIL"];
+  }),
+);
+const verdict = !failed && rows.length > 0 && rows.every((row) => byRow[row] === "PASS") ? "PASS" : "FAIL";
+const verdictFile = path.join(runDir, "verdict.json");
+writeFileSync(
+  verdictFile,
+  JSON.stringify(
+    {
+      verdict,
+      rows: byRow,
+      failed: fails.map((c) => `[${c.row}] ${c.name}: ${c.detail.slice(0, 400)}`),
+      // A row the lane ran again because an attempt tested nothing (its timing missed), and why.
+      retried: (report.retried ?? []).map((r) => `[${r.row}] attempt ${r.attempt}: ${r.reason}`),
+      error: report.error ?? null,
+      page: report.build.page?.head ?? null,
+      shell: report.build.shell?.head ?? null,
+      version: report.build.version ?? null,
+      started: report.started,
+      ended: report.ended,
+      report: path.join(runDir, "report.json"),
+    },
+    null,
+    2,
+  ),
+);
+console.log(`VERDICT ${verdict} ${JSON.stringify(byRow)}\nverdict file: ${verdictFile}`);
+process.exit(verdict === "PASS" ? 0 : 1);
