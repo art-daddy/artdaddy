@@ -2793,33 +2793,45 @@ async function placeAt(t, row, at) {
 const nextFree = (t) =>
   Math.max(0, ...allClips(t.state.id).map((c) => Number(c.timeline_out) || 0)) + 15;
 
+/** The picture every consumer of media `ref` reads, as the app's own still-picture owner gives it now
+ *  (media/stillPicture.ts), asked in the app's page: no path worked out here, so however a fix keys its pictures, this
+ *  is the one the app uses. */
+const appPicture = (t, ref) =>
+  t.app.d.eval(`(async () => {
+    const { projectDirFor } = await import('/src/tools/dataRoot.ts');
+    const { makeTauriContext } = await import('/src/tools/tauri.ts');
+    const { stillPicture } = await import('/src/media/stillPicture.ts');
+    const ctx = makeTauriContext(await projectDirFor(${JSON.stringify(t.state.id)}));
+    const abs = await ctx.store.resolveMediaRef(${JSON.stringify(ref)});
+    if (!abs) return { error: 'no such media' };
+    return await stillPicture(ctx.store, ctx.runner, abs);
+  })().catch((e) => ({ error: String(e?.message ?? e) }))`);
+
 /** The review's finding: after a linked SVG turned from red to blue where it lies, what a second import of it by
- *  `door` brings in (`row`, placed as `clip`) must show blue everywhere a person or a model looks. */
+ *  `door` brings in (`row`, placed as `clip`) must show blue everywhere a person or a model looks: the picture the app
+ *  reads, what inspect_media shows a model, its library tile and its clip on screen, the preview, and (reimport-export)
+ *  an exported frame. Each is judged on what comes out, never on where a cache file is expected to be. */
 async function judgeBlue(t, label, row, clip) {
-  const dir = projectDir(t.state.id);
-  const png = path.join(dir, await appRel(t.app.d, "imageProxyRel", row.path));
+  const pic = await appPicture(t, row.id);
   if (
     t.check(
-      `${label}: its drawn picture is there`,
-      await eventually(() => existsSync(png), 20_000, 200),
-      png,
+      `${label}: the app has a picture for it`,
+      !!pic?.path && existsSync(pic.path),
+      JSON.stringify(pic),
     )
   ) {
-    const s = colourShares(png);
-    t.check(`${label}: its drawn picture is blue`, blueNotRed(s), JSON.stringify(s));
+    const s = colourShares(pic.path);
+    t.check(`${label}: the picture every consumer reads is blue`, blueNotRed(s), JSON.stringify(s));
   }
-  const poster = path.join(dir, await appRel(t.app.d, "posterRel", row.path));
+  const im = await t.state.call("inspect_media", { media_ref: row.id });
+  const shown = imagesOf(im, `reimport-${label.replace(/\W+/g, "-")}`)[0];
   if (
-    t.check(
-      `${label}: its poster is there`,
-      await eventually(() => existsSync(poster), 30_000, 200),
-      poster,
-    )
+    t.check(`${label}: inspect_media shows a model a picture of it`, !!shown, brief(im.text, 200))
   ) {
-    const s = colourShares(poster);
+    const s = colourShares(shown.file);
     t.check(
-      `${label}: its poster (the library tile's and the clip's picture) is blue`,
-      blueNotRed(s),
+      `${label}: what a model is shown is blue`,
+      s.blue > 0.4 && s.red < 0.02,
       JSON.stringify(s),
     );
   }
@@ -3436,20 +3448,20 @@ const reimportScenario = (door, what) => ({
     const file = t.state.files.reimport.doors[door];
     const red = await importBy(t, door, file);
     if (!t.check(`${door}: the red one came in`, !!red, path.basename(file))) return;
-    const redPng = path.join(
-      projectDir(t.state.id),
-      await appRel(t.app.d, "imageProxyRel", red.path),
-    );
-    await eventually(() => existsSync(redPng), 20_000, 200);
-    const redPoster = path.join(
-      projectDir(t.state.id),
-      await appRel(t.app.d, "posterRel", red.path),
-    );
-    await eventually(() => existsSync(redPoster), 30_000, 200);
+    const first = await appPicture(t, red.id);
     t.check(
-      `${door}: first, its picture is red`,
-      existsSync(redPng) && colourShares(redPng).red > 0.5,
+      `${door}: first, the picture the app reads for it is red`,
+      !!first?.path && existsSync(first.path) && colourShares(first.path).red > 0.5,
+      JSON.stringify(first),
     );
+    // Its tile's picture is made in the background: let it be there before the file changes.
+    await t.app.d
+      .waitFor(
+        `[...document.querySelectorAll('[data-artdaddy-drop="library"] button[title=${JSON.stringify(red.filename)}] img')].some((i) => i.complete && i.naturalWidth > 0)`,
+        30_000,
+        200,
+      )
+      .catch(() => null);
     writeFileSync(file, swapSvg("blue", door));
     const blue = await importBy(t, door, file);
     if (
@@ -3479,12 +3491,11 @@ const reimportScenario = (door, what) => ({
     const clip = await placeAt(t, blue, nextFree(t));
     await judgeBlue(t, `${door}: imported again`, blue, clip);
     // The first row names the same file, now blue: what it shows is said, not judged (it was imported red).
-    const firstPng = path.join(
-      projectDir(t.state.id),
-      await appRel(t.app.d, "imageProxyRel", red.path),
-    );
-    if (existsSync(firstPng))
-      t.note(`${door}: the first row's picture now: ${JSON.stringify(colourShares(firstPng))}`);
+    const firstNow = await appPicture(t, red.id);
+    if (firstNow?.path && existsSync(firstNow.path))
+      t.note(
+        `${door}: the first row's picture now: ${JSON.stringify(colourShares(firstNow.path))}`,
+      );
   },
 });
 
@@ -3607,8 +3618,12 @@ const leftoverExport = [
       const rb = await importBy(t, "mcp", b);
       const at = nextFree(t);
       const clip = await placeAt(t, ra, at);
-      const pb = path.join(projectDir(t.state.id), await appRel(t.app.d, "imageProxyRel", rb.path));
-      await eventually(() => existsSync(pb), 20_000, 200);
+      const before = await appPicture(t, rb.id);
+      t.check(
+        "first, the picture the app reads for the second file is red",
+        !!before?.path && existsSync(before.path) && colourShares(before.path).red > 0.5,
+        JSON.stringify(before),
+      );
       writeFileSync(b, swapSvg("blue", "relink-b"));
       renameSync(path.dirname(a), `${path.dirname(a)}-gone`);
       await t.app.d
@@ -3652,9 +3667,11 @@ const leftoverExport = [
       if (!t.check("relinked: the entry points at the blue file now", !!now, JSON.stringify(now)))
         return;
       await judgeBlue(t, "relink: relinked to the file turned blue", now, clip);
-      t.note(
-        `relink: the other row of that file (imported red, edited in place) shows ${JSON.stringify(colourShares(pb))}`,
-      );
+      const other = await appPicture(t, rb.id);
+      if (other?.path && existsSync(other.path))
+        t.note(
+          `relink: the other row of that file (imported red, edited in place) shows ${JSON.stringify(colourShares(other.path))}`,
+        );
     },
   },
   {
