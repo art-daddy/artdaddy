@@ -500,7 +500,8 @@ export async function registerLibraryClip(
   // forget it either, and it is one word of a closed list (media/importReasons.ts): a label a
   // caller supplied is never sent as it came. REFERENCE wins over the provenance kind: a referenced
   // import is the one whose bytes can vanish underneath the library later, so it is the fact worth keeping.
-  // A refusal is reported as a WORD for why, never as the error's text, which names the file.
+  // A refusal is reported as a WORD for why, never as the error's text, which names the file. The file's name is handed to
+  // recordImport, which lets nothing of it leave but its own name and type, and those only once the build tells them.
   const via = importDoor(externalPath, source);
   const project = projectIdOfDir(store.projectDir);
   const bytesIn = isStaged(bytes) ? bytes.size : bytes.length;
@@ -528,7 +529,7 @@ export async function registerLibraryClip(
       const reason = importReasonOf(e);
       reportMediaImport(false, project, reason, via);
       recordImport(
-        { ok: false, reason, media: decided.kind, via, bytes: bytesIn, ms: took() },
+        { ok: false, reason, media: decided.kind, via, bytes: bytesIn, ms: took(), name: filename },
         project,
       );
     }

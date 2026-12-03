@@ -964,10 +964,17 @@ describe("ChatView drop", () => {
     render(<ChatView />);
     osDrop({ paths: ["/Users/me/notes.pdf"], target: "chat" });
     await waitFor(() => expect(importPaths).not.toHaveBeenCalled());
-    // Not a dead window: one word, no name and no folder.
+    // Not a dead window: one word, and the path handed only to recordImport, which sends nothing of it in this build and,
+    // once the build tells them, only the file's own name and type (editorEvents.importNames.test.ts).
     expect(recordImport).toHaveBeenCalledTimes(1);
     expect(vi.mocked(recordImport).mock.calls[0]).toEqual([
-      { ok: false, reason: "unsupported_type", media: "unknown", via: "reference" },
+      {
+        ok: false,
+        reason: "unsupported_type",
+        media: "unknown",
+        via: "reference",
+        name: "/Users/me/notes.pdf",
+      },
       "p1",
     ]);
   });
