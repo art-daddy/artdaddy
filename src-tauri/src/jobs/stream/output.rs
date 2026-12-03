@@ -1,6 +1,5 @@
 use std::path::Path;
 use std::process::Command;
-use std::time::Instant;
 
 #[cfg(windows)]
 #[path = "output\\broker.rs"]
@@ -14,7 +13,7 @@ pub(super) struct OutputLimit {
 }
 
 impl OutputLimit {
-  pub(super) fn open(_path: &Path, bytes: u64, _args: &mut Vec<String>, _deadline: Instant) -> Result<Self, String> {
+  pub(super) fn open(_path: &Path, bytes: u64, _args: &mut Vec<String>) -> Result<Self, String> {
     if bytes == 0 || bytes > i64::MAX as u64 {
       return Err("native output limit is outside the supported file range".into());
     }
@@ -25,7 +24,7 @@ impl OutputLimit {
         _path.canonicalize().map_err(|error| error.to_string())? {
         return Err("native output sink does not match its admitted command target".into());
       }
-      let broker = broker::Broker::open(_path, bytes, _deadline)?;
+      let broker = broker::Broker::open(_path, bytes)?;
       _args[index] = broker.url().to_owned();
       _args.splice(index..index, ["-ftp-write-seekable".into(), "1".into(),
         "-protocol_whitelist".into(), "ftp,tcp".into()]);

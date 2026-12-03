@@ -186,6 +186,10 @@ fn host_recover(root: &Path, case: Case, source: &Path) {
     assert_eq!(std::fs::read(&before.dest_path).unwrap(), PREVIOUS);
     jobs.verify_delivery("owned").unwrap();
     jobs.publish_delivery("owned").unwrap();
+    // A recovery replaces nothing: the file at the destination stays, and the export is saved beside it.
+    let published_path = PathBuf::from(jobs.delivery_list()[0].dest_path.clone());
+    assert_eq!(published_path.file_name().unwrap(), "destination 2.mp4");
+    assert_eq!(std::fs::read(&before.dest_path).unwrap(), PREVIOUS);
     let decode = |path: &Path, audio: bool| {
       let mut command = Command::new(ffmpeg());
       command.args(["-v", "error", "-i"]).arg(path);
@@ -198,7 +202,7 @@ fn host_recover(root: &Path, case: Case, source: &Path) {
     let mut results = Vec::new();
     for audio in [false, true] {
       let original = decode(source, audio);
-      let published = decode(Path::new(&before.dest_path), audio);
+      let published = decode(&published_path, audio);
       assert_eq!(published, original);
       if audio { assert_eq!(published.len(), 96_000 * 2 * 8); }
       else { assert_eq!(String::from_utf8(published.clone()).unwrap().lines().filter(|line| !line.starts_with('#')).count(), 60); }
@@ -478,6 +482,7 @@ fn real_supervisor_owner_death_preserves_caps_destinations_and_recovery() {
     }
     let recovered = recovery.artifact("recovered.json");
     recovery.normal_exit();
+    assert_eq!(std::fs::read(case_root.join("destination.mp4")).unwrap(), PREVIOUS, "a recovery replaced the destination");
     assert_eq!(artifact_identity(&source).unwrap().sha256, original.sha256);
     records.push(serde_json::json!({ "case": case, "ready": ready, "positive_writer_bytes": "ownede",
       "live_stage_write_refused": true, "cancelled": cancelled, "stopped_stage": stopped,

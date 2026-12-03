@@ -1,4 +1,5 @@
-// THE picture of a HEIF-family still (HEIC, HEIF, AVIF), for every consumer.
+// THE picture of a still that cannot be read as it is, for every consumer: a HEIF-family still (HEIC,
+// HEIF, AVIF) and an SVG.
 //
 // ffmpeg opens these with its MP4 reader, and each image ITEM becomes a stream. Read naively, as
 // `-i file` with a `-vf` or as `[N:v]`, that went wrong in four ways, all measured with the shipped
@@ -16,6 +17,10 @@
 // (heifBoxes.ts: ffmpeg cannot tell alpha from depth). Every consumer reads that file. PNG because it
 // is lossless and keeps alpha; lossy WebP measured 26 dB on a 12 MP photo, which is visible.
 //
+// An SVG is drawn once the same way, but by the web view, not ffmpeg (media/svgDraw.ts; the macOS ffmpeg
+// cannot read SVG at all): normally at import, by the library's one door, else here on first use. Its PNG
+// sits where a HEIF still's does, so the same consumers read it the same way.
+//
 // A leaf module: the encoder that uploads stills to a model reads through it, and tools/media reaches
 // that encoder through the import door, so nothing here may import tools/media.
 import type { CommandRunner } from "../tools/command";
@@ -23,11 +28,45 @@ import type { ProjectStoreAccess } from "../tools/store";
 import { imageProxyName } from "../preview/proxyPaths";
 import { extOf, HEIF_EXTS } from "./formats";
 import { readHeifLayout } from "./heifBoxes";
+import { drawSvg, type DrawnSvg } from "./svgDraw";
+import {
+  isSvgStill,
+  SVG_MAX_BYTES,
+  SVG_UNDRAWABLE,
+  svgTextOf,
+  svgTooBig,
+  type SvgProblem,
+} from "./svgPicture";
 import { transcode } from "./transcode";
 
 /** Stills whose picture must be decoded here before anything else reads them. */
 export function isHeifStill(nameOrPath: string): boolean {
   return (HEIF_EXTS as readonly string[]).includes(extOf(nameOrPath));
+}
+
+/** Stills that are never read as they are: every consumer reads the PNG made here (HEIF decoded, SVG drawn). */
+export function isMadeStill(nameOrPath: string): boolean {
+  return isHeifStill(nameOrPath) || isSvgStill(nameOrPath);
+}
+
+/** How an SVG's text becomes its PNG: the web view's own drawer, or (tests) a real browser or a stand-in. */
+export type SvgDrawer = (text: string) => Promise<DrawnSvg | SvgProblem>;
+let svgDrawer: SvgDrawer = drawSvg;
+
+/** Test hook: draw SVG some other way (a page of a real browser, where there is no web view). Null restores the web
+ *  view's drawer. */
+export function setSvgDrawer(drawer: SvgDrawer | null): void {
+  svgDrawer = drawer ?? drawSvg;
+}
+
+/** The PNG of an SVG file's bytes, or why it cannot be drawn. Never throws. */
+export async function drawSvgBytes(bytes: Uint8Array): Promise<DrawnSvg | SvgProblem> {
+  if (bytes.length > SVG_MAX_BYTES) return svgTooBig(bytes.length);
+  try {
+    return await svgDrawer(svgTextOf(bytes));
+  } catch {
+    return SVG_UNDRAWABLE;
+  }
 }
 
 /** Long-edge bound: a GPU texture (and av_image_check_size2) refuses huge frames, and nothing in
@@ -124,23 +163,52 @@ export function stillPicturePath(store: ProjectStoreAccess, abs: string): Promis
 }
 
 /** The upright, whole picture of `abs` as a PNG path, made on first use. Anything that is not a
- *  HEIF-family still is its own picture and comes back unchanged. */
+ *  HEIF-family still or an SVG is its own picture and comes back unchanged. */
 export async function stillPicture(
   store: ProjectStoreAccess,
   runner: CommandRunner,
   abs: string,
   signal?: AbortSignal,
 ): Promise<StillPicture> {
-  if (!isHeifStill(abs)) return { path: abs };
+  if (!isMadeStill(abs)) return { path: abs };
   const png = await stillPicturePath(store, abs);
   if (await store.exists(png).catch(() => false)) return { path: png };
   const key = `${store.projectDir}\u0000${png}`;
   let job = inFlight.get(key);
   if (!job) {
-    job = decode(store, runner, abs, png, signal).finally(() => inFlight.delete(key));
+    job = (
+      isSvgStill(abs) ? drawSvgFile(store, abs, png) : decode(store, runner, abs, png, signal)
+    ).finally(() => inFlight.delete(key));
     inFlight.set(key, job);
   }
   return job;
+}
+
+/** Draw the SVG at `abs` into `png`. Its size is checked from a stat before it is read, so an oversized file is
+ *  never pulled into the web view. */
+async function drawSvgFile(
+  store: ProjectStoreAccess,
+  abs: string,
+  png: string,
+): Promise<StillPicture> {
+  const name = abs.split(/[\\/]/).pop() ?? abs;
+  const size = await store.byteSize(abs);
+  if (size !== null && size > SVG_MAX_BYTES)
+    return { error: `'${name}' can't be drawn: ${svgTooBig(size).why}` };
+  let bytes: Uint8Array;
+  try {
+    bytes = await store.readBytes(abs);
+  } catch {
+    return { error: `'${name}' cannot be read` };
+  }
+  const drawn = await drawSvgBytes(bytes);
+  if ("why" in drawn) return { error: `'${name}' can't be drawn: ${drawn.why}` };
+  try {
+    await store.writeBytesAtomic(png, drawn.png);
+  } catch {
+    return { error: `'${name}' was drawn, but its picture could not be saved` };
+  }
+  return { path: png };
 }
 
 async function decode(

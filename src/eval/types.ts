@@ -155,6 +155,14 @@ export interface ExportLook {
    *  (false: nothing at all moves) or that it cannot tell (null); for a busy one, what it reads as busy (the processor, its
    *  file reads, its memory, the file being written), which the app's note names. */
   quiet?: { seconds: number; busy: boolean | null; busyParts?: BusyPart[] };
+  /** The app is asking the person on its export card whether to keep waiting or stop (the no-progress question): the row's
+   *  note says it waits for their answer. Only with `quiet`, at least as long as the rule waits before it asks (three
+   *  minutes when nothing moves, fifteen when the processes are busy or cannot be read). */
+  asking?: true;
+  /** The app is asking the person on its export card whether to keep going or stop because the export has been running for
+   *  four hours (the four-hour question): the row's note says it waits for their answer. Only at four hours of running or
+   *  more, and never with `asking` (one question at a time). */
+  askingLong?: true;
 }
 
 /** Background work in a case (src/eval/jobs.ts): when the generations and exports it starts land. */
@@ -179,6 +187,12 @@ export interface JobPlan {
    *  the n-th of these, and the last holds after (each look is a little later). Absent, every look reads the same
    *  (jobWake.ts EXPORT_RUNNING). */
   exportLooks?: readonly ExportLook[];
+  /** The check before an export asks the person first (not enough memory or space, or a heads-up), as it does for an
+   *  export asked for over MCP (timeline/exportAwaiting.ts): `export` is answered at once with 'awaiting_confirmation'
+   *  and the app's own words, and manage_exports lists it so. The person answers in ArtDaddy's window when the first user
+   *  turn after the request begins: "continue" starts it (it then runs, and lands like any other export), "cancel" ends
+   *  it declined, and "none" leaves the question open. */
+  confirm?: { question: string; answer: "continue" | "cancel" | "none" };
 }
 
 export interface ClipRef {

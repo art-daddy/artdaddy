@@ -75,7 +75,9 @@ beforeEach(() => {
   useProjectNotice.setState({ message: null });
 });
 
-// [name, what the file holds, the kind b1281cb filed it as]
+// [name, what the file holds, the kind b1281cb filed it as]. Not an SVG: b1281cb filed a picked `.svg` as a video,
+// and it is a picture drawn into a PNG now (art-daddy/backlog#338), a change on purpose that src/tools/import.test.ts
+// holds instead.
 const PICKED: [string, number[], string][] = [
   ["footage", UUID_MP4, "video"], // the review's uuid-box MP4
   ["footage", MP4, "video"],
@@ -86,9 +88,9 @@ const PICKED: [string, number[], string][] = [
   ["archive.zip", ZIP, "video"],
   ["readme", TEXT, "video"],
   ["photo.cr2", TEXT, "video"],
-  ...[...VIDEO_EXTS, ...IMAGE_EXTS, ...AUDIO_EXTS, ...SUBTITLE_EXTS].map(
-    (ext): [string, number[], string] => [`a.${ext}`, [1], String(kindOf(`a.${ext}`))],
-  ),
+  ...[...VIDEO_EXTS, ...IMAGE_EXTS, ...AUDIO_EXTS, ...SUBTITLE_EXTS]
+    .filter((ext) => ext !== "svg")
+    .map((ext): [string, number[], string] => [`a.${ext}`, [1], String(kindOf(`a.${ext}`))]),
 ];
 
 describe("a file picked through the name box comes in as it did at b1281cb", () => {

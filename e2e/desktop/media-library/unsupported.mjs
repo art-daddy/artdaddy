@@ -80,7 +80,7 @@ const TAKES =
 const USE =
   "Use MP4 or another type ArtDaddy takes: video as MP4, M4V, MOV, WebM, MKV or AVI files, plus the usual picture, sound and subtitle files.";
 const ACCEPTED =
-  "video: mp4, m4v, mov, webm, mkv, avi; images: png, jpg, jpeg, gif, webp, bmp, avif, tif, tiff, heic, heif; " +
+  "video: mp4, m4v, mov, webm, mkv, avi; images: png, jpg, jpeg, gif, webp, bmp, avif, tif, tiff, heic, heif, svg; " +
   "audio: mp3, wav, m4a, aac, flac, ogg, oga, opus, aiff, aif, aifc, caf; subtitles: srt, vtt";
 const WORDS = {
   braw: `Couldn't import A001_C002.braw: Blackmagic RAW (.braw) files are not supported yet. ${USE}`,
@@ -91,7 +91,7 @@ const WORDS = {
   bigR3d: `Couldn't import B002_C007.r3d: REDCODE RAW (.r3d) files are not supported yet. ${USE}`,
   // A document is told what it is and what ArtDaddy takes, never to use an MP4 (art-daddy/artdaddy#80).
   txt: `Couldn't import notes.txt: .txt files are not supported yet. It is a text document, not media. ${TAKES}`,
-  svg: `Couldn't import logo.svg: .svg files are not supported yet. SVG vector images are not supported; convert it to PNG first. ${TAKES}`,
+  lottie: `Couldn't import spin.lottie: .lottie files are not supported yet. Lottie animations are not supported. ${TAKES}`,
   beside: `Couldn't import 2 files (C001_C004.r3d, readme.txt): REDCODE RAW (.r3d) and .txt files are not supported yet. ${USE}`,
   besideOtherOrder: `Couldn't import 2 files (readme.txt, C001_C004.r3d): .txt and REDCODE RAW (.r3d) files are not supported yet. ${USE}`,
 };
@@ -576,21 +576,22 @@ const scenarios = [
     },
   },
   {
-    name: "drop-r3d-txt-svg",
-    what: "A RED .r3d, then a text file, then an SVG picture, each dragged alone from the shell onto the library",
+    // An SVG was the third file here until art-daddy/backlog#338: it comes in as a picture now. A Lottie animation is
+    // the refused file that is not footage in its place.
+    name: "drop-r3d-txt-lottie",
+    what: "A RED .r3d, then a text file, then a Lottie animation, each dragged alone from the shell onto the library",
     async run(t) {
       const f = put("drop-each", {
         "C001_C003.r3d": pdfBytes(),
         "notes.txt": "wide, then close\n",
-        "logo.svg":
-          '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#f80"/></svg>\n',
+        "spin.lottie": pdfBytes(),
       });
       const hashes = Object.values(f).map((file) => [file, sha(file)]);
       const before = projectFiles(t.state.id);
       for (const [name, words, isFootage] of [
         ["C001_C003.r3d", WORDS.r3d, true],
         ["notes.txt", WORDS.txt, false],
-        ["logo.svg", WORDS.svg, false],
+        ["spin.lottie", WORDS.lottie, false],
       ]) {
         await dismiss(t.app.d);
         const from = t.state.ipc.length;

@@ -109,8 +109,7 @@ impl FinalOutput {
     workspace.account_allocated(&key, super::allocation::Inventory::for_file(Path::new(path))?)?;
     let (limit, charge) = workspace.reserve_output(&key)?;
     let mut reserved = Self { path: path.into(), key, limit, workspace, charge: Some(charge), output_limit: None };
-    reserved.output_limit = Some(output::OutputLimit::open(Path::new(path), limit, args,
-      admitted_deadline(execution_deadline(spec)?)?)?);
+    reserved.output_limit = Some(output::OutputLimit::open(Path::new(path), limit, args)?);
     let output_index = args.len() - 1;
     args.splice(output_index..output_index, ["-fs".into(), limit.to_string()]);
     Ok(Some(reserved))
@@ -192,7 +191,8 @@ pub(super) struct Control {
   state: Mutex<State>,
   wake: pipe::Wake,
   budget: super::budget::Budget,
-  deadline: Instant,
+  /// When the job is stopped for running long, if ever: never for an export (see `execution_deadline`).
+  deadline: Option<Instant>,
   settled: Condvar,
   resident_limit: u64,
   /// The memory the PC keeps for itself, looked at beside the export's own limits. Absent: not watched.
@@ -223,10 +223,11 @@ impl PcFloor {
   fn floor(&self) -> u64 { self.watch.floor() }
 }
 
-fn admitted_deadline(deadline_ms: u64) -> Result<Instant, String> {
+fn admitted_deadline(deadline_ms: Option<u64>) -> Result<Option<Instant>, String> {
+  let Some(deadline_ms) = deadline_ms else { return Ok(None) };
   let remaining = deadline_ms.checked_sub(super::now_ms()).filter(|remaining| *remaining > 0)
     .ok_or("render execution deadline has already expired")?;
-  Instant::now().checked_add(Duration::from_millis(remaining)).ok_or_else(|| "render execution deadline overflow".into())
+  Instant::now().checked_add(Duration::from_millis(remaining)).map(Some).ok_or_else(|| "render execution deadline overflow".into())
 }
 
 /// Whether the page asked for the PC floor (`pcFloor`, a remote switch the page reads): silence means on, as the
@@ -238,11 +239,11 @@ fn pc_floor_enabled(spec: &JobSpec) -> bool {
 impl Control {
   /// The limits come from the memory the PC can give right now (`budget::render_limits`): never below the fixed
   /// ones, higher on a PC with room.
-  fn new(deadline_ms: u64, final_output: Option<FinalOutput>) -> Result<Self, String> {
+  fn new(deadline_ms: Option<u64>, final_output: Option<FinalOutput>) -> Result<Self, String> {
     Self::with_limits(deadline_ms, final_output, super::budget::render_limits(super::resources::export_memory()))
   }
 
-  fn with_limits(deadline_ms: u64, final_output: Option<FinalOutput>, limits: super::budget::RenderLimits) -> Result<Self, String> {
+  fn with_limits(deadline_ms: Option<u64>, final_output: Option<FinalOutput>, limits: super::budget::RenderLimits) -> Result<Self, String> {
     let deadline = admitted_deadline(deadline_ms)?;
     Ok(Self { state: Mutex::new(State { final_output, ..State::default() }), wake: pipe::Wake::new().map_err(|error| error.to_string())?,
       budget: super::budget::Budget::new(limits.commit)?, deadline, settled: Condvar::new(),
@@ -267,7 +268,9 @@ impl Control {
     input: bool, role: WorkerRole, guard: &StartGuard) -> Result<TrackedChild, String> {
     let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
     if state.cancelled { return Err("streaming render was cancelled before worker start".into()); }
-    if Instant::now() >= self.deadline { return Err("render execution deadline expired before worker start".into()); }
+    if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+      return Err("render execution deadline expired before worker start".into());
+    }
     guard()?;
     let mut command = Command::new(executable);
     command.args(args).stdin(if input { Stdio::piped() } else { Stdio::null() })
@@ -310,8 +313,8 @@ impl Control {
     std::thread::spawn(move || {
       let mut state = control.state.lock().unwrap_or_else(|error| error.into_inner());
       while !state.settled {
-        let remaining = control.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        let remaining = control.deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        if remaining.is_some_and(|remaining| remaining.is_zero()) {
           state.expired = true;
           drop(state);
           control.stop();
@@ -347,7 +350,8 @@ impl Control {
           control.stop();
           return;
         }
-        state = control.settled.wait_timeout(state, remaining.min(Duration::from_millis(100)))
+        let poll = Duration::from_millis(100);
+        state = control.settled.wait_timeout(state, remaining.map_or(poll, |remaining| remaining.min(poll)))
           .unwrap_or_else(|error| error.into_inner()).0;
       }
     });
@@ -392,16 +396,21 @@ impl Control {
   fn settle(&self) -> Result<(), String> {
     let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
     state.settled = true;
-    state.expired |= Instant::now() >= self.deadline;
+    state.expired |= self.deadline.is_some_and(|deadline| Instant::now() >= deadline);
     self.settled.notify_all();
     if let Some(error) = &state.resource_failure { return Err(error.clone()); }
     if state.expired { Err("render execution deadline expired; worker group stopped".into()) } else { Ok(()) }
   }
 }
 
-fn execution_deadline(spec: &JobSpec) -> Result<u64, String> {
-  spec.meta.get("_native_execution_deadline").and_then(|value| value.as_u64())
-    .ok_or_else(|| "native render has no admitted execution deadline".into())
+/// When the supervisor says the job must be stopped for running long (`_native_execution_deadline`, ms since the epoch), or
+/// none. An export has none: nothing stops an export for the time it has run (the owner, 2 Dec 2026, "No hard stop: ask at 4
+/// hours"; the page asks the person instead). Every other ffmpeg job the supervisor starts is given one (jobs.rs `start_step`).
+fn execution_deadline(spec: &JobSpec) -> Result<Option<u64>, String> {
+  match spec.meta.get("_native_execution_deadline") {
+    None => Ok(None),
+    Some(value) => value.as_u64().map(Some).ok_or_else(|| "native job has a malformed execution deadline".into()),
+  }
 }
 
 fn temporary_diagnostics(workspace: &super::Workspace, key: &str) -> String {
@@ -809,7 +818,7 @@ mod tests {
     admitted.meta["_native_final_stage"] = serde_json::json!(stage.to_string_lossy());
     let mut args = vec![stage.to_string_lossy().into_owned()];
     let final_output = FinalOutput::open(&admitted, &mut args, workspace.clone()).unwrap().unwrap();
-    let control = Arc::new(Control::new(super::super::now_ms() + 10_000, Some(final_output)).unwrap());
+    let control = Arc::new(Control::new(Some(super::super::now_ms() + 10_000), Some(final_output)).unwrap());
     let messages = Arc::new(Mutex::new(String::new()));
     let observed = messages.clone();
     let observer: Observer = Arc::new(move |event| {
@@ -831,8 +840,7 @@ mod tests {
       let mut args = strings(&["-y", "-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=3",
         "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-an", "-fs", &limit.to_string(), "-movflags", "+faststart"]);
       args.push(path.to_string_lossy().into_owned());
-      let mut bound = guarded.then(|| output::OutputLimit::open(path, limit, &mut args,
-        Instant::now() + Duration::from_secs(30)).unwrap());
+      let mut bound = guarded.then(|| output::OutputLimit::open(path, limit, &mut args).unwrap());
       let mut command = Command::new(ffmpeg());
       command.args(args);
       if let Some(bound) = bound.as_ref() { bound.configure(&mut command); }
@@ -1043,7 +1051,7 @@ mod tests {
       let manifest = path.join("segments.ffconcat");
       std::fs::write(&manifest, [37u8; 16]).unwrap();
       if unsettled {
-        let control = Control::new(super::super::now_ms() + 60_000, None).unwrap();
+        let control = Control::new(Some(super::super::now_ms() + 60_000), None).unwrap();
         assert!(control.finish_scratch(scratch).unwrap_err().contains("unsettled workers"));
       } else { drop(scratch); }
       assert_eq!(std::fs::read(&manifest).unwrap(), vec![37u8; 16]);
@@ -1368,7 +1376,7 @@ mod tests {
     let counted = looks.clone();
     // Counted before the watch reads the answer: a look past `PC_FLOOR_LOOKS` is only ever taken once the watch has
     // decided about the ones before it.
-    let control = Control::new(super::super::now_ms() + 120_000, None).unwrap()
+    let control = Control::new(Some(super::super::now_ms() + 120_000), None).unwrap()
       .with_floor_every(1024 * 1024 * 1024, Duration::from_millis(10), move || { counted.fetch_add(1, Ordering::SeqCst); sample() });
     let control = Arc::new(control);
     let args = strings(&["--exact", "jobs::stream::tests::resident_allocator_child", "--ignored", "--nocapture"]);
@@ -1457,7 +1465,7 @@ mod tests {
 
   #[test]
   fn an_export_started_the_way_the_app_starts_one_is_held_to_the_floor_the_pc_gives_it() {
-    let control = Control::new(super::super::now_ms() + 10_000, None).unwrap().with_pc_floor(true);
+    let control = Control::new(Some(super::super::now_ms() + 10_000), None).unwrap().with_pc_floor(true);
     let (total, free) = super::super::resources::memory_figures();
     match (total, free) {
       (Some(total), Some(_)) => {
@@ -1467,7 +1475,7 @@ mod tests {
       }
       _ => assert!(control.floor.is_none(), "nothing is invented for a PC that does not say"),
     }
-    assert!(Control::new(super::super::now_ms() + 10_000, None).unwrap().with_pc_floor(false).floor.is_none());
+    assert!(Control::new(Some(super::super::now_ms() + 10_000), None).unwrap().with_pc_floor(false).floor.is_none());
   }
 
   fn registered_control(spec: &JobSpec, single: bool) -> Arc<Control> {
@@ -1518,7 +1526,7 @@ mod tests {
     use std::io::{BufRead, Write};
     for (limit, refused) in [(512 * 1024 * 1024, false), (32 * 1024 * 1024, true)] {
       let dir = tempfile::Builder::new().prefix("artdaddy-memory-qa-").tempdir().unwrap();
-      let mut control = Control::new(super::super::now_ms() + 10_000, None).unwrap();
+      let mut control = Control::new(Some(super::super::now_ms() + 10_000), None).unwrap();
       control.resident_limit = limit;
       let control = Arc::new(control);
       let args = strings(&["--exact", "jobs::stream::tests::resident_allocator_child", "--ignored", "--nocapture"]);
@@ -1565,7 +1573,7 @@ mod tests {
   #[test]
   fn a_control_installs_exactly_the_limits_it_is_given() {
     let limits = super::super::budget::RenderLimits { resident: 6 * 1024 * 1024 * 1024, commit: 7 * 1024 * 1024 * 1024 };
-    let control = Control::with_limits(super::super::now_ms() + 10_000, None, limits).unwrap();
+    let control = Control::with_limits(Some(super::super::now_ms() + 10_000), None, limits).unwrap();
     assert_eq!(control.resident_limit, limits.resident);
     if let Ok((configured, _)) = control.budget.commit_accounting() { assert_eq!(configured, limits.commit); }
     assert!(control.memory_diagnostics().contains(&format!("\"limit\":{}", limits.resident)), "{}", control.memory_diagnostics());
@@ -1573,7 +1581,7 @@ mod tests {
 
   #[test]
   fn a_control_built_the_way_the_app_builds_it_never_runs_under_less_than_the_fixed_limits() {
-    let control = Control::new(super::super::now_ms() + 10_000, None).unwrap();
+    let control = Control::new(Some(super::super::now_ms() + 10_000), None).unwrap();
     assert!(control.resident_limit >= super::super::budget::RENDER_RESIDENT_LIMIT);
     assert!(control.resident_limit <= super::super::budget::RENDER_RESIDENT_CEILING);
     if let Ok((configured, _)) = control.budget.commit_accounting() { assert!(configured >= super::super::budget::RENDER_COMMIT_LIMIT); }
@@ -1595,7 +1603,7 @@ mod tests {
     for (name, limits) in [("old", old), ("derived", derived)] {
       let dir = tempfile::tempdir().unwrap();
       let output = dir.path().join("out.mp4");
-      let control = Arc::new(Control::with_limits(super::super::now_ms() + 600_000, None, limits).unwrap());
+      let control = Arc::new(Control::with_limits(Some(super::super::now_ms() + 600_000), None, limits).unwrap());
       let args = strings(&["-hide_banner", "-nostdin", "-y", "-ss", "3", "-t", "6", "-i", &clip.to_string_lossy(), "-an",
         "-vf", "scale=1080:1920:flags=bicubic,fps=30", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "medium", "-crf", "23",
         &output.to_string_lossy()]);
@@ -1638,7 +1646,7 @@ mod tests {
     admitted.meta["_native_final_stage"] = serde_json::json!(stage.to_string_lossy());
     let mut final_args = vec![stage.to_string_lossy().into_owned()];
     let final_output = FinalOutput::open(&admitted, &mut final_args, workspace.clone()).unwrap().unwrap();
-    let control = Arc::new(Control::new(super::super::now_ms() + 10_000, Some(final_output)).unwrap());
+    let control = Arc::new(Control::new(Some(super::super::now_ms() + 10_000), Some(final_output)).unwrap());
     let args = strings(&["-c", "printf 'ready\\n'; read -r finish; printf completed > completed.bin"]);
     let guard: StartGuard = Arc::new(|| Ok(()));
     let worker = control.spawn(Path::new("/bin/sh"), &args, dir.path().to_str(), true, WorkerRole::FinalEncoder, &guard).unwrap();
@@ -1854,9 +1862,13 @@ mod tests {
     assert!(!scratch.join("part1.nut").exists());
     assert_eq!(std::fs::read(&destination).unwrap(), b"old destination");
     recovered.verify_delivery(&spec.id).unwrap();
+    // The recovery keeps the file at the destination and saves the export beside it.
     let published = recovered.publish_delivery(&spec.id).unwrap();
-    assert_eq!(published.identity.unwrap().sha256, super::super::artifact_identity(&destination).unwrap().sha256);
-    let decoded = Command::new(ffmpeg()).args(["-v", "error", "-i"]).arg(&destination)
+    let beside = std::path::PathBuf::from(&published.dest_path);
+    assert_eq!(beside.file_name().unwrap(), "delivered 2.nut");
+    assert_eq!(std::fs::read(&destination).unwrap(), b"old destination");
+    assert_eq!(published.identity.unwrap().sha256, super::super::artifact_identity(&beside).unwrap().sha256);
+    let decoded = Command::new(ffmpeg()).args(["-v", "error", "-i"]).arg(&beside)
       .args(["-map", "0:v:0", "-f", "rawvideo", "pipe:1"]).output().unwrap();
     assert!(decoded.status.success());
     assert_eq!(decoded.stdout.len(), 5_184_000);

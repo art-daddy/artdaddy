@@ -20,11 +20,12 @@ import {
 } from "./proxyPaths";
 import { decodeAnswers, decodesHere } from "./nativeDecode";
 import type { StreamFacts } from "./decodeKinds";
+import { fragmentedMp4 } from "./mp4Fragments";
 import { announceMediaDerived } from "./mediaDerived";
 import { makeStillFramePack } from "./stillFramePack";
 
 import { extAlternation, kindOf, needsPreviewProxy } from "../media/formats";
-import { isHeifStill, stillPicture, stillPicturePath } from "../media/stillPicture";
+import { isMadeStill, stillPicture, stillPicturePath } from "../media/stillPicture";
 import { transcode } from "../media/transcode";
 
 const VID_RE = new RegExp(`\\.(${extAlternation("video")})$`, "i");
@@ -176,10 +177,19 @@ async function deriveArtifacts(
       color_transfer: said("color_transfer"),
       color_primaries: said("color_primaries"),
     };
-    const playable =
+    const decodable =
       WEB_VIDEO_OK.has(codec) && WEB_CONTAINER_OK.test(container) && decodesHere(stream, answers);
+    // ...and its whole sample index sits where the preview's reader takes it from, its moov. A fragmented MP4 keeps its
+    // index in movie fragments through the file, of which the reader read only those in the first megabyte: the
+    // picture stopped there, or never came (mp4Fragments.ts, art-daddy/backlog#294). Such a file is copied whatever
+    // its codec, and so is one whose layout cannot be read: it is not known to be readable.
+    const fragmented = decodable
+      ? await fragmentedMp4((offset, length) => store.readRange(abs, offset, length))
+      : null;
+    if (signal?.aborted) return changed;
+    const playable = decodable && fragmented === false;
     console.debug(
-      `[mediaProxy] proxy check key=${key} codec=${codec || "?"} container=${container || "?"} needsProxy=${!!codec && !playable}`,
+      `[mediaProxy] proxy check key=${key} codec=${codec || "?"} container=${container || "?"} fragmented=${fragmented ?? "?"} needsProxy=${!!codec && !playable}`,
     );
     if (codec && !playable) {
       // Marked when it is decided: the preview then stops trying the original (decoding nothing, re-reading it on
@@ -260,8 +270,8 @@ async function markCopyNeeded(store: ProjectStoreAccess, webNo: string): Promise
   }
 }
 
-/** Stills the WebView has no decoder for (TIFF) get a PNG stand-in, and a HEIF-family still is
- *  drawn from its decoded picture; each gets the poster the timeline thumbnail reads. Otherwise an
+/** Stills the WebView has no decoder for (TIFF) get a PNG stand-in, and a HEIF-family still or an SVG
+ *  is drawn from its made picture; each gets the poster the timeline thumbnail reads. Otherwise an
  *  imported still is simply invisible everywhere in the app while exporting perfectly well.
  *  An animated still gets the frames the preview animates it with (stillFramePack.ts). */
 async function processImage(
@@ -278,10 +288,10 @@ async function processImage(
   const abs = await store.resolveRef(source);
   if (!abs) return animated;
   let changed = animated;
-  // What the poster is cut from: the original, or (HEIF) its decoded picture, or nothing when that
-  // cannot be decoded (a poster from the raw file would be a tile, or nothing).
+  // What the poster is cut from: the original, or (HEIF, SVG) its made picture, or nothing when that
+  // cannot be made (a poster from the raw file would be a tile, or nothing).
   let from: string | null = abs;
-  if (isHeifStill(abs)) {
+  if (isMadeStill(abs)) {
     // The decoded picture IS the stand-in, so the preview draws the very file the export renders.
     const had = await store.exists(await stillPicturePath(store, abs));
     if (!had) onTranscode?.();
@@ -308,12 +318,14 @@ async function processImage(
   }
   const poster = await store.prepareArtifact(`posters/${posterName(source)}`);
   if (from && !(await store.exists(poster))) {
+    // A PNG poster (an SVG's, proxyPaths.ts posterName) keeps the picture's transparency; -q:v is the JPEG's.
+    const quality = poster.endsWith(".png") ? [] : ["-q:v", "4"];
     if (
       await transcode(
         store,
         runner,
         poster,
-        ["-i", from, "-frames:v", "1", "-vf", "scale=-2:360", "-q:v", "4"],
+        ["-i", from, "-frames:v", "1", "-vf", "scale=-2:360", ...quality],
         signal,
       )
     )

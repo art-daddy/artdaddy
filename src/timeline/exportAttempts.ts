@@ -349,6 +349,8 @@ export const ID_ENTRY_POINTS = [
   "waitForExports",
   "dismissExport",
   "retryExport",
+  "keepWaitingOnExport",
+  "keepGoingOnLongExport",
   "manageExportsTool",
   "listExportOutcomes",
   "listExportRecords",
