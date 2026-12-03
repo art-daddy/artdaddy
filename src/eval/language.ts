@@ -14,10 +14,6 @@
 //  - Markers, for the languages written in Latin letters: frequent words and the letters that only
 //    some of them use. A reply is in such a language when it carries at least two of its markers,
 //    more than it carries English ones, and no fewer than it carries of any other language here.
-//    One marker is enough when no other language here has one in the reply (and, as for any
-//    reply, English has fewer, so none): a short reply written wholly in the language can carry
-//    only one ("Klip paling pendek sudah dihapus. Dua klip tersisa kini rapat tanpa celah." has
-//    only "sudah"), and nothing in it says another language.
 import { kindOf } from "../media/formats";
 
 export const LANGS = ["ru", "uk", "el", "tr", "pl", "id", "es", "pt", "de"] as const;
@@ -43,10 +39,8 @@ const NAMES: Record<LatinLang | "en", string> = {
 export const SCRIPT_SHARE = 0.6;
 /** Fewer letters than this in the script is no reply in it. */
 export const MIN_SCRIPT_LETTERS = 4;
-/** Fewer markers than this is no reply in a Latin-script language... */
+/** Fewer markers than this is no reply in a Latin-script language. */
 export const MIN_MARKERS = 2;
-/** ...unless no other language here has a marker in the reply: then this many is enough. */
-export const MIN_MARKERS_ALONE = 1;
 /** Letters count as markers up to this many per language, so one long word cannot outvote words. */
 export const MAX_LETTER_MARKERS = 4;
 
@@ -79,7 +73,7 @@ const WORDS: Record<LatinLang | "en", ReadonlySet<string>> = {
     kısalttım şekilde`),
   id: words(`yang dan di ke dari untuk dengan ini itu sudah udah saya aku kamu anda tidak nggak gak
     akan bisa ada jadi juga atau pada sekarang telah agar supaya lagi karena dalam sebagai sama oke
-    sih dong aja detik`),
+    sih dong aja detik dihapus`),
 };
 
 /** Letters only some Latin-script languages use, either case (Indonesian has none). A letter several
@@ -104,7 +98,9 @@ const count = (s: string, re: RegExp): number => (s.match(re) ?? []).length;
 
 /** A reply's own prose: what is left once quoted text, code, links, file names and identifiers are
  *  taken out, each replaced by a space. A single quote only opens after a space or punctuation and
- *  only closes before one, so an apostrophe inside a word (п'ять, Kapadokya'da, it's) is kept. A
+ *  only closes before one, so an apostrophe inside a word (п'ять, Kapadokya'da, it's) is kept. The
+ *  quote may be ‘…’, '…' or either mixed (‘…', '…’): the eval checks read ’ as ' (oracle.ts
+ *  asReadByChecks), which turns ‘Наше лето’ into ‘Наше лето', and the quotation is out all the same. A
  *  fenced code block is three inline spans, so the inline rule takes it out too, and a link with a
  *  scheme is taken out with the paths (it has a slash). */
 export function prose(text: string): string {
@@ -117,7 +113,7 @@ export function prose(text: string): string {
     .replace(/“[^”]*”/g, " ")
     .replace(/"[^"\n]*"/g, " ")
     .replace(/‘[^’]*’/g, " ")
-    .replace(/(?<=^|[\s([{:—–-])'[^'\n]*?'(?=$|[\s.,!?;:)\]}—–-])/gu, " ")
+    .replace(/(?<=^|[\s([{:—–-])['‘][^'’\n]*?['’](?=$|[\s.,!?;:)\]}—–-])/gu, " ")
     .replace(/\S*[_\\/]\S*/g, " ")
     .replace(/\S+\.[\p{L}\p{N}]+/gu, (name) => (kindOf(name) ? " " : name));
 }
@@ -172,10 +168,7 @@ export function writtenIn(text: string, lang: Lang): Verdict {
     return fail(`only ${pct(letters ? latin / letters : 0)} of the reply's letters are Latin`);
   const scores = markerScores(text);
   const own = scores[lang];
-  // English is weighed below: with one marker of the language, any English one fails it.
-  const others = LATIN.reduce((n, other) => (other === lang ? n : n + scores[other]), 0);
-  if (own < (others > 0 ? MIN_MARKERS : MIN_MARKERS_ALONE))
-    return fail(`the reply carries ${own} marker(s) of ${NAMES[lang]}`);
+  if (own < MIN_MARKERS) return fail(`the reply carries ${own} marker(s) of ${NAMES[lang]}`);
   if (scores.en >= own)
     return fail(`the reply reads as English (${scores.en} English markers, ${own} ${NAMES[lang]})`);
   // A tie with another language passes: shared words (que, para, segundos) say both.

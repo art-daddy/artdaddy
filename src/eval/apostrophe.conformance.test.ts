@@ -34,10 +34,83 @@ interface Pattern {
   at: string;
   /** The file and the pattern as written, which an exemption below names. */
   key: string;
+  /** The file and the first 16 letters, digits and spaces of the constructor's argument, which an exemption names. */
+  start: string;
   /** What the regular expression engine is given. */
   source: string;
   /** The pattern is what `.replace(pattern, "'")` turns into the straight apostrophe. */
   straightens: boolean;
+  /** How many parts of a `new RegExp(...)` argument could not be worked out from the code (a parameter, a call, an
+   *  import): the pattern is read without them, so it is held to an exemption below. */
+  holes: number;
+}
+
+interface Text {
+  text: string;
+  holes: number;
+}
+const HOLE: Text = { text: "", holes: 1 };
+const joined = (parts: Text[], sep = ""): Text => ({
+  text: parts.map((p) => p.text).join(sep),
+  holes: parts.reduce((n, p) => n + p.holes, 0),
+});
+
+/** The top-level `const name = ...` of the file, if there is exactly one. */
+function constNamed(sf: ts.SourceFile, name: string): ts.Expression | undefined {
+  const found: ts.Expression[] = [];
+  for (const st of sf.statements)
+    if (ts.isVariableStatement(st) && st.declarationList.flags & ts.NodeFlags.Const)
+      for (const d of st.declarationList.declarations)
+        if (ts.isIdentifier(d.name) && d.name.text === name && d.initializer)
+          found.push(d.initializer);
+  return found.length === 1 ? found[0] : undefined;
+}
+
+/** The elements of an array written out in the code, or of a top-level const that is one. */
+function elementsOf(node: ts.Expression, sf: ts.SourceFile, depth: number): Text[] | undefined {
+  if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node))
+    return elementsOf(node.expression, sf, depth);
+  if (ts.isIdentifier(node)) {
+    const init = depth > 0 ? constNamed(sf, node.text) : undefined;
+    return init ? elementsOf(init, sf, depth - 1) : undefined;
+  }
+  if (!ts.isArrayLiteralExpression(node)) return undefined;
+  return node.elements.map((e) => (ts.isSpreadElement(e) ? HOLE : staticText(e, sf, depth)));
+}
+
+/** What a string expression says, worked out from the code alone: a literal, a template, a `+`, a top-level const of
+ *  the same file, an array's `.join(literal)`. Anything else is a hole, and counts as one. */
+function staticText(node: ts.Expression, sf: ts.SourceFile, depth = 8): Text {
+  if (ts.isStringLiteralLike(node)) return { text: node.text, holes: 0 };
+  if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node))
+    return staticText(node.expression, sf, depth);
+  if (ts.isTemplateExpression(node))
+    return joined([
+      { text: node.head.text, holes: 0 },
+      ...node.templateSpans.flatMap((s) => [
+        staticText(s.expression, sf, depth),
+        { text: s.literal.text, holes: 0 },
+      ]),
+    ]);
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken)
+    return joined([staticText(node.left, sf, depth), staticText(node.right, sf, depth)]);
+  if (ts.isIdentifier(node)) {
+    const init = depth > 0 ? constNamed(sf, node.text) : undefined;
+    return init ? staticText(init, sf, depth - 1) : HOLE;
+  }
+  if (
+    ts.isCallExpression(node) &&
+    ts.isPropertyAccessExpression(node.expression) &&
+    node.expression.name.text === "join" &&
+    node.arguments.length <= 1
+  ) {
+    const parts = elementsOf(node.expression.expression, sf, depth);
+    const sep = node.arguments[0]
+      ? staticText(node.arguments[0], sf, depth)
+      : { text: ",", holes: 0 };
+    return parts && !sep.holes ? joined(parts, sep.text) : HOLE;
+  }
+  return HOLE;
 }
 
 /** `node` is the pattern a `.replace` or `.replaceAll` call turns into "'". */
@@ -62,12 +135,21 @@ function patterns(): Pattern[] {
   for (const file of sources(EVAL)) {
     const sf = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
     const name = relative(EVAL, file).split("\\").join("/");
-    const add = (node: ts.Node, source: string) =>
+    const argOf = (node: ts.Node): string =>
+      (ts.isNewExpression(node) || ts.isCallExpression(node)
+        ? (node.arguments?.[0] ?? node)
+        : node
+      ).getText(sf);
+    const add = (node: ts.Node, source: string, holes = 0) =>
       out.push({
         at: `${relative(ROOT, file).split("\\").join("/")}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1}`,
         key: `${name}: ${node.getText(sf)}`,
+        start: `${name}: ${argOf(node)
+          .replace(/[^\w ]/g, "")
+          .slice(0, 16)}`,
         source,
         straightens: straightens(node),
+        holes,
       });
     const visit = (node: ts.Node): void => {
       if (ts.isRegularExpressionLiteral(node)) {
@@ -79,10 +161,8 @@ function patterns(): Pattern[] {
         node.expression.text === "RegExp" &&
         node.arguments?.[0]
       ) {
-        const arg = node.arguments[0];
-        if (ts.isStringLiteralLike(arg)) add(node, arg.text);
-        else if (ts.isTemplateExpression(arg))
-          add(node, [arg.head.text, ...arg.templateSpans.map((s) => s.literal.text)].join(""));
+        const { text, holes } = staticText(node.arguments[0], sf);
+        add(node, text, holes);
       }
       ts.forEachChild(node, visit);
     };
@@ -136,14 +216,29 @@ export function curlyOnly(source: string): string[] {
 const READS_UNREAD_TEXT: Readonly<Record<string, string>> = {
   "language.ts: /‘[^’]*’/g":
     "prose() takes a ‘…’ quote out of the words it judges. It also reads the words of subtitles the agent wrote " +
-    "(writtenIn on a clip's text), which keep their ’. In a reply that ’ is ' by the time prose() reads it, so a ‘…’ " +
-    "quote in a reply stays in; no reply of 2 Dec 2026 has a ‘.",
+    "(writtenIn on a clip's text), which keep their ’. In a reply that ’ is ' by the time prose() reads it, so the " +
+    "single-quote rule beside it takes ‘…' out as well (it opens on ‘ or ' and closes on ' or ’).",
 };
 
+/** Patterns built from something the walk cannot work out from the code (see `holes`), each named as `Pattern.start`
+ *  says, and why what it cannot read holds no apostrophe that matters. Each is read without those parts. */
+const BUILT_FROM_DATA: Readonly<Record<string, string>> = {
+  "scenarios/canonical.ts: filereplace idbc":
+    "a file name and a clip id from the case's own seed, between quote characters it spells out",
+  "scenarios/gap_async.ts: bunderless than ":
+    "DURATION: NUM adds the number words of NUMBER_WORDS (object keys), which are words with no apostrophe",
+  "scenarios/gap_context.ts: other": "a clip's name (drone or city) from the case's own seed",
+  "scenarios/gap_languages.ts: bwb": "one of SPOKEN_ENGLISH's words, one plain word each",
+  "scenarios/gap_languages.ts: bhari i  1b": "the day number, a digit",
+  "scenarios/studio.ts: wbproreshs264VID":
+    "VIDEO_EXTS (imported) is the list of video file extensions, which have no apostrophe",
+};
+
+/** A pattern's source that holds an apostrophe, or names one by escape: only those can miss one. */
+const APOSTROPHE = /['\u2018\u2019\u02bc]|\\u2019|\\u\{2019\}|\\x27|\\u0027|\\u\{27\}/i;
+
 const ALL = patterns();
-const withApostrophe = ALL.filter((p) =>
-  /['\u2018\u2019\u02bc]|\\u2019|\\x27|\\u0027/i.test(p.source),
-);
+const withApostrophe = ALL.filter((p) => APOSTROPHE.test(p.source));
 
 describe("every wording pattern in src/eval reads the curly apostrophe as the straight one", () => {
   it("walks every regular expression in src/eval's code", () => {
@@ -175,6 +270,56 @@ describe("every wording pattern in src/eval reads the curly apostrophe as the st
       "the checks read every reply with ’ made ' (oracle.ts asReadByChecks): spell it ' or ['’], " +
         "or say in READS_UNREAD_TEXT why this pattern reads text that never went through it",
     ).toEqual([]);
+  });
+
+  it("reads every regular expression's text, or names the ones built from data in BUILT_FROM_DATA", () => {
+    const unread = ALL.filter((p) => p.holes && !Object.hasOwn(BUILT_FROM_DATA, p.start)).map(
+      (p) => `${p.at}: ${p.start}`,
+    );
+    expect(
+      unread,
+      "this walk cannot work out all of these RegExp(...) texts from the code: build them from literals and " +
+        "same-file consts, or say in BUILT_FROM_DATA why what it cannot read holds no apostrophe",
+    ).toEqual([]);
+    for (const start of Object.keys(BUILT_FROM_DATA))
+      expect(
+        ALL.some((p) => p.start === start && p.holes),
+        `${start} is not a pattern with unread parts any more`,
+      ).toBe(true);
+  });
+
+  it("works out a constructor's text from literals, same-file consts, templates, + and join, and flags the rest", () => {
+    const read = (code: string) => {
+      const sf = ts.createSourceFile("x.ts", code, ts.ScriptTarget.Latest, true);
+      let found: Text | undefined;
+      const visit = (n: ts.Node): void => {
+        if (ts.isNewExpression(n) && n.arguments?.[0]) found = staticText(n.arguments[0], sf);
+        ts.forEachChild(n, visit);
+      };
+      visit(sf);
+      return found!;
+    };
+    const joinedCurly = read(
+      'const A = "have"; const B = ["x", "didn\u2019t"]; new RegExp([A, ...B].join("|"))',
+    );
+    expect(joinedCurly.holes).toBe(1);
+    const all = read(
+      'const A = "have"; const B = ["x", "didn\u2019t"]; const C = `${A}\\\\s` + "z"; new RegExp(`${C}|${B.join("|")}`)',
+    );
+    expect(all).toEqual({ text: "have\\sz|x|didn\u2019t", holes: 0 });
+    expect(curlyOnly(all.text).length).toBeGreaterThan(0);
+    expect(read("function f(w: string) { return new RegExp(`a${w}b`); }")).toEqual({
+      text: "ab",
+      holes: 1,
+    });
+    expect(read('new RegExp(["a", f()].join("|"))').holes).toBe(1);
+  });
+
+  it("sees a pattern spelt with a code-point escape", () => {
+    for (const source of ["didn\\u{2019}t", "didn\\u2019t", "didn\u2019t", "didn\\u{27}t"])
+      expect(APOSTROPHE.test(source), source).toBe(true);
+    expect(curlyOnly("didn\\u{2019}t").length).toBeGreaterThan(0);
+    expect(curlyOnly("didn[\\u{27}\\u{2019}]t")).toEqual([]);
   });
 
   it("names in READS_UNREAD_TEXT only patterns that still exist and still name ’ alone", () => {
