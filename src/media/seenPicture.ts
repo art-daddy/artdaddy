@@ -6,8 +6,10 @@ import type { CommandRunner } from "../tools/command";
 import type { ProjectStoreAccess } from "../tools/store";
 import { extOf, kindOf } from "./formats";
 import {
+  opaqueByHeader,
   seenBackground,
   seenProbeArgs,
+  SEEN_HEAD_BYTES,
   SEEN_PROBE_BYTES,
   type SeenBackground,
 } from "./seenBackground";
@@ -52,6 +54,12 @@ async function probe(
   runner: CommandRunner,
   abs: string,
 ): Promise<SeenBackground | null> {
+  // A picture whose own header says none of it can be clear (a PNG without alpha, a frame we rendered) is sent as it
+  // is, without a run of ffmpeg.
+  const head = await Promise.resolve()
+    .then(() => store.readHead(abs, SEEN_HEAD_BYTES))
+    .catch(() => null);
+  if (head && opaqueByHeader(head)) return null;
   let out: string;
   try {
     out = await store.prepareWork(`seen/probe-${crypto.randomUUID()}.rgb`);

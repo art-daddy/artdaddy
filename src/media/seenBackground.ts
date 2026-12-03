@@ -75,3 +75,35 @@ export function seenBackground(probe: Uint8Array): SeenBackground | null {
   if (!clear) return null;
   return light > shown / 2 ? "black" : "white";
 }
+
+/** How much of a picture opaqueByHeader is given to read: past a PNG's notes (an ICC profile is a few kilobytes) to the
+ *  chunk that says whether any of it is clear. */
+export const SEEN_HEAD_BYTES = 64 * 1024;
+
+/** Whether a picture's own header says none of it can be clear, so it is sent as it is without a probe: a PNG of grey,
+ *  colour or a palette with no transparency chunk before its pixels, a lossy WebP, or one whose header says it has no
+ *  alpha. False when it may have transparency, and whenever the header does not say: another format, or a PNG whose
+ *  notes run past `head`. */
+export function opaqueByHeader(head: Uint8Array): boolean {
+  const ascii = (at: number, n: number) => String.fromCharCode(...head.subarray(at, at + n));
+  const u32be = (at: number) =>
+    ((head[at] << 24) | (head[at + 1] << 16) | (head[at + 2] << 8) | head[at + 3]) >>> 0;
+  if (head.length >= 33 && ascii(1, 3) === "PNG" && head[0] === 0x89 && ascii(12, 4) === "IHDR") {
+    // Colour type: 0 grey, 2 colour, 3 a palette are opaque but for a tRNS chunk; 4 and 6 carry alpha.
+    if (![0, 2, 3].includes(head[25])) return false;
+    for (let at = 8; at + 8 <= head.length; at += 12 + u32be(at)) {
+      const type = ascii(at + 4, 4);
+      if (type === "tRNS") return false;
+      if (type === "IDAT") return true;
+    }
+    return false;
+  }
+  if (head.length >= 21 && ascii(0, 4) === "RIFF" && ascii(8, 4) === "WEBP") {
+    const chunk = ascii(12, 4);
+    if (chunk === "VP8 ") return true; // lossy, with no alpha of its own
+    if (chunk === "VP8X") return (head[20] & 0x10) === 0; // the header's own word for "some of it is clear"
+    if (chunk === "VP8L" && head.length >= 25 && head[20] === 0x2f)
+      return ((head[24] >> 4) & 1) === 0; // alpha_is_used
+  }
+  return false;
+}

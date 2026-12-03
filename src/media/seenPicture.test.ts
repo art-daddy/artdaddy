@@ -3,6 +3,7 @@
 // own pixels are judged in src/media/seenPicture.smoke.e2e.ts.
 import { beforeEach, describe, expect, it } from "vitest";
 
+import { encodePng } from "../test/png";
 import { DARK_ON_CLEAR_PROBE, OPAQUE_PROBE } from "../test/seenProbe";
 import { ProjectStoreAccess, type FsLike } from "../tools/store";
 import { _resetSeenBackgrounds, seenBackgroundOf } from "./seenPicture";
@@ -45,6 +46,22 @@ function rig(answer: () => { code: number; probe?: Uint8Array }) {
 beforeEach(() => _resetSeenBackgrounds());
 
 describe("whether a still is laid on a background before a model sees it", () => {
+  it("is not asked of a picture whose own header says none of it can be clear", async () => {
+    const { store, runner, runs, files } = rig(() => ({ code: 0, probe: DARK_ON_CLEAR_PROBE }));
+    files.set("/a/frame.png", {
+      bytes: encodePng({ w: 4, h: 4, rgb: new Uint8Array(48) }),
+      mtimeMs: 1,
+    });
+    expect(await seenBackgroundOf(store, runner, "/a/frame.png")).toBeNull();
+    expect(runs).toEqual([]);
+    // One with an alpha channel is asked, whatever its pixels turn out to be.
+    const rgba = encodePng({ w: 4, h: 4, rgb: new Uint8Array(48) });
+    rgba[25] = 6;
+    files.set("/a/logo.png", { bytes: rgba, mtimeMs: 1 });
+    expect(await seenBackgroundOf(store, runner, "/a/logo.png")).toBe("white");
+    expect(runs).toHaveLength(1);
+  });
+
   it("is never asked of a picture that cannot be transparent, a video, or what is no picture", async () => {
     const { store, runner, runs, put } = rig(() => ({ code: 0, probe: DARK_ON_CLEAR_PROBE }));
     for (const p of ["/a/photo.jpg", "/a/PHOTO.JPEG", "/a/clip.mp4", "/a/song.mp3", "/a/notes"]) {
