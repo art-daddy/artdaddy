@@ -100,6 +100,18 @@ function mediaExtOf(mimeType: string): string {
   return kindOf(ext) ? ext : "";
 }
 
+/** Whether a server's answer can be the file at all, from the type it declared, before any of it is
+ *  read. Nothing the caller says (its mimeType, the name, a kind) can make a declared web page,
+ *  document or data into a picture, video or sound: only an answer that declares a media type, or
+ *  says nothing about its type, goes on to be named and filed. */
+function answerCanBeMedia(type: string, kind: MediaKind | null): boolean {
+  if (UNTYPED.has(type) || /^(video|audio|image)\//.test(type)) return true;
+  if (["application/mp4", "application/ogg", "application/x-subrip", "text/vtt"].includes(type))
+    return true;
+  // Subtitle files are plain text, and many servers say so.
+  return type === "text/plain" && kind === "subtitle";
+}
+
 /** A caller's name for an import, with the extension of what the file is when the name has none.
  *  The name is a label ("Morning Run, A. Composer (CC BY 4.0)"); the kind comes from the caller's
  *  mimeType, else the type the server sent, else, when the server did not say, the link's own
@@ -1196,19 +1208,20 @@ export async function importMediaTool(args: Args, ctx: ClientToolContext | null)
           error: `that download is ${(declared / 1e9).toFixed(1)} GB; the limit is 5 GB. Download it yourself and import the file.`,
         };
       // What the file is is known from the answer's headers, so a link that is not media is refused
-      // before a byte of it is written to disk.
-      const served = resp.headers.get("content-type") ?? "";
+      // before a byte of it is written to disk, whatever the caller's mimeType or name claims.
+      const type = (resp.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
       const linkPath = new URL(url).pathname;
-      filename = mediaName(name || baseName(linkPath), mime, served, linkPath);
-      if (!explicitKind && !kindOf(extOf(filename))) {
+      filename = mediaName(name || baseName(linkPath), mime, type, linkPath);
+      const kindNamed = explicitKind ?? kindOf(extOf(filename));
+      const declaredOther = !answerCanBeMedia(type, kindNamed);
+      if (declaredOther || !kindNamed) {
         await resp.body?.cancel().catch(() => {});
-        const type = served.split(";")[0].trim().toLowerCase();
         return {
           ok: false,
-          error: UNTYPED.has(type)
-            ? unsupportedMediaMessage(filename)
-            : `that link sent ${type}, not a picture, video, sound or subtitle file, so there is nothing to import. ` +
-              `Use the file's own link; for a video page (YouTube and similar) use download_video.`,
+          error: declaredOther
+            ? `that link sent ${type}, not a picture, video, sound or subtitle file, so there is nothing to import. ` +
+              `Use the file's own link; for a video page (YouTube and similar) use download_video.`
+            : unsupportedMediaMessage(filename),
         };
       }
       // Desktop spools to disk; only the web fallback, which has none, builds a buffer.

@@ -809,6 +809,30 @@ describe("import_media", () => {
       fs.files.has(joinPath(DIR, "internals/library.json"))
         ? JSON.parse(await fs.readTextFile(joinPath(DIR, "internals/library.json"))).clips
         : [];
+    /** A server that answers with a sign-in page, and says whether anyone read it. */
+    const answerPage = (): { read: () => boolean } => {
+      let pulled = false;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              new ReadableStream(
+                {
+                  pull(c) {
+                    pulled = true;
+                    c.enqueue(new TextEncoder().encode("<html>sign in</html>"));
+                    c.close();
+                  },
+                },
+                { highWaterMark: 0 },
+              ),
+              { headers: { "content-type": "text/html; charset=utf-8" } },
+            ),
+        ),
+      );
+      return { read: () => pulled };
+    };
 
     it("files a photo by the link's own extension and the type the server sent", async () => {
       answer(jpeg, "image/jpeg");
@@ -859,26 +883,7 @@ describe("import_media", () => {
 
     it("refuses a link that sent a web page, says so, and writes nothing", async () => {
       // The other direction: a link that LOOKS like a song but answered with a page is not filed as a song.
-      let pulled = false;
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(
-          async () =>
-            new Response(
-              new ReadableStream(
-                {
-                  pull(c) {
-                    pulled = true;
-                    c.enqueue(new TextEncoder().encode("<html>sign in</html>"));
-                    c.close();
-                  },
-                },
-                { highWaterMark: 0 },
-              ),
-              { headers: { "content-type": "text/html; charset=utf-8" } },
-            ),
-        ),
-      );
+      const page = answerPage();
       const fs = new MockFs();
       const r = (await importMediaTool(
         { source: { url: "https://music.example.com/get/sunrise.mp3" }, name: "Sunrise" },
@@ -887,9 +892,57 @@ describe("import_media", () => {
       expect(r.ok).toBe(false);
       expect(r.error).toContain("text/html");
       expect(r.error).not.toContain("Sunrise' can't be imported");
-      expect(pulled).toBe(false);
+      expect(page.read()).toBe(false);
       expect(await libraryRows(fs)).toEqual([]);
       expect([...fs.bytes.keys()]).toEqual([]);
+    });
+
+    // Review of art-daddy/artdaddy#113, round 2: the caller's mimeType named the page a song, so it was
+    // downloaded and filed as sound. A declared type that is not media decides, whatever is claimed.
+    it("refuses a web page whatever the caller's mimeType, the name or a kind claims, before reading it", async () => {
+      for (const claim of [
+        { source: { url: "https://example.test/track", mimeType: "audio/mp3" }, name: "Track" },
+        { source: { url: "https://example.test/track", mimeType: "audio/mpeg" }, name: "Track.mp3" },
+        { source: { url: "https://example.test/track.mp3" }, kind: "audio" },
+      ]) {
+        const page = answerPage();
+        const fs = new MockFs();
+        const r = (await importMediaTool(claim, ctxWith(fs))) as Any;
+        const said = JSON.stringify(claim);
+        expect(r.ok, said).toBe(false);
+        expect(r.error, said).toContain("text/html");
+        expect(page.read(), said).toBe(false);
+        expect(await libraryRows(fs), said).toEqual([]);
+        expect([...fs.bytes.keys()], said).toEqual([]);
+      }
+    });
+
+    it("still imports real media whose server sends a generic type, or none", async () => {
+      for (const type of [undefined, "application/octet-stream", "binary/octet-stream"]) {
+        answer(new Uint8Array([0x49, 0x44, 0x33, 4, 0, 0]), type);
+        const r = (await importMediaTool(
+          { source: { url: "https://example.test/track", mimeType: "audio/mpeg" }, name: "Track" },
+          ctxWith(),
+        )) as Any;
+        expect([r.ok, r.filename, r.kind], String(type)).toEqual([true, "Track.mp3", "audio"]);
+      }
+    });
+
+    it("takes a subtitle file its server calls plain text, and refuses plain text as a song", async () => {
+      const srt = new TextEncoder().encode("1\n00:00:00,000 --> 00:00:01,000\nHello\n");
+      answer(srt, "text/plain; charset=utf-8");
+      const sub = (await importMediaTool(
+        { source: { url: "https://example.test/subs/talk.srt" } },
+        ctxWith(),
+      )) as Any;
+      expect([sub.ok, sub.kind]).toEqual([true, "subtitle"]);
+      answer(srt, "text/plain; charset=utf-8");
+      const song = (await importMediaTool(
+        { source: { url: "https://example.test/music/song.mp3" } },
+        ctxWith(),
+      )) as Any;
+      expect(song.ok).toBe(false);
+      expect(song.error).toContain("text/plain");
     });
 
     it("a name with an extension we take still decides, and so does the caller's mimeType", async () => {
