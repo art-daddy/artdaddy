@@ -24,10 +24,10 @@ const AUTO_THREADS_MAX = 16;
 /** The decoder threads for each of `lanes` frame decodes that run at once: the PC's logical processors shared
  *  between them, never more than ffmpeg would pick itself. Left to ffmpeg, every lane takes up to 16, and a decoder
  *  with N threads keeps N frames in flight: decoding forward from a keyframe to the frame a look wants, it also
- *  decodes the frames after it, for nothing, and four lanes ask for four times the machine. On a 4K phone clip with
- *  2 s between keyframes a look took 2-4x longer than it needs to (art-daddy/backlog#273). Decoding is exact at any
- *  thread count, in software and on the GPU, so this changes how long a frame takes and never its bytes. Empty
- *  (ffmpeg's own choice) when the PC does not say how many processors it has. */
+ *  decodes frames after it, for nothing, and four lanes ask for four times the machine. Measured on 4K phone clips
+ *  (2 s between keyframes, decoded on the processor), four looks side by side took about a fifth longer that way
+ *  (art-daddy/backlog#273). Decoding is exact at any thread count, in software and on the GPU, so this changes how long
+ *  a frame takes and never its bytes. Empty (ffmpeg's own choice) when the PC does not say how many processors it has. */
 export function laneThreads(
   lanes: number,
   cores: number = Number(globalThis.navigator?.hardwareConcurrency),
