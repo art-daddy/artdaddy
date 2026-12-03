@@ -11,6 +11,7 @@
 //
 //   node --experimental-websocket e2e/desktop/attention/qa.mjs [--page pr|round2|staging|broken] [--page-commit <sha>]
 //                                                             [--only a,b] [--src-change <what was changed on purpose>]
+//                                                             [--runask stall,clock]
 //
 // Groups, in the order they run (--only picks some; a group that needs a clip on the timeline places one):
 //   canvas    a clip that does not fit the project's chosen canvas: the box in front (Keep Current), then behind
@@ -28,6 +29,10 @@
 //             its own code, the update-required screen gone): the flash stops, the window still behind; two overlapping
 //             waits ask once and flash until both end; a wait with no signal keeps flashing until the person is back
 //             (expected). Only reported on a page without the take-back
+//   runask    the questions an export asks while it runs (art-daddy/backlog#286, #359): no progress (its encoder
+//             suspended, then resumed) and four hours (a fake clock in the page). Each comes up behind another window
+//             and minimised and flashes; the flash stops when the export moves again and when the question is answered
+//             elsewhere, the person still away. Staging before #359 keeps flashing: those rows fail there
 //   quit      an export runs; the app is closed from the taskbar while behind (Cancel), then by its X in front (OK)
 //
 // The app is built from THIS worktree under its own identity (com.artdaddy.qa.attention-qa, its own link scheme, the
@@ -48,10 +53,12 @@ import { fileURLToPath } from "node:url";
 import { record as recordTime } from "../../lib/timing.mjs";
 import { connectPage } from "../export/cdp.mjs";
 import {
+  dialogState,
   exportProcesses,
   nativeDialog,
   openExportDialog,
   pcSays,
+  pressInDialog,
   startExport,
 } from "../export/journey.mjs";
 import { busyClip, partialsIn } from "../export/media.mjs";
@@ -85,6 +92,8 @@ const arg = (name, fallback = "") => {
 };
 const PAGE = arg("page", "pr");
 const ONLY = new Set(arg("only").split(",").filter(Boolean));
+/** The parts of the runask group to run: `stall` (the no-progress question) and `clock` (the four-hour one). */
+const RUNASK = new Set(arg("runask", "stall,clock").split(",").filter(Boolean));
 const wants = (group) => ONLY.size === 0 || ONLY.has(group);
 
 const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
@@ -1513,7 +1522,8 @@ async function main() {
     // end (an approval answered or cancelled elsewhere, a system box, the export question answered elsewhere or stopped, a
     // dialog closed by its own code, the update-required screen gone); (2) two overlapping waits ask once, and the flash
     // goes on until both have ended; (3) coming back still stops it; (4) expected, not a fail: a wait with no signal
-    // (askForAttention() with no argument, as #98's two export questions call it) keeps flashing until the person is back.
+    // (askForAttention() with no argument, from the page; no wait of the app's own calls it so since
+    // art-daddy/backlog#359) keeps flashing until the person is back.
     // And two edges: a box with only OK holds the call as long as it is open, and a dialog the person left open (About)
     // does not keep a call going for a question that has ended. Each wait ends without the person: by the app's own
     // code, as another surface, an assistant or a stop would end it.
@@ -1949,6 +1959,392 @@ async function main() {
           (await listed()).some((p) => p.id === made.keep) && existsSync(projectDir(made.keep)),
         );
       });
+
+    // ---------------------------------------------------------------------------------------------------------
+    // The questions an export asks while it runs (art-daddy/backlog#286): "No progress for N min" (Keep waiting / Stop)
+    // and "Still exporting after 4 hours" (Keep going / Stop). Each calls the person to the window as it comes up, behind
+    // another window and minimised; and the call stops when the question goes while the person is still away
+    // (art-daddy/backlog#359): the export moving again, or the question answered elsewhere (its button pressed by the
+    // page's own code, as the card's would be). A page whose questions call with no end (staging before #359) keeps the
+    // flash going until the person is back: those rows fail there.
+    //   A real stall: the export's encoder (the shipped ffmpeg) is suspended (NtSuspendProcess) and resumed, so the render
+    //   stands still and moves again by itself; the no-progress rule asks after three minutes of nothing.
+    //   Four hours: a fake clock in the page before the export starts (as e2e/desktop/export/scenarios/13-ask.mjs does):
+    //   the page's Date.now runs CLOCK_RATE times faster and the export watch ticks every FAST_TICK_MS, so four hours pass
+    //   in four minutes; the page is reloaded afterwards. The export is fifteen copies of the clip (37.5 minutes of video),
+    //   so it is still rendering then on a fast PC: four copies were done in three minutes on the lab PC.
+    await group("runask", async () => {
+      const RULE_S = 180;
+      const CLOCK_RATE = 60;
+      const FAST_TICK_MS = 250;
+      const STOP_GRACE_MS = 1_500;
+      const STOP_WATCH_MS = 5_000;
+      const STALL_Q = "[data-testid=export-stall-question]";
+      const LONG_Q = "[data-testid=export-long-run-question]";
+      const out = path.join(runDir, "out");
+      mkdirSync(out, { recursive: true });
+      const look = () =>
+        d.eval(`(() => {
+          const live = window.__artdaddyTest?.exportJob?.getState().live ?? null;
+          const text = (sel) => document.querySelector(sel)?.innerText?.replace(/\\s+/g, ' ').trim() ?? null;
+          return { jobId: live?.jobId ?? null, stage: live?.stage ?? null, asking: live?.asking === true,
+            askingLong: live?.askingLong === true, stall: text('${STALL_Q}'), long: text('${LONG_Q}'), page: Date.now() };
+        })()`);
+      const waitLook = async (pred, ms) => {
+        const end = Date.now() + ms;
+        for (;;) {
+          const l = await look();
+          if (pred(l)) return l;
+          if (Date.now() > end) return null;
+          await sleep(1_000);
+        }
+      };
+      /** The app's export encoders (its shipped ffmpeg, started by this run's app and nothing else), suspended or resumed
+       *  by the Windows call a debugger uses. */
+      const encoders = (how) => {
+        const tree = spawnSync(
+          "powershell",
+          [
+            "-NoProfile",
+            "-Command",
+            "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.ParentProcessId }",
+          ],
+          { encoding: "utf8", windowsHide: true },
+        );
+        const parentOf = new Map(
+          (tree.stdout || "")
+            .split(/\r?\n/)
+            .map((line) => line.trim().split(/\s+/).map(Number))
+            .filter(([id, parent]) => id > 0 && parent >= 0),
+        );
+        const fromApp = (pid) => {
+          for (let at = pid, hops = 0; at && hops < 8; at = parentOf.get(at), hops++)
+            if (at === app.pid) return true;
+          return false;
+        };
+        const pids = exportProcesses()
+          .map((p) => p.pid)
+          .filter(fromApp);
+        if (!pids.length || how === "list") return pids;
+        const fn = how === "suspend" ? "NtSuspendProcess" : "NtResumeProcess";
+        const r = spawnSync(
+          "powershell",
+          [
+            "-NoProfile",
+            "-Command",
+            `Add-Type -Namespace QaNt -Name P -MemberDefinition '[DllImport("ntdll.dll")] public static extern int ${fn}(System.IntPtr h);'; foreach ($id in @(${pids.join(",")})) { $p = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($p) { [void][QaNt.P]::${fn}($p.Handle) } }`,
+          ],
+          { encoding: "utf8", windowsHide: true },
+        );
+        if (r.status !== 0) note(`${fn}: ${(r.stderr || "").trim().slice(0, 200)}`);
+        return pids;
+      };
+      /** The app's window minimised (6), as a click on its taskbar button or its own minimise button does. */
+      const minimise = () => {
+        spawnSync(
+          "powershell",
+          [
+            "-NoProfile",
+            "-Command",
+            `Add-Type -Namespace QaWin -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int c); [DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr h);'; [void][QaWin.U]::ShowWindow([System.IntPtr]${appHwnd}, 6); Start-Sleep -Milliseconds 400; [QaWin.U]::IsIconic([System.IntPtr]${appHwnd})`,
+          ],
+          { encoding: "utf8", windowsHide: true },
+        );
+      };
+      /** The attention record since a moment of the page's own clock (the fake one, when it is in). */
+      const outcomesSincePage = async (pageT) =>
+        hasRecord
+          ? (await d.eval(`window.__artdaddyTest.attention()`))
+              .filter((r) => r.at >= pageT - 20)
+              .map((r) => r.outcome)
+          : null;
+      /** The question comes up with the person away: what the app and the shell said of it, once its ask has settled. The
+       *  call is out when the app asked, or found the system already asked for a wait still going. */
+      const cameUp = async (label, l, t0, pageT0, away) => {
+        await sleep(SETTLE_MS);
+        const outcomes = await outcomesSincePage(pageT0);
+        const f = flashes(t0);
+        const after = l ? f.filter((e) => e.t >= l.wall - 1_000) : [];
+        const s = {
+          question: l?.stall ?? l?.long ?? null,
+          outcomes,
+          flashes: f.length,
+          flashesSinceTheQuestion: after.length,
+        };
+        check(
+          `${label}, ${away}: the question is up, the app asks, and the taskbar flashes`,
+          !!l &&
+            (!outcomes || outcomes.some((o) => o === "requested" || o === "already_asked")) &&
+            after.length > 0,
+          s,
+        );
+        return s;
+      };
+      /** Run `end` with the person still away, and say what the shell heard after it: the flash must stop with the
+       *  question, the window still away and the call taken back as the last wait ended. */
+      const goes = async (label, end, gone) => {
+        const flashingBefore = flashes(Date.now() - 3_000).length;
+        const since = Date.now();
+        const pageSince = await d.eval("Date.now()");
+        await end();
+        const l = await waitLook(gone, 30_000);
+        const endedAt = Date.now();
+        await sleep(STOP_GRACE_MS + STOP_WATCH_MS);
+        const focus = await focusState();
+        const activatedAfter = win.events.filter(
+          (e) => e.event === "activated" && e.hwnd === appHwnd && e.t >= since,
+        ).length;
+        const r = {
+          questionGone: !!l,
+          flashingBefore,
+          flashesAfter: flashes(endedAt + STOP_GRACE_MS, endedAt + STOP_GRACE_MS + STOP_WATCH_MS)
+            .length,
+          outcomes: await outcomesSincePage(pageSince),
+          stillAway: activatedAfter === 0 && focus.page !== true,
+          focus,
+        };
+        check(
+          `${label}: the question goes while the person is away, the call is taken back and the taskbar stops flashing`,
+          r.questionGone &&
+            r.flashingBefore > 0 &&
+            r.flashesAfter === 0 &&
+            r.stillAway &&
+            (!r.outcomes || r.outcomes.includes("ended")),
+          r,
+        );
+        return r;
+      };
+      /** A button of a question, pressed by the page's own code (it moves no focus); without the card on screen, the
+       *  call its button makes. */
+      const answerOnPage = async (sel, label, call) => {
+        const pressed = await d.eval(
+          `(() => { const q = document.querySelector('${sel}'); const b = q && [...q.querySelectorAll('button')].find((x) => (x.innerText ?? '').trim() === ${JSON.stringify(label)}); if (!b) return false; b.click(); return true; })()`,
+        );
+        if (pressed) return "the card's button";
+        await d.eval(
+          `import('/src/timeline/exportQueue.ts').then((m) => { const id = window.__artdaddyTest.exportJob.getState().live?.jobId; return ${call}; })`,
+        );
+        return "the call its button makes";
+      };
+      /** Start an export of the timeline from File > Export Video, then hide the dialog (the export runs on, the card
+       *  follows it) once its render is moving. */
+      const exportNow = async (name) => {
+        await toFront();
+        await d.key("Escape");
+        await openExportDialog(d);
+        const file = path.join(out, name);
+        await startExport(d, app.pid, file);
+        await d.waitFor(
+          `/(\\d+)%/.test(document.querySelector('[aria-label="export video"] [data-testid=export-status]')?.innerText ?? '')`,
+          180_000,
+        );
+        if ((await dialogState(d)).open) {
+          await pressInDialog(d, "Hide");
+          await d.waitFor(`!document.querySelector('[aria-label="export video"]')`, 10_000);
+        }
+        const l = await waitLook((x) => !!x.jobId && x.stage === "rendering", 60_000);
+        if (!l) throw new Error(`the export of ${name} is not rendering`);
+        return { file, jobId: l.jobId };
+      };
+      const stopExport = async (jobId) => {
+        encoders("resume");
+        await d.eval(
+          `import('/src/timeline/exportQueue.ts').then((m) => m.cancelExport(${JSON.stringify(jobId)}, 'person_card'))`,
+        );
+        const end = Date.now() + 30_000;
+        while (encoders("list").length && Date.now() < end) await sleep(500);
+      };
+
+      await keepRecord();
+      await ensureClip();
+
+      // The no-progress question: behind another window, then gone as the export moves again.
+      if (RUNASK.has("stall")) {
+        const first = await exportNow("runask-stall.mp4");
+        try {
+          await behind();
+          let t0 = Date.now();
+          let pageT0 = await d.eval("Date.now()");
+          const suspended = encoders("suspend");
+          note(
+            `suspended the export's encoder(s) ${suspended.join(", ")} at ${new Date(t0).toISOString()}`,
+          );
+          let l = await waitLook((x) => x.asking, (RULE_S + 120) * 1000);
+          if (l) l.wall = Date.now();
+          if (l)
+            recordTime(
+              "export: encoder stood still to the no-progress question (real app)",
+              l.wall - t0,
+            );
+          await cameUp("the no-progress question", l, t0, pageT0, "behind another window");
+          if (!l) throw new Error("the no-progress question never came");
+          await goes(
+            "the no-progress question, the export moves again",
+            async () => encoders("resume"),
+            (x) => !x.asking && !x.stall,
+          );
+
+          // The person comes back, sees it moving and leaves the app minimised; it stands still again.
+          await toFront();
+          minimise();
+          t0 = Date.now();
+          pageT0 = await d.eval("Date.now()");
+          encoders("suspend");
+          l = await waitLook((x) => x.asking, (RULE_S + 120) * 1000);
+          if (l) l.wall = Date.now();
+          await cameUp("the no-progress question", l, t0, pageT0, "minimised");
+          if (!l) throw new Error("the no-progress question did not come back");
+          let how = "";
+          await goes(
+            "the no-progress question, answered elsewhere (Keep waiting)",
+            async () => {
+              how = await answerOnPage(
+                STALL_Q,
+                "Keep waiting",
+                "m.keepWaitingOnExport(id, 'card')",
+              );
+            },
+            (x) => !x.asking && !x.stall,
+          );
+          note(`Keep waiting was pressed through ${how}`);
+        } finally {
+          await stopExport(first.jobId);
+          await toFront();
+        }
+      }
+
+      // The four-hour question: behind another window when it comes (the test window is small, so the page stays visible
+      // and its timers run at the fast clock's pace); it makes way for the no-progress question (the encoder stands
+      // still), and comes back as the export moves again with the app minimised; then it is answered elsewhere (Keep
+      // going). A minimised page's timers are throttled to about one a second, which the watch would count as the PC
+      // asleep at the fast clock's pace, so the clock runs at real speed again before the window is minimised: by then
+      // the export has run its four hours on the page's clock.
+      if (RUNASK.has("clock")) {
+        const appended = await d.eval(`(() => {
+        const s = window.__artdaddyTest.editor.getState();
+        const clips = (s.timeline?.tracks ?? []).flatMap((t) => t.clips ?? []);
+        const end = Math.max(0, ...clips.map((c) => c.timeline_out ?? 0));
+        return s.addClips([${Array.from({ length: 14 }, () => JSON.stringify(ref)).join(",")}], 'v1', end).then(() => end, (e) => 'threw: ' + e);
+      })()`);
+        for (let i = 0; i < 3; i++) {
+          const differ = await waitBox("Clip and project differ", 6_000).catch(() => null);
+          if (!differ) break;
+          answerBox(differ, 1000);
+        }
+        await d.waitFor(
+          `(window.__artdaddyTest.editor.getState().timeline?.tracks ?? []).flatMap((t) => t.clips ?? []).length >= 15`,
+          30_000,
+        );
+        note(`fourteen more copies of the clip placed from frame ${appended}`);
+        note(
+          `fake clock: ${await d.eval(`(() => {
+          if (window.__qaClock) return 'already in';
+          const realNow = Date.now.bind(Date);
+          const realSetInterval = window.setInterval.bind(window);
+          const clock = { rate: ${CLOCK_RATE}, base: realNow(), realBase: realNow(), fastTicks: 0 };
+          clock.now = () => clock.base + (realNow() - clock.realBase) * clock.rate;
+          clock.setRate = (rate) => { clock.base = clock.now(); clock.realBase = realNow(); clock.rate = rate; return rate; };
+          window.__qaClock = clock;
+          Date.now = () => clock.now();
+          window.setInterval = function (fn, ms, ...rest) {
+            if (ms === 5000 && /\\/src\\/timeline\\/exportQueue\\.ts/.test(new Error().stack ?? '')) {
+              clock.fastTicks++;
+              return realSetInterval(fn, ${FAST_TICK_MS}, ...rest);
+            }
+            return realSetInterval(fn, ms, ...rest);
+          };
+          return 'in: the page clock runs ' + clock.rate + ' times faster';
+        })()`)}`,
+        );
+        /** How the four-hour export stands on the page's clock: its record's run time, the watch's ticks, the page. */
+        const clockLook = (jobId) =>
+          d.eval(`import('/src/timeline/exportQueue.ts').then((m) => {
+          const r = m.listExportRecords().find((x) => x.job_id === ${JSON.stringify(jobId)});
+          return { state: r?.state ?? null, ranForS: r?.ranAt ? Math.round((Date.now() - r.ranAt) / 1000) : null,
+            fastTicks: window.__qaClock?.fastTicks ?? null, rate: window.__qaClock?.rate ?? null,
+            visibility: document.visibilityState };
+        })`);
+        const second = await exportNow("runask-four-hours.mp4");
+        try {
+          await behind();
+          let t0 = Date.now();
+          let pageT0 = await d.eval("Date.now()");
+          let l = null;
+          for (const end = Date.now() + 8 * 60_000; Date.now() < end && !l;) {
+            l = await waitLook((x) => x.askingLong || x.asking, 30_000);
+            if (l) break;
+            const c = await clockLook(second.jobId);
+            note(`waiting for four hours on the page clock: ${JSON.stringify(c)}`);
+            if (c.state && c.state !== "running" && c.state !== "queued") break;
+          }
+          if (l) l.wall = Date.now();
+          check(
+            "the four-hour question came while the export still ran (not the no-progress one)",
+            !!l && l.askingLong,
+            { look: l, clock: await clockLook(second.jobId) },
+          );
+          if (l)
+            recordTime(
+              "export: four hours on the page clock to the question (real app, fake clock)",
+              l.wall - t0,
+            );
+          await cameUp(
+            "the four-hour question",
+            l?.askingLong ? l : null,
+            t0,
+            pageT0,
+            "behind another window",
+          );
+          if (!l?.askingLong) throw new Error("the four-hour question never came");
+          // It makes way for the no-progress question while the encoder stands still (on the fast clock only a busy
+          // ceiling asks: the processes' activity is read in real time, so it is always too old to say idle).
+          encoders("suspend");
+          const stall = await waitLook((x) => x.asking, 120_000);
+          check(
+            "the no-progress question took the four-hour one's place while the encoder stood still (one question at a time)",
+            !!stall && !stall.askingLong && !stall.long,
+            stall ?? {},
+          );
+          // The clock back at real speed, the app minimised; the encoder resumed: the four-hour question comes back.
+          note(`the page clock at real speed: ${await d.eval("window.__qaClock.setRate(1)")}`);
+          minimise();
+          t0 = Date.now();
+          pageT0 = await d.eval("Date.now()");
+          encoders("resume");
+          l = await waitLook((x) => x.askingLong && !x.asking, 180_000);
+          if (l) l.wall = Date.now();
+          await cameUp(
+            "the four-hour question, back after the no-progress one",
+            l,
+            t0,
+            pageT0,
+            "minimised",
+          );
+          if (!l) throw new Error("the four-hour question did not come back");
+          let how = "";
+          await goes(
+            "the four-hour question, answered elsewhere (Keep going)",
+            async () => {
+              how = await answerOnPage(LONG_Q, "Keep going", "m.keepGoingOnLongExport(id, 'card')");
+            },
+            (x) => !x.askingLong && !x.long,
+          );
+          note(`Keep going was pressed through ${how}`);
+        } finally {
+          await stopExport(second.jobId);
+          // The fake clock goes with a reload of the page.
+          await d.eval("location.reload()").catch(() => {});
+          await sleep(2_000);
+          await d.waitFor(`!!window.__artdaddyTest?.editor`, 120_000);
+          await d.waitFor("!!document.querySelector('[data-track-id]')", 60_000);
+          note(
+            `after the reload the page clock is real: ${await d.eval(`!window.__qaClock && Math.abs(Date.now() - ${Date.now()}) < 60000`)}`,
+          );
+          await toFront();
+        }
+      }
+      made.out = out;
+    });
 
     // ---------------------------------------------------------------------------------------------------------
     await group("quit", async () => {
