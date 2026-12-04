@@ -38,11 +38,14 @@ on one timeline), `cleanup`.
 A scenario that loses the app keeps what it found, and the next one starts the app again. Each launch records how the
 process ended.
 
-## Known bug
+## The heap corruption of art-daddy/backlog#285
 
-`kinds16` usually ends the app, on the base build and on #101's alike: exit code 0xC0000374 (heap corruption), no crash
-dump, within about two minutes of placing the sixteen clips while their preview copies are made. The lane reports it as
-an expected failure, `art-daddy/backlog#285`, not as a failure of its own.
+Up to the Tauri 2.13 upgrade, `kinds16` usually ended the app: exit code 0xC0000374 (heap corruption) within about two
+minutes of placing the sixteen clips while their preview copies were made. The cause was in Tauri's Windows runtime: its
+event-loop runner was freed while other threads still used it (tauri-apps/tauri#15408, fixed in tauri 2.13.0). The lane
+reported that exit as an expected failure until then; now it fails the scenario like any other end of the app, and the
+report names the card (`heapCorruption`). `kinds16` is that bug's permanent test. A crash here leaves no Windows Error
+Reporting record, so a dump needs ProcDump attached by process id at the first chance (Windows handles 0xC0000374 itself).
 
 Pairs: run the base build and the build under test one after the other, round after round, and keep only rounds whose
 report says `lab` READY.

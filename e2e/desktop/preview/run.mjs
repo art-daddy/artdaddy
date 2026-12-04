@@ -161,8 +161,11 @@ let app;
 let PARTIAL = {};
 /** STATUS_HEAP_CORRUPTION, 0xC0000374, as a Windows process exit code. */
 const HEAP_CORRUPTION = 3221226356;
-const KNOWN_HEAP =
-  "art-daddy/backlog#285: the app dies with heap corruption (0xC0000374) while many videos are prepared and the stage moves between them";
+/** Such an exit was art-daddy/backlog#285 (Tauri's Windows runtime freed its event-loop runner while other threads still
+ *  used it), reported here as an expected failure until the Tauri 2.13 upgrade fixed it. It now fails the scenario like
+ *  any other end of the app, and the report names the card. */
+const HEAP_NOTE =
+  "heap corruption (0xC0000374), the crash of art-daddy/backlog#285, fixed by the Tauri 2.13 upgrade: is it back?";
 let mcp;
 let memFile;
 let d;
@@ -1150,17 +1153,14 @@ async function main() {
             error: String(e?.stack ?? e).slice(0, 2000),
             appEnded: died,
             exit: last?.exit ?? null,
-            ...(heap ? { knownBug: KNOWN_HEAP } : {}),
+            ...(heap ? { heapCorruption: HEAP_NOTE } : {}),
             partial: PARTIAL,
           };
-          // A bug that shipped before this lane existed is reported, not counted as this lane's failure.
-          if (heap) console.log(`  expected failure: ${KNOWN_HEAP}`);
-          else
-            check(
-              `${s} ran to its end`,
-              false,
-              `${died ? `the app ended (${JSON.stringify(last?.exit ?? null)}); ` : ""}${String(e?.message ?? e).slice(0, 300)}`,
-            );
+          check(
+            `${s} ran to its end`,
+            false,
+            `${died ? `the app ended (${JSON.stringify(last?.exit ?? null)}${heap ? `: ${HEAP_NOTE}` : ""}); ` : ""}${String(e?.message ?? e).slice(0, 300)}`,
+          );
           await d?.screenshot(path.join(OUT, `${tag}-${s}-error.png`)).catch(() => {});
         }
         if (report.results[s]) report.results[s].ms = Date.now() - t0;
