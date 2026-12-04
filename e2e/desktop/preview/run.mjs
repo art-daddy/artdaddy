@@ -49,6 +49,7 @@ import {
   watchWorkers,
 } from "./app.mjs";
 import * as M from "./media.mjs";
+import { stopAndVerify } from "./shutdown.mjs";
 import * as S from "./stage.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1179,7 +1180,7 @@ async function main() {
       )
       .slice(-400);
     report.launches = app.launches;
-    await app.stop();
+    await stopAndVerify(app, SCEN, check);
     await pageServer.close();
     report.standIn = backend.seen.slice(0, 200);
     await backend.close();

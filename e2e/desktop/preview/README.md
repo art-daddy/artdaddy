@@ -44,7 +44,10 @@ Up to the Tauri 2.13 upgrade, `kinds16` usually ended the app: exit code 0xC0000
 minutes of placing the sixteen clips while their preview copies were made. The cause was in Tauri's Windows runtime: its
 event-loop runner was freed while other threads still used it (tauri-apps/tauri#15408, fixed in tauri 2.13.0). The lane
 reported that exit as an expected failure until then; now it fails the scenario like any other end of the app, and the
-report names the card (`heapCorruption`). `kinds16` is that bug's permanent test. A crash here leaves no Windows Error
+report names the card (`heapCorruption`). `kinds16` is that bug's permanent test. It also judges the end: after the stop
+the lane waits for the process to exit and fails with "the app stopped cleanly" unless the exit code is 0 (a crash at
+shutdown, exit 0xC0000374, 0xC0000005 or 0xC000001D, is named by its code; `shutdown.mjs`, tested by `shutdown.test.mjs`).
+A crash here leaves no Windows Error
 Reporting record, so a dump needs ProcDump attached by process id at the first chance (Windows handles 0xC0000374 itself).
 
 Pairs: run the base build and the build under test one after the other, round after round, and keep only rounds whose
