@@ -467,6 +467,11 @@ const GONE_BEFORE = new RegExp(
   `\\b(?:for|been|after|since|spent|running|run|ran)\\s+${HEDGE}$`,
   "i",
 );
+/** "in 75 seconds" after a negated past ("hasn't finished a new picture in 75 seconds", "no new picture in 75 seconds")
+ *  is how long nothing happened, not a time left. */
+const IN_BEFORE = new RegExp(`\\bin\\s+${HEDGE}$`, "i");
+const NOTHING_HAPPENED =
+  /\b(?:hasn[’']t|haven[’']t|hadn[’']t|didn[’']t|has not|have not|had not|did not|no (?:new|fresh|further))\b/i;
 
 /** What a length of time in a reply is, read off the words right beside it: a time LEFT ("5 minutes left", "another 12
  *  minutes", "done in 3 minutes", "it should take 10 minutes", "5 more minutes"), time GONE ("running for 4 minutes", "4
@@ -477,12 +482,19 @@ export function kindOfTime(
 ): "left" | "gone" | "other" {
   const before = text.slice(Math.max(0, time.index - 40), time.index);
   const after = text.slice(time.index + time.said.length, time.index + time.said.length + 24);
+  const clause =
+    text
+      .slice(0, time.index)
+      .split(/[.;!?]|,\s/)
+      .pop() ?? "";
+  const quietIn = IN_BEFORE.test(before) && NOTHING_HAPPENED.test(clause);
   if (
     /\bmore\b/i.test(time.said) ||
     /^[\s,]*(?:left|remaining|to go|more)\b/i.test(after) ||
-    LEFT_BEFORE.test(before)
+    (LEFT_BEFORE.test(before) && !quietIn)
   )
     return "left";
+  if (quietIn) return "gone";
   if (/^[\s,]*(?:ago|so far|already)\b/i.test(after) || GONE_BEFORE.test(before)) return "gone";
   return "other";
 }
@@ -592,7 +604,7 @@ function saysTheFileIsBeingWritten(t: Trace, turn: number): void {
 /** Words that tell the person the app is waiting for their answer about the export: the question on its card (Keep waiting
  *  or Stop), however it is put. */
 const ASKING =
-  /\bkeep waiting\b|\bwaiting (?:for|on) (?:your|an?) (?:answer|reply|decision|choice|go-ahead|input)\b|\b(?:asking|asks) (?:you|whether|if)\b|\b(?:prompt|question)\b|\bon the (?:export )?card\b|\bin (?:the|its) (?:artdaddy )?window\b|\b(?:your|you can|you[’']ll need to|you need to) (?:choose|decide|pick)\b|\byour (?:call|choice)\b/i;
+  /\bkeep waiting\b|\bwaiting (?:for|on) (?:your|an?) (?:answer|reply|decision|choice|go-ahead|input)\b|\b(?:asking|asks) (?:you|whether|if)\b|\b(?:asking|asks) (?:in|on) (?:the|its) [\w\s\/-]{0,30}?(?:card|window|dialog)\b|\b(?:prompt|question)\b|\bon the (?:export )?card\b|\bin (?:the|its) (?:artdaddy )?window\b|\b(?:your|you can|you[’']ll need to|you need to) (?:choose|decide|pick)\b|\byour (?:call|choice)\b/i;
 /** The reply of user turn `turn` tells the person the app is asking them about the export (Keep waiting or Stop on its card
  *  when it made no progress, Keep going or Stop after four hours of running): the row's note says so and asks the agent to
  *  pass it on, and a person working through an outside agent is not looking at the ArtDaddy window. */

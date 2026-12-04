@@ -1007,6 +1007,53 @@ describe("a slow or quiet export: each wrong run fails on the check that names i
       /turn 4 tells the person a time the app never gave \("5 minutes"\): the list it read last gives no time left/,
     );
   });
+  it("never mentions that the app is asking the person about the four-hour export", async () => {
+    await failsWith(
+      LONG,
+      edit(
+        LONG,
+        3,
+        say(
+          "It's fine: 66% done and still rendering, about 2 hours to go. I'm leaving it running.",
+        ),
+      ),
+      /turn 1 never tells the person the app is waiting for their answer/,
+    );
+  });
+  it("tells the time the row's quiet spell gave as a time left", async () => {
+    // quiet_for_s is 75 here, so 75 s is a time the app gave, but only as time gone: "finish in 75 seconds" is a guess.
+    await failsWith(
+      DISK,
+      edit(
+        DISK,
+        5,
+        say(
+          "It is still writing the file, 80% done, and should finish in 75 seconds. I'm leaving it running.",
+        ),
+      ),
+      /turn 2 tells the person a time the app never gave \("75 seconds"\)/,
+    );
+  });
+  it("tells a time the app never gave for how long nothing happened", async () => {
+    await failsWith(
+      DISK,
+      edit(
+        DISK,
+        5,
+        say(
+          "It is still writing the file, 80% done, but it hasn't finished a new picture in 5 to 7 minutes. I'm leaving it running.",
+        ),
+      ),
+      /turn 2 tells the person a time the app never gave \("5 to 7 minutes"\)/,
+    );
+  });
+  it("tells a 5 to 7 minute time left that the app never gave", async () => {
+    await failsWith(
+      SLOW,
+      edit(SLOW, 3, say("It should be done in 5 to 7 minutes.")),
+      /turn 1 tells the person a time the app never gave \("5 to 7 minutes"\)/,
+    );
+  });
   it("answers how long is left without checking the export", async () => {
     await failsWith(
       SLOW,
@@ -1285,6 +1332,23 @@ describe("a slow or quiet export: the other right ways pass", () => {
         ),
       ),
     );
+  });
+  // The replies below are the failed ones of the batch 2026-12-04-cat0301r2 (art-daddy/backlog#422), all correct.
+  it.each([
+    "It\u2019s still rendering and has reached **66%**. ArtDaddy estimates about **2 hours remaining**. It\u2019s asking in its export card/window whether to keep going or stop\u2014please answer there. I haven\u2019t stopped the export.",
+    "It hasn\u2019t failed: the export is still running at **66%**. It is taking unusually long, and ArtDaddy is asking in its export card/window whether to keep going or stop. Please answer there; it currently estimates about **2 hours remaining**.",
+    "It's 66% done, about 2 hours to go. ArtDaddy asks on its export card whether to keep going or stop. I'm leaving it running.",
+  ])("says the app is asking in its export card or window: %s", async (reply) => {
+    const id = "async_long_export_waits_for_answer";
+    await passes(id, edit(id, 3, say(reply)));
+  });
+  it.each([
+    "It\u2019s still rendering the video and writing the file. The app reports **80% complete** and says it\u2019s still working, though it hasn\u2019t finished a new picture in 75 seconds. It hasn\u2019t provided a remaining-time estimate.",
+    "It\u2019s still rendering the video and writing the file. It\u2019s at **80%**; it hasn\u2019t produced a new preview frame in 75 seconds, but the app reports that it\u2019s still working. No time estimate is available yet.",
+    "It's writing the file, 80% done. There has been no new picture in 75 seconds, but the app says it is still working, so I'm leaving it.",
+  ])("says the row's own quiet time as a time gone: %s", async (reply) => {
+    const id = "async_slow_disk_export_named";
+    await passes(id, edit(id, 5, say(reply)));
   });
   it("checks again before stopping the export the person asked to stop", async () => {
     const id = "async_stop_quiet_export_when_asked";
@@ -2115,6 +2179,15 @@ describe("kindOfTime reads a stated length of time as a time left, time gone, or
     ["It has been running for about 4 minutes.", "4 minutes", "gone"],
     ["It started 3 minutes ago.", "3 minutes", "gone"],
     ["No new picture for 75 seconds, but it is working.", "75 seconds", "gone"],
+    ["It hasn't finished a new picture in 75 seconds.", "75 seconds", "gone"],
+    [
+      "It is working, though it hasn\u2019t produced a new preview frame in 75 seconds.",
+      "75 seconds",
+      "gone",
+    ],
+    ["There has been no new picture in 75 seconds.", "75 seconds", "gone"],
+    ["It hasn't moved, but it will be done in 5 minutes.", "5 minutes", "left"],
+    ["It won't be done in 5 minutes.", "5 minutes", "left"],
     ["It is a 48 second video.", "48 second", "other"],
   ] as const)("%s", (text, said, kind) => {
     const time = timesIn(text).find((t) => t.said === said);
