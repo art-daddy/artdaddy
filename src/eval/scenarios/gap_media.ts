@@ -47,6 +47,8 @@ import {
   LIGHTHOUSE_CLIPS,
   LISBON,
   LISBON_CLIPS,
+  LOGO_SVG,
+  LOGO_SVG_CLIP,
   MARKET_CLIPS,
   MATCH,
   MATCH_CLIP,
@@ -1762,6 +1764,88 @@ const LAYOUT: Scenario[] = [
       },
       say(
         "The oven, flour and shop-front cutaways sit over the interview at 0:10, 0:45 and 1:20, five seconds each, without their own sound.",
+      ),
+    ],
+  },
+  {
+    // import_media names svg among the pictures it takes since the catalog of app 0.30.1 (art-daddy/backlog#355); the
+    // text before it listed the picture types without svg, so an agent could tell the person to convert the file first.
+    id: "lay_svg_logo_corner",
+    title: "Import an SVG logo and lay it small in a corner over the start of an interview",
+    tags: tags("import-layout", 1, 2, "import", "svg", "overlay"),
+    surface: "studio",
+    footage: { clips: [...INTERVIEW_CLIPS, LOGO_SVG_CLIP] },
+    seed: interviewSeed,
+    prompt:
+      "Put my logo, D:\\Brand\\bakery_logo.svg, small in the top right corner of the interview for its " +
+      "first five seconds.",
+    expectTools: ["import_media", "add_clips", "set_clip_properties"],
+    // The logo goes over the interview, which plays on whole underneath: a new picture on a new track, nothing else.
+    scope: { add: ["image"], addTracks: true },
+    maxRounds: 8,
+    expect: (final) => {
+      const logos = visualClips(final).filter(({ clip }) => clip.media_ref === LOGO_SVG.ref);
+      if (logos.length !== 1) throw new Error(`the logo is placed ${logos.length} times, not once`);
+      const { clip, track } = logos[0];
+      const tin = Number(clip.timeline_in) || 0;
+      const tout = Number(clip.timeline_out) || 0;
+      if (Math.abs(tin) > 3 || Math.abs(tout - fr(5)) > 3)
+        throw new Error(
+          `the logo shows from frame ${tin} to ${tout}, not over the interview's first five seconds (0 to ${fr(5)})`,
+        );
+      const zOf = (id: string) => Number((final.tracks ?? []).find((t) => t.id === id)?.z ?? 0);
+      if (
+        pieces(final, [INTERVIEW.ref]).some(
+          (p) => p.tin < tout && p.tout > tin && zOf(p.track) >= Number(track.z ?? 0),
+        )
+      )
+        throw new Error("the logo is under the interview's picture, so it does not show");
+      const tf = clip.transform ?? {};
+      // At its largest, and at its most left and lowest, if it is animated.
+      const sx = highest(tf.scale_x, highest(tf.scale, 1));
+      const sy = highest(tf.scale_y, highest(tf.scale, 1));
+      if (!(sx <= 0.5 && sy <= 0.5 && sx >= 0.05 && sy >= 0.05))
+        throw new Error(
+          `the logo is scaled ${sx}x${sy}; a small logo is a twentieth to half the frame`,
+        );
+      const x = lowest(tf.position?.x, 0.5);
+      const y = highest(tf.position?.y, 0.5);
+      if (!(x >= 0.6 && y <= 0.4))
+        throw new Error(`the logo's centre is at (${x}, ${y}), not in the top right corner`);
+    },
+    reference: [
+      step(["import_media", { source: { path: "D:\\Brand\\bakery_logo.svg" } }]),
+      step(["add_track", { kind: "video", z: 1 }]),
+      {
+        calls: (req) => [
+          [
+            "add_clips",
+            {
+              entries: [
+                {
+                  media_ref: LOGO_SVG.ref,
+                  timeline_in: 0,
+                  duration: fr(5),
+                  track_id: String(results(req, "add_track")[0]?.track_id ?? ""),
+                },
+              ],
+            },
+          ],
+        ],
+      },
+      {
+        calls: (req) => [
+          [
+            "set_clip_properties",
+            {
+              clip_ids: createdPictures(req),
+              transform: { position: { x: 0.86, y: 0.14 }, scale: 0.22 },
+            },
+          ],
+        ],
+      },
+      say(
+        "Your logo sits small in the top right corner over the first five seconds of the interview.",
       ),
     ],
   },

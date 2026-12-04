@@ -83,7 +83,10 @@ const CALLS: Record<string, Call> = {
   },
   split_clips: { args: ({ a }) => ({ splits: [{ clip_id: a, at: 30 }] }) },
   undo: { args: () => ({}) },
-  unlink_clips: { before: ({ a, b }) => [["link_clips", { clip_ids: [a, b] }]], args: ({ a }) => ({ clip_ids: [a] }) },
+  unlink_clips: {
+    before: ({ a, b }) => [["link_clips", { clip_ids: [a, b] }]],
+    args: ({ a }) => ({ clip_ids: [a] }),
+  },
   update_text: { args: ({ title }) => ({ clip_ids: [title], content: [{ text: "Hi" }] }) },
 };
 
@@ -115,7 +118,8 @@ const EITHER: Record<string, Record<string, (ids: Seeded) => Args>> = {
 
 /** Tools this walk cannot run, and why. Their arguments are not checked here. */
 const NOT_WALKED: Record<string, string> = {
-  add_captions: "makes captions from speech (the transcription engine) or an imported subtitle file",
+  add_captions:
+    "makes captions from speech (the transcription engine) or an imported subtitle file",
   crop_image: "reads and writes a picture with the real ffmpeg",
   download_video: "needs the network",
   duplicate_project: "works on the app's list of projects, not one open project",
@@ -208,7 +212,10 @@ function schemaAt(tool: RawTool, level: string): ParamSchema | undefined {
   return schema;
 }
 
-async function project(): Promise<{ run: (name: string, args: Args) => Promise<Any>; ids: Seeded }> {
+async function project(): Promise<{
+  run: (name: string, args: Args) => Promise<Any>;
+  ids: Seeded;
+}> {
   const { ctx, store } = await seededCtx(videoRunner);
   const registry = createToolRegistry(() => ctx);
   const run = (name: string, args: Args): Promise<Any> => registry.run(name, args) as Promise<Any>;
@@ -227,7 +234,8 @@ async function project(): Promise<{ run: (name: string, args: Args) => Promise<A
   expect(added.ok, JSON.stringify(added)).toBe(true);
   // The title is a caption of a group, as add_captions leaves its clips, so update_text can be given the group.
   await applyOp(store, "caption group", (tl) => {
-    for (const t of tl.tracks) for (const c of t.clips ?? []) if (c.kind === "text") c.caption_group = "captions_1";
+    for (const t of tl.tracks)
+      for (const c of t.clips ?? []) if (c.kind === "text") c.caption_group = "captions_1";
   });
   const read = await run("get_timeline", {});
   const tracks = read.timeline.tracks as Array<{ id: string; kind: string; clips: Any[] }>;
@@ -277,7 +285,9 @@ async function violations(tool: RawTool): Promise<string[]> {
       const declared = Object.keys(schemaAt(tool, slot.level)?.properties ?? {});
       const strange = Object.keys(stand(ids)).filter((key) => !declared.includes(key));
       if (strange.length)
-        found.push(`${slot.path}: its stand-in names ${strange.join(", ")}, which ${slot.level} does not declare`);
+        found.push(
+          `${slot.path}: its stand-in names ${strange.join(", ")}, which ${slot.level} does not declare`,
+        );
       const swapped = await attempt(tool.name, (fresh) =>
         slots(tool.name, call.args(fresh))
           .find((s) => s.path === slot.path)!
@@ -296,12 +306,17 @@ async function violations(tool: RawTool): Promise<string[]> {
   return found;
 }
 
-const offered = (): RawTool[] =>
-  [...new Map([...toolsForSurface("app"), ...toolsForSurface("mcp")].map((t) => [t.name, t])).values()];
+const offered = (): RawTool[] => [
+  ...new Map(
+    [...toolsForSurface("app"), ...toolsForSurface("mcp")].map((t) => [t.name, t]),
+  ).values(),
+];
 
 describe("every argument a tool refuses a call without is marked required", () => {
   it("classifies every tool of the catalog: walked here, or not walked and why", () => {
-    const names = offered().map((t) => t.name).sort();
+    const names = offered()
+      .map((t) => t.name)
+      .sort();
     const classified = [...Object.keys(CALLS), ...Object.keys(NOT_WALKED)].sort();
     expect(classified).toEqual(names);
     expect(Object.keys(CALLS).filter((n) => n in NOT_WALKED)).toEqual([]);
