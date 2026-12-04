@@ -378,6 +378,41 @@ describe("an export asked for over MCP that has to ask the person first", () => 
     expect(t.jobs.submitted).toHaveLength(handedOver);
   });
 
+  it("files asked for together wait on one question: a cancel of one withdraws every file of the request, and each row says so", async () => {
+    const t = await slowProject();
+    const { addClipsTool } = await import("../timeline/placement");
+    await addClipsTool(
+      { entries: [{ media_ref: "a.mp4", timeline_in: 60, timeline_out: 120 }] },
+      { store: t.store, runner: t.nextPage().runner },
+    );
+    const { loadTimeline } = await import("../timeline/engine");
+    const clipIds = (await loadTimeline(t.store)).tracks![0].clips!.map((clip) => String(clip.id));
+    expect(clipIds).toHaveLength(2);
+    const handedOver = t.jobs.submitted.length;
+    const reply = await answered(await askedOverMcp({ clip_ids: clipIds }));
+    const [first, second] = (reply.exports as Array<{ job_id: string }>).map((file) => file.job_id);
+    const waiting = (await call("manage_exports", { action: "list" })).exports;
+    expect(waiting).toHaveLength(2);
+    for (const row of waiting)
+      expect(row.note, "the row warns that the files go together").toMatch(
+        /These 2 files wait on that one question: a cancel of any one of them withdraws all 2/,
+      );
+    expect(await call("manage_exports", { action: "cancel", job_id: first })).toEqual({
+      ok: true,
+      cancelled: true,
+    });
+    await until(() => question() === null, "the question was put away");
+    await until(() => h.reported.length > 0, "the cancel was reported");
+    const after = (await call("manage_exports", { action: "list" })).exports;
+    expect(after.map((row: Any) => [row.job_id, row.state]).sort()).toEqual(
+      [
+        [first, "cancelled"],
+        [second, "cancelled"],
+      ].sort(),
+    );
+    expect(t.jobs.submitted, "nothing was started for either file").toHaveLength(handedOver);
+  });
+
   it("a wait on it answers the moment the person answers", async () => {
     await slowProject();
     const id = await askedOverMcp();

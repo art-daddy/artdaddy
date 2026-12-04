@@ -249,6 +249,18 @@ const RULES: ReadonlyArray<{ at: string; rule: string; pattern: RegExp }> = [
       /The app never stops an export by itself for making no progress or for running long: it can ask the user/,
   },
   {
+    at: "export",
+    rule: "`ok` means the export was admitted: 'exporting' renders now, 'queued' waits its turn",
+    pattern:
+      /`ok` means the export was admitted: status 'exporting' is rendering now, 'queued' is waiting its turn/,
+  },
+  {
+    at: "manage_exports",
+    rule: "cancelling one file of a request still awaiting the answer withdraws every file of it",
+    pattern:
+      /cancelling any one of them while it waits withdraws EVERY file of that request[^.]*: to cancel one and keep another, do not cancel while they wait/,
+  },
+  {
     at: "manage_exports",
     rule: "the list names the 'awaiting_confirmation' and 'declined' states and what each means",
     pattern:
