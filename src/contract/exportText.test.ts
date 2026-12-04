@@ -71,6 +71,19 @@ const BANS: ReadonlyArray<{ name: string; pattern: RegExp; bad: readonly string[
       "You can disable the graphics chip if it is slow.",
     ],
   },
+  // The owner's decision of 2 Dec 2026 (art-daddy/artdaddy#98): the app never stops an export by itself for making no
+  // progress; it asks the person "No progress for 3 min: Keep waiting / Stop". The texts said it stopped one until the
+  // catalog of app 0.30.1 (art-daddy/backlog#355).
+  {
+    name: "the app is said to stop a stalled export by itself",
+    pattern:
+      /\bstops a hung export by itself\b|\bthe app (?:may )?stops? (?:one|an export|the export|a stalled export|a stuck export) that makes no progress\b/i,
+    bad: [
+      "only the app decides when it is: it stops a hung export by itself, and the row then says why in `failure`.",
+      "Do NOT cancel it because it looks stuck (the app stops one that makes no progress and says why).",
+      "The app may stop an export that makes no progress, and the row says why.",
+    ],
+  },
 ];
 
 // What the new texts are free to say: each must pass every ban above (and the picture claims of the names guard).
@@ -84,7 +97,7 @@ const LEGIT: readonly string[] = [
   "The destination is written only when the render SUCCEEDS.",
   "Set it only when the user asks for a smaller file, and say what you set.",
   "The reply may be a minute late while the file is written; wait for it with `wait_seconds`.",
-  "The app may stop an export that makes no progress, and the row says why.",
+  "The app never stops an export by itself for making no progress: it asks the user whether to keep waiting or stop.",
   "The graphics chip may be busy; a row with `working` true is not stuck.",
 ];
 
@@ -225,9 +238,39 @@ const RULES: ReadonlyArray<{ at: string; rule: string; pattern: RegExp }> = [
   },
   {
     at: "manage_exports",
-    rule: "never cancelled for estimating, a time left that grew, or a quiet, working or stalled row: the app alone decides a hang",
+    rule: "never cancelled for estimating, a time left that grew, or a quiet, working or stalled row: the user decides when it is stuck",
     pattern:
-      /says 'estimating', its `time_left_s` grew, or it carries `quiet_for_s`, `working` or `stalled_for_s`: a row like that is not stuck for good, and only the app decides when it is/,
+      /says 'estimating', its `time_left_s` grew, or it carries `quiet_for_s`, `working` or `stalled_for_s`: a row like that is not stuck for good, and only the user decides when it is/,
+  },
+  {
+    at: "manage_exports",
+    rule: "the app never stops an export by itself for making no progress or for running long: it asks the user",
+    pattern:
+      /The app never stops an export by itself for making no progress or for running long: it can ask the user/,
+  },
+  {
+    at: "manage_exports",
+    rule: "the list names the 'awaiting_confirmation' and 'declined' states and what each means",
+    pattern:
+      /An 'awaiting_confirmation' row waits on the user's answer[^.]*\. A 'declined' row is one where they chose Cancel/,
+  },
+  {
+    at: "export",
+    rule: "a stalled export is asked about in the app's window, never stopped by the app",
+    pattern:
+      /when one makes no progress, the app asks the user in its window whether to keep waiting or stop; it does not stop it by itself/,
+  },
+  {
+    at: "export",
+    rule: "a reply of 'awaiting_confirmation' means nothing renders until the user answers, and no second export",
+    pattern:
+      /status 'awaiting_confirmation'[^.]*\. Then tell them to answer the question in ArtDaddy's window, do not call export again/,
+  },
+  {
+    at: "export",
+    rule: "Cancel on that question ends it 'declined', and it is not exported again unless asked",
+    pattern:
+      /If they choose Cancel, nothing is exported and the export ends 'declined'[^;]*; do not export again unless they ask/,
   },
   {
     at: "manage_exports",

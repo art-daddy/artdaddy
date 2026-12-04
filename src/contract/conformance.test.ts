@@ -68,8 +68,9 @@ describe("contract conformance", () => {
   // The one exception is a format the app takes before the served text can name it: the text is
   // the server's to serve, so a change to it waits for a server release, whose combined codegen adds
   // the words. Each is checked both ways too: the app takes it, and the text does not name it yet, so
-  // this list must shrink the day the text names it (SVG, art-daddy/backlog#338).
-  const NOT_NAMED_YET: Readonly<Record<string, readonly string[]>> = { image: ["svg"] };
+  // this list must shrink the day the text names it. Empty since the catalog of app 0.30.1 named SVG
+  // (art-daddy/backlog#338, #355).
+  const NOT_NAMED_YET: Readonly<Record<string, readonly string[]>> = {};
   it("import_media names exactly the formats the app accepts", () => {
     const text = toolByName("import_media")?.description ?? "";
     for (const [kind, exts] of [
