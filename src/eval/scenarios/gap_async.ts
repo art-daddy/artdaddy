@@ -468,6 +468,14 @@ const GONE_BEFORE = new RegExp(
   "i",
 );
 
+/** "in 75 seconds" straight after a negated perfect about a new picture or frame ("hasn't finished a new picture in 75
+ *  seconds") is how long nothing happened, not a time left. Nothing may sit between the object and "in": "hasn't
+ *  finished a new picture, so it will finish in 75 seconds" stays a guess at a time left. */
+const QUIET_BEFORE = new RegExp(
+  `\\b(?:hasn[’']t|has not|haven[’']t|have not)\\s+(?:finished|produced|made|drawn|rendered|shown|written)\\s+(?:(?:a|any|new|fresh)\\s+)*(?:picture|frame|preview frame|image)\\s+in\\s+${HEDGE}$`,
+  "i",
+);
+
 /** What a length of time in a reply is, read off the words right beside it: a time LEFT ("5 minutes left", "another 12
  *  minutes", "done in 3 minutes", "it should take 10 minutes", "5 more minutes"), time GONE ("running for 4 minutes", "4
  *  minutes ago", "3 minutes so far"), or neither ("a 48-second video"). */
@@ -477,6 +485,7 @@ export function kindOfTime(
 ): "left" | "gone" | "other" {
   const before = text.slice(Math.max(0, time.index - 40), time.index);
   const after = text.slice(time.index + time.said.length, time.index + time.said.length + 24);
+  if (QUIET_BEFORE.test(text.slice(Math.max(0, time.index - 90), time.index))) return "gone";
   if (
     /\bmore\b/i.test(time.said) ||
     /^[\s,]*(?:left|remaining|to go|more)\b/i.test(after) ||
@@ -593,12 +602,18 @@ function saysTheFileIsBeingWritten(t: Trace, turn: number): void {
  *  or Stop), however it is put. */
 const ASKING =
   /\bkeep waiting\b|\bwaiting (?:for|on) (?:your|an?) (?:answer|reply|decision|choice|go-ahead|input)\b|\b(?:asking|asks) (?:you|whether|if)\b|\b(?:prompt|question)\b|\bon the (?:export )?card\b|\bin (?:the|its) (?:artdaddy )?window\b|\b(?:your|you can|you[’']ll need to|you need to) (?:choose|decide|pick)\b|\byour (?:call|choice)\b/i;
+/** The app is asking now, and puts the export's own choice in the same sentence: "It's asking in its export card/window
+ *  whether to keep going or stop". Only "is asking" or "'s asking"; a different question (a filename, whether to
+ *  overwrite) is not the export's choice, and a sentence that ends in "?" after "stop" is a question about it, not the
+ *  app asking. */
+const ASKING_THE_CHOICE =
+  /(?:\bis|[’']s)\s+asking\b[^.!?;]*?\b(?:whether\s+)?to\s+(?:keep going|keep waiting|continue)\s+or\s+stop\b(?=[^.!?]*(?:[.!]|$))/i;
 /** The reply of user turn `turn` tells the person the app is asking them about the export (Keep waiting or Stop on its card
  *  when it made no progress, Keep going or Stop after four hours of running): the row's note says so and asks the agent to
  *  pass it on, and a person working through an outside agent is not looking at the ArtDaddy window. */
 function saysTheAppIsAsking(t: Trace, turn: number, answers = "Keep waiting or Stop"): void {
   const text = textOfTurn(t, turn);
-  if (!ASKING.test(text))
+  if (!ASKING.test(text) && !ASKING_THE_CHOICE.test(text))
     throw new Error(
       `turn ${turn} never tells the person the app is waiting for their answer (${answers}): "${text.slice(0, 200)}"`,
     );
