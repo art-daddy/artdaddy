@@ -378,7 +378,7 @@ describe("an export asked for over MCP that has to ask the person first", () => 
     expect(t.jobs.submitted).toHaveLength(handedOver);
   });
 
-  it("files asked for together wait on one question: a cancel of one withdraws every file of the request, and each row says so", async () => {
+  it("files asked for together wait on one question: a cancel of one withdraws every file of the request", async () => {
     const t = await slowProject();
     const { addClipsTool } = await import("../timeline/placement");
     await addClipsTool(
@@ -393,10 +393,6 @@ describe("an export asked for over MCP that has to ask the person first", () => 
     const [first, second] = (reply.exports as Array<{ job_id: string }>).map((file) => file.job_id);
     const waiting = (await call("manage_exports", { action: "list" })).exports;
     expect(waiting).toHaveLength(2);
-    for (const row of waiting)
-      expect(row.note, "the row warns that the files go together").toMatch(
-        /These 2 files wait on that one question: a cancel of any one of them withdraws all 2/,
-      );
     expect(await call("manage_exports", { action: "cancel", job_id: first })).toEqual({
       ok: true,
       cancelled: true,

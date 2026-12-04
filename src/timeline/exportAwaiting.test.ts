@@ -117,14 +117,8 @@ describe("once it asks the person, the caller is answered and the call no longer
         question: QUESTION,
         since: 5_000,
         cancelling: false,
-        together: 2,
       },
-      expect.objectContaining({
-        id: "job-2",
-        filename: "02 b.mov",
-        operation: "copy",
-        together: 2,
-      }),
+      expect.objectContaining({ id: "job-2", filename: "02 b.mov", operation: "copy" }),
     ]);
     call.abort();
     expect(lane.signal.aborted, "the end of the call stopped the request").toBe(false);
@@ -513,10 +507,6 @@ describe("the words the assistant is told", () => {
       cancelling: true,
       elapsed_s: 0,
     });
-    expect(laneRow({ ...base, together: 2 }, 0).note).toMatch(
-      /These 2 files wait on that one question: a cancel of any one of them withdraws all 2/,
-    );
-    expect(laneRow(base, 0).note).not.toMatch(/withdraws all/);
     expect(laneRow({ ...base, state: "declined" }, 0)).toEqual({
       job_id: "j1",
       filename: "a.mp4",

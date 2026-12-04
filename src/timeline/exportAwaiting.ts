@@ -37,8 +37,6 @@ export interface LaneFile {
   readonly since: number;
   /** A cancel was asked and the request has not ended yet. */
   readonly cancelling: boolean;
-  /** How many files wait on the one question, when more than one: a cancel of any of them withdraws all. */
-  readonly together?: number;
   readonly error?: string;
 }
 
@@ -134,7 +132,6 @@ export function createAwaitingRegistry(deps: {
     question: lane.question,
     since: lane.since,
     cancelling: lane.cancelling,
-    ...(lane.files.length > 1 ? { together: lane.files.length } : {}),
   });
 
   return {
@@ -354,11 +351,7 @@ export function laneRow(
         elapsed_s: Math.max(0, Math.round((now - file.since) / 1000)),
         question: file.question,
         ...(file.cancelling ? { cancelling: true } : {}),
-        note: `Waiting for the user's answer to ArtDaddy's question in its window ("${file.question}"). Nothing is rendered until they answer it there;         tell them so, and do not export again.${
-          file.together
-            ? ` These ${file.together} files wait on that one question: a cancel of any one of them withdraws all ${file.together}.`
-            : ""
-        }`,
+        note: `Waiting for the user's answer to ArtDaddy's question in its window ("${file.question}"). Nothing is rendered until they answer it there; tell them so, and do not export again.`,
       };
     case "declined":
       return {
