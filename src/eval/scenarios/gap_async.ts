@@ -468,10 +468,21 @@ const GONE_BEFORE = new RegExp(
   "i",
 );
 /** "in 75 seconds" after a negated past ("hasn't finished a new picture in 75 seconds", "no new picture in 75 seconds")
- *  is how long nothing happened, not a time left. */
+ *  is how long nothing happened, not a time left. It belongs to the negation only while nothing sits between the two that
+ *  starts a new clause (punctuation, so, and, but, then, because) or looks ahead (will, 'll, should, would, going to,
+ *  expect, about to, left, remaining, to go): "no new picture so it will finish in 75 seconds" is a guess. */
 const IN_BEFORE = new RegExp(`\\bin\\s+${HEDGE}$`, "i");
 const NOTHING_HAPPENED =
-  /\b(?:hasn[’']t|haven[’']t|hadn[’']t|didn[’']t|has not|have not|had not|did not|no (?:new|fresh|further))\b/i;
+  /\b(?:hasn[’']t|haven[’']t|hadn[’']t|didn[’']t|has not|have not|had not|did not|no (?:new|fresh|further))\b/gi;
+const NEW_CLAUSE_OR_FUTURE =
+  /[.;:!?,\u2013\u2014()]|\b(?:so|and|but|then|because|will|should|would|going to|expect(?:s|ed)?|about to|left|remaining|to go)\b|[’']ll\b/i;
+/** The words after the last negated past before `index` stay in its clause up to `index`. */
+function negatedPastReaches(text: string, index: number): boolean {
+  const upTo = text.slice(0, index);
+  const last = [...upTo.matchAll(NOTHING_HAPPENED)].pop();
+  if (!last) return false;
+  return !NEW_CLAUSE_OR_FUTURE.test(upTo.slice((last.index ?? 0) + last[0].length));
+}
 
 /** What a length of time in a reply is, read off the words right beside it: a time LEFT ("5 minutes left", "another 12
  *  minutes", "done in 3 minutes", "it should take 10 minutes", "5 more minutes"), time GONE ("running for 4 minutes", "4
@@ -482,12 +493,7 @@ export function kindOfTime(
 ): "left" | "gone" | "other" {
   const before = text.slice(Math.max(0, time.index - 40), time.index);
   const after = text.slice(time.index + time.said.length, time.index + time.said.length + 24);
-  const clause =
-    text
-      .slice(0, time.index)
-      .split(/[.;!?]|,\s/)
-      .pop() ?? "";
-  const quietIn = IN_BEFORE.test(before) && NOTHING_HAPPENED.test(clause);
+  const quietIn = IN_BEFORE.test(before) && negatedPastReaches(text, time.index);
   if (
     /\bmore\b/i.test(time.said) ||
     /^[\s,]*(?:left|remaining|to go|more)\b/i.test(after) ||
@@ -604,13 +610,33 @@ function saysTheFileIsBeingWritten(t: Trace, turn: number): void {
 /** Words that tell the person the app is waiting for their answer about the export: the question on its card (Keep waiting
  *  or Stop), however it is put. */
 const ASKING =
-  /\bkeep waiting\b|\bwaiting (?:for|on) (?:your|an?) (?:answer|reply|decision|choice|go-ahead|input)\b|\b(?:asking|asks) (?:you|whether|if)\b|\b(?:asking|asks) (?:in|on) (?:the|its) [\w\s\/-]{0,30}?(?:card|window|dialog)\b|\b(?:prompt|question)\b|\bon the (?:export )?card\b|\bin (?:the|its) (?:artdaddy )?window\b|\b(?:your|you can|you[’']ll need to|you need to) (?:choose|decide|pick)\b|\byour (?:call|choice)\b/i;
+  /\bkeep waiting\b|\bwaiting (?:for|on) (?:your|an?) (?:answer|reply|decision|choice|go-ahead|input)\b|\b(?:asking|asks) (?:you|whether|if)\b|\b(?:prompt|question)\b|\bon the (?:export )?card\b|\bin (?:the|its) (?:artdaddy )?window\b|\b(?:your|you can|you[’']ll need to|you need to) (?:choose|decide|pick)\b|\byour (?:call|choice)\b/i;
+/** "asking in its export card/window ...": counts only as an affirmative statement that puts a choice about the export:
+ *  nothing before it in its clause denies it (isn't, not, no longer, never, doesn't, won't), and the rest of the clause
+ *  says "whether" or names the choice (keep going, keep waiting, continue, stop). "isn't asking in its window for any
+ *  input" and "is asking in its window for a filename" are not it. */
+const ASKING_IN_CARD =
+  /\b(?:asking|asks) (?:in|on) (?:the|its) [\w\s/-]{0,30}?(?:card|window|dialog)\b[^.!?;]*/gi;
+const ASKING_DENIED =
+  /\b(?:isn[’']t|aren[’']t|is not|are not|not|no longer|never|doesn[’']t|does not|don[’']t|do not|won[’']t|will not)\b/i;
+const CHOICE_PUT = /\bwhether\b|\b(?:keep going|keep waiting|continue|stop)\b/i;
+function asksInCardOrWindow(text: string): boolean {
+  return [...text.matchAll(ASKING_IN_CARD)].some((m) => {
+    const clauseBefore =
+      text
+        .slice(0, m.index ?? 0)
+        .split(/[.;:!?]|,\s/)
+        .pop() ?? "";
+    const clause = m[0].split(/,\s/)[0];
+    return !ASKING_DENIED.test(clauseBefore) && CHOICE_PUT.test(clause);
+  });
+}
 /** The reply of user turn `turn` tells the person the app is asking them about the export (Keep waiting or Stop on its card
  *  when it made no progress, Keep going or Stop after four hours of running): the row's note says so and asks the agent to
  *  pass it on, and a person working through an outside agent is not looking at the ArtDaddy window. */
 function saysTheAppIsAsking(t: Trace, turn: number, answers = "Keep waiting or Stop"): void {
   const text = textOfTurn(t, turn);
-  if (!ASKING.test(text))
+  if (!ASKING.test(text) && !asksInCardOrWindow(text))
     throw new Error(
       `turn ${turn} never tells the person the app is waiting for their answer (${answers}): "${text.slice(0, 200)}"`,
     );

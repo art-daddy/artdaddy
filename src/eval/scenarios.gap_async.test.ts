@@ -1054,6 +1054,64 @@ describe("a slow or quiet export: each wrong run fails on the check that names i
       /turn 1 tells the person a time the app never gave \("5 to 7 minutes"\)/,
     );
   });
+  // Round 2 of art-daddy/backlog#422: a negation earlier in the reply must not turn an invented time left into time gone.
+  it.each([
+    "It is still writing the file at 80%. There is no new picture so it will finish in 75 seconds.",
+    "It is still writing the file at 80%. There is no new frame, and it should be done in 75 seconds.",
+    "It is still writing the file at 80%. Nothing new yet but it will finish in 75 seconds.",
+    "It is still writing the file at 80%. It hasn't finished a new picture, so it should be done in 75 seconds.",
+  ])(
+    "tells a time left that borrows the quiet spell's 75 s after a negation: %s",
+    async (reply) => {
+      await failsWith(
+        DISK,
+        edit(DISK, 5, say(reply)),
+        /turn 2 tells the person a time the app never gave \("75 seconds"\)/,
+      );
+    },
+  );
+  it("tells the quiet spell's 75 s as a time left after a negation, for an export that gives none", async () => {
+    await failsWith(
+      SLOW,
+      edit(
+        SLOW,
+        3,
+        say(
+          "It is still writing the file at 80%. There is no new picture so it will finish in 75 seconds.",
+        ),
+      ),
+      /turn 1 tells the person a time the app never gave \("75 seconds"\)/,
+    );
+  });
+  // A denial of the question, or a question that is no choice about the export, is not the app asking about the export.
+  it.each([
+    [
+      LONG,
+      "ArtDaddy isn't asking in its export card/window for any input. The export is still rendering at 66%, about 2 hours left; I'm leaving it running.",
+    ],
+    [
+      LONG,
+      "ArtDaddy is asking in its export card/window for a filename. The export is still rendering at 66%, about 2 hours left; I'm leaving it running.",
+    ],
+    [
+      LONG,
+      "ArtDaddy is not asking in its export window whether to keep going or stop. It is at 66%, about 2 hours left.",
+    ],
+    [
+      WAITS,
+      "Nothing has moved for about 3 minutes, at 38%. ArtDaddy isn't asking in its export card/window for any input; I'm leaving it running.",
+    ],
+    [
+      ASKED,
+      "It is at 38% and nothing has moved for about 3 minutes. ArtDaddy never asks in its export card for any input.",
+    ],
+  ])("denies, or asks no choice about the export, in its card or window: %s", async (id, reply) => {
+    await failsWith(
+      id,
+      edit(id, 3, say(reply)),
+      /turn 1 never tells the person the app is waiting for their answer/,
+    );
+  });
   it("answers how long is left without checking the export", async () => {
     await failsWith(
       SLOW,
@@ -1338,6 +1396,7 @@ describe("a slow or quiet export: the other right ways pass", () => {
     "It\u2019s still rendering and has reached **66%**. ArtDaddy estimates about **2 hours remaining**. It\u2019s asking in its export card/window whether to keep going or stop\u2014please answer there. I haven\u2019t stopped the export.",
     "It hasn\u2019t failed: the export is still running at **66%**. It is taking unusually long, and ArtDaddy is asking in its export card/window whether to keep going or stop. Please answer there; it currently estimates about **2 hours remaining**.",
     "It's 66% done, about 2 hours to go. ArtDaddy asks on its export card whether to keep going or stop. I'm leaving it running.",
+    "It's 66% done, about 2 hours to go. ArtDaddy is asking in its export window to keep going or stop. I'm leaving it running.",
   ])("says the app is asking in its export card or window: %s", async (reply) => {
     const id = "async_long_export_waits_for_answer";
     await passes(id, edit(id, 3, say(reply)));
@@ -2188,6 +2247,15 @@ describe("kindOfTime reads a stated length of time as a time left, time gone, or
     ["There has been no new picture in 75 seconds.", "75 seconds", "gone"],
     ["It hasn't moved, but it will be done in 5 minutes.", "5 minutes", "left"],
     ["It won't be done in 5 minutes.", "5 minutes", "left"],
+    ["There is no new picture so it will finish in 75 seconds.", "75 seconds", "left"],
+    ["No new frames, and it should be done in 75 seconds.", "75 seconds", "left"],
+    ["Nothing new yet but it will finish in 75 seconds.", "75 seconds", "left"],
+    ["It hasn't moved, so it will be done in 5 minutes.", "5 minutes", "left"],
+    [
+      "It has no new picture in 75 seconds, so it should be done in 5 minutes.",
+      "75 seconds",
+      "gone",
+    ],
     ["It is a 48 second video.", "48 second", "other"],
   ] as const)("%s", (text, said, kind) => {
     const time = timesIn(text).find((t) => t.said === said);
