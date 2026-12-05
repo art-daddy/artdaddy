@@ -985,6 +985,87 @@ describe("planning a drawing on a slow or busy computer", () => {
       now: () => 0,
     };
     expect(await planDrawing(drawer, 1)).toBe(SVG_UNDRAWABLE);
+    // Read for the first look, then not when it is drawn again: why, all the same.
+    let calls = 0;
+    const later: TrialDrawer = {
+      trial: async (s) => (++calls > 7 ? SVG_UNDRAWABLE : s === 1 / 2 ? 6000 : 5),
+      yardstick: async () => SVG_YARDSTICK_MS,
+      now: () => calls * 10,
+    };
+    expect(await planDrawing(later, 1)).toBe(SVG_UNDRAWABLE);
+    // Or only at a size the first look never came to, and the second climbs to.
+    const halfUnread = (pauseAt: number) => {
+      let n = 0;
+      let clock = 0;
+      const drawer: TrialDrawer = {
+        trial: async (s) => {
+          if (s === 1 / 2) return SVG_UNDRAWABLE;
+          const ms = 5 + (n++ === pauseAt ? 600 : 0);
+          clock += ms + 1;
+          return ms;
+        },
+        yardstick: async () => {
+          clock += SVG_YARDSTICK_MS + 1;
+          return SVG_YARDSTICK_MS;
+        },
+        now: () => clock,
+      };
+      return drawer;
+    };
+    // A stop at the sixteenth ends the first look there; the second climbs to the half, which cannot be read.
+    expect(await planDrawing(halfUnread(3), 1)).toBe(SVG_UNDRAWABLE);
+    // Without the stop the first look itself comes to the half.
+    expect(await planDrawing(halfUnread(-1), 1)).toBe(SVG_UNDRAWABLE);
+  });
+
+  it("ends the trials at one longer than any drawing may take, draws it only once and nothing larger, and refuses", async () => {
+    // Cheap up to an eighth of the size, then a quarter takes 6 s: what is known says nothing smaller than full size fits.
+    const jump = computer({ cost: (s) => (s < 0.2 ? 5 : 6000) });
+    expect(await planDrawing(jump.drawer, 1)).toBe(SVG_TOO_SLOW);
+    expect(jump.trials.filter((s) => s === 1 / 4)).toEqual([1 / 4]);
+    expect(jump.trials).not.toContain(1 / 2);
+  });
+
+  it("gives the PC itself no more time than SVG_DRAW_BUDGET_MS, and a computer as many times slower as it measures", async () => {
+    // Predicted at 7 s on the PC: refused there; on one four times slower, the PC's 7 s is 28 s: refused too.
+    const seven = cost({ fixed: 0, area: 4000, cube: 0 });
+    expect(await planDrawing(computer({ cost: seven }).drawer, 1)).toBe(SVG_TOO_SLOW);
+    expect(await planDrawing(computer({ cost: seven, slowness: 4 }).drawer, 1)).toBe(SVG_TOO_SLOW);
+    // Predicted at 3 s on the PC, on one three times slower: 9 s there, within the 15 s it is given.
+    const three = cost({ fixed: 0, area: 3000 / 1.75, cube: 0 });
+    expect(await planDrawing(computer({ cost: three, slowness: 3 }).drawer, 1)).toBe(1);
+  });
+
+  it("looks again at the two trials it ended on and no others, and keeps the size it chooses for a picture larger than the smallest", async () => {
+    // A picture twice the smallest size, drawn whole on the PC; a stop of 0.65 s in the trial at a quarter of its size
+    // says not even the smallest size draws in time. A second look at the eighth and the quarter, then the half, and no
+    // other, draws it whole all the same.
+    const big = cost({ fixed: 2, area: 2000, cube: 0 });
+    const quiet = computer({ cost: big });
+    expect(await planDrawing(quiet.drawer, 0.5)).toBe(1);
+    const busy = computer({ cost: big, pause: { at: 5, ms: 650 } });
+    expect(await planDrawing(busy.drawer, 0.5)).toBe(1);
+    expect(busy.trials.slice(0, 6)).toEqual([1 / 64, 1 / 64, 1 / 32, 1 / 16, 1 / 8, 1 / 4]);
+    expect(new Set(busy.trials.slice(6))).toEqual(new Set([1 / 8, 1 / 4, 1 / 2]));
+    // And it costs the person about a second and a half more on a quiet computer, not a second for each trial.
+    expect(busy.clock() - quiet.clock() - 650).toBeLessThan(3000);
+  });
+
+  it("averages a trial drawn again until no one stop of the computer holds a third of its time", async () => {
+    // The case the properties found: a few-millisecond drawing; one stop sends it to look again, and another falls in the
+    // first drawing of a trial it looks at again. Drawn once more, or only three times, that trial reads as a drawing that
+    // grows a hundredfold.
+    const light = cost({ fixed: 20, area: 7, cube: 0 });
+    for (const ms2 of [230, 450, 650, 900]) {
+      const busy = computer({
+        cost: light,
+        pauses: [
+          { at: 2, ms: 220 },
+          { at: 15, ms: ms2 },
+        ],
+      });
+      expect(await planDrawing(busy.drawer, 1), String(ms2)).toBe(1);
+    }
   });
 
   it("never draws a trial again that took longer than a trial may, and refuses a first trial longer than any drawing may", async () => {
