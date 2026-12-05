@@ -701,14 +701,24 @@ export function drawPlan(
   budgetMs: number,
   minScale: number,
 ): number | null {
-  if (predictDraw(trials, 1) <= budgetMs) return 1;
-  // predictDraw grows with the size: find the largest share within the budget by halving the gap.
-  if (!(predictDraw(trials, minScale) <= budgetMs)) return null;
+  return largestWithin((scale) => predictDraw(trials, scale), budgetMs, minScale);
+}
+
+/** The largest share of its full size, from `minScale` up to 1, whose drawing `takes` (which grows with the size) says ends
+ *  within `budgetMs`: 1 when the full size does; null when not even `minScale` does. */
+function largestWithin(
+  takes: (scale: number) => number,
+  budgetMs: number,
+  minScale: number,
+): number | null {
+  if (takes(1) <= budgetMs) return 1;
+  // Find the largest share within the budget by halving the gap.
+  if (!(takes(minScale) <= budgetMs)) return null;
   let lo = minScale;
   let hi = 1;
   for (let i = 0; i < 40; i++) {
     const mid = (lo + hi) / 2;
-    if (predictDraw(trials, mid) <= budgetMs) lo = mid;
+    if (takes(mid) <= budgetMs) lo = mid;
     else hi = mid;
   }
   return lo;
@@ -772,6 +782,20 @@ const lastTwo = (done: readonly DrawTrial[]): [DrawTrial, DrawTrial] => [
   done[done.length - 2],
   done[done.length - 1],
 ];
+
+/** The longest a drawing at `scale` takes, from the trials drawn so far, for any cost that grows with the size and no
+ *  faster than a cube: no longer than any trial at that share or a larger one took (the drawing is no larger on either
+ *  edge, its pixels rounded: svgDrawnSize), nor than the cube laid through the two largest trials at or below the share
+ *  predicts (predictDraw: never less than the truth past both). Not the cube through two trials the share lies between:
+ *  there it predicts less than a cost that grows with the area takes (art-daddy/artdaddy#131). Infinity when the trials
+ *  tell nothing of it. */
+export function boundDraw(trials: readonly DrawTrial[], scale: number): number {
+  const sorted = [...trials].sort(bySize);
+  let most = Infinity;
+  for (const t of sorted) if (t.scale >= scale && t.ms < most) most = t.ms;
+  const below = sorted.filter((t) => t.scale <= scale);
+  return below.length < 2 ? most : Math.min(most, predictDraw(lastTwo(below), scale));
+}
 
 /** How long `draw` takes on average, drawn again and again until SVG_STEADY_MS of drawing have been timed and no one
  *  drawing holds more than a third of it (one stop of the computer in a few drawings of a few milliseconds is not the
@@ -860,10 +884,12 @@ async function climb(
  *  first look rested on are drawn again the same way, their average kept, so a stop of the computer inside one short
  *  trial no longer reads as a drawing a hundred times longer, and the ladder carries on from there, each trial let take
  *  as many times SVG_TRIAL_LIMIT_MS as the computer is slower. A drawing of the second look starts only when, after it,
- *  the time still left holds the drawing the trials so far allow at the smallest size, or, when they allow none yet, as
- *  long as no drawing of the picture can take less than: the second look ends as soon as its next trial could break the
- *  time. A size larger than the smallest is then drawn only within SVG_DRAW_BUDGET_MS and the time left; the smallest
- *  within the time left. Beyond that it is refused, and the words say whose the time is: SVG_DRAWS_SLOWLY when that PC
+ *  the time still left holds the longest the trials so far say the drawing takes at the smallest size (boundDraw), or,
+ *  when that does not fit, as long as no drawing of the picture can take less than: the second look ends as soon as its
+ *  next trial could break the time. A size larger than the smallest is then drawn only when the longest its drawing takes
+ *  fits within SVG_DRAW_BUDGET_MS and the time left; the smallest when it fits within the time left, so the second look's
+ *  trials and the drawing end in the time together, its pixels rounded as drawn, wherever the size falls between two
+ *  trials. Beyond that it is refused, and the words say whose the time is: SVG_DRAWS_SLOWLY when that PC
  *  would have drawn it within SVG_DRAW_BUDGET_MS, SVG_TOO_SLOW when it would not have either. */
 export async function planDrawing(
   drawer: TrialDrawer,
@@ -890,12 +916,12 @@ export async function planDrawing(
   const looked = firstOver ? [...first, firstOver].sort(bySize) : first;
   const known = new Map(looked.map((t) => [t.scale, t.ms]));
   const latest = (): DrawTrial[] => [...known].map(([scale, ms]) => ({ scale, ms })).sort(bySize);
-  /** What must be left for the drawing once the next drawing of the second look ends: the drawing the trials so far allow
-   *  at the smallest size, while it fits the time left; else as long as the longest trial at a size no larger than that,
-   *  which no drawing of it can take less than. */
+  /** What must be left for the drawing once the next drawing of the second look ends: the longest the trials so far say
+   *  the drawing at the smallest size takes (boundDraw), while it fits the time left; else as long as the longest trial at
+   *  a size no larger than that, which no drawing of it can take less than. */
   const reserve = (): number => {
     const trials = latest();
-    const atMin = trials.length >= 2 ? predictDraw(lastTwo(trials), minScale) : Infinity;
+    const atMin = boundDraw(trials, minScale);
     if (atMin <= given - spent) return atMin;
     let least = 0;
     for (const t of trials) if (t.scale <= minScale) least = Math.max(least, t.ms);
@@ -940,9 +966,11 @@ export async function planDrawing(
   const trials = latest();
   if (trials.length < 2) return SVG_TOO_SLOW;
   const left = given - spent;
-  const scale = drawPlan(lastTwo(trials), Math.min(SVG_DRAW_BUDGET_MS, left), minScale);
+  // The longest the drawing takes, not what the cube through the last two trials predicts: between them it can be less.
+  const takes = (scale: number): number => boundDraw(trials, scale);
+  const scale = largestWithin(takes, Math.min(SVG_DRAW_BUDGET_MS, left), minScale);
   if (scale !== null) return scale;
-  const atMin = predictDraw(lastTwo(trials), minScale);
+  const atMin = takes(minScale);
   if (atMin <= left) return minScale;
   return atMin / slowness <= SVG_DRAW_BUDGET_MS ? SVG_DRAWS_SLOWLY : SVG_TOO_SLOW;
 }

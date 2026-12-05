@@ -822,7 +822,7 @@ describe("planning a drawing on a slow or busy computer", () => {
   const evenly = (max: number, min = 0) =>
     fc.integer({ min: Math.round(min * 100), max: Math.round(max * 100) }).map((n) => n / 100);
   /** The share of its full size a square picture whose smallest share is `min` is drawn at for `scale` of it, its pixels
-   *  rounded as the drawer rounds them (svgDrawnSize): its trials, at its share halved and halved again, are whole pixels. */
+   *  rounded as the drawer rounds them (svgDrawnSize). */
   const drawnShare = (scale: number, min: number) => {
     const edge = Math.round(SVG_MIN_EDGE / min);
     return svgDrawnSize({ width: edge, height: edge }, scale).width / edge;
@@ -1243,7 +1243,9 @@ describe("planning a drawing on a slow or busy computer", () => {
         mixed,
         evenly(SVG_MAX_SLOWNESS, 1),
         fc.constantFrom<Engine>("chromium", "webkit"),
-        fc.constantFrom(0.5, 0.25),
+        // Pictures of 2,048 and 4,096 pixels, and of 3,000, whose smallest size lies between the trials at a quarter and
+        // a half of it.
+        fc.constantFrom(0.5, 0.25, SVG_MIN_EDGE / 3000),
         async (m, slowness, engine, min) => {
           const c = { fixed: m.fixed / slowness, area: m.area / slowness, cube: m.cube / slowness };
           const here = computer({ cost: cost(c), slowness, engine });
