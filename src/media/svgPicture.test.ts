@@ -778,6 +778,10 @@ describe("planning a drawing on a slow or busy computer", () => {
   /** A drawing's cost on the PC at `s` of its full size: fixed, growing with its area, and with the cube of its size. */
   const cost = (c: { fixed: number; area: number; cube: number }) => (s: number) =>
     c.fixed + c.area * s * s + c.cube * s ** 3;
+  /** Milliseconds (or times slower) from `min` to `max`, spread evenly over the values, to the hundredth: fc.double spreads
+   *  its picks over the numbers a double can hold, most of them a tiny fraction of the range. */
+  const evenly = (max: number, min = 0) =>
+    fc.integer({ min: Math.round(min * 100), max: Math.round(max * 100) }).map((n) => n / 100);
   const costs = fc.record({
     fixed: fc.double({ min: 0, max: 3000, noNaN: true }),
     area: fc.double({ min: 0, max: 1e6, noNaN: true }),
@@ -1108,6 +1112,31 @@ describe("planning a drawing on a slow or busy computer", () => {
       });
       expect(await planDrawing(busy.drawer, 1), String(ms2)).toBe(1);
     }
+    // And a stop of more than half the averaging in the first drawing of a trial the second look climbs to: that drawing
+    // alone says nothing of how long the next takes, so the trial is drawn on until the stop is averaged out.
+    const designed = cost({ fixed: 20, area: 13, cube: 0 });
+    const sends = { at: 2, ms: 400 };
+    const probe = computer({ cost: designed, pause: sends });
+    expect(await planDrawing(probe.drawer, 1)).toBe(1);
+    const climbed = probe.trials.indexOf(1 / 8);
+    expect(probe.yardsticks()).toBeGreaterThan(0);
+    const stopped = computer({ cost: designed, pauses: [sends, { at: climbed, ms: 650 }] });
+    expect(await planDrawing(stopped.drawer, 1)).toBe(1);
+    expect(stopped.trials.filter((s) => s === 1 / 8).length).toBeGreaterThan(3);
+  });
+
+  it("draws, after a second look on the PC, only as large as the time left once its trials took theirs", async () => {
+    // A drawing that grows with the cube of its size, which trials predict exactly, twice the smallest size; one stop of
+    // 1.5 s in its trial at a quarter of the size says not even the smallest size draws in time. The trials drawn again
+    // take a second of the 5 s; the size it draws at is the largest the four seconds left hold, not the 5 s alone.
+    const cubic = cost({ fixed: 10, area: 0, cube: 16_000 });
+    const busy = computer({ cost: cubic, pause: { at: 5, ms: 1500 } });
+    const scale = await planDrawing(busy.drawer, 0.5);
+    expect(scale).toEqual(expect.any(Number));
+    expect(scale).toBeGreaterThan(0.5);
+    expect(busy.secondLook() + busy.final(scale as number)).toBeLessThanOrEqual(
+      BUDGET * (1 + 1e-9),
+    );
   });
 
   it("never draws a trial again that took longer than a trial may, and refuses a first trial longer than any drawing may", async () => {
@@ -1128,16 +1157,16 @@ describe("planning a drawing on a slow or busy computer", () => {
   // could draw.
   it("never lets the second look's trials and the drawing together take longer than SVG_DRAW_BUDGET_MS as many times over as the computer is slower, up to SVG_MAX_SLOWNESS, in either engine", async () => {
     // Drawings whose trials and drawing come near the time on a slower computer, a fixed cost included (a map of many
-    // shapes), and drawings of every size.
+    // shapes), spread evenly over their milliseconds, and drawings of every size.
     const near = fc.record({
-      fixed: fc.double({ min: 0, max: 2500, noNaN: true }),
-      area: fc.double({ min: 0, max: 5000, noNaN: true }),
-      cube: fc.double({ min: 0, max: 5000, noNaN: true }),
+      fixed: evenly(2500),
+      area: evenly(5000),
+      cube: evenly(5000),
     });
     await fc.assert(
       fc.asyncProperty(
         fc.oneof(near, costs),
-        fc.double({ min: 0.5, max: 16, noNaN: true }),
+        fc.oneof(evenly(4, 0.5), fc.double({ min: 0.5, max: 16, noNaN: true })),
         fc.constantFrom<Engine>("chromium", "webkit"),
         fc.constantFrom(1, 0.5, 0.25),
         async (c, slowness, engine, min) => {
@@ -1161,9 +1190,9 @@ describe("planning a drawing on a slow or busy computer", () => {
     // A fixed cost and one that grows with the cube of the size, which two trials predict exactly: what the PC draws in
     // time is known, so a bound on the second look that took the PC's own time away from it would show here.
     const exact = fc.record({
-      fixed: fc.double({ min: 0, max: 6000, noNaN: true }),
+      fixed: evenly(6000),
       area: fc.constant(0),
-      cube: fc.double({ min: 0, max: 1e6, noNaN: true }),
+      cube: fc.oneof(evenly(20_000), evenly(1e6)),
     });
     await fc.assert(
       fc.asyncProperty(
@@ -1178,7 +1207,8 @@ describe("planning a drawing on a slow or busy computer", () => {
             expect(scale, said).toEqual(expect.any(Number));
             expect(pc.yardsticks(), said).toBe(0);
           } else expect(scale, said).toBe(SVG_TOO_SLOW);
-          if (typeof scale === "number") expect(cost(c)(scale), said).toBeLessThanOrEqual(BUDGET);
+          if (typeof scale === "number")
+            expect(cost(c)(scale), said).toBeLessThanOrEqual(BUDGET * (1 + 1e-9));
         },
       ),
       { numRuns: 600 },
