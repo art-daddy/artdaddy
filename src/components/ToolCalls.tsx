@@ -1,18 +1,34 @@
 import { useState } from "react";
 
 import { isOutOfCredits, OUT_OF_CREDITS } from "../lib/outOfCredits";
+import { useLiveWait, type LiveCall } from "../store/liveWait";
 import DiscordCreditsCta from "./DiscordCreditsCta";
+import { useNow } from "./liveClock";
 import { rowSummary, type SummaryContext, type ToolCallView } from "./toolSummary";
 import { Spinner } from "./ui";
+import { clockText, rowClock } from "./waitStatus";
+
+const NOTHING_LIVE: readonly LiveCall[] = [];
 
 /** A folded run of tool calls: one sentence about what changed, with the raw arguments and
  *  results one click away. The payloads are not hidden, just not the story — a user reading
- *  their own edit history should not have to parse `set_clip_properties`. */
+ *  their own edit history should not have to parse `set_clip_properties`. While a call of the
+ *  run is going, the line also says how long it has been going ("Looking at media 0:07") and,
+ *  when the tool counts its own work, how far it is on a small line under it ("2 of 4 frames"),
+ *  so a long look never sits there silent. */
 export default function ToolCalls({ calls, ctx }: { calls: ToolCallView[]; ctx: SummaryContext }) {
   const [open, setOpen] = useState(false);
+  const running = calls.some((c) => c.running);
+  const runningIds = running
+    ? calls.filter((c) => c.running && c.callId).map((c) => c.callId as string)
+    : [];
+  // Only a row with a running call listens to the live record, so the rest of the history never re-renders with it,
+  // and only it reads the clock (the same clock as the line under the turn, so the two never disagree).
+  const live = useLiveWait((s) => (running ? s.calls : NOTHING_LIVE));
+  const now = useNow(running);
   if (calls.length === 0) return null;
 
-  const running = calls.some((c) => c.running);
+  const clock = running ? rowClock(runningIds, live, now) : null;
   const failed = calls.filter((c) => !c.ok);
   const interrupted = !running && !failed.length && calls.some((c) => c.interrupted);
   const waiting = !running && !failed.length && !interrupted && calls.some((c) => c.pending);
@@ -41,8 +57,21 @@ export default function ToolCalls({ calls, ctx }: { calls: ToolCallView[]; ctx: 
             {failed.length ? "✗" : "✓"}
           </span>
         )}
-        <span className="truncate">{summary}</span>
+        <span className="min-w-0 truncate">{summary}</span>
+        {clock?.showElapsed && (
+          <span className="shrink-0 tabular-nums text-neutral-500" data-testid="tool-clock">
+            {clockText(clock.elapsedS)}
+          </span>
+        )}
       </button>
+
+      {/* How far the tool says it is, on a line of its own: the chat pane is narrow, and beside the
+          words and the time it was cut off first. */}
+      {clock?.showElapsed && clock.progress && (
+        <div className="mt-0.5 pl-5 text-neutral-500" data-testid="tool-progress">
+          {clock.progress}
+        </div>
+      )}
 
       {/* The first failure's real message, without expanding: a summary that only said
           "Couldn't export the video" would leave the user with nowhere to go. */}

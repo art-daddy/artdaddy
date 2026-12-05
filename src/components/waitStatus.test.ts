@@ -7,6 +7,7 @@ import { PHRASED_TOOLS, runningPhrase, summarizeCall } from "./toolSummary";
 import {
   CLOCK_MAX_S,
   clockText,
+  rowClock,
   SHOW_ELAPSED_AFTER_S,
   SLOW_AFTER_S,
   waitStatus,
@@ -418,6 +419,107 @@ describe("clockText", () => {
           const parse = (t: string): number =>
             t.split(":").reduce((acc, part) => acc * 60 + Number(part), 0);
           expect(Math.sign(parse(clockText(a)) - parse(clockText(b)))).toBe(Math.sign(a - b));
+        },
+      ),
+    );
+  });
+});
+
+describe("the row of a running call", () => {
+  const frames = (done: number, total: number) => ({ done, total, unit: "frames" as const });
+  const withProgress = (c: LiveCall, done: number, total: number): LiveCall => ({
+    ...c,
+    progress: frames(done, total),
+  });
+
+  it("says nothing for calls the live turn is not running: a row from history, a call that ended", () => {
+    expect(rowClock(["a"], [], at(60))).toBeNull();
+    expect(rowClock(["a"], [call("inspect_media", 0, "b")], at(60))).toBeNull();
+    expect(rowClock([], [call("inspect_media", 0, "a")], at(60))).toBeNull();
+  });
+
+  it("shows no time for the first seconds, so a quick call does not flicker, then the time it has run", () => {
+    const live = [call("inspect_media", 0, "a")];
+    expect(rowClock(["a"], live, at(SHOW_ELAPSED_AFTER_S - 1))).toMatchObject({
+      showElapsed: false,
+    });
+    expect(rowClock(["a"], live, at(SHOW_ELAPSED_AFTER_S))).toMatchObject({
+      showElapsed: true,
+      elapsedS: SHOW_ELAPSED_AFTER_S,
+    });
+    expect(rowClock(["a"], live, at(754))?.elapsedS).toBe(754);
+  });
+
+  it("times the row's own call that has run longest, never a call of another row", () => {
+    const live = [
+      call("inspect_timeline", 0, "other-row"),
+      call("inspect_media", 40, "b"),
+      call("inspect_media", 25, "a"),
+    ];
+    expect(rowClock(["a", "b"], live, at(100))?.elapsedS).toBe(75);
+  });
+
+  it("says how far the call is in its own words, but only with the time", () => {
+    const live = [withProgress(call("inspect_media", 0, "a"), 2, 4)];
+    expect(rowClock(["a"], live, at(1))?.progress).toBeNull();
+    expect(rowClock(["a"], live, at(5))?.progress).toBe("2 of 4 frames");
+  });
+
+  it("says no count for a single frame, and none the call never gave", () => {
+    expect(
+      rowClock(["a"], [withProgress(call("inspect_media", 0, "a"), 0, 1)], at(9))?.progress,
+    ).toBeNull();
+    expect(rowClock(["a"], [call("inspect_media", 0, "a")], at(9))?.progress).toBeNull();
+  });
+
+  it("the count is the timed call's, not another running call's of the same row", () => {
+    const live = [
+      withProgress(call("inspect_media", 10, "late"), 3, 4),
+      withProgress(call("inspect_media", 0, "early"), 1, 6),
+    ];
+    expect(rowClock(["late", "early"], live, at(20))).toMatchObject({
+      elapsedS: 20,
+      progress: "1 of 6 frames",
+    });
+  });
+
+  it("is always a time between none and the clock's end, and a count only beside a shown time", () => {
+    fc.assert(
+      fc.property(
+        fc.array(
+          fc.record({
+            id: fc.constantFrom("a", "b", "c", "d"),
+            startedAt: fc.double({ noNaN: false }),
+            done: fc.integer({ min: -2, max: 20 }),
+            total: fc.integer({ min: -2, max: 20 }),
+          }),
+          { maxLength: 6 },
+        ),
+        fc.subarray(["a", "b", "c", "d"]),
+        fc.double({ noNaN: false }),
+        (rows, ids, now) => {
+          const live: LiveCall[] = rows.map((r) => ({
+            id: r.id,
+            name: "inspect_media",
+            startedAt: r.startedAt,
+            progress: frames(r.done, r.total),
+          }));
+          const clock = rowClock(ids, live, now);
+          if (!live.some((c) => ids.includes(c.id))) {
+            expect(clock).toBeNull();
+            return;
+          }
+          expect(clock).not.toBeNull();
+          expect(clock!.elapsedS).toBeGreaterThanOrEqual(0);
+          expect(clock!.elapsedS).toBeLessThanOrEqual(CLOCK_MAX_S);
+          expect(Number.isInteger(clock!.elapsedS)).toBe(true);
+          if (clock!.progress !== null) {
+            expect(clock!.showElapsed).toBe(true);
+            const [done, total] = clock!.progress.match(/\d+/g)!.map(Number);
+            expect(total).toBeGreaterThan(1);
+            expect(done).toBeLessThanOrEqual(total);
+            expect(done).toBeGreaterThanOrEqual(0);
+          }
         },
       ),
     );

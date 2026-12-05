@@ -365,3 +365,66 @@ describe("reporting a look", () => {
     expect(() => reportLook({}, clocked().stats)).not.toThrow();
   });
 });
+
+describe("how far a look is, as it goes", () => {
+  type Told = { done: number; total: number; unit: string };
+  const watched = () => {
+    const told: Told[] = [];
+    const stats = new LookStats(
+      "inspect_timeline",
+      () => 1_000,
+      (p) => told.push({ ...p }),
+    );
+    return { stats, told };
+  };
+
+  it("says how many of its frames are finished each time that changes, whichever way each ended", () => {
+    const { stats, told } = watched();
+    stats.plan(3);
+    stats.frame(frame("cached", 1));
+    stats.frame(frame("failed", 50));
+    stats.frame(frame("software", 900));
+    expect(told).toEqual([
+      { done: 0, total: 3, unit: "frames" },
+      { done: 1, total: 3, unit: "frames" },
+      { done: 2, total: 3, unit: "frames" },
+      { done: 3, total: 3, unit: "frames" },
+    ]);
+  });
+
+  it("never says more are done than there are", () => {
+    const { stats, told } = watched();
+    stats.plan(1);
+    stats.frame(frame("software"));
+    stats.frame(frame("software")); // a frame the plan did not count
+    expect(told.at(-1)).toEqual({ done: 2, total: 2, unit: "frames" });
+    for (const t of told) expect(t.done).toBeLessThanOrEqual(t.total);
+  });
+
+  it("says nothing once the look has reported, and nothing about a look of no frames", () => {
+    const { stats, told } = watched();
+    stats.plan(0);
+    expect(told).toEqual([]);
+    stats.plan(2);
+    stats.finish();
+    const before = told.length;
+    stats.frame(frame("software")); // a lane that ignored Stop
+    expect(told).toHaveLength(before);
+  });
+
+  it("never lets a listener that throws cost the look its frames or its report", () => {
+    const stats = new LookStats(
+      "inspect_media",
+      () => 1_000,
+      () => {
+        throw new Error("the row is gone");
+      },
+    );
+    expect(() => {
+      stats.plan(2);
+      stats.frame(frame("software"));
+      stats.frame(frame("gpu"));
+    }).not.toThrow();
+    expect(stats.finish()).toMatchObject({ outcome: "done", frames: 2, gpu: 1 });
+  });
+});

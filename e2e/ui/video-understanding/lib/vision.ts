@@ -2,7 +2,8 @@
 // colour with the shipped ffmpeg (no image library), and answer the paid vision proxy with a
 // pre-written reply in the server's own shape (`{result: {ok, text}}`), so no vendor is ever reached.
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import type { FakeArtDaddy } from "../../agent-and-models/lib/fakeServer";
@@ -99,4 +100,63 @@ export function sentClip(body: unknown): { duration: number; start: number } {
     (JSON.parse(String(r.stdout)) as { format?: { duration?: string; start_time?: string } })
       .format ?? {};
   return { duration: Number(f.duration), start: Number(f.start_time ?? 0) };
+}
+
+/** The shipped ffmpeg can encode with `encoder` (a build may leave one out). */
+export function canEncode(encoder: string): boolean {
+  const r = spawnSync(sidecar("ffmpeg"), ["-hide_banner", "-encoders"], { maxBuffer: 1 << 22 });
+  return new RegExp(`\\s${encoder}\\s`).test(String(r.stdout));
+}
+
+/** A clip shaped like a phone's 4K video (art-daddy/backlog#273: the looks that took 13 s in the field): 3840x2160 at
+ *  29.97 fps, HEVC Main10, a keyframe every 60 frames (2 s) and no B-frames, at a camera's bitrate (a moving pattern
+ *  under grain), 4.2 s long, so a look of four frames decodes from a keyframe to each of them as on a phone clip. No
+ *  sound: the timed wait is the frames, not the background measuring of sound it would start. `take` picks one of
+ *  several such clips (a different grain each, so four looks side by side read four files). Made once with the shipped
+ *  ffmpeg and kept in the OS temp folder between runs (it takes a while to encode); written under a name of its own first,
+ *  so a run stopped half way never leaves a short file behind. */
+export function phoneClip4k(take = 0): string {
+  const dir = path.join(os.tmpdir(), "artdaddy-e2e-fixtures");
+  const file = path.join(dir, `phone4k_hevc10_g60_v1_${take}.mp4`);
+  if (existsSync(file)) return file;
+  mkdirSync(dir, { recursive: true });
+  const tmp = `${file}.${process.pid}.part.mp4`;
+  const r = spawnSync(
+    sidecar("ffmpeg"),
+    [
+      "-y",
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=size=3840x2160:rate=30000/1001",
+      "-t",
+      "4.2",
+      "-vf",
+      `noise=alls=14:allf=t:all_seed=${1000 + take}`,
+      "-c:v",
+      "libx265",
+      "-preset",
+      "ultrafast",
+      "-pix_fmt",
+      "yuv420p10le",
+      "-b:v",
+      "50M",
+      "-x265-params",
+      "keyint=60:min-keyint=60:bframes=0:scenecut=0:log-level=error",
+      "-tag:v",
+      "hvc1",
+      tmp,
+    ],
+    { maxBuffer: 1 << 22 },
+  );
+  if (r.status !== 0 || !existsSync(tmp)) {
+    rmSync(tmp, { force: true });
+    throw new Error(`could not make the 4K clip: ${String(r.stderr).slice(-400)}`);
+  }
+  if (existsSync(file)) rmSync(tmp, { force: true });
+  else renameSync(tmp, file);
+  return file;
 }
