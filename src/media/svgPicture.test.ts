@@ -693,6 +693,7 @@ describe("planning a drawing on a slow or busy computer", () => {
     slowness?: number;
     duty?: { run: number; stop: number; from?: number };
     pause?: { at: number; ms: number };
+    pauses?: { at: number; ms: number }[];
   }) {
     let clock = c.duty?.from ?? 0;
     const trials: number[] = [];
@@ -719,10 +720,11 @@ describe("planning a drawing on a slow or busy computer", () => {
     const drawer: TrialDrawer = {
       trial: async (scale) => {
         let ms = draw(c.cost(scale));
-        if (c.pause?.at === trials.length) {
-          clock += c.pause.ms;
-          ms += c.pause.ms;
-        }
+        for (const p of [...(c.pause ? [c.pause] : []), ...(c.pauses ?? [])])
+          if (p.at === trials.length) {
+            clock += p.ms;
+            ms += p.ms;
+          }
         trials.push(scale);
         clock += 1;
         return ms;
@@ -814,16 +816,24 @@ describe("planning a drawing on a slow or busy computer", () => {
   });
 
   it("draws effects as design tools write them at full size on a computer up to SVG_MAX_SLOWNESS times slower than the PC", async () => {
+    // Up to 2.5 s on the PC, which draws all of them at full size: there, its trials reach half the size; here, where
+    // each trial takes as many times longer, they are let take that much longer too, and reach it as well.
+    const heavier = fc.record({
+      fixed: fc.double({ min: 0, max: 50, noNaN: true }),
+      area: fc.double({ min: 1, max: 2500, noNaN: true }),
+      cube: fc.constant(0),
+    });
     await fc.assert(
       fc.asyncProperty(
-        designs,
+        heavier,
         fc.double({ min: 1, max: SVG_MAX_SLOWNESS, noNaN: true }),
         async (c, slowness) => {
+          expect(await planDrawing(computer({ cost: cost(c) }).drawer, 1)).toBe(1);
           const here = computer({ cost: cost(c), slowness });
           expect(await planDrawing(here.drawer, 1), JSON.stringify({ c, slowness })).toBe(1);
         },
       ),
-      { numRuns: 300 },
+      { numRuns: 400 },
     );
     // And one as light as a card with ten shadows, on one sixteen times slower: a quarter of a second there is 4 s here.
     expect(await planDrawing(computer({ cost: CARD, slowness: 16 }).drawer, 1)).toBe(1);
@@ -847,6 +857,38 @@ describe("planning a drawing on a slow or busy computer", () => {
     );
   });
 
+  it("nor a second stop inside the trials it draws again, which it draws over and over and takes the average of", async () => {
+    // One stop sent it to look again; another falls inside what it looks at again. Drawn once more, a trial of a few
+    // milliseconds with a stop of half a second in it would read as a drawing a hundred times longer once more.
+    const light = fc.record({
+      fixed: fc.double({ min: 0, max: 20, noNaN: true }),
+      area: fc.double({ min: 1, max: 280, noNaN: true }),
+      cube: fc.constant(0),
+    });
+    await fc.assert(
+      fc.asyncProperty(
+        light,
+        fc.nat({ max: 12 }),
+        fc.nat({ max: 60 }),
+        fc.double({ min: 100, max: 650, noNaN: true }),
+        fc.double({ min: 100, max: 650, noNaN: true }),
+        async (c, at, then, ms1, ms2) => {
+          const busy = computer({
+            cost: cost(c),
+            pauses: [
+              { at, ms: ms1 },
+              { at: at + 1 + then, ms: ms2 },
+            ],
+          });
+          expect(await planDrawing(busy.drawer, 1), JSON.stringify({ c, at, then, ms1, ms2 })).toBe(
+            1,
+          );
+        },
+      ),
+      { numRuns: 1500 },
+    );
+  });
+
   it("draws a card with ten shadows on a computer slowed twelve times over in stops of half a second, and the drawing it starts ends in the time it is given", async () => {
     // Chromium's CPU slowed twelve times runs the page about 50 ms, then stands it still about 550 ms.
     for (let from = 0; from < 600; from += 37) {
@@ -855,6 +897,30 @@ describe("planning a drawing on a slow or busy computer", () => {
       expect(scale, `starting ${from} ms into a run`).toBe(1);
       expect(here.final(1)).toBeLessThanOrEqual(BUDGET * SVG_MAX_SLOWNESS);
     }
+  });
+
+  it("draws effects as design tools write them on a computer that stops for a tenth of a second or more at a time, wherever its stops fall", async () => {
+    // Light ones (up to 0.3 s on the PC), on a computer up to sixteen times slower in all, in stops of 0.1 to 0.65 s: a
+    // trial of a few milliseconds is drawn whole between two stops or across one, by luck.
+    const light = fc.record({
+      fixed: fc.double({ min: 0, max: 20, noNaN: true }),
+      area: fc.double({ min: 1, max: 280, noNaN: true }),
+      cube: fc.constant(0),
+    });
+    await fc.assert(
+      fc.asyncProperty(
+        light,
+        fc.integer({ min: 40, max: 80 }),
+        fc.integer({ min: 100, max: 650 }),
+        fc.double({ min: 0, max: 2000, noNaN: true }),
+        async (c, run, stop, from) => {
+          fc.pre((run + stop) / run <= 16);
+          const here = computer({ cost: cost(c), duty: { run, stop, from } });
+          expect(await planDrawing(here.drawer, 1), JSON.stringify({ c, run, stop, from })).toBe(1);
+        },
+      ),
+      { numRuns: 2000 },
+    );
   });
 
   it("on such a computer still refuses, or draws smaller in its time, a drawing that grows past what the PC draws in time", async () => {
