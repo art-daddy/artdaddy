@@ -735,7 +735,7 @@ const lastTwo = (done: readonly DrawTrial[]): [DrawTrial, DrawTrial] => [
  *  than a third of the time they all took (one stop of the computer in a few drawings of a few milliseconds is not the
  *  average yet), or four times SVG_STEADY_MS have gone by: what a long drawing pays, every stop a busy computer makes
  *  counted as often as it comes. */
-export async function steadily(
+async function steadily(
   draw: () => Promise<number | SvgProblem>,
   now: () => number,
 ): Promise<number | SvgProblem> {

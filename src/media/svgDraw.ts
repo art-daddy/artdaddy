@@ -24,7 +24,6 @@ import {
   linksDocument,
   noiseOctaves,
   planDrawing,
-  steadily,
   SVG_DAMAGED,
   SVG_DECODE_LIMIT_MS,
   SVG_EFFECTS_TOO_LONG,
@@ -40,7 +39,6 @@ import {
   SVG_UNDRAWABLE,
   SVG_YARDSTICK,
   SVG_YARDSTICK_EDGE,
-  SVG_YARDSTICK_MS,
   svgDrawSize,
   svgOwnSize,
   svgSizeProblem,
@@ -687,23 +685,6 @@ function sizeAt(svg: PreparedSvg, scale: number): { width: number; height: numbe
  *  says Chrome, WebKit's web views never do, and any other browser is taken to draw as WebKit does. */
 function drawsKeptWhole(): boolean {
   return !/Chrome\//.test(navigator.userAgent);
-}
-
-/** How many times more slowly than the PC the drawer's times were set on (media/svgPicture.ts SVG_YARDSTICK_MS) this
- *  web view draws right now: SVG_YARDSTICK drawn again and again for SVG_STEADY_MS, on average, as planDrawing reads it
- *  before it refuses a picture. Browser-only. */
-export async function drawingSlowness(): Promise<number | SvgProblem> {
-  const yard = await decoded(SVG_YARDSTICK);
-  if ("why" in yard) return yard;
-  try {
-    const ms = await steadily(
-      async () => timeDrawing(yard.img, SVG_YARDSTICK_EDGE, SVG_YARDSTICK_EDGE),
-      () => performance.now(),
-    );
-    return typeof ms === "number" ? ms / SVG_YARDSTICK_MS : ms;
-  } finally {
-    URL.revokeObjectURL(yard.url);
-  }
 }
 
 /** Draw prepared markup at the largest size, up to its own, that small trial drawings predict draws in time, its long
