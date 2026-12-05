@@ -7,6 +7,12 @@ import { createServer, type Server } from "node:http";
 
 import { expect, test, type Page } from "@playwright/test";
 
+import {
+  SVG_DRAW_BUDGET_MS,
+  SVG_MAX_SLOWNESS,
+  SVG_STEADY_MS,
+  SVG_YARDSTICK_EDGE,
+} from "../../../src/media/svgPicture";
 import { DESIGN_EFFECTS } from "../../../src/test/svgSamples";
 
 let server: Server;
@@ -351,10 +357,11 @@ test.describe("an SVG made to keep the web view drawing", () => {
   for (const [what, make] of CRAFTED)
     test(`ends within the time, refused in words or drawn smaller: ${what}`, async ({ page }) => {
       test.setTimeout(120_000);
-      const r = await drawTimed(page, make());
+      const r = await drawWatched(page, make());
       expect(r.ms, JSON.stringify(r)).toBeLessThan(12_000);
-      if ("why" in r) expect(r.why).toMatch(REFUSED_SLOW);
+      if (r.why !== undefined) expect(r.why).toMatch(REFUSED_SLOW);
       else expect(r.edge).toBeGreaterThanOrEqual(1024);
+      expect(r.held, JSON.stringify(r.beats)).toEqual([]);
     });
 
   // The other side: what design tools write, effects and all, comes out exactly as the browser draws it whole.
@@ -369,20 +376,61 @@ test.describe("an SVG made to keep the web view drawing", () => {
 /** The words a picture refused for its time is given: too long to draw, or this computer drawing too slowly right now. */
 const REFUSED_SLOW = /would take too long to draw|drawing too slowly/;
 
-/** Draw `svg` with the app's drawer, timed: why it was refused, or the long edge it was drawn at. */
-function drawTimed(
-  page: Page,
-  svg: string,
-): Promise<{ ms: number; why: string } | { ms: number; edge: number }> {
-  return page.evaluate(async (text) => {
-    const m = await import("/src/media/svgDraw.ts");
-    const started = performance.now();
-    const drawn = await m.drawSvg(text);
-    const ms = performance.now() - started;
-    return "why" in drawn
-      ? { ms, why: drawn.why }
-      : { ms, edge: Math.max(drawn.width, drawn.height) };
-  }, svg);
+/** What drawWatched saw: how long the drawer took, why it refused or the long edge it drew at; for each of its drawings
+ *  after the first, how many beats of the page came between it and the one before; those it made back to back, with no
+ *  beat between (`held`, their places); and how many drew the yardstick. */
+interface Watched {
+  ms: number;
+  why?: string;
+  edge?: number;
+  beats: number[];
+  held: number[];
+  yardsticks: number;
+}
+
+/** Draw `svg` with the app's drawer, timed, while the page beats: a message it posts itself over and over, which waits
+ *  its turn as a click or a paint does, so a beat between two drawings says the web view was let go between them. Each
+ *  drawing is a drawImage onto a canvas; one of the yardstick (media/svgPicture.ts SVG_YARDSTICK) is told by its size,
+ *  which no picture here has. */
+function drawWatched(page: Page, svg: string): Promise<Watched> {
+  return page.evaluate(
+    async ({ text, yard }) => {
+      const m = await import("/src/media/svgDraw.ts");
+      let beats = 0;
+      let beating = true;
+      const heart = new MessageChannel();
+      heart.port1.onmessage = () => {
+        beats++;
+        if (beating) heart.port2.postMessage(null);
+      };
+      heart.port2.postMessage(null);
+      const proto = CanvasRenderingContext2D.prototype;
+      const drawImage = proto.drawImage;
+      const at: number[] = [];
+      let yardsticks = 0;
+      proto.drawImage = function (this: CanvasRenderingContext2D, ...args: unknown[]) {
+        const img = args[0] as HTMLImageElement;
+        if (img.naturalWidth === yard && img.naturalHeight === yard) yardsticks++;
+        at.push(beats);
+        return (drawImage as (...a: unknown[]) => void).apply(this, args);
+      } as typeof drawImage;
+      const started = performance.now();
+      try {
+        const drawn = await m.drawSvg(text);
+        const ms = performance.now() - started;
+        const between = at.slice(1).map((b, i) => b - at[i]);
+        const held = between.flatMap((b, i) => (b < 1 ? [i + 1] : []));
+        return "why" in drawn
+          ? { ms, why: drawn.why, beats: between, held, yardsticks }
+          : { ms, edge: Math.max(drawn.width, drawn.height), beats: between, held, yardsticks };
+      } finally {
+        proto.drawImage = drawImage;
+        beating = false;
+        heart.port1.close();
+      }
+    },
+    { text: svg, yard: SVG_YARDSTICK_EDGE },
+  );
 }
 
 /** "same" when the app's drawer draws `svg` at its own size, byte for byte as the browser draws it whole; else what
@@ -413,9 +461,11 @@ function drawnWhole(page: Page, svg: string): Promise<string> {
 // slowly. A host that already draws more slowly than the lab PC is slowed less, by the test's own yardstick, so every
 // host plays about the same computer. Only Chromium can be slowed so: WebKit runs the checks above at its own speed.
 const SLOWED = 12;
-/** On the slowest computer, how long a drawing at the smallest size may take, at most: four times the lab PC's five
- *  seconds (media/svgPicture.ts SVG_MAX_SLOWNESS); everything around it (reading, trials, the PNG) as the 12 s above. */
-const SLOWEST_MS = 4 * 12_000;
+/** On the slowest computer, the most the drawer takes: the 12 s the unslowed run above allows for everything (reading the
+ *  file, the first trials, the drawing, the PNG), and what the second look adds on a computer four times slower than the
+ *  lab PC: reading how slow it is (at most four times SVG_STEADY_MS of drawing) and its trials and the drawing together
+ *  (SVG_DRAW_BUDGET_MS times SVG_MAX_SLOWNESS, 20 s; media/svgPicture.ts planDrawing). */
+const SLOWEST_MS = 12_000 + 4 * SVG_STEADY_MS + SVG_DRAW_BUDGET_MS * SVG_MAX_SLOWNESS;
 
 /** How many times more slowly than the lab PC this host draws right now, as the test itself measures it (not the drawer
  *  it checks): a plain drawing of 48 shaded circles, 256 pixels square, takes 3.4 ms there in Chromium (5 Dec 2026). */
@@ -486,9 +536,24 @@ test.describe("on a computer as slow and busy as the slowest ArtDaddy is made fo
       page,
     }) => {
       test.setTimeout(240_000);
-      const r = await drawTimed(page, make());
+      const r = await drawWatched(page, make());
       expect(r.ms, JSON.stringify(r)).toBeLessThan(SLOWEST_MS);
-      if ("why" in r) expect(r.why).toMatch(REFUSED_SLOW);
+      if (r.why !== undefined) expect(r.why).toMatch(REFUSED_SLOW);
       else expect(r.edge).toBeGreaterThanOrEqual(1024);
+      expect(r.held, JSON.stringify(r.beats)).toEqual([]);
     });
+
+  // art-daddy/artdaddy#131: Chromium drew the second look's trials one after another without letting the page run in
+  // between, 31 s on a computer four times slower. A morphology as wide as the picture is refused by the first look on
+  // any computer, so its second look runs here.
+  test("lets the page run between every two drawings, the second look's included", async ({
+    page,
+  }) => {
+    test.setTimeout(240_000);
+    const r = await drawWatched(page, CRAFTED[0][1]());
+    test.info().annotations.push({ type: "watched", description: JSON.stringify(r) });
+    expect(r.yardsticks).toBeGreaterThan(0);
+    expect(r.beats.length).toBeGreaterThan(r.yardsticks);
+    expect(r.held, JSON.stringify(r.beats)).toEqual([]);
+  });
 });

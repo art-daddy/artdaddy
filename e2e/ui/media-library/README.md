@@ -48,9 +48,12 @@ twelve times over through the DevTools protocol (`Emulation.setCPUThrottlingRate
 stops it 0.1 to 0.65 s at a time, as GitHub's macOS 15 runner did when it refused all five design samples. A host that
 already draws more slowly than the lab PC is slowed less (the test's own yardstick), so every host plays about the same
 computer. There the design samples must still come out byte for byte, and every SVG made to keep the web view drawing
-must end within 48 s, the most the drawer gives the slowest computer (four times its 5 s, `SVG_MAX_SLOWNESS` in
-`src/media/svgPicture.ts`, where the plan and its property tests are). Only Chromium can be slowed so; WebKit runs the
-checks above at its own speed.
+must end within 33 s: the 12 s of the unslowed run, and what the drawer's second look adds on the slowest computer it
+gives more time to, reading how slow it is (up to 1 s) and its trials and the drawing together (four times 5 s,
+`SVG_MAX_SLOWNESS` in `src/media/svgPicture.ts`, where the plan and its property tests are). While each is drawn the page
+beats, a message it posts itself over and over, and a beat must come between every two drawings, in both engines: the
+drawer lets the page run before each one, so no stretch of trials holds the web view (art-daddy/artdaddy#131). Only
+Chromium can be slowed so; WebKit runs the checks above at its own speed.
 
 Its real-app twin is `e2e/desktop/media-library/svg.mjs`, with its files written by hand in `svgFiles.mjs` (nothing is
 downloaded). `svgKinds.spec.ts` draws those same files with the drawer in both engines: each kind at its size with
