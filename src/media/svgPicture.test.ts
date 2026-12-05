@@ -1262,6 +1262,10 @@ describe("planning a drawing on a slow or busy computer", () => {
           for (const t of here.trials)
             if (t >= min && cost(c)(t) * slowness <= room)
               expect(scale, `${said} ${t}`).toBeGreaterThanOrEqual(t);
+          // A trial of the second look at the smallest size or larger starts only when the drawing there still fits after
+          // it, so it never leaves the picture refused.
+          if (here.trials.slice(here.firstLook().length).some((t) => t >= min))
+            expect(scale, said).toEqual(expect.any(Number));
         },
       ),
       { numRuns: 5000 },

@@ -783,18 +783,16 @@ const lastTwo = (done: readonly DrawTrial[]): [DrawTrial, DrawTrial] => [
   done[done.length - 1],
 ];
 
-/** The longest a drawing at `scale` takes, from the trials drawn so far, for any cost that grows with the size and no
- *  faster than a cube: no longer than any trial at that share or a larger one took (the drawing is no larger on either
- *  edge, its pixels rounded: svgDrawnSize), nor than the cube laid through the two largest trials at or below the share
- *  predicts (predictDraw: never less than the truth past both). Not the cube through two trials the share lies between:
- *  there it predicts less than a cost that grows with the area takes (art-daddy/artdaddy#131). Infinity when the trials
- *  tell nothing of it. */
+/** The longest a drawing at `scale` takes, from the trials drawn so far (any order). At or below the largest trial, for
+ *  any cost that grows with the size: no longer than the quickest trial at that share or a larger one (the drawing is no
+ *  larger on either edge, its pixels rounded: svgDrawnSize), and not what the cube through two trials predicts between
+ *  them, which is less than a cost that grows with the area takes (art-daddy/artdaddy#131) or than one that jumps (a
+ *  blur past 1,024 pixels in Chromium). Past it, as the cube through the two largest predicts (predictDraw): no less than
+ *  the truth for a cost that grows no faster than a cube. Infinity when the trials tell nothing of it. */
 export function boundDraw(trials: readonly DrawTrial[], scale: number): number {
-  const sorted = [...trials].sort(bySize);
-  let most = Infinity;
-  for (const t of sorted) if (t.scale >= scale && t.ms < most) most = t.ms;
-  const below = sorted.filter((t) => t.scale <= scale);
-  return below.length < 2 ? most : Math.min(most, predictDraw(lastTwo(below), scale));
+  const larger = trials.filter((t) => t.scale >= scale);
+  if (larger.length) return Math.min(...larger.map((t) => (t.ms >= 0 ? t.ms : Infinity)));
+  return trials.length < 2 ? Infinity : predictDraw(lastTwo([...trials].sort(bySize)), scale);
 }
 
 /** How long `draw` takes on average, drawn again and again until SVG_STEADY_MS of drawing have been timed and no one
@@ -884,9 +882,10 @@ async function climb(
  *  first look rested on are drawn again the same way, their average kept, so a stop of the computer inside one short
  *  trial no longer reads as a drawing a hundred times longer, and the ladder carries on from there, each trial let take
  *  as many times SVG_TRIAL_LIMIT_MS as the computer is slower. A drawing of the second look starts only when, after it,
- *  the time still left holds the longest the trials so far say the drawing takes at the smallest size (boundDraw), or,
- *  when that does not fit, as long as no drawing of the picture can take less than: the second look ends as soon as its
- *  next trial could break the time. A size larger than the smallest is then drawn only when the longest its drawing takes
+ *  the time still left holds the longest the trials say the drawing takes at the smallest size (boundDraw), a trial at
+ *  that size or larger counted as long as it is told to take; or, for a trial below that size while that does not fit,
+ *  as long as no drawing of the picture can take less than: the second look ends as soon as its next trial could break
+ *  the time. A size larger than the smallest is then drawn only when the longest its drawing takes
  *  fits within SVG_DRAW_BUDGET_MS and the time left; the smallest when it fits within the time left, so the second look's
  *  trials and the drawing end in the time together, its pixels rounded as drawn, wherever the size falls between two
  *  trials. Beyond that it is refused, and the words say whose the time is: SVG_DRAWS_SLOWLY when that PC
@@ -916,18 +915,21 @@ export async function planDrawing(
   const looked = firstOver ? [...first, firstOver].sort(bySize) : first;
   const known = new Map(looked.map((t) => [t.scale, t.ms]));
   const latest = (): DrawTrial[] => [...known].map(([scale, ms]) => ({ scale, ms })).sort(bySize);
-  /** What must be left for the drawing once the next drawing of the second look ends: the longest the trials so far say
-   *  the drawing at the smallest size takes (boundDraw), while it fits the time left; else as long as the longest trial at
-   *  a size no larger than that, which no drawing of it can take less than. */
-  const reserve = (): number => {
+  /** What must be left for the drawing once the next drawing of the second look, a trial at `scale` told to take `ms`,
+   *  ends: the longest the trials then say the drawing at the smallest size takes (boundDraw). A trial at that size or
+   *  larger says it, as long as it is told to take (a trial past the smallest size is no use once the drawing there no
+   *  longer fits); one below it, while what the trials so far say fits the time left; else as long as the longest trial
+   *  at a size no larger than that, which no drawing of it can take less than. */
+  const reserve = (scale: number, ms: number): number => {
     const trials = latest();
+    if (scale >= minScale)
+      return boundDraw([...trials.filter((t) => t.scale !== scale), { scale, ms }], minScale);
     const atMin = boundDraw(trials, minScale);
     if (atMin <= given - spent) return atMin;
     let least = 0;
     for (const t of trials) if (t.scale <= minScale) least = Math.max(least, t.ms);
     return least;
   };
-  const may = (ms: number): boolean => spent + ms + reserve() <= given;
   /** The trial at `scale` drawn again and again (steadily), each drawing told before it starts (`expected`, before the
    *  first); null when not one fits the time. A trial that took longer than a trial may is not drawn again, over and over:
    *  its one time stands. */
@@ -940,7 +942,7 @@ export async function planDrawing(
         if (typeof ms === "number") spent += ms;
         return ms;
       },
-      may,
+      (ms) => spent + ms + reserve(scale, ms) <= given,
       expected,
     );
     if (typeof ms === "number") known.set(scale, ms);
