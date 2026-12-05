@@ -45,6 +45,7 @@ import {
   svgTextProblem,
   svgViewBox,
   type DrawGraph,
+  type DrawingEngine,
   type FilterStep,
   type SvgProblem,
 } from "./svgPicture";
@@ -594,8 +595,24 @@ function markupAt(svg: PreparedSvg, width: number, height: number): string {
   );
 }
 
-/** Draw `img` onto a transparent canvas of `width` x `height` and encode it as a PNG. */
+/** A turn of the web view's event loop, before a drawing that holds the web view until it ends: what waits to run (a click,
+ *  a paint, a timer that is due) runs first, so a picture's trials and its drawing never hold the web view longer than
+ *  one drawing at a time (art-daddy/artdaddy#131: Chromium drew the trials one after another, with nothing let run in
+ *  between, for 31 s). A message posted to itself, not a timer: a hidden window's timers wait a second or more each. */
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => {
+      channel.port1.close();
+      resolve();
+    };
+    channel.port2.postMessage(null);
+  });
+}
+
+/** Draw `img` onto a transparent canvas of `width` x `height` and encode it as a PNG, after a turn of the event loop. */
 async function drawAt(img: HTMLImageElement, width: number, height: number): Promise<Uint8Array> {
+  await nextTurn();
   const canvas = document.createElement("canvas");
   try {
     canvas.width = width;
@@ -651,10 +668,11 @@ export async function rasterizeSvg(svg: PreparedSvg): Promise<Uint8Array> {
   }
 }
 
-/** How long drawing `img` at `width` x `height` takes. A drawing is done only once a pixel of it is read, so one is read
- *  before the time is taken. The PNG is not part of it: the browser makes one when it is idle, so the time a PNG takes to
- *  come back says how busy the page was, not how much work the drawing is. */
-function timeDrawing(img: HTMLImageElement, width: number, height: number): number {
+/** How long drawing `img` at `width` x `height` takes, drawn after a turn of the event loop. A drawing is done only once a
+ *  pixel of it is read, so one is read before the time is taken. The PNG is not part of it: the browser makes one when it
+ *  is idle, so the time a PNG takes to come back says how busy the page was, not how much work the drawing is. */
+async function timeDrawing(img: HTMLImageElement, width: number, height: number): Promise<number> {
+  await nextTurn();
   const canvas = document.createElement("canvas");
   try {
     canvas.width = width;
@@ -678,13 +696,18 @@ function sizeAt(svg: PreparedSvg, scale: number): { width: number; height: numbe
   };
 }
 
+/** The engine this web view draws with, told from the name it gives itself: every Chromium says Chrome, WebKit's web views
+ *  never do, and any other browser is taken to draw as WebKit does. */
+function drawingEngine(): DrawingEngine {
+  return /Chrome\//.test(navigator.userAgent) ? "chromium" : "webkit";
+}
+
 /** Whether this web view draws a filter, a mask or a pattern of an SVG image at the image's own size whatever size it
  *  is drawn at, as WebKit does (measured: a filter over 20,000 shapes took 2.4 s drawn at 64 pixels from the full
  *  image, 0.17 s from an image of its own at that size); Chromium draws them at the size asked (0.05 s either way), so
- *  there a large design file is read once rather than once a trial. Told from the name it gives itself: every Chromium
- *  says Chrome, WebKit's web views never do, and any other browser is taken to draw as WebKit does. */
+ *  there a large design file is read once rather than once a trial. */
 function drawsKeptWhole(): boolean {
-  return !/Chrome\//.test(navigator.userAgent);
+  return drawingEngine() === "webkit";
 }
 
 /** Draw prepared markup at the largest size, up to its own, that small trial drawings predict draws in time, its long
@@ -717,12 +740,13 @@ export async function drawPrepared(svg: PreparedSvg): Promise<DrawnSvg | SvgProb
     const long = Math.max(svg.width, svg.height);
     const scale = await planDrawing(
       {
+        engine: drawingEngine(),
         trial: async (at) => {
           const size = sizeAt(svg, at);
           const img = await imageAt(full.img, size);
           if ("why" in img) return img;
           try {
-            return timeDrawing(img.img, size.width, size.height);
+            return await timeDrawing(img.img, size.width, size.height);
           } finally {
             if (img.own) {
               img.img.src = "";
@@ -740,7 +764,6 @@ export async function drawPrepared(svg: PreparedSvg): Promise<DrawnSvg | SvgProb
           }
           return timeDrawing(yard.img, SVG_YARDSTICK_EDGE, SVG_YARDSTICK_EDGE);
         },
-        now: () => performance.now(),
       },
       Math.min(1, SVG_MIN_EDGE / long),
     );
