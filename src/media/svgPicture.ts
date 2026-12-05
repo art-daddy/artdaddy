@@ -39,8 +39,47 @@ export const SVG_MAX_BLURS = 16;
  *  over what is below; a design tool nests a handful, and Chromium stalls on 3,000. */
 export const SVG_MAX_LAYER_DEPTH = 64;
 /** How long the drawing of the picture is let take, as two small trial drawings predict it. A picture that would take
- *  longer is drawn smaller, down to SVG_MIN_EDGE, or not at all. */
+ *  longer is drawn smaller, down to SVG_MIN_EDGE, or not at all (planDrawing). */
 export const SVG_DRAW_BUDGET_MS = 5000;
+/** Trial drawings, each this share of the picture's full size on each edge, smallest first, so the first costs next to
+ *  nothing however heavy the picture is, and each is drawn only while what the ones before predict of it stays within
+ *  SVG_TRIAL_LIMIT_MS. The last two drawn tell how the drawing grows (drawPlan): the closer they come to the full size,
+ *  the less a few milliseconds of a busy computer weigh in what they predict of it (from trials at an eighth and a
+ *  quarter, 10 ms more of the second reads as 0.7 s more of the full drawing; at a quarter and a half, as 0.09 s), so a
+ *  picture that draws at once is not refused for them. */
+export const SVG_TRIALS = [1 / 64, 1 / 32, 1 / 16, 1 / 8, 1 / 4, 1 / 2] as const;
+/** The longest a trial drawing is let take, as predicted before it is drawn. */
+export const SVG_TRIAL_LIMIT_MS = 2000;
+/** How long, at least, a trial is drawn again and again, its time on average kept, before the trials may say a picture
+ *  cannot be drawn in time. A busy or slow computer stops the web view now and then, for a tenth of a second or more
+ *  (Chromium slowed twelve times over: 0.1 to 0.65 s), and one stop inside one trial of a few milliseconds predicts a
+ *  drawing hundreds of times longer than it is: that is how GitHub's macOS 15 runner refused a card with five shadows
+ *  (art-daddy/backlog#423). Drawn this long, the stops count as often as they come, which is what a long drawing pays. */
+export const SVG_STEADY_MS = 250;
+/** The drawing every computer is timed on to tell how much more slowly than the PC these times were set on it draws right
+ *  now: plain shapes, see-through and shaded, which WebKit draws anew at every size asked (unlike a filter, which it keeps:
+ *  media/svgDraw.ts PreparedSvg). SVG_YARDSTICK_EDGE pixels square. */
+export const SVG_YARDSTICK_EDGE = 256;
+export const SVG_YARDSTICK =
+  `<svg xmlns="http://www.w3.org/2000/svg" width="${SVG_YARDSTICK_EDGE}" height="${SVG_YARDSTICK_EDGE}" ` +
+  `viewBox="0 0 256 256"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" ` +
+  `stop-color="#3a8"/><stop offset="1" stop-color="#e74"/></linearGradient></defs><g opacity=".9">` +
+  Array.from(
+    { length: 48 },
+    (_, i) =>
+      `<circle cx="${20 + (i % 8) * 31}" cy="${20 + Math.floor(i / 8) * 43}" r="28" fill="url(#g)" ` +
+      `fill-opacity=".6" stroke="#123" stroke-width="3"/>`,
+  ).join("") +
+  `</g></svg>`;
+/** How long one drawing of SVG_YARDSTICK takes on the PC the times here were set on (a laptop with an AMD Ryzen 7 PRO
+ *  7840U), in the slower of the web views it was measured in: WebKit 5 ms, Chromium 3.4 ms (5 Dec 2026). */
+export const SVG_YARDSTICK_MS = 5;
+/** On a computer that draws more slowly than that PC, the drawing at the smallest size may take as many times
+ *  SVG_DRAW_BUDGET_MS as the computer is slower, up to this many: a picture that draws within the time there is drawn in
+ *  up to 20 s on a computer four times slower, not refused. What a computer slower still cannot draw within 20 s is
+ *  refused in words that say it is the computer (SVG_DRAWS_SLOWLY), and nothing at all, a file made to take long
+ *  included, holds the smallest drawing longer than that. */
+export const SVG_MAX_SLOWNESS = 4;
 /** How long the browser is let take to read the SVG before a stroke of it is drawn. */
 export const SVG_DECODE_LIMIT_MS = 10_000;
 /** A stated size past this many pixels on either edge is no picture's size. */
@@ -86,6 +125,14 @@ export const SVG_TOO_DEEP: SvgProblem = {
 export const SVG_TOO_SLOW: SvgProblem = {
   why: "it would take too long to draw, even at the smallest size a picture is drawn at",
   tooBig: true,
+};
+/** A picture refused because this computer draws too slowly right now (planDrawing), not because the file asks too much:
+ *  the PC the times were set on would draw it in time. */
+export const SVG_DRAWS_SLOWLY: SvgProblem = {
+  why:
+    "this computer is drawing too slowly right now to finish it in time. Try again when the computer is " +
+    "less busy",
+  tooBig: false,
 };
 export const SVG_TEXT_GROWS: SvgProblem = {
   why: "it repeats its own text so many times that it would grow too large to draw",
@@ -665,4 +712,166 @@ export function trialAllowed(done: readonly DrawTrial[], scale: number, limitMs:
   if (!done.length) return true;
   if (done.length === 1) return done[0].ms * (scale / done[0].scale) ** 2 <= limitMs;
   return predictDraw([done[done.length - 2], done[done.length - 1]], scale) <= limitMs;
+}
+
+/** What planDrawing draws with (media/svgDraw.ts drawPrepared, or a computer made up in a test). */
+export interface TrialDrawer {
+  /** Draw the picture at `scale` of its full size and say how long the drawing took, in ms; why not, when it could not
+   *  be read to draw. */
+  trial(scale: number): Promise<number | SvgProblem>;
+  /** Draw SVG_YARDSTICK and say how long the drawing took, in ms. */
+  yardstick(): Promise<number>;
+  /** The time now, in ms. */
+  now(): number;
+}
+
+const bySize = (a: DrawTrial, b: DrawTrial): number => a.scale - b.scale;
+const lastTwo = (done: readonly DrawTrial[]): [DrawTrial, DrawTrial] => [
+  done[done.length - 2],
+  done[done.length - 1],
+];
+
+/** How long `draw` takes on average, drawn again and again until SVG_STEADY_MS have gone by: what a long drawing pays,
+ *  every stop a busy computer makes counted as often as it comes. */
+export async function steadily(
+  draw: () => Promise<number | SvgProblem>,
+  now: () => number,
+): Promise<number | SvgProblem> {
+  const started = now();
+  let sum = 0;
+  let runs = 0;
+  do {
+    const ms = await draw();
+    if (typeof ms !== "number") return ms;
+    sum += ms;
+    runs++;
+  } while (now() - started < SVG_STEADY_MS);
+  return sum / runs;
+}
+
+/** Draw trials up SVG_TRIALS from `from`, smallest first, each only while the ones before it predict it ends within
+ *  SVG_TRIAL_LIMIT_MS (trialAllowed). One slow trial may be all fixed cost (a map of many shapes), which a larger one
+ *  would cost no more of, so when the only trial drawn says no, one at half its size tells that from a drawing that grows.
+ *  Stops at a trial that took longer than any drawing may, and returns it; why not, when the drawer could not draw. */
+async function climb(
+  measure: (scale: number) => Promise<number | SvgProblem>,
+  done: DrawTrial[],
+  from: number,
+): Promise<SvgProblem | DrawTrial | null> {
+  const draw = async (scale: number): Promise<SvgProblem | DrawTrial | null> => {
+    const ms = await measure(scale);
+    if (typeof ms !== "number") return ms;
+    // Drawing larger never takes less: a trial already over the time ends the trials.
+    if (ms > SVG_DRAW_BUDGET_MS) return { scale, ms };
+    done.push({ scale, ms });
+    done.sort(bySize);
+    return null;
+  };
+  for (const scale of SVG_TRIALS.slice(from)) {
+    if (!trialAllowed(done, scale, SVG_TRIAL_LIMIT_MS)) {
+      if (done.length !== 1) break;
+      const stop = await draw(done[0].scale / 2);
+      if (stop) return stop;
+      if (!trialAllowed(done, scale, SVG_TRIAL_LIMIT_MS)) break;
+    }
+    const stop = await draw(scale);
+    if (stop) return stop;
+  }
+  return null;
+}
+
+/** The share of its full size (each edge) to draw a picture at, at least `minScale`, so the drawing ends in time; why not
+ *  when it cannot. A drawing cannot be stopped once it has started, so this is told before any of it is drawn, from trial
+ *  drawings at small sizes, never after.
+ *
+ *  First look: the trials drawn once each, as fast as the picture allows, and the largest size they predict draws within
+ *  SVG_DRAW_BUDGET_MS (drawPlan). A picture that draws in time is drawn at its own size, exactly as it always was.
+ *
+ *  Only when the first look would refuse the picture, a second: the trials it rested on are drawn again, each over and
+ *  over for SVG_STEADY_MS, their average kept, so a stop of the computer inside one short trial no longer reads as a
+ *  drawing a hundred times longer, and the ladder carries on from there. If not even the smallest size draws within the
+ *  time, SVG_YARDSTICK, drawn the same way, tells how many times more slowly than the PC the times were set on this
+ *  computer draws right now, and the smallest size is given that many times SVG_DRAW_BUDGET_MS, up to SVG_MAX_SLOWNESS
+ *  times: what draws in time there is drawn on a slower computer too, in the longer time that computer takes, instead of
+ *  being refused for being slow. Beyond that it is refused, and the words say whose the time is: SVG_DRAWS_SLOWLY when
+ *  that PC would have drawn it within SVG_DRAW_BUDGET_MS, SVG_TOO_SLOW when it would not have either. */
+export async function planDrawing(
+  drawer: TrialDrawer,
+  minScale: number,
+): Promise<number | SvgProblem> {
+  const first: DrawTrial[] = [];
+  const ended = await firstLook(drawer, first);
+  if (ended && "why" in ended) return ended;
+  const firstOver: DrawTrial | null = ended;
+  if (!firstOver && first.length >= 2) {
+    const scale = drawPlan(lastTwo(first), SVG_DRAW_BUDGET_MS, minScale);
+    if (scale !== null) return scale;
+  }
+
+  // The second look: the two trials the first look ended on, drawn again steadily, and the ladder on from them.
+  const looked = firstOver ? [...first, firstOver].sort(bySize) : first;
+  const drawnOnce = new Map(looked.map((t) => [t.scale, t.ms]));
+  const steady = (scale: number): Promise<number | SvgProblem> => {
+    const ms = drawnOnce.get(scale);
+    // A trial that took longer than a trial may is not drawn again, over and over: its one time stands.
+    if (ms !== undefined && !(ms <= SVG_TRIAL_LIMIT_MS)) return Promise.resolve(ms);
+    return steadily(() => drawer.trial(scale), drawer.now);
+  };
+  const second: DrawTrial[] = [];
+  let over: DrawTrial | null = null;
+  for (const { scale } of looked.slice(-2)) {
+    const ms = await steady(scale);
+    if (typeof ms !== "number") return ms;
+    if (ms > SVG_DRAW_BUDGET_MS) {
+      over = { scale, ms };
+      break;
+    }
+    second.push({ scale, ms });
+  }
+  if (!over) {
+    const next = (SVG_TRIALS as readonly number[]).indexOf(looked[looked.length - 1].scale) + 1;
+    const stopped = await climb(steady, second, next);
+    if (stopped && "why" in stopped) return stopped;
+    over = stopped;
+  }
+  // A trial that took longer than any drawing may is part of what is known, whether or not the second look came to it.
+  const known =
+    over ?? (firstOver && !second.some((t) => t.scale === firstOver.scale) ? firstOver : null);
+  const trials = known ? [...second, known].sort(bySize) : second;
+  let atMin = Infinity;
+  if (trials.length >= 2) {
+    const scale = drawPlan(lastTwo(trials), SVG_DRAW_BUDGET_MS, minScale);
+    if (scale !== null) return scale;
+    atMin = predictDraw(lastTwo(trials), minScale);
+  }
+
+  // Not even the smallest size draws within SVG_DRAW_BUDGET_MS here: how much more slowly than the PC the times were set
+  // on does this computer draw right now?
+  const yard = await steadily(() => drawer.yardstick(), drawer.now);
+  const slowness = typeof yard === "number" ? yard / SVG_YARDSTICK_MS : NaN;
+  if (atMin <= SVG_DRAW_BUDGET_MS * Math.min(SVG_MAX_SLOWNESS, Math.max(1, slowness)))
+    return minScale;
+  return atMin / Math.max(1, slowness) <= SVG_DRAW_BUDGET_MS ? SVG_DRAWS_SLOWLY : SVG_TOO_SLOW;
+}
+
+/** The first look's trials, into `done`: the first drawn twice, the second time warm (the first drawing of a picture also
+ *  reads what is written into it, a photo, and readies the browser's own stores, which a trial that paid for it would read
+ *  as a drawing that grows), unless it already took longer than a trial may; then up the ladder (climb). The trial that
+ *  took longer than any drawing may, if one did; why not, when the drawer could not draw. */
+async function firstLook(
+  drawer: TrialDrawer,
+  done: DrawTrial[],
+): Promise<SvgProblem | DrawTrial | null> {
+  const cold = await drawer.trial(SVG_TRIALS[0]);
+  if (typeof cold !== "number") return cold;
+  if (cold > SVG_DRAW_BUDGET_MS) return { scale: SVG_TRIALS[0], ms: cold };
+  let ms = cold;
+  if (cold <= SVG_TRIAL_LIMIT_MS) {
+    const warm = await drawer.trial(SVG_TRIALS[0]);
+    if (typeof warm !== "number") return warm;
+    if (warm > SVG_DRAW_BUDGET_MS) return { scale: SVG_TRIALS[0], ms: warm };
+    ms = warm;
+  }
+  done.push({ scale: SVG_TRIALS[0], ms });
+  return climb((scale) => drawer.trial(scale), done, 1);
 }

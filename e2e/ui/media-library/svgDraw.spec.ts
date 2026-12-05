@@ -351,17 +351,9 @@ test.describe("an SVG made to keep the web view drawing", () => {
   for (const [what, make] of CRAFTED)
     test(`ends within the time, refused in words or drawn smaller: ${what}`, async ({ page }) => {
       test.setTimeout(120_000);
-      const r = await page.evaluate(async (svg) => {
-        const m = await import("/src/media/svgDraw.ts");
-        const started = performance.now();
-        const drawn = await m.drawSvg(svg);
-        const ms = performance.now() - started;
-        return "why" in drawn
-          ? { ms, why: drawn.why }
-          : { ms, edge: Math.max(drawn.width, drawn.height) };
-      }, make());
+      const r = await drawTimed(page, make());
       expect(r.ms, JSON.stringify(r)).toBeLessThan(12_000);
-      if ("why" in r) expect(r.why).toMatch(/would take too long to draw/);
+      if ("why" in r) expect(r.why).toMatch(REFUSED_SLOW);
       else expect(r.edge).toBeGreaterThanOrEqual(1024);
     });
 
@@ -369,23 +361,134 @@ test.describe("an SVG made to keep the web view drawing", () => {
   test("effects as design tools write them come out exactly as the browser draws them whole, byte for byte", async ({
     page,
   }) => {
-    for (const [what, svg] of DESIGN_EFFECTS) {
-      const same = await page.evaluate(async (text) => {
-        const m = await import("/src/media/svgDraw.ts");
-        const p = m.prepareSvg(text);
-        if ("why" in p) return `refused: ${p.why}`;
-        const drawn = await m.drawSvg(text);
-        if ("why" in drawn) return `refused: ${drawn.why}`;
-        if (drawn.width !== p.width || drawn.height !== p.height)
-          return `drawn at ${drawn.width}x${drawn.height}, not ${p.width}x${p.height}`;
-        const whole = await m.rasterizeSvg(p);
-        if (drawn.png.length !== whole.length)
-          return `${drawn.png.length} bytes, not ${whole.length}`;
-        for (let i = 0; i < whole.length; i++)
-          if (drawn.png[i] !== whole[i]) return `byte ${i} differs`;
-        return "same";
-      }, svg);
-      expect.soft(same, what).toBe("same");
+    for (const [what, svg] of DESIGN_EFFECTS)
+      expect.soft(await drawnWhole(page, svg), what).toBe("same");
+  });
+});
+
+/** The words a picture refused for its time is given: too long to draw, or this computer drawing too slowly right now. */
+const REFUSED_SLOW = /would take too long to draw|drawing too slowly/;
+
+/** Draw `svg` with the app's drawer, timed: why it was refused, or the long edge it was drawn at. */
+function drawTimed(
+  page: Page,
+  svg: string,
+): Promise<{ ms: number; why: string } | { ms: number; edge: number }> {
+  return page.evaluate(async (text) => {
+    const m = await import("/src/media/svgDraw.ts");
+    const started = performance.now();
+    const drawn = await m.drawSvg(text);
+    const ms = performance.now() - started;
+    return "why" in drawn
+      ? { ms, why: drawn.why }
+      : { ms, edge: Math.max(drawn.width, drawn.height) };
+  }, svg);
+}
+
+/** "same" when the app's drawer draws `svg` at its own size, byte for byte as the browser draws it whole; else what
+ *  happened instead. */
+function drawnWhole(page: Page, svg: string): Promise<string> {
+  return page.evaluate(async (text) => {
+    const m = await import("/src/media/svgDraw.ts");
+    const p = m.prepareSvg(text);
+    if ("why" in p) return `refused: ${p.why}`;
+    const drawn = await m.drawSvg(text);
+    if ("why" in drawn) return `refused: ${drawn.why}`;
+    if (drawn.width !== p.width || drawn.height !== p.height)
+      return `drawn at ${drawn.width}x${drawn.height}, not ${p.width}x${p.height}`;
+    const whole = await m.rasterizeSvg(p);
+    if (drawn.png.length !== whole.length) return `${drawn.png.length} bytes, not ${whole.length}`;
+    for (let i = 0; i < whole.length; i++)
+      if (drawn.png[i] !== whole[i]) return `byte ${i} differs`;
+    return "same";
+  }, svg);
+}
+
+// The slowest computer ArtDaddy is made for, made on purpose (art-daddy/backlog#423). On 4 and 5 Dec GitHub's macOS 15
+// runner refused all five design samples above as "too long to draw", three times running, while the whole test drew
+// them in a few seconds: a slow, busy computer whose web view stops now and then for a tenth of a second or more, so a
+// trial of a few milliseconds that one stop falls in reads as a drawing a hundred times longer. Chromium makes such a
+// computer of any PC through the DevTools protocol: slowed twelve times over, it runs the page in bursts and stops it
+// 0.1 to 0.65 s at a time, and the lab PC (a Ryzen 7 PRO 7840U laptop) then draws these samples 8 to 20 times more
+// slowly. A host that already draws more slowly than the lab PC is slowed less, by the test's own yardstick, so every
+// host plays about the same computer. Only Chromium can be slowed so: WebKit runs the checks above at its own speed.
+const SLOWED = 12;
+/** On the slowest computer, how long a drawing at the smallest size may take, at most: four times the lab PC's five
+ *  seconds (media/svgPicture.ts SVG_MAX_SLOWNESS); everything around it (reading, trials, the PNG) as the 12 s above. */
+const SLOWEST_MS = 4 * 12_000;
+
+/** How many times more slowly than the lab PC this host draws right now, as the test itself measures it (not the drawer
+ *  it checks): a plain drawing of 48 shaded circles, 256 pixels square, takes 3.4 ms there in Chromium (5 Dec 2026). */
+function hostSlowness(page: Page): Promise<number> {
+  return page.evaluate(async () => {
+    const circles = Array.from(
+      { length: 48 },
+      (_, i) =>
+        `<circle cx="${20 + (i % 8) * 31}" cy="${20 + Math.floor(i / 8) * 43}" r="28" fill="url(#g)" fill-opacity=".6" stroke="#123" stroke-width="3"/>`,
+    ).join("");
+    const svg =
+      `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><defs><linearGradient id="g" x2="1" y2="1">` +
+      `<stop offset="0" stop-color="#3a8"/><stop offset="1" stop-color="#e74"/></linearGradient></defs>` +
+      `<g opacity=".9">${circles}</g></svg>`;
+    const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+    try {
+      const img = new Image();
+      img.src = url;
+      await img.decode();
+      const started = performance.now();
+      let sum = 0;
+      let runs = 0;
+      do {
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 256;
+        const g = canvas.getContext("2d")!;
+        const t = performance.now();
+        g.drawImage(img, 0, 0);
+        g.getImageData(0, 0, 1, 1);
+        sum += performance.now() - t;
+        runs++;
+        canvas.width = 0;
+      } while (performance.now() - started < 250);
+      return sum / runs / 3.4;
+    } finally {
+      URL.revokeObjectURL(url);
     }
   });
+}
+
+test.describe("on a computer as slow and busy as the slowest ArtDaddy is made for (Chromium slowed down)", () => {
+  test.skip(
+    ({ browserName }) => browserName !== "chromium",
+    "only Chromium's CPU can be slowed down",
+  );
+  test.beforeEach(async ({ page }) => {
+    await page.goto("/");
+    const host = await hostSlowness(page);
+    const rate = Math.max(2, Math.min(SLOWED, Math.round(SLOWED / Math.max(1, host))));
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Emulation.setCPUThrottlingRate", { rate });
+    test.info().annotations.push({
+      type: "slowed",
+      description: `host ${host.toFixed(2)} times the lab PC, CPU slowed ${rate} times`,
+    });
+  });
+
+  test("effects as design tools write them are drawn all the same, byte for byte", async ({
+    page,
+  }) => {
+    test.setTimeout(300_000);
+    for (const [what, svg] of DESIGN_EFFECTS)
+      expect.soft(await drawnWhole(page, svg), what).toBe("same");
+  });
+
+  for (const [what, make] of CRAFTED)
+    test(`ends within the time such a computer is given, refused in words or drawn smaller: ${what}`, async ({
+      page,
+    }) => {
+      test.setTimeout(240_000);
+      const r = await drawTimed(page, make());
+      expect(r.ms, JSON.stringify(r)).toBeLessThan(SLOWEST_MS);
+      if ("why" in r) expect(r.why).toMatch(REFUSED_SLOW);
+      else expect(r.edge).toBeGreaterThanOrEqual(1024);
+    });
 });
