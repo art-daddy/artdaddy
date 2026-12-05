@@ -1255,6 +1255,13 @@ describe("planning a drawing on a slow or busy computer", () => {
           expect(here.secondLook() + drawing, said).toBeLessThanOrEqual(
             BUDGET * slowness * (1 + 1e-9),
           );
+          // And no smaller than a trial at the smallest size or larger whose time fits what was left for the drawing: a
+          // drawing no larger than that trial ends no later.
+          if (here.yardsticks() === 0) return;
+          const room = Math.min(BUDGET, BUDGET * slowness - here.secondLook()) * (1 - 1e-6);
+          for (const t of here.trials)
+            if (t >= min && cost(c)(t) * slowness <= room)
+              expect(scale, `${said} ${t}`).toBeGreaterThanOrEqual(t);
         },
       ),
       { numRuns: 5000 },
