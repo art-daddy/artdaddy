@@ -825,8 +825,11 @@ async function climb(
  *  how many times more slowly than the PC the times were set on this computer draws right now, stops and all, against
  *  that PC's time in the same engine. From there to the end of the drawing, the second look's trials and the drawing
  *  together are given SVG_DRAW_BUDGET_MS as many times over as the computer is slower, up to SVG_MAX_SLOWNESS times (20
- *  s): what that PC's drawing is given, in the longer time this computer takes, and no more, so a file made to take long
- *  holds a computer four times slower 20 s at most after its first look, the time of every drawing counted. The trials the
+ *  s): what that PC's drawing is given, in the longer time this computer takes, and no more. The time of every drawing
+ *  counts, told before it starts from the drawings before it, so a file made to take long holds a computer four times
+ *  slower at most 20 s there, and the reading before it at most four times SVG_STEADY_MS and one drawing of the
+ *  yardstick (a stop of the computer that falls inside a drawing, which nothing can tell before, adds its own length);
+ *  the drawer lets the web view run between any two drawings (media/svgDraw.ts). The trials the
  *  first look rested on are drawn again the same way, their average kept, so a stop of the computer inside one short
  *  trial no longer reads as a drawing a hundred times longer, and the ladder carries on from there, each trial let take
  *  as many times SVG_TRIAL_LIMIT_MS as the computer is slower. A drawing of the second look starts only when, after it,
