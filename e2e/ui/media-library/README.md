@@ -43,6 +43,15 @@ side: effects as design tools write them (a card with five and with ten shadows,
 `src/test/svgSamples.ts`), and in `svgKinds.spec.ts` every kind, come out exactly as the browser draws them whole, at the
 same size, byte for byte.
 
+The same two sides run again on a computer made slow and busy on purpose (art-daddy/backlog#423): Chromium's CPU slowed
+twelve times over through the DevTools protocol (`Emulation.setCPUThrottlingRate`), which runs the page in bursts and
+stops it 0.1 to 0.65 s at a time, as GitHub's macOS 15 runner did when it refused all five design samples. A host that
+already draws more slowly than the lab PC is slowed less (the test's own yardstick), so every host plays about the same
+computer. There the design samples must still come out byte for byte, and every SVG made to keep the web view drawing
+must end within 48 s, the most the drawer gives the slowest computer (four times its 5 s, `SVG_MAX_SLOWNESS` in
+`src/media/svgPicture.ts`, where the plan and its property tests are). Only Chromium can be slowed so; WebKit runs the
+checks above at its own speed.
+
 Its real-app twin is `e2e/desktop/media-library/svg.mjs`, with its files written by hand in `svgFiles.mjs` (nothing is
 downloaded). `svgKinds.spec.ts` draws those same files with the drawer in both engines: each kind at its size with
 pixels known from its shapes, each hostile one refused in words or drawn without anything run or fetched. The lane covers
