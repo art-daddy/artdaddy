@@ -39,10 +39,12 @@ import {
   SVG_UNDRAWABLE,
   SVG_YARDSTICK,
   SVG_YARDSTICK_EDGE,
+  svgDrawnSize,
   svgDrawSize,
   svgOwnSize,
   svgSizeProblem,
   svgTextProblem,
+  svgTrialSize,
   svgViewBox,
   type DrawGraph,
   type DrawingEngine,
@@ -688,14 +690,6 @@ async function timeDrawing(img: HTMLImageElement, width: number, height: number)
   }
 }
 
-/** The picture's size at `scale` of its full size. */
-function sizeAt(svg: PreparedSvg, scale: number): { width: number; height: number } {
-  return {
-    width: Math.max(1, Math.round(svg.width * scale)),
-    height: Math.max(1, Math.round(svg.height * scale)),
-  };
-}
-
 /** The engine this web view draws with, told from the name it gives itself: every Chromium says Chrome, WebKit's web views
  *  never do, and any other browser is taken to draw as WebKit does. */
 function drawingEngine(): DrawingEngine {
@@ -742,7 +736,7 @@ export async function drawPrepared(svg: PreparedSvg): Promise<DrawnSvg | SvgProb
       {
         engine: drawingEngine(),
         trial: async (at) => {
-          const size = sizeAt(svg, at);
+          const size = svgTrialSize(svg, at);
           const img = await imageAt(full.img, size);
           if ("why" in img) return img;
           try {
@@ -768,14 +762,7 @@ export async function drawPrepared(svg: PreparedSvg): Promise<DrawnSvg | SvgProb
       Math.min(1, SVG_MIN_EDGE / long),
     );
     if (typeof scale !== "number") return scale;
-    const edge = scale >= 1 ? long : Math.max(SVG_MIN_EDGE, Math.floor(long * scale));
-    const size =
-      edge === long
-        ? { width: svg.width, height: svg.height }
-        : {
-            width: Math.max(1, Math.round((svg.width * edge) / long)),
-            height: Math.max(1, Math.round((svg.height * edge) / long)),
-          };
+    const size = svgDrawnSize(svg, scale);
     const img = await imageAt(full.img, size);
     if ("why" in img) return img;
     if (img.own) opened.push(img.own);

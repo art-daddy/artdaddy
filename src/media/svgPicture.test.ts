@@ -38,6 +38,7 @@ import {
   SVG_TRIAL_LIMIT_MS,
   SVG_UNDRAWABLE,
   SVG_YARDSTICK_MS,
+  svgDrawnSize,
   svgDrawSize,
   svgLengthPx,
   svgOwnSize,
@@ -46,6 +47,7 @@ import {
   svgTextProblem,
   svgTooBig,
   svgTooBigToTell,
+  svgTrialSize,
   svgViewBox,
   trialAllowed,
   type FilterStep,
@@ -678,6 +680,43 @@ describe("the size a picture is drawn at, from small trial drawings", () => {
     ];
     expect(trialAllowed(growing, 1 / 32, 2000)).toBe(false);
   });
+
+  it("draws a picture no larger on either edge than a trial at the same share or a larger one, whatever its pixels round to", () => {
+    // What makes the time of such a trial bound the drawing's (planDrawing): its long edge is rounded down, a trial's to
+    // the nearest pixel, and the other edge follows it.
+    const check = (full: { width: number; height: number }, s: number, t: number) => {
+      const drawn = svgDrawnSize(full, s);
+      const trial = svgTrialSize(full, t);
+      const said = JSON.stringify({ full, s, t, drawn, trial });
+      expect(drawn.width, said).toBeLessThanOrEqual(trial.width);
+      expect(drawn.height, said).toBeLessThanOrEqual(trial.height);
+    };
+    fc.assert(
+      fc.property(
+        fc.integer({ min: SVG_MIN_EDGE, max: SVG_MAX_EDGE }),
+        fc.integer({ min: 1, max: SVG_MAX_EDGE }),
+        fc.boolean(),
+        fc.double({ min: 0, max: 1, noNaN: true }),
+        fc.double({ min: 0, max: 1, noNaN: true }),
+        (long, other, wide, u, v) => {
+          const short = Math.min(long, other);
+          const full = wide ? { width: long, height: short } : { width: short, height: long };
+          // Every share planDrawing may give, from SVG_MIN_EDGE's up, and a trial at it or past it.
+          const min = Math.min(1, SVG_MIN_EDGE / long);
+          const s = min + (1 - min) * u;
+          check(full, s, s + (1 - s) * v);
+        },
+      ),
+      { numRuns: 3000 },
+    );
+    // The smallest share exactly, which a long edge of 3,000 pixels times it puts a hair under SVG_MIN_EDGE.
+    for (const long of [1025, 2047, 3000, 3333, 4095, 4096])
+      for (const short of [1, 3, 999, long]) {
+        const min = SVG_MIN_EDGE / long;
+        check({ width: long, height: short }, min, min);
+        check({ width: short, height: long }, min, min);
+      }
+  });
 });
 
 // The whole plan, on computers made up to be slow, busy, or both (art-daddy/backlog#423): on GitHub's macOS 15 runner
@@ -782,6 +821,12 @@ describe("planning a drawing on a slow or busy computer", () => {
    *  its picks over the numbers a double can hold, most of them a tiny fraction of the range. */
   const evenly = (max: number, min = 0) =>
     fc.integer({ min: Math.round(min * 100), max: Math.round(max * 100) }).map((n) => n / 100);
+  /** The share of its full size a square picture whose smallest share is `min` is drawn at for `scale` of it, its pixels
+   *  rounded as the drawer rounds them (svgDrawnSize): its trials, at its share halved and halved again, are whole pixels. */
+  const drawnShare = (scale: number, min: number) => {
+    const edge = Math.round(SVG_MIN_EDGE / min);
+    return svgDrawnSize({ width: edge, height: edge }, scale).width / edge;
+  };
   const costs = fc.record({
     fixed: fc.double({ min: 0, max: 3000, noNaN: true }),
     area: fc.double({ min: 0, max: 1e6, noNaN: true }),
@@ -1172,7 +1217,7 @@ describe("planning a drawing on a slow or busy computer", () => {
         async (c, slowness, engine, min) => {
           const here = computer({ cost: cost(c), slowness, engine });
           const scale = await planDrawing(here.drawer, min);
-          const drawing = typeof scale === "number" ? here.final(scale) : 0;
+          const drawing = typeof scale === "number" ? here.final(drawnShare(scale, min)) : 0;
           const given = BUDGET * Math.min(SVG_MAX_SLOWNESS, Math.max(1, slowness));
           const said = JSON.stringify({ c, slowness, engine, min, scale });
           expect(here.secondLook() + drawing, said).toBeLessThanOrEqual(given * (1 + 1e-9));
@@ -1183,6 +1228,34 @@ describe("planning a drawing on a slow or busy computer", () => {
         },
       ),
       { numRuns: 600 },
+    );
+    // And drawings of each kind of cost at once, in this computer's own milliseconds, on every computer up to
+    // SVG_MAX_SLOWNESS times slower: trials of a second or more, which take most of the time the computer is given, so the
+    // time left, not SVG_DRAW_BUDGET_MS, says how large it is drawn, between the trials at a quarter and a half of the size
+    // too, where the cube laid through those two predicts less than a drawing whose cost grows with its area takes.
+    const mixed = fc.record({
+      fixed: evenly(3500),
+      area: evenly(12_000),
+      cube: evenly(12_000),
+    });
+    await fc.assert(
+      fc.asyncProperty(
+        mixed,
+        evenly(SVG_MAX_SLOWNESS, 1),
+        fc.constantFrom<Engine>("chromium", "webkit"),
+        fc.constantFrom(0.5, 0.25),
+        async (m, slowness, engine, min) => {
+          const c = { fixed: m.fixed / slowness, area: m.area / slowness, cube: m.cube / slowness };
+          const here = computer({ cost: cost(c), slowness, engine });
+          const scale = await planDrawing(here.drawer, min);
+          const drawing = typeof scale === "number" ? here.final(drawnShare(scale, min)) : 0;
+          const said = JSON.stringify({ c, slowness, engine, min, scale });
+          expect(here.secondLook() + drawing, said).toBeLessThanOrEqual(
+            BUDGET * slowness * (1 + 1e-9),
+          );
+        },
+      ),
+      { numRuns: 5000 },
     );
   });
 
@@ -1248,6 +1321,24 @@ describe("planning a drawing on a slow or busy computer", () => {
         await planDrawing(computer({ cost: heavy, slowness: 5, engine }).drawer, 1),
         engine,
       ).toBe(SVG_DRAWS_SLOWLY);
+  });
+
+  it("draws, after the second look's trials, only a size whose drawing they bound within the time left, between two trials as well", async () => {
+    // The review's case (art-daddy/artdaddy#131): 650 ms whatever the size, and 1,200 ms more growing with the area and
+    // 2,000 with the cube of it at full size, on the PC; a picture of 4,096 pixels, four times slower. The second look's
+    // trials took 15.7 s up to half the size, and it was drawn at 0.45 of it, between the trials at a quarter and a half,
+    // where the cube laid through them predicts less than a drawing that grows with its area takes: 4.3 s, 20.05 s in all.
+    const mixed = cost({ fixed: 650, area: 1200, cube: 2000 });
+    for (const engine of ["chromium", "webkit"] as const) {
+      const here = computer({ cost: mixed, slowness: 4, engine });
+      const scale = await planDrawing(here.drawer, 0.25);
+      expect(scale, engine).toEqual(expect.any(Number));
+      expect(here.trials, engine).toContain(1 / 2);
+      expect(
+        here.secondLook() + here.final(drawnShare(scale as number, 0.25)),
+        engine,
+      ).toBeLessThanOrEqual(BUDGET * 4);
+    }
   });
 });
 

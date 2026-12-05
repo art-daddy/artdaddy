@@ -728,6 +728,33 @@ export function trialAllowed(done: readonly DrawTrial[], scale: number, limitMs:
   return !done.length || trialExpected(done, scale) <= limitMs;
 }
 
+/** The size, in whole pixels, a trial drawing at `scale` of a picture of `full` size is drawn at: each edge rounded. */
+export function svgTrialSize(
+  full: { width: number; height: number },
+  scale: number,
+): { width: number; height: number } {
+  return {
+    width: Math.max(1, Math.round(full.width * scale)),
+    height: Math.max(1, Math.round(full.height * scale)),
+  };
+}
+
+/** The size, in whole pixels, a picture of `full` size is drawn at for `scale` of it (planDrawing): its own from 1 up; else
+ *  its long edge rounded down, never under SVG_MIN_EDGE, and the other edge in proportion. At any share planDrawing gives,
+ *  never under SVG_MIN_EDGE's, no larger on either edge than a trial at that share or a larger one (svgTrialSize). */
+export function svgDrawnSize(
+  full: { width: number; height: number },
+  scale: number,
+): { width: number; height: number } {
+  const long = Math.max(full.width, full.height);
+  const edge = scale >= 1 ? long : Math.max(SVG_MIN_EDGE, Math.floor(long * scale));
+  if (edge === long) return { width: full.width, height: full.height };
+  return {
+    width: Math.max(1, Math.round((full.width * edge) / long)),
+    height: Math.max(1, Math.round((full.height * edge) / long)),
+  };
+}
+
 /** What planDrawing draws with (media/svgDraw.ts drawPrepared, or a computer made up in a test). */
 export interface TrialDrawer {
   /** The web view that draws: how much more slowly than the PC the times were set on this computer draws is told against
