@@ -73,7 +73,7 @@ const WORDS: Record<LatinLang | "en", ReadonlySet<string>> = {
     kısalttım şekilde`),
   id: words(`yang dan di ke dari untuk dengan ini itu sudah udah saya aku kamu anda tidak nggak gak
     akan bisa ada jadi juga atau pada sekarang telah agar supaya lagi karena dalam sebagai sama oke
-    sih dong aja detik`),
+    sih dong aja detik dihapus`),
 };
 
 /** Letters only some Latin-script languages use, either case (Indonesian has none). A letter several
