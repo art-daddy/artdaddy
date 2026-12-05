@@ -119,6 +119,31 @@ describe("each case's correct run passes the real harness, offline", () => {
   }
 });
 
+// The same correct run, its replies written with the curly apostrophe (’) instead of the straight one: the form every
+// apostrophe in the replies of the eval batch of 2 Dec 2026 took (art-daddy/backlog#361). A check that reads the reply
+// must read both alike, so every case whose correct run writes an apostrophe is replayed again, written the other way.
+describe("each case's correct run passes with its replies written with the curly apostrophe", () => {
+  const curly = (steps: readonly ReferenceStep[]): ReferenceStep[] =>
+    steps.map((step) =>
+      "text" in step ? { ...step, text: step.text.replace(/'/g, "\u2019") } : step,
+    );
+  const writesOne = (s: Scenario): boolean =>
+    (s.reference ?? []).some((step) => "text" in step && step.text.includes("'"));
+  const cases = ALL_SCENARIOS.filter((s) => !noReferenceYet(s.id) && writesOne(s));
+
+  // Guard the guard: the cases whose wording checks missed ’ on 2 Dec are among them.
+  it("replays the cases whose correct run writes an apostrophe", () => {
+    const ids = cases.map((s) => s.id);
+    for (const id of ["attach_never_arrived", "imp_missing_file", "mention_clip_no_longer_exists"])
+      expect(ids).toContain(id);
+  });
+
+  for (const s of cases)
+    it(s.id, async () => {
+      expect(await replayProblems({ ...s, reference: curly(s.reference ?? []) })).toEqual([]);
+    });
+});
+
 // The checks above must be able to fail: each is shown failing on a broken reference or reason.
 describe("the replay and the reason checks can fail", () => {
   const base = ALL_SCENARIOS.find((s) => s.id === "remove_last")!;
