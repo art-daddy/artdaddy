@@ -252,8 +252,9 @@ async function exercise(): Promise<void> {
     const phaseMs: Record<string, number> = {};
     const mark = (name: string) => { phaseMs[name] ??= performance.now() - started; };
     const options = { engine: "auto", quality: "medium", mode: fastEncoderProbe ? "fast" : "quality" } as const;
-    // A photo line is built as the Export dialog builds a whole-timeline export (the lean paths and their probe round, prepareRender);
-    // every other line keeps the plan this harness has always measured (0.27.0's recipe: no `lean`).
+    // A photo line takes the lean render paths of a whole-timeline export from the Export dialog (buildLeanRenderCommand, as prepareRender
+    // calls it: the current lean switches and their probe round), with this harness's own encoder settings and no branding; every other
+    // line keeps the plan this harness has always measured (0.27.0's recipe: no `lean`).
     const plan = photos?.plan === "export-dialog-lean" ? await buildLeanRenderCommand(context, timeline, stage, options)
       : buildRenderCommand(timeline, stage, options);
     mark("compiled");

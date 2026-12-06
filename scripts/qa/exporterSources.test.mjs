@@ -226,3 +226,35 @@ test("private-source failures remain blocked before native launch", { skip: !ffm
     await checkPictureControls(plain, rotated, leadIn);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+// The photo line makes its own inputs. A lead video shorter than its lead, a photo at the wrong size or two identical photos would
+// let that line's export pass on a picture it never asked for, and a photo held to the clip-length rule could never be prepared at all.
+test("the generated photo line prepares its lead video and distinct full-size photos before native launch", { skip: !ffmpeg }, async () => {
+  const definition = library.cases.find((entry) => entry.source === "generated-photos");
+  assert.ok(definition?.photos, "The library has no generated photo line");
+  assert.equal(library.sourceClasses[definition.source].realWorld, false);
+  const result = spawnSync(process.execPath, [driver, "--prepare-only"], { cwd: repository,
+    env: { ...process.env, ARTDADDY_QA_PROMISE_CASE: definition.id, ARTDADDY_QA_PROMISE_PROFILE: "16gb",
+      ARTDADDY_QA_SOURCE_MANIFEST: "", ARTDADDY_QA_FAST_QUALITY_SOURCE: "", ARTDADDY_QA_FAST_ENCODER_PROBE: "" },
+    encoding: "utf8", timeout: 120_000, maxBuffer: 2 * 1024 * 1024 });
+  const reported = `${result.stdout}\n${result.stderr}`.match(/SOURCE PREPARATION (\{[^\n]+\})/);
+  assert(reported, result.stderr);
+  const outcome = JSON.parse(reported[1]);
+  try {
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(outcome.sourceReady, true);
+    const record = JSON.parse(await readFile(path.join(outcome.output, "promise-library.json"), "utf8"));
+    assert.equal(record.status, "prepared");
+    assert.equal(record.sourceReady, true);
+    const { fixture } = JSON.parse(await readFile(path.join(outcome.root, "promise-input.json"), "utf8"));
+    assert.equal(fixture.realWorld, false);
+    assert.equal(fixture.paths.length, definition.photos.count + 1);
+    assert.equal(new Set(fixture.paths).size, fixture.paths.length);
+    const [lead, ...photos] = fixture.sources;
+    assert.deepEqual([lead.width, lead.height], [definition.width, definition.height]);
+    assert.ok(lead.duration >= definition.photos.leadSeconds, `The lead video (${lead.duration} s) is shorter than its ${definition.photos.leadSeconds} s`);
+    assert.equal(photos.length, definition.photos.count);
+    for (const photo of photos) assert.deepEqual([photo.width, photo.height], [definition.photos.width, definition.photos.height]);
+    assert.equal(new Set(photos.map((photo) => photo.sha256)).size, photos.length, "The generated photos must be distinct pictures");
+  } finally { await rm(outcome.root, { recursive: true, force: true }); }
+});
