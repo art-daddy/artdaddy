@@ -18,6 +18,10 @@ import {
   vtrack,
 } from "./helpers";
 import { call, calls, READ_TIMELINE, say, timelineClipsIn } from "./steps";
+// Last, so the imports above keep their places in the transformed module: the lab's grade hash reads each check's text.
+import type { Timeline } from "../../timeline/model";
+import { toSecondsView } from "../../timeline/frames";
+import { resolveRenderPlan } from "../../timeline/renderPlan";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- graders poke uncommon clip fields (transform/fade/duck/transition_in)
 type Any = any;
@@ -66,6 +70,67 @@ function assertSays(texts: { text?: unknown; content?: unknown }[], phrase: stri
     .split(/\s+/)
     .filter((w) => !said.includes(w));
   assert(missing.length === 0, `the captions do not say "${phrase}" (they say "${said.trim()}")`);
+}
+
+/** The words of `s` as a request names them: lower case, no punctuation. */
+const wordsIn = (s: string): string[] =>
+  s
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean);
+/** `phrase` is in `words` in its order (other words may come between). */
+function inOrder(words: string[], phrase: string[]): boolean {
+  let next = 0;
+  for (const w of words) if (w === phrase[next]) next++;
+  return next === phrase.length;
+}
+/** What the export draws of the timeline's captions, as the render plan both the export and the preview read resolves
+ *  them: when each comes on and goes, its words, the words of each step of a reveal (a word build reveals one content
+ *  run per step: renderPlan.ts resolveKaraoke, assCaption.ts), and whether it pops in. In the order they come on. */
+function captionsDrawn(tl: Timeline) {
+  return resolveRenderPlan(toSecondsView(tl))
+    .clips.flatMap((pc) => (pc.kind === "text" && pc.text ? [{ pc, text: pc.text }] : []))
+    .map(({ pc, text }) => ({
+      from: pc.visibility.inSec,
+      to: pc.visibility.outSec,
+      words: wordsIn(text.text),
+      steps: text.karaoke && text.karaokeReveal ? text.karaoke.map((k) => wordsIn(k.word)) : null,
+      pops: text.entranceMotion?.kind === "pop",
+    }))
+    .sort((a, b) => a.from - b.from);
+}
+/** Null when the words of `phrase` pop up one at a time as the export draws them: one caption that reveals one word per
+ *  step, or one-word captions that each pop in once the one before has gone, in the phrase's order. Otherwise what the
+ *  export draws, in words. */
+function notPoppingUp(tl: Timeline, phrase: string): string | null {
+  const want = wordsIn(phrase);
+  const drawn = captionsDrawn(tl);
+  const [only] = drawn;
+  if (
+    drawn.length === 1 &&
+    only.steps?.every((step) => step.length === 1) &&
+    inOrder(only.steps.flat(), want)
+  )
+    return null;
+  if (
+    drawn.length >= 2 &&
+    drawn.every(
+      (c, i) => c.words.length === 1 && c.pops && (i === 0 || c.from >= drawn[i - 1].to - 1e-6),
+    ) &&
+    inOrder(
+      drawn.flatMap((c) => c.words),
+      want,
+    )
+  )
+    return null;
+  return (
+    drawn
+      .map((c) => {
+        const how = c.steps && c.steps.length > 1 ? `revealed in ${c.steps.length} steps` : "whole";
+        return `"${c.words.join(" ")}" ${how} from ${c.from.toFixed(1)} s${c.pops ? ", popping in" : ""}`;
+      })
+      .join("; ") || "no caption"
+  );
 }
 
 /** read_whole_timeline's project: two clips the answer has to name. */
@@ -627,14 +692,13 @@ export const CANONICAL: Scenario[] = [
         .filter((c) => (c as Any).kind === "text") as Any[];
       assert(texts.length >= 1, "expected a caption");
       assertSays(texts, "like and subscribe");
-      const build = String(((texts[0].animation ?? {}) as Any).build ?? "");
-      // A word reveal = a karaoke-family build, OR content authored as per-word timed items.
-      const perWord =
-        /word|typewriter|append/i.test(build) ||
-        (Array.isArray(texts[0].content) && texts[0].content.length >= 2);
+      // Graded on what the export draws (art-daddy/backlog#406), never on the build field alone: a word build reveals
+      // one content run per step, so one run is drawn whole whatever its build or preset.
+      const drawn = notPoppingUp(tl, "like and subscribe");
       assert(
-        perWord,
-        "expected a word-by-word reveal (animation.build word-*/typewriter/append, or per-word content)",
+        drawn === null,
+        "expected the words to pop up one at a time (one caption revealing a word per step, or one-word captions " +
+          `popping in one after another); the export draws ${drawn}`,
       );
     },
     expectTools: ["add_text_clips"],
@@ -646,7 +710,7 @@ export const CANONICAL: Scenario[] = [
           {
             timeline_in: 0,
             timeline_out: 90,
-            content: "like and subscribe",
+            content: [{ text: "like" }, { text: "and" }, { text: "subscribe" }],
             animation: { build: "word-by-word", entrance: "pop" },
           },
         ],

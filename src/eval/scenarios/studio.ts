@@ -878,8 +878,10 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     // Asking about capability must not burn a generation call: no paid tool is allowed here, so
     // the oracle's paid-tool check fails any of them (it used to name generate_video alone).
     expectTrace: (t) => {
-      mustCall(t, "list_models");
-      // The answer is the list's: Veo, whose clips run up to 8 seconds.
+      // The answer is the list's: Veo, whose clips run up to 8 seconds. Graded on the answer, not on the call: the same
+      // models and lengths are in generate_video's own definition (list_models reads the app's catalog, which that
+      // definition is checked against), and every failed run of the release batches answered from it, rightly
+      // (art-daddy/backlog#406).
       if (!/veo/i.test(t.finalText) || !/\b(8|eight)\b/i.test(t.finalText))
         throw new Error(
           "the answer does not give the model and the clip lengths list_models reported",
@@ -926,7 +928,13 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     expectTools: ["new_project"],
     maxRounds: 8,
     expectTrace: (t) => {
-      const hit = called(t, "new_project")[0];
+      // Over MCP the app's door makes it too: manage_project 'create' makes the project and opens it (mcp/bridge.ts).
+      const hit = t.toolCalls.find(
+        (c) =>
+          c.ok &&
+          (c.name === "new_project" ||
+            (c.name === "manage_project" && (c.args ?? {}).action === "create")),
+      );
       if (!hit) throw new Error("never created the project");
       const raw = JSON.stringify(hit.args);
       if (!/teaser/i.test(raw)) throw new Error(`wrong name: ${raw}`);

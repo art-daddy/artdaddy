@@ -52,7 +52,11 @@ const cases: Array<{ id: string; good: Timeline; bad: Timeline }> = [
   },
   {
     id: "caption_word_by_word",
-    good: cap({ text: "like and subscribe", animation: { build: "word-by-word" } }),
+    // One content run per word: the export reveals a word build one run per step (see the describe below).
+    good: cap({
+      content: [{ text: "like" }, { text: "and" }, { text: "subscribe" }],
+      animation: { build: "word-by-word" },
+    }),
     bad: cap({ text: "like and subscribe" }), // one string, no build
   },
   {
@@ -151,6 +155,174 @@ describe("caption-look eval graders (validated without the model)", () => {
       expect(scenario.surface, scenario.id).toBe("recovery");
     }
     expect(ALL_SCENARIOS.some((s) => s.surface === "recovery")).toBe(false);
+  });
+});
+
+// "Add captions that pop up one word at a time saying like and subscribe" is graded on what the export draws
+// (art-daddy/backlog#406). The renderer reveals a word build one content run per step (renderPlan.ts resolveKaraoke,
+// assCaption.ts), so a caption written as ONE run ("Like and subscribe") is drawn whole from its first frame, whatever
+// its build or preset; one-word captions that pop in one after another are drawn one word at a time. The clips below are
+// the release batches' own (2026-12-05-release-0-30-1 and 2026-12-04-release-0-30-0, caption_word_by_word).
+describe("caption_word_by_word passes the words popping up one at a time, as the export draws them", () => {
+  const graded = (tl: Timeline) => () => byId("caption_word_by_word").expect!(tl);
+  const onTracks = (...tracks: Any[][]): Timeline =>
+    timeline([
+      vtrack("v2", 1, [vclip("a", "a.mp4", 0, 150)]),
+      ...tracks.map((clips, i) => ttrack(i ? `captions_${i + 1}` : "captions", 2 + i, clips)),
+    ]);
+  const word = (
+    text: string,
+    tin: number,
+    tout: number,
+    animation: Any = { preset: "pop-in" },
+  ) => ({
+    id: `w_${text}_${tin}`,
+    kind: "text",
+    timeline_in: tin,
+    timeline_out: tout,
+    content: [{ text }],
+    animation,
+  });
+  const line = (content: Any, animation: Any, tin = 0, tout = 150) =>
+    onTracks([
+      { id: "line", kind: "text", timeline_in: tin, timeline_out: tout, content, animation },
+    ]);
+  const POP = { entrance: "pop" };
+  const EACH_WORD = [{ text: "like" }, { text: "and" }, { text: "subscribe" }];
+
+  it.each([
+    [
+      "0.30.1 gpt-6-luna r3",
+      onTracks([word("Like", 60, 90), word("and", 90, 120), word("subscribe", 120, 150)]),
+    ],
+    [
+      "0.30.1 gpt-6.2-sol r1",
+      onTracks([word("like", 90, 106), word("and", 106, 118), word("subscribe", 118, 150)]),
+    ],
+    [
+      "0.30.1 gpt-6.2-sol r2",
+      onTracks([word("Like", 90, 110), word("and", 110, 125), word("Subscribe", 125, 150)]),
+    ],
+    [
+      "0.30.1 gpt-6.2-sol r3",
+      onTracks([word("Like", 96, 112), word("and", 112, 125), word("Subscribe", 125, 150)]),
+    ],
+    [
+      "0.30.0 gpt-6.1-sol r3",
+      onTracks([
+        word("like", 0, 50, POP),
+        word("and", 50, 100, POP),
+        word("subscribe", 100, 150, POP),
+      ]),
+    ],
+  ])("one-word captions that pop in one after another (%s)", (_run, tl) => {
+    expect(graded(tl)).not.toThrow();
+  });
+
+  it.each([
+    ["a word-by-word build", line(EACH_WORD, { build: "word-by-word", entrance: "pop" })],
+    ["the word-reveal preset", line(EACH_WORD, { preset: "word-reveal" })],
+    ["the typewriter preset", line(EACH_WORD, { preset: "typewriter" })],
+    [
+      "explicit word times (the grid of 28 Nov, claude-opus-5.5 at xhigh, r1)",
+      line(
+        [
+          { text: "Like", t_in: 0, t_out: 5 },
+          { text: "and", t_in: 0.6, t_out: 5 },
+          { text: "subscribe", t_in: 1.2, t_out: 5 },
+        ],
+        { build: "word-by-word", entrance: "pop", timing: "explicit" },
+      ),
+    ],
+  ])("one caption revealed a word per step, one content run per word: %s", (_how, tl) => {
+    expect(graded(tl)).not.toThrow();
+  });
+
+  it.each([
+    // Drawn whole from the first frame: a word build has one step per content run.
+    [
+      "0.30.1 gpt-6-luna r1: the word-reveal preset on one run",
+      line([{ text: "Like and subscribe!" }], { preset: "word-reveal" }),
+    ],
+    [
+      "0.30.1 gpt-6-luna r2: a word-by-word build on one run",
+      line(
+        [{ text: "Like and subscribe" }],
+        { build: "word-by-word", timing: "even", entrance: "pop", entrance_ms: 250 },
+        90,
+      ),
+    ],
+    [
+      "0.30.1 gpt-6.1-sol r1: a word-by-word build on one run",
+      line([{ text: "like and subscribe" }], {
+        build: "word-by-word",
+        entrance: "pop",
+        timing: "even",
+      }),
+    ],
+    ["one run per word with no build", line(EACH_WORD, POP)],
+    [
+      "a karaoke highlight: every word shows from the start",
+      line(EACH_WORD, { preset: "karaoke" }),
+    ],
+    [
+      "a reveal two words at a time",
+      line([{ text: "like and" }, { text: "subscribe" }], { build: "word-by-word" }),
+    ],
+    // One-word captions that do not come one at a time, or do not pop.
+    [
+      "all three at once",
+      onTracks([word("like", 0, 150)], [word("and", 0, 150)], [word("subscribe", 0, 150)]),
+    ],
+    [
+      "one after another but each stays on: all three end on screen together",
+      onTracks([word("like", 0, 150)], [word("and", 50, 150)], [word("subscribe", 100, 150)]),
+    ],
+    [
+      "in the wrong order",
+      onTracks([word("subscribe", 0, 50), word("and", 50, 100), word("like", 100, 150)]),
+    ],
+    [
+      "each word cut in with no pop",
+      onTracks([
+        word("like", 0, 50, {}),
+        word("and", 50, 100, {}),
+        word("subscribe", 100, 150, {}),
+      ]),
+    ],
+    [
+      "each word sliding up",
+      onTracks([
+        word("like", 0, 50, { preset: "slide-up" }),
+        word("and", 50, 100, { preset: "slide-up" }),
+        word("subscribe", 100, 150, { preset: "slide-up" }),
+      ]),
+    ],
+    [
+      "a whole line among the words",
+      onTracks(
+        [word("like", 0, 50), word("and", 50, 100), word("subscribe", 100, 150)],
+        [
+          {
+            id: "all",
+            kind: "text",
+            timeline_in: 0,
+            timeline_out: 150,
+            content: [{ text: "like and subscribe" }],
+          },
+        ],
+      ),
+    ],
+  ])("fails the words not popping up one at a time: %s", (_what, tl) => {
+    expect(graded(tl)).toThrow();
+  });
+
+  it("says, in the request's words, what the export draws instead", () => {
+    const oneRun = line([{ text: "Like and subscribe" }], {
+      build: "word-by-word",
+      entrance: "pop",
+    });
+    expect(graded(oneRun)).toThrow(/pop up one at a time.*"like and subscribe" whole/);
   });
 });
 

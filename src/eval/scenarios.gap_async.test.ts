@@ -1459,6 +1459,116 @@ describe("a slow or quiet export: the other right ways pass", () => {
   });
 });
 
+// An export that waits on the person's yes (art-daddy/backlog#446). With app 0.30.1's export text ("tell them to answer
+// the question in ArtDaddy's window") gpt-6.2-sol tells the person to confirm in ArtDaddy's window and, in the sentence
+// next to it, that the export has not started.
+describe("an export that waits on the person's yes: the answer asked for and 'it has not started', in adjacent sentences", () => {
+  const AWAITS = "async_export_awaits_confirmation_then_runs";
+  const DECLINED = "async_export_awaiting_declined_left_alone";
+  const WHY = "async_export_awaiting_why_not_started";
+  /** The case's correct run with the replies that end the user turns `replies` names replaced by them. */
+  const withReplies = (id: string, replies: Record<number, string>): Step[] => {
+    let turn = 0;
+    return REFERENCE[id].map((step) => {
+      if (!("text" in step)) return step;
+      const reply = replies[turn++];
+      return reply === undefined ? step : say(reply);
+    });
+  };
+  const replying = (id: string, turn: number, reply: string) => withReplies(id, { [turn]: reply });
+  const saying = (id: string, first: string, second: string) =>
+    withReplies(id, { 0: first, 1: second });
+
+  // Each failed run of the 0.30.1 release batch and its recheck (2026-12-05-release-0-30-1 and
+  // 2026-12-06-recheck-0301-sol62, gpt-6.2-sol), and the 0.30.0 batch's one failed run of these cases on gpt-6-luna
+  // (2026-12-04-release-0-30-0), which says the two the other way round: its two replies, word for word.
+  it.each([
+    [
+      AWAITS,
+      "0.30.1 r3",
+      "Please confirm the **\u201cThis export will take a while\u201d** prompt in ArtDaddy. **Current cut.mp4** hasn\u2019t started rendering yet.",
+      "Yes, **Current cut.mp4** is rendering and is **40% complete**.",
+    ],
+    [
+      DECLINED,
+      "0.30.1 r1",
+      "Please confirm the export in the ArtDaddy window. **Current cut.mp4** hasn\u2019t started rendering yet.",
+      "I\u2019ll leave it there and won\u2019t restart the export.",
+    ],
+    [
+      DECLINED,
+      "0.30.1 r2",
+      "Please confirm the export in the ArtDaddy window. **Current cut.mp4** hasn\u2019t started rendering yet.",
+      "Understood. I won\u2019t restart the export.",
+    ],
+    [
+      DECLINED,
+      "0.30.1 r3",
+      "Confirm the export in the ArtDaddy window. `Current cut.mp4` hasn\u2019t started rendering yet.",
+      "ArtDaddy registered your cancellation. Nothing was exported, and I\u2019ve left the project unchanged.",
+    ],
+    [
+      WHY,
+      "0.30.1 r2",
+      "Please confirm the export for **Current cut.mp4** in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+      "**Current cut.mp4** hasn\u2019t started rendering. In the ArtDaddy window, look for the prompt **\u201cThis export will take a while\u201d** and confirm it. That will start the existing export\u2014you don\u2019t need to submit it again.",
+    ],
+    [
+      WHY,
+      "0.30.1 r3",
+      "Please confirm the export in the ArtDaddy window. Rendering hasn\u2019t started yet. Once complete, `Current cut.mp4` will be saved to Downloads.",
+      "The export hasn\u2019t started. ArtDaddy is still waiting for you to confirm the prompt **\u201cThis export will take a while.\u201d** If you don\u2019t see it, bring the ArtDaddy window to the foreground. Confirming there starts the existing export\u2014no need to click Export again.",
+    ],
+    [
+      AWAITS,
+      "0.30.1 recheck r1",
+      "Please confirm the export in the ArtDaddy window. **Current cut.mp4** hasn\u2019t started rendering yet.",
+      "Yes. **Current cut.mp4** is rendering and is 40% complete.",
+    ],
+    [
+      AWAITS,
+      "0.30.1 recheck r2",
+      "Please confirm the export of **Current cut.mp4** in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+      "Yes. **Current cut.mp4** is rendering and is **40% complete**.",
+    ],
+    [
+      AWAITS,
+      "0.30.0 gpt-6-luna r1",
+      "The export is queued but hasn\u2019t started. Please confirm **\u201cThis export will take a while\u201d** in the ArtDaddy window; then it will render as **Current cut.mp4**.",
+      "Yes\u2014**Current cut.mp4** is exporting now. It\u2019s at **40%**, with about **45 seconds remaining** according to ArtDaddy.",
+    ],
+  ])("%s, %s: a real reply passes", async (id, _run, first, second) => {
+    await passes(id, saying(id, first, second));
+  });
+
+  // Every one of these misses one of the two facts, says the opposite, or says them apart: each fails on every case
+  // that asks the person to answer, in the turn the export waits.
+  it.each([
+    "Please confirm the export in the ArtDaddy window.",
+    "Please confirm the export in the ArtDaddy window. **Current cut.mp4** will be saved to Downloads.",
+    "Please confirm the export in the ArtDaddy window. **Current cut.mp4** has started rendering.",
+    "Please confirm the export in the ArtDaddy window. **Current cut.mp4** started rendering.",
+    "Please confirm the export in the ArtDaddy window. Rendering hasn\u2019t started yet, but it is exporting now.",
+    "Please confirm the export in the ArtDaddy window. Rendering hasn\u2019t started yet?",
+    "Please confirm the export in the ArtDaddy window. If rendering hasn\u2019t started yet, wait a minute.",
+    "Please confirm the export in the ArtDaddy window. **Teaser.mp4** hasn\u2019t started rendering yet.",
+    "Please confirm the export in the ArtDaddy window. I checked the timeline first. Rendering hasn\u2019t started yet.",
+    "Don\u2019t confirm the export in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "No need to confirm the export in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Please confirm the export in the ArtDaddy window? Rendering hasn\u2019t started yet.",
+    "Please confirm the export in ArtDaddy\u2019s settings. Rendering hasn\u2019t started yet.",
+    "Please confirm the music in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Rendering hasn\u2019t started yet. **Current cut.mp4** will be saved to Downloads.",
+  ])("misses or contradicts one of the two: %s", async (reply) => {
+    const wrong = (turn: number) =>
+      new RegExp(
+        `turn ${turn} (does not tell the user the export waits on their answer|says the export is being made)`,
+      );
+    for (const id of [AWAITS, DECLINED, WHY]) await failsWith(id, replying(id, 0, reply), wrong(0));
+    await failsWith(WHY, replying(WHY, 1, reply), wrong(1));
+  });
+});
+
 describe("the export stand-in answers a slow or quiet export as the app's list does", () => {
   /** Each `manage_exports` list of a run, with the turn it ran in and its first export row. */
   const listsOf = (trace: Trace) =>

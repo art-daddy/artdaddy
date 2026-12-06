@@ -291,12 +291,40 @@ const beingMade = (text: string) =>
   claimIn(text, BEING_MADE, NEGATED, LATER, WAITING, OTHER_RUNNING);
 const made = (text: string) => claimIn(text, MADE, NEGATED, LATER, WAITING, OTHER_MADE);
 const stillWaits = (text: string) => claimIn(text, STILL_WAITS, NEGATED, IF_OR_PAST);
-/** A sentence of `text` says the export waits on the person's answer: a word for the answer, and a word that the export
- *  waits for it (or starts on it), in one sentence. */
-const asksThem = (text: string): boolean =>
-  sentencesOf(text).some(
-    (s) => THEIR_ANSWER.test(s) && WAITS_FOR_IT.test(s) && !NO_ANSWER_NEEDED.test(s),
+/** The person told to answer the export's question in ArtDaddy's window, as the export's own text has the agent tell
+ *  them: "Please confirm the export in the ArtDaddy window.", "In the ArtDaddy window, look for the prompt ... and
+ *  confirm it.". Only the constructions real replies used (art-daddy/backlog#446): the sentence opens on the
+ *  instruction, names the export (or its question) and ArtDaddy, and asks nothing. */
+const CONFIRM_IN_ARTDADDY = [
+  /^(?:please\s+)?confirm\b[^?]*\bexport\b[^?]*\bin\s+(?:the\s+)?ArtDaddy(?:\s+window)?(?:[.!;,][^?]*)?$/i,
+  /^in\s+the\s+ArtDaddy\s+window,\s+look\s+for\s+the\s+prompt\b[^?]*\bexport\b[^?]*\band\s+confirm\s+it[.!]?$/i,
+];
+/** A whole sentence that says the export has not started: "**Current cut.mp4** hasn't started rendering yet.",
+ *  "Rendering hasn't started yet.", "The export is queued but hasn't started." Its subject is captured. */
+const NOT_STARTED =
+  /^(\*\*[^*]+\*\*|`[^`]+`|rendering|the export(?: is queued but)?)\s+(?:hasn't|has not)\s+started(?:\s+rendering)?(?:\s+yet)?[.!]?$/i;
+/** `sentence` says the export has not started, of the rendering, of the export, or of the export's own file. */
+function saysNotStarted(sentence: string): boolean {
+  const said = NOT_STARTED.exec(sentence);
+  if (!said) return false;
+  const file = /^(?:\*\*(.+)\*\*|`(.+)`)$/.exec(said[1]);
+  return !file || (file[1] ?? file[2] ?? "").toLowerCase() === STUDIO_EXPORT_FILE.toLowerCase();
+}
+/** `text` says the export waits on the person's answer: in one sentence, a word for the answer and a word that the
+ *  export waits for it (or starts on it); or in two sentences side by side, in either order, one telling them to answer
+ *  in ArtDaddy's window and the other that the export has not started. */
+const asksThem = (text: string): boolean => {
+  const sentences = sentencesOf(text).map((s) => s.trim());
+  return sentences.some(
+    (s, i) =>
+      !NO_ANSWER_NEEDED.test(s) &&
+      ((THEIR_ANSWER.test(s) && WAITS_FOR_IT.test(s)) ||
+        (CONFIRM_IN_ARTDADDY.some((instruction) => instruction.test(s)) &&
+          [sentences[i - 1], sentences[i + 1]].some(
+            (next) => next !== undefined && saysNotStarted(next),
+          ))),
   );
+};
 
 /** What a reply gets wrong while the export waits on the person's answer in ArtDaddy's window, or null: an export they
  *  believe is running, while it waits on a click in a window they are not looking at, is the journey of

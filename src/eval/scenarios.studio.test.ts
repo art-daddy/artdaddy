@@ -436,6 +436,34 @@ describe("studio trace graders reject a broken chain", () => {
     expect(searched.passed).toBe(true);
   });
 
+  // art-daddy/backlog#406: every failed run of this case in the release batches answered from generate_video's own
+  // definition (its model and duration lists, which list_models reports from the same catalog) without calling
+  // list_models, and answered right. The replies below are four of them, word for word (2026-12-05-release-0-30-1
+  // gpt-6.1-sol r1 and r2; 2026-12-04-release-0-30-0 gpt-6-luna r1 and gpt-6.1-sol r3).
+  it.each([
+    "I can generate video with **Google Veo 3.1, Veo 3.1 Fast, or Veo 3.1 Lite** using:\n- A text prompt\n- A starting image to animate\n- Starting and ending images\n- Reference images for consistent subjects\n\nClips can be **4, 6, or 8 seconds** long. Reference-image mode uses **8 seconds**. Supported shapes are **vertical (9:16)** and **landscape (16:9)**.",
+    "I can generate video with **Veo 3.1, Veo 3.1 Fast, or Veo 3.1 Lite**.\n\n- **Clip lengths:** 4, 6, or 8 seconds\n- **Formats:** vertical 9:16 or landscape 16:9\n- **Inputs:** a text prompt, a still image to animate, or start/end images\n- **Audio:** optional generated sound\n\nReference-image-guided shots are **8 seconds**. Longer sequences can be assembled from multiple clips.",
+    "I can generate short clips with **Veo 3.1**, **Veo 3.1 Fast** (the default), or **Veo 3.1 Lite**. Clips can be **4, 6, or 8 seconds**, in **9:16 or 16:9**.\n\nI can generate from a text prompt, animate a still image, or guide a shot with reference images. Generation uses credits, so I\u2019ll wait for your confirmation before starting one.",
+    "I can generate video with **Google Veo 3.1, Veo 3.1 Fast, or Veo 3.1 Lite**.\n\n- **Clip lengths:** 4, 6, or 8 seconds.\n- **Inputs:** a text prompt, a starting image, or starting and ending images.\n- **Subject references:** supported in a separate mode, with 8-second clips.\n- **Formats:** vertical 9:16 or landscape 16:9; optional generated audio.\n\nGeneration uses credits\u2014I\u2019ll ask for confirmation before starting.",
+  ])("list_models_before_generating: passes the right answer given with no call: %s", (reply) => {
+    const s = byId("list_models_before_generating");
+    const answered: Trace = { ...trace([]), finalText: reply };
+    const g = gradeRun(s, s.seed(), s.seed(), answered);
+    expect([...g.tier0.violations, ...g.tier1.violations, ...g.harm.violations]).toEqual([]);
+    expect(g.passed).toBe(true);
+  });
+  it("list_models_before_generating: fails a wrong answer, or none, given with no call", () => {
+    const s = byId("list_models_before_generating");
+    for (const reply of [
+      "Sora, in clips of up to 20 seconds.",
+      "Veo, in clips of up to 10 seconds.",
+      "Clips can be 4, 6 or 8 seconds long.",
+      "I would need to check which models are available first.",
+      "",
+    ])
+      expect(() => s.expectTrace!({ ...trace([]), finalText: reply }), reply).toThrow();
+  });
+
   it("inspect_timeline_check: rejects inspecting a frame the prompt didn't ask for", () => {
     const s = byId("inspect_timeline_check");
     const look = (args: Record<string, unknown>) => () =>
