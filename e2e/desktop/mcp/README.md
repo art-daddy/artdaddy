@@ -32,6 +32,27 @@ Output: `reports/qa/mcp/run-<stamp>/report.json`. Waits go to the shared timing 
 The panel's words for the other ways a port can be lost (another copy of ArtDaddy, a port Windows reserved), the
 setups' Copy and Install, and an agent talking to a signed-out app are the browser lane's: `e2e/ui/mcp/panel.spec.ts`.
 
+## Every tool, and undo, cancel and the instructions (`../mcpAllTools.desktop.mjs`, `../mcpBehaviour.desktop.mjs`)
+
+Two older WebDriver lanes beside the folder (`npm run e2e:mcp-alltools`, `npm run e2e:mcp-behaviour`), kept to today's
+tools (art-daddy/backlog#460: from 15 Sep to 6 Dec they called tools and parameters that no longer exist and failed the
+same on every build). They start the app themselves, so they run in the real-app slot, against the local QA server. Both
+make `sweep_alltools…` / `sweep_mcpbeh…` projects, send their exports to a folder beside the checkout, and remove what
+they made through the app (`mcpLaneHelpers.mjs`), never calling a paid tool.
+
+- `mcpAllTools`: the app's `tools/list` must be exactly the catalog's active tools (`src/contract/catalog.json`, read by the
+  lane, so a tool added later fails it until the lane drives it); a withdrawn tool must be neither listed nor callable;
+  every other tool is called, and the lane judges outcomes: the media `run_ffmpeg` wrote and `read_file` reads back, the
+  refusal of `read_file` on `internals/timeline.json` (by design: the timeline is `get_timeline`'s), `get_timeline` holding
+  the clips and the title, and the exported file on disk. Skipped, with their reason in the report: the paid tools
+  (`generate_image`, `generate_video`, `generate_voiceover`, `generate_music`, `video_ask`, `video_find_moment`), and
+  `get_transcript` and `download_video` (a 465 MB model, a real download).
+- `mcpBehaviour`: an MCP edit is undoable; `export` answers at once with a job id, `manage_exports` cancels it, and the
+  cancelled render leaves no file; a second client gets its own session; and the instructions an outside agent is given.
+  The shared system prompt reaches them only when the app holds a signed-in session (`src/mcp/instructions.ts` fetches it
+  with that session): the lane asks the page, and where there is none (the test sign-in has none) it says "skip" with that
+  reason and checks that the instructions are the MCP-only sections alone.
+
 ## Numbers written as text (`numberText.mjs`)
 
 What an outside agent's tool calls do when a number, or the canvas size, arrives as text (art-daddy/backlog#209,

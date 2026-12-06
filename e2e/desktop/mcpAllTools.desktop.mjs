@@ -5,10 +5,24 @@
 // records the tool's own ok/error, so a broken tool shows up as a failing row rather than as a
 // surprise the first time an external agent reaches for it.
 //
+// What "every tool" means is read from the app, not from this file: the tools/list the app answers must be exactly the
+// catalog's active tools (src/contract/catalog.json), a withdrawn tool must be neither listed nor callable, and every
+// listed tool is either driven here or named as skipped with its reason. A tool the lane never reaches fails it.
+//
 //   node e2e/desktop/mcpAllTools.desktop.mjs
-import { existsSync, mkdirSync, copyFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  copyFileSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 
+import { removeProjectsThroughApp } from "./mcpLaneHelpers.mjs";
 import { appBinary, newSession, projectsRoot, sleep, startDriver, waitFor } from "./webdriver.mjs";
 
 const URL = "http://127.0.0.1:19787/mcp";
@@ -17,21 +31,28 @@ const MEDIA_DIR = path.join(process.cwd(), "..", "_artdaddy-alltools");
 const VIDEO = path.join(MEDIA_DIR, "clip.mp4");
 const IMAGE = path.join(MEDIA_DIR, "still.png");
 const SUBS = path.join(MEDIA_DIR, "cues.srt");
-const NAME = `alltools${Date.now().toString().slice(-5)}`;
+const EXPORTED = path.join(MEDIA_DIR, "exported.mp4");
+// `sweep_` is the prefix every lane's throwaway project carries (qa skill, rule 6): the clean-up removes by it.
+const NAME = `sweep_alltools${Date.now().toString().slice(-5)}`;
 
-// Spend the signed-in user's credits through our proxy. Never called unattended.
-const CREDIT_TOOLS = new Set([
+const catalog = JSON.parse(
+  readFileSync(path.join(process.cwd(), "src", "contract", "catalog.json"), "utf8"),
+);
+const advertisedByCatalog = catalog.tools
+  .filter((t) => t.status === "active" && t.surfaces.includes("mcp"))
+  .map((t) => t.name);
+const withdrawn = catalog.tools.filter((t) => t.status === "withdrawn").map((t) => t.name);
+
+// Bill a vendor (Azure or Google) through our proxy: never called from a lane, whoever is watching.
+const PAID_TOOLS = new Set([
   "generate_image",
   "generate_video",
   "generate_voiceover",
   "generate_music",
   "video_ask",
   "video_find_moment",
-  "image_ask",
-  "vision_describe",
-  "find_content",
-  "extract_style",
 ]);
+const PAID_WHY = "bills a vendor — a lane never calls it";
 // Free, but too slow or too heavy to belong in a sweep.
 const HEAVY = new Map([
   ["get_transcript", "downloads a ~465 MB whisper model on first use"],
@@ -72,13 +93,30 @@ async function call(name, args = {}) {
     payload = block;
   }
   const failed =
+    !!out?.error ||
     out?.result?.isError === true ||
     (payload && typeof payload === "object" && payload.ok === false);
-  return { failed, payload, error: payload?.error ?? (failed ? String(block).slice(0, 120) : "") };
+  return {
+    failed,
+    payload,
+    error: out?.error?.message ?? payload?.error ?? (failed ? String(block).slice(0, 120) : ""),
+  };
+}
+
+/** A call that must be REFUSED: ok when the tool answers an error, FAIL when it goes through. */
+async function refused(label, name, args, pattern) {
+  try {
+    const r = await call(name, args);
+    if (!r.failed) return record(label, "fail", "was accepted, it must be refused");
+    if (pattern && !pattern.test(r.error)) return record(label, "fail", `refused, but: ${r.error}`);
+    record(label, "ok", `refused: ${r.error}`);
+  } catch (e) {
+    record(label, "fail", e.message);
+  }
 }
 
 async function step(name, args, pick) {
-  if (CREDIT_TOOLS.has(name)) return record(name, "skip", "spends credits — not run unattended");
+  if (PAID_TOOLS.has(name)) return record(name, "skip", PAID_WHY);
   if (HEAVY.has(name)) return record(name, "skip", HEAVY.get(name));
   try {
     const r = await call(name, typeof args === "function" ? args() : args);
@@ -134,7 +172,16 @@ try {
 
   const listed = (await rpc("tools/list", {}))?.result?.tools ?? [];
   console.log(`\n${listed.length} tools advertised\n`);
-
+  const listedNames = new Set(listed.map((t) => t.name));
+  const notListed = advertisedByCatalog.filter((n) => !listedNames.has(n));
+  const notInCatalog = [...listedNames].filter((n) => !advertisedByCatalog.includes(n));
+  record(
+    "tools/list = the catalog",
+    notListed.length || notInCatalog.length ? "fail" : "ok",
+    notListed.length || notInCatalog.length
+      ? `not listed: ${notListed.join(",") || "-"}; listed but not in the catalog: ${notInCatalog.join(",") || "-"}`
+      : `${listed.length} active tools`,
+  );
   // ---- projects ----
   await step("manage_project", { action: "list" });
   const made = await step("manage_project", { action: "create", name: NAME });
@@ -149,21 +196,61 @@ try {
   await step("duplicate_project", {});
   await step("open_project", { project: projectId });
 
+  // A withdrawn tool is gone for an agent: not listed, and a call by its name is refused as unknown (with no project
+  // open the app says so first, which is why this waits for one).
+  for (const name of withdrawn) {
+    if (listedNames.has(name)) record(`${name} (withdrawn)`, "fail", "still listed");
+    else await refused(`${name} (withdrawn)`, name, {}, /unknown tool/i);
+  }
+
   // ---- media ----
   const vid = await step("import_media", { source: { path: VIDEO } });
   const img = await step("import_media", { source: { path: IMAGE } });
   const videoRef = vid?.media_ref;
   const imageRef = img?.media_ref;
-  await step("probe_media", { media_ref: videoRef });
   await step("inspect_media", { media_ref: videoRef });
   await step("library_op", { action: "list" });
-  await step("clip_video", { media_ref: videoRef, start_s: 0, end_s: 1, output_name: "sub.mp4" });
   await step("crop_image", { media_ref: imageRef, bbox: { x: 0, y: 0, w: 50, h: 50 } });
   await step("run_ffmpeg", {
     inputs: [videoRef],
     args: ["-i", "{in0}", "-t", "1", "-c", "copy", "{out}"],
     output_name: "ff.mp4",
   });
+  // A command that writes text: its `output_ref` is the one thing read_file reads.
+  const measured = await step("run_ffmpeg", {
+    inputs: [videoRef],
+    args: [
+      "-i",
+      "{in0}",
+      "-t",
+      "1",
+      "-an",
+      "-vf",
+      "signalstats,metadata=mode=print:file={out}",
+      "-f",
+      "null",
+      "-",
+    ],
+    output_name: "stats.txt",
+  });
+  const statsRef = measured?.output_ref;
+  const read = await step(
+    "read_file",
+    { path_or_key: statsRef },
+    (p) => `${String(p?.content).length} chars`,
+  );
+  record(
+    "read_file gives what ffmpeg measured",
+    /lavfi\.signalstats/.test(String(read?.content)) ? "ok" : "fail",
+    String(read?.content).slice(0, 60),
+  );
+  // By design read_file does not read the project's own records: the timeline is get_timeline's.
+  await refused(
+    "read_file (the timeline)",
+    "read_file",
+    { path_or_key: "internals/timeline.json" },
+    /not readable|get_timeline/i,
+  );
 
   // ---- tracks ----
   await step("add_track", { kind: "video" });
@@ -178,7 +265,15 @@ try {
     ],
   });
   const clipIds = (added?.created ?? []).map((c) => c.clip_id);
-  await step("get_timeline", {});
+  const timeline = await step("get_timeline", {});
+  // The saved timeline, read the way an agent reads it: both placed clips come back by id.
+  record(
+    "get_timeline shows the placed clips",
+    clipIds.length === 2 && clipIds.every((id) => JSON.stringify(timeline).includes(id))
+      ? "ok"
+      : "fail",
+    `placed ${clipIds.join(",")}`,
+  );
   await step("inspect_timeline", {});
   await step("insert_clips", {
     at: 60,
@@ -223,21 +318,35 @@ try {
   await step("remove_tracks", { track_ids: [spare?.track_id ?? spare?.created?.track_id ?? "v3"] });
 
   // ---- deliverables + misc ----
-  await step("export", { format: "mp4", resolution: "720p" });
-  await step("manage_exports", { action: "list" });
+  // The file goes into the lane's own folder, and the lane judges the file, not the reply.
+  const exported = await step("export", { output_path: EXPORTED, resolution: "720p" });
+  const jobs = await step("manage_exports", { action: "list", wait_seconds: 60 });
+  const delivered = existsSync(EXPORTED) ? statSync(EXPORTED).size : 0;
+  record(
+    "export delivered a file",
+    delivered > 0 ? "ok" : "fail",
+    delivered > 0
+      ? `${delivered} bytes`
+      : `no file at the destination; export said ${JSON.stringify(exported).slice(0, 80)}; list ${JSON.stringify(jobs).slice(0, 80)}`,
+  );
   await step("pack_project", {});
-  await step("read_file", { path_or_key: "internals/timeline.json" });
+  // The saved timeline, read through get_timeline (read_file refuses it by design): the title is still on it.
+  const saved = await step("get_timeline", {});
+  record(
+    "get_timeline still holds the title",
+    titleId && JSON.stringify(saved).includes(titleId) ? "ok" : "fail",
+    String(titleId),
+  );
   await step("list_models", {});
 
   // ---- network / server-backed ----
   await step("web_search", { query: "video editing" });
   await step("youtube_search", { query: "b-roll" });
-  await step("get_page", { url: "https://example.com" });
   await step("video_get_metadata", { url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" });
   await step("get_page_image", { url: "https://example.com" });
 
-  // ---- credit tools: recorded as skipped so the report covers all 59 ----
-  for (const t of CREDIT_TOOLS) record(t, "skip", "spends credits — not run unattended");
+  // ---- paid tools: recorded as skipped, so the report names every advertised tool ----
+  for (const t of PAID_TOOLS) if (!results.some((r) => r.name === t)) record(t, "skip", PAID_WHY);
   for (const [t, why] of HEAVY) if (!results.some((r) => r.name === t)) record(t, "skip", why);
 
   // ---- coverage: every advertised tool must appear in the report ----
@@ -263,10 +372,22 @@ try {
   console.error("ERROR:", e.message);
   process.exitCode = 1;
 } finally {
+  // Put it back: the projects this run made go through the app (folder and registry entry); a folder it could not
+  // remove that way is removed from disk, which leaves the registry entry.
+  if (s) {
+    try {
+      const removed = await removeProjectsThroughApp(s, NAME, PROJECTS);
+      console.log(
+        `cleanup: ${removed.length} project(s) removed through the app, ${removed.filter((r) => !r.gone).length} still on disk`,
+      );
+    } catch (e) {
+      console.log(`cleanup: removal through the app failed: ${e.message}`);
+    }
+  }
   await s?.quit();
   driver?.kill();
   await sleep(600);
-  for (const d of readdirSync(PROJECTS).filter((n) => n.startsWith("alltools"))) {
+  for (const d of readdirSync(PROJECTS).filter((n) => n.startsWith(NAME))) {
     try {
       rmSync(path.join(PROJECTS, d), { recursive: true, force: true });
     } catch {
@@ -279,7 +400,7 @@ try {
   const home = process.env.USERPROFILE || process.env.HOME || "";
   const downloads = path.join(home, "Downloads");
   for (const f of (existsSync(downloads) ? readdirSync(downloads) : []).filter((n) =>
-    n.startsWith("alltools"),
+    n.startsWith(NAME),
   )) {
     try {
       rmSync(path.join(downloads, f), { force: true });

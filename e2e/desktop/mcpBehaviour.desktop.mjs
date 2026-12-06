@@ -4,14 +4,19 @@
 // a client's Stop actually stops work, and whether an external agent is handed the same
 // instructions the in-app agent runs under.
 import { execFileSync } from "node:child_process";
-import { readFileSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import path from "node:path";
 
+import { appHasSession, removeProjectsThroughApp } from "./mcpLaneHelpers.mjs";
 import { appBinary, newSession, projectsRoot, sleep, startDriver, waitFor } from "./webdriver.mjs";
 
 const URL = "http://127.0.0.1:19787/mcp";
 const PROJECTS = projectsRoot();
-const NAME = `mcpbeh${Date.now().toString().slice(-6)}`;
+// `sweep_` is the prefix every lane's throwaway project carries (qa skill, rule 6): the clean-up removes by it.
+const NAME = `sweep_mcpbeh${Date.now().toString().slice(-6)}`;
+// Exports go to the lane's own folder, never the person's Downloads.
+const EXPORT_DIR = path.join(process.cwd(), "..", "_artdaddy-mcpbeh");
+const EXPORT_FILE = path.join(EXPORT_DIR, "cancelled.mp4");
 
 const failures = [];
 function check(label, cond, detail) {
@@ -92,16 +97,41 @@ try {
   });
   const instructions = String(init.json?.result?.instructions ?? "");
   check("a session id is issued", !!sessionId, String(sessionId));
-  // The in-app agent's prompt opens with its role section; a short hand-written blurb would not
-  // contain it, which is exactly the drift this is guarding against.
-  check(
-    "instructions carry the shared system prompt, not a local summary",
-    instructions.includes("You are ArtDaddy") && instructions.length > 2000,
-    `${instructions.length} chars`,
-  );
-  check("they add the MCP-only project section", instructions.includes("manage_project"), "");
+  // src/mcp/instructions.ts puts the shared system prompt (the in-app agent's) first only when the app holds a
+  // signed-in session, because it fetches it from the server with that session. The test sign-in this lane runs
+  // under has none, so such an app sends its MCP-only sections alone; asked from the page, the lane knows which.
+  const shared = instructions.includes("You are ArtDaddy");
+  const signedIn = s ? await appHasSession(s).catch(() => null) : null;
+  if (signedIn === true || (signedIn === null && shared)) {
+    // The shared prompt opens with its role section; a short hand-written blurb would not contain it, which is
+    // exactly the drift this is guarding against.
+    check(
+      "instructions carry the shared system prompt, not a local summary",
+      shared && instructions.length > 2000,
+      `${instructions.length} chars`,
+    );
+  } else {
+    console.log(
+      "  skip the shared system prompt: this app holds no signed-in session, so its instructions are its own sections only",
+    );
+    check(
+      "a session-less app sends its own sections, not a piece of the shared prompt",
+      !shared && instructions.startsWith("# Projects"),
+      `${instructions.length} chars: ${instructions.slice(0, 60)}`,
+    );
+  }
   // Collapse whitespace: the policy text wraps in the source, so phrases straddle newlines.
   const flat = instructions.replace(/\s+/g, " ");
+  check(
+    "they add the MCP-only project section",
+    flat.includes("# Projects") && flat.includes("manage_project"),
+    flat.slice(0, 120),
+  );
+  check(
+    "they say a generation or export finishes after the turn ends",
+    /finish AFTER your turn ends/.test(flat),
+    flat.slice(0, 200),
+  );
   check(
     "they state the cost policy the UI would otherwise enforce",
     /SPEND THE USER'S CREDITS/i.test(flat) && /WAIT for the user to confirm/i.test(flat),
@@ -154,12 +184,10 @@ try {
   );
 
   const started = Date.now();
-  // USERPROFILE is Windows-only; undefined elsewhere made the join throw mid-suite.
-  const downloads = path.join(process.env.USERPROFILE || process.env.HOME || "", "Downloads");
-  const beforeFiles = new Set(readdirSync(downloads).filter((n) => n.endsWith(".mp4")));
+  mkdirSync(EXPORT_DIR, { recursive: true });
   const settled = await rpc("tools/call", {
     name: "export",
-    arguments: { format: "mp4", resolution: "1080p" },
+    arguments: { output_path: EXPORT_FILE, resolution: "1080p" },
   });
   const elapsed = Date.now() - started;
   const result = settled.json?.result;
@@ -196,7 +224,7 @@ try {
   // ffmpeg creates its output file the instant it starts, so the file EXISTING proves nothing —
   // what distinguishes "aborted" from "ran to completion" is whether it holds the whole timeline.
   await sleep(12_000);
-  const appeared = readdirSync(downloads).filter((n) => n.endsWith(".mp4") && !beforeFiles.has(n));
+  const appeared = readdirSync(EXPORT_DIR).filter((n) => n.endsWith(".mp4"));
   let rendered = 0;
   for (const f of appeared) {
     try {
@@ -209,18 +237,13 @@ try {
           "format=duration",
           "-of",
           "csv=p=0",
-          path.join(downloads, f),
+          path.join(EXPORT_DIR, f),
         ],
         { encoding: "utf8" },
       );
       rendered = Math.max(rendered, parseFloat(out.trim()) || 0);
     } catch {
       rendered = Math.max(rendered, 0); // unreadable = truncated, which is the cancelled case
-    }
-    try {
-      rmSync(path.join(downloads, f), { force: true });
-    } catch {
-      /* best effort */
     }
   }
   console.log(
@@ -254,10 +277,23 @@ try {
   console.error("ERROR:", e.message);
   failures.push(e.message);
 } finally {
+  // Put it back: the projects this run made go through the app (folder and registry entry); a folder it could not
+  // remove that way is removed from disk, which leaves the registry entry.
+  if (s) {
+    try {
+      const removed = await removeProjectsThroughApp(s, NAME, PROJECTS);
+      console.log(
+        `cleanup: ${removed.length} project(s) removed through the app, ${removed.filter((r) => !r.gone).length} still on disk`,
+      );
+    } catch (e) {
+      console.log(`cleanup: removal through the app failed: ${e.message}`);
+    }
+  }
   await s?.quit();
   driver?.kill();
   await sleep(600);
-  for (const d of readdirSync(PROJECTS).filter((n) => n.startsWith("mcpbeh"))) {
+  rmSync(EXPORT_DIR, { recursive: true, force: true });
+  for (const d of readdirSync(PROJECTS).filter((n) => n.startsWith(NAME))) {
     try {
       rmSync(path.join(PROJECTS, d), { recursive: true, force: true });
     } catch {
