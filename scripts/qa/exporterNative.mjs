@@ -143,7 +143,24 @@ if (promiseCase) {
   const paths = [];
   let mappedSource;
   try {
-  if (promiseCase.source !== "generated") {
+  if (promiseCase.source === "generated-photos") {
+    // A lead video, then photos that turn and zoom (art-daddy/backlog#276, #315): every input is made here, none is real-world.
+    const lead = path.join(root, "promise-lead.mp4");
+    const leadMade = spawnSync(executable("artdaddy-ffmpeg"), ["-y", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+      `testsrc2=s=${promiseCase.width}x${promiseCase.height}:r=${promiseCase.fps}:d=${promiseCase.photos.leadSeconds + 1}`,
+      "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p", lead], { encoding: "utf8" });
+    assert.equal(leadMade.status, 0, leadMade.error?.message ?? leadMade.stderr);
+    paths.push(lead);
+    for (let index = 0; index < promiseCase.photos.count; index++) {
+      const photo = path.join(root, `promise-photo-${index}.jpg`);
+      const made = spawnSync(executable("artdaddy-ffmpeg"), ["-y", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+        `testsrc2=s=${promiseCase.photos.width}x${promiseCase.photos.height}:r=1:d=1`,
+        "-vf", `hue=h=${index * 360 / promiseCase.photos.count}`, "-frames:v", "1", "-q:v", "3", "-pix_fmt", "yuvj420p", photo],
+        { encoding: "utf8" });
+      assert.equal(made.status, 0, made.error?.message ?? made.stderr);
+      paths.push(photo);
+    }
+  } else if (promiseCase.source !== "generated") {
     let asset = sourceClass.path ? path.join(repository, sourceClass.path) : null;
     const manifestPath = process.env.ARTDADDY_QA_SOURCE_MANIFEST;
     if (manifestPath) {
@@ -191,7 +208,9 @@ if (promiseCase) {
       "Original-audio measurement requires an actual source audio stream");
     const duration = Number(video.duration ?? metadata.format.duration);
     const required = promiseCase.durationSeconds / Math.floor(promiseCase.visualClips / promiseCase.videoLayers);
-    assert.ok(duration + 1 / promiseCase.fps >= required, "A promise fixture may not declare source footage beyond its actual end");
+    const isPhoto = !!promiseCase.photos && asset !== paths[0];
+    if (!isPhoto) assert.ok(duration + 1 / promiseCase.fps >= (promiseCase.photos ? promiseCase.photos.leadSeconds : required),
+      "A promise fixture may not declare source footage beyond its actual end");
     if (sourceClass.realWorld && promiseCase.kind === "promise")
       assert.ok(Math.max(video.width, video.height) <= 3840 && Math.min(video.width, video.height) <= 2160,
         "A source above 4K cannot qualify an inside-promise real-world case");
