@@ -14,19 +14,18 @@
 // kilobytes of SVG can ask for minutes of work (art-daddy/backlog#347). So how much drawing an SVG comes to is told
 // before any of it is drawn: what its references draw out to, how much work its effects ask for, how deep its layers
 // sit (prepareSvg); then how long it takes, from small trial drawings, which set the size it is drawn at, or say it
-// cannot be drawn in time (drawPrepared).
+// cannot be drawn in time, on this computer as it draws right now (drawPrepared, media/svgPicture.ts planDrawing).
 import {
   convolutionCells,
   drawnWork,
-  drawPlan,
   filterInputs,
   filterRegionShare,
   layerDepth,
   linksDocument,
   noiseOctaves,
+  planDrawing,
   SVG_DAMAGED,
   SVG_DECODE_LIMIT_MS,
-  SVG_DRAW_BUDGET_MS,
   SVG_EFFECTS_TOO_LONG,
   SVG_MAX_BLURS,
   SVG_MAX_EFFECT_WORK,
@@ -38,15 +37,19 @@ import {
   SVG_TOO_MUCH_WORK,
   SVG_TOO_SLOW,
   SVG_UNDRAWABLE,
+  SVG_YARDSTICK,
+  SVG_YARDSTICK_EDGE,
+  svgDrawnSize,
   svgDrawSize,
   svgOwnSize,
   svgSizeProblem,
   svgTextProblem,
+  svgTrialSize,
   svgViewBox,
-  trialAllowed,
   type DrawGraph,
-  type DrawTrial,
+  type DrawingEngine,
   type FilterStep,
+  type Look,
   type SvgProblem,
 } from "./svgPicture";
 
@@ -595,8 +598,24 @@ function markupAt(svg: PreparedSvg, width: number, height: number): string {
   );
 }
 
-/** Draw `img` onto a transparent canvas of `width` x `height` and encode it as a PNG. */
+/** A turn of the web view's event loop, before a drawing that holds the web view until it ends: what waits to run (a click,
+ *  a paint, a timer that is due) runs first, so a picture's trials and its drawing never hold the web view longer than
+ *  one drawing at a time (art-daddy/artdaddy#131: Chromium drew the trials one after another, with nothing let run in
+ *  between, for 31 s). A message posted to itself, not a timer: a hidden window's timers wait a second or more each. */
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => {
+      channel.port1.close();
+      resolve();
+    };
+    channel.port2.postMessage(null);
+  });
+}
+
+/** Draw `img` onto a transparent canvas of `width` x `height` and encode it as a PNG, after a turn of the event loop. */
 async function drawAt(img: HTMLImageElement, width: number, height: number): Promise<Uint8Array> {
+  await nextTurn();
   const canvas = document.createElement("canvas");
   try {
     canvas.width = width;
@@ -652,28 +671,44 @@ export async function rasterizeSvg(svg: PreparedSvg): Promise<Uint8Array> {
   }
 }
 
-/** Trial drawings, each this share of the picture's full size on each edge, smallest first, so the first costs next to
- *  nothing however heavy the picture is, and each is drawn only while what the ones before predict of it stays within
- *  SVG_TRIAL_LIMIT_MS. The last two drawn tell how the drawing grows (media/svgPicture.ts drawPlan): the closer they come
- *  to the full size, the less a few milliseconds of a busy computer weigh in what they predict of it (from trials at an
- *  eighth and a quarter, 10 ms more of the second reads as 0.7 s more of the full drawing; at a quarter and a half, as
- *  0.09 s), so a picture that draws at once is not refused for them. */
-const TRIALS = [1 / 64, 1 / 32, 1 / 16, 1 / 8, 1 / 4, 1 / 2] as const;
-/** The longest a trial drawing is let take, as predicted before it is drawn. */
-const SVG_TRIAL_LIMIT_MS = 2000;
-
-/** How long drawing `img` at `width` x `height` takes. A drawing is done only once a pixel of it is read, so one is read
- *  before the time is taken. The PNG is not part of it: the browser makes one when it is idle, so the time a PNG takes to
- *  come back says how busy the page was, not how much work the drawing is. */
-function timeDrawing(img: HTMLImageElement, width: number, height: number): number {
+/** How long drawing `img` at `width` x `height` takes, drawn after a turn of the event loop onto a canvas made with
+ *  `settings`. A drawing is done only once a pixel of it is read, so one is read before the time is taken. The PNG is not
+ *  part of it: the browser makes one when it is idle, so the time a PNG takes to come back says how busy the page was, not
+ *  how much work the drawing is.
+ *
+ *  Chromium keeps what a filter made of an image, for that image drawn just that way, and hands it back when the image is
+ *  drawn so again: drawn again at the same size, a trial of half a second came back in a millisecond, so trials drawn again
+ *  timed the kept picture, not the drawing (art-daddy/artdaddy#131). So a drawing the `again`-th of the image at this size
+ *  is drawn from a part of it narrower by `again` parts in a million: the same size in the same place, the same work, and
+ *  drawn a way it was never drawn before, which nothing kept is for. The first is drawn whole, as every drawing was. */
+async function timeDrawing(
+  img: HTMLImageElement,
+  width: number,
+  height: number,
+  again = 0,
+  settings?: CanvasRenderingContext2DSettings,
+): Promise<number> {
+  await nextTurn();
   const canvas = document.createElement("canvas");
   try {
     canvas.width = width;
     canvas.height = height;
-    const g = canvas.getContext("2d");
+    const g = canvas.getContext("2d", settings);
     if (!g) throw new Error("no 2D canvas");
     const started = performance.now();
-    g.drawImage(img, 0, 0, width, height);
+    if (again > 0)
+      g.drawImage(
+        img,
+        0,
+        0,
+        img.naturalWidth * (1 - again * 1e-6),
+        img.naturalHeight,
+        0,
+        0,
+        width,
+        height,
+      );
+    else g.drawImage(img, 0, 0, width, height);
     g.getImageData(0, 0, 1, 1);
     return performance.now() - started;
   } finally {
@@ -681,101 +716,128 @@ function timeDrawing(img: HTMLImageElement, width: number, height: number): numb
   }
 }
 
-/** The picture's size at `scale` of its full size. */
-function sizeAt(svg: PreparedSvg, scale: number): { width: number; height: number } {
-  return {
-    width: Math.max(1, Math.round(svg.width * scale)),
-    height: Math.max(1, Math.round(svg.height * scale)),
+/** timeDrawing, each drawing of an image at a size told how many of it at that size came before (its `again`), so no
+ *  drawing of the second look (media/svgPicture.ts planDrawing) it times, nor of the yardstick, is one the browser kept.
+ *  The first look's are drawn whole whatever came before them, its warm second drawing of the first trial included,
+ *  exactly as they always were, and counted all the same: the second look's first drawing of a size the first look drew
+ *  is drawn anew. */
+function drawingTimer(): (
+  img: HTMLImageElement,
+  width: number,
+  height: number,
+  look: Look,
+  settings?: CanvasRenderingContext2DSettings,
+) => Promise<number> {
+  const drawn = new Map<HTMLImageElement, Map<string, number>>();
+  return (img, width, height, look, settings) => {
+    const sizes = drawn.get(img) ?? new Map<string, number>();
+    drawn.set(img, sizes);
+    const size = `${width}x${height}`;
+    const again = sizes.get(size) ?? 0;
+    sizes.set(size, again + 1);
+    return timeDrawing(img, width, height, look === "first" ? 0 : again, settings);
   };
+}
+
+/** The canvas the yardstick (media/svgPicture.ts SVG_YARDSTICK) is drawn on in each engine. In Chromium, one that reads
+ *  back often, which it always draws with the CPU. The drawer's own canvas draws on the graphics chip when there is one
+ *  and waits for it to give the pixel back: the yardstick took 1.55 to 3.24 ms there in WebView2 on the PC the times were
+ *  set on, 1.38 to 1.50 ms on the CPU's canvas, and 1.32 to 1.41 ms on either without the chip (6 Dec 2026). So drawn on
+ *  the drawer's canvas, it would tell computers apart by their graphics chips, and SVG_YARDSTICK_MS could fit only one
+ *  kind; drawn by the CPU, it tells how fast and how busy the computer the web view runs on is, with a chip or without,
+ *  which is what stops and slows a drawing. In WebKit as before. */
+const YARDSTICK_CANVAS: Readonly<
+  Record<DrawingEngine, CanvasRenderingContext2DSettings | undefined>
+> = {
+  chromium: { willReadFrequently: true },
+  webkit: undefined,
+};
+
+/** The engine this web view draws with, told from the name it gives itself: every Chromium says Chrome, WebKit's web views
+ *  never do, and any other browser is taken to draw as WebKit does. */
+function drawingEngine(): DrawingEngine {
+  return /Chrome\//.test(navigator.userAgent) ? "chromium" : "webkit";
 }
 
 /** Whether this web view draws a filter, a mask or a pattern of an SVG image at the image's own size whatever size it
  *  is drawn at, as WebKit does (measured: a filter over 20,000 shapes took 2.4 s drawn at 64 pixels from the full
  *  image, 0.17 s from an image of its own at that size); Chromium draws them at the size asked (0.05 s either way), so
- *  there a large design file is read once rather than once a trial. Told from the name it gives itself: every Chromium
- *  says Chrome, WebKit's web views never do, and any other browser is taken to draw as WebKit does. */
+ *  there a large design file is read once rather than once a trial. */
 function drawsKeptWhole(): boolean {
-  return !/Chrome\//.test(navigator.userAgent);
+  return drawingEngine() === "webkit";
 }
 
-/** Draw prepared markup at the largest size, up to its own, that small trial drawings predict draws within
- *  SVG_DRAW_BUDGET_MS, its long edge at least SVG_MIN_EDGE (media/svgPicture.ts drawPlan); why not when not even
- *  that would. A drawing cannot be stopped once it has started, so the time is told before, never after. A picture
- *  that draws within the time is drawn at its own size, exactly as it always was. In WebKit, a trial, and a drawing
- *  smaller than the picture's own size, of a drawing WebKit would draw parts of at the full size whatever size is asked
- *  (`kept`) is an image of its own at that size. Browser-only. */
+/** Draw prepared markup at the largest size, up to its own, that small trial drawings predict draws in time, its long
+ *  edge at least SVG_MIN_EDGE; why not when not even that would (media/svgPicture.ts planDrawing, which also says how
+ *  much longer than SVG_DRAW_BUDGET_MS the smallest size may take on a computer drawing more slowly than the one the
+ *  times were set on). A drawing cannot be stopped once it has started, so the time is told before, never after. A
+ *  picture that draws within the time is drawn at its own size, exactly as it always was. In WebKit, a trial, and a
+ *  drawing smaller than the picture's own size, of a drawing WebKit would draw parts of at the full size whatever size is
+ *  asked (`kept`) is an image of its own at that size. Browser-only. */
 export async function drawPrepared(svg: PreparedSvg): Promise<DrawnSvg | SvgProblem> {
   const opened: string[] = [];
   const ownImages = !!svg.kept && drawsKeptWhole();
-  /** An image of the picture to draw at `size`: the full image, or one of its own at that size. */
+  /** An image of the picture to draw at `size`: the full image, or one of its own at that size (`own`, to let go of
+   *  once drawn when it is a trial's). */
   const imageAt = async (
     full: HTMLImageElement,
     size: { width: number; height: number },
-  ): Promise<HTMLImageElement | SvgProblem> => {
-    if (!ownImages || (size.width === svg.width && size.height === svg.height)) return full;
+  ): Promise<{ img: HTMLImageElement; own: string | null } | SvgProblem> => {
+    if (!ownImages || (size.width === svg.width && size.height === svg.height))
+      return { img: full, own: null };
     const own = await decoded(markupAt(svg, size.width, size.height));
     if ("why" in own) return own;
-    opened.push(own.url);
-    return own.img;
+    return { img: own.img, own: own.url };
   };
   try {
     const full = await decoded(svg.markup);
     if ("why" in full) return full;
     opened.push(full.url);
+    let yard: { img: HTMLImageElement; url: string } | null = null;
     const long = Math.max(svg.width, svg.height);
-    const done: DrawTrial[] = [];
-    /** Draw a trial at `scale`; why not, when it alone already takes longer than a drawing may. */
-    const trialAt = async (scale: number): Promise<SvgProblem | null> => {
-      const size = sizeAt(svg, scale);
-      const img = await imageAt(full.img, size);
-      if ("why" in img) return img;
-      const ms = timeDrawing(img, size.width, size.height);
-      // Drawing larger never takes less: a trial already over the time says no.
-      if (ms > SVG_DRAW_BUDGET_MS) return SVG_TOO_SLOW;
-      done.push({ scale, ms });
-      done.sort((a, b) => a.scale - b.scale);
-      return null;
-    };
-    // The first drawing of a picture also reads what is written into it (a photo) and readies the browser's own stores,
-    // which a trial that paid for it would read as a drawing that grows: the first trial is drawn again, warm, unless
-    // it already took longer than a trial may.
-    const cold = await trialAt(TRIALS[0]);
-    if (cold) return cold;
-    if (done[0].ms <= SVG_TRIAL_LIMIT_MS) {
-      done.length = 0;
-      const first = await trialAt(TRIALS[0]);
-      if (first) return first;
-    }
-    for (const scale of TRIALS.slice(1)) {
-      if (!trialAllowed(done, scale, SVG_TRIAL_LIMIT_MS)) {
-        // One slow trial may be all fixed cost (a map of many shapes), which a larger one would cost no more of: a trial
-        // at half its size tells that from a drawing that grows.
-        if (done.length !== 1) break;
-        const smaller = await trialAt(TRIALS[0] / 2);
-        if (smaller) return smaller;
-        if (!trialAllowed(done, scale, SVG_TRIAL_LIMIT_MS)) break;
-      }
-      const next = await trialAt(scale);
-      if (next) return next;
-    }
-    if (done.length < 2) return SVG_TOO_SLOW;
-    const scale = drawPlan(
-      [done[done.length - 2], done[done.length - 1]],
-      SVG_DRAW_BUDGET_MS,
+    const time = drawingTimer();
+    const engine = drawingEngine();
+    const scale = await planDrawing(
+      {
+        engine,
+        trial: async (at, look) => {
+          const size = svgTrialSize(svg, at);
+          const img = await imageAt(full.img, size);
+          if ("why" in img) return img;
+          try {
+            return await time(img.img, size.width, size.height, look);
+          } finally {
+            if (img.own) {
+              img.img.src = "";
+              URL.revokeObjectURL(img.own);
+            }
+          }
+        },
+        yardstick: async () => {
+          if (!yard) {
+            const read = await decoded(SVG_YARDSTICK);
+            // A yardstick that cannot even be read says nothing of how fast this computer draws: no more time for it.
+            if ("why" in read) return NaN;
+            yard = read;
+            opened.push(read.url);
+          }
+          return time(
+            yard.img,
+            SVG_YARDSTICK_EDGE,
+            SVG_YARDSTICK_EDGE,
+            "second",
+            YARDSTICK_CANVAS[engine],
+          );
+        },
+      },
       Math.min(1, SVG_MIN_EDGE / long),
     );
-    if (scale === null) return SVG_TOO_SLOW;
-    const edge = scale >= 1 ? long : Math.max(SVG_MIN_EDGE, Math.floor(long * scale));
-    const size =
-      edge === long
-        ? { width: svg.width, height: svg.height }
-        : {
-            width: Math.max(1, Math.round((svg.width * edge) / long)),
-            height: Math.max(1, Math.round((svg.height * edge) / long)),
-          };
+    if (typeof scale !== "number") return scale;
+    const size = svgDrawnSize(svg, scale);
     const img = await imageAt(full.img, size);
     if ("why" in img) return img;
-    return { png: await drawAt(img, size.width, size.height), ...size };
+    if (img.own) opened.push(img.own);
+    return { png: await drawAt(img.img, size.width, size.height), ...size };
   } finally {
     for (const url of opened) URL.revokeObjectURL(url);
   }

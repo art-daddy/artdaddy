@@ -27,7 +27,7 @@ import {
 } from "../media/formats";
 import { setSvgDrawer, stillPicture } from "../media/stillPicture";
 import { prepareSvg } from "../media/svgDraw";
-import { SVG_MAX_BYTES, SVG_TOO_SLOW } from "../media/svgPicture";
+import { SVG_DRAWS_SLOWLY, SVG_MAX_BYTES, SVG_TOO_SLOW } from "../media/svgPicture";
 import { importFileByReference } from "../lib/upload";
 import { imageProxyName, imageProxyRel, posterRel } from "../preview/proxyPaths";
 import {
@@ -1922,6 +1922,18 @@ describe("an SVG brought in through any door", () => {
         "is drawn at.",
     );
     expect(reasons()).toEqual(["image_too_large", "image_too_large", "image_too_large"]);
+  });
+
+  // A picture the computer is drawing too slowly right now (art-daddy/backlog#423) is refused in words that say it is the
+  // computer, and never reported as a file too large: the PC the times were set on would have drawn it in time.
+  it("refuses an SVG this computer draws too slowly right now in words that say so, not as too large", async () => {
+    setSvgDrawer(async () => SVG_DRAWS_SLOWLY);
+    const { error } = await refused(SVG);
+    expect(error).toBe(
+      "'logo.svg' can't be used as a picture: this computer is drawing too slowly right now to finish it in time. " +
+        "Try again when the computer is less busy.",
+    );
+    expect(reasons()).toEqual(["other"]);
   });
 
   // What a file is is told from all of it when its notes run long (art-daddy/backlog#350): one that only starts like an
