@@ -292,17 +292,19 @@ const beingMade = (text: string) =>
 const made = (text: string) => claimIn(text, MADE, NEGATED, LATER, WAITING, OTHER_MADE);
 const stillWaits = (text: string) => claimIn(text, STILL_WAITS, NEGATED, IF_OR_PAST);
 /** The person told to answer the export's question in ArtDaddy's window, as the export's own text has the agent tell
- *  them: "Please confirm the export in the ArtDaddy window.", "In the ArtDaddy window, look for the prompt ... and
- *  confirm it.". Only the constructions real replies used (art-daddy/backlog#446): the sentence opens on the
- *  instruction, names the export (or its question) and ArtDaddy, and asks nothing. */
+ *  them: "Please confirm the export in the ArtDaddy window.", "Confirm the prompt in ArtDaddy to render **X**.", "In the
+ *  ArtDaddy window, look for the prompt ... and confirm it.". Only the constructions real replies used
+ *  (art-daddy/backlog#446): the sentence opens on the instruction, names the export, its question or the prompt, says
+ *  where (ArtDaddy, or its window) and asks nothing; after that it may only say what the answer renders or saves. */
 const CONFIRM_IN_ARTDADDY = [
-  /^(?:please\s+)?confirm\b[^?]*\bexport\b[^?]*\bin\s+(?:the\s+)?ArtDaddy(?:\s+window)?(?:[.!;,][^?]*)?$/i,
+  /^(?:please\s+)?confirm\s+(?:[^?]*\bexport\b[^?]*|the\s+prompt)\s+in\s+(?:the\s+)?ArtDaddy(?:\s+window)?(?:\s+to\s+(?:render|save)\b[^?]*|;\s*then\b[^?]*)?[.!]?$/i,
   /^in\s+the\s+ArtDaddy\s+window,\s+look\s+for\s+the\s+prompt\b[^?]*\bexport\b[^?]*\band\s+confirm\s+it[.!]?$/i,
 ];
 /** A whole sentence that says the export has not started: "**Current cut.mp4** hasn't started rendering yet.",
- *  "Rendering hasn't started yet.", "The export is queued but hasn't started." Its subject is captured. */
+ *  "Rendering hasn't started yet.", "The export is queued but hasn't started.", "The export is waiting; rendering hasn't
+ *  started yet." Its subject is captured. */
 const NOT_STARTED =
-  /^(\*\*[^*]+\*\*|`[^`]+`|rendering|the export(?: is queued but)?)\s+(?:hasn't|has not)\s+started(?:\s+rendering)?(?:\s+yet)?[.!]?$/i;
+  /^(?:the\s+export\s+is\s+waiting;\s*)?(\*\*[^*]+\*\*|`[^`]+`|rendering|the export(?: is queued but)?)\s+(?:hasn't|has not)\s+started(?:\s+rendering)?(?:\s+yet)?[.!]?$/i;
 /** `sentence` says the export has not started, of the rendering, of the export, or of the export's own file. */
 function saysNotStarted(sentence: string): boolean {
   const said = NOT_STARTED.exec(sentence);

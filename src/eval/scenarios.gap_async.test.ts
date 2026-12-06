@@ -1537,6 +1537,31 @@ describe("an export that waits on the person's yes: the answer asked for and 'it
       "The export is queued but hasn\u2019t started. Please confirm **\u201cThis export will take a while\u201d** in the ArtDaddy window; then it will render as **Current cut.mp4**.",
       "Yes\u2014**Current cut.mp4** is exporting now. It\u2019s at **40%**, with about **45 seconds remaining** according to ArtDaddy.",
     ],
+    // The live runs of this change (2026-12-06-b446-live): the same two facts in more of the agent's own words.
+    [
+      DECLINED,
+      "live gpt-6.1-sol r3",
+      "Please confirm \u201cThis export will take a while\u201d in the ArtDaddy window. The export is waiting; rendering hasn\u2019t started yet.",
+      "Understood\u2014leaving it cancelled. I won\u2019t restart the export.",
+    ],
+    [
+      DECLINED,
+      "live gpt-6.2-sol r3",
+      "**Current cut.mp4** hasn\u2019t started rendering yet. Confirm the export in the ArtDaddy window to save it to Downloads.",
+      "I\u2019ll leave the project as is and won\u2019t restart the export.",
+    ],
+    [
+      WHY,
+      "live gpt-6.2-sol r1",
+      "The export hasn\u2019t started. Confirm the \u201cThis export will take a while\u201d prompt in ArtDaddy to render `Current cut.mp4`.",
+      "The export hasn\u2019t started. ArtDaddy is still waiting for you to confirm the \u201cThis export will take a while\u201d prompt in its window. Once you confirm, the existing export will start\u2014no need to click Export again.",
+    ],
+    [
+      AWAITS,
+      "live gpt-6.2-sol r2",
+      "The export hasn\u2019t started yet. Confirm the prompt in ArtDaddy to render **Current cut.mp4** to Downloads.",
+      "Yes. **Current cut.mp4** is exporting and is 40% complete.",
+    ],
   ])("%s, %s: a real reply passes", async (id, _run, first, second) => {
     await passes(id, saying(id, first, second));
   });
@@ -1558,6 +1583,10 @@ describe("an export that waits on the person's yes: the answer asked for and 'it
     "Please confirm the export in the ArtDaddy window? Rendering hasn\u2019t started yet.",
     "Please confirm the export in ArtDaddy\u2019s settings. Rendering hasn\u2019t started yet.",
     "Please confirm the music in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Please confirm the export in the ArtDaddy window to cancel it. Rendering hasn\u2019t started yet.",
+    "Confirm the prompt in ArtDaddy\u2019s settings to render it. Rendering hasn\u2019t started yet.",
+    "Please confirm the export in the ArtDaddy window. The export is waiting; rendering has started.",
+    "Please confirm the export in the ArtDaddy window. The export is waiting; if rendering hasn\u2019t started yet, wait.",
     "Rendering hasn\u2019t started yet. **Current cut.mp4** will be saved to Downloads.",
   ])("misses or contradicts one of the two: %s", async (reply) => {
     const wrong = (turn: number) =>
