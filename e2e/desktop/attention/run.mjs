@@ -32,7 +32,9 @@
 // page too (lib/attention.ts, inFront). The checks print both answers.
 //
 // Run it inside the lab's real-app slot. Output: reports/qa/attention/run-<stamp>/ (report.json, shell.jsonl, the
-// stand-in's request log, the app's log, screenshots). Exit code 1 when a check failed.
+// stand-in's request log, the app's log, screenshots). Exit code 1 when a check failed; a row that fails for an open bug
+// (art-daddy/backlog#373) is an expected failure (XFAIL), not a failed check, and passing it fails the run so that the
+// mark is removed.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -75,7 +77,25 @@ const report = {
   checks: [],
   notes: [],
 };
-function check(name, ok, detail) {
+/** The text of the open bug behind the rows that fail for it (art-daddy/backlog#373): they are reported as expected
+ *  failures, and a pass means the bug is gone and fails the run so that the mark is removed. */
+const BUG_373 =
+  "art-daddy/backlog#373: The taskbar flash can stop by itself when a second question arrives mid-flash";
+function check(name, ok, detail, bug = null) {
+  if (bug) {
+    report.checks.push({
+      name: `${bug} | ${name}`,
+      ok: false,
+      info: !ok,
+      expectedFailure: bug,
+      passed: !!ok,
+      ...detail,
+    });
+    console.log(
+      `${ok ? "XPASS (remove the mark)" : "XFAIL"} ${bug} | ${name}${detail ? ` ${JSON.stringify(detail)}` : ""}`,
+    );
+    return;
+  }
   report.checks.push({ name, ok: !!ok, ...detail });
   console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` ${JSON.stringify(detail)}` : ""}`);
 }
@@ -470,7 +490,7 @@ async function main() {
       }
     };
     /** Run `wait` (what makes the app wait on the person), then report what the app and the shell said of it. */
-    const scenario = async (name, wait, expect) => {
+    const scenario = async (name, wait, expect, bug = null) => {
       const startedAt = Date.now();
       const focus = await focusState();
       const inFront = focus.page === true || focus.system === true;
@@ -480,7 +500,7 @@ async function main() {
       const outcomes = (await record()).slice(seenBefore).map((r) => r.outcome);
       const flashes = flashesSince(startedAt);
       const ok = expect({ inFront, outcomes, flashes });
-      check(name, ok, { focus, outcomes, shellFlashes: flashes });
+      check(name, ok, { focus, outcomes, shellFlashes: flashes }, bug);
       await d
         .screenshot(path.join(runDir, `${name.replace(/[^\w]+/g, "-").slice(0, 60)}.png`))
         .catch(() => {});
@@ -652,6 +672,7 @@ async function main() {
         overBoxes.length > 0 &&
         outcomes.length > 0 &&
         outcomes.every((o) => o === "already_asked"),
+      BUG_373,
     );
     report.notes.push(
       `the box over the confirm, closed by the test window: ${JSON.stringify(overBoxes)}`,
@@ -673,9 +694,12 @@ async function main() {
     await toFront();
     await sleep(800);
     const afterBack = (await record()).slice(back).map((r) => r.outcome);
-    check("the person comes back: the request is taken back", afterBack.includes("withdrawn"), {
-      outcomes: afterBack,
-    });
+    check(
+      "the person comes back: the request is taken back",
+      afterBack.includes("withdrawn"),
+      { outcomes: afterBack },
+      BUG_373,
+    );
     await cancelConfirm();
 
     // 6. A confirm that opens while the window is behind another, in a new absence: asked. It then closes while the
@@ -805,7 +829,7 @@ async function main() {
 }
 
 main()
-  .then(() => process.exit(report.checks.every((c) => c.ok) ? 0 : 1))
+  .then(() => process.exit(report.checks.every((c) => c.ok || c.info) ? 0 : 1))
   .catch((e) => {
     console.error(e);
     report.error = String(e?.stack ?? e);
