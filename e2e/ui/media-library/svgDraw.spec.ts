@@ -381,8 +381,9 @@ test.describe("an SVG made to keep the web view drawing", () => {
   // and hands it back when the picture is drawn that way again. The second look drew a trial of half a second again and
   // again, a millisecond each, and took that for its time: sixteen blurs were drawn whole 8 s after the computer was read,
   // where 5 s was given. Sixteen dilations over noise are refused by the first look on any computer, so their second
-  // look draws its trials again here.
-  test("times every trial it draws again as a drawing, never as a picture the browser kept", async ({
+  // look draws its trials again here. The first look draws its trials as it always did, the first one twice, the second
+  // time warm (and so, in Chromium, perhaps kept): only the second look's drawings are judged.
+  test("times every trial its second look draws again as a drawing, never as a picture the browser kept", async ({
     page,
     browserName,
   }) => {
@@ -392,15 +393,19 @@ test.describe("an SVG made to keep the web view drawing", () => {
     );
     test.setTimeout(120_000);
     const r = await drawTimed(page, KEPT);
-    test.info().annotations.push({ type: "drawings", description: JSON.stringify(r.sizes) });
+    test.info().annotations.push({
+      type: "drawings",
+      description: JSON.stringify({ sizes: r.sizes, firstLook: r.looked }),
+    });
     expect(r.yardsticks, "the second look ran").toBeGreaterThan(0);
     let again = 0;
     for (const [size, ms] of Object.entries(r.sizes)) {
-      // A drawing of 20 ms or more, drawn again: no drawing of it again a tenth as long.
-      if (ms.length < 2 || ms[0] < 20) continue;
-      again += ms.length - 1;
+      // A drawing of 20 ms or more, drawn again by the second look: no drawing of it there a tenth as long.
+      const second = ms.slice(Math.max(1, r.looked[size] ?? 0));
+      if (!second.length || ms[0] < 20) continue;
+      again += second.length;
       expect(
-        Math.min(...ms.slice(1)),
+        Math.min(...second),
         `${size}: ${ms.length} drawings, ${ms.slice(0, 8).join(", ")} ms ...`,
       ).toBeGreaterThan(ms[0] / 10);
     }
@@ -416,9 +421,11 @@ const KEPT = box(
 );
 
 /** What drawTimed saw: every drawing of the picture the drawer timed, by its size (canvas width x height), in the order
- *  drawn, each in ms from drawImage to the pixel read back; and how many drawings were of the yardstick. */
+ *  drawn, each in ms from drawImage to the pixel read back; how many of each size the first look drew (those before the
+ *  first drawing of the yardstick); and how many drawings were of the yardstick. */
 interface Timed {
   sizes: Record<string, number[]>;
+  looked: Record<string, number>;
   yardsticks: number;
 }
 
@@ -434,6 +441,7 @@ function drawTimed(page: Page, svg: string): Promise<Timed> {
       const getImageData = proto.getImageData;
       const open: { key: string; started: number }[] = [];
       const sizes: Record<string, number[]> = {};
+      const looked: Record<string, number> = {};
       let yardsticks = 0;
       proto.drawImage = function (this: CanvasRenderingContext2D, ...args: unknown[]) {
         const img = args[0] as HTMLImageElement;
@@ -448,12 +456,15 @@ function drawTimed(page: Page, svg: string): Promise<Timed> {
       proto.getImageData = function (this: CanvasRenderingContext2D, ...args: unknown[]) {
         const read = (getImageData as (...a: unknown[]) => ImageData).apply(this, args);
         const d = open.pop();
-        if (d) (sizes[d.key] ??= []).push(Math.round((performance.now() - d.started) * 100) / 100);
+        if (d) {
+          (sizes[d.key] ??= []).push(Math.round((performance.now() - d.started) * 100) / 100);
+          if (!yardsticks) looked[d.key] = (looked[d.key] ?? 0) + 1;
+        }
         return read;
       } as typeof getImageData;
       try {
         await m.drawSvg(text);
-        return { sizes, yardsticks };
+        return { sizes, looked, yardsticks };
       } finally {
         proto.drawImage = drawImage;
         proto.getImageData = getImageData;

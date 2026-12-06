@@ -775,14 +775,19 @@ export function svgDrawnSize(
   };
 }
 
+/** Which of planDrawing's looks a trial drawing is for. The first draws each trial once (the first twice, the second time
+ *  warm), and is drawn exactly as it always was; the second draws trials again and again and averages them, so each of its
+ *  drawings must be one the web view draws, never a picture it kept of an earlier one (media/svgDraw.ts timeDrawing). */
+export type Look = "first" | "second";
+
 /** What planDrawing draws with (media/svgDraw.ts drawPrepared, or a computer made up in a test). */
 export interface TrialDrawer {
   /** The web view that draws: how much more slowly than the PC the times were set on this computer draws is told against
    *  that engine's own time for SVG_YARDSTICK (SVG_YARDSTICK_MS). */
   engine: DrawingEngine;
-  /** Draw the picture at `scale` of its full size and say how long the drawing took, in ms; why not, when it could not
-   *  be read to draw. */
-  trial(scale: number): Promise<number | SvgProblem>;
+  /** Draw the picture at `scale` of its full size for the `look` it is drawn in and say how long the drawing took, in ms;
+   *  why not, when it could not be read to draw. */
+  trial(scale: number, look: Look): Promise<number | SvgProblem>;
   /** Draw SVG_YARDSTICK and say how long the drawing took, in ms. */
   yardstick(): Promise<number>;
 }
@@ -950,7 +955,7 @@ export async function planDrawing(
     if (once !== undefined && !(once <= SVG_TRIAL_LIMIT_MS)) return once;
     const ms = await steadily(
       async () => {
-        const ms = await drawer.trial(scale);
+        const ms = await drawer.trial(scale, "second");
         if (typeof ms === "number") spent += ms;
         return ms;
       },
@@ -1031,18 +1036,18 @@ async function firstLook(
   drawer: TrialDrawer,
   done: DrawTrial[],
 ): Promise<SvgProblem | DrawTrial | null> {
-  const cold = await drawer.trial(SVG_TRIALS[0]);
+  const cold = await drawer.trial(SVG_TRIALS[0], "first");
   if (typeof cold !== "number") return cold;
   if (cold > SVG_DRAW_BUDGET_MS) return { scale: SVG_TRIALS[0], ms: cold };
   let ms = cold;
   if (cold <= SVG_TRIAL_LIMIT_MS) {
-    const warm = await drawer.trial(SVG_TRIALS[0]);
+    const warm = await drawer.trial(SVG_TRIALS[0], "first");
     if (typeof warm !== "number") return warm;
     if (warm > SVG_DRAW_BUDGET_MS) return { scale: SVG_TRIALS[0], ms: warm };
     ms = warm;
   }
   done.push({ scale: SVG_TRIALS[0], ms });
   // Drawn as they come: the first look has no time of its own to run out of.
-  const ended = await climb((scale) => drawer.trial(scale), done, 1, SVG_TRIAL_LIMIT_MS);
+  const ended = await climb((scale) => drawer.trial(scale, "first"), done, 1, SVG_TRIAL_LIMIT_MS);
   return ended === "out of time" ? null : ended;
 }

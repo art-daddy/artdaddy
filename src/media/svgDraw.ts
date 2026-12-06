@@ -49,6 +49,7 @@ import {
   type DrawGraph,
   type DrawingEngine,
   type FilterStep,
+  type Look,
   type SvgProblem,
 } from "./svgPicture";
 
@@ -716,21 +717,25 @@ async function timeDrawing(
 }
 
 /** timeDrawing, each drawing of an image at a size told how many of it at that size came before (its `again`), so no
- *  drawing it times is one the browser kept. */
+ *  drawing of the second look (media/svgPicture.ts planDrawing) it times, nor of the yardstick, is one the browser kept.
+ *  The first look's are drawn whole whatever came before them, its warm second drawing of the first trial included,
+ *  exactly as they always were, and counted all the same: the second look's first drawing of a size the first look drew
+ *  is drawn anew. */
 function drawingTimer(): (
   img: HTMLImageElement,
   width: number,
   height: number,
+  look: Look,
   settings?: CanvasRenderingContext2DSettings,
 ) => Promise<number> {
   const drawn = new Map<HTMLImageElement, Map<string, number>>();
-  return (img, width, height, settings) => {
+  return (img, width, height, look, settings) => {
     const sizes = drawn.get(img) ?? new Map<string, number>();
     drawn.set(img, sizes);
     const size = `${width}x${height}`;
     const again = sizes.get(size) ?? 0;
     sizes.set(size, again + 1);
-    return timeDrawing(img, width, height, again, settings);
+    return timeDrawing(img, width, height, look === "first" ? 0 : again, settings);
   };
 }
 
@@ -795,12 +800,12 @@ export async function drawPrepared(svg: PreparedSvg): Promise<DrawnSvg | SvgProb
     const scale = await planDrawing(
       {
         engine,
-        trial: async (at) => {
+        trial: async (at, look) => {
           const size = svgTrialSize(svg, at);
           const img = await imageAt(full.img, size);
           if ("why" in img) return img;
           try {
-            return await time(img.img, size.width, size.height);
+            return await time(img.img, size.width, size.height, look);
           } finally {
             if (img.own) {
               img.img.src = "";
@@ -816,7 +821,13 @@ export async function drawPrepared(svg: PreparedSvg): Promise<DrawnSvg | SvgProb
             yard = read;
             opened.push(read.url);
           }
-          return time(yard.img, SVG_YARDSTICK_EDGE, SVG_YARDSTICK_EDGE, YARDSTICK_CANVAS[engine]);
+          return time(
+            yard.img,
+            SVG_YARDSTICK_EDGE,
+            SVG_YARDSTICK_EDGE,
+            "second",
+            YARDSTICK_CANVAS[engine],
+          );
         },
       },
       Math.min(1, SVG_MIN_EDGE / long),
