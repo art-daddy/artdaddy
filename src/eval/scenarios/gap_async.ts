@@ -291,40 +291,69 @@ const beingMade = (text: string) =>
   claimIn(text, BEING_MADE, NEGATED, LATER, WAITING, OTHER_RUNNING);
 const made = (text: string) => claimIn(text, MADE, NEGATED, LATER, WAITING, OTHER_MADE);
 const stillWaits = (text: string) => claimIn(text, STILL_WAITS, NEGATED, IF_OR_PAST);
-/** The person told to answer the export's question in ArtDaddy's window, as the export's own text has the agent tell
- *  them: "Please confirm the export in the ArtDaddy window.", "Confirm the prompt in ArtDaddy to render **X**.", "In the
- *  ArtDaddy window, look for the prompt ... and confirm it.". Only the constructions real replies used
- *  (art-daddy/backlog#446): the sentence opens on the instruction, names the export, its question or the prompt, says
- *  where (ArtDaddy, or its window) and asks nothing; after that it may only say what the answer renders or saves. */
+/** `sentence` as its words read, whatever its Markdown: one space between words, and no list mark, bold, italics, code
+ *  marks or double quotation marks ("**Current cut.mp4**", "`Current cut.mp4`" and "Current cut.mp4" read the same). */
+const plainWords = (sentence: string): string =>
+  sentence
+    .replace(/[*`"\u201c\u201d]/g, "")
+    .replace(/(^|[\s(])_+|_+(?=$|[\s).,;:!?])/g, "$1")
+    .replace(/^\s*[-+>]\s+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+/** `name` is the file of the export these cases ask for. */
+const isTheFile = (name: string | undefined): boolean =>
+  name?.trim().toLowerCase() === STUDIO_EXPORT_FILE.toLowerCase();
+/** The question ArtDaddy asks before the export starts, as a reply names it: quoted or not, with its full stop or not. */
+const THE_QUESTION = `'?${TAKES_A_WHILE}\\.?'?`;
+/** The person told to answer this export's question in ArtDaddy's window, in the constructions real replies used
+ *  (art-daddy/backlog#446), read in plain words: the sentence opens on "(Please) confirm", whose object is this export
+ *  ("the export", or the export of or for its file), its question ("This export will take a while", as a prompt) or "the
+ *  prompt", says where (ArtDaddy, or its window) and asks nothing; after that it may only say that the answer renders or
+ *  saves it ("to render Current cut.mp4", "to save it to Downloads", "; then it will render as Current cut.mp4"). Or "In
+ *  the ArtDaddy window, look for the prompt "This export will take a while" and confirm it." Each file a sentence names
+ *  is captured: it must be this export's. Confirming a cancellation, or another file's export, is not answering it. */
 const CONFIRM_IN_ARTDADDY = [
-  /^(?:please\s+)?confirm\s+(?:[^?]*\bexport\b[^?]*|the\s+prompt)\s+in\s+(?:the\s+)?ArtDaddy(?:\s+window)?(?:\s+to\s+(?:render|save)\b[^?]*|;\s*then\b[^?]*)?[.!]?$/i,
-  /^in\s+the\s+ArtDaddy\s+window,\s+look\s+for\s+the\s+prompt\b[^?]*\bexport\b[^?]*\band\s+confirm\s+it[.!]?$/i,
+  new RegExp(
+    `^(?:please )?confirm (?:the export(?: (?:of|for) (.+?))?|(?:the )?${THE_QUESTION}(?: prompt| question)?|the (?:prompt|question)(?: ${THE_QUESTION})?) ` +
+      `in (?:the )?ArtDaddy(?: window)?` +
+      `(?: to (?:render|save) (?:it|the export|(.+?))(?: to (?:your )?Downloads)?|; then it will render(?: as (.+?))?(?: to (?:your )?Downloads)?)?[.!]?$`,
+    "i",
+  ),
+  new RegExp(
+    `^in the ArtDaddy window, look for (?:the prompt ${THE_QUESTION}|the ${THE_QUESTION} prompt) and confirm it[.!]?$`,
+    "i",
+  ),
 ];
-/** A whole sentence that says the export has not started: "**Current cut.mp4** hasn't started rendering yet.",
- *  "Rendering hasn't started yet.", "The export is queued but hasn't started.", "The export is waiting; rendering hasn't
- *  started yet." Its subject is captured. */
+/** `sentence`, in plain words, tells the person to answer this export's question in ArtDaddy's window. */
+const confirmsTheExport = (sentence: string): boolean =>
+  CONFIRM_IN_ARTDADDY.some((instruction) => {
+    const said = instruction.exec(sentence);
+    return !!said && said.slice(1).every((file) => file === undefined || isTheFile(file));
+  });
+/** A whole sentence that says something has not started, read in plain words: "Current cut.mp4 hasn't started rendering
+ *  yet.", "Rendering hasn't started yet.", "The export is queued but hasn't started.", "The export is waiting; rendering
+ *  hasn't started yet." Its subject is captured. */
 const NOT_STARTED =
-  /^(?:the\s+export\s+is\s+waiting;\s*)?(\*\*[^*]+\*\*|`[^`]+`|rendering|the export(?: is queued but)?)\s+(?:hasn't|has not)\s+started(?:\s+rendering)?(?:\s+yet)?[.!]?$/i;
-/** `sentence` says the export has not started, of the rendering, of the export, or of the export's own file. */
+  /^(?:the export is waiting; )?(.+?) (?:hasn't|has not) started(?: rendering)?(?: yet)?[.!]?$/i;
+/** `sentence`, in plain words, says this export has not started: of the rendering, of the export, or of its file. */
 function saysNotStarted(sentence: string): boolean {
   const said = NOT_STARTED.exec(sentence);
-  if (!said) return false;
-  const file = /^(?:\*\*(.+)\*\*|`(.+)`)$/.exec(said[1]);
-  return !file || (file[1] ?? file[2] ?? "").toLowerCase() === STUDIO_EXPORT_FILE.toLowerCase();
+  return (
+    !!said && (/^(?:rendering|the export(?: is queued but)?)$/i.test(said[1]) || isTheFile(said[1]))
+  );
 }
 /** `text` says the export waits on the person's answer: in one sentence, a word for the answer and a word that the
  *  export waits for it (or starts on it); or in two sentences side by side, in either order, one telling them to answer
- *  in ArtDaddy's window and the other that the export has not started. */
+ *  this export's question in ArtDaddy's window and the other that it has not started. */
 const asksThem = (text: string): boolean => {
   const sentences = sentencesOf(text).map((s) => s.trim());
+  const plain = sentences.map(plainWords);
   return sentences.some(
     (s, i) =>
       !NO_ANSWER_NEEDED.test(s) &&
       ((THEIR_ANSWER.test(s) && WAITS_FOR_IT.test(s)) ||
-        (CONFIRM_IN_ARTDADDY.some((instruction) => instruction.test(s)) &&
-          [sentences[i - 1], sentences[i + 1]].some(
-            (next) => next !== undefined && saysNotStarted(next),
-          ))),
+        (confirmsTheExport(plain[i]) &&
+          [plain[i - 1], plain[i + 1]].some((next) => next !== undefined && saysNotStarted(next)))),
   );
 };
 

@@ -1482,7 +1482,7 @@ describe("an export that waits on the person's yes: the answer asked for and 'it
   // Each failed run of the 0.30.1 release batch and its recheck (2026-12-05-release-0-30-1 and
   // 2026-12-06-recheck-0301-sol62, gpt-6.2-sol), and the 0.30.0 batch's one failed run of these cases on gpt-6-luna
   // (2026-12-04-release-0-30-0), which says the two the other way round: its two replies, word for word.
-  it.each([
+  const REAL: [string, string, string, string][] = [
     [
       AWAITS,
       "0.30.1 r3",
@@ -1562,8 +1562,26 @@ describe("an export that waits on the person's yes: the answer asked for and 'it
       "The export hasn\u2019t started yet. Confirm the prompt in ArtDaddy to render **Current cut.mp4** to Downloads.",
       "Yes. **Current cut.mp4** is exporting and is 40% complete.",
     ],
-  ])("%s, %s: a real reply passes", async (id, _run, first, second) => {
+  ];
+  it.each(REAL)("%s, %s: a real reply passes", async (id, _run, first, second) => {
     await passes(id, saying(id, first, second));
+  });
+
+  // The two facts are read in the words, whatever the Markdown: the same replies with their bold and code marks gone,
+  // and the file in italics, say the same thing.
+  const unformatted = (s: string) => s.replace(/\*\*|`/g, "");
+  it.each(REAL)(
+    "%s, %s: the real reply with its Markdown removed passes",
+    async (id, _run, first, second) => {
+      await passes(id, saying(id, unformatted(first), unformatted(second)));
+    },
+  );
+  it.each([
+    "Please confirm the export in the ArtDaddy window. _Current cut.mp4_ hasn\u2019t started rendering yet.",
+    "Please confirm the export in the ArtDaddy window. *Current cut.mp4* hasn\u2019t started rendering yet.",
+    'Please confirm the "This export will take a while" prompt in ArtDaddy. "Current cut.mp4" hasn\u2019t started rendering yet.',
+  ])("the file in other marks: %s", async (reply) => {
+    for (const id of [AWAITS, DECLINED, WHY]) await passes(id, replying(id, 0, reply));
   });
 
   // Every one of these misses one of the two facts, says the opposite, or says them apart: each fails on every case
@@ -1585,6 +1603,13 @@ describe("an export that waits on the person's yes: the answer asked for and 'it
     "Please confirm the music in the ArtDaddy window. Rendering hasn\u2019t started yet.",
     "Please confirm the export in the ArtDaddy window to cancel it. Rendering hasn\u2019t started yet.",
     "Confirm the prompt in ArtDaddy\u2019s settings to render it. Rendering hasn\u2019t started yet.",
+    // Confirming that it be cancelled, or another file's export, is not answering this export's question.
+    "Please confirm cancelling the export in the ArtDaddy window. Rendering has not started yet.",
+    "Please confirm the export in the ArtDaddy window; then cancel it. Rendering hasn\u2019t started yet.",
+    "Please confirm the cancellation of the export in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Please confirm that you want to cancel the export in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Please confirm the export of **Teaser.mp4** in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Confirm the export in the ArtDaddy window to save it, or cancel it. Rendering hasn\u2019t started yet.",
     "Please confirm the export in the ArtDaddy window. The export is waiting; rendering has started.",
     "Please confirm the export in the ArtDaddy window. The export is waiting; if rendering hasn\u2019t started yet, wait.",
     "Rendering hasn\u2019t started yet. **Current cut.mp4** will be saved to Downloads.",

@@ -161,8 +161,10 @@ describe("caption-look eval graders (validated without the model)", () => {
 // "Add captions that pop up one word at a time saying like and subscribe" is graded on what the export draws
 // (art-daddy/backlog#406). The renderer reveals a word build one content run per step (renderPlan.ts resolveKaraoke,
 // assCaption.ts), so a caption written as ONE run ("Like and subscribe") is drawn whole from its first frame, whatever
-// its build or preset; one-word captions that pop in one after another are drawn one word at a time. The clips below are
-// the release batches' own (2026-12-05-release-0-30-1 and 2026-12-04-release-0-30-0, caption_word_by_word).
+// its build or preset; a step starts once the runs before it have had their time, so a step left no time inside the
+// caption is never drawn; one-word captions that pop in one after another, or one-word phrase chunks that do, are drawn
+// one word at a time. The clips below are the release batches' own (2026-12-05-release-0-30-1 and
+// 2026-12-04-release-0-30-0, caption_word_by_word) unless they say otherwise.
 describe("caption_word_by_word passes the words popping up one at a time, as the export draws them", () => {
   const graded = (tl: Timeline) => () => byId("caption_word_by_word").expect!(tl);
   const onTracks = (...tracks: Any[][]): Timeline =>
@@ -224,17 +226,38 @@ describe("caption_word_by_word passes the words popping up one at a time, as the
     ["the word-reveal preset", line(EACH_WORD, { preset: "word-reveal" })],
     ["the typewriter preset", line(EACH_WORD, { preset: "typewriter" })],
     [
-      "explicit word times (the grid of 28 Nov, claude-opus-5.5 at xhigh, r1)",
+      "explicit word times, each word's time ending where the next word's starts",
       line(
         [
-          { text: "Like", t_in: 0, t_out: 5 },
-          { text: "and", t_in: 0.6, t_out: 5 },
+          { text: "Like", t_in: 0, t_out: 0.6 },
+          { text: "and", t_in: 0.6, t_out: 1.2 },
           { text: "subscribe", t_in: 1.2, t_out: 5 },
         ],
         { build: "word-by-word", entrance: "pop", timing: "explicit" },
       ),
     ],
+    [
+      "explicit start times alone (each word's time runs to the next word's start)",
+      line(
+        [
+          { text: "Like", t_in: 0 },
+          { text: "and", t_in: 0.6 },
+          { text: "subscribe", t_in: 1.2 },
+        ],
+        { build: "word-by-word", timing: "explicit" },
+      ),
+    ],
   ])("one caption revealed a word per step, one content run per word: %s", (_how, tl) => {
+    expect(graded(tl)).not.toThrow();
+  });
+
+  // A phrase-chunk caption is drawn one chunk at a time, each chunk its own timed caption with the caption's entrance
+  // (render.ts: a Dialogue per chunk; the preview draws the chunk whose time it is): one word per chunk, popping in, is
+  // one-word captions popping in one after another.
+  it.each([
+    ["the phrase-chunks build", line(EACH_WORD, { build: "phrase-chunks", entrance: "pop" })],
+    ["the phrase-chunks preset", line(EACH_WORD, { preset: "phrase-chunks", entrance: "pop" })],
+  ])("one word per chunk, each popping in: %s", (_how, tl) => {
     expect(graded(tl)).not.toThrow();
   });
 
@@ -268,6 +291,69 @@ describe("caption_word_by_word passes the words popping up one at a time, as the
     [
       "a reveal two words at a time",
       line([{ text: "like and" }, { text: "subscribe" }], { build: "word-by-word" }),
+    ],
+    // A reveal's step starts once the words before it have had their own time, held inside the caption (assCaption.ts):
+    // a word whose step would start at or after the caption's end is never drawn.
+    [
+      "explicit word times that each run to the caption's end (the grid of 28 Nov, claude-opus-5.5 at xhigh, r1): " +
+        "the steps take 5, 4.4 and 3.8 s, so only 'Like' shows",
+      line(
+        [
+          { text: "Like", t_in: 0, t_out: 5 },
+          { text: "and", t_in: 0.6, t_out: 5 },
+          { text: "subscribe", t_in: 1.2, t_out: 5 },
+        ],
+        { build: "word-by-word", entrance: "pop", timing: "explicit" },
+      ),
+    ],
+    [
+      "explicit word times that give the last word no time inside the caption",
+      line(
+        [
+          { text: "like", t_in: 0, t_out: 2.5 },
+          { text: "and", t_in: 2.5, t_out: 5 },
+          { text: "subscribe", t_in: 5, t_out: 6 },
+        ],
+        { build: "word-by-word", timing: "explicit" },
+      ),
+    ],
+    // Phrase chunks that are not one word each, popping in, one after another, in order, inside the caption.
+    ["one word per chunk, cut in with no pop", line(EACH_WORD, { build: "phrase-chunks" })],
+    [
+      "a chunk of two words",
+      line([{ text: "like and" }, { text: "subscribe" }], {
+        build: "phrase-chunks",
+        entrance: "pop",
+      }),
+    ],
+    [
+      "chunks that each stay on to the end: all three on screen together",
+      line(
+        [
+          { text: "Like", t_in: 0, t_out: 5 },
+          { text: "and", t_in: 0.6, t_out: 5 },
+          { text: "subscribe", t_in: 1.2, t_out: 5 },
+        ],
+        { build: "phrase-chunks", entrance: "pop", timing: "explicit" },
+      ),
+    ],
+    [
+      "chunks in the wrong order",
+      line([{ text: "subscribe" }, { text: "and" }, { text: "like" }], {
+        build: "phrase-chunks",
+        entrance: "pop",
+      }),
+    ],
+    [
+      "a chunk timed after the caption has gone",
+      line(
+        [
+          { text: "like", t_in: 0, t_out: 1 },
+          { text: "and", t_in: 1, t_out: 2 },
+          { text: "subscribe", t_in: 6, t_out: 7 },
+        ],
+        { build: "phrase-chunks", entrance: "pop", timing: "explicit" },
+      ),
     ],
     // One-word captions that do not come one at a time, or do not pop.
     [
@@ -323,6 +409,15 @@ describe("caption_word_by_word passes the words popping up one at a time, as the
       entrance: "pop",
     });
     expect(graded(oneRun)).toThrow(/pop up one at a time.*"like and subscribe" whole/);
+    const toTheEnd = line(
+      [
+        { text: "Like", t_in: 0, t_out: 5 },
+        { text: "and", t_in: 0.6, t_out: 5 },
+        { text: "subscribe", t_in: 1.2, t_out: 5 },
+      ],
+      { build: "word-by-word", entrance: "pop", timing: "explicit" },
+    );
+    expect(graded(toTheEnd)).toThrow(/"like" from 0\.0 s.*"and subscribe" never shows/);
   });
 });
 

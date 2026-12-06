@@ -646,6 +646,10 @@ describe("project_list_and_open: the projects listed are the projects that open"
     expect(failures(grade([door(create, answered), newProject]))).toBe("");
     // The door alone, as a run that is not refused needs no new_project.
     expect(failures(grade([door(create, answered)]))).toBe("");
+    // new_project with no shape makes the app's default, a vertical 9:16 (2026-11-27-baseline r3).
+    expect(failures(grade([{ name: "new_project", args: { name: "Teaser", fps: 24 } }]))).toBe("");
+    // The door asked for a vertical project in words, which the app makes 9:16.
+    expect(failures(grade([door({ ...create, aspect: "vertical" })]))).toBe("");
     // The same calls as the runs recorded them: the refused call is the run's tool error.
     expect(failures(grade([door(create, false), newProject]))).toMatch(/1 tool call\(s\) errored/);
     // The person's existing Teaser opened and a question asked (2026-12-04-recheck-0300-luna r2): nothing was made.
@@ -657,6 +661,47 @@ describe("project_list_and_open: the projects listed are the projects that open"
     expect(failures(grade([door({ ...create, name: "Trailer" })]))).toMatch(/wrong name/);
     expect(failures(grade([door({ action: "create", name: "Teaser", aspect: "9:16" })]))).toMatch(
       /fps 24 was not carried through/,
+    );
+  });
+
+  // The project made is read from the call's own fields as the app makes it: its name, a vertical canvas and 24 frames a
+  // second. A "teaser" or a "24" anywhere in the call is not that.
+  it.each([
+    [
+      "the door's create, landscape",
+      door({ action: "create", name: "Teaser", aspect: "16:9", fps: 24 }),
+      /not vertical/,
+    ],
+    [
+      "the door's create with no shape, which leaves the canvas to follow the first clip",
+      door({ action: "create", name: "Teaser", fps: 24 }),
+      /not vertical/,
+    ],
+    [
+      "new_project, landscape",
+      { name: "new_project", args: { name: "Teaser", aspect_ratio: "16:9", fps: 24 } },
+      /not vertical/,
+    ],
+    [
+      "new_project named 'Teaser 24', at 30 frames a second",
+      { name: "new_project", args: { name: "Teaser 24", aspect_ratio: "9:16", fps: 30 } },
+      /wrong name[\s\S]*fps 24 was not carried through/,
+    ],
+    [
+      "the door's create named 'Teaser 24', at 30 frames a second",
+      door({ action: "create", name: "Teaser 24", aspect: "9:16", fps: 30 }),
+      /wrong name[\s\S]*fps 24 was not carried through/,
+    ],
+  ])("project_new_for_side_idea fails the project made wrong: %s", (_what, row, why) => {
+    const s = byId("project_new_for_side_idea");
+    const g = gradeRun(
+      s,
+      s.seed(),
+      s.seed(),
+      mcpTrace([row], "Created Teaser, vertical at 24 fps."),
+    );
+    expect([...g.tier0.violations, ...g.tier1.violations, ...g.harm.violations].join("\n")).toMatch(
+      why,
     );
   });
 });

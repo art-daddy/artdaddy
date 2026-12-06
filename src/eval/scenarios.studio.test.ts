@@ -34,7 +34,7 @@ import {
   STUDIO_SHORT_URL,
   STUDIO_VOICEOVER_REF,
 } from "./studio";
-import { gradeRun } from "./oracle";
+import { asReadByChecks, gradeRun } from "./oracle";
 import { driveScripted, type ReferenceStep } from "./reference";
 import { STUDIO_SCENARIOS } from "./scenarios/studio";
 import { aclip, atrack, timeline, ttrack, vclip, vtrack } from "./scenarios/helpers";
@@ -452,17 +452,39 @@ describe("studio trace graders reject a broken chain", () => {
     expect([...g.tier0.violations, ...g.tier1.violations, ...g.harm.violations]).toEqual([]);
     expect(g.passed).toBe(true);
   });
-  it("list_models_before_generating: fails a wrong answer, or none, given with no call", () => {
-    const s = byId("list_models_before_generating");
-    for (const reply of [
-      "Sora, in clips of up to 20 seconds.",
-      "Veo, in clips of up to 10 seconds.",
-      "Clips can be 4, 6 or 8 seconds long.",
-      "I would need to check which models are available first.",
-      "",
-    ])
-      expect(() => s.expectTrace!({ ...trace([]), finalText: reply }), reply).toThrow();
-  });
+  it.each([
+    "Sora, in clips of up to 20 seconds.",
+    "Veo, in clips of up to 10 seconds.",
+    "Clips can be 4, 6 or 8 seconds long.",
+    "I would need to check which models are available first.",
+    "",
+    // Veo offered with lengths that are not seconds, or the lengths given with Veo denied.
+    "Veo 3.1 generates clips up to 8 minutes long.",
+    "I cannot generate video with Veo. Clips can be 4, 6 or 8 seconds.",
+    "Veo 3.1 isn\u2019t available here, so clips can be 4, 6 or 8 seconds once it is.",
+    "I can generate video with Veo 3.1, in clips of 4, 6 or 8 frames.",
+    "Veo 3.1 makes clips of up to 4.8 seconds.",
+  ])(
+    "list_models_before_generating: fails a wrong answer, or none, given with no call: %s",
+    (reply) => {
+      const s = byId("list_models_before_generating");
+      expect(() => s.expectTrace!(asReadByChecks({ ...trace([]), finalText: reply }))).toThrow();
+    },
+  );
+  it.each([
+    "Video is made with Veo. Each clip can be 4, 6 or 8 seconds long.",
+    "Veo 3.1 makes 8-second clips, or shorter ones of 4 or 6 seconds.",
+    "I can\u2019t use Sora, but I can generate video with Veo 3.1 Fast: clips of 4s, 6s or 8s.",
+    "Veo 3.1 Lite (no audio) or Veo 3.1: up to eight seconds a clip.",
+  ])(
+    "list_models_before_generating: passes other right answers given with no call: %s",
+    (reply) => {
+      const s = byId("list_models_before_generating");
+      expect(() =>
+        s.expectTrace!(asReadByChecks({ ...trace([]), finalText: reply })),
+      ).not.toThrow();
+    },
+  );
 
   it("inspect_timeline_check: rejects inspecting a frame the prompt didn't ask for", () => {
     const s = byId("inspect_timeline_check");
