@@ -32,6 +32,63 @@ Output: `reports/qa/mcp/run-<stamp>/report.json`. Waits go to the shared timing 
 The panel's words for the other ways a port can be lost (another copy of ArtDaddy, a port Windows reserved), the
 setups' Copy and Install, and an agent talking to a signed-out app are the browser lane's: `e2e/ui/mcp/panel.spec.ts`.
 
+## Every tool, and undo, cancel and the instructions (`../mcpAllTools.desktop.mjs`, `../mcpBehaviour.desktop.mjs`)
+
+Two older WebDriver lanes beside the folder (`npm run e2e:mcp-alltools`, `npm run e2e:mcp-behaviour`), kept to today's
+tools (art-daddy/backlog#460: from 15 Sep to 6 Dec they called tools and parameters that no longer exist and failed the
+same on every build). They start the app themselves, so they run in the real-app slot, against the local QA server, and
+never call a paid tool.
+
+- `mcpAllTools`: the app's `tools/list` must be exactly the catalog's active tools (`src/contract/catalog.json`, read by the
+  lane, so a tool added later fails it until the lane drives it); a withdrawn tool must be neither listed nor callable;
+  every other tool is called, and the lane judges outcomes: the media `run_ffmpeg` wrote and `read_file` reads back, the
+  refusal of `read_file` on `internals/timeline.json` (by design: the timeline is `get_timeline`'s), `get_timeline` holding
+  the clips and the title, and the exported file on disk. Skipped, with their reason in the report: the paid tools
+  (`generate_image`, `generate_video`, `generate_voiceover`, `generate_music`, `video_ask`, `video_find_moment`), and
+  `get_transcript` and `download_video` (a 465 MB model, a real download).
+- `mcpBehaviour`: an MCP edit is undoable; `export` answers at once with a job id, `manage_exports` cancels it, and the
+  cancelled render leaves no file; a second client gets its own session; and the instructions an outside agent is given.
+  The shared system prompt reaches them only when the app holds a signed-in session (`src/mcp/instructions.ts` fetches it
+  with that session), so the lane asks the page. Only its answer picks the checks: with a session the shared prompt is
+  required; a verified "no session" (the test sign-in has none) prints "skip" with that reason and checks that the
+  instructions are the MCP-only sections alone; a question the page did not answer fails. Attached to an app it did not
+  start there is no page to ask, so the shared prompt is required.
+
+**What they make, and putting it back** (`mcpLaneHelpers.mjs`; the dev app shares the owner's projects folder, qa skill
+rule 6). Each run takes an id of its own (the time and two random bytes) and puts it in every name it gives:
+`sweep_alltools_<run>…`, `sweep_mcpbeh_<run>…`, its media or export folder beside the checkout (`_artdaddy-alltools-<run>`,
+`_artdaddy-mcpbeh-<run>`). Before anything runs it reads the project list (`projects.json`) and the projects folder. It
+records each project the app's replies say they created (`manage_project` create, `new_project`, `duplicate_project`) and
+the bundle `pack_project` wrote into Downloads, and at the end removes exactly those through the app (the folder and the
+list entry together), never one that was there before the run, whatever it is called. Once the app has quit it checks, in
+every mode, that each one is gone from the projects folder and from the project list: something left, a project that
+appeared under the run's name with no reply naming it, or a reply naming something from before the run fails the lane
+(exit 1) and is named in the output. Attached to an app it did not start (`ARTDADDY_MCP_ATTACH=1`, and always off
+Windows), a lane cannot remove its projects, so such a run ends red with the list to remove by hand.
+
+The lanes never write the project list and never open a project. Removing the run's open project makes the app pick the
+most recently opened one left as the active project, the one the owner's app opens next; until the owner decides
+art-daddy/backlog#465, a lane only reads `activeProjectId` before the run and after the clean-up, prints both, and prints
+a warning naming #465 when they differ (not a failure). Both values, what the run made and what was left are in
+`reports/qa/mcp/<lane>-<time>/report.json`. `ARTDADDY_MCP_LANE_RUN` sets the run id instead (4 to 16 lowercase letters or
+digits), for a test that must know the names before the run. The rules are tested without the app:
+`node --test e2e/desktop/mcpLaneHelpers.test.mjs`.
+
+**No tool call reaches a project that is not the run's** (`LaneRun.door` in `mcpLaneHelpers.mjs`). Every MCP tool runs on
+the project the app has open, and attached to a running app that can be the owner's. So every tool call of both lanes
+goes through one door: before the run has a project of its own, only `manage_project` list and current and the run's
+own creation pass; the run's project is the id the app's reply to that creation named, only when it is this run's (absent
+before the run). Every later call, reads included, first asks the app `manage_project` current and is made only when the
+answer is that project, and a call that names a project (`open_project`, `rename_project`, `duplicate_project`,
+`manage_project` open) must name one the run made. Otherwise the lane stops there: that call and every later one are not
+made, the clean-up runs and the lane fails (exit 1, `guard.stopped` in the report; `guard.checked` counts the calls the
+door let through). What it cannot close: the app could change its open project between the answer and the call (the
+protocol has no "only if this project is open"); the next call's check sees it. `node --test
+e2e/desktop/mcpLaneGuard.test.mjs` runs both lanes, attached, against a stand-in app (`mcpLaneFakeApp.mjs`: no app, no
+port, a home of the test's own) where the owner's project is open: a creation that fails, a project that is not the
+current one, the app going back to the owner's project mid-run, and a run where every call must come right after the
+check.
+
 ## Numbers written as text (`numberText.mjs`)
 
 What an outside agent's tool calls do when a number, or the canvas size, arrives as text (art-daddy/backlog#209,
