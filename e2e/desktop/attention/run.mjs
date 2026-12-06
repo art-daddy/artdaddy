@@ -500,7 +500,14 @@ async function main() {
     /** Run `wait` (what makes the app wait on the person), then report what the app and the shell said of it. A row
      *  marked with `bug` is an expected failure only when `signature(trace)` holds of what it recorded. Returns whether
      *  the row passed. */
-    const scenario = async (name, wait, expect, bug = null, signature = null) => {
+    const scenario = async (
+      name,
+      wait,
+      expect,
+      bug = null,
+      signature = null,
+      detailExtra = null,
+    ) => {
       const startedAt = Date.now();
       const focus = await focusState();
       const inFront = focus.page === true || focus.system === true;
@@ -515,7 +522,13 @@ async function main() {
       const passed = check(
         name,
         ok,
-        { focus, outcomes, shellFlashes: flashes, ...(bug ? { activations } : {}) },
+        {
+          focus,
+          outcomes,
+          shellFlashes: flashes,
+          ...(bug ? { activations } : {}),
+          ...detailExtra?.(),
+        },
         bug,
         shows,
       );
@@ -672,10 +685,13 @@ async function main() {
     let boxClosedAt = 0;
     let frontDuring = null;
     let outcomesWhileOpen = [];
+    let activationsWhileOpen = null;
+    let boxOpenedAt = 0;
     const beforeBox = (await record()).length;
     const overConfirm = await scenario(
       "a box of the system's own over the confirm, same absence: nothing more asked",
       async () => {
+        boxOpenedAt = Date.now();
         await d.eval(`import('/src/lib/confirm.ts').then((m) => {
           void m.showMessage('ArtDaddy QA: a second wait on the person (attention check)');
           return true;
@@ -683,6 +699,7 @@ async function main() {
         await sleep(BOX_OPEN_MS);
         // What the app had recorded, and whether it was in front, while the box was still open and unanswered.
         frontDuring = await focused();
+        activationsWhileOpen = activatedSince(boxOpenedAt);
         outcomesWhileOpen = (await record()).slice(beforeBox).map((r) => r.outcome);
         const end = Date.now() + 10_000;
         while (!overBoxes.length && Date.now() < end) {
@@ -701,10 +718,12 @@ async function main() {
         earlyWithdrawalOnSecondQuestion({
           ...trace,
           frontDuring,
+          activations: activationsWhileOpen,
           outcomesWhileOpen,
           setupOk: askedAgain.passed,
           boxSeen: overBoxes.length > 0,
         }),
+      () => ({ frontDuring, activationsWhileOpen, outcomesWhileOpen }),
     );
     report.notes.push(
       `the box over the confirm, closed by the test window: ${JSON.stringify(overBoxes)}`,

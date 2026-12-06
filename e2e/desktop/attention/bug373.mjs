@@ -13,7 +13,8 @@ const SECOND_QUESTION_OUTCOMES = new Set(["already_asked", "in_front"]);
  *  `setupOk`: the confirm was asked and the shell heard the flash (the row before passed). `boxSeen`: the second
  *  question did open. `frontDuring` and `outcomesWhileOpen`: whether the window was in front, and what the app had
  *  recorded, while that box was still open and unanswered. `outcomes`: everything recorded during the row.
- *  `activations`: the shell's count of the app's window being activated since the row began. */
+ *  `activations`: the shell's count of the app's window being activated while that box was open (closing the box hands
+ *  the window the activation back, which is not what the issue saw). */
 export function earlyWithdrawalOnSecondQuestion({
   setupOk,
   boxSeen,
