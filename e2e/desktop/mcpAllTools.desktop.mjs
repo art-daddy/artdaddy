@@ -13,6 +13,10 @@
 // app, the bundle pack_project wrote and its own media folder; then it checks that all of it is gone, in every mode,
 // and fails when something is not. The active project before and after is in its output and report.
 //
+// Every tool call goes through the run's door (mcpLaneHelpers.mjs): after the run's own creation, a call is made only
+// while the app says its current project is the one that creation made for this run; otherwise the lane stops there,
+// cleans up and fails.
+//
 //   node e2e/desktop/mcpAllTools.desktop.mjs
 import {
   existsSync,
@@ -25,7 +29,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 
-import { LaneRun, removeThroughApp } from "./mcpLaneHelpers.mjs";
+import { LaneRun, LaneStopped, removeThroughApp } from "./mcpLaneHelpers.mjs";
 import { appBinary, newSession, projectsRoot, sleep, startDriver, waitFor } from "./webdriver.mjs";
 
 const URL = "http://127.0.0.1:19787/mcp";
@@ -90,9 +94,13 @@ async function rpc(method, params) {
   return text ? JSON.parse(text) : null;
 }
 
+// The only way this lane calls a tool: the run's door checks, before each call, that the app's current project is the
+// run's own, and stops the run when it is not.
+const tool = run.door((name, args) => rpc("tools/call", { name, arguments: args }));
+
 /** Call a tool and classify the outcome from the tool's OWN result, not just transport success. */
 async function call(name, args = {}) {
-  const out = await rpc("tools/call", { name, arguments: args });
+  const out = await tool(name, args);
   const block = out?.result?.content?.[0]?.text ?? "";
   let payload;
   try {
@@ -119,6 +127,7 @@ async function refused(label, name, args, pattern) {
     if (pattern && !pattern.test(r.error)) return record(label, "fail", `refused, but: ${r.error}`);
     record(label, "ok", `refused: ${r.error}`);
   } catch (e) {
+    if (e instanceof LaneStopped) throw e;
     record(label, "fail", e.message);
   }
 }
@@ -132,6 +141,8 @@ async function step(name, args, pick) {
     else record(name, "ok", pick ? pick(r.payload) : summarise(r.payload));
     return r.payload;
   } catch (e) {
+    // The door stopped the run: nothing more is called, the clean-up runs and the run fails.
+    if (e instanceof LaneStopped) throw e;
     record(name, "fail", e.message);
     return null;
   }
@@ -196,13 +207,13 @@ try {
       : `${listed.length} active tools`,
   );
   // ---- projects ----
-  // Each project the app says it made is recorded from its reply: those, and only those, are removed at the end.
+  // Each project the app says it made is recorded from its reply: those, and only those, are removed at the end. The door
+  // takes the run's own project from the reply to its creation (an id that is this run's, absent before it); from here
+  // on every call is made only while the app says that project is its current one, and the run stops at the first that
+  // is not, so a failed creation never goes on to edit whatever project the app has open.
   await step("manage_project", { action: "list" });
-  const made = await step("manage_project", { action: "create", name: NAME });
-  const projectId = run.noteCreated(made?.created, "manage_project create");
-  // Every later call edits the open project: one that is not this run's is never edited.
-  if (made?.created && !projectId)
-    throw new Error(`manage_project create answered ${made.created}, which is not this run's`);
+  await step("manage_project", { action: "create", name: NAME });
+  const projectId = run.project;
   await step("list_projects", {});
   await step("get_project_state", {});
   await step("set_project_settings", { fps: 30 });

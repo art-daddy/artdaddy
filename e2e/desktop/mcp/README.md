@@ -74,6 +74,21 @@ a warning naming #465 when they differ (not a failure). Both values, what the ru
 digits), for a test that must know the names before the run. The rules are tested without the app:
 `node --test e2e/desktop/mcpLaneHelpers.test.mjs`.
 
+**No tool call reaches a project that is not the run's** (`LaneRun.door` in `mcpLaneHelpers.mjs`). Every MCP tool runs on
+the project the app has open, and attached to a running app that can be the owner's. So every tool call of both lanes
+goes through one door: before the run has a project of its own, only `manage_project` list and current and the run's
+own creation pass; the run's project is the id the app's reply to that creation named, only when it is this run's (absent
+before the run). Every later call, reads included, first asks the app `manage_project` current and is made only when the
+answer is that project, and a call that names a project (`open_project`, `rename_project`, `duplicate_project`,
+`manage_project` open) must name one the run made. Otherwise the lane stops there: that call and every later one are not
+made, the clean-up runs and the lane fails (exit 1, `guard.stopped` in the report; `guard.checked` counts the calls the
+door let through). What it cannot close: the app could change its open project between the answer and the call (the
+protocol has no "only if this project is open"); the next call's check sees it. `node --test
+e2e/desktop/mcpLaneGuard.test.mjs` runs both lanes, attached, against a stand-in app (`mcpLaneFakeApp.mjs`: no app, no
+port, a home of the test's own) where the owner's project is open: a creation that fails, a project that is not the
+current one, the app going back to the owner's project mid-run, and a run where every call must come right after the
+check.
+
 ## Numbers written as text (`numberText.mjs`)
 
 What an outside agent's tool calls do when a number, or the canvas size, arrives as text (art-daddy/backlog#209,

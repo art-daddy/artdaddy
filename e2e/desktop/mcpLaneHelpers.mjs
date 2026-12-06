@@ -1,5 +1,5 @@
-// What the two top-level MCP lanes (mcpAllTools, mcpBehaviour) share: asking the app's page a question, and a run's
-// account of what it made, so that it removes that and nothing else.
+// What the two top-level MCP lanes (mcpAllTools, mcpBehaviour) share: asking the app's page a question, a run's account
+// of what it made, so that it removes that and nothing else, and the one door every tool call of a lane goes through.
 //
 // The dev app keeps its projects in the owner's own projects folder (the qa skill, rule 6: never open, change or delete
 // another project). So a run removes only the projects the app's replies said it created for this run and that were in
@@ -8,6 +8,12 @@
 // fails when one is not. It never writes the project list (projects.json) and never opens a project: which project the
 // owner's app opens next is his decision (art-daddy/backlog#465), so a run reports the active project before and after,
 // and warns when it changed.
+//
+// Every MCP tool runs on whatever project the app has open, and attached to a running app that can be the owner's. So
+// no tool call reaches the app unless the run has a project of its own (the id the app's reply to its creation named,
+// absent before the run) and the app says, right before the call, that this is its current project; a call that names a
+// project must name one of the run's. Otherwise the run stops for good: the call is not made, nor is any later one, the
+// lane runs its clean-up and fails (LaneRun.door).
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -200,6 +206,41 @@ export async function readProjects(projectsRoot) {
 
 const shown = (id) => id ?? "none";
 
+/** Thrown by a lane's door when a tool call may not reach the app: the lane stops at once, runs its clean-up and fails.
+ *  A lane that catches errors to record a failed tool must rethrow this one. */
+export class LaneStopped extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "LaneStopped";
+  }
+}
+
+/** What a tools/call answered (its JSON-RPC body), as the lanes read it: the JSON of its first text block, or that text,
+ *  or undefined when it has none. */
+export function replyPayload(body) {
+  const text = body?.result?.content?.[0]?.text;
+  if (typeof text !== "string") return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+/** The manage_project actions that change no project: they reach the app before the run has a project of its own. */
+const READS_NO_PROJECT = new Set(["list", "current"]);
+
+/** The argument by which a tool names a project instead of acting on the open one (src/tools/project.ts: open_project,
+ *  rename_project and duplicate_project take `project`; manage_project opens `id`). */
+const projectArgument = (name, args) =>
+  name === "manage_project"
+    ? Object.hasOwn(args, "id")
+      ? { key: "id", value: args.id }
+      : null
+    : Object.hasOwn(args, "project")
+      ? { key: "project", value: args.project }
+      : null;
+
 /** One lane run's account of what it made. */
 export class LaneRun {
   /** Read the project list and the projects folder before the run makes anything, and name the run. */
@@ -239,6 +280,13 @@ export class LaneRun {
     /** Whatever keeps the run from vouching for its clean-up. */
     this.problems = [];
     this.removedThroughApp = false;
+    /** The project this run works in: the id the app's reply to its creation named, when it is this run's (noteCreated).
+     *  Every tool call after the creation runs only while the app says this is its current project. */
+    this.project = null;
+    /** How many tool calls the door let through after checking the app's current project. */
+    this.guarded = 0;
+    /** Set when the door stopped the run (`{ call, why }`): no tool call reaches the app after it, and the run fails. */
+    this.stopped = null;
   }
 
   /** Record a project that the app's reply says it created for this run, and return its id. Only such an id is ever
@@ -275,6 +323,69 @@ export class LaneRun {
 
   get ids() {
     return this.created.map((c) => c.id);
+  }
+
+  /** The one way a lane calls a tool. `send(name, args)` makes the MCP tools/call and answers its JSON-RPC body; the door
+   *  answers that body, or throws LaneStopped without making the call. Only manage_project list and current (they change
+   *  no project) and the run's own creation, while it has no project yet, pass unchecked; the reply to a creation is
+   *  recorded (noteCreated), and its id, when it is this run's, becomes the run's project. Every other call, reads
+   *  included (each runs on the open project), first asks the app which project is current (manage_project current) and
+   *  is made only when that is the run's project and any project the call names is one of the run's. Once the door has
+   *  stopped, no call passes it again. */
+  door(send) {
+    return async (name, args = {}) => {
+      args = args ?? {};
+      if (this.stopped)
+        throw new LaneStopped(
+          `the run stopped before ${this.stopped.call}, so ${name} is not called either: ${this.stopped.why}`,
+        );
+      const action = name === "manage_project" ? args.action : undefined;
+      if (READS_NO_PROJECT.has(action)) return send(name, args);
+      if (!(action === "create" && !this.project)) {
+        await this.#mayCall(send, name, args);
+        this.guarded++;
+      }
+      const body = await send(name, args);
+      if (action === "create") {
+        const id = this.noteCreated(replyPayload(body)?.created, "manage_project create");
+        if (!this.project) this.project = id;
+      }
+      return body;
+    };
+  }
+
+  /** Stop the run unless a call may reach the app now (see door). */
+  async #mayCall(send, name, args) {
+    const stop = (why) => {
+      this.stopped = { call: name, why };
+      this.log(
+        `  STOP before ${name}: ${why}. No tool call reaches the app after this; the clean-up runs and the run fails.`,
+      );
+      throw new LaneStopped(`stopped before ${name}: ${why}`);
+    };
+    if (!this.project)
+      stop(
+        "this run has no project of its own: no reply to its creation named a project that is this run's, so the project the app has open may be anyone's",
+      );
+    const named = projectArgument(name, args);
+    if (named && !this.ids.includes(named.value))
+      stop(
+        `its ${named.key} names ${JSON.stringify(named.value) ?? "nothing"}, which is not a project this run made`,
+      );
+    let body;
+    try {
+      body = await send("manage_project", { action: "current" });
+    } catch (e) {
+      stop(`the app did not say which project is open: ${e?.message ?? e}`);
+    }
+    const payload = replyPayload(body);
+    const current = payload && typeof payload === "object" ? payload.active_id : undefined;
+    if (body?.error || body?.result?.isError === true || typeof current !== "string" || !current)
+      stop(
+        `the app did not say which project is open: it answered ${String(JSON.stringify(body?.error ?? payload ?? body ?? null)).slice(0, 160)}`,
+      );
+    if (current !== this.project)
+      stop(`the app's current project is ${current}, not this run's ${this.project}`);
   }
 
   /** What is left of project `id`: a folder (where the app puts it, or where the list recorded it) or a list entry. */
@@ -317,9 +428,9 @@ export class LaneRun {
 
   /** At the end, once the app has quit: remove the files this run made, check that every project and file it made is
    *  gone (a project from the projects folder AND the project list), report the active project before and after, and
-   *  write the report. `ok` is false when anything this run made is still there, when a project appeared under this
-   *  run's name with no reply naming it, or when a reply named something that was there before. A changed active
-   *  project is reported and warned about, never a failure (art-daddy/backlog#465). */
+   *  write the report. `ok` is false when the door stopped the run, when anything this run made is still there, when a
+   *  project appeared under this run's name with no reply naming it, or when a reply named something that was there
+   *  before. A changed active project is reported and warned about, never a failure (art-daddy/backlog#465). */
   async finish({ mode, extra = {} } = {}) {
     for (const f of this.files) {
       try {
@@ -347,7 +458,9 @@ export class LaneRun {
             !this.ids.includes(id),
         )
       : [];
-    const ok = !left.length && !filesLeft.length && !appeared.length && !this.problems.length;
+    const cleanupOk =
+      !left.length && !filesLeft.length && !appeared.length && !this.problems.length;
+    const ok = cleanupOk && !this.stopped;
     const activeBefore = this.before.activeProjectId;
     const activeAfter = after ? after.activeProjectId : null;
     const changed = !!after && activeAfter !== activeBefore;
@@ -394,6 +507,13 @@ export class LaneRun {
       );
     for (const p of this.problems) log(`  FAIL ${p}`);
     log(
+      this.project
+        ? `  project guard: ${this.guarded} tool call(s) made, each after the app said its current project is this run's ${this.project}`
+        : "  project guard: this run had no project of its own, so no call that needs one was made",
+    );
+    if (this.stopped)
+      log(`  FAIL the run stopped before ${this.stopped.call}: ${this.stopped.why}`);
+    log(
       `  active project (projects.json activeProjectId, read only): before ${shown(activeBefore)}, after ${after ? shown(activeAfter) : "unreadable"}`,
     );
     if (changed)
@@ -424,7 +544,8 @@ export class LaneRun {
       files: this.files.map((f) => ({ ...f, left: filesLeft.includes(f) })),
       appeared,
       problems: this.problems,
-      cleanupOk: ok,
+      guard: { project: this.project, checked: this.guarded, stopped: this.stopped },
+      cleanupOk,
       ...extra,
     };
     try {

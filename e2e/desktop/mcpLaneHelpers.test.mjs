@@ -1,6 +1,8 @@
 // What the MCP lanes' account of a run must always do (mcpLaneHelpers.mjs), on a data folder of its own beside the run's
 // reports, with the app's project creation and removal played by stand-ins that write the folder and the project list
-// the way src/tools/project.ts does. No app, no WebDriver, nothing of the owner's is read or written.
+// the way src/tools/project.ts does, and the app's MCP door by a stand-in that answers the lane's tool calls. No app, no
+// WebDriver, nothing of the owner's is read or written. The lanes themselves, run whole against a stand-in app:
+// mcpLaneGuard.test.mjs.
 //
 //   node --test e2e/desktop/mcpLaneHelpers.test.mjs
 import assert from "node:assert/strict";
@@ -11,6 +13,7 @@ import { after, test } from "node:test";
 
 import {
   LaneRun,
+  LaneStopped,
   idStemOf,
   instructionsChecks,
   newRunId,
@@ -380,4 +383,218 @@ test("only a verified false selects the session-less checks; a session or no pag
   ]);
   assert.deepEqual(verdict(false, null, SESSIONLESS), [[carries, false]]);
   assert.deepEqual(verdict(false, null, SHARED), [[carries, true]]);
+});
+
+// ---- the door: no tool call reaches a project that is not the run's own (round 3) ----
+
+/** A tools/call reply as the app's MCP door sends it (src/mcp/bridge.ts textResult). */
+const reply = (payload, isError = false) => ({
+  jsonrpc: "2.0",
+  id: 1,
+  result: {
+    content: [
+      { type: "text", text: typeof payload === "string" ? payload : JSON.stringify(payload) },
+    ],
+    isError,
+  },
+});
+const currentIs = (id) => reply({ active_id: id, name: "a project" });
+const withOwner = (projects) => ({
+  owner: appCreates(projects, "Owner's film", { active: true, lastOpenedAt: OLD }),
+});
+
+/** The app's MCP door as a lane's door sees it: `create` answers manage_project create; `current` answers each
+ *  manage_project current in turn (the last one again once they run out; an Error is thrown, as a request that failed);
+ *  every other tool answers ok. `sent` is what reached it, in order. */
+function standIn({ create, current = [] }) {
+  const sent = [];
+  let i = 0;
+  const send = async (name, args) => {
+    sent.push(name === "manage_project" ? `manage_project ${args.action}` : name);
+    if (name === "manage_project" && args.action === "create") return create;
+    if (name === "manage_project" && args.action === "current") {
+      const answer = current[Math.min(i++, current.length - 1)];
+      if (answer instanceof Error) throw answer;
+      return answer;
+    }
+    return reply({ ok: true });
+  };
+  return { send, sent };
+}
+
+test("before the run has a project of its own, only manage_project list and current reach the app; any other call stops it", async () => {
+  const { run, before } = await startRun("door-no-project", { setup: withOwner });
+  const app = standIn({ current: [currentIs(before.owner)] });
+  const tool = run.door(app.send);
+  await tool("manage_project", { action: "list" });
+  await tool("manage_project", { action: "current" });
+  await assert.rejects(tool("set_project_settings", { fps: 30 }), LaneStopped);
+  assert.deepEqual(app.sent, ["manage_project list", "manage_project current"]);
+});
+
+test("a creation that gives the run no project of its own stops the run at the next call, before that reaches the app", async () => {
+  const cases = [
+    ["an error and no created", () => reply("could not create the project", true)],
+    ["no reply at all", () => null],
+    ["a project that was there before the run", (b) => reply({ created: b.owner, ready: true })],
+    ["a path, not a project id", () => reply({ created: "..\\..\\Documents", ready: true })],
+  ];
+  for (const [i, [what, answer]] of cases.entries()) {
+    const { run, before } = await startRun(`door-create-${i}`, { setup: withOwner });
+    // The app stayed on the owner's project, as it does when no project of the run's was opened.
+    const app = standIn({ create: answer(before), current: [currentIs(before.owner)] });
+    const tool = run.door(app.send);
+    await tool("manage_project", { action: "create", name: run.name });
+    assert.equal(run.project, null, what);
+    await assert.rejects(tool("set_project_settings", { fps: 30 }), LaneStopped, what);
+    await assert.rejects(tool("rename_project", { name: "renamed" }), LaneStopped, what);
+    assert.deepEqual(
+      app.sent,
+      ["manage_project create"],
+      `${what}: nothing after it reached the app`,
+    );
+  }
+});
+
+test("a call is made only while the app says the run's project is its current one, asked again before every call", async () => {
+  const { run, before } = await startRun("door-current", { setup: withOwner });
+  const own = `${run.stem}_0a0b0c`;
+  const app = standIn({
+    create: reply({ created: own, ready: true }),
+    current: [currentIs(own), currentIs(own), currentIs(before.owner)],
+  });
+  const tool = run.door(app.send);
+  await tool("manage_project", { action: "create", name: run.name });
+  assert.equal(run.project, own);
+  await tool("add_track", { kind: "video" });
+  await tool("undo", {});
+  await assert.rejects(tool("import_media", { source: { path: "clip.mp4" } }), LaneStopped);
+  assert.deepEqual(app.sent, [
+    "manage_project create",
+    "manage_project current",
+    "add_track",
+    "manage_project current",
+    "undo",
+    "manage_project current",
+  ]);
+});
+
+test("another project the run made is not the one it works in: the app being on it stops the run", async () => {
+  const { run } = await startRun("door-second");
+  const own = `${run.stem}_0a0b0c`;
+  const second = `${run.stem}_second_0d0e0f`;
+  const app = standIn({
+    create: reply({ created: own, ready: true }),
+    current: [currentIs(second)],
+  });
+  const tool = run.door(app.send);
+  await tool("manage_project", { action: "create", name: run.name });
+  assert.equal(run.noteCreated(second, "new_project"), second);
+  await assert.rejects(tool("set_project_settings", { fps: 30 }), LaneStopped);
+  assert.deepEqual(app.sent, ["manage_project create", "manage_project current"]);
+});
+
+test("an app that does not say which project is current stops the run, and the call is not made", async () => {
+  const answers = [
+    ["the request failed", () => new Error("fetch failed")],
+    ["an error reply", () => reply("the app is signed out", true)],
+    ["an error reply, though it names the run's project", (own) => reply({ active_id: own }, true)],
+    [
+      "a JSON-RPC error",
+      () => ({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "boom" } }),
+    ],
+    ["no project open", () => reply({ active_id: null, hint: "no project open" })],
+    ["text, not JSON", () => reply("ok")],
+    ["no reply", () => null],
+  ];
+  for (const [i, [what, answer]] of answers.entries()) {
+    const { run } = await startRun(`door-unknown-${i}`);
+    const own = `${run.stem}_0a0b0c`;
+    const app = standIn({ create: reply({ created: own, ready: true }), current: [answer(own)] });
+    const tool = run.door(app.send);
+    await tool("manage_project", { action: "create", name: run.name });
+    await assert.rejects(tool("add_track", { kind: "video" }), LaneStopped, what);
+    assert.deepEqual(app.sent, ["manage_project create", "manage_project current"], what);
+  }
+});
+
+test("a call that names a project the run did not make stops the run, even while the run's project is current", async () => {
+  const named = [
+    ["open_project", (b) => ({ project: b.owner })],
+    ["rename_project", (b) => ({ project: b.owner, name: "renamed" })],
+    ["duplicate_project", (b) => ({ project: b.owner })],
+    ["manage_project", (b) => ({ action: "open", id: b.owner })],
+    ["open_project", () => ({ project: null })],
+    ["open_project", (b) => ({ project: path.join("..", b.owner) })],
+  ];
+  for (const [i, [name, args]] of named.entries()) {
+    const { run, before } = await startRun(`door-named-${i}`, { setup: withOwner });
+    const own = `${run.stem}_0a0b0c`;
+    const app = standIn({
+      create: reply({ created: own, ready: true }),
+      current: [currentIs(own)],
+    });
+    const tool = run.door(app.send);
+    await tool("manage_project", { action: "create", name: run.name });
+    const second = run.noteCreated(`${run.stem}_second_0d0e0f`, "new_project");
+    // The run's own projects may be named.
+    await tool("open_project", { project: own });
+    await tool("rename_project", { project: second, name: "renamed" });
+    await assert.rejects(tool(name, args(before)), LaneStopped, `${name} ${i}`);
+    assert.deepEqual(app.sent, [
+      "manage_project create",
+      "manage_project current",
+      "open_project",
+      "manage_project current",
+      "rename_project",
+    ]);
+  }
+});
+
+test("once the run has its project, a further creation is checked like any other call", async () => {
+  const { run, before } = await startRun("door-second-create", { setup: withOwner });
+  const own = `${run.stem}_0a0b0c`;
+  const app = standIn({
+    create: reply({ created: own, ready: true }),
+    current: [currentIs(before.owner)],
+  });
+  const tool = run.door(app.send);
+  await tool("manage_project", { action: "create", name: run.name });
+  await assert.rejects(tool("manage_project", { action: "create", name: "another" }), LaneStopped);
+  assert.deepEqual(app.sent, ["manage_project create", "manage_project current"]);
+});
+
+test("once the run has stopped nothing reaches the app again, and the run fails, saying where it stopped", async () => {
+  const { run, lines } = await startRun("door-stopped");
+  const own = `${run.stem}_0a0b0c`;
+  const app = standIn({
+    create: reply({ created: own, ready: true }),
+    current: [currentIs("someone_else_0a0b0c"), currentIs(own)],
+  });
+  const tool = run.door(app.send);
+  await tool("manage_project", { action: "create", name: run.name });
+  await assert.rejects(tool("set_project_settings", { fps: 30 }), LaneStopped);
+  // The app is on the run's project again: still nothing passes, not even a read.
+  await assert.rejects(tool("set_project_settings", { fps: 30 }), LaneStopped);
+  await assert.rejects(tool("manage_project", { action: "list" }), LaneStopped);
+  assert.deepEqual(app.sent, ["manage_project create", "manage_project current"]);
+  const { ok, report } = await run.finish({ mode: "webdriver" });
+  assert.equal(ok, false);
+  assert.equal(report.cleanupOk, true, "nothing was left: the failure is the stop");
+  assert.equal(report.guard.stopped.call, "set_project_settings");
+  assert.match(report.guard.stopped.why, /someone_else_0a0b0c, not this run's/);
+  assert.match(lines.join("\n"), /FAIL the run stopped before set_project_settings/);
+});
+
+test("a run whose every call found its project current passes, and reports how many calls were checked", async () => {
+  const { run } = await startRun("door-clean");
+  const own = `${run.stem}_0a0b0c`;
+  const app = standIn({ create: reply({ created: own, ready: true }), current: [currentIs(own)] });
+  const tool = run.door(app.send);
+  await tool("manage_project", { action: "list" });
+  await tool("manage_project", { action: "create", name: run.name });
+  for (const name of ["add_track", "undo", "export"]) await tool(name, {});
+  const { ok, report } = await run.finish({ mode: "webdriver" });
+  assert.equal(ok, true);
+  assert.deepEqual(report.guard, { project: own, checked: 3, stopped: null });
 });

@@ -7,6 +7,10 @@
 // What it made it puts back, and nothing else (mcpLaneHelpers.mjs): the project the app's reply named, through the app,
 // and its own export folder; then it checks that all of it is gone, in every mode, and fails when something is not. The
 // active project before and after is in its output and report.
+//
+// Every tool call goes through the run's door (mcpLaneHelpers.mjs): after the run's own creation, a call is made only
+// while the app says its current project is the one that creation made for this run; otherwise the lane stops there,
+// cleans up and fails.
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
@@ -48,13 +52,19 @@ async function rpc(method, params, { notify = false } = {}) {
   return { status: res.status, id: body.id, json: text ? JSON.parse(text) : null };
 }
 
+// The only way this lane calls a tool: the run's door checks, before each call, that the app's current project is the
+// run's own, and stops the run when it is not. It answers the JSON-RPC body.
+const door = run.door(
+  async (name, args) => (await rpc("tools/call", { name, arguments: args })).json,
+);
+
 const tool = async (name, args = {}) => {
-  const out = await rpc("tools/call", { name, arguments: args });
-  const t = out.json?.result?.content?.[0]?.text;
+  const out = await door(name, args);
+  const t = out?.result?.content?.[0]?.text;
   try {
-    return { isError: !!out.json?.result?.isError, payload: JSON.parse(t) };
+    return { isError: !!out?.result?.isError, payload: JSON.parse(t) };
   } catch {
-    return { isError: !!out.json?.result?.isError, payload: t };
+    return { isError: !!out?.result?.isError, payload: t };
   }
 };
 
@@ -135,9 +145,11 @@ try {
   );
 
   // --- undo ---
-  // The project the app says it made is recorded from its reply: that one, and only that one, is removed at the end.
+  // The project the app says it made is recorded from its reply: that one, and only that one, is removed at the end. The
+  // door takes it as the run's project when it is this run's, and every later call is made only while the app says it is
+  // the current one.
   const created = await tool("manage_project", { action: "create", name: NAME });
-  const id = run.noteCreated(created.payload?.created, "manage_project create");
+  const id = run.project;
   // Every later call edits the open project: one that is not this run's is never edited.
   if (!id)
     throw new Error(
@@ -191,12 +203,9 @@ try {
   mkdirSync(EXPORT_DIR, { recursive: true });
   run.noteFile(EXPORT_DIR, "the lane's export folder", false);
   const started = Date.now();
-  const settled = await rpc("tools/call", {
-    name: "export",
-    arguments: { output_path: EXPORT_FILE, resolution: "1080p" },
-  });
+  const settled = await door("export", { output_path: EXPORT_FILE, resolution: "1080p" });
   const elapsed = Date.now() - started;
-  const result = settled.json?.result;
+  const result = settled?.result;
   const text = String(result?.content?.[0]?.text ?? "");
   console.log(`  info export call -> ${elapsed}ms ${text.slice(0, 140)}`);
 
@@ -290,11 +299,16 @@ try {
   await s?.quit();
   driver?.kill();
   await sleep(600);
-  const { ok: putBack } = await run.finish({
+  const { ok: putBack, report } = await run.finish({
     mode: ATTACH ? "attach" : "webdriver",
     extra: { failures: [...failures] },
   });
-  if (!putBack) failures.push("the clean-up left something this run made, or could not tell");
+  if (!putBack)
+    failures.push(
+      report.cleanupOk
+        ? "the run stopped at its door: a tool call could have reached a project that is not this run's"
+        : "the clean-up left something this run made, or could not tell",
+    );
 }
 
 if (failures.length) {
