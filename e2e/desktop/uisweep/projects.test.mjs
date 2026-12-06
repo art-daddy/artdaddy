@@ -13,6 +13,7 @@ import fc from "fast-check";
 import { ledgerLine, parseLedger } from "../../../scripts/uisweep/lib/ledger.mjs";
 import {
   activeProjectWarning,
+  appearedSince,
   describeLeftover,
   leftovers,
   lostSince,
@@ -104,6 +105,19 @@ test("a project that was there before and is gone after is a loss, unless the cl
   const now = view([OWNER], [OWNER, OWNERS_LOOKALIKE]);
   assert.deepEqual(lostSince(before, now, [THIS_RUN]), {
     entries: [OWNERS_LOOKALIKE],
+    folders: [],
+  });
+});
+
+test("a project there after the run that was not before and is not in the record is reported, whatever its name", () => {
+  const before = view([OWNER], [OWNER]);
+  const now = view([OWNER, THIS_RUN, OTHER_RUN_NOW], [OWNER, THIS_RUN, "made_elsewhere_000001"]);
+  assert.deepEqual(appearedSince(before, now, [THIS_RUN]), {
+    entries: [OTHER_RUN_NOW],
+    folders: ["made_elsewhere_000001"],
+  });
+  assert.deepEqual(appearedSince(before, view([OWNER], [OWNER]), [THIS_RUN]), {
+    entries: [],
     folders: [],
   });
 });

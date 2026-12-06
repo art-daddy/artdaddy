@@ -7,7 +7,8 @@
 //     prefix or by which folders are new, and never one that was there before the run began;
 //   - a removal worked only when the id is gone from BOTH the folder and the list: a list entry left behind is a
 //     leftover too, whatever the removal call answered;
-//   - a project that was there before the run and is gone after it is a loss;
+//   - a project that was there before the run and is gone after it is a loss; one that is there after it, was not
+//     before and is not in the run's record is reported (never removed);
 //   - the list's active project is read before and after, never put back: when it differs that is a warning naming
 //     art-daddy/backlog#465 (the owner's decision), not a failure.
 import { existsSync, readFileSync, readdirSync } from "node:fs";
@@ -91,6 +92,16 @@ export function lostSince(before, now, removed = []) {
   return {
     entries: before.ids.filter((id) => !listed.has(id) && !meant.has(id)),
     folders: before.folders.filter((n) => !folders.has(n) && !meant.has(n)),
+  };
+}
+
+/** What is there now and was not before, other than what the run recorded making: reported, never removed (a project the
+ *  run made without recording it, or one someone else made meanwhile, cannot be told apart from here). */
+export function appearedSince(before, now, recorded = []) {
+  const had = new Set([...before.ids, ...before.folders, ...recorded]);
+  return {
+    entries: now.ids.filter((id) => !had.has(id)),
+    folders: now.folders.filter((n) => !had.has(n)),
   };
 }
 

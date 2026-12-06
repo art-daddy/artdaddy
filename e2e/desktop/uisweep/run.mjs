@@ -68,6 +68,7 @@ import {
 import { projectsRoot } from "../webdriver.mjs";
 import {
   activeProjectWarning,
+  appearedSince,
   describeLeftover,
   leftovers,
   lostSince,
@@ -476,13 +477,20 @@ async function main() {
     } catch (e) {
       problem(`the clean-up: ${String(e?.stack ?? e)}`);
     }
-    try {
-      if (app.running()) await app.stop();
-    } catch (e) {
-      problem(`stopping the app: ${e.message}`);
+    // Quit the way a person does, File > Exit, with a connection of its own when the clean-up needed none.
+    let quit = !app.running();
+    if (!quit) {
+      try {
+        if (!app.d) app.d = await connectPage(app.cdpPort, 30_000, () => !app.running());
+        quit = await app.quit();
+      } catch (e) {
+        quit = !app.running();
+        if (!quit) note(`File > Exit could not be used: ${String(e?.message ?? e)}`);
+      }
     }
-    if (app.running()) {
+    if (!quit && app.running()) {
       app.kill();
+      for (let i = 0; i < 150 && app.running(); i += 1) await sleep(100);
       problem("the app did not quit through File > Exit; its process tree was ended");
     }
     await page?.close().catch(() => {});
@@ -523,13 +531,25 @@ if (lost.entries.length)
   problem(`projects in the list before the run and not after it: ${lost.entries.join(", ")}`);
 if (lost.folders.length)
   problem(`project folders there before the run and gone after it: ${lost.folders.join(", ")}`);
-for (const u of unrecorded(report.cleanUp?.unresolvedNames ?? [], after)) {
+const unnamed = unrecorded(report.cleanUp?.unresolvedNames ?? [], after);
+for (const u of unnamed) {
   if (u.ids.length)
     problem(
       `the sweep began making the project "${u.name}" and never recorded its id; the list has it as ${u.ids.join(", ")}: not removed`,
     );
   else note(`the sweep began making "${u.name}"; no project of that name is in the list`);
 }
+const appeared = appearedSince(found, after, [
+  ...(report.cleanUp?.recorded ?? []),
+  ...unnamed.flatMap((u) => u.ids),
+]);
+report.appeared = appeared;
+if (appeared.entries.length || appeared.folders.length)
+  problem(
+    `projects there after the run that were not there before and are not in its record (not removed): ${[
+      ...new Set([...appeared.entries, ...appeared.folders]),
+    ].join(", ")}`,
+  );
 if (report.paidRoutesCalled?.length)
   problem(`a paid route was asked for: ${report.paidRoutesCalled.join("; ")}`);
 report.appsLeft = report.pid

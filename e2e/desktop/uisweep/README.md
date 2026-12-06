@@ -57,7 +57,8 @@ stayed behind.
 - **The check.** After the app has quit, every recorded id must be gone from both the folder and the list, read on disk:
   whatever the removal answered, a folder or a list entry left is a problem naming the id, and so is a project that was
   there before the run and is gone. A name the sweep began to create without recording an id is reported with the list's
-  ids of exactly that name, and is not removed.
+  ids of exactly that name, and a project there after the run that was not before and is not in the record is reported
+  too; neither is removed.
 - **A crash.** When the app has died or its page cannot be reached, the launcher starts the QA app once more and removes
   the recorded ids with it (a problem either way: the run is not clean). `--clean <folder>` does the same for an earlier
   run, from that run's record and `before.json`, for a launcher that was itself stopped or a run that left an id.
