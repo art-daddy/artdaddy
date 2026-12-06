@@ -725,9 +725,11 @@ describe("the size a picture is drawn at, from small trial drawings", () => {
 // them in 4.6 s, and drew a crafted file of 300 colour steps whole in 16 s.
 describe("planning a drawing on a slow or busy computer", () => {
   const BUDGET = SVG_DRAW_BUDGET_MS;
-  /** How long the PC the times were set on draws SVG_YARDSTICK in each engine, as measured there on 5 Dec 2026: what the
-   *  computers made up below draw it in, whatever the planner takes it to be. */
-  const LAB_YARDSTICK = { chromium: 3.4, webkit: 5 } as const;
+  /** How long the PC the times were set on draws SVG_YARDSTICK in the web view the app ships for each engine, as the drawer
+   *  draws it, measured there on 6 Dec 2026 with nothing else of ours running (WebView2 with its graphics chip and without:
+   *  1.33 to 1.50 ms; Playwright's WebKit: 3.1 to 4.1 ms): what the computers made up below draw it in, whatever the
+   *  planner takes it to be. */
+  const LAB_YARDSTICK = { chromium: 1.4, webkit: 3.4 } as const;
   type Engine = keyof typeof LAB_YARDSTICK;
   /** A computer made up for planDrawing, on a clock of its own, in Chromium or (unless told) WebKit. A drawing of `work`
    *  ms, as the PC the times were set on draws it, takes `slowness` times that here, plus every stop of the computer that
@@ -1436,6 +1438,26 @@ describe("planning a drawing on a slow or busy computer", () => {
         await planDrawing(computer({ cost: heavy, slowness: 5, engine }).drawer, 1),
         engine,
       ).toBe(SVG_DRAWS_SLOWLY);
+  });
+
+  // QA of art-daddy/artdaddy#131: the PC's yardstick times had been taken in Playwright's browsers at an hour the PC was
+  // short of memory (3.4 ms in Chromium, 5 ms in WebKit), while the app's own WebView2 draws it in 1.4 ms there: a
+  // computer four times slower read as 1.6 times and was given 8 s, not 20 s.
+  it("gives a computer four times slower than the PC in the app's web view four times the PC's time, in either engine", async () => {
+    // Half a second whatever the size and the rest growing with the cube of it: 4.5 s at the smallest size on the PC, 18 s
+    // on a computer four times slower, within the 20 s it is given.
+    const deep = cost({ fixed: 500, area: 0, cube: 256_000 });
+    // Twice that, which the PC refuses (9 s at the smallest size): refused there too, in the file's words.
+    const twice = cost({ fixed: 1000, area: 0, cube: 512_000 });
+    for (const engine of ["chromium", "webkit"] as const) {
+      const here = computer({ cost: deep, slowness: 4, engine });
+      expect(await planDrawing(here.drawer, 0.25), engine).toBe(0.25);
+      expect(here.secondLook() + here.final(0.25), engine).toBeLessThanOrEqual(BUDGET * 4);
+      expect(
+        whose(await planDrawing(computer({ cost: twice, slowness: 4, engine }).drawer, 0.25)),
+        engine,
+      ).toBe("the file's");
+    }
   });
 
   it("draws, after the second look's trials, only a size whose drawing they bound within the time left, between two trials as well", async () => {
