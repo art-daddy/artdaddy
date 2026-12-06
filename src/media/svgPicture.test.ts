@@ -1154,6 +1154,55 @@ describe("planning a drawing on a slow or busy computer", () => {
     );
   });
 
+  // The review of round 4 (art-daddy/artdaddy#131): when the trials were too long to draw again, the words went by the
+  // least the drawing takes, a trial's time divided by the slowness, which says nothing of how much more a drawing sixteen
+  // times larger takes. 2 s whatever the size and 400 s more growing with the cube of it at full size, on the PC: 8.25 s
+  // at a quarter of 4,096 pixels, its smallest size, which the PC refuses. Three times slower, its first trial alone takes
+  // 6,004.58 ms, longer than any drawing may, and nothing more is drawn: it was called the computer's.
+  it("never says it is the computer for a picture the PC cannot draw in time at its smallest size, though its one trial is quick there", async () => {
+    const steep = cost({ fixed: 2000, area: 0, cube: 400_000 });
+    expect(steep(0.25)).toBe(8250);
+    for (const engine of ["chromium", "webkit"] as const) {
+      expect(whose(await planDrawing(computer({ cost: steep, engine }).drawer, 0.25)), engine).toBe(
+        "the file's",
+      );
+      const here = computer({ cost: steep, slowness: 3, engine });
+      expect(whose(await planDrawing(here.drawer, 0.25)), engine).toBe("the file's");
+      expect(here.trials, engine).toEqual([1 / 64]);
+    }
+  });
+
+  // What the words promise: the computer's only when the PC would have drawn the picture at its smallest size within
+  // SVG_DRAW_BUDGET_MS. The trials can say it only by a time no drawing at that size goes over (boundDraw): a trial at that
+  // size or larger, or the cube through the two largest past them, for a cost that grows no faster than a cube.
+  it("says it is the computer only when the PC would have drawn the picture at its smallest size in time, for any drawing that grows no faster than a cube, on a computer up to sixty-four times slower, in either engine", async () => {
+    // Up to 6 s whatever the size (one trial alone can take longer than any drawing may), and up to far past what the PC
+    // draws in time growing with the area and with the cube, each now and then nothing at all (a design whose cost is in
+    // its shapes).
+    const part = (max: number) => fc.oneof(fc.constant(0), evenly(max));
+    const any = fc.record({
+      fixed: evenly(6000),
+      area: fc.oneof(part(20_000), part(1e6)),
+      cube: fc.oneof(part(20_000), part(1e6)),
+    });
+    await fc.assert(
+      fc.asyncProperty(
+        any,
+        evenly(64, 1),
+        fc.constantFrom<Engine>("chromium", "webkit"),
+        fc.constantFrom(1, 0.5, 0.25),
+        async (c, slowness, engine, min) => {
+          const said = await planDrawing(computer({ cost: cost(c), slowness, engine }).drawer, min);
+          if (said === SVG_DRAWS_SLOWLY)
+            expect(cost(c)(min), JSON.stringify({ c, slowness, engine, min })).toBeLessThanOrEqual(
+              BUDGET * (1 + 1e-9),
+            );
+        },
+      ),
+      { numRuns: 1000 },
+    );
+  });
+
   it("draws a picture the first trials say draws in time after those trials alone, with no second look and no yardstick", async () => {
     await fc.assert(
       fc.asyncProperty(costs, fc.constantFrom(1, 0.5, 0.25), async (c, min) => {
