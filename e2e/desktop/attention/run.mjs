@@ -33,8 +33,9 @@
 //
 // Run it inside the lab's real-app slot. Output: reports/qa/attention/run-<stamp>/ (report.json, shell.jsonl, the
 // stand-in's request log, the app's log, screenshots). Exit code 1 when a check failed; a row that fails for an open bug
-// (art-daddy/backlog#373) is an expected failure (XFAIL), not a failed check, and passing it fails the run so that the
-// mark is removed.
+// (art-daddy/backlog#373) is an expected failure (XFAIL) only when its recorded trace shows that bug's signature
+// (bug373.mjs, checked by bug373.check.mjs), any other failure of it is an ordinary one, and passing it fails the run so
+// that the mark is removed.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -43,6 +44,12 @@ import { fileURLToPath } from "node:url";
 
 import { connectPage } from "../export/cdp.mjs";
 import { projectsRoot } from "../webdriver.mjs";
+import {
+  BUG_373,
+  classify,
+  earlyWithdrawalOnSecondQuestion,
+  nothingLeftAfterEarlyWithdrawal,
+} from "./bug373.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..", "..", "..");
@@ -77,27 +84,28 @@ const report = {
   checks: [],
   notes: [],
 };
-/** The text of the open bug behind the rows that fail for it (art-daddy/backlog#373): they are reported as expected
- *  failures, and a pass means the bug is gone and fails the run so that the mark is removed. */
-const BUG_373 =
-  "art-daddy/backlog#373: The taskbar flash can stop by itself when a second question arrives mid-flash";
-function check(name, ok, detail, bug = null) {
-  if (bug) {
+/** A row marked for an open bug (art-daddy/backlog#373) is an expected failure only when its recorded trace shows the
+ *  bug's signature (bug373.mjs says what that is); any other failure of it is an ordinary one. A pass means the bug is
+ *  gone and fails the run so that the mark is removed. Returns whether the check passed. */
+function check(name, ok, detail, bug = null, signature = false) {
+  const verdict = classify({ ok: !!ok, bug, signature });
+  if (verdict === "xpass" || verdict === "xfail") {
     report.checks.push({
       name: `${bug} | ${name}`,
       ok: false,
-      info: !ok,
+      info: verdict === "xfail",
       expectedFailure: bug,
-      passed: !!ok,
+      passed: verdict === "xpass",
       ...detail,
     });
     console.log(
-      `${ok ? "XPASS (remove the mark)" : "XFAIL"} ${bug} | ${name}${detail ? ` ${JSON.stringify(detail)}` : ""}`,
+      `${verdict === "xpass" ? "XPASS (remove the mark)" : "XFAIL"} ${bug} | ${name}${detail ? ` ${JSON.stringify(detail)}` : ""}`,
     );
-    return;
+    return !!ok;
   }
   report.checks.push({ name, ok: !!ok, ...detail });
   console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` ${JSON.stringify(detail)}` : ""}`);
+  return !!ok;
 }
 
 /** No model key may reach the app or anything it starts. */
@@ -489,8 +497,10 @@ async function main() {
         await sleep(150);
       }
     };
-    /** Run `wait` (what makes the app wait on the person), then report what the app and the shell said of it. */
-    const scenario = async (name, wait, expect, bug = null) => {
+    /** Run `wait` (what makes the app wait on the person), then report what the app and the shell said of it. A row
+     *  marked with `bug` is an expected failure only when `signature(trace)` holds of what it recorded. Returns whether
+     *  the row passed. */
+    const scenario = async (name, wait, expect, bug = null, signature = null) => {
       const startedAt = Date.now();
       const focus = await focusState();
       const inFront = focus.page === true || focus.system === true;
@@ -499,11 +509,22 @@ async function main() {
       await sleep(SETTLE_MS);
       const outcomes = (await record()).slice(seenBefore).map((r) => r.outcome);
       const flashes = flashesSince(startedAt);
+      const activations = activatedSince(startedAt);
+      const frontAfter = await focused();
       const ok = expect({ inFront, outcomes, flashes });
-      check(name, ok, { focus, outcomes, shellFlashes: flashes }, bug);
+      const shows =
+        !ok && signature ? signature({ inFront, frontAfter, activations, outcomes }) : false;
+      const passed = check(
+        name,
+        ok,
+        { focus, outcomes, shellFlashes: flashes, ...(bug ? { activations, frontAfter } : {}) },
+        bug,
+        shows,
+      );
       await d
         .screenshot(path.join(runDir, `${name.replace(/[^\w]+/g, "-").slice(0, 60)}.png`))
         .catch(() => {});
+      return { passed, signature: shows };
     };
     /** Run `end` (what ends the last wait on the person) while the window is behind, then check that the app took its
      *  call back and that the shell stopped hearing the app's taskbar flash, the window still behind. */
@@ -643,7 +664,7 @@ async function main() {
     );
     await press("New chat", `document.querySelector('[aria-label="New chat"]')`);
     await d.waitFor(`document.body.innerText.includes('Ask anything, or start with:')`, 30_000);
-    await scenario(
+    const askedAgain = await scenario(
       "confirm (Delete this chat?), same absence after the call was taken back: asked again",
       confirmDelete,
       ({ inFront, outcomes, flashes }) =>
@@ -652,7 +673,7 @@ async function main() {
     let overBoxes = [];
     let boxClosedAt = 0;
     const beforeBox = (await record()).length;
-    await scenario(
+    const overConfirm = await scenario(
       "a box of the system's own over the confirm, same absence: nothing more asked",
       async () => {
         await d.eval(`import('/src/lib/confirm.ts').then((m) => {
@@ -673,6 +694,12 @@ async function main() {
         outcomes.length > 0 &&
         outcomes.every((o) => o === "already_asked"),
       BUG_373,
+      (trace) =>
+        earlyWithdrawalOnSecondQuestion({
+          ...trace,
+          setupOk: askedAgain.passed,
+          boxSeen: overBoxes.length > 0,
+        }),
     );
     report.notes.push(
       `the box over the confirm, closed by the test window: ${JSON.stringify(overBoxes)}`,
@@ -697,8 +724,12 @@ async function main() {
     check(
       "the person comes back: the request is taken back",
       afterBack.includes("withdrawn"),
-      { outcomes: afterBack },
+      { outcomes: afterBack, earlyWithdrawalSeen: overConfirm.signature },
       BUG_373,
+      nothingLeftAfterEarlyWithdrawal({
+        earlyWithdrawalSeen: overConfirm.signature,
+        outcomes: afterBack,
+      }),
     );
     await cancelConfirm();
 
