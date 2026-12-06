@@ -3,19 +3,25 @@
 // These three can only be seen from outside: whether an external edit is undoable at all, whether
 // a client's Stop actually stops work, and whether an external agent is handed the same
 // instructions the in-app agent runs under.
+//
+// What it made it puts back, and nothing else (mcpLaneHelpers.mjs): the project the app's reply named, through the app,
+// and its own export folder; then it checks that all of it is gone, in every mode, and fails when something is not. The
+// active project before and after is in its output and report.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 
-import { appHasSession, removeProjectsThroughApp } from "./mcpLaneHelpers.mjs";
+import { LaneRun, instructionsChecks, probeSession, removeThroughApp } from "./mcpLaneHelpers.mjs";
 import { appBinary, newSession, projectsRoot, sleep, startDriver, waitFor } from "./webdriver.mjs";
 
 const URL = "http://127.0.0.1:19787/mcp";
 const PROJECTS = projectsRoot();
-// `sweep_` is the prefix every lane's throwaway project carries (qa skill, rule 6): the clean-up removes by it.
-const NAME = `sweep_mcpbeh${Date.now().toString().slice(-6)}`;
-// Exports go to the lane's own folder, never the person's Downloads.
-const EXPORT_DIR = path.join(process.cwd(), "..", "_artdaddy-mcpbeh");
+// The run's own id is in every name it gives (qa skill, rule 6: `sweep_` names); the clean-up goes by the ids the app
+// answers, never by a name.
+const run = await LaneRun.start({ lane: "mcpbeh", projectsRoot: PROJECTS });
+const NAME = run.name;
+// Exports go to the lane's own folder, new to this run, never the person's Downloads.
+const EXPORT_DIR = path.join(process.cwd(), "..", `_artdaddy-mcpbeh-${run.runId}`);
 const EXPORT_FILE = path.join(EXPORT_DIR, "cancelled.mp4");
 
 const failures = [];
@@ -58,7 +64,9 @@ const clipsOf = (dir) => {
 };
 
 // ATTACH mode: drive an app that is ALREADY running. The driver stack (tauri-driver + msedge-
-// driver) is Windows-only, but the protocol below is plain HTTP on loopback.
+// driver) is Windows-only, but the protocol below is plain HTTP on loopback. Such an app has no
+// page this lane can drive, so the lane cannot remove what it made there: the clean-up check then
+// fails the run and names what to remove.
 const ATTACH = process.env.ARTDADDY_MCP_ATTACH === "1" || process.platform !== "win32";
 
 const driver = ATTACH ? null : await startDriver();
@@ -81,8 +89,8 @@ try {
     await sleep(2500);
     await waitFor(booted, { label: "the app to reboot against its configured server" });
   } else {
-    // Attached to an app we did not start, so its server base is whatever the user left it on.
-    // The instructions check below is therefore weaker here than in the driver lane.
+    // Attached to an app we did not start, so its server base is whatever the user left it on,
+    // and there is no page to ask whether it holds a session: the shared prompt is required.
     console.log("  note attached to a running app — its configured server base is used as-is");
   }
   await waitFor(async () => (await rpc("ping", {})).status === 200, { label: "the MCP port" });
@@ -98,28 +106,16 @@ try {
   const instructions = String(init.json?.result?.instructions ?? "");
   check("a session id is issued", !!sessionId, String(sessionId));
   // src/mcp/instructions.ts puts the shared system prompt (the in-app agent's) first only when the app holds a
-  // signed-in session, because it fetches it from the server with that session. The test sign-in this lane runs
-  // under has none, so such an app sends its MCP-only sections alone; asked from the page, the lane knows which.
-  const shared = instructions.includes("You are ArtDaddy");
-  const signedIn = s ? await appHasSession(s).catch(() => null) : null;
-  if (signedIn === true || (signedIn === null && shared)) {
-    // The shared prompt opens with its role section; a short hand-written blurb would not contain it, which is
-    // exactly the drift this is guarding against.
-    check(
-      "instructions carry the shared system prompt, not a local summary",
-      shared && instructions.length > 2000,
-      `${instructions.length} chars`,
-    );
-  } else {
-    console.log(
-      "  skip the shared system prompt: this app holds no signed-in session, so its instructions are its own sections only",
-    );
-    check(
-      "a session-less app sends its own sections, not a piece of the shared prompt",
-      !shared && instructions.startsWith("# Projects"),
-      `${instructions.length} chars: ${instructions.slice(0, 60)}`,
-    );
-  }
+  // signed-in session, because it fetches it from the server with that session. The test sign-in this lane runs under
+  // has none, so such an app sends its MCP-only sections alone. The page is asked which: only its answer picks the
+  // checks, and a question it did not answer is a failure, never the session-less branch (mcpLaneHelpers.mjs).
+  const shared = instructionsChecks({
+    webdriver: !!s,
+    probe: s ? await probeSession(s) : null,
+    instructions,
+  });
+  if (shared.note) console.log(`  ${shared.note}`);
+  for (const c of shared.checks) check(c.label, c.pass, c.detail);
   // Collapse whitespace: the policy text wraps in the source, so phrases straddle newlines.
   const flat = instructions.replace(/\s+/g, " ");
   check(
@@ -139,8 +135,15 @@ try {
   );
 
   // --- undo ---
+  // The project the app says it made is recorded from its reply: that one, and only that one, is removed at the end.
   const created = await tool("manage_project", { action: "create", name: NAME });
-  projectDir = path.join(PROJECTS, created.payload.created);
+  const id = run.noteCreated(created.payload?.created, "manage_project create");
+  // Every later call edits the open project: one that is not this run's is never edited.
+  if (!id)
+    throw new Error(
+      `manage_project create answered ${JSON.stringify(created.payload).slice(0, 160)}: no project of this run to edit`,
+    );
+  projectDir = path.join(PROJECTS, id);
   await tool("add_track", { kind: "video" });
   await sleep(1500);
   const before = clipsOf(projectDir).length;
@@ -183,8 +186,11 @@ try {
     `${clipsOf(projectDir).length} clips`,
   );
 
-  const started = Date.now();
+  if (existsSync(EXPORT_DIR))
+    throw new Error(`${EXPORT_DIR} is already there: it is not this run's, so nothing is exported`);
   mkdirSync(EXPORT_DIR, { recursive: true });
+  run.noteFile(EXPORT_DIR, "the lane's export folder", false);
+  const started = Date.now();
   const settled = await rpc("tools/call", {
     name: "export",
     arguments: { output_path: EXPORT_FILE, resolution: "1080p" },
@@ -277,29 +283,18 @@ try {
   console.error("ERROR:", e.message);
   failures.push(e.message);
 } finally {
-  // Put it back: the projects this run made go through the app (folder and registry entry); a folder it could not
-  // remove that way is removed from disk, which leaves the registry entry.
-  if (s) {
-    try {
-      const removed = await removeProjectsThroughApp(s, NAME, PROJECTS);
-      console.log(
-        `cleanup: ${removed.length} project(s) removed through the app, ${removed.filter((r) => !r.gone).length} still on disk`,
-      );
-    } catch (e) {
-      console.log(`cleanup: removal through the app failed: ${e.message}`);
-    }
-  }
+  // Put back what this run made, and nothing else: its project through the app while it runs (the folder and the
+  // project-list entry together), then, once the app has quit, its export folder, and in every mode a check that all of
+  // it is gone. Something left fails the run.
+  if (s) await run.removeProjects((ids) => removeThroughApp(s, ids));
   await s?.quit();
   driver?.kill();
   await sleep(600);
-  rmSync(EXPORT_DIR, { recursive: true, force: true });
-  for (const d of readdirSync(PROJECTS).filter((n) => n.startsWith(NAME))) {
-    try {
-      rmSync(path.join(PROJECTS, d), { recursive: true, force: true });
-    } catch {
-      /* best effort */
-    }
-  }
+  const { ok: putBack } = await run.finish({
+    mode: ATTACH ? "attach" : "webdriver",
+    extra: { failures: [...failures] },
+  });
+  if (!putBack) failures.push("the clean-up left something this run made, or could not tell");
 }
 
 if (failures.length) {

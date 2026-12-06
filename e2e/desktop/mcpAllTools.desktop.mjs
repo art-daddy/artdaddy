@@ -9,6 +9,10 @@
 // catalog's active tools (src/contract/catalog.json), a withdrawn tool must be neither listed nor callable, and every
 // listed tool is either driven here or named as skipped with its reason. A tool the lane never reaches fails it.
 //
+// What it made it puts back, and nothing else (mcpLaneHelpers.mjs): the projects the app's replies named, through the
+// app, the bundle pack_project wrote and its own media folder; then it checks that all of it is gone, in every mode,
+// and fails when something is not. The active project before and after is in its output and report.
+//
 //   node e2e/desktop/mcpAllTools.desktop.mjs
 import {
   existsSync,
@@ -16,24 +20,28 @@ import {
   copyFileSync,
   readdirSync,
   readFileSync,
-  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
 
-import { removeProjectsThroughApp } from "./mcpLaneHelpers.mjs";
+import { LaneRun, removeThroughApp } from "./mcpLaneHelpers.mjs";
 import { appBinary, newSession, projectsRoot, sleep, startDriver, waitFor } from "./webdriver.mjs";
 
 const URL = "http://127.0.0.1:19787/mcp";
 const PROJECTS = projectsRoot();
-const MEDIA_DIR = path.join(process.cwd(), "..", "_artdaddy-alltools");
+// The run's own id is in every name it gives (qa skill, rule 6: `sweep_` names); the clean-up goes by the ids the app
+// answers, never by a name.
+const run = await LaneRun.start({ lane: "alltools", projectsRoot: PROJECTS });
+const NAME = run.name;
+// The lane's own media, in a folder new to this run.
+const MEDIA_DIR = path.join(process.cwd(), "..", `_artdaddy-alltools-${run.runId}`);
 const VIDEO = path.join(MEDIA_DIR, "clip.mp4");
 const IMAGE = path.join(MEDIA_DIR, "still.png");
 const SUBS = path.join(MEDIA_DIR, "cues.srt");
 const EXPORTED = path.join(MEDIA_DIR, "exported.mp4");
-// `sweep_` is the prefix every lane's throwaway project carries (qa skill, rule 6): the clean-up removes by it.
-const NAME = `sweep_alltools${Date.now().toString().slice(-5)}`;
+// pack_project writes its bundle into the person's Downloads. USERPROFILE is Windows-only.
+const DOWNLOADS = path.join(process.env.USERPROFILE || process.env.HOME || "", "Downloads");
 
 const catalog = JSON.parse(
   readFileSync(path.join(process.cwd(), "src", "contract", "catalog.json"), "utf8"),
@@ -137,22 +145,27 @@ const summarise = (p) => {
   return hit.length ? hit.join(" ") : Object.keys(p).slice(0, 4).join(",");
 };
 
-mkdirSync(MEDIA_DIR, { recursive: true });
-copyFileSync(path.join(process.cwd(), "public", "test-clip.mp4"), VIDEO);
-copyFileSync(path.join(process.cwd(), "public", "parity-fg.png"), IMAGE);
-writeFileSync(
-  SUBS,
-  "1\n00:00:00,000 --> 00:00:01,000\nfirst cue\n\n2\n00:00:01,500 --> 00:00:02,500\nsecond cue\n",
-);
-
 // ATTACH mode: drive an app that is ALREADY running instead of launching one. The driver stack
 // (tauri-driver + msedgedriver) is Windows-only, but everything below the bootstrap is plain
 // HTTP on loopback — so on macOS/Linux the sweep still runs against a real app the user started.
+// Such an app has no page this lane can drive, so the lane cannot remove what it made there: the
+// clean-up check then fails the run and names what to remove.
 const ATTACH = process.env.ARTDADDY_MCP_ATTACH === "1" || process.platform !== "win32";
 
 const driver = ATTACH ? null : await startDriver();
 let s;
 try {
+  if (existsSync(MEDIA_DIR))
+    throw new Error(`${MEDIA_DIR} is already there: it is not this run's, so nothing runs`);
+  mkdirSync(MEDIA_DIR, { recursive: true });
+  run.noteFile(MEDIA_DIR, "the lane's media folder", false);
+  copyFileSync(path.join(process.cwd(), "public", "test-clip.mp4"), VIDEO);
+  copyFileSync(path.join(process.cwd(), "public", "parity-fg.png"), IMAGE);
+  writeFileSync(
+    SUBS,
+    "1\n00:00:00,000 --> 00:00:01,000\nfirst cue\n\n2\n00:00:01,500 --> 00:00:02,500\nsecond cue\n",
+  );
+
   if (!ATTACH) {
     s = await newSession(appBinary());
     await waitFor(
@@ -183,17 +196,22 @@ try {
       : `${listed.length} active tools`,
   );
   // ---- projects ----
+  // Each project the app says it made is recorded from its reply: those, and only those, are removed at the end.
   await step("manage_project", { action: "list" });
   const made = await step("manage_project", { action: "create", name: NAME });
-  const projectId = made?.created;
-  const projectDir = path.join(PROJECTS, projectId);
+  const projectId = run.noteCreated(made?.created, "manage_project create");
+  // Every later call edits the open project: one that is not this run's is never edited.
+  if (made?.created && !projectId)
+    throw new Error(`manage_project create answered ${made.created}, which is not this run's`);
   await step("list_projects", {});
   await step("get_project_state", {});
   await step("set_project_settings", { fps: 30 });
   await step("rename_project", { name: `${NAME}-renamed` });
-  await step("new_project", { name: `${NAME}-second` });
+  const second = await step("new_project", { name: `${NAME}-second` });
+  run.noteCreated(second?.id, "new_project");
   await step("open_project", { project: projectId });
-  await step("duplicate_project", {});
+  const copy = await step("duplicate_project", {});
+  run.noteCreated(copy?.id, "duplicate_project");
   await step("open_project", { project: projectId });
 
   // A withdrawn tool is gone for an agent: not listed, and a call by its name is refused as unknown (with no project
@@ -329,7 +347,13 @@ try {
       ? `${delivered} bytes`
       : `no file at the destination; export said ${JSON.stringify(exported).slice(0, 80)}; list ${JSON.stringify(jobs).slice(0, 80)}`,
   );
-  await step("pack_project", {});
+  // pack_project writes the bundle into the person's Downloads under the project's name: the run removes exactly the
+  // file the reply names, and only when Downloads did not hold it before the call.
+  const downloadsBefore = new Set(existsSync(DOWNLOADS) ? readdirSync(DOWNLOADS) : []);
+  const packed = await step("pack_project", {});
+  const bundle = packed?.path ? path.basename(String(packed.path)) : "";
+  if (bundle)
+    run.noteFile(path.join(DOWNLOADS, bundle), "pack_project", downloadsBefore.has(bundle));
   // The saved timeline, read through get_timeline (read_file refuses it by design): the title is still on it.
   const saved = await step("get_timeline", {});
   record(
@@ -372,40 +396,16 @@ try {
   console.error("ERROR:", e.message);
   process.exitCode = 1;
 } finally {
-  // Put it back: the projects this run made go through the app (folder and registry entry); a folder it could not
-  // remove that way is removed from disk, which leaves the registry entry.
-  if (s) {
-    try {
-      const removed = await removeProjectsThroughApp(s, NAME, PROJECTS);
-      console.log(
-        `cleanup: ${removed.length} project(s) removed through the app, ${removed.filter((r) => !r.gone).length} still on disk`,
-      );
-    } catch (e) {
-      console.log(`cleanup: removal through the app failed: ${e.message}`);
-    }
-  }
+  // Put back what this run made, and nothing else: its projects through the app while it runs (the folder and the
+  // project-list entry together), then, once the app has quit, its files, and in every mode a check that all of it is
+  // gone. Something left fails the run.
+  if (s) await run.removeProjects((ids) => removeThroughApp(s, ids));
   await s?.quit();
   driver?.kill();
   await sleep(600);
-  for (const d of readdirSync(PROJECTS).filter((n) => n.startsWith(NAME))) {
-    try {
-      rmSync(path.join(PROJECTS, d), { recursive: true, force: true });
-    } catch {
-      /* best effort */
-    }
-  }
-  rmSync(MEDIA_DIR, { recursive: true, force: true });
-  // USERPROFILE is Windows-only; on macOS/Linux it is undefined and the join threw, so the sweep
-  // crashed in teardown and left its export artifacts behind in Downloads.
-  const home = process.env.USERPROFILE || process.env.HOME || "";
-  const downloads = path.join(home, "Downloads");
-  for (const f of (existsSync(downloads) ? readdirSync(downloads) : []).filter((n) =>
-    n.startsWith(NAME),
-  )) {
-    try {
-      rmSync(path.join(downloads, f), { force: true });
-    } catch {
-      /* best effort */
-    }
-  }
+  const { ok: putBack } = await run.finish({
+    mode: ATTACH ? "attach" : "webdriver",
+    extra: { results },
+  });
+  if (!putBack) process.exitCode = 1;
 }

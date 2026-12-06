@@ -36,9 +36,8 @@ setups' Copy and Install, and an agent talking to a signed-out app are the brows
 
 Two older WebDriver lanes beside the folder (`npm run e2e:mcp-alltools`, `npm run e2e:mcp-behaviour`), kept to today's
 tools (art-daddy/backlog#460: from 15 Sep to 6 Dec they called tools and parameters that no longer exist and failed the
-same on every build). They start the app themselves, so they run in the real-app slot, against the local QA server. Both
-make `sweep_alltools…` / `sweep_mcpbeh…` projects, send their exports to a folder beside the checkout, and remove what
-they made through the app (`mcpLaneHelpers.mjs`), never calling a paid tool.
+same on every build). They start the app themselves, so they run in the real-app slot, against the local QA server, and
+never call a paid tool.
 
 - `mcpAllTools`: the app's `tools/list` must be exactly the catalog's active tools (`src/contract/catalog.json`, read by the
   lane, so a tool added later fails it until the lane drives it); a withdrawn tool must be neither listed nor callable;
@@ -50,8 +49,30 @@ they made through the app (`mcpLaneHelpers.mjs`), never calling a paid tool.
 - `mcpBehaviour`: an MCP edit is undoable; `export` answers at once with a job id, `manage_exports` cancels it, and the
   cancelled render leaves no file; a second client gets its own session; and the instructions an outside agent is given.
   The shared system prompt reaches them only when the app holds a signed-in session (`src/mcp/instructions.ts` fetches it
-  with that session): the lane asks the page, and where there is none (the test sign-in has none) it says "skip" with that
-  reason and checks that the instructions are the MCP-only sections alone.
+  with that session), so the lane asks the page. Only its answer picks the checks: with a session the shared prompt is
+  required; a verified "no session" (the test sign-in has none) prints "skip" with that reason and checks that the
+  instructions are the MCP-only sections alone; a question the page did not answer fails. Attached to an app it did not
+  start there is no page to ask, so the shared prompt is required.
+
+**What they make, and putting it back** (`mcpLaneHelpers.mjs`; the dev app shares the owner's projects folder, qa skill
+rule 6). Each run takes an id of its own (the time and two random bytes) and puts it in every name it gives:
+`sweep_alltools_<run>…`, `sweep_mcpbeh_<run>…`, its media or export folder beside the checkout (`_artdaddy-alltools-<run>`,
+`_artdaddy-mcpbeh-<run>`). Before anything runs it reads the project list (`projects.json`) and the projects folder. It
+records each project the app's replies say they created (`manage_project` create, `new_project`, `duplicate_project`) and
+the bundle `pack_project` wrote into Downloads, and at the end removes exactly those through the app (the folder and the
+list entry together), never one that was there before the run, whatever it is called. Once the app has quit it checks, in
+every mode, that each one is gone from the projects folder and from the project list: something left, a project that
+appeared under the run's name with no reply naming it, or a reply naming something from before the run fails the lane
+(exit 1) and is named in the output. Attached to an app it did not start (`ARTDADDY_MCP_ATTACH=1`, and always off
+Windows), a lane cannot remove its projects, so such a run ends red with the list to remove by hand.
+
+The lanes never write the project list and never open a project. Removing the run's open project makes the app pick the
+most recently opened one left as the active project, the one the owner's app opens next; until the owner decides
+art-daddy/backlog#465, a lane only reads `activeProjectId` before the run and after the clean-up, prints both, and prints
+a warning naming #465 when they differ (not a failure). Both values, what the run made and what was left are in
+`reports/qa/mcp/<lane>-<time>/report.json`. `ARTDADDY_MCP_LANE_RUN` sets the run id instead (4 to 16 lowercase letters or
+digits), for a test that must know the names before the run. The rules are tested without the app:
+`node --test e2e/desktop/mcpLaneHelpers.test.mjs`.
 
 ## Numbers written as text (`numberText.mjs`)
 
