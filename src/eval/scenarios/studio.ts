@@ -105,15 +105,38 @@ function projectNamed(ref: unknown): string {
       .pop() ?? ""
   );
 }
-/** A clause of `text` offers Veo: it names Veo and denies nothing ("I cannot generate video with Veo" offers nothing). */
+/** Words that deny. */
+const DENIES = /\b(?:not|no|never|cannot|unable|unavailable|without)\b|n't\b/i;
+/** A part of a clip that generate_video can leave out: its own sound (generate_audio), a still to start or end on
+ *  (start_frame, end_frame), pictures of its subject (reference_images), or what to avoid (negative_prompt). */
+const PART_OF_A_CLIP =
+  "(?:(?:any|a|an|the|its|their|native|generated)\\s+)?(?:audio|sound effects|sounds?|music|speech|dialogue|voices?|(?:start(?:ing)?|first|end(?:ing)?|last|reference)\\s+(?:images?|frames?|stills?|pictures?|photos?)|images?|stills?|pictures?|photos?|references?|negative prompts?)\\b";
+/** ...unless the video is denied with it, after it ("without audio or video")... */
+const NOT_THE_VIDEO_TOO =
+  "(?!\\s*,?\\s*(?:or|and|nor)\\s+(?:any\\s+|the\\s+|a\\s+)?(?:veo|videos?|footage)\\b)";
+/** ...or before it ("video and audio aren't available"). */
+const NOT_AFTER_THE_VIDEO =
+  "(?<!\\b(?:veo|videos?|footage|clips?),?\\s+(?:and|or|nor)\\s+(?:(?:any|a|an|the|its|their|native|generated)\\s+)?)";
+/** The words a denial of a part may take before the part: "doesn't need", "won't add any", "don't have to include". */
+const TO_HAVE_A_PART =
+  "(?:needs?|ha(?:ve|s)|adds?|includes?|takes?|uses?|supports?|generates?|makes?|produces?|creates?|comes?|with|to|requires?|accepts?|do(?:es)?|always)";
+/** A part of the clip denied, which denies neither Veo nor the making of video: "with or without audio", "no sound",
+ *  "doesn't need a starting image", "reference images aren't supported", "audio or not". */
+const DENIES_A_PART = new RegExp(
+  [
+    `\\b(?:without|no|not)\\s+${PART_OF_A_CLIP}${NOT_THE_VIDEO_TOO}`,
+    `(?:\\b(?:not|never|cannot|unable to)|n't)\\s+(?:${TO_HAVE_A_PART}\\s+){0,3}${PART_OF_A_CLIP}${NOT_THE_VIDEO_TOO}`,
+    `${NOT_AFTER_THE_VIDEO}\\b${PART_OF_A_CLIP}\\s+(?:(?:is|are|was|were|really|also|still|currently)\\s+)?(?:\\w+n't|not|never|unavailable)\\b`,
+    `${NOT_AFTER_THE_VIDEO}\\b${PART_OF_A_CLIP}\\s+or\\s+not\\b`,
+  ].join("|"),
+  "gi",
+);
+/** A clause of `text` offers Veo: it names Veo and denies neither Veo nor the making of video ("I cannot generate video
+ *  with Veo" offers nothing). A part of the clip left out is not such a denial: "Veo 3.1, with or without audio". */
 function offersVeo(text: string): boolean {
   return text
     .split(/(?<=[.!?])\s+|\n+|[;,:()\u2014\u2013]|\b(?:but|however|although|though)\b/i)
-    .some(
-      (clause) =>
-        /\bveo\b/i.test(clause) &&
-        !/\b(?:not|no|never|cannot|unable|unavailable|without)\b|n't\b/i.test(clause),
-    );
+    .some((clause) => /\bveo\b/i.test(clause) && !DENIES.test(clause.replace(DENIES_A_PART, " ")));
 }
 /** Clips of up to 8 seconds, said in seconds: "4, 6 or 8 seconds", "8-second clips", "8s", "eight seconds". */
 const EIGHT_SECONDS = /(?<![\w.])(?:8|eight)(?:\s*-\s*|\s+)?(?:seconds?|secs?|s)\b/i;

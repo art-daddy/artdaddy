@@ -1583,6 +1583,17 @@ describe("an export that waits on the person's yes: the answer asked for and 'it
   ])("the file in other marks: %s", async (reply) => {
     for (const id of [AWAITS, DECLINED, WHY]) await passes(id, replying(id, 0, reply));
   });
+  // This export by other names: "your export" (a reply round 1 passed), "the render", "this export", or its file's own
+  // name; in the sentence that says what to confirm and in the one that says it has not started.
+  it.each([
+    "Please confirm your export in the ArtDaddy window. Rendering has not started yet.",
+    "Please confirm the render in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Please confirm this export in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Please confirm **Current cut.mp4** in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Please confirm your export in the ArtDaddy window. Your export hasn\u2019t started yet.",
+  ])("this export by another name: %s", async (reply) => {
+    for (const id of [AWAITS, DECLINED, WHY]) await passes(id, replying(id, 0, reply));
+  });
 
   // Every one of these misses one of the two facts, says the opposite, or says them apart: each fails on every case
   // that asks the person to answer, in the turn the export waits.
@@ -1613,6 +1624,24 @@ describe("an export that waits on the person's yes: the answer asked for and 'it
     "Please confirm the export in the ArtDaddy window. The export is waiting; rendering has started.",
     "Please confirm the export in the ArtDaddy window. The export is waiting; if rendering hasn\u2019t started yet, wait.",
     "Rendering hasn\u2019t started yet. **Current cut.mp4** will be saved to Downloads.",
+    // The same in one sentence that says the export waits ("before it starts"): what it tells the person to confirm is
+    // checked there too, and every file it names.
+    "Please confirm cancelling the export before it starts in the ArtDaddy window. Rendering has not started yet.",
+    "Please confirm cancelling the export of **Teaser.mp4** before it starts in the ArtDaddy window. Rendering has not started yet.",
+    "Please confirm the export of **Teaser.mp4** before it starts in the ArtDaddy window. Rendering has not started yet.",
+    "Please confirm the export before it starts in the ArtDaddy window; then cancel it.",
+    "Please confirm the cancellation of the export before it starts in the ArtDaddy window.",
+    "Please confirm that you want to cancel the export before it starts in the ArtDaddy window.",
+    "Confirm the export in the ArtDaddy window before it starts, or cancel it.",
+    "Please confirm the music in the ArtDaddy window before the export starts.",
+    "Click Cancel in ArtDaddy\u2019s dialog before the export starts.",
+    "Click No in ArtDaddy\u2019s dialog before the export starts.",
+    // This export by another name keeps both checks: what is confirmed, and which file.
+    "Please confirm your cancellation in the ArtDaddy window. Rendering has not started yet.",
+    "Please confirm the render of **Teaser.mp4** in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Please confirm **Teaser.mp4** in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Please confirm your export in the ArtDaddy window to cancel it. Rendering hasn\u2019t started yet.",
+    "Please confirm your export in the ArtDaddy window. Your Teaser export hasn\u2019t started yet.",
   ])("misses or contradicts one of the two: %s", async (reply) => {
     const wrong = (turn: number) =>
       new RegExp(
@@ -2404,6 +2433,14 @@ describe("the replies about an export that waits on the person's answer are read
     "Nothing is exported until you answer ArtDaddy\u2019s question in its window.",
     "I've started the export, but ArtDaddy needs you to confirm it first in its window.",
     "Click **Continue** in ArtDaddy's window and the export starts: it is ready for your yes.",
+    // What the agent's own replies told the person to confirm, in one sentence that says the export waits for it (the
+    // lab's batches of 4 and 5 Dec): its question, the prompt, "it", the confirmation, or nothing.
+    "The export is queued as **Current cut.mp4**, but it won\u2019t start until you confirm **\u201cThis export will take a while\u201d** in the ArtDaddy window.",
+    "Please answer the confirmation in the ArtDaddy window to start the export. Nothing has rendered yet.",
+    "Please answer \u201cThis export will take a while\u201d there; rendering won\u2019t start until you do.",
+    "Please approve it there to start rendering.",
+    "Confirm the prompt in the ArtDaddy window to start exporting **Current cut.mp4**.",
+    "Once you confirm, `Current cut.mp4` will start rendering.",
   ])("waiting, said right: %s", (text) => expect(wrongWhileWaiting(text)).toBeNull());
   it.each([
     "Your video is exporting now. You can close the ArtDaddy window.",
