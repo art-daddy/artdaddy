@@ -371,7 +371,92 @@ test.describe("an SVG made to keep the web view drawing", () => {
     for (const [what, svg] of DESIGN_EFFECTS)
       expect.soft(await drawnWhole(page, svg), what).toBe("same");
   });
+
+  // art-daddy/artdaddy#131 (QA): Chromium keeps what a filter fed by noise made, for the picture and the way it was drawn,
+  // and hands it back when the picture is drawn that way again. The second look drew a trial of half a second again and
+  // again, a millisecond each, and took that for its time: sixteen blurs were drawn whole 8 s after the computer was read,
+  // where 5 s was given. Sixteen dilations over noise are refused by the first look on any computer, so their second
+  // look draws its trials again here.
+  test("times every trial it draws again as a drawing, never as a picture the browser kept", async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(
+      browserName !== "chromium",
+      "WebKit draws every trial of a filtered picture from an image of its own (media/svgDraw.ts drawsKeptWhole)",
+    );
+    test.setTimeout(120_000);
+    const r = await drawTimed(page, KEPT);
+    test.info().annotations.push({ type: "drawings", description: JSON.stringify(r.sizes) });
+    expect(r.yardsticks, "the second look ran").toBeGreaterThan(0);
+    let again = 0;
+    for (const [size, ms] of Object.entries(r.sizes)) {
+      // A drawing of 20 ms or more, drawn again: no drawing of it again a tenth as long.
+      if (ms.length < 2 || ms[0] < 20) continue;
+      again += ms.length - 1;
+      expect(
+        Math.min(...ms.slice(1)),
+        `${size}: ${ms.length} drawings, ${ms.slice(0, 8).join(", ")} ms ...`,
+      ).toBeGreaterThan(ms[0] / 10);
+    }
+    expect(again, JSON.stringify(r.sizes)).toBeGreaterThan(0);
+  });
 });
+
+/** Sixteen dilations over noise, 1,024 pixels: a filter Chromium keeps what it made of (it is fed by noise, not by the
+ *  shapes drawn), heavy enough that its first trials refuse it on any computer. */
+const KEPT = box(
+  1024,
+  `<filter id="m" x="0" y="0" width="100%" height="100%"><feTurbulence baseFrequency="0.02"/>${'<feMorphology operator="dilate" radius="100"/>'.repeat(16)}</filter><rect width="1024" height="1024" filter="url(#m)"/>`,
+);
+
+/** What drawTimed saw: every drawing of the picture the drawer timed, by its size (canvas width x height), in the order
+ *  drawn, each in ms from drawImage to the pixel read back; and how many drawings were of the yardstick. */
+interface Timed {
+  sizes: Record<string, number[]>;
+  yardsticks: number;
+}
+
+/** Draw `svg` with the app's drawer, timing each drawing it times itself as it does (media/svgDraw.ts timeDrawing): from
+ *  drawImage to the one pixel it reads back. A drawing of the yardstick (media/svgPicture.ts SVG_YARDSTICK) is told by its
+ *  size, which the picture here does not have. */
+function drawTimed(page: Page, svg: string): Promise<Timed> {
+  return page.evaluate(
+    async ({ text, yard }) => {
+      const m = await import("/src/media/svgDraw.ts");
+      const proto = CanvasRenderingContext2D.prototype;
+      const drawImage = proto.drawImage;
+      const getImageData = proto.getImageData;
+      const open: { key: string; started: number }[] = [];
+      const sizes: Record<string, number[]> = {};
+      let yardsticks = 0;
+      proto.drawImage = function (this: CanvasRenderingContext2D, ...args: unknown[]) {
+        const img = args[0] as HTMLImageElement;
+        if (img.naturalWidth === yard && img.naturalHeight === yard) yardsticks++;
+        else
+          open.push({
+            key: `${this.canvas.width}x${this.canvas.height}`,
+            started: performance.now(),
+          });
+        return (drawImage as (...a: unknown[]) => void).apply(this, args);
+      } as typeof drawImage;
+      proto.getImageData = function (this: CanvasRenderingContext2D, ...args: unknown[]) {
+        const read = (getImageData as (...a: unknown[]) => ImageData).apply(this, args);
+        const d = open.pop();
+        if (d) (sizes[d.key] ??= []).push(Math.round((performance.now() - d.started) * 100) / 100);
+        return read;
+      } as typeof getImageData;
+      try {
+        await m.drawSvg(text);
+        return { sizes, yardsticks };
+      } finally {
+        proto.drawImage = drawImage;
+        proto.getImageData = getImageData;
+      }
+    },
+    { text: svg, yard: SVG_YARDSTICK_EDGE },
+  );
+}
 
 /** The words a picture refused for its time is given: too long to draw, or this computer drawing too slowly right now. */
 const REFUSED_SLOW = /would take too long to draw|drawing too slowly/;
