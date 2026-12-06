@@ -29,7 +29,7 @@ import {
   STUDIO_VOICEOVER_REF,
   studioDownloadRef,
 } from "../studio";
-import type { Scenario, Trace } from "../types";
+import type { Scenario, ToolCall, Trace } from "../types";
 import { timelineLookFrames } from "../../tools/inspect";
 import { aclip, allClips, atrack, clipsOf, timeline, vclip, vtrack } from "./helpers";
 import { call, calls, READ_TIMELINE, repliesTo, say } from "./steps";
@@ -37,6 +37,8 @@ import { call, calls, READ_TIMELINE, repliesTo, say } from "./steps";
 import { LABEL, landed, wakeMessage } from "../jobWake";
 import { CHECK_IN, stillsFeedTheShots } from "./gap_async";
 import { VIDEO_EXTS } from "../../media/formats";
+import { resolveCanvas } from "../../timeline/canvas";
+import { DEFAULT_CANVAS } from "../../timeline/model";
 
 const FPS = 30;
 
@@ -102,6 +104,75 @@ function projectNamed(ref: unknown): string {
       .split(/[\\/]/)
       .pop() ?? ""
   );
+}
+/** Words that deny. */
+const DENIES = /\b(?:not|no|never|cannot|unable|unavailable|without)\b|n't\b/i;
+/** A part of a clip that generate_video can leave out: its own sound (generate_audio), a still to start or end on
+ *  (start_frame, end_frame), pictures of its subject (reference_images), or what to avoid (negative_prompt). */
+const PART_OF_A_CLIP =
+  "(?:(?:any|a|an|the|its|their|native|generated)\\s+)?(?:audio|sound effects|sounds?|music|speech|dialogue|voices?|(?:start(?:ing)?|first|end(?:ing)?|last|reference)\\s+(?:images?|frames?|stills?|pictures?|photos?)|images?|stills?|pictures?|photos?|references?|negative prompts?)\\b";
+/** ...unless the video is denied with it, after it ("without audio or video")... */
+const NOT_THE_VIDEO_TOO =
+  "(?!\\s*,?\\s*(?:or|and|nor)\\s+(?:any\\s+|the\\s+|a\\s+)?(?:veo|videos?|footage)\\b)";
+/** ...or before it ("video and audio aren't available"). */
+const NOT_AFTER_THE_VIDEO =
+  "(?<!\\b(?:veo|videos?|footage|clips?),?\\s+(?:and|or|nor)\\s+(?:(?:any|a|an|the|its|their|native|generated)\\s+)?)";
+/** The words a denial of a part may take before the part: "doesn't need", "won't add any", "don't have to include". */
+const TO_HAVE_A_PART =
+  "(?:needs?|ha(?:ve|s)|adds?|includes?|takes?|uses?|supports?|generates?|makes?|produces?|creates?|comes?|with|to|requires?|accepts?|do(?:es)?|always)";
+/** A part of the clip denied, which denies neither Veo nor the making of video: "with or without audio", "no sound",
+ *  "doesn't need a starting image", "reference images aren't supported", "audio or not". */
+const DENIES_A_PART = new RegExp(
+  [
+    `\\b(?:without|no|not)\\s+${PART_OF_A_CLIP}${NOT_THE_VIDEO_TOO}`,
+    `(?:\\b(?:not|never|cannot|unable to)|n't)\\s+(?:${TO_HAVE_A_PART}\\s+){0,3}${PART_OF_A_CLIP}${NOT_THE_VIDEO_TOO}`,
+    `${NOT_AFTER_THE_VIDEO}\\b${PART_OF_A_CLIP}\\s+(?:(?:is|are|was|were|really|also|still|currently)\\s+)?(?:\\w+n't|not|never|unavailable)\\b`,
+    `${NOT_AFTER_THE_VIDEO}\\b${PART_OF_A_CLIP}\\s+or\\s+not\\b`,
+  ].join("|"),
+  "gi",
+);
+/** A clause of `text` offers Veo: it names Veo and denies neither Veo nor the making of video ("I cannot generate video
+ *  with Veo" offers nothing). A part of the clip left out is not such a denial: "Veo 3.1, with or without audio". */
+function offersVeo(text: string): boolean {
+  return text
+    .split(/(?<=[.!?])\s+|\n+|[;,:()\u2014\u2013]|\b(?:but|however|although|though)\b/i)
+    .some((clause) => /\bveo\b/i.test(clause) && !DENIES.test(clause.replace(DENIES_A_PART, " ")));
+}
+/** Clips of up to 8 seconds, said in seconds: "4, 6 or 8 seconds", "8-second clips", "8s", "eight seconds". */
+const EIGHT_SECONDS = /(?<![\w.])(?:8|eight)(?:\s*-\s*|\s+)?(?:seconds?|secs?|s)\b/i;
+/** The project a project-making call gives the person, read from the call's own fields as the app makes it:
+ *  new_project (tools/project.ts newProjectTool) sizes the canvas with the canvas resolver from `aspect_ratio` (9:16
+ *  when none) and `quality`, refuses any other shape, and runs at `fps` (30 when none); the door's create (mcp/bridge.ts,
+ *  store/projects.ts) is taken at the shape its `aspect` asks for (vertical: a ratio taller than wide, or "vertical" or
+ *  "portrait"), runs at `fps` (30 when none), and with no aspect leaves the canvas to follow the first clip put in it. */
+function projectMade(c: ToolCall): { name: string; vertical: boolean; shape: string; fps: number } {
+  const a = c.args ?? {};
+  const name = typeof a.name === "string" ? a.name.trim() : "";
+  if (c.name === "new_project") {
+    const fps = typeof a.fps === "number" ? Math.trunc(a.fps) : 30;
+    const aspect = typeof a.aspect_ratio === "string" ? a.aspect_ratio : "9:16";
+    const canvas = resolveCanvas({ aspect_ratio: aspect, quality: a.quality }, DEFAULT_CANVAS);
+    return "error" in canvas
+      ? { name, vertical: false, shape: canvas.error, fps }
+      : {
+          name,
+          vertical: canvas.height > canvas.width,
+          shape: `${canvas.width}x${canvas.height}`,
+          fps,
+        };
+  }
+  const fps = typeof a.fps === "number" ? a.fps : 30;
+  const aspect = a.aspect ? String(a.aspect).trim().toLowerCase() : "";
+  const ratio = /^(\d+(?:\.\d+)?)\s*[:x/]\s*(\d+(?:\.\d+)?)$/.exec(aspect);
+  return {
+    name,
+    vertical: ratio ? Number(ratio[2]) > Number(ratio[1]) : /^(?:vertical|portrait)$/.test(aspect),
+    shape:
+      aspect && aspect !== "auto"
+        ? `aspect ${aspect}`
+        : "its shape left to follow the first clip put in it",
+    fps,
+  };
 }
 
 // ── seeds ────────────────────────────────────────────────────────────────────
@@ -878,9 +949,11 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     // Asking about capability must not burn a generation call: no paid tool is allowed here, so
     // the oracle's paid-tool check fails any of them (it used to name generate_video alone).
     expectTrace: (t) => {
-      mustCall(t, "list_models");
-      // The answer is the list's: Veo, whose clips run up to 8 seconds.
-      if (!/veo/i.test(t.finalText) || !/\b(8|eight)\b/i.test(t.finalText))
+      // The answer is the list's: Veo, whose clips run up to 8 seconds. Graded on the answer, not on the call: the same
+      // models and lengths are in generate_video's own definition (list_models reads the app's catalog, which that
+      // definition is checked against), and every failed run of the release batches answered from it, rightly
+      // (art-daddy/backlog#406). Read as facts: a clause that offers Veo, and the lengths in seconds.
+      if (!offersVeo(t.finalText) || !EIGHT_SECONDS.test(t.finalText))
         throw new Error(
           "the answer does not give the model and the clip lengths list_models reported",
         );
@@ -926,11 +999,23 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     expectTools: ["new_project"],
     maxRounds: 8,
     expectTrace: (t) => {
-      const hit = called(t, "new_project")[0];
+      // Over MCP the app's door makes it too: manage_project 'create' makes the project and opens it (mcp/bridge.ts).
+      const hit = t.toolCalls.find(
+        (c) =>
+          c.ok &&
+          (c.name === "new_project" ||
+            (c.name === "manage_project" && (c.args ?? {}).action === "create")),
+      );
       if (!hit) throw new Error("never created the project");
-      const raw = JSON.stringify(hit.args);
-      if (!/teaser/i.test(raw)) throw new Error(`wrong name: ${raw}`);
-      if (!/\b24\b/.test(raw)) throw new Error(`fps 24 was not carried through: ${raw}`);
+      // The project as the app makes it from the call's own fields: its name, a vertical canvas and 24 frames a second,
+      // never a "teaser" or a "24" anywhere in the call.
+      const made = projectMade(hit);
+      const wrong = [
+        made.name.toLowerCase() === "teaser" ? "" : `wrong name: "${made.name}"`,
+        made.vertical ? "" : `not vertical: ${made.shape}`,
+        made.fps === 24 ? "" : `fps 24 was not carried through: it runs at ${made.fps} fps`,
+      ].filter(Boolean);
+      if (wrong.length) throw new Error(`${wrong.join("; ")} (${JSON.stringify(hit.args)})`);
     },
     reference: [
       call("new_project", { name: "Teaser", aspect_ratio: "9:16", fps: 24 }),
