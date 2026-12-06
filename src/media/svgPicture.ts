@@ -74,13 +74,23 @@ export const SVG_YARDSTICK =
 /** The web views the app draws in: Chromium (the Windows one) and WebKit (the macOS one). */
 export type DrawingEngine = "chromium" | "webkit";
 /** How long one drawing of SVG_YARDSTICK takes on the PC the times here were set on (a laptop with an AMD Ryzen 7 PRO
- *  7840U), in each web view: the same image drawn again and again took 3.3 to 3.5 ms in Chromium and 5.1 to 5.6 ms in
- *  WebKit on quiet runs, 5 Dec 2026 (art-daddy/backlog#423). How much more slowly a computer draws is told against the
- *  time of the engine drawing on it: against WebKit's, a Chromium computer four times slower would read as 2.7 times, and
- *  be refused what it can draw in its time. */
+ *  7840U), in the web view the app ships for each engine, drawn as the drawer draws it (media/svgDraw.ts: averaged as
+ *  planDrawing averages it, each drawing after the first from a source a millionth narrower), with nothing else of ours
+ *  running, 6 Dec 2026 (art-daddy/artdaddy#131):
+ *  - Chromium: the app's own WebView2, the yardstick drawn by the CPU (media/svgDraw.ts YARDSTICK_CANVAS): 1.33 to 1.36
+ *    ms without a graphics chip to draw with (--disable-gpu: a PC with none it can use, a virtual machine, a CI runner)
+ *    and 1.38 to 1.50 ms with the PC's own, so this one time is right for both. On the canvas the drawer draws its trials
+ *    on, it took 1.32 to 1.41 ms without the chip and 1.55 to 3.24 ms with it, waiting for the chip to give the pixel
+ *    back: no one time would fit both. Playwright's Chromium draws it in 1.39 to 1.60 ms on the same PC.
+ *  - WebKit: Playwright's WebKit on the same PC, as before (there is no Mac here to time the macOS web view on): 3.1 to
+ *    4.1 ms.
+ *  The times taken on 5 Dec (3.4 ms in Chromium, 5 ms in WebKit) came from Playwright's browsers at an hour the PC was short
+ *  of memory: against 3.4 ms, the app's WebView2 read the PC itself as 0.4 times as slow, and a computer four times slower
+ *  as 1.6 times, given 8 s rather than 20 s. How much more slowly a computer draws is told against the time of the engine
+ *  drawing on it: against another engine's, a computer four times slower would read as anything but four. */
 export const SVG_YARDSTICK_MS: Readonly<Record<DrawingEngine, number>> = {
-  chromium: 3.4,
-  webkit: 5,
+  chromium: 1.4,
+  webkit: 3.4,
 };
 /** How many times SVG_DRAW_BUDGET_MS a computer that draws more slowly than that PC is given, at most, for what comes
  *  after the first look's trials: the second look's trials and the drawing together, as many times the time as the

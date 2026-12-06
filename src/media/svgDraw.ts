@@ -670,9 +670,10 @@ export async function rasterizeSvg(svg: PreparedSvg): Promise<Uint8Array> {
   }
 }
 
-/** How long drawing `img` at `width` x `height` takes, drawn after a turn of the event loop. A drawing is done only once a
- *  pixel of it is read, so one is read before the time is taken. The PNG is not part of it: the browser makes one when it
- *  is idle, so the time a PNG takes to come back says how busy the page was, not how much work the drawing is.
+/** How long drawing `img` at `width` x `height` takes, drawn after a turn of the event loop onto a canvas made with
+ *  `settings`. A drawing is done only once a pixel of it is read, so one is read before the time is taken. The PNG is not
+ *  part of it: the browser makes one when it is idle, so the time a PNG takes to come back says how busy the page was, not
+ *  how much work the drawing is.
  *
  *  Chromium keeps what a filter made of an image, for that image drawn just that way, and hands it back when the image is
  *  drawn so again: drawn again at the same size, a trial of half a second came back in a millisecond, so trials drawn again
@@ -684,13 +685,14 @@ async function timeDrawing(
   width: number,
   height: number,
   again = 0,
+  settings?: CanvasRenderingContext2DSettings,
 ): Promise<number> {
   await nextTurn();
   const canvas = document.createElement("canvas");
   try {
     canvas.width = width;
     canvas.height = height;
-    const g = canvas.getContext("2d");
+    const g = canvas.getContext("2d", settings);
     if (!g) throw new Error("no 2D canvas");
     const started = performance.now();
     if (again > 0)
@@ -715,17 +717,36 @@ async function timeDrawing(
 
 /** timeDrawing, each drawing of an image at a size told how many of it at that size came before (its `again`), so no
  *  drawing it times is one the browser kept. */
-function drawingTimer(): (img: HTMLImageElement, width: number, height: number) => Promise<number> {
+function drawingTimer(): (
+  img: HTMLImageElement,
+  width: number,
+  height: number,
+  settings?: CanvasRenderingContext2DSettings,
+) => Promise<number> {
   const drawn = new Map<HTMLImageElement, Map<string, number>>();
-  return (img, width, height) => {
+  return (img, width, height, settings) => {
     const sizes = drawn.get(img) ?? new Map<string, number>();
     drawn.set(img, sizes);
     const size = `${width}x${height}`;
     const again = sizes.get(size) ?? 0;
     sizes.set(size, again + 1);
-    return timeDrawing(img, width, height, again);
+    return timeDrawing(img, width, height, again, settings);
   };
 }
+
+/** The canvas the yardstick (media/svgPicture.ts SVG_YARDSTICK) is drawn on in each engine. In Chromium, one that reads
+ *  back often, which it always draws with the CPU. The drawer's own canvas draws on the graphics chip when there is one
+ *  and waits for it to give the pixel back: the yardstick took 1.55 to 3.24 ms there in WebView2 on the PC the times were
+ *  set on, 1.38 to 1.50 ms on the CPU's canvas, and 1.32 to 1.41 ms on either without the chip (6 Dec 2026). So drawn on
+ *  the drawer's canvas, it would tell computers apart by their graphics chips, and SVG_YARDSTICK_MS could fit only one
+ *  kind; drawn by the CPU, it tells how fast and how busy the computer the web view runs on is, with a chip or without,
+ *  which is what stops and slows a drawing. In WebKit as before. */
+const YARDSTICK_CANVAS: Readonly<
+  Record<DrawingEngine, CanvasRenderingContext2DSettings | undefined>
+> = {
+  chromium: { willReadFrequently: true },
+  webkit: undefined,
+};
 
 /** The engine this web view draws with, told from the name it gives itself: every Chromium says Chrome, WebKit's web views
  *  never do, and any other browser is taken to draw as WebKit does. */
@@ -770,9 +791,10 @@ export async function drawPrepared(svg: PreparedSvg): Promise<DrawnSvg | SvgProb
     let yard: { img: HTMLImageElement; url: string } | null = null;
     const long = Math.max(svg.width, svg.height);
     const time = drawingTimer();
+    const engine = drawingEngine();
     const scale = await planDrawing(
       {
-        engine: drawingEngine(),
+        engine,
         trial: async (at) => {
           const size = svgTrialSize(svg, at);
           const img = await imageAt(full.img, size);
@@ -794,7 +816,7 @@ export async function drawPrepared(svg: PreparedSvg): Promise<DrawnSvg | SvgProb
             yard = read;
             opened.push(read.url);
           }
-          return time(yard.img, SVG_YARDSTICK_EDGE, SVG_YARDSTICK_EDGE);
+          return time(yard.img, SVG_YARDSTICK_EDGE, SVG_YARDSTICK_EDGE, YARDSTICK_CANVAS[engine]);
         },
       },
       Math.min(1, SVG_MIN_EDGE / long),

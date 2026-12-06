@@ -38,7 +38,11 @@ with the drawer as it was (a morphology as wide as the picture, noise of 255 and
 thousand by a thousand, noise over a region 64 times the picture, five thousand blurred shapes, a marker at fifty
 thousand corners, an effect shown through itself twice over twenty times, a filter whose steps read each other twice,
 ninety and a thousand blurs in a row, see-through groups and masks hundreds deep), and with the heaviest it still takes
-(sixteen blurs in a row, three hundred colour steps): each ends within 12 s, refused in words or drawn smaller. The other
+(sixteen blurs in a row, three hundred colour steps): each ends within 12 s, refused in words or drawn smaller (on a host
+the drawer reads as slower than the lab PC, within what its second look gives there besides: 5 s for each time slower, up
+to `SVG_MAX_SLOWNESS`). And every trial the drawer draws again must be timed as a drawing, never as a picture the browser
+kept: Chromium keeps what a filter fed by noise made, and hands it back in a millisecond when the picture is drawn the
+same way again (art-daddy/artdaddy#131). The other
 side: effects as design tools write them (a card with five and with ten shadows, shadows under thin lines, glows:
 `src/test/svgSamples.ts`), and in `svgKinds.spec.ts` every kind, come out exactly as the browser draws them whole, at the
 same size, byte for byte.

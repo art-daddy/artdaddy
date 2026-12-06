@@ -12,6 +12,7 @@ import {
   SVG_MAX_SLOWNESS,
   SVG_STEADY_MS,
   SVG_YARDSTICK_EDGE,
+  SVG_YARDSTICK_MS,
 } from "../../../src/media/svgPicture";
 import { DESIGN_EFFECTS } from "../../../src/test/svgSamples";
 
@@ -355,10 +356,14 @@ test.describe("an SVG made to keep the web view drawing", () => {
   });
 
   for (const [what, make] of CRAFTED)
-    test(`ends within the time, refused in words or drawn smaller: ${what}`, async ({ page }) => {
+    test(`ends within the time, refused in words or drawn smaller: ${what}`, async ({
+      page,
+      browserName,
+    }) => {
       test.setTimeout(120_000);
       const r = await drawWatched(page, make());
-      expect(r.ms, JSON.stringify(r)).toBeLessThan(12_000);
+      // 12 s on the PC the times were set on; on a host the drawer reads as slower, the more it gives the picture there.
+      expect(r.ms, JSON.stringify(r)).toBeLessThan(12_000 + moreThanOnThePc(r, browserName));
       if (r.why !== undefined) expect(r.why).toMatch(REFUSED_SLOW);
       else expect(r.edge).toBeGreaterThanOrEqual(1024);
       expect(r.held, JSON.stringify(r.beats)).toEqual([]);
@@ -463,7 +468,8 @@ const REFUSED_SLOW = /would take too long to draw|drawing too slowly/;
 
 /** What drawWatched saw: how long the drawer took, why it refused or the long edge it drew at; for each of its drawings
  *  after the first, how many beats of the page came between it and the one before; those it made back to back, with no
- *  beat between (`held`, their places); and how many drew the yardstick. */
+ *  beat between (`held`, their places); how many drew the yardstick, and how long one took on average (from drawImage to
+ *  the pixel read back, as the drawer times it), or null when none did. */
 interface Watched {
   ms: number;
   why?: string;
@@ -471,6 +477,16 @@ interface Watched {
   beats: number[];
   held: number[];
   yardsticks: number;
+  yardMs: number | null;
+}
+
+/** How much longer than on the PC the times were set on the drawer gives a picture here, by its own reading of this host
+ *  (media/svgPicture.ts planDrawing): its second look's trials and the drawing get SVG_DRAW_BUDGET_MS times the slowness
+ *  it read, up to SVG_MAX_SLOWNESS, where that PC gets SVG_DRAW_BUDGET_MS. */
+function moreThanOnThePc(r: Watched, browserName: string): number {
+  if (r.yardMs === null) return 0;
+  const read = r.yardMs / SVG_YARDSTICK_MS[browserName === "webkit" ? "webkit" : "chromium"];
+  return SVG_DRAW_BUDGET_MS * (Math.min(SVG_MAX_SLOWNESS, Math.max(1, read)) - 1);
 }
 
 /** Draw `svg` with the app's drawer, timed, while the page beats: a message it posts itself over and over, which waits
@@ -491,25 +507,50 @@ function drawWatched(page: Page, svg: string): Promise<Watched> {
       heart.port2.postMessage(null);
       const proto = CanvasRenderingContext2D.prototype;
       const drawImage = proto.drawImage;
+      const getImageData = proto.getImageData;
       const at: number[] = [];
       let yardsticks = 0;
+      let yardStarted: number | null = null;
+      let yardSum = 0;
+      let yardTimed = 0;
       proto.drawImage = function (this: CanvasRenderingContext2D, ...args: unknown[]) {
         const img = args[0] as HTMLImageElement;
-        if (img.naturalWidth === yard && img.naturalHeight === yard) yardsticks++;
+        if (img.naturalWidth === yard && img.naturalHeight === yard) {
+          yardsticks++;
+          yardStarted = performance.now();
+        } else yardStarted = null;
         at.push(beats);
         return (drawImage as (...a: unknown[]) => void).apply(this, args);
       } as typeof drawImage;
+      proto.getImageData = function (this: CanvasRenderingContext2D, ...args: unknown[]) {
+        const read = (getImageData as (...a: unknown[]) => ImageData).apply(this, args);
+        if (yardStarted !== null) {
+          yardSum += performance.now() - yardStarted;
+          yardTimed++;
+          yardStarted = null;
+        }
+        return read;
+      } as typeof getImageData;
       const started = performance.now();
       try {
         const drawn = await m.drawSvg(text);
         const ms = performance.now() - started;
         const between = at.slice(1).map((b, i) => b - at[i]);
         const held = between.flatMap((b, i) => (b < 1 ? [i + 1] : []));
+        const yardMs = yardTimed ? yardSum / yardTimed : null;
         return "why" in drawn
-          ? { ms, why: drawn.why, beats: between, held, yardsticks }
-          : { ms, edge: Math.max(drawn.width, drawn.height), beats: between, held, yardsticks };
+          ? { ms, why: drawn.why, beats: between, held, yardsticks, yardMs }
+          : {
+              ms,
+              edge: Math.max(drawn.width, drawn.height),
+              beats: between,
+              held,
+              yardsticks,
+              yardMs,
+            };
       } finally {
         proto.drawImage = drawImage;
+        proto.getImageData = getImageData;
         beating = false;
         heart.port1.close();
       }
@@ -553,7 +594,9 @@ const SLOWED = 12;
 const SLOWEST_MS = 12_000 + 4 * SVG_STEADY_MS + SVG_DRAW_BUDGET_MS * SVG_MAX_SLOWNESS;
 
 /** How many times more slowly than the lab PC this host draws right now, as the test itself measures it (not the drawer
- *  it checks): a plain drawing of 48 shaded circles, 256 pixels square, takes 3.4 ms there in Chromium (5 Dec 2026). */
+ *  it checks): a plain drawing of 48 shaded circles, 256 pixels square, takes 1.5 ms there in Playwright's Chromium
+ *  (1.46 to 1.60 ms, 6 Dec 2026, with nothing else of ours running; the 3.4 ms of 5 Dec was taken at an hour the PC was
+ *  short of memory, which read a host twice as slow as the lab PC as no slower, and slowed it twelve times over). */
 function hostSlowness(page: Page): Promise<number> {
   return page.evaluate(async () => {
     const circles = Array.from(
@@ -584,7 +627,7 @@ function hostSlowness(page: Page): Promise<number> {
         runs++;
         canvas.width = 0;
       } while (performance.now() - started < 250);
-      return sum / runs / 3.4;
+      return sum / runs / 1.5;
     } finally {
       URL.revokeObjectURL(url);
     }
