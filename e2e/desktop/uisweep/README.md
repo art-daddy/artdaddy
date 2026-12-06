@@ -6,26 +6,77 @@ dev`, builds under the default identity, which the qa skill's rule 12 forbids on
 
 ```
 python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/uisweep/run.mjs [filter] [--run <folder>]
+python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/uisweep/run.mjs --clean <an earlier run's folder>
 ```
 
 `filter` is the sweep's own (a scenario's name or area contains it: `smoke`, `trim`, ...). Output: `reports/qa/uisweep/run-<stamp>/`
-(or `--run`): `report.json` (the build it ran, the sweep's exit code, the projects registry's `activeProjectId` before and
-after, the project folders before and after, what was removed), `sweep.log`, `sweep.json` (every scenario's result),
-`stand-in.log` (every request the app made to the service), `cargo.log`, `app-1.log`.
+(or `--run`):
 
-What it does, in order:
+| File                      | Holds                                                                                                                                                                                                                                                           |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `report.json`             | the build it ran (worktree, commit, status, identifier, version, command line, every launch), the sweep's exit code, what the clean-up removed and how, `leftBehind`, `lost`, `problems`, `warnings`, and the project list's `activeProjectId` before and after |
+| `before.json`             | the project list's ids and the project folders as they were before anything started                                                                                                                                                                             |
+| `projects-created.jsonl`  | the run's record of the projects the sweep made: the name before Create, the app's id once it opened it                                                                                                                                                         |
+| `sweep.log`, `sweep.json` | the sweep's output and every scenario's result                                                                                                                                                                                                                  |
+| `stand-in.log`            | every request the app made to the service (method, path, status)                                                                                                                                                                                                |
+| `cargo.log`, `app-N.log`  | the shell's build and each launch of the app                                                                                                                                                                                                                    |
 
-1. Runs nothing if anything holds port 19787 (the owner's app, another run).
-2. Builds the shell from this worktree under the MCP lane's identity (`mcp/app.mjs`: `com.artdaddy.qa.mcp`, its own link
+## What it does, in order
+
+1. Runs nothing if anything holds port 19787 (the owner's app, another run), or if the project list cannot be read.
+2. Reads the projects as they stand (`before.json`) and starts an empty record for this run.
+3. Starts the stand-in service (`scripts/qa/standInServer.mjs`: 503 for everything but the build check, never 401 on a
+   sign-in route) and goes on only when it is provably the one answering (`standIn.mjs`, below).
+4. Builds the shell from this worktree under the MCP lane's identity (`mcp/app.mjs`: `com.artdaddy.qa.mcp`, its own link
    scheme, the window titled "ArtDaddy QA (test): MCP lane", the web view's storage in the run folder), serves the page from
-   Vite against the shared stand-in service (`scripts/qa/standInServer.mjs`: 503 for everything but the build check, never 401
-   on a sign-in route) and starts the app.
-3. Proves it is that app: the identifier the app reports, its version, its command line, and that the MCP port is its own.
-4. Closes its own debugging connection, so the sweep's is the only one on the page, and runs `scripts/uisweep/run.mjs`.
-5. Removes the sweep's fixture project (`uisweep_...`) through the app's own removal, quits the app through File > Exit, and
-   fails (exit 2) if a project folder was left or lost, a paid route was asked for or the app is still running.
+   Vite against the stand-in and starts the app.
+5. Proves it is that app: the identifier the app reports, its version, its command line, and that the MCP port is its own.
+6. Closes its own debugging connection, so the sweep's is the only one on the page, and runs `scripts/uisweep/run.mjs`.
+7. Removes the projects the sweep recorded, through the app (below), quits the app through File > Exit, stops the page
+   server and the stand-in, and checks the result on disk.
 
-Exit code: the sweep's (0 every scenario as expected, 1 a scenario failed or none ran), 2 a fault of the launcher.
+Exit code: the sweep's (0 every scenario as expected, 1 a scenario failed or none ran); 2 for anything else, each named in
+`report.json`'s `problems`: nothing run, a recorded project left in the folder or the list, a project that was there
+before and is gone, the app died or its page was lost, the stand-in stopped, a paid route asked for, the app still
+running. `--clean`: 0 when every recorded id is gone, else 2.
+
+## Only what the run made (art-daddy/artdaddy#136, round 2)
+
+The QA app shares the owner's projects folder and project list (`projects.json`) with his own app (art-daddy/backlog#465).
+Round 1 deleted every `uisweep_*` folder when the sweep started and took any new `uisweep_*` folder as its own when it
+ended; both also match a project of his named that way and other runs' projects, and the deleted folders' list entries
+stayed behind.
+
+- **The record.** The sweep writes the name it is about to create to `projects-created.jsonl` before it presses Create, and
+  the app's id for it (the route the app opens it at) the moment it has it (`scripts/uisweep/lib/ledger.mjs`). Each line
+  carries the launcher's nonce for the run.
+- **The removal.** The launcher removes exactly the recorded ids, never one that was in the list or the folder before the
+  run began, through the app's own permanent removal (the folder and the list entry). The app never removes the project
+  that is open, so the run's own open project is closed first; no other project is opened or closed, and the launcher
+  never writes the list.
+- **The check.** After the app has quit, every recorded id must be gone from both the folder and the list, read on disk:
+  whatever the removal answered, a folder or a list entry left is a problem naming the id, and so is a project that was
+  there before the run and is gone. A name the sweep began to create without recording an id is reported with the list's
+  ids of exactly that name, and is not removed.
+- **A crash.** When the app has died or its page cannot be reached, the launcher starts the QA app once more and removes
+  the recorded ids with it (a problem either way: the run is not clean). `--clean <folder>` does the same for an earlier
+  run, from that run's record and `before.json`, for a launcher that was itself stopped or a run that left an id.
+- **The active project.** The list's `activeProjectId` is read before and after; making and removing a project moves it,
+  and the launcher does not put it back (it would have to write his list or open a project). When it differs, the run
+  prints a warning naming art-daddy/backlog#465 and keeps it in `warnings`; it does not fail the run.
+
+To prove the check, `ARTDADDY_UISWEEP_FAULT=folder-only` makes every removal delete the project's folder and leave its list
+entry, as a removal whose list update failed; the run must then exit 2 naming the id, and `--clean` on it removes the entry.
+
+## The stand-in it talks to (`standIn.mjs`)
+
+Every QA build sends the saved sign-in it shares with the installed app (art-daddy/backlog#442), so a server that answered
+a sign-in route with 401 would sign the owner out of his own app. Round 1 took any HTTP answer on the port as the stand-in
+being up: with another program on the port, the spawned stand-in died there unseen and the app was started against the
+other program. Now the stand-in is up only when nothing listened on the port before it, the child itself prints
+`QA stand-in service on <url>`, it is then the only process listening on the port (`netstat -ano`, every address), and a
+request with a fresh nonce shows up in its own request lines. Its start error, its exit or no line within 15 s stops the
+run before the app starts.
 
 ## The sweep's verdict (`scripts/uisweep/lib/verdict.mjs`)
 
@@ -50,7 +101,13 @@ with Keep Current (the plugin's button 1001, through `e2e/desktop/attention/box.
 or takes the front), as a person does. Every answer, and every other box the app showed (not pressed), is in `report.json`
 (`boxesAnswered`, `boxesNotAnswered`).
 
-## Not to do on a shared PC
+## Tests without the app
 
-- It only ever removes `uisweep_*` projects. It used to remove every `sweep_*` folder, which is also the name the qa skill
-  gives other runs' throwaway projects.
+```
+npx vitest run scripts/uisweep/run.test.mjs scripts/uisweep/lib/verdict.test.mjs
+node --test e2e/desktop/uisweep/projects.test.mjs e2e/desktop/uisweep/standIn.test.mjs
+```
+
+`run.test.mjs` starts the real sweep against a scratch data folder that already holds `uisweep_*` projects and no app, and
+checks that every folder and the list are untouched. `projects.test.mjs` holds the clean-up's rules; `standIn.test.mjs`
+(Windows) starts the real stand-in with another program on its port, in a race for it, silent, and alone.
