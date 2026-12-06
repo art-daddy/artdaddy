@@ -672,8 +672,19 @@ export async function rasterizeSvg(svg: PreparedSvg): Promise<Uint8Array> {
 
 /** How long drawing `img` at `width` x `height` takes, drawn after a turn of the event loop. A drawing is done only once a
  *  pixel of it is read, so one is read before the time is taken. The PNG is not part of it: the browser makes one when it
- *  is idle, so the time a PNG takes to come back says how busy the page was, not how much work the drawing is. */
-async function timeDrawing(img: HTMLImageElement, width: number, height: number): Promise<number> {
+ *  is idle, so the time a PNG takes to come back says how busy the page was, not how much work the drawing is.
+ *
+ *  Chromium keeps what a filter made of an image, for that image drawn just that way, and hands it back when the image is
+ *  drawn so again: drawn again at the same size, a trial of half a second came back in a millisecond, so trials drawn again
+ *  timed the kept picture, not the drawing (art-daddy/artdaddy#131). So a drawing the `again`-th of the image at this size
+ *  is drawn from a part of it narrower by `again` parts in a million: the same size in the same place, the same work, and
+ *  drawn a way it was never drawn before, which nothing kept is for. The first is drawn whole, as every drawing was. */
+async function timeDrawing(
+  img: HTMLImageElement,
+  width: number,
+  height: number,
+  again = 0,
+): Promise<number> {
   await nextTurn();
   const canvas = document.createElement("canvas");
   try {
@@ -682,12 +693,38 @@ async function timeDrawing(img: HTMLImageElement, width: number, height: number)
     const g = canvas.getContext("2d");
     if (!g) throw new Error("no 2D canvas");
     const started = performance.now();
-    g.drawImage(img, 0, 0, width, height);
+    if (again > 0)
+      g.drawImage(
+        img,
+        0,
+        0,
+        img.naturalWidth * (1 - again * 1e-6),
+        img.naturalHeight,
+        0,
+        0,
+        width,
+        height,
+      );
+    else g.drawImage(img, 0, 0, width, height);
     g.getImageData(0, 0, 1, 1);
     return performance.now() - started;
   } finally {
     canvas.width = 0;
   }
+}
+
+/** timeDrawing, each drawing of an image at a size told how many of it at that size came before (its `again`), so no
+ *  drawing it times is one the browser kept. */
+function drawingTimer(): (img: HTMLImageElement, width: number, height: number) => Promise<number> {
+  const drawn = new Map<HTMLImageElement, Map<string, number>>();
+  return (img, width, height) => {
+    const sizes = drawn.get(img) ?? new Map<string, number>();
+    drawn.set(img, sizes);
+    const size = `${width}x${height}`;
+    const again = sizes.get(size) ?? 0;
+    sizes.set(size, again + 1);
+    return timeDrawing(img, width, height, again);
+  };
 }
 
 /** The engine this web view draws with, told from the name it gives itself: every Chromium says Chrome, WebKit's web views
@@ -732,6 +769,7 @@ export async function drawPrepared(svg: PreparedSvg): Promise<DrawnSvg | SvgProb
     opened.push(full.url);
     let yard: { img: HTMLImageElement; url: string } | null = null;
     const long = Math.max(svg.width, svg.height);
+    const time = drawingTimer();
     const scale = await planDrawing(
       {
         engine: drawingEngine(),
@@ -740,7 +778,7 @@ export async function drawPrepared(svg: PreparedSvg): Promise<DrawnSvg | SvgProb
           const img = await imageAt(full.img, size);
           if ("why" in img) return img;
           try {
-            return await timeDrawing(img.img, size.width, size.height);
+            return await time(img.img, size.width, size.height);
           } finally {
             if (img.own) {
               img.img.src = "";
@@ -756,7 +794,7 @@ export async function drawPrepared(svg: PreparedSvg): Promise<DrawnSvg | SvgProb
             yard = read;
             opened.push(read.url);
           }
-          return timeDrawing(yard.img, SVG_YARDSTICK_EDGE, SVG_YARDSTICK_EDGE);
+          return time(yard.img, SVG_YARDSTICK_EDGE, SVG_YARDSTICK_EDGE);
         },
       },
       Math.min(1, SVG_MIN_EDGE / long),
