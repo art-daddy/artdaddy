@@ -11,23 +11,27 @@ const SECOND_QUESTION_OUTCOMES = new Set(["already_asked", "in_front"]);
 
 /** The row "a box of the system's own over the confirm": the early withdrawal while the second question arrived.
  *  `setupOk`: the confirm was asked and the shell heard the flash (the row before passed). `boxSeen`: the second
- *  question did open. `activations`: the shell's count of the app's window being activated since the row began. */
+ *  question did open. `frontDuring` and `outcomesWhileOpen`: whether the window was in front, and what the app had
+ *  recorded, while that box was still open and unanswered. `outcomes`: everything recorded during the row.
+ *  `activations`: the shell's count of the app's window being activated since the row began. */
 export function earlyWithdrawalOnSecondQuestion({
   setupOk,
   boxSeen,
   inFront,
-  frontAfter,
+  frontDuring,
   activations,
+  outcomesWhileOpen,
   outcomes,
 }) {
   if (!(setupOk === true && boxSeen === true && inFront === false)) return false;
-  if (frontAfter !== false || activations !== 0) return false;
-  if (!Array.isArray(outcomes)) return false;
-  const withdrawnAt = outcomes.indexOf("withdrawn");
-  if (withdrawnAt < 0) return false;
+  if (frontDuring !== false || activations !== 0) return false;
+  if (!Array.isArray(outcomes) || !Array.isArray(outcomesWhileOpen)) return false;
   // Nothing else may have been recorded: a "requested" is a duplicate request, "ended" a different path.
   if (!outcomes.every((o) => o === "withdrawn" || SECOND_QUESTION_OUTCOMES.has(o))) return false;
-  return outcomes.slice(0, withdrawnAt).some((o) => SECOND_QUESTION_OUTCOMES.has(o));
+  // The request went while the box was open, after the second question was seen: not when the box was closed.
+  const withdrawnAt = outcomesWhileOpen.indexOf("withdrawn");
+  if (withdrawnAt < 0) return false;
+  return outcomesWhileOpen.slice(0, withdrawnAt).some((o) => SECOND_QUESTION_OUTCOMES.has(o));
 }
 
 /** The row "the person comes back": nothing is left to take back only because the early withdrawal was seen. */

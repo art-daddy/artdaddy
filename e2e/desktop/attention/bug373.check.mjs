@@ -23,7 +23,7 @@ const boxRow = (trace) =>
   classify({
     ok: false,
     bug: BUG_373,
-    signature: earlyWithdrawalOnSecondQuestion(trace),
+    signature: earlyWithdrawalOnSecondQuestion({ outcomesWhileOpen: trace.outcomes, ...trace }),
   });
 const returnRow = (trace, ok = false) =>
   classify({ ok, bug: BUG_373, signature: nothingLeftAfterEarlyWithdrawal(trace) });
@@ -33,7 +33,7 @@ const base = {
   setupOk: true,
   boxSeen: true,
   inFront: false,
-  frontAfter: false,
+  frontDuring: false,
   activations: 0,
 };
 
@@ -89,8 +89,8 @@ expectRow(
   "fail",
 );
 expectRow(
-  "second question: the window ended in front",
-  boxRow({ ...base, frontAfter: true, outcomes: ["already_asked", "withdrawn"] }),
+  "second question: the window was in front while the second question was open",
+  boxRow({ ...base, frontDuring: true, outcomes: ["already_asked", "withdrawn"] }),
   "fail",
 );
 expectRow(
@@ -101,6 +101,15 @@ expectRow(
 expectRow(
   "second question: the box never opened",
   boxRow({ ...base, boxSeen: false, outcomes: ["already_asked", "withdrawn"] }),
+  "fail",
+);
+expectRow(
+  "second question: the request went only after the box was closed",
+  boxRow({
+    ...base,
+    outcomesWhileOpen: ["already_asked"],
+    outcomes: ["already_asked", "withdrawn"],
+  }),
   "fail",
 );
 expectRow(

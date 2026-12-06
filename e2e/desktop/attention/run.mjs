@@ -510,14 +510,12 @@ async function main() {
       const outcomes = (await record()).slice(seenBefore).map((r) => r.outcome);
       const flashes = flashesSince(startedAt);
       const activations = activatedSince(startedAt);
-      const frontAfter = await focused();
       const ok = expect({ inFront, outcomes, flashes });
-      const shows =
-        !ok && signature ? signature({ inFront, frontAfter, activations, outcomes }) : false;
+      const shows = !ok && signature ? signature({ inFront, activations, outcomes }) : false;
       const passed = check(
         name,
         ok,
-        { focus, outcomes, shellFlashes: flashes, ...(bug ? { activations, frontAfter } : {}) },
+        { focus, outcomes, shellFlashes: flashes, ...(bug ? { activations } : {}) },
         bug,
         shows,
       );
@@ -672,6 +670,8 @@ async function main() {
     );
     let overBoxes = [];
     let boxClosedAt = 0;
+    let frontDuring = null;
+    let outcomesWhileOpen = [];
     const beforeBox = (await record()).length;
     const overConfirm = await scenario(
       "a box of the system's own over the confirm, same absence: nothing more asked",
@@ -681,6 +681,9 @@ async function main() {
           return true;
         })`);
         await sleep(BOX_OPEN_MS);
+        // What the app had recorded, and whether it was in front, while the box was still open and unanswered.
+        frontDuring = await focused();
+        outcomesWhileOpen = (await record()).slice(beforeBox).map((r) => r.outcome);
         const end = Date.now() + 10_000;
         while (!overBoxes.length && Date.now() < end) {
           overBoxes = (await win.command(`closebox ${app.pid}`, "closebox")).windows;
@@ -697,6 +700,8 @@ async function main() {
       (trace) =>
         earlyWithdrawalOnSecondQuestion({
           ...trace,
+          frontDuring,
+          outcomesWhileOpen,
           setupOk: askedAgain.passed,
           boxSeen: overBoxes.length > 0,
         }),
