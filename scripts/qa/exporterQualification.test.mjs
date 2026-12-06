@@ -10,13 +10,15 @@ import { test } from "node:test";
 import fc from "fast-check";
 import { createServer } from "vite";
 import {
-  BASE_OUTCOME_BUDGET_MS, MIN_INFORMATIVE_SAMPLES, NEAR_BLANK_LEVEL, NEAR_EXACT_ERROR, REQUIRED_PASSES,
-  captionsFadedIn, describePictureFailures, estimateFacts, estimateFailures, judgeSourcePictures, outcomeBudgetMs, sha256OfFile, temporarySpaceFailures,
+  BASE_OUTCOME_BUDGET_MS, MIN_INFORMATIVE_SAMPLES, NEAR_BLANK_LEVEL, NEAR_EXACT_ERROR, PHOTO_MATCH_ERROR, REQUIRED_PASSES,
+  captionsFadedIn, describePhotoFailures, describePictureFailures, estimateFacts, estimateFailures, judgePhotoPictures, judgeSourcePictures, outcomeBudgetMs,
+  photoSamples, sha256OfFile, temporarySpaceFailures,
 } from "./exporterQualification.mjs";
 import { coldStartFailure } from "./exporterColdStart.mjs";
 import { freeLoopbackPort, qaServerOptionsForRun } from "./exporterVite.mjs";
 import { startRecovery } from "./exporterRecovery.mjs";
-import { REAL_ALLOWANCE_BYTES, REAL_CAPTION_SAMPLES, REAL_COLD_MESSAGE, REAL_MEASURED_MESSAGE, REAL_PHONE_PICTURES, REAL_WEB_PICTURES } from "./exporterQualification.fixtures.mjs";
+import { BLACK_TAIL_PHOTO_PICTURES, REAL_ALLOWANCE_BYTES, REAL_CAPTION_SAMPLES, REAL_COLD_MESSAGE, REAL_MEASURED_MESSAGE, REAL_PHONE_PICTURES, REAL_PHOTO_PICTURES,
+  REAL_WEB_PICTURES, STILL_PHOTO_PICTURES } from "./exporterQualification.fixtures.mjs";
 
 const library = JSON.parse(await readFile(new URL("./exporterPromiseCases.json", import.meta.url), "utf8"));
 const declared = library.temporarySpace;
@@ -125,6 +127,167 @@ test("property: the verdict does not depend on sample order, and a closer render
     const closer = samples.map((sample, position) => position === index ? { ...sample, sourceError: 0 } : sample);
     const after = judgeSourcePictures(closer).failures.filter((failure) => failure.rule !== "too-few-informative-frames");
     assert.ok(after.length <= before.length);
+  }), { numRuns: 200 });
+});
+
+// The photo line (art-daddy/backlog#439): its photos follow a lead video, so a check that reads only the lead can pass an export whose
+// photos are missing. These are the harness's measurements of the line's real export and of two wrong exports of it.
+const PHOTO_LINE = library.cases.find((entry) => entry.source === "generated-photos");
+const photoRules = (verdict) => verdict.failures.map((failure) => `${failure.photo}/${failure.frame}/${failure.rule}`).sort();
+const PHOTO_ERRORS = ["sourceError", "blankError", "stillError", "otherPhotoError", "otherMomentError"];
+
+test("the real export of the photo line is accepted at the first, middle and last frame of both photos", () => {
+  const verdict = judgePhotoPictures(REAL_PHOTO_PICTURES, PHOTO_LINE);
+  assert.deepEqual(verdict.failures, []);
+  assert.equal(verdict.ok, true);
+  assert.equal(judgePhotoPictures([...REAL_PHOTO_PICTURES].reverse(), PHOTO_LINE).ok, true);
+});
+
+test("an export whose photos are missing, or shown without their zoom and turn, is refused at every photo frame", () => {
+  const missing = judgePhotoPictures(BLACK_TAIL_PHOTO_PICTURES, PHOTO_LINE);
+  const still = judgePhotoPictures(STILL_PHOTO_PICTURES, PHOTO_LINE);
+  assert.equal(missing.ok, false);
+  assert.equal(still.ok, false);
+  for (const { photo, frame } of photoSamples(PHOTO_LINE)) {
+    assert.ok(photoRules(missing).includes(`${photo}/${frame}/photo-mismatch`), `black frame ${frame} was not refused`);
+    assert.ok(photoRules(still).includes(`${photo}/${frame}/photo-mismatch`) && photoRules(still).includes(`${photo}/${frame}/not-moving`),
+      `unmoving frame ${frame} was not refused`);
+  }
+  assert.match(describePhotoFailures(missing), /Photo is missing: the frame is no closer to it than a blank frame \(photo 0, frame 60\)/);
+});
+
+test("the frames read are the first, middle and last of each photo, with the zoom and turn the line's keyframes give them", () => {
+  // The line: a 2 s lead at 30 fps (frames 0-59), then two photos of 30 frames each, zoom 1.5 -> 1 and turn 0 -> 20 keyed on their
+  // first and last frame (scripts/qa/exporterNative.ts); the middle frame is 14 frames in.
+  const samples = photoSamples(PHOTO_LINE);
+  assert.deepEqual(samples.map(({ photo, frame }) => [photo, frame]), [[0, 60], [0, 74], [0, 89], [1, 90], [1, 104], [1, 119]]);
+  const keyed = [[1.5, 0], [1.5 - 0.5 * 14 / 29, 20 * 14 / 29], [1, 20]];
+  samples.forEach(({ zoom, turnDegrees }, index) => {
+    const [wantZoom, wantTurn] = keyed[index % 3];
+    assert.ok(Math.abs(zoom - wantZoom) < 1e-12 && Math.abs(turnDegrees - wantTurn) < 1e-12, `frame ${samples[index].frame}: ${zoom}, ${turnDegrees}`);
+  });
+  for (const broken of [undefined, null, {}, { ...PHOTO_LINE, photos: undefined }, { ...PHOTO_LINE, photos: { ...PHOTO_LINE.photos, count: 0 } },
+    { ...PHOTO_LINE, durationSeconds: PHOTO_LINE.photos.leadSeconds }]) {
+    assert.deepEqual(photoSamples(broken), []);
+    assert.deepEqual(rules(judgePhotoPictures(REAL_PHOTO_PICTURES, broken)), ["no-line"]);
+  }
+});
+
+test("property: every photo is read inside its own frames, from its first keyed value to its last", () => {
+  const line = fc.record({ fps: fc.constantFrom(24, 25, 30, 60), lead: fc.integer({ min: 1, max: 4 }), count: fc.integer({ min: 1, max: 5 }),
+    each: fc.integer({ min: 2, max: 90 }), zoom: fc.tuple(fc.double({ min: 0.5, max: 3, noNaN: true }), fc.double({ min: 0.5, max: 3, noNaN: true })),
+    turn: fc.tuple(fc.double({ min: -90, max: 90, noNaN: true }), fc.double({ min: -90, max: 90, noNaN: true })) });
+  fc.assert(fc.property(line, ({ fps, lead, count, each, zoom, turn }) => {
+    const definition = { ...PHOTO_LINE, fps, durationSeconds: lead + count * each / fps,
+      photos: { ...PHOTO_LINE.photos, count, leadSeconds: lead, zoom, turnDegrees: turn } };
+    const samples = photoSamples(definition);
+    assert.equal(samples.length, count * 3);
+    for (let photo = 0; photo < count; photo++) {
+      const [first, middle, last] = samples.filter((sample) => sample.photo === photo);
+      const start = lead * fps + photo * each;
+      assert.deepEqual([first.frame, last.frame], [start, start + each - 1]);
+      assert.ok(first.frame <= middle.frame && middle.frame <= last.frame);
+      assert.ok(first.zoom === zoom[0] && first.turnDegrees === turn[0] && last.zoom === zoom[1] && last.turnDegrees === turn[1]);
+      for (const [key, [from, to]] of [["zoom", zoom], ["turnDegrees", turn]])
+        assert.ok(middle[key] >= Math.min(from, to) - 1e-9 && middle[key] <= Math.max(from, to) + 1e-9);
+    }
+  }), { numRuns: 200 });
+});
+
+test("a proof that does not hold exactly the line's frames, or was measured at another zoom or turn, is refused", () => {
+  const changed = (index, change) => REAL_PHOTO_PICTURES.map((sample, position) => position === index ? { ...sample, ...change } : sample);
+  const cases = {
+    "a frame left out": REAL_PHOTO_PICTURES.slice(1),
+    "a frame read twice": [...REAL_PHOTO_PICTURES, REAL_PHOTO_PICTURES[2]],
+    "another frame read": changed(1, { frame: 75 }),
+    "the wrong photo named": changed(4, { photo: 0 }),
+    "measured without the zoom": changed(0, { zoom: 1 }),
+    "measured turning the other way": changed(2, { turnDegrees: -20 }),
+    "measured against an unmoving photo": REAL_PHOTO_PICTURES.map((sample) => ({ ...sample, zoom: 1, turnDegrees: 0 })),
+    "the transform left out": changed(5, { zoom: undefined, turnDegrees: undefined }),
+  };
+  for (const [name, samples] of Object.entries(cases)) {
+    const verdict = judgePhotoPictures(samples, PHOTO_LINE);
+    assert.equal(verdict.ok, false, name);
+    assert.ok(rules(verdict).includes("wrong-samples"), `${name}: ${rules(verdict)}`);
+  }
+});
+
+test("missing, empty and non-finite photo measurements never pass", () => {
+  for (const bad of [undefined, null, [], "samples", {}]) {
+    const verdict = judgePhotoPictures(bad, PHOTO_LINE);
+    assert.equal(verdict.ok, false);
+    assert.deepEqual(rules(verdict), ["no-samples"]);
+  }
+  for (const value of [Number.NaN, Number.POSITIVE_INFINITY, -1, "0.4", null, undefined]) for (const key of PHOTO_ERRORS) {
+    const verdict = judgePhotoPictures(REAL_PHOTO_PICTURES.map((sample, index) => index === 3 ? { ...sample, [key]: value } : sample), PHOTO_LINE);
+    assert.deepEqual(photoRules(verdict), ["1/90/malformed-sample"], `${key}=${String(value)}`);
+  }
+});
+
+test("each wrong picture is refused by its own rule, and the tolerance is the documented constant on both sides", () => {
+  const one = (change) => photoRules(judgePhotoPictures(REAL_PHOTO_PICTURES.map((sample, index) => index === 1 ? { ...sample, ...change(sample) } : sample), PHOTO_LINE));
+  assert.deepEqual(one(() => ({ sourceError: PHOTO_MATCH_ERROR })), []);
+  assert.deepEqual(one(() => ({ sourceError: PHOTO_MATCH_ERROR + 0.001 })), ["0/74/photo-mismatch"]);
+  assert.deepEqual(one((sample) => ({ otherPhotoError: sample.sourceError })), ["0/74/wrong-photo"]);
+  assert.deepEqual(one((sample) => ({ otherMomentError: sample.sourceError })), ["0/74/not-moving"]);
+  assert.deepEqual(one((sample) => ({ stillError: sample.sourceError })), ["0/74/not-moving"]);
+  assert.deepEqual(one(() => ({ sourceError: 9, blankError: 9 })), ["0/74/photo-mismatch", "0/74/photo-missing"]);
+  assert.deepEqual(one(() => ({ sourceError: 0.5, blankError: NEAR_BLANK_LEVEL - 0.001 })), ["0/74/dark-reference"]);
+  assert.deepEqual(one(() => ({ sourceError: 0.5, blankError: NEAR_BLANK_LEVEL })), []);
+  assert.match(describePhotoFailures(judgePhotoPictures(REAL_PHOTO_PICTURES.map((sample, index) => index === 1 ? { ...sample, stillError: 0 } : sample), PHOTO_LINE)),
+    /^Photo does not zoom and turn the way the line's keyframes say \(photo 0, frame 74\)$/);
+});
+
+test("which wrong pictures a frame is measured against comes from the line, and a record cannot drop one the line needs", () => {
+  const without = (keys) => REAL_PHOTO_PICTURES.map((sample) => Object.fromEntries(Object.entries(sample).filter(([key]) => !keys.includes(key))));
+  for (const key of ["stillError", "otherPhotoError", "otherMomentError"]) assert.equal(judgePhotoPictures(without([key]), PHOTO_LINE).ok, false, key);
+  // A single photo has no other photo to be confused with; a photo that never moves has no other moment and may sit unturned.
+  const single = { ...PHOTO_LINE, durationSeconds: 3, photos: { ...PHOTO_LINE.photos, count: 1 } };
+  assert.deepEqual(rules(judgePhotoPictures(without(["otherPhotoError"]).slice(0, 3), single)), []);
+  const unmoving = { ...PHOTO_LINE, photos: { ...PHOTO_LINE.photos, zoom: [1, 1], turnDegrees: [0, 0] } };
+  const unmovingSamples = photoSamples(unmoving).map((sample) => ({ ...sample, sourceError: 1, blankError: 100, otherPhotoError: 90 }));
+  assert.deepEqual(rules(judgePhotoPictures(unmovingSamples, unmoving)), []);
+  // The zoom alone still makes the frames differ, so the moments are still compared.
+  const zoomOnly = { ...PHOTO_LINE, photos: { ...PHOTO_LINE.photos, turnDegrees: [0, 0] } };
+  const zoomSamples = photoSamples(zoomOnly).map((sample) => ({ ...sample, sourceError: 1, blankError: 100, stillError: 50, otherPhotoError: 90 }));
+  assert.deepEqual([...new Set(rules(judgePhotoPictures(zoomSamples, zoomOnly)))], ["malformed-sample"]);
+});
+
+const faithfulPhoto = (sample) => fc.tuple(fc.double({ min: 0, max: PHOTO_MATCH_ERROR, noNaN: true }), fc.double({ min: NEAR_BLANK_LEVEL, max: 255, noNaN: true }),
+  fc.array(fc.double({ min: 0.001, max: 255, noNaN: true }), { minLength: 3, maxLength: 3 }))
+  .map(([sourceError, blank, [still, other, moment]]) => ({ ...sample, sourceError, blankError: Math.max(blank, sourceError + 0.001),
+    stillError: sourceError + still, otherPhotoError: sourceError + other, otherMomentError: sourceError + moment }));
+const faithfulPhotos = fc.tuple(...photoSamples(PHOTO_LINE).map(faithfulPhoto));
+
+test("property: any faithful set of photo measurements is accepted, in any order", () => {
+  fc.assert(fc.property(faithfulPhotos, (samples) => {
+    assert.deepEqual(judgePhotoPictures(samples, PHOTO_LINE).failures, []);
+    assert.deepEqual(judgePhotoPictures([...samples].reverse(), PHOTO_LINE).failures, []);
+  }), { numRuns: 200 });
+});
+
+test("property: moving any one photo frame onto a wrong picture is refused for that frame, by the rule it breaks", () => {
+  const wrongs = { "photo-mismatch": (sample) => ({ sourceError: PHOTO_MATCH_ERROR + 0.01, blankError: Math.max(sample.blankError, 255) }),
+    "photo-missing": (sample) => ({ sourceError: sample.blankError }), "wrong-photo": (sample) => ({ otherPhotoError: sample.sourceError }),
+    "not-moving": (sample) => (sample.zoom === 1 && sample.turnDegrees === 0 ? { otherMomentError: sample.sourceError } : { stillError: sample.sourceError / 2 }) };
+  fc.assert(fc.property(faithfulPhotos, fc.nat(), fc.constantFrom(...Object.keys(wrongs)), (samples, pick, rule) => {
+    const index = pick % samples.length;
+    const corrupted = samples.map((sample, position) => position === index ? { ...sample, ...wrongs[rule](sample) } : sample);
+    const verdict = judgePhotoPictures(corrupted, PHOTO_LINE);
+    assert.equal(verdict.ok, false);
+    assert.ok(photoRules(verdict).includes(`${samples[index].photo}/${samples[index].frame}/${rule}`), `${rule} missing from ${photoRules(verdict)}`);
+    assert.ok(verdict.failures.every((failure) => failure.frame === samples[index].frame), "only the corrupted frame may fail");
+  }), { numRuns: 300 });
+});
+
+test("property: a frame closer to its reference never adds a photo failure", () => {
+  const anyPhoto = (sample) => fc.record(Object.fromEntries(PHOTO_ERRORS.map((key) => [key, fc.double({ min: 0, max: 255, noNaN: true })])))
+    .map((errors) => ({ ...sample, ...errors }));
+  fc.assert(fc.property(fc.tuple(...photoSamples(PHOTO_LINE).map(anyPhoto)), fc.nat(), (samples, pick) => {
+    const index = pick % samples.length;
+    const closer = samples.map((sample, position) => position === index ? { ...sample, sourceError: 0 } : sample);
+    assert.ok(judgePhotoPictures(closer, PHOTO_LINE).failures.length <= judgePhotoPictures(samples, PHOTO_LINE).failures.length);
   }), { numRuns: 200 });
 });
 

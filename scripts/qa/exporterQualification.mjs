@@ -57,6 +57,86 @@ export function describePictureFailures(verdict) {
   return verdict.failures.map(({ at, rule }) => `${PICTURE_MESSAGES[rule]}${at === undefined ? "" : ` (at ${at}s)`}`).join("; ");
 }
 
+// The frames a photo line's picture check reads (art-daddy/backlog#439): the first, middle and last frame of every photo, with the zoom
+// and turn the line's own keyframes give that frame. The page (exporterNative.ts) lays the line out this way: the lead video, then each
+// photo for an equal share of the rest, zoom and turn keyed at the photo's first and last frame with the timeline's default (linear) ease.
+export function photoSamples(definition) {
+  const photos = definition?.photos;
+  if (!photos || !Number.isSafeInteger(photos.count) || photos.count < 1) return [];
+  const frames = Math.round(definition.durationSeconds * definition.fps);
+  const leadFrames = Math.round(photos.leadSeconds * definition.fps);
+  const each = Math.floor((frames - leadFrames) / photos.count);
+  if (!(each > 1)) return [];
+  const last = each - 1;
+  // A keyed value at the photo's local frame: exactly the first key at the first frame and the last key at the last frame, linear between.
+  const value = ([from, to], local) => local === last ? to : from + (to - from) * (local / last);
+  return Array.from({ length: photos.count }, (_, photo) => [0, Math.floor(last / 2), last].map((local) =>
+    ({ photo, frame: leadFrames + photo * each + local, zoom: value(photos.zoom, local), turnDegrees: value(photos.turnDegrees, local) }))).flat();
+}
+
+// Mean absolute RGB level difference (0-255) between a decoded frame and a reference drawn from the source photo, at 240 pixels on the
+// long side. The real 0.30.0 export of the photo line measured 0.70-1.70 against its references at all six frames, and the same frames drawn
+// by ffmpeg's own scale and rotate filters 0.70-1.69; against the wrong pictures the real export measured 30.3 at the nearest (the photo as
+// it should look at another of its sampled frames), 34.5 against the photo without zoom or turn and 107 against a blank frame.
+// 7 is four times the real export's worst frame and under a quarter of its nearest wrong picture.
+export const PHOTO_MATCH_ERROR = 7;
+
+export const PHOTO_MESSAGES = {
+  "no-line": "The line has no photos to prove",
+  "no-samples": "Photo picture proof has no samples",
+  "wrong-samples": "Photo picture proof does not hold the first, middle and last frame of every photo at the line's zoom and turn",
+  "malformed-sample": "Photo picture sample is not a finite measurement",
+  "dark-reference": "Photo reference is too dark to prove a picture",
+  "photo-missing": "Photo is missing: the frame is no closer to it than a blank frame",
+  "photo-mismatch": "Photo does not look like its source photo at the zoom and turn the line's keyframes give this frame",
+  "wrong-photo": "Frame looks more like another photo",
+  "not-moving": "Photo does not zoom and turn the way the line's keyframes say",
+};
+
+// Each sample's errors are the decoded frame against: its reference (sourceError), nothing (blankError: the reference against black), the
+// photo with no zoom or turn (stillError), the nearest other photo at this frame's zoom and turn (otherPhotoError) and the nearest of the
+// photo's other sampled frames whose zoom or turn differs (otherMomentError). Which samples must exist, and which wrong pictures apply to
+// each, come from the line's definition, never from the record.
+export function judgePhotoPictures(samples, definition) {
+  const expected = photoSamples(definition);
+  if (expected.length === 0) return { ok: false, failures: [{ rule: "no-line" }] };
+  if (!Array.isArray(samples) || samples.length === 0) return { ok: false, failures: [{ rule: "no-samples" }] };
+  const failures = [];
+  if (samples.length !== expected.length) failures.push({ rule: "wrong-samples" });
+  const isError = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0;
+  const equal = (recorded, wanted) => typeof recorded === "number" && Math.abs(recorded - wanted) <= 1e-9;
+  for (const want of expected) {
+    const where = { photo: want.photo, frame: want.frame };
+    const found = samples.filter((sample) => sample?.photo === want.photo && sample?.frame === want.frame);
+    if (found.length !== 1 || !equal(found[0].zoom, want.zoom) || !equal(found[0].turnDegrees, want.turnDegrees)) {
+      failures.push({ ...where, rule: "wrong-samples" });
+      continue;
+    }
+    const sample = found[0];
+    const moves = !(want.zoom === 1 && want.turnDegrees === 0);
+    const otherPhoto = definition.photos.count > 1;
+    const otherMoment = expected.some((other) => other.photo === want.photo && (other.zoom !== want.zoom || other.turnDegrees !== want.turnDegrees));
+    const required = ["sourceError", "blankError", ...(moves ? ["stillError"] : []), ...(otherPhoto ? ["otherPhotoError"] : []),
+      ...(otherMoment ? ["otherMomentError"] : [])];
+    if (!required.every((key) => isError(sample[key]))) {
+      failures.push({ ...where, rule: "malformed-sample" });
+      continue;
+    }
+    if (sample.blankError < NEAR_BLANK_LEVEL) failures.push({ ...where, rule: "dark-reference" });
+    else if (!(sample.sourceError < sample.blankError)) failures.push({ ...where, rule: "photo-missing" });
+    if (!(sample.sourceError <= PHOTO_MATCH_ERROR)) failures.push({ ...where, rule: "photo-mismatch" });
+    if (otherPhoto && !(sample.sourceError < sample.otherPhotoError)) failures.push({ ...where, rule: "wrong-photo" });
+    if (otherMoment && !(sample.sourceError < sample.otherMomentError) || moves && !(sample.sourceError < sample.stillError))
+      failures.push({ ...where, rule: "not-moving" });
+  }
+  return { ok: failures.length === 0, failures };
+}
+
+export function describePhotoFailures(verdict) {
+  return verdict.failures.map(({ photo, frame, rule }) =>
+    `${PHOTO_MESSAGES[rule]}${photo === undefined ? "" : ` (photo ${photo}, frame ${frame})`}`).join("; ");
+}
+
 // Caption pixel counts at the two sample times: nothing painted early, visibly painted once the fade has run.
 export function captionsFadedIn(samples) {
   return Array.isArray(samples) && samples.length === 2 && samples.every((count) => Number.isSafeInteger(count) && count >= 0) &&

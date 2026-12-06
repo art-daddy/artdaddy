@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, writeFile, rm, stat } from "node:fs/promises";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import typescript from "typescript";
+import * as qualification from "./exporterQualification.mjs";
 import { describePictureFailures, judgeSourcePictures } from "./exporterQualification.mjs";
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -256,5 +257,89 @@ test("the generated photo line prepares its lead video and distinct full-size ph
     assert.equal(photos.length, definition.photos.count);
     for (const photo of photos) assert.deepEqual([photo.width, photo.height], [definition.photos.width, definition.photos.height]);
     assert.equal(new Set(photos.map((photo) => photo.sha256)).size, photos.length, "The generated photos must be distinct pictures");
+  } finally { await rm(outcome.root, { recursive: true, force: true }); }
+});
+
+// The harness's own check of a delivered promise export (verifyPromiseOutput and the top-level helpers it calls), extracted from the driver.
+async function promiseOutputCheck(definition, fixture) {
+  const text = await readFile(driver, "utf8");
+  const syntax = typescript.createSourceFile(driver, text, typescript.ScriptTarget.Latest, true, typescript.ScriptKind.JS);
+  let check;
+  (function visit(node) {
+    if (typescript.isVariableDeclaration(node) && node.name.getText(syntax) === "verifyPromiseOutput") check = node.initializer.getText(syntax);
+    typescript.forEachChild(node, visit);
+  })(syntax);
+  assert.ok(check, "Native promise-output check is missing");
+  const helpers = syntax.statements.filter((node) => typescript.isFunctionDeclaration(node)).map((node) => node.getText(syntax));
+  return runInNewContext(`${helpers.join("\n")}\n(${check})`, { ...qualification, assert, Buffer, spawn, spawnSync, createHash, stat,
+    executable: (program) => path.join(repository, "src-tauri/binaries", `${program}-${target}`),
+    promiseCase: definition, promiseFixture: fixture, fastEncoderProbe: "" });
+}
+
+// The photo line's photos follow its lead video, past every time the generic picture checks sample: an export of the right size, length and
+// sound with its photos missing passed them all (art-daddy/backlog#439). Three exports of the line are made here from its own inputs and
+// handed to the harness's check: the lead then black, the photos shown with no zoom or turn, and the photos zoomed and turned as the line's
+// keyframes say, drawn by ffmpeg's own scale and rotate filters (a renderer the check's reference does not share).
+test("the photo line's export is refused with its photos missing or unmoving, and accepted when they zoom and turn as keyed", { skip: !ffmpeg }, async () => {
+  const definition = library.cases.find((entry) => entry.source === "generated-photos");
+  const result = spawnSync(process.execPath, [driver, "--prepare-only"], { cwd: repository,
+    env: { ...process.env, ARTDADDY_QA_PROMISE_CASE: definition.id, ARTDADDY_QA_PROMISE_PROFILE: "16gb",
+      ARTDADDY_QA_SOURCE_MANIFEST: "", ARTDADDY_QA_FAST_QUALITY_SOURCE: "", ARTDADDY_QA_FAST_ENCODER_PROBE: "" },
+    encoding: "utf8", timeout: 120_000, maxBuffer: 2 * 1024 * 1024 });
+  const reported = `${result.stdout}\n${result.stderr}`.match(/SOURCE PREPARATION (\{[^\n]+\})/);
+  assert(reported, result.stderr);
+  const outcome = JSON.parse(reported[1]);
+  try {
+    assert.equal(result.status, 0, result.stderr);
+    const { fixture } = JSON.parse(await readFile(path.join(outcome.root, "promise-input.json"), "utf8"));
+    const [lead, ...photos] = fixture.paths;
+    const { width, height, fps, photos: line } = definition;
+    const leadFrames = Math.round(line.leadSeconds * fps);
+    const last = Math.floor((definition.durationSeconds * fps - leadFrames) / line.count) - 1;
+    const make = (name, inputs, graph) => {
+      const file = path.join(outcome.root, `${name}.mp4`);
+      const made = spawnSync(ffmpeg, ["-y", "-nostdin", "-v", "error", "-i", lead, ...inputs, "-f", "lavfi", "-i",
+        `aevalsrc=0.1*sin(2*PI*440*t)|0.08*sin(2*PI*880*t):s=48000:d=${definition.durationSeconds}`,
+        "-filter_complex", `[0:v]trim=end_frame=${leadFrames},setpts=PTS-STARTPTS,setsar=1,format=yuv420p[lead];${graph}`,
+        "-map", "[v]", "-map", `${inputs.filter((value) => value === "-i").length + 1}:a`, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+        "-pix_fmt", "yuv420p", "-r", String(fps), "-c:a", "aac", "-t", String(definition.durationSeconds), "-f", "mp4", file],
+        { encoding: "utf8", timeout: 120_000 });
+      assert.equal(made.status, 0, made.error?.message ?? made.stderr);
+      return file;
+    };
+    const held = photos.flatMap((photo) => ["-loop", "1", "-framerate", String(fps), "-t", String((last + 1) / fps), "-i", photo]);
+    const joined = (parts) => `${["[lead]", ...parts].join("")}concat=n=${parts.length + 1}:v=1:a=0[v]`;
+    const blackTail = make("black-tail", ["-f", "lavfi", "-i", `color=c=black:s=${width}x${height}:r=${fps}:d=${definition.durationSeconds - line.leadSeconds}`],
+      `[1:v]setsar=1,format=yuv420p[black];${joined(["[black]"])}`);
+    const cover = (inputWidth, inputHeight) =>
+      `scale=${inputWidth}:${inputHeight}:force_original_aspect_ratio=increase:flags=area,crop=${inputWidth}:${inputHeight},setsar=1`;
+    const unmoving = make("unmoving", held, photos.map((_, index) => `[${index + 1}:v]${cover(width, height)},format=yuv420p[p${index}];`).join("") +
+      joined(photos.map((_, index) => `[p${index}]`)));
+    // The photo covers its frame at the largest zoom, is turned clockwise about the centre into a square, and that square is scaled down to
+    // each frame's zoom and laid centred over black. Sizes are kept to multiples of 4 so every plane, chroma included, stays centred on a
+    // whole pixel (a square of 3306 put the chroma half a pixel off and blurred the colour edges by itself).
+    const largest = Math.max(...line.zoom);
+    const framed = { width: Math.round(width * largest), height: Math.round(height * largest) };
+    const square = Math.ceil(Math.hypot(framed.width, framed.height) / 4) * 4;
+    // A keyed value at the segment's frame time (the scale filter's own frame count `n` runs one frame ahead of the picture it scales).
+    const keyed = ([from, to]) => `(${from}+(${to - from})*t*${fps}/${last})`;
+    const moving = make("moving", held, photos.map((_, index) => `[${index + 1}:v]${cover(framed.width, framed.height)},format=yuva420p,` +
+      `rotate=a='${keyed(line.turnDegrees)}*PI/180':c=black@0:ow=${square}:oh=${square},` +
+      `scale=w='round(${square}*${keyed(line.zoom)}/${largest}/4)*4':h=ow:eval=frame:flags=area[turned${index}];` +
+      `color=c=black:s=${width}x${height}:r=${fps}:d=${(last + 1) / fps}[ground${index}];` +
+      `[ground${index}][turned${index}]overlay=x='(W-w)/2':y='(H-h)/2':shortest=1,setsar=1,format=yuv420p[p${index}];`).join("") +
+      joined(photos.map((_, index) => `[p${index}]`)));
+    const check = await promiseOutputCheck(definition, fixture);
+    const delivered = async (destination) => ({ caseId: definition.id, state: "done", publicationVerified: true, stagingCleaned: true,
+      selection: { policy: "auto", backend: "file-sequence-v1" }, preflight: [], calibrationRecords: 1,
+      resources: { total_memory_bytes: 1, scratch_free_bytes: 0, destination_free_bytes: 0 }, columns: 1, rows: 1, imageHeight: 1,
+      destination, finalIdentity: { size: (await stat(destination)).size, sha256: await qualification.sha256OfFile(destination) } });
+    await assert.rejects(check(await delivered(blackTail), "estimate"),
+      /Photo does not look like its source photo at the zoom and turn the line's keyframes give this frame \(photo 0, frame 60\)/);
+    await assert.rejects(check(await delivered(unmoving), "estimate"), /Photo does not zoom and turn the way the line's keyframes say \(photo 0, frame 60\)/);
+    const accepted = await check(await delivered(moving), "estimate");
+    assert.deepEqual(qualification.judgePhotoPictures(accepted.photoPictureProof, definition).failures, []);
+    assert.deepEqual(accepted.photoPictureProof.map(({ photo, frame }) => [photo, frame]),
+      qualification.photoSamples(definition).map(({ photo, frame }) => [photo, frame]));
   } finally { await rm(outcome.root, { recursive: true, force: true }); }
 });
