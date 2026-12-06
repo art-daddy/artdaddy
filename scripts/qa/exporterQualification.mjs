@@ -62,9 +62,10 @@ export function describePictureFailures(verdict) {
 // photo for an equal share of the rest, zoom and turn keyed at the photo's first and last frame with the timeline's default (linear) ease.
 export function photoSamples(definition) {
   const photos = definition?.photos;
-  if (!photos || !Number.isSafeInteger(photos.count) || photos.count < 1) return [];
+  if (!photos || !Number.isSafeInteger(photos.count)) return [];
   const frames = Math.round(definition.durationSeconds * definition.fps);
   const leadFrames = Math.round(photos.leadSeconds * definition.fps);
+  // Every photo needs at least two frames of its own (the page refuses a line that does not tile that way); no photos, none.
   const each = Math.floor((frames - leadFrames) / photos.count);
   if (!(each > 1)) return [];
   const last = each - 1;
@@ -103,19 +104,21 @@ export function judgePhotoPictures(samples, definition) {
   if (!Array.isArray(samples) || samples.length === 0) return { ok: false, failures: [{ rule: "no-samples" }] };
   const failures = [];
   if (samples.length !== expected.length) failures.push({ rule: "wrong-samples" });
-  const isError = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0;
+  const isError = (value) => Number.isFinite(value) && value >= 0;
   const equal = (recorded, wanted) => typeof recorded === "number" && Math.abs(recorded - wanted) <= 1e-9;
+  const { count, zoom, turnDegrees } = definition.photos;
+  // A photo whose keys differ looks different at each of its sampled frames; one that does not has no other moment to be confused with.
+  const otherMoment = zoom[0] !== zoom[1] || turnDegrees[0] !== turnDegrees[1];
   for (const want of expected) {
     const where = { photo: want.photo, frame: want.frame };
-    const found = samples.filter((sample) => sample?.photo === want.photo && sample?.frame === want.frame);
+    const found = samples.filter((sample) => sample?.photo === want.photo && sample.frame === want.frame);
     if (found.length !== 1 || !equal(found[0].zoom, want.zoom) || !equal(found[0].turnDegrees, want.turnDegrees)) {
       failures.push({ ...where, rule: "wrong-samples" });
       continue;
     }
     const sample = found[0];
     const moves = !(want.zoom === 1 && want.turnDegrees === 0);
-    const otherPhoto = definition.photos.count > 1;
-    const otherMoment = expected.some((other) => other.photo === want.photo && (other.zoom !== want.zoom || other.turnDegrees !== want.turnDegrees));
+    const otherPhoto = count > 1;
     const required = ["sourceError", "blankError", ...(moves ? ["stillError"] : []), ...(otherPhoto ? ["otherPhotoError"] : []),
       ...(otherMoment ? ["otherMomentError"] : [])];
     if (!required.every((key) => isError(sample[key]))) {

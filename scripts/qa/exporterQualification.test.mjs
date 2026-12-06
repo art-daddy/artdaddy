@@ -167,9 +167,12 @@ test("the frames read are the first, middle and last of each photo, with the zoo
     assert.ok(Math.abs(zoom - wantZoom) < 1e-12 && Math.abs(turnDegrees - wantTurn) < 1e-12, `frame ${samples[index].frame}: ${zoom}, ${turnDegrees}`);
   });
   for (const broken of [undefined, null, {}, { ...PHOTO_LINE, photos: undefined }, { ...PHOTO_LINE, photos: { ...PHOTO_LINE.photos, count: 0 } },
-    { ...PHOTO_LINE, durationSeconds: PHOTO_LINE.photos.leadSeconds }]) {
+    { ...PHOTO_LINE, photos: { ...PHOTO_LINE.photos, count: "2" } }, { ...PHOTO_LINE, photos: { ...PHOTO_LINE.photos, count: 2.5 } },
+    { ...PHOTO_LINE, durationSeconds: PHOTO_LINE.photos.leadSeconds }, { ...PHOTO_LINE, durationSeconds: PHOTO_LINE.photos.leadSeconds + 2 / PHOTO_LINE.fps }]) {
     assert.deepEqual(photoSamples(broken), []);
-    assert.deepEqual(rules(judgePhotoPictures(REAL_PHOTO_PICTURES, broken)), ["no-line"]);
+    const verdict = judgePhotoPictures(REAL_PHOTO_PICTURES, broken);
+    assert.equal(verdict.ok, false);
+    assert.deepEqual(rules(verdict), ["no-line"]);
   }
 });
 
@@ -199,18 +202,24 @@ test("a proof that does not hold exactly the line's frames, or was measured at a
   const cases = {
     "a frame left out": REAL_PHOTO_PICTURES.slice(1),
     "a frame read twice": [...REAL_PHOTO_PICTURES, REAL_PHOTO_PICTURES[2]],
+    "a frame the line does not ask for": [...REAL_PHOTO_PICTURES, { ...REAL_PHOTO_PICTURES[1], frame: 75 }],
+    "an empty entry in place of a frame": [null, ...REAL_PHOTO_PICTURES.slice(1)],
     "another frame read": changed(1, { frame: 75 }),
     "the wrong photo named": changed(4, { photo: 0 }),
     "measured without the zoom": changed(0, { zoom: 1 }),
     "measured turning the other way": changed(2, { turnDegrees: -20 }),
     "measured against an unmoving photo": REAL_PHOTO_PICTURES.map((sample) => ({ ...sample, zoom: 1, turnDegrees: 0 })),
     "the transform left out": changed(5, { zoom: undefined, turnDegrees: undefined }),
+    "the transform recorded as text": changed(0, { zoom: "1.5" }),
   };
   for (const [name, samples] of Object.entries(cases)) {
     const verdict = judgePhotoPictures(samples, PHOTO_LINE);
     assert.equal(verdict.ok, false, name);
     assert.ok(rules(verdict).includes("wrong-samples"), `${name}: ${rules(verdict)}`);
   }
+  // Only the frame that was not measured as asked fails.
+  assert.deepEqual(photoRules(judgePhotoPictures(changed(0, { zoom: "1.5" }), PHOTO_LINE)), ["0/60/wrong-samples"]);
+  assert.deepEqual(rules(judgePhotoPictures([...REAL_PHOTO_PICTURES, { ...REAL_PHOTO_PICTURES[1], frame: 75 }], PHOTO_LINE)), ["wrong-samples"]);
 });
 
 test("missing, empty and non-finite photo measurements never pass", () => {
@@ -237,6 +246,8 @@ test("each wrong picture is refused by its own rule, and the tolerance is the do
   assert.deepEqual(one(() => ({ sourceError: 0.5, blankError: NEAR_BLANK_LEVEL })), []);
   assert.match(describePhotoFailures(judgePhotoPictures(REAL_PHOTO_PICTURES.map((sample, index) => index === 1 ? { ...sample, stillError: 0 } : sample), PHOTO_LINE)),
     /^Photo does not zoom and turn the way the line's keyframes say \(photo 0, frame 74\)$/);
+  assert.equal(describePhotoFailures({ failures: [{ rule: "no-samples" }, { photo: 1, frame: 90, rule: "wrong-photo" }] }),
+    "Photo picture proof has no samples; Frame looks more like another photo (photo 1, frame 90)");
 });
 
 test("which wrong pictures a frame is measured against comes from the line, and a record cannot drop one the line needs", () => {
@@ -248,10 +259,13 @@ test("which wrong pictures a frame is measured against comes from the line, and 
   const unmoving = { ...PHOTO_LINE, photos: { ...PHOTO_LINE.photos, zoom: [1, 1], turnDegrees: [0, 0] } };
   const unmovingSamples = photoSamples(unmoving).map((sample) => ({ ...sample, sourceError: 1, blankError: 100, otherPhotoError: 90 }));
   assert.deepEqual(rules(judgePhotoPictures(unmovingSamples, unmoving)), []);
-  // The zoom alone still makes the frames differ, so the moments are still compared.
-  const zoomOnly = { ...PHOTO_LINE, photos: { ...PHOTO_LINE.photos, turnDegrees: [0, 0] } };
-  const zoomSamples = photoSamples(zoomOnly).map((sample) => ({ ...sample, sourceError: 1, blankError: 100, stillError: 50, otherPhotoError: 90 }));
-  assert.deepEqual([...new Set(rules(judgePhotoPictures(zoomSamples, zoomOnly)))], ["malformed-sample"]);
+  // The zoom alone, or the turn alone, still makes the frames differ, so the moments are still compared.
+  for (const keys of [{ turnDegrees: [0, 0] }, { zoom: [1, 1] }]) {
+    const moving = { ...PHOTO_LINE, photos: { ...PHOTO_LINE.photos, ...keys } };
+    const samples = photoSamples(moving).map((sample) => ({ ...sample, sourceError: 1, blankError: 100, stillError: 50, otherPhotoError: 90 }));
+    assert.deepEqual([...new Set(rules(judgePhotoPictures(samples, moving)))], ["malformed-sample"], JSON.stringify(keys));
+    assert.deepEqual(rules(judgePhotoPictures(samples.map((sample) => ({ ...sample, otherMomentError: 40 })), moving)), [], JSON.stringify(keys));
+  }
 });
 
 const faithfulPhoto = (sample) => fc.tuple(fc.double({ min: 0, max: PHOTO_MATCH_ERROR, noNaN: true }), fc.double({ min: NEAR_BLANK_LEVEL, max: 255, noNaN: true }),
