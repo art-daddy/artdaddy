@@ -1037,7 +1037,7 @@ describe("planning a drawing on a slow or busy computer", () => {
     }
   });
 
-  it("says it is the computer only when the PC would have drawn the smallest size in time, and never on a computer as fast as the PC", async () => {
+  it("never says it is the computer on a computer as fast as the PC, nor for a picture whose first trial alone the PC would take longer than any drawing may over", async () => {
     await fc.assert(
       fc.asyncProperty(
         costs,
@@ -1047,11 +1047,32 @@ describe("planning a drawing on a slow or busy computer", () => {
           const said = await planDrawing(computer({ cost: cost(c), slowness }).drawer, min);
           if (typeof said === "number") return;
           expect([SVG_TOO_SLOW, SVG_DRAWS_SLOWLY]).toContain(said);
-          // A quiet computer within SVG_MAX_SLOWNESS of the PC refuses only what the PC's own time would not allow.
-          if (slowness <= SVG_MAX_SLOWNESS) expect(said).toBe(SVG_TOO_SLOW);
+          // What a computer as fast as the PC, and as quiet, refuses, the PC refuses too.
+          if (slowness <= 1) expect(said).toBe(SVG_TOO_SLOW);
         },
       ),
       { numRuns: 400 },
+    );
+    // The PC refuses at once a picture whose first trial, a 64th of its size, takes longer than any drawing may: so does any
+    // computer, in the file's words, however much slower than the PC it is.
+    await fc.assert(
+      fc.asyncProperty(
+        evenly(20_000, SVG_DRAW_BUDGET_MS + 1),
+        evenly(1e6),
+        evenly(64, 0.25),
+        fc.constantFrom<Engine>("chromium", "webkit"),
+        fc.constantFrom(1, 0.5, 0.25),
+        async (fixed, cube, slowness, engine, min) => {
+          const c = cost({ fixed, area: 0, cube });
+          expect(await planDrawing(computer({ cost: c, engine }).drawer, min)).toBe(SVG_TOO_SLOW);
+          const said = await planDrawing(computer({ cost: c, slowness, engine }).drawer, min);
+          if (typeof said !== "number")
+            expect(whose(said), JSON.stringify({ fixed, cube, slowness, engine, min })).toBe(
+              "the file's",
+            );
+        },
+      ),
+      { numRuns: 300 },
     );
     // A card the PC draws in a quarter of a second, on a computer drawing a hundred times more slowly: the computer's.
     expect(await planDrawing(computer({ cost: CARD, slowness: 100 }).drawer, 1)).toBe(
@@ -1096,6 +1117,17 @@ describe("planning a drawing on a slow or busy computer", () => {
         whose(await planDrawing(computer({ cost: heavy, slowness, engine: "chromium" }).drawer, 1)),
         String(slowness),
       ).toBe("the file's");
+    // Trials the second look drew again say what the PC's would: a drawing that grows with the cube of its size, which the
+    // PC refuses, on a computer sixteen times slower, whose trials end at an eighth of the size where the PC's would go on
+    // to a quarter. The cube through them is the PC's own word: the file's.
+    const cubic = cost({ fixed: 10, area: 0, cube: 100_000 });
+    expect(whose(await planDrawing(computer({ cost: cubic, engine: "chromium" }).drawer, 1))).toBe(
+      "the file's",
+    );
+    const sixteen = computer({ cost: cubic, slowness: 16, engine: "chromium" });
+    expect(whose(await planDrawing(sixteen.drawer, 1))).toBe("the file's");
+    expect(sixteen.trials).toContain(1 / 8);
+    expect(sixteen.trials).not.toContain(1 / 4);
   });
 
   it("refuses a design whose cost is in its shapes in the computer's words exactly when the PC would have drawn it, on a computer up to sixty-four times slower", async () => {

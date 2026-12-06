@@ -889,7 +889,7 @@ async function climb(
  *  fits within SVG_DRAW_BUDGET_MS and the time left; the smallest when it fits within the time left, so the second look's
  *  trials and the drawing end in the time together, its pixels rounded as drawn, wherever the size falls between two
  *  trials. Beyond that it is refused, and the words say whose the time is: SVG_DRAWS_SLOWLY when that PC
- *  would have drawn it within SVG_DRAW_BUDGET_MS, SVG_TOO_SLOW when it would not have either. */
+ *  would have drawn it within SVG_DRAW_BUDGET_MS, SVG_TOO_SLOW when it would not have either (whoseTime). */
 export async function planDrawing(
   drawer: TrialDrawer,
   minScale: number,
@@ -914,6 +914,8 @@ export async function planDrawing(
   // The latest time of each trial size: the first look's, until it is drawn again.
   const looked = firstOver ? [...first, firstOver].sort(bySize) : first;
   const known = new Map(looked.map((t) => [t.scale, t.ms]));
+  /** The sizes the second look drew again: the others' times are each one drawing of the first look's. */
+  const again = new Set<number>();
   const latest = (): DrawTrial[] => [...known].map(([scale, ms]) => ({ scale, ms })).sort(bySize);
   /** What must be left for the drawing once the next drawing of the second look, a trial at `scale` told to take `ms`,
    *  ends: the longest the trials then say the drawing at the smallest size takes (boundDraw). A trial at that size or
@@ -945,7 +947,10 @@ export async function planDrawing(
       (ms) => spent + ms + reserve(scale, ms) <= given,
       expected,
     );
-    if (typeof ms === "number") known.set(scale, ms);
+    if (typeof ms === "number") {
+      known.set(scale, ms);
+      again.add(scale);
+    }
     return ms;
   };
   // Then the two trials the first look ended on, drawn again steadily, and the ladder on from them.
@@ -966,15 +971,46 @@ export async function planDrawing(
   }
   // A trial that took longer than any drawing may is part of what is known: it ended the trials.
   const trials = latest();
-  if (trials.length < 2) return SVG_TOO_SLOW;
   const left = given - spent;
-  // The longest the drawing takes, not what the cube through the last two trials predicts: between them it can be less.
-  const takes = (scale: number): number => boundDraw(trials, scale);
-  const scale = largestWithin(takes, Math.min(SVG_DRAW_BUDGET_MS, left), minScale);
-  if (scale !== null) return scale;
-  const atMin = takes(minScale);
-  if (atMin <= left) return minScale;
-  return atMin / slowness <= SVG_DRAW_BUDGET_MS ? SVG_DRAWS_SLOWLY : SVG_TOO_SLOW;
+  if (trials.length >= 2) {
+    // The longest the drawing takes, not what the cube through the last two trials predicts: between them it can be less.
+    const takes = (scale: number): number => boundDraw(trials, scale);
+    const scale = largestWithin(takes, Math.min(SVG_DRAW_BUDGET_MS, left), minScale);
+    if (scale !== null) return scale;
+    if (takes(minScale) <= left) return minScale;
+  }
+  return whoseTime(trials, again, minScale, slowness);
+}
+
+/** Whose time a picture the second look refuses ran out of: SVG_DRAWS_SLOWLY when the PC the times were set on would have
+ *  drawn it within SVG_DRAW_BUDGET_MS, SVG_TOO_SLOW when it would not have either. That PC draws as many times faster as
+ *  this computer is slower (`slowness`), so it takes the longest the trials (smallest first) say the drawing at the
+ *  smallest size takes (boundDraw), divided by that. Unless the trials that is told from are ones too long to draw again
+ *  here (none the second look drew `again`), which that PC would have drawn as quick ones and gone on from: its next
+ *  trial within SVG_TRIAL_LIMIT_MS there, or the one trial alone within SVG_DRAW_BUDGET_MS. A few seconds each on a slow,
+ *  busy computer, two such trials can differ by a stop of the computer, which the cube through them reads as a drawing
+ *  that grows a thousandfold (art-daddy/artdaddy#131: a shadow under each of 1,000 thin lines, which that PC draws in half
+ *  a second, read as 4,000 s there), and one alone says nothing of how the drawing grows. What that PC's trials would
+ *  have said is not known then, and the words go by the least the drawing takes: the longest trial at or below the
+ *  smallest size, its time there that trial's time divided by the slowness. */
+function whoseTime(
+  trials: readonly DrawTrial[],
+  again: ReadonlySet<number>,
+  minScale: number,
+  slowness: number,
+): SvgProblem {
+  const inTime = (ms: number): boolean => ms / slowness <= SVG_DRAW_BUDGET_MS;
+  if (trials.length >= 2 && inTime(boundDraw(trials, minScale))) return SVG_DRAWS_SLOWLY;
+  if (!trials.length || trials.slice(-2).every((t) => again.has(t.scale))) return SVG_TOO_SLOW;
+  const largest = trials[trials.length - 1];
+  const next = SVG_TRIALS.find((s) => s > largest.scale);
+  const goesOn =
+    trials.length < 2
+      ? inTime(largest.ms)
+      : next !== undefined && predictDraw(lastTwo(trials), next) / slowness <= SVG_TRIAL_LIMIT_MS;
+  let least = 0;
+  for (const t of trials) if (t.scale <= minScale) least = Math.max(least, t.ms);
+  return goesOn && inTime(least) ? SVG_DRAWS_SLOWLY : SVG_TOO_SLOW;
 }
 
 /** The first look's trials, into `done`: the first drawn twice, the second time warm (the first drawing of a picture also
