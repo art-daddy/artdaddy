@@ -14,11 +14,18 @@
 //   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9222'; npx tauri dev
 // and CDP_PORT names another debugging port.
 //
+// The sweep makes one fixture project, `uisweep-<stamp>-<nonce>`, and deletes nothing: the projects folder is shared with
+// the user's own app, so a project is removed only by the run that made it, by the id the app gave it. The launcher names
+// a record file (lib/ledger.mjs, ARTDADDY_UISWEEP_LEDGER) and the sweep writes the project's name to it before Create and
+// the app's id the moment the app opens it; the launcher removes exactly those ids. By hand, remove the project the last
+// line names when done.
+//
 // The app asks "Clip and project differ" in a NATIVE message box when a 16:9 fixture clip is placed on the sweep's 9:16
 // project; CDP cannot see or press it, so the placement (and the evaluate waiting on it, which times out after 30 s and
 // closes the connection) stays blocked until it is answered with Keep Current. By hand, a person does; the launcher
 // answers it for the run.
-import { mkdirSync, rmSync, readdirSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { readdir } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
@@ -26,6 +33,7 @@ import { pathToFileURL } from "node:url";
 import { Ctx } from "./lib/ctx.mjs";
 import { open } from "./lib/driver.mjs";
 import { ensureFixtures } from "./lib/fixtures.mjs";
+import { ledgerFromEnv } from "./lib/ledger.mjs";
 import { importMedia, newProject } from "./lib/setup.mjs";
 import { classify, verdict } from "./lib/verdict.mjs";
 
@@ -34,35 +42,24 @@ const OUT = path.join(ROOT, "reports", "uisweep");
 
 const filter = process.argv[2] ?? "";
 
-/** The sweep's fixture project is named `uisweep-<stamp>`, so its id starts with this. Nothing else is ever touched. */
-const FIXTURE_PREFIX = "uisweep_";
-
-/** Delete fixture projects from previous runs. Only ever touches `uisweep_*` (the id of the project this sweep creates):
- *  a user's real project, or another run's `sweep_<item>` project, must never be collateral of a test run. */
-function purgeOldFixtures() {
-  const root = path.join(process.env.APPDATA ?? "", "ArtDaddy", "projects");
-  let n = 0;
-  for (const d of readdirSync(root, { withFileTypes: true })) {
-    if (!d.isDirectory() || !d.name.startsWith(FIXTURE_PREFIX)) continue;
-    rmSync(path.join(root, d.name), { recursive: true, force: true });
-    n++;
-  }
-  if (n) console.log(`removed ${n} fixture project(s) from earlier runs`);
-}
-
 /** The debugging connection is gone: a call timed out (which closes it) or the app went away. */
 const connectionLost = (error) =>
   /CDP (connection (closed|failed|timed out)|\S+ timed out)/.test(error ?? "");
 
 async function main() {
   mkdirSync(OUT, { recursive: true });
-  purgeOldFixtures();
+  // The app first: a run with no app to drive stops here, having touched nothing.
+  let d = await open();
   const media = ensureFixtures();
   console.log(`fixtures: ${Object.keys(media).join(", ")}`);
 
-  let d = await open();
+  const ledger = ledgerFromEnv();
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  const projectId = await newProject(d, `uisweep-${stamp}`);
+  const name = `uisweep-${stamp}-${randomBytes(3).toString("hex")}`;
+  ledger.creating(name);
+  const projectId = await newProject(d, name, "9:16", {
+    onCreated: (id) => ledger.created(name, id),
+  });
   console.log(`fixture project: ${projectId}`);
   await importMedia(d, projectId, Object.values(media));
 

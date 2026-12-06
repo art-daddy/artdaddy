@@ -9,36 +9,47 @@
 // it, and `addClip` waited for it. This launcher answers that one question (Keep Current) while the sweep runs.
 //
 //   python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/uisweep/run.mjs [filter] [--run <folder>]
+//   ... e2e/desktop/uisweep/run.mjs --clean <an earlier run's folder> [--run <folder>]
 //
-// In order:
+// The QA app shares the owner's projects folder and project list (art-daddy/backlog#465), so a run touches only what it
+// made (art-daddy/artdaddy#136, round 2). In order:
 //   - it runs nothing if anything holds the MCP port (the owner's app, another run): the app takes it, and every
-//     `artdaddy-*` tool on the PC would reach this app;
+//     `artdaddy-*` tool on the PC would reach this app; nor if the project list cannot be read;
+//   - it reads the projects as they stand (before.json; the list is read, never written) and starts an empty record
+//     (projects-created.jsonl) for the sweep to write each project it makes into, by the id the app gives it
+//     (scripts/uisweep/lib/ledger.mjs);
+//   - it starts the stand-in service (scripts/qa/standInServer.mjs: 503 for everything but the build check, never 401 on a
+//     sign-in route) and refuses to go on unless that child itself says it is listening and alone holds the port
+//     (standIn.mjs): the app shares the installed app's saved sign-in (art-daddy/backlog#442), so it must never reach
+//     another program on that port;
 //   - it builds the shell from THIS worktree under the MCP lane's identity (mcp/app.mjs: `com.artdaddy.qa.mcp`, its own link
 //     scheme, the window titled as a test, the web view's storage in the run folder), serves the page from Vite against
-//     the shared stand-in service (scripts/qa/standInServer.mjs: 503 for everything but the build check, never 401 on a
-//     sign-in route) and starts the app;
+//     the stand-in and starts the app;
 //   - it proves it is THAT app (identifier, version, the process's command line, the MCP port's holder), then closes its
 //     own debugging connection, so that the sweep's is the only one on the page;
 //   - it runs scripts/uisweep/run.mjs against the app's own debugging port and passes its exit code on (the sweep exits 1
 //     when a scenario fails; a KNOWN BAD one is expected to);
-//   - it removes the fixture project through the app's own removal, quits the app the way a person does (File > Exit; its
-//     process tree is ended if that does not work), stops the page server and the stand-in, and writes `report.json`: the
-//     build it ran, the projects registry's `activeProjectId` before and after (read, never written), and the project
-//     folders before and after (a folder left behind, or one that was there and is gone, is a problem).
+//   - it removes exactly the ids in the record, through the app's own removal (folder and list entry), never one picked
+//     by a name prefix or by which folders are new, and never one that was there before the run. If the app has died or
+//     its page cannot be reached, it starts the QA app once more for that. It opens no project: the only one it closes
+//     is the run's own;
+//   - it quits the app the way a person does (File > Exit; its process tree is ended if that does not work), stops the
+//     page server and the stand-in, and checks on disk that every recorded id is gone from both the folder and the list,
+//     and that nothing that was there before is gone;
+//   - it reports the list's `activeProjectId` before and after, and warns (art-daddy/backlog#465) when they differ: it does
+//     not write the list or open a project to put it back (the scrum master's rule until the owner decides #465).
+// With --clean <folder> it does only the clean-up for an earlier run (that run's record and before.json): for a run whose
+// launcher was itself stopped, or one that left an id behind.
 //
-// Exit: the sweep's own (0: every scenario as expected; 1: a scenario failed, or none ran), 2: a fault of the launcher
-// (nothing run, a project left behind, a paid route asked for, the app still running).
+// Exit: the sweep's own (0: every scenario as expected; 1: a scenario failed, or none ran), 2: anything else wrong, named
+// in report.json's `problems` (nothing run, a recorded project left in the folder or the list, a project lost, the app
+// died or its page was lost, a paid route asked for, the app still running). --clean: 0 when every recorded id is gone.
+import { randomBytes } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  writeFileSync,
-} from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
+import { LEDGER_ENV, RUN_ENV, parseLedger } from "../../../scripts/uisweep/lib/ledger.mjs";
 import { connectPage } from "../export/cdp.mjs";
 import {
   App,
@@ -55,89 +66,153 @@ import {
   startPage,
 } from "../mcp/app.mjs";
 import { projectsRoot } from "../webdriver.mjs";
+import {
+  activeProjectWarning,
+  describeLeftover,
+  leftovers,
+  lostSince,
+  removalPlan,
+  snapshot,
+  unrecorded,
+} from "./projects.mjs";
+import { startStandIn } from "./standIn.mjs";
+
+// The page's CSS (Tailwind through PostCSS) finds its config from the working folder: run from the worktree, wherever
+// this was started from (started elsewhere, the page never draws its menu).
+process.chdir(root);
+
+/** Before anything has started: say why and stop with the launcher's own exit code. */
+function refuse(text) {
+  console.error(`PROBLEM: ${text}: nothing run`);
+  process.exit(2);
+}
 
 const API_PORT = Number(process.env.ARTDADDY_QA_SWEEP_API_PORT || 8792);
-/** The sweep names its fixture project `uisweep-<stamp>`, whose id starts with this; nothing else is ever removed. */
-const FIXTURE_ID = /^uisweep_/;
+/** For proving the clean-up's own checks only (README): `folder-only` makes each removal delete the project's folder and
+ *  leave its list entry, as a removal whose list update failed. */
+const FAULT = process.env.ARTDADDY_UISWEEP_FAULT ?? "";
+if (FAULT && FAULT !== "folder-only")
+  refuse(`ARTDADDY_UISWEEP_FAULT=${FAULT}: the only fault is folder-only`);
+/** A call that failed because the page is gone, not because of what it asked. */
+const CONNECTION_LOST =
+  /CDP (connection (closed|failed|timed out)|\S+ timed out)|the app exited|never answered on CDP/;
 
 const argv = process.argv.slice(2);
-const runFlag = argv.indexOf("--run");
-const filter = argv.find((a, i) => !a.startsWith("--") && (runFlag < 0 || i !== runFlag + 1)) ?? "";
+const valueOf = (flag) => {
+  const at = argv.indexOf(flag);
+  return at >= 0 ? argv[at + 1] : undefined;
+};
+const cleanFrom = valueOf("--clean") ? path.resolve(valueOf("--clean")) : null;
+const filter =
+  argv.find((a, i) => !a.startsWith("--") && !["--run", "--clean"].includes(argv[i - 1])) ?? "";
 const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 const runDir = path.resolve(
-  runFlag >= 0 ? argv[runFlag + 1] : path.join(root, "reports", "qa", "uisweep", `run-${stamp}`),
+  valueOf("--run") ??
+    path.join(root, "reports", "qa", "uisweep", `${cleanFrom ? "clean" : "run"}-${stamp}`),
 );
+if (cleanFrom && runDir === cleanFrom) refuse("--run must not be the folder given to --clean");
 mkdirSync(runDir, { recursive: true });
 
-const registryFile = path.join(path.dirname(projectsRoot()), "projects.json");
-/** The registry is the owner's: it is read here, never written. */
-function activeProjectId() {
+const listFile = path.join(path.dirname(projectsRoot()), "projects.json");
+const look = () => snapshot({ listFile, projectsDir: projectsRoot() });
+
+// This run's record of the projects the sweep makes, and the projects as they stood before anything started; with
+// --clean, both are the earlier run's. `found` is the projects as this invocation found them.
+const found = look();
+let run;
+let ledgerFile;
+let before;
+if (cleanFrom) {
   try {
-    return JSON.parse(readFileSync(registryFile, "utf8")).activeProjectId ?? null;
-  } catch {
-    return null;
+    run = JSON.parse(readFileSync(path.join(cleanFrom, "report.json"), "utf8")).run;
+    ledgerFile = path.join(cleanFrom, "projects-created.jsonl");
+    before = JSON.parse(readFileSync(path.join(cleanFrom, "before.json"), "utf8"));
+  } catch (e) {
+    refuse(`${cleanFrom} is not a launcher run's folder (${e.message})`);
   }
+  if (typeof run !== "string" || !run || !existsSync(ledgerFile))
+    refuse(`${cleanFrom} has no record of the projects its run made`);
+} else {
+  run = randomBytes(6).toString("hex");
+  ledgerFile = path.join(runDir, "projects-created.jsonl");
+  writeFileSync(ledgerFile, "");
+  before = found;
+  writeFileSync(path.join(runDir, "before.json"), JSON.stringify(before));
 }
-const projectFolders = () =>
-  existsSync(projectsRoot())
-    ? readdirSync(projectsRoot(), { withFileTypes: true })
-        .filter((e) => e.isDirectory())
-        .map((e) => e.name)
-        .sort()
-    : [];
+
 const git = (...args) =>
   spawnSync("git", ["-C", root, ...args], { encoding: "utf8" }).stdout.trim();
 
 const report = {
   started: new Date().toISOString(),
+  mode: cleanFrom ? "clean" : "sweep",
+  cleanFrom,
   worktree: root,
   head: git("rev-parse", "HEAD"),
   status: git("status", "--short").split(/\r?\n/).filter(Boolean),
   identifier: IDENTIFIER,
   windowTitle: WINDOW_TITLE,
-  filter,
-  activeProjectIdBefore: activeProjectId(),
-  foldersBefore: projectFolders(),
+  filter: cleanFrom ? null : filter,
+  run,
+  ledger: ledgerFile,
+  fault: FAULT || null,
+  activeProjectIdBefore: found.activeProjectId,
+  projectsBefore: {
+    entries: found.ids.length,
+    folders: found.folders.length,
+    listError: found.listError,
+  },
+  launches: [],
   problems: [],
+  warnings: [],
+  notes: [],
 };
 const save = () => writeFileSync(path.join(runDir, "report.json"), JSON.stringify(report, null, 2));
 const problem = (text) => {
   report.problems.push(text);
   console.error(`PROBLEM: ${text}`);
 };
+const note = (text) => {
+  report.notes.push(text);
+  console.log(`note: ${text}`);
+};
 
-async function startStandIn() {
-  const log = path.join(runDir, "stand-in.log");
-  const child = spawn(
-    process.execPath,
-    [
-      path.join(root, "scripts", "qa", "standInServer.mjs"),
-      "--port",
-      String(API_PORT),
-      "--log",
-      log,
-    ],
-    { cwd: root, stdio: "ignore", windowsHide: true },
-  );
-  const url = `http://127.0.0.1:${API_PORT}`;
-  for (let i = 0; i < 100; i += 1) {
-    if (
-      await fetch(`${url}/health`).then(
-        () => true,
-        () => false,
-      )
-    )
-      break;
-    await sleep(100);
-  }
-  return {
-    url,
-    lines: () => (existsSync(log) ? readFileSync(log, "utf8").split(/\r?\n/).filter(Boolean) : []),
-    close: () => child.kill(),
+/** Start the app and prove it is this run's QA build; the first launch's facts also stay at the top of the report. */
+async function launchAndProve(app, label) {
+  const launch = await app.launch(label);
+  const proof = {
+    label,
+    pid: app.pid,
+    cdpPort: app.cdpPort,
+    ...launch,
+    commandLine: processCommandLine(app.pid),
+    version: await app.d.eval("window.__TAURI_INTERNALS__.invoke('plugin:app|version')"),
+    identifier: await app.d.eval("window.__TAURI_INTERNALS__.invoke('plugin:app|identifier')"),
+    mcpPortHolder: portHolder(MCP_PORT),
   };
+  report.launches.push(proof);
+  if (report.launches.length === 1)
+    Object.assign(report, {
+      launch,
+      pid: proof.pid,
+      cdpPort: proof.cdpPort,
+      commandLine: proof.commandLine,
+      version: proof.version,
+      identifierReported: proof.identifier,
+      mcpPortHolder: proof.mcpPortHolder,
+    });
+  save();
+  if (proof.identifier !== IDENTIFIER)
+    throw new Error(`the app reports identifier ${proof.identifier}, not ${IDENTIFIER}`);
+  if (proof.mcpPortHolder !== app.pid)
+    throw new Error(
+      `port ${MCP_PORT} is held by ${proof.mcpPortHolder}, not this run's app (${app.pid})`,
+    );
+  return proof;
 }
 
-/** Run the sweep as a child on the app's debugging port; its output goes to the console and to `sweep.log`. */
+/** Run the sweep as a child on the app's debugging port, with this run's record; its output goes to the console and to
+ *  `sweep.log`. */
 function runSweep(cdpPort) {
   return new Promise((resolve) => {
     const out = [];
@@ -150,7 +225,7 @@ function runSweep(cdpPort) {
       ],
       {
         cwd: root,
-        env: cleanEnv({ CDP_PORT: String(cdpPort) }),
+        env: cleanEnv({ CDP_PORT: String(cdpPort), [LEDGER_ENV]: ledgerFile, [RUN_ENV]: run }),
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
@@ -241,37 +316,108 @@ function startBoxAnswerer(pid) {
   };
 }
 
-/** The fixture project's id, from the sweep's own line. */
-function fixtureIdFromLog() {
-  const log = path.join(runDir, "sweep.log");
-  return existsSync(log)
-    ? /fixture project: (\S+)/.exec(readFileSync(log, "utf8"))?.[1]
-    : undefined;
+/** Remove `ids` through the app's own permanent removal (the folder and the list entry). The app never removes the
+ *  project that is open, so the run's own open project is closed first; no other project is opened or closed. Stops at
+ *  the first call that finds the page gone (`lost`); any other failure, or an answer other than `done`, is a problem. */
+async function removeThroughApp(d, ids) {
+  const results = [];
+  try {
+    const open = await d.eval(
+      "location.pathname.startsWith('/p/') ? decodeURIComponent(location.pathname.split('/p/')[1]) : null",
+    );
+    if (open && ids.includes(open)) {
+      await d.key("Escape");
+      await d.clickText("File", { sel: "button" });
+      await d.clickText("Close Project", { sel: "button,[role=menuitem]" });
+      await d.waitFor("!location.pathname.startsWith('/p/')", 30_000);
+      await sleep(400);
+    }
+  } catch (e) {
+    const m = String(e?.message ?? e);
+    if (CONNECTION_LOST.test(m)) return { results, lost: m };
+    problem(`closing the run's own project before its removal: ${m}`);
+  }
+  for (const id of ids) {
+    try {
+      if (FAULT === "folder-only") {
+        // INJECTED FAULT (ARTDADDY_UISWEEP_FAULT=folder-only): the folder goes, the list update does not happen.
+        rmSync(path.join(projectsRoot(), id), { recursive: true, force: true, maxRetries: 5 });
+        results.push({ id, answer: "done", fault: "folder-only" });
+        continue;
+      }
+      const answer = await d.eval(
+        `Promise.all([import('/src/store/projects.ts'), import('/src/store/editor.ts')]).then(
+           async ([{ useProjects }, { useEditor }]) => {
+             if (useEditor.getState().projectId === ${JSON.stringify(id)}) return 'refused: it is the open project';
+             await useProjects.getState().removePermanently(${JSON.stringify(id)});
+             return 'done';
+           })`,
+      );
+      results.push({ id, answer });
+      if (answer !== "done") problem(`the app's removal of ${id} answered: ${answer}`);
+    } catch (e) {
+      const m = String(e?.message ?? e);
+      results.push({ id, answer: `threw: ${m}` });
+      if (CONNECTION_LOST.test(m)) return { results, lost: m };
+      problem(`the app's removal of ${id} failed: ${m}`);
+    }
+  }
+  return { results, lost: null };
 }
 
-/** Remove the sweep's fixture projects through the app's own removal (the folder and the list entry). The app never
- *  removes the project that is open, so it is closed first. */
-async function removeFixtures(d, ids) {
-  if (await d.eval("location.pathname.startsWith('/p/')")) {
-    await d.key("Escape");
-    await d.clickText("File", { sel: "button" });
-    await d.clickText("Close Project", { sel: "button,[role=menuitem]" });
-    await d.waitFor("!location.pathname.startsWith('/p/')", 30_000);
-    await sleep(400);
+/** Remove what the record says this run made. First through the app this run started, if it still runs and its page
+ *  answers; if it has died or its page is lost (or, with --clean, no app is running yet), through the QA app started
+ *  once more. Whether it worked is checked afterwards, on disk. */
+async function cleanUp(app) {
+  const record = existsSync(ledgerFile)
+    ? parseLedger(readFileSync(ledgerFile, "utf8"), run)
+    : { ids: [], created: [], unresolved: [], ignored: 0 };
+  const plan = removalPlan(record.ids, before);
+  report.cleanUp = {
+    recorded: record.ids,
+    unresolvedNames: record.unresolved,
+    ignoredLines: record.ignored,
+    remove: plan.remove,
+    refused: plan.refused,
+    attempts: [],
+  };
+  save();
+  for (const r of plan.refused) problem(`recorded but not removed: ${r.id} (${r.why})`);
+  const pending = () => leftovers(plan.remove, look()).map((l) => l.id);
+  if (!pending().length) return;
+
+  let why = null;
+  if (!app.pid) why = "no QA app is running";
+  else if (!app.running()) why = `the app (pid ${app.pid}) is no longer running`;
+  else {
+    try {
+      // The sweep's connection is closed by now; this one removes the projects and then quits the app.
+      app.d = await connectPage(app.cdpPort, 30_000, () => !app.running());
+      const attempt = await removeThroughApp(app.d, pending());
+      report.cleanUp.attempts.push({ pid: app.pid, ...attempt });
+      if (attempt.lost)
+        why = `the connection to the app was lost during the clean-up (${attempt.lost})`;
+    } catch (e) {
+      why = `the app's page could not be reached (${String(e?.message ?? e)})`;
+    }
   }
-  const removed = [];
-  for (const id of ids.filter((x) => FIXTURE_ID.test(x))) {
-    const result = await d
-      .eval(
-        `import('/src/store/projects.ts').then(async ({ useProjects }) => {
-          await useProjects.getState().refresh();
-          return useProjects.getState().removePermanently(${JSON.stringify(id)}).then(() => 'ok', (e) => 'threw: ' + e);
-        })`,
-      )
-      .catch((e) => `threw: ${e.message}`);
-    removed.push({ id, result, gone: !existsSync(path.join(projectsRoot(), id)) });
+  save();
+  if (!why || !pending().length) return;
+
+  const ids = pending();
+  if (app.pid) problem(`${why}: the QA app is started once more to remove ${ids.join(", ")}`);
+  else note(`${why}: the QA app is started to remove ${ids.join(", ")}`);
+  try {
+    if (app.running()) await app.stop(); // an app that runs but cannot be reached: only this run's own process tree
+    app.d = null;
+    await launchAndProve(app, "clean-up");
+    const attempt = await removeThroughApp(app.d, pending());
+    report.cleanUp.attempts.push({ pid: app.pid, ...attempt });
+    if (attempt.lost) problem(`the restarted app's page was lost too (${attempt.lost})`);
+  } catch (e) {
+    problem(`the QA app could not be started again to remove ${ids.join(", ")}: ${e.message}`);
   }
-  return removed;
+  save();
 }
 
 async function main() {
@@ -279,6 +425,8 @@ async function main() {
   if (modelVars.length)
     throw new Error(`refusing to run with model variables set: ${modelVars.join(", ")}`);
   if (process.platform !== "win32") throw new Error("this lane drives the Windows app");
+  if (found.listError)
+    throw new Error(`the project list cannot be read (${found.listError}): nothing run`);
   report.othersAtStart = artdaddyProcesses();
   const holder = portHolder(MCP_PORT);
   if (holder !== null)
@@ -286,66 +434,47 @@ async function main() {
       `port ${MCP_PORT} is held by pid ${holder} (${processCommandLine(holder).slice(0, 160)}): nothing run`,
     );
 
-  report.shell = buildShell(path.join(runDir, "cargo.log"));
+  const standIn = await startStandIn({
+    root,
+    port: API_PORT,
+    log: path.join(runDir, "stand-in.log"),
+    describe: (pid) => processCommandLine(pid).slice(0, 160),
+  });
+  report.standIn = { url: standIn.url, pid: standIn.pid };
   save();
-  if (portHolder(MCP_PORT) !== null)
-    throw new Error(`port ${MCP_PORT} was taken while the shell was built: nothing run`);
-
-  const standIn = await startStandIn();
-  const page = await startPage(standIn.url);
   const app = new App(runDir);
+  let page = null;
   let sweep = null;
   try {
-    report.launch = await app.launch("sweep");
-    report.pid = app.pid;
-    report.cdpPort = app.cdpPort;
-    report.commandLine = processCommandLine(app.pid);
-    report.version = await app.d.eval("window.__TAURI_INTERNALS__.invoke('plugin:app|version')");
-    report.identifierReported = await app.d.eval(
-      "window.__TAURI_INTERNALS__.invoke('plugin:app|identifier')",
-    );
-    report.mcpPortHolder = portHolder(MCP_PORT);
+    report.shell = buildShell(path.join(runDir, "cargo.log"));
     save();
-    if (report.identifierReported !== IDENTIFIER)
-      throw new Error(
-        `the app reports identifier ${report.identifierReported}, not ${IDENTIFIER}: nothing run`,
-      );
-    if (report.mcpPortHolder !== app.pid)
-      throw new Error(
-        `port ${MCP_PORT} is held by ${report.mcpPortHolder}, not this run's app (${app.pid}): nothing run`,
-      );
-
-    // One debugging client on the page while the sweep runs: this one goes first.
-    app.d.close();
-    app.d = null;
-    const t0 = Date.now();
-    const boxes = startBoxAnswerer(app.pid);
-    try {
-      sweep = await runSweep(app.cdpPort);
-    } finally {
-      await boxes.stop();
-      report.boxesAnswered = boxes.answered;
-      report.boxesNotAnswered = boxes.others;
+    if (portHolder(MCP_PORT) !== null)
+      throw new Error(`port ${MCP_PORT} was taken while the shell was built: nothing run`);
+    page = await startPage(standIn.url);
+    if (!cleanFrom) {
+      await launchAndProve(app, "sweep");
+      // One debugging client on the page while the sweep runs: this one goes first.
+      app.d.close();
+      app.d = null;
+      const t0 = Date.now();
+      const boxes = startBoxAnswerer(app.pid);
+      try {
+        sweep = await runSweep(app.cdpPort);
+      } finally {
+        await boxes.stop();
+        report.boxesAnswered = boxes.answered;
+        report.boxesNotAnswered = boxes.others;
+      }
+      report.sweep = { ...sweep, ms: Date.now() - t0 };
+      const sweepJson = path.join(root, "reports", "uisweep", "sweep.json");
+      if (existsSync(sweepJson)) copyFileSync(sweepJson, path.join(runDir, "sweep.json"));
+      save();
     }
-    report.sweep = { ...sweep, ms: Date.now() - t0, fixture: fixtureIdFromLog() ?? null };
-    const sweepJson = path.join(root, "reports", "uisweep", "sweep.json");
-    if (existsSync(sweepJson)) copyFileSync(sweepJson, path.join(runDir, "sweep.json"));
-    save();
   } finally {
     try {
-      if (app.running()) {
-        const mine = projectFolders().filter(
-          (n) => FIXTURE_ID.test(n) && !report.foldersBefore.includes(n),
-        );
-        const ids = [
-          ...new Set([...(report.sweep?.fixture ? [report.sweep.fixture] : []), ...mine]),
-        ];
-        // The sweep's connection is closed by now; this one removes the project and then quits the app.
-        app.d = await connectPage(app.cdpPort, 60_000, () => !app.running());
-        if (ids.length) report.removed = await removeFixtures(app.d, ids);
-      }
+      await cleanUp(app);
     } catch (e) {
-      problem(`the fixture project could not be removed through the app: ${e.message}`);
+      problem(`the clean-up: ${String(e?.stack ?? e)}`);
     }
     try {
       if (app.running()) await app.stop();
@@ -356,9 +485,11 @@ async function main() {
       app.kill();
       problem("the app did not quit through File > Exit; its process tree was ended");
     }
-    await page.close().catch(() => {});
-    report.paidRoutesCalled = standIn.lines().filter((l) => /\s\/ai\//.test(l));
-    report.standInRequests = standIn.lines().map((l) => l.replace(/^\S+ /, ""));
+    await page?.close().catch(() => {});
+    if (standIn.ended() !== null)
+      problem(`the stand-in stopped during the run (${standIn.ended()})`);
+    report.standInRequests = standIn.lines().slice(1);
+    report.paidRoutesCalled = report.standInRequests.filter((l) => /\s\/ai\//.test(l));
     standIn.close();
     report.ended = new Date().toISOString();
   }
@@ -368,25 +499,52 @@ async function main() {
 let code = 2;
 try {
   const sweep = await main();
-  code = sweep?.status ?? 1;
+  code = cleanFrom ? 0 : (sweep?.status ?? 1);
 } catch (e) {
   problem(String(e?.stack ?? e));
 }
-report.activeProjectIdAfter = activeProjectId();
-report.foldersAfter = projectFolders();
-const left = report.foldersAfter.filter((n) => !report.foldersBefore.includes(n));
-const lost = report.foldersBefore.filter((n) => !report.foldersAfter.includes(n));
-if (left.length) problem(`project folders left behind: ${left.join(", ")}`);
-if (lost.length) problem(`project folders that were there before and are gone: ${lost.join(", ")}`);
+const after = look();
+report.activeProjectIdAfter = after.activeProjectId;
+report.projectsAfter = {
+  entries: after.ids.length,
+  folders: after.folders.length,
+  listError: after.listError,
+};
+if (after.listError) problem(`the project list cannot be read after the run: ${after.listError}`);
+const meant = report.cleanUp?.remove ?? [];
+report.leftBehind = leftovers(meant, after);
+for (const l of report.leftBehind)
+  problem(
+    `left behind: ${describeLeftover(l)}; remove it with: node --experimental-websocket e2e/desktop/uisweep/run.mjs --clean ${cleanFrom ?? runDir}`,
+  );
+const lost = lostSince(found, after, meant);
+report.lost = lost;
+if (lost.entries.length)
+  problem(`projects in the list before the run and not after it: ${lost.entries.join(", ")}`);
+if (lost.folders.length)
+  problem(`project folders there before the run and gone after it: ${lost.folders.join(", ")}`);
+for (const u of unrecorded(report.cleanUp?.unresolvedNames ?? [], after)) {
+  if (u.ids.length)
+    problem(
+      `the sweep began making the project "${u.name}" and never recorded its id; the list has it as ${u.ids.join(", ")}: not removed`,
+    );
+  else note(`the sweep began making "${u.name}"; no project of that name is in the list`);
+}
 if (report.paidRoutesCalled?.length)
   problem(`a paid route was asked for: ${report.paidRoutesCalled.join("; ")}`);
-report.appsLeft = report.pid ? artdaddyProcesses().filter((p) => p.pid === report.pid) : [];
-if (report.appsLeft.length) problem(`the app (pid ${report.pid}) is still running`);
-if (report.problems.length && code === 0) code = 2;
+report.appsLeft = report.pid
+  ? artdaddyProcesses().filter((p) => report.launches.some((l) => l.pid === p.pid))
+  : [];
+if (report.appsLeft.length)
+  problem(`the app (pid ${report.appsLeft.map((p) => p.pid).join(", ")}) is still running`);
+const warning = activeProjectWarning(report.activeProjectIdBefore, report.activeProjectIdAfter);
+if (warning) report.warnings.push(warning);
+if (report.problems.length) code = 2;
 report.exitCode = code;
 save();
 console.log(`\nlauncher report: ${path.join(runDir, "report.json")} (exit ${code})`);
 console.log(
   `activeProjectId before: ${report.activeProjectIdBefore}, after: ${report.activeProjectIdAfter}`,
 );
+if (warning) console.warn(`WARNING: ${warning}`);
 process.exit(code);
