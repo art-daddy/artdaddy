@@ -1084,10 +1084,12 @@ describe("planning a drawing on a slow or busy computer", () => {
   });
 
   // QA of art-daddy/artdaddy#131: designs whose cost is in their shapes, not their size (a shadow under each of 1,000 thin
-  // lines, 60,000 small squares each through a filter of its own), which the PC draws in a second or two, were refused on
-  // a slow computer in the file's words. Their trials there took seconds each, too long to draw again, and either one
-  // trial alone was all there was, or the cube through two of them read a stop as a drawing that grows a thousandfold.
-  it("says it is the computer, not the file, when its trials were too long to draw again here and the PC would have drawn them as quick ones", async () => {
+  // lines, 60,000 small squares each through a filter of its own), which the PC draws in a second or two, are refused on
+  // a slow computer. Their trials there take seconds each, too long to draw again, and either one trial alone is all there
+  // is, or the cube through two of them reads a stop as a drawing that grows a thousandfold. Round 4 called them the
+  // computer's, by the least the drawing takes; but the very same trials come from pictures the PC cannot draw in time,
+  // which nothing in them tells apart, so the words are the file's (the review of round 4, below).
+  it("says it is the file when its trials were too long to draw again here and bound nothing of the PC's drawing at the smallest size, as the same trials come from pictures the PC cannot draw in time", async () => {
     // A shadow under each of 1,000 thin lines (800 x 5,020): drawn whole on the PC in half a second. Chromium slowed sixteen
     // times over: its trial at a 64th of the size took 3.2 s, the one at half that 2.3 s, and the computer read as 57 times
     // slower than the PC (6 Dec, heavier-thin-1000.svg; on the PC those trials take 40 to 60 ms).
@@ -1096,22 +1098,31 @@ describe("planning a drawing on a slow or busy computer", () => {
       trial: async (s) => (s === 1 / 64 ? 3200 : s === 1 / 128 ? 2272 : 60_000),
       yardstick: async () => SVG_YARDSTICK_MS.chromium * slower,
     });
-    expect(whose(await planDrawing(thin(57), 0.25))).toBe("the computer's");
+    expect(whose(await planDrawing(thin(57), 0.25))).toBe("the file's");
+    // The same two trials, 57 times slower, from a fixed cost and one growing with the cube of the size laid through them:
+    // 76 s at the smallest size on the PC.
+    const [lo, hi] = [2272 / 57, 3200 / 57];
+    const growth = (hi - lo) / (1 / 64 ** 3 - 1 / 128 ** 3);
+    const steep = cost({ fixed: lo - growth / 128 ** 3, area: 0, cube: growth });
+    expect(steep(0.25)).toBeGreaterThan(70_000);
+    const steepHere = computer({ cost: steep, slowness: 57, engine: "chromium" });
+    expect(whose(await planDrawing(steepHere.drawer, 0.25))).toBe("the file's");
+    expect(steepHere.trials).toEqual([1 / 64, 1 / 128]);
     // The same two trials on the PC itself are where its own trials would end too: the file's.
     expect(whose(await planDrawing(thin(1), 0.25))).toBe("the file's");
     // 60,000 small squares, each through a filter of its own: 1.37 s on the PC whatever the size, which it draws whole.
     // Chromium slowed four times over: the first trial alone takes 5.1 s, longer than any drawing may, and nothing more is
-    // drawn (6 Dec, heavier-offsets-60000.svg).
+    // drawn (6 Dec, heavier-offsets-60000.svg). The same one trial comes from a picture of 400 s more growing with the cube
+    // of its size, which the PC cannot draw in time: the file's.
     const squares = cost({ fixed: 1370, area: 0, cube: 0 });
+    const squaresSteep = cost({ fixed: 1370 - 400_000 / 64 ** 3, area: 0, cube: 400_000 });
     expect(await planDrawing(computer({ cost: squares, engine: "chromium" }).drawer, 1)).toBe(1);
-    expect(
-      whose(
-        await planDrawing(
-          computer({ cost: squares, slowness: 3.72, engine: "chromium" }).drawer,
-          1,
-        ),
-      ),
-    ).toBe("the computer's");
+    expect(squaresSteep(1)).toBeGreaterThan(400_000);
+    for (const c of [squares, squaresSteep]) {
+      const here = computer({ cost: c, slowness: 3.72, engine: "chromium" });
+      expect(whose(await planDrawing(here.drawer, 1))).toBe("the file's");
+      expect(here.trials).toEqual([1 / 64]);
+    }
     // One alone that the PC itself would take longer than any drawing may over: the file's, however slow the computer.
     const heavy = cost({ fixed: 6000, area: 0, cube: 0 });
     for (const slowness of [1, 2, 4, 16])
@@ -1130,28 +1141,6 @@ describe("planning a drawing on a slow or busy computer", () => {
     expect(whose(await planDrawing(sixteen.drawer, 1))).toBe("the file's");
     expect(sixteen.trials).toContain(1 / 8);
     expect(sixteen.trials).not.toContain(1 / 4);
-  });
-
-  it("refuses a design whose cost is in its shapes in the computer's words exactly when the PC would have drawn it, on a computer up to sixty-four times slower", async () => {
-    await fc.assert(
-      fc.asyncProperty(
-        evenly(12_000),
-        evenly(64, 1),
-        fc.constantFrom<Engine>("chromium", "webkit"),
-        fc.constantFrom(1, 0.5, 0.25),
-        async (ms, slowness, engine, min) => {
-          const shapes = cost({ fixed: ms, area: 0, cube: 0 });
-          const onPc = await planDrawing(computer({ cost: shapes, engine }).drawer, min);
-          const here = await planDrawing(computer({ cost: shapes, slowness, engine }).drawer, min);
-          if (typeof here === "number") return;
-          const said = JSON.stringify({ ms, slowness, engine, min, onPc: whose(onPc) });
-          expect(whose(here), said).toBe(
-            typeof onPc === "number" ? "the computer's" : "the file's",
-          );
-        },
-      ),
-      { numRuns: 500 },
-    );
   });
 
   // The review of round 4 (art-daddy/artdaddy#131): when the trials were too long to draw again, the words went by the
