@@ -569,6 +569,80 @@ describe("ChatView", () => {
       expect(screen.getByTestId("status-line").textContent).toContain("Waiting for your OK…");
     });
 
+    it("puts the running call's own time and progress on its row, as the look reports frames", () => {
+      vi.useFakeTimers();
+      try {
+        state.streaming = true;
+        state.turns = [
+          {
+            id: "t1",
+            userText: "look at it",
+            attachments: [],
+            parts: [{ kind: "tool_call", call_id: "c1", name: "inspect_media", args: {} }],
+            status: "streaming",
+          },
+        ];
+        useLiveWait.getState().callStarted("c1", "inspect_media", Date.now() - 13_000);
+        render(<ChatView />);
+        const row = screen.getByRole("button", { name: /Looking at media/ });
+        expect(row.textContent).toContain("0:13");
+        expect(screen.queryByTestId("tool-progress")).toBeNull();
+        act(() => {
+          useLiveWait.getState().callProgress("c1", { done: 1, total: 4, unit: "frames" });
+          vi.advanceTimersByTime(2_000);
+        });
+        expect(screen.getByTestId("tool-progress").textContent).toBe("1 of 4 frames");
+        expect(row.textContent).toContain("0:15");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("shows the same time on the call's row as on the line under the turn, whichever started its clock first", () => {
+      // Seen in the real app: each with a timer of its own, the row read "0:04" over a line that read "0:03".
+      vi.useFakeTimers();
+      try {
+        state.streaming = true;
+        const turn = (parts: unknown[]) => ({
+          id: "t1",
+          userText: "look at it",
+          attachments: [],
+          parts,
+          status: "streaming",
+        });
+        state.turns = [turn([{ kind: "reasoning", text: "Looking first." }])];
+        useLiveWait.getState().roundStarted(Date.now());
+        const { rerender } = render(<ChatView />);
+        act(() => vi.advanceTimersByTime(400));
+        // The call starts 0.4 s after the line's clock did, and has been running 2.6 s by its own start time.
+        act(() => {
+          useLiveWait.getState().roundEnded();
+          useLiveWait.getState().callStarted("c1", "inspect_media", Date.now() - 2_600);
+        });
+        state.turns = [
+          turn([
+            { kind: "reasoning", text: "Looking first." },
+            { kind: "tool_call", call_id: "c1", name: "inspect_media", args: {} },
+          ]),
+        ];
+        rerender(<ChatView />);
+        const rowClock = () => screen.queryByTestId("tool-clock")?.textContent ?? null;
+        const lineClock = () =>
+          screen.getByTestId("status-line").querySelector(".tabular-nums")?.textContent ?? null;
+        const seen = new Set<string | null>();
+        for (let i = 0; i < 8; i++) {
+          act(() => vi.advanceTimersByTime(300));
+          expect(rowClock(), `after ${(0.4 + 0.3 * (i + 1)).toFixed(1)} s`).toBe(lineClock());
+          seen.add(rowClock());
+        }
+        // Not two blanks: both clocks were drawn, and they moved.
+        expect(seen.has("0:03")).toBe(true);
+        expect(seen.has("0:04")).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("is not shown for a turn that has finished, even if a stale record is left behind", () => {
       state.turns = [runningTurn("done")];
       useLiveWait.getState().callStarted("c1", "add_captions", Date.now());

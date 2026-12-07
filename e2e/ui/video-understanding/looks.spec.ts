@@ -4,6 +4,7 @@
 // colour. The clip is red (0-4 s), green (4-8 s) and blue (8-12 s), so a picture at the wrong
 // moment, or with no colour, shows.
 import { writeFileSync } from "node:fs";
+import path from "node:path";
 import { performance } from "node:perf_hooks";
 
 import { expect, knownBug, test, type AgentRig } from "../agent-and-models/lib/qa";
@@ -16,7 +17,7 @@ import {
   resultOf,
 } from "../captions-and-transcription/lib/rig";
 import { SpeechStandIn } from "../captions-and-transcription/lib/speech";
-import { colourName, meanColour, picturesIn } from "./lib/vision";
+import { canEncode, colourName, meanColour, phoneClip4k, picturesIn } from "./lib/vision";
 
 const inBrowser = (what: string): string => `vision: ${what} [${test.info().project.name}]`;
 
@@ -133,5 +134,76 @@ test.describe("the free looks", () => {
     expect(result.ok, JSON.stringify(result).slice(0, 500)).not.toBe(false);
     expect(pictures.length).toBeGreaterThanOrEqual(1);
     expect(colourName(meanColour(pictures[pictures.length - 1]))).toBe("red");
+  });
+
+  // art-daddy/backlog#273: four 4K phone clips looked at side by side took 13 s each in the field, with the call a
+  // person's assistant made (four frames each, no overview, no waiting for sound). The same four looks, asked for in
+  // one round as the model did, are timed to the assistant's next answer, and that time is budgeted
+  // (e2e/timing-budgets.json), so it cannot creep back.
+  test("inspect_media on four 4K phone clips side by side: every look sends its four frames, within the looks' time budget", async ({
+    qa,
+  }) => {
+    chromiumCovers();
+    test.skip(!canEncode("libx265"), "the shipped ffmpeg cannot make an HEVC clip here");
+    test.setTimeout(600_000);
+    const clips = [0, 1, 2, 3].map((take) => phoneClip4k(take)); // made (once) before anything is timed
+    await qa.openProject("sweep_qa_look_4k");
+    // The field's decode: on the processor. That person's PC had not proved its GPU for this shape (their looks
+    // reported gpu 0), so this PC is told the same before the first look (lookDecode.ts keeps one verdict per stream
+    // shape); it also keeps a GPU proof, which a real app makes once a month, out of every run's time.
+    await qa.page.evaluate(() => {
+      const at = Date.now();
+      const shape = "hevc|yuv420p10le|3840x2160";
+      localStorage.setItem(
+        "artdaddy-look-decode-v1",
+        JSON.stringify({
+          [`windows|d3d11va|${shape}`]: { ok: false, at },
+          [`macos|videotoolbox|${shape}`]: { ok: false, at },
+        }),
+      );
+    });
+    for (const clip of clips) await qa.attach(clip);
+    const assets = await qa.savedAssets();
+    const refs = clips.map((clip) =>
+      String(assets.find((a) => JSON.stringify(a).includes(path.basename(clip)))?.id ?? ""),
+    );
+    for (const ref of refs) expect(ref, "a 4K clip is not in the library").toMatch(/^media_/);
+    let results: Array<Record<string, unknown>> = [];
+    let pictures: Buffer[] = [];
+    qa.server.script(
+      callTools(
+        refs.map((ref) => ({
+          name: "inspect_media",
+          arguments: { media_ref: ref, max_frames: 4, overview: false, wait_seconds: 0 },
+        })),
+      ),
+      (round: Round) => {
+        results = round.toolResults.filter((r) => r.name === "inspect_media").map((r) => r.result);
+        pictures = picturesIn(round.body);
+        return say("Looked at the four clips.");
+      },
+    );
+    const wait = startTimer(
+      inBrowser(
+        "four inspect_media looks side by side, 4 frames each of a 4K HEVC phone clip, to the assistant's next answer",
+      ),
+    );
+    await qa.send("Look at my four 4K clips");
+    await expect(qa.reply("Looked at the four clips.")).toBeVisible({ timeout: 300_000 });
+    wait.stop();
+    await qa.idle();
+    expect(results).toHaveLength(4);
+    for (const r of results) {
+      expect(r.ok, JSON.stringify(r).slice(0, 300)).not.toBe(false);
+      expect(r.frames_attached).toBe(4);
+    }
+    expect(pictures).toHaveLength(16);
+    // Every frame was decoded on the processor, as in the field: a time measured on the GPU would be another wait.
+    const frameRuns = qa.shell.sidecarRuns.filter(
+      (r) => r.program.endsWith("ffmpeg") && r.args.includes("rawvideo"),
+    );
+    expect(frameRuns).toHaveLength(16);
+    expect(frameRuns.filter((r) => r.args.includes("-hwaccel"))).toHaveLength(0);
+    expect(qa.server.requests("/ai/")).toHaveLength(0);
   });
 });

@@ -3,6 +3,7 @@ import type { LookDecoder } from "./lookDecode";
 import type { LookReport } from "./lookReport";
 import type { ProjectStoreAccess } from "./store";
 import type { MutationOrigin } from "../project/MutationGate";
+import type { CallProgress } from "../store/liveWait";
 import type { ExportMode } from "../timeline/exportOptions";
 import type { ExplicitSettings, RouteKind } from "../timeline/exportTypes3c";
 
@@ -49,4 +50,7 @@ export interface ClientToolContext {
   /** Where a look says what it did (tools/lookReport.ts): the host sets it for a tool call, so the report is tied to that
    *  call and to who made it. Absent: nobody is listening (a test, the eval lane), and the look works the same. */
   look?: (report: LookReport) => void;
+  /** Where a running call says how far it is (`done` of `total` frames), for its row in the chat: the host sets it for a
+   *  call the chat shows. Absent: nobody is watching (MCP, a test, the eval lane), and the tool works the same. */
+  progress?: (progress: CallProgress) => void;
 }
