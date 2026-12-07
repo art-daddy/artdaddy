@@ -1,0 +1,244 @@
+// A streamed export's final step reads the producers' lossless intermediate on several threads (art-daddy/backlog#474).
+//
+// The streamed engine (partition-pipes-v1) draws each part of the timeline in a producer that writes a lossless FFV1 intermediate, and a final
+// command reads it back and encodes the delivered file. That read ran on ONE decoder thread and set the time of every streamed export (the chip
+// report of art-daddy/backlog#220, section 5: a 30-second 4K cut spent 104 of its 110 s with one thread at 100% of a core). Judged on what the
+// processes did and made, never on the command's text, for a real export through the export door:
+//   - WHERE THE READ RUNS: the final command the export hands the app process, run by the shipped ffmpeg, spreads its work over several threads (no
+//     thread does half of it), where the same command reading on one thread, the command before #474, puts most of it on one thread;
+//   - THE SAME FILE: the delivered file is byte for byte the file that one-thread read makes, so the frames handed to the encoder did not change;
+//   - MEMORY: the faster read holds at most about two frames more per added thread (its output frame and its packet), never more.
+// The picture is a still frame of noise on a 1080p canvas, delivered at 480p: ffv1 decodes every pixel of every 1080p frame of the intermediate,
+// while x264 encodes a quarter of the pixels of a picture that does not change, so the read is most of the final's work and the reading can tell
+// where it ran. The steps here hand the intermediate over in files (the app hands it over a pipe); what reads it is the same command.
+//   npx vitest run --config vitest.smoke.config.ts src/timeline/intermediateRead.smoke.e2e.ts
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { promises as fsp } from "node:fs";
+import os from "node:os";
+
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import { useExportJob } from "../store/exportJob";
+import { FakeJobs } from "../test/fakeJobs";
+import { busiestShare, threadWatch, type ThreadUse } from "../test/processThreads";
+import { shippedSidecar } from "../test/sidecars";
+import { ffmpegPolicy } from "../tools/ffmpegPolicy";
+import { __resetJobSupervisor, __setJobSupervisor, type JobSpec } from "../tools/jobSupervisor";
+import { joinPath } from "../tools/store";
+import {
+  ff,
+  installE2EDocuments,
+  libRef,
+  mkCtx,
+  nodeFs,
+  nodeRunner,
+  openE2EDoc,
+  resetE2EDocuments,
+} from "../tools/__e2e";
+import { ensureTimeline } from "./engine";
+import { localDeliveryPort, whenExportEnds, whenExportsSettle } from "./exportQueue";
+import { setCanvasTool } from "./ops";
+import { addClipsTool } from "./placement";
+import { exportTimelineTool } from "./render";
+
+type Rec = Record<string, unknown>;
+
+const ROOT = joinPath(os.tmpdir(), `artdaddy-intermediate-read-${Date.now()}`);
+const W = 1920;
+const H = 1080;
+const FPS = 30;
+const SECONDS = 3;
+const FRAME_BYTES = (W * H * 3) / 2;
+const CONCAT_INPUT = ["-f", "concat", "-safe", "1", "-i", "segments.ffconcat"];
+
+beforeAll(async () => {
+  installE2EDocuments();
+  await nodeFs.mkdir(ROOT);
+});
+afterAll(async () => {
+  await whenExportsSettle();
+  __resetJobSupervisor();
+  useExportJob.setState({ engine: "auto" });
+  await resetE2EDocuments();
+  await fsp.rm(ROOT, { recursive: true, force: true }).catch(() => undefined);
+});
+
+interface Watched {
+  code: number | null;
+  stderr: string;
+  use: ThreadUse;
+}
+
+/** Run one ffmpeg command as the app runs it (the app's rules applied where it is spawned), reading its threads until it ends. */
+async function watched(args: string[], cwd: string): Promise<Watched> {
+  const watch = await threadWatch();
+  const child = spawn(shippedSidecar("ffmpeg") ?? "ffmpeg", ffmpegPolicy("ffmpeg", args), {
+    cwd,
+    windowsHide: true,
+  });
+  let stderr = "";
+  child.stdout.on("data", () => undefined);
+  child.stderr.on("data", (chunk) => (stderr += String(chunk)));
+  const code = await new Promise<number | null>((resolve) => {
+    child.on("error", (error) => {
+      stderr += String(error);
+      resolve(-1);
+    });
+    child.on("close", resolve);
+    if (child.pid !== undefined) watch.attach(child.pid);
+  });
+  return { code, stderr, use: await watch.done() };
+}
+
+/** Where the final reads the intermediate: the index of the decoder thread count before its concat input. */
+function readThreadsAt(args: readonly string[]): number {
+  const at = args.findIndex((_, index) =>
+    CONCAT_INPUT.every((token, offset) => args[index + offset] === token),
+  );
+  expect(at, "the final reads the intermediate through segments.ffconcat").toBeGreaterThan(1);
+  expect(args[at - 2], "the read names its decoder threads").toBe("-threads:v");
+  return at - 1;
+}
+
+const sha256 = async (file: string): Promise<string> =>
+  createHash("sha256")
+    .update(await fsp.readFile(file))
+    .digest("hex");
+
+async function frameHashes(file: string): Promise<string[]> {
+  const r = await nodeRunner.run("ffmpeg", [
+    "-v",
+    "error",
+    "-i",
+    file,
+    "-map",
+    "0:v",
+    "-f",
+    "framemd5",
+    "-",
+  ]);
+  expect(r.code, r.stderr.slice(-600)).toBe(0);
+  return r.stdout
+    .split(/\r?\n/)
+    .filter((line) => line && !line.startsWith("#"))
+    .map((line) => line.split(",").at(-1)!.trim());
+}
+
+describe("the streamed final's read of its intermediate", () => {
+  it("runs on several threads, delivers the file the one-thread read made, and holds only a few frames more", async () => {
+    const dir = joinPath(ROOT, "still-noise");
+    await nodeFs.mkdir(dir);
+    await openE2EDoc(dir);
+    const ctx = mkCtx(dir);
+    const source = joinPath(dir, "noise.mp4");
+    await ff([
+      "-y",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      `color=c=0x808080:s=${W}x${H}:r=${FPS}:d=${SECONDS},format=yuv420p,noise=alls=30:allf=u`,
+      "-c:v",
+      "libx264",
+      "-preset",
+      "ultrafast",
+      "-crf",
+      "8",
+      "-g",
+      "600",
+      source,
+    ]);
+    await ensureTimeline(ctx.store);
+    expect(((await setCanvasTool({ width: W, height: H, fps: FPS }, ctx)) as Rec).ok).toBe(true);
+    const placed = (await addClipsTool(
+      {
+        entries: [
+          {
+            media_ref: await libRef(ctx, source, "video"),
+            timeline_in: 0,
+            timeline_out: SECONDS * FPS,
+            with_audio: false,
+          },
+        ],
+      },
+      ctx,
+    )) as Rec;
+    expect(placed.ok, JSON.stringify(placed).slice(0, 400)).toBe(true);
+
+    // The app process, played by this test: the producers write their parts, then the final reads them, once as the export built it and once
+    // as it was built before #474 (the read on one thread), each into a file of its own and each watched.
+    const reference = joinPath(ROOT, "one-thread-read.mp4");
+    const runs: { built?: Watched; oneThread?: Watched; spec?: JobSpec } = {};
+    const jobs = new FakeJobs();
+    jobs.delivery = localDeliveryPort(ctx.store);
+    jobs.onStart = async (spec) => {
+      try {
+        runs.spec = spec;
+        const cwd = spec.cwd!;
+        const commands = [spec.args, ...(spec.steps ?? [])];
+        const final = commands.pop()!;
+        for (const producer of commands) {
+          const made = await nodeRunner.run("ffmpeg", producer, undefined, cwd);
+          if (made.code !== 0) return jobs.exit(spec.id, made.code, made.stderr);
+        }
+        const before = [...final];
+        before[readThreadsAt(before)] = "1";
+        before[before.length - 1] = reference;
+        runs.oneThread = await watched(before, cwd);
+        runs.built = await watched(final, cwd);
+        jobs.exit(spec.id, runs.built.code, runs.built.stderr);
+      } catch (error) {
+        jobs.exit(spec.id, -1, String(error));
+      }
+    };
+    __setJobSupervisor(jobs);
+    useExportJob.setState({ engine: "partition-pipes-v1" });
+
+    const res = (await exportTimelineTool(
+      { name: "still-noise", resolution: "480p" },
+      { ...ctx, exportMode: "quality" },
+    )) as Rec;
+    expect(res.ok, JSON.stringify(res)).toBe(true);
+    const ended = await whenExportEnds(String(res.job_id));
+    expect(ended?.state, JSON.stringify(ended)).toBe("done");
+    expect(runs.spec?.meta.renderTransport, "a streamed export").toBe("partition-pipes-v1");
+    const { built, oneThread } = runs;
+    expect(oneThread?.code, oneThread?.stderr.slice(-600)).toBe(0);
+    expect(built?.code, built?.stderr.slice(-600)).toBe(0);
+
+    // The same file: every frame, and every byte (the encoder's own thread count did not move, so identical frames make identical bytes).
+    const delivered = await ctx.store.exportPath("still-noise.mp4");
+    const frames = await frameHashes(delivered);
+    expect(frames).toHaveLength(SECONDS * FPS);
+    expect(frames).toEqual(await frameHashes(reference));
+    expect(await sha256(delivered)).toBe(await sha256(reference));
+
+    // Where the read ran. The one-thread read shows the reading can tell: most of that final's work on one thread.
+    const label = (use: ThreadUse) =>
+      JSON.stringify({
+        samples: use.samples,
+        threadsMs: use.threadsMs.map(Math.round),
+        peakBytes: use.peakBytes,
+      });
+    const oneShare = busiestShare(oneThread!.use);
+    const builtShare = busiestShare(built!.use);
+    console.log(
+      `[intermediate read] one thread: busiest ${oneShare.toFixed(2)} ${label(oneThread!.use)}; as built: busiest ${builtShare.toFixed(2)} ${label(built!.use)}`,
+    );
+    expect(oneThread!.use.samples, "the one-thread read was read while it ran").toBeGreaterThan(0);
+    expect(built!.use.samples, "the built read was read while it ran").toBeGreaterThan(0);
+    expect(oneShare, `one-thread read: ${label(oneThread!.use)}`).toBeGreaterThan(0.6);
+    expect(builtShare, `the export's own read: ${label(built!.use)}`).toBeLessThan(0.5);
+
+    // Memory: each thread added to the read holds about one frame and its packet more, and nothing else grows with it.
+    if (built!.use.peakBytes !== null && oneThread!.use.peakBytes !== null) {
+      const final = runs.spec!.steps!.at(-1)!;
+      const added = Number(final[readThreadsAt(final)]) - 1;
+      expect(built!.use.peakBytes - oneThread!.use.peakBytes).toBeLessThanOrEqual(
+        added * 2 * FRAME_BYTES + 32 * 2 ** 20,
+      );
+    }
+  }, 300_000);
+});
