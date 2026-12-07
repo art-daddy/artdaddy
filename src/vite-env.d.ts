@@ -5,6 +5,9 @@ interface ImportMetaEnv {
   readonly VITE_SENTRY_DSN?: string;
   readonly VITE_ARTDADDY_RELEASE?: string;
   readonly VITE_ARTDADDY_ENV?: string;
+  /** "true" when the Tauri CLI bundles the page for a debug shell (`tauri dev`, `tauri build --debug`); vite.config.ts
+   *  passes it through (`envPrefix`). */
+  readonly TAURI_ENV_DEBUG?: string;
 }
 
 interface ImportMeta {

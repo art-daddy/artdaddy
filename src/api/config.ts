@@ -19,14 +19,17 @@ const PRODUCTION_API =
 /** The local server: the qa skill's QA server, .env.example and the dispatch tool's .env files. */
 const LOCAL_API = "http://127.0.0.1:8000";
 
-// VITE_API_BASE_URL wins when it is set. Without it, only a production bundle (`vite build` in its
-// default mode, what `tauri build` bundles) talks to the production server; a page from the dev
-// server (`npm run dev`, `tauri dev`), a `--mode e2e` bundle and every other mode talk to the local
-// one, so a page started by hand never reaches production because nobody set a variable
-// (art-daddy/backlog#442). The unit tests name a server of their own (vitest.config.ts).
+// VITE_API_BASE_URL wins when it is set. Without it, only the shipped app's page talks to the
+// production server: `vite build` in its default mode, as `tauri build` bundles it, and not for a
+// debug shell (`tauri build --debug` bundles in that mode too, and the Tauri CLI tells its hooks
+// TAURI_ENV_DEBUG=true). A page from the dev server (`npm run dev`, `tauri dev`), a `--mode e2e`
+// bundle, every other mode and a debug shell's page talk to the local one, so a page started by
+// hand never reaches production because nobody set a variable (art-daddy/backlog#442). The unit
+// tests name a server of their own (vitest.config.ts).
+const SHIPPED_PAGE =
+  import.meta.env.MODE === "production" && import.meta.env.TAURI_ENV_DEBUG !== "true";
 const BUILD_DEFAULT = normalize(
-  import.meta.env.VITE_API_BASE_URL ??
-    (import.meta.env.MODE === "production" ? PRODUCTION_API : LOCAL_API),
+  import.meta.env.VITE_API_BASE_URL ?? (SHIPPED_PAGE ? PRODUCTION_API : LOCAL_API),
 );
 
 function readStored(): string | null {
