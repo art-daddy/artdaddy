@@ -7,6 +7,8 @@ import { ENCODER_IDS } from "../timeline/exportEncoder";
 import {
   EXPORT_SPEED_REVISION,
   estimateExportFromHistory,
+  extraMemoryPeaks,
+  peakSamples,
   type ExportCalibration,
 } from "../timeline/exportOptions";
 import { GIB } from "../timeline/exportPlan";
@@ -187,7 +189,7 @@ describe("local export calibration records", () => {
 
   it("remembers every field a measurement carries: one that is added to the type and not here is caught", () => {
     // Built from the type itself, so a field added to ExportCalibration stops this from compiling until it
-    // is given a value, and then fails here until the store keeps it.
+    // is given a value, and then fails here until the store keeps it. Every field at once is a stop (it has no time and no file).
     const everything: Required<ExportCalibration> = {
       ...sample,
       encoder: "x264-crf",
@@ -196,11 +198,111 @@ describe("local export calibration records", () => {
       cost: { crossfade: { frames: 90, windowFrames: 30, mp: 2.07 } },
       timing: "watched",
       standstillSeconds: 25,
+      settings: "extra_memory",
+      stopped: true,
+      elapsedSeconds: 0,
+      finalBytes: 0,
+      memoryBytes: 5.2e9,
+      temporaryBytes: 7e8,
     };
     useExportJob.getState().rememberCalibration(everything);
     const stored = useExportJob.getState().calibrations.at(-1)!;
     expect(Object.keys(stored).sort()).toEqual(Object.keys(everything).sort());
     expect(stored).toEqual(everything);
+  });
+});
+
+// Which settings a memory peak was measured with (art-daddy/backlog#474): a command that spent extra memory for speed, or today's. And a run
+// that stopped for memory with those settings, kept as a stop: the plan reads it to build the next export of its kind frugal at once.
+describe("the settings a peak was measured with, and a stop", () => {
+  const STOP: ExportCalibration = {
+    ...sample,
+    settings: "extra_memory",
+    stopped: true,
+    elapsedSeconds: 0,
+    finalBytes: 0,
+    memoryBytes: 4.6 * GIB,
+    temporaryBytes: null,
+  };
+  const shape = [sample.workload, sample.output, sample.quality, sample.engine] as const;
+
+  it("keeps the settings in this session and in the next, and reads a record without them, or with any other word, as today's command", async () => {
+    localStorage.clear();
+    useExportJob.getState().rememberCalibration({ ...sample, settings: "extra_memory" });
+    useExportJob.getState().rememberCalibration(sample);
+    for (const settings of ["frugal", "EXTRA_MEMORY", true, 1, null, {}])
+      useExportJob
+        .getState()
+        .rememberCalibration(JSON.parse(JSON.stringify({ ...sample, settings })));
+    useExportJob.getState().rememberCalibration(STOP);
+    const read = (calibrations: readonly ExportCalibration[]) =>
+      calibrations.map((entry) => [entry.settings, entry.stopped]);
+    const expected = [
+      ["extra_memory", undefined],
+      [undefined, undefined],
+      ...Array.from({ length: 6 }, () => [undefined, undefined]),
+      ["extra_memory", true],
+    ];
+    expect(read(useExportJob.getState().calibrations)).toEqual(expected);
+    vi.resetModules();
+    const reopened = (await import("./exportJob")).useExportJob;
+    expect(read(reopened.getState().calibrations)).toEqual(expected);
+  });
+
+  it("keeps a stop only as a stop: a peak measured with those settings, no time and no file; anything else that claims to be one is dropped", () => {
+    const damaged: Array<Partial<Record<keyof ExportCalibration, unknown>>> = [
+      { settings: undefined },
+      { settings: "frugal" },
+      { elapsedSeconds: 12 },
+      { finalBytes: 1_000 },
+      { memoryBytes: null },
+      { memoryBytes: 0 },
+      { memoryBytes: -1 },
+    ];
+    for (const patch of damaged)
+      useExportJob
+        .getState()
+        .rememberCalibration(JSON.parse(JSON.stringify({ ...STOP, ...patch })));
+    expect(useExportJob.getState().calibrations).toEqual([]);
+    // and a run that finished cannot have no time or no file because it says it stopped: without the word it is not kept at all
+    useExportJob.getState().rememberCalibration({ ...STOP, stopped: undefined });
+    expect(useExportJob.getState().calibrations).toEqual([]);
+  });
+
+  it("teaches no estimate and no rung: only the plan's choice of the frugal command reads it", () => {
+    const history = [STOP];
+    expect(estimateExportFromHistory(...shape, history)).toEqual({
+      seconds: null,
+      finalBytes: null,
+      memoryBytes: null,
+      temporaryBytes: null,
+    });
+    expect(peakSamples(...shape, history)).toEqual([]);
+    expect(extraMemoryPeaks(...shape, history)).toEqual([
+      { rung: 0, bytes: 4.6 * GIB, settings: "extra_memory" },
+    ]);
+    // a finished run keeps its settings for the rung too, which reads every peak alike
+    const finished = { ...sample, memoryBytes: 1.1 * GIB, settings: "extra_memory" as const };
+    expect(peakSamples(...shape, [finished, STOP])).toEqual([
+      { rung: 0, bytes: 1.1 * GIB, settings: "extra_memory" },
+    ]);
+    expect(extraMemoryPeaks(...shape, [finished, sample, STOP])).toEqual([
+      { rung: 0, bytes: 1.1 * GIB, settings: "extra_memory" },
+      { rung: 0, bytes: 4.6 * GIB, settings: "extra_memory" },
+    ]);
+    // another kind of export does not read it
+    expect(
+      extraMemoryPeaks(sample.workload, sample.output, "high", sample.engine, history),
+    ).toEqual([]);
+    // learning a run after a stop, or a stop after a run, disproves nothing and changes nothing else
+    useExportJob.getState().rememberCalibration({ ...sample, elapsedSeconds: 1 });
+    useExportJob.getState().rememberCalibration(STOP);
+    useExportJob.getState().rememberCalibration({ ...sample, elapsedSeconds: 2 });
+    expect(useExportJob.getState().calibrations.map((entry) => entry.timing)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ]);
   });
 });
 
