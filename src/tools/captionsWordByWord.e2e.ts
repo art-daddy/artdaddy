@@ -444,8 +444,8 @@ describe.skipIf(!process.env.VITEST)(
       180_000,
     );
 
-    // Known gap (no card yet; reported by the review of round 2 of art-daddy/artdaddy#141, 8 Dec): a word-by-word
-    // caption with more words than its frames can show never shows its last word. Over frames [0,4) at 30 fps the six
+    // Known gap, art-daddy/backlog#482. A word-by-word caption with more words than its frames can show never shows its
+    // last word (found by the review of round 2 of art-daddy/artdaddy#141, 8 Dec). Over frames [0,4) at 30 fps the six
     // words take the run's 13 centiseconds and "six" comes on at 0.11 s, after the caption's last frame (0.10 s), so the
     // caption ends without it. It should end on the whole line, as the same words drawn plain do.
     it.fails(

@@ -251,7 +251,7 @@ test.describe("word-by-word captions in the preview (art-daddy/backlog#467)", ()
     qa,
   }) => {
     knownBug(
-      "A word-by-word caption with more words than its frames can show never shows its last word (four frames, six words: 'six' comes on at 0.11 s, after the last frame at 0.10 s)",
+      "art-daddy/backlog#482: A word-by-word caption with more words than its frames can show never shows its last word (four frames, six words: 'six' comes on at 0.11 s, after the last frame at 0.10 s)",
       /the last frame lacks/,
     );
     await qa.openProject("sweep_qa_b467_tiny");
