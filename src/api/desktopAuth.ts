@@ -6,6 +6,7 @@
 // one-time code is handed back to this app via a deep link and traded (with PKCE) for this
 // app's OWN access/refresh tokens. This module never talks to Clerk directly.
 import { platform } from "../platform";
+import { shellSaysTestBuild } from "../platform/buildProfile";
 import {
   type AuthReason,
   isAuthId,
@@ -234,8 +235,17 @@ export function getUserEmail(): string | null {
 
 const onDesktop = (): boolean => platform.name === "tauri";
 
+// A test build (its shell says so: src-tauri/src/build_profile.rs) takes no part in the browser sign-in. The link the
+// sign-in page sends back is the shipped app's (`artdaddy://`), which a test build neither registers nor takes, so its
+// own attempt could only land in the installed app, and a link that reaches it anyway (a macOS debug bundle still
+// claims the scheme) belongs to the installed app's attempt. It never reads, consumes or sends that attempt
+// (art-daddy/backlog#465). Its saved sign-in is its own and the e2e bypass needs none.
+const TEST_BUILD_SIGN_IN =
+  "A test build cannot sign in through the browser: the sign-in link goes to the installed ArtDaddy.";
+
 export async function startDesktopSignIn(): Promise<Outcome> {
   if (!onDesktop()) return { ok: false, message: "Sign-in needs the desktop app." };
+  if (shellSaysTestBuild()) return { ok: false, message: TEST_BUILD_SIGN_IN };
   // This is the explicit way out of a signed-out state. It invalidates any old refresh result
   // while the browser owns the new authentication attempt.
   sessionGeneration += 1;
@@ -381,6 +391,9 @@ export async function handleDeepLinkCallback(url: string): Promise<Outcome> {
 }
 
 async function completeDeepLinkCallback(url: string): Promise<Outcome> {
+  // Before anything is read: the attempt this link belongs to is the installed app's, not this test build's.
+  if (shellSaysTestBuild())
+    return { ok: false, message: TEST_BUILD_SIGN_IN, reason: "unrecognized" };
   const expectedGeneration = sessionGeneration;
   const attempt = readPending();
   // Consume the attempt up front: whatever happens next, THIS callback gets exactly one try —

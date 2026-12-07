@@ -628,6 +628,8 @@ pub fn run() {
   startup::mark_process_start();
   // Before anything can spawn: every sidecar inherits this limit (UJ-020).
   let open_files = fdlimit::raise();
+  // Before anything is built from it: a test build runs under an identity of its own (build_profile.rs).
+  let (context, profile) = app_context();
   let builder = tauri::Builder::default();
 
   // MUST be the first plugin registered, and must come before deep-link: it is what makes a
@@ -650,6 +652,8 @@ pub fn run() {
   }));
 
   let builder = builder
+    // The page learns whether this is the shipped app before any of its scripts run.
+    .plugin(build_profile::plugin(profile))
     .plugin(tauri_plugin_shell::init())
     .plugin(tauri_plugin_fs::init())
     .plugin(tauri_plugin_dialog::init())
@@ -775,6 +779,8 @@ pub fn run() {
       // macOS registers the scheme from tauri.conf.json at BUILD time; Linux/Windows only pick
       // it up once the app is installed unless we force it here too — otherwise the desktop-auth
       // deep link works in a packaged build but silently does nothing in dev on those platforms.
+      // A test build's config no longer names the shipped scheme (build_profile.rs), so it
+      // registers only a lane's own scheme, never the installed app's link.
       #[cfg(any(target_os = "linux", all(debug_assertions, windows)))]
       {
         use tauri_plugin_deep_link::DeepLinkExt;
@@ -783,8 +789,25 @@ pub fn run() {
       mcp::init(app.handle());
       Ok(())
     })
-    .run(tauri::generate_context!())
+    .run(context)
     .expect("error while running tauri application");
+}
+
+/// The profile this process runs with (build_profile.rs), set once from the config the app runs with.
+static PROFILE: std::sync::OnceLock<build_profile::Profile> = std::sync::OnceLock::new();
+
+/// The context the app runs with: the one it was compiled with, made a test build's unless this is a production build
+/// of the shipped app (build_profile.rs `isolate`), before the app is built from it. Every place Tauri and its plugins
+/// derive from the identifier (the folders, the web view's data folder, the single-instance lock) comes from this.
+fn app_context() -> (tauri::Context<tauri::Wry>, &'static build_profile::Profile) {
+  let mut context = compiled_context();
+  let profile = build_profile::isolate(context.config_mut(), build_profile::PRODUCTION_BUILD);
+  (context, PROFILE.get_or_init(|| profile))
+}
+
+/// The context exactly as compiled from tauri.conf.json (and TAURI_CONFIG, which the lanes build with).
+fn compiled_context() -> tauri::Context<tauri::Wry> {
+  tauri::generate_context!()
 }
 
 /// The only URLs the webview may hand to the OS. Prefixes, not schemes: `vscode:` alone would
@@ -1202,9 +1225,9 @@ fn reveal_in_file_manager(path: &std::path::Path) {
 
 /// This build's places (build_profile.rs): the shipped app's data folder and saved sign-in only in
 /// a production build, a test build's own otherwise. Kept for the process: its identifier and the
-/// way it was compiled cannot change while it runs.
+/// way it was compiled cannot change while it runs. `app_context` sets it before the app exists;
+/// the config's identifier it would otherwise be worked out from is the same one.
 fn build_profile_of<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> &'static build_profile::Profile {
-  static PROFILE: std::sync::OnceLock<build_profile::Profile> = std::sync::OnceLock::new();
   PROFILE.get_or_init(|| build_profile::resolve(&app.config().identifier, build_profile::PRODUCTION_BUILD))
 }
 
@@ -2089,6 +2112,49 @@ mod tests {
   #[cfg(desktop)]
   fn shipped() -> super::build_profile::Profile {
     super::build_profile::resolve(super::build_profile::SHIPPED_IDENTIFIER, true)
+  }
+
+  /// The config the app RUNS with, against the one it was compiled with (art-daddy/backlog#465). Tauri derives every
+  /// identifier-based place from the first: the export journal and work folder, the web view's data folder (the page's
+  /// storage, the pending browser sign-in), the single-instance lock. A production build of the shipped app runs with
+  /// its config untouched. Every other build, this debug test binary among them, runs under an identifier no OS would
+  /// take for the shipped app's folders and without the shipped sign-in link, with nothing else changed.
+  #[test]
+  fn the_app_runs_as_the_shipped_app_only_when_it_is_its_production_build() {
+    use super::build_profile::{SHIPPED_IDENTIFIER, SHIPPED_LINK_SCHEME};
+    let compiled = serde_json::to_value(super::compiled_context().config()).unwrap();
+    let (context, profile) = super::app_context();
+    let running = serde_json::to_value(context.config()).unwrap();
+    let schemes = |config: &serde_json::Value| -> Vec<String> {
+      let desktop = &config["plugins"]["deep-link"]["desktop"];
+      let protocols = desktop.as_array().cloned().unwrap_or_else(|| vec![desktop.clone()]);
+      protocols
+        .iter()
+        .flat_map(|p| p["schemes"].as_array().cloned().unwrap_or_default())
+        .map(|s| s.as_str().unwrap_or_default().to_ascii_lowercase())
+        .collect()
+    };
+    let identifier = running["identifier"].as_str().unwrap().to_string();
+    println!("compiled as {}, runs as {identifier} (production: {})", compiled["identifier"], profile.is_production());
+    if super::build_profile::PRODUCTION_BUILD && compiled["identifier"] == SHIPPED_IDENTIFIER {
+      assert_eq!(running, compiled, "a production build of the shipped app must run with its config as compiled");
+      assert!(profile.is_production());
+      assert_eq!(identifier, "com.artdaddy.app");
+      assert!(schemes(&running).contains(&"artdaddy".to_string()));
+    } else {
+      assert!(!profile.is_production());
+      assert_ne!(identifier.trim_end_matches(['.', ' ']).to_ascii_lowercase(), "com.artdaddy.app");
+      assert!(identifier.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'), "{identifier:?}");
+      assert!(!schemes(&running).contains(&SHIPPED_LINK_SCHEME.to_string()), "a test build takes the shipped link");
+      // Only the identity changed: the identifier, the link schemes and the macOS web view store.
+      let mut expected = compiled.clone();
+      expected["identifier"] = running["identifier"].clone();
+      expected["plugins"]["deep-link"]["desktop"] = running["plugins"]["deep-link"]["desktop"].clone();
+      for (i, window) in running["app"]["windows"].as_array().unwrap().iter().enumerate() {
+        expected["app"]["windows"][i]["dataStoreIdentifier"] = window["dataStoreIdentifier"].clone();
+      }
+      assert_eq!(running, expected, "a test build's config changed beyond its identity");
+    }
   }
 
   /// A test build (a dev build of the shipped identifier, a QA lane's identity) on a PC whose

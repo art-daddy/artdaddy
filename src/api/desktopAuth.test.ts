@@ -121,6 +121,69 @@ describe("startDesktopSignIn", () => {
   });
 });
 
+// The shell tells the page whether it is a test build before the page runs (src-tauri/src/build_profile.rs). A test
+// build must never use up the installed app's browser sign-in (art-daddy/backlog#465): a macOS debug bundle still
+// shares the installed app's web view store and may be handed its link, as Windows dev builds were before they got an
+// identifier of their own. The installed app's attempt is the shared one: its key, saved the way the app saves it.
+describe("a test build and the installed app's browser sign-in", () => {
+  const PENDING_KEY = "artdaddy.desktop_auth_pending";
+  const theirs = () =>
+    JSON.stringify({
+      verifier: "the-installed-apps-verifier",
+      state: "their-state",
+      at: Date.now(),
+    });
+  const theirLink = "artdaddy://auth/callback?code=their-code&state=their-state";
+
+  beforeEach(() => {
+    invoke.mockResolvedValue(undefined);
+    fetchMock.mockResolvedValue(
+      jsonResponse(200, { access_token: "at1", refresh_token: "rt1", expires_in: 900 }),
+    );
+  });
+
+  it("a test build opens no browser and saves no attempt", async () => {
+    vi.stubGlobal("__ARTDADDY_BUILD__", { production: false });
+    const { startDesktopSignIn } = await importFresh();
+    const result = await startDesktopSignIn();
+    expect(result.ok).toBe(false);
+    expect(invoke).not.toHaveBeenCalled();
+    expect(localStorage.getItem(PENDING_KEY)).toBeNull();
+  });
+
+  it("a test build handed the installed app's link leaves its attempt untouched and sends nothing", async () => {
+    vi.stubGlobal("__ARTDADDY_BUILD__", { production: false });
+    const saved = theirs();
+    localStorage.setItem(PENDING_KEY, saved);
+    const { handleDeepLinkCallback, getAccessToken } = await importFresh();
+    const result = await handleDeepLinkCallback(theirLink);
+    expect(result.ok).toBe(false);
+    expect(fetchMock, "the code and verifier went somewhere").not.toHaveBeenCalled();
+    expect(invoke, "a saved sign-in was written").not.toHaveBeenCalled();
+    expect(localStorage.getItem(PENDING_KEY), "the installed app's attempt was used up").toBe(
+      saved,
+    );
+    expect(getAccessToken()).toBeNull();
+  });
+
+  it.each([
+    ["the shipped app", { production: true }],
+    ["a shell that says nothing", undefined],
+  ])("%s completes its own attempt, as before", async (_, shell) => {
+    vi.stubGlobal("__ARTDADDY_BUILD__", shell);
+    localStorage.setItem(PENDING_KEY, theirs());
+    const { handleDeepLinkCallback, getAccessToken } = await importFresh();
+    const result = await handleDeepLinkCallback(theirLink);
+    expect(result.ok).toBe(true);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      code: "their-code",
+      code_verifier: "the-installed-apps-verifier",
+    });
+    expect(getAccessToken()).toBe("at1");
+    expect(localStorage.getItem(PENDING_KEY)).toBeNull();
+  });
+});
+
 describe("handleDeepLinkCallback — negative cases", () => {
   it("reports an unreachable backend instead of rejecting, since nothing catches a rejection here", async () => {
     // The OS event handler calls this fire-and-forget, so a thrown fetch is reported nowhere:

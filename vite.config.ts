@@ -4,7 +4,7 @@ import { defineConfig, loadEnv } from "vite";
 import pkg from "./package.json";
 
 // Web-first dev/build config. The API base URL is configurable via VITE_API_BASE_URL
-// (defaults to http://127.0.0.1:8000, except in the shipped app's page: src/api/config.ts).
+// (defaults to http://127.0.0.1:8000, except in the shipped app: src/api/config.ts).
 // Test config lives in vitest.config.ts.
 //
 // `tauri dev` serves the webview from http://localhost:5173, and the server's CORS allowlist
@@ -55,10 +55,6 @@ export default defineConfig(({ mode, command }) => {
     // The Sentry release must track the version the user installed, or every build's
     // errors pile into one bucket. Derived here so it cannot drift from package.json.
     define: { __ARTDADDY_RELEASE__: JSON.stringify(`artdaddy@${pkg.version}`) },
-    // TAURI_ENV_DEBUG (set by the Tauri CLI for its hooks, with the target's platform and arch)
-    // reaches the page, so a `tauri build --debug` bundle, built in production mode for a debug
-    // shell, is not taken for the shipped app's page and its default server (src/api/config.ts).
-    envPrefix: ["VITE_", "TAURI_ENV_"],
     // ES-module workers so the preview worker can code-split (its dependency graph
     // includes dynamic imports); it's also instantiated with { type: "module" }.
     worker: { format: "es" },

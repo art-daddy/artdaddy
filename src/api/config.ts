@@ -3,6 +3,8 @@
 // and its server may move between alpha builds. The stored override wins and is read
 // at call time — never captured at import — so a change takes effect on the next
 // request without a rebuild.
+import { shellSaysProduction } from "../platform/buildProfile";
+
 const STORAGE_KEY = "artdaddy.api_base";
 
 /** Trailing slashes off, so `${base}/path` can never produce a double slash. */
@@ -19,17 +21,16 @@ const PRODUCTION_API =
 /** The local server: the qa skill's QA server, .env.example and the dispatch tool's .env files. */
 const LOCAL_API = "http://127.0.0.1:8000";
 
-// VITE_API_BASE_URL wins when it is set. Without it, only the shipped app's page talks to the
-// production server: `vite build` in its default mode, as `tauri build` bundles it, and not for a
-// debug shell (`tauri build --debug` bundles in that mode too, and the Tauri CLI tells its hooks
-// TAURI_ENV_DEBUG=true). A page from the dev server (`npm run dev`, `tauri dev`), a `--mode e2e`
-// bundle, every other mode and a debug shell's page talk to the local one, so a page started by
-// hand never reaches production because nobody set a variable (art-daddy/backlog#442). The unit
+// VITE_API_BASE_URL wins when it is set (the release workflows set it, and check the bundle for it). Without it, only
+// the shipped app talks to the production server: a page built in production mode, in a shell that says it is the
+// shipped app's production build (src-tauri/src/build_profile.rs tells the page before it runs). Every other page
+// talks to the local one: a page from the dev server (`npm run dev`, `tauri dev`), a `--mode e2e` bundle, any page in a
+// test build's shell (`tauri build --debug`, the lanes' builds, a release build under another identifier) and a page
+// with no shell at all. So no build reaches production because nobody set a variable (art-daddy/backlog#442). The unit
 // tests name a server of their own (vitest.config.ts).
-const SHIPPED_PAGE =
-  import.meta.env.MODE === "production" && import.meta.env.TAURI_ENV_DEBUG !== "true";
+const SHIPPED_APP = import.meta.env.MODE === "production" && shellSaysProduction();
 const BUILD_DEFAULT = normalize(
-  import.meta.env.VITE_API_BASE_URL ?? (SHIPPED_PAGE ? PRODUCTION_API : LOCAL_API),
+  import.meta.env.VITE_API_BASE_URL ?? (SHIPPED_APP ? PRODUCTION_API : LOCAL_API),
 );
 
 function readStored(): string | null {

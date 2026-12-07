@@ -75,16 +75,18 @@ describe("api base configuration", () => {
   });
 });
 
-// Which server a build talks to when nothing is stored (art-daddy/backlog#442): the production server only from the
-// shipped app's page (`vite build` in its default mode, as `tauri build` bundles it, not for a debug shell); a page from
-// the dev server, a `--mode e2e` bundle, any other mode and a `tauri build --debug` page talk to the local one.
-// VITE_API_BASE_URL still wins, so the lanes and the release workflows that set it keep the server they name.
+// Which server a build talks to when nothing is stored (art-daddy/backlog#442): the production server only in the shipped
+// app, a production-mode page in a shell that says it is the shipped app's production build (src-tauri/src/
+// build_profile.rs tells the page before it runs). A test build's shell (`tauri dev`, `tauri build --debug`, a lane's
+// build, a release build under a QA identifier), a page with no shell, the dev server's pages and every other mode talk
+// to the local one. VITE_API_BASE_URL still wins, so the lanes and the release workflows that set it keep the server
+// they name.
 describe("the server a build talks to by default", () => {
   const PRODUCTION =
     "https://akaru-server.ambitioustree-4d826744.centralindia.azurecontainerapps.io";
   const LOCAL = "http://127.0.0.1:8000";
-  /** What the Tauri CLI tells its hooks (TAURI_ENV_DEBUG): a debug shell, a release one, or no Tauri CLI at all. */
-  const SHELLS = ["true", "false", undefined] as const;
+  /** What the shell tells the page (build_profile.rs `page_script`), or no shell at all. */
+  const SHELLS = [{ production: true }, { production: false }, undefined] as const;
 
   beforeEach(() => {
     localStorage.clear();
@@ -94,51 +96,56 @@ describe("the server a build talks to by default", () => {
     vi.unstubAllEnvs();
   });
 
-  /** A page built in `mode` for the shell `tauriDebug` says, with VITE_API_BASE_URL set to `configured` (or not set). */
+  /** A page built in `mode`, with VITE_API_BASE_URL set to `configured` (or not set), in the shell `shell` says. */
   async function pageBuilt(
     mode: string,
     configured: string | undefined,
-    tauriDebug: (typeof SHELLS)[number] = undefined,
+    shell: (typeof SHELLS)[number],
   ) {
     vi.resetModules();
     vi.stubEnv("MODE", mode);
     vi.stubEnv("VITE_API_BASE_URL", configured);
-    vi.stubEnv("TAURI_ENV_DEBUG", tauriDebug);
+    vi.stubGlobal("__ARTDADDY_BUILD__", shell);
     const { apiBase, defaultApiBase } = await import("./config");
     return { first: apiBase(), shipped: defaultApiBase() };
   }
 
-  it("is the production server for the shipped app's page, as it always was", async () => {
+  it("is the production server in the shipped app, as it always was", async () => {
     // Written out: the release workflows set the same address, and nothing here may move an installed app's server.
-    // `tauri build` says TAURI_ENV_DEBUG=false; a plain `vite build` has no Tauri CLI to say anything.
-    for (const tauriDebug of ["false", undefined] as const)
-      expect(await pageBuilt("production", undefined, tauriDebug), String(tauriDebug)).toEqual({
-        first: PRODUCTION,
-        shipped: PRODUCTION,
-      });
+    expect(await pageBuilt("production", undefined, { production: true })).toEqual({
+      first: PRODUCTION,
+      shipped: PRODUCTION,
+    });
   });
 
-  it("is the local server for a production-mode page bundled for a debug shell (`tauri build --debug`)", async () => {
-    expect(await pageBuilt("production", undefined, "true")).toEqual({
+  it("is the local server for the shipped app's page in a test build's shell (a release build under a QA identifier, `tauri build --debug`)", async () => {
+    expect(await pageBuilt("production", undefined, { production: false })).toEqual({
+      first: LOCAL,
+      shipped: LOCAL,
+    });
+  });
+
+  it("is the local server for a production-mode page with no shell to say it is the shipped app", async () => {
+    expect(await pageBuilt("production", undefined, undefined)).toEqual({
       first: LOCAL,
       shipped: LOCAL,
     });
   });
 
   it.each(["development", "e2e", "test", "staging", ""])(
-    "is the local server for a bundle built in mode %j, never production",
+    "is the local server for a bundle built in mode %j, never production, whatever the shell says",
     async (mode) => {
-      for (const tauriDebug of SHELLS)
-        expect(await pageBuilt(mode, undefined, tauriDebug), String(tauriDebug)).toEqual({
+      for (const shell of SHELLS)
+        expect(await pageBuilt(mode, undefined, shell), JSON.stringify(shell)).toEqual({
           first: LOCAL,
           shipped: LOCAL,
         });
     },
   );
 
-  it("is whatever VITE_API_BASE_URL names, in every mode", async () => {
+  it("is whatever VITE_API_BASE_URL names, in every mode and every shell", async () => {
     for (const mode of ["production", "development", "e2e"]) {
-      for (const tauriDebug of SHELLS) {
+      for (const shell of SHELLS) {
         for (const configured of [
           "http://127.0.0.1:8790",
           `${PRODUCTION}/`,
@@ -146,8 +153,8 @@ describe("the server a build talks to by default", () => {
         ]) {
           const named = configured.replace(/\/+$/, "");
           expect(
-            await pageBuilt(mode, configured, tauriDebug),
-            `${mode} ${String(tauriDebug)} ${configured}`,
+            await pageBuilt(mode, configured, shell),
+            `${mode} ${JSON.stringify(shell)} ${configured}`,
           ).toEqual({ first: named, shipped: named });
         }
       }
