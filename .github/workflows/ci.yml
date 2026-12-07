@@ -105,11 +105,19 @@ jobs:
         run: |
           node -e "require('node:fs').mkdirSync('reports/qa/browser', { recursive: true })"
       - name: Real browser UI and compositor pixels
+        # A hang must not hold the runner for the job's six hours (art-daddy/backlog#380): a sidecar run that
+        # never returned held its Playwright worker, so the test's own timeout never fired and nothing more
+        # was printed, 13 times on macOS between 29 Nov and 6 Dec. From 20 Nov to 7 Dec this step took at
+        # most 82 minutes when it passed (macOS; Windows 63, Ubuntu 67) and 95 when a macOS run failed with
+        # its retries, so 120 leaves room for a slow failing run and for the suite to grow. Before that, the
+        # hang watch names a test that has been quiet for 10 minutes and stops the run at 20, the way
+        # Ctrl+C does, so Playwright still writes its reports (scripts/ci/browserHangWatch.mjs).
+        timeout-minutes: 120
         env:
           PLAYWRIGHT_JSON_OUTPUT_NAME: reports/qa/browser/results.json
           # The waits the specs time with e2e/lib/timing (uploaded below with the rest of reports/qa/browser).
           ARTDADDY_TIMING_FILE: reports/qa/browser/timing.jsonl
-        run: npm run e2e:ui -- --reporter=list,json
+        run: npm run e2e:ui -- --reporter=list,json,./scripts/ci/browserHangWatch.mjs
       # The browser waits against the lab PC's budgets. Report only (CI is set): these machines are too uneven to
       # block on, and the lab PC's nightly run is the check.
       - name: Browser timings against the lab budgets (report only)
