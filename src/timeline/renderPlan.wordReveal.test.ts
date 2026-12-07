@@ -6,8 +6,9 @@
 // where `\alpha&HFF&` hides what follows), and the preview's text layer at the same moments. The pixels are in
 // caption.smoke.e2e.ts (the real ffmpeg) and the whole-frame parity case `word-reveal-one-run` (export and preview).
 //
-// Round 2 (the review of round 1): a run's words take exactly the run's time, however short it is; and a caption whose
-// runs carry their own look is not split, as the export draws it whole.
+// Round 2 (the review of round 1): a run's words take exactly the run's time, however short it is; a caption whose runs
+// carry their own look is not split, as the export draws it whole; and the reveal cases of __parityCases.ts, whose
+// preview pictures the browser lane holds, are held here on the export's side.
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
@@ -16,6 +17,7 @@ import type { Timeline } from "./model";
 import { buildRenderCommand } from "./render";
 import { resolveRenderPlan } from "./renderPlan";
 import { wordSpans } from "./wordJoin";
+import { REVEAL_CASES } from "../preview/__parityCases";
 import { buildScene } from "../preview/scene";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- clips carry open style/animation objects
@@ -271,6 +273,10 @@ describe("a word-by-word caption written as one run reveals a word per step (#46
   });
 });
 
+/** The lines a step draws, as libass lays them out: a space that ends or starts a line is not drawn. */
+const linesOf = (text: string | null): string[] | null =>
+  text === null ? null : text.split("\n").map((line) => line.trim());
+
 describe("a run's words take exactly the run's time (#467, round 2)", () => {
   it("ten words in a run of 0.06 s: every word comes on within it, and the next run still comes on at 0.06 s", () => {
     // The review's first case: each word took a centisecond, the run 0.10 s, and the next run came on at 0.10 s.
@@ -343,6 +349,24 @@ describe("a caption whose runs carry their own look is not split (#467, round 2)
     const plan = resolveRenderPlan(toSecondsView(tl)).clips[0].text!;
     expect(plan.karaoke?.map((k) => k.word)).toEqual(["Like and", "subscribe"]);
   });
+});
+
+describe("the reveal cases the browser lane holds the preview to: the export draws each still (#467)", () => {
+  // Each case's still caption is what the reveal's step should draw at that frame. The browser lane holds the preview's
+  // picture of the reveal to its picture of the still (e2e/ui/parity.spec.ts); this holds the export's step to the
+  // export's own drawing of the still, line by line.
+  for (const c of REVEAL_CASES)
+    it(`${c.name}: ${c.what}`, () => {
+      const steps = exported(c.timeline(c.reveal));
+      const fps = c.timeline(c.reveal).canvas.fps!;
+      for (const [frame, fields] of c.stills) {
+        const still = exported(c.timeline(fields));
+        expect(still, `${c.name}: the still caption is one line set`).toHaveLength(1);
+        expect(linesOf(exportedAt(steps, frame / fps)), `${c.name}@${frame}`).toEqual(
+          linesOf(still[0].text),
+        );
+      }
+    });
 });
 
 describe("property: splitting a run into its words", () => {
