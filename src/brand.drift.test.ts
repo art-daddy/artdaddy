@@ -404,18 +404,20 @@ describe("the app's names have one source of truth", () => {
     }
     return found;
   };
-  /** A line that runs `tauri build` (or tells someone to): the words followed by its options, the end of the command
-   *  (a line end, a continuation, a closing quote, `&&`, `;`), or the CLI's arguments in a spawn call. A workflow
-   *  step's `name:` only names one. */
+  /** A line that runs `tauri build` or `tauri bundle` (or tells someone to): the words followed by its options, the end
+   *  of the command (a line end, a continuation, a closing quote, `&&`, `;`), or the CLI's arguments in a spawn call. A
+   *  workflow step's `name:` only names one. `tauri bundle` packs a binary built earlier, so build.rs never sees it:
+   *  this scan is its only guard. */
   const buildsABundle = (line: string): boolean =>
     !/^\s*-?\s*name:/.test(line) &&
-    /tauri build(?=\s*$|\s+--|\s*\\\s*$|\s+`\s*$|"|\s*&&|\s*;)|["']tauri["']\s*,\s*["']build["']/.test(
+    /tauri (?:build|bundle)(?=\s*$|\s+--|\s*\\\s*$|\s+`\s*$|"|\s*&&|\s*;)|["']tauri["']\s*,\s*["'](?:build|bundle)["']/.test(
       line,
     );
 
   it("finds a build however it is written, and no mention in prose", () => {
     for (const command of [
       "npx tauri build --debug",
+      "npx tauri bundle --debug --bundles nsis",
       "  npx tauri build --bundles dmg \\",
       "& npx tauri build --bundles nsis",
       "npx tauri build `",
