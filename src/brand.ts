@@ -29,6 +29,13 @@ export const BRAND = brand.brand;
  *    a production build of the shipped app uses `dataFolder`
  *    (src-tauri/src/build_profile.rs), so a test build never opens, changes or
  *    signs out of the owner's.
+ *  - `linkScheme` — the sign-in link the browser hands back to the shipped app
+ *    (`artdaddy://auth/callback`, src/api/desktopAuth.ts). Installers register it;
+ *    the sign-in page on artdaddy.app sends every code to it.
+ *  - `devBuild` — the names every other build carries instead: a dev or QA bundle
+ *    is made with them (src-tauri/tauri.dev.conf.json), so its installer never
+ *    installs over, closes or takes the link of the installed app, and a dev
+ *    build signs in through `devBuild.linkScheme` (art-daddy/backlog#465).
  *  - `legacyProductNames` — every `productName` this app has been INSTALLED under.
  *    Windows NSIS keys its uninstall entry and install directory by product name,
  *    not by `bundleIdentifier`, so a rename installs a SECOND copy unless the

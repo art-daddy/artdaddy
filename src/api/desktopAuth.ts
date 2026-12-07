@@ -88,20 +88,38 @@ export function generateState(): string {
 const PENDING_KEY = "artdaddy.desktop_auth_pending";
 const PENDING_TTL_MS = 10 * 60 * 1000;
 
+/** Where this build's browser sign-in goes and how it comes back (art-daddy/backlog#465). The shipped app: the sign-in
+ *  page on artdaddy.app, which hands its code to `artdaddy://`. A test build (its shell says so:
+ *  src-tauri/src/build_profile.rs) has a route of its own and never touches the shipped one: its own link, registered
+ *  only by test builds, its own saved attempt, and its own sign-in page, set when it is built (VITE_DEV_SIGN_IN_URL, a
+ *  page on this computer: the shell opens no other). The page on artdaddy.app hands no code to the dev link yet. */
+type SignInRoute = { page: string | undefined; link: string; pendingKey: string };
+const SHIPPED_ROUTE: SignInRoute = {
+  page: DESKTOP_AUTH_URL,
+  link: DEEP_LINK_PREFIX,
+  pendingKey: PENDING_KEY,
+};
+const DEV_ROUTE: SignInRoute = {
+  page: import.meta.env.VITE_DEV_SIGN_IN_URL || undefined,
+  link: "artdaddy-dev://auth/callback",
+  pendingKey: "artdaddy-dev.desktop_auth_pending",
+};
+const signInRoute = (): SignInRoute => (shellSaysTestBuild() ? DEV_ROUTE : SHIPPED_ROUTE);
+
 /** `attempt` names this try in what is reported about it (api/authEvents.ts). It is random, not derived from the
  *  state or the verifier, and a record saved by an app that predates it has none. */
 type Pending = { verifier: string; state: string; at: number; attempt?: string };
 
-function readPending(): Pending | null {
+function readPending(key: string): Pending | null {
   try {
-    const raw = localStorage.getItem(PENDING_KEY);
+    const raw = localStorage.getItem(key);
     if (!raw) return null;
     const p = JSON.parse(raw) as Pending;
     if (!p?.verifier || !p?.state) return null;
     // A stale attempt must not linger: the server's code expires in 120s anyway, and an old
     // verifier sitting here is a credential with no purpose.
     if (!(typeof p.at === "number") || Date.now() - p.at > PENDING_TTL_MS) {
-      localStorage.removeItem(PENDING_KEY);
+      localStorage.removeItem(key);
       return null;
     }
     return p;
@@ -110,10 +128,10 @@ function readPending(): Pending | null {
   }
 }
 
-function writePending(p: Pending | null): void {
+function writePending(key: string, p: Pending | null): void {
   try {
-    if (p) localStorage.setItem(PENDING_KEY, JSON.stringify(p));
-    else localStorage.removeItem(PENDING_KEY);
+    if (p) localStorage.setItem(key, JSON.stringify(p));
+    else localStorage.removeItem(key);
   } catch {
     /* storage disabled — sign-in then only works while the process lives */
   }
@@ -235,17 +253,18 @@ export function getUserEmail(): string | null {
 
 const onDesktop = (): boolean => platform.name === "tauri";
 
-// A test build (its shell says so: src-tauri/src/build_profile.rs) takes no part in the browser sign-in. The link the
-// sign-in page sends back is the shipped app's (`artdaddy://`), which a test build neither registers nor takes, so its
-// own attempt could only land in the installed app, and a link that reaches it anyway (a macOS debug bundle still
-// claims the scheme) belongs to the installed app's attempt. It never reads, consumes or sends that attempt
-// (art-daddy/backlog#465). Its saved sign-in is its own and the e2e bypass needs none.
-const TEST_BUILD_SIGN_IN =
-  "A test build cannot sign in through the browser: the sign-in link goes to the installed ArtDaddy.";
+const NO_DEV_SIGN_IN_PAGE =
+  "This development build signs in through a sign-in page of its own, and none was set when it was built (VITE_DEV_SIGN_IN_URL, an address on this computer).";
 
 export async function startDesktopSignIn(): Promise<Outcome> {
   if (!onDesktop()) return { ok: false, message: "Sign-in needs the desktop app." };
-  if (shellSaysTestBuild()) return { ok: false, message: TEST_BUILD_SIGN_IN };
+  const route = signInRoute();
+  let url: URL;
+  try {
+    url = new URL(route.page ?? "");
+  } catch {
+    return { ok: false, message: NO_DEV_SIGN_IN_PAGE };
+  }
   // This is the explicit way out of a signed-out state. It invalidates any old refresh result
   // while the browser owns the new authentication attempt.
   sessionGeneration += 1;
@@ -254,7 +273,6 @@ export async function startDesktopSignIn(): Promise<Outcome> {
   // Names this try for what is reported about it. The sign-in page reads it back from the address so that the
   // page's steps and the app's steps of one try can be followed together. It is random and secret-free.
   const attempt = newAuthId();
-  const url = new URL(DESKTOP_AUTH_URL);
   url.searchParams.set("code_challenge", challenge);
   url.searchParams.set("code_challenge_method", "S256");
   url.searchParams.set("state", state);
@@ -263,12 +281,12 @@ export async function startDesktopSignIn(): Promise<Outcome> {
     const { invoke } = await import("@tauri-apps/api/core");
     await invoke("open_desktop_auth", { url: url.toString() });
     refreshBlocked = false;
-    writePending({ verifier, state, at: Date.now(), attempt });
+    writePending(route.pendingKey, { verifier, state, at: Date.now(), attempt });
     reportAuthStep("start", { ok: true, attempt });
     return { ok: true };
   } catch (e) {
     // Nothing was actually opened — a later callback must not be attributed to this attempt.
-    writePending(null);
+    writePending(route.pendingKey, null);
     reportAuthStep("start", { ok: false, reason: "open_failed", attempt });
     return { ok: false, message: e instanceof Error ? e.message : "couldn't open the browser" };
   }
@@ -391,14 +409,16 @@ export async function handleDeepLinkCallback(url: string): Promise<Outcome> {
 }
 
 async function completeDeepLinkCallback(url: string): Promise<Outcome> {
-  // Before anything is read: the attempt this link belongs to is the installed app's, not this test build's.
-  if (shellSaysTestBuild())
-    return { ok: false, message: TEST_BUILD_SIGN_IN, reason: "unrecognized" };
+  const route = signInRoute();
+  // A test build looks at the link before anything is read: one that is not its own link belongs to another app (the
+  // installed one), and nothing of this build's or that app's is read, used up or sent for it.
+  if (route !== SHIPPED_ROUTE && !url.startsWith(route.link))
+    return { ok: false, message: "unrecognized callback", reason: "unrecognized" };
   const expectedGeneration = sessionGeneration;
-  const attempt = readPending();
+  const attempt = readPending(route.pendingKey);
   // Consume the attempt up front: whatever happens next, THIS callback gets exactly one try —
   // a retry (accidental or malicious replay) must find nothing pending.
-  writePending(null);
+  writePending(route.pendingKey, null);
   // How long the try had been going, and its id, for the one report every way out of here makes. Only the
   // reason is reported, never the message: a message can carry an address or a reply from the server.
   // The sign-in page passes its own attempt id back in the link, so a tab that finishes AFTER the person pressed
@@ -422,7 +442,7 @@ async function completeDeepLinkCallback(url: string): Promise<Outcome> {
     return { ok: false, message, reason };
   };
   if (!attempt) return fail("no_attempt", "no sign-in attempt in progress");
-  if (!url.startsWith(DEEP_LINK_PREFIX)) return fail("unrecognized", "unrecognized callback");
+  if (!url.startsWith(route.link)) return fail("unrecognized", "unrecognized callback");
   const params = new URL(url).searchParams;
   const code = params.get("code");
   const state = params.get("state");
@@ -632,7 +652,7 @@ export async function signOutDesktop(): Promise<void> {
   desiredRefreshToken = null;
   lateAnswer = null;
   storedSession = false;
-  writePending(null);
+  writePending(signInRoute().pendingKey, null);
   // A new person at this machine must not inherit the previous one's install id.
   resetInstallId();
   const stored = await mutateKeychain(async () => {

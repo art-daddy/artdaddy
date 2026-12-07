@@ -8,10 +8,12 @@
 //!   data folder on Windows and Linux (every localStorage key, the pending browser sign-in among them) and the
 //!   single-instance lock. Tauri reads every one of them from one value, the identifier of the config the app runs
 //!   with. [`isolate`] gives a test build another identifier before the app is built from that config, so all of them
-//!   differ at once, and ones added later follow. It also takes the shipped sign-in link scheme out of a test build's
-//!   config, so a test build neither registers nor takes that link. On macOS it gives a dev build of the shipped config
+//!   differ at once, and ones added later follow. It also puts the dev sign-in link in place of the shipped one in a
+//!   test build's config, so a test build neither registers nor takes the shipped link and signs in through its own.
+//!   On macOS it gives a dev build of the shipped config
 //!   a web view store of its own: WKWebView keeps a window's default store by the bundle's identifier, which a
-//!   `tauri build --debug` bundle of that config still carries.
+//!   `tauri build --debug` bundle of that config carried until build.rs refused to make one (bundle_identity.rs). macOS
+//!   11 to 13 has no stores of an app's choosing: there such a bundle would share the installed app's (a known limit).
 //! - What our own code names: the data folder (every project, the project list, the speech model), the saved sign-in's
 //!   credential service and the browser helper's profile. [`Profile`] carries them. The shipped names come from one
 //!   branch only, and a test build's names cannot equal them.
@@ -29,6 +31,15 @@ use std::path::{Path, PathBuf};
 pub const SHIPPED_IDENTIFIER: &str = "com.artdaddy.app";
 /// The shipped app's sign-in link scheme: tauri.conf.json `plugins.deep-link`, and the link src/api/desktopAuth.ts takes.
 pub const SHIPPED_LINK_SCHEME: &str = "artdaddy";
+/// A test build's sign-in link scheme in place of [`SHIPPED_LINK_SCHEME`] (`identity.devBuild.linkScheme` in
+/// src/brand.json; src-tauri/tauri.dev.conf.json registers it for a dev bundle). Only test builds register it.
+pub const DEV_LINK_SCHEME: &str = "artdaddy-dev";
+/// The page the shipped app's browser sign-in opens. It hands every code to [`SHIPPED_LINK_SCHEME`], so a test build
+/// never opens it: the code would go to the installed app.
+pub const SHIPPED_SIGN_IN_PAGE: &str = "https://artdaddy.app/auth?";
+/// A test build run by a lane writes its sign-in page's address to this file instead of opening the system browser,
+/// so a run never opens a page in the owner's browser; the lane plays the browser. A production build never reads it.
+pub const TEST_SIGN_IN_PAGE_FILE: &str = "ARTDADDY_TEST_SIGN_IN_PAGE_FILE";
 /// What a dev or debug build of the shipped config runs under instead of [`SHIPPED_IDENTIFIER`]: its own folders, web
 /// view storage and single-instance lock. The QA lanes build under identifiers of their own (`com.artdaddy.qa.*`).
 pub const TEST_IDENTIFIER: &str = "com.artdaddy.dev";
@@ -93,6 +104,30 @@ impl Profile {
   pub fn page_script(&self) -> String {
     PAGE_SCRIPT.replace("{production}", if self.production { "true" } else { "false" })
   }
+
+  /// Whether this build may open `url` for its browser sign-in. The shipped app: only its sign-in page on artdaddy.app,
+  /// exactly as before. A test build: only a page on this computer (a stand-in's), never the shipped app's page, whose
+  /// code goes to the installed app's link. No page on artdaddy.app hands a code to [`DEV_LINK_SCHEME`] yet.
+  pub fn may_open_sign_in_page(&self, url: &str) -> bool {
+    if self.production {
+      return url.starts_with(SHIPPED_SIGN_IN_PAGE);
+    }
+    if url.starts_with(SHIPPED_SIGN_IN_PAGE) {
+      return false;
+    }
+    let Ok(parsed) = tauri::Url::parse(url) else {
+      return false;
+    };
+    let host = parsed.host_str().unwrap_or_default();
+    let loopback = host.eq_ignore_ascii_case("localhost")
+      || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+      || host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .and_then(|h| h.parse::<std::net::Ipv6Addr>().ok())
+        .is_some_and(|ip| ip.is_loopback());
+    matches!(parsed.scheme(), "http" | "https") && loopback
+  }
 }
 
 /// The places a build under `identifier` may use. `production_build` is [`PRODUCTION_BUILD`] in the app; it is an
@@ -127,7 +162,7 @@ pub fn isolate(config: &mut tauri::Config, production_build: bool) -> Profile {
       window.data_store_identifier.get_or_insert(TEST_WEB_STORE);
     }
   }
-  drop_shipped_link(&mut config.plugins);
+  swap_shipped_link(&mut config.plugins);
   resolve(&config.identifier, production_build)
 }
 
@@ -141,10 +176,11 @@ fn could_name_shipped_folders(identifier: &str) -> bool {
   !plain || identifier.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(SHIPPED_IDENTIFIER)
 }
 
-/// Takes the shipped sign-in link scheme out of the deep-link plugin's desktop schemes. A test build then registers no
-/// handler for it (a Windows debug build and every Linux build register their schemes at start) and takes no link of
-/// it from its command line. Any other scheme (a lane's own) stays.
-fn drop_shipped_link(plugins: &mut tauri::utils::config::PluginConfig) {
+/// Puts the dev link in place of the shipped sign-in link scheme in the deep-link plugin's desktop schemes. A test build
+/// then registers no handler for the shipped link (a Windows debug build and every Linux build register their schemes at
+/// start) and takes no link of it from its command line; a dev build of the shipped config registers and takes
+/// [`DEV_LINK_SCHEME`] instead, its own browser sign-in's. Any other scheme (a lane's own) stays.
+fn swap_shipped_link(plugins: &mut tauri::utils::config::PluginConfig) {
   let Some(desktop) = plugins.0.get_mut("deep-link").and_then(|deep_link| deep_link.get_mut("desktop")) else {
     return;
   };
@@ -154,7 +190,15 @@ fn drop_shipped_link(plugins: &mut tauri::utils::config::PluginConfig) {
   };
   for protocol in protocols {
     if let Some(serde_json::Value::Array(schemes)) = protocol.get_mut("schemes") {
-      schemes.retain(|scheme| !scheme.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case(SHIPPED_LINK_SCHEME)));
+      let mut kept: Vec<serde_json::Value> = Vec::new();
+      for scheme in schemes.drain(..) {
+        let shipped = scheme.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case(SHIPPED_LINK_SCHEME));
+        let scheme = if shipped { serde_json::Value::from(DEV_LINK_SCHEME) } else { scheme };
+        if !kept.contains(&scheme) {
+          kept.push(scheme);
+        }
+      }
+      *schemes = kept;
     }
   }
 }
@@ -406,13 +450,13 @@ mod tests {
     assert_runs_as_a_test_build("dev build", &running, &profile);
     assert_eq!(running["identifier"], "com.artdaddy.dev");
     assert_eq!(profile.keychain_service, "com.artdaddy.dev.test-build");
-    assert_eq!(link_schemes(&running), Vec::<String>::new());
+    assert_eq!(link_schemes(&running), ["artdaddy-dev"], "a dev build signs in through its own link");
     assert_eq!(running["app"]["windows"][0]["dataStoreIdentifier"], json!(TEST_WEB_STORE));
     let mut changed = Vec::new();
     differences(&as_tauri_writes_it(&compiled), &running, "", &mut changed);
     assert_eq!(
       changed,
-      ["/app/windows/0/dataStoreIdentifier", "/identifier", "/plugins/deep-link/desktop/schemes"],
+      ["/app/windows/0/dataStoreIdentifier", "/identifier", "/plugins/deep-link/desktop/schemes/0"],
       "only the identity may change"
     );
   }
@@ -479,11 +523,16 @@ mod tests {
 
   #[test]
   fn no_test_build_takes_the_shipped_link_however_its_config_names_it() {
+    // The shipped link becomes the dev link, once; a lane's own link stays as it was.
     for (desktop, kept) in [
-      (json!({ "schemes": ["artdaddy"] }), vec![]),
-      (json!({ "schemes": ["ArtDaddy", "artdaddy-qa-x"] }), vec!["artdaddy-qa-x"]),
-      (json!({ "schemes": [" artdaddy ", "ARTDADDY"] }), vec![]),
-      (json!([{ "schemes": ["artdaddy"] }, { "schemes": ["artdaddy-qa-y", "artdaddy"] }]), vec!["artdaddy-qa-y"]),
+      (json!({ "schemes": ["artdaddy"] }), vec!["artdaddy-dev"]),
+      (json!({ "schemes": ["ArtDaddy", "artdaddy-qa-x"] }), vec!["artdaddy-dev", "artdaddy-qa-x"]),
+      (json!({ "schemes": [" artdaddy ", "ARTDADDY"] }), vec!["artdaddy-dev"]),
+      (json!({ "schemes": ["artdaddy-dev", "artdaddy"] }), vec!["artdaddy-dev"]),
+      (
+        json!([{ "schemes": ["artdaddy"] }, { "schemes": ["artdaddy-qa-y", "artdaddy"] }]),
+        vec!["artdaddy-dev", "artdaddy-qa-y", "artdaddy-dev"],
+      ),
       (json!({ "schemes": ["artdaddy-qa-z"] }), vec!["artdaddy-qa-z"]),
       (json!({ "schemes": [] }), vec![]),
     ] {
@@ -510,8 +559,66 @@ mod tests {
   fn the_names_a_test_build_runs_under_are_none_of_the_shipped_apps() {
     assert!(!could_name_shipped_folders(TEST_IDENTIFIER));
     assert!(!TEST_IDENTIFIER.starts_with("com.artdaddy.qa."), "the lanes' family is theirs");
-    // The link `isolate` drops is the one the shipped config registers.
+    // The link `isolate` swaps out is the one the shipped config registers, and the one it swaps in is another.
     assert_eq!(link_schemes(&shipped_config()), [SHIPPED_LINK_SCHEME]);
     assert_eq!(shipped_config()["identifier"], SHIPPED_IDENTIFIER);
+    assert!(!DEV_LINK_SCHEME.eq_ignore_ascii_case(SHIPPED_LINK_SCHEME));
+    assert!(DEV_LINK_SCHEME.starts_with(|c: char| c.is_ascii_lowercase()));
+    assert!(DEV_LINK_SCHEME.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "+-.".contains(c)));
+    // A dev bundle is made under the same identity a dev build runs under (tauri.dev.conf.json).
+    let overlay: Value = serde_json::from_str(include_str!("../tauri.dev.conf.json")).unwrap();
+    assert_eq!(overlay["identifier"], TEST_IDENTIFIER);
+    assert_eq!(link_schemes(&overlay), [DEV_LINK_SCHEME]);
+  }
+
+  // ---- The browser sign-in page a build may open (`open_desktop_auth`) ----
+
+  #[test]
+  fn the_shipped_app_opens_its_own_sign_in_page_and_nothing_else() {
+    let shipped = resolve(SHIPPED_IDENTIFIER, true);
+    assert!(shipped.may_open_sign_in_page("https://artdaddy.app/auth?code_challenge=x&state=y"));
+    for url in [
+      "https://artdaddy.app/auth",
+      "https://artdaddy.app/authx?state=y",
+      "http://artdaddy.app/auth?state=y",
+      "http://127.0.0.1:8790/auth?state=y",
+      "http://localhost:5173/auth?state=y",
+      "artdaddy-dev://auth/callback?code=x",
+    ] {
+      assert!(!shipped.may_open_sign_in_page(url), "the shipped app opened {url}");
+    }
+  }
+
+  #[test]
+  fn a_test_build_opens_only_a_sign_in_page_on_this_computer_never_the_shipped_apps() {
+    for test_build in [resolve(SHIPPED_IDENTIFIER, false), resolve("com.artdaddy.qa.export", true)] {
+      for url in [
+        "http://127.0.0.1:8790/auth?code_challenge=x&state=y",
+        "http://localhost:8790/auth?state=y",
+        "https://127.0.0.1/auth?state=y",
+        "http://127.0.0.2:9/x",
+        "http://[::1]:8790/auth?state=y",
+      ] {
+        assert!(test_build.may_open_sign_in_page(url), "refused {url}");
+      }
+      for url in [
+        // The shipped app's page: its code goes to the installed app's link.
+        "https://artdaddy.app/auth?code_challenge=x&state=y",
+        "https://artdaddy.app/auth?",
+        // Not this computer, or not a web page.
+        "https://example.com/auth?state=y",
+        "http://127.0.0.1.example.com/auth",
+        "http://localhost.example.com/auth",
+        "http://user@127.0.0.1@example.com/auth",
+        "file:///C:/Windows/System32/calc.exe",
+        "ms-msdt:/id",
+        "artdaddy-dev://auth/callback?code=x&state=y",
+        "javascript:alert(1)",
+        "",
+        "127.0.0.1:8790/auth",
+      ] {
+        assert!(!test_build.may_open_sign_in_page(url), "opened {url:?}");
+      }
+    }
   }
 }

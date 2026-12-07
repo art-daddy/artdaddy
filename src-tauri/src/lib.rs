@@ -1,4 +1,7 @@
 mod build_profile;
+// build.rs compiles it into the build script; here only for its tests.
+#[cfg(test)]
+mod bundle_identity;
 mod fdlimit;
 #[cfg(desktop)]
 mod jobs;
@@ -779,8 +782,8 @@ pub fn run() {
       // macOS registers the scheme from tauri.conf.json at BUILD time; Linux/Windows only pick
       // it up once the app is installed unless we force it here too — otherwise the desktop-auth
       // deep link works in a packaged build but silently does nothing in dev on those platforms.
-      // A test build's config no longer names the shipped scheme (build_profile.rs), so it
-      // registers only a lane's own scheme, never the installed app's link.
+      // A test build's config names the dev link in place of the shipped scheme (build_profile.rs),
+      // so it registers that or a lane's own scheme, never the installed app's link.
       #[cfg(any(target_os = "linux", all(debug_assertions, windows)))]
       {
         use tauri_plugin_deep_link::DeepLinkExt;
@@ -886,19 +889,19 @@ fn host_platform() -> (String, String) {
 /// webview at all (wrong origin for a `pk_live_` key), so sign-in happens in the SYSTEM browser
 /// on the real, verified domain instead, and hands a one-time code back via the `artdaddy://`
 /// deep link. A prefix match, not a bare host check, for the same reason as the MCP links above.
-#[cfg(desktop)]
-const DESKTOP_AUTH_PREFIX: &str = "https://artdaddy.app/auth?";
-
-#[cfg(desktop)]
-fn is_desktop_auth_url(url: &str) -> bool {
-  url.starts_with(DESKTOP_AUTH_PREFIX)
-}
-
+/// A test build opens only its own sign-in page, on this computer, and takes its code back on its
+/// own link (build_profile.rs `may_open_sign_in_page`, art-daddy/backlog#465).
 #[cfg(desktop)]
 #[tauri::command]
 fn open_desktop_auth(app: tauri::AppHandle, url: String) -> Result<(), String> {
-  if !is_desktop_auth_url(&url) {
+  let profile = build_profile_of(&app);
+  if !profile.may_open_sign_in_page(&url) {
     return Err("refused: not the desktop-auth URL".to_string());
+  }
+  if !profile.is_production() {
+    if let Some(file) = std::env::var_os(build_profile::TEST_SIGN_IN_PAGE_FILE) {
+      return std::fs::write(file, &url).map_err(|e| e.to_string());
+    }
   }
   #[allow(deprecated)]
   {
@@ -2146,6 +2149,10 @@ mod tests {
       assert_ne!(identifier.trim_end_matches(['.', ' ']).to_ascii_lowercase(), "com.artdaddy.app");
       assert!(identifier.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'), "{identifier:?}");
       assert!(!schemes(&running).contains(&SHIPPED_LINK_SCHEME.to_string()), "a test build takes the shipped link");
+      if schemes(&compiled).contains(&SHIPPED_LINK_SCHEME.to_string()) {
+        let dev = super::build_profile::DEV_LINK_SCHEME.to_string();
+        assert!(schemes(&running).contains(&dev), "a dev build of the shipped config takes no sign-in link of its own");
+      }
       // Only the identity changed: the identifier, the link schemes and the macOS web view store.
       let mut expected = compiled.clone();
       expected["identifier"] = running["identifier"].clone();
@@ -2321,7 +2328,7 @@ mod tests {
   #[test]
   #[cfg(desktop)]
   fn accepts_the_real_desktop_auth_url() {
-    assert!(super::is_desktop_auth_url(
+    assert!(shipped().may_open_sign_in_page(
       "https://artdaddy.app/auth?code_challenge=abc&code_challenge_method=S256&state=xyz"
     ));
   }
@@ -2345,7 +2352,7 @@ mod tests {
       "https://evil.example/?u=https://artdaddy.app/auth?x",
       "",
     ] {
-      assert!(!super::is_desktop_auth_url(url), "should have refused {url}");
+      assert!(!shipped().may_open_sign_in_page(url), "should have refused {url}");
     }
   }
 

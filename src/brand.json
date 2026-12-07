@@ -12,6 +12,12 @@
     "dataFolder": "ArtDaddy",
     "legacyDataFolders": ["Akaru"],
     "testDataFolder": "ArtDaddy-test",
+    "linkScheme": "artdaddy",
+    "devBuild": {
+      "bundleIdentifier": "com.artdaddy.dev",
+      "productName": "artdaddy-dev",
+      "linkScheme": "artdaddy-dev"
+    },
     "legacyProductNames": ["akaru"],
     "sidecarPrefix": "artdaddy",
     "envPrefix": "ARTDADDY"

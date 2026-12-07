@@ -122,11 +122,14 @@ describe("startDesktopSignIn", () => {
 });
 
 // The shell tells the page whether it is a test build before the page runs (src-tauri/src/build_profile.rs). A test
-// build must never use up the installed app's browser sign-in (art-daddy/backlog#465): a macOS debug bundle still
-// shares the installed app's web view store and may be handed its link, as Windows dev builds were before they got an
-// identifier of their own. The installed app's attempt is the shared one: its key, saved the way the app saves it.
-describe("a test build and the installed app's browser sign-in", () => {
-  const PENDING_KEY = "artdaddy.desktop_auth_pending";
+// build signs in through a route of its own and never touches the installed app's (art-daddy/backlog#465): its own
+// sign-in page, its own link (`artdaddy-dev://`, which only test builds register) and its own saved attempt. On macOS
+// 11 to 13 a debug bundle could share the installed app's web view store, so the installed app's attempt sits in the
+// same storage here, under its key, saved the way the app saves it.
+describe("a test build signs in through its own route, never the installed app's", () => {
+  const SHIPPED_KEY = "artdaddy.desktop_auth_pending";
+  const DEV_KEY = "artdaddy-dev.desktop_auth_pending";
+  const DEV_PAGE = "http://127.0.0.1:8790/auth";
   const theirs = () =>
     JSON.stringify({
       verifier: "the-installed-apps-verifier",
@@ -134,6 +137,12 @@ describe("a test build and the installed app's browser sign-in", () => {
       at: Date.now(),
     });
   const theirLink = "artdaddy://auth/callback?code=their-code&state=their-state";
+  const base64url = (bytes: ArrayBuffer) =>
+    Buffer.from(bytes)
+      .toString("base64")
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
 
   beforeEach(() => {
     invoke.mockResolvedValue(undefined);
@@ -141,38 +150,112 @@ describe("a test build and the installed app's browser sign-in", () => {
       jsonResponse(200, { access_token: "at1", refresh_token: "rt1", expires_in: 900 }),
     );
   });
+  afterEach(() => vi.unstubAllEnvs());
 
-  it("a test build opens no browser and saves no attempt", async () => {
+  const testBuild = async (page: string = DEV_PAGE) => {
     vi.stubGlobal("__ARTDADDY_BUILD__", { production: false });
-    const { startDesktopSignIn } = await importFresh();
-    const result = await startDesktopSignIn();
-    expect(result.ok).toBe(false);
-    expect(invoke).not.toHaveBeenCalled();
-    expect(localStorage.getItem(PENDING_KEY)).toBeNull();
+    vi.stubEnv("VITE_DEV_SIGN_IN_URL", page);
+    return importFresh();
+  };
+
+  it("opens its own sign-in page, and its attempt is kept apart from the installed app's", async () => {
+    const saved = theirs();
+    localStorage.setItem(SHIPPED_KEY, saved);
+    const { startDesktopSignIn } = await testBuild();
+    expect(await startDesktopSignIn()).toEqual({ ok: true });
+    const opened = new URL(invoke.mock.calls[0][1].url);
+    expect(`${opened.origin}${opened.pathname}`).toBe(DEV_PAGE);
+    const mine = JSON.parse(localStorage.getItem(DEV_KEY)!);
+    expect(opened.searchParams.get("state")).toBe(mine.state);
+    // The page is sent the challenge of the verifier this build keeps, and of no other.
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(mine.verifier));
+    expect(opened.searchParams.get("code_challenge")).toBe(base64url(digest));
+    expect(localStorage.getItem(SHIPPED_KEY), "the installed app's attempt changed").toBe(saved);
   });
 
-  it("a test build handed the installed app's link leaves its attempt untouched and sends nothing", async () => {
-    vi.stubGlobal("__ARTDADDY_BUILD__", { production: false });
+  it("completes its own attempt through its own link, and only that one", async () => {
     const saved = theirs();
-    localStorage.setItem(PENDING_KEY, saved);
-    const { handleDeepLinkCallback, getAccessToken } = await importFresh();
+    localStorage.setItem(SHIPPED_KEY, saved);
+    const { startDesktopSignIn, handleDeepLinkCallback, getAccessToken } = await testBuild();
+    await startDesktopSignIn();
+    const { verifier, state } = JSON.parse(localStorage.getItem(DEV_KEY)!);
+    const result = await handleDeepLinkCallback(
+      `artdaddy-dev://auth/callback?code=dev-code&state=${state}`,
+    );
+    expect(result).toEqual({ ok: true });
+    expect(fetchMock.mock.calls[0][0]).toBe("https://api.example.com/auth/desktop/token");
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      code: "dev-code",
+      code_verifier: verifier,
+    });
+    expect(invoke).toHaveBeenCalledWith("store_refresh_token", { token: "rt1" });
+    expect(getAccessToken()).toBe("at1");
+    expect(localStorage.getItem(DEV_KEY), "a used attempt stays").toBeNull();
+    expect(localStorage.getItem(SHIPPED_KEY), "the installed app's attempt changed").toBe(saved);
+  });
+
+  it("handed the installed app's link, reads, uses up and sends nothing, even with a matching state", async () => {
+    const saved = theirs();
+    localStorage.setItem(SHIPPED_KEY, saved);
+    const mine = JSON.stringify({ verifier: "my-verifier", state: "their-state", at: Date.now() });
+    localStorage.setItem(DEV_KEY, mine);
+    const { handleDeepLinkCallback, getAccessToken } = await testBuild();
     const result = await handleDeepLinkCallback(theirLink);
     expect(result.ok).toBe(false);
-    expect(fetchMock, "the code and verifier went somewhere").not.toHaveBeenCalled();
+    expect(fetchMock, "a code or a verifier went somewhere").not.toHaveBeenCalled();
     expect(invoke, "a saved sign-in was written").not.toHaveBeenCalled();
-    expect(localStorage.getItem(PENDING_KEY), "the installed app's attempt was used up").toBe(
+    expect(localStorage.getItem(SHIPPED_KEY), "the installed app's attempt was used up").toBe(
       saved,
     );
+    expect(localStorage.getItem(DEV_KEY), "its own attempt was used up by a link not its own").toBe(
+      mine,
+    );
     expect(getAccessToken()).toBeNull();
+  });
+
+  it.each(["", "not an address"])(
+    "built with no sign-in page of its own (%j), opens nothing, saves nothing and says what is missing",
+    async (page) => {
+      const { startDesktopSignIn } = await testBuild(page);
+      const result = await startDesktopSignIn();
+      expect(result.ok).toBe(false);
+      expect("message" in result && result.message).toContain("VITE_DEV_SIGN_IN_URL");
+      expect(invoke).not.toHaveBeenCalled();
+      expect(localStorage.getItem(DEV_KEY)).toBeNull();
+      expect(localStorage.getItem(SHIPPED_KEY)).toBeNull();
+    },
+  );
+
+  it("signing out clears its own attempt and leaves the installed app's", async () => {
+    const saved = theirs();
+    localStorage.setItem(SHIPPED_KEY, saved);
+    const { startDesktopSignIn, signOutDesktop } = await testBuild();
+    await startDesktopSignIn();
+    invoke.mockResolvedValue(null);
+    await signOutDesktop();
+    expect(localStorage.getItem(DEV_KEY)).toBeNull();
+    expect(localStorage.getItem(SHIPPED_KEY)).toBe(saved);
   });
 
   it.each([
     ["the shipped app", { production: true }],
     ["a shell that says nothing", undefined],
-  ])("%s completes its own attempt, as before", async (_, shell) => {
+  ])("%s keeps its own route, whatever a build sets for test builds", async (_, shell) => {
     vi.stubGlobal("__ARTDADDY_BUILD__", shell);
-    localStorage.setItem(PENDING_KEY, theirs());
-    const { handleDeepLinkCallback, getAccessToken } = await importFresh();
+    vi.stubEnv("VITE_DEV_SIGN_IN_URL", DEV_PAGE);
+    const { startDesktopSignIn, handleDeepLinkCallback, getAccessToken } = await importFresh();
+    await startDesktopSignIn();
+    expect(invoke.mock.calls[0][1].url).toMatch(/^https:\/\/artdaddy\.app\/auth\?/);
+    expect(localStorage.getItem(DEV_KEY)).toBeNull();
+    // A dev link never completes the shipped app's sign-in.
+    const { state } = JSON.parse(localStorage.getItem(SHIPPED_KEY)!);
+    const stray = await handleDeepLinkCallback(
+      `artdaddy-dev://auth/callback?code=x&state=${state}`,
+    );
+    expect(stray.ok).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+    // Its own link completes its own attempt, as before.
+    localStorage.setItem(SHIPPED_KEY, theirs());
     const result = await handleDeepLinkCallback(theirLink);
     expect(result.ok).toBe(true);
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
@@ -180,7 +263,7 @@ describe("a test build and the installed app's browser sign-in", () => {
       code_verifier: "the-installed-apps-verifier",
     });
     expect(getAccessToken()).toBe("at1");
-    expect(localStorage.getItem(PENDING_KEY)).toBeNull();
+    expect(localStorage.getItem(SHIPPED_KEY)).toBeNull();
   });
 });
 

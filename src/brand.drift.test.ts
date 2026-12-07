@@ -308,6 +308,180 @@ describe("the app's names have one source of truth", () => {
     expect(readFileSync(served, "utf8")).toBe(read("auth-broker/index.html"));
   });
 
+  // A dev or QA bundle is a different app from the installed one wherever its installer or the OS tells apps apart
+  // (art-daddy/backlog#465): the identifier, the product name (the install folder, the uninstall entry, the shortcuts,
+  // the macOS .app, the Linux package), the executable (the Windows installer closes every running process of that
+  // name) and the sign-in link it registers. It is made with src-tauri/tauri.dev.conf.json; only the release is made
+  // without it (src-tauri/src/bundle_identity.rs refuses `tauri build --debug` of the shipped config).
+  const devOverlay = (): any => readJson("src-tauri/tauri.dev.conf.json");
+  const schemesOf = (conf: any): string[] => {
+    const desktop = conf?.plugins?.["deep-link"]?.desktop;
+    return (Array.isArray(desktop) ? desktop : [desktop]).flatMap((p: any) => p?.schemes ?? []);
+  };
+
+  it("the shipped app's sign-in link and the dev build's names are written the same everywhere", () => {
+    const shipped = readJson("src-tauri/tauri.conf.json");
+    expect(schemesOf(shipped)).toEqual([IDENTITY.linkScheme]);
+    const dev = IDENTITY.devBuild;
+    const rs = read("src-tauri/src/build_profile.rs");
+    expect(rs).toContain(`pub const SHIPPED_LINK_SCHEME: &str = "${IDENTITY.linkScheme}";`);
+    expect(rs).toContain(`pub const DEV_LINK_SCHEME: &str = "${dev.linkScheme}";`);
+    expect(rs).toContain(`pub const TEST_IDENTIFIER: &str = "${dev.bundleIdentifier}";`);
+    const bundle = read("src-tauri/src/bundle_identity.rs");
+    expect(bundle).toContain(
+      `pub const SHIPPED_IDENTIFIER: &str = "${IDENTITY.bundleIdentifier}";`,
+    );
+    expect(bundle).toContain(`pub const SHIPPED_PRODUCT_NAME: &str = "${BRAND.productName}";`);
+    expect(bundle).toContain(`pub const SHIPPED_MAIN_BINARY: &str = "${BRAND.productName}";`);
+    expect(bundle).toContain(`pub const SHIPPED_LINK_SCHEME: &str = "${IDENTITY.linkScheme}";`);
+    // The binary cargo builds is the shipped app's executable name (Cargo.toml), which a dev bundle renames.
+    expect(read("src-tauri/Cargo.toml")).toMatch(
+      new RegExp(`^name = "${BRAND.productName}"$`, "m"),
+    );
+    const auth = read("src/api/desktopAuth.ts");
+    expect(auth).toContain(`const DEEP_LINK_PREFIX = "${IDENTITY.linkScheme}://auth/callback";`);
+    expect(auth).toContain(`link: "${dev.linkScheme}://auth/callback",`);
+  });
+
+  it("a dev or QA bundle carries none of the shipped app's names", () => {
+    const overlay = devOverlay();
+    const dev = IDENTITY.devBuild;
+    expect(overlay.identifier).toBe(dev.bundleIdentifier);
+    expect(overlay.productName).toBe(dev.productName);
+    expect(overlay.mainBinaryName).toBe(dev.productName);
+    expect(schemesOf(overlay)).toEqual([dev.linkScheme]);
+    // Never signed for the updater: no installed app may take it for an update.
+    expect(overlay.bundle?.createUpdaterArtifacts).toBe(false);
+    const shipped = [
+      IDENTITY.bundleIdentifier,
+      BRAND.productName,
+      IDENTITY.linkScheme,
+      ...IDENTITY.legacyProductNames,
+    ];
+    for (const name of [
+      overlay.identifier,
+      overlay.productName,
+      overlay.mainBinaryName,
+      ...schemesOf(overlay),
+    ]) {
+      for (const theirs of shipped) expect(name.toLowerCase(), name).not.toBe(theirs.toLowerCase());
+    }
+    // Identity only: everything a bundle is built from stays the release's.
+    expect(Object.keys(overlay).sort()).toEqual(
+      ["bundle", "identifier", "mainBinaryName", "plugins", "productName"].sort(),
+    );
+    expect(Object.keys(overlay.bundle)).toEqual(["createUpdaterArtifacts"]);
+    expect(Object.keys(overlay.plugins)).toEqual(["deep-link"]);
+  });
+
+  /** Every `tauri build` this repository runs or tells someone to run: in a workflow, a script, a package script or a
+   *  document, with its continuation lines joined. A mention in prose ("what `tauri build` bundles") is not one. */
+  const tauriBuilds = (): { file: string; section: string; command: string }[] => {
+    const files: string[] = [];
+    const walk = (dir: string): void => {
+      for (const e of readdirSync(resolve(root, dir), { withFileTypes: true })) {
+        const rel = dir ? `${dir}/${e.name}` : e.name;
+        if (e.isDirectory()) {
+          if (!["node_modules", "target", "dist", ".git", "coverage", "reports"].includes(e.name))
+            walk(rel);
+        } else if (/\.(ya?ml|mjs|cjs|js|ts|ps1|sh|md|json)$/.test(e.name)) files.push(rel);
+      }
+    };
+    for (const dir of [".github", "scripts", "e2e", "docs"]) walk(dir);
+    files.push("package.json", "codemagic.yaml", "README.md", "CONTRIBUTING.md");
+    const found: { file: string; section: string; command: string }[] = [];
+    for (const file of files.filter((f) => existsSync(resolve(root, f)))) {
+      const lines = read(file).split(/\r?\n/);
+      let section = "";
+      for (let i = 0; i < lines.length; i++) {
+        if (/^ {2}[A-Za-z0-9_-]+:\s*$/.test(lines[i])) section = lines[i].trim().slice(0, -1);
+        if (!buildsABundle(lines[i])) continue;
+        let command = lines[i];
+        for (let j = i; /(\\|\s`)\s*$/.test(lines[j]) && j + 1 < lines.length; j++)
+          command += ` ${lines[j + 1].trim()}`;
+        found.push({ file, section, command });
+      }
+    }
+    return found;
+  };
+  /** A line that runs `tauri build` (or tells someone to): the words followed by its options, the end of the command
+   *  (a line end, a continuation, a closing quote, `&&`, `;`), or the CLI's arguments in a spawn call. A workflow
+   *  step's `name:` only names one. */
+  const buildsABundle = (line: string): boolean =>
+    !/^\s*-?\s*name:/.test(line) &&
+    /tauri build(?=\s*$|\s+--|\s*\\\s*$|\s+`\s*$|"|\s*&&|\s*;)|["']tauri["']\s*,\s*["']build["']/.test(
+      line,
+    );
+
+  it("finds a build however it is written, and no mention in prose", () => {
+    for (const command of [
+      "npx tauri build --debug",
+      "  npx tauri build --bundles dmg \\",
+      "& npx tauri build --bundles nsis",
+      "npx tauri build `",
+      '"release": "npm run smoke && tauri build",',
+      'spawnSync("npx", ["tauri", "build", "--debug"])',
+      "npx tauri build",
+    ])
+      expect(buildsABundle(command), command).toBe(true);
+    for (const prose of [
+      "# and nothing in `tauri build` regenerates it.",
+      "// (`vite build --mode e2e`, what `tauri build` bundles",
+      "# A tauri build that cannot sign still leaves a perfectly convincing installer behind.",
+      "(tauri build would fail at bundling)",
+      "from a previous run are reused and `npx tauri build`",
+      "      - name: tauri build",
+    ])
+      expect(buildsABundle(prose), prose).toBe(false);
+  });
+
+  it("every bundle this repository builds is the release, or is made with the dev overlay", () => {
+    const builds = tauriBuilds();
+    const release = (b: { file: string; section: string }) =>
+      [
+        ".github/workflows/windows-release.yml",
+        ".github/workflows/macos-release.yml",
+        ".github/workflows/linux-release.yml",
+        "package.json",
+      ].includes(b.file) ||
+      (b.file === "codemagic.yaml" && b.section === "macos-release");
+    const releases = builds
+      .filter(release)
+      .map((b) => `${b.file}${b.file === "codemagic.yaml" ? `#${b.section}` : ""}`);
+    // The release builds, each where it has always been. One that moves must be looked at again, not missed.
+    expect(releases.sort()).toEqual(
+      [
+        ".github/workflows/linux-release.yml",
+        ".github/workflows/linux-release.yml",
+        ".github/workflows/macos-release.yml",
+        ".github/workflows/windows-release.yml",
+        "codemagic.yaml#macos-release",
+        "package.json",
+      ].sort(),
+    );
+    for (const b of builds.filter(release)) {
+      for (const identity of [
+        "tauri.dev.conf.json",
+        "identifier",
+        "productName",
+        "mainBinaryName",
+        "deep-link",
+      ])
+        expect(b.command, `${b.file}: the release build changes ${identity}`).not.toContain(
+          identity,
+        );
+    }
+    const others = builds.filter((b) => !release(b));
+    expect(others.length, "no other build was found: the search is broken").toBeGreaterThanOrEqual(
+      4,
+    );
+    for (const b of others)
+      expect(
+        b.command,
+        `${b.file}${b.section ? ` (${b.section})` : ""} builds a bundle of the shipped app`,
+      ).toContain("--config src-tauri/tauri.dev.conf.json");
+  });
+
   it("the installer hook, if wired, uninstalls every product name the app shipped under", () => {
     // NSIS keys its uninstall entry and install dir by PRODUCT NAME, not by the bundle
     // identifier — a real 0.6.0 install registers under "akaru" at %LOCALAPPDATA%\artdaddy, so

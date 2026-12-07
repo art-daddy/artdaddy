@@ -381,11 +381,12 @@ jobs:
         shell: bash
         run: node scripts/ci/ignoredRustTests.mjs
       - name: tauri build
-        # A build GATE, not a release: no updater signature is wanted, and without the private key
-        # (never given to a PR build) tauri wrote both installers and then exited 1 on
+        # A build GATE, not a release: made with the dev overlay, as every bundle but the release is, so the installer
+        # it writes is never the shipped app's (art-daddy/backlog#465). The overlay also asks for no updater signature:
+        # without the private key (never given to a PR build) tauri wrote both installers and then exited 1 on
         # "A public key has been found, but no private key" - the job was red on every run.
         shell: bash
-        run: npx tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'
+        run: npx tauri build --config src-tauri/tauri.dev.conf.json
 
   # The tool contract, read-only. `codegen --check` fails when the authored catalog
   # (src/contract/catalog.json), its compiled identity (identity.json) or the frozen 0.21.5
