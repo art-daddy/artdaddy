@@ -18,6 +18,10 @@ import {
   vtrack,
 } from "./helpers";
 import { call, calls, READ_TIMELINE, say, timelineClipsIn } from "./steps";
+// Last, so the imports above keep their places in the transformed module: the lab's grade hash reads each check's text.
+import type { Timeline } from "../../timeline/model";
+import { toSecondsView } from "../../timeline/frames";
+import { framesOf, resolveRenderPlan } from "../../timeline/renderPlan";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- graders poke uncommon clip fields (transform/fade/duck/transition_in)
 type Any = any;
@@ -66,6 +70,135 @@ function assertSays(texts: { text?: unknown; content?: unknown }[], phrase: stri
     .split(/\s+/)
     .filter((w) => !said.includes(w));
   assert(missing.length === 0, `the captions do not say "${phrase}" (they say "${said.trim()}")`);
+}
+
+/** The words of `s` as a request names them: lower case, no punctuation. */
+const wordsIn = (s: string): string[] =>
+  s
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean);
+/** `phrase` is in `words` in its order (other words may come between). */
+function inOrder(words: string[], phrase: string[]): boolean {
+  let next = 0;
+  for (const w of words) if (w === phrase[next]) next++;
+  return next === phrase.length;
+}
+/** A time as the export writes it: a Dialogue's times are cut to whole centiseconds (assCaption.ts assTime). */
+const onExportClock = (sec: number): number => Math.max(0, Math.floor(sec * 100)) / 100;
+/** What the export draws of the timeline's captions, as the render plan both the export and the preview read resolves
+ *  them and the export times them, in the order they come on: the frames each is on screen (`first` up to `end`), its
+ *  words, the words each step of a reveal shows, and whether it pops in. A phrase-chunk caption is one caption per chunk,
+ *  timed from the caption's start (render.ts: a Dialogue per chunk) and seen only while the caption is on (the preview
+ *  draws a chunk only then). A word build reveals one content run per step (renderPlan.ts resolveKaraoke, assCaption.ts):
+ *  a run's step starts once the runs before it have had their time, held inside the caption, so a step left no time
+ *  there is never drawn. What is on no frame is never seen. */
+function captionsDrawn(tl: Timeline) {
+  const plan = resolveRenderPlan(toSecondsView(tl));
+  const fps = plan.canvas.fps;
+  const drawn: {
+    first: number;
+    end: number;
+    from: number;
+    words: string[];
+    steps: string[][] | null;
+    pops: boolean;
+  }[] = [];
+  for (const pc of plan.clips) {
+    const text = pc.kind === "text" ? pc.text : null;
+    if (!text) continue;
+    const lo = pc.visibility.inSec;
+    const hi = Math.max(lo, pc.visibility.outSec);
+    const pops = text.entranceMotion?.kind === "pop";
+    const frames = (from: number, to: number) =>
+      framesOf(
+        { from: onExportClock(Math.max(lo, from)), to: onExportClock(Math.min(hi, to)) },
+        fps,
+      );
+    const put = (on: { first: number; end: number }, words: string[], steps: string[][] | null) =>
+      drawn.push({ ...on, from: on.first / fps, words, steps, pops });
+    if (text.chunks?.length) {
+      for (const chunk of text.chunks) {
+        const on = frames(lo + chunk.relInSec, lo + chunk.relOutSec);
+        if (chunk.text.trim() && on.end > on.first) put(on, wordsIn(chunk.text), null);
+      }
+    } else if (text.karaoke?.length && text.karaokeReveal) {
+      const runs = text.karaoke;
+      let spent = 0;
+      const starts = runs.map((run) => {
+        const at = Math.min(hi, lo + spent / 100);
+        spent += Math.max(0, run.durCs);
+        return at;
+      });
+      const steps: string[][] = [];
+      let first = Infinity;
+      let end = -Infinity;
+      runs.forEach((_, i) => {
+        const on = frames(starts[i], i + 1 < runs.length ? starts[i + 1] : hi);
+        if (on.end <= on.first) return;
+        const shown = wordsIn(
+          runs
+            .slice(0, i + 1)
+            .map((run) => run.word)
+            .join(" "),
+        );
+        if (shown.length && shown.length !== steps[steps.length - 1]?.length) steps.push(shown);
+        first = Math.min(first, on.first);
+        end = Math.max(end, on.end);
+      });
+      if (steps.length) put({ first, end }, wordsIn(text.text), steps);
+    } else if (text.text.trim()) {
+      const on = frames(lo, hi);
+      if (on.end > on.first) put(on, wordsIn(text.text), null);
+    }
+  }
+  return drawn.sort((a, b) => a.first - b.first);
+}
+/** Null when the words of `phrase` pop up one at a time as the export draws them: one caption whose every step shows
+ *  one word more than the step before, or one-word captions that each pop in once the one before has gone, in the
+ *  phrase's order. Otherwise what the export draws, in words. */
+function notPoppingUp(tl: Timeline, phrase: string): string | null {
+  const want = wordsIn(phrase);
+  const drawn = captionsDrawn(tl);
+  /** What a caption shows, step by step: a reveal's steps, else all its words at once. */
+  const shows = (c: (typeof drawn)[number]): string[][] => c.steps ?? [c.words];
+  const last = (c: (typeof drawn)[number]): string[] => shows(c)[shows(c).length - 1];
+  const [only] = drawn;
+  if (
+    drawn.length === 1 &&
+    shows(only).every((step, i, steps) => step.length === (i ? steps[i - 1].length + 1 : 1)) &&
+    inOrder(last(only), want)
+  )
+    return null;
+  if (
+    drawn.length >= 2 &&
+    drawn.every(
+      (c, i) =>
+        shows(c).length === 1 &&
+        last(c).length === 1 &&
+        c.pops &&
+        (i === 0 || c.first >= drawn[i - 1].end),
+    ) &&
+    inOrder(drawn.map(last).flat(), want)
+  )
+    return null;
+  return (
+    drawn
+      .map((c) => {
+        const never = c.words.slice(last(c).length);
+        const how =
+          shows(c).length > 1
+            ? ` revealed in ${shows(c).length} steps`
+            : never.length
+              ? ""
+              : " whole";
+        return (
+          `"${last(c).join(" ")}"${how} from ${c.from.toFixed(1)} s${c.pops ? ", popping in" : ""}` +
+          (never.length ? `, and "${never.join(" ")}" never shows` : "")
+        );
+      })
+      .join("; ") || "no caption"
+  );
 }
 
 /** read_whole_timeline's project: two clips the answer has to name. */
@@ -627,14 +760,14 @@ export const CANONICAL: Scenario[] = [
         .filter((c) => (c as Any).kind === "text") as Any[];
       assert(texts.length >= 1, "expected a caption");
       assertSays(texts, "like and subscribe");
-      const build = String(((texts[0].animation ?? {}) as Any).build ?? "");
-      // A word reveal = a karaoke-family build, OR content authored as per-word timed items.
-      const perWord =
-        /word|typewriter|append/i.test(build) ||
-        (Array.isArray(texts[0].content) && texts[0].content.length >= 2);
+      // Graded on what the export draws (art-daddy/backlog#406), never on the build field alone: a word build reveals
+      // one content run per step, so one run is drawn whole whatever its build or preset, and a step the runs' own times
+      // leave no room for inside the caption is never drawn; phrase chunks are drawn one at a time, each its own caption.
+      const drawn = notPoppingUp(tl, "like and subscribe");
       assert(
-        perWord,
-        "expected a word-by-word reveal (animation.build word-*/typewriter/append, or per-word content)",
+        drawn === null,
+        "expected the words to pop up one at a time (one caption revealing a word per step, or one-word captions " +
+          `popping in one after another); the export draws ${drawn}`,
       );
     },
     expectTools: ["add_text_clips"],
@@ -646,7 +779,7 @@ export const CANONICAL: Scenario[] = [
           {
             timeline_in: 0,
             timeline_out: 90,
-            content: "like and subscribe",
+            content: [{ text: "like" }, { text: "and" }, { text: "subscribe" }],
             animation: { build: "word-by-word", entrance: "pop" },
           },
         ],
