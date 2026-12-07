@@ -719,6 +719,53 @@ describe.skipIf(!FF)("caption pixel smoke (bundled libass)", () => {
     }
   });
 
+  // art-daddy/backlog#467, round 2: a run's words take exactly the run's time. Sixty words written as one run over 441
+  // frames each took a rounded 25 centiseconds, 1,476 of the caption's 1,470, so the last word was never burned in.
+  // Near the end the reveal must be the picture of the same words drawn still: every word, the last one included.
+  it("a long word-by-word caption written as one run shows its last word before it ends", async () => {
+    const [W, H] = [640, 360];
+    const words = Array.from({ length: 60 }, (_, i) => `w${i + 1}`).join(" ");
+    const caption = (animation: unknown) =>
+      ({
+        canvas: { width: W, height: H, fps: 30 },
+        tracks: [
+          {
+            id: "t",
+            kind: "text",
+            z: 0,
+            clips: [
+              {
+                kind: "text",
+                content: [{ text: words }],
+                timeline_in: 0,
+                timeline_out: 14.7,
+                ...(animation ? { animation } : {}),
+                style: { color: "#ffffff", font: "Poppins", size: 16 },
+              },
+            ],
+          },
+        ],
+      }) as unknown as Timeline;
+    const reveal = await render(FF!, await scratch(), caption({ preset: "word-reveal" }));
+    const still = await render(FF!, await scratch(), caption(null));
+    // The two files reach this picture by different paths (one changes every quarter second), so the encoder leaves
+    // them a level or a few apart around the glyphs' edges (41 at one pixel, measured). A word drawn in one and not the
+    // other is ink against black: 100 pixels for the last word at this size, before round 2.
+    const t = 14.6; // frame 438 of 441
+    const [a, b] = [await gray(FF!, reveal, t, W, H), await gray(FF!, still, t, W, H)];
+    let lit = 0;
+    let missing = 0;
+    let extra = 0;
+    for (let p = 0; p < a.length; p++) {
+      if (b[p] > 160) lit++;
+      if (b[p] > 160 && a[p] < 64) missing++;
+      if (a[p] > 160 && b[p] < 64) extra++;
+    }
+    expect(lit, "the still caption is on screen").toBeGreaterThan(500);
+    expect(missing, `at ${t} s: ink of the still caption the reveal has not drawn`).toBe(0);
+    expect(extra, `at ${t} s: ink the reveal draws that the still caption has not`).toBe(0);
+  });
+
   // UJ-029: a long Japanese caption ran off both edges of the frame, because libass breaks lines only
   // at spaces and Japanese has none. The plan now breaks it between words; this asks the export where
   // the ink is: inside the frame's side margins, on more than one line.

@@ -577,3 +577,77 @@ export const KNOWN_MISMATCH_CASES: readonly ParityCase[] = [
 ];
 
 export const ALL_PARITY_CASES: readonly ParityCase[] = [...PARITY_CASES, ...KNOWN_MISMATCH_CASES];
+
+/** art-daddy/backlog#467: a reveal (a word-by-word caption) and, at some of its frames, a still caption of exactly what
+ *  the export's step draws then. Each painter must draw the reveal as it draws that still caption: the export's steps
+ *  are held to the stills' in renderPlan.wordReveal.test.ts, the preview's pictures in the browser lane
+ *  (e2e/ui/parity.spec.ts). There the preview is compared with itself, so the two painters' own differences (the
+ *  hub's rows) do not enter. */
+export interface RevealCase {
+  name: string;
+  what: string;
+  /** The frame, holding one caption with these fields. */
+  timeline(clip: Extra): Timeline;
+  /** The reveal's own fields. */
+  reveal: Extra;
+  /** A frame, and the fields of the still caption the reveal draws as then. */
+  stills: ReadonlyArray<readonly [number, Extra]>;
+}
+
+/** One caption, frames 0 to 180, set left and from the top in a frame of `width` x 480, so a line of a reveal starts
+ *  where the same line of a still caption does. */
+const revealFrame =
+  (width: number, size: number) =>
+  (clip: Extra): Timeline => ({
+    units: "frames",
+    canvas: { width, height: 480, fps: 30 },
+    tracks: [
+      track("captions", "text", 0, [
+        text("cap", [0, 180], {
+          style: { size, align: "left", anchor_v: "top" },
+          transform: { position: { x: 0.5, y: 0.1 } },
+          ...clip,
+        }),
+      ]),
+    ],
+  });
+
+const still = (lines: string[]): Extra => ({ text: lines.join("\n") });
+
+export const REVEAL_CASES: readonly RevealCase[] = [
+  {
+    // Japanese written with spaces, as one run: the frame is narrow enough to wrap it onto four lines, and a space
+    // that ends a line rides on that line's last word. Round 1 of #467 drew each line after the first a character or
+    // two of the next word early in the preview (at frame 75 "京都 横" where the export shows "京都").
+    name: "wrapped-japanese",
+    what: "a word-by-word caption in Japanese written with spaces, wrapped onto four lines, at each of its words",
+    timeline: revealFrame(320, 60),
+    reveal: {
+      content: [{ text: "東京 大阪 京都 横浜 神戸 名古屋" }],
+      animation: { build: "word-by-word" },
+    },
+    stills: [
+      [15, still(["東京"])],
+      [45, still(["東京 大阪"])],
+      [75, still(["東京 大阪", "京都"])],
+      [105, still(["東京 大阪", "京都 横浜"])],
+      [135, still(["東京 大阪", "京都 横浜", "神戸"])],
+      [165, still(["東京 大阪", "京都 横浜", "神戸", "名古屋"])],
+    ],
+  },
+  {
+    // One run in its own colour: the export draws a caption whose runs carry their own look from its runs, whole,
+    // so the preview must not reveal it either. Round 1 of #467 split it into words in the preview only.
+    name: "styled-one-run",
+    what: "a word-by-word caption written as one run in its own colour, drawn whole throughout",
+    timeline: revealFrame(640, 40),
+    reveal: {
+      content: [{ text: "Like and subscribe", style: { color: "#ff0000" } }],
+      animation: { build: "word-by-word" },
+    },
+    stills: [15, 75, 165].map((frame): readonly [number, Extra] => [
+      frame,
+      { content: [{ text: "Like and subscribe", style: { color: "#ff0000" } }] },
+    ]),
+  },
+];

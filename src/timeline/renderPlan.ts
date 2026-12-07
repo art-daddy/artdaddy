@@ -123,9 +123,9 @@ export interface ResolvedText {
     readonly scalePct: number;
   } | null;
   /** A karaoke caption's words with their highlight durations in centiseconds: a `build:"word-highlight"` caption's
-   *  content[] a run per syllable, and a reveal's steps (a run each, a word each under word-by-word). The exporter
-   *  builds one \k line (words dim until the sweep reaches them), or one Dialogue per step for a reveal; the preview
-   *  sweeps the same words. null = not a karaoke clip. */
+   *  content[] a run per syllable, and a reveal's steps (a run each, a word each under word-by-word when no run carries
+   *  its own look). The exporter builds one \k line (words dim until the sweep reaches them), or one Dialogue per step
+   *  for a reveal; the preview sweeps the same words. null = not a karaoke clip. */
   readonly karaoke: readonly { readonly word: string; readonly durCs: number }[] | null;
   /** Word-REVEAL karaoke (word-by-word / append / typewriter): unsung words are INVISIBLE until the \k
    *  sweep reaches them (secondary transparent), vs word-highlight's DIM unsung. Only meaningful when
@@ -604,16 +604,34 @@ function oneRun(clip: Clip): Array<{ text: string }> | null {
   return text === null ? null : [{ text }];
 }
 
+/** Whether any run of a caption carries a look of its own: a `style`, or `emphasis` (a hero run). The export then
+ *  draws the caption from its runs (resolveRuns), whole, under every build that has no timed path of its own. */
+function runsCarryLook(content: unknown): boolean {
+  return (
+    Array.isArray(content) &&
+    content.some(
+      (it) =>
+        it != null &&
+        typeof it === "object" &&
+        ("style" in (it as object) || (it as Record<string, unknown>).emphasis === true),
+    )
+  );
+}
+
 /** Expand a KARAOKE-style caption's content[] into karaoke syllables {word, durCs}. Four builds render
  *  as one \k line: `word-highlight` (unsung DIM), and the reveal trio `word-by-word`/`append`/`typewriter`
  *  (unsung INVISIBLE until reached). The exporter builds one \k line; the preview approximates by drawing
  *  the joined line (a NAMED residual). null when the build isn't a karaoke build.
  *
  *  Each run takes its time as before: an even share of the caption, or its own t_in to t_out. Under a word-by-word
- *  build a run of several words is split into them (WORD_STEP_BUILDS), and its words share the run's time evenly, as
- *  runs share the caption's: each gets the share a run of one word would get, and the last takes what is left, so the
- *  run ends where it did and no other run moves. A caption written as one run therefore draws exactly as the same
- *  words written one per run. */
+ *  build a run of several words is split into them (WORD_STEP_BUILDS), and its words take exactly the run's
+ *  centiseconds: word j of m comes on at the even share j/m of them, rounded, and the last word at least a centisecond
+ *  before the run ends. So the run ends where it did, no other run moves, and every word is drawn before its run ends;
+ *  a word left with no centisecond of its own (more words than centiseconds) comes on with the next one. Where the
+ *  centiseconds divide evenly among the words, a caption written as one run draws exactly as the same words written
+ *  one per run. Runs that carry their own look are not split (runsCarryLook): the export draws such a caption whole
+ *  from its runs, so a split would reveal in the preview what the export never reveals. Such a caption draws as it did
+ *  before the split (one run: whole in both; several: whole in the export, run by run in the preview, a known gap). */
 function resolveKaraoke(
   clip: Clip,
   caseMode: "upper" | "lower" | "none",
@@ -627,7 +645,7 @@ function resolveKaraoke(
     anim.build !== "typewriter"
   )
     return null;
-  const byWord = WORD_STEP_BUILDS.has(anim.build);
+  const byWord = WORD_STEP_BUILDS.has(anim.build) && !runsCarryLook(clip.content);
   const content: readonly unknown[] | null = Array.isArray(clip.content)
     ? clip.content
     : byWord
@@ -658,11 +676,10 @@ function resolveKaraoke(
     const durCs = Math.max(1, Math.round(spanSec * 100));
     const words = byWord ? splitWords(word) : [];
     if (words.length < 2) return [{ word, durCs }];
-    const each = Math.max(1, Math.round((spanSec / words.length) * 100));
-    return words.map((w, j) => ({
-      word: w,
-      durCs: j < words.length - 1 ? each : Math.max(1, durCs - each * (words.length - 1)),
-    }));
+    const m = words.length;
+    const startCs = (j: number): number =>
+      j === m ? durCs : Math.min(durCs - 1, Math.round((durCs * j) / m));
+    return words.map((w, j) => ({ word: w, durCs: startCs(j + 1) - startCs(j) }));
   });
 }
 
@@ -689,14 +706,7 @@ function resolveRuns(
   const anim = mergeAnimation(clip.animation);
   if (anim.build === "phrase-chunks" || anim.build === "word-highlight") return null;
   const content = clip.content;
-  if (!Array.isArray(content) || content.length === 0) return null;
-  const hasOverride = content.some(
-    (it) =>
-      it != null &&
-      typeof it === "object" &&
-      ("style" in (it as object) || (it as Record<string, unknown>).emphasis === true),
-  );
-  if (!hasOverride) return null;
+  if (!Array.isArray(content) || !runsCarryLook(content)) return null;
   const applyCase = (t: string) =>
     caseMode === "upper" ? t.toUpperCase() : caseMode === "lower" ? t.toLowerCase() : t;
   return content.map((raw) => {

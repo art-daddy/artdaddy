@@ -5,6 +5,10 @@
 // Read on what the export draws: its caption file, as libass reads it (each Dialogue's times, and the text it shows,
 // where `\alpha&HFF&` hides what follows), and the preview's text layer at the same moments. The pixels are in
 // caption.smoke.e2e.ts (the real ffmpeg) and the whole-frame parity case `word-reveal-one-run` (export and preview).
+//
+// Round 2 (the review of round 1): a run's words take exactly the run's time, however short it is; a caption whose runs
+// carry their own look is not split, as the export draws it whole; and the reveal cases of __parityCases.ts, whose
+// preview pictures the browser lane holds, are held here on the export's side.
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
@@ -13,6 +17,7 @@ import type { Timeline } from "./model";
 import { buildRenderCommand } from "./render";
 import { resolveRenderPlan } from "./renderPlan";
 import { wordSpans } from "./wordJoin";
+import { REVEAL_CASES } from "../preview/__parityCases";
 import { buildScene } from "../preview/scene";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- clips carry open style/animation objects
@@ -268,20 +273,121 @@ describe("a word-by-word caption written as one run reveals a word per step (#46
   });
 });
 
+/** The lines a step draws, as libass lays them out: a space that ends or starts a line is not drawn. */
+const linesOf = (text: string | null): string[] | null =>
+  text === null ? null : text.split("\n").map((line) => line.trim());
+
+describe("a run's words take exactly the run's time (#467, round 2)", () => {
+  it("ten words in a run of 0.06 s: every word comes on within it, and the next run still comes on at 0.06 s", () => {
+    // The review's first case: each word took a centisecond, the run 0.10 s, and the next run came on at 0.10 s.
+    const tl = timeline({
+      content: [
+        { text: "a b c d e f g h i j", t_in: 0, t_out: 0.06 },
+        { text: "next", t_in: 0.06, t_out: 3 },
+      ],
+      animation: { build: "word-by-word", timing: "explicit" },
+    });
+    const steps = exported(tl);
+    const next = steps.findIndex((s) => s.text.endsWith("next"));
+    expect(steps[next].from, "the next run comes on at its own time").toBe(0.06);
+    expect(steps[next - 1].text, "the run's last step shows all its words").toBe(
+      "a b c d e f g h i j",
+    );
+    expect(steps[next - 1].from, "and comes on before the run ends").toBeLessThan(0.06);
+    expect(steps[0].from).toBe(0);
+    steps.slice(1).forEach((s, i) => expect(s.from, `step ${i + 1}`).toBe(steps[i].to));
+    expect(steps[steps.length - 1]).toEqual({
+      from: 0.06,
+      to: 3,
+      text: "a b c d e f g h i j next",
+    });
+  });
+
+  it("sixty words over 441 frames: the last comes on before the caption ends, in the export and the preview", () => {
+    // The review's second case: 25 centiseconds a word made 1,476 of 1,470, and the last word was never drawn.
+    const words = Array.from({ length: 60 }, (_, i) => `w${i + 1}`);
+    const tl = timeline({
+      content: [{ text: words.join(" ") }],
+      animation: { preset: "word-reveal" },
+      timeline_out: 441,
+    });
+    const steps = exported(tl);
+    expect(steps.map((s) => s.text.split(" ").length)).toEqual(words.map((_, i) => i + 1));
+    expect(steps[59].from).toBeLessThan(14.7);
+    expect(steps[59].to).toBe(14.7);
+    expect(previewed(tl, 440 / 30), "the preview's last frame").toBe(words.join(" "));
+  });
+});
+
+describe("a caption whose runs carry their own look is not split (#467, round 2)", () => {
+  it("one run in its own colour, or a hero run: the export and the preview both draw the whole line throughout", () => {
+    // The review's case: the export draws a caption whose runs carry their own look from its runs, whole, so the
+    // preview stepped through words the export never reveals. Before the split both drew the whole line.
+    for (const run of [
+      { text: "Like and subscribe", style: { color: "#ff0000" } },
+      { text: "Like and subscribe", emphasis: true },
+    ]) {
+      const tl = timeline({
+        content: [run],
+        animation: { build: "word-by-word", emphasis: { kind: "color", color: "#ffd400" } },
+      });
+      const steps = exported(tl);
+      expect(steps, JSON.stringify(run)).toEqual([{ from: 0, to: 3, text: "Like and subscribe" }]);
+      for (const t of [0.5, 1.5, 2.5])
+        expect(previewed(tl, t), `${JSON.stringify(run)}: preview at ${t} s`).toBe(
+          exportedAt(steps, t),
+        );
+    }
+  });
+
+  it("several runs, one in its own colour: the export draws the whole line, and no run is cut into words", () => {
+    const tl = timeline({
+      content: [{ text: "Like and" }, { text: "subscribe", style: { color: "#ff0000" } }],
+      animation: { build: "word-by-word" },
+    });
+    expect(exported(tl)).toEqual([{ from: 0, to: 3, text: "Like and subscribe" }]);
+    const plan = resolveRenderPlan(toSecondsView(tl)).clips[0].text!;
+    expect(plan.karaoke?.map((k) => k.word)).toEqual(["Like and", "subscribe"]);
+  });
+});
+
+describe("the reveal cases the browser lane holds the preview to: the export draws each still (#467)", () => {
+  // Each case's still caption is what the reveal's step should draw at that frame. The browser lane holds the preview's
+  // picture of the reveal to its picture of the still (e2e/ui/parity.spec.ts); this holds the export's step to the
+  // export's own drawing of the still, line by line.
+  for (const c of REVEAL_CASES)
+    it(`${c.name}: ${c.what}`, () => {
+      const steps = exported(c.timeline(c.reveal));
+      const fps = c.timeline(c.reveal).canvas.fps!;
+      for (const [frame, fields] of c.stills) {
+        const still = exported(c.timeline(fields));
+        expect(still, `${c.name}: the still caption is one line set`).toHaveLength(1);
+        expect(linesOf(exportedAt(steps, frame / fps)), `${c.name}@${frame}`).toEqual(
+          linesOf(still[0].text),
+        );
+      }
+    });
+});
+
 describe("property: splitting a run into its words", () => {
   const word = fc.stringMatching(/^[A-Za-z]{1,8}$/);
   const fps = fc.constantFrom(24, 25, 30, 60);
   const build = fc.constantFrom<Any>({ preset: "word-reveal" }, { build: "word-by-word" });
+  const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
 
-  it("one run of words draws exactly as the words written one per run, in the export and the preview", () => {
+  it("where the centiseconds divide evenly among its words, one run draws exactly as the words written one per run", () => {
+    // Runs written one word per run each take their share of the caption rounded to a centisecond, while a run's words
+    // share the run's centiseconds exactly (the property below): where every share is a whole number of centiseconds
+    // the two are the same picture. `rate / gcd(rate, 100)` frames make a whole number of centiseconds.
     fc.assert(
       fc.property(
         fc.array(word, { minLength: 2, maxLength: 7 }),
-        fc.integer({ min: 10, max: 240 }),
+        fc.integer({ min: 1, max: 8 }),
         fps,
         build,
         fc.array(fc.double({ min: 0, max: 1, noNaN: true }), { minLength: 3, maxLength: 3 }),
-        (words, frames, rate, animation, at) => {
+        (words, per, rate, animation, at) => {
+          const frames = (rate / gcd(rate, 100)) * words.length * per;
           const clip = (content: Any) => ({ content, animation, timeline_out: frames });
           const one = timeline(clip([{ text: words.join(" ") }]), rate);
           const many = timeline(clip(words.map((text) => ({ text }))), rate);
@@ -332,6 +438,54 @@ describe("property: splitting a run into its words", () => {
         },
       ),
       { numRuns: 200 },
+    );
+  });
+
+  it("a run's words take exactly its time, however short: each is drawn before its run ends, and no other run moves", () => {
+    // Round 1 gave each word of a run its rounded share, at least a centisecond, and the last the rest, at least one:
+    // ten words in 0.06 s took 0.10 s and pushed the next run later, and the last of sixty words over 14.7 s was
+    // never drawn. Here runs last from one centisecond and hold up to forty words, so a word may get no centisecond of
+    // its own: it then comes on with the next word, and a step can show several words more than the one before.
+    const run = fc.record({
+      words: fc.array(fc.stringMatching(/^[a-z]{1,3}$/), { minLength: 1, maxLength: 40 }),
+      cs: fc.integer({ min: 1, max: 150 }),
+    });
+    fc.assert(
+      fc.property(fc.array(run, { minLength: 1, maxLength: 4 }), (runs) => {
+        const starts = runs.map((_, i) => runs.slice(0, i).reduce((s, r) => s + r.cs, 0));
+        const total = starts[runs.length - 1] + runs[runs.length - 1].cs;
+        const content = (text: (r: { words: string[] }) => string) =>
+          runs.map((r, i) => ({
+            text: text(r),
+            t_in: starts[i] / 100,
+            t_out: (starts[i] + r.cs) / 100,
+          }));
+        const clip = (c: Any) =>
+          timeline({
+            content: c,
+            animation: { build: "word-by-word", timing: "explicit" },
+            timeline_out: Math.ceil((total / 100) * 30) + 3,
+          });
+        const steps = exported(clip(content((r) => r.words.join(" "))));
+        const counts = steps.map((s) => s.text.split(/\s+/).filter(Boolean).length);
+        counts.slice(1).forEach((n, i) => expect(n, `step ${i + 1}`).toBeGreaterThan(counts[i]));
+        expect(steps[steps.length - 1].text).toBe(runs.flatMap((r) => r.words).join(" "));
+        // The caption with each run cut to its first word comes on run by run where the runs start.
+        const firsts = exported(clip(content((r) => r.words[0])));
+        const showing = (n: number) => steps[counts.findIndex((c) => c >= n)];
+        let before = 0;
+        runs.forEach((r, i) => {
+          expect(showing(before + 1).from, `run ${i} comes on where it starts`).toBe(
+            firsts[i].from,
+          );
+          expect(
+            showing(before + r.words.length).from,
+            `run ${i}'s last word comes on before the run ends`,
+          ).toBeLessThan((starts[i] + r.cs) / 100);
+          before += r.words.length;
+        });
+      }),
+      { numRuns: 300 },
     );
   });
 });
