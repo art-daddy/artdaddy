@@ -338,12 +338,15 @@ async function watchedExport(t, file, { overwrite = false, label, onRunning, end
 const JOIN_BUG = "A watermarked streamed export sometimes loses the last frame of the video before the end card";
 
 /** The three frames around the join of the video and the end card (`videoFrames` is the video's length in frames), as small grey
- *  thumbnails: how far the video's last frame is from the one before it, and from the frame after it. */
+ *  thumbnails: how far the video's last frame is from the one before it, and from the frame after it. `kept` is null when the two
+ *  distances cannot tell (the video ends on a picture like the end card's). Null when the frames cannot be read.
+ *  `-fps_mode passthrough`: without it ffmpeg pads a long file's trimmed frames from zero with copies of the first one (a 600 s
+ *  export gave 12,958 copies of one frame, overflowed the buffer and read as "lost", 8 Dec 2026). */
 function joinOf(file, videoFrames) {
   const n = 96 * 54;
-  const r = spawnSync(ffmpeg(), ["-v", "error", "-i", file, "-map", "0:v", "-vf", `trim=start_frame=${videoFrames - 2}:end_frame=${videoFrames + 1},scale=96:54:flags=area,format=gray`, "-f", "rawvideo", "-"], { maxBuffer: 64 * 1024 * 1024, windowsHide: true });
+  const r = spawnSync(ffmpeg(), ["-v", "error", "-i", file, "-map", "0:v", "-vf", `trim=start_frame=${videoFrames - 2}:end_frame=${videoFrames + 1},scale=96:54:flags=area,format=gray`, "-fps_mode", "passthrough", "-f", "rawvideo", "-"], { maxBuffer: 1024 * 1024, windowsHide: true });
   const b = r.stdout;
-  if (!b || b.length < 3 * n) return null;
+  if (r.error || r.status !== 0 || !b || b.length !== 3 * n) return null;
   const mad = (x, y) => {
     let s = 0;
     for (let i = 0; i < n; i++) s += Math.abs(b[x + i] - b[y + i]);
@@ -351,7 +354,7 @@ function joinOf(file, videoFrames) {
   };
   const before = mad(0, n);
   const join = mad(n, 2 * n);
-  return { before, join, kept: before < 20 && join > 20 };
+  return { before, join, kept: before < 20 && join > 20 ? true : before > 20 && join < 20 ? false : null };
 }
 
 /** The delivered file, judged: its streams and length, every frame decoding, the frame before the end card, and its SHA-256 and frame count. */
@@ -365,7 +368,9 @@ async function judged(t, file, { width, height, seconds }) {
     spawnSync(ffprobe(), ["-v", "error", "-threads", "0", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", file], { encoding: "utf8" }).stdout.trim(),
   );
   const join = joinOf(file, Math.round(seconds * 30));
-  t.knownBug(JOIN_BUG, "the frame before the end card is the video's own last frame", !!join?.kept, JSON.stringify(join));
+  if (!join) t.check("the frames around the end card's join can be read", false, "three frames expected");
+  else if (join.kept === null) t.note(`the frame before the end card cannot be judged on this project: ${JSON.stringify(join)}`);
+  else t.knownBug(JOIN_BUG, "the frame before the end card is the video's own last frame", join.kept, JSON.stringify(join));
   return { sha256: await sha256(file), bytes: info.size, frames, duration: info.duration, video: info.video, audio: info.audio, join };
 }
 
@@ -408,7 +413,7 @@ async function judgedAgainstEarlier(t, how, file, encoder) {
   if (reference) {
     const label = `${how}: the file is byte for byte the one this project made before on ${encoder ?? "the same encoder"}`;
     const detail = `${got.sha256} (join ${JSON.stringify(got.join)}) vs ${reference.sha256} (join ${JSON.stringify(reference.join)})`;
-    if (!!got.join?.kept === !!reference.join?.kept) t.check(label, got.sha256 === reference.sha256, detail);
+    if (got.join?.kept === reference.join?.kept) t.check(label, got.sha256 === reference.sha256, detail);
     else t.knownBug(JOIN_BUG, label, got.sha256 === reference.sha256, detail);
   } else {
     shared.shaBy[encoder] = { sha256: got.sha256, join: got.join };
