@@ -354,11 +354,20 @@ describe.skipIf(!process.env.VITEST)(
         content: [{ text: LIKE }],
         animation: { preset: "word-reveal" },
       });
-      let worst = 0;
-      for (let i = 0; i < perWord.px.length; i++)
+      // The same words arrive on the same frames, give or take the one frame a step that starts between two frames can
+      // land on (CI's Linux export put the third word on frame 100 once and 101 once, at 3.34 s), and each word's
+      // picture is the same picture.
+      const report = `one run ${JSON.stringify(oneRun.at)} against one word per item ${JSON.stringify(perWord.at)}`;
+      expect(oneRun.at.length, report).toBe(perWord.at.length);
+      oneRun.at.forEach((f, k) =>
+        expect(Math.abs(f - perWord.at[k]), report).toBeLessThanOrEqual(1),
+      );
+      for (const frame of [25, 75, 125]) {
+        let worst = 0;
         for (let p = 0; p < W * H; p++)
-          worst = Math.max(worst, Math.abs(perWord.px[i][p] - oneRun.px[i][p]));
-      expect(worst, "one run against one word per item, every frame").toBeLessThanOrEqual(8);
+          worst = Math.max(worst, Math.abs(perWord.px[frame][p] - oneRun.px[frame][p]));
+        expect(worst, `${report}: frame ${frame}`).toBeLessThanOrEqual(8);
+      }
     }, 240_000);
 
     // --- 3. Captions that are not word by word: drawn as before (whole), whatever they are written as. ---
