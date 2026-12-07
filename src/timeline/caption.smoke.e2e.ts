@@ -164,6 +164,25 @@ async function inkBox(
   });
 }
 
+/** The gray (luma) pixels of the frame at `t`, row by row. */
+async function gray(ff: string, mp4: string, t: number, w: number, h: number): Promise<Buffer> {
+  return trackProbe(async () => {
+    const raw = path.join(await scratch(), "frame.gray");
+    await run(
+      ff,
+      ["-y", "-ss", String(t), "-i", mp4, "-frames:v", "1", "-f", "rawvideo"].concat([
+        "-pix_fmt",
+        "gray",
+        raw,
+      ]),
+    );
+    const px = await fsp.readFile(raw);
+    if (px.length !== w * h)
+      throw new Error(`Incomplete gray frame: expected ${w * h} bytes, received ${px.length}`);
+    return px;
+  });
+}
+
 /** Stage the plan's .ass + referenced fonts into `cwd` (mirrors runRenderPlan) and render. The graph
  *  references the .ass by BARE name, so it must run with `cwd` = the scratch dir. */
 async function render(ff: string, cwd: string, timeline: Timeline): Promise<string> {
@@ -644,6 +663,60 @@ describe.skipIf(!FF)("caption pixel smoke (bundled libass)", () => {
     expect(rightEarly, "the first Arabic word should be on the right at 0.2s").toBeGreaterThan(150);
     expect(leftEarly, "words not yet revealed must leave the left half empty").toBeLessThan(60);
     expect(leftLate, "the last words should arrive on the left").toBeGreaterThan(150);
+  });
+
+  // art-daddy/backlog#467: a word-by-word caption written as ONE run ("Like and subscribe" with the word-reveal
+  // preset, as the agent often writes it) was burned in whole for its whole time. Read off the exported frames at
+  // each word's time: the ink reaches further right word by word while the first word stays put (the line does not
+  // reflow), and each frame is the picture the same words written one per run give.
+  it("a word-by-word caption written as one run grows a word at a time", async () => {
+    const [W, H] = [640, 240];
+    const caption = (content: unknown) =>
+      ({
+        canvas: { width: W, height: H, fps: 30 },
+        tracks: [
+          {
+            id: "t",
+            kind: "text",
+            z: 0,
+            clips: [
+              {
+                kind: "text",
+                content,
+                timeline_in: 0,
+                timeline_out: 3,
+                animation: { preset: "word-reveal" },
+                style: { color: "#ffffff", font: "Poppins", size: 40 },
+              },
+            ],
+          },
+        ],
+      }) as unknown as Timeline;
+    const one = await render(FF!, await scratch(), caption([{ text: "Like and subscribe" }]));
+    const perWord = await render(
+      FF!,
+      await scratch(),
+      caption([{ text: "Like" }, { text: "and" }, { text: "subscribe" }]),
+    );
+    const times = [0.5, 1.5, 2.5]; // inside the first, second and third word's third of the caption
+    const ink = [];
+    for (const t of times) ink.push(await inkBox(FF!, one, t, W, H));
+    expect(ink[0].width, "the first word is on screen").toBeGreaterThan(20);
+    expect(ink[1].x1, "the second word arrives to the right").toBeGreaterThan(ink[0].x1 + 20);
+    expect(ink[2].x1, "the third word arrives to the right").toBeGreaterThan(ink[1].x1 + 20);
+    for (const box of ink.slice(1))
+      expect(Math.abs(box.x0 - ink[0].x0), "the first word stays where it was").toBeLessThanOrEqual(
+        2,
+      );
+    for (const [i, t] of times.entries()) {
+      const [a, b] = [await gray(FF!, one, t, W, H), await gray(FF!, perWord, t, W, H)];
+      let worst = 0;
+      for (let p = 0; p < a.length; p++) worst = Math.max(worst, Math.abs(a[p] - b[p]));
+      expect(
+        worst,
+        `at ${t} s against the same words one per run (ink ${JSON.stringify(ink[i])})`,
+      ).toBeLessThanOrEqual(8);
+    }
   });
 
   // UJ-029: a long Japanese caption ran off both edges of the frame, because libass breaks lines only
