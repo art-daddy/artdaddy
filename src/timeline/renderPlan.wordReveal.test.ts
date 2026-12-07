@@ -6,7 +6,8 @@
 // where `\alpha&HFF&` hides what follows), and the preview's text layer at the same moments. The pixels are in
 // caption.smoke.e2e.ts (the real ffmpeg) and the whole-frame parity case `word-reveal-one-run` (export and preview).
 //
-// Round 2 (the review of round 1): a run's words take exactly the run's time, however short it is.
+// Round 2 (the review of round 1): a run's words take exactly the run's time, however short it is; and a caption whose
+// runs carry their own look is not split, as the export draws it whole.
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
@@ -309,6 +310,38 @@ describe("a run's words take exactly the run's time (#467, round 2)", () => {
     expect(steps[59].from).toBeLessThan(14.7);
     expect(steps[59].to).toBe(14.7);
     expect(previewed(tl, 440 / 30), "the preview's last frame").toBe(words.join(" "));
+  });
+});
+
+describe("a caption whose runs carry their own look is not split (#467, round 2)", () => {
+  it("one run in its own colour, or a hero run: the export and the preview both draw the whole line throughout", () => {
+    // The review's case: the export draws a caption whose runs carry their own look from its runs, whole, so the
+    // preview stepped through words the export never reveals. Before the split both drew the whole line.
+    for (const run of [
+      { text: "Like and subscribe", style: { color: "#ff0000" } },
+      { text: "Like and subscribe", emphasis: true },
+    ]) {
+      const tl = timeline({
+        content: [run],
+        animation: { build: "word-by-word", emphasis: { kind: "color", color: "#ffd400" } },
+      });
+      const steps = exported(tl);
+      expect(steps, JSON.stringify(run)).toEqual([{ from: 0, to: 3, text: "Like and subscribe" }]);
+      for (const t of [0.5, 1.5, 2.5])
+        expect(previewed(tl, t), `${JSON.stringify(run)}: preview at ${t} s`).toBe(
+          exportedAt(steps, t),
+        );
+    }
+  });
+
+  it("several runs, one in its own colour: the export draws the whole line, and no run is cut into words", () => {
+    const tl = timeline({
+      content: [{ text: "Like and" }, { text: "subscribe", style: { color: "#ff0000" } }],
+      animation: { build: "word-by-word" },
+    });
+    expect(exported(tl)).toEqual([{ from: 0, to: 3, text: "Like and subscribe" }]);
+    const plan = resolveRenderPlan(toSecondsView(tl)).clips[0].text!;
+    expect(plan.karaoke?.map((k) => k.word)).toEqual(["Like and", "subscribe"]);
   });
 });
 
