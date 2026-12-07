@@ -7,7 +7,7 @@
 //   - WHERE THE READ RUNS: the final command the export hands the app process, run by the shipped ffmpeg, spreads its work over several threads (no
 //     thread does half of it), where the same command reading on one thread, the command before #474, puts most of it on one thread;
 //   - THE SAME FILE: the delivered file is byte for byte the file that one-thread read makes, so the frames handed to the encoder did not change;
-//   - MEMORY: the faster read holds at most about two frames more per added thread (its output frame and its packet), never more.
+//   - MEMORY: the faster read holds at most about two frames more (a decoded frame and its packet) for each slice past the first, never more.
 // The picture is a still frame of noise on a 1080p canvas, delivered at 480p: ffv1 decodes every pixel of every 1080p frame of the intermediate,
 // while x264 encodes a quarter of the pixels of a picture that does not change, so the read is most of the final's work and the reading can tell
 // where it ran. The steps here hand the intermediate over in files (the app hands it over a pipe); what reads it is the same command.
@@ -232,12 +232,13 @@ describe("the streamed final's read of its intermediate", () => {
     expect(oneShare, `one-thread read: ${label(oneThread!.use)}`).toBeGreaterThan(0.6);
     expect(builtShare, `the export's own read: ${label(built!.use)}`).toBeLessThan(0.5);
 
-    // Memory: each thread added to the read holds about one frame and its packet more, and nothing else grows with it.
+    // Memory: the faster read holds at most about two frames more (a decoded frame and its packet) for each slice past the first, whatever
+    // the machine's processor count, and nothing else grows with it.
     if (built!.use.peakBytes !== null && oneThread!.use.peakBytes !== null) {
-      const final = runs.spec!.steps!.at(-1)!;
-      const added = Number(final[readThreadsAt(final)]) - 1;
+      const sliced = runs.spec!.args[runs.spec!.args.indexOf("-slices") + 1];
+      expect(Number(sliced), "the producers sliced the intermediate").toBeGreaterThan(1);
       expect(built!.use.peakBytes - oneThread!.use.peakBytes).toBeLessThanOrEqual(
-        added * 2 * FRAME_BYTES + 32 * 2 ** 20,
+        (Number(sliced) - 1) * 2 * FRAME_BYTES + 32 * 2 ** 20,
       );
     }
   }, 300_000);
