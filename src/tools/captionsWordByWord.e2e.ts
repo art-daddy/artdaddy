@@ -11,7 +11,7 @@
 //
 // ARTDADDY_QA_FRAMES=<dir> also keeps, per case, every measured frame (gray, one file) and its measurements there, so
 // two builds can be compared frame for frame (the QA receipt's "unchanged from before").
-import { promises as fsp } from "node:fs";
+import { existsSync, promises as fsp, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -29,14 +29,44 @@ import {
   srcSolid,
 } from "./__e2e";
 import { inspectTimelineTool } from "./inspect";
-import { transcriptCacheSlot } from "./transcribe";
+import { VOICE_FILTER_RESOURCE } from "./speechVoiceFilter";
+import { transcriptCacheSlot, whisperModelPath } from "./transcribe";
 import type { ClientToolContext } from "./context";
+import { shippedSidecar } from "../test/sidecars";
 import { applyOp, ensureTimeline, loadTimeline } from "../timeline/engine";
 import { whenExportEnds } from "../timeline/exportQueue";
 import { getTimelineTool, redoTool, undoTool } from "../timeline/ops";
 import { addClipsTool, addTextClipsTool, updateTextTool } from "../timeline/placement";
 import { setClipPropertiesTool } from "../timeline/props";
 import { exportTimelineTool } from "../timeline/render";
+
+// The voice filter's model where the installer puts it (resources/speech), as the speech lane (captionsSpeech.e2e.ts)
+// has it, so the real-speech case transcribes as the app does. Every other resource stays out of reach, as it is with
+// no app around: the export's branding among them, so no case's frames carry the watermark.
+vi.mock("@tauri-apps/api/path", async () => {
+  const p = await import("node:path");
+  return {
+    resolveResource: async (r: string) => {
+      if (!r.startsWith("resources/speech/")) throw new Error(`no app resources here (${r})`);
+      return p.resolve(process.cwd(), "src-tauri", r);
+    },
+  };
+});
+
+/** The committed recording of a known script (Windows' own voice, scripts/genSpeechFixture.ps1) and when each of its
+ *  words is said. */
+const SPOKEN = path.resolve(process.cwd(), "src/tools/__fixtures__/speech/spoken.ogg");
+const SPOKEN_WORDS = (
+  JSON.parse(readFileSync(SPOKEN.replace(/\.ogg$/, ".words.json"), "utf8")) as {
+    words: Array<{ word: string; start: number }>;
+  }
+).words;
+/** The real engine can run here: the shipped whisper-cli, the voice filter's model and the speech model already on
+ *  this PC (where the app looks for it from a project in the temp folder). This lane never downloads one. */
+const realSpeech =
+  !!shippedSidecar("whisper-cli") &&
+  existsSync(path.resolve(process.cwd(), "src-tauri", VOICE_FILTER_RESOURCE)) &&
+  existsSync(whisperModelPath(path.join(os.tmpdir(), "artdaddy-qa-b467-probe"), "small"));
 
 type Rec = Record<string, unknown>;
 
@@ -596,6 +626,62 @@ describe.skipIf(!process.env.VITEST)(
       240_000,
     );
 
+    // The same with real speech: the committed recording through the shipped whisper-cli and the speech model already
+    // on this PC (no download, no network), add_captions with the word-reveal preset, the export read frame by frame.
+    it.skipIf(!realSpeech)(
+      "add_captions over real speech with the word-reveal preset: each caption reveals its words, not the whole line",
+      async () => {
+        if (!ffmpegAvailable) return;
+        const { caps, frames } = await speechCaptions();
+        for (const [i, cap] of caps.entries()) {
+          const words = (cap.content as Array<{ text: string }>).map((w) => w.text.trim());
+          const at = arrivals(frames[i]);
+          // Two words the engine gives no time between share a frame; most words still arrive on their own.
+          expect(
+            at.length,
+            `caption ${i} ${JSON.stringify(words)} arrives at ${JSON.stringify(at)}`,
+          ).toBeGreaterThan(words.length / 2);
+          // The export's watermark sits in the corner of every frame: judged on the ink the line gains, not its total.
+          const last = frames[i][frames[i].length - 1];
+          expect(
+            gained(frames[i][0], last),
+            `caption ${i}: the line grows after its first frame`,
+          ).toBeGreaterThan(WORD_PX * (words.length - 1));
+        }
+      },
+      600_000,
+    );
+
+    // Known gap, art-daddy/backlog#468. With real speech too, a word whose transcript time comes after a pause inside the
+    // caption shows early, by the pauses before it ("it", said 0.43 s after "while" ends, shows about 0.56 s early on
+    // this recording), and a word the engine gives no length shows with the word before it. The same on client staging.
+    (realSpeech ? it.fails : it.skip)(
+      "add_captions over real speech with the word-reveal preset: each word appears when the transcript says it is spoken",
+      async () => {
+        if (!ffmpegAvailable) return;
+        const { caps, frames } = await speechCaptions();
+        const missed: string[] = [];
+        for (const [i, cap] of caps.entries()) {
+          const runs = cap.content as Array<{ text: string; t_in?: number }>;
+          for (const [k, run] of runs.entries()) {
+            if (!k || typeof run.t_in !== "number") continue;
+            // A word arrives when it is spoken: new ink between two frames a tenth of a second either side of its time.
+            const f = Math.round(run.t_in * FPS);
+            const [a, b] = [
+              frames[i][Math.max(0, f - 3)],
+              frames[i][Math.min(frames[i].length - 1, f + 3)],
+            ];
+            if (!a || !b || gained(a, b) < WORD_PX)
+              missed.push(`caption ${i} "${run.text}" at ${run.t_in.toFixed(2)} s`);
+          }
+        }
+        console.log(
+          `[qa-b467] real speech: words that did not arrive when the transcript says they are spoken: ${JSON.stringify(missed)}`,
+        ); // eslint-disable-line no-console
+        expect(missed).toEqual([]);
+      },
+      600_000,
+    );
     // --- 6. Editing: update_text, undo and redo; what get_timeline and inspect_timeline report. ---
 
     it("rewording the caption, then undo and redo: the export follows each, a word at a time", async () => {
@@ -733,6 +819,61 @@ describe.skipIf(!process.env.VITEST)(
     }, 240_000);
   },
 );
+
+/** The real-speech captions, made once for the cases that read them: the committed recording under a black clip,
+ *  add_captions with the word-reveal preset (the shipped whisper-cli, the speech model already on this PC), exported
+ *  through the app's export tool. Each caption with its frames. */
+let speechMade: Promise<{ caps: Rec[]; frames: Uint8Array[][] }> | null = null;
+function speechCaptions(): Promise<{ caps: Rec[]; frames: Uint8Array[][] }> {
+  speechMade ??= (async () => {
+    // Directly in the temp folder: from there the app finds the speech model where it is on this PC.
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "artdaddy-qa-b467-speech-"));
+    speechDirs.push(dir);
+    const ctx = mkCtx(dir);
+    await openE2EDoc(dir);
+    await ensureTimeline(ctx.store);
+    await applyOp(ctx.store, "canvas", (tl) => {
+      tl.canvas = { ...tl.canvas, width: W, height: H, fps: FPS };
+    });
+    const bed = await srcSolid(path.join(dir, "bed.mp4"), { color: "black", w: W, h: H, dur: 11 });
+    const placed = (await addClipsTool(
+      {
+        entries: [
+          { media_ref: await libRef(ctx, bed, "video"), timeline_in: 0 },
+          { media_ref: await libRef(ctx, SPOKEN, "audio"), timeline_in: 0 },
+        ],
+      },
+      ctx,
+    )) as Rec;
+    expect(placed.ok, JSON.stringify(placed)).toBe(true);
+    const r = (await addCaptionsTool({ animation: { preset: "word-reveal" } }, ctx)) as Rec;
+    expect(r.ok, JSON.stringify(r).slice(0, 600)).toBe(true);
+    const tl = await loadTimeline(ctx.store);
+    const caps = tl.tracks
+      .flatMap((t) => t.clips ?? [])
+      .filter((c) => c.kind === "text")
+      .sort((a, b) => Number(a.timeline_in) - Number(b.timeline_in)) as Rec[];
+    expect(caps.length, "captions made from the speech").toBeGreaterThan(1);
+    const file = await exported(ctx, "speech");
+    const frames: Uint8Array[][] = [];
+    for (const [i, cap] of caps.entries()) {
+      frames.push(
+        await framesOf(file, Number(cap.timeline_in), Number(cap.timeline_out), `speech-${i}`),
+      );
+      console.log(
+        `[qa-b467] real speech caption ${i} at frame ${String(cap.timeline_in)}: runs ${JSON.stringify(cap.content)}; words arrive at ${JSON.stringify(arrivals(frames[i]))}`,
+      ); // eslint-disable-line no-console
+    }
+    await keepNote("speech", { captions: caps, said: SPOKEN_WORDS });
+    return { caps, frames };
+  })();
+  return speechMade;
+}
+const speechDirs: string[] = [];
+afterAll(async () => {
+  for (const d of speechDirs)
+    await fsp.rm(d, { recursive: true, force: true }).catch(() => undefined);
+});
 
 /** Seed `ref`'s transcript where a finished transcription leaves it (whisper's JSON, in the app cache), so add_captions
  *  reads these words through its real door without running the speech engine (as captionsWholePath.e2e.ts does). */
