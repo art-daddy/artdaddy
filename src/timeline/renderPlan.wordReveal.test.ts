@@ -197,6 +197,59 @@ describe("a word-by-word caption written as one run reveals a word per step (#46
       animation: { build: "word-by-word" },
     });
     expect(exported(tl)).toEqual([{ from: 0, to: 3, text: "Like and subscribe" }]);
+    // An override of nothing but spaces draws nothing of its own, so the export draws the words (render.ts).
+    expect(exported(timeline({ ...tl.tracks[0].clips![0], raw_ass: "  " }))).toEqual(LIKE);
+  });
+
+  it("cases each word as the caption is cased", () => {
+    const tl = timeline({
+      content: [{ text: "LIKE And SUBSCRIBE" }],
+      style: { case: "lower" },
+      animation: { preset: "word-reveal" },
+    });
+    expect(exported(tl).map((s) => s.text)).toEqual(["like", "like and", "like and subscribe"]);
+  });
+
+  it("a run timed by its start alone runs to the next run's start, and its words share that", () => {
+    const tl = timeline({
+      content: [
+        { text: "Like", t_in: 0 },
+        { text: "and subscribe", t_in: 1 },
+        { text: "now", t_in: 2 },
+      ],
+      animation: { build: "word-by-word", timing: "explicit" },
+    });
+    expect(exported(tl)).toEqual([
+      { from: 0, to: 1, text: "Like" },
+      { from: 1, to: 1.5, text: "Like and" },
+      { from: 1.5, to: 2, text: "Like and subscribe" },
+      { from: 2, to: 3, text: "Like and subscribe now" },
+    ]);
+  });
+
+  it("reads a run's own times only under explicit or transcript timing", () => {
+    // Even timing (none named): both runs get half the caption, whatever times they carry.
+    const tl = timeline({
+      content: [{ text: "Like and", t_in: 0.2, t_out: 0.4 }, { text: "subscribe" }],
+      animation: { build: "word-by-word" },
+    });
+    expect(exported(tl)).toEqual([
+      { from: 0, to: 0.75, text: "Like" },
+      { from: 0.75, to: 1.5, text: "Like and" },
+      { from: 1.5, to: 3, text: "Like and subscribe" },
+    ]);
+  });
+
+  it("a run with no text in it neither stops the caption nor moves the other runs", () => {
+    const tl = timeline({
+      content: [{ text: "Like and" }, null, { emphasis: false }, { text: "subscribe" }],
+      animation: { build: "word-by-word" },
+    });
+    const steps = exported(tl);
+    expect(steps[0]).toEqual({ from: 0, to: 0.38, text: "Like" });
+    expect(steps[1].from).toBe(0.38);
+    expect(steps[steps.length - 1].from).toBe(2.25); // three runs of 0.75 s before it, as before the split
+    expect(steps[steps.length - 1].text.split(/\s+/)).toEqual(["Like", "and", "subscribe"]);
   });
 
   it("the plan every reader shares holds the words, so a reader of the plan sees what the export draws", () => {

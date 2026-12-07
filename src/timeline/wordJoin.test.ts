@@ -165,7 +165,7 @@ describe("splitWords: one run of caption text cut into the words a word-by-word 
     expect(splitWords("  Like   and\tsubscribe  ")).toEqual(["Like", "and", "subscribe"]);
     expect(splitWords("Like, and subscribe!")).toEqual(["Like,", "and", "subscribe!"]);
     expect(splitWords("one")).toEqual(["one"]);
-    for (const none of ["", "   ", "\n", " \r\n \t"])
+    for (const none of ["", "   ", "\n", "\r", " \r\n \t"])
       expect(splitWords(none), JSON.stringify(none)).toEqual([]);
   });
 
@@ -192,6 +192,7 @@ describe("splitWords: one run of caption text cut into the words a word-by-word 
     expect(splitWords("世界 Hello")).toEqual(["世界", " Hello"]);
     expect(joinWords(splitWords("東京 大阪"))).toBe("東京 大阪");
     expect(joinWords(splitWords("東京\u3000大阪"))).toBe("東京\u3000大阪");
+    expect(splitWords("東京\u3000大阪")).toEqual(["東京\u3000", "大阪"]);
   });
 
   it("property: the words join back into the run as it reads, in any script", () => {
@@ -216,6 +217,7 @@ describe("splitWords: one run of caption text cut into the words a word-by-word 
       "  ",
       "\t",
       "\n",
+      "\r",
       "\r\n",
       "\u3000",
       "\u00a0",
