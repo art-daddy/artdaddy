@@ -21,9 +21,9 @@ const LOCAL_API = "http://127.0.0.1:8000";
 
 // VITE_API_BASE_URL wins when it is set. Without it, only a production bundle (`vite build` in its
 // default mode, what `tauri build` bundles) talks to the production server; a page from the dev
-// server (`npm run dev`, `tauri dev`), a `--mode e2e` bundle and the tests talk to the local one, so
-// a page started by hand never reaches production because nobody set a variable
-// (art-daddy/backlog#442).
+// server (`npm run dev`, `tauri dev`), a `--mode e2e` bundle and every other mode talk to the local
+// one, so a page started by hand never reaches production because nobody set a variable
+// (art-daddy/backlog#442). The unit tests name a server of their own (vitest.config.ts).
 const BUILD_DEFAULT = normalize(
   import.meta.env.VITE_API_BASE_URL ??
     (import.meta.env.MODE === "production" ? PRODUCTION_API : LOCAL_API),

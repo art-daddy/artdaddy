@@ -9,9 +9,9 @@
 // (`data_folder`, src-tauri/src/build_profile.rs): `identity.dataFolder` only in
 // a production build of the shipped app, `identity.testDataFolder` in every dev
 // and QA build, so a test build never opens the owner's projects
-// (art-daddy/backlog#465). `src-tauri/src/lib.rs` moves an old folder name into
-// place at startup, and the Python twin must be changed in the same commit or
-// the two roots diverge.
+// (art-daddy/backlog#465); the Python twin knows only the shipped folder.
+// `src-tauri/src/lib.rs` moves an old folder name into place at startup, and the
+// Python twin must be changed in the same commit or the two roots diverge.
 // Honors the same `*_DATA_DIR` / `*_PROJECTS_DIR` dev overrides as the server
 // (read via a Tauri command; absent -> default).
 import { IDENTITY } from "../brand";

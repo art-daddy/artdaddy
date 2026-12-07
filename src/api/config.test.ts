@@ -77,7 +77,7 @@ describe("api base configuration", () => {
 
 // Which server a build talks to when nothing is stored (art-daddy/backlog#442): the production server only from a
 // production bundle (`vite build` in its default mode, what `tauri build` bundles); a page from the dev server, a
-// `--mode e2e` bundle and the tests talk to the local one. VITE_API_BASE_URL still wins, so the lanes and the release
+// `--mode e2e` bundle and any other mode talk to the local one. VITE_API_BASE_URL still wins, so the lanes and the release
 // workflows that set it keep the server they name.
 describe("the server a build talks to by default", () => {
   const PRODUCTION =
