@@ -1,7 +1,7 @@
 // The invariant: every request goes to the CURRENTLY configured server, read at
 // call time. A stale snapshot is the whole failure mode here — the app would keep
 // talking to the old backend while the UI showed the new one.
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 describe("api base configuration", () => {
   beforeEach(() => {
@@ -72,6 +72,64 @@ describe("api base configuration", () => {
     setApiBase("https://alpha.example.com");
     setApiBase("https://alpha.example.com/"); // normalises to the same origin
     expect(seen).toEqual(["https://alpha.example.com"]);
+  });
+});
+
+// Which server a build talks to when nothing is stored (art-daddy/backlog#442): the production server only from a
+// production bundle (`vite build` in its default mode, what `tauri build` bundles); a page from the dev server, a
+// `--mode e2e` bundle and the tests talk to the local one. VITE_API_BASE_URL still wins, so the lanes and the release
+// workflows that set it keep the server they name.
+describe("the server a build talks to by default", () => {
+  const PRODUCTION =
+    "https://akaru-server.ambitioustree-4d826744.centralindia.azurecontainerapps.io";
+  const LOCAL = "http://127.0.0.1:8000";
+
+  beforeEach(() => {
+    localStorage.clear();
+    vi.resetModules();
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  /** A page built in `mode`, with VITE_API_BASE_URL set to `configured` (or not set at all). */
+  async function pageBuilt(mode: string, configured: string | undefined) {
+    vi.stubEnv("MODE", mode);
+    vi.stubEnv("VITE_API_BASE_URL", configured);
+    const { apiBase, defaultApiBase } = await import("./config");
+    return { first: apiBase(), shipped: defaultApiBase() };
+  }
+
+  it("is the production server for a production bundle, as it always was", async () => {
+    // Written out: the release workflows set the same address, and nothing here may move an installed app's server.
+    expect(await pageBuilt("production", undefined)).toEqual({
+      first: PRODUCTION,
+      shipped: PRODUCTION,
+    });
+  });
+
+  it.each(["development", "e2e", "test", "staging", ""])(
+    "is the local server for a bundle built in mode %j, never production",
+    async (mode) => {
+      expect(await pageBuilt(mode, undefined)).toEqual({ first: LOCAL, shipped: LOCAL });
+    },
+  );
+
+  it("is whatever VITE_API_BASE_URL names, in every mode", async () => {
+    for (const mode of ["production", "development", "e2e"]) {
+      for (const configured of [
+        "http://127.0.0.1:8790",
+        `${PRODUCTION}/`,
+        "https://alpha.example.com",
+      ]) {
+        vi.resetModules();
+        const named = configured.replace(/\/+$/, "");
+        expect(await pageBuilt(mode, configured), `${mode} ${configured}`).toEqual({
+          first: named,
+          shipped: named,
+        });
+      }
+    }
   });
 });
 

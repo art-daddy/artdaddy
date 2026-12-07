@@ -1,8 +1,9 @@
 // The identity the timed desktop lanes' app is built and run under: its own identifier and sign-in link scheme, never
 // the installed app's (qa skill, rule 12). A debug build with the shipped config shares the installed ArtDaddy's web
 // view storage and single-instance key, and on Windows takes over its `artdaddy://` sign-in link: on 26 Nov such runs
-// pointed the owner's link at a lab build. Not separated by an identifier: the saved sign-in itself, which every build
-// keeps under the installed app's keychain entry (KEYCHAIN_SERVICE in src-tauri/src/lib.rs; see standInServer.mjs).
+// pointed the owner's link at a lab build. Its data folder and saved sign-in are its own because it is a test build, not
+// because of the identifier alone (src-tauri/src/build_profile.rs: only a production build of the shipped app uses the
+// installed app's).
 // The pattern of e2e/desktop/export/app.mjs: TAURI_CONFIG at build time (`cargo build` reads it, as `tauri dev` does).
 // scripts/qa/nightlyTiming.ps1 and the desktop-e2e job in .github/workflows/ci.yml build with it and serve the page
 // where devUrl says:

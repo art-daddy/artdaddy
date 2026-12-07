@@ -11,6 +11,7 @@
     "bundleIdentifier": "com.artdaddy.app",
     "dataFolder": "ArtDaddy",
     "legacyDataFolders": ["Akaru"],
+    "testDataFolder": "ArtDaddy-test",
     "legacyProductNames": ["akaru"],
     "sidecarPrefix": "artdaddy",
     "envPrefix": "ARTDADDY"

@@ -1,3 +1,4 @@
+mod build_profile;
 mod fdlimit;
 #[cfg(desktop)]
 mod jobs;
@@ -693,6 +694,7 @@ pub fn run() {
       open_community_link,
       reveal_mcp_bundle,
       open_desktop_auth,
+      data_folder,
       store_refresh_token,
       load_refresh_token,
       clear_refresh_token,
@@ -742,7 +744,8 @@ pub fn run() {
     probe_media_file,
     read_file_head,
     read_file_range,
-    host_platform
+    host_platform,
+    data_folder
   ]);
 
   builder
@@ -882,10 +885,9 @@ fn open_desktop_auth(app: tauri::AppHandle, url: String) -> Result<(), String> {
 }
 
 /// Where the desktop-auth refresh token lives: the OS's own secure credential store (macOS
-/// Keychain / Windows Credential Manager / Linux Secret Service). On Linux with no Secret Service
-/// at all, a file only the user can read instead (token_store.rs).
-#[cfg(desktop)]
-const KEYCHAIN_SERVICE: &str = "com.artdaddy.app";
+/// Keychain / Windows Credential Manager / Linux Secret Service), under this build's service
+/// (build_profile.rs: the shipped app's only in a production build). On Linux with no Secret
+/// Service at all, a file only the user can read instead (token_store.rs).
 #[cfg(desktop)]
 const KEYCHAIN_ACCOUNT: &str = "desktop-auth-refresh-token";
 
@@ -908,22 +910,21 @@ fn clear_refresh_token_at(service: &str, account: &str) -> Result<(), String> {
 }
 
 /// The OS credential store when the OS has one (the Linux store finds out once per process), and
-/// on Linux the private file the session falls back to without one.
+/// on Linux the private file the session falls back to without one. Both are this build's own
+/// (build_profile.rs): a test build never reads, replaces or clears the shipped app's sign-in.
 #[cfg(desktop)]
 fn token_vaults(
   app: &tauri::AppHandle,
 ) -> (Option<token_store::KeyringVault<'static>>, Option<token_store::FileVault>) {
+  let profile = build_profile_of(app);
   #[cfg(target_os = "linux")]
   let config = {
     use tauri::Manager;
-    app.path().app_config_dir().ok()
+    app.path().app_config_dir().ok().map(|dir| profile.token_folder(dir))
   };
   #[cfg(not(target_os = "linux"))]
-  let config = {
-    let _ = app;
-    None
-  };
-  token_vaults_at(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, config)
+  let config = None;
+  token_vaults_at(&profile.keychain_service, KEYCHAIN_ACCOUNT, config)
 }
 
 #[cfg(desktop)]
@@ -1199,18 +1200,26 @@ fn reveal_in_file_manager(path: &std::path::Path) {
   }
 }
 
-/// Must match `identity.dataFolder` in src/brand.json (brand.drift.test.ts enforces it).
-#[cfg(desktop)]
-const DATA_FOLDER: &str = "ArtDaddy";
-/// Must match `identity.legacyDataFolders`. Only ever append: dropping a name orphans
-/// whoever is still on it.
-#[cfg(desktop)]
-const LEGACY_DATA_FOLDERS: &[&str] = &["Akaru"];
+/// This build's places (build_profile.rs): the shipped app's data folder and saved sign-in only in
+/// a production build, a test build's own otherwise. Kept for the process: its identifier and the
+/// way it was compiled cannot change while it runs.
+fn build_profile_of<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> &'static build_profile::Profile {
+  static PROFILE: std::sync::OnceLock<build_profile::Profile> = std::sync::OnceLock::new();
+  PROFILE.get_or_init(|| build_profile::resolve(&app.config().identifier, build_profile::PRODUCTION_BUILD))
+}
 
-/// Every project lives in `<appData>/<DATA_FOLDER>`, and that folder is named after the
+/// The name of this build's data folder, which the page joins to the OS data folder
+/// (src/tools/dataRoot.ts). The page cannot work it out by itself: whether this is the shipped
+/// app is known only here.
+#[tauri::command]
+fn data_folder(app: tauri::AppHandle) -> &'static str {
+  build_profile_of(&app).data_folder
+}
+
+/// Every project lives in `<appData>/<data folder>`, and that folder is named after the
 /// app — so renaming the app would hide all of someone's work. This moves the old folder
 /// into place before the webview exists, which is the only point where nothing can be
-/// holding a path yet.
+/// holding a path yet. Only the shipped app has old names: a test build moves nothing.
 ///
 /// Deliberately re-checked on EVERY launch rather than recorded as done once: the guard is
 /// "the new name is absent and an old one is present", so a rename that loses to a lock
@@ -1224,32 +1233,34 @@ const LEGACY_DATA_FOLDERS: &[&str] = &["Akaru"];
 fn migrate_data_folder(app: &tauri::AppHandle) {
   use tauri::Manager;
   if let Ok(base) = app.path().data_dir() {
-    migrate_data_folder_in(&base);
+    migrate_data_folder_in(&base, build_profile_of(app));
   }
 }
 
 /// Split from the Tauri handle so it can be driven against a real directory in tests —
 /// the thing worth proving is that the files arrive, not that the call was made.
 #[cfg(desktop)]
-fn migrate_data_folder_in(base: &std::path::Path) {
-  let current = base.join(DATA_FOLDER);
-  let stale: Vec<&&str> = LEGACY_DATA_FOLDERS
+fn migrate_data_folder_in(base: &std::path::Path, profile: &build_profile::Profile) {
+  let folder = profile.data_folder;
+  let current = base.join(folder);
+  let stale: Vec<&&str> = profile
+    .legacy_data_folders
     .iter()
     .filter(|n| base.join(n).is_dir())
     .collect();
 
   if current.exists() {
     for old in stale {
-      log::warn!("project data exists under both {old} and {DATA_FOLDER}; leaving {old} untouched");
+      log::warn!("project data exists under both {old} and {folder}; leaving {old} untouched");
     }
     return;
   }
 
   let Some(old) = stale.first() else { return };
   match std::fs::rename(base.join(old), &current) {
-    Ok(()) => log::info!("moved project data from {old} to {DATA_FOLDER}"),
+    Ok(()) => log::info!("moved project data from {old} to {folder}"),
     // Not fatal: the projects are still under the old name and the next launch retries.
-    Err(e) => log::error!("could not move project data from {old} to {DATA_FOLDER}: {e}"),
+    Err(e) => log::error!("could not move project data from {old} to {folder}: {e}"),
   }
 }
 
@@ -2074,16 +2085,43 @@ mod tests {
     base.join(folder).join("projects/podcasts_9947b1/internals/timeline.json")
   }
 
+  /// The shipped app's places: what an installed release migrates.
+  #[cfg(desktop)]
+  fn shipped() -> super::build_profile::Profile {
+    super::build_profile::resolve(super::build_profile::SHIPPED_IDENTIFIER, true)
+  }
+
+  /// A test build (a dev build of the shipped identifier, a QA lane's identity) on a PC whose
+  /// shipped app has only its old folder: it must leave that folder exactly where it is, move
+  /// nothing into its own, and create neither.
+  #[test]
+  #[cfg(desktop)]
+  fn a_test_build_never_moves_the_shipped_apps_folders() {
+    for (tag, identifier) in [("mig_dev", "com.artdaddy.app"), ("mig_qa", "com.artdaddy.qa.mcp")] {
+      let test_build = super::build_profile::resolve(identifier, false);
+      let base = base_with(tag, &["Akaru/projects/podcasts_9947b1/internals"]);
+      fs::write(timeline_under(&base, "Akaru"), b"the owner's").unwrap();
+
+      super::migrate_data_folder_in(&base, &test_build);
+      super::migrate_data_folder_in(&base, &test_build);
+
+      assert_eq!(fs::read(timeline_under(&base, "Akaru")).unwrap(), b"the owner's", "{identifier}");
+      for folder in [super::build_profile::DATA_FOLDER, test_build.data_folder] {
+        assert!(!base.join(folder).exists(), "{identifier}: made {folder}");
+      }
+    }
+  }
+
   #[test]
   #[cfg(desktop)]
   fn a_project_made_under_the_old_name_is_still_there_after_the_rename() {
     let base = base_with("mig_move", &["Akaru/projects/podcasts_9947b1/internals"]);
     fs::write(timeline_under(&base, "Akaru"), b"{\"tracks\":[]}").unwrap();
 
-    super::migrate_data_folder_in(&base);
+    super::migrate_data_folder_in(&base, &shipped());
 
     assert_eq!(
-      fs::read(timeline_under(&base, super::DATA_FOLDER)).unwrap(),
+      fs::read(timeline_under(&base, super::build_profile::DATA_FOLDER)).unwrap(),
       b"{\"tracks\":[]}",
       "the timeline did not arrive under the new name"
     );
@@ -2096,10 +2134,10 @@ mod tests {
     let base = base_with("mig_twice", &["Akaru/projects/podcasts_9947b1/internals"]);
     fs::write(timeline_under(&base, "Akaru"), b"first").unwrap();
 
-    super::migrate_data_folder_in(&base);
-    super::migrate_data_folder_in(&base);
+    super::migrate_data_folder_in(&base, &shipped());
+    super::migrate_data_folder_in(&base, &shipped());
 
-    assert_eq!(fs::read(timeline_under(&base, super::DATA_FOLDER)).unwrap(), b"first");
+    assert_eq!(fs::read(timeline_under(&base, super::build_profile::DATA_FOLDER)).unwrap(), b"first");
   }
 
   /// The dangerous ordering: someone restores an old folder by hand after migrating.
@@ -2112,12 +2150,12 @@ mod tests {
       &["Akaru/projects/podcasts_9947b1/internals", "ArtDaddy/projects/podcasts_9947b1/internals"],
     );
     fs::write(timeline_under(&base, "Akaru"), b"old").unwrap();
-    fs::write(timeline_under(&base, super::DATA_FOLDER), b"new").unwrap();
+    fs::write(timeline_under(&base, super::build_profile::DATA_FOLDER), b"new").unwrap();
 
-    super::migrate_data_folder_in(&base);
+    super::migrate_data_folder_in(&base, &shipped());
 
     assert_eq!(fs::read(timeline_under(&base, "Akaru")).unwrap(), b"old");
-    assert_eq!(fs::read(timeline_under(&base, super::DATA_FOLDER)).unwrap(), b"new");
+    assert_eq!(fs::read(timeline_under(&base, super::build_profile::DATA_FOLDER)).unwrap(), b"new");
   }
 
   #[test]
@@ -2126,9 +2164,9 @@ mod tests {
     let base = base_with("mig_fresh", &[]);
     fs::create_dir_all(&base).unwrap();
 
-    super::migrate_data_folder_in(&base);
+    super::migrate_data_folder_in(&base, &shipped());
 
-    assert!(!base.join(super::DATA_FOLDER).exists(), "migration invented a data folder");
+    assert!(!base.join(super::build_profile::DATA_FOLDER).exists(), "migration invented a data folder");
   }
 
   /// Only names this app has actually used may be consumed. A neighbouring vendor's
@@ -2139,10 +2177,10 @@ mod tests {
     let base = base_with("mig_sibling", &["SomeOtherApp/projects"]);
     fs::write(base.join("SomeOtherApp/projects/theirs.json"), b"theirs").unwrap();
 
-    super::migrate_data_folder_in(&base);
+    super::migrate_data_folder_in(&base, &shipped());
 
     assert!(base.join("SomeOtherApp/projects/theirs.json").exists());
-    assert!(!base.join(super::DATA_FOLDER).exists());
+    assert!(!base.join(super::build_profile::DATA_FOLDER).exists());
   }
 
   // ── install links ──────────────────────────────────────────────────────────

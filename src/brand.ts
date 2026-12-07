@@ -19,11 +19,16 @@ export const BRAND = brand.brand;
  *    `com.artdaddy.app` on purpose: changing it strands every install that can
  *    currently auto-update, and they would need a manual reinstall, forever.
  *    It is invisible to users, so there is nothing to gain by touching it.
- *  - `dataFolder` — `<appData>/<dataFolder>` holds every project. Renaming it
- *    hides people's work unless `legacyDataFolders` carries the old name and the
- *    startup migration moves it (src-tauri/src/lib.rs).
+ *  - `dataFolder` — `<appData>/<dataFolder>` holds every project of the shipped
+ *    app. Renaming it hides people's work unless `legacyDataFolders` carries the
+ *    old name and the startup migration moves it (src-tauri/src/lib.rs).
  *  - `legacyDataFolders` — every name this app has ever stored data under, oldest
  *    last. Only ever append; dropping an entry orphans whoever is still on it.
+ *  - `testDataFolder` — `<appData>/<testDataFolder>` holds the projects of every
+ *    other build: dev builds and the QA lanes' builds, under any identifier. Only
+ *    a production build of the shipped app uses `dataFolder`
+ *    (src-tauri/src/build_profile.rs), so a test build never opens, changes or
+ *    signs out of the owner's.
  *  - `legacyProductNames` — every `productName` this app has been INSTALLED under.
  *    Windows NSIS keys its uninstall entry and install directory by product name,
  *    not by `bundleIdentifier`, so a rename installs a SECOND copy unless the

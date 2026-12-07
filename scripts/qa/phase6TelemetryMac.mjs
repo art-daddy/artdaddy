@@ -9,6 +9,8 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import os from "node:os";
 
+import { testDataRoot } from "../../e2e/desktop/webdriver.mjs";
+
 assert.equal(process.platform, "darwin", "This verifies the native macOS app");
 assert.ok(process.env.CI, "Run this isolated native-quit/process-death driver in CI only");
 const root = await mkdtemp(path.join(os.tmpdir(), "artdaddy-phase6-"));
@@ -135,7 +137,8 @@ execFileSync(
 const audioHash = createHash("sha256")
   .update(await readFile(audioPath))
   .digest("hex");
-await mkdir(path.join(os.homedir(), "Library", "Application Support", "ArtDaddy"), {
+// The data folder of the build under test: a QA identity, so the test builds' folder (src-tauri/src/build_profile.rs).
+await mkdir(testDataRoot(), {
   recursive: true,
 });
 const children = [];

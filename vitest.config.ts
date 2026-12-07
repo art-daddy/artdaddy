@@ -19,7 +19,15 @@ export default defineConfig({
     // Vite loads .env for tests too, so a REAL VITE_SENTRY_DSN would make initSentry()
     // arm the live project from the suite. Blank it at the baseline (not via stubEnv —
     // vi.unstubAllEnvs() would restore the real value).
-    env: { VITE_SENTRY_DSN: "" },
+    // The server address too: a page built in any mode but production now defaults to the local
+    // server (src/api/config.ts), where another run's QA server may be listening on this PC. The
+    // tests keep the shipped address instead, which the network guard refuses
+    // (src/test/networkGuard.ts), so a test that forgets to stub reaches no server at all.
+    env: {
+      VITE_SENTRY_DSN: "",
+      VITE_API_BASE_URL:
+        "https://akaru-server.ambitioustree-4d826744.centralindia.azurecontainerapps.io",
+    },
     setupFiles: ["./src/test/setup.ts"],
     // A wall-clock budget is not a property of a test. The pre-push run puts every test file on
     // every core at once, where a test takes two to three times as long as it does alone: the 5 s

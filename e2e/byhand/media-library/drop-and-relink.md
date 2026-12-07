@@ -21,7 +21,9 @@ The real OLE drag moves the PC's mouse and holds its button: run it only when no
 - A folder of footage: `reports/qa/media/byhand/shoot/` in this worktree (git-ignored) holding copies of
   `e2e/ui/media-library/fixtures/media/rgb_3s.mp4` named `wide.mp4`, `tone_2s.wav` named `room tone.wav`, and
   `notes.pdf` named `shot list.pdf`.
-- The project's folder: `%APPDATA%\ArtDaddy\projects\<project id>` (the id is in the app's address, `/p/<id>`).
+- The project's folder: `%APPDATA%\ArtDaddy-test\projects\<project id>`, the test builds' data folder, where a dev
+  build keeps its projects (the id is in the app's address, `/p/<id>`). The installed app's `%APPDATA%\ArtDaddy` is
+  never read or changed here.
   Each check "on disk" below reads its `internals\library.json` and `internals\timeline.json` from a shell.
 
 ## Steps (each with what must be true after it)

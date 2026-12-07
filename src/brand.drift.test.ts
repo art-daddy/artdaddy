@@ -86,10 +86,22 @@ describe("the app's names have one source of truth", () => {
   it("the startup migration knows the same folder names as the resolver", () => {
     // These two disagreeing is the one bug that loses people's projects: the app would
     // move the data somewhere the TypeScript side never looks.
-    const rs = read("src-tauri/src/lib.rs");
-    expect(rs).toContain(`const DATA_FOLDER: &str = "${IDENTITY.dataFolder}";`);
+    const rs = read("src-tauri/src/build_profile.rs");
+    expect(rs).toContain(`pub const SHIPPED_IDENTIFIER: &str = "${IDENTITY.bundleIdentifier}";`);
+    expect(rs).toContain(`pub const DATA_FOLDER: &str = "${IDENTITY.dataFolder}";`);
     const legacy = IDENTITY.legacyDataFolders.map((n) => `"${n}"`).join(", ");
-    expect(rs).toContain(`const LEGACY_DATA_FOLDERS: &[&str] = &[${legacy}];`);
+    expect(rs).toContain(`pub const LEGACY_DATA_FOLDERS: &[&str] = &[${legacy}];`);
+  });
+
+  it("test builds keep their data in a folder of their own, beside the shipped app's", () => {
+    // The shell names it to the page (build_profile.rs) and the lanes look in it (e2e/desktop/webdriver.mjs). The
+    // shipped folder or an old name of it here would put every dev and QA build back in the owner's projects.
+    expect(read("src-tauri/src/build_profile.rs")).toContain(
+      `pub const TEST_DATA_FOLDER: &str = "${IDENTITY.testDataFolder}";`,
+    );
+    expect(IDENTITY.testDataFolder).toMatch(/^[A-Za-z0-9][A-Za-z0-9 ._-]*[A-Za-z0-9]$/);
+    for (const shipped of [IDENTITY.dataFolder, ...IDENTITY.legacyDataFolders])
+      expect(IDENTITY.testDataFolder.toLowerCase()).not.toBe(shipped.toLowerCase());
   });
 
   it("the bundled browser sidecar keeps its profile under the same data folder", () => {
@@ -114,6 +126,79 @@ describe("the app's names have one source of truth", () => {
         expect(`${f}: ${src}`).not.toContain(`"${old}", "projects"`);
       }
     }
+  });
+
+  // Lanes run test builds, which keep their data in identity.testDataFolder. A lane finds that folder, and anything of
+  // the owner's it only compares, through e2e/desktop/webdriver.mjs (testDataRoot, projectsRoot, refuseOwnerData),
+  // never by building a path into the shipped app's folder itself: lanes with it frozen in read, cleaned and deleted
+  // the owner's projects (art-daddy/backlog#465; the timeline sweep purged every sweep_ folder there).
+  const names = [IDENTITY.dataFolder, ...IDENTITY.legacyDataFolders]
+    .map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("|");
+  const q = "[\"'`]";
+  const shippedDataPaths = (src: string): string[] => {
+    const flat = src.replace(/\s+/g, " ");
+    const rules = [
+      // "ArtDaddy", "projects" (or models, browser-profiles, projects.json)
+      new RegExp(
+        `${q}(?:${names})${q} ?, ?${q}(?:projects|models|browser-profiles|projects\\.json)${q}`,
+        "g",
+      ),
+      // the OS data folder, then the shipped folder's name as its own string
+      new RegExp(
+        `(?:APPDATA|Application Support|XDG_DATA_HOME|\\.local${q} ?, ?${q}share|userData)[^;]{0,120}?${q}(?:${names})${q}`,
+        "g",
+      ),
+      // a path written out: %APPDATA%\ArtDaddy, AppData/Roaming/ArtDaddy, Application Support/ArtDaddy
+      new RegExp(
+        `(?:%APPDATA%|AppData[\\\\/]+Roaming|Application Support|\\.local[\\\\/]+share)[\\\\/]+(?:${names})(?=[\\\\/"'\`) ]|$)`,
+        "g",
+      ),
+    ];
+    return rules.flatMap((rule) => [...flat.matchAll(rule)].map((m) => m[0]));
+  };
+
+  it("the lane check finds a path into the shipped data folder however it is written, and nothing else", () => {
+    const owner = IDENTITY.dataFolder;
+    const test = IDENTITY.testDataFolder;
+    const caught = [
+      `const MODEL = path.join(process.env.APPDATA ?? "", "${owner}", "models", "ggml-small.bin");`,
+      `const root = path.join(process.env.APPDATA ?? "", "${owner}", "projects");`,
+      `await mkdir(path.join(os.homedir(), "Library", "Application Support", "${owner}"), {`,
+      `const PROJECTS = path.join(\n  process.env.APPDATA ?? path.join(process.env.HOME ?? "", ".config"),\n  "${owner}",\n  "projects",\n);`,
+      `assert.ok(await present(path.join(userData, '${owner}')));`,
+      `path.join(home, ".local", "share", \`${owner}\`)`,
+      `// the speech model in the app's data folder (%APPDATA%\\${owner}\\models)`,
+      `// under ~/Library/Application Support/${owner}/projects`,
+      ...IDENTITY.legacyDataFolders.map(
+        (old) => `path.join(process.env.APPDATA, "${old}", "projects")`,
+      ),
+    ];
+    for (const line of caught) expect(shippedDataPaths(line), line).not.toEqual([]);
+    const fine = [
+      `const box = nativeDialog(app.pid, ["-Kind", "message", "-Title", "${owner}", "-Button", "OK"]);`,
+      `const appWindow = found.windows.find((w) => w.title === "${owner}");`,
+      `const MODEL = path.join(testDataRoot(), "models", "ggml-small.bin");`,
+      `// the speech model in the test builds' folder (%APPDATA%\\${test}\\models)`,
+      `path.join(process.env.LOCALAPPDATA, "${owner}Qa", "packages")`,
+      `const SHARED_PROMPT = "You are ${owner}";`,
+    ];
+    for (const line of fine) expect(shippedDataPaths(line), line).toEqual([]);
+  });
+
+  it("no real-app lane builds a path into the shipped app's data folder itself", () => {
+    const lanes: string[] = [];
+    const walk = (dir: string): void => {
+      for (const e of readdirSync(resolve(root, dir), { withFileTypes: true })) {
+        const rel = `${dir}/${e.name}`;
+        if (e.isDirectory()) walk(rel);
+        else if (/\.(mjs|cjs|js|ts|ps1)$/.test(e.name)) lanes.push(rel);
+      }
+    };
+    for (const dir of ["e2e/desktop", "scripts/uisweep", "scripts/qa"]) walk(dir);
+    expect(lanes.length).toBeGreaterThan(50);
+    const found = lanes.flatMap((f) => shippedDataPaths(read(f)).map((hit) => `${f}: ${hit}`));
+    expect(found).toEqual([]);
   });
 
   it("no desktop e2e lane hardcodes the app binary name either", () => {
@@ -199,6 +284,8 @@ describe("the app's names have one source of truth", () => {
       ".github/workflows/macos-release.yml",
       ".github/workflows/macos-e2e.yml",
       "codemagic.yaml",
+      "vitest.config.ts",
+      "vitest.smoke.config.ts",
     ];
     const hosts = new Map<string, string[]>();
     for (const file of files) {

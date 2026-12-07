@@ -1,5 +1,6 @@
-// A test must never reach the production API. The build default IS the production server, so a test that
-// runs the real export reporter files a row in production analytics: 7,300 such rows landed in four days.
+// A test must never reach the production API. The tests' default server IS the production server (the test configs set
+// it: vitest.config.ts says why), so a test that runs the real export reporter files a row in production analytics:
+// 7,300 such rows landed in four days.
 // Installed by the setup files. A test that stubs fetch replaces this wrapper and stays in charge.
 
 /** A copy by necessity: importing config.ts from setup would evaluate it before the tests do.

@@ -9,7 +9,11 @@ import { IDENTITY } from "../brand";
 const readTextFile = vi.fn<(p: string) => Promise<string>>();
 vi.mock("@tauri-apps/plugin-fs", () => ({ readTextFile: (p: string) => readTextFile(p) }));
 vi.mock("@tauri-apps/api/path", () => ({ dataDir: async () => "C:/Users/me/AppData/Roaming" }));
-vi.mock("@tauri-apps/api/core", () => ({ invoke: async () => null }));
+// The shell of the installed app names its own data folder (src-tauri/src/build_profile.rs).
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: async (cmd: string) =>
+    cmd === "data_folder" ? (await import("../brand")).IDENTITY.dataFolder : null,
+}));
 
 const { boundProjectId, isSafeProjectId, projectDirFor, projectIdOfDir } =
   await import("./dataRoot");

@@ -4,10 +4,14 @@
 // to stay CO-LOCATED with the local-dev server's dirs), it resolves the SAME
 // app-data root the server does. Tauri's `dataDir()` matches Python's base on
 // every OS — Windows `%APPDATA%` (Roaming), macOS `~/Library/Application
-// Support`, Linux `$XDG_DATA_HOME` | `~/.local/share` — so the root is just
-// `<dataDir>/<identity.dataFolder>`. That folder name is the app's identity, not
-// its brand: `src-tauri/src/lib.rs` moves the old one into place at startup, and
-// the Python twin must be changed in the same commit or the two roots diverge.
+// Support`, Linux `$XDG_DATA_HOME` | `~/.local/share` — so the root is
+// `<dataDir>/<data folder>`. The folder's name is the shell's to say
+// (`data_folder`, src-tauri/src/build_profile.rs): `identity.dataFolder` only in
+// a production build of the shipped app, `identity.testDataFolder` in every dev
+// and QA build, so a test build never opens the owner's projects
+// (art-daddy/backlog#465). `src-tauri/src/lib.rs` moves an old folder name into
+// place at startup, and the Python twin must be changed in the same commit or
+// the two roots diverge.
 // Honors the same `*_DATA_DIR` / `*_PROJECTS_DIR` dev overrides as the server
 // (read via a Tauri command; absent -> default).
 import { IDENTITY } from "../brand";
@@ -25,20 +29,42 @@ async function envOverride(name: string): Promise<string> {
   }
 }
 
-/** `<appData>/<dataFolder>` (or the `*_DATA_DIR` override). The client's app-data root. */
+/** One folder name: no separator, no drive, not `.` or `..`, nothing a path could hide in. */
+const FOLDER_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]*$/;
+
+let folderName: Promise<string> | null = null;
+
+/** The data folder's name, from the shell, which alone knows whether this is the shipped app. No
+ *  answer, or one that is not a plain folder name, is an error: the page never falls back to the
+ *  shipped app's folder. Asked once per page; a failed answer is asked again next time. */
+function dataFolderName(): Promise<string> {
+  folderName ??= (async () => {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const name = await invoke<unknown>("data_folder");
+    if (typeof name !== "string" || !FOLDER_NAME.test(name) || /[. ]$/.test(name))
+      throw new Error(`the app named no usable data folder (${JSON.stringify(name)})`);
+    return name;
+  })().catch((e: unknown) => {
+    folderName = null;
+    throw e;
+  });
+  return folderName;
+}
+
+/** `<appData>/<data folder>` (or the `*_DATA_DIR` override). The client's app-data root. */
 export async function dataRoot(): Promise<string> {
   const override = await envOverride(`${IDENTITY.envPrefix}_DATA_DIR`);
   if (override) return override;
   const { dataDir } = await import("@tauri-apps/api/path");
   try {
-    return joinPath(await dataDir(), IDENTITY.dataFolder);
+    return joinPath(await dataDir(), await dataFolderName());
   } catch (e) {
     // Reached an external agent once as the raw "Cannot read properties of undefined (reading
     // 'invoke')" — the Tauri bridge missing, said in a way that names neither the app nor the
     // cause. Not reproducible since; whatever the trigger, this is the one place every
     // project-registry path funnels through, so it is where the message has to be legible.
     throw new Error(
-      `could not locate the app data folder (the desktop bridge is unavailable): ${e instanceof Error ? e.message : String(e)}`,
+      `could not locate the app data folder (the desktop app did not say where it is): ${e instanceof Error ? e.message : String(e)}`,
     );
   }
 }

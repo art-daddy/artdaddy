@@ -6,7 +6,7 @@
 // input delivered to the app window only — unlike synthetic OS-level mouse events, it cannot
 // land in another application if the app loses focus.
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -62,19 +62,117 @@ export function appProcessName() {
   return conf.mainBinaryName || conf.productName;
 }
 
-/** Where the app keeps projects. Read from brand.json for the same reason as the binary name:
- *  every desktop lane had `APPDATA/Akaru/projects` frozen in, which is the LEGACY folder. The
- *  reads got ENOENT and the cleanups deleted nothing, quietly littering the real root. */
-export function projectsRoot() {
-  const brand = JSON.parse(readFileSync(path.join(root, "src", "brand.json"), "utf8"));
-  const folder = brand.identity.dataFolder;
+/** The app's names, from brand.json for the same reason as the binary name: every desktop lane had `APPDATA/Akaru/projects`
+ *  frozen in, which is the LEGACY folder. The reads got ENOENT and the cleanups deleted nothing, quietly littering the real
+ *  root. src-tauri/src/build_profile.rs carries the same names (brand.drift.test.ts holds them together). */
+function identity() {
+  return JSON.parse(readFileSync(path.join(root, "src", "brand.json"), "utf8")).identity;
+}
+
+/** The OS folder apps keep their data in, as Tauri's `dataDir()` finds it: %APPDATA% on Windows, ~/Library/Application
+ *  Support on macOS, $XDG_DATA_HOME or ~/.local/share on Linux. */
+export function appDataBase() {
   const base =
     process.platform === "win32"
       ? process.env.APPDATA
       : process.platform === "darwin"
-        ? path.join(process.env.HOME, "Library", "Application Support")
-        : process.env.XDG_DATA_HOME || path.join(process.env.HOME, ".local", "share");
-  return path.join(base, folder, "projects");
+        ? process.env.HOME && path.join(process.env.HOME, "Library", "Application Support")
+        : process.env.XDG_DATA_HOME || (process.env.HOME && path.join(process.env.HOME, ".local", "share"));
+  if (!base) throw new Error("no app data folder: APPDATA (Windows) or HOME is not set");
+  return base;
+}
+
+/** The same folder for this user's account, whatever the environment says: a test may point APPDATA or HOME elsewhere,
+ *  and on Windows the real app ignores APPDATA and asks the OS. */
+function accountDataBase() {
+  let home;
+  try {
+    home = os.userInfo().homedir;
+  } catch {
+    return null;
+  }
+  if (!home) return null;
+  if (process.platform === "win32") return path.join(home, "AppData", "Roaming");
+  if (process.platform === "darwin") return path.join(home, "Library", "Application Support");
+  return path.join(home, ".local", "share");
+}
+
+/** The shipped app's data folders: the owner's projects, project list and speech model, under its current name and every
+ *  older one. Only a production build uses them (build_profile.rs); a lane may READ them to compare before and after,
+ *  and refuseOwnerData stops anything else. */
+export function ownerDataRoots() {
+  const { dataFolder, legacyDataFolders } = identity();
+  const bases = [...new Set([appDataBase(), accountDataBase()].filter(Boolean))];
+  return bases.flatMap((base) => [dataFolder, ...legacyDataFolders].map((folder) => path.join(base, folder)));
+}
+
+/** `p` resolved, through any symlink or junction as far as it exists, with case folded where the file system ignores it. */
+function comparable(p) {
+  let head = path.resolve(p);
+  const rest = [];
+  for (;;) {
+    try {
+      head = realpathSync.native(head);
+      break;
+    } catch {
+      const parent = path.dirname(head);
+      if (parent === head) break;
+      rest.unshift(path.basename(head));
+      head = parent;
+    }
+  }
+  const full = path.join(head, ...rest);
+  return process.platform === "linux" ? full : full.toLowerCase();
+}
+
+/** Whether `inner` is `outer` or inside it (both comparable). */
+function within(inner, outer) {
+  const rel = path.relative(outer, inner);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+/** Throws when `p` is one of the owner's data folders, is inside one, or holds one (a recursive delete of it would reach
+ *  his projects): a lane that would touch them stops before it does (art-daddy/backlog#465). Returns `p`. */
+export function refuseOwnerData(p, what = "a lane's path") {
+  const target = comparable(p);
+  for (const owner of ownerDataRoots()) {
+    const theirs = comparable(owner);
+    if (within(target, theirs) || within(theirs, target))
+      throw new Error(
+        `refused: ${what} ${p} would touch ${owner}, the shipped app's data folder (the owner's projects). A lane runs a ` +
+          `test build, which keeps its data in ${identity().testDataFolder} (art-daddy/backlog#465).`,
+      );
+  }
+  return p;
+}
+
+/** Where every test build keeps its data: a dev build, a QA lane's build, any build but a production build of the shipped
+ *  app (`identity.testDataFolder`; build_profile.rs). */
+export function testDataRoot() {
+  return refuseOwnerData(path.join(appDataBase(), identity().testDataFolder), "the test builds' data folder");
+}
+
+/** Where the app under test keeps its projects (the project list `projects.json` sits beside this folder). Every lane
+ *  builds or drives a test build, so this is the test builds' folder, never the owner's. */
+export function projectsRoot() {
+  return path.join(testDataRoot(), "projects");
+}
+
+/** The shipped app's projects folder, for a lane that runs a PRODUCTION build (scripts/qa/linuxNative.mjs, the release
+ *  candidate in XDG folders of its own), and only when its data folder is a throwaway one under a temp folder (the OS's,
+ *  /tmp, or the CI runner's): anywhere else it is the owner's, and this throws. */
+export function productionProjectsRoot() {
+  const base = appDataBase();
+  const temps = [os.tmpdir(), process.platform === "win32" ? null : "/tmp", process.env.RUNNER_TEMP]
+    .filter(Boolean)
+    .map(comparable);
+  const here = comparable(base);
+  if (!temps.some((temp) => here !== temp && within(here, temp)))
+    throw new Error(
+      `refused: a production build's projects under ${base} are the owner's; a lane may run one only with its data ` +
+        `folder under a temp folder (art-daddy/backlog#465)`,
+    );
+  return path.join(base, identity().dataFolder, "projects");
 }
 
 async function call(method, url, body, timeoutMs) {

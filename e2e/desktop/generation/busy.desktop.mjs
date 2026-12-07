@@ -2,7 +2,8 @@
 //
 // The in-app agent asks for a picture (and a video) on pre-written replies; the stand-in order desk takes the order and
 // then answers that the vendor is busy. Judged the way a person meets it: the placeholder in the saved library
-// (%APPDATA%\ArtDaddy\projects\<id>\internals\library.json) fails within seconds with why, the job's ledger row closes,
+// (the test builds' data folder, webdriver.mjs projectsRoot(): %APPDATA%\ArtDaddy-test\projects\<id>\internals\library.json)
+// fails within seconds with why, the job's ledger row closes,
 // the chat says it failed, a clip already placed on the picture says so and an export is refused naming it, the agent
 // is woken with the switch-model advice, an outside agent asking over MCP for the ref hears it failed, and the
 // stand-in records one paid order and never a second. Then the app is quit while another picture is being made, the

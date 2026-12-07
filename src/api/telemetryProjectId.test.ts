@@ -10,7 +10,11 @@ vi.mock("@tauri-apps/plugin-fs", () => ({ readTextFile: (p: string) => readTextF
 vi.mock("@tauri-apps/api/path", () => ({
   dataDir: async () => "C:/Users/someone/AppData/Roaming",
 }));
-vi.mock("@tauri-apps/api/core", () => ({ invoke: async () => null }));
+// The shell of the installed app names its own data folder (src-tauri/src/build_profile.rs).
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: async (cmd: string) =>
+    cmd === "data_folder" ? (await import("../brand")).IDENTITY.dataFolder : null,
+}));
 vi.mock("./config", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./config")>()),
   apiBase: () => "https://example.invalid",

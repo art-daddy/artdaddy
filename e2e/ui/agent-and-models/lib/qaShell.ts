@@ -368,6 +368,9 @@ export class QaShell {
       // ── a desktop with nothing else running ────────────────────────────────
       case "get_env":
         return null;
+      case "data_folder":
+        // The installed app's folder (src-tauri/src/build_profile.rs), the one this shell's disk has.
+        return "ArtDaddy";
       case "host_platform":
         return hostPlatform();
       case "processor_name":

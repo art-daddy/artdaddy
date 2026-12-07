@@ -16,13 +16,11 @@ const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".
 const targets = { "win32-x64": "x86_64-pc-windows-msvc", "darwin-arm64": "aarch64-apple-darwin", "linux-x64": "x86_64-unknown-linux-gnu" };
 const target = targets[`${process.platform}-${process.arch}`];
 assert.ok(target, "Use a supported native Windows x64, macOS arm64 or Linux x64 machine");
-const userData = process.platform === "win32" ? process.env.APPDATA ?? path.join(os.homedir(), "AppData", "Roaming") :
-  process.platform === "darwin" ? path.join(os.homedir(), "Library", "Application Support") : process.env.XDG_DATA_HOME ?? path.join(os.homedir(), ".local", "share");
 const present = async (filename) => {
   try { return await stat(filename); } catch (error) { if (error.code === "ENOENT") return null; throw error; }
 };
-assert.ok(await present(path.join(userData, "ArtDaddy")) || !(await present(path.join(userData, "Akaru")))?.isDirectory(),
-  "QA refused: native startup could migrate an existing legacy data folder; do not alter customer folders for this test");
+// No check of the shipped app's data folders: the app runs under a QA identity, a test build, which never moves or opens
+// them (src-tauri/src/build_profile.rs).
 const executable = (program) => path.join(repository, "src-tauri", "binaries", `${program}-${target}${process.platform === "win32" ? ".exe" : ""}`);
 // The same -count_frames check the product runs on every finished file. ffprobe decodes on ONE thread unless told otherwise, so the 30-minute
 // 4K lines spent about 16 minutes per verified output in it; `-threads 0` counts the same frames several times faster. A ffprobe that does not

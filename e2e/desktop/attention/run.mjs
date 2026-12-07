@@ -11,7 +11,7 @@
 //   a stand-in server on 127.0.0.1. The stand-in answers the build check, and answers each model round with a written
 //   reply: the first round of a prompt asks for a paid picture (generate_image), which the app's default mode stops to
 //   ask about, and the round after a refusal answers in words. Every other route, /auth/ included, is refused with 503
-//   (a 401 there would sign the owner out of his installed app: the keychain entry is shared, art-daddy/backlog#99). No
+//   (a 401 there makes the app clear the sign-in it sent; art-daddy/backlog#99). No
 //   request can reach a model or a vendor, and the picture is never allowed. The assistant is switched on through the
 //   page's own auth store, which with no server stays offline.
 // - Moves the front between the app and its own test window (window.ps1) the way a person does, never with a key or the

@@ -11,12 +11,23 @@ function normalize(url: string): string {
 }
 
 // Not a secret — the build inlines it, so it is readable from any installed app. Committing it
-// means a build with no .env still reaches a real server, and every route there requires a
-// session, so an unsigned caller gets 401 rather than anything we pay for.
+// means a production build with no .env still reaches a real server, and every route there requires
+// a session, so an unsigned caller gets 401 rather than anything we pay for.
 const PRODUCTION_API =
   "https://akaru-server.ambitioustree-4d826744.centralindia.azurecontainerapps.io";
 
-const BUILD_DEFAULT = normalize(import.meta.env.VITE_API_BASE_URL ?? PRODUCTION_API);
+/** The local server: the qa skill's QA server, .env.example and the dispatch tool's .env files. */
+const LOCAL_API = "http://127.0.0.1:8000";
+
+// VITE_API_BASE_URL wins when it is set. Without it, only a production bundle (`vite build` in its
+// default mode, what `tauri build` bundles) talks to the production server; a page from the dev
+// server (`npm run dev`, `tauri dev`), a `--mode e2e` bundle and the tests talk to the local one, so
+// a page started by hand never reaches production because nobody set a variable
+// (art-daddy/backlog#442).
+const BUILD_DEFAULT = normalize(
+  import.meta.env.VITE_API_BASE_URL ??
+    (import.meta.env.MODE === "production" ? PRODUCTION_API : LOCAL_API),
+);
 
 function readStored(): string | null {
   try {
