@@ -4,7 +4,15 @@
 //
 //   node --test e2e/desktop/webdriver.test.mjs
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, afterEach, beforeEach, describe, it } from "node:test";
@@ -162,6 +170,82 @@ describe("the guard on the owner's data folder", () => {
       path.join(os.tmpdir(), "artdaddy-lane-run"),
     ];
     for (const p of allowed) assert.equal(wd.refuseOwnerData(p), p);
+  });
+});
+
+// The guard checks the WHOLE path a helper hands out, after every link on the way: a test builds' folder whose
+// `projects` is a junction into the owner's would otherwise pass, and a sweep would list and delete his `sweep_*`
+// projects through it (art-daddy/backlog#465, review of art-daddy/artdaddy#142). Real junctions (directory links on
+// Linux and macOS), in a throwaway home.
+describe("a link in the test builds' folder that leads into the owner's", () => {
+  let base;
+  let test;
+  let ownerProject;
+  beforeEach(() => {
+    const home = newHome();
+    liveIn(home);
+    base = dataBaseOf(home);
+    test = path.join(base, identity.testDataFolder);
+    ownerProject = path.join(base, SHIPPED, "projects", "sweep_qa_owner_a1b2c3");
+    mkdirSync(ownerProject, { recursive: true });
+    writeFileSync(path.join(ownerProject, "project.json"), "the owner's");
+    mkdirSync(path.join(base, SHIPPED, "models"), { recursive: true });
+  });
+  afterEach(restore);
+
+  /** A real directory link at `at` to `target`: a junction on Windows, as anyone can make one without rights. */
+  const link = (at, target) =>
+    symlinkSync(target, at, process.platform === "win32" ? "junction" : "dir");
+  const untouched = () =>
+    assert.equal(readFileSync(path.join(ownerProject, "project.json"), "utf8"), "the owner's");
+
+  it("refuses a projects folder that is a junction into the owner's projects", () => {
+    mkdirSync(test, { recursive: true });
+    link(path.join(test, "projects"), path.join(base, SHIPPED, "projects"));
+    assert.equal(
+      readdirSync(path.join(test, "projects")).length,
+      1,
+      "the junction leads to his projects",
+    );
+    assert.throws(() => wd.projectsRoot(), /refused: .*art-daddy\/backlog#465/);
+    assert.throws(
+      () => wd.testDataPath("projects", "sweep_qa_owner_a1b2c3"),
+      /refused: .*art-daddy\/backlog#465/,
+    );
+    untouched();
+  });
+
+  it("refuses a test builds' folder that is itself a junction into the owner's", () => {
+    link(test, path.join(base, SHIPPED));
+    assert.throws(() => wd.testDataRoot(), /refused: .*art-daddy\/backlog#465/);
+    assert.throws(() => wd.projectsRoot(), /refused: .*art-daddy\/backlog#465/);
+    untouched();
+  });
+
+  it("refuses any path under a junction deeper in, such as the speech model's", () => {
+    mkdirSync(test, { recursive: true });
+    link(path.join(test, "models"), path.join(base, SHIPPED, "models"));
+    assert.throws(
+      () => wd.testDataPath("models", "ggml-small.bin"),
+      /refused: .*art-daddy\/backlog#465/,
+    );
+    assert.equal(
+      wd.projectsRoot(),
+      path.join(test, "projects"),
+      "the projects folder is still the test builds'",
+    );
+  });
+
+  it("lets a junction to anywhere else through", () => {
+    const elsewhere = path.join(newHome(), "lab-projects");
+    mkdirSync(elsewhere, { recursive: true });
+    mkdirSync(test, { recursive: true });
+    link(path.join(test, "projects"), elsewhere);
+    assert.equal(wd.projectsRoot(), path.join(test, "projects"));
+    assert.equal(
+      wd.testDataPath("projects", "sweep_qa_a1b2c3"),
+      path.join(test, "projects", "sweep_qa_a1b2c3"),
+    );
   });
 });
 

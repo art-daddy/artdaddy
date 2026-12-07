@@ -152,10 +152,17 @@ export function testDataRoot() {
   return refuseOwnerData(path.join(appDataBase(), identity().testDataFolder), "the test builds' data folder");
 }
 
+/** A path in the test builds' data folder, checked whole, through every link on the way, so a folder in it that is a
+ *  link or junction into the owner's data cannot carry a lane there (art-daddy/backlog#465). */
+export function testDataPath(...segments) {
+  return refuseOwnerData(path.join(testDataRoot(), ...segments), `the test builds' ${segments.join("/")}`);
+}
+
 /** Where the app under test keeps its projects (the project list `projects.json` sits beside this folder). Every lane
- *  builds or drives a test build, so this is the test builds' folder, never the owner's. */
+ *  builds or drives a test build, so this is the test builds' folder, never the owner's, checked whole: a `projects`
+ *  that is a junction into the owner's folder would otherwise hand a lane's sweep his projects. */
 export function projectsRoot() {
-  return path.join(testDataRoot(), "projects");
+  return testDataPath("projects");
 }
 
 /** The shipped app's projects folder, for a lane that runs a PRODUCTION build (scripts/qa/linuxNative.mjs, the release
