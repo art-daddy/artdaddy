@@ -56,6 +56,16 @@ read the one notice and what the assistant is told, and press Retry once the eng
 run of its own, a Mac host runs the four takes together and a Windows or Linux host one by one, so one
 case gives the PC a fast chip's record and runs them together on every host.
 
+`wordByWord.spec.ts` is the preview half of word-by-word captions (art-daddy/backlog#467): the
+assistant (a scripted reply replaying a real model's call) puts on a caption that reveals a word at a
+time, written as one run, as a plain string or one word per item, and the person steps the playhead
+onto each word's middle with the keys. Each word must add ink to the stage where there was none, and
+nothing drawn before may go; a typewriter caption on one run must not change. It also retypes the
+caption in the Inspector, then undoes and redoes. Its export half is
+`src/tools/captionsWordByWord.e2e.ts` (the export suite: the same calls through the real tools, the
+app's export tool and the shipped ffmpeg, every frame of the caption measured).
+`ARTDADDY_QA_FRAMES=<dir>` keeps each lane's pictures there, to compare two builds.
+
 ## Which engine
 
 Tests of what the person sees and clicks (the captions on the timeline and one Undo, the status bar's
@@ -69,6 +79,8 @@ the app asks the speech engine, the times it computes, what it tells the model) 
 The waits a person feels are recorded with the shared helper (`e2e/lib/timing`), named
 `captions: <what the person waits for> [<browser>]`: the speech model's card after launch, the chip
 for a long transcription and Cancel there, in `modelDownload.spec.ts` and `transcription.spec.ts`
-(the nightly timing run on the lab PC runs every spec that records one). `captions.spec.ts` and
+(the nightly timing run on the lab PC runs every spec that records one), and the step of the playhead
+onto a word-by-word caption to its picture on the stage, in `wordByWord.spec.ts` (no budget yet).
+`captions.spec.ts` and
 `editing.spec.ts` record none: with the speech stand-in their waits are the app's own bookkeeping, not
 the engine's, and the real engine's waits are the real-app run's.
