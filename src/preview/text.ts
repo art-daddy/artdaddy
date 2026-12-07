@@ -52,23 +52,37 @@ export function rasterizeText(t: TextLayer): ImageBitmap | null {
   const blockH = lines.length * lineH;
   const top = blockTop(t.anchorV, h, blockH);
   const x = t.align === "left" ? 0 : t.align === "right" ? w : w / 2;
-  // Background box behind the whole block (mirrors the exporter's BorderStyle=3 fill + padding).
+  // A reveal build draws nothing of a word it has not reached: no fill, outline, shadow, rule or box. The export hides
+  // all of them with \alpha (art-daddy/backlog#467). A word-highlight dims only the fill, so its line is drawn whole.
+  const reveal = t.karaoke?.secondaryColor === "transparent";
+  // Background box behind the whole block (mirrors the exporter's BorderStyle=3 fill + padding). libass boxes each
+  // glyph it draws, so under a reveal the box grows with the words (measured through the bundled ffmpeg): here it
+  // covers each line's revealed part.
   if (t.bgBox) {
-    const blockW = lines.reduce((m, ln) => Math.max(m, ctx.measureText(ln.text).width), 0);
-    const bx = t.align === "left" ? 0 : t.align === "right" ? w - blockW : (w - blockW) / 2;
     const pad = t.bgBox.paddingPx;
     ctx.save();
     ctx.globalAlpha = t.bgBox.opacity;
     ctx.fillStyle = t.bgBox.color;
-    ctx.fillRect(bx - pad, top - pad, blockW + 2 * pad, blockH + 2 * pad);
+    if (reveal) {
+      let offset = 0;
+      lines.forEach(({ text: ln, dir }, i) => {
+        const sweep = sweepOf(ctx, ln, x, t, offset, dir);
+        offset += ln.length + 1;
+        const sungW = ctx.measureText(sweep.sung).width;
+        const left = dir === "rtl" ? sweep.start - sungW : sweep.start;
+        if (sungW > 0)
+          ctx.fillRect(left - pad, top + i * lineH - pad, sungW + 2 * pad, lineH + 2 * pad);
+      });
+    } else {
+      const blockW = lines.reduce((m, ln) => Math.max(m, ctx.measureText(ln.text).width), 0);
+      const bx = t.align === "left" ? 0 : t.align === "right" ? w - blockW : (w - blockW) / 2;
+      ctx.fillRect(bx - pad, top - pad, blockW + 2 * pad, blockH + 2 * pad);
+    }
     ctx.restore();
   }
   ctx.fillStyle = t.color;
   let y = top + lineH / 2;
   let karaokeOffset = 0; // running char index at each line's start (for the karaoke sweep)
-  // A reveal build draws nothing of a word it has not reached: no fill, outline, shadow or rule. The export hides
-  // all of them with \alpha (art-daddy/backlog#467). A word-highlight dims only the fill, so its line is drawn whole.
-  const reveal = t.karaoke?.secondaryColor === "transparent";
   for (const { text: ln, dir } of lines) {
     // Set before drawing: an Arabic line's closing punctuation belongs at its LEFT end.
     ctx.direction = dir;
