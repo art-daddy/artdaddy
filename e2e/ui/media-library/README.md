@@ -38,10 +38,26 @@ with the drawer as it was (a morphology as wide as the picture, noise of 255 and
 thousand by a thousand, noise over a region 64 times the picture, five thousand blurred shapes, a marker at fifty
 thousand corners, an effect shown through itself twice over twenty times, a filter whose steps read each other twice,
 ninety and a thousand blurs in a row, see-through groups and masks hundreds deep), and with the heaviest it still takes
-(sixteen blurs in a row, three hundred colour steps): each ends within 12 s, refused in words or drawn smaller. The other
+(sixteen blurs in a row, three hundred colour steps): each ends within 12 s, refused in words or drawn smaller (on a host
+the drawer reads as slower than the lab PC, within what its second look gives there besides: 5 s for each time slower, up
+to `SVG_MAX_SLOWNESS`). And every trial the drawer's second look draws again must be timed as a drawing, never as a
+picture the browser kept: Chromium keeps what a filter fed by noise made, and hands it back in a millisecond when the
+picture is drawn the same way again (art-daddy/artdaddy#131); the first look draws its trials as it always did. The other
 side: effects as design tools write them (a card with five and with ten shadows, shadows under thin lines, glows:
 `src/test/svgSamples.ts`), and in `svgKinds.spec.ts` every kind, come out exactly as the browser draws them whole, at the
 same size, byte for byte.
+
+The same two sides run again on a computer made slow and busy on purpose (art-daddy/backlog#423): Chromium's CPU slowed
+twelve times over through the DevTools protocol (`Emulation.setCPUThrottlingRate`), which runs the page in bursts and
+stops it 0.1 to 0.65 s at a time, as GitHub's macOS 15 runner did when it refused all five design samples. A host that
+already draws more slowly than the lab PC is slowed less (the test's own yardstick), so every host plays about the same
+computer. There the design samples must still come out byte for byte, and every SVG made to keep the web view drawing
+must end within 33 s: the 12 s of the unslowed run, and what the drawer's second look adds on the slowest computer it
+gives more time to, reading how slow it is (up to 1 s) and its trials and the drawing together (four times 5 s,
+`SVG_MAX_SLOWNESS` in `src/media/svgPicture.ts`, where the plan and its property tests are). While each is drawn the page
+beats, a message it posts itself over and over, and a beat must come between every two drawings, in both engines: the
+drawer lets the page run before each one, so no stretch of trials holds the web view (art-daddy/artdaddy#131). Only
+Chromium can be slowed so; WebKit runs the checks above at its own speed.
 
 Its real-app twin is `e2e/desktop/media-library/svg.mjs`, with its files written by hand in `svgFiles.mjs` (nothing is
 downloaded). `svgKinds.spec.ts` draws those same files with the drawer in both engines: each kind at its size with
