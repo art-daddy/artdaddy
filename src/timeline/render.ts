@@ -2819,8 +2819,8 @@ export function intermediateSlices(width: number, height: number): number {
 
 /** The input options of the streamed final's read of the lossless intermediate its producers wrote, cut into `slices` (0: not sliced).
  *
- *  That read ran on one decoder thread, and it was the slowest stage of every streamed export: one thread at 100% of a core for 104 of the
- *  110 s of a 30-second 4K cut, while the producer and the graphics encoder waited on it (art-daddy/backlog#220, the chip report, section 5).
+ *  That read ran on one decoder thread, and it was the slowest stage of every streamed export: on a 30-second 4K cut its one thread ran at
+ *  100% of a core for nearly the whole export while the producer and the graphics encoder waited on it (art-daddy/backlog#220, #474).
  *  ffv1 decodes a slice of a frame as soon as the same slice of the frame before it is done (a key frame waits for nothing), so a sliced
  *  intermediate decodes on as many threads as it has slices, and a lossless stream decodes to the same pixels on any number of threads: the
  *  frames handed to the encoder do not change, only how long the read takes and the few frames held while it runs. An intermediate that was

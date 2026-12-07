@@ -1,8 +1,8 @@
 // A streamed export's final step reads the producers' lossless intermediate on several threads (art-daddy/backlog#474).
 //
 // The streamed engine (partition-pipes-v1) draws each part of the timeline in a producer that writes a lossless FFV1 intermediate, and a final
-// command reads it back and encodes the delivered file. That read ran on ONE decoder thread and set the time of every streamed export (the chip
-// report of art-daddy/backlog#220, section 5: a 30-second 4K cut spent 104 of its 110 s with one thread at 100% of a core). Judged on what the
+// command reads it back and encodes the delivered file. That read ran on ONE decoder thread and set the time of every streamed export (on a
+// 30-second 4K cut its one thread ran at 100% of a core for nearly the whole export, art-daddy/backlog#220). Judged on what the
 // processes did and made, never on the command's text, for a real export through the export door:
 //   - WHERE THE READ RUNS: the final command the export hands the app process, run by the shipped ffmpeg, spreads its work over several threads (no
 //     thread does half of it), where the same command reading on one thread, the command before #474, puts most of it on one thread;

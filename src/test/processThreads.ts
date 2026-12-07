@@ -173,9 +173,12 @@ function psWatch(intervalMs: number): ThreadWatch {
     });
   return {
     attach(pid) {
+      // Read until the caller says the process ended: a reading that fails (the process not listed yet, or already gone) is skipped.
       loop = (async () => {
-        while (!stopped && (await read(pid)))
+        while (!stopped) {
+          await read(pid);
           await new Promise((resolve) => setTimeout(resolve, Math.max(10, intervalMs)));
+        }
       })();
     },
     async done() {
