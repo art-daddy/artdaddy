@@ -1064,7 +1064,13 @@ export function rebuildFrugal(plan: RenderPlan): RenderPlan | null {
  *  (exportRestart.ts, the row `extra_memory`) the moment the builder leaves it out of a frugal build. False for a plan
  *  nothing here made, and for a frugal one. */
 export function spendsExtraMemory(plan: RenderPlan): boolean {
-  const frugal = rebuildFrugal(plan);
+  // A frugal build that cannot be made has nothing to start again on: the export is planned and restarted as it always was.
+  let frugal: RenderPlan | null;
+  try {
+    frugal = rebuildFrugal(plan);
+  } catch {
+    return false;
+  }
   // The command is its arguments, its steps and the graph and files it reads (a streamed graph travels in a file).
   const command = (one: RenderPlan) =>
     JSON.stringify([one.args, one.steps, one.audio, one.filterComplex, one.assFiles]);
