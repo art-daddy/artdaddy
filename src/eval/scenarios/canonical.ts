@@ -90,9 +90,11 @@ const onExportClock = (sec: number): number => Math.max(0, Math.floor(sec * 100)
  *  them and the export times them, in the order they come on: the frames each is on screen (`first` up to `end`), its
  *  words, the words each step of a reveal shows, and whether it pops in. A phrase-chunk caption is one caption per chunk,
  *  timed from the caption's start (render.ts: a Dialogue per chunk) and seen only while the caption is on (the preview
- *  draws a chunk only then). A word build reveals one content run per step (renderPlan.ts resolveKaraoke, assCaption.ts):
- *  a run's step starts once the runs before it have had their time, held inside the caption, so a step left no time
- *  there is never drawn. What is on no frame is never seen. */
+ *  draws a chunk only then). A reveal shows one step per word of the plan's karaoke (renderPlan.ts resolveKaraoke,
+ *  assCaption.ts): a word per step under word-by-word, a run of several words split into its words
+ *  (art-daddy/backlog#467), and a content run per step under append and typewriter. A step starts once the steps
+ *  before it have had their time, held inside the caption, so a step left no time there is never drawn. What is on no
+ *  frame is never seen. */
 function captionsDrawn(tl: Timeline) {
   const plan = resolveRenderPlan(toSecondsView(tl));
   const fps = plan.canvas.fps;
@@ -760,9 +762,10 @@ export const CANONICAL: Scenario[] = [
         .filter((c) => (c as Any).kind === "text") as Any[];
       assert(texts.length >= 1, "expected a caption");
       assertSays(texts, "like and subscribe");
-      // Graded on what the export draws (art-daddy/backlog#406), never on the build field alone: a word build reveals
-      // one content run per step, so one run is drawn whole whatever its build or preset, and a step the runs' own times
-      // leave no room for inside the caption is never drawn; phrase chunks are drawn one at a time, each its own caption.
+      // Graded on what the export draws (art-daddy/backlog#406), never on the build field alone: a word-by-word build
+      // reveals a word per step (one run of several words included, art-daddy/backlog#467), append and typewriter a run
+      // per step, and a step the runs' own times leave no room for inside the caption is never drawn; phrase chunks are
+      // drawn one at a time, each its own caption.
       const drawn = notPoppingUp(tl, "like and subscribe");
       assert(
         drawn === null,
