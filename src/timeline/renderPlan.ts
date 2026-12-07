@@ -610,10 +610,12 @@ function oneRun(clip: Clip): Array<{ text: string }> | null {
  *  the joined line (a NAMED residual). null when the build isn't a karaoke build.
  *
  *  Each run takes its time as before: an even share of the caption, or its own t_in to t_out. Under a word-by-word
- *  build a run of several words is split into them (WORD_STEP_BUILDS), and its words share the run's time evenly, as
- *  runs share the caption's: each gets the share a run of one word would get, and the last takes what is left, so the
- *  run ends where it did and no other run moves. A caption written as one run therefore draws exactly as the same
- *  words written one per run. */
+ *  build a run of several words is split into them (WORD_STEP_BUILDS), and its words take exactly the run's
+ *  centiseconds: word j of m comes on at the even share j/m of them, rounded, and the last word at least a centisecond
+ *  before the run ends. So the run ends where it did, no other run moves, and every word is drawn before its run ends;
+ *  a word left with no centisecond of its own (more words than centiseconds) comes on with the next one. Where the
+ *  centiseconds divide evenly among the words, a caption written as one run draws exactly as the same words written
+ *  one per run. */
 function resolveKaraoke(
   clip: Clip,
   caseMode: "upper" | "lower" | "none",
@@ -658,11 +660,10 @@ function resolveKaraoke(
     const durCs = Math.max(1, Math.round(spanSec * 100));
     const words = byWord ? splitWords(word) : [];
     if (words.length < 2) return [{ word, durCs }];
-    const each = Math.max(1, Math.round((spanSec / words.length) * 100));
-    return words.map((w, j) => ({
-      word: w,
-      durCs: j < words.length - 1 ? each : Math.max(1, durCs - each * (words.length - 1)),
-    }));
+    const m = words.length;
+    const startCs = (j: number): number =>
+      j === m ? durCs : Math.min(durCs - 1, Math.round((durCs * j) / m));
+    return words.map((w, j) => ({ word: w, durCs: startCs(j + 1) - startCs(j) }));
   });
 }
 
