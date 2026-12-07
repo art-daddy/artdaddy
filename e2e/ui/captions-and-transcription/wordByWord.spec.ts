@@ -232,6 +232,63 @@ test.describe("word-by-word captions in the preview (art-daddy/backlog#467)", ()
     for (const s of steps) expect(s.gained + s.lost, report).toBeLessThanOrEqual(6);
   });
 
+  test("a one-run caption whose run carries its own colour shows the whole line at every word's time, as the export does", async ({
+    qa,
+  }) => {
+    await qa.openProject("sweep_qa_b467_styled");
+    await captionByAssistant(qa, [{ text: LIKE, style: { color: "#FFD400" } }], {
+      preset: "word-reveal",
+    });
+    const looks = await atEachWord(qa, 3, "styled");
+    const steps = looks.slice(1).map((l, k) => compare(looks[k], l));
+    const report = `a run in its own colour: ink ${JSON.stringify(looks.map((l) => l.ink))}, ${JSON.stringify(steps)}`;
+    console.log(`[qa-b467] ${report}`); // eslint-disable-line no-console
+    expect(looks[0].ink, report).toBeGreaterThan(100);
+    for (const s of steps) expect(s.gained + s.lost, report).toBeLessThanOrEqual(6);
+  });
+
+  test("a word-by-word caption shorter than its words still ends on the whole line (four frames, six words)", async ({
+    qa,
+  }) => {
+    knownBug(
+      "A word-by-word caption with more words than its frames can show never shows its last word (four frames, six words: 'six' comes on at 0.11 s, after the last frame at 0.10 s)",
+      /the last frame lacks/,
+    );
+    await qa.openProject("sweep_qa_b467_tiny");
+    const text = "one two three four five six";
+    // The same words twice: word by word over frames [0,4), and plain over [30,34), which is the whole line.
+    qa.server.script(
+      callTools([
+        {
+          name: "add_text_clips",
+          arguments: {
+            entries: [
+              {
+                timeline_in: 0,
+                timeline_out: 4,
+                content: text,
+                animation: { build: "word-by-word" },
+              },
+              { timeline_in: 30, timeline_out: 34, content: text },
+            ],
+          },
+        },
+      ]),
+      say("The captions are on."),
+    );
+    await qa.send("Add a quick word-by-word caption, and the same words plain after it");
+    await expect(qa.reply("The captions are on.")).toBeVisible({ timeout: 30_000 });
+    await qa.idle();
+    await expect(stageCanvas(qa.page)).toBeVisible({ timeout: 20_000 });
+    const last = (await stepTo(qa.page, 3)).stage;
+    const whole = (await stepTo(qa.page, 33)).stage;
+    const lacks = compare(last, whole).gained;
+    const report = `four frames, six words: ink ${last.ink} on the caption's last frame, ${whole.ink} for the whole line; the last frame lacks ${lacks} px of it`;
+    console.log(`[qa-b467] ${report}`); // eslint-disable-line no-console
+    expect(whole.ink, `the plain caption shows (ink ${whole.ink})`).toBeGreaterThan(100);
+    expect(lacks, report).toBeLessThan(12);
+  });
+
   test("a person retypes the word-by-word caption in the Inspector, then undoes and redoes it: the project follows", async ({
     qa,
   }) => {

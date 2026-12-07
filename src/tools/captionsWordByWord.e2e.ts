@@ -418,6 +418,61 @@ describe.skipIf(!process.env.VITEST)(
       expect(Math.abs(first.x0 - last.x0), report).toBeLessThanOrEqual(2);
     }, 180_000);
 
+    // A run that carries its own look (a style, or emphasis) is not split (round 2 of art-daddy/artdaddy#141): the export
+    // draws such a caption from its runs, whole, so the reveal shows the whole line from the start.
+    it.each([
+      ["a run in its own colour", [{ text: LIKE, style: { color: "#FFD400" } }]],
+      ["a hero run (emphasis)", [{ text: LIKE, emphasis: true }]],
+    ] as const)(
+      "%s under the word-reveal preset: the whole line at once",
+      async (how, content) => {
+        if (!ffmpegAvailable) return;
+        const name = `styled-${how.replace(/[^a-z]+/gi, "-")}`.replace(/-+$/, "");
+        const r = await revealOf(name, {
+          timeline_in: 0,
+          timeline_out: 150,
+          content,
+          animation: { preset: "word-reveal" },
+        });
+        const [first, last] = [inkOf(r.px[r.at[0] ?? 0]), inkOf(r.px[149])];
+        const report = `${name}: arrivals ${JSON.stringify(r.at)}; x ${first.x0}..${first.x1} when it first shows, ${last.x0}..${last.x1} at the end`;
+        console.log(`[qa-b467] ${report}`); // eslint-disable-line no-console
+        expect(r.at.length, `${report}: drawn in one piece`).toBe(1);
+        expect(last.x1 - last.x0, `${report}: the whole line's width`).toBeGreaterThan(100);
+        expect(Math.abs(first.x1 - last.x1), report).toBeLessThanOrEqual(2);
+      },
+      180_000,
+    );
+
+    // Known gap (no card yet; reported by the review of round 2 of art-daddy/artdaddy#141, 8 Dec): a word-by-word
+    // caption with more words than its frames can show never shows its last word. Over frames [0,4) at 30 fps the six
+    // words take the run's 13 centiseconds and "six" comes on at 0.11 s, after the caption's last frame (0.10 s), so the
+    // caption ends without it. It should end on the whole line, as the same words drawn plain do.
+    it.fails(
+      "a word-by-word caption shorter than its words still ends on the whole line (four frames, six words)",
+      async () => {
+        if (!ffmpegAvailable) return;
+        const content = "one two three four five six";
+        const r = await revealOf("tiny-six", {
+          timeline_in: 0,
+          timeline_out: 4,
+          content,
+          animation: { build: "word-by-word" },
+        });
+        const plain = await revealOf("tiny-six-plain", {
+          timeline_in: 0,
+          timeline_out: 4,
+          content,
+        });
+        // Ink of the whole line that the caption's last frame lacks (a word never drawn).
+        const missing = gained(r.px[3], plain.px[3]);
+        const report = `tiny-six: ink by frame ${JSON.stringify(r.px.map((f) => inkOf(f).n))}, the whole line ${inkOf(plain.px[3]).n}; the last frame lacks ${missing} px of it`;
+        console.log(`[qa-b467] ${report}`); // eslint-disable-line no-console
+        expect(missing, report).toBeLessThan(WORD_PX);
+      },
+      180_000,
+    );
+
     // --- 5. Longer lines, punctuation, two lines, a short clip with many words, other languages. ---
 
     it("a long line of 16 words wraps and reveals 16 steps", async () => {
