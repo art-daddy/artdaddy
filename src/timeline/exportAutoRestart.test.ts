@@ -1334,7 +1334,7 @@ describe("an export whose command spent extra memory for speed", () => {
     ).toHaveLength(1);
   });
 
-  it("is not started again when the person asked it to stop, or once a quarter of it was made", async () => {
+  it("is not started again when the person asked it to stop, or once a quarter of it was made; the same stop earlier is", async () => {
     const t = await setup();
     useExportJob.getState().setEngine("partition-pipes-v1");
     const cancelled = await t.exportNow();
@@ -1352,5 +1352,17 @@ describe("an export whose command spent extra memory for speed", () => {
     await flush(40);
     expect(t.jobs.submitted).toHaveLength(2);
     expect(restartDecisions().at(-1)?.record).toBe("late");
+
+    // the same stop before a quarter of it was made, with nobody asking it to stop: started again
+    const early = await t.exportNow("early");
+    await flush();
+    useExportJob.getState().update({ fraction: 0.1, step: 0, steps: 2 });
+    t.jobs.exit(early.job_id, -1, OWN_CEILING);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(4);
+    expect(restartDecisions().at(-1)?.record).toBe("eligible");
+    expect(finalOf(t.jobs.submitted[3]).threads).toBe("1");
+    t.jobs.exit(t.jobs.submitted[3].id, 0);
+    await whenExportsSettle();
   });
 });
