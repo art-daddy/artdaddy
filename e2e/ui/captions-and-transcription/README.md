@@ -45,7 +45,7 @@ speech model on the lab PC). Run it again only when the recording or the engine 
 What this lane does not cover: the real engine and model (the speech lane, `npm run smoke:speech`, and
 the real-app runs in `e2e/desktop/captions-and-transcription/`: `run.mjs`, and `engineBlocked.mjs`,
 which swaps the staged engine for one Windows ends, then allows the real one again and checks music
-before speech), a finished 465 MiB download (the by-hand script
+before speech; `wordByWord.mjs` is the real-app run of word-by-word captions), a finished 465 MiB download (the by-hand script
 `e2e/byhand/captions-and-transcription/first-run.md`), and the exported pixels
 (`src/tools/captionsWholePath.e2e.ts` and `src/timeline/caption.smoke.e2e.ts` in the export suite).
 
@@ -63,7 +63,9 @@ onto each word's middle with the keys. Each word must add ink to the stage where
 nothing drawn before may go; a typewriter caption on one run must not change. It also retypes the
 caption in the Inspector, then undoes and redoes. Its export half is
 `src/tools/captionsWordByWord.e2e.ts` (the export suite: the same calls through the real tools, the
-app's export tool and the shipped ffmpeg, every frame of the caption measured).
+app's export tool and the shipped ffmpeg, every frame of the caption measured), and its real-app half
+is `e2e/desktop/captions-and-transcription/wordByWord.mjs` (MCP from another program into the real
+app: the app's own preview, its export and what `inspect_timeline` shows, in the real-app slot).
 `ARTDADDY_QA_FRAMES=<dir>` keeps each lane's pictures there, to compare two builds.
 
 ## Which engine
