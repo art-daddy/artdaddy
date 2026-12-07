@@ -1543,9 +1543,16 @@ const scenarios = [
         brief(out.text, 200),
       );
       const calm = await settled(t.state, foldersBefore);
+      // The app answers the cancel at once, but removes the cancelled output's run folder by itself only once the copy
+      // it was making for the library is done: 2.1 to 2.6 s after the copy appeared, in the real app on 4 Dec 2026.
+      // settled() cannot see that coming (Windows lists the copy at its full size from the start, so nothing it lists
+      // changes meanwhile), so the row waits for the folder to go and fails only if it is still there 10 s later
+      // (art-daddy/backlog#459).
+      const leftNow = () => runFolders(t.state.mainId).filter((r) => !foldersBefore.has(r.rel));
+      const goneAt = await waitFor(() => (leftNow().length === 0 ? Date.now() : null), 10_000, 250);
       w.stop = true;
       t.note(
-        `the cancel left ${copying ? `${((cancelledAt - copying) / 1000).toFixed(2)} s after the copy appeared (listed at ${mb(copiedThen)}: Windows sizes a copy in full as it begins)` : "with no copy seen"}; settled ${calm ? "yes" : "no (2 min)"}`,
+        `the cancel left ${copying ? `${((cancelledAt - copying) / 1000).toFixed(2)} s after the copy appeared (listed at ${mb(copiedThen)}: Windows sizes a copy in full as it begins)` : "with no copy seen"}; settled ${calm ? "yes" : "no (2 min)"}; ${goneAt ? `no run folder of it was left ${((goneAt - cancelledAt) / 1000).toFixed(1)} s after the cancel` : "its run folder was still there after the 10 s wait"}`,
       );
       const late = rowsOf(t.state.mainId).length > rows;
       if (late)
@@ -1557,10 +1564,10 @@ const scenarios = [
         (f) => !libBefore.has(f.rel),
       );
       t.check("no file was added to library/", newLib.length === 0, brief(newLib));
-      const left = runFolders(t.state.mainId).filter((r) => !foldersBefore.has(r.rel));
+      const left = leftNow();
       t.state.cancelLeft = left;
       t.check(
-        "nothing of the output is left in the project, before any close",
+        "nothing of the output is left in the project, before any close (waited up to 10 s: the app answers the cancel at once and removes the run folder itself once its copy for the library is done)",
         left.length === 0,
         brief(left),
       );
@@ -1763,6 +1770,8 @@ const scenarios = [
       const d = t.app.d;
       // Fractions of the whole timeline that land in the second film's first, second and last thirds.
       const at = (share) => (end + (total - end) * share) / Math.max(1, total);
+      // No wait between add_clips and the first seek, on purpose: a seek made while the preview is still looking up
+      // the new film's file must not be undone when the film arrives (art-daddy/backlog#458).
       for (const [share, colour] of [
         [0.15, "red"],
         [0.5, "green"],
