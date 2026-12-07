@@ -1,0 +1,287 @@
+// An export that spent extra memory for speed and stopped at the app's own memory ceiling is started again once, by itself, on today's
+// command, and delivers today's frames (art-daddy/backlog#474, the retry that every later fix of its phase 2 relies on).
+//
+// The streamed engine's final step reads its lossless intermediate on as many threads as the producers cut it into slices: faster, and a few
+// frames hungrier (+0.9 to +3.9% of an export's memory, measured). Today's command, the one every export before #474 ran, reads it on one
+// thread. Judged on what the processes did and made, for a real export through the export door, with the shipped ffmpeg; FakeJobs plays the
+// app process and holds the job to a forced low cap of its own (the app's own ceiling is three quarters of the free memory and at least
+// 3.5 GiB, which no export this small reaches):
+//   - THE CAP: set between what today's command and the faster read need, as measured here: the read on one thread and the read as built, on
+//     the same intermediate, each with ffmpeg's own peak (-benchmark maxrss: the commit charge on Windows, the resident size elsewhere). The cap
+//     holds the final command, the one the setting changes; the producers are the same command in both attempts.
+//   - THE STOP: the first attempt's final peaks over the cap, and the job ends as the app process ends one its watcher stopped, in its words.
+//   - THE RESTART: the app starts the same export again by itself, once, on today's command (the read on one thread), which stays under the cap
+//     and is delivered.
+//   - TODAY'S FRAMES: every frame of the delivered file is the frame today's command makes, and the file is byte for byte today's.
+//   - WHAT IS SAID AND KEPT: one export, its second attempt, restarted as a gentler setting in the words of a memory restart; the stop is kept.
+// The picture is a moving test pattern on a 2560 x 1440 canvas for one second, delivered at 480p: a frame large enough for the read's extra
+// frames to stand clear of any noise in the peak, and few of them.
+//   npx vitest run --config vitest.smoke.config.ts src/timeline/extraMemoryRetry.smoke.e2e.ts
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { promises as fsp } from "node:fs";
+import os from "node:os";
+
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import { useExportJob } from "../store/exportJob";
+import { FakeJobs } from "../test/fakeJobs";
+import { shippedSidecar } from "../test/sidecars";
+import { ffmpegPolicy } from "../tools/ffmpegPolicy";
+import { __resetJobSupervisor, __setJobSupervisor, type JobSpec } from "../tools/jobSupervisor";
+import { joinPath } from "../tools/store";
+import {
+  ff,
+  installE2EDocuments,
+  libRef,
+  mkCtx,
+  nodeFs,
+  nodeRunner,
+  openE2EDoc,
+  resetE2EDocuments,
+} from "../tools/__e2e";
+import { ensureTimeline } from "./engine";
+import {
+  listExportRecords,
+  localDeliveryPort,
+  restartDecisions,
+  restartWords,
+  whenExportEnds,
+  whenExportTelemetrySettles,
+  whenExportsSettle,
+} from "./exportQueue";
+import { setCanvasTool } from "./ops";
+import { addClipsTool } from "./placement";
+import { exportTimelineTool } from "./render";
+
+type Rec = Record<string, unknown>;
+
+const ROOT = joinPath(os.tmpdir(), `artdaddy-extra-memory-retry-${Date.now()}`);
+const W = 2560;
+const H = 1440;
+const FPS = 30;
+const SECONDS = 1;
+const CONCAT_INPUT = ["-f", "concat", "-safe", "1", "-i", "segments.ffconcat"];
+
+beforeAll(async () => {
+  installE2EDocuments();
+  await nodeFs.mkdir(ROOT);
+});
+afterAll(async () => {
+  await whenExportsSettle();
+  __resetJobSupervisor();
+  useExportJob.setState({ engine: "auto", calibrations: [] });
+  await resetE2EDocuments();
+  await fsp.rm(ROOT, { recursive: true, force: true }).catch(() => undefined);
+});
+
+interface Run {
+  code: number | null;
+  stderr: string;
+  /** ffmpeg's own peak (`-benchmark`), in the unit it prints it in: the same for every run on one machine. */
+  peak: number;
+}
+
+/** Run one ffmpeg command as the app runs it (the app's rules applied where it is spawned), with ffmpeg's own peak memory (its `-benchmark`
+ *  line is printed at the info level, so the command's own quieter level is raised to it: neither changes a byte of what is made). */
+function measured(args: string[], cwd: string): Promise<Run> {
+  const level = args.indexOf("-loglevel");
+  const spoken = level < 0 ? args : args.map((arg, index) => (index === level + 1 ? "info" : arg));
+  return new Promise((resolve) => {
+    const child = spawn(
+      shippedSidecar("ffmpeg") ?? "ffmpeg",
+      ffmpegPolicy("ffmpeg", ["-benchmark", ...spoken]),
+      { cwd, windowsHide: true },
+    );
+    let stderr = "";
+    child.stdout.on("data", () => undefined);
+    child.stderr.on("data", (chunk) => (stderr += String(chunk)));
+    child.on("error", (error) => resolve({ code: -1, stderr: String(error), peak: Number.NaN }));
+    child.on("close", (code) => {
+      const bench = /maxrss=(\d+)\s*(?:KiB|kB)/.exec(stderr);
+      resolve({ code, stderr, peak: bench ? Number(bench[1]) : Number.NaN });
+    });
+  });
+}
+
+/** Where the final reads the intermediate: the index of the decoder thread count before its concat input. */
+function readThreadsAt(args: readonly string[]): number {
+  const at = args.findIndex((_, index) =>
+    CONCAT_INPUT.every((token, offset) => args[index + offset] === token),
+  );
+  expect(at, "the final reads the intermediate through segments.ffconcat").toBeGreaterThan(1);
+  expect(args[at - 2], "the read names its decoder threads").toBe("-threads:v");
+  return at - 1;
+}
+
+const sha256 = async (file: string): Promise<string> =>
+  createHash("sha256")
+    .update(await fsp.readFile(file))
+    .digest("hex");
+
+async function frameHashes(file: string): Promise<string[]> {
+  const r = await nodeRunner.run("ffmpeg", [
+    "-v",
+    "error",
+    "-i",
+    file,
+    "-map",
+    "0:v",
+    "-f",
+    "framemd5",
+    "-",
+  ]);
+  expect(r.code, r.stderr.slice(-600)).toBe(0);
+  return r.stdout
+    .split(/\r?\n/)
+    .filter((line) => line && !line.startsWith("#"))
+    .map((line) => line.split(",").at(-1)!.trim());
+}
+
+describe("an export that spent extra memory for speed and stopped at the memory cap", () => {
+  it("is started again once on today's command, which stays under the cap and delivers today's frames", async () => {
+    const dir = joinPath(ROOT, "pattern");
+    await nodeFs.mkdir(dir);
+    await openE2EDoc(dir);
+    const ctx = mkCtx(dir);
+    const source = joinPath(dir, "pattern.mp4");
+    await ff([
+      "-y",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      `testsrc2=s=${W}x${H}:r=${FPS}:d=${SECONDS}`,
+      "-pix_fmt",
+      "yuv420p",
+      "-c:v",
+      "libx264",
+      "-preset",
+      "ultrafast",
+      "-crf",
+      "18",
+      source,
+    ]);
+    await ensureTimeline(ctx.store);
+    expect(((await setCanvasTool({ width: W, height: H, fps: FPS }, ctx)) as Rec).ok).toBe(true);
+    const placed = (await addClipsTool(
+      {
+        entries: [
+          {
+            media_ref: await libRef(ctx, source, "video"),
+            timeline_in: 0,
+            timeline_out: SECONDS * FPS,
+            with_audio: false,
+          },
+        ],
+      },
+      ctx,
+    )) as Rec;
+    expect(placed.ok, JSON.stringify(placed).slice(0, 400)).toBe(true);
+
+    // The app process, played by this test. The first attempt measures today's command (its final with the read on one thread, into a file of
+    // its own) and the final as built, sets the cap between them, and ends as the watcher ends a job over its cap. Every later attempt runs
+    // under that cap.
+    const reference = joinPath(ROOT, "today.mp4");
+    const seen: { spec: JobSpec; final: string[]; run?: Run }[] = [];
+    const caps: { cap?: number; today?: Run } = {};
+    const jobs = new FakeJobs();
+    jobs.delivery = localDeliveryPort(ctx.store);
+    jobs.onStart = async (spec) => {
+      try {
+        const cwd = spec.cwd!;
+        const commands = [spec.args, ...(spec.steps ?? [])];
+        const final = commands.pop()!;
+        const attempt: (typeof seen)[number] = { spec, final };
+        seen.push(attempt);
+        for (const producer of commands) {
+          const made = await nodeRunner.run("ffmpeg", producer, undefined, cwd);
+          if (made.code !== 0) return jobs.exit(spec.id, made.code, made.stderr);
+        }
+        if (caps.cap === undefined) {
+          const today = [...final];
+          today[readThreadsAt(today)] = "1";
+          today[today.length - 1] = reference;
+          caps.today = await measured(today, cwd);
+          expect(caps.today.code, caps.today.stderr.slice(-600)).toBe(0);
+        }
+        attempt.run = await measured(final, cwd);
+        if (caps.cap === undefined) caps.cap = (caps.today!.peak + attempt.run.peak) / 2;
+        if (attempt.run.code === 0 && attempt.run.peak > caps.cap) {
+          // What the app process prints when its watcher stops a job over its resident limit (stream.rs), in whole bytes.
+          const limit = Math.round(caps.cap * 1024);
+          const sampled = Math.round(attempt.run.peak * 1024);
+          return jobs.exit(
+            spec.id,
+            -1,
+            `native render resident: ${JSON.stringify({ limit, sampled_peak: sampled, workers_at_peak: [] })}\n` +
+              `native render failed: render resident memory budget exceeded: sampled=${sampled}, limit=${limit}\n`,
+          );
+        }
+        jobs.exit(spec.id, attempt.run.code, attempt.run.stderr);
+      } catch (error) {
+        jobs.exit(spec.id, -1, String(error));
+      }
+    };
+    __setJobSupervisor(jobs);
+    useExportJob.setState({ engine: "partition-pipes-v1", calibrations: [] });
+
+    const res = (await exportTimelineTool(
+      { name: "pattern", resolution: "480p" },
+      { ...ctx, exportMode: "quality" },
+    )) as Rec;
+    expect(res.ok, JSON.stringify(res)).toBe(true);
+    const ended = await whenExportEnds(String(res.job_id));
+    await whenExportsSettle();
+    await whenExportTelemetrySettles();
+    const [first, second] = seen;
+    const label = JSON.stringify({
+      cap: caps.cap,
+      today: caps.today?.peak,
+      attempts: seen.map((one) => ({
+        read: one.final[readThreadsAt(one.final)],
+        peak: one.run?.peak,
+        code: one.run?.code,
+      })),
+    });
+    console.log(`[extra memory retry] ${label}`);
+
+    // The environment can show the stop: the faster read needs more than today's command, by more than a peak's noise.
+    expect(first.spec.meta.renderTransport, "a streamed export").toBe("partition-pipes-v1");
+    expect(Number(first.final[readThreadsAt(first.final)]), label).toBeGreaterThan(1);
+    expect(first.run!.peak, label).toBeGreaterThan(caps.today!.peak * 1.02);
+    // THE STOP, then THE RESTART: two attempts, the second on today's command, under the cap, delivered.
+    expect(seen, label).toHaveLength(2);
+    expect(first.run!.peak, label).toBeGreaterThan(caps.cap!);
+    expect(second.final[readThreadsAt(second.final)], label).toBe("1");
+    expect(second.run!.code, second.run!.stderr.slice(-600)).toBe(0);
+    expect(second.run!.peak, label).toBeLessThanOrEqual(caps.cap!);
+    expect(ended?.state, JSON.stringify(ended)).toBe("done");
+    expect(restartDecisions().map((decision) => decision.record)).toEqual(["eligible"]);
+
+    // TODAY'S FRAMES: every frame, and every byte (the encoder's own thread count did not move, so identical frames make identical bytes).
+    const delivered = await ctx.store.exportPath("pattern.mp4");
+    const frames = await frameHashes(delivered);
+    expect(frames).toHaveLength(SECONDS * FPS);
+    expect(frames).toEqual(await frameHashes(reference));
+    expect(await sha256(delivered)).toBe(await sha256(reference));
+
+    // WHAT IS SAID AND KEPT: one export on its second attempt, a gentler setting in a memory restart's words, and the stop on this PC.
+    const [row] = listExportRecords();
+    expect(row).toMatchObject({
+      state: "done",
+      attempt: 2,
+      restarted: "gentler_setting",
+      restartReason: "extra_memory",
+    });
+    expect(restartWords(row.restartReason)).toEqual(restartWords("memory_short"));
+    expect(useExportJob.getState().calibrations).toContainEqual(
+      expect.objectContaining({
+        settings: "extra_memory",
+        stopped: true,
+        memoryBytes: Math.round(first.run!.peak * 1024),
+      }),
+    );
+  }, 300_000);
+});
