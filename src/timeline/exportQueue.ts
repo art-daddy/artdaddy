@@ -1749,7 +1749,9 @@ async function measurePreflight(
     const descriptor = spec.meta?.calibration;
     const estimates = estimateOf(spec);
     // The memory verdict is about the rung the command was CAPTURED at (it cannot change now): does that rung
-    // fit what the PC has free right now? An export nothing planned keeps today's rule.
+    // fit what the PC has free right now? An export nothing planned keeps today's rule. A command that spends no extra
+    // memory for speed is judged on what today's command measured: a peak those settings reached says nothing about it,
+    // and the plan built it without them because that peak did not fit (render.ts `planned`).
     const memoryPlan =
       descriptor && exportFlag("plan_rung")
         ? (() => {
@@ -1762,7 +1764,7 @@ async function measurePreflight(
                 descriptor.engine,
                 useExportJob.getState().calibrations,
                 descriptor.encoder,
-              ),
+              ).filter((sample) => spec.extraMemory === true || sample.settings === undefined),
               freeBytes: resources.available_memory_bytes,
               minRung: captured,
               maxRung: captured,

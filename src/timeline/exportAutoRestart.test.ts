@@ -1334,6 +1334,43 @@ describe("an export whose command spent extra memory for speed", () => {
     ).toHaveLength(1);
   });
 
+  it("is built on today's command at once, and asked nothing about memory, where a peak the faster read reached here no longer fits", async () => {
+    const t = await setup();
+    const told: string[] = [];
+    __setExportConfirmationForTests(async (message) => {
+      told.push(message);
+      return "continue";
+    });
+    try {
+      useExportJob.getState().setEngine("partition-pipes-v1");
+      const first = await t.exportNow();
+      await flush();
+      expect(finalOf(t.jobs.submitted[0]).threads).toBe("4");
+      const descriptor = (t.jobs.submitted[0].meta.telemetry as Any).calibration;
+      t.jobs.exit(first.job_id, 0);
+      await whenExportsSettle();
+      // What this PC measured of a run of it with more room: the faster read peaked at 3.5 GiB.
+      useExportJob.getState().rememberCalibration({
+        ...descriptor,
+        settings: "extra_memory",
+        elapsedSeconds: 60,
+        finalBytes: 10_000_000,
+        memoryBytes: 3.5 * GIB,
+        temporaryBytes: 1_000_000,
+      });
+      // Three quarters of 4 GiB is 3 GiB: no room for it now. Today's command is built, and the pre-start check judges today's command.
+      pc.available = 4 * GIB;
+      const tight = await t.exportNow("tight");
+      await flush();
+      expect(t.jobs.submitted).toHaveLength(2);
+      expect(finalOf(t.jobs.submitted[1]).threads).toBe("1");
+      expect(told).toEqual([]);
+      t.jobs.exit(tight.job_id, 0);
+      await whenExportsSettle();
+    } finally {
+      __setExportConfirmationForTests(null);
+    }
+  });
   it("is not started again when the person asked it to stop, or once a quarter of it was made; the same stop earlier is", async () => {
     const t = await setup();
     useExportJob.getState().setEngine("partition-pipes-v1");
