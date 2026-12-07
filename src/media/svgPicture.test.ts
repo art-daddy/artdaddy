@@ -15,20 +15,30 @@ import {
   layerDepth,
   linksDocument,
   noiseOctaves,
+  planDrawing,
   predictDraw,
   svgByContent,
   svgSniff,
+  SVG_DRAW_BUDGET_MS,
+  SVG_DRAWS_SLOWLY,
   SVG_MAX_BYTES,
   SVG_MAX_EDGE,
   SVG_MAX_EFFECT_WORK,
   SVG_MAX_ELEMENTS,
   SVG_MAX_LAYER_DEPTH,
+  SVG_MAX_SLOWNESS,
   SVG_MAX_STATED_EDGE,
   SVG_MIN_EDGE,
   SVG_OPENS_LIKE_ONE,
   SVG_READS_OUTSIDE,
+  SVG_STEADY_MS,
   SVG_TEXT_GROWS,
   SVG_TOO_MANY,
+  SVG_TOO_SLOW,
+  SVG_TRIAL_LIMIT_MS,
+  SVG_UNDRAWABLE,
+  SVG_YARDSTICK_MS,
+  svgDrawnSize,
   svgDrawSize,
   svgLengthPx,
   svgOwnSize,
@@ -37,9 +47,12 @@ import {
   svgTextProblem,
   svgTooBig,
   svgTooBigToTell,
+  svgTrialSize,
   svgViewBox,
   trialAllowed,
   type FilterStep,
+  type SvgProblem,
+  type TrialDrawer,
 } from "./svgPicture";
 
 const own = (w: number, h: number) => ({ w, h });
@@ -667,6 +680,840 @@ describe("the size a picture is drawn at, from small trial drawings", () => {
       { scale: 1 / 64, ms: 600 },
     ];
     expect(trialAllowed(growing, 1 / 32, 2000)).toBe(false);
+  });
+
+  it("draws a picture no larger on either edge than a trial at the same share or a larger one, whatever its pixels round to", () => {
+    // What makes the time of such a trial bound the drawing's (planDrawing): its long edge is rounded down, a trial's to
+    // the nearest pixel, and the other edge follows it.
+    const check = (full: { width: number; height: number }, s: number, t: number) => {
+      const drawn = svgDrawnSize(full, s);
+      const trial = svgTrialSize(full, t);
+      const said = JSON.stringify({ full, s, t, drawn, trial });
+      expect(drawn.width, said).toBeLessThanOrEqual(trial.width);
+      expect(drawn.height, said).toBeLessThanOrEqual(trial.height);
+    };
+    fc.assert(
+      fc.property(
+        fc.integer({ min: SVG_MIN_EDGE, max: SVG_MAX_EDGE }),
+        fc.integer({ min: 1, max: SVG_MAX_EDGE }),
+        fc.boolean(),
+        fc.double({ min: 0, max: 1, noNaN: true }),
+        fc.double({ min: 0, max: 1, noNaN: true }),
+        (long, other, wide, u, v) => {
+          const short = Math.min(long, other);
+          const full = wide ? { width: long, height: short } : { width: short, height: long };
+          // Every share planDrawing may give, from SVG_MIN_EDGE's up, and a trial at it or past it.
+          const min = Math.min(1, SVG_MIN_EDGE / long);
+          const s = min + (1 - min) * u;
+          check(full, s, s + (1 - s) * v);
+        },
+      ),
+      { numRuns: 3000 },
+    );
+    // The smallest share exactly, which a long edge of 3,000 pixels times it puts a hair under SVG_MIN_EDGE.
+    for (const long of [1025, 2047, 3000, 3333, 4095, 4096])
+      for (const short of [1, 3, 999, long]) {
+        const min = SVG_MIN_EDGE / long;
+        check({ width: long, height: short }, min, min);
+        check({ width: short, height: long }, min, min);
+      }
+  });
+});
+
+// The whole plan, on computers made up to be slow, busy, or both (art-daddy/backlog#423): on GitHub's macOS 15 runner
+// the drawer refused a card with five shadows and a hundred small glows "as too long to draw" while the whole test drew
+// them in 4.6 s, and drew a crafted file of 300 colour steps whole in 16 s.
+describe("planning a drawing on a slow or busy computer", () => {
+  const BUDGET = SVG_DRAW_BUDGET_MS;
+  /** How long the PC the times were set on draws SVG_YARDSTICK in the web view the app ships for each engine, as the drawer
+   *  draws it, measured there on 6 Dec 2026 with nothing else of ours running (WebView2 with its graphics chip and without:
+   *  1.33 to 1.50 ms; Playwright's WebKit: 3.1 to 4.1 ms): what the computers made up below draw it in, whatever the
+   *  planner takes it to be. */
+  const LAB_YARDSTICK = { chromium: 1.4, webkit: 3.4 } as const;
+  type Engine = keyof typeof LAB_YARDSTICK;
+  /** A computer made up for planDrawing, on a clock of its own, in Chromium or (unless told) WebKit. A drawing of `work`
+   *  ms, as the PC the times were set on draws it, takes `slowness` times that here, plus every stop of the computer that
+   *  falls inside it: one that runs `duty.run` ms and then stands still `duty.stop` ms, over and over (Chromium slowed
+   *  down: 0.1 to 0.65 s at a time), and `pause.ms` more inside its `pause.at`-th trial drawing. Between drawings, a
+   *  millisecond of other work. */
+  function computer(c: {
+    cost: (s: number) => number;
+    slowness?: number;
+    engine?: Engine;
+    duty?: { run: number; stop: number; from?: number };
+    pause?: { at: number; ms: number };
+    pauses?: { at: number; ms: number }[];
+  }) {
+    let clock = c.duty?.from ?? 0;
+    const trials: number[] = [];
+    let yardsticks = 0;
+    const engine = c.engine ?? "webkit";
+    /** Every drawing the planner asked for, in order: the yardstick's, or a trial's at its size. */
+    const drawn: { yardstick: boolean; ms: number; scale?: number }[] = [];
+    const draw = (work: number): number => {
+      const started = clock;
+      let left = work * (c.slowness ?? 1);
+      if (!c.duty) {
+        clock += left;
+        return left;
+      }
+      const period = c.duty.run + c.duty.stop;
+      while (left > 1e-9) {
+        const into = clock % period;
+        if (into >= c.duty.run) clock += period - into;
+        else {
+          const step = Math.max(1e-6, Math.min(c.duty.run - into, left));
+          clock += step;
+          left -= step;
+        }
+      }
+      return clock - started;
+    };
+    const drawer = {
+      engine,
+      trial: async (scale: number): Promise<number> => {
+        let ms = draw(c.cost(scale));
+        for (const p of [...(c.pause ? [c.pause] : []), ...(c.pauses ?? [])])
+          if (p.at === trials.length) {
+            clock += p.ms;
+            ms += p.ms;
+          }
+        trials.push(scale);
+        drawn.push({ yardstick: false, ms, scale });
+        clock += 1;
+        return ms;
+      },
+      yardstick: async (): Promise<number> => {
+        yardsticks++;
+        const ms = draw(LAB_YARDSTICK[engine]);
+        drawn.push({ yardstick: true, ms });
+        clock += 1;
+        return ms;
+      },
+    };
+    /** How long drawing at `scale` takes on this computer, from now. */
+    const final = (scale: number) => draw(c.cost(scale));
+    const sum = (ds: { ms: number }[]) => ds.reduce((all, d) => all + d.ms, 0);
+    /** How long the trials of the second look took together: every trial drawn once the computer was first read. */
+    const secondLook = () => {
+      const read = drawn.findIndex((d) => d.yardstick);
+      return read < 0 ? 0 : sum(drawn.slice(read).filter((d) => !d.yardstick));
+    };
+    /** How long reading the computer took: every drawing of the yardstick. */
+    const reading = () => sum(drawn.filter((d) => d.yardstick));
+    /** The sizes of the first look's trials: every trial drawn before the computer was first read. */
+    const firstLook = () => {
+      const read = drawn.findIndex((d) => d.yardstick);
+      return (read < 0 ? drawn : drawn.slice(0, read)).map((d) => d.scale ?? 0);
+    };
+    return {
+      drawer,
+      trials,
+      yardsticks: () => yardsticks,
+      final,
+      clock: () => clock,
+      secondLook,
+      reading,
+      firstLook,
+    };
+  }
+  /** A drawing's cost on the PC at `s` of its full size: fixed, growing with its area, and with the cube of its size. */
+  const cost = (c: { fixed: number; area: number; cube: number }) => (s: number) =>
+    c.fixed + c.area * s * s + c.cube * s ** 3;
+  /** What a plan says, in a word: the share drawn at, or whose time a refusal says ran out. */
+  const whose = (plan: number | SvgProblem) =>
+    typeof plan === "number"
+      ? plan
+      : plan === SVG_DRAWS_SLOWLY
+        ? "the computer's"
+        : plan === SVG_TOO_SLOW
+          ? "the file's"
+          : plan.why;
+  /** Milliseconds (or times slower) from `min` to `max`, spread evenly over the values, to the hundredth: fc.double spreads
+   *  its picks over the numbers a double can hold, most of them a tiny fraction of the range. */
+  const evenly = (max: number, min = 0) =>
+    fc.integer({ min: Math.round(min * 100), max: Math.round(max * 100) }).map((n) => n / 100);
+  /** The share of its full size a square picture whose smallest share is `min` is drawn at for `scale` of it, its pixels
+   *  rounded as the drawer rounds them (svgDrawnSize). */
+  const drawnShare = (scale: number, min: number) => {
+    const edge = Math.round(SVG_MIN_EDGE / min);
+    return svgDrawnSize({ width: edge, height: edge }, scale).width / edge;
+  };
+  const costs = fc.record({
+    fixed: fc.double({ min: 0, max: 3000, noNaN: true }),
+    area: fc.double({ min: 0, max: 1e6, noNaN: true }),
+    cube: fc.double({ min: 0, max: 1e6, noNaN: true }),
+  });
+  /** Effects as design tools write them: a few milliseconds of fixed cost and the rest growing with the area, the whole
+   *  of it under a second on the PC (the five design samples take 25 to 310 ms there). */
+  const designs = fc.record({
+    fixed: fc.double({ min: 0, max: 50, noNaN: true }),
+    area: fc.double({ min: 1, max: 900, noNaN: true }),
+    cube: fc.constant(0),
+  });
+  /** A card with ten drop shadows, as Chromium draws it on the PC (210 to 260 ms at 1024 pixels). */
+  const CARD = cost({ fixed: 3, area: 250, cube: 0 });
+
+  it("never starts a drawing longer than the person is given on this computer, for any drawing that grows no faster than a cube", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        costs,
+        fc.double({ min: 1, max: 64, noNaN: true }),
+        fc.constantFrom(1, 0.5),
+        async (c, slowness, min) => {
+          const pc = computer({ cost: cost(c), slowness });
+          const scale = await planDrawing(pc.drawer, min);
+          if (typeof scale !== "number") return;
+          expect(scale).toBeGreaterThanOrEqual(min);
+          expect(scale).toBeLessThanOrEqual(1);
+          // Larger than the smallest size: within the time. The smallest: within as many times it as the computer is
+          // slower, up to SVG_MAX_SLOWNESS times.
+          const given =
+            scale > min ? BUDGET : BUDGET * Math.min(SVG_MAX_SLOWNESS, Math.max(1, slowness));
+          expect(cost(c)(scale) * slowness).toBeLessThanOrEqual(given * (1 + 1e-9));
+        },
+      ),
+      { numRuns: 400 },
+    );
+  });
+
+  it("draws on a computer up to SVG_MAX_SLOWNESS times slower whatever the PC draws from the same trials", async () => {
+    // Drawings near the time on the PC, where a slower computer needs the longer time, and drawings of every size.
+    const near = fc.record({
+      fixed: fc.double({ min: 0, max: 500, noNaN: true }),
+      area: fc.double({ min: 0, max: 4000, noNaN: true }),
+      cube: fc.double({ min: 0, max: 4000, noNaN: true }),
+    });
+    await fc.assert(
+      fc.asyncProperty(
+        fc.oneof(near, costs),
+        fc.double({ min: 1, max: SVG_MAX_SLOWNESS, noNaN: true }),
+        fc.constantFrom(1, 0.5, 0.25),
+        async (c, slowness, min) => {
+          const pc = computer({ cost: cost(c) });
+          const here = computer({ cost: cost(c), slowness });
+          const onPc = await planDrawing(pc.drawer, min);
+          const onHere = await planDrawing(here.drawer, min);
+          // Only where this computer's first trials came as far as the PC's: they are what both judge by. Where they
+          // come less far, its second look draws trials again and on, out of the time it is given with the drawing, and
+          // a picture near the PC's own limit can then be drawn smaller or refused (the bound of the second look, below).
+          const sizes = (t: number[]) => JSON.stringify([...new Set(t)].sort((a, b) => a - b));
+          if (sizes(here.firstLook()) !== sizes(pc.firstLook())) return;
+          if (typeof onPc === "number")
+            expect(onHere, JSON.stringify({ c, slowness, min, onPc })).toEqual(expect.any(Number));
+        },
+      ),
+      { numRuns: 500 },
+    );
+    // Such as one the PC draws whole, from trials up to half its size, in 1.5 s, on a computer two and a half times
+    // slower: its first trials come as far as the PC's, and it is drawn whole only because the smallest size is given
+    // the longer time.
+    const pc = computer({ cost: cost({ fixed: 0, area: 1500, cube: 0 }) });
+    const here = computer({ cost: cost({ fixed: 0, area: 1500, cube: 0 }), slowness: 2.5 });
+    expect(await planDrawing(pc.drawer, 1)).toBe(1);
+    expect(await planDrawing(here.drawer, 1)).toBe(1);
+    expect(here.firstLook()).toEqual(pc.firstLook());
+    expect(here.yardsticks()).toBeGreaterThan(0);
+  });
+
+  it("draws effects as design tools write them at full size on a computer up to SVG_MAX_SLOWNESS times slower than the PC", async () => {
+    // Up to 1.6 s on the PC (the five design samples take 25 to 310 ms there), which draws all of them at full size: there,
+    // its trials reach half the size; here, where each trial takes as many times longer, they are let take that much
+    // longer too, and reach it as well, and the trials drawn again and the drawing fit the time together. Heavier still,
+    // a slower computer's trials and the drawing the trials predict can come to more than its time (the cube that the
+    // trials are laid through predicts 1.75 times what a drawing that grows with its area takes): smaller, or refused.
+    const heavier = fc.record({
+      fixed: fc.double({ min: 0, max: 50, noNaN: true }),
+      area: fc.double({ min: 1, max: 1600, noNaN: true }),
+      cube: fc.constant(0),
+    });
+    await fc.assert(
+      fc.asyncProperty(
+        heavier,
+        fc.double({ min: 1, max: SVG_MAX_SLOWNESS, noNaN: true }),
+        async (c, slowness) => {
+          expect(await planDrawing(computer({ cost: cost(c) }).drawer, 1)).toBe(1);
+          const here = computer({ cost: cost(c), slowness });
+          expect(await planDrawing(here.drawer, 1), JSON.stringify({ c, slowness })).toBe(1);
+        },
+      ),
+      { numRuns: 400 },
+    );
+    // And one as light as a card with ten shadows, on one sixteen times slower: a quarter of a second there is 4 s here.
+    expect(await planDrawing(computer({ cost: CARD, slowness: 16 }).drawer, 1)).toBe(1);
+  });
+
+  it("does not let one stop of a busy computer inside one trial refuse a picture the quiet computer draws", async () => {
+    // The stop of GitHub's macOS runner, 0.1 to 0.65 s, anywhere: in the first trials, or in the ones drawn again.
+    await fc.assert(
+      fc.asyncProperty(
+        designs,
+        fc.nat({ max: 40 }),
+        fc.double({ min: 0, max: 1500, noNaN: true }),
+        async (c, at, ms) => {
+          const quiet = await planDrawing(computer({ cost: cost(c) }).drawer, 1);
+          fc.pre(quiet === 1);
+          const busy = computer({ cost: cost(c), pause: { at, ms } });
+          expect(await planDrawing(busy.drawer, 1), JSON.stringify({ c, at, ms })).toBe(1);
+        },
+      ),
+      { numRuns: 400 },
+    );
+  });
+
+  it("nor a second stop inside the trials it draws again, which it draws over and over and takes the average of", async () => {
+    // One stop sent it to look again; another falls inside what it looks at again. Drawn once more, a trial of a few
+    // milliseconds with a stop of half a second in it would read as a drawing a hundred times longer once more.
+    const light = fc.record({
+      fixed: fc.double({ min: 0, max: 20, noNaN: true }),
+      area: fc.double({ min: 1, max: 280, noNaN: true }),
+      cube: fc.constant(0),
+    });
+    await fc.assert(
+      fc.asyncProperty(
+        light,
+        fc.nat({ max: 12 }),
+        fc.nat({ max: 60 }),
+        fc.double({ min: 100, max: 650, noNaN: true }),
+        fc.double({ min: 100, max: 650, noNaN: true }),
+        async (c, at, then, ms1, ms2) => {
+          const busy = computer({
+            cost: cost(c),
+            pauses: [
+              { at, ms: ms1 },
+              { at: at + 1 + then, ms: ms2 },
+            ],
+          });
+          expect(await planDrawing(busy.drawer, 1), JSON.stringify({ c, at, then, ms1, ms2 })).toBe(
+            1,
+          );
+        },
+      ),
+      { numRuns: 1500 },
+    );
+  });
+
+  it("draws a card with ten shadows on a computer slowed twelve times over in stops of half a second, and the drawing it starts ends in the time it is given", async () => {
+    // Chromium's CPU slowed twelve times runs the page about 50 ms, then stands it still about 550 ms.
+    for (let from = 0; from < 600; from += 37) {
+      const here = computer({ cost: CARD, duty: { run: 50, stop: 550, from } });
+      const scale = await planDrawing(here.drawer, 1);
+      expect(scale, `starting ${from} ms into a run`).toBe(1);
+      expect(here.final(1)).toBeLessThanOrEqual(BUDGET * SVG_MAX_SLOWNESS);
+    }
+  });
+
+  it("draws effects as design tools write them on a computer that stops for a tenth of a second or more at a time, wherever its stops fall", async () => {
+    // Light ones (up to 0.3 s on the PC), on a computer up to sixteen times slower in all, in stops of 0.1 to 0.65 s: a
+    // trial of a few milliseconds is drawn whole between two stops or across one, by luck.
+    const light = fc.record({
+      fixed: fc.double({ min: 0, max: 20, noNaN: true }),
+      area: fc.double({ min: 1, max: 280, noNaN: true }),
+      cube: fc.constant(0),
+    });
+    await fc.assert(
+      fc.asyncProperty(
+        light,
+        fc.integer({ min: 40, max: 80 }),
+        fc.integer({ min: 100, max: 650 }),
+        fc.double({ min: 0, max: 2000, noNaN: true }),
+        async (c, run, stop, from) => {
+          fc.pre((run + stop) / run <= 16);
+          const here = computer({ cost: cost(c), duty: { run, stop, from } });
+          expect(await planDrawing(here.drawer, 1), JSON.stringify({ c, run, stop, from })).toBe(1);
+        },
+      ),
+      { numRuns: 2000 },
+    );
+  });
+
+  it("on such a computer still refuses, or draws smaller in its time, a drawing that grows past what the PC draws in time", async () => {
+    // A morphology as wide as the picture grows with the cube of its size: 3.5 s at a quarter of 4096 pixels on the PC,
+    // which draws it there; twelve times slower, 42 s.
+    const morphology = cost({ fixed: 5, area: 0, cube: 3500 * 64 });
+    for (let from = 0; from < 600; from += 37) {
+      const here = computer({ cost: morphology, duty: { run: 50, stop: 550, from } });
+      const scale = await planDrawing(here.drawer, 0.25);
+      if (typeof scale !== "number") expect([SVG_TOO_SLOW, SVG_DRAWS_SLOWLY]).toContain(scale);
+      else expect(here.final(scale)).toBeLessThanOrEqual(BUDGET * SVG_MAX_SLOWNESS);
+    }
+  });
+
+  it("never says it is the computer on a computer as fast as the PC, nor for a picture whose first trial alone the PC would take longer than any drawing may over", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        costs,
+        fc.double({ min: 0.25, max: 64, noNaN: true }),
+        fc.constantFrom(1, 0.5, 0.25),
+        async (c, slowness, min) => {
+          const said = await planDrawing(computer({ cost: cost(c), slowness }).drawer, min);
+          if (typeof said === "number") return;
+          expect([SVG_TOO_SLOW, SVG_DRAWS_SLOWLY]).toContain(said);
+          // What a computer as fast as the PC, and as quiet, refuses, the PC refuses too.
+          if (slowness <= 1) expect(said).toBe(SVG_TOO_SLOW);
+        },
+      ),
+      { numRuns: 400 },
+    );
+    // The PC refuses at once a picture whose first trial, a 64th of its size, takes longer than any drawing may: so does any
+    // computer, in the file's words, however much slower than the PC it is.
+    await fc.assert(
+      fc.asyncProperty(
+        evenly(20_000, SVG_DRAW_BUDGET_MS + 1),
+        evenly(1e6),
+        evenly(64, 0.25),
+        fc.constantFrom<Engine>("chromium", "webkit"),
+        fc.constantFrom(1, 0.5, 0.25),
+        async (fixed, cube, slowness, engine, min) => {
+          const c = cost({ fixed, area: 0, cube });
+          expect(await planDrawing(computer({ cost: c, engine }).drawer, min)).toBe(SVG_TOO_SLOW);
+          const said = await planDrawing(computer({ cost: c, slowness, engine }).drawer, min);
+          if (typeof said !== "number")
+            expect(whose(said), JSON.stringify({ fixed, cube, slowness, engine, min })).toBe(
+              "the file's",
+            );
+        },
+      ),
+      { numRuns: 300 },
+    );
+    // A card the PC draws in a quarter of a second, on a computer drawing a hundred times more slowly: the computer's.
+    expect(await planDrawing(computer({ cost: CARD, slowness: 100 }).drawer, 1)).toBe(
+      SVG_DRAWS_SLOWLY,
+    );
+    expect(SVG_DRAWS_SLOWLY.tooBig).toBe(false);
+  });
+
+  // QA of art-daddy/artdaddy#131: designs whose cost is in their shapes, not their size (a shadow under each of 1,000 thin
+  // lines, 60,000 small squares each through a filter of its own), which the PC draws in a second or two, are refused on
+  // a slow computer. Their trials there take seconds each, too long to draw again, and either one trial alone is all there
+  // is, or the cube through two of them reads a stop as a drawing that grows a thousandfold. Round 4 called them the
+  // computer's, by the least the drawing takes; but the very same trials come from pictures the PC cannot draw in time,
+  // which nothing in them tells apart, so the words are the file's (the review of round 4, below).
+  it("says it is the file when its trials were too long to draw again here and bound nothing of the PC's drawing at the smallest size, as the same trials come from pictures the PC cannot draw in time", async () => {
+    // A shadow under each of 1,000 thin lines (800 x 5,020): drawn whole on the PC in half a second. Chromium slowed sixteen
+    // times over: its trial at a 64th of the size took 3.2 s, the one at half that 2.3 s, and the computer read as 57 times
+    // slower than the PC (6 Dec, heavier-thin-1000.svg; on the PC those trials take 40 to 60 ms).
+    const thin = (slower: number): TrialDrawer => ({
+      engine: "chromium",
+      trial: async (s) => (s === 1 / 64 ? 3200 : s === 1 / 128 ? 2272 : 60_000),
+      yardstick: async () => SVG_YARDSTICK_MS.chromium * slower,
+    });
+    expect(whose(await planDrawing(thin(57), 0.25))).toBe("the file's");
+    // The same two trials, 57 times slower, from a fixed cost and one growing with the cube of the size laid through them:
+    // 76 s at the smallest size on the PC.
+    const [lo, hi] = [2272 / 57, 3200 / 57];
+    const growth = (hi - lo) / (1 / 64 ** 3 - 1 / 128 ** 3);
+    const steep = cost({ fixed: lo - growth / 128 ** 3, area: 0, cube: growth });
+    expect(steep(0.25)).toBeGreaterThan(70_000);
+    const steepHere = computer({ cost: steep, slowness: 57, engine: "chromium" });
+    expect(whose(await planDrawing(steepHere.drawer, 0.25))).toBe("the file's");
+    expect(steepHere.trials).toEqual([1 / 64, 1 / 128]);
+    // The same two trials on the PC itself are where its own trials would end too: the file's.
+    expect(whose(await planDrawing(thin(1), 0.25))).toBe("the file's");
+    // 60,000 small squares, each through a filter of its own: 1.37 s on the PC whatever the size, which it draws whole.
+    // Chromium slowed four times over: the first trial alone takes 5.1 s, longer than any drawing may, and nothing more is
+    // drawn (6 Dec, heavier-offsets-60000.svg). The same one trial comes from a picture of 400 s more growing with the cube
+    // of its size, which the PC cannot draw in time: the file's.
+    const squares = cost({ fixed: 1370, area: 0, cube: 0 });
+    const squaresSteep = cost({ fixed: 1370 - 400_000 / 64 ** 3, area: 0, cube: 400_000 });
+    expect(await planDrawing(computer({ cost: squares, engine: "chromium" }).drawer, 1)).toBe(1);
+    expect(squaresSteep(1)).toBeGreaterThan(400_000);
+    for (const c of [squares, squaresSteep]) {
+      const here = computer({ cost: c, slowness: 3.72, engine: "chromium" });
+      expect(whose(await planDrawing(here.drawer, 1))).toBe("the file's");
+      expect(here.trials).toEqual([1 / 64]);
+    }
+    // One alone that the PC itself would take longer than any drawing may over: the file's, however slow the computer.
+    const heavy = cost({ fixed: 6000, area: 0, cube: 0 });
+    for (const slowness of [1, 2, 4, 16])
+      expect(
+        whose(await planDrawing(computer({ cost: heavy, slowness, engine: "chromium" }).drawer, 1)),
+        String(slowness),
+      ).toBe("the file's");
+    // Trials the second look drew again say what the PC's would: a drawing that grows with the cube of its size, which the
+    // PC refuses, on a computer sixteen times slower, whose trials end at an eighth of the size where the PC's would go on
+    // to a quarter. The cube through them is the PC's own word: the file's.
+    const cubic = cost({ fixed: 10, area: 0, cube: 100_000 });
+    expect(whose(await planDrawing(computer({ cost: cubic, engine: "chromium" }).drawer, 1))).toBe(
+      "the file's",
+    );
+    const sixteen = computer({ cost: cubic, slowness: 16, engine: "chromium" });
+    expect(whose(await planDrawing(sixteen.drawer, 1))).toBe("the file's");
+    expect(sixteen.trials).toContain(1 / 8);
+    expect(sixteen.trials).not.toContain(1 / 4);
+  });
+
+  // The review of round 4 (art-daddy/artdaddy#131): when the trials were too long to draw again, the words went by the
+  // least the drawing takes, a trial's time divided by the slowness, which says nothing of how much more a drawing sixteen
+  // times larger takes. 2 s whatever the size and 400 s more growing with the cube of it at full size, on the PC: 8.25 s
+  // at a quarter of 4,096 pixels, its smallest size, which the PC refuses. Three times slower, its first trial alone takes
+  // 6,004.58 ms, longer than any drawing may, and nothing more is drawn: it was called the computer's.
+  it("never says it is the computer for a picture the PC cannot draw in time at its smallest size, though its one trial is quick there", async () => {
+    const steep = cost({ fixed: 2000, area: 0, cube: 400_000 });
+    expect(steep(0.25)).toBe(8250);
+    for (const engine of ["chromium", "webkit"] as const) {
+      expect(whose(await planDrawing(computer({ cost: steep, engine }).drawer, 0.25)), engine).toBe(
+        "the file's",
+      );
+      const here = computer({ cost: steep, slowness: 3, engine });
+      expect(whose(await planDrawing(here.drawer, 0.25)), engine).toBe("the file's");
+      expect(here.trials, engine).toEqual([1 / 64]);
+    }
+  });
+
+  // What the words promise: the computer's only when the PC would have drawn the picture at its smallest size within
+  // SVG_DRAW_BUDGET_MS. The trials can say it only by a time no drawing at that size goes over (boundDraw): a trial at that
+  // size or larger, or the cube through the two largest past them, for a cost that grows no faster than a cube.
+  it("says it is the computer only when the PC would have drawn the picture at its smallest size in time, for any drawing that grows no faster than a cube, on a computer up to sixty-four times slower, in either engine", async () => {
+    // Up to 6 s whatever the size (one trial alone can take longer than any drawing may), and up to far past what the PC
+    // draws in time growing with the area and with the cube, each now and then nothing at all (a design whose cost is in
+    // its shapes).
+    const part = (max: number) => fc.oneof(fc.constant(0), evenly(max));
+    const any = fc.record({
+      fixed: evenly(6000),
+      area: fc.oneof(part(20_000), part(1e6)),
+      cube: fc.oneof(part(20_000), part(1e6)),
+    });
+    await fc.assert(
+      fc.asyncProperty(
+        any,
+        evenly(64, 1),
+        fc.constantFrom<Engine>("chromium", "webkit"),
+        fc.constantFrom(1, 0.5, 0.25),
+        async (c, slowness, engine, min) => {
+          const said = await planDrawing(computer({ cost: cost(c), slowness, engine }).drawer, min);
+          if (said === SVG_DRAWS_SLOWLY)
+            expect(cost(c)(min), JSON.stringify({ c, slowness, engine, min })).toBeLessThanOrEqual(
+              BUDGET * (1 + 1e-9),
+            );
+        },
+      ),
+      { numRuns: 1000 },
+    );
+  });
+
+  it("draws a picture the first trials say draws in time after those trials alone, with no second look and no yardstick", async () => {
+    await fc.assert(
+      fc.asyncProperty(costs, fc.constantFrom(1, 0.5, 0.25), async (c, min) => {
+        const pc = computer({ cost: cost(c) });
+        const scale = await planDrawing(pc.drawer, min);
+        if (typeof scale !== "number" || pc.yardsticks() > 0) return;
+        // Each trial size drawn once, the first twice (cold, then warm), and none past the time a trial may take.
+        const counts = new Map<number, number>();
+        for (const s of pc.trials) counts.set(s, (counts.get(s) ?? 0) + 1);
+        for (const [s, n] of counts) expect(n, String(s)).toBeLessThanOrEqual(s === 1 / 64 ? 2 : 1);
+      }),
+      { numRuns: 300 },
+    );
+    // A card on the PC: drawn at once.
+    const pc = computer({ cost: CARD });
+    expect(await planDrawing(pc.drawer, 1)).toBe(1);
+    expect(pc.yardsticks()).toBe(0);
+    expect(pc.trials.length).toBe(7);
+  });
+
+  it("says why it cannot draw when the drawer cannot read the picture, and draws no more", async () => {
+    const drawer: TrialDrawer = {
+      engine: "webkit",
+      trial: async () => SVG_UNDRAWABLE,
+      yardstick: async () => 1,
+    };
+    expect(await planDrawing(drawer, 1)).toBe(SVG_UNDRAWABLE);
+    // Read for the first look, then not when it is drawn again: why, all the same.
+    let calls = 0;
+    const later: TrialDrawer = {
+      engine: "webkit",
+      trial: async (s) => (++calls > 7 ? SVG_UNDRAWABLE : s === 1 / 2 ? 6000 : 5),
+      yardstick: async () => SVG_YARDSTICK_MS.webkit,
+    };
+    expect(await planDrawing(later, 0.25)).toBe(SVG_UNDRAWABLE);
+    // Drawn whole, the same picture would take longer than its half, past the 5 s this computer gives the second look's
+    // trials and the drawing together: refused at once, and nothing drawn again.
+    calls = 0;
+    expect(await planDrawing(later, 1)).toBe(SVG_TOO_SLOW);
+    expect(calls).toBe(7);
+    // Or only at a size the first look never came to, and the second climbs to.
+    const halfUnread = (pauseAt: number) => {
+      let n = 0;
+      const drawer: TrialDrawer = {
+        engine: "webkit",
+        trial: async (s) => (s === 1 / 2 ? SVG_UNDRAWABLE : 5 + (n++ === pauseAt ? 600 : 0)),
+        yardstick: async () => SVG_YARDSTICK_MS.webkit,
+      };
+      return drawer;
+    };
+    // A stop at the sixteenth ends the first look there; the second climbs to the half, which cannot be read.
+    expect(await planDrawing(halfUnread(3), 1)).toBe(SVG_UNDRAWABLE);
+    // Without the stop the first look itself comes to the half.
+    expect(await planDrawing(halfUnread(-1), 1)).toBe(SVG_UNDRAWABLE);
+  });
+
+  it("ends the trials at one longer than any drawing may take, draws it only once and nothing larger, and refuses", async () => {
+    // Cheap up to an eighth of the size, then a quarter takes 6 s: what is known says nothing smaller than full size fits.
+    const jump = computer({ cost: (s) => (s < 0.2 ? 5 : 6000) });
+    expect(await planDrawing(jump.drawer, 1)).toBe(SVG_TOO_SLOW);
+    expect(jump.trials.filter((s) => s === 1 / 4)).toEqual([1 / 4]);
+    expect(jump.trials).not.toContain(1 / 2);
+  });
+
+  it("gives the PC itself no more time than SVG_DRAW_BUDGET_MS, and a computer as many times slower as it measures", async () => {
+    // Predicted at 7 s on the PC: refused there; on one four times slower, the PC's 7 s is 28 s: refused too.
+    const seven = cost({ fixed: 0, area: 4000, cube: 0 });
+    expect(await planDrawing(computer({ cost: seven }).drawer, 1)).toBe(SVG_TOO_SLOW);
+    expect(await planDrawing(computer({ cost: seven, slowness: 4 }).drawer, 1)).toBe(SVG_TOO_SLOW);
+    // Predicted at 3 s on the PC, on one three times slower: 9 s there, within the 15 s it is given.
+    const three = cost({ fixed: 0, area: 3000 / 1.75, cube: 0 });
+    expect(await planDrawing(computer({ cost: three, slowness: 3 }).drawer, 1)).toBe(1);
+  });
+
+  it("looks again at the two trials it ended on and no others, and draws a picture larger than the smallest at a size above it, within the time", async () => {
+    // A picture twice the smallest size, drawn whole on the PC in 2 s; a stop of 0.65 s in the trial at a quarter of its
+    // size says not even the smallest size draws in time. A second look at the eighth and the quarter, then the half, and
+    // no other, draws it all the same, as large as the 5 s the PC gives the second look's trials and the drawing together
+    // still hold once those trials took theirs: nearly whole.
+    const big = cost({ fixed: 2, area: 2000, cube: 0 });
+    const quiet = computer({ cost: big });
+    expect(await planDrawing(quiet.drawer, 0.5)).toBe(1);
+    const busy = computer({ cost: big, pause: { at: 5, ms: 650 } });
+    const scale = await planDrawing(busy.drawer, 0.5);
+    expect(scale).toBeGreaterThan(0.95);
+    expect(busy.trials.slice(0, 6)).toEqual([1 / 64, 1 / 64, 1 / 32, 1 / 16, 1 / 8, 1 / 4]);
+    expect(new Set(busy.trials.slice(6))).toEqual(new Set([1 / 8, 1 / 4, 1 / 2]));
+    // And it costs the person about a second and a half more on a quiet computer, not a second for each trial.
+    expect(busy.clock() - quiet.clock() - 650).toBeLessThan(3000);
+    expect(busy.secondLook() + busy.final(scale as number)).toBeLessThanOrEqual(BUDGET);
+  });
+
+  it("averages a trial drawn again until no one stop of the computer holds a third of its time", async () => {
+    // The case the properties found: a few-millisecond drawing; one stop sends it to look again, and another falls in the
+    // first drawing of a trial it looks at again. Drawn once more, or only three times, that trial reads as a drawing that
+    // grows a hundredfold.
+    const light = cost({ fixed: 20, area: 7, cube: 0 });
+    for (const ms2 of [230, 450, 650, 900]) {
+      const busy = computer({
+        cost: light,
+        pauses: [
+          { at: 2, ms: 220 },
+          { at: 15, ms: ms2 },
+        ],
+      });
+      expect(await planDrawing(busy.drawer, 1), String(ms2)).toBe(1);
+    }
+    // And a stop of more than half the averaging in the first drawing of a trial the second look climbs to: that drawing
+    // alone says nothing of how long the next takes, so the trial is drawn on until the stop is averaged out.
+    const designed = cost({ fixed: 20, area: 13, cube: 0 });
+    const sends = { at: 2, ms: 400 };
+    const probe = computer({ cost: designed, pause: sends });
+    expect(await planDrawing(probe.drawer, 1)).toBe(1);
+    const climbed = probe.trials.indexOf(1 / 8);
+    expect(probe.yardsticks()).toBeGreaterThan(0);
+    const stopped = computer({ cost: designed, pauses: [sends, { at: climbed, ms: 650 }] });
+    expect(await planDrawing(stopped.drawer, 1)).toBe(1);
+    expect(stopped.trials.filter((s) => s === 1 / 8).length).toBeGreaterThan(3);
+  });
+
+  it("draws, after a second look on the PC, only as large as the time left once its trials took theirs", async () => {
+    // A drawing that grows with the cube of its size, which trials predict exactly, twice the smallest size; one stop of
+    // 1.5 s in its trial at a quarter of the size says not even the smallest size draws in time. The trials drawn again
+    // take a second of the 5 s; the size it draws at is the largest the four seconds left hold, not the 5 s alone.
+    const cubic = cost({ fixed: 10, area: 0, cube: 16_000 });
+    const busy = computer({ cost: cubic, pause: { at: 5, ms: 1500 } });
+    const scale = await planDrawing(busy.drawer, 0.5);
+    expect(scale).toEqual(expect.any(Number));
+    expect(scale).toBeGreaterThan(0.5);
+    expect(busy.secondLook() + busy.final(scale as number)).toBeLessThanOrEqual(
+      BUDGET * (1 + 1e-9),
+    );
+  });
+
+  it("never draws a trial again that took longer than a trial may, and refuses a first trial longer than any drawing may", async () => {
+    // WebKit works a filter out over its whole region at any size: 9.7 s for a 64-pixel trial (art-daddy/backlog#347).
+    const region = computer({ cost: () => 9700 });
+    expect(await planDrawing(region.drawer, 1)).toBe(SVG_TOO_SLOW);
+    expect(region.trials).toEqual([1 / 64]);
+    // Over the time a trial may take, but not over the time a drawing may: drawn once, never again over and over.
+    const heavy = computer({ cost: (s) => 2500 + 1e6 * s ** 3 });
+    expect(await planDrawing(heavy.drawer, 1)).toBe(SVG_TOO_SLOW);
+    expect(heavy.trials).toEqual([1 / 64, 1 / 128]);
+    expect(SVG_TRIAL_LIMIT_MS).toBeLessThan(2500);
+  });
+
+  // The review of the second look (art-daddy/artdaddy#131): its trials were limited one by one, never together, so on a
+  // computer four times slower they could take 25 s before a drawing of 6 s more; and Chromium's slowness was told against
+  // WebKit's time for the yardstick, so a Chromium computer four times slower read as 2.7 times and was refused what it
+  // could draw.
+  it("never lets the second look's trials and the drawing together take longer than SVG_DRAW_BUDGET_MS as many times over as the computer is slower, up to SVG_MAX_SLOWNESS, in either engine", async () => {
+    // Drawings whose trials and drawing come near the time on a slower computer, a fixed cost included (a map of many
+    // shapes), spread evenly over their milliseconds, and drawings of every size.
+    const near = fc.record({
+      fixed: evenly(2500),
+      area: evenly(5000),
+      cube: evenly(5000),
+    });
+    await fc.assert(
+      fc.asyncProperty(
+        fc.oneof(near, costs),
+        fc.oneof(evenly(4, 0.5), fc.double({ min: 0.5, max: 16, noNaN: true })),
+        fc.constantFrom<Engine>("chromium", "webkit"),
+        fc.constantFrom(1, 0.5, 0.25),
+        async (c, slowness, engine, min) => {
+          const here = computer({ cost: cost(c), slowness, engine });
+          const scale = await planDrawing(here.drawer, min);
+          const drawing = typeof scale === "number" ? here.final(drawnShare(scale, min)) : 0;
+          const given = BUDGET * Math.min(SVG_MAX_SLOWNESS, Math.max(1, slowness));
+          const said = JSON.stringify({ c, slowness, engine, min, scale });
+          expect(here.secondLook() + drawing, said).toBeLessThanOrEqual(given * (1 + 1e-9));
+          // Reading the computer first: its window, and at most one drawing of the yardstick past it.
+          expect(here.reading(), said).toBeLessThanOrEqual(
+            SVG_STEADY_MS * 4 + LAB_YARDSTICK[engine] * slowness,
+          );
+        },
+      ),
+      { numRuns: 600 },
+    );
+    // And drawings of each kind of cost at once, in this computer's own milliseconds, on every computer up to
+    // SVG_MAX_SLOWNESS times slower: trials of a second or more, which take most of the time the computer is given, so the
+    // time left, not SVG_DRAW_BUDGET_MS, says how large it is drawn, between the trials at a quarter and a half of the size
+    // too, where the cube laid through those two predicts less than a drawing whose cost grows with its area takes.
+    const mixed = fc.record({
+      fixed: evenly(3500),
+      area: evenly(12_000),
+      cube: evenly(12_000),
+    });
+    await fc.assert(
+      fc.asyncProperty(
+        mixed,
+        evenly(SVG_MAX_SLOWNESS, 1),
+        fc.constantFrom<Engine>("chromium", "webkit"),
+        // Pictures of 2,048 and 4,096 pixels, and of 3,000, whose smallest size lies between the trials at a quarter and
+        // a half of it.
+        fc.constantFrom(0.5, 0.25, SVG_MIN_EDGE / 3000),
+        async (m, slowness, engine, min) => {
+          const c = { fixed: m.fixed / slowness, area: m.area / slowness, cube: m.cube / slowness };
+          const here = computer({ cost: cost(c), slowness, engine });
+          const scale = await planDrawing(here.drawer, min);
+          const drawing = typeof scale === "number" ? here.final(drawnShare(scale, min)) : 0;
+          const said = JSON.stringify({ c, slowness, engine, min, scale });
+          expect(here.secondLook() + drawing, said).toBeLessThanOrEqual(
+            BUDGET * slowness * (1 + 1e-9),
+          );
+          // And no smaller than a trial at the smallest size or larger whose time fits what was left for the drawing: a
+          // drawing no larger than that trial ends no later.
+          if (here.yardsticks() === 0) return;
+          const room = Math.min(BUDGET, BUDGET * slowness - here.secondLook()) * (1 - 1e-6);
+          for (const t of here.trials)
+            if (t >= min && cost(c)(t) * slowness <= room)
+              expect(scale, `${said} ${t}`).toBeGreaterThanOrEqual(t);
+          // A trial of the second look at the smallest size or larger starts only when the drawing there still fits after
+          // it, so it never leaves the picture refused.
+          if (here.trials.slice(here.firstLook().length).some((t) => t >= min))
+            expect(scale, said).toEqual(expect.any(Number));
+        },
+      ),
+      { numRuns: 5000 },
+    );
+  });
+
+  it("on the PC the times were set on, draws a picture whose smallest size draws in time there, after the first trials alone, and refuses only one that does not", async () => {
+    // A fixed cost and one that grows with the cube of the size, which two trials predict exactly: what the PC draws in
+    // time is known, so a bound on the second look that took the PC's own time away from it would show here.
+    const exact = fc.record({
+      fixed: evenly(6000),
+      area: fc.constant(0),
+      cube: fc.oneof(evenly(20_000), evenly(1e6)),
+    });
+    await fc.assert(
+      fc.asyncProperty(
+        exact,
+        fc.constantFrom<Engine>("chromium", "webkit"),
+        fc.constantFrom(1, 0.5, 0.25),
+        async (c, engine, min) => {
+          const pc = computer({ cost: cost(c), engine });
+          const scale = await planDrawing(pc.drawer, min);
+          const said = JSON.stringify({ c, engine, min, scale });
+          if (cost(c)(min) <= BUDGET) {
+            expect(scale, said).toEqual(expect.any(Number));
+            expect(pc.yardsticks(), said).toBe(0);
+          } else expect(scale, said).toBe(SVG_TOO_SLOW);
+          if (typeof scale === "number")
+            expect(cost(c)(scale), said).toBeLessThanOrEqual(BUDGET * (1 + 1e-9));
+        },
+      ),
+      { numRuns: 600 },
+    );
+  });
+
+  it("refuses, or draws within its time counting every drawing, a picture of a fixed cost on a computer four times slower", async () => {
+    // The review's case: 1,225 ms whatever the size and 300 ms more at full size on the PC, which draws it at full size;
+    // four times slower, the second look drew five trials of 25 s together, then the picture in 6.1 s: 31 s.
+    const map = cost({ fixed: 1225, area: 300, cube: 0 });
+    expect(await planDrawing(computer({ cost: map }).drawer, 1)).toBe(1);
+    const here = computer({ cost: map, slowness: 4 });
+    const scale = await planDrawing(here.drawer, 1);
+    if (typeof scale === "number")
+      expect(here.secondLook() + here.final(scale)).toBeLessThanOrEqual(BUDGET * 4);
+    // Refused, it is the computer's time that ran out: the PC draws it in time.
+    else expect(scale).toBe(SVG_DRAWS_SLOWLY);
+    expect(here.secondLook()).toBeLessThanOrEqual(BUDGET * 4);
+  });
+
+  it("tells how much slower a Chromium computer is by Chromium's own time for the yardstick, and draws there what it would draw at the smallest size in time", async () => {
+    // The review's case: half a second whatever the size, and the rest growing with the cube of it; the PC draws it at a
+    // little over the smallest size. Chromium four times slower draws the smallest in 18 s, within the 20 s it is given.
+    const deep = cost({ fixed: 500, area: 0, cube: 256_000 });
+    expect(
+      await planDrawing(computer({ cost: deep, engine: "chromium" }).drawer, 0.25),
+    ).toBeCloseTo(0.26001, 4);
+    const here = computer({ cost: deep, slowness: 4, engine: "chromium" });
+    expect(await planDrawing(here.drawer, 0.25)).toBe(0.25);
+    expect(here.secondLook() + here.final(0.25)).toBeLessThanOrEqual(BUDGET * 4);
+    // And what it refuses, it refuses in the same words as WebKit as many times slower: a picture the PC draws in 4.5 s,
+    // five times slower, is the computer's to refuse, not the file's.
+    const heavy = cost({ fixed: 500, area: 0, cube: 4000 });
+    expect(await planDrawing(computer({ cost: heavy }).drawer, 1)).toBe(1);
+    for (const engine of ["chromium", "webkit"] as const)
+      expect(
+        await planDrawing(computer({ cost: heavy, slowness: 5, engine }).drawer, 1),
+        engine,
+      ).toBe(SVG_DRAWS_SLOWLY);
+  });
+
+  // QA of art-daddy/artdaddy#131: the PC's yardstick times had been taken in Playwright's browsers at an hour the PC was
+  // short of memory (3.4 ms in Chromium, 5 ms in WebKit), while the app's own WebView2 draws it in 1.4 ms there: a
+  // computer four times slower read as 1.6 times and was given 8 s, not 20 s.
+  it("gives a computer four times slower than the PC in the app's web view four times the PC's time, in either engine", async () => {
+    // Half a second whatever the size and the rest growing with the cube of it: 4.5 s at the smallest size on the PC, 18 s
+    // on a computer four times slower, within the 20 s it is given.
+    const deep = cost({ fixed: 500, area: 0, cube: 256_000 });
+    // Twice that, which the PC refuses (9 s at the smallest size): refused there too, in the file's words.
+    const twice = cost({ fixed: 1000, area: 0, cube: 512_000 });
+    for (const engine of ["chromium", "webkit"] as const) {
+      const here = computer({ cost: deep, slowness: 4, engine });
+      expect(await planDrawing(here.drawer, 0.25), engine).toBe(0.25);
+      expect(here.secondLook() + here.final(0.25), engine).toBeLessThanOrEqual(BUDGET * 4);
+      expect(
+        whose(await planDrawing(computer({ cost: twice, slowness: 4, engine }).drawer, 0.25)),
+        engine,
+      ).toBe("the file's");
+    }
+  });
+
+  it("draws, after the second look's trials, only a size whose drawing they bound within the time left, between two trials as well", async () => {
+    // The review's case (art-daddy/artdaddy#131): 650 ms whatever the size, and 1,200 ms more growing with the area and
+    // 2,000 with the cube of it at full size, on the PC; a picture of 4,096 pixels, four times slower. The second look's
+    // trials took 15.7 s up to half the size, and it was drawn at 0.45 of it, between the trials at a quarter and a half,
+    // where the cube laid through them predicts less than a drawing that grows with its area takes: 4.3 s, 20.05 s in all.
+    const mixed = cost({ fixed: 650, area: 1200, cube: 2000 });
+    for (const engine of ["chromium", "webkit"] as const) {
+      const here = computer({ cost: mixed, slowness: 4, engine });
+      const scale = await planDrawing(here.drawer, 0.25);
+      expect(scale, engine).toEqual(expect.any(Number));
+      expect(here.trials, engine).toContain(1 / 2);
+      expect(
+        here.secondLook() + here.final(drawnShare(scale as number, 0.25)),
+        engine,
+      ).toBeLessThanOrEqual(BUDGET * 4);
+    }
   });
 });
 

@@ -105,11 +105,19 @@ jobs:
         run: |
           node -e "require('node:fs').mkdirSync('reports/qa/browser', { recursive: true })"
       - name: Real browser UI and compositor pixels
+        # A hang must not hold the runner for the job's six hours (art-daddy/backlog#380): a sidecar run that
+        # never returned held its Playwright worker, so the test's own timeout never fired and nothing more
+        # was printed, 13 times on macOS between 29 Nov and 6 Dec. From 20 Nov to 7 Dec this step took at
+        # most 82 minutes when it passed (macOS; Windows 63, Ubuntu 67) and 95 when a macOS run failed with
+        # its retries, so 120 leaves room for a slow failing run and for the suite to grow. Before that, the
+        # hang watch names a test that has been quiet for 10 minutes and stops the run at 20, the way
+        # Ctrl+C does, so Playwright still writes its reports (scripts/ci/browserHangWatch.mjs).
+        timeout-minutes: 120
         env:
           PLAYWRIGHT_JSON_OUTPUT_NAME: reports/qa/browser/results.json
           # The waits the specs time with e2e/lib/timing (uploaded below with the rest of reports/qa/browser).
           ARTDADDY_TIMING_FILE: reports/qa/browser/timing.jsonl
-        run: npm run e2e:ui -- --reporter=list,json
+        run: npm run e2e:ui -- --reporter=list,json,./scripts/ci/browserHangWatch.mjs
       # The browser waits against the lab PC's budgets. Report only (CI is set): these machines are too uneven to
       # block on, and the lab PC's nightly run is the check.
       - name: Browser timings against the lab budgets (report only)
@@ -391,15 +399,15 @@ jobs:
   # (src/contract/catalog.json), its compiled identity (identity.json) or the frozen 0.21.5
   # snapshot disagree; it used to run only in the local pre-push hook. The server's generated
   # copies live in the server's private repository and are compared by that repository's CI,
-  # against the client commit it pins: there is no server checkout here, and the job says so.
+  # against the client commit it pins: there is no server checkout here, so this job asks for the
+  # client half by name (--client-only). A plain --check without a server checkout fails, never
+  # passes on the half it could read (art-daddy/backlog#443).
   contract:
     name: tool contract (codegen --check)
     # Not in a macOS-alone run (the header).
     if: ${{ !(inputs.macos_only || (github.event_name == 'push' && github.ref == 'refs/heads/staging')) }}
     runs-on: ubuntu-22.04
     timeout-minutes: 10
-    env:
-      ARTDADDY_SERVER_DIR: ${{ github.workspace }}/../no-server-checkout
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -407,9 +415,9 @@ jobs:
           node-version: 20
       - name: The catalog, its identity and the frozen 0.21.5 snapshot agree (read-only)
         run: |
-          node scripts/codegen.mjs --check
+          node scripts/codegen.mjs --check --client-only
           git diff --exit-code # the check never writes
-          echo "::notice title=Tool contract::client half checked. The server's generated copies are compared by the server's CI (no server checkout in this repository's CI)."
+          echo "::notice title=Tool contract::client half checked (--client-only). The server's generated copies are compared by the server's CI (no server checkout in this repository's CI)."
       # The canary: change one tool description in a copy, without running codegen. The check must
       # turn red on it, or a green check above proves nothing.
       - name: A changed tool description without codegen turns the check red (canary)
@@ -428,7 +436,7 @@ jobs:
             if (at < 0) process.exit(2);
             fs.writeFileSync(file, text.slice(0, at + marker.length) + "Drift canary. " + text.slice(at + marker.length));
           ' "$canary/src/contract/catalog.json"
-          if node "$canary/scripts/codegen.mjs" --check > "$canary/out.txt" 2>&1; then
+          if node "$canary/scripts/codegen.mjs" --check --client-only > "$canary/out.txt" 2>&1; then
             echo "::error title=Tool contract::codegen --check passed on a catalog changed without codegen, so it detects no drift"
             exit 1
           fi

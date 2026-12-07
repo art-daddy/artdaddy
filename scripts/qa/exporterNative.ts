@@ -7,7 +7,7 @@ import { joinPath } from "../../src/tools/store";
 import { ProjectStoreAccess } from "../../src/tools/store";
 import { TauriCommandRunner, TauriFs } from "../../src/tools/tauri";
 import { emptyTimeline } from "../../src/timeline/model";
-import { buildRenderCommand, queueRenderJob } from "../../src/timeline/render";
+import { buildLeanRenderCommand, buildRenderCommand, queueRenderJob } from "../../src/timeline/render";
 import { listExportRecords, whenExportEnds, whenExportsSettle, whenExportTelemetrySettles } from "../../src/timeline/exportQueue";
 import { ensureTimeline } from "../../src/timeline/engine";
 import { resolveExportResources } from "../../src/platform/host";
@@ -190,7 +190,8 @@ async function exercise(): Promise<void> {
   if (params.get("promiseId")) {
     const input = JSON.parse(await readTextFile(joinPath(root, "promise-input.json"))) as {
       case: { id: string; kind: string; width: number; height: number; fps: number; durationSeconds: number;
-        visualClips: number; videoLayers: number; captions: boolean; audio: boolean; sourceAudio?: boolean; speedFactor16gb: number | null };
+        visualClips: number; videoLayers: number; captions: boolean; audio: boolean; sourceAudio?: boolean; speedFactor16gb: number | null;
+        photos?: { count: number; leadSeconds: number; zoom: [number, number]; turnDegrees: [number, number]; plan: "export-dialog-lean" } };
       profile: string; fixture: { paths: string[] };
     };
     const definition = input.case;
@@ -200,6 +201,21 @@ async function exercise(): Promise<void> {
     const columns = Math.ceil(Math.sqrt(definition.videoLayers));
     const rows = Math.ceil(definition.videoLayers / columns);
     const imageHeight = definition.captions ? 0.8 : 1;
+    const photos = definition.photos;
+    if (photos) {
+      // A lead video, then photos that turn while they zoom, one after another on one track (art-daddy/backlog#276, #315).
+      const leadFrames = Math.round(photos.leadSeconds * definition.fps);
+      const each = Math.floor((frames - leadFrames) / photos.count);
+      check(each > 1 && leadFrames + each * photos.count === frames && input.fixture.paths.length === photos.count + 1,
+        "The photo fixture does not tile the timeline");
+      timeline.tracks.push({ id: "promise-video-0", kind: "video", z: 0, clips: [
+        { id: "promise-lead", kind: "video", media_ref: input.fixture.paths[0], source_in: 0, source_out: leadFrames,
+          timeline_in: 0, timeline_out: leadFrames, fit: "cover" },
+        ...Array.from({ length: photos.count }, (_, index) => ({ id: `promise-photo-${index}`, kind: "image" as const,
+          media_ref: input.fixture.paths[index + 1], timeline_in: leadFrames + index * each, timeline_out: leadFrames + (index + 1) * each,
+          fit: "cover" as const, transform: { scale: [{ t: 0, v: photos.zoom[0] }, { t: each - 1, v: photos.zoom[1] }] },
+          rotate: [{ t: 0, v: photos.turnDegrees[0] }, { t: each - 1, v: photos.turnDegrees[1] }] }))] });
+    } else
     for (let layer = 0; layer < definition.videoLayers; layer++) {
       const count = Math.floor(definition.visualClips / definition.videoLayers) +
         Number(layer < definition.visualClips % definition.videoLayers);
@@ -235,7 +251,12 @@ async function exercise(): Promise<void> {
     // Cumulative marks (ms since this pass began) that say where a pass spends its wall time outside the encoder.
     const phaseMs: Record<string, number> = {};
     const mark = (name: string) => { phaseMs[name] ??= performance.now() - started; };
-    const plan = buildRenderCommand(timeline, stage, { engine: "auto", quality: "medium", mode: fastEncoderProbe ? "fast" : "quality" });
+    const options = { engine: "auto", quality: "medium", mode: fastEncoderProbe ? "fast" : "quality" } as const;
+    // A photo line takes the lean render paths of a whole-timeline export from the Export dialog (buildLeanRenderCommand, as prepareRender
+    // calls it: the current lean switches and their probe round), with this harness's own encoder settings and no branding; every other
+    // line keeps the plan this harness has always measured (0.27.0's recipe: no `lean`).
+    const plan = photos?.plan === "export-dialog-lean" ? await buildLeanRenderCommand(context, timeline, stage, options)
+      : buildRenderCommand(timeline, stage, options);
     mark("compiled");
     // The history identity the product compiled into this plan. The harness never carries its own copy of the encoder policy.
     check(plan.encoder !== undefined, "The compiled plan carries no encoder history identity");
