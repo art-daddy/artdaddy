@@ -261,11 +261,14 @@ Handlers register against these definitions; MCP-only `manage_project` is part o
 - **`npm run codegen`** derives `identity.json` and the sibling backend's trusted
   `src/akaru/turn/tools/generated/catalog.json` plus immutable hash-named snapshots. It never
   fetches a deployed server or overwrites the authored client source. Public-only checkouts can
-  generate/check their identity without the private backend.
+  generate their identity without the private backend (it says the backend's copies were not written)
+  and check it with `node scripts/codegen.mjs --check --client-only`.
 - **`index.ts`**, **`effects.ts`**, **`withdrawn.ts`** and MCP derive their views from this source.
   **`clamp.ts`** applies the declared numeric bounds. Conformance tests check real handler coverage,
   and the backend guard checks the exact generated copy. `node scripts/codegen.mjs --check`
-  refuses stale identities, current copies and modified retained snapshots.
+  refuses stale identities, current copies and modified retained snapshots, and fails when
+  `ARTDADDY_SERVER_DIR` (default `../Akaru`) does not hold the backend's generated copies, rather than
+  passing on the client half alone.
 - Every catalog-aware inference/stream/proxy request carries the compiled **`catalog_id`**. The server selects
   that exact trusted snapshot, never the newest schema as a fallback. Missing, unknown or
   no-longer-supported identities receive HTTP 426 before model/provider dispatch, except for the

@@ -36,6 +36,10 @@ function currentBuild() {
         cwd: REPO,
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
+        // A Playwright spec runs this in its worker, where a call that never returns would hold the
+        // test past its own timeout (art-daddy/backlog#380): bounded, and SIGKILL to make it real.
+        timeout: 30_000,
+        killSignal: "SIGKILL",
       }).trim();
     try {
       const sha = git("rev-parse", "HEAD");
