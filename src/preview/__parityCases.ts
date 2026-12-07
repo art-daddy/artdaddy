@@ -229,6 +229,33 @@ export const PARITY_CASES: readonly ParityCase[] = [
       ),
   },
   {
+    // art-daddy/backlog#467: the agent often writes word-by-word captions as one run. The references are frames of the
+    // export of the same words written one run per word (what add_captions writes), made at client staging a3b4351e
+    // before a run was split into words: one word, two, then all three, a third of the caption each. Before the split
+    // the export and the preview both drew the whole line at frames 10 and 30. (With an outline or a box the export
+    // still equals these words' export, but the painters' outlines and boxes differ beyond the tolerance even with every
+    // word shown, so a styled reveal is not held here.)
+    name: "word-reveal-one-run",
+    what: "a word-by-word caption written as one run (the word-reveal preset), at each of its three words",
+    frames: [10, 30, 50],
+    knownIn: {
+      webkit:
+        'row 18 (art-daddy/backlog#120): WebKit sets canvas text with textBaseline "middle" about 0.1 em lower than Chromium, so the preview draws the caption lower than the export',
+    },
+    timeline: (ref) =>
+      timeline(
+        track("v1", "video", 0, [video("a", "clipA", ref, [0, 60])]),
+        track("captions", "text", 1, [
+          text("cap", [0, 60], {
+            content: [{ text: "like and subscribe" }],
+            animation: { preset: "word-reveal" },
+            style: { size: 44 },
+            transform: { position: { x: 0.5, y: 0.85 } },
+          }),
+        ]),
+      ),
+  },
+  {
     name: "crossfade",
     what: "a crossfade between two clips, a quarter, half and three quarters of the way",
     frames: [40, 45, 50],
