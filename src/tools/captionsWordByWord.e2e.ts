@@ -30,7 +30,7 @@ import {
 } from "./__e2e";
 import { inspectTimelineTool } from "./inspect";
 import { VOICE_FILTER_RESOURCE } from "./speechVoiceFilter";
-import { transcriptCacheSlot, whisperModelPath } from "./transcribe";
+import { getTranscriptTool, transcriptCacheSlot, whisperModelPath } from "./transcribe";
 import type { ClientToolContext } from "./context";
 import { shippedSidecar } from "../test/sidecars";
 import { applyOp, ensureTimeline, loadTimeline } from "../timeline/engine";
@@ -855,7 +855,16 @@ function speechCaptions(): Promise<{ caps: Rec[]; frames: Uint8Array[][] }> {
       ctx,
     )) as Rec;
     expect(placed.ok, JSON.stringify(placed)).toBe(true);
-    const r = (await addCaptionsTool({ animation: { preset: "word-reveal" } }, ctx)) as Rec;
+    // The words first, as the speech lane does: on a slow PC add_captions answers "still being transcribed" and the
+    // agent asks again, so it is asked again here too.
+    const words = (await getTranscriptTool({}, ctx)) as Rec;
+    expect(words.ok, JSON.stringify(words).slice(0, 400)).toBe(true);
+    let r: Rec = {};
+    for (let i = 0; i < 60; i++) {
+      r = (await addCaptionsTool({ animation: { preset: "word-reveal" } }, ctx)) as Rec;
+      if (!r.pending) break;
+      await new Promise((done) => setTimeout(done, 5000));
+    }
     expect(r.ok, JSON.stringify(r).slice(0, 600)).toBe(true);
     const tl = await loadTimeline(ctx.store);
     const caps = tl.tracks
