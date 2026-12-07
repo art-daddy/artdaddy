@@ -726,10 +726,13 @@ describe("buildRenderCommand", () => {
       expect(decoderThreadsOf(step.args).length).toBeGreaterThan(0);
       expect(decoderThreadsOf(step.args).every((entry) => entry === 1)).toBe(true);
     }
-    // Beyond 32 sources the automatic policy streams, and that command decodes every input on one thread as well.
+    // Beyond 32 sources the automatic policy streams, and its producers decode every input on one thread as well. Its final decodes no
+    // clip: it reads the producers' lossless intermediate, on as many threads as they cut it into slices (4 at this canvas).
     const crowded = buildRenderCommand(sequence(40), "/out.mp4", { engine: "auto" });
     expect(crowded.selection?.backend).toBe("partition-pipes-v1");
-    expect(decoderThreadsOf(crowded.args).every((entry) => entry === 1)).toBe(true);
+    for (const step of crowded.steps!)
+      expect(decoderThreadsOf(step.args).every((entry) => entry === 1)).toBe(true);
+    expect(decoderFlags(crowded.args)).toEqual([{ input: "segments.ffconcat", threads: 4 }]);
   });
 
   it("counts only the inputs that decode video: stills and sound do not take a clip over the threshold", () => {
@@ -807,7 +810,8 @@ describe("buildRenderCommand", () => {
       { input: "/wm.png", threads: null },
       { input: "/card.mp4", threads: null },
     ]);
-    // Streamed: every input of the final command, the branding included, has always carried one thread.
+    // Streamed: every input of the final command, the branding included, has always carried one thread, except its read of the producers'
+    // lossless intermediate, which since art-daddy/backlog#474 carries as many threads as the producers cut it into slices.
     const streamed = buildRenderCommand(sequence(3), "/streamed.mp4", {
       engine: "partition-pipes-v1",
       branding,
@@ -817,7 +821,8 @@ describe("buildRenderCommand", () => {
       expect.arrayContaining(["segments.ffconcat", "/wm.png", "/card.mp4"]),
     );
     for (const entry of finalInputs)
-      if (entry.input !== "audio.nut") expect(entry.threads, entry.input).toBe(1);
+      if (entry.input !== "audio.nut")
+        expect(entry.threads, entry.input).toBe(entry.input === "segments.ffconcat" ? 4 : 1);
     // A one-pass plan too long for one command is cut into steps: the concat input of its final command is not a clip and carries no
     // flag, and each step is its own command that shares the budget between its own video inputs.
     const segmented = buildRenderCommand(
@@ -851,6 +856,62 @@ describe("buildRenderCommand", () => {
         expect((each as number) * stepFlags.length).toBeLessThanOrEqual(
           Math.max(24, stepFlags.length),
         );
+      }
+    }
+  });
+
+  it("reads a streamed export's intermediate on as many threads as its producers cut it into slices, and on one where they did not slice it", () => {
+    // Every producer's `-slices` is what the final may read in parallel: one source, read from the producers' own commands, on canvases on
+    // both sides of the slicing window (the tiny one and 8K are not sliced), with a delivery preset, with sound and over several parts.
+    const sliceCount = (args: string[]): number => {
+      const at = args.indexOf("-slices");
+      return at < 0 ? 0 : Number(args[at + 1]);
+    };
+    const cases: { label: string; canvas: { width: number; height: number }; options: Any }[] = [
+      { label: "1080p", canvas: { width: 1920, height: 1080 }, options: {} },
+      { label: "vertical", canvas: { width: 1080, height: 1920 }, options: {} },
+      {
+        label: "4K to 1080p",
+        canvas: { width: 3840, height: 2160 },
+        options: { resolution: "1080p" },
+      },
+      { label: "tiny", canvas: { width: 62, height: 62 }, options: {} },
+      { label: "8K", canvas: { width: 7680, height: 4320 }, options: {} },
+    ];
+    for (const { label, canvas, options } of cases) {
+      for (const seconds of [2, 130]) {
+        const timeline = tl(
+          [
+            {
+              media_ref: "/video.mp4",
+              source_in: 0,
+              source_out: seconds,
+              timeline_in: 0,
+              timeline_out: seconds,
+            },
+            {
+              kind: "audio",
+              media_ref: "/a.wav",
+              source_in: 0,
+              source_out: seconds,
+              timeline_in: 0,
+              timeline_out: seconds,
+            },
+          ],
+          { ...canvas, fps: 30 },
+        );
+        const plan = buildRenderCommand(timeline, "/out.mp4", {
+          engine: "partition-pipes-v1",
+          ...options,
+        });
+        const what = `${label}, ${seconds} s`;
+        expect(plan.transport, what).toBe("partition-pipes-v1");
+        if (seconds > 60) expect(plan.steps!.length, what).toBeGreaterThan(1);
+        const slices = plan.steps!.map((step) => sliceCount(step.args));
+        expect(new Set(slices).size, `${what}: every part is cut alike`).toBe(1);
+        const read = decoderFlags(plan.args).find((entry) => entry.input === "segments.ffconcat");
+        expect(read, what).toEqual({ input: "segments.ffconcat", threads: Math.max(1, slices[0]) });
+        expect(slices[0] > 1, what).toBe(label !== "tiny" && label !== "8K");
       }
     }
   });
