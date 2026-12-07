@@ -462,10 +462,11 @@ describe.skipIf(!process.env.VITEST)(
       );
     }, 180_000);
 
-    it.each([
-      ["Spanish", "¡Dale like y suscríbete!", 4],
-      ["Hindi", "लाइक और सब्सक्राइब करें", 4],
-    ] as const)(
+    // A script no bundled font covers is drawn by a system face, which depends on the OS (the captions hub's parity
+    // residuals): Hindi, Chinese and Japanese are checked on Windows, where the export uses the system's own faces.
+    const systemFace = it.skipIf(process.platform !== "win32");
+
+    it.each([["Spanish", "¡Dale like y suscríbete!", 4]] as const)(
       "%s: a word at a time",
       async (lang, text, words) => {
         if (!ffmpegAvailable) return;
@@ -480,12 +481,31 @@ describe.skipIf(!process.env.VITEST)(
           },
           4,
         );
-        expectSteps(name, r, words, evenStarts(120, words), { oneLine: lang !== "Hindi" });
+        expectSteps(name, r, words, evenStarts(120, words));
       },
       180_000,
     );
 
-    it.each([
+    systemFace(
+      "Hindi: a word at a time",
+      async () => {
+        if (!ffmpegAvailable) return;
+        const r = await revealOf(
+          "lang-hindi",
+          {
+            timeline_in: 0,
+            timeline_out: 120,
+            content: [{ text: "लाइक और सब्सक्राइब करें" }],
+            animation: { preset: "word-reveal" },
+          },
+          4,
+        );
+        expectSteps("lang-hindi", r, 4, evenStarts(120, 4), { oneLine: false });
+      },
+      180_000,
+    );
+
+    systemFace.each([
       ["Chinese", "点赞并订阅我们的频道"],
       ["Japanese", "チャンネル登録をお願いします"],
     ] as const)(
