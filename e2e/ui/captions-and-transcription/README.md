@@ -58,7 +58,8 @@ case gives the PC a fast chip's record and runs them together on every host.
 
 `wordByWord.spec.ts` is the preview half of word-by-word captions (art-daddy/backlog#467): the
 assistant (a scripted reply replaying a real model's call) puts on a caption that reveals a word at a
-time, written as one run, as a plain string or one word per item, and the person steps the playhead
+time, written as one run, as a plain string or one word per item, as a line that wraps and as a
+Japanese line with no spaces, and the person steps the playhead
 onto each word's middle with the keys. Each word must add ink to the stage where there was none, and
 nothing drawn before may go; a typewriter caption on one run must not change. It also retypes the
 caption in the Inspector, then undoes and redoes. Its export half is
