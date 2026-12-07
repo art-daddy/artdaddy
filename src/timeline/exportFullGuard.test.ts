@@ -24,11 +24,14 @@
 // the tree after that change (UHD60_COMBINED), also kept untouched. Then the export tool's reply stopped telling an assistant how long
 // the export is expected to take when that time is a guess from the size of the export (a time worked out from this PC's own earlier
 // exports is told as before): only the words of the reply's note differ, so only section C moves, and `exportFullGuard.noguess.sha256.json`
-// was printed from the tree after that change (NOGUESS_COMBINED), also kept untouched. Last, each photo became decoded once and fitted once
+// was printed from the tree after that change (NOGUESS_COMBINED), also kept untouched. Then each photo became decoded once and fitted once
 // (art-daddy/backlog#315): a picture is held whenever the photo switch is on, without first asking ffmpeg its size, at the export's own pre-scale,
 // so only the Ken Burns plans whose picture the code before did not hold move (section A), and `exportFullGuard.shrink.sha256.json` was printed
-// from the tree after that change: it is the one the four sections below compare with.
-// The last four describes read the files from disk and check that what differs between neighbours is what that change can reach and
+// from the tree after that change (SHRINK_COMBINED), also kept untouched. Last, the final step of a streamed export began to read its lossless
+// intermediate on as many decoder threads as its producers cut it into slices (art-daddy/backlog#474): only the plans and the submitted commands
+// of streamed exports whose intermediate is sliced move (sections A and C), and `exportFullGuard.read.sha256.json` was printed from the tree after
+// that change: it is the one the four sections below compare with.
+// The last five describes read the files from disk and check that what differs between neighbours is what that change can reach and
 // nothing else.
 //
 //   check mode (the default): every hash is recomputed and compared with the fixture: every key present and equal, no key extra.
@@ -77,6 +80,7 @@ import {
 import { exportTool } from "./exportItems";
 import {
   deliveredPicture,
+  exceedsFileSequencePicture,
   type ExportCalibration,
   type ExportEngine,
   type ExportMode,
@@ -96,20 +100,24 @@ import {
 import type { LeanOptions, LeanProbed } from "./leanOptions";
 import type { Clip, Timeline, Track } from "./model";
 import { setCanvasTool } from "./ops";
-import { buildRenderCommand, encoderOptions, type RenderPlan } from "./render";
+import { buildRenderCommand, encoderOptions, intermediateSlices, type RenderPlan } from "./render";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.shrink.sha256.json";
+const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.read.sha256.json";
+const SHRINK_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.shrink.sha256.json";
 const NOGUESS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.noguess.sha256.json";
 const UHD60_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.uhd60.sha256.json";
 const ALWAYS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.always.sha256.json";
 const OLD_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.sha256.json";
 const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
-/** The combined hash of the fixture printed after each photo became decoded once and fitted once (set once, when the fixture was made; see the header). */
-const PINNED_COMBINED = "160d3aa9e3d12d1f3efe833a731a3f36dd20f6ce49c942b80051444aad961919";
+/** The combined hash of the fixture printed after the streamed final began to read its intermediate on as many threads as it has slices (set once, when
+ *  the fixture was made; see the header). */
+const PINNED_COMBINED = "b7cf1a78d70913bfaba992cbd4d74375af8c9e71c9003fdd6c2aea2f93e40675";
+/** The combined hash of the fixture printed after each photo became decoded once and fitted once, before the streamed read (kept as the record; see the header). */
+const SHRINK_COMBINED = "160d3aa9e3d12d1f3efe833a731a3f36dd20f6ce49c942b80051444aad961919";
 /** The combined hash of the fixture printed after an assistant stopped being told a guessed time, before the photo shrink (kept as the record; see the header). */
 const NOGUESS_COMBINED = "50880e6bc0b76e27a5e78ef83f394e1cbf926d4e2eb8a36f6866cfa2e3aab36e";
 /** The combined hash of the fixture printed after the chip test got its third size class, before that change (kept as the record; see the header). */
@@ -2088,7 +2096,7 @@ function heldBefore(key: string): boolean {
 describe("what the photo shrink moved: the fixture before it against the one printed after it", () => {
   const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
     const before = readFixture(NOGUESS_FIXTURE);
-    const now = readFixture();
+    const now = readFixture(SHRINK_FIXTURE);
     const moved = Object.keys(now.hashes)
       .filter((key) => now.hashes[key] !== before.hashes[key])
       .sort();
@@ -2129,5 +2137,95 @@ describe("what the photo shrink moved: the fixture before it against the one pri
     expect(reach.length).toBeLessThan(switchedOn.length);
     expect(moved).toEqual(reach);
     expect([...(now.reachedKeys ?? [])].sort()).toEqual(reach);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What the streamed read moved (art-daddy/backlog#474): the fixture before it against the one printed after it (both read from disk)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures. Only the final command of a streamed export changed (its read of the producers'
+ *  intermediate, on as many threads as they cut it into slices), so only the plans (section A) and the submitted commands (section C) of streamed
+ *  exports whose intermediate is sliced move; the encoder choice (B, D) cannot. A later change of the rule shows up as a change of these numbers. */
+const MOVED_BY_THE_READ: Record<SectionName, number> = { A: 367, B: 0, C: 700, D: 0 };
+
+describe("what the streamed read moved: the fixture before it against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(SHRINK_FIXTURE);
+    const now = readFixture();
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+  /** The canvas of a key: `1920x1080@30` read as numbers. */
+  const sizeOf = (key: string): { w: number; h: number } => {
+    const [w, h] = key.split("|")[1].split("@")[0].split("x").map(Number);
+    return { w, h };
+  };
+
+  it("keeps the fixture before the read as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the earlier fixture's own lines").toBe(SHRINK_COMBINED);
+    expect(before.combined).toBe(SHRINK_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.shrink.sha256.json",
+      combined: SHRINK_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /read its lossless intermediate on as many decoder threads as its producers cut it into slices/,
+    );
+  });
+
+  it("has the same keys in both, and only the plans (A) and the submitted commands (C) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    for (const name of ["B", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_READ,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every plan of section A that streams with a sliced intermediate, and no other: none on one pass, none unsliced (8K)", () => {
+    const { moved } = both();
+    const reach: string[] = [];
+    let streamedUnsliced = 0;
+    for (const row of aRows()) {
+      let plan: RenderPlan;
+      try {
+        plan = buildA(row);
+      } catch {
+        continue; // a refusal is the same refusal before and after
+      }
+      if (plan.transport !== "partition-pipes-v1") continue;
+      const sliced = (plan.steps ?? []).every((step) => step.args.includes("-slices"));
+      if (sliced) reach.push(row.key);
+      else streamedUnsliced++;
+    }
+    expect(
+      streamedUnsliced,
+      "the walk reaches streamed plans the read leaves alone",
+    ).toBeGreaterThan(0);
+    expect(movedIn(moved, "A")).toEqual(reach.sort());
+  });
+
+  it("moved every export call of section C that streams a sliced intermediate, and no other", () => {
+    const { now, moved } = both();
+    const reach = Object.keys(now.hashes)
+      .filter((key) => key.startsWith("C|"))
+      .filter((key) => {
+        const { w, h } = sizeOf(key);
+        // The door streams when the engine setting asks for it, or under Automatic when the picture is larger than one pass may draw; the
+        // producers slice every canvas inside the window intermediateSlices names (not 8K).
+        const streamed =
+          field(key, "eng") === "partition-pipes-v1" ||
+          (field(key, "eng") === "auto" && exceedsFileSequencePicture({ width: w, height: h }));
+        return streamed && intermediateSlices(w, h) > 0;
+      })
+      .sort();
+    expect(reach.length).toBeGreaterThan(0);
+    expect(movedIn(moved, "C")).toEqual(reach);
   });
 });
