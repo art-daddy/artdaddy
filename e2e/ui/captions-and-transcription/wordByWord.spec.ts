@@ -105,13 +105,15 @@ async function atEachWord(qa: AgentRig, words: number, what: string): Promise<Lo
 }
 
 /** Each word adds ink where there was none, and nothing drawn before goes: the words arrive one by one. */
-function expectWordByWord(looks: Look[], what: string): void {
+/** Each word adds ink where there was none, and nothing drawn before goes: the words arrive one by one. `word` is the
+ *  least ink a word adds on this small stage (a kana such as し is a handful of pixels). */
+function expectWordByWord(looks: Look[], what: string, word = 12): void {
   const steps = looks.slice(1).map((l, k) => compare(looks[k], l));
   const report = `${what}: ink ${JSON.stringify(looks.map((l) => l.ink))}, each word against the one before ${JSON.stringify(steps)}`;
   console.log(`[qa-b467] ${report}`); // eslint-disable-line no-console
   expect(looks[0].ink, `${report}: the first word shows`).toBeGreaterThan(30);
   steps.forEach((s, k) => {
-    expect(s.gained, `${report}: word ${k + 2} adds ink`).toBeGreaterThan(12);
+    expect(s.gained, `${report}: word ${k + 2} adds ink`).toBeGreaterThan(word);
     expect(s.lost, `${report}: nothing drawn before word ${k + 2} goes`).toBeLessThanOrEqual(6);
   });
 }
@@ -196,6 +198,25 @@ test.describe("word-by-word captions in the preview (art-daddy/backlog#467)", ()
       preset: "word-reveal",
     });
     expectWordByWord(await atEachWord(qa, 3, "per-word"), "one word per item");
+  });
+
+  test("a line that wraps, with punctuation, shows a word at a time on both lines", async ({
+    qa,
+  }) => {
+    await qa.openProject("sweep_qa_b467_wrap");
+    await captionByAssistant(qa, [{ text: "Wait... what?! Like and subscribe, really." }], {
+      preset: "word-reveal",
+    });
+    expectWordByWord(await atEachWord(qa, 6, "wrap"), "a wrapping line with punctuation");
+  });
+
+  test("a Japanese line, which has no spaces, shows its words one at a time", async ({ qa }) => {
+    await qa.openProject("sweep_qa_b467_japanese");
+    // The word-breaker cuts it in six (チャンネル|登録|を|お願い|し|ます), as the export does.
+    await captionByAssistant(qa, [{ text: "チャンネル登録をお願いします" }], {
+      preset: "word-reveal",
+    });
+    expectWordByWord(await atEachWord(qa, 6, "japanese"), "a Japanese line", 5);
   });
 
   test("a caption that is not word by word shows the whole line at every word's time", async ({

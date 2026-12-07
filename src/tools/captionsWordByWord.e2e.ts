@@ -159,11 +159,12 @@ afterAll(async () => {
   expect(fetched, "a case reached for the network").toEqual([]);
 });
 
-/** A fresh project at 640x360, 30 fps, with a black clip of `seconds` (with a tone: it has sound) on its video track,
- *  as a person has before asking for a caption. */
+/** A fresh project at 640x360 (or `canvas`), 30 fps, with a black clip of `seconds` (with a tone: it has sound) on its
+ *  video track, as a person has before asking for a caption. */
 async function project(
   name: string,
   seconds = 5,
+  canvas: { width: number; height: number } = { width: W, height: H },
 ): Promise<{ ctx: ClientToolContext; ref: string; dir: string }> {
   const dir = path.join(ROOT, name);
   await fsp.mkdir(dir, { recursive: true });
@@ -171,12 +172,12 @@ async function project(
   await openE2EDoc(dir);
   await ensureTimeline(ctx.store);
   await applyOp(ctx.store, "canvas", (tl) => {
-    tl.canvas = { ...tl.canvas, width: W, height: H, fps: FPS };
+    tl.canvas = { ...tl.canvas, ...canvas, fps: FPS };
   });
   const bed = await srcSolid(path.join(dir, "bed.mp4"), {
     color: "black",
-    w: W,
-    h: H,
+    w: canvas.width,
+    h: canvas.height,
     dur: seconds,
     freq: 220,
   });
@@ -580,6 +581,77 @@ describe.skipIf(!process.env.VITEST)(
         ).toBeLessThan(0.05);
       },
       240_000,
+    );
+
+    /** The brightest pixel in the outer 3% of each side of frame `n`: a line that runs off the frame leaves ink there. */
+    async function edgeInk(file: string, n: number): Promise<number[]> {
+      const out: number[] = [];
+      for (const crop of ["crop=iw*0.03:ih:0:0", "crop=iw*0.03:ih:iw*0.97:0"]) {
+        const raw = path.join(ROOT, `edge-${Math.random().toString(36).slice(2)}.gray`);
+        await ff([
+          ...["-y", "-v", "error", "-i", file, "-vf", `select=eq(n\\,${n}),${crop}`],
+          ...["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", raw],
+        ]);
+        out.push(Math.max(...new Uint8Array(await fsp.readFile(raw))));
+        await fsp.rm(raw, { force: true });
+      }
+      return out;
+    }
+    const VERTICAL = { width: 1080, height: 1920 };
+    const JAPANESE = "チャンネル登録をお願いします";
+
+    // UJ-029 (a long Japanese caption ran off both edges of a vertical frame) for a line written as one run: plain, and
+    // now under the word-reveal preset (art-daddy/backlog#467: its words are the word-breaker's, so the line breaks
+    // between them), it stays inside the frame.
+    systemFace.each([
+      ["plain", undefined],
+      ["the word-reveal preset", { preset: "word-reveal" }],
+    ] as const)(
+      "a Japanese line on one run, %s, stays inside a vertical frame",
+      async (how, animation) => {
+        if (!ffmpegAvailable) return;
+        const name = `vertical-${how.replace(/[^a-z]+/gi, "-")}`;
+        const { ctx } = await project(name, 5, VERTICAL);
+        await addText(ctx, {
+          timeline_in: 0,
+          timeline_out: 150,
+          content: [{ text: JAPANESE }],
+          ...(animation ? { animation } : {}),
+        });
+        const edges = await edgeInk(await exported(ctx, name), 125);
+        console.log(
+          `[qa-b467] ${name}: brightest ink at the left and right edges ${JSON.stringify(edges)}`,
+        ); // eslint-disable-line no-console
+        for (const e of edges) expect(e, `${how}: ink at the frame's edge`).toBeLessThan(60);
+      },
+      180_000,
+    );
+
+    // Known gap (no card yet): a Japanese or Chinese caption written as one run under a karaoke, word-highlight or
+    // typewriter build is one unbroken line that runs off both edges of a vertical frame, in the export and in the
+    // preview (the same line plain, or under the word-reveal preset, wraps). The same on client staging.
+    (process.platform === "win32" ? it.fails : it.skip).each([
+      ["the karaoke preset", { preset: "karaoke" }],
+      ["the typewriter preset", { preset: "typewriter" }],
+    ] as const)(
+      "a Japanese line on one run, %s, stays inside a vertical frame",
+      async (how, animation) => {
+        if (!ffmpegAvailable) return;
+        const name = `vertical-${how.replace(/[^a-z]+/gi, "-")}`;
+        const { ctx } = await project(name, 5, VERTICAL);
+        await addText(ctx, {
+          timeline_in: 0,
+          timeline_out: 150,
+          content: [{ text: JAPANESE }],
+          animation,
+        });
+        const edges = await edgeInk(await exported(ctx, name), 125);
+        console.log(
+          `[qa-b467] ${name}: brightest ink at the left and right edges ${JSON.stringify(edges)}`,
+        ); // eslint-disable-line no-console
+        for (const e of edges) expect(e, `${how}: ink at the frame's edge`).toBeLessThan(60);
+      },
+      180_000,
     );
 
     // --- 4. Captions from a transcript: each word when it is spoken, not an even share. ---
