@@ -5,11 +5,12 @@
 // picture) and once with what the app's own reader says about each source (sourceFacts.ts, through `opaqueSources`), and compares every
 // frame handed to the encoder: its pixels (MD5 of the raw picture), its time and its length. One pixel, one frame or one timestamp off fails.
 // Each case also says which spans became the clip's own picture, so a builder that quietly stopped joining fails too.
-// The boundaries walked: a cut into a crossfade, a gap, a still, clips that do not fill the frame (contain with bars, cover, stretch), frame
-// rates converted at a cut, a fade, a caption over a clip, a picture in picture, a dip, a blend, a full-range clip before a 10-bit one under
-// a caption, a graded clip with an effect (drawn as before) cut to a plain one, a source that runs out before its slot, spans of one frame,
-// a picture with see-through areas, a section export through the clip's own span, and a streamed export part by part; and every fit with
-// every grade knob and every effect.
+// The boundaries walked: cuts under music, a branded export (the watermark over the spans, the end card after the video's last frame), a cut
+// into a crossfade, a gap, a still, clips that do not fill the frame (contain with bars, cover, stretch), frame rates converted at a cut, a
+// fade, a caption over a clip, a picture in picture, a dip, a blend, a full-range clip before a 10-bit one under a caption, a graded clip
+// with an effect (drawn as before) cut to a plain one, a source that runs out before its slot, spans of one frame, a picture with
+// see-through areas, a section export through the clip's own span, and a streamed export part by part; and every fit with every grade knob
+// and every effect.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/joinSpans.smoke.e2e.ts
 import { spawn } from "node:child_process";
 import { promises as fsp } from "node:fs";
@@ -207,6 +208,35 @@ const make: Record<string, { file: string; args: string[] }> = {
       "rgba",
     ],
   },
+  /** The brand assets' shapes (branding.ts): a full frame, see-through but for the bug, and a short end card. */
+  mark: {
+    file: "mark.png",
+    args: [
+      "-f",
+      "lavfi",
+      "-i",
+      `color=c=black@0:s=${W}x${H}:d=1,format=rgba,drawbox=x=${W - 70}:y=10:w=60:h=20:color=white@0.8:t=fill:replace=1`,
+      "-frames:v",
+      "1",
+      "-pix_fmt",
+      "rgba",
+    ],
+  },
+  card: {
+    file: "card.mp4",
+    args: [
+      "-f",
+      "lavfi",
+      "-i",
+      `testsrc2=s=${W}x${H}:r=30:d=1,hue=h=210`,
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      "-g",
+      "15",
+    ],
+  },
 };
 
 beforeAll(async () => {
@@ -362,6 +392,15 @@ const CASES: Case[] = [
     own: ["0-45", "45-90"],
     frames: 90,
     sound: true,
+  },
+  {
+    name: "a branded export: the watermark over the joined spans, then the end card after the video's last frame (art-daddy/backlog#484)",
+    timeline: () => tl(video("v", 0, [clip("a", 0, 1.5), clip("b", 1.5, 3)])),
+    get options(): ExportOptions {
+      return { branding: { watermark: SRC.mark, endcard: SRC.card, endcardDuration: 1 } };
+    },
+    own: ["0-45", "45-90"],
+    frames: 120,
   },
   {
     name: "a cut into a crossfade and out of it",
