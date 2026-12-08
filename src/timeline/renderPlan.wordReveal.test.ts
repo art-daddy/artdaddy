@@ -706,22 +706,8 @@ describe("known difference: the export cuts a step's start to the centisecond, t
   // the centisecond it means; the preview starts the step when its own sum, the frame's time less the caption's start
   // in centiseconds, reaches the word's (scene.ts), and that sum can land a hair under too. So a frame within a
   // centisecond of a word's start can show the word in the export and not in the preview: one frame apart. Marked as
-  // expected failures: each turns red the day the two painters agree there.
-  it.fails(
-    "explicit times: a word due at 2.51 s is on at frame 75 (2.5 s) in the export, not in the preview",
-    () => {
-      // 0 + 251 / 100 is 2.51, but 2.51 * 100 is 250.99999999999997: the step is written to start at 2.50 s.
-      const tl = timeline({
-        content: [
-          { text: "Like", t_in: 0, t_out: 2.51 },
-          { text: "subscribe", t_in: 2.51, t_out: 3 },
-        ],
-        animation: { build: "word-by-word", timing: "explicit" },
-      });
-      expect(exportedAt(exported(tl), 2.5)).toBe(previewed(tl, 2.5));
-    },
-  );
-
+  // expected failures: each turns red the day the two painters agree there. (The first, a word due at 2.51 s written at
+  // 2.50 s, is held below since round 2 of #480 writes a step at its own centisecond.)
   it.fails(
     "a word due on a frame, 2.3 s (frame 69): the export shows it there, the preview a frame later",
     () => {
@@ -752,6 +738,154 @@ describe("known difference: the export cuts a step's start to the centisecond, t
       expect(exportedAt(exported(tl), 70 / 30)).toBe(previewed(tl, 70 / 30));
     },
   );
+});
+
+describe("the runs share the caption's time exactly, so its last word always has a step (#479, round 2 of #480)", () => {
+  // The review of round 1 (gpt-6.1-sol, 8 Dec 2026): each run's share of the caption was rounded to a centisecond on its
+  // own, and the shares could add up past the caption: sixty one-word runs over 441 frames took 1,500 of its 1,470
+  // centiseconds, the steps past its end were cut, and the last word was never drawn. A caption whose runs carry their
+  // own look lost it from round 1 of #480 on (before, the export drew it whole); a plain one lost it before #467
+  // (art-daddy/backlog#479).
+
+  /** The words of every step the export draws, its times, and the caption's own times as the file writes them. */
+  function heldInside(tl: Timeline) {
+    const clip = tl.tracks[0].clips![0] as Any;
+    const fps = tl.canvas.fps!;
+    const cut = (sec: number) => Math.floor(sec * 100) / 100; // assTime: a time is cut to the centisecond
+    const from = cut(clip.timeline_in / fps);
+    const to = cut(clip.timeline_out / fps);
+    const steps = exportedWords(tl);
+    expect(steps.length, "it draws something").toBeGreaterThan(0);
+    steps.forEach((s, i) => {
+      expect(s.from, `step ${i} starts inside the caption`).toBeGreaterThanOrEqual(from);
+      expect(s.to, `step ${i} ends inside the caption`).toBeLessThanOrEqual(to);
+      expect(s.to, `step ${i} is on screen for some time`).toBeGreaterThan(s.from);
+      if (i) expect(s.from, `step ${i} follows the one before`).toBe(steps[i - 1].to);
+    });
+    const last = steps[steps.length - 1];
+    expect(last.to, "the last step lasts to the caption's end").toBe(to);
+    return { steps, last };
+  }
+
+  const sixty = Array.from({ length: 60 }, (_, i) => `w${i + 1}`);
+
+  it("the review's case: sixty one-word runs with a hero over 441 frames show every word, the hero in its colour", () => {
+    const tl = timeline({
+      content: sixty.map((w, i) => (i === 29 ? { text: w, emphasis: true } : { text: w })),
+      animation: { preset: "word-reveal", emphasis: { kind: "color", color: "#ffd400" } },
+      timeline_out: 441,
+    });
+    const { steps, last } = heldInside(tl);
+    expect(steps).toHaveLength(60);
+    expect(said(last), "the last step is the whole line").toBe(sixty.join(" "));
+    expect(last.words[29].fill).toBe("#ffd400");
+    expect(previewed(tl, 440 / 30), "the preview's last frame").toBe(sixty.join(" "));
+  });
+
+  it("art-daddy/backlog#479: sixty words written one per item over 441 frames show every word", () => {
+    const tl = timeline({
+      content: sixty.map((text) => ({ text })),
+      animation: { preset: "word-reveal" },
+      timeline_out: 441,
+    });
+    const { steps, last } = heldInside(tl);
+    expect(steps).toHaveLength(60);
+    expect(said(last)).toBe(sixty.join(" "));
+    expect(previewed(tl, 440 / 30), "the preview's last frame").toBe(sixty.join(" "));
+  });
+
+  it("explicit times that add up past the caption: the last word still has a step before the caption ends", () => {
+    // Read as durations that add up (art-daddy/backlog#468 holds what the times mean): 1.5 + 1.2 + 0.9 s in a 2 s
+    // caption. The third word came on at 2.7 s, after the caption, and was never drawn.
+    const tl = timeline({
+      content: [
+        { text: "Like", t_in: 0, t_out: 1.5 },
+        { text: "and", t_in: 0, t_out: 1.2 },
+        { text: "subscribe", t_in: 0, t_out: 0.9 },
+      ],
+      animation: { build: "word-by-word", timing: "explicit" },
+      timeline_out: 60,
+    });
+    const { steps, last } = heldInside(tl);
+    expect(steps[0]).toMatchObject({ from: 0, to: 1.5 });
+    expect(said(last)).toBe("Like and subscribe");
+  });
+
+  it("a word-highlight sweep ends by the caption's end: seven runs over 2 s", () => {
+    // The sweep's steps add up to the caption (`\k` in centiseconds): seven shares of 29 made 203 of 200.
+    const tl = timeline({
+      content: ["one", "two", "three", "four", "five", "six", "seven"].map((text) => ({ text })),
+      animation: { preset: "word-highlight" },
+      timeline_out: 60,
+    });
+    const [line] = buildRenderCommand(toSecondsView(tl), "/o.mp4")
+      .assFiles.flatMap((f) => f.content.split("\n"))
+      .filter((l) => l.startsWith("Dialogue: "));
+    const k = [...line.matchAll(/\\k(\d+)/g)].map((m) => Number(m[1]));
+    expect(k).toHaveLength(7);
+    expect(k.reduce((a, b) => a + b, 0)).toBe(200);
+  });
+
+  it("the export writes a step at its own centisecond: a word due at 2.51 s is not on at frame 75, as in the preview", () => {
+    // Round 1 wrote it at 2.50 s: 0 + 251 / 100 is 2.51, but 2.51 * 100 is 250.99999999999997, cut to 250.
+    const tl = timeline({
+      content: [
+        { text: "Like", t_in: 0, t_out: 2.51 },
+        { text: "subscribe", t_in: 2.51, t_out: 3 },
+      ],
+      animation: { build: "word-by-word", timing: "explicit" },
+    });
+    expect(exported(tl)[1].from).toBe(2.51);
+    expect(exportedAt(exported(tl), 2.5)).toBe(previewed(tl, 2.5));
+  });
+
+  it("property: any number of runs over any length: inside the caption, every step on screen, the last the whole line", () => {
+    // One to eighty runs of one to three words, plain or in looks of their own, under word by word, append or
+    // typewriter, timed evenly or by spans that may add up past the caption, over one frame to twenty seconds from any
+    // frame.
+    const run = fc.record({
+      words: fc.array(fc.stringMatching(/^[a-z]{1,4}$/), { minLength: 1, maxLength: 3 }),
+      styled: fc.boolean(),
+      len: fc.double({ min: 0, max: 1.5, noNaN: true }),
+    });
+    fc.assert(
+      fc.property(
+        fc.array(run, { minLength: 1, maxLength: 80 }),
+        fc.boolean(),
+        fc.boolean(),
+        fc.constantFrom<Any>(
+          { preset: "word-reveal" },
+          { build: "append" },
+          { build: "typewriter" },
+        ),
+        fc.integer({ min: 0, max: 120 }),
+        fc.integer({ min: 1, max: 600 }),
+        (runs, styled, timed, animation, start, frames) => {
+          let at = 0;
+          const content = runs.map((r) => {
+            const span = timed ? { t_in: at, t_out: at + r.len } : {};
+            at += r.len;
+            return {
+              text: r.words.join(" "),
+              ...(styled && r.styled ? { style: { color: "#ff2020" } } : {}),
+              ...span,
+            };
+          });
+          const tl = timeline({
+            content,
+            animation: { ...animation, ...(timed ? { timing: "explicit" } : {}) },
+            timeline_in: start,
+            timeline_out: start + frames,
+          });
+          const { last } = heldInside(tl);
+          expect(said(last), "the last step is the whole line").toBe(
+            runs.flatMap((r) => r.words).join(" "),
+          );
+        },
+      ),
+      { numRuns: 300 },
+    );
+  });
 });
 
 describe("property: splitting a run into its words", () => {
