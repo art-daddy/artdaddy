@@ -629,17 +629,20 @@ function runsCarryLook(content: unknown): boolean {
  *  (unsung INVISIBLE until reached). The exporter builds one \k line; the preview approximates by drawing
  *  the joined line (a NAMED residual). null when the build isn't a karaoke build.
  *
- *  The runs share the caption's time exactly, in whole centiseconds of the caption as the export writes it (`capCs`):
- *  run k starts at k/n of them under even timing, or where the spans of the runs before it add up to under explicit or
- *  transcript timing (each span its own t_in to t_out, or to the next run's t_in, or the caption's end: durations that
- *  add up, as before, art-daddy/backlog#468), rounded once and never at or past the caption's last centisecond. Rounding
- *  each run's share on its own let the shares add up past the caption, and the steps past its end were never drawn
- *  (art-daddy/backlog#479: sixty one-word runs over 441 frames took 1,500 of its 1,470 centiseconds). So the last word
- *  always comes on at least a centisecond before the caption ends; a run left no centisecond comes on with the next.
+ *  The runs share the caption's time exactly, in whole centiseconds of the caption as the export writes it (`capCs`),
+ *  each run's start placed once. Under even timing run k starts at k/n of them, rounded (the rule a run's words follow,
+ *  below). Under explicit or transcript timing it starts at the time the spans of the runs before it add up to (each
+ *  span its own t_in to t_out, or to the next run's t_in, or the caption's end: durations that add up, as before,
+ *  art-daddy/backlog#468), cut to the centisecond as the export cuts every time it writes (assTime), so a time that falls
+ *  on a frame comes on on that frame; rounding it lands a third of add_captions' word times a frame late at 30 fps. No
+ *  run starts at or past the caption's last centisecond. Rounding each run's share on its own let the shares add up past
+ *  the caption, and the steps past its end were never drawn (art-daddy/backlog#479: sixty one-word runs over 441 frames
+ *  took 1,500 of its 1,470 centiseconds). So the last word always comes on at least a centisecond before the caption
+ *  ends; a run left no centisecond comes on with the next.
  *  Under a word-by-word build a run of several words is split into them (WORD_STEP_BUILDS), and its words take exactly
- *  the run's centiseconds by the same rule: word j of m comes on at the even share j/m of them, rounded, and the last
- *  word at least a centisecond before the run ends. So a caption written as one run draws exactly as the same words
- *  written one per run. Runs that carry their own look are split the same way (art-daddy/backlog#480: the owner's
+ *  the run's centiseconds: word j of m comes on at the even share j/m of them, rounded, and the last word at least a
+ *  centisecond before the run ends. So a caption written as one run draws exactly as the same words written one per run
+ *  under even timing. Runs that carry their own look are split the same way (art-daddy/backlog#480: the owner's
  *  choice of 8 Dec 2026, "the export reveals them word by word, keeping each word's style"), and each of their words
  *  names its run (`run`, its index in content[] and so in resolveRuns' runs), so the export draws it in that run's
  *  look. The preview reveals the same words at the same times, all in the caption's look, or all in the emphasis colour
@@ -683,10 +686,12 @@ function resolveKaraoke(
   const starts: number[] = [];
   let spent = 0;
   for (let k = 0; k < n; k++) {
-    starts.push(Math.min(total - 1, timed ? Math.round(spent * 100) : Math.round((total * k) / n)));
+    starts.push(
+      Math.min(total - 1, timed ? wholeCentiseconds(spent) : Math.round((total * k) / n)),
+    );
     spent += Math.max(0, spanSec(k));
   }
-  const end = Math.min(total, Math.max(starts[n - 1], timed ? Math.round(spent * 100) : total));
+  const end = Math.min(total, Math.max(starts[n - 1], timed ? wholeCentiseconds(spent) : total));
   return items.flatMap((it, i) => {
     const t = typeof it.text === "string" ? it.text : "";
     const word =

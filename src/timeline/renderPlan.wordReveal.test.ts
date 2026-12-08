@@ -16,6 +16,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
+import { assTime } from "./assCaption";
 import { toSecondsView } from "./frames";
 import type { Timeline } from "./model";
 import { buildRenderCommand } from "./render";
@@ -699,31 +700,15 @@ describe("the reveal cases the browser lane holds the preview to: the export dra
     });
 });
 
-describe("known difference: the export counts a word's time in whole centiseconds, the preview in fractions of one", () => {
+describe("known difference: the export counts a caption's steps from its start cut to the centisecond, the preview from its exact start", () => {
   // Found by the property below while building art-daddy/backlog#480 (8 Dec 2026), and older than it: every
   // word-by-word caption, styled or not, written one run or a run per word, at client staging a3b4351e as here. The
   // export writes each step at the whole centisecond the plan counts for it, from the caption's start cut to the
   // centisecond (assTime); the preview starts the step when the frame's time less the caption's exact start, in
-  // centiseconds, reaches the word's (scene.ts), and that can land a hair under it. So a frame within a centisecond of
-  // a word's start can show the word in the export and not in the preview: one frame apart. Marked as expected
-  // failures: each turns red the day the two painters agree there. (A third, a word due at 2.51 s written at 2.50 s, is
-  // held below since round 2 of #480 writes a step at its own centisecond.)
-  it.fails(
-    "a word due on a frame, 2.3 s (frame 69): the export shows it there, the preview a frame later",
-    () => {
-      // The export writes 2.30 s, the word's 230 centiseconds; the preview's 69 / 30 * 100 is 229.99999999999997,
-      // short of them.
-      const tl = timeline({
-        content: [
-          { text: "Like", t_in: 0, t_out: 2.3 },
-          { text: "subscribe", t_in: 2.3, t_out: 3 },
-        ],
-        animation: { build: "word-by-word", timing: "explicit" },
-      });
-      expect(exportedAt(exported(tl), 69 / 30)).toBe(previewed(tl, 69 / 30));
-    },
-  );
-
+  // centiseconds, reaches the word's (scene.ts). A caption that starts between two centiseconds (two frames in three at
+  // 30 fps) can so show a word a frame early in the export. Marked as an expected failure: it turns red the day the two
+  // painters agree there. (Two more, a word due at 2.51 s and one due on frame 69, are held below since round 2 of #480
+  // cuts a run's time to the centisecond as the export cuts every time, and both painters read that one start.)
   it.fails(
     "a caption that starts between two centiseconds: a word is on a frame early in the export",
     () => {
@@ -826,8 +811,10 @@ describe("the runs share the caption's time exactly, so its last word always has
     expect(k.reduce((a, b) => a + b, 0)).toBe(200);
   });
 
-  it("the export writes a step at its own centisecond: a word due at 2.51 s is not on at frame 75, as in the preview", () => {
-    // Round 1 wrote it at 2.50 s: 0 + 251 / 100 is 2.51, but 2.51 * 100 is 250.99999999999997, cut to 250.
+  it("a run's time is cut as the export cuts every time: a word due at 2.51 s comes on at the same frame in both painters", () => {
+    // 2.51 * 100 is 250.99999999999997: assTime writes 2.51 s as 2.50 s wherever it meets it, and the run starts where
+    // the export writes its time, so both painters read that one start. Round 1 wrote the step at 2.50 s while the
+    // preview waited for 2.51 s: frame 75 showed the word in the export alone.
     const tl = timeline({
       content: [
         { text: "Like", t_in: 0, t_out: 2.51 },
@@ -835,8 +822,73 @@ describe("the runs share the caption's time exactly, so its last word always has
       ],
       animation: { build: "word-by-word", timing: "explicit" },
     });
-    expect(exported(tl)[1].from).toBe(2.51);
-    expect(exportedAt(exported(tl), 2.5)).toBe(previewed(tl, 2.5));
+    const steps = exported(tl);
+    expect(steps[1].from).toBe(seconds(assTime(2.51)));
+    for (const f of [74, 75, 76])
+      expect(exportedAt(steps, f / 30), `frame ${f}`).toBe(previewed(tl, f / 30));
+  });
+
+  it("a word due on a frame comes on on that frame in both painters: 2.3 s, frame 69", () => {
+    // The preview's 69 / 30 * 100 is 229.99999999999997. Rounded, the run started at 230 and the preview showed the word
+    // a frame after the export; cut, it starts at 229, as the export writes 2.3 s, and both show it on frame 69.
+    const tl = timeline({
+      content: [
+        { text: "Like", t_in: 0, t_out: 2.3 },
+        { text: "subscribe", t_in: 2.3, t_out: 3 },
+      ],
+      animation: { build: "word-by-word", timing: "explicit" },
+    });
+    const steps = exported(tl);
+    expect(exportedAt(steps, 68 / 30)).toBe("Like");
+    for (const f of [68, 69, 70])
+      expect(exportedAt(steps, f / 30), `frame ${f}`).toBe(previewed(tl, f / 30));
+    expect(exportedAt(steps, 69 / 30)).toBe("Like subscribe");
+  });
+
+  it("property: word times on frames, as add_captions writes them: each word comes on on its own frame, in both painters", () => {
+    // A run's time is cut to the centisecond, as the export cuts every time, so a word due on a frame comes on on that
+    // frame (the export's step is at or before the frame's time and after the frame before). Rounded to the nearest
+    // centisecond, a third of them came on a frame late at 30 fps (a frame two thirds into a centisecond rounds past
+    // it), and the preview fell a frame behind the export at some (a frame's time a hair under a whole centisecond).
+    fc.assert(
+      fc.property(
+        fc.constantFrom(24, 25, 30, 60),
+        fc.array(fc.integer({ min: 1, max: 20 }), { minLength: 2, maxLength: 30 }),
+        fc.constantFrom("transcript", "explicit"),
+        (fps, spans, timing) => {
+          let at = 0;
+          const content = spans.map((f, i) => {
+            const run = { text: `w${i + 1}`, t_in: at / fps, t_out: (at + f) / fps };
+            at += f;
+            return run;
+          });
+          const tl = timeline(
+            { content, animation: { build: "word-by-word", timing }, timeline_out: at },
+            fps,
+          );
+          const steps = exported(tl);
+          const shown = (text: string | null) => (text ?? "").split(" ").filter(Boolean).length;
+          let due = 0;
+          spans.forEach((f, k) => {
+            if (k > 0) {
+              const before = (due - 1) / fps;
+              const on = due / fps;
+              expect(
+                shown(exportedAt(steps, before)),
+                `export, w${k + 1} before frame ${due}`,
+              ).toBe(k);
+              expect(shown(exportedAt(steps, on)), `export, w${k + 1} on frame ${due}`).toBe(k + 1);
+              expect(shown(previewed(tl, before)), `preview, w${k + 1} before frame ${due}`).toBe(
+                k,
+              );
+              expect(shown(previewed(tl, on)), `preview, w${k + 1} on frame ${due}`).toBe(k + 1);
+            }
+            due += f;
+          });
+        },
+      ),
+      { numRuns: 200 },
+    );
   });
 
   it("property: any number of runs over any length: inside the caption, every step on screen, the last the whole line", () => {
