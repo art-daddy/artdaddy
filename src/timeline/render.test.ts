@@ -24,12 +24,14 @@ import {
   exportTimelineTool,
   movedArgs,
   rebuildAtRung,
+  rebuildFrugal,
   rebuildOnProcessor,
   gentlestRung,
   ladderOf,
   renderTimelineTool,
   resolveClipSources,
   runRenderPlan,
+  spendsExtraMemory,
 } from "./render";
 import { joinPath, ProjectStoreAccess, type FsLike } from "../tools/store";
 import { buildScene } from "../preview/scene";
@@ -960,6 +962,94 @@ describe("buildRenderCommand", () => {
         }
   });
 
+  it("builds today's proven command when asked frugal, the read on one thread and nothing else, and says an export spends extra memory exactly where those differ: a sliced read the chip encodes (art-daddy/backlog#474)", () => {
+    const CONCAT = ["-f", "concat", "-safe", "1", "-i", "segments.ffconcat"];
+    const readAt = (args: string[]): number =>
+      args.findIndex((_, index) =>
+        CONCAT.every((token, offset) => args[index + offset] === token),
+      ) - 1;
+    const cases: { label: string; canvas: { width: number; height: number }; options: Any }[] = [
+      { label: "1080p", canvas: { width: 1920, height: 1080 }, options: {} },
+      {
+        label: "4K to 1080p",
+        canvas: { width: 3840, height: 2160 },
+        options: { resolution: "1080p", quality: "high" },
+      },
+      { label: "tiny", canvas: { width: 62, height: 62 }, options: {} },
+      { label: "8K", canvas: { width: 7680, height: 4320 }, options: {} },
+      { label: "one pass", canvas: { width: 1920, height: 1080 }, options: {} },
+    ];
+    // The read on the producers' slices is the chip's (#140's round 2): a final x264 encodes reads on one thread, today's command already.
+    const encoders: { name: string; options: Any }[] = [
+      { name: "the chip", options: { mode: "fast", chip: "amd" } },
+      { name: "the processor", options: {} },
+    ];
+    let spent = 0;
+    for (const { label, canvas, options: shape } of cases)
+      for (const { name, options: encoder } of encoders)
+        for (const seconds of [2, 130]) {
+          const options = { ...shape, ...encoder };
+          const timeline = tl(
+            [
+              {
+                media_ref: "/video.mp4",
+                source_in: 0,
+                source_out: seconds,
+                timeline_in: 0,
+                timeline_out: seconds,
+              },
+              {
+                kind: "audio",
+                media_ref: "/a.wav",
+                source_in: 0,
+                source_out: seconds,
+                timeline_in: 0,
+                timeline_out: seconds,
+              },
+            ],
+            { ...canvas, fps: 30 },
+          );
+          const engine = label === "one pass" ? "file-sequence-v1" : "partition-pipes-v1";
+          const what = `${label}, ${name}, ${seconds} s`;
+          const plan = buildRenderCommand(timeline, "/out.mp4", { engine, ...options });
+          const frugal = buildRenderCommand(timeline, "/out.mp4", {
+            engine,
+            ...options,
+            frugal: true,
+          });
+          expect(rebuildFrugal(plan), what).toEqual(frugal);
+          expect(spendsExtraMemory(frugal), `${what}: a frugal plan spends nothing extra`).toBe(
+            false,
+          );
+          const at = readAt(plan.args);
+          if (at < 0) {
+            // nothing of today's command spends extra memory in one pass: the frugal build is the same command
+            expect(engine, what).toBe("file-sequence-v1");
+            expect(frugal, what).toEqual(plan);
+            expect(spendsExtraMemory(plan), what).toBe(false);
+            continue;
+          }
+          // the frugal read is today's (one thread), and putting the one count back gives the export's own plan, whole
+          expect(frugal.args[at], what).toBe("1");
+          const sliced = plan.args[at] !== "1";
+          expect(sliced, what).toBe(
+            name === "the chip" && (label === "1080p" || label === "4K to 1080p"),
+          );
+          expect({ ...frugal, args: plan.args }, what).toEqual(plan);
+          expect(spendsExtraMemory(plan), what).toBe(sliced);
+          if (sliced) spent++;
+        }
+    expect(spent).toBe(4);
+    // a plan nothing here made has no frugal build, and spends nothing it could leave out
+    const one = tl(
+      [{ media_ref: "/video.mp4", source_in: 0, source_out: 2, timeline_in: 0, timeline_out: 2 }],
+      { width: 1920, height: 1080, fps: 30 },
+    );
+    const foreign = { ...buildRenderCommand(one, "/x.mp4", { engine: "partition-pipes-v1" }) };
+    expect(rebuildFrugal(foreign)).toBeNull();
+    expect(spendsExtraMemory(foreign)).toBe(false);
+  });
+
   it("keeps a 4K canvas on the streamed engine for a range export and for a lower delivery resolution", () => {
     const authored = tl(
       [{ media_ref: "/video.mp4", source_in: 0, source_out: 2, timeline_in: 0, timeline_out: 2 }],
@@ -1212,6 +1302,39 @@ describe("buildRenderCommand", () => {
       // Its decoders and graph already run on one thread: the gentler rungs would be the same command.
       expect(ladderOf(plan)).toEqual([0]);
       expect(rebuildAtRung(plan, 2)!.args).toEqual(plan.args);
+    });
+
+    it("is never the one pass for a frugal build: the start again after a stop at the memory cap is the streamed command", () => {
+      for (const canvas of [
+        { width: 3840, height: 2160, fps: 30 },
+        { width: 3840, height: 2160, fps: 60 },
+        { width: 2560, height: 1600, fps: 30 },
+      ]) {
+        const label = `${canvas.width}x${canvas.height}@${canvas.fps}`;
+        const timeline = cuts(canvas);
+        const plan = buildRenderCommand(timeline, "/chip.mp4", onChip);
+        expect(plan.transport, label).toBeUndefined();
+        // By the retry's own reading the one pass spends memory for speed: its frugal build is another command.
+        expect(spendsExtraMemory(plan), label).toBe(true);
+        const frugal = rebuildFrugal(plan)!;
+        expect(frugal.selection, label).toMatchObject({
+          backend: "partition-pipes-v1",
+          reason: "resource-pressure",
+        });
+        expect(frugal.transport, label).toBe("partition-pipes-v1");
+        // The command a frugal build of the same export gets with the streamed engine chosen by hand, byte for byte.
+        const streamed = buildRenderCommand(timeline, "/chip.mp4", {
+          ...onChip,
+          engine: "partition-pipes-v1",
+          frugal: true,
+        });
+        expect([frugal.args, frugal.steps, frugal.audio], label).toEqual([
+          streamed.args,
+          streamed.steps,
+          streamed.audio,
+        ]);
+        expect(spendsExtraMemory(frugal), label).toBe(false);
+      }
     });
   });
 
