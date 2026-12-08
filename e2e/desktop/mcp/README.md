@@ -24,8 +24,8 @@ Rules it keeps (the qa skill): it runs nothing if anything else holds port 19787
 waits until Windows says the port belongs to this run's app. Only free tools are called (`manage_project` current and
 list); the paid tools, the fetchers and a library delete are refused in `client.mjs`. The server is the shared stand-in
 (`scripts/qa/standInServer.mjs`, 503 for everything but the build check, never 401 on a sign-in route), and the run
-fails if any `/ai/` route was asked for. No project is created, opened or changed: the projects folder is the owner's,
-and the logs say only whether a project id was set, never which.
+fails if any `/ai/` route was asked for. No project is created, opened or changed: the projects folder is the test builds'
+(art-daddy/backlog#465), shared by every test build, and the logs say only whether a project id was set, never which.
 
 Output: `reports/qa/mcp/run-<stamp>/report.json`. Waits go to the shared timing file (`e2e/lib/timing.mjs`).
 
@@ -54,8 +54,9 @@ never call a paid tool.
   instructions are the MCP-only sections alone; a question the page did not answer fails. Attached to an app it did not
   start there is no page to ask, so the shared prompt is required.
 
-**What they make, and putting it back** (`mcpLaneHelpers.mjs`; the dev app shares the owner's projects folder, qa skill
-rule 6). Each run takes an id of its own (the time and two random bytes) and puts it in every name it gives:
+**What they make, and putting it back** (`mcpLaneHelpers.mjs`; the app is a test build, which keeps its projects in the
+test builds' folder, art-daddy/backlog#465, shared by every test build: qa skill rule 6). Each run takes an id of its own
+(the time and two random bytes) and puts it in every name it gives:
 `sweep_alltools_<run>…`, `sweep_mcpbeh_<run>…`, its media or export folder beside the checkout (`_artdaddy-alltools-<run>`,
 `_artdaddy-mcpbeh-<run>`). Before anything runs it reads the project list (`projects.json`) and the projects folder. It
 records each project the app's replies say they created (`manage_project` create, `new_project`, `duplicate_project`) and
@@ -64,12 +65,19 @@ list entry together), never one that was there before the run, whatever it is ca
 every mode, that each one is gone from the projects folder and from the project list: something left, a project that
 appeared under the run's name with no reply naming it, or a reply naming something from before the run fails the lane
 (exit 1) and is named in the output. Attached to an app it did not start (`ARTDADDY_MCP_ATTACH=1`, and always off
-Windows), a lane cannot remove its projects, so such a run ends red with the list to remove by hand.
+Windows), a lane cannot remove its projects, so such a run ends red with the list to remove by hand. It looks for them in
+the test builds' folder, so attach it only to a test build (a dev build): the installed app keeps its projects elsewhere.
+
+**Only the app it started.** A lane that starts its app speaks MCP to that app alone (the qa skill, rule 7): it runs
+nothing if anything holds port 19787 before it starts the app, and once the app is up the one program listening on the
+port must be the very build it started, its file followed through every link (`mcpPortHolders`, `notTheLanesApp` in
+`mcpLaneHelpers.mjs`); otherwise no tool is called. Another app on the port (the installed one) would make and change the
+run's projects in its own folder, which the clean-up check never reads.
 
 The lanes never write the project list and never open a project. Removing the run's open project makes the app pick the
-most recently opened one left as the active project, the one the owner's app opens next; until the owner decides
-art-daddy/backlog#465, a lane only reads `activeProjectId` before the run and after the clean-up, prints both, and prints
-a warning naming #465 when they differ (not a failure). Both values, what the run made and what was left are in
+most recently opened one left as the active project, the one a test build opens next; a lane only reads `activeProjectId`
+before the run and after the clean-up, prints both, and prints a warning when they differ (not a failure). The list is the
+test builds', never the installed app's (art-daddy/backlog#465). Both values, what the run made and what was left are in
 `reports/qa/mcp/<lane>-<time>/report.json`. `ARTDADDY_MCP_LANE_RUN` sets the run id instead (4 to 16 lowercase letters or
 digits), for a test that must know the names before the run. The rules are tested without the app:
 `node --test e2e/desktop/mcpLaneHelpers.test.mjs`.
@@ -83,7 +91,8 @@ answer is that project, and a call that names a project (`open_project`, `rename
 `manage_project` open) must name one the run made. Otherwise the lane stops there: that call and every later one are not
 made, the clean-up runs and the lane fails (exit 1, `guard.stopped` in the report; `guard.checked` counts the calls the
 door let through). What it cannot close: the app could change its open project between the answer and the call (the
-protocol has no "only if this project is open"); the next call's check sees it. `node --test
+protocol has no "only if this project is open"); the next call's check sees it. The app being a test build of the lane's
+own, that project can only be a test project (art-daddy/backlog#465). `node --test
 e2e/desktop/mcpLaneGuard.test.mjs` runs both lanes, attached, against a stand-in app (`mcpLaneFakeApp.mjs`: no app, no
 port, a home of the test's own) where the owner's project is open: a creation that fails, a project that is not the
 current one, the app going back to the owner's project mid-run, and a run where every call must come right after the

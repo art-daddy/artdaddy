@@ -25,8 +25,10 @@ const BASE = path.join(
   `lane-guard-test-${process.pid}-${randomBytes(3).toString("hex")}`,
 );
 const OWNER = "owners_film_0a1b2c";
+// The test builds' data folder: where the lanes look for projects (webdriver.mjs projectsRoot) since
+// art-daddy/backlog#465, so the stand-in app keeps its projects there too.
 const DATA_FOLDER = JSON.parse(readFileSync(path.join(ROOT, "src", "brand.json"), "utf8")).identity
-  .dataFolder;
+  .testDataFolder;
 const PAID = new Set([
   "generate_image",
   "generate_video",

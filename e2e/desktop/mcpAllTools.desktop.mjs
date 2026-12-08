@@ -29,8 +29,22 @@ import {
 } from "node:fs";
 import path from "node:path";
 
-import { LaneRun, LaneStopped, removeThroughApp } from "./mcpLaneHelpers.mjs";
-import { appBinary, newSession, projectsRoot, sleep, startDriver, waitFor } from "./webdriver.mjs";
+import {
+  LaneRun,
+  LaneStopped,
+  mcpPortHolders,
+  notTheLanesApp,
+  removeThroughApp,
+} from "./mcpLaneHelpers.mjs";
+import {
+  appBinary,
+  mcpPortTaken,
+  newSession,
+  projectsRoot,
+  sleep,
+  startDriver,
+  waitFor,
+} from "./webdriver.mjs";
 
 const URL = "http://127.0.0.1:19787/mcp";
 const PROJECTS = projectsRoot();
@@ -165,6 +179,8 @@ const ATTACH = process.env.ARTDADDY_MCP_ATTACH === "1" || process.platform !== "
 
 const driver = ATTACH ? null : await startDriver();
 let s;
+// The build this lane starts (webdriver.mjs appBinary: ARTDADDY_APP_BINARY, else the newest verified test build).
+let binary = null;
 try {
   if (existsSync(MEDIA_DIR))
     throw new Error(`${MEDIA_DIR} is already there: it is not this run's, so nothing runs`);
@@ -178,7 +194,14 @@ try {
   );
 
   if (!ATTACH) {
-    s = await newSession(appBinary());
+    // The lane speaks MCP only to the app it starts (the qa skill, rule 7): with another program on the port (the
+    // installed app), the run's projects would be made in that app's folder, which the clean-up check never reads.
+    if (await mcpPortTaken())
+      throw new Error(
+        "port 19787 is already held by another program: this lane starts its own app, so nothing runs",
+      );
+    binary = appBinary();
+    s = await newSession(binary);
     await waitFor(
       () =>
         s.exec(
@@ -188,6 +211,12 @@ try {
     );
   }
   await waitFor(async () => !!(await rpc("ping", {})), { label: "the MCP port" });
+  if (!ATTACH) {
+    const holders = mcpPortHolders();
+    const notOurs = notTheLanesApp(holders, binary);
+    if (notOurs) throw new Error(`${notOurs}: no tool is called`);
+    console.log(`  note the MCP port is held by the app this lane started (pid ${holders[0].pid})`);
+  }
   await rpc("initialize", {
     protocolVersion: "2025-06-18",
     capabilities: {},

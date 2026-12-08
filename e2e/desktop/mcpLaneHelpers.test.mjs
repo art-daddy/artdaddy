@@ -6,6 +6,7 @@
 //
 //   node --test e2e/desktop/mcpLaneHelpers.test.mjs
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -16,7 +17,9 @@ import {
   LaneStopped,
   idStemOf,
   instructionsChecks,
+  mcpPortHolders,
   newRunId,
+  notTheLanesApp,
   probeSession,
   projectListFile,
 } from "./mcpLaneHelpers.mjs";
@@ -598,3 +601,70 @@ test("a run whose every call found its project current passes, and reports how m
   assert.equal(ok, true);
   assert.deepEqual(report.guard, { project: own, checked: 3, stopped: null });
 });
+
+// ---- the MCP port belongs to the app the lane started (art-daddy/backlog#465; the qa skill, rule 7) ----
+
+test("only the build the lane started, alone on the MCP port, is the lane's app", () => {
+  const dir = path.join(BASE, "holders");
+  mkdirSync(dir, { recursive: true });
+  const built = path.join(dir, "artdaddy.exe");
+  const installed = path.join(dir, "installed", "artdaddy.exe");
+  mkdirSync(path.dirname(installed), { recursive: true });
+  writeFileSync(built, "");
+  writeFileSync(installed, "");
+  assert.equal(notTheLanesApp([{ pid: 7, path: built }], built), null);
+  if (process.platform === "win32")
+    assert.equal(notTheLanesApp([{ pid: 7, path: built.toUpperCase() }], built), null);
+  // The installed app on the port: same program name, another file.
+  const installedApp = notTheLanesApp([{ pid: 8, path: installed }], built);
+  assert.ok(installedApp, "the installed app on the port was taken for the build the lane started");
+  assert.match(installedApp, /held by pid 8 .*not by the build this lane started/);
+  assert.match(notTheLanesApp([], built) ?? "taken as the lane's app", /nothing listens/);
+  assert.match(
+    notTheLanesApp(
+      [
+        { pid: 7, path: built },
+        { pid: 8, path: installed },
+      ],
+      built,
+    ) ?? "taken as the lane's app",
+    /held by 2 programs/,
+  );
+  assert.match(
+    notTheLanesApp([{ pid: 9, path: "" }], built) ?? "taken as the lane's app",
+    /cannot be read/,
+  );
+});
+
+test(
+  "the port's holders are read from the OS, each with its program file",
+  { skip: process.platform !== "win32" && "the port's holders are read on Windows" },
+  async () => {
+    const child = spawn(
+      process.execPath,
+      [
+        "-e",
+        "const s = require('node:net').createServer(); s.listen(0, '127.0.0.1', () => console.log(s.address().port));",
+      ],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+    try {
+      const port = await new Promise((resolve) =>
+        child.stdout.once("data", (chunk) => resolve(Number(String(chunk).trim()))),
+      );
+      const holders = mcpPortHolders(port);
+      assert.deepEqual(
+        holders.map((h) => h.pid),
+        [child.pid],
+      );
+      assert.equal(notTheLanesApp(holders, process.execPath), null);
+      assert.match(
+        notTheLanesApp(holders, path.join(BASE, "holders", "artdaddy.exe")) ??
+          "taken as the lane's app",
+        /not by the build this lane started/,
+      );
+    } finally {
+      child.kill();
+    }
+  },
+);

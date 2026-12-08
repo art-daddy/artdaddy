@@ -1,24 +1,38 @@
 // What the two top-level MCP lanes (mcpAllTools, mcpBehaviour) share: asking the app's page a question, a run's account
 // of what it made, so that it removes that and nothing else, and the one door every tool call of a lane goes through.
 //
-// The dev app keeps its projects in the owner's own projects folder (the qa skill, rule 6: never open, change or delete
-// another project). So a run removes only the projects the app's replies said it created for this run and that were in
-// neither the project list nor the projects folder before the run, whatever any other project is called. After the
-// clean-up it checks, in every mode, that each of them is gone from the folder and from the project list, and the lane
-// fails when one is not. It never writes the project list (projects.json) and never opens a project: which project the
-// owner's app opens next is his decision (art-daddy/backlog#465), so a run reports the active project before and after,
-// and warns when it changed.
+// The app under test is a test build: it keeps its projects in the test builds' data folder (webdriver.mjs
+// projectsRoot(); art-daddy/backlog#465), which every test build on the PC shares (the qa skill, rule 6: never open,
+// change or delete another project). So a run removes only the projects the app's replies said it created for this run
+// and that were in neither the project list nor the projects folder before the run, whatever any other project is called.
+// After the clean-up it checks, in every mode, that each of them is gone from the folder and from the project list, and
+// the lane fails when one is not. It never writes the project list (projects.json) and never opens a project, so a run
+// reports the list's active project before and after, and warns when it changed.
+//
+// Started by the lane, the app is the only program the lane speaks MCP to: nothing may hold the MCP port before the lane
+// starts it, and the program holding it once it is up must be the very build the lane started (mcpPortHolders,
+// notTheLanesApp). Another app there (the installed one) would make and change the run's projects in its own folder,
+// which the clean-up check never reads.
 //
 // Every MCP tool runs on whatever project the app has open, and attached to a running app that can be the owner's. So
 // no tool call reaches the app unless the run has a project of its own (the id the app's reply to its creation named,
 // absent before the run) and the app says, right before the call, that this is its current project; a call that names a
 // project must name one of the run's. Otherwise the run stops for good: the call is not made, nor is any later one, the
 // lane runs its clean-up and fails (LaneRun.door).
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 
-import { root, sleep, waitFor } from "./webdriver.mjs";
+import { MCP_PORT, root, sleep, waitFor } from "./webdriver.mjs";
 
 /** Run an async function body in the app's page (WebDriver's sync execute cannot wait) and return its value.
  *  The body sees `args`. */
@@ -137,6 +151,47 @@ export async function removeThroughApp(s, ids) {
      return answers;`,
     [ids],
   );
+}
+
+/** The programs listening on the MCP port, from the OS's own table (Windows): `[{ pid, path }]`, `path` empty when the
+ *  program file cannot be read. */
+export function mcpPortHolders(port = MCP_PORT) {
+  const r = spawnSync(
+    "powershell",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      `ConvertTo-Json -Compress -InputObject @(Get-NetTCPConnection -LocalPort ${Number(port)} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object { [pscustomobject]@{ pid = [int]$_; path = [string](Get-Process -Id $_ -ErrorAction SilentlyContinue).Path } })`,
+    ],
+    { encoding: "utf8", windowsHide: true },
+  );
+  if (r.status !== 0) throw new Error(`the holders of port ${port} could not be read: ${r.stderr}`);
+  return [JSON.parse(r.stdout.trim() || "[]")].flat().filter((h) => Number.isInteger(h?.pid));
+}
+
+const realFile = (file) => {
+  try {
+    return realpathSync.native(file);
+  } catch {
+    return path.resolve(file);
+  }
+};
+const samePath = (a, b) =>
+  process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+
+/** Why the program answering on the MCP port is not the build this lane started (`binary`), or null when it is: one
+ *  program holds the port, and its file, followed through every link, is that build's. */
+export function notTheLanesApp(holders, binary) {
+  if (!holders.length) return `nothing listens on port ${MCP_PORT}`;
+  if (holders.length > 1)
+    return `port ${MCP_PORT} is held by ${holders.length} programs (pids ${holders.map((h) => h.pid).join(", ")})`;
+  const [holder] = holders;
+  if (!holder.path)
+    return `port ${MCP_PORT} is held by pid ${holder.pid}, whose program cannot be read`;
+  if (!samePath(realFile(holder.path), realFile(binary)))
+    return `port ${MCP_PORT} is held by pid ${holder.pid} (${holder.path}), not by the build this lane started (${binary})`;
+  return null;
 }
 
 /** What the app's project ids are made of (src/tools/dataRoot.ts isSafeProjectId): never a path. */
@@ -518,7 +573,7 @@ export class LaneRun {
     );
     if (changed)
       log(
-        `  WARNING art-daddy/backlog#465: the active project changed from ${shown(activeBefore)} to ${shown(activeAfter)}, so the owner's app opens ${shown(activeAfter)} next. This lane does not write projects.json or open another project to put it back: the owner decides that on #465. It is not a failure of the lane.`,
+        `  WARNING art-daddy/backlog#465: the active project changed from ${shown(activeBefore)} to ${shown(activeAfter)} in the test builds' project list, which every test build shares (never the installed app's). This lane does not write projects.json or open another project to put it back. It is not a failure of the lane.`,
       );
 
     const report = {

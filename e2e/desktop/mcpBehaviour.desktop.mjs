@@ -15,8 +15,23 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 
-import { LaneRun, instructionsChecks, probeSession, removeThroughApp } from "./mcpLaneHelpers.mjs";
-import { appBinary, newSession, projectsRoot, sleep, startDriver, waitFor } from "./webdriver.mjs";
+import {
+  LaneRun,
+  instructionsChecks,
+  mcpPortHolders,
+  notTheLanesApp,
+  probeSession,
+  removeThroughApp,
+} from "./mcpLaneHelpers.mjs";
+import {
+  appBinary,
+  mcpPortTaken,
+  newSession,
+  projectsRoot,
+  sleep,
+  startDriver,
+  waitFor,
+} from "./webdriver.mjs";
 
 const URL = "http://127.0.0.1:19787/mcp";
 const PROJECTS = projectsRoot();
@@ -82,10 +97,19 @@ const ATTACH = process.env.ARTDADDY_MCP_ATTACH === "1" || process.platform !== "
 const driver = ATTACH ? null : await startDriver();
 let s;
 let projectDir = null;
+// The build this lane starts (webdriver.mjs appBinary: ARTDADDY_APP_BINARY, else the newest verified test build).
+let binary = null;
 try {
   let booted = async () => true;
   if (!ATTACH) {
-    s = await newSession(appBinary());
+    // The lane speaks MCP only to the app it starts (the qa skill, rule 7): with another program on the port (the
+    // installed app), the run's project would be made in that app's folder, which the clean-up check never reads.
+    if (await mcpPortTaken())
+      throw new Error(
+        "port 19787 is already held by another program: this lane starts its own app, so nothing runs",
+      );
+    binary = appBinary();
+    s = await newSession(binary);
     booted = () =>
       s.exec(
         "return [...document.querySelectorAll('button')].some((b) => b.textContent.trim() === 'File');",
@@ -104,6 +128,12 @@ try {
     console.log("  note attached to a running app — its configured server base is used as-is");
   }
   await waitFor(async () => (await rpc("ping", {})).status === 200, { label: "the MCP port" });
+  if (!ATTACH) {
+    const holders = mcpPortHolders();
+    const notOurs = notTheLanesApp(holders, binary);
+    if (notOurs) throw new Error(`${notOurs}: no tool is called`);
+    console.log(`  note the MCP port is held by the app this lane started (pid ${holders[0].pid})`);
+  }
   // The bridge pushes instructions to Rust after fetching them; initialize is answered there.
   await sleep(2500);
 
