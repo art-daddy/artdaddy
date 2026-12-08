@@ -356,6 +356,31 @@ const ownSpans = (graph: string): string[] =>
     (m) => `${m[1]}-${m[2]}`,
   );
 
+/** The layers a graph pins as only ever their own picture (`[vI]format=yuv420p`; a layer also drawn somewhere is pinned to yuva420p, one only
+ *  drawn is not pinned), the layers whose source a branch also reads from the decoder, and how many pictures the graph's one gather of those
+ *  branches asks for (render.ts `picturesAskedFirst`, `firstPictureLines`). */
+const firstPictures = (graph: string) => ({
+  ownOnly: [...graph.matchAll(/\[v(\d+)\]format=yuv420p[,[]/g)].map((m) => Number(m[1])),
+  asked: [...graph.matchAll(/\[\d+:v\]split=2\[jin(\d+)\]\[jpf\1\];\[jin\1\]/g)].map((m) =>
+    Number(m[1]),
+  ),
+  gathered: Number(/hstack=inputs=(\d+),nullsink/.exec(graph)?.[1] ?? 0),
+});
+
+/** A joined graph asks every layer that is only ever its own picture for its first picture at the start, all in one request, when it has two
+ *  or more such layers, as the overlays of the black picture asked theirs: concat asks only the span it is on, so without it each cut waited
+ *  for its source to decode from the key frame before the cut, one source after the other (the producers of 40 half-second cuts took 1.47
+ *  times as long, 8 Dec 2026). It never asks a layer drawn in a span: that picture would start the span's overlays, which would compose the
+ *  whole span at the start and hold it (all layers of a one-pass export with four crossfades asked: 3,685 MiB against 726). */
+function expectAsksFirst(graph: string): void {
+  const { ownOnly, asked, gathered } = firstPictures(graph);
+  const want = ownOnly.length > 1 ? ownOnly : [];
+  expect(
+    { asked, gathered },
+    "the layers that are only their own picture are asked for their first picture together, and no other",
+  ).toEqual({ asked: want, gathered: want.length });
+}
+
 interface Case {
   name: string;
   timeline: () => Timeline;
@@ -576,6 +601,7 @@ describe("fix 4: a span joined as the clip's own picture is the picture drawn ov
         ownSpans(joined.filterComplex),
         "the spans that became the clip's own picture",
       ).toEqual(c.own);
+      if (c.own.length > 0) expectAsksFirst(joined.filterComplex);
       // The record a failure is retried by: joined, so Try again builds 0.27.0's recipe (exportQueue.ts startsPlain).
       expect(joined.lean?.joined ?? false, "the plan's record says it joined spans").toBe(
         c.own.length > 0,
@@ -607,6 +633,9 @@ describe("fix 4: a span joined as the clip's own picture is the picture drawn ov
     const staged = (plan: RenderPlan, name: string) =>
       plan.assFiles.find((file) => file.name === name)?.content ?? "";
     expect(staged(joined, "part0_graph.ffgraph")).toContain("[joined]");
+    for (const file of joined.assFiles)
+      if (file.name.endsWith("_graph.ffgraph") && file.content.includes("[joined]"))
+        expectAsksFirst(file.content);
     expect(joined.lean?.joined, "the merged record of the parts says a part joined spans").toBe(
       true,
     );
@@ -670,6 +699,7 @@ describe("fix 4: every fit with every grade knob and every effect", () => {
           ownSpans(joined.filterComplex),
           own ? "both clips are their own picture" : "only the plain clip is its own picture",
         ).toEqual(own ? ["0-30", "30-60"] : ["30-60"]);
+        expectAsksFirst(joined.filterComplex);
         const tag = `m-${fit}-${treatment}`.replace(/[^a-z0-9]+/gi, "-");
         const was = await frames(before.args, before.assFiles, `${tag}-before`);
         const now = await frames(joined.args, joined.assFiles, `${tag}-joined`);
@@ -916,6 +946,7 @@ describe("fix 4 on the render corpus: every frame as before", () => {
         return;
       }
       expect(joined.filterComplex).toContain("[joined]");
+      expectAsksFirst(joined.filterComplex);
       const tag = `corpus-${row.name.replace(/[^a-z0-9]+/gi, "-").slice(0, 32)}`;
       const was = await frames(before.args, before.assFiles, `${tag}-before`);
       const now = await frames(joined.args, joined.assFiles, `${tag}-joined`);

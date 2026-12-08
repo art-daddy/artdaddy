@@ -1716,6 +1716,8 @@ function buildSingleRenderCommand(
         })
       : null;
   const joined = joining?.joined ?? null;
+  // Fix 4: the layers a joined command asks for their first picture at the start (`firstPictureLines`), as the overlays did.
+  const askFirst = joined ? picturesAskedFirst(joined.spans, vrecs.length) : null;
   const chains: string[] =
     pass === "audio" || joined
       ? []
@@ -1784,10 +1786,12 @@ function buildSingleRenderCommand(
       lean !== null && inp.leanStill === true
         ? leanGradeOnce({ lean, tally: leanTally, preAlpha: r.preAlpha, heldOnce: true })
         : false;
+    // The source's decoded pictures, as the decoder gives them; a layer asked for its first picture also feeds one branch that takes it.
+    const decoded = askFirst?.[i]
+      ? `[${r.inputIdx}:v]split=2[jin${i}][jpf${i}];[jin${i}]`
+      : `[${r.inputIdx}:v]`;
     const parts = [
-      margin > 0
-        ? `[${r.inputIdx}:v]setpts=PTS-${margin}/TB,setsar=1`
-        : `[${r.inputIdx}:v]setsar=1`,
+      margin > 0 ? `${decoded}setpts=PTS-${margin}/TB,setsar=1` : `${decoded}setsar=1`,
     ];
     // An animated still in a frame window: the one frame the export shows there, repeated at the
     // project rate for as long as a picture's input would run.
@@ -2231,6 +2235,7 @@ function buildSingleRenderCommand(
       canvas: { w: cw, h: ch },
       fps,
     });
+    if (askFirst?.some(Boolean)) chains.push(...firstPictureLines(askFirst));
   } else {
     // Any remaining caption bands sit ABOVE all video (highest z) — composite them on top.
     emitBandsBelow(Infinity);
@@ -2780,6 +2785,40 @@ function joinSpansInGraph(args: {
     `${spans.map((_, k) => `[seg${k}]`).join("")}concat=n=${spans.length}:v=1:a=0,settb=1/${fps},setpts=N[joined]`,
   );
   return "joined";
+}
+
+/** Fix 4: which layers of a joined command are asked for their first picture at the start (`firstPictureLines`): every layer that is only ever
+ *  its own picture (it has a span of its own and is drawn in none), when there are two or more of them; none otherwise. A layer drawn in some
+ *  span is never asked: its first picture would reach that span's overlay, whose framesync then asks for every other input it lacks (the span's
+ *  black picture and the layers below it, whatever the export wants), so the whole drawn span would be composed at the start and held in front
+ *  of concat until the export reached it (a one-pass export with four crossfades, all its layers asked, peaked at 3,685 MiB against 726 drawn,
+ *  8 Dec 2026). A layer that is
+ *  only its own picture feeds nothing but trims, a pad and concat, which keeps what it gets and asks for nothing more. */
+function picturesAskedFirst(spans: readonly JoinedSpan[], layers: number): boolean[] {
+  const drawn = new Set(spans.flatMap((span) => (span.kind === "clip" ? [] : span.layers)));
+  const own = new Set(spans.flatMap((span) => (span.kind === "clip" ? [span.layer] : [])));
+  const asked = Array.from({ length: layers }, (_, i) => own.has(i) && !drawn.has(i));
+  return asked.filter(Boolean).length > 1 ? asked : asked.map(() => false);
+}
+
+/** Fix 4: the lines that ask the layers `asked` (picturesAskedFirst) for their first picture at the start, all in one request, and throw the
+ *  pictures away. Every overlay of the black picture asked its layer for its first picture before the first frame of the export (it must know
+ *  when the layer starts), so ffmpeg decoded each source up to its first shown picture (from the key frame before the cut) on all the decoder
+ *  threads at once. Concat asks only the span it is on, so without these lines each source began that decoding only when the export reached
+ *  its span, one after the other: the two producers of an export of 40 half-second cuts took 1.47 times as long to decode and compose (timed
+ *  with nothing encoded, art-daddy/backlog#474, 8 Dec 2026). One sink per layer would not do: ffmpeg asks one sink at a time (the oldest), so a
+ *  single framesync filter (hstack) asks for all of them together. Each branch ends after its first picture (trim), so nothing is decoded
+ *  ahead of its time after that: a branch that kept asking would make ffmpeg decode the whole clip early and hold it (art-daddy/backlog#276).
+ *  The branch takes the source's pictures as the decoder gives them, before any filter of the layer, so the pictures the layer's own lines
+ *  read are the same frames in the same pixel format as before. */
+function firstPictureLines(asked: readonly boolean[]): string[] {
+  const indices = asked.flatMap((yes, i) => (yes ? [i] : []));
+  return [
+    ...indices.map(
+      (i) => `[jpf${i}]trim=end_frame=1,scale=2:2:flags=neighbor,format=gray[jpg${i}]`,
+    ),
+    `${indices.map((i) => `[jpg${i}]`).join("")}hstack=inputs=${indices.length},nullsink`,
+  ];
 }
 
 function segmentedRenderPlan(
