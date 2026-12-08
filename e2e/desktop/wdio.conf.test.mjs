@@ -314,7 +314,7 @@ describe(
       assertRefused(lanePicks(debug), `"${SHIPPED_PRODUCT}"`);
       const release = layout();
       build(release, `src-tauri/target/release/${SHIPPED}`, SHIPPED_PRODUCT);
-      assertRefused(lanePicks(release));
+      assertRefused(lanePicks(release), target(release, "release", SHIPPED));
     });
 
     it("ARTDADDY_APP_BINARY names the build to start, whatever is built", () => {

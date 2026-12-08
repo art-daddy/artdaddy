@@ -120,7 +120,8 @@ export function pickTestBuild({
   const exe = binaryNames();
   const candidates = [];
   if (names.includes("dev")) candidates.push(path.join(target, "debug", exe.dev), path.join(target, "release", exe.dev));
-  if (names.includes("shipped")) candidates.push(path.join(target, "debug", exe.shipped));
+  // A release build under the shipped name is refused below; it is a candidate so that the refusal names it.
+  if (names.includes("shipped")) candidates.push(path.join(target, "debug", exe.shipped), path.join(target, "release", exe.shipped));
   const refused = [];
   const found = [];
   for (const candidate of candidates) {
