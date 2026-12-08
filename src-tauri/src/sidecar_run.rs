@@ -268,6 +268,11 @@ pub async fn sidecar_run<R: Runtime>(
   if !runs.begin(&run_id) {
     return Ok(RunOutput { code: None, stderr: "cancelled".into(), ..Default::default() });
   }
+  // A test build's browser helper keeps its cookies in the test builds' folder, never in the
+  // shipped app's profile, which on macOS and Linux sits inside its data folder (build_profile.rs).
+  // The other sidecars do not read the variable; the shipped app sets nothing, as before.
+  let browser_profiles =
+    app.path().data_dir().ok().and_then(|dir| crate::build_profile_of(&app).browser_profiles(&dir));
   let spawned = app.shell().sidecar(&program).map_err(|e| e.to_string()).and_then(|cmd| {
     // The environment is INHERITED, as the plugin did for the page (its `env` option defaults to
     // an empty map: nothing added, nothing removed). Clearing it is not a hardening: yt-dlp's
@@ -276,6 +281,9 @@ pub async fn sidecar_run<R: Runtime>(
     let mut cmd = cmd.args(args).set_raw_out(true);
     if let Some(dir) = cwd.filter(|d| !d.is_empty()) {
       cmd = cmd.current_dir(dir);
+    }
+    if let Some(profiles) = browser_profiles {
+      cmd = cmd.env("ARTDADDY_BROWSER_PROFILE_DIR", profiles);
     }
     cmd.spawn().map_err(|e| e.to_string())
   });

@@ -6,7 +6,7 @@ authors = ["you"]
 license = ""
 repository = ""
 edition = "2021"
-rust-version = "1.77.2"
+rust-version = "1.94"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -15,15 +15,18 @@ name = "artdaddy_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2.6.3", features = [] }
+tauri-build = { version = "2.8.0", features = [] }
 cc = "1"
+# build.rs reads the config a bundle is made from (src/bundle_identity.rs). Already in the lock as a dependency of the
+# app, so nothing new is fetched.
+serde_json = "1.0"
 
 [dependencies]
 serde_json = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 tempfile = "3"
 log = "0.4"
-tauri = { version = "2.11.3", features = ["protocol-asset"] }
+tauri = { version = "2.13.0", features = ["protocol-asset"] }
 tauri-plugin-log = "2"
 tauri-plugin-shell = "2"
 tauri-plugin-fs = "2"
@@ -57,7 +60,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # app. On Windows a binary that links the mock runtime (or the real one) will not start without a Common
 # Controls v6 manifest, which only the app binary is given, so it is kept off that target.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
-tauri = { version = "2.11.3", features = ["protocol-asset", "test"] }
+tauri = { version = "2.13.0", features = ["protocol-asset", "test"] }
 # tests/update_signature.rs signs its payloads with throwaway Ed25519 keys made in the test, never the
 # release key. Already in the lock through rustls, so nothing new is fetched.
 ring = "0.17"
@@ -73,7 +76,7 @@ libc = "0.2"
 # WebView2's ProcessFailed event (reload_guard.rs): the one signal that the page's renderer died, so
 # the reload that recovers it is let through. Already in the lock through wry; the same version.
 [target.'cfg(windows)'.dependencies]
-webview2-com = "0.38"
+webview2-com = "0.39"
 windows-sys = { version = "=0.60.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Registry"] }
 
 [profile.dev.package.sha2]

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { platform } from "../platform";
-import { useAuth } from "../store/auth";
+import { authBypassed, useAuth } from "../store/auth";
 import { useCloseCoordinator } from "../store/closeCoordinator";
 import { downloadUpdate } from "../update/updater";
 import { compatibilityAllowsWork, useCompatibility } from "../update/compatibility";
@@ -35,8 +35,13 @@ export default function CompatibilityGate({ children }: { children: ReactNode })
   });
   // Update required, or the build could not be verified: nothing goes on until the person picks one of the buttons below.
   useAskForAttention(!allowed && !checking);
+  // The check waits for the session to settle (a signed-in one sends it with its token; a signed-out person sees the
+  // sign-in screen, not this one). Under the local/e2e bypass there is no sign-in screen, so a build with no saved
+  // sign-in of its own, which every test build now is (art-daddy/backlog#442), checks the build all the same instead of
+  // staying on "Verifying ArtDaddy" (art-daddy/backlog#102).
   useEffect(() => {
-    if (platform.name === "tauri" && auth !== "checking" && auth !== "locked") void check();
+    if (platform.name === "tauri" && auth !== "checking" && (auth !== "locked" || authBypassed()))
+      void check();
   }, [auth, check]);
   useEffect(() => {
     const events = [

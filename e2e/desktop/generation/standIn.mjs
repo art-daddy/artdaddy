@@ -15,9 +15,10 @@
 //     GET /qa-results/{id}: the private link to a finished result.
 //   - GET /usage: a balance. /telemetry/* and /e: 204, unread.
 //
-// The owner's saved sign-in (qa skill, rule 12): every build of the app reads the installed app's keychain entry, so on
-// this PC the app may send HIS refresh token to POST /auth/desktop/refresh here. Every /auth/ route is answered 503
-// (never 401 or 403, which would make the app delete his saved sign-in; never new tokens, which would overwrite it), and
+// Saved sign-ins (qa skill, rule 12): this lane's build keeps its own (src-tauri/src/build_profile.rs), but a build made
+// before art-daddy/backlog#442 read the installed app's keychain entry and sent HIS refresh token to POST
+// /auth/desktop/refresh. Every /auth/ route is answered 503
+// (never 401 or 403, which would make the app delete the saved sign-in; never new tokens, which would overwrite it), and
 // its body is never read. The lane runs the app with the e2e sign-in bypass, under which a renewal that fails sends no
 // token at all: so this answers only requests that carry no Authorization header, and refuses any request that carries
 // one with 503 without looking at it. Only method, path and status are logged; no body and no header is written anywhere.

@@ -1,0 +1,4778 @@
+{
+  "one word per run, word-reveal preset, even timing": {
+    "ass": [
+      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,75.77,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:00.67,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&}Like {\\alpha&HFF&}and subscribe\nDialogue: 0,0:00:00.67,0:00:01.34,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&}Like and {\\alpha&HFF&}subscribe\nDialogue: 0,0:00:01.34,0:00:02.00,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&}Like and subscribe\n"
+    ],
+    "plan": {
+      "text": "Like and subscribe",
+      "karaoke": [
+        {
+          "word": "Like",
+          "durCs": 67
+        },
+        {
+          "word": "and",
+          "durCs": 67
+        },
+        {
+          "word": "subscribe",
+          "durCs": 67
+        }
+      ],
+      "karaokeReveal": true
+    },
+    "preview": {
+      "0.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 4,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 4,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 4,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 8,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 8,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      }
+    }
+  },
+  "one word per run, word-by-word build, transcript times": {
+    "ass": [
+      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,75.77,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:00.40,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&}Like {\\alpha&HFF&}and subscribe\nDialogue: 0,0:00:00.40,0:00:00.65,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&}Like and {\\alpha&HFF&}subscribe\nDialogue: 0,0:00:00.65,0:00:02.00,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&}Like and subscribe\n"
+    ],
+    "plan": {
+      "text": "Like and subscribe",
+      "karaoke": [
+        {
+          "word": "Like",
+          "durCs": 40
+        },
+        {
+          "word": "and",
+          "durCs": 25
+        },
+        {
+          "word": "subscribe",
+          "durCs": 110
+        }
+      ],
+      "karaokeReveal": true
+    },
+    "preview": {
+      "0.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 4,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 4,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 8,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      }
+    }
+  },
+  "one word per run, Japanese, word-reveal preset": {
+    "ass": [
+      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,55.9,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:00.50,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&}藤村{\\alpha&HFF&}のりを\nDialogue: 0,0:00:00.50,0:00:01.00,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&}藤村の{\\alpha&HFF&}りを\nDialogue: 0,0:00:01.00,0:00:01.50,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&}藤村のり{\\alpha&HFF&}を\nDialogue: 0,0:00:01.50,0:00:02.00,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&}藤村のりを\n"
+    ],
+    "plan": {
+      "text": "藤村のりを",
+      "karaoke": [
+        {
+          "word": "藤村",
+          "durCs": 50
+        },
+        {
+          "word": "の",
+          "durCs": 50
+        },
+        {
+          "word": "り",
+          "durCs": 50
+        },
+        {
+          "word": "を",
+          "durCs": 50
+        }
+      ],
+      "karaokeReveal": true
+    },
+    "preview": {
+      "0.125": {
+        "kind": "text",
+        "text": "藤村のりを",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 2,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.375": {
+        "kind": "text",
+        "text": "藤村のりを",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 2,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.625": {
+        "kind": "text",
+        "text": "藤村のりを",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 3,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.875": {
+        "kind": "text",
+        "text": "藤村のりを",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 3,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.125": {
+        "kind": "text",
+        "text": "藤村のりを",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 4,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.375": {
+        "kind": "text",
+        "text": "藤村のりを",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 4,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.625": {
+        "kind": "text",
+        "text": "藤村のりを",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 5,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.875": {
+        "kind": "text",
+        "text": "藤村のりを",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 5,
+          "secondaryColor": "transparent"
+        }
+      }
+    }
+  },
+  "one word per run, Arabic, word-by-word build": {
+    "ass": [
+      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,48.03,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:00.50,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&}وعد {\\alpha&HFF&}بلفور هو الاسم\nDialogue: 0,0:00:00.50,0:00:01.00,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&}وعد بلفور {\\alpha&HFF&}هو الاسم\nDialogue: 0,0:00:01.00,0:00:01.50,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&}وعد بلفور هو {\\alpha&HFF&}الاسم\nDialogue: 0,0:00:01.50,0:00:02.00,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&}وعد بلفور هو الاسم\n"
+    ],
+    "plan": {
+      "text": "وعد بلفور هو الاسم",
+      "karaoke": [
+        {
+          "word": "وعد",
+          "durCs": 50
+        },
+        {
+          "word": "بلفور",
+          "durCs": 50
+        },
+        {
+          "word": "هو",
+          "durCs": 50
+        },
+        {
+          "word": "الاسم",
+          "durCs": 50
+        }
+      ],
+      "karaokeReveal": true
+    },
+    "preview": {
+      "0.125": {
+        "kind": "text",
+        "text": "وعد بلفور هو الاسم",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 3,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.375": {
+        "kind": "text",
+        "text": "وعد بلفور هو الاسم",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 3,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.625": {
+        "kind": "text",
+        "text": "وعد بلفور هو الاسم",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 9,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.875": {
+        "kind": "text",
+        "text": "وعد بلفور هو الاسم",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 9,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.125": {
+        "kind": "text",
+        "text": "وعد بلفور هو الاسم",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 12,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.375": {
+        "kind": "text",
+        "text": "وعد بلفور هو الاسم",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 12,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.625": {
+        "kind": "text",
+        "text": "وعد بلفور هو الاسم",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.875": {
+        "kind": "text",
+        "text": "وعد بلفور هو الاسم",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      }
+    }
+  },
+  "one word per run, a styled preset with pop and fade": {
+    "ass": [
+      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,162.1,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,6,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:00.67,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&\\fscx60\\fscy60\\t(0,300,\\fscx100\\fscy100)}Like {\\alpha&HFF&}and subscribe\nDialogue: 0,0:00:00.67,0:00:01.34,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&}Like and {\\alpha&HFF&}subscribe\nDialogue: 0,0:00:01.34,0:00:02.00,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&\\fad(0,300)}Like and subscribe\n"
+    ],
+    "plan": {
+      "text": "Like and subscribe",
+      "karaoke": [
+        {
+          "word": "Like",
+          "durCs": 67
+        },
+        {
+          "word": "and",
+          "durCs": 67
+        },
+        {
+          "word": "subscribe",
+          "durCs": 67
+        }
+      ],
+      "karaokeReveal": true
+    },
+    "preview": {
+      "0.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 72,
+        "color": "#ffffff",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": true,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": {
+          "widthPx": 6,
+          "color": "#000000"
+        },
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 4,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 92,
+        "color": "#ffffff",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": true,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": {
+          "widthPx": 6,
+          "color": "#000000"
+        },
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 4,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 92,
+        "color": "#ffffff",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": true,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": {
+          "widthPx": 6,
+          "color": "#000000"
+        },
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 4,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 92,
+        "color": "#ffffff",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": true,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": {
+          "widthPx": 6,
+          "color": "#000000"
+        },
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 8,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 92,
+        "color": "#ffffff",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": true,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": {
+          "widthPx": 6,
+          "color": "#000000"
+        },
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 8,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 92,
+        "color": "#ffffff",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": true,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": {
+          "widthPx": 6,
+          "color": "#000000"
+        },
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 92,
+        "color": "#ffffff",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": true,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": {
+          "widthPx": 6,
+          "color": "#000000"
+        },
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 0.44444444444444436,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 92,
+        "color": "#ffffff",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": true,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": {
+          "widthPx": 6,
+          "color": "#000000"
+        },
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      }
+    }
+  },
+  "one word per run, a hero word": {
+    "ass": [
+      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,75.77,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,S0,,64,64,0,,{\\an5\\pos(640,360)}Like {\\1c&H00D4FF&}and{\\r} subscribe\n"
+    ],
+    "plan": {
+      "text": "Like and subscribe",
+      "karaoke": [
+        {
+          "word": "Like",
+          "durCs": 67
+        },
+        {
+          "word": "and",
+          "durCs": 67
+        },
+        {
+          "word": "subscribe",
+          "durCs": 67
+        }
+      ],
+      "karaokeReveal": true
+    },
+    "preview": {
+      "0.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "#ffd400",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 4,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "#ffd400",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 4,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "#ffd400",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 4,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "#ffd400",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 8,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "#ffd400",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 8,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "#ffd400",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "#ffd400",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "#ffd400",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      }
+    }
+  },
+  "one word per run, upper case": {
+    "ass": [
+      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,75.77,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:00.67,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&}LIKE {\\alpha&HFF&}AND SUBSCRIBE\nDialogue: 0,0:00:00.67,0:00:01.34,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&}LIKE AND {\\alpha&HFF&}SUBSCRIBE\nDialogue: 0,0:00:01.34,0:00:02.00,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&}LIKE AND SUBSCRIBE\n"
+    ],
+    "plan": {
+      "text": "LIKE AND SUBSCRIBE",
+      "karaoke": [
+        {
+          "word": "LIKE",
+          "durCs": 67
+        },
+        {
+          "word": "AND",
+          "durCs": 67
+        },
+        {
+          "word": "SUBSCRIBE",
+          "durCs": 67
+        }
+      ],
+      "karaokeReveal": true
+    },
+    "preview": {
+      "0.125": {
+        "kind": "text",
+        "text": "LIKE AND SUBSCRIBE",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 4,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.375": {
+        "kind": "text",
+        "text": "LIKE AND SUBSCRIBE",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 4,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.625": {
+        "kind": "text",
+        "text": "LIKE AND SUBSCRIBE",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 4,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.875": {
+        "kind": "text",
+        "text": "LIKE AND SUBSCRIBE",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 8,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.125": {
+        "kind": "text",
+        "text": "LIKE AND SUBSCRIBE",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 8,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.375": {
+        "kind": "text",
+        "text": "LIKE AND SUBSCRIBE",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.625": {
+        "kind": "text",
+        "text": "LIKE AND SUBSCRIBE",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.875": {
+        "kind": "text",
+        "text": "LIKE AND SUBSCRIBE",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      }
+    }
+  },
+  "one run, no animation": {
+    "ass": [
+      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,75.77,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,S0,,64,64,0,,{\\an5\\pos(640,360)}Like and subscribe\n"
+    ],
+    "plan": {
+      "text": "Like and subscribe",
+      "karaoke": null,
+      "karaokeReveal": false
+    },
+    "preview": {
+      "0.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      }
+    }
+  },
+  "text field, no animation": {
+    "ass": [
+      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,75.77,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,S0,,64,64,0,,{\\an5\\pos(640,360)}Like and subscribe\n"
+    ],
+    "plan": {
+      "text": "Like and subscribe",
+      "karaoke": null,
+      "karaokeReveal": false
+    },
+    "preview": {
+      "0.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      }
+    }
+  },
+  "string content, no animation": {
+    "ass": [
+      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,75.77,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,S0,,64,64,0,,{\\an5\\pos(640,360)}Like and subscribe\n"
+    ],
+    "plan": {
+      "text": "Like and subscribe",
+      "karaoke": null,
+      "karaokeReveal": false
+    },
+    "preview": {
+      "0.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      }
+    }
+  },
+  "one run, pop-in preset": {
+    "ass": [
+      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,75.77,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,S0,,64,64,0,,{\\an5\\pos(640,360)\\fscx60\\fscy60\\t(0,180,\\fscx100\\fscy100)}Like and subscribe\n"
+    ],
+    "plan": {
+      "text": "Like and subscribe",
+      "karaoke": null,
+      "karaokeReveal": false
+    },
+    "preview": {
+      "0.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 39,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      }
+    }
+  },
+  "one run, word-highlight preset": {
+    "ass": [
+      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,75.77,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&\\2c&HFFFFFF&\\2a&H80&}{\\k200}Like and subscribe\n"
+    ],
+    "plan": {
+      "text": "Like and subscribe",
+      "karaoke": [
+        {
+          "word": "Like and subscribe",
+          "durCs": 200
+        }
+      ],
+      "karaokeReveal": false
+    },
+    "preview": {
+      "0.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "white"
+        }
+      },
+      "0.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "white"
+        }
+      },
+      "0.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "white"
+        }
+      },
+      "0.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "white"
+        }
+      },
+      "1.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "white"
+        }
+      },
+      "1.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "white"
+        }
+      },
+      "1.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "white"
+        }
+      },
+      "1.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "white"
+        }
+      }
+    }
+  },
+  "one run, karaoke preset": {
+    "ass": [
+      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,75.77,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&H00D4FF&\\1a&H00&\\2c&HFFFFFF&\\2a&H80&}{\\k200}Like and subscribe\n"
+    ],
+    "plan": {
+      "text": "Like and subscribe",
+      "karaoke": [
+        {
+          "word": "Like and subscribe",
+          "durCs": 200
+        }
+      ],
+      "karaokeReveal": false
+    },
+    "preview": {
+      "0.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "#ffd400",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "white"
+        }
+      },
+      "0.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "#ffd400",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "white"
+        }
+      },
+      "0.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "#ffd400",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "white"
+        }
+      },
+      "0.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "#ffd400",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "white"
+        }
+      },
+      "1.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "#ffd400",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "white"
+        }
+      },
+      "1.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "#ffd400",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "white"
+        }
+      },
+      "1.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "#ffd400",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "white"
+        }
+      },
+      "1.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "#ffd400",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "white"
+        }
+      }
+    }
+  },
+  "one word per run, word-highlight build": {
+    "ass": [
+      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,75.77,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&\\2c&HFFFFFF&\\2a&H80&}{\\k67}Like {\\k67}and {\\k67}subscribe\n"
+    ],
+    "plan": {
+      "text": "Like and subscribe",
+      "karaoke": [
+        {
+          "word": "Like",
+          "durCs": 67
+        },
+        {
+          "word": "and",
+          "durCs": 67
+        },
+        {
+          "word": "subscribe",
+          "durCs": 67
+        }
+      ],
+      "karaokeReveal": false
+    },
+    "preview": {
+      "0.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 4,
+          "secondaryColor": "white"
+        }
+      },
+      "0.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 4,
+          "secondaryColor": "white"
+        }
+      },
+      "0.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 4,
+          "secondaryColor": "white"
+        }
+      },
+      "0.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 8,
+          "secondaryColor": "white"
+        }
+      },
+      "1.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 8,
+          "secondaryColor": "white"
+        }
+      },
+      "1.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "white"
+        }
+      },
+      "1.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "white"
+        }
+      },
+      "1.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "white"
+        }
+      }
+    }
+  },
+  "one run, typewriter preset": {
+    "ass": [
+      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,75.77,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&}Like and subscribe\n"
+    ],
+    "plan": {
+      "text": "Like and subscribe",
+      "karaoke": [
+        {
+          "word": "Like and subscribe",
+          "durCs": 200
+        }
+      ],
+      "karaokeReveal": true
+    },
+    "preview": {
+      "0.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      }
+    }
+  },
+  "one run, append build": {
+    "ass": [
+      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,75.77,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,S0,,64,64,0,,{\\an5\\pos(640,360)\\1c&HFFFFFF&\\1a&H00&}Like and subscribe\n"
+    ],
+    "plan": {
+      "text": "Like and subscribe",
+      "karaoke": [
+        {
+          "word": "Like and subscribe",
+          "durCs": 200
+        }
+      ],
+      "karaokeReveal": true
+    },
+    "preview": {
+      "0.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "0.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      },
+      "1.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": {
+          "sungChars": 18,
+          "secondaryColor": "transparent"
+        }
+      }
+    }
+  },
+  "two-word phrase chunks": {
+    "ass": [
+      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,75.77,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,S0,,64,64,0,,{\\an5\\pos(640,360)}Like and\nDialogue: 0,0:00:01.00,0:00:02.00,S0,,64,64,0,,{\\an5\\pos(640,360)}subscribe now\n"
+    ],
+    "plan": {
+      "text": "Like and subscribe now",
+      "karaoke": null,
+      "karaokeReveal": false
+    },
+    "preview": {
+      "0.125": {
+        "kind": "text",
+        "text": "Like and",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.375": {
+        "kind": "text",
+        "text": "Like and",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.625": {
+        "kind": "text",
+        "text": "Like and",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.875": {
+        "kind": "text",
+        "text": "Like and",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.125": {
+        "kind": "text",
+        "text": "subscribe now",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.375": {
+        "kind": "text",
+        "text": "subscribe now",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.625": {
+        "kind": "text",
+        "text": "subscribe now",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.875": {
+        "kind": "text",
+        "text": "subscribe now",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      }
+    }
+  },
+  "two runs, one in its own colour": {
+    "ass": [
+      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,75.77,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,S0,,64,64,0,,{\\an5\\pos(640,360)}Like and {\\1c&H2020FF&}subscribe{\\r}\n"
+    ],
+    "plan": {
+      "text": "Like and subscribe",
+      "karaoke": null,
+      "karaokeReveal": false
+    },
+    "preview": {
+      "0.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      }
+    }
+  },
+  "text field, word-by-word build, with a raw ASS override": {
+    "ass": [
+      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,75.77,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,S0,,0,0,0,,{\\c&H2020FF&}Like and subscribe\n"
+    ],
+    "plan": {
+      "text": "Like and subscribe",
+      "karaoke": null,
+      "karaokeReveal": false
+    },
+    "preview": {
+      "0.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "0.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.125": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.375": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.625": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      },
+      "1.875": {
+        "kind": "text",
+        "text": "Like and subscribe",
+        "z": 0,
+        "opacity": 1,
+        "box": {
+          "x": 64,
+          "y": 0,
+          "w": 1152,
+          "h": 720
+        },
+        "fontPx": 43,
+        "color": "white",
+        "align": "center",
+        "anchorV": "middle",
+        "font": "Poppins",
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "weight": null,
+        "letterSpacingPx": 0,
+        "outline": null,
+        "shadow": null,
+        "bgBox": null,
+        "karaoke": null
+      }
+    }
+  }
+}
