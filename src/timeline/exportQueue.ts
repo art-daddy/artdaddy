@@ -148,6 +148,7 @@ import { attempts, type Restarted, type RestartLink } from "./exportAttempts";
 import {
   RESTARTED_AS,
   SEND_RESTART_FACTS,
+  anchorBytes,
   decideRestart,
   producedFraction,
   recordOf,
@@ -599,6 +600,9 @@ export type ExportRetry = (
     processor?: true;
     /** The export that failed ran a lean render path (Phase 3a): the new export is built with 0.27.0's recipe. */
     plain?: true;
+    /** The export that failed spent extra memory for speed and stopped for memory: the new export is built frugal, today's proven
+     *  command (ExportOptions `frugal`). Only the app's own restart asks it; a person's Try again is planned as any export is. */
+    frugal?: true;
     saveTo?: string;
     /** The attempt this one continues, when the app starts the export again by itself (exportAttempts.ts). */
     restart?: RestartLink;
@@ -1347,6 +1351,10 @@ export interface ExportSpec {
   retry?: { from: number; to: number; moved?: true };
   /** Set only for an export that runs as Fast: kept on the record. Absent for Quality, a clip, a library copy and anything else no route was decided for. */
   route?: RouteKind;
+  /** Its command spends extra memory for speed: its frugal build is another command (render.ts `spendsExtraMemory`). Kept here, beside the
+   *  job and never in what the app process is handed: a memory stop of it is started again frugal (exportRestart.ts, the row `extra_memory`),
+   *  and what it measured is learned as measured with those settings (exportOptions.ts `ExportCalibration.settings`). */
+  extraMemory?: true;
   /** The request can be started again at another folder (a whole-timeline export, whose tool chose the
    *  destination), so the question about the exported file's room offers a Save to box. A batch of files, which
    *  have their names in one chosen folder, is not. */
@@ -1439,7 +1447,10 @@ export async function whenExportTelemetrySettles(): Promise<void> {
 /** Report one settled export to the server's analytics. Fire-and-forget by contract: the file is
  *  already delivered, so nothing here may fail, delay or alter the export. */
 async function reportSettledExport(
-  spec: Pick<ExportSpec, "store" | "destPath" | "meta" | "supervisor" | "copyOf" | "owner"> & {
+  spec: Pick<
+    ExportSpec,
+    "store" | "destPath" | "meta" | "supervisor" | "copyOf" | "owner" | "extraMemory"
+  > & {
     jobId?: string;
     /** What happened to this export (see exportTrace.ts). Absent for one a later launch finished. */
     story?: ExportStory;
@@ -1506,6 +1517,7 @@ async function reportSettledExport(
         temporaryBytes: facts.temporaryPeakBytes ?? null,
         timing: "watched",
         ...(standstill >= STANDSTILL_SECONDS ? { standstillSeconds: standstill } : {}),
+        ...(spec.extraMemory ? { settings: "extra_memory" as const } : {}),
       });
     }
     // Which limit ended a failed export, and how it ended: the last lines of the story.
@@ -1513,6 +1525,23 @@ async function reportSettledExport(
       outcome.status === "failed"
         ? limitThatFired(`${outcome.error}\n${stderr}`, facts)
         : undefined;
+    // A run that spent extra memory for speed and stopped for memory measured one thing: those settings need at least what it reached, or the
+    // limit it stopped at. Kept as a stop (exportOptions.ts `stopped`), so the next export of its kind on this PC is built frugal at once while
+    // that is more than the PC can give it (render.ts `planned`). Whatever happens next: the restart, a refusal, the person's Try again.
+    const stopBytes =
+      limit && spec.extraMemory && !spec.copyOf && spec.meta?.calibration
+        ? anchorBytes(limit, facts.residentPeakBytes ?? null, facts.residentLimitBytes ?? null)
+        : null;
+    if (stopBytes !== null && spec.meta?.calibration)
+      useExportJob.getState().rememberCalibration({
+        ...spec.meta.calibration,
+        settings: "extra_memory",
+        stopped: true,
+        elapsedSeconds: 0,
+        finalBytes: 0,
+        memoryBytes: stopBytes,
+        temporaryBytes: null,
+      });
     const story = spec.story;
     if (story) {
       if (limit && limit !== "other")
@@ -1720,7 +1749,9 @@ async function measurePreflight(
     const descriptor = spec.meta?.calibration;
     const estimates = estimateOf(spec);
     // The memory verdict is about the rung the command was CAPTURED at (it cannot change now): does that rung
-    // fit what the PC has free right now? An export nothing planned keeps today's rule.
+    // fit what the PC has free right now? An export nothing planned keeps today's rule. A command that spends no extra
+    // memory for speed is judged on what today's command measured: a peak those settings reached says nothing about it,
+    // and the plan built it without them because that peak did not fit (render.ts `planned`).
     const memoryPlan =
       descriptor && exportFlag("plan_rung")
         ? (() => {
@@ -1733,7 +1764,7 @@ async function measurePreflight(
                 descriptor.engine,
                 useExportJob.getState().calibrations,
                 descriptor.encoder,
-              ),
+              ).filter((sample) => spec.extraMemory === true || sample.settings === undefined),
               freeBytes: resources.available_memory_bytes,
               minRung: captured,
               maxRung: captured,
@@ -2545,6 +2576,7 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
       stagePath: spec.stagePath,
       filename: spec.filename,
       meta: spec.meta,
+      ...(spec.extraMemory ? { extraMemory: true as const } : {}),
       owner: spec.owner,
       startedBy,
       startedAt,
@@ -2570,6 +2602,8 @@ interface Settle {
   stagePath: string;
   filename: string;
   meta?: ExportSpec["meta"];
+  /** Its command spent extra memory for speed ({@link ExportSpec.extraMemory}); absent for an adopted export, which does not know. */
+  extraMemory?: true;
   /** The account that asked for the export (an adopted render carries it in `meta`). */
   owner?: string;
   /** Who started the export: its chain's own fact, the same for every attempt of it (exportAttempts.ts). An adopted export, whose chain
@@ -2915,6 +2949,7 @@ function startRestart(
       encoder: x.meta?.calibration?.encoder ?? "x264-crf",
       chipMaker: choice && isChipEncoder(choice.encoder) ? choice.encoder : null,
       stickyRoute: RESTARTED_AS.find((kind) => kind === sticky) ?? null,
+      extraMemory: x.extraMemory === true,
     },
     progress: {
       producedFraction: live ? producedFraction(live) : Number.NaN,
@@ -2983,7 +3018,9 @@ async function continueRestart(
         signal: gap.signal,
         // A failed chip is started again on the processor's own encoder, from its normal setting, and built as Try again would build it (plain after a lean
         // path: two of the chip's three triggers, a failed check and an idle stall, cannot tell the chip from the recipe, and the same recipe on x264 would fail
-        // the same way). The memory rows change one thing at a time, the rung: a lean export stays lean (rule E3b-09).
+        // the same way). The memory rows change one thing at a time, the rung: a lean export stays lean (rule E3b-09). A run that spent extra memory for speed
+        // and stopped for memory is built frugal: today's proven command, the one thing that spent it left out (the row `extra_memory`).
+        ...(decision.override.frugal ? { frugal: true as const } : {}),
         ...(decision.override.processor
           ? {
               processor: true as const,

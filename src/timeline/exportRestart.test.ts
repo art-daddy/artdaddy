@@ -109,6 +109,7 @@ function facts(over: Over = {}): RestartFacts {
       encoder: "x264-crf",
       chipMaker: null,
       stickyRoute: null,
+      extraMemory: false,
       ...over.attempt,
     },
     progress: {
@@ -158,6 +159,23 @@ function ceilingFacts(over: Over = {}): RestartFacts {
 }
 
 const heavyShape = (workload: RestartWorkload): boolean => workload.sourceInputs >= 20;
+/** A run that spent extra memory for speed (the streamed final's read of its intermediate on several threads, art-daddy/backlog#474)
+ *  and stopped at its own ceiling early, with the PC as ceilingFacts has it. */
+function extraFacts(over: Over = {}): RestartFacts {
+  return ceilingFacts({
+    ...over,
+    attempt: { engine: STREAMED, ladder: [0], extraMemory: true, ...over.attempt },
+  });
+}
+/** What such a stop gets: the same export started again once, frugal, as a gentler setting. */
+const FRUGAL: RestartDecision = {
+  restart: true,
+  reason: "extra_memory",
+  override: { frugal: true },
+  restarted: "gentler_setting",
+  routeM: 20,
+  failedRungN: 0,
+};
 function routeRow(row: Partial<RouteRow> & Pick<RouteRow, "id" | "route">): RouteRow {
   return {
     matches: heavyShape,
@@ -697,6 +715,145 @@ describe("stage 2: the export reached its own ceiling", () => {
   });
 });
 
+describe("a run that spent extra memory for speed (art-daddy/backlog#474)", () => {
+  const MEMORY_GUARDS = [...OWN_CEILING_GUARDS, ...PC_SHORT_GUARDS];
+
+  it("R1: starts again once, frugal, after a stop at its own ceiling or with the PC short, on either engine, in the words a memory restart has always had", () => {
+    for (const guard of MEMORY_GUARDS)
+      for (const engine of ["file-sequence-v1", STREAMED] as const)
+        expect(
+          decideRestart(
+            extraFacts({
+              failure: { guard },
+              attempt: { engine, ladder: engine === STREAMED ? [0] : [0, 1, 2] },
+            }),
+            WITH_ALL,
+          ),
+          `${guard} on ${engine}`,
+        ).toEqual(FRUGAL);
+    // the shipped table, which offers no route of its own, changes nothing
+    expect(decideRestart(extraFacts())).toEqual(FRUGAL);
+    // nothing new is said: the kind and every word are those of the gentler setting a person reads today
+    const row = restartRow("extra_memory");
+    const today = restartRow("memory_short");
+    expect(row?.restarted).toBe(today?.restarted);
+    expect(row?.words).toEqual(today?.words);
+    expect(row?.flag).toBe(today?.flag);
+  });
+
+  it("R2: none once a quarter of the project is made", () => {
+    expect(decideRestart(extraFacts({ progress: { producedFraction: 0.2499 } }), WITH_ALL)).toEqual(
+      FRUGAL,
+    );
+    for (const producedFraction of [FIRST_QUARTER, 0.5, 1, Number.NaN])
+      expect(
+        decideRestart(extraFacts({ progress: { producedFraction } }), WITH_ALL),
+        String(producedFraction),
+      ).toEqual({ restart: false, why: "late" });
+  });
+
+  it("R3: a cancel wins, over everything else that is wrong with it", () => {
+    expect(decideRestart(extraFacts(), WITH_ALL)).toEqual(FRUGAL);
+    expect(decideRestart(extraFacts({ request: { aborted: true } }), WITH_ALL)).toEqual({
+      restart: false,
+      why: "cancelled",
+    });
+    expect(
+      decideRestart(
+        extraFacts({
+          request: { aborted: true, autoRestartsUsed: 1, snapshotUnchanged: false },
+          progress: { producedFraction: 0.9 },
+        }),
+        WITH_ALL,
+      ),
+    ).toEqual({ restart: false, why: "cancelled" });
+  });
+
+  it("R4: one automatic restart in total: none after the chip's restart, none after its own", () => {
+    expect(decideRestart(extraFacts(), WITH_ALL)).toEqual(FRUGAL);
+    // the chip failed first and the app started the export again on the processor, which spent extra memory and stopped
+    const afterChip = extraFacts({
+      attempt: { number: 2, stickyRoute: "processor" },
+      request: { autoRestartsUsed: 1 },
+    });
+    expect(decideRestart(afterChip, WITH_ALL)).toEqual({ restart: false, why: "second" });
+    // its own restart ran frugal and stopped as well: that run spent nothing extra, and the one restart is spent
+    const successor = extraFacts({
+      attempt: { number: 2, extraMemory: false, stickyRoute: "gentler_setting" },
+      request: { autoRestartsUsed: 1 },
+    });
+    expect(eligibleReasons(successor, WITH_ALL)).not.toContain("extra_memory");
+    expect(decideRestart(successor, WITH_ALL)).toEqual({ restart: false, why: "second" });
+    // and a chip that fails the export after the frugal restart has no second restart either
+    expect(
+      decideRestart(
+        chipFacts({ attempt: { number: 2 }, request: { autoRestartsUsed: 1 } }),
+        WITH_ALL,
+      ),
+    ).toEqual({ restart: false, why: "second" });
+  });
+
+  it("R5: a stop of a run that spent extra memory is this row's and no other's; one that spent none is decided as it always was", () => {
+    // spent none: the rows a memory stop always had
+    expect(decideRestart(ceilingFacts())).toEqual(NO_ROUTE);
+    expect(decideRestart(ceilingFacts(), WITH_ALL)).toMatchObject({ reason: "memory_ceiling" });
+    expect(decideRestart(facts(), WITH_ALL)).toMatchObject({
+      reason: "memory_short",
+      override: { rung: 1 },
+    });
+    // the very same stops, the extra memory spent: started again frugal, on the same rung
+    expect(decideRestart(ceilingFacts({ attempt: { extraMemory: true } }), WITH_ALL)).toEqual(
+      FRUGAL,
+    );
+    expect(decideRestart(facts({ attempt: { extraMemory: true } }), WITH_ALL)).toEqual(FRUGAL);
+    expect(
+      decideRestart(facts({ attempt: { extraMemory: true, rung: 1 } }), WITH_ALL),
+    ).toMatchObject({ reason: "extra_memory", override: { frugal: true }, failedRungN: 1 });
+    // a failure that is not a memory stop is never its
+    for (const code of EXPORT_REASON_CODES.filter((one) => one !== "memory_limit"))
+      expect(eligibleReasons(extraFacts({ failure: { code } }), WITH_ALL), code).not.toContain(
+        "extra_memory",
+      );
+    for (const guard of [...EXPORT_LIMITS.filter((one) => !MEMORY_GUARDS.includes(one)), null])
+      expect(decideRestart(extraFacts({ failure: { guard } }), WITH_ALL), String(guard)).toEqual({
+        restart: false,
+        why: "not_memory",
+      });
+  });
+
+  it("R6: for any facts, starts a run that spent extra memory again frugal exactly when it stopped for memory before a quarter and every shared check passes", () => {
+    let restarted = 0;
+    fc.assert(
+      fc.property(factsOver, (over) => {
+        const f = facts(merged([over, { attempt: { extraMemory: true } }]));
+        const produced = f.progress.producedFraction;
+        const memoryStop =
+          f.failure.code === "memory_limit" &&
+          f.failure.guard !== null &&
+          MEMORY_GUARDS.includes(f.failure.guard);
+        const early = Number.isFinite(produced) && produced >= 0 && produced < FIRST_QUARTER;
+        const shared =
+          f.request.flags.auto_restart &&
+          f.request.flags.memory_restart &&
+          !f.request.aborted &&
+          f.request.autoRestartsUsed === 0 &&
+          f.request.retryClosureExists &&
+          f.request.snapshotUnchanged;
+        const decision = decideRestart(f, WITH_ALL);
+        const frugal = decision.restart && decision.reason === "extra_memory";
+        expect(frugal).toBe(memoryStop && early && shared);
+        if (memoryStop) expect(decision.restart).toBe(frugal);
+        if (frugal) {
+          restarted++;
+          expect(decision).toEqual({ ...FRUGAL, failedRungN: f.attempt.rung });
+        }
+      }),
+      { numRuns: 800 },
+    );
+    expect(restarted).toBeGreaterThan(100);
+  });
+});
+
 function merged(parts: readonly Over[]): Over {
   const out: Over = {};
   for (const part of parts) {
@@ -989,13 +1146,16 @@ const BREAKS_CHIP: Partial<Record<RestartRefusal, Over>> = {
 const FAVORABLE: Record<string, () => RestartFacts> = {
   memory_short: () => facts(),
   memory_ceiling: () => ceilingFacts(),
+  extra_memory: () => extraFacts(),
   chip_failed: () => chipFacts(),
 };
 
 describe("the table of reasons", () => {
   it("has the memory reasons, and every row has its words, its switch, its witnesses and an override from the closed list", () => {
     const reasons = AUTO_RESTART_REASONS.map((row) => row.reason);
-    expect(reasons).toEqual(expect.arrayContaining(["memory_short", "memory_ceiling"]));
+    expect(reasons).toEqual(
+      expect.arrayContaining(["memory_short", "memory_ceiling", "extra_memory"]),
+    );
     expect(new Set(reasons).size).toBe(reasons.length);
     for (const row of AUTO_RESTART_REASONS) expect(reasonProblems(row), row.reason).toEqual([]);
     expect(reasonProblems(CHIP_FAILED)).toEqual([]);
@@ -1173,26 +1333,33 @@ describe("a second reason in the table", () => {
       }
   });
 
-  /** Every (code, limit, chip) a failure can have, with facts every row would restart on: how many rows accept it,
-   *  and which rows accept anything at all. */
+  /** Every (code, limit, chip, extra memory) a failure can have, with facts every row would restart on: how many rows accept
+   *  it, and which rows accept anything at all. */
   function exclusivity(rows: readonly AutoRestartReason[]) {
     const violations: string[] = [];
     const accepted = new Set<string>();
     for (const code of EXPORT_REASON_CODES)
       for (const guard of [...EXPORT_LIMITS, null])
-        for (const chipMaker of [null, "amd"] as const) {
-          const eligible = eligibleReasons(
-            ceilingFacts({
-              failure: { code, guard },
-              attempt: { chipMaker, encoder: chipMaker === null ? "x264-crf" : "chip-amd" },
-              flags: { chip_restart: true },
-            }),
-            { rows, table: TABLE },
-          );
-          for (const reason of eligible) accepted.add(reason);
-          if (eligible.length > 1)
-            violations.push(`${code} / ${guard} / ${chipMaker}: ${eligible.join(" + ")}`);
-        }
+        for (const chipMaker of [null, "amd"] as const)
+          for (const extraMemory of [false, true]) {
+            const eligible = eligibleReasons(
+              ceilingFacts({
+                failure: { code, guard },
+                attempt: {
+                  chipMaker,
+                  encoder: chipMaker === null ? "x264-crf" : "chip-amd",
+                  extraMemory,
+                },
+                flags: { chip_restart: true },
+              }),
+              { rows, table: TABLE },
+            );
+            for (const reason of eligible) accepted.add(reason);
+            if (eligible.length > 1)
+              violations.push(
+                `${code} / ${guard} / ${chipMaker} / ${extraMemory}: ${eligible.join(" + ")}`,
+              );
+          }
     return { violations, accepted };
   }
 
@@ -1246,6 +1413,17 @@ describe("a second reason in the table", () => {
       restart: true,
       routeM: 10,
     });
+    // frugal changes something only for a run that spent extra memory, and only as `true`
+    const frugalRow = { override: ["frugal" as const] };
+    const spent = chipFacts({ attempt: { extraMemory: true } });
+    expect(decideRestart(chip, stand(yes({ frugal: true }), frugalRow))).toEqual(NO_ROUTE);
+    expect(decideRestart(spent, stand(yes({ frugal: false }), frugalRow))).toEqual(NO_ROUTE);
+    expect(decideRestart(spent, stand(yes({ frugal: true }), frugalRow))).toMatchObject({
+      restart: true,
+      override: { frugal: true },
+      routeM: 20,
+    });
+    expect(decideRestart(spent, stand(yes({ frugal: true })))).toEqual(NO_ROUTE); // not declared
   });
 
   it("answers for a row that throws, answers with nonsense, or tries to change the facts", () => {
@@ -1454,6 +1632,11 @@ const ONE_BREAK: readonly RestartFacts[] = [
 const scenarios: fc.Arbitrary<{ given: RestartFacts; table: readonly RouteRow[] }> = fc.oneof(
   fc.tuple(factsOver, tables).map(([over, table]) => ({ given: facts(over), table })),
   fc.constantFrom(...ONE_BREAK).map((given) => ({ given, table: TABLE })),
+  // a run that spent extra memory for speed (art-daddy/backlog#474)
+  fc.tuple(factsOver, tables).map(([over, table]) => ({
+    given: facts(merged([over, { attempt: { extraMemory: true } }])),
+    table,
+  })),
 );
 
 const lightness = (decision: RestartDecision): number =>
