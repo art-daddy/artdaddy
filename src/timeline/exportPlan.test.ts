@@ -9,6 +9,7 @@ import {
   RUNG_NAMES,
   UNMEASURED_RESERVE_BYTES,
   ceilingBytes,
+  extraMemoryFits,
   planRung,
   predictPeak,
   retryRung,
@@ -372,6 +373,67 @@ describe("trying again", () => {
           expect(ladder).toContain(next);
           if (forLack.includes(reason))
             expect(next).toBeGreaterThanOrEqual(Math.min(failed, ladder[ladder.length - 1]));
+        },
+      ),
+    );
+  });
+});
+
+// Whether an export may run its settings that spend extra memory for speed (art-daddy/backlog#474): the cap protects a PC that showed it has not
+// the room for them, and nothing else stops them.
+describe("the settings that spend extra memory", () => {
+  const extra = (rung: Rung, bytes: number | null): PeakSample => ({
+    rung,
+    bytes,
+    settings: "extra_memory",
+  });
+
+  it("are left out once a stop at the ceiling of this much free memory is on record, and run again where there is more room", () => {
+    // a stop at the export's own ceiling on a PC with 6 GiB free: its peak is at least the 4.5 GiB it stopped at
+    const stop = extra(0, 4.5 * GIB);
+    expect(extraMemoryFits([stop], 6 * GIB, 0)).toBe(false);
+    expect(extraMemoryFits([stop], 5 * GIB, 0)).toBe(false);
+    expect(extraMemoryFits([stop], 8 * GIB, 0)).toBe(true);
+    // a finished run's peak is read the same way, at the export's rung
+    expect(extraMemoryFits([extra(0, 2 * GIB)], 2.5 * GIB, 0)).toBe(false);
+    expect(extraMemoryFits([extra(0, 2 * GIB)], 2.5 * GIB, 2)).toBe(true);
+  });
+
+  it("run whenever nothing measured with them says otherwise: no peak, only today's peaks, no peak known, or a PC that cannot be measured", () => {
+    expect(extraMemoryFits([], 1 * GIB, 0)).toBe(true);
+    expect(extraMemoryFits([{ rung: 0, bytes: 40 * GIB }], 1 * GIB, 0)).toBe(true);
+    expect(extraMemoryFits([extra(0, null)], 1 * GIB, 0)).toBe(true);
+    for (const unknown of [null, Number.NaN, -1, Number.POSITIVE_INFINITY])
+      expect(extraMemoryFits([extra(0, 40 * GIB)], unknown, 0), String(unknown)).toBe(true);
+  });
+
+  it("are left out exactly when the plan's own prediction from those peaks is at or over the ceiling, and never for more free memory (property)", () => {
+    fc.assert(
+      fc.property(
+        fc.array(
+          fc.record({
+            rung,
+            bytes: fc.double({ min: 1e6, max: 40 * GIB, noNaN: true }),
+            extra: fc.boolean(),
+          }),
+          { maxLength: 6 },
+        ),
+        free,
+        free,
+        rung,
+        (drawn, a, b, at) => {
+          const given = drawn.map((one) =>
+            one.extra ? extra(one.rung, one.bytes) : { rung: one.rung, bytes: one.bytes },
+          );
+          const predicted = predictPeak(
+            given.filter((one) => one.settings === "extra_memory"),
+            at,
+          );
+          const [low, high] = a <= b ? [a, b] : [b, a];
+          expect(extraMemoryFits(given, low, at)).toBe(
+            predicted === null || predicted < ceilingBytes(low),
+          );
+          if (extraMemoryFits(given, low, at)) expect(extraMemoryFits(given, high, at)).toBe(true);
         },
       ),
     );

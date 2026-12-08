@@ -128,6 +128,13 @@ export interface ExportCalibration {
    *  be waiting the watch could not prove, so a later export of its kind can disprove the time it explains ({@link disproves}). Absent:
    *  its run never stood still that long, or it was saved before such stretches were recorded. */
   readonly standstillSeconds?: number;
+  /** Which settings its memory peak was measured with (art-daddy/backlog#474): `extra_memory` when its command spent extra memory for
+   *  speed (render.ts `spendsExtraMemory`), absent for today's command, which every measurement made before such settings existed ran. */
+  readonly settings?: "extra_memory";
+  /** The run stopped for memory (its own ceiling or the PC's floor) before it finished: its peak, at least the limit it stopped at, is
+   *  all it measured. It has no time and no file (`elapsedSeconds` and `finalBytes` are 0), so no estimate and no rung reads it; only the
+   *  plan's choice of the frugal command does ({@link extraMemoryPeaks}). Kept only for a run that spent extra memory. */
+  readonly stopped?: true;
 }
 
 export type CalibrationTiming = "watched" | "disproved";
@@ -135,9 +142,36 @@ export type CalibrationTiming = "watched" | "disproved";
 /** Whether the estimate reads a measurement's time ({@link ExportCalibration.timing}). */
 const timeCounts = (sample: ExportCalibration): boolean => sample.timing !== "disproved";
 
+/** Whether a measurement is of the same kind of export: the same picture, layers, rate, quality, engine and encoder, under the current
+ *  speed revision. */
+function ofKind(
+  sample: ExportCalibration,
+  workload: RenderWorkload,
+  output: ExportCalibration["output"],
+  quality: string,
+  engine: ExportEngine,
+  encoder: ExportEncoder,
+): boolean {
+  return (
+    (sample.encoder ?? "x264-crf") === encoder &&
+    sample.revision === EXPORT_SPEED_REVISION &&
+    sample.quality === quality &&
+    sample.engine === engine &&
+    sample.workload.width === workload.width &&
+    sample.workload.height === workload.height &&
+    sample.workload.fps === workload.fps &&
+    sample.output.width === output.width &&
+    sample.output.height === output.height &&
+    sample.output.fps === output.fps &&
+    sample.workload.peakMediaLayers === workload.peakMediaLayers &&
+    sample.workload.peakVisualLayers === workload.peakVisualLayers
+  );
+}
+
 /** The earlier exports a measurement may speak for: the same picture, layers, rate, quality, engine and
  *  encoder, under the current speed revision. The ONE filter, so the estimate and the plan's peak
- *  prediction can never disagree about what matches. */
+ *  prediction can never disagree about what matches. A stop ({@link ExportCalibration.stopped}) has no time and no file, so
+ *  it is never one of them. */
 function matchingCalibrations(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
@@ -148,18 +182,7 @@ function matchingCalibrations(
 ): ExportCalibration[] {
   return history.filter(
     (sample) =>
-      (sample.encoder ?? "x264-crf") === encoder &&
-      sample.revision === EXPORT_SPEED_REVISION &&
-      sample.quality === quality &&
-      sample.engine === engine &&
-      sample.workload.width === workload.width &&
-      sample.workload.height === workload.height &&
-      sample.workload.fps === workload.fps &&
-      sample.output.width === output.width &&
-      sample.output.height === output.height &&
-      sample.output.fps === output.fps &&
-      sample.workload.peakMediaLayers === workload.peakMediaLayers &&
-      sample.workload.peakVisualLayers === workload.peakVisualLayers &&
+      ofKind(sample, workload, output, quality, engine, encoder) &&
       sample.workload.durationSeconds > 0 &&
       sample.elapsedSeconds > 0 &&
       Number.isFinite(sample.elapsedSeconds) &&
@@ -168,8 +191,8 @@ function matchingCalibrations(
   );
 }
 
-/** The peak memory earlier exports of this shape reached on this PC, each with the rung it ran at: what the
- *  plan predicts from. */
+/** The peak memory earlier exports of this shape reached on this PC, each with the rung it ran at and the settings it ran with:
+ *  what the plan predicts from. */
 export function peakSamples(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
@@ -179,8 +202,40 @@ export function peakSamples(
   encoder: ExportEncoder = "x264-crf",
 ): PeakSample[] {
   return matchingCalibrations(workload, output, quality, engine, history, encoder).map(
-    (sample) => ({ rung: rungOf(sample.rung), bytes: sample.memoryBytes }),
+    (sample) => ({
+      rung: rungOf(sample.rung),
+      bytes: sample.memoryBytes,
+      ...(sample.settings === "extra_memory" ? { settings: sample.settings } : {}),
+    }),
   );
+}
+
+/** The peaks this PC reached on this shape with the settings that spend extra memory for speed, finished or stopped, each at its rung:
+ *  what the plan reads to build an export frugal at once (render.ts `planned`). The one reader of a stop. */
+export function extraMemoryPeaks(
+  workload: RenderWorkload,
+  output: ExportCalibration["output"],
+  quality: string,
+  engine: ExportEngine,
+  history: readonly ExportCalibration[],
+  encoder: ExportEncoder = "x264-crf",
+): PeakSample[] {
+  const finished = peakSamples(workload, output, quality, engine, history, encoder).filter(
+    (sample) => sample.settings === "extra_memory",
+  );
+  const stops = history
+    .filter(
+      (sample) =>
+        sample.stopped === true &&
+        sample.settings === "extra_memory" &&
+        ofKind(sample, workload, output, quality, engine, encoder),
+    )
+    .map((sample) => ({
+      rung: rungOf(sample.rung),
+      bytes: sample.memoryBytes,
+      settings: "extra_memory" as const,
+    }));
+  return [...finished, ...stops];
 }
 
 export function estimateExportFromHistory(
@@ -694,6 +749,14 @@ export interface ExportOptions {
   /** How gentle the export runs (exportPlan.ts): 0, the default, is today's command; 1 and 2 use fewer decoder
    *  and encoder threads, so less memory, and change nothing else about what is made. */
   rung?: Rung;
+  /** Build today's proven command: none of the settings that spend extra memory for speed (art-daddy/backlog#474). Each
+   *  such setting is built only while this is not set, and that is the whole of what a new one has to do to be covered:
+   *  an export whose frugal build is another command spends extra memory (render.ts `spendsExtraMemory`), and one that
+   *  stops for memory is started again frugal (exportRestart.ts, the row `extra_memory`). Today's settings that spend it:
+   *  the streamed final's read of its intermediate on as many threads as it has slices, when the graphics chip encodes
+   *  (render.ts `intermediateDecoder`; measured +6.4% and +7.1% of a 4K chip export's memory). A frugal plan never
+   *  changes what is made, only how. */
+  frugal?: boolean;
   resolution?: ExportResolution;
   quality?: ExportQuality;
   fps?: number;
