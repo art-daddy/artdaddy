@@ -27,6 +27,9 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+// The timed lanes' build (CI's desktop job, the nightly run) must be one the pickers start unasked.
+import { PRODUCT_NAME as QA_PRODUCT } from "./timing/identity.mjs";
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, "..", "..");
 const windows = process.platform === "win32";
@@ -42,7 +45,6 @@ const SHIPPED = nameIn("tauri.conf.json");
 const DEV = nameIn("tauri.dev.conf.json");
 const SHIPPED_PRODUCT = "artdaddy";
 const DEV_PRODUCT = "artdaddy-dev";
-const QA_PRODUCT = "artdaddy-qa-timing";
 
 // Inside the repository's own (git-ignored) reports folder, removed after the run.
 const sandboxes = path.join(repo, "reports", "test-sandboxes");
