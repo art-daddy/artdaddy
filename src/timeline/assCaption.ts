@@ -415,8 +415,10 @@ function dialogue(c: CaptionSpec, playResX: number, styleName: string): string[]
   // step instead, `body(i)` drawing words 0..i and hiding the not-yet words with `\alpha`, which covers fill + outline +
   // shadow at once. They stay IN the line so the text keeps its final width and does not reflow as it grows. `fill` is
   // what the lead block gives the shown words ("" when each word keeps its run's look). The steps are counted in whole
-  // centiseconds from the caption's own first one, as the plan shared them out, so none lands a centisecond early or
-  // late through a trip through seconds (2.51 s is 250.99999999999997 centiseconds as a float).
+  // centiseconds from the caption's own first one, as the plan shared them out: word k's step starts at the caption's
+  // start as written plus the words' centiseconds before it, which the plan makes that word's own time on the timeline
+  // cut once, and which the preview reads too. Nothing here cuts a time a second time (2.51 s is 250.99999999999997
+  // centiseconds as a float).
   const reveal = (
     words: readonly KaraokeWord[],
     fill: string,
