@@ -16,29 +16,30 @@
 //   1. cargo install tauri-driver --locked
 //   2. Windows: Microsoft Edge WebDriver matching the installed Edge, on PATH or at
 //      $env:MSEDGEDRIVER. Linux: WebKitWebDriver.
-//   3. A built app:  npx tauri build --debug --config src-tauri/tauri.dev.conf.json
+//   3. A built app under a test identity:  npx tauri build --debug --config src-tauri/tauri.dev.conf.json
 //      (the dev overlay: a debug bundle of the shipped config would install over the installed ArtDaddy, so the
-//      build refuses to make one; src-tauri/src/bundle_identity.rs), or the lanes' `cargo build`.
+//      build refuses to make one; src-tauri/src/bundle_identity.rs), `npx tauri dev --config src-tauri/tauri.dev.conf.json`,
+//      or the lanes' `cargo build` under a QA identity. Only a build whose compiled identity is a test build's is
+//      started unasked (webdriver.mjs `pickTestBuild`).
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { ATTACH_PORT, attachCapabilities, launchForAttach, noTestBuild, testBuilds } from "./webdriver.mjs";
+import { ATTACH_PORT, attachCapabilities, launchForAttach, noTestBuild, pickTestBuild } from "./webdriver.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..", "..");
 const isWin = process.platform === "win32";
 
-/** The app the driver should launch: ARTDADDY_APP_BINARY, else the newest test build, a dev bundle's (named by the dev
- *  overlay) or a plain one's (cargo's name, debug). Never a release build under the shipped name, which can be the
- *  shipped app itself (webdriver.mjs `testBuilds`); with no test build it stops and says how to make or name one. */
+/** The app the driver should launch: ARTDADDY_APP_BINARY, else the newest verified test build, a dev bundle's (named
+ *  by the dev overlay) or a plain one's (cargo's name, debug), followed through every link and judged by its compiled
+ *  identity (webdriver.mjs `pickTestBuild`). With none it stops and says how to make or name one. */
 function appBinary() {
   const explicit = process.env.ARTDADDY_APP_BINARY;
   if (explicit) return explicit;
-  const target = path.join(root, "src-tauri", "target");
-  const [newest] = testBuilds({ target });
-  if (newest) return newest;
-  throw new Error(`e2e:desktop — ${noTestBuild(target)}`);
+  const { picked, refused } = pickTestBuild({ target: path.join(root, "src-tauri", "target") });
+  if (picked) return picked;
+  throw new Error(`e2e:desktop — ${noTestBuild(refused)}`);
 }
 
 function nativeDriver() {

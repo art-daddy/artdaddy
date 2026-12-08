@@ -13,6 +13,9 @@ import { pathToFileURL } from "node:url";
 
 export const IDENTIFIER = "com.artdaddy.qa.timing";
 export const LINK_SCHEME = "artdaddy-qa-timing";
+/** The product name compiled into the build (the exe's version resource), so the lanes' picker can tell it is a test
+ *  build without starting it (e2e/desktop/webdriver.mjs `pickTestBuild`). cargo keeps the executable's own name. */
+export const PRODUCT_NAME = "artdaddy-qa-timing";
 /** The page's own port, apart from the 5173 a developer's `npm run dev` holds, on 127.0.0.1 so there is no question
  *  which loopback "localhost" means. */
 export const PAGE_PORT = 5289;
@@ -20,6 +23,7 @@ export const PAGE_PORT = 5289;
 export function tauriConfig() {
   return {
     identifier: IDENTIFIER,
+    productName: PRODUCT_NAME,
     build: { devUrl: `http://127.0.0.1:${PAGE_PORT}`, beforeDevCommand: "", beforeBuildCommand: "" },
     plugins: { "deep-link": { desktop: { schemes: [LINK_SCHEME] } } },
   };

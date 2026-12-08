@@ -50,29 +50,124 @@ function binaryNames() {
   return { shipped: nameIn("tauri.conf.json"), dev: nameIn("tauri.dev.conf.json") };
 }
 
-/** The builds in `target` a lane may start without being told which, newest first: test builds only
- *  (art-daddy/backlog#465). A debug build is always one: src-tauri/src/build_profile.rs runs it under an identity of
- *  its own. So is a build under the dev overlay's name. A release build under the shipped name can be the shipped app
- *  itself (`tauri build` of tauri.conf.json), which keeps the installed app's folders and saved sign-in, so it is
- *  never picked; only ARTDADDY_APP_BINARY can name it. `names` narrows the choice to `shipped` and/or `dev`. */
-export function testBuilds({ target = path.join(root, "src-tauri", "target"), names = ["shipped", "dev"] } = {}) {
+/** What each file was compiled as, read from the file and never by starting it (art-daddy/backlog#465). On Windows, the
+ *  product name tauri-build writes into an executable's version resource from the config's `productName` (ProductName;
+ *  a rename or a link leaves it as it is). In a macOS app, its Info.plist's bundle identifier. Null for a file that
+ *  carries neither: a plain binary elsewhere, or no executable at all. */
+export function compiledIdentities(files) {
+  const found = new Map(files.map((file) => [file, null]));
+  if (process.platform === "win32" && files.length) {
+    // `|` cannot appear in a Windows path, so the list needs no parsing that could fold it into one item.
+    const list = Buffer.from(files.join("|"), "utf8").toString("base64");
+    const script = [
+      "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
+      `$files = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${list}')).Split('|')`,
+      "$names = @(foreach ($f in $files) { try { [string][Diagnostics.FileVersionInfo]::GetVersionInfo($f).ProductName } catch { '' } })",
+      "ConvertTo-Json -InputObject $names -Compress",
+    ].join("; ");
+    const r = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8" });
+    let names = [];
+    try {
+      names = r.status === 0 ? [JSON.parse(r.stdout)].flat() : [];
+    } catch {
+      names = [];
+    }
+    files.forEach((file, i) => {
+      if (typeof names[i] === "string" && names[i].trim()) found.set(file, { kind: "product name", value: names[i] });
+    });
+  }
+  if (process.platform === "darwin") {
+    for (const file of files) {
+      const app = /^(.*?\.app)(?:\/|$)/.exec(file)?.[1];
+      const plist = app && path.join(app, "Contents", "Info.plist");
+      const id = plist && existsSync(plist)
+        ? /<key>CFBundleIdentifier<\/key>\s*<string>([^<]+)<\/string>/.exec(readFileSync(plist, "utf8"))?.[1]
+        : undefined;
+      if (id) found.set(file, { kind: "bundle identifier", value: id });
+    }
+  }
+  return found;
+}
+
+/** A test build's compiled identity: the dev overlay's (product name and identifier in src/brand.json
+ *  `identity.devBuild`) or a QA lane's (`<productName>-qa-<lane>`, `com.artdaddy.qa.<lane>`). Never the shipped app's. */
+function isTestIdentity(id) {
+  if (!id) return false;
+  const { brand, identity: names } = JSON.parse(readFileSync(path.join(root, "src", "brand.json"), "utf8"));
+  if (id.kind === "product name") {
+    const qa = `${brand.productName}-qa-`;
+    return id.value === names.devBuild.productName || (id.value.startsWith(qa) && id.value.length > qa.length);
+  }
+  const qa = `${names.bundleIdentifier.split(".").slice(0, 2).join(".")}.qa.`;
+  return id.value === names.devBuild.bundleIdentifier || (id.value.startsWith(qa) && id.value.length > qa.length);
+}
+
+const samePath = (a, b) =>
+  process.platform === "win32" ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
+
+/** The build in `target` a lane may start without being told which: the newest test build, verified (art-daddy/backlog#465).
+ *  Each candidate is followed through every junction and symbolic link, on its folders and on the file, and judged by
+ *  where it really is and by the identity compiled into it, never by its name. A release build under the shipped name
+ *  can be the shipped app itself, which keeps the installed app's folders and saved sign-in, so it is never started;
+ *  nor is a build whose compiled identity is not a test build's, or cannot be read. Only ARTDADDY_APP_BINARY names a
+ *  build to start regardless. `names` narrows the candidates to `shipped` (cargo's name) and/or `dev` (the overlay's);
+ *  `identities` reads compiled identities (compiledIdentities). Returns the real path picked and every refusal. */
+export function pickTestBuild({
+  target = path.join(root, "src-tauri", "target"),
+  names = ["shipped", "dev"],
+  identities = compiledIdentities,
+} = {}) {
   const exe = binaryNames();
   const candidates = [];
   if (names.includes("dev")) candidates.push(path.join(target, "debug", exe.dev), path.join(target, "release", exe.dev));
   if (names.includes("shipped")) candidates.push(path.join(target, "debug", exe.shipped));
-  return candidates.filter((p) => existsSync(p)).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+  const refused = [];
+  const found = [];
+  for (const candidate of candidates) {
+    let real;
+    try {
+      real = realpathSync.native(candidate);
+    } catch {
+      continue; // nothing there, or a link to nothing
+    }
+    const via = samePath(real, candidate) ? null : real;
+    if (!statSync(real).isFile()) {
+      refused.push({ candidate, via, why: "it is not a file" });
+    } else if (
+      path.basename(path.dirname(real)).toLowerCase() === "release" &&
+      path.basename(real).toLowerCase() === exe.shipped.toLowerCase()
+    ) {
+      refused.push({ candidate, via, why: "a release build under the shipped name, which can be the shipped app itself" });
+    } else {
+      found.push({ candidate, via, real });
+    }
+  }
+  const read = found.length ? identities(found.map((f) => f.real)) : new Map();
+  const verified = [];
+  for (const f of found) {
+    const id = read.get(f.real) ?? null;
+    if (isTestIdentity(id)) verified.push(f);
+    else
+      refused.push({
+        candidate: f.candidate,
+        via: f.via,
+        why: id
+          ? `its compiled ${id.kind} is "${id.value}", not a test build's`
+          : "it carries no compiled identity to verify (no version resource, or no app bundle around it)",
+      });
+  }
+  verified.sort((a, b) => statSync(b.real).mtimeMs - statSync(a.real).mtimeMs);
+  return { picked: verified[0]?.real ?? null, refused };
 }
 
-/** What to say when `target` holds no test build: how to make one, how to name one, and what was left out. */
-export function noTestBuild(target = path.join(root, "src-tauri", "target")) {
-  const shippedRelease = path.join(target, "release", binaryNames().shipped);
+/** What to say when no test build was picked: how to make one, how to name one, and each build left out and why. */
+export function noTestBuild(refused = []) {
   return [
-    "no test build of the app to start.",
-    "  Build one:  npx tauri build --debug --config src-tauri/tauri.dev.conf.json  (or `npx tauri dev` once, or the lanes' `cargo build`)",
+    "no verified test build of the app to start, so none was started.",
+    "  Build one under the dev identity:  npx tauri dev --config src-tauri/tauri.dev.conf.json  (stop it once the window opens)",
+    "    or a dev bundle:  npx tauri build --debug --config src-tauri/tauri.dev.conf.json",
     "  Or name a build that runs under an identity of its own:  ARTDADDY_APP_BINARY=<path to it>",
-    ...(existsSync(shippedRelease)
-      ? [`  Not started: ${shippedRelease}, a release build under the shipped name. It can be the shipped app itself, which uses the installed app's folders and saved sign-in.`]
-      : []),
+    ...refused.map((r) => `  Not started: ${r.candidate}${r.via ? ` (really ${r.via})` : ""}: ${r.why}.`),
   ].join("\n");
 }
 
@@ -83,10 +178,9 @@ export function appBinary() {
   // rename left `app.exe` behind in target/debug, and every desktop lane went on driving that
   // stale build -- passing, against code that was days old. The lanes' own process lookups
   // (appProcessName) expect cargo's name, so the dev overlay's builds are left to wdio.conf.mjs.
-  const target = path.join(root, "src-tauri", "target");
-  const [newest] = testBuilds({ target, names: ["shipped"] });
-  if (newest) return newest;
-  throw new Error(noTestBuild(target));
+  const { picked, refused } = pickTestBuild({ names: ["shipped"] });
+  if (picked) return picked;
+  throw new Error(noTestBuild(refused));
 }
 
 /** The app's OS process name (no extension) — what Get-Process answers to. The helper scripts
