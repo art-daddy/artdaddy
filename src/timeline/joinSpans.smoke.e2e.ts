@@ -349,9 +349,10 @@ function plans(t: Timeline, options: ExportOptions = {}) {
   return { before, joined };
 }
 
-/** The labels of the graph's own spans of a clip: one per `trim=start_pts` that feeds a `[seg]`. */
+/** The labels of the graph's own spans of a clip: one per chain that cuts a stream with `trim=start_pts` and ends in a `[seg]` (whatever it
+ *  does in between, so a test that breaks the middle still finds the span and compares its frames). */
 const ownSpans = (graph: string): string[] =>
-  [...graph.matchAll(/trim=start_pts=(\d+):end_pts=(\d+),tpad=stop=-1/g)].map(
+  [...graph.matchAll(/\]trim=start_pts=(\d+):end_pts=(\d+),[^;]*\[seg\d+\]/g)].map(
     (m) => `${m[1]}-${m[2]}`,
   );
 
