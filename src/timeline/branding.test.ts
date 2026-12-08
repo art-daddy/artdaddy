@@ -289,7 +289,44 @@ describe("branded render plan", () => {
     // the bug off the right edge — invisible, and the string assertion would still pass.
     expect(branded.filterComplex).toContain("[1:v]scale=1280:720:out_range=tv,format=yuva420p[wm]");
     expect(branded.filterComplex).toContain("[scaled]scale=out_range=tv,format=yuv420p[tv]");
-    expect(branded.filterComplex).toContain("[tv][wm]overlay=0:0:format=yuv420[branded]");
+    expect(branded.filterComplex).toContain(
+      "[tv][wm]overlay=0:0:format=yuv420:eof_action=pass[branded]",
+    );
+  });
+
+  it("ends the watermarked picture with the video, never with the mark (art-daddy/backlog#484)", () => {
+    // The overlay's default let the input that ended last set the end of the branded picture: when that was the mark, the end card's
+    // fps dropped the video's last frame, from run to run (endCardJoin.smoke.e2e.ts shows it on real files). The mark is read one frame
+    // longer than the picture, so it still covers the video's last frame, and the overlay passes the video through once the mark ends, so
+    // the video alone decides the end. At every rate, delivery and engine, and for a clip exported on its own (the mark, no end card).
+    const inputOptions = (args: string[], input: string): string[] => {
+      const at = args.indexOf(input);
+      const previous = args.lastIndexOf("-i", at - 2);
+      return args.slice(previous + 2, at - 1);
+    };
+    for (const fps of [24, 25, 30, 60])
+      for (const options of [
+        {},
+        { resolution: "720p" as const },
+        { engine: "partition-pipes-v1" as const },
+        { engine: "partition-pipes-v1" as const, mode: "fast" as const, chip: "amd" as const },
+        { range: { from: 6, to: 30 } },
+        { branding: { ...BRAND, endcard: null, endcardDuration: 0 } },
+      ]) {
+        const what = `${fps} fps, ${JSON.stringify(options)}`;
+        const plan = buildRenderCommand(timeline({ width: 1920, height: 1080, fps }), "/o.mp4", {
+          branding: BRAND,
+          ...options,
+        });
+        const mark = inputOptions(plan.args, BRAND.watermark);
+        const length = Number(mark[mark.indexOf("-t") + 1]);
+        expect(mark.slice(0, 4), what).toEqual(["-loop", "1", "-framerate", String(fps)]);
+        // The video runs 2 s (the timeline), or the span's frames for a range.
+        const video = options.range ? (options.range.to - options.range.from) / fps : 2;
+        expect(length - video, what).toBeCloseTo(1 / fps, 5);
+        const overlays = plan.filterComplex.match(/\[wm\]overlay=[^[;]*/g) ?? [];
+        expect(overlays, what).toEqual(["[wm]overlay=0:0:format=yuv420:eof_action=pass"]);
+      }
   });
 
   it("concatenates the end card after the watermarked picture, not before", () => {

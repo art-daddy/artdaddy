@@ -1,13 +1,20 @@
-// A streamed export's final step reads the producers' lossless intermediate on several threads (art-daddy/backlog#474).
+// A streamed export's final step reads the producers' lossless intermediate on several threads when the graphics chip encodes, and on one when the
+// processor (x264) does (art-daddy/backlog#474).
 //
 // The streamed engine (partition-pipes-v1) draws each part of the timeline in a producer that writes a lossless FFV1 intermediate, and a final
-// command reads it back and encodes the delivered file. That read ran on ONE decoder thread and set the time of every streamed export (on a
-// 30-second 4K cut its one thread ran at 100% of a core for nearly the whole export, art-daddy/backlog#220). Judged on what the
-// processes did and made, never on the command's text, for a real export through the export door:
-//   - WHERE THE READ RUNS: the final command the export hands the app process, run by the shipped ffmpeg, spreads its work over several threads (no
-//     thread does half of it), where the same command reading on one thread, the command before #474, puts most of it on one thread;
-//   - THE SAME FILE: the delivered file is byte for byte the file that one-thread read makes, so the frames handed to the encoder did not change;
+// command reads it back and encodes the delivered file. That read ran on ONE decoder thread and set the time of a streamed export the chip
+// encodes (on a 30-second 4K cut its one thread ran at 100% of a core for nearly the whole export, art-daddy/backlog#220); now such a final reads
+// on as many threads as the producers cut slices. A final x264 encodes keeps its one thread: x264 is its slowest stage, and the read on four
+// threads made the 4K x264 export about 6% slower in the real app (QA of art-daddy/artdaddy#140). Judged on what the processes did and made,
+// never on the command's text, for a real export through the export door (a processor export, which every machine can run):
+//   - WHERE THE READ RUNS: the final command the export hands the app process, run by the shipped ffmpeg, reads on one thread and puts most of
+//     the work on it; the same command reading on the producers' slices, as a final the chip encodes reads, spreads it over several threads
+//     (no thread does half of it);
+//   - THE SAME FILE: the file of the read on the producers' slices is byte for byte the delivered file, so the frames handed to the encoder do
+//     not depend on the read's threads;
 //   - MEMORY: the faster read holds at most about two frames more (a decoded frame and its packet) for each slice past the first, never more.
+// That a final the chip encodes is BUILT with the slices' threads is pinned by render.test.ts and, where a chip works, by
+// intermediateReadShapes.smoke.e2e.ts (each chip shape's read equals its producers' slices, and its file the one-thread read's).
 // The picture is a still frame of noise on a 1080p canvas, delivered at 480p: ffv1 decodes every pixel of every 1080p frame of the intermediate,
 // while x264 encodes a quarter of the pixels of a picture that does not change, so the read is most of the final's work and the reading can tell
 // where it ran. The steps here hand the intermediate over in files (the app hands it over a pipe); what reads it is the same command.
@@ -126,7 +133,7 @@ async function frameHashes(file: string): Promise<string[]> {
 }
 
 describe("the streamed final's read of its intermediate", () => {
-  it("runs on several threads, delivers the file the one-thread read made, and holds only a few frames more", async () => {
+  it("runs on one thread for a processor export, and on the producers' slices makes the same file over several threads, holding only a few frames more", async () => {
     const dir = joinPath(ROOT, "still-noise");
     await nodeFs.mkdir(dir);
     await openE2EDoc(dir);
@@ -168,9 +175,9 @@ describe("the streamed final's read of its intermediate", () => {
     expect(placed.ok, JSON.stringify(placed).slice(0, 400)).toBe(true);
 
     // The app process, played by this test: the producers write their parts, then the final reads them, once as the export built it and once
-    // as it was built before #474 (the read on one thread), each into a file of its own and each watched.
-    const reference = joinPath(ROOT, "one-thread-read.mp4");
-    const runs: { built?: Watched; oneThread?: Watched; spec?: JobSpec } = {};
+    // on the producers' slices (as a final the chip encodes reads), each into a file of its own and each watched.
+    const parallelFile = joinPath(ROOT, "read-on-slices.mp4");
+    const runs: { built?: Watched; parallel?: Watched; spec?: JobSpec } = {};
     const jobs = new FakeJobs();
     jobs.delivery = localDeliveryPort(ctx.store);
     jobs.onStart = async (spec) => {
@@ -183,10 +190,11 @@ describe("the streamed final's read of its intermediate", () => {
           const made = await nodeRunner.run("ffmpeg", producer, undefined, cwd);
           if (made.code !== 0) return jobs.exit(spec.id, made.code, made.stderr);
         }
-        const before = [...final];
-        before[readThreadsAt(before)] = "1";
-        before[before.length - 1] = reference;
-        runs.oneThread = await watched(before, cwd);
+        const slices = spec.args[spec.args.indexOf("-slices") + 1];
+        const parallel = [...final];
+        parallel[readThreadsAt(parallel)] = slices;
+        parallel[parallel.length - 1] = parallelFile;
+        runs.parallel = await watched(parallel, cwd);
         runs.built = await watched(final, cwd);
         jobs.exit(spec.id, runs.built.code, runs.built.stderr);
       } catch (error) {
@@ -204,40 +212,46 @@ describe("the streamed final's read of its intermediate", () => {
     const ended = await whenExportEnds(String(res.job_id));
     expect(ended?.state, JSON.stringify(ended)).toBe("done");
     expect(runs.spec?.meta.renderTransport, "a streamed export").toBe("partition-pipes-v1");
-    const { built, oneThread } = runs;
-    expect(oneThread?.code, oneThread?.stderr.slice(-600)).toBe(0);
+    const { built, parallel } = runs;
+    expect(parallel?.code, parallel?.stderr.slice(-600)).toBe(0);
     expect(built?.code, built?.stderr.slice(-600)).toBe(0);
+    // A processor export: its final encodes on x264, and reads its intermediate on one thread, as before #474.
+    const final = [runs.spec!.args, ...(runs.spec!.steps ?? [])].at(-1)!;
+    expect(final[final.lastIndexOf("-c:v") + 1], "a processor export").toBe("libx264");
+    expect(final[readThreadsAt(final)], "the processor export's own read").toBe("1");
 
     // The same file: every frame, and every byte (the encoder's own thread count did not move, so identical frames make identical bytes).
     const delivered = await ctx.store.exportPath("still-noise.mp4");
     const frames = await frameHashes(delivered);
     expect(frames).toHaveLength(SECONDS * FPS);
-    expect(frames).toEqual(await frameHashes(reference));
-    expect(await sha256(delivered)).toBe(await sha256(reference));
+    expect(frames).toEqual(await frameHashes(parallelFile));
+    expect(await sha256(delivered)).toBe(await sha256(parallelFile));
 
-    // Where the read ran. The one-thread read shows the reading can tell: most of that final's work on one thread.
+    // Where the read ran. The export's own read shows the reading can tell: most of that final's work on one thread.
     const label = (use: ThreadUse) =>
       JSON.stringify({
         samples: use.samples,
         threadsMs: use.threadsMs.map(Math.round),
         peakBytes: use.peakBytes,
       });
-    const oneShare = busiestShare(oneThread!.use);
     const builtShare = busiestShare(built!.use);
+    const parallelShare = busiestShare(parallel!.use);
     console.log(
-      `[intermediate read] one thread: busiest ${oneShare.toFixed(2)} ${label(oneThread!.use)}; as built: busiest ${builtShare.toFixed(2)} ${label(built!.use)}`,
+      `[intermediate read] as built (one thread): busiest ${builtShare.toFixed(2)} ${label(built!.use)}; on the slices: busiest ${parallelShare.toFixed(2)} ${label(parallel!.use)}`,
     );
-    expect(oneThread!.use.samples, "the one-thread read was read while it ran").toBeGreaterThan(0);
     expect(built!.use.samples, "the built read was read while it ran").toBeGreaterThan(0);
-    expect(oneShare, `one-thread read: ${label(oneThread!.use)}`).toBeGreaterThan(0.6);
-    expect(builtShare, `the export's own read: ${label(built!.use)}`).toBeLessThan(0.5);
+    expect(parallel!.use.samples, "the read on the slices was read while it ran").toBeGreaterThan(
+      0,
+    );
+    expect(builtShare, `the export's own read: ${label(built!.use)}`).toBeGreaterThan(0.6);
+    expect(parallelShare, `the read on the slices: ${label(parallel!.use)}`).toBeLessThan(0.5);
 
     // Memory: the faster read holds at most about two frames more (a decoded frame and its packet) for each slice past the first, whatever
     // the machine's processor count, and nothing else grows with it.
-    if (built!.use.peakBytes !== null && oneThread!.use.peakBytes !== null) {
-      const sliced = runs.spec!.args[runs.spec!.args.indexOf("-slices") + 1];
-      expect(Number(sliced), "the producers sliced the intermediate").toBeGreaterThan(1);
-      expect(built!.use.peakBytes - oneThread!.use.peakBytes).toBeLessThanOrEqual(
+    const sliced = runs.spec!.args[runs.spec!.args.indexOf("-slices") + 1];
+    expect(Number(sliced), "the producers sliced the intermediate").toBeGreaterThan(1);
+    if (built!.use.peakBytes !== null && parallel!.use.peakBytes !== null) {
+      expect(parallel!.use.peakBytes - built!.use.peakBytes).toBeLessThanOrEqual(
         (Number(sliced) - 1) * 2 * FRAME_BYTES + 32 * 2 ** 20,
       );
     }

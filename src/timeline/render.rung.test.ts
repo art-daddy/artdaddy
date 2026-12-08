@@ -111,20 +111,6 @@ const FROZEN: Record<string, string> = {
   presets: "09afe6cf424a82066cb7861744be4bd70c2329509578c71a1e871974c3e6ea8f",
 };
 
-/** The streamed final's read of its lossless intermediate: the decoder threads it carries before `-f concat ... segments.ffconcat`. The
- *  frozen streamed commands read it on one thread; since art-daddy/backlog#474 a sliced intermediate is read on as many threads as it has
- *  slices, and that count is the only thing allowed to differ from the frozen command, which is kept as the record. */
-const CONCAT_INPUT = ["-f", "concat", "-safe", "1", "-i", "segments.ffconcat"];
-function concatReadAt(args: string[]): number {
-  const at = args.findIndex((_, index) =>
-    CONCAT_INPUT.every((token, offset) => args[index + offset] === token),
-  );
-  expect(at, "the streamed final reads segments.ffconcat").toBeGreaterThan(1);
-  expect(args[at - 2], "the read carries its decoder threads").toBe("-threads:v");
-  return at - 1;
-}
-const READ_THREADS: Record<string, number> = { streamed_4k: 4, streamed_1080: 4 };
-
 describe("the normal rung is today's command, byte for byte", () => {
   for (const [name, project] of Object.entries(PROJECTS)) {
     if (!(name in FROZEN)) continue; // the chip's and the faster setting's commands are pinned below
@@ -134,13 +120,7 @@ describe("the normal rung is today's command, byte for byte", () => {
         ...project.options,
         rung: 0 as Rung,
       });
-      const frozen = [...plain.args];
-      if (name in READ_THREADS) {
-        const read = concatReadAt(frozen);
-        expect(frozen[read], `${name}: the intermediate's read`).toBe(String(READ_THREADS[name]));
-        frozen[read] = "1";
-      }
-      expect(sha(frozen)).toBe(FROZEN[name]);
+      expect(sha(plain.args)).toBe(FROZEN[name]);
       expect(spelled.args).toEqual(plain.args);
     });
   }

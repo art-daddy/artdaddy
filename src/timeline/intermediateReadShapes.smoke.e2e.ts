@@ -3,8 +3,9 @@
 // job supervisor (the native test program: real named pipes, the shipped ffmpeg).
 //
 // The streamed engine (partition-pipes-v1) draws each part of the timeline in a producer that writes a lossless FFV1 intermediate, and
-// a final command reads it back and encodes the delivered file. The final reads on as many threads as the producers cut slices
-// (intermediateRead.smoke.e2e.ts proves that the read now spreads over them, on one shape). This walks the shapes that test does not:
+// a final command reads it back and encodes the delivered file. A final the graphics chip encodes reads on as many threads as the
+// producers cut slices, a final the processor (x264) encodes on one (intermediateRead.smoke.e2e.ts proves that a read on the slices
+// spreads over them, on one shape). This walks the shapes that test does not:
 // a 4K canvas on the graphics chip and on the processor, 4K delivered at smaller sizes, other qualities and rates, a vertical project
 // of many sources, a project of many layers with titles, captions, a crossfade, effects and music, a project with several sound
 // tracks, a clip exported on its own (the clip door), a canvas whose intermediate is not sliced (6K; the canvas tool refuses a side
@@ -49,8 +50,8 @@ import { applyEffectsTool, setTransitionTool } from "./props";
 type Rec = Record<string, unknown>;
 
 // Captions are drawn with the bundled fonts, which the app finds through its resource folder, so the test finds them there too. The
-// brand folder is left out on purpose: a branded file is not deterministic today (endCardJoin.smoke.e2e.ts, where the watermark races
-// the video's last frame), and this file is about what the read's threads change, which the unbranded file shows byte for byte.
+// brand folder is left out on purpose: this file is about what the read's threads change, which the unbranded file shows byte for byte;
+// the branded join to the end card is endCardJoin.smoke.e2e.ts's (it raced the video's last frame until art-daddy/backlog#484 was fixed).
 vi.mock("@tauri-apps/api/path", async () => {
   const p = await import("node:path");
   return {
@@ -534,10 +535,13 @@ async function judge(
   // The same file, byte for byte: the frames handed to the encoder did not change with the read's threads.
   expect(reference, `${label}: the one-thread read delivered a file`).not.toBeNull();
   expect(built, `${label}: the file as built against the one-thread read's`).toBe(reference);
-  // The read follows what the writers did: as many threads as the fewest slices any producer cut, one when a part was not sliced.
+  // The read follows what the writers did when the graphics chip encodes: as many threads as the fewest slices any producer cut, one when
+  // a part was not sliced. A final the processor (x264) encodes reads on one thread whatever the slices (art-daddy/backlog#474).
   const fewest = slices.length ? Math.min(...slices) : 0;
   expect(fewest > 1, `${label}: the producers sliced the intermediate`).toBe(shape.sliced);
-  expect(readThreads, `${label}: the read's threads`).toBe(fewest > 1 ? fewest : 1);
+  const onChip = entry.encoder !== "libx264";
+  expect(onChip, `${label}: the encoder the export chose`).toBe(shape.mode === "fast");
+  expect(readThreads, `${label}: the read's threads`).toBe(onChip && fewest > 1 ? fewest : 1);
 }
 
 describe("the streamed final's read of its intermediate, over the shapes the streamed engine serves", () => {
