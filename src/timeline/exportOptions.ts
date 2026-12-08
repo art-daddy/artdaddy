@@ -421,8 +421,8 @@ export function finalEncoderKind(
  *  The layers decide for every encoder. The picture decides only for the processor: the streamed engine exists
  *  to bound x264's frame and lookahead memory above 2560 x 1440 (FILE_SEQUENCE_MAX_PIXELS), and a file the
  *  graphics chip encodes has no such buffers, so a picture the chip encodes is drawn and encoded in one command
- *  (render.ts builds that command with the streamed engine's thread limits, so it holds no more than the
- *  streamed engine's producer did). */
+ *  (render.ts builds that command with the streamed engine's thread limits: each input holds its decoder's
+ *  frames, and one command opens all of its inputs at once, at most 32 as one streamed part may). */
 export function exceedsOnePass(
   workload: Pick<RenderWorkload, "width" | "height" | "peakVisualLayers" | "peakMediaLayers">,
   composite: { width: number; height: number },

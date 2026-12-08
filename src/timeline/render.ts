@@ -1149,8 +1149,10 @@ function planRenderCommand(
   );
   // A picture above the one-pass size that the graphics chip encodes stays in one pass (exportOptions.ts `exceedsOnePass`): the streamed
   // engine's drawing, with its thread limits (one decoder thread per input, the graph on one thread), straight into the chip's encoder,
-  // with no lossless intermediate written and read back between. So it holds no more than the streamed engine's producer did. Only the
-  // Automatic policy decides it, and a look at one frame is never streamed.
+  // with no lossless intermediate written and read back between. Each input holds its decoder's frames, and one pass opens all of its
+  // inputs at once (at most 32, as many as one streamed part may open) where the streamed engine opens one part's at a time, so a long
+  // project of many cuts holds more than it did streamed and a short one less. Only the Automatic policy decides it, and a look at one
+  // frame is never streamed.
   const keptByChip =
     !window &&
     policy === "auto" &&

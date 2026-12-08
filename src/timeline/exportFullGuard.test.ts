@@ -30,12 +30,15 @@
 // from the tree after that change (SHRINK_COMBINED), also kept untouched. Then the final step of a streamed export began to read its lossless
 // intermediate on as many decoder threads as its producers cut it into slices (art-daddy/backlog#474): only the plans and the submitted commands
 // of streamed exports whose intermediate is sliced move (sections A and C), and `exportFullGuard.read.sha256.json` was printed from the tree after
-// that change (READ_COMBINED), also kept untouched. Last (8 Dec 2026, the QA of art-daddy/artdaddy#140), that read follows the encoder: a final the
+// that change (READ_COMBINED), also kept untouched. Then (8 Dec 2026, the QA of art-daddy/artdaddy#140), that read follows the encoder: a final the
 // graphics chip encodes reads on the slices, a final the processor (x264) encodes reads on one thread again, so its plan and command go back byte
 // for byte to the shrink fixture's; and the watermark overlay ends with the video, the mark read one frame longer than the picture
 // (art-daddy/backlog#484), so every plan that carries the watermark moves. `exportFullGuard.join.sha256.json` was printed from the tree after those
-// two changes: it is the one the four sections below compare with.
-// The last six describes read the files from disk and check that what differs between neighbours is what that change can reach and
+// two changes (JOIN_COMBINED), also kept untouched. Last (8 Dec 2026, art-daddy/backlog#474 fix 2), a picture above 2560 x 1440 that the graphics
+// chip encodes runs in ONE pass under the Automatic engine, with the streamed engine's thread limits (the streamed engine exists to bound x264's
+// buffers, which a file the chip encodes does not have): only the plans and the submitted commands of such exports move (sections A and C), and
+// `exportFullGuard.onepass.sha256.json` was printed from the tree after that change: it is the one the four sections below compare with.
+// The last seven describes read the files from disk and check that what differs between neighbours is what that change can reach and
 // nothing else.
 //
 //   check mode (the default): every hash is recomputed and compared with the fixture: every key present and equal, no key extra.
@@ -76,6 +79,7 @@ import type { ChipLookup, ChipTestEvent, ChipVerdict } from "./chipTest";
 import type { ChoiceFacts } from "./exportChoice";
 import {
   CHIP_PREFERENCE,
+  sizeClassOf,
   type ChipMaker,
   type ExportEncoder,
   type ModeRequest,
@@ -109,7 +113,8 @@ import { buildRenderCommand, encoderOptions, intermediateSlices, type RenderPlan
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.join.sha256.json";
+const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.onepass.sha256.json";
+const JOIN_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.join.sha256.json";
 const READ_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.read.sha256.json";
 const SHRINK_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.shrink.sha256.json";
 const NOGUESS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.noguess.sha256.json";
@@ -118,9 +123,12 @@ const ALWAYS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.always.sha256.
 const OLD_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.sha256.json";
 const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
+/** The combined hash of the fixture printed after a picture above 2560 x 1440 that the graphics chip encodes began to run in one pass under the
+ *  Automatic engine (set once, when the fixture was made; see the header). */
+const PINNED_COMBINED = "27f1e0ac727e92410f573c52237df91eccb9dcaba7a02f6764b52f3a36b3418d";
 /** The combined hash of the fixture printed after the streamed final began to read its intermediate on the producers' slices only when the graphics
- *  chip encodes, and the watermark began to end with the video (set once, when the fixture was made; see the header). */
-const PINNED_COMBINED = "f5d0065a5bd518b4dead035cc427e02b5314fd6f625807d693900ca631edddab";
+ *  chip encodes, and the watermark began to end with the video, before the chip's one pass (kept as the record; see the header). */
+const JOIN_COMBINED = "f5d0065a5bd518b4dead035cc427e02b5314fd6f625807d693900ca631edddab";
 /** The combined hash of the fixture printed after the streamed final began to read its intermediate on as many threads as it has slices, before the
  *  read followed the encoder (kept as the record; see the header). */
 const READ_COMBINED = "b7cf1a78d70913bfaba992cbd4d74375af8c9e71c9003fdd6c2aea2f93e40675";
@@ -872,6 +880,28 @@ function buildA(row: ARow): RenderPlan {
     requests.map((r) => [r.key, pretendProbe(row.canvas)]),
   );
   return make({ ...ALL_LEAN, probed });
+}
+
+/** Whether the Automatic engine keeps this row's plan in one pass because the graphics chip encodes a picture above 2560 x 1440 (art-daddy/backlog#474,
+ *  fix 2): read from the plan as built now and the row's own canvas, never from the builder's rule. */
+function keptInOnePassByChip(row: ARow, plan: RenderPlan): boolean {
+  return (
+    row.opt.eng === "auto" &&
+    plan.selection?.backend === "file-sequence-v1" &&
+    plan.transport === undefined &&
+    (plan.encoder ?? "").startsWith("chip-") &&
+    exceedsFileSequencePicture({ width: row.canvas.w, height: row.canvas.h })
+  );
+}
+
+/** A plan of section A as the builder made it before the chip's one pass: a plan the Automatic engine now keeps in one pass on the chip above 1440p
+ *  was a streamed one then, and the streamed engine chosen by hand builds that command again (the same producers and final; only the record of the
+ *  policy differs). The describes of the changes before it classify plans by this, so what they say stays true of the fixtures they compare. */
+function buildBeforeOnePassOnChip(row: ARow): RenderPlan {
+  const plan = buildA(row);
+  return keptInOnePassByChip(row, plan)
+    ? buildA({ ...row, opt: { ...row.opt, eng: "partition-pipes-v1" } })
+    : plan;
 }
 
 function tagsOfPlan(plan: RenderPlan): string[] {
@@ -2203,7 +2233,8 @@ describe("what the streamed read moved: the fixture before it against the one pr
     for (const row of aRows()) {
       let plan: RenderPlan;
       try {
-        plan = buildA(row);
+        // As the builder made it then: before the chip's one pass (buildBeforeOnePassOnChip).
+        plan = buildBeforeOnePassOnChip(row);
       } catch {
         continue; // a refusal is the same refusal before and after
       }
@@ -2258,7 +2289,7 @@ describe("what the read following the encoder and the watermark ending with the 
   const all = (): { shrink: Fixture; before: Fixture; now: Fixture; moved: string[] } => {
     const shrink = readFixture(SHRINK_FIXTURE);
     const before = readFixture(READ_FIXTURE);
-    const now = readFixture();
+    const now = readFixture(JOIN_FIXTURE);
     const moved = Object.keys(now.hashes)
       .filter((key) => now.hashes[key] !== before.hashes[key])
       .sort();
@@ -2298,7 +2329,8 @@ describe("what the read following the encoder and the watermark ending with the 
     for (const row of aRows()) {
       let plan: RenderPlan;
       try {
-        plan = buildA(row);
+        // As the builder made it then: before the chip's one pass (buildBeforeOnePassOnChip).
+        plan = buildBeforeOnePassOnChip(row);
       } catch {
         continue; // a refusal is the same refusal before and after
       }
@@ -2348,5 +2380,124 @@ describe("what the read following the encoder and the watermark ending with the 
       expect(now.hashes[key], `${key}: the command before the streamed read`).toBe(
         shrink.hashes[key],
       );
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What the graphics chip's one pass moved (art-daddy/backlog#474, fix 2): the join fixture against the one printed after it (both read from disk)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures: the plans (section A) and the submitted commands (section C) of exports the Automatic
+ *  engine now keeps in one pass because the graphics chip encodes a picture above 2560 x 1440 (with at most four layers, one picture at a time, at most 32
+ *  sources and a command that fits). The encoder choice (B, D) does not move. A later change of the rule shows up as a change of these numbers. */
+const MOVED_BY_THE_CHIP_ONE_PASS: Record<SectionName, number> = { A: 2, B: 0, C: 80, D: 0 };
+
+/** The arguments of section C's calls, as the picture they deliver: the size and rate the chip's size classes are asked about. */
+const C_SETTINGS: Record<CArgs, { resolution?: ExportResolution; fps?: number }> = {
+  none: {},
+  r720: { resolution: "720p" },
+  "r1080-f30-qlow": { resolution: "1080p", fps: 30 },
+  f24: { fps: 24 },
+  qhigh: {},
+  r2160: { resolution: "2160p" },
+  rsource: { resolution: "source" },
+};
+
+describe("what the graphics chip's one pass moved: the fixture before it against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(JOIN_FIXTURE);
+    const now = readFixture();
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps the fixture before it as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the earlier fixture's own lines").toBe(JOIN_COMBINED);
+    expect(before.combined).toBe(JOIN_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.join.sha256.json",
+      combined: JOIN_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /graphics chip encodes runs in one pass/,
+    );
+  });
+
+  it("has the same keys in both, and only the plans (A) and the submitted commands (C) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    for (const name of ["B", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_CHIP_ONE_PASS,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every plan of section A the Automatic engine now keeps in one pass on the chip above 1440p, each with the streamed engine's thread limits, and no other", () => {
+    const { moved } = both();
+    const reach: string[] = [];
+    let streamedOnChip = 0;
+    for (const row of aRows()) {
+      let plan: RenderPlan;
+      try {
+        plan = buildA(row);
+      } catch {
+        continue; // a refusal is the same refusal before and after
+      }
+      if (keptInOnePassByChip(row, plan)) {
+        reach.push(row.key);
+        // Every input on one decoder thread and the graph on one thread, as the streamed engine's producer drew it.
+        expect(plan.args[plan.args.indexOf("-filter_complex_threads") + 1], row.key).toBe("1");
+        const inputs = plan.args.flatMap((arg, index) => (arg === "-i" ? [index] : []));
+        inputs.forEach((at, n) => {
+          const own = plan.args.slice(n === 0 ? 0 : inputs[n - 1] + 2, at);
+          expect(own[own.indexOf("-threads:v") + 1], `${row.key}: input ${n}`).toBe("1");
+        });
+      } else if (
+        row.opt.eng === "auto" &&
+        plan.transport === "partition-pipes-v1" &&
+        (plan.encoder ?? "").startsWith("chip-") &&
+        exceedsFileSequencePicture({ width: row.canvas.w, height: row.canvas.h })
+      )
+        streamedOnChip++;
+    }
+    // The rule has limits the walk reaches: layers, sources, a long command, a picture no size class stands for keep the streamed engine on the chip.
+    expect(
+      streamedOnChip,
+      "the walk reaches Automatic plans the chip still streams",
+    ).toBeGreaterThan(0);
+    expect(movedIn(moved, "A")).toEqual(reach.sort());
+  });
+
+  it("moved every export call of section C the Automatic engine now keeps in one pass on the chip above 1440p, and no other", () => {
+    const { now, moved } = both();
+    const reach = Object.keys(now.hashes)
+      .filter((key) => key.startsWith("C|"))
+      .filter((key) => {
+        const [size, rate] = key.split("|")[1].split("@");
+        const [w, h] = size.split("x").map(Number);
+        // The door's project is one clip: few layers, one source. The chip encodes when one passed its test for the delivered picture's size class
+        // and the call did not ask for Quality.
+        const delivered = deliveredPicture(
+          { width: w, height: h, fps: Number(rate) },
+          C_SETTINGS[field(key, "args") as CArgs],
+        );
+        const onChip =
+          field(key, "chip") === "amd" &&
+          field(key, "who") !== "menu-quality" &&
+          sizeClassOf(delivered.width, delivered.height, delivered.fps) !== null;
+        return (
+          field(key, "eng") === "auto" &&
+          exceedsFileSequencePicture({ width: w, height: h }) &&
+          onChip
+        );
+      })
+      .sort();
+    expect(reach.length).toBeGreaterThan(0);
+    expect(movedIn(moved, "C")).toEqual(reach);
   });
 });
