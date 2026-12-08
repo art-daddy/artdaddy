@@ -194,6 +194,28 @@ describe("the server a build talks to by default", () => {
   });
 });
 
+// The production server answers to two names until it moves (src/api/config.ts), and what an earlier app recorded against
+// the earlier one is the same server's.
+describe("which addresses are one server", () => {
+  const OURS = "https://api.artdaddy.app";
+  const EARLIER = "https://akaru-server.ambitioustree-4d826744.centralindia.azurecontainerapps.io";
+
+  it("counts the production server once under either name, and no other server as it", async () => {
+    const { sameServer } = await import("./config");
+    expect(sameServer(EARLIER, OURS)).toBe(true);
+    expect(sameServer(OURS, `${EARLIER}/`)).toBe(true);
+    for (const other of [
+      "http://127.0.0.1:8000",
+      "https://alpha.example.com",
+      "https://artdaddy.app",
+    ]) {
+      expect(sameServer(other, OURS), other).toBe(false);
+      expect(sameServer(other, EARLIER), other).toBe(false);
+      expect(sameServer(other, `${other}/`), other).toBe(true);
+    }
+  });
+});
+
 describe("requests follow the configured server", () => {
   beforeEach(() => {
     localStorage.clear();
