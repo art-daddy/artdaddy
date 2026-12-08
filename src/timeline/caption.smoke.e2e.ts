@@ -183,6 +183,25 @@ async function gray(ff: string, mp4: string, t: number, w: number, h: number): P
   });
 }
 
+/** The RGB pixels of the frame at `t`, three bytes a pixel, row by row. */
+async function rgb(ff: string, mp4: string, t: number, w: number, h: number): Promise<Buffer> {
+  return trackProbe(async () => {
+    const raw = path.join(await scratch(), "frame.rgb");
+    await run(
+      ff,
+      ["-y", "-ss", String(t), "-i", mp4, "-frames:v", "1", "-f", "rawvideo"].concat([
+        "-pix_fmt",
+        "rgb24",
+        raw,
+      ]),
+    );
+    const px = await fsp.readFile(raw);
+    if (px.length !== w * h * 3)
+      throw new Error(`Incomplete RGB frame: expected ${w * h * 3} bytes, received ${px.length}`);
+    return px;
+  });
+}
+
 /** Stage the plan's .ass + referenced fonts into `cwd` (mirrors runRenderPlan) and render. The graph
  *  references the .ass by BARE name, so it must run with `cwd` = the scratch dir. */
 async function render(ff: string, cwd: string, timeline: Timeline): Promise<string> {
@@ -764,6 +783,95 @@ describe.skipIf(!FF)("caption pixel smoke (bundled libass)", () => {
     expect(lit, "the still caption is on screen").toBeGreaterThan(500);
     expect(missing, `at ${t} s: ink of the still caption the reveal has not drawn`).toBe(0);
     expect(extra, `at ${t} s: ink the reveal draws that the still caption has not`).toBe(0);
+  });
+
+  // art-daddy/backlog#480: a word-by-word caption whose runs carry their own look (a run in its own colour, a hero word)
+  // was burned in whole from its first frame, whatever its build. The owner chose (8 Dec 2026) that the export reveals it
+  // a word at a time, each word in its run's look. Read off the exported frames by colour: two red words (one run), a
+  // plain word in the caption's white and a hero word in the emphasis colour (green) must each come on at its own time,
+  // in its own colour, where the whole line puts it, and leave no ink before.
+  it("a word-by-word caption with a styled run and a hero word shows each word at its time, in its colour", async () => {
+    const [W, H] = [640, 240];
+    const out = await render(FF!, await scratch(), {
+      canvas: { width: W, height: H, fps: 30 },
+      tracks: [
+        {
+          id: "t",
+          kind: "text",
+          z: 0,
+          clips: [
+            {
+              kind: "text",
+              content: [
+                { text: "one two", style: { color: "#ff0000" } },
+                { text: "three" },
+                { text: "four", emphasis: true },
+              ],
+              timeline_in: 0,
+              timeline_out: 3,
+              animation: { build: "word-by-word", emphasis: { kind: "color", color: "#00ff00" } },
+              style: { color: "#ffffff", font: "Poppins", size: 44, bold: true },
+            },
+          ],
+        },
+      ],
+    } as unknown as Timeline);
+    /** The frame at `t` by colour: how many pixels of each, and the leftmost and rightmost column they reach. */
+    const inkAt = async (t: number) => {
+      const px = await rgb(FF!, out, t, W, H);
+      const ink = Object.fromEntries(
+        ["red", "white", "green", "any"].map((k) => [k, { n: 0, x0: W, x1: -1 }]),
+      ) as Record<"red" | "white" | "green" | "any", { n: number; x0: number; x1: number }>;
+      const put = (k: keyof typeof ink, x: number) => {
+        ink[k].n++;
+        ink[k].x0 = Math.min(ink[k].x0, x);
+        ink[k].x1 = Math.max(ink[k].x1, x);
+      };
+      for (let p = 0; p < W * H; p++) {
+        const [r, g, b] = [px[3 * p], px[3 * p + 1], px[3 * p + 2]];
+        if (Math.max(r, g, b) > 60) put("any", p % W);
+        if (r > 160 && g < 90 && b < 90) put("red", p % W);
+        else if (g > 160 && r < 90 && b < 90) put("green", p % W);
+        else if (r > 170 && g > 170 && b > 170) put("white", p % W);
+      }
+      return ink;
+    };
+    // Three runs share the 3 s: "one two" 0 to 1 s (a word each half), "three" 1 to 2 s, "four" 2 to 3 s.
+    const [one, two, three, four] = [
+      await inkAt(0.25),
+      await inkAt(0.75),
+      await inkAt(1.5),
+      await inkAt(2.5),
+    ];
+    const seen = JSON.stringify({ one, two, three, four });
+    expect(one.red.n, `0.25 s: "one" in red (${seen})`).toBeGreaterThan(100);
+    expect(one.white.n + one.green.n, `0.25 s: nothing yet but red (${seen})`).toBeLessThan(10);
+    expect(one.any.x1, `0.25 s: no ink right of "one" (${seen})`).toBeLessThanOrEqual(
+      one.red.x1 + 6,
+    );
+    expect(two.red.x1, `0.75 s: "two" arrives to the right, red (${seen})`).toBeGreaterThan(
+      one.red.x1 + 20,
+    );
+    expect(
+      Math.abs(two.red.x0 - one.red.x0),
+      `"one" stays where it was (${seen})`,
+    ).toBeLessThanOrEqual(2);
+    expect(two.white.n + two.green.n, `0.75 s: nothing yet but red (${seen})`).toBeLessThan(10);
+    expect(two.any.x1, `0.75 s: no ink right of "two" (${seen})`).toBeLessThanOrEqual(
+      two.red.x1 + 6,
+    );
+    expect(three.white.n, `1.5 s: "three" in the caption's white (${seen})`).toBeGreaterThan(100);
+    expect(three.white.x0, `1.5 s: right of the red words (${seen})`).toBeGreaterThan(two.red.x1);
+    expect(three.green.n, `1.5 s: the hero word not yet (${seen})`).toBeLessThan(10);
+    expect(three.any.x1, `1.5 s: no ink right of "three" (${seen})`).toBeLessThanOrEqual(
+      three.white.x1 + 6,
+    );
+    expect(four.green.n, `2.5 s: the hero "four" in green (${seen})`).toBeGreaterThan(100);
+    expect(four.green.x0, `2.5 s: right of "three" (${seen})`).toBeGreaterThan(three.white.x1);
+    expect(
+      Math.abs(four.red.n - two.red.n),
+      `the red words stay as they were (${seen})`,
+    ).toBeLessThan(two.red.n * 0.1);
   });
 
   // UJ-029: a long Japanese caption ran off both edges of the frame, because libass breaks lines only

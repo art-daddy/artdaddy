@@ -7,8 +7,12 @@
 // caption.smoke.e2e.ts (the real ffmpeg) and the whole-frame parity case `word-reveal-one-run` (export and preview).
 //
 // Round 2 (the review of round 1): a run's words take exactly the run's time, however short it is; a caption whose runs
-// carry their own look is not split, as the export draws it whole; and the reveal cases of __parityCases.ts, whose
+// carry their own look was not split, as the export drew it whole; and the reveal cases of __parityCases.ts, whose
 // preview pictures the browser lane holds, are held here on the export's side.
+//
+// art-daddy/backlog#480: the owner chose (8 Dec 2026) "A. The export reveals them word by word, keeping each word's
+// style". A caption whose runs carry their own look (a style, or a hero) is split as well, and the export draws each
+// word in its run's look from its time on: read here with the look each word is drawn in (exportedWords).
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
@@ -319,35 +323,324 @@ describe("a run's words take exactly the run's time (#467, round 2)", () => {
   });
 });
 
-describe("a caption whose runs carry their own look is not split (#467, round 2)", () => {
-  it("one run in its own colour, or a hero run: the export and the preview both draw the whole line throughout", () => {
-    // The review's case: the export draws a caption whose runs carry their own look from its runs, whole, so the
-    // preview stepped through words the export never reveals. Before the split both drew the whole line.
-    for (const run of [
-      { text: "Like and subscribe", style: { color: "#ff0000" } },
-      { text: "Like and subscribe", emphasis: true },
-    ]) {
-      const tl = timeline({
-        content: [run],
-        animation: { build: "word-by-word", emphasis: { kind: "color", color: "#ffd400" } },
-      });
-      const steps = exported(tl);
-      expect(steps, JSON.stringify(run)).toEqual([{ from: 0, to: 3, text: "Like and subscribe" }]);
-      for (const t of [0.5, 1.5, 2.5])
-        expect(previewed(tl, t), `${JSON.stringify(run)}: preview at ${t} s`).toBe(
-          exportedAt(steps, t),
-        );
-    }
+/** How libass draws a word: its face, fill colour, weight and marks, and its horizontal scale. */
+interface Look {
+  font: string;
+  fill: string;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  scale: number;
+}
+
+/** An ASS colour, inline (`&HBBGGRR&`) or a style row's (`&HAABBGGRR`), as CSS. */
+const css = (ass: string): string => {
+  const bgr = ass.replace(/^&H/i, "").replace(/&$/, "").slice(-6).toLowerCase();
+  return `#${bgr.slice(4, 6)}${bgr.slice(2, 4)}${bgr.slice(0, 2)}`;
+};
+
+/** Every step the export's caption files draw, with each word it shows and the look the word is drawn in, read as
+ *  libass reads the file: the Dialogue's style row, changed by the override tags in force where the word is drawn (`\r`
+ *  goes back to the style row). `\alpha&HFF&` hides what follows until `\r` or another `\alpha`: a hidden word is not
+ *  drawn. A word ends at a space, a line break or an override block. */
+function exportedWords(tl: Timeline) {
+  const lines = buildRenderCommand(toSecondsView(tl), "/o.mp4").assFiles.flatMap((f) =>
+    f.content.split("\n"),
+  );
+  const styles = new Map<string, Look>();
+  for (const row of lines.filter((l) => l.startsWith("Style: "))) {
+    const f = row.slice("Style: ".length).split(",");
+    styles.set(f[0], {
+      font: f[1],
+      fill: css(f[3]),
+      bold: f[7] !== "0",
+      italic: f[8] !== "0",
+      underline: f[9] !== "0",
+      scale: Number(f[11]),
+    });
+  }
+  return lines
+    .filter((l) => l.startsWith("Dialogue: "))
+    .map((line) => {
+      const fields = line.slice("Dialogue: ".length).split(",");
+      const style = styles.get(fields[3])!;
+      const body = fields.slice(9).join(",");
+      const words: Array<{ text: string } & Look> = [];
+      let look: Look = { ...style };
+      let hidden = false;
+      let word: ({ text: string } & Look) | null = null;
+      const end = () => {
+        if (word) words.push(word);
+        word = null;
+      };
+      for (let i = 0; i < body.length; i++) {
+        let c = body[i];
+        if (c === "{") {
+          const close = body.indexOf("}", i);
+          const tags = body
+            .slice(i + 1, close)
+            .replace(/\\t\([^)]*\)/g, "")
+            .split("\\")
+            .slice(1);
+          for (const tag of tags) {
+            let m: RegExpExecArray | null;
+            if (tag === "r") {
+              look = { ...style };
+              hidden = false;
+            } else if ((m = /^alpha&H([0-9A-Fa-f]{2})&$/.exec(tag)))
+              hidden = m[1].toUpperCase() === "FF";
+            else if ((m = /^1?c(&H[0-9A-Fa-f]+&)$/.exec(tag))) look = { ...look, fill: css(m[1]) };
+            else if ((m = /^fn(.+)$/.exec(tag))) look = { ...look, font: m[1] };
+            else if ((m = /^b(\d+)$/.exec(tag))) look = { ...look, bold: m[1] !== "0" };
+            else if ((m = /^i(\d)$/.exec(tag))) look = { ...look, italic: m[1] !== "0" };
+            else if ((m = /^u(\d)$/.exec(tag))) look = { ...look, underline: m[1] !== "0" };
+            else if ((m = /^fscx([\d.]+)$/.exec(tag))) look = { ...look, scale: Number(m[1]) };
+          }
+          end();
+          i = close;
+          continue;
+        }
+        if (c === "\\" && (body[i + 1] === "{" || body[i + 1] === "}")) c = body[++i];
+        else if (c === "\\" && body[i + 1] === "N") {
+          c = "\n";
+          i++;
+        }
+        if (hidden || /\s/.test(c)) {
+          end();
+          continue;
+        }
+        word ??= { text: "", ...look };
+        word.text += c;
+      }
+      end();
+      return { from: seconds(fields[1]), to: seconds(fields[2]), words };
+    });
+}
+
+/** A step's words, as a line read aloud. */
+const said = (step: { words: { text: string }[] }): string =>
+  step.words.map((w) => w.text).join(" ");
+
+/** The same caption with every run's own look taken off: the same words, at the same times. */
+const plain = (clip: Any): Any => ({
+  ...clip,
+  content: clip.content.map((run: Any) => {
+    if (!run || typeof run !== "object") return run;
+    const { style: _style, emphasis: _emphasis, ...rest } = run;
+    return rest;
+  }),
+});
+
+/** The same caption built whole: every word on screen throughout, as the export drew a styled caption before #480. */
+const whole = (clip: Any): Any => ({
+  ...clip,
+  animation: { ...(clip.animation ?? {}), build: "whole-line" },
+});
+
+/** What a word-by-word caption whose runs carry their own look must draw, whatever its runs (art-daddy/backlog#480):
+ *  1. it steps exactly as the same words without their looks (a look never moves a word in time);
+ *  2. every word a step shows is drawn in the look the whole line draws it in, and no step shows a word the step
+ *     before showed in another look;
+ *  3. its last step draws exactly what the whole line draws (when no fade or motion makes the steps differ from it);
+ *  4. the preview shows the words the export shows, on every frame. */
+function heldToItsRules(clip: Any, frames = 90) {
+  const tl = timeline({ ...clip, timeline_out: frames });
+  const steps = exportedWords(tl);
+  const unstyled = exported(timeline({ ...plain(clip), timeline_out: frames }));
+  expect(
+    steps.map((s) => ({ from: s.from, to: s.to, text: said(s) })),
+    "1. it steps as the same words without their looks",
+  ).toEqual(unstyled.map((s) => ({ from: s.from, to: s.to, text: s.text.split(/\s+/).join(" ") })));
+  const [line] = exportedWords(timeline({ ...whole(clip), timeline_out: frames }));
+  for (const s of steps)
+    s.words.forEach((w, i) =>
+      expect(w, `2. "${w.text}", word ${i} of the step from ${s.from} s`).toEqual(line.words[i]),
+    );
+  const fades = clip.animation?.entrance || clip.animation?.exit;
+  if (!fades) {
+    const dialogue = (t: Timeline) =>
+      buildRenderCommand(toSecondsView(t), "/o.mp4")
+        .assFiles.flatMap((f) => f.content.split("\n"))
+        .filter((l) => l.startsWith("Dialogue: "));
+    const last = dialogue(tl).pop()!.split(",").slice(9).join(",");
+    const all = dialogue(timeline({ ...whole(clip), timeline_out: frames }))[0];
+    expect(last, "3. the last step is the whole line").toBe(all.split(",").slice(9).join(","));
+  }
+  for (let f = 0; f < frames; f++) {
+    const shown = steps.find((s) => s.from <= f / 30 && f / 30 < s.to);
+    expect(
+      (previewed(tl, f / 30) ?? "").split(/\s+/).filter(Boolean).join(" "),
+      `4. the preview at frame ${f}`,
+    ).toBe(shown ? said(shown) : "");
+  }
+  return steps;
+}
+
+describe("a caption whose runs carry their own look reveals word by word, each word in its run's look (#480)", () => {
+  // The owner's choice of 8 Dec 2026 (art-daddy/backlog#480): "A. The export reveals them word by word, keeping each
+  // word's style". Before it, the export drew such a caption whole from its runs (round 2 of #467 kept the preview whole
+  // too for one run; several runs revealed run by run in the preview only).
+
+  it("one run in its own colour: a word per step, each word in the run's colour from its time on", () => {
+    const clip = {
+      content: [{ text: "Like and subscribe", style: { color: "#ff2020" } }],
+      animation: { preset: "word-reveal" },
+    };
+    const steps = heldToItsRules(clip);
+    expect(steps.map((s) => [s.from, s.to, said(s)])).toEqual([
+      [0, 1, "Like"],
+      [1, 2, "Like and"],
+      [2, 3, "Like and subscribe"],
+    ]);
+    for (const s of steps)
+      for (const w of s.words) expect(w.fill, `"${w.text}" from ${s.from} s`).toBe("#ff2020");
   });
 
-  it("several runs, one in its own colour: the export draws the whole line, and no run is cut into words", () => {
-    const tl = timeline({
+  it("a hero word comes on at its own time, in the emphasis colour, and not before", () => {
+    // What add_captions writes with `hero`: a run per word, one of them the hero.
+    const clip = {
+      content: [{ text: "Like" }, { text: "and", emphasis: true }, { text: "subscribe" }],
+      animation: { preset: "word-reveal", emphasis: { kind: "color", color: "#ffd400" } },
+    };
+    const steps = heldToItsRules(clip);
+    expect(steps.map(said)).toEqual(["Like", "Like and", "Like and subscribe"]);
+    expect(steps[0].words.map((w) => w.text)).not.toContain("and");
+    for (const s of steps)
+      for (const w of s.words)
+        expect(w.fill, `"${w.text}" from ${s.from} s`).toBe(
+          w.text === "and" ? "#ffd400" : "#ffffff",
+        );
+  });
+
+  it("two runs in their own looks: each run's words come on one at a time, in that run's look", () => {
+    const clip = {
+      content: [
+        { text: "Like and", style: { color: "#ff2020" } },
+        { text: "subscribe now", style: { color: "#20ff20", bold: true } },
+      ],
+      animation: { build: "word-by-word" },
+    };
+    const steps = heldToItsRules(clip);
+    expect(steps.map(said)).toEqual([
+      "Like",
+      "Like and",
+      "Like and subscribe",
+      "Like and subscribe now",
+    ]);
+    for (const s of steps)
+      for (const w of s.words) {
+        const second = w.text === "subscribe" || w.text === "now";
+        expect([w.fill, w.bold], `"${w.text}" from ${s.from} s`).toEqual(
+          second ? ["#20ff20", true] : ["#ff2020", false],
+        );
+      }
+  });
+
+  it("a run's look takes from the caption what it does not set itself", () => {
+    const clip = {
+      content: [{ text: "Like" }, { text: "and subscribe", style: { italic: true } }],
+      style: { font: "Anton", color: "#ffff00" },
+      animation: { preset: "word-reveal" },
+    };
+    const steps = heldToItsRules(clip);
+    expect(steps.map(said)).toEqual(["Like", "Like and", "Like and subscribe"]);
+    for (const s of steps)
+      for (const w of s.words)
+        expect([w.font, w.fill, w.italic], `"${w.text}" from ${s.from} s`).toEqual([
+          "Anton",
+          "#ffff00",
+          w.text !== "Like",
+        ]);
+  });
+
+  it("a run in its own colour next to a plain run: the plain words keep the caption's look", () => {
+    const clip = {
       content: [{ text: "Like and" }, { text: "subscribe", style: { color: "#ff0000" } }],
       animation: { build: "word-by-word" },
-    });
-    expect(exported(tl)).toEqual([{ from: 0, to: 3, text: "Like and subscribe" }]);
-    const plan = resolveRenderPlan(toSecondsView(tl)).clips[0].text!;
-    expect(plan.karaoke?.map((k) => k.word)).toEqual(["Like and", "subscribe"]);
+    };
+    const steps = heldToItsRules(clip);
+    expect(steps.map((s) => [s.from, s.to, said(s)])).toEqual([
+      [0, 0.75, "Like"],
+      [0.75, 1.5, "Like and"],
+      [1.5, 3, "Like and subscribe"],
+    ]);
+    for (const s of steps)
+      for (const w of s.words)
+        expect(w.fill, `"${w.text}" from ${s.from} s`).toBe(
+          w.text === "subscribe" ? "#ff0000" : "#ffffff",
+        );
+    const plan = resolveRenderPlan(toSecondsView(timeline(clip))).clips[0].text!;
+    expect(plan.karaoke?.map((k) => k.word)).toEqual(["Like", "and", "subscribe"]);
+  });
+
+  it("a styled run with its own times: its words share them, as a plain run's do", () => {
+    // add_captions' runs carry their spoken times; a run of two words takes the run's own time.
+    const clip = {
+      content: [
+        { text: "Like", t_in: 0, t_out: 0.5, style: { underline: true } },
+        { text: "and subscribe", t_in: 0.5, t_out: 1.5, emphasis: true },
+        { text: "now", t_in: 1.5, t_out: 3 },
+      ],
+      animation: {
+        build: "word-by-word",
+        timing: "explicit",
+        emphasis: { kind: "color", color: "#ffd400" },
+      },
+    };
+    const steps = heldToItsRules(clip);
+    expect(steps.map((s) => [s.from, s.to, said(s)])).toEqual([
+      [0, 0.5, "Like"],
+      [0.5, 1, "Like and"],
+      [1, 1.5, "Like and subscribe"],
+      [1.5, 3, "Like and subscribe now"],
+    ]);
+    expect(steps[3].words.map((w) => [w.text, w.fill, w.underline])).toEqual([
+      ["Like", "#ffffff", true],
+      ["and", "#ffd400", false],
+      ["subscribe", "#ffd400", false],
+      ["now", "#ffffff", false],
+    ]);
+  });
+
+  it("the entrance and the fade belong to the caption, not to each step", () => {
+    const clip = {
+      content: [{ text: "Like" }, { text: "and subscribe", style: { color: "#ff2020" } }],
+      animation: { preset: "word-reveal", entrance: "slide-up", exit: "fade" },
+    };
+    heldToItsRules(clip);
+    const lines = buildRenderCommand(toSecondsView(timeline(clip)), "/o.mp4")
+      .assFiles.flatMap((f) => f.content.split("\n"))
+      .filter((l) => l.startsWith("Dialogue: "));
+    expect(lines).toHaveLength(3);
+    expect(
+      lines.filter((l) => l.includes("\\move")),
+      "slides in once",
+    ).toHaveLength(1);
+    expect(
+      lines.filter((l) => l.includes("\\fad")),
+      "fades out once",
+    ).toHaveLength(1);
+    expect(lines[2]).toContain("\\fad(0,300)");
+  });
+
+  it("the plan every reader shares holds the words, each naming the run whose look it keeps", () => {
+    const text = resolveRenderPlan(
+      toSecondsView(
+        timeline({
+          content: [{ text: "Like and", style: { color: "#ff2020" } }, { text: "subscribe" }],
+          animation: { preset: "word-reveal" },
+        }),
+      ),
+    ).clips[0].text!;
+    expect(text.karaoke).toEqual([
+      { word: "Like", durCs: 75, run: 0 },
+      { word: "and", durCs: 75, run: 0 },
+      { word: "subscribe", durCs: 150, run: 1 },
+    ]);
+    expect(text.runs?.map((r) => [r.text, r.color])).toEqual([
+      ["Like and", "#ff2020"],
+      ["subscribe", "white"],
+    ]);
   });
 });
 
@@ -486,6 +779,49 @@ describe("property: splitting a run into its words", () => {
         });
       }),
       { numRuns: 300 },
+    );
+  });
+
+  it("runs in looks of their own: every caption keeps the rules of a styled reveal (#480)", () => {
+    // Runs of one to four words, each in a look of its own or none (a colour, bold, italic and a colour, an underline,
+    // a hero), timed evenly or by their own times, with a plain run beside a styled one as often as not: each caption
+    // steps as its words without their looks, draws every word it shows in its whole-line look, ends on the whole line
+    // and shows the preview's words on every frame (heldToItsRules).
+    const look = fc.constantFrom<Any>(
+      {},
+      { style: { color: "#ff2020" } },
+      { style: { bold: true } },
+      { style: { italic: true, color: "#20ff20" } },
+      { style: { underline: true } },
+      { emphasis: true },
+    );
+    const run = fc.record({ words: fc.array(word, { minLength: 1, maxLength: 4 }), look });
+    fc.assert(
+      fc.property(
+        fc.array(run, { minLength: 1, maxLength: 4 }),
+        fc.boolean(),
+        fc.integer({ min: 60, max: 150 }),
+        (runs, timed, frames) => {
+          fc.pre(runs.some((r) => Object.keys(r.look).length > 0));
+          const span = frames / 30 / runs.length;
+          heldToItsRules(
+            {
+              content: runs.map((r, i) => ({
+                text: r.words.join(" "),
+                ...r.look,
+                ...(timed ? { t_in: i * span, t_out: (i + 1) * span } : {}),
+              })),
+              animation: {
+                build: "word-by-word",
+                emphasis: { kind: "color", color: "#ffd400" },
+                ...(timed ? { timing: "explicit" } : {}),
+              },
+            },
+            frames,
+          );
+        },
+      ),
+      { numRuns: 100 },
     );
   });
 });
