@@ -79,8 +79,13 @@ import {
   transitionEnable,
   type DipLayerPlan,
 } from "./leanFades";
-import { readLeanFlags, type LeanOptions, type LeanProbeRequest } from "./leanOptions";
-import { probeLean } from "./leanProbe";
+import {
+  readLeanFlags,
+  type LeanOptions,
+  type LeanProbed,
+  type LeanProbeRequest,
+} from "./leanOptions";
+import { PROBE_DEADLINE_MS, probeLean } from "./leanProbe";
 import { leanDecoderCap } from "./leanDecoders";
 import { leanGradeOnce } from "./leanGrade";
 import { heldPictureLoop, leanPictureLoop } from "./leanStills";
@@ -96,6 +101,13 @@ import {
   type ResolvedTransition,
 } from "./renderPlan";
 import { buildBandAss, unrenderableFlags, type CaptionSpec } from "./assCaption";
+import {
+  colourSourceFrames,
+  joinedSpans,
+  type JoinedSpan,
+  type SpanCover,
+} from "./joinSpans";
+import { readSourceFacts } from "./sourceFacts";
 import { withAssScratch } from "../tools/assScratch";
 import { jobOwnsScratch, jobSupervisor, supervisedRunner } from "../tools/jobSupervisor";
 import { projectIdOfDir } from "../tools/dataRoot";
@@ -505,6 +517,16 @@ function effectFilters(effects: unknown, clipId: unknown, warnings: string[]): s
     } else warnings.push(`clip ${clipId}: unknown effect '${type}' skipped`);
   }
   return out;
+}
+
+/** Whether a clip's effects leave its picture as opaque as they found it: a chroma key makes see-through areas, and a custom
+ *  filter could do anything, so only a stack without either (enabled) can be shown by itself (fix 4, joinSpans.ts). */
+function effectsKeepAlpha(effects: unknown): boolean {
+  if (!Array.isArray(effects)) return true;
+  return !effects.some((fx) => {
+    const e = (fx ?? {}) as Record<string, unknown>;
+    return e.enabled !== false && (e.type === "chroma" || e.type === "custom");
+  });
 }
 
 /** Ordered per-clip AUDIO effects -> ffmpeg afilters, applied in a canonical
@@ -922,6 +944,8 @@ interface VRec {
   sizeH: Animatable | undefined;
   posCenter: boolean;
   preAlpha: string[];
+  /** Its grade and effects leave its picture opaque (no chroma key, no custom filter): fix 4 may show it by itself. */
+  keepsAlpha: boolean;
   glow: unknown;
   blend: BlendKind;
   transition: ResolvedTransition | null;
@@ -1565,6 +1589,7 @@ function buildSingleRenderCommand(
         ...colorFilters(pc.media.color),
         ...effectFilters(clip.effects, clip.id, warnings),
       ],
+      keepsAlpha: effectsKeepAlpha(pc.media.effects),
       glow: clip.glow ?? glowFromEffects(clip.effects),
       blend: pc.media.blend,
       transition: pc.transition,
@@ -1686,8 +1711,33 @@ function buildSingleRenderCommand(
       : rng
         ? `color=${spec}:s=${cw}x${ch}:r=${fps}:d=${((rng.to - rng.from - 0.5) / fps).toFixed(6)},setpts=PTS+${rng.from}`
         : `color=${spec}:s=${cw}x${ch}:r=${fps}:d=${duration.toFixed(6)}`;
+  // Fix 4 (joinSpans.ts, art-daddy/backlog#474): the spans of this command that are one layer's own picture, joined end to end with the
+  // spans drawn as before, or null: every frame is drawn over the black picture. Only a command built with the lean render paths asks (a
+  // whole-timeline deliverable and every streamed part of one), never a plain Try again, a look, the sound, a streamed final or a capped render.
+  const joining =
+    lean &&
+    lean.plain !== true &&
+    !win &&
+    !composed &&
+    pass !== "audio" &&
+    options.maxDurationSec === undefined
+      ? joinPlan({
+          lean,
+          window: rng
+            ? { from: rng.from, to: rng.to }
+            : { from: 0, to: colourSourceFrames(duration, fps) },
+          vrecs,
+          inputs,
+          bands: captionBands,
+          canvas: { w: cw, h: ch },
+          fps,
+        })
+      : null;
+  const joined = joining?.joined ?? null;
   const chains: string[] =
-    pass === "audio" ? [] : [composed ? "[0:v]null[base]" : `${colorSrc("c=black")}[base]`];
+    pass === "audio" || joined
+      ? []
+      : [composed ? "[0:v]null[base]" : `${colorSrc("c=black")}[base]`];
   let last = "base";
   // Caption z-bands interleave with the video overlays by `ord`: each band burns ONE libass `ass` filter
   // straight onto the running `last` (the .ass Dialogue lines carry their own timing, so NO enable= gate).
@@ -1710,8 +1760,15 @@ function buildSingleRenderCommand(
       bandPtr++;
     }
   };
+  // How each layer is drawn over the picture below it (its dip, then its overlay or blend), kept for the drawn spans when fix 4 joins spans.
+  const drawLayer: Array<
+    (below: string, input: string, suffix: string, src: (spec: string) => string) => {
+      lines: string[];
+      out: string;
+    }
+  > = [];
   vrecs.forEach((r, i) => {
-    emitBandsBelow(r.ord); // captions strictly BELOW this video's z paint first
+    if (!joined) emitBandsBelow(r.ord); // captions strictly BELOW this video's z paint first
     const { w, h, fit } = r.box;
     // Every transition is CENTRED on the cut: leadIn = half its duration, so the incoming clip
     // renders a frozen lead-in over [tin-leadIn, tin] (tpad below) while the outgoing clip holds
@@ -2098,15 +2155,17 @@ function buildSingleRenderCommand(
     // this incoming clip. Its alpha ramps clip(2p,0,1) — opaque by the midpoint — enable-gated to the
     // transition window so it vanishes after (the preview draws the same solid quad at z=track; a
     // higher-z clip, overlaid later here too, still paints over it). No xfade.
-    if (cross && (cross.kind === "dip-to-black" || cross.kind === "dip-to-white")) {
-      const dipRGB = cross.kind === "dip-to-white" ? "255" : "0";
-      const dipStart = (r.tin - leadIn).toFixed(6);
-      // The preview draws the colour on both ends of its window, tin-leadIn and tin+leadIn, and
-      // only while this clip is on canvas (it is one of the clip's layers there).
-      const gateFirst = Math.max(first, Math.ceil((r.tin - leadIn) * fps - 1e-6));
-      const gateEnd = Math.min(end, Math.floor((r.tin + leadIn) * fps + 1e-6) + 1);
-      // Fix 2 (Phase 3a): the colour layer only has to exist for the frames the overlay's gate opens (plus one on each side), not for the whole timeline.
-      const dip: DipLayerPlan = lean
+    const dipped = cross && (cross.kind === "dip-to-black" || cross.kind === "dip-to-white");
+    const dipRGB = cross?.kind === "dip-to-white" ? "255" : "0";
+    const dipStart = (r.tin - leadIn).toFixed(6);
+    // The preview draws the colour on both ends of its window, tin-leadIn and tin+leadIn, and
+    // only while this clip is on canvas (it is one of the clip's layers there).
+    const gateFirst = Math.max(first, Math.ceil((r.tin - leadIn) * fps - 1e-6));
+    const gateEnd = Math.min(end, Math.floor((r.tin + leadIn) * fps + 1e-6) + 1);
+    // Fix 2 (Phase 3a): the colour layer only has to exist for the frames the overlay's gate opens (plus one on each side), not for the whole timeline.
+    const dip: DipLayerPlan | null = !dipped
+      ? null
+      : lean
         ? dipLayerPlan(
             lean,
             leanTally,
@@ -2116,52 +2175,88 @@ function buildSingleRenderCommand(
             Math.ceil(duration * fps),
           )
         : { kind: "keep" };
-      if (dip.kind !== "skip") {
+    const blendMode = parseBlend(r.blend);
+    /** The lines that draw this layer (`input`) over the picture `below`, labelled with `suffix`, its colour layers made by `src`. */
+    const draw = (
+      below: string,
+      input: string,
+      suffix: string,
+      src: (spec: string) => string,
+    ): { lines: string[]; out: string } => {
+      const lines: string[] = [];
+      let under = below;
+      if (cross && dip && dip.kind !== "skip") {
         const source =
           dip.kind === "layer"
             ? `color=c=black:s=${cw}x${ch}:r=${fps}:d=${((dip.to - dip.from - 0.5) / fps).toFixed(6)},setpts=PTS+${dip.from}`
-            : colorSrc("c=black");
-        chains.push(
+            : src("c=black");
+        lines.push(
           `${source},format=rgba,` +
-            `geq=r='${dipRGB}':g='${dipRGB}':b='${dipRGB}':a='255*clip(2*(T-${dipStart})/${cross.durSec.toFixed(6)},0,1)'[dip${i}]`,
+            `geq=r='${dipRGB}':g='${dipRGB}':b='${dipRGB}':a='255*clip(2*(T-${dipStart})/${cross.durSec.toFixed(6)},0,1)'[dip${i}${suffix}]`,
         );
         const dipGate = frameGate(gateFirst, gateEnd, fps);
-        chains.push(
-          `[${last}][dip${i}]overlay=x=0:y=0:enable='${dipGate}':eof_action=pass[dipov${i}]`,
+        lines.push(
+          `[${under}][dip${i}${suffix}]overlay=x=0:y=0:enable='${dipGate}':eof_action=pass[dipov${i}${suffix}]`,
         );
-        last = `dipov${i}`;
+        under = `dipov${i}${suffix}`;
       }
+      if (blendMode) {
+        // Blend the clip onto the accumulated result using its own alpha as a mask.
+        const p = `bl${i}${suffix}`;
+        lines.push(`[${under}]split=2[${p}ca][${p}cb]`);
+        lines.push(`${src("c=black@0")},format=rgba[${p}ct]`);
+        // One thread: overlaying onto this transparent canvas races between slice threads when the
+        // clip is semi-transparent, so two exports of one project differed in 89 of 90 frames.
+        lines.push(
+          `[${p}ct][${input}]overlay=x=${ovX}:y=${ovY}:enable='${enable}':shortest=0:eof_action=pass:threads=1[${p}top]`,
+        );
+        lines.push(`[${p}top]split=2[${p}ta][${p}tb]`);
+        lines.push(`[${p}ca]format=rgba[${p}caf]`);
+        lines.push(`[${p}caf][${p}ta]blend=all_mode=${blendMode}:shortest=1[${p}blr]`);
+        lines.push(`[${p}tb]alphaextract[${p}bal]`);
+        lines.push(`[${p}blr][${p}bal]alphamerge[${p}brg]`);
+        lines.push(`[${p}cb][${p}brg]overlay=x=0:y=0:eof_action=pass[ov${i}${suffix}]`);
+      } else {
+        lines.push(
+          `[${under}][${input}]overlay=x=${ovX}:y=${ovY}:enable='${enable}':eof_action=pass[ov${i}${suffix}]`,
+        );
+      }
+      return { lines, out: `ov${i}${suffix}` };
+    };
+    if (joined) drawLayer[i] = draw;
+    else {
+      const drawn = draw(last, `v${i}`, "", colorSrc);
+      chains.push(...drawn.lines);
+      last = drawn.out;
     }
-    const blendMode = parseBlend(r.blend);
-    if (blendMode) {
-      // Blend the clip onto the accumulated result using its own alpha as a mask.
-      const p = `bl${i}`;
-      chains.push(`[${last}]split=2[${p}ca][${p}cb]`);
-      chains.push(`${colorSrc("c=black@0")},format=rgba[${p}ct]`);
-      // One thread: overlaying onto this transparent canvas races between slice threads when the
-      // clip is semi-transparent, so two exports of one project differed in 89 of 90 frames.
-      chains.push(
-        `[${p}ct][v${i}]overlay=x=${ovX}:y=${ovY}:enable='${enable}':shortest=0:eof_action=pass:threads=1[${p}top]`,
-      );
-      chains.push(`[${p}top]split=2[${p}ta][${p}tb]`);
-      chains.push(`[${p}ca]format=rgba[${p}caf]`);
-      chains.push(`[${p}caf][${p}ta]blend=all_mode=${blendMode}:shortest=1[${p}blr]`);
-      chains.push(`[${p}tb]alphaextract[${p}bal]`);
-      chains.push(`[${p}blr][${p}bal]alphamerge[${p}brg]`);
-      chains.push(`[${p}cb][${p}brg]overlay=x=0:y=0:eof_action=pass[ov${i}]`);
-    } else {
-      chains.push(
-        `[${last}][v${i}]overlay=x=${ovX}:y=${ovY}:enable='${enable}':eof_action=pass[ov${i}]`,
-      );
-    }
-    last = `ov${i}`;
   });
-  // Any remaining caption bands sit ABOVE all video (highest z) — composite them on top.
-  emitBandsBelow(Infinity);
-  if (rng && pass !== "audio") {
-    chains.push(`[${last}]setpts=PTS-STARTPTS[span]`);
-    last = "span";
+  if (joined) {
+    last = joinSpansInGraph({
+      spans: joined.spans,
+      vrecs,
+      bands: captionBands.map((band, index) => {
+        const name = `${filePrefix}cap_band${index}.ass`;
+        assFiles.push({ name, content: buildBandAss(band.specs, { w: cw, h: ch }) });
+        return { ord: band.ord, name, covers: bandCovers(band.specs, joined.window, fps) };
+      }),
+      drawLayer,
+      chains,
+      canvas: { w: cw, h: ch },
+      fps,
+    });
+  } else {
+    // Any remaining caption bands sit ABOVE all video (highest z) — composite them on top.
+    emitBandsBelow(Infinity);
+    if (rng && pass !== "audio") {
+      chains.push(`[${last}]setpts=PTS-STARTPTS[span]`);
+      last = "span";
+    }
   }
+  // What fix 4 would like ffmpeg to say about a source (joinSpans.ts `spanProbe`): the async boundary asks it after everything the lean paths
+  // asked, so a slow probe of a video never keeps a picture's zoom from its answer.
+  if (lean?.spanAsks)
+    for (const path of joining?.ask ?? [])
+      if (!lean.spanAsks.includes(path)) lean.spanAsks.push(path);
 
   let aout: string | null = composed?.audio ? "acomposed" : null;
   if (composed?.audio) chains.push(`[${composed.audioInput ?? 0}:a]asetpts=N/SR/TB[acomposed]`);
@@ -2496,6 +2591,192 @@ function buildSingleRenderCommand(
     sources: inputs.map((i) => ({ clipId: i.clipId, path: i.path })),
     ...(lean ? { lean: leanTally.record() } : {}),
   };
+}
+
+/** The frames a caption band may show text on, for fix 4 (joinSpans.ts): each caption's own time, two frames wider on each side than the
+ *  hundredths of a second its Dialogue is written in can move it (assCaption.ts `assTime`); a caption with raw ASS of its own covers the whole
+ *  command, because its text is the author's own. */
+function bandCovers(
+  specs: readonly CaptionSpec[],
+  window: { from: number; to: number },
+  fps: number,
+): SpanCover[] {
+  return specs.map((spec) =>
+    spec.rawAss.trim()
+      ? { first: window.from, end: window.to }
+      : {
+          first: Math.floor(spec.startSec * fps) - 2,
+          end: Math.ceil(Math.max(spec.startSec, spec.endSec) * fps) + 2,
+        },
+  );
+}
+
+/** Fix 4 (joinSpans.ts, art-daddy/backlog#474): the spans of one command's frames (`window`) that can be a layer's own picture, or null: the
+ *  command draws every frame over the black picture as before. A layer may stand alone only when what the overlay would draw is exactly its
+ *  own picture: nothing about it is drawn over the picture below (no transition, fade, crop, opacity, blend, glow, rotation, animation or
+ *  effect that makes see-through areas), its box is the whole canvas, it runs at its source's own pace (so its stream holds one frame for
+ *  every frame of the export and cutting the stream at a frame cuts the picture there), and ffmpeg said its source decodes without
+ *  see-through areas: the lean probe's answer for its path (`lean.probed`). `ask` lists the sources nobody has read yet that would make a
+ *  span by themselves (the caller asks the lean probe about them, the async boundary answers and builds again); they are drawn in this
+ *  build. Read from the same records the overlays are drawn from, never from a second copy of the rule. */
+function joinPlan(args: {
+  lean: LeanOptions;
+  window: { from: number; to: number };
+  vrecs: readonly VRec[];
+  inputs: readonly Input[];
+  bands: readonly { specs: CaptionSpec[] }[];
+  canvas: { w: number; h: number };
+  fps: number;
+}): {
+  joined: { spans: JoinedSpan[]; window: { from: number; to: number } } | null;
+  ask: string[];
+} {
+  const { lean, window, vrecs, inputs, canvas, fps } = args;
+  const fits = (r: VRec): boolean => {
+    const input = inputs[r.inputIdx];
+    return (
+      r.transition === null &&
+      !(r.fadeIn > 0) &&
+      !(r.fadeOut > 0) &&
+      r.cropExpr === null &&
+      (r.opacity == null || (isNum(r.opacity) && r.opacity >= 1)) &&
+      r.rotate == null &&
+      parseBlend(r.blend) === null &&
+      parseGlow(r.glow) === null &&
+      r.keepsAlpha &&
+      Math.abs(r.speed - 1) < 1e-6 &&
+      isNum(r.posX) &&
+      isNum(r.posY) &&
+      isNum(r.sizeW) &&
+      isNum(r.sizeH) &&
+      !r.posCenter &&
+      r.box.x === 0 &&
+      r.box.y === 0 &&
+      r.box.w === canvas.w &&
+      r.box.h === canvas.h &&
+      r.shift === null &&
+      input.marginS === undefined &&
+      input.seekArg === undefined &&
+      input.lengthArg === undefined &&
+      input.frozenFrame === undefined
+    );
+  };
+  const opaque = (path: string): boolean | null => lean.opaque?.get(path) ?? null;
+  const covers = args.bands.flatMap((band) => bandCovers(band.specs, window, fps));
+  const fitting = vrecs.map(fits);
+  const known = vrecs.map((r) => opaque(inputs[r.inputIdx].path));
+  const layers = (alone: (index: number) => boolean) =>
+    vrecs.map((r, index) => ({ ...framesOf(r.span, fps), alone: alone(index) }));
+  // The spans as they would be if every source not read yet decoded opaque: only a source that would then be a span by itself is worth asking about.
+  const hoped = joinedSpans(window, layers((index) => fitting[index] && known[index] !== false), covers);
+  if (!hoped) return { joined: null, ask: [] };
+  const ask = [
+    ...new Set(
+      hoped.flatMap((span) =>
+        span.kind === "clip" && known[span.layer] === null
+          ? [inputs[vrecs[span.layer].inputIdx].path]
+          : [],
+      ),
+    ),
+  ];
+  const spans = joinedSpans(window, layers((index) => fitting[index] && known[index] === true), covers);
+  if (!spans) return { joined: null, ask };
+  // Every layer feeds some span, or its chain would be left without a reader: such a command is drawn as before.
+  const reached = new Set(spans.flatMap((span) => (span.kind === "clip" ? [span.layer] : span.layers)));
+  return { joined: vrecs.every((_, index) => reached.has(index)) ? { spans, window } : null, ask };
+}
+
+/** Fix 4: the graph lines that make the command's picture from its spans (joinSpans.ts) instead of laying every layer over one black picture.
+ *  A layer's own span is its stream cut to the span's frames (its stream holds one frame for each project frame from its own first one, so a
+ *  frame's number is its time), black where its source runs out as the overlay showed it there, with nothing drawn over it. Every other span
+ *  is the black picture of just that span with the layers and caption bands on canvas there drawn over it exactly as the whole command draws
+ *  them (`drawLayer`, the same lines). The spans are joined end to end and numbered frame by frame from 0, which is what the black picture's
+ *  frames were. A layer that is its own picture somewhere is read in the pixel format the overlay would read it in (yuva420p, transparent
+ *  where its fit pads it) wherever it is also drawn, and as yuv420p where it never is: the same picture without the see-through plane. The
+ *  layers' chains keep the order they always had, so ffmpeg settles the colour range and matrix of the picture from the same first clip.
+ *  Returns the label of the joined picture. */
+function joinSpansInGraph(args: {
+  spans: readonly JoinedSpan[];
+  vrecs: readonly VRec[];
+  bands: readonly { ord: number; name: string; covers: readonly SpanCover[] }[];
+  drawLayer: ReadonlyArray<
+    (
+      below: string,
+      input: string,
+      suffix: string,
+      src: (spec: string) => string,
+    ) => { lines: string[]; out: string }
+  >;
+  chains: string[];
+  canvas: { w: number; h: number };
+  fps: number;
+}): string {
+  const { spans, vrecs, bands, drawLayer, chains, canvas, fps } = args;
+  const uses = vrecs.map(() => [] as { span: number; alone: boolean }[]);
+  spans.forEach((span, k) => {
+    if (span.kind === "clip") uses[span.layer].push({ span: k, alone: true });
+    else for (const layer of span.layers) uses[layer].push({ span: k, alone: false });
+  });
+  const reader = new Map<string, string>();
+  uses.forEach((list, i) => {
+    const alone = list.some((use) => use.alone);
+    const drawn = list.some((use) => !use.alone);
+    const head = [
+      alone ? (drawn ? "format=yuva420p" : "format=yuv420p") : null,
+      list.length > 1 ? `split=${list.length}` : null,
+    ].filter((filter): filter is string => filter !== null);
+    if (head.length === 0) {
+      reader.set(`${i}/${list[0].span}`, `v${i}`);
+      return;
+    }
+    const outs = list.map((use) => `j${i}s${use.span}`);
+    chains.push(`[v${i}]${head.join(",")}${outs.map((out) => `[${out}]`).join("")}`);
+    list.forEach((use, n) => reader.set(`${i}/${use.span}`, outs[n]));
+  });
+  const colour = (spec: string, from: number, to: number): string =>
+    `color=${spec}:s=${canvas.w}x${canvas.h}:r=${fps}:d=${((to - from - 0.5) / fps).toFixed(6)},setpts=PTS+${from}`;
+  spans.forEach((span, k) => {
+    if (span.kind === "clip") {
+      const drawn = uses[span.layer].some((use) => !use.alone);
+      chains.push(
+        `[${reader.get(`${span.layer}/${k}`)}]trim=start_pts=${span.from}:end_pts=${span.to},` +
+          `tpad=stop=-1:color=black,trim=end_frame=${span.to - span.from},` +
+          `${drawn ? "format=yuv420p," : ""}setsar=1[seg${k}]`,
+      );
+      return;
+    }
+    let below = `base${k}`;
+    chains.push(`${colour("c=black", span.from, span.to)}[${below}]`);
+    const shows = bands.map((band) =>
+      band.covers.some((cover) => Math.max(cover.first, span.from) < Math.min(cover.end, span.to)),
+    );
+    let band = 0;
+    const bandsBelow = (ord: number): void => {
+      for (; band < bands.length && bands[band].ord < ord; band++) {
+        if (!shows[band]) continue;
+        chains.push(`[${below}]ass=f=${bands[band].name}:fontsdir=fonts[capov${band}_${k}]`);
+        below = `capov${band}_${k}`;
+      }
+    };
+    for (const i of span.layers) {
+      bandsBelow(vrecs[i].ord);
+      let input = reader.get(`${i}/${k}`)!;
+      // A layer that is also its own picture elsewhere is read once and split: this span takes only its own frames of it.
+      if (uses[i].length > 1) {
+        chains.push(`[${input}]trim=start_pts=${span.from}:end_pts=${span.to}[j${i}t${k}]`);
+        input = `j${i}t${k}`;
+      }
+      const drawn = drawLayer[i](below, input, `_${k}`, (spec) => colour(spec, span.from, span.to));
+      chains.push(...drawn.lines);
+      below = drawn.out;
+    }
+    bandsBelow(Infinity);
+    chains.push(`[${below}]null[seg${k}]`);
+  });
+  chains.push(
+    `${spans.map((_, k) => `[seg${k}]`).join("")}concat=n=${spans.length}:v=1:a=0,settb=1/${fps},setpts=N[joined]`,
+  );
+  return "joined";
 }
 
 function segmentedRenderPlan(
@@ -3222,13 +3503,48 @@ export async function buildLeanRenderCommand(
   if (options.lean?.plain)
     return buildRenderCommand(raw, outPath, { ...options, lean: { plain: true } });
   const flags = readLeanFlags();
-  const asked: LeanOptions = { ...flags, requests: [] };
+  const asked: LeanOptions = { ...flags, requests: [], spanAsks: [] };
   const first = buildRenderCommand(raw, outPath, { ...options, lean: asked });
   const requests: LeanProbeRequest[] = asked.requests ?? [];
-  if (requests.length === 0) return first;
-  const probed = await probeLean(ctx.runner, requests, ctx.signal);
-  if (probed.size === 0) return first;
-  return buildRenderCommand(raw, outPath, { ...options, lean: { ...flags, probed } });
+  const asks = asked.spanAsks ?? [];
+  if (requests.length === 0 && asks.length === 0) return first;
+  // The lean paths' own questions first, then fix 4's (joinSpans.ts): each has its own deadline, and a source left unread is drawn as before.
+  const probed = requests.length
+    ? await probeLean(ctx.runner, requests, ctx.signal)
+    : new Map<string, LeanProbed>();
+  const opaque = asks.length
+    ? await opaqueSources(ctx.runner, asks, ctx.signal)
+    : new Map<string, boolean>();
+  if (probed.size === 0 && opaque.size === 0) return first;
+  return buildRenderCommand(raw, outPath, {
+    ...options,
+    lean: { ...flags, ...(probed.size ? { probed } : {}), ...(opaque.size ? { opaque } : {}) },
+  });
+}
+
+/** Fix 4 (joinSpans.ts): whether each source decodes without see-through areas, read by the app's one reader of that (sourceFacts.ts, ffprobe's
+ *  pixel format), a few at a time and for at most `deadlineMs` in all: a source it could not read in time is left out, and drawn as before. */
+export async function opaqueSources(
+  runner: ClientToolContext["runner"],
+  paths: readonly string[],
+  signal?: AbortSignal,
+  deadlineMs: number = PROBE_DEADLINE_MS,
+): Promise<Map<string, boolean>> {
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), deadlineMs);
+  const onAbort = (): void => deadline.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
+  if (signal?.aborted) deadline.abort();
+  try {
+    const facts = await readSourceFacts(runner, paths, deadline.signal);
+    const opaque = new Map<string, boolean>();
+    for (const [path, fact] of facts)
+      if (fact.kind !== "audio" && fact.hasAlpha !== null) opaque.set(path, !fact.hasAlpha);
+    return opaque;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
 }
 
 /** What the person picked in the Export dialog, as a request: nothing picked is the app's own rule. */

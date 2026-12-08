@@ -30,12 +30,16 @@
 // from the tree after that change (SHRINK_COMBINED), also kept untouched. Then the final step of a streamed export began to read its lossless
 // intermediate on as many decoder threads as its producers cut it into slices (art-daddy/backlog#474): only the plans and the submitted commands
 // of streamed exports whose intermediate is sliced move (sections A and C), and `exportFullGuard.read.sha256.json` was printed from the tree after
-// that change (READ_COMBINED), also kept untouched. Last (8 Dec 2026, the QA of art-daddy/artdaddy#140), that read follows the encoder: a final the
+// that change (READ_COMBINED), also kept untouched. Then (8 Dec 2026, the QA of art-daddy/artdaddy#140), that read follows the encoder: a final the
 // graphics chip encodes reads on the slices, a final the processor (x264) encodes reads on one thread again, so its plan and command go back byte
 // for byte to the shrink fixture's; and the watermark overlay ends with the video, the mark read one frame longer than the picture
 // (art-daddy/backlog#484), so every plan that carries the watermark moves. `exportFullGuard.join.sha256.json` was printed from the tree after those
-// two changes: it is the one the four sections below compare with.
-// The last six describes read the files from disk and check that what differs between neighbours is what that change can reach and
+// two changes (JOIN_COMBINED), also kept untouched. Last (fix 4 of art-daddy/backlog#474), an export joins the spans of its timeline that one layer
+// can be by itself end to end, instead of laying every layer over a black picture: the async boundary asks which sources decode without see-through
+// areas (`spanAsks`, answered here as "all of them" for a row whose lean paths are answered, `probed`), so only the plans of section A built with those
+// answers whose timeline has such a span move. `exportFullGuard.spans.sha256.json` was printed from the tree after that change: it is the one the four
+// sections below compare with.
+// The last seven describes read the files from disk and check that what differs between neighbours is what that change can reach and
 // nothing else.
 //
 //   check mode (the default): every hash is recomputed and compared with the fixture: every key present and equal, no key extra.
@@ -109,7 +113,8 @@ import { buildRenderCommand, encoderOptions, intermediateSlices, type RenderPlan
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.join.sha256.json";
+const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.spans.sha256.json";
+const JOIN_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.join.sha256.json";
 const READ_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.read.sha256.json";
 const SHRINK_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.shrink.sha256.json";
 const NOGUESS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.noguess.sha256.json";
@@ -118,9 +123,12 @@ const ALWAYS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.always.sha256.
 const OLD_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.sha256.json";
 const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
+/** The combined hash of the fixture printed after an export began to join the spans of its timeline that one layer can be by itself end to end
+ *  (art-daddy/backlog#474 fix 4; set once, when the fixture was made; see the header). */
+const PINNED_COMBINED = "PENDING_SPANS_COMBINED";
 /** The combined hash of the fixture printed after the streamed final began to read its intermediate on the producers' slices only when the graphics
- *  chip encodes, and the watermark began to end with the video (set once, when the fixture was made; see the header). */
-const PINNED_COMBINED = "f5d0065a5bd518b4dead035cc427e02b5314fd6f625807d693900ca631edddab";
+ *  chip encodes, and the watermark began to end with the video, before the spans were joined (kept as the record; see the header). */
+const JOIN_COMBINED = "f5d0065a5bd518b4dead035cc427e02b5314fd6f625807d693900ca631edddab";
 /** The combined hash of the fixture printed after the streamed final began to read its intermediate on as many threads as it has slices, before the
  *  read followed the encoder (kept as the record; see the header). */
 const READ_COMBINED = "b7cf1a78d70913bfaba992cbd4d74375af8c9e71c9003fdd6c2aea2f93e40675";
@@ -781,7 +789,7 @@ function leanOf(id: LeanId): LeanOptions | undefined {
     case "mixed":
       return { zoom: false, fades: true, dip: false, stills: true, grade: false, decoders: true };
     case "probed":
-      return { ...ALL_LEAN, requests: [] };
+      return { ...ALL_LEAN, requests: [], spanAsks: [] };
   }
 }
 const BRANDS: Record<Exclude<BrandId, "-">, () => Branding> = {
@@ -857,7 +865,10 @@ function pretendProbe(c: Canvas): LeanProbed {
   return { fmt: "yuv420p", source: [4000, 3000], scaled: [even(4000 * cover), even(3000 * cover)] };
 }
 
-function buildA(row: ARow): RenderPlan {
+/** A row's plan as the export's async boundary builds it: a first build, then, for a `probed` row that asked something, a second build with
+ *  the answers. Since fix 4 (art-daddy/backlog#474, joinSpans.ts) the boundary also answers which sources decode without see-through areas
+ *  (`spanAsks`, here every one of them does); `spans: false` answers only the lean paths' own questions, as the boundary did before it. */
+function buildA(row: ARow, spans = true): RenderPlan {
   const make = (lean: LeanOptions | undefined): RenderPlan =>
     buildRenderCommand(timelineOf(row.shape, row.canvas), "/out.mp4", {
       ...optionsOf(row.opt),
@@ -867,11 +878,17 @@ function buildA(row: ARow): RenderPlan {
   const first = make(asked);
   // What the async boundary of an export does: answer what the first build asked of ffmpeg, then build again.
   const requests = asked?.requests ?? [];
-  if (row.opt.lean !== "probed" || requests.length === 0) return first;
+  const asks = spans ? (asked?.spanAsks ?? []) : [];
+  if (row.opt.lean !== "probed" || requests.length + asks.length === 0) return first;
   const probed = new Map<string, LeanProbed>(
     requests.map((r) => [r.key, pretendProbe(row.canvas)]),
   );
-  return make({ ...ALL_LEAN, probed });
+  const opaque = new Map<string, boolean>(asks.map((path) => [path, true]));
+  return make({
+    ...ALL_LEAN,
+    ...(probed.size ? { probed } : {}),
+    ...(opaque.size ? { opaque } : {}),
+  });
 }
 
 function tagsOfPlan(plan: RenderPlan): string[] {
@@ -2203,7 +2220,7 @@ describe("what the streamed read moved: the fixture before it against the one pr
     for (const row of aRows()) {
       let plan: RenderPlan;
       try {
-        plan = buildA(row);
+        plan = buildA(row, false);
       } catch {
         continue; // a refusal is the same refusal before and after
       }
@@ -2258,7 +2275,7 @@ describe("what the read following the encoder and the watermark ending with the 
   const all = (): { shrink: Fixture; before: Fixture; now: Fixture; moved: string[] } => {
     const shrink = readFixture(SHRINK_FIXTURE);
     const before = readFixture(READ_FIXTURE);
-    const now = readFixture();
+    const now = readFixture(JOIN_FIXTURE);
     const moved = Object.keys(now.hashes)
       .filter((key) => now.hashes[key] !== before.hashes[key])
       .sort();
@@ -2298,7 +2315,7 @@ describe("what the read following the encoder and the watermark ending with the 
     for (const row of aRows()) {
       let plan: RenderPlan;
       try {
-        plan = buildA(row);
+        plan = buildA(row, false);
       } catch {
         continue; // a refusal is the same refusal before and after
       }
@@ -2348,5 +2365,91 @@ describe("what the read following the encoder and the watermark ending with the 
       expect(now.hashes[key], `${key}: the command before the streamed read`).toBe(
         shrink.hashes[key],
       );
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What joining the spans moved (art-daddy/backlog#474, fix 4): the fixture before it against the one printed after it
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures. Only the command builder joins spans, and only for a plan built with the answers about
+ *  its sources (a `probed` row: the boundary's second build): the encoder choice (B, D) cannot move, and the export tool (C) runs no real reader of a
+ *  source here, so it never learns that one decodes opaque and draws every frame as before. A later change of the rule shows up as a change of these
+ *  numbers. */
+const MOVED_BY_THE_SPANS: Record<SectionName, number> = { A: 0, B: 0, C: 0, D: 0 };
+
+/** Whether a plan joins spans: its graph, or the graph a part of it reads from a file, makes the picture from spans (`[joined]`). */
+const joinsSpans = (plan: RenderPlan): boolean =>
+  [plan.filterComplex, ...plan.assFiles.map((file) => file.content)].some((graph) =>
+    graph.includes("[joined]"),
+  );
+
+describe("what joining the spans moved: the fixture before it against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(JOIN_FIXTURE);
+    const now = readFixture();
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps the fixture before it as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the earlier fixture's own lines").toBe(JOIN_COMBINED);
+    expect(before.combined).toBe(JOIN_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.join.sha256.json",
+      combined: JOIN_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(/joins the spans/);
+  });
+
+  it("has the same keys in both, and only the plans (A) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    for (const name of ["B", "C", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_SPANS,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved exactly the plans of section A that join spans, all built with the answers about their sources; without those answers every plan of A is the plan of the fixture before", () => {
+    const { before, now, moved } = both();
+    const reach: string[] = [];
+    const shapes = new Set<string>();
+    for (const row of aRows()) {
+      let joined: RenderPlan;
+      let drawn: RenderPlan;
+      try {
+        joined = buildA(row);
+        drawn = buildA(row, false);
+      } catch (error) {
+        // A refusal is behaviour too: the same refusal before and after.
+        const refused = digest({ threw: error instanceof Error ? error.message : String(error) }, [
+          "threw",
+        ]).hash;
+        expect(before.hashes[row.key], `${row.key}: the same refusal`).toBe(refused);
+        continue;
+      }
+      // Reversing only this change gives back the fixture before it, for every key.
+      expect(digest(drawn, tagsOfPlan(drawn)).hash, `${row.key}: the plan without the answers`).toBe(
+        before.hashes[row.key],
+      );
+      expect(joinsSpans(drawn), `${row.key}: nothing is joined without the answers`).toBe(false);
+      if (!joinsSpans(joined)) continue;
+      expect(row.opt.lean, `${row.key}: only a build with the answers joins`).toBe("probed");
+      expect(now.hashes[row.key], `${row.key}: the joined plan`).toBe(
+        digest(joined, tagsOfPlan(joined)).hash,
+      );
+      reach.push(row.key);
+      shapes.add(row.shape);
+    }
+    // The shapes a span of one layer can be in: one clip, cuts, a clip before others come in, a held picture, a long clip in parts; never
+    // a shape where every frame has two layers or a caption (big2, text) or no layer may stand alone (dense, kenburns).
+    expect([...shapes].sort()).toEqual(["av", "longargs", "many", "minutes", "overlay", "stills"]);
+    expect(movedIn(moved, "A")).toEqual(reach.sort());
   });
 });
