@@ -475,8 +475,8 @@ export interface ExportRecord {
   route?: RouteKind;
   /** The export failed in a way a chip can cause, and it ran on one: Try again runs it on the processor. */
   chipFailed?: true;
-  /** Its plan ran a lean render path (leanRecord.ts, Phase 3a): when it fails, Try again builds 0.27.0's recipe (`plain` of
-   *  {@link ExportRetry}), so a lean path cannot make the same project fail twice; not after a failure no recipe can cause (ENVIRONMENT_FAILURES). */
+  /** Its plan ran a lean render path (leanRecord.ts, Phase 3a) or joined spans (fix 4, `LeanRecord.joined`): when it fails, Try again builds 0.27.0's
+   *  recipe (`plain` of {@link ExportRetry}), so a lean path cannot make the same project fail twice; not after a failure no recipe can cause (ENVIRONMENT_FAILURES). */
   lean?: true;
   /** A way to start this export again is offered (see {@link offerExportRetry}): the card shows Try again on it
    *  once it has failed. */
@@ -623,8 +623,8 @@ const ENVIRONMENT_FAILURES: ReadonlySet<string> = new Set([
   "storage_full",
 ]);
 
-/** Whether starting a failed export again builds 0.27.0's recipe (`plain` of {@link ExportRetry}): it ran a lean render path, so that path cannot fail the same project
- *  twice. Not after a failure no recipe can cause (ENVIRONMENT_FAILURES). The ONE rule: the person's Try again ({@link retryExport}) and the app's own restart on the
+/** Whether starting a failed export again builds 0.27.0's recipe (`plain` of {@link ExportRetry}): it ran a lean render path or joined spans (fix 4), so that
+ *  recipe cannot fail the same project twice. Not after a failure no recipe can cause (ENVIRONMENT_FAILURES). The ONE rule: the person's Try again ({@link retryExport}) and the app's own restart on the
  *  processor ({@link continueRestart}) both read it, so after the same failure they build the same export. */
 function startsPlain(
   record: Pick<ExportRecord, "lean"> | undefined,
@@ -1316,7 +1316,8 @@ export interface ExportSpec {
       fits?: boolean;
       needed_free_bytes?: number | null;
       /** Which lean render paths ran for this export and the distinct reasons a clip kept 0.27.0's recipe (leanRecord.ts, Phase 3a): the typed
-       *  local record the report's `lean_ran` and `lean_kept` facts are read from. Absent when the export was built without any lean path. */
+       *  local record the report's `lean_ran` and `lean_kept` facts are read from, and whether fix 4 joined spans (read only here, for Try again).
+       *  Absent when the export was built without any lean path. */
       lean?: LeanRecord;
     };
     /** How the encoder was chosen (exportChoice.ts): the story's chip test and mode events, the report's encoder, chip and
@@ -2286,7 +2287,9 @@ async function admitExport(
       ? { maxRung: rungOf(spec.meta.plan.max_rung) }
       : {}),
     ...(spec.meta?.plan?.ladder ? { ladder: cleanLadder(spec.meta.plan.ladder) } : {}),
-    ...(spec.meta?.plan?.lean?.ran?.length ? { lean: true as const } : {}),
+    ...(spec.meta?.plan?.lean?.ran?.length || spec.meta?.plan?.lean?.joined
+      ? { lean: true as const }
+      : {}),
     ...(spec.meta?.choice && spec.meta.choice.encoder !== "x264"
       ? { encoder: spec.meta.choice.encoder, reason: spec.meta.choice.reason }
       : {}),

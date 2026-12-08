@@ -125,7 +125,7 @@ const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
 /** The combined hash of the fixture printed after an export began to join the spans of its timeline that one layer can be by itself end to end
  *  (art-daddy/backlog#474 fix 4; set once, when the fixture was made; see the header). */
-const PINNED_COMBINED = "ad4faa2db679ad9e23a5f31ba9ffdab0feac00d08e5fad9b08f613e5de650643";
+const PINNED_COMBINED = "d3755347186227e840f8d80c1843f8aee9c99e62d8d9edaab10609f155ac9890";
 /** The combined hash of the fixture printed after the streamed final began to read its intermediate on the producers' slices only when the graphics
  *  chip encodes, and the watermark began to end with the video, before the spans were joined (kept as the record; see the header). */
 const JOIN_COMBINED = "f5d0065a5bd518b4dead035cc427e02b5314fd6f625807d693900ca631edddab";

@@ -2576,7 +2576,9 @@ function buildSingleRenderCommand(
     frame: false,
     contractVersion: RENDER_CONTRACT_VERSION,
     sources: inputs.map((i) => ({ clipId: i.clipId, path: i.path })),
-    ...(lean ? { lean: leanTally.record() } : {}),
+    ...(lean
+      ? { lean: joined ? { ...leanTally.record(), joined: true as const } : leanTally.record() }
+      : {}),
   };
 }
 
@@ -4769,9 +4771,16 @@ export async function prepareRenderSubmission(
       free_bytes: decision.freeBytes,
       fits: decision.plan.fits,
       needed_free_bytes: decision.plan.neededFreeBytes,
-      // Which of the lean render paths ran for this export and why a clip kept 0.27.0's recipe (leanRecord.ts: two closed lists of words, no counts).
+      // Which of the lean render paths ran for this export and why a clip kept 0.27.0's recipe (leanRecord.ts: two closed lists of words, no counts),
+      // and whether fix 4 joined spans (only the queue reads it: a failure of such an export is started again plain).
       ...(renderPlan.lean
-        ? { lean: { ran: [...renderPlan.lean.ran], kept: [...renderPlan.lean.kept] } }
+        ? {
+            lean: {
+              ran: [...renderPlan.lean.ran],
+              kept: [...renderPlan.lean.kept],
+              ...(renderPlan.lean.joined ? { joined: true as const } : {}),
+            },
+          }
         : {}),
     },
     // How the encoder was chosen: the story's chip test and mode events and the report's encoder, chip and reason.

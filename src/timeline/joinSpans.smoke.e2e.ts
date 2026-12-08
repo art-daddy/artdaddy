@@ -572,6 +572,11 @@ describe("fix 4: a span joined as the clip's own picture is the picture drawn ov
         ownSpans(joined.filterComplex),
         "the spans that became the clip's own picture",
       ).toEqual(c.own);
+      // The record a failure is retried by: joined, so Try again builds 0.27.0's recipe (exportQueue.ts startsPlain).
+      expect(joined.lean?.joined ?? false, "the plan's record says it joined spans").toBe(
+        c.own.length > 0,
+      );
+      expect(before.lean?.joined).toBeUndefined();
       const tag = c.name.replace(/[^a-z0-9]+/gi, "-").slice(0, 40);
       const was = await frames(before.args, before.assFiles, `${tag}-before`, c.sound);
       const now = await frames(joined.args, joined.assFiles, `${tag}-joined`, c.sound);
@@ -598,6 +603,9 @@ describe("fix 4: a span joined as the clip's own picture is the picture drawn ov
     const staged = (plan: RenderPlan, name: string) =>
       plan.assFiles.find((file) => file.name === name)?.content ?? "";
     expect(staged(joined, "part0_graph.ffgraph")).toContain("[joined]");
+    expect(joined.lean?.joined, "the merged record of the parts says a part joined spans").toBe(
+      true,
+    );
     for (const [k, step] of joined.steps!.entries()) {
       const was = await frames(before.steps![k].args, before.assFiles, `part${k}-before`);
       const now = await frames(step.args, joined.assFiles, `part${k}-joined`);
