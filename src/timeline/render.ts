@@ -2807,19 +2807,35 @@ const GRAPH_FILE = "graph.ffgraph";
  *  stream decodes to exactly the same pixels, so slicing cannot change a byte of the delivered video; only how long
  *  the producer takes.
  *
- *  ffv1 accepts a slice count only inside a window of frame sizes, and a refusal kills the export, so slicing is
- *  confined to the sizes where it is known to work and every other canvas keeps the single-thread encode it always had:
- *  - too small: 4 slices fail at 2x2 (6 at 4x4), so a shorter side under MIN_SLICED_SIDE is left alone;
- *  - too big: ffv1 refuses a slice over 8<<24 / (3 planes * 9 bits) = 4,971,026 pixels, so 4 slices were accepted up to
- *    19.8 million pixels and refused from 19.9 million (8192x2432), whatever the aspect ratio. MAX_SLICED_PIXELS stays
- *    well inside that (4096x4096, which covers every canvas up to 5K) and 6K and 8K canvases are not sliced. */
-const INTERMEDIATE_SLICES = 4;
+ *  ffv1 accepts a slice count only where it can cut the picture into a grid of that many slices, and a refusal kills the export, so
+ *  slicing is confined to the sizes where the count is known to work and every other canvas keeps the single-thread encode it always
+ *  had. ffv1 (libavcodec/ffv1enc.c of the pinned build) cuts a picture into rows of columns, from two rows of 2 to 4 columns, then three
+ *  rows of 3 to 6, and so on, so the counts it can make are 4, 6 and 8, 9 to 18, 16 to 32 and so on, and it refuses:
+ *  - a grid with more columns than half the width or more rows than half the height (4 slices fail at 2x2, 6 at 4x4), so a shorter side
+ *    under MIN_SLICED_SIDE is left alone;
+ *  - a slice over 8<<24 / (3 planes * 9 bits) = 4,971,026 pixels: 4 slices were accepted up to 19.8 million pixels and refused from
+ *    19.9 million (8192x2432), whatever the aspect ratio. MAX_SLICED_PIXELS stays well inside that for every count from 4 up (4096x4096,
+ *    which covers every canvas up to 5K) and 6K and 8K canvases are not sliced;
+ *  - on an odd side, some cuts (they would need new slice coordinates). The canvas is always made even (`canvasPx`); an odd size is left
+ *    alone all the same.
+ *
+ *  INTERMEDIATE_SLICES is 8 (4 columns by 2 rows), twice the 4 of before. Once the final read on as many threads as there are slices when the
+ *  graphics chip encodes (`intermediateDecoder`), 4 slices capped such an export: its final's four read threads and the producer's four ffv1
+ *  threads all ran at about 100% of a core for most of it (art-daddy/backlog#474, 7 Dec 2026). At 8 they no longer set the pace of a 4K cut on
+ *  a 16-thread laptop: a one-thread stage of the producer (its decode and drawing) takes over, so 12 or 16 slices only held more frames there
+ *  (about 19 MiB per added read thread at 4K) for no speed (8 Dec 2026). The producer's encode runs on as many threads as the slices and the
+ *  chip's read on as many; a final the processor encodes reads on one thread whatever the count. The same pixels whatever the count: a
+ *  lossless stream decodes to them on any number of threads. */
+const INTERMEDIATE_SLICES = 8;
 const MIN_SLICED_SIDE = 64;
 const MAX_SLICED_PIXELS = 4096 * 4096;
 
 /** How many slices a producer's lossless encode of a `width` x `height` frame is cut into; 0 keeps one thread. */
 export function intermediateSlices(width: number, height: number): number {
-  return Math.min(width, height) >= MIN_SLICED_SIDE && width * height <= MAX_SLICED_PIXELS
+  return Math.min(width, height) >= MIN_SLICED_SIDE &&
+    width * height <= MAX_SLICED_PIXELS &&
+    width % 2 === 0 &&
+    height % 2 === 0
     ? INTERMEDIATE_SLICES
     : 0;
 }
@@ -2831,9 +2847,10 @@ export function intermediateSlices(width: number, height: number): number {
  *  ran at 100% of a core for nearly the whole export while the producer and the graphics encoder waited on it (art-daddy/backlog#220, #474).
  *  ffv1 decodes a slice of a frame as soon as the same slice of the frame before it is done (a key frame waits for nothing), so a sliced
  *  intermediate decodes on as many threads as it has slices, and a lossless stream decodes to the same pixels on any number of threads: the
- *  frames handed to the encoder do not change, only how long the read takes and the few frames held while it runs. An intermediate that was
- *  not sliced keeps one thread: each of its frames waits for the whole frame before it, so more threads would hold more frames for almost no
- *  speed. A final the processor encodes keeps one thread too: x264 is that export's slowest stage, and reading on four threads made the 4K x264
+ *  frames handed to the encoder do not change, only how long the read takes and the few frames held while it runs. An intermediate the producers
+ *  did not slice keeps one thread, as it always had: ffv1 still cuts it into slices of its own choosing (about 360x288 pixels each, 325 at 8K,
+ *  read from the files on 8 Dec 2026), but it was written on one thread and its read on several has not been measured. A final the processor
+ *  encodes keeps one thread too: x264 is that export's slowest stage, and reading on four threads made the 4K x264
  *  export about 6% SLOWER in the real app (QA of art-daddy/artdaddy#140, 8 Dec 2026: 191.8 and 192.8 s on one thread, 202.1 and 206.4 s on four,
  *  one same-window pair), so its command stays the command it was before #474. The streamed engine has only the normal rung (exportPlan.ts), so
  *  no rung changes this count. */

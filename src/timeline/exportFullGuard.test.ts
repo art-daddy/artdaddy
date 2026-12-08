@@ -30,12 +30,15 @@
 // from the tree after that change (SHRINK_COMBINED), also kept untouched. Then the final step of a streamed export began to read its lossless
 // intermediate on as many decoder threads as its producers cut it into slices (art-daddy/backlog#474): only the plans and the submitted commands
 // of streamed exports whose intermediate is sliced move (sections A and C), and `exportFullGuard.read.sha256.json` was printed from the tree after
-// that change (READ_COMBINED), also kept untouched. Last (8 Dec 2026, the QA of art-daddy/artdaddy#140), that read follows the encoder: a final the
+// that change (READ_COMBINED), also kept untouched. Then (8 Dec 2026, the QA of art-daddy/artdaddy#140), that read follows the encoder: a final the
 // graphics chip encodes reads on the slices, a final the processor (x264) encodes reads on one thread again, so its plan and command go back byte
 // for byte to the shrink fixture's; and the watermark overlay ends with the video, the mark read one frame longer than the picture
 // (art-daddy/backlog#484), so every plan that carries the watermark moves. `exportFullGuard.join.sha256.json` was printed from the tree after those
-// two changes: it is the one the four sections below compare with.
-// The last six describes read the files from disk and check that what differs between neighbours is what that change can reach and
+// two changes (JOIN_COMBINED), also kept untouched. Last (8 Dec 2026, phase 2 of art-daddy/backlog#474), the producers cut the lossless
+// intermediate into more slices, encoded on as many threads and read on as many when the graphics chip encodes: only the plans and the submitted
+// commands of streamed exports whose intermediate is sliced move (sections A and C), whichever encoder the final runs.
+// `exportFullGuard.slices.sha256.json` was printed from the tree after that change: it is the one the four sections below compare with.
+// The last seven describes read the files from disk and check that what differs between neighbours is what that change can reach and
 // nothing else.
 //
 //   check mode (the default): every hash is recomputed and compared with the fixture: every key present and equal, no key extra.
@@ -109,7 +112,8 @@ import { buildRenderCommand, encoderOptions, intermediateSlices, type RenderPlan
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.join.sha256.json";
+const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.slices.sha256.json";
+const JOIN_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.join.sha256.json";
 const READ_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.read.sha256.json";
 const SHRINK_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.shrink.sha256.json";
 const NOGUESS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.noguess.sha256.json";
@@ -118,9 +122,12 @@ const ALWAYS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.always.sha256.
 const OLD_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.sha256.json";
 const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
+/** The combined hash of the fixture printed after the producers began to cut the streamed export's lossless intermediate into more slices, read on
+ *  as many threads when the graphics chip encodes (set once, when the fixture was made; see the header). */
+const PINNED_COMBINED = "26cffb4fbe3ddd51f40ba457770bb6fa9c79211563a43d0c34575722a6eb27df";
 /** The combined hash of the fixture printed after the streamed final began to read its intermediate on the producers' slices only when the graphics
- *  chip encodes, and the watermark began to end with the video (set once, when the fixture was made; see the header). */
-const PINNED_COMBINED = "f5d0065a5bd518b4dead035cc427e02b5314fd6f625807d693900ca631edddab";
+ *  chip encodes, and the watermark began to end with the video, before the producers cut more slices (kept as the record; see the header). */
+const JOIN_COMBINED = "f5d0065a5bd518b4dead035cc427e02b5314fd6f625807d693900ca631edddab";
 /** The combined hash of the fixture printed after the streamed final began to read its intermediate on as many threads as it has slices, before the
  *  read followed the encoder (kept as the record; see the header). */
 const READ_COMBINED = "b7cf1a78d70913bfaba992cbd4d74375af8c9e71c9003fdd6c2aea2f93e40675";
@@ -2258,7 +2265,7 @@ describe("what the read following the encoder and the watermark ending with the 
   const all = (): { shrink: Fixture; before: Fixture; now: Fixture; moved: string[] } => {
     const shrink = readFixture(SHRINK_FIXTURE);
     const before = readFixture(READ_FIXTURE);
-    const now = readFixture();
+    const now = readFixture(JOIN_FIXTURE);
     const moved = Object.keys(now.hashes)
       .filter((key) => now.hashes[key] !== before.hashes[key])
       .sort();
@@ -2348,5 +2355,116 @@ describe("what the read following the encoder and the watermark ending with the 
       expect(now.hashes[key], `${key}: the command before the streamed read`).toBe(
         shrink.hashes[key],
       );
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What cutting the intermediate into more slices moved (art-daddy/backlog#474, phase 2): the join fixture against the one printed after it (both
+// read from disk)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures. Only the producers' cut of the lossless intermediate changed (its `-slices`, and
+ *  its encode's threads with it) and the read of a final the graphics chip encodes, which follows the slices, so only the plans (section A) and the
+ *  submitted commands (section C) of streamed exports whose intermediate is sliced move, whichever encoder the final runs; the encoder choice (B, D)
+ *  cannot. A later change of the rule shows up as a change of these numbers. */
+const MOVED_BY_THE_SLICES: Record<SectionName, number> = { A: 367, B: 0, C: 700, D: 0 };
+/** The same keys of sections A and C by the encoder the final runs: the producers' cut moves whichever it is (on the processor its read stays on one
+ *  thread, so only the producers' commands move). */
+const MOVED_BY_THE_SLICES_BY_ENCODER = { A: { x264: 307, chip: 60 }, C: { x264: 420, chip: 280 } };
+
+describe("what cutting the intermediate into more slices moved: the fixture before it against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(JOIN_FIXTURE);
+    const now = readFixture();
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+  const finalEncoder = (plan: RenderPlan): string =>
+    plan.args[plan.args.lastIndexOf("-c:v") + 1] === "libx264" ? "x264" : "chip";
+
+  it("keeps the fixture before it as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the earlier fixture's own lines").toBe(JOIN_COMBINED);
+    expect(before.combined).toBe(JOIN_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.join.sha256.json",
+      combined: JOIN_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /cut the lossless intermediate into more slices/,
+    );
+  });
+
+  it("has the same keys in both, and only the plans (A) and the submitted commands (C) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    for (const name of ["B", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_SLICES,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every plan of section A that streams with a sliced intermediate, whichever encoder the final runs, and no other: none on one pass, none unsliced (8K)", () => {
+    const { moved } = both();
+    const reach: string[] = [];
+    const byEncoder: Record<string, number> = { x264: 0, chip: 0 };
+    let streamedUnsliced = 0;
+    for (const row of aRows()) {
+      let plan: RenderPlan;
+      try {
+        plan = buildA(row);
+      } catch {
+        continue; // a refusal is the same refusal before and after
+      }
+      if (plan.transport !== "partition-pipes-v1") continue;
+      const steps = plan.steps ?? [];
+      if (!steps.every((step) => step.args.includes("-slices"))) {
+        streamedUnsliced++;
+        continue;
+      }
+      reach.push(row.key);
+      byEncoder[finalEncoder(plan)]++;
+      // Every producer cuts at least eight slices, and encodes them on as many threads.
+      for (const step of steps) {
+        const codec = step.args.indexOf("-c:v");
+        const slices = step.args[step.args.indexOf("-slices") + 1];
+        expect(Number(slices), row.key).toBeGreaterThanOrEqual(8);
+        expect(step.args[step.args.indexOf("-threads:v", codec) + 1], row.key).toBe(slices);
+      }
+    }
+    expect(
+      streamedUnsliced,
+      "the walk reaches streamed plans the slices leave alone",
+    ).toBeGreaterThan(0);
+    expect(byEncoder, "the streamed plans that moved, by the final's encoder").toEqual(
+      MOVED_BY_THE_SLICES_BY_ENCODER.A,
+    );
+    expect(movedIn(moved, "A")).toEqual(reach.sort());
+  });
+
+  it("moved every export call of section C that streams a sliced intermediate, whichever encoder the final runs, and no other", () => {
+    const { now, moved } = both();
+    const reach = Object.keys(now.hashes)
+      .filter((key) => key.startsWith("C|"))
+      .filter((key) => {
+        const [w, h] = key.split("|")[1].split("@")[0].split("x").map(Number);
+        const streamed =
+          field(key, "eng") === "partition-pipes-v1" ||
+          (field(key, "eng") === "auto" && exceedsFileSequencePicture({ width: w, height: h }));
+        return streamed && intermediateSlices(w, h) > 0;
+      })
+      .sort();
+    // The door encodes on the chip when one passed its test and the call did not ask for Quality: both kinds move.
+    const onChip = (key: string) =>
+      field(key, "chip") === "amd" && field(key, "who") !== "menu-quality";
+    expect(
+      { x264: reach.filter((key) => !onChip(key)).length, chip: reach.filter(onChip).length },
+      "the streamed calls that moved, by the final's encoder",
+    ).toEqual(MOVED_BY_THE_SLICES_BY_ENCODER.C);
+    expect(movedIn(moved, "C")).toEqual(reach);
   });
 });

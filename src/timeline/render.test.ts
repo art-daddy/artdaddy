@@ -728,7 +728,7 @@ describe("buildRenderCommand", () => {
     }
     // Beyond 32 sources the automatic policy streams, and its producers decode every input on one thread as well. Its final decodes no
     // clip: it reads the producers' lossless intermediate, on one thread when the processor encodes (its command as before #474), and on as
-    // many threads as they cut it into slices (4 at this canvas) when the graphics chip encodes.
+    // many threads as they cut it into slices when the graphics chip encodes.
     const crowded = buildRenderCommand(sequence(40), "/out.mp4", { engine: "auto" });
     expect(crowded.selection?.backend).toBe("partition-pipes-v1");
     for (const step of crowded.steps!)
@@ -740,7 +740,12 @@ describe("buildRenderCommand", () => {
       chip: "amd",
     });
     expect(crowdedChip.selection?.backend).toBe("partition-pipes-v1");
-    expect(decoderFlags(crowdedChip.args)).toEqual([{ input: "segments.ffconcat", threads: 4 }]);
+    const producer = crowdedChip.steps![0].args;
+    const slices = Number(producer[producer.indexOf("-slices") + 1]);
+    expect(slices).toBeGreaterThan(1);
+    expect(decoderFlags(crowdedChip.args)).toEqual([
+      { input: "segments.ffconcat", threads: slices },
+    ]);
   });
 
   it("counts only the inputs that decode video: stills and sound do not take a clip over the threshold", () => {
@@ -827,6 +832,9 @@ describe("buildRenderCommand", () => {
         branding,
         ...(chip ? { mode: "fast" as const, chip: "amd" as const } : {}),
       });
+      const producer = streamed.steps![0].args;
+      const slices = Number(producer[producer.indexOf("-slices") + 1]);
+      expect(slices).toBeGreaterThan(1);
       const finalInputs = decoderFlags(streamed.args);
       expect(finalInputs.map((entry) => entry.input)).toEqual(
         expect.arrayContaining(["segments.ffconcat", "/wm.png", "/card.mp4"]),
@@ -834,7 +842,7 @@ describe("buildRenderCommand", () => {
       for (const entry of finalInputs)
         if (entry.input !== "audio.nut")
           expect(entry.threads, `${entry.input}, chip ${chip}`).toBe(
-            chip && entry.input === "segments.ffconcat" ? 4 : 1,
+            chip && entry.input === "segments.ffconcat" ? slices : 1,
           );
     }
     // A one-pass plan too long for one command is cut into steps: the concat input of its final command is not a clip and carries no
@@ -943,6 +951,15 @@ describe("buildRenderCommand", () => {
           const slices = plan.steps!.map((step) => sliceCount(step.args));
           expect(new Set(slices).size, `${what}: every part is cut alike`).toBe(1);
           expect(slices[0] > 1, what).toBe(label !== "tiny" && label !== "8K");
+          // Each producer's ffv1 encode runs on as many threads as it cuts slices (one when it cuts none).
+          for (const step of plan.steps!) {
+            const codec = step.args.indexOf("-c:v");
+            expect(step.args[codec + 1], what).toBe("ffv1");
+            expect(
+              step.args[step.args.indexOf("-threads:v", codec) + 1],
+              `${what}: the producer's encode`,
+            ).toBe(String(Math.max(1, sliceCount(step.args))));
+          }
           // The encoder the final really runs decides, not the request: the chip's codec, or x264.
           const codec = plan.args[plan.args.lastIndexOf("-c:v") + 1];
           expect(codec === "libx264", `${what}: ${codec}`).toBe(!parallel);
