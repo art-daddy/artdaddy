@@ -2,8 +2,9 @@
 // command, and delivers today's frames (art-daddy/backlog#474, the retry that every later fix of its phase 2 relies on).
 //
 // When the graphics chip encodes, the streamed engine's final step reads its lossless intermediate on as many threads as the producers cut it
-// into slices: faster, and a few frames hungrier (a 4K chip export: +6.4% and +7.1% of its memory, measured for #140). Today's command, the one
-// every export before #474 ran, reads it on one thread. Judged on what the processes did and made, for a real export through the export door,
+// into slices: faster, and a few frames hungrier (a 4K chip export: +6.4% and +7.1% of its memory on 4 threads, measured for #140; more on
+// the 8 slices the producers cut since #148). Today's command, the one every export before #474 ran, reads it on one thread. Judged on what
+// the processes did and made, for a real export through the export door,
 // with the shipped ffmpeg; FakeJobs plays the app process and holds the job to a forced low cap of its own (the app's own ceiling is three
 // quarters of the free memory and at least 3.5 GiB, which no export this small reaches). The export runs on the chip (this PC's chip is said
 // to have passed its test); the app process played here encodes every final on x264 instead, one thread, the same settings each time,

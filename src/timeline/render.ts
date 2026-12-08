@@ -2888,9 +2888,10 @@ export function intermediateSlices(width: number, height: number): number {
  *  encodes keeps one thread too: x264 is that export's slowest stage, and reading on four threads made the 4K x264
  *  export about 6% SLOWER in the real app (QA of art-daddy/artdaddy#140, 8 Dec 2026: 191.8 and 192.8 s on one thread, 202.1 and 206.4 s on four,
  *  one same-window pair), so its command stays the command it was before #474. The streamed engine has only the normal rung (exportPlan.ts), so
- *  no rung changes this count. The read on the slices holds a few frames more (a 4K export the chip encodes: +6.4% and +7.1% of its memory,
- *  measured for #140), so it is a setting that spends memory for speed: a frugal export (ExportOptions `frugal`) reads on one thread, as every
- *  export did before #474. */
+ *  no rung changes this count. The read on the slices holds a few frames more (a 4K export the chip encodes: +6.4% and +7.1% of its memory
+ *  on 4 threads, measured for #140; on 8, the final +50 to +61 MiB more on the lab's 4K E4 commands, one to two decoded frames per added thread,
+ *  8 Dec 2026), so it is a setting that spends memory for speed: a frugal export (ExportOptions `frugal`) reads on one thread, as every export
+ *  did before #474. */
 function intermediateDecoder(slices: number, onChip: boolean): string[] {
   return ["-threads:v", String(onChip && Number.isInteger(slices) && slices > 1 ? slices : 1)];
 }

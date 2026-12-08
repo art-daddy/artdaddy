@@ -754,7 +754,8 @@ export interface ExportOptions {
    *  an export whose frugal build is another command spends extra memory (render.ts `spendsExtraMemory`), and one that
    *  stops for memory is started again frugal (exportRestart.ts, the row `extra_memory`). Today's settings that spend it:
    *  the streamed final's read of its intermediate on as many threads as it has slices, when the graphics chip encodes
-   *  (render.ts `intermediateDecoder`; measured +6.4% and +7.1% of a 4K chip export's memory). A frugal plan never
+   *  (render.ts `intermediateDecoder`; measured +6.4% and +7.1% of a 4K chip export's memory on 4 threads, and more on
+   *  the 8 the producers' slices give it now: the final one to two decoded frames more per added thread). A frugal plan never
    *  changes what is made, only how. */
   frugal?: boolean;
   resolution?: ExportResolution;
