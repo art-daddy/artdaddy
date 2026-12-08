@@ -119,6 +119,9 @@ async function pattern(fps: number, seconds: number): Promise<string> {
     "-f", "lavfi", "-i", `testsrc2=s=3840x2160:r=${fps}:d=${seconds},noise=alls=6:allf=t`,
     "-f", "lavfi", "-i", `sine=frequency=440:sample_rate=48000:duration=${seconds}`,
     "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p", "-g", String(fps),
+    // Tagged as a camera's or a phone's file is: BT.709, standard range, chroma on the left. The export must give the streamed engine's
+    // pictures whatever the tags (they decide what the watermark and the end card are converted with).
+    "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", "-chroma_sample_location", "left",
     "-c:a", "aac", "-b:a", "128k", "-shortest", file,
   ]); // prettier-ignore
   return (sources[key] = file);
