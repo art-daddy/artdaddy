@@ -1,9 +1,8 @@
 // The timeline sweep (scripts/uisweep: real pointer and keys, judged on the saved project) on the real app, under a QA
 // identity, so that it can run on the lab PC.
 //
-// Why a launcher of its own: the sweep's documented start, `npx tauri dev`, builds under the default identity (the owner's
-// saved sign-in, his web view profile, his `artdaddy://` link), which the qa skill's rule 12 forbids; and the launchers
-// tried since failed (art-daddy/backlog#461): one found no Tauri IPC on the page, and in the other the sweep's first
+// Why a launcher of its own: the sweep's documented start is a developer's `npx tauri dev`, and the launchers tried
+// before this one failed (art-daddy/backlog#461): one found no Tauri IPC on the page, and in the other the sweep's first
 // scenario timed out and the connection closed for the 100 after it. That timeout was not the connection: the app asks
 // "Clip and project differ" in a native message box when a 16:9 clip is placed on the sweep's 9:16 project, nothing answered
 // it, and `addClip` waited for it. This launcher answers that one question (Keep Current) while the sweep runs.
@@ -11,24 +10,28 @@
 //   python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/uisweep/run.mjs [filter] [--run <folder>]
 //   ... e2e/desktop/uisweep/run.mjs --clean <an earlier run's folder> [--run <folder>]
 //
-// The QA app shares the owner's projects folder and project list (art-daddy/backlog#465), so a run touches only what it
-// made (art-daddy/artdaddy#136, round 2). In order:
-//   - it runs nothing if anything holds the MCP port (the owner's app, another run): the app takes it, and every
-//     `artdaddy-*` tool on the PC would reach this app; nor if the project list cannot be read;
+// The QA app is a test build (art-daddy/backlog#465): its own identifier, data folder, saved sign-in and link, never the
+// installed app's. It shares the test builds' projects folder and project list with every other test build, so a run
+// touches only what it made (art-daddy/artdaddy#136, round 2). In order:
+//   - it runs nothing if anything holds the sweep app's own MCP port (mcpPort.mjs) or the debugging port it would use,
+//     nor if the project list cannot be read; whoever holds 19787 (the installed app's MCP port) is only recorded;
 //   - it reads the projects as they stand (before.json; the list is read, never written) and starts an empty record
 //     (projects-created.jsonl) for the sweep to write each project it makes into, by the id the app gives it
 //     (scripts/uisweep/lib/ledger.mjs);
 //   - it starts the stand-in service (scripts/qa/standInServer.mjs: 503 for everything but the build check, never 401 on a
 //     sign-in route) and refuses to go on unless that child itself says it is listening and alone holds the port
-//     (standIn.mjs): the app shares the installed app's saved sign-in (art-daddy/backlog#442), so it must never reach
-//     another program on that port;
-//   - it builds the shell from THIS worktree under the MCP lane's identity (mcp/app.mjs: `com.artdaddy.qa.mcp`, its own link
-//     scheme, the window titled as a test, the web view's storage in the run folder), serves the page from Vite against
-//     the stand-in and starts the app;
-//   - it proves it is THAT app (identifier, version, the process's command line, the MCP port's holder), then closes its
-//     own debugging connection, so that the sweep's is the only one on the page;
+//     (standIn.mjs): the app must never reach another program on that port. If the stand-in stops after that, the run
+//     stops at once: the sweep and the app are ended, nothing is started again, and the run exits 2;
+//   - it builds the shell from THIS worktree under the MCP lane's identity (mcp/app.mjs: `com.artdaddy.qa.mcp`, product
+//     name `artdaddy-qa-mcp`, its own link scheme, the window titled as a test, the web view's storage in the run folder),
+//     and starts it only when webdriver.mjs `pickTestBuild()` verifies that very file as a test build compiled under this
+//     identity; it serves the page from Vite against the stand-in, with the sweep's own MCP port, and starts the app;
+//   - it proves it is THAT app: the debugging port is held by the app's own web view (a child of its process), then the
+//     identifier, version, the process's command line, and that the app holds its own MCP port and not 19787; then it
+//     closes its own debugging connection, so that the sweep's is the only one on the page;
 //   - it runs scripts/uisweep/run.mjs against the app's own debugging port and passes its exit code on (the sweep exits 1
-//     when a scenario fails; a KNOWN BAD one is expected to);
+//     when a scenario fails; a KNOWN BAD one is expected to). The sweep is told the app's pid and connects only while the
+//     port is that app's web view's (scripts/uisweep/lib/appOwner.mjs); so does every later connection of the launcher;
 //   - it removes exactly the ids in the record, through the app's own removal (folder and list entry), never one picked
 //     by a name prefix or by which folders are new, and never one that was there before the run. If the app has died or
 //     its page cannot be reached, it starts the QA app once more for that. It opens no project: the only one it closes
@@ -36,36 +39,49 @@
 //   - it quits the app the way a person does (File > Exit; its process tree is ended if that does not work), stops the
 //     page server and the stand-in, and checks on disk that every recorded id is gone from both the folder and the list,
 //     and that nothing that was there before is gone;
-//   - it reports the list's `activeProjectId` before and after, and warns (art-daddy/backlog#465) when they differ: it does
-//     not write the list or open a project to put it back (the scrum master's rule until the owner decides #465).
+//   - it reports the test builds' `activeProjectId` before and after, and warns when they differ: it does not write the
+//     list or open a project to put it back.
 // With --clean <folder> it does only the clean-up for an earlier run (that run's record and before.json): for a run whose
 // launcher was itself stopped, or one that left an id behind.
 //
 // Exit: the sweep's own (0: every scenario as expected; 1: a scenario failed, or none ran), 2: anything else wrong, named
 // in report.json's `problems` (nothing run, a recorded project left in the folder or the list, a project lost, the app
-// died or its page was lost, a paid route asked for, the app still running). --clean: 0 when every recorded id is gone.
+// died or its page was lost, the stand-in stopped, a paid route asked for, the app still running). --clean: 0 when every
+// recorded id is gone.
 import { randomBytes } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 
+import { APP_PID_ENV, assertAppOwnsPort } from "../../../scripts/uisweep/lib/appOwner.mjs";
 import { LEDGER_ENV, RUN_ENV, parseLedger } from "../../../scripts/uisweep/lib/ledger.mjs";
 import { connectPage } from "../export/cdp.mjs";
 import {
   App,
+  CDP_PORT,
   IDENTIFIER,
   MCP_PORT,
+  PRODUCT_NAME,
   WINDOW_TITLE,
   artdaddyProcesses,
   buildShell,
   cleanEnv,
+  exePath,
   portHolder,
   processCommandLine,
   root,
   sleep,
-  startPage,
 } from "../mcp/app.mjs";
-import { projectsRoot } from "../webdriver.mjs";
+import { compiledIdentities, noTestBuild, pickTestBuild, projectsRoot } from "../webdriver.mjs";
+import { SWEEP_MCP_PORT, startSweepPage } from "./mcpPort.mjs";
 import {
   activeProjectWarning,
   appearedSince,
@@ -76,7 +92,7 @@ import {
   snapshot,
   unrecorded,
 } from "./projects.mjs";
-import { startStandIn } from "./standIn.mjs";
+import { portListeners, startStandIn } from "./standIn.mjs";
 
 // The page's CSS (Tailwind through PostCSS) finds its config from the working folder: run from the worktree, wherever
 // this was started from (started elsewhere, the page never draws its menu).
@@ -152,11 +168,14 @@ const report = {
   head: git("rev-parse", "HEAD"),
   status: git("status", "--short").split(/\r?\n/).filter(Boolean),
   identifier: IDENTIFIER,
+  productName: PRODUCT_NAME,
   windowTitle: WINDOW_TITLE,
+  mcpPort: SWEEP_MCP_PORT,
   filter: cleanFrom ? null : filter,
   run,
   ledger: ledgerFile,
   fault: FAULT || null,
+  projectList: listFile,
   activeProjectIdBefore: found.activeProjectId,
   projectsBefore: {
     entries: found.ids.length,
@@ -178,43 +197,142 @@ const note = (text) => {
   console.log(`note: ${text}`);
 };
 
+/** The app this run starts, and the sweep while it runs: what a stop of the stand-in ends at once. */
+let app = null;
+let sweepChild = null;
+/** How the stand-in stopped (its exit code or signal), once it has stopped after it was proven up. */
+let standInStopped = null;
+
+/** The stand-in stopped after it was proven up: the app must not go on sending requests to a port nobody vouches for
+ *  (another program could take it), so the sweep and the app are ended now, nothing is started again, and the run fails. */
+function stopForStandIn(how) {
+  standInStopped = String(how);
+  try {
+    problem(
+      `the stand-in stopped during the run (${how}): the run stops here; the sweep and the app are ended, and the app is not started again`,
+    );
+    if (sweepChild?.pid && sweepChild.exitCode === null)
+      spawnSync("taskkill.exe", ["/PID", String(sweepChild.pid), "/T", "/F"], { stdio: "ignore" });
+    if (app?.running()) app.kill();
+    save();
+  } catch (e) {
+    console.error(`stopping after the stand-in stopped: ${String(e?.stack ?? e)}`);
+  }
+}
+
+const samePath = (a, b) =>
+  process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+
+/** The build about to be started, verified the way the lanes' picker verifies one (webdriver.mjs pickTestBuild:
+ *  followed through every link, judged by its real path and the identity compiled into it): it must be the test build
+ *  the picker picks, and compiled under this lane's product name. Throws otherwise; nothing is started. */
+function verifiedBuild() {
+  const target = process.env.CARGO_TARGET_DIR || path.join(root, "src-tauri", "target");
+  const read = new Map();
+  const { picked, refused } = pickTestBuild({
+    target,
+    names: ["shipped"],
+    identities: (files) => {
+      const ids = compiledIdentities(files);
+      for (const [file, id] of ids) read.set(file, id);
+      return ids;
+    },
+  });
+  let built;
+  try {
+    built = realpathSync.native(exePath());
+  } catch {
+    built = exePath();
+  }
+  if (!picked || !samePath(picked, built))
+    throw new Error(
+      `the build at ${exePath()} is not the test build the picker verifies (it picks ${picked ?? "none"}): ${noTestBuild(refused)}`,
+    );
+  const id = read.get(picked);
+  if (id?.value !== PRODUCT_NAME)
+    throw new Error(
+      `${picked} was compiled as ${id ? `"${id.value}"` : "nothing readable"}, not as this lane's ${PRODUCT_NAME}: it is not started`,
+    );
+  return { picked, compiled: id.value };
+}
+
+/** A connection to the app's page made only while its debugging port is held by the app's own web view, checked before
+ *  the connection and once it is made (scripts/uisweep/lib/appOwner.mjs). */
+async function ownConnection(ms) {
+  assertAppOwnsPort(app.cdpPort, app.pid);
+  const d = await connectPage(app.cdpPort, ms, () => !app.running());
+  try {
+    assertAppOwnsPort(app.cdpPort, app.pid);
+  } catch (e) {
+    d.close();
+    throw e;
+  }
+  return d;
+}
+
 /** Start the app and prove it is this run's QA build; the first launch's facts also stay at the top of the report. */
-async function launchAndProve(app, label) {
+async function launchAndProve(label) {
+  if (standInStopped !== null)
+    throw new Error(`the stand-in has stopped (${standInStopped}): the app is not started`);
+  const build = verifiedBuild();
+  // App.launch takes the next debugging port; another program holding it would get this run's clicks.
+  const cdpPort = CDP_PORT + app.launches.length;
+  const cdpHeld = portListeners(cdpPort);
+  if (cdpHeld.length)
+    throw new Error(
+      `the debugging port ${cdpPort} is held by pid ${cdpHeld.join(", ")}: the app is not started`,
+    );
   const launch = await app.launch(label);
+  let cdpHolder;
+  try {
+    cdpHolder = assertAppOwnsPort(app.cdpPort, app.pid);
+  } catch (e) {
+    app.kill();
+    throw e;
+  }
   const proof = {
     label,
     pid: app.pid,
     cdpPort: app.cdpPort,
+    cdpHolder,
+    build,
     ...launch,
     commandLine: processCommandLine(app.pid),
     version: await app.d.eval("window.__TAURI_INTERNALS__.invoke('plugin:app|version')"),
     identifier: await app.d.eval("window.__TAURI_INTERNALS__.invoke('plugin:app|identifier')"),
-    mcpPortHolder: portHolder(MCP_PORT),
   };
+  // The page opens its MCP door while it boots: wait for it on the sweep's own port.
+  for (let i = 0; i < 60 && portHolder(SWEEP_MCP_PORT) !== app.pid; i += 1) await sleep(500);
+  proof.mcpPortHolder = portHolder(SWEEP_MCP_PORT);
+  proof.sharedMcpPortHolder = portHolder(MCP_PORT);
   report.launches.push(proof);
   if (report.launches.length === 1)
     Object.assign(report, {
       launch,
       pid: proof.pid,
       cdpPort: proof.cdpPort,
+      build,
       commandLine: proof.commandLine,
       version: proof.version,
       identifierReported: proof.identifier,
       mcpPortHolder: proof.mcpPortHolder,
+      sharedMcpPortHolder: proof.sharedMcpPortHolder,
     });
   save();
   if (proof.identifier !== IDENTIFIER)
     throw new Error(`the app reports identifier ${proof.identifier}, not ${IDENTIFIER}`);
   if (proof.mcpPortHolder !== app.pid)
     throw new Error(
-      `port ${MCP_PORT} is held by ${proof.mcpPortHolder}, not this run's app (${app.pid})`,
+      `port ${SWEEP_MCP_PORT} (the sweep app's MCP port) is held by ${proof.mcpPortHolder}, not this run's app (${app.pid})`,
     );
+  if (proof.sharedMcpPortHolder === app.pid)
+    throw new Error(`this run's app (${app.pid}) holds ${MCP_PORT}, the installed app's MCP port`);
   return proof;
 }
 
-/** Run the sweep as a child on the app's debugging port, with this run's record; its output goes to the console and to
- *  `sweep.log`. */
-function runSweep(cdpPort) {
+/** Run the sweep as a child on the app's debugging port, with this run's record and the app's pid (the sweep connects
+ *  only to that app's page); its output goes to the console and to `sweep.log`. */
+function runSweep() {
   return new Promise((resolve) => {
     const out = [];
     const child = spawn(
@@ -226,10 +344,16 @@ function runSweep(cdpPort) {
       ],
       {
         cwd: root,
-        env: cleanEnv({ CDP_PORT: String(cdpPort), [LEDGER_ENV]: ledgerFile, [RUN_ENV]: run }),
+        env: cleanEnv({
+          CDP_PORT: String(app.cdpPort),
+          [APP_PID_ENV]: String(app.pid),
+          [LEDGER_ENV]: ledgerFile,
+          [RUN_ENV]: run,
+        }),
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
+    sweepChild = child;
     const take = (chunk) => {
       out.push(chunk);
       process.stdout.write(chunk);
@@ -237,6 +361,7 @@ function runSweep(cdpPort) {
     child.stdout.on("data", take);
     child.stderr.on("data", take);
     child.on("close", (status, signal) => {
+      sweepChild = null;
       writeFileSync(path.join(runDir, "sweep.log"), Buffer.concat(out));
       resolve({ status, signal });
     });
@@ -368,8 +493,8 @@ async function removeThroughApp(d, ids) {
 
 /** Remove what the record says this run made. First through the app this run started, if it still runs and its page
  *  answers; if it has died or its page is lost (or, with --clean, no app is running yet), through the QA app started
- *  once more. Whether it worked is checked afterwards, on disk. */
-async function cleanUp(app) {
+ *  once more, unless the stand-in has stopped. Whether it worked is checked afterwards, on disk. */
+async function cleanUp() {
   const record = existsSync(ledgerFile)
     ? parseLedger(readFileSync(ledgerFile, "utf8"), run)
     : { ids: [], created: [], unresolved: [], ignored: 0 };
@@ -393,7 +518,7 @@ async function cleanUp(app) {
   else {
     try {
       // The sweep's connection is closed by now; this one removes the projects and then quits the app.
-      app.d = await connectPage(app.cdpPort, 30_000, () => !app.running());
+      app.d = await ownConnection(30_000);
       const attempt = await removeThroughApp(app.d, pending());
       report.cleanUp.attempts.push({ pid: app.pid, ...attempt });
       if (attempt.lost)
@@ -406,12 +531,18 @@ async function cleanUp(app) {
   if (!why || !pending().length) return;
 
   const ids = pending();
+  if (standInStopped !== null) {
+    problem(
+      `${why}, and the stand-in has stopped, so the QA app is not started again to remove ${ids.join(", ")}`,
+    );
+    return;
+  }
   if (app.pid) problem(`${why}: the QA app is started once more to remove ${ids.join(", ")}`);
   else note(`${why}: the QA app is started to remove ${ids.join(", ")}`);
   try {
     if (app.running()) await app.stop(); // an app that runs but cannot be reached: only this run's own process tree
     app.d = null;
-    await launchAndProve(app, "clean-up");
+    await launchAndProve("clean-up");
     const attempt = await removeThroughApp(app.d, pending());
     report.cleanUp.attempts.push({ pid: app.pid, ...attempt });
     if (attempt.lost) problem(`the restarted app's page was lost too (${attempt.lost})`);
@@ -429,38 +560,47 @@ async function main() {
   if (found.listError)
     throw new Error(`the project list cannot be read (${found.listError}): nothing run`);
   report.othersAtStart = artdaddyProcesses();
-  const holder = portHolder(MCP_PORT);
+  const holder = portHolder(SWEEP_MCP_PORT);
   if (holder !== null)
     throw new Error(
-      `port ${MCP_PORT} is held by pid ${holder} (${processCommandLine(holder).slice(0, 160)}): nothing run`,
+      `port ${SWEEP_MCP_PORT}, the sweep app's MCP port, is held by pid ${holder} (${processCommandLine(holder).slice(0, 160)}): nothing run`,
     );
+  // The installed app's MCP port is not this run's: whoever holds it is recorded, and left alone.
+  const shared = portHolder(MCP_PORT);
+  report.sharedMcpPortHolderAtStart = shared
+    ? { pid: shared, commandLine: processCommandLine(shared).slice(0, 160) }
+    : null;
 
   const standIn = await startStandIn({
     root,
     port: API_PORT,
     log: path.join(runDir, "stand-in.log"),
     describe: (pid) => processCommandLine(pid).slice(0, 160),
+    onEnded: stopForStandIn,
   });
   report.standIn = { url: standIn.url, pid: standIn.pid };
   save();
-  const app = new App(runDir);
+  app = new App(runDir);
   let page = null;
   let sweep = null;
   try {
     report.shell = buildShell(path.join(runDir, "cargo.log"));
     save();
-    if (portHolder(MCP_PORT) !== null)
-      throw new Error(`port ${MCP_PORT} was taken while the shell was built: nothing run`);
-    page = await startPage(standIn.url);
+    if (portHolder(SWEEP_MCP_PORT) !== null)
+      throw new Error(`port ${SWEEP_MCP_PORT} was taken while the shell was built: nothing run`);
+    page = await startSweepPage(standIn.url);
     if (!cleanFrom) {
-      await launchAndProve(app, "sweep");
+      await launchAndProve("sweep");
       // One debugging client on the page while the sweep runs: this one goes first.
       app.d.close();
       app.d = null;
+      if (standInStopped !== null)
+        throw new Error(`the stand-in has stopped (${standInStopped}): the sweep is not started`);
+      assertAppOwnsPort(app.cdpPort, app.pid);
       const t0 = Date.now();
       const boxes = startBoxAnswerer(app.pid);
       try {
-        sweep = await runSweep(app.cdpPort);
+        sweep = await runSweep();
       } finally {
         await boxes.stop();
         report.boxesAnswered = boxes.answered;
@@ -473,7 +613,7 @@ async function main() {
     }
   } finally {
     try {
-      await cleanUp(app);
+      await cleanUp();
     } catch (e) {
       problem(`the clean-up: ${String(e?.stack ?? e)}`);
     }
@@ -481,7 +621,7 @@ async function main() {
     let quit = !app.running();
     if (!quit) {
       try {
-        if (!app.d) app.d = await connectPage(app.cdpPort, 30_000, () => !app.running());
+        if (!app.d) app.d = await ownConnection(30_000);
         quit = await app.quit();
       } catch (e) {
         quit = !app.running();
@@ -493,12 +633,15 @@ async function main() {
       for (let i = 0; i < 150 && app.running(); i += 1) await sleep(100);
       problem("the app did not quit through File > Exit; its process tree was ended");
     }
-    await page?.close().catch(() => {});
-    if (standIn.ended() !== null)
+    // Vite's close can wait for ever on a dependency scan the page never finished (an app ended before its page loaded,
+    // as when the stand-in stopped): the page server's socket is closed at once, and the run does not wait past that.
+    await Promise.race([page?.close().catch(() => {}), sleep(10_000)]);
+    if (standIn.ended() !== null && standInStopped === null)
       problem(`the stand-in stopped during the run (${standIn.ended()})`);
     report.standInRequests = standIn.lines().slice(1);
     report.paidRoutesCalled = report.standInRequests.filter((l) => /\s\/ai\//.test(l));
     standIn.close();
+    report.sharedMcpPortHolderAtEnd = portHolder(MCP_PORT);
     report.ended = new Date().toISOString();
   }
   return sweep;

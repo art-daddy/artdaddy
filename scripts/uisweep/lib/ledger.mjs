@@ -1,10 +1,11 @@
 // The sweep's record of the projects it makes, for whoever removes them afterwards (the launcher,
 // e2e/desktop/uisweep/run.mjs).
 //
-// The projects folder and the project list are shared with the owner's own app (art-daddy/backlog#465), so a clean-up may
-// remove only what this run made, and it must know that by the id the app gave, never by a name prefix or by which
-// folders are new: those also match his projects and other runs' (art-daddy/artdaddy#136, review finding 1). So the run
-// writes one JSON line per event, synchronously, the moment it happens:
+// The projects folder and the project list are the test builds' (art-daddy/backlog#465), shared by every test build, so a
+// clean-up may remove only what this run made, and it must know that by the id the app gave, never by a name prefix or
+// by which folders are new: those also match other runs' projects and a person's own dev projects
+// (art-daddy/artdaddy#136, review finding 1). So the run writes one JSON line per event, synchronously, the moment it
+// happens:
 //
 //   {"run":"<the launcher's nonce>","event":"creating","name":"<the exact name>","at":"..."}   before Create is pressed
 //   {"run":"...","event":"created","name":"...","id":"<the app's id>","at":"..."}             as soon as the app opens it

@@ -11,10 +11,24 @@ import {
   pageTarget,
   pressKey,
 } from "../../cdp.mjs";
+import { APP_PID_ENV, assertAppOwnsPort } from "./appOwner.mjs";
 
+/** Connect to the app's page. Started by the launcher, the sweep drives only the app the launcher names: the debugging
+ *  port must be held by that app's own web view, before the connection is made and once it is (lib/appOwner.mjs). */
 export async function open() {
+  const appPid = process.env[APP_PID_ENV];
+  const port = process.env.CDP_PORT ?? "9222";
+  if (appPid) assertAppOwnsPort(port, appPid);
   const events = [];
   const cdp = await connect(await pageTarget(), (m) => events.push(m));
+  if (appPid) {
+    try {
+      assertAppOwnsPort(port, appPid);
+    } catch (e) {
+      cdp.close();
+      throw e;
+    }
+  }
   await cdp.send("DOM.enable").catch(() => {});
   await cdp.send("Runtime.enable").catch(() => {});
   return new Driver(cdp, events);

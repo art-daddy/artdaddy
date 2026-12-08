@@ -1,16 +1,19 @@
 // The stand-in service the lane's app talks to, started so that the app can only ever reach THIS process.
 //
-// The app sends every request to http://127.0.0.1:<port>, with the saved sign-in it shares with the installed app
-// (art-daddy/backlog#442, #99): a server that answered a sign-in route with 401 would sign the owner out of his own app.
-// Round 1 took the stand-in as up as soon as anything answered on the port, so when another program held the port the
-// spawned stand-in died on it unseen and the app was launched against the other program (art-daddy/artdaddy#136, review
-// finding 5). Here the stand-in is up only when:
+// The app sends every request to http://127.0.0.1:<port>, with whatever saved sign-in it has: its own since
+// art-daddy/backlog#442 (a QA build keeps its own), the installed app's from a build made before that. A server that
+// answered a sign-in route with 401 would clear it. Round 1 took the stand-in as up as soon as anything answered on the
+// port, so when another program held the port the spawned stand-in died on it unseen and the app was launched against the
+// other program (art-daddy/artdaddy#136, review finding 5). Here the stand-in is up only when:
 //   - nothing listens on the port before it is started;
 //   - the child itself prints its line "QA stand-in service on <url>" (scripts/qa/standInServer.mjs prints it once it is
 //     listening);
 //   - it is then the only process listening on the port, on any address;
-//   - a request with a fresh nonce sent to the url shows up in the child's own request lines.
-// Its start error, its exit or no line in time is a refusal, before any app starts, and the child is ended.
+//   - a request with a fresh nonce sent to the url shows up in the child's own request lines, and the child is still
+//     running when the start returns.
+// Its start error, its exit or no line in time is a refusal, before any app starts, and the child is ended. Once it is up,
+// its stop is reported at once to `onEnded` (the confirmation of round 2: a stand-in that stopped after it was up was
+// noticed only when the run ended, after the app had run without it); closing it is not a stop.
 import { randomBytes } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import http from "node:http";
@@ -49,7 +52,8 @@ export function portListeners(port) {
   return [...pids].sort((a, b) => a - b);
 }
 
-/** Start the stand-in and prove it is the one answering on `port`; throws (having ended it) otherwise. */
+/** Start the stand-in and prove it is the one answering on `port`; throws (having ended it) otherwise. Once it is up,
+ *  `onEnded(how)` is told at once if it stops (its exit code or signal); `close()` is not a stop. */
 export async function startStandIn({
   root,
   port,
@@ -58,6 +62,7 @@ export async function startStandIn({
   script = path.join(root, "scripts", "qa", "standInServer.mjs"),
   listeners = portListeners,
   describe = () => "",
+  onEnded = () => {},
 }) {
   const url = `http://127.0.0.1:${port}`;
   const named = (pids) =>
@@ -78,6 +83,13 @@ export async function startStandIn({
   let partial = "";
   let errors = "";
   let ended = null;
+  // `up` once the start has proven it and returned; `closing` once the launcher ends it on purpose.
+  let up = false;
+  let closing = false;
+  child.on("exit", (code, signal) => {
+    ended = signal ?? code;
+    if (up && !closing) onEnded(ended);
+  });
   child.stdout.setEncoding("utf8");
   child.stderr.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
@@ -122,6 +134,7 @@ export async function startStandIn({
   });
 
   const end = () => {
+    closing = true;
     if (child.exitCode === null && child.signalCode === null) child.kill();
   };
   try {
@@ -141,6 +154,12 @@ export async function startStandIn({
     }
     if (!seen)
       throw new Error(`a request to ${url}${probe} never reached the stand-in (pid ${child.pid})`);
+    // Nothing is awaited from here to the return: a stop before this line is a refusal, one after it goes to onEnded.
+    if (ended !== null)
+      throw new Error(
+        `the stand-in (pid ${child.pid}) stopped (${ended}) while it was being proven`,
+      );
+    up = true;
   } catch (e) {
     end();
     throw e;

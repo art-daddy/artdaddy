@@ -1,12 +1,12 @@
 // The stand-in's start, without an app: the launcher's app may only ever talk to the stand-in it started
-// (e2e/desktop/uisweep/standIn.mjs; art-daddy/artdaddy#136, review finding 5).
+// (e2e/desktop/uisweep/standIn.mjs; art-daddy/artdaddy#136, review finding 5 and the confirmation of round 2).
 //
 //   node --test e2e/desktop/uisweep/standIn.test.mjs
 //
 // Round 1 took any HTTP answer on the port as the stand-in being up; when another program held the port the spawned
-// stand-in died unseen and the app was started against the other program (which, with the saved sign-in every QA build
-// shares, could sign the owner out: art-daddy/backlog#442). Windows only: the port's holders come from the OS's own
-// table, as the launcher reads them.
+// stand-in died unseen and the app was started against the other program (which could answer the app's saved sign-in
+// with a 401 and clear it: art-daddy/backlog#442). Round 2 noticed a stand-in that stopped after it was up only when the
+// run ended. Windows only: the port's holders come from the OS's own table, as the launcher reads them.
 import assert from "node:assert/strict";
 import http from "node:http";
 import path from "node:path";
@@ -137,5 +137,34 @@ test(
     }
     for (let i = 0; i < 50 && portListeners(port).length; i += 1) await sleep(100);
     assert.deepEqual(portListeners(port), []);
+  },
+);
+
+test(
+  "once it is up, a stop of the stand-in is reported at once; closing it is not a stop",
+  windowsOnly,
+  async () => {
+    const stops = [];
+    const standIn = await startStandIn({
+      root,
+      port: await freePort(),
+      onEnded: (how) => stops.push(how),
+    });
+    // It ends the way a crash ends it: nothing in the launcher asked it to.
+    process.kill(standIn.pid);
+    for (let i = 0; i < 50 && !stops.length; i += 1) await sleep(100);
+    assert.equal(stops.length, 1, "the stand-in stopped and the launcher was not told");
+    assert.notEqual(standIn.ended(), null);
+
+    const closed = await startStandIn({
+      root,
+      port: await freePort(),
+      onEnded: (how) => stops.push(`closed: ${how}`),
+    });
+    closed.close();
+    for (let i = 0; i < 50 && alive(closed.pid); i += 1) await sleep(100);
+    await sleep(300);
+    assert.equal(alive(closed.pid), false, `the stand-in ${closed.pid} was left running`);
+    assert.equal(stops.length, 1, `closing it was reported as a stop: ${stops.join(", ")}`);
   },
 );

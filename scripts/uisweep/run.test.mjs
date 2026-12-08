@@ -1,11 +1,11 @@
 // The sweep's start leaves every project it did not make where it was.
 //
-// It used to begin by deleting every `uisweep_*` folder in the projects folder, which the owner's app shares: a project
-// of his whose id starts that way, or another run's fixture, went with it, and its entry stayed in his project list
-// pointing at nothing (art-daddy/artdaddy#136, review finding 1). A run now removes only the projects it recorded making,
-// through the app (e2e/desktop/uisweep/run.mjs). This starts the real sweep against a scratch data folder that already
-// holds such projects, with no app to reach, and checks that the sweep got as far as looking for the app's page and
-// that every folder and the list are byte for byte what they were.
+// It used to begin by deleting every `uisweep_*` folder in the projects folder, which every test build shares (the owner's
+// app shared it too until art-daddy/backlog#465): another run's fixture, or a person's own dev project whose id starts that
+// way, went with it, and its entry stayed in the project list pointing at nothing (art-daddy/artdaddy#136, review finding
+// 1). A run now removes only the projects it recorded making, through the app (e2e/desktop/uisweep/run.mjs). This starts
+// the real sweep against a scratch data folder that already holds such projects, with no app to reach, and checks that the
+// sweep got as far as looking for the app's page and that every folder and the list are byte for byte what they were.
 import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -14,8 +14,10 @@ import { afterEach, describe, expect, it } from "vitest";
 
 const ROOT = path.resolve(import.meta.dirname, "..", "..");
 const SWEEP = path.join(ROOT, "scripts", "uisweep", "run.mjs");
+// The test builds' data folder: where the app under test, and the sweep (e2e/desktop/webdriver.mjs projectsRoot), keep
+// the projects since art-daddy/backlog#465.
 const DATA_FOLDER = JSON.parse(readFileSync(path.join(ROOT, "src", "brand.json"), "utf8")).identity
-  .dataFolder;
+  .testDataFolder;
 
 /** The app's data folder for a user whose profile folders all point at `base` (e2e/desktop/webdriver.mjs, projectsRoot). */
 const dataRoot = (base) =>
@@ -125,4 +127,73 @@ describe("the sweep's start", () => {
     expect(files(data)).toEqual(before);
     expect(statSync(path.join(data, "projects.json")).mtimeMs).toBe(registryWritten);
   }, 60_000);
+});
+
+/** A debugging port in a process of its own, as an app's web view holds one: this test's process starts it, so it is
+ *  this process's child. It answers the page list with no page, and records each request. */
+async function debuggingPortInAChild() {
+  const script = `
+    const http = require("node:http");
+    const server = http.createServer((req, res) => {
+      console.log("REQ " + req.method + " " + req.url);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("[]");
+    });
+    server.listen(0, "127.0.0.1", () => console.log("PORT " + server.address().port));`;
+  const child = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "ignore"] });
+  const asked = [];
+  let out = "";
+  const port = await new Promise((resolve, reject) => {
+    child.stdout.on("data", (chunk) => {
+      out += chunk;
+      for (const line of out.split(/\r?\n/)) {
+        if (line.startsWith("PORT ")) resolve(Number(line.slice(5)));
+        if (line.startsWith("REQ ") && !asked.includes(line.slice(4))) asked.push(line.slice(4));
+      }
+    });
+    child.on("exit", () => reject(new Error("the debugging port's process ended")));
+  });
+  return { port, asked, pid: child.pid, close: () => child.kill() };
+}
+
+describe("the sweep's connection", () => {
+  it.skipIf(process.platform !== "win32")(
+    "asks nothing of a debugging port that the app the launcher named did not start, and connects to the one it did",
+    async () => {
+      const base = path.join(ROOT, "reports", "uisweep", `bind-test-${process.pid}-${Date.now()}`);
+      cleanup.push(() => rmSync(base, { recursive: true, force: true }));
+      mkdirSync(dataRoot(base), { recursive: true });
+      const home = { APPDATA: base, HOME: base, XDG_DATA_HOME: base };
+      const page = await debuggingPortInAChild();
+      cleanup.push(() => page.close());
+      // Another app: a process that did not start the debugging port's process.
+      const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+        stdio: "ignore",
+      });
+      cleanup.push(() => other.kill());
+
+      const refused = await sweep({
+        ...home,
+        CDP_PORT: String(page.port),
+        ARTDADDY_UISWEEP_APP_PID: String(other.pid),
+      });
+      // Whatever the port's process was asked has reached this process by now.
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      expect(page.asked, refused.out).toEqual([]);
+      expect(refused.status, refused.out).toBe(1);
+      expect(refused.out).toMatch(/not by the web view of the app this run started/);
+
+      // The process that started it, named as the app: the sweep goes on to ask it for its page.
+      const bound = await sweep({
+        ...home,
+        CDP_PORT: String(page.port),
+        ARTDADDY_UISWEEP_APP_PID: String(process.pid),
+      });
+      for (let i = 0; i < 30 && !page.asked.includes("GET /json"); i += 1)
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(page.asked, bound.out).toContain("GET /json");
+      expect(bound.status, bound.out).toBe(1);
+    },
+    60_000,
+  );
 });

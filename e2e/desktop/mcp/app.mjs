@@ -19,6 +19,9 @@ export const root = path.resolve(here, "..", "..", "..");
 
 export const IDENTIFIER = "com.artdaddy.qa.mcp";
 export const LINK_SCHEME = "artdaddy-qa-mcp";
+/** The product name compiled into the build (the exe's version resource), so a picker can tell it is a test build
+ *  without starting it (e2e/desktop/webdriver.mjs `pickTestBuild`). cargo keeps the executable's own name. */
+export const PRODUCT_NAME = "artdaddy-qa-mcp";
 export const WINDOW_TITLE = "ArtDaddy QA (test): MCP lane";
 export const MCP_PORT = 19787;
 export const PAGE_PORT = Number(process.env.ARTDADDY_QA_MCP_PAGE_PORT || 5391);
@@ -35,6 +38,7 @@ function shippedWindow() {
 export function tauriConfig() {
   return {
     identifier: IDENTIFIER,
+    productName: PRODUCT_NAME,
     build: { devUrl: PAGE_URL, beforeDevCommand: "", beforeBuildCommand: "" },
     // A merge patch replaces a list whole, so the shipped window is copied and only its title changes.
     app: { windows: [{ ...shippedWindow(), title: WINDOW_TITLE }] },
@@ -81,8 +85,9 @@ export function buildShell(log) {
 }
 
 /** The page's server: this worktree's source, no hot reload, the API on the lane's loopback stand-in, the e2e
- *  sign-in bypass, no Sentry. */
-export async function startPage(apiBase) {
+ *  sign-in bypass, no Sentry. `plugins` go after the app's own Vite plugins (the timeline sweep's launcher serves its
+ *  page with an MCP port of its own: e2e/desktop/uisweep/mcpPort.mjs). */
+export async function startPage(apiBase, { plugins = [] } = {}) {
   if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(apiBase ?? ""))
     throw new Error(`the page's API must be a loopback stand-in, not ${apiBase}`);
   Object.assign(process.env, {
@@ -96,6 +101,7 @@ export async function startPage(apiBase) {
     configFile: path.join(root, "vite.config.ts"),
     mode: "development",
     logLevel: "warn",
+    plugins,
     server: { host: "127.0.0.1", port: PAGE_PORT, strictPort: true, hmr: false, ws: false },
   });
   await server.listen();

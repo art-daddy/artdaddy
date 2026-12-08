@@ -1,6 +1,6 @@
 // What a sweep run made, what it must leave alone, and whether its clean-up worked, judged from the projects folder and
-// the project list (projects.json). The QA app shares both with the owner's own app (art-daddy/backlog#465), so nothing
-// here writes either: they are only read.
+// the project list (projects.json). The QA app keeps both in the test builds' data folder (art-daddy/backlog#465), which
+// every other test build shares, so nothing here writes either: they are only read.
 //
 // The rules (art-daddy/artdaddy#136, review findings 1 to 3):
 //   - a run removes exactly the ids it recorded creating (scripts/uisweep/lib/ledger.mjs), never one picked by a name
@@ -9,8 +9,8 @@
 //     leftover too, whatever the removal call answered;
 //   - a project that was there before the run and is gone after it is a loss; one that is there after it, was not
 //     before and is not in the run's record is reported (never removed);
-//   - the list's active project is read before and after, never put back: when it differs that is a warning naming
-//     art-daddy/backlog#465 (the owner's decision), not a failure.
+//   - the list's active project is read before and after, never put back: when it differs that is a warning, not a
+//     failure (the list is the test builds', shared with whatever other test build ran meanwhile).
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 
 export const ACTIVE_PROJECT_CARD = "art-daddy/backlog#465";
@@ -119,8 +119,9 @@ export function unrecorded(names, now) {
 export function activeProjectWarning(before, after) {
   if ((before ?? null) === (after ?? null)) return null;
   return (
-    `the project list's active project changed during this run (before: ${before ?? "none"}, after: ${after ?? "none"}). ` +
-    `The launcher does not write the list or open a project to put it back: that is the owner's decision, ${ACTIVE_PROJECT_CARD}.`
+    `the test builds' project list's active project changed during this run (before: ${before ?? "none"}, after: ${after ?? "none"}). ` +
+    `The launcher does not write the list or open a project to put it back; the list is the test builds' own, never the ` +
+    `installed app's (${ACTIVE_PROJECT_CARD}).`
   );
 }
 
