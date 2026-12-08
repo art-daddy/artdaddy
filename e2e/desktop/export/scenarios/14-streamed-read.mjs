@@ -332,10 +332,10 @@ async function watchedExport(t, file, { overwrite = false, label, onRunning, end
   return out;
 }
 
-/** Found by this lane on 8 Dec 2026 (QA of art-daddy/artdaddy#140): the final lays the watermark (a still read for exactly the video's
- *  length) over the intermediate and then joins the end card, and the video's last frame is sometimes missing, so the end card starts one
- *  frame early. It comes and goes on the same command (src/timeline/endCardJoin.smoke.e2e.ts). */
-const JOIN_BUG = "A watermarked streamed export sometimes loses the last frame of the video before the end card";
+/* Found by this lane on 8 Dec 2026 (QA of art-daddy/artdaddy#140, art-daddy/backlog#484): the final laid the watermark (a still read for
+ * exactly the video's length) over the intermediate and then joined the end card, and the video's last frame was sometimes missing, so the
+ * end card started one frame early, from run to run on the same command. Fixed in the same pull request (the overlay ends with the video,
+ * the mark is read a frame longer; src/timeline/endCardJoin.smoke.e2e.ts): every check of the join below is an ordinary check again. */
 
 /** The three frames around the join of the video and the end card (`videoFrames` is the video's length in frames), as small grey
  *  thumbnails: how far the video's last frame is from the one before it, and from the frame after it. `kept` is null when the two
@@ -370,7 +370,7 @@ async function judged(t, file, { width, height, seconds }) {
   const join = joinOf(file, Math.round(seconds * 30));
   if (!join) t.check("the frames around the end card's join can be read", false, "three frames expected");
   else if (join.kept === null) t.note(`the frame before the end card cannot be judged on this project: ${JSON.stringify(join)}`);
-  else t.knownBug(JOIN_BUG, "the frame before the end card is the video's own last frame", join.kept, JSON.stringify(join));
+  else t.check("the frame before the end card is the video's own last frame", join.kept, JSON.stringify(join));
   return { sha256: await sha256(file), bytes: info.size, frames, duration: info.duration, video: info.video, audio: info.audio, join };
 }
 
@@ -405,16 +405,14 @@ async function cardEnded(d, name, ms = 3600_000) {
 }
 
 /** The delivered 4K file of the stop scenarios, judged whole and against the file this project made before on the same encoder (the same
- *  project on the same encoder makes the same bytes: the first file made on each encoder is the reference for every later one), except
- *  where the two files differ at the end card's join (JOIN_BUG). */
+ *  project on the same encoder makes the same bytes: the first file made on each encoder is the reference for every later one). */
 async function judgedAgainstEarlier(t, how, file, encoder) {
   const got = await judged(t, file, { width: 3840, height: 2160, seconds: 30 });
   const reference = encoder === null ? shared.ref4k : shared.shaBy[encoder];
   if (reference) {
     const label = `${how}: the file is byte for byte the one this project made before on ${encoder ?? "the same encoder"}`;
     const detail = `${got.sha256} (join ${JSON.stringify(got.join)}) vs ${reference.sha256} (join ${JSON.stringify(reference.join)})`;
-    if (got.join?.kept === reference.join?.kept) t.check(label, got.sha256 === reference.sha256, detail);
-    else t.knownBug(JOIN_BUG, label, got.sha256 === reference.sha256, detail);
+    t.check(label, got.sha256 === reference.sha256, detail);
   } else {
     shared.shaBy[encoder] = { sha256: got.sha256, join: got.join };
     t.note(`${how}: the first file of this project on ${encoder} (b474-4k-cuts ran on ${shared.encoder4k}): ${got.sha256}, the reference for the next`);
