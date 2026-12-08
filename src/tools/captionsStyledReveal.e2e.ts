@@ -548,9 +548,12 @@ async function expectStyledReveal(
   const spaced = spacedRuns(entry);
   const end = `${name}: the last frame shows ${JSON.stringify(sl)} at x ${si.x0}..${si.x1}, the whole styled line ${JSON.stringify(wl)} at x ${wi.x0}..${wi.x1}; ${d} pixels apart; ${spaced} run end(s) with a space of their own beside another run`;
   log(end);
+  // Where the spacing differs, every glyph sits at another place against the encoder's colour grid (it keeps colour
+  // for blocks of 2x2 pixels), so the count of each look's pixels moves more than when the picture is the same.
+  const slack = spaced ? 0.25 : 0.1;
   for (const look of ALL_LOOKS)
     expect(Math.abs((sl[look] ?? 0) - (wl[look] ?? 0)), `${end}: ${look}`).toBeLessThanOrEqual(
-      10 + (wl[look] ?? 0) * 0.1,
+      10 + (wl[look] ?? 0) * slack,
     );
   expect(Math.abs(si.y0 - wi.y0), `${end}: the same line height`).toBeLessThanOrEqual(2);
   expect(Math.abs(si.y1 - wi.y1), `${end}: the same line height`).toBeLessThanOrEqual(2);
