@@ -37,8 +37,9 @@
 // two changes (JOIN_COMBINED), also kept untouched. Last (fix 4 of art-daddy/backlog#474), an export joins the spans of its timeline that one layer
 // can be by itself end to end, instead of laying every layer over a black picture: the async boundary asks which sources decode without see-through
 // areas (`spanAsks`, answered here as "all of them" for a row whose lean paths are answered, `probed`), so only the plans of section A built with those
-// answers whose timeline has such a span move. `exportFullGuard.spans.sha256.json` was printed from the tree after that change: it is the one the four
-// sections below compare with.
+// answers whose timeline has such a span move; a joined plan with two or more layers that are only ever their own picture also asks those layers for
+// their first picture at the start, in one request, as the overlays of the black picture did. `exportFullGuard.spans.sha256.json` was printed from the
+// tree after that change: it is the one the four sections below compare with.
 // The last seven describes read the files from disk and check that what differs between neighbours is what that change can reach and
 // nothing else.
 //
@@ -124,8 +125,9 @@ const OLD_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.sha256.json";
 const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
 /** The combined hash of the fixture printed after an export began to join the spans of its timeline that one layer can be by itself end to end
- *  (art-daddy/backlog#474 fix 4; set once, when the fixture was made; see the header). */
-const PINNED_COMBINED = "d3755347186227e840f8d80c1843f8aee9c99e62d8d9edaab10609f155ac9890";
+ *  and to ask the layers of a joined command that are only ever their own picture for their first picture at the start (art-daddy/backlog#474
+ *  fix 4; set once, when the fixture was made; see the header). */
+const PINNED_COMBINED = "4e8ba01d3527de85614d20fe6a43150734b8255ae749865d23285c3e1266130b";
 /** The combined hash of the fixture printed after the streamed final began to read its intermediate on the producers' slices only when the graphics
  *  chip encodes, and the watermark began to end with the video, before the spans were joined (kept as the record; see the header). */
 const JOIN_COMBINED = "f5d0065a5bd518b4dead035cc427e02b5314fd6f625807d693900ca631edddab";
