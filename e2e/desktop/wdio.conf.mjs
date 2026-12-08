@@ -20,33 +20,25 @@
 //      (the dev overlay: a debug bundle of the shipped config would install over the installed ArtDaddy, so the
 //      build refuses to make one; src-tauri/src/bundle_identity.rs), or the lanes' `cargo build`.
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { ATTACH_PORT, attachCapabilities, launchForAttach } from "./webdriver.mjs";
+import { ATTACH_PORT, attachCapabilities, launchForAttach, noTestBuild, testBuilds } from "./webdriver.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..", "..");
 const isWin = process.platform === "win32";
 
-/** The packaged binary the driver should launch: the newest of a dev bundle's (named by the dev overlay) and a plain
- *  build's (cargo's name, which the shipped config keeps). */
+/** The app the driver should launch: ARTDADDY_APP_BINARY, else the newest test build, a dev bundle's (named by the dev
+ *  overlay) or a plain one's (cargo's name, debug). Never a release build under the shipped name, which can be the
+ *  shipped app itself (webdriver.mjs `testBuilds`); with no test build it stops and says how to make or name one. */
 function appBinary() {
   const explicit = process.env.ARTDADDY_APP_BINARY;
   if (explicit) return explicit;
-  // Name comes from the config that produced it — see webdriver.mjs.
-  const found = [];
-  for (const file of ["tauri.dev.conf.json", "tauri.conf.json"]) {
-    const conf = JSON.parse(readFileSync(path.join(root, "src-tauri", file), "utf8"));
-    const name = conf.mainBinaryName || conf.productName;
-    const exe = isWin ? `${name}.exe` : name;
-    for (const profile of ["debug", "release"]) {
-      const p = path.join(root, "src-tauri", "target", profile, exe);
-      if (existsSync(p)) found.push(p);
-    }
-  }
-  return found.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0] ?? null;
+  const target = path.join(root, "src-tauri", "target");
+  const [newest] = testBuilds({ target });
+  if (newest) return newest;
+  throw new Error(`e2e:desktop — ${noTestBuild(target)}`);
 }
 
 function nativeDriver() {
@@ -56,13 +48,6 @@ function nativeDriver() {
 }
 
 const binary = appBinary();
-if (!binary) {
-  throw new Error(
-    "e2e:desktop — no built app found.\n" +
-      "  Build one first:  npx tauri build --debug --config src-tauri/tauri.dev.conf.json\n" +
-      "  Or point at it:   $env:ARTDADDY_APP_BINARY = 'C:\\path\\to\\artdaddy.exe'",
-  );
-}
 
 let driver;
 let attached;

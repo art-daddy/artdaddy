@@ -6,7 +6,7 @@
 // input delivered to the app window only — unlike synthetic OS-level mouse events, it cannot
 // land in another application if the app loses focus.
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -39,20 +39,54 @@ export function mcpPortTaken(port = MCP_PORT) {
   return portTaken(port);
 }
 
+/** The executables the app is built as, from the configs that name them: cargo's (`shipped`, which the shipped config
+ *  keeps) and the dev overlay's (`dev`, src-tauri/tauri.dev.conf.json). */
+function binaryNames() {
+  const ext = process.platform === "win32" ? ".exe" : "";
+  const nameIn = (file) => {
+    const conf = JSON.parse(readFileSync(path.join(root, "src-tauri", file), "utf8"));
+    return `${conf.mainBinaryName || conf.productName}${ext}`;
+  };
+  return { shipped: nameIn("tauri.conf.json"), dev: nameIn("tauri.dev.conf.json") };
+}
+
+/** The builds in `target` a lane may start without being told which, newest first: test builds only
+ *  (art-daddy/backlog#465). A debug build is always one: src-tauri/src/build_profile.rs runs it under an identity of
+ *  its own. So is a build under the dev overlay's name. A release build under the shipped name can be the shipped app
+ *  itself (`tauri build` of tauri.conf.json), which keeps the installed app's folders and saved sign-in, so it is
+ *  never picked; only ARTDADDY_APP_BINARY can name it. `names` narrows the choice to `shipped` and/or `dev`. */
+export function testBuilds({ target = path.join(root, "src-tauri", "target"), names = ["shipped", "dev"] } = {}) {
+  const exe = binaryNames();
+  const candidates = [];
+  if (names.includes("dev")) candidates.push(path.join(target, "debug", exe.dev), path.join(target, "release", exe.dev));
+  if (names.includes("shipped")) candidates.push(path.join(target, "debug", exe.shipped));
+  return candidates.filter((p) => existsSync(p)).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+}
+
+/** What to say when `target` holds no test build: how to make one, how to name one, and what was left out. */
+export function noTestBuild(target = path.join(root, "src-tauri", "target")) {
+  const shippedRelease = path.join(target, "release", binaryNames().shipped);
+  return [
+    "no test build of the app to start.",
+    "  Build one:  npx tauri build --debug --config src-tauri/tauri.dev.conf.json  (or `npx tauri dev` once, or the lanes' `cargo build`)",
+    "  Or name a build that runs under an identity of its own:  ARTDADDY_APP_BINARY=<path to it>",
+    ...(existsSync(shippedRelease)
+      ? [`  Not started: ${shippedRelease}, a release build under the shipped name. It can be the shipped app itself, which uses the installed app's folders and saved sign-in.`]
+      : []),
+  ].join("\n");
+}
+
 export function appBinary() {
   const explicit = process.env.ARTDADDY_APP_BINARY;
   if (explicit) return explicit;
   // Take the name from the config that produced the binary. Hardcoding it meant the product
   // rename left `app.exe` behind in target/debug, and every desktop lane went on driving that
-  // stale build -- passing, against code that was days old.
-  const conf = JSON.parse(readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8"));
-  const name = conf.mainBinaryName || conf.productName;
-  const exe = process.platform === "win32" ? `${name}.exe` : name;
-  for (const profile of ["debug", "release"]) {
-    const p = path.join(root, "src-tauri", "target", profile, exe);
-    if (existsSync(p)) return p;
-  }
-  throw new Error(`no built ${exe} — run \`npx tauri dev\` once, or set ARTDADDY_APP_BINARY`);
+  // stale build -- passing, against code that was days old. The lanes' own process lookups
+  // (appProcessName) expect cargo's name, so the dev overlay's builds are left to wdio.conf.mjs.
+  const target = path.join(root, "src-tauri", "target");
+  const [newest] = testBuilds({ target, names: ["shipped"] });
+  if (newest) return newest;
+  throw new Error(noTestBuild(target));
 }
 
 /** The app's OS process name (no extension) — what Get-Process answers to. The helper scripts
