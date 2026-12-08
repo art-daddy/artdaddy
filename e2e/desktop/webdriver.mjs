@@ -52,8 +52,10 @@ function binaryNames() {
 
 /** What each file was compiled as, read from the file and never by starting it (art-daddy/backlog#465). On Windows, the
  *  product name tauri-build writes into an executable's version resource from the config's `productName` (ProductName;
- *  a rename or a link leaves it as it is). In a macOS app, its Info.plist's bundle identifier. Null for a file that
- *  carries neither: a plain binary elsewhere, or no executable at all. */
+ *  a rename or a link leaves it as it is). build.rs compiles no other product name under the shipped identifier
+ *  (src-tauri/src/bundle_identity.rs), so a test build's product name comes with a test identifier. In a macOS app, its
+ *  Info.plist's bundle identifier. Null for a file that carries neither: a plain binary elsewhere, or no executable at
+ *  all. */
 export function compiledIdentities(files) {
   const found = new Map(files.map((file) => [file, null]));
   if (process.platform === "win32" && files.length) {

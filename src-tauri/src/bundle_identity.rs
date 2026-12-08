@@ -50,10 +50,15 @@ pub fn link_schemes(config: &Value) -> Vec<String> {
     .collect()
 }
 
+/// Whether `name` is `shipped` as an OS that ignores case (Windows, macOS) or drops a name's trailing dots and spaces
+/// (Windows) reads it.
+fn same(name: &str, shipped: &str) -> bool {
+  name.trim().trim_end_matches(['.', ' ']).eq_ignore_ascii_case(shipped)
+}
+
 /// The shipped app's names a bundle made from `config` would carry. `cargo_bin` is the binary cargo builds: the
 /// bundle's main binary when the config does not rename it, and Tauri's product name when the config names none.
 pub fn shipped_names(config: &Value, cargo_bin: &str) -> Vec<String> {
-  let same = |name: &str, shipped: &str| name.trim().trim_end_matches(['.', ' ']).eq_ignore_ascii_case(shipped);
   let mut found = Vec::new();
   if let Some(id) = config["identifier"].as_str() {
     if same(id, SHIPPED_IDENTIFIER) {
@@ -76,10 +81,32 @@ pub fn shipped_names(config: &Value, cargo_bin: &str) -> Vec<String> {
   found
 }
 
-/// Why a build must not be compiled, or None. `profile` is cargo's PROFILE and `tauri_dev` is tauri's `dev` (DEP_TAURI_DEV):
-/// `"debug"` with `"false"` is a debug build serving its own page, which only `tauri build --debug` makes. `tauri dev`
-/// and a plain `cargo build` load their page from the dev server and make no installer; a release build is the release.
+/// A build under the shipped identifier carries the shipped product name, or it is not compiled. The product name is
+/// the identity the desktop lanes read from a Windows executable before they start one unasked (tauri-build writes it
+/// into the version resource; e2e/desktop/webdriver.mjs `pickTestBuild`): a test build's name (`artdaddy-dev`,
+/// `artdaddy-qa-<lane>`) compiled under the shipped identifier would be started as a test build and, built for
+/// release, run as the shipped app with the installed app's folders and saved sign-in.
+pub fn product_name_mismatch(config: &Value, cargo_bin: &str) -> Option<String> {
+  let id = config["identifier"].as_str()?;
+  let product = config["productName"].as_str().unwrap_or(cargo_bin);
+  (same(id, SHIPPED_IDENTIFIER) && !same(product, SHIPPED_PRODUCT_NAME)).then(|| {
+    format!(
+      "this build would carry the product name {product:?} under the shipped identifier {id:?}: the desktop lanes \
+       would take it for a test build by that name, and a release build of it is the shipped app. Give a test build \
+       its own identifier too (src-tauri/tauri.dev.conf.json, or a lane's TAURI_CONFIG) (art-daddy/backlog#465)"
+    )
+  })
+}
+
+/// Why a build must not be compiled, or None. In any profile, one whose product name is not the shipped app's under the
+/// shipped identifier ([`product_name_mismatch`]). And a debug build serving its own page with any of the shipped app's
+/// names: `profile` is cargo's PROFILE and `tauri_dev` is tauri's `dev` (DEP_TAURI_DEV), and `"debug"` with `"false"`
+/// is what only `tauri build --debug` makes. `tauri dev` and a plain `cargo build` load their page from the dev server
+/// and make no installer; a release build is the release.
 pub fn refusal(profile: &str, tauri_dev: &str, config: &Value, cargo_bin: &str) -> Option<String> {
+  if let Some(why) = product_name_mismatch(config, cargo_bin) {
+    return Some(why);
+  }
   if profile != "debug" || tauri_dev != "false" {
     return None;
   }
@@ -173,7 +200,7 @@ mod tests {
   }
 
   #[test]
-  fn only_a_debug_build_serving_its_own_page_is_ever_refused() {
+  fn of_the_shipped_config_only_a_debug_build_serving_its_own_page_is_refused() {
     let shipped = bundled("windows", &[]);
     // `tauri dev`, `cargo build`, `cargo test`: the page comes from the dev server and nothing is bundled.
     assert_eq!(refusal("debug", "true", &shipped, "artdaddy"), None);
@@ -200,6 +227,33 @@ mod tests {
     // A config that names no product or binary falls back to cargo's binary, the shipped one.
     assert_eq!(shipped_names(&json!({}), "artdaddy").len(), 2);
     assert_eq!(shipped_names(&json!({}), "artdaddy-dev"), Vec::<String>::new());
+  }
+
+  #[test]
+  fn the_shipped_identifier_is_never_compiled_with_a_test_product_name() {
+    // The desktop lanes start a Windows build unasked by the product name compiled into it (webdriver.mjs pickTestBuild).
+    for product in ["artdaddy-dev", "artdaddy-qa-timing", "ArtDaddy Studio"] {
+      let config = bundled("windows", &[json!({ "productName": product })]);
+      for (profile, dev) in [("release", "false"), ("release", "true"), ("debug", "false"), ("debug", "true")] {
+        let why = refusal(profile, dev, &config, "artdaddy")
+          .unwrap_or_else(|| panic!("{product:?} under the shipped identifier was compiled ({profile}, tauri dev {dev})"));
+        assert!(why.contains(product) && why.contains("com.artdaddy.app"), "{why}");
+      }
+    }
+    // However the identifier is spelled; and a config that names no product is cargo's, the shipped one.
+    let spelled = bundled("windows", &[json!({ "identifier": "COM.ArtDaddy.App.", "productName": "artdaddy-dev" })]);
+    assert!(refusal("release", "false", &spelled, "artdaddy").is_some());
+    assert_eq!(refusal("release", "false", &json!({ "identifier": "com.artdaddy.app" }), "artdaddy"), None);
+    // The release itself, the dev overlay and a QA lane's identity are compiled.
+    assert_eq!(refusal("release", "false", &bundled("windows", &[]), "artdaddy"), None);
+    assert_eq!(refusal("release", "false", &bundled("windows", &[file("tauri.dev.conf.json")]), "artdaddy"), None);
+    let qa = json!({ "identifier": "com.artdaddy.qa.timing", "productName": "artdaddy-qa-timing" });
+    for (profile, dev) in [("release", "false"), ("debug", "true"), ("debug", "false")] {
+      let config = bundled("windows", &[qa.clone()]);
+      let names = shipped_names(&config, "artdaddy");
+      // A QA lane's debug bundle still carries cargo's binary and the shipped link, so that one stays refused.
+      assert_eq!(refusal(profile, dev, &config, "artdaddy").is_some(), profile == "debug" && dev == "false", "{profile} {dev}: {names:?}");
+    }
   }
 
   #[test]
