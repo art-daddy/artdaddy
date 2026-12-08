@@ -4604,6 +4604,47 @@ describe("the rung an export is built at", () => {
     expect(threads(await exported(3.52))).toEqual([]);
   });
 
+  // art-daddy/backlog#474, fix 3: the free memory the plan reads is also the ceiling the command is built under, so the clips' decoders get
+  // what a share of it holds (decoderBudget.ts); a PC whose memory cannot be read gets today's command.
+  it("builds a many-clip export under the ceiling of the free memory it reads, and today's command when it reads none", async () => {
+    const clipThreads = async (): Promise<(number | null)[]> => {
+      let argv: string[] = [];
+      const { ctx } = await renderCtx(() => ({ code: 0, stderr: "" }));
+      const run = ctx.runner.run.bind(ctx.runner);
+      ctx.runner = {
+        run: async (program, args, ...options) => {
+          if (program === "ffmpeg") argv = args;
+          return run(program, args, ...options);
+        },
+      };
+      await addClipsTool(
+        {
+          entries: Array.from({ length: 14 }, (_, index) => ({
+            media_ref: "a.mp4",
+            timeline_in: index * 30,
+            timeline_out: (index + 1) * 30,
+            with_audio: false,
+          })),
+        },
+        ctx,
+      );
+      const result = (await exportTimelineTool({ name: "many" }, ctx)) as Any;
+      await whenExportsSettle();
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      return decoderFlags(argv)
+        .filter((entry) => entry.input.endsWith("a.mp4"))
+        .map((entry) => entry.threads);
+    };
+    // The probe of this fake PC says nothing about the source, so each clip counts as a 4K frame at 10 bits: two threads fit in a quarter of the
+    // 8 GiB ceiling of 40 GiB free, against today's one.
+    pc(40);
+    expect(await clipThreads()).toEqual(Array(14).fill(2));
+    pc(2);
+    expect(await clipThreads()).toEqual(Array(14).fill(1));
+    vi.restoreAllMocks();
+    expect(await clipThreads()).toEqual(Array(14).fill(1));
+  });
+
   // XR-28: with nothing known about the shape and less than the reserve free, the person is asked first, and
   // whichever way they go on (Continue, or Start anyway) the command that runs is the gentlest: the PC that has
   // no room is the one that must not get the thread counts that need most.

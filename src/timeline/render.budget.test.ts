@@ -1,0 +1,276 @@
+// The decoder budget in the commands (art-daddy/backlog#474, fix 3): what a command built under a memory ceiling hands ffmpeg, against the same
+// command built without one (every build but the export's planner, and today's command byte for byte). Judged on the arguments ffmpeg is given,
+// input by input: each clip's decoder threads, the parts' graph threads, and nothing else.
+import { describe, expect, it } from "vitest";
+
+import { DECODER_SHARE, FRAMES_PER_THREAD, UNKNOWN_FRAME_BYTES } from "./decoderBudget";
+import { DECODED_FRAME_FIELD } from "./decodedFrames";
+import { GIB, ceilingBytes } from "./exportPlan";
+import type { ExportOptions } from "./exportOptions";
+import type { Timeline } from "./model";
+import { buildRenderCommand, ladderOf, rebuildAtRung, type RenderPlan } from "./render";
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Any = any;
+
+const HD = { width: 1920, height: 1080, pixFmt: "yuv420p" };
+const HD_BYTES = 1920 * 1080 * 1.5;
+const UHD = { width: 3840, height: 2160, pixFmt: "yuv420p" };
+
+/** `count` clips one after another (a second each), each with its source's decoded frame as a deliverable's load notes it; a still and a sound
+ *  clip ride along so the inputs that must keep their options are there too. */
+function cuts(
+  count: number,
+  facts: object | null,
+  canvas = { width: 1920, height: 1080, fps: 30 },
+): Timeline {
+  const clips = Array.from({ length: count }, (_, index) => ({
+    id: `c${index}`,
+    kind: "video",
+    media_ref: `/clip-${index % 3}.mp4`,
+    source_in: index,
+    source_out: index + 1,
+    timeline_in: index,
+    timeline_out: index + 1,
+    ...(facts ? { [DECODED_FRAME_FIELD]: facts } : {}),
+  }));
+  return {
+    canvas,
+    tracks: [
+      { id: "v", kind: "video", z: 0, clips },
+      {
+        id: "p",
+        kind: "video",
+        z: 1,
+        clips: [
+          { id: "still", kind: "image", media_ref: "/logo.png", timeline_in: 0, timeline_out: 1 },
+        ],
+      },
+      {
+        id: "a",
+        kind: "audio",
+        z: 2,
+        clips: [
+          {
+            id: "song",
+            kind: "audio",
+            media_ref: "/song.m4a",
+            source_in: 0,
+            source_out: count,
+            timeline_in: 0,
+            timeline_out: count,
+          },
+        ],
+      },
+    ],
+  } as Any as Timeline;
+}
+
+/** Every `-i` of a command, with the decoder threads its own options give it (null: none). */
+function inputs(args: readonly string[]): { input: string; threads: number | null }[] {
+  const out: { input: string; threads: number | null }[] = [];
+  let start = 0;
+  args.forEach((arg, index) => {
+    if (arg !== "-i") return;
+    const own = args.slice(start, index);
+    const at = own.lastIndexOf("-threads:v");
+    out.push({ input: args[index + 1], threads: at >= 0 ? Number(own[at + 1]) : null });
+    start = index + 2;
+  });
+  return out;
+}
+
+const isClip = (input: string): boolean => /\/clip-\d\.mp4$/.test(input);
+/** The command with every thread count taken out: what must not differ between a command built under a ceiling and one built without. */
+function withoutThreads(args: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let index = 0; index < args.length; index++) {
+    if (args[index] === "-threads:v" || args[index] === "-filter_complex_threads") {
+      index++;
+      continue;
+    }
+    out.push(args[index]);
+  }
+  return out;
+}
+const commands = (plan: RenderPlan): string[][] => [
+  ...(plan.steps ?? []).map((step) => step.args),
+  plan.args,
+];
+const rank = (threads: number | null): number => threads ?? Infinity;
+
+describe("a command built under a memory ceiling", () => {
+  it("gives a one-pass export's clip decoders what a share of the ceiling holds, never fewer than today's, and leaves every other input alone", () => {
+    for (const count of [3, 5, 14, 16, 30]) {
+      for (const [label, facts, frame] of [
+        ["HD", HD, HD_BYTES],
+        ["unknown", null, UNKNOWN_FRAME_BYTES],
+      ] as const) {
+        const timeline = cuts(count, facts);
+        const today = buildRenderCommand(timeline, "/out.mp4");
+        for (const free of [1, 2, 4, 8, 16, 64]) {
+          const ceiling = ceilingBytes(free * GIB);
+          const built = buildRenderCommand(timeline, "/out.mp4", { memoryCeiling: ceiling });
+          const name = `${count} ${label} clips, ${free} GiB free`;
+          const now = inputs(built.args);
+          const before = inputs(today.args);
+          expect(
+            now.map((entry) => entry.input),
+            name,
+          ).toEqual(before.map((entry) => entry.input));
+          const clipThreads = now
+            .filter((entry) => isClip(entry.input))
+            .map((entry) => entry.threads);
+          expect(new Set(clipThreads).size, `${name}: one count for every clip`).toBe(1);
+          now.forEach((entry, index) => {
+            if (!isClip(entry.input)) {
+              // A still, a sound: the options they always had.
+              expect(entry.threads, `${name} ${entry.input}`).toBe(before[index].threads);
+              return;
+            }
+            expect(rank(entry.threads), `${name}: never fewer than today`).toBeGreaterThanOrEqual(
+              rank(before[index].threads),
+            );
+            // Above today's count, what the clips hold together fits in the share.
+            if (rank(entry.threads) > rank(before[index].threads) && entry.threads !== null)
+              expect(count * entry.threads * frame * FRAMES_PER_THREAD, name).toBeLessThanOrEqual(
+                ceiling * DECODER_SHARE,
+              );
+          });
+          // Nothing but thread counts differs.
+          expect(withoutThreads(built.args), name).toEqual(withoutThreads(today.args));
+          expect(built.filterComplex, name).toBe(today.filterComplex);
+        }
+      }
+    }
+  });
+
+  it("gives a 14-clip HD edit ffmpeg's own threads on a PC with room, three on one with 2 GiB free, and today's one on one with almost none", () => {
+    const timeline = cuts(14, HD);
+    const clipThreads = (options: ExportOptions) =>
+      inputs(buildRenderCommand(timeline, "/out.mp4", options).args)
+        .filter((entry) => isClip(entry.input))
+        .map((entry) => entry.threads);
+    expect(clipThreads({})).toEqual(Array(14).fill(1));
+    expect(clipThreads({ memoryCeiling: ceilingBytes(32 * GIB) })).toEqual(Array(14).fill(null));
+    expect(clipThreads({ memoryCeiling: ceilingBytes(2 * GIB) })).toEqual(Array(14).fill(3));
+    expect(clipThreads({ memoryCeiling: ceilingBytes(0.2 * GIB) })).toEqual(Array(14).fill(1));
+    // The rungs still cap it.
+    expect(clipThreads({ memoryCeiling: ceilingBytes(32 * GIB), rung: 1 })).toEqual(
+      Array(14).fill(2),
+    );
+    expect(clipThreads({ memoryCeiling: ceilingBytes(32 * GIB), rung: 2 })).toEqual(
+      Array(14).fill(1),
+    );
+  });
+
+  it("makes the gentler rungs real commands again, and a rebuild at a rung keeps the ceiling", () => {
+    const options: ExportOptions = { mode: "fast", chip: "amd" };
+    const plan = buildRenderCommand(cuts(14, HD), "/out.mp4", options);
+    // Today every clip of 13 or more decodes on one thread, so the chip's export has no gentler command.
+    expect(ladderOf(plan)).toEqual([0]);
+    const within = buildRenderCommand(cuts(14, HD), "/out.mp4", {
+      ...options,
+      memoryCeiling: ceilingBytes(32 * GIB),
+    });
+    expect(ladderOf(within)).toEqual([0, 1, 2]);
+    const gentle = rebuildAtRung(within, 1)!;
+    expect(
+      inputs(gentle.args)
+        .filter((entry) => isClip(entry.input))
+        .every((entry) => entry.threads === 2),
+    ).toBe(true);
+    const back = rebuildAtRung(gentle, 0)!;
+    expect(back.args).toEqual(within.args);
+  });
+
+  it("leaves a look's frame window and the working of a project with one or two clips exactly as they were", () => {
+    const ceiling = ceilingBytes(64 * GIB);
+    for (const count of [1, 2]) {
+      const timeline = cuts(count, HD);
+      expect(buildRenderCommand(timeline, "/out.mp4", { memoryCeiling: ceiling }).args).toEqual(
+        buildRenderCommand(timeline, "/out.mp4").args,
+      );
+    }
+    const many = cuts(14, HD);
+    expect(
+      buildRenderCommand(many, "/f.png", { memoryCeiling: ceiling }, { frame: 40 }).args,
+    ).toEqual(buildRenderCommand(many, "/f.png", {}, { frame: 40 }).args);
+  });
+
+  it("gives a streamed export's parts the budget and ffmpeg's own graph threads only when the graphics chip encodes its final, and never touches the final", () => {
+    const timeline = cuts(3, UHD, { width: 3840, height: 2160, fps: 30 });
+    const ceiling = ceilingBytes(32 * GIB);
+    for (const route of [
+      { mode: "fast", chip: "amd" },
+      { mode: "quality" },
+      { mode: "fast", faster: true },
+    ] as const) {
+      const options: ExportOptions = { engine: "partition-pipes-v1", ...route };
+      const today = buildRenderCommand(timeline, "/out.mp4", options);
+      const built = buildRenderCommand(timeline, "/out.mp4", {
+        ...options,
+        memoryCeiling: ceiling,
+      });
+      const name = JSON.stringify(route);
+      expect(built.steps!.length, name).toBe(today.steps!.length);
+      expect(built.args, `${name}: the final`).toEqual(today.args);
+      expect(built.audio?.args, `${name}: the sound`).toEqual(today.audio?.args);
+      const onChip = "chip" in route;
+      built.steps!.forEach((step, index) => {
+        const before = today.steps![index].args;
+        expect(before, name).toContain("-filter_complex_threads");
+        if (!onChip) {
+          expect(step.args, `${name} part ${index}: x264 finals keep every part as it was`).toEqual(
+            before,
+          );
+          return;
+        }
+        expect(step.args, `${name} part ${index}: the graph on ffmpeg's threads`).not.toContain(
+          "-filter_complex_threads",
+        );
+        for (const entry of inputs(step.args))
+          expect(entry.threads, `${name} part ${index} ${entry.input}`).toBe(
+            isClip(entry.input) ? null : 1,
+          );
+        expect(withoutThreads(step.args), name).toEqual(withoutThreads(before));
+      });
+    }
+  });
+
+  it("moves only thread counts, over every engine, encoder and rung", () => {
+    const ceiling = ceilingBytes(6 * GIB);
+    const routes: ExportOptions[] = [
+      {},
+      { mode: "fast", chip: "amd" },
+      { mode: "fast", chip: "nvidia" },
+      { faster: true },
+    ];
+    for (const engine of [undefined, "file-sequence-v1", "partition-pipes-v1", "auto"] as const)
+      for (const route of routes)
+        for (const rung of [0, 1, 2] as const)
+          for (const timeline of [cuts(4, HD), cuts(20, null), cuts(40, HD)]) {
+            const options: ExportOptions = { ...(engine ? { engine } : {}), ...route, rung };
+            const today = buildRenderCommand(timeline, "/out.mp4", options);
+            const built = buildRenderCommand(timeline, "/out.mp4", {
+              ...options,
+              memoryCeiling: ceiling,
+            });
+            const name = JSON.stringify(options);
+            expect(commands(built).map(withoutThreads), name).toEqual(
+              commands(today).map(withoutThreads),
+            );
+            expect(built.assFiles, name).toEqual(today.assFiles);
+            expect(built.output, name).toEqual(today.output);
+            expect(built.duration, name).toBe(today.duration);
+            commands(built).forEach((args, index) => {
+              const before = inputs(commands(today)[index]);
+              inputs(args).forEach((entry, at) =>
+                expect(rank(entry.threads), `${name}: ${entry.input}`).toBeGreaterThanOrEqual(
+                  rank(before[at].threads),
+                ),
+              );
+            });
+          }
+  });
+});
