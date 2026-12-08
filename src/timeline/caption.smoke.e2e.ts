@@ -785,6 +785,65 @@ describe.skipIf(!FF)("caption pixel smoke (bundled libass)", () => {
     expect(extra, `at ${t} s: ink the reveal draws that the still caption has not`).toBe(0);
   });
 
+  // art-daddy/backlog#479 and round 2 of art-daddy/artdaddy#145: sixty words written a run per word over 441 frames each
+  // took their own rounded 25 centiseconds, 1,500 of the caption's 1,470, so the last word was never burned in: plain
+  // (before #467 already) and with a hero (since round 1 of #480, which reveals such a caption). The runs now share the
+  // caption's centiseconds exactly. Near the end each reveal must be the picture of the same runs drawn still.
+  it("long captions written a run per word, plain and with a hero, show their last word before they end", async () => {
+    const [W, H] = [640, 360];
+    const words = Array.from({ length: 60 }, (_, i) => `w${i + 1}`);
+    const caption = (hero: boolean, build: string | null) =>
+      ({
+        canvas: { width: W, height: H, fps: 30 },
+        tracks: [
+          {
+            id: "t",
+            kind: "text",
+            z: 0,
+            clips: [
+              {
+                kind: "text",
+                content: words.map((text, i) =>
+                  hero && i === 29 ? { text, emphasis: true } : { text },
+                ),
+                timeline_in: 0,
+                timeline_out: 14.7,
+                animation: {
+                  ...(build ? { build } : {}),
+                  ...(hero ? { emphasis: { kind: "color", color: "#ffd400" } } : {}),
+                },
+                style: { color: "#ffffff", font: "Poppins", size: 16 },
+              },
+            ],
+          },
+        ],
+      }) as unknown as Timeline;
+    const t = 14.6; // frame 438 of 441
+    for (const hero of [false, true]) {
+      const reveal = await render(FF!, await scratch(), caption(hero, "word-by-word"));
+      const still = await render(FF!, await scratch(), caption(hero, null));
+      const [a, b] = [await gray(FF!, reveal, t, W, H), await gray(FF!, still, t, W, H)];
+      let lit = 0;
+      let missing = 0;
+      let extra = 0;
+      for (let p = 0; p < a.length; p++) {
+        if (b[p] > 160) lit++;
+        if (b[p] > 160 && a[p] < 64) missing++;
+        if (a[p] > 160 && b[p] < 64) extra++;
+      }
+      const which = hero ? "with a hero" : "plain";
+      expect(lit, `${which}: the still caption is on screen`).toBeGreaterThan(500);
+      expect(
+        missing,
+        `${which}, at ${t} s: ink of the still caption the reveal has not drawn`,
+      ).toBe(0);
+      expect(
+        extra,
+        `${which}, at ${t} s: ink the reveal draws that the still caption has not`,
+      ).toBe(0);
+    }
+  });
+
   // art-daddy/backlog#480: a word-by-word caption whose runs carry their own look (a run in its own colour, a hero word)
   // was burned in whole from its first frame, whatever its build. The owner chose (8 Dec 2026) that the export reveals it
   // a word at a time, each word in its run's look. Read off the exported frames by colour: two red words (one run), a
