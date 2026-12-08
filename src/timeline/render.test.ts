@@ -726,10 +726,21 @@ describe("buildRenderCommand", () => {
       expect(decoderThreadsOf(step.args).length).toBeGreaterThan(0);
       expect(decoderThreadsOf(step.args).every((entry) => entry === 1)).toBe(true);
     }
-    // Beyond 32 sources the automatic policy streams, and that command decodes every input on one thread as well.
+    // Beyond 32 sources the automatic policy streams, and its producers decode every input on one thread as well. Its final decodes no
+    // clip: it reads the producers' lossless intermediate, on one thread when the processor encodes (its command as before #474), and on as
+    // many threads as they cut it into slices (4 at this canvas) when the graphics chip encodes.
     const crowded = buildRenderCommand(sequence(40), "/out.mp4", { engine: "auto" });
     expect(crowded.selection?.backend).toBe("partition-pipes-v1");
-    expect(decoderThreadsOf(crowded.args).every((entry) => entry === 1)).toBe(true);
+    for (const step of crowded.steps!)
+      expect(decoderThreadsOf(step.args).every((entry) => entry === 1)).toBe(true);
+    expect(decoderFlags(crowded.args)).toEqual([{ input: "segments.ffconcat", threads: 1 }]);
+    const crowdedChip = buildRenderCommand(sequence(40), "/out.mp4", {
+      engine: "auto",
+      mode: "fast",
+      chip: "amd",
+    });
+    expect(crowdedChip.selection?.backend).toBe("partition-pipes-v1");
+    expect(decoderFlags(crowdedChip.args)).toEqual([{ input: "segments.ffconcat", threads: 4 }]);
   });
 
   it("counts only the inputs that decode video: stills and sound do not take a clip over the threshold", () => {
@@ -807,17 +818,25 @@ describe("buildRenderCommand", () => {
       { input: "/wm.png", threads: null },
       { input: "/card.mp4", threads: null },
     ]);
-    // Streamed: every input of the final command, the branding included, has always carried one thread.
-    const streamed = buildRenderCommand(sequence(3), "/streamed.mp4", {
-      engine: "partition-pipes-v1",
-      branding,
-    });
-    const finalInputs = decoderFlags(streamed.args);
-    expect(finalInputs.map((entry) => entry.input)).toEqual(
-      expect.arrayContaining(["segments.ffconcat", "/wm.png", "/card.mp4"]),
-    );
-    for (const entry of finalInputs)
-      if (entry.input !== "audio.nut") expect(entry.threads, entry.input).toBe(1);
+    // Streamed: every input of the final command, the branding included, has always carried one thread, and still does when the processor
+    // encodes; when the graphics chip encodes, its read of the producers' lossless intermediate carries as many threads as the producers cut
+    // it into slices (art-daddy/backlog#474).
+    for (const chip of [false, true]) {
+      const streamed = buildRenderCommand(sequence(3), "/streamed.mp4", {
+        engine: "partition-pipes-v1",
+        branding,
+        ...(chip ? { mode: "fast" as const, chip: "amd" as const } : {}),
+      });
+      const finalInputs = decoderFlags(streamed.args);
+      expect(finalInputs.map((entry) => entry.input)).toEqual(
+        expect.arrayContaining(["segments.ffconcat", "/wm.png", "/card.mp4"]),
+      );
+      for (const entry of finalInputs)
+        if (entry.input !== "audio.nut")
+          expect(entry.threads, `${entry.input}, chip ${chip}`).toBe(
+            chip && entry.input === "segments.ffconcat" ? 4 : 1,
+          );
+    }
     // A one-pass plan too long for one command is cut into steps: the concat input of its final command is not a clip and carries no
     // flag, and each step is its own command that shares the budget between its own video inputs.
     const segmented = buildRenderCommand(
@@ -853,6 +872,86 @@ describe("buildRenderCommand", () => {
         );
       }
     }
+  });
+
+  it("reads a streamed export's intermediate on as many threads as its producers cut it into slices when the chip encodes, and on one otherwise", () => {
+    // Every producer's `-slices` is what a final the graphics chip encodes reads in parallel: one source, read from the producers' own
+    // commands, on canvases on both sides of the slicing window (the tiny one and 8K are not sliced), with a delivery preset, with sound and
+    // over several parts. A final the processor encodes (x264) reads on one thread whatever the slices: x264 is its slowest stage, and the
+    // four-thread read made the 4K x264 export slower in the real app (art-daddy/backlog#474, QA of art-daddy/artdaddy#140).
+    const sliceCount = (args: string[]): number => {
+      const at = args.indexOf("-slices");
+      return at < 0 ? 0 : Number(args[at + 1]);
+    };
+    const cases: { label: string; canvas: { width: number; height: number }; options: Any }[] = [
+      { label: "1080p", canvas: { width: 1920, height: 1080 }, options: {} },
+      { label: "vertical", canvas: { width: 1080, height: 1920 }, options: {} },
+      {
+        label: "4K to 1080p",
+        canvas: { width: 3840, height: 2160 },
+        options: { resolution: "1080p" },
+      },
+      { label: "tiny", canvas: { width: 62, height: 62 }, options: {} },
+      { label: "8K", canvas: { width: 7680, height: 4320 }, options: {} },
+    ];
+    const encoders: { encoder: string; options: Any; parallel: boolean }[] = [
+      { encoder: "x264", options: {}, parallel: false },
+      { encoder: "x264 faster", options: { faster: true }, parallel: false },
+      {
+        encoder: "x264 for a fast request without a chip",
+        options: { mode: "fast" },
+        parallel: false,
+      },
+      { encoder: "chip amd", options: { mode: "fast", chip: "amd" }, parallel: true },
+      {
+        encoder: "chip nvidia, high",
+        options: { mode: "fast", chip: "nvidia", quality: "high" },
+        parallel: true,
+      },
+    ];
+    for (const { label, canvas, options } of cases)
+      for (const { encoder, options: encoderOptions, parallel } of encoders)
+        for (const seconds of [2, 130]) {
+          const timeline = tl(
+            [
+              {
+                media_ref: "/video.mp4",
+                source_in: 0,
+                source_out: seconds,
+                timeline_in: 0,
+                timeline_out: seconds,
+              },
+              {
+                kind: "audio",
+                media_ref: "/a.wav",
+                source_in: 0,
+                source_out: seconds,
+                timeline_in: 0,
+                timeline_out: seconds,
+              },
+            ],
+            { ...canvas, fps: 30 },
+          );
+          const plan = buildRenderCommand(timeline, "/out.mp4", {
+            engine: "partition-pipes-v1",
+            ...options,
+            ...encoderOptions,
+          });
+          const what = `${label}, ${encoder}, ${seconds} s`;
+          expect(plan.transport, what).toBe("partition-pipes-v1");
+          if (seconds > 60) expect(plan.steps!.length, what).toBeGreaterThan(1);
+          const slices = plan.steps!.map((step) => sliceCount(step.args));
+          expect(new Set(slices).size, `${what}: every part is cut alike`).toBe(1);
+          expect(slices[0] > 1, what).toBe(label !== "tiny" && label !== "8K");
+          // The encoder the final really runs decides, not the request: the chip's codec, or x264.
+          const codec = plan.args[plan.args.lastIndexOf("-c:v") + 1];
+          expect(codec === "libx264", `${what}: ${codec}`).toBe(!parallel);
+          const read = decoderFlags(plan.args).find((entry) => entry.input === "segments.ffconcat");
+          expect(read, what).toEqual({
+            input: "segments.ffconcat",
+            threads: parallel ? Math.max(1, slices[0]) : 1,
+          });
+        }
   });
 
   it("keeps a 4K canvas on the streamed engine for a range export and for a lower delivery resolution", () => {

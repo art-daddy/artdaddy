@@ -847,6 +847,8 @@ interface ComposedRenderInput {
   duration: number;
   audio: boolean;
   audioInput?: number;
+  /** The slices every producer cut its lossless intermediate into (`sliceIntermediate`); 0 or absent when one of them was not sliced. */
+  slices?: number;
 }
 
 /** Render ONE project frame with the export's own graph, cutting away the work around it.
@@ -1585,8 +1587,15 @@ function buildSingleRenderCommand(
     "-progress",
     "pipe:1",
   ];
-  // The concat input of a segmented plan, sound, stills and branding keep the rule they always had: one decoder thread each on the streamed
-  // engine, ffmpeg's defaults otherwise. Only the clips' video inputs follow the budget below, because that is what was measured.
+  // The graphics chip is the FINAL ENCODER only, and only when the choice (exportEncoder.ts) named one; its arguments
+  // come from the one table the chip's own test also reads. Anything else is the processor's x264, exactly as before.
+  const chip =
+    options.mode === "fast" && options.chip
+      ? chipVideoArgs(options.chip, options.quality ?? "medium")
+      : null;
+  // Sound, stills and branding keep the rule they always had: one decoder thread each on the streamed engine, ffmpeg's defaults otherwise.
+  // Only the clips' video inputs follow the budget below, because that is what was measured, and the streamed final's read of its intermediate
+  // follows its slices when the chip encodes (`intermediateDecoder`).
   const decoder =
     options.engine === "partition-pipes-v1" && pass !== "audio" ? ["-threads:v", "1"] : [];
   // A still holds one frame, so only the inputs that decode video count towards the decoder-thread policy, and only they carry its answer.
@@ -1605,7 +1614,17 @@ function buildSingleRenderCommand(
   const decoderCap = (readOnce: boolean): string[] | null =>
     lean ? leanDecoderCap({ lean, tally: leanTally, engine: options.engine, readOnce }) : null;
   if (composed) {
-    cmd.push(...decoder, "-f", "concat", "-safe", "1", "-i", "segments.ffconcat");
+    cmd.push(
+      ...(options.engine === "partition-pipes-v1"
+        ? intermediateDecoder(composed.slices ?? 0, chip !== null)
+        : decoder),
+      "-f",
+      "concat",
+      "-safe",
+      "1",
+      "-i",
+      "segments.ffconcat",
+    );
     if (composed.audioInput !== undefined) cmd.push("-f", "nut", "-i", "audio.nut");
   }
   for (const [index, inp] of inputs.entries()) {
@@ -1647,8 +1666,10 @@ function buildSingleRenderCommand(
       "1",
       "-framerate",
       String(fps),
+      // One frame longer than the picture, so the mark covers the video's last frame whatever the rounding of the two clocks; the overlay below
+      // ends with the video, not with the mark (art-daddy/backlog#484).
       "-t",
-      outDuration.toFixed(6),
+      (outDuration + 1 / fps).toFixed(6),
       ...decoder,
       "-i",
       brand.watermark,
@@ -2334,7 +2355,12 @@ function buildSingleRenderCommand(
   if (brand?.watermark) {
     // Keep the TV-range delivery picture out of an RGB round-trip outside the mark.
     chains.push(`[${wmIdx}:v]scale=${ow}:${oh}:out_range=tv,format=yuva420p[wm]`);
-    chains.push(`[${last}][wm]overlay=0:0:format=yuv420[branded]`);
+    // `eof_action=pass`: the video alone says where the branded picture ends. With the overlay's default (`repeat`) the mark kept a say in the
+    // sync, so the input that ended LAST set the end, and when that was the mark the end card's `fps` dropped the video's last frame and the
+    // card began a frame early (in every such run ffmpeg's framesync logged "Sync level 1": the video had ended first). Which input ended last
+    // came down to timing, so the file changed from run to run; the four-thread read made the mark end last almost every time
+    // (art-daddy/backlog#484).
+    chains.push(`[${last}][wm]overlay=0:0:format=yuv420:eof_action=pass[branded]`);
     last = "branded";
   }
   if (brand?.endcard) {
@@ -2408,12 +2434,6 @@ function buildSingleRenderCommand(
     };
   }
   if (aout) cmd.push("-map", `[${aout}]`);
-  // The graphics chip is the FINAL ENCODER only, and only when the choice (exportEncoder.ts) named one; its arguments
-  // come from the one table the chip's own test also reads. Anything else is the processor's x264, exactly as before.
-  const chip =
-    options.mode === "fast" && options.chip
-      ? chipVideoArgs(options.chip, options.quality ?? "medium")
-      : null;
   cmd.push(
     "-c:v",
     chip ? chip.codec : "libx264",
@@ -2507,6 +2527,8 @@ function segmentedRenderPlan(
     ? { ...options.lean, budget: options.lean.budget ?? { chars: 0, boxes: 0 } }
     : undefined;
   const persistentAudio = options.engine === "partition-pipes-v1" && original.audioExpected;
+  // The slices each accepted part cut its lossless intermediate into (0 for a part left unsliced): the final reads the fewest.
+  const partSlices: number[] = [];
   const append = (start: number, end: number): void => {
     const spanLimit = options.__qaPieceSpanSeconds === 180 ? 180 : 60;
     if (options.engine === "partition-pipes-v1" && end - start > fps * spanLimit) {
@@ -2538,7 +2560,7 @@ function segmentedRenderPlan(
     const args = [...part.args];
     const codec = args.indexOf("-c:v");
     args.splice(codec, 2, "-c:v", "ffv1");
-    sliceIntermediate(args, codec, part.output);
+    const cut = sliceIntermediate(args, codec, part.output);
     const audio = args.indexOf("-c:a");
     if (audio >= 0) args.splice(audio, 2, "-c:a", "pcm_f64le");
     const format = args.lastIndexOf("-f");
@@ -2576,6 +2598,7 @@ function segmentedRenderPlan(
     }
     steps.push({ args: staged.args, duration: (end - start) / fps });
     parts.push({ name, duration: (end - start) / fps });
+    partSlices.push(cut);
     leanRecords.push(part.lean);
     files.push(...staged.files);
     for (const font of part.fonts) fonts.add(font);
@@ -2608,6 +2631,7 @@ function segmentedRenderPlan(
       duration: frames / fps,
       audio: original.args.includes("-c:a"),
       ...(persistentAudio ? { audioInput: 1 } : {}),
+      slices: partSlices.length ? partSlices.reduce((fewest, cut) => Math.min(fewest, cut)) : 0,
     },
   );
   return {
@@ -2800,18 +2824,37 @@ export function intermediateSlices(width: number, height: number): number {
     : 0;
 }
 
-/** Switches a producer's lossless encode to slice threading. `codec` is the index of its `-c:v ffv1`. */
+/** The input options of the streamed final's read of the lossless intermediate its producers wrote, cut into `slices` (0: not sliced), for a final
+ *  that encodes on the graphics chip (`onChip`) or on the processor.
+ *
+ *  That read ran on one decoder thread, and it was the slowest stage of a streamed export the chip encodes: on a 30-second 4K cut its one thread
+ *  ran at 100% of a core for nearly the whole export while the producer and the graphics encoder waited on it (art-daddy/backlog#220, #474).
+ *  ffv1 decodes a slice of a frame as soon as the same slice of the frame before it is done (a key frame waits for nothing), so a sliced
+ *  intermediate decodes on as many threads as it has slices, and a lossless stream decodes to the same pixels on any number of threads: the
+ *  frames handed to the encoder do not change, only how long the read takes and the few frames held while it runs. An intermediate that was
+ *  not sliced keeps one thread: each of its frames waits for the whole frame before it, so more threads would hold more frames for almost no
+ *  speed. A final the processor encodes keeps one thread too: x264 is that export's slowest stage, and reading on four threads made the 4K x264
+ *  export about 6% SLOWER in the real app (QA of art-daddy/artdaddy#140, 8 Dec 2026: 191.8 and 192.8 s on one thread, 202.1 and 206.4 s on four,
+ *  one same-window pair), so its command stays the command it was before #474. The streamed engine has only the normal rung (exportPlan.ts), so
+ *  no rung changes this count. */
+function intermediateDecoder(slices: number, onChip: boolean): string[] {
+  return ["-threads:v", String(onChip && Number.isInteger(slices) && slices > 1 ? slices : 1)];
+}
+
+/** Switches a producer's lossless encode to slice threading. `codec` is the index of its `-c:v ffv1`. Returns the slices it cut the
+ *  intermediate into, 0 when it left the single-thread encode alone. */
 function sliceIntermediate(
   args: string[],
   codec: number,
   output: { width: number; height: number },
-): void {
+): number {
   const slices = intermediateSlices(output.width, output.height);
-  if (slices === 0) return;
+  if (slices === 0) return 0;
   const threads = args.indexOf("-threads:v", codec);
-  if (threads < 0) return;
+  if (threads < 0) return 0;
   args[threads + 1] = String(slices);
   args.splice(codec + 2, 0, "-slices", String(slices));
+  return slices;
 }
 
 /** Conservative Windows command length, including quotes, escapes and spaces. */
