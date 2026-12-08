@@ -1,11 +1,14 @@
 // An export that spent extra memory for speed and stopped at the app's own memory ceiling is started again once, by itself, on today's
 // command, and delivers today's frames (art-daddy/backlog#474, the retry that every later fix of its phase 2 relies on).
 //
-// The streamed engine's final step reads its lossless intermediate on as many threads as the producers cut it into slices: faster, and a few
-// frames hungrier (+0.9 to +3.9% of an export's memory, measured). Today's command, the one every export before #474 ran, reads it on one
-// thread. Judged on what the processes did and made, for a real export through the export door, with the shipped ffmpeg; FakeJobs plays the
-// app process and holds the job to a forced low cap of its own (the app's own ceiling is three quarters of the free memory and at least
-// 3.5 GiB, which no export this small reaches):
+// When the graphics chip encodes, the streamed engine's final step reads its lossless intermediate on as many threads as the producers cut it
+// into slices: faster, and a few frames hungrier (a 4K chip export: +6.4% and +7.1% of its memory, measured for #140). Today's command, the one
+// every export before #474 ran, reads it on one thread. Judged on what the processes did and made, for a real export through the export door,
+// with the shipped ffmpeg; FakeJobs plays the app process and holds the job to a forced low cap of its own (the app's own ceiling is three
+// quarters of the free memory and at least 3.5 GiB, which no export this small reaches). The export runs on the chip (this PC's chip is said
+// to have passed its test); the app process played here encodes every final on x264 instead, one thread, the same settings each time,
+// because no runner has the chip: what this test is about happens before the encoder (the read and its memory, the stop, the restart), and a
+// deterministic encoder turns equal frames into equal files:
 //   - THE CAP: set between what today's command and the faster read need, as measured here: the read on one thread and the read as built, on
 //     the same intermediate, each with ffmpeg's own peak (-benchmark maxrss: the commit charge on Windows, the resident size elsewhere). The cap
 //     holds the final command, the one the setting changes; the producers are the same command in both attempts.
@@ -15,14 +18,15 @@
 //   - TODAY'S FRAMES: every frame of the delivered file is the frame today's command makes, and the file is byte for byte today's.
 //   - WHAT IS SAID AND KEPT: one export, its second attempt, restarted as a gentler setting in the words of a memory restart; the stop is kept.
 // The picture is a moving test pattern on a 2560 x 1440 canvas for one second, delivered at 480p: a frame large enough for the read's extra
-// frames to stand clear of any noise in the peak, and few of them.
+// frames to stand clear of any noise in the peak, and few of them. A processor export of the same project spends nothing extra (its final
+// reads on one thread since #140's round 2), so nothing here would stop: render.test.ts and exportAutoRestart.test.ts pin that.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/extraMemoryRetry.smoke.e2e.ts
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promises as fsp } from "node:fs";
 import os from "node:os";
 
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { useExportJob } from "../store/exportJob";
 import { FakeJobs } from "../test/fakeJobs";
@@ -41,6 +45,7 @@ import {
   resetE2EDocuments,
 } from "../tools/__e2e";
 import { ensureTimeline } from "./engine";
+import { chipVideoArgs } from "./exportEncoder";
 import {
   listExportRecords,
   localDeliveryPort,
@@ -62,6 +67,45 @@ const H = 1440;
 const FPS = 30;
 const SECONDS = 1;
 const CONCAT_INPUT = ["-f", "concat", "-safe", "1", "-i", "segments.ffconcat"];
+/** What the export's final asks of the chip (the export's quality is the default, medium): the codec, its picture format and its rate. */
+const CHIP = chipVideoArgs("amd", "medium");
+
+// This PC's graphics chip passed its test at every size, so the app's own rule puts a Fast export on it.
+vi.mock("./chipTest", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./chipTest")>();
+  return {
+    ...real,
+    findChip: vi.fn(async (sizeClass: import("./exportEncoder").SizeClass) => ({
+      chip: {
+        maker: "amd" as const,
+        adapter: { maker: "amd" as const, device: "smoke", driver: "0" },
+        sizeClass,
+        ok: true as const,
+        result: "passed" as const,
+        ssimMilli: 0,
+        ms: 0,
+      },
+      events: [],
+    })),
+    markChipSuspect: vi.fn(),
+  };
+});
+
+/** A final the chip would encode, encoded on x264 instead (one thread, fixed settings): the app process played here has no chip. The read and
+ *  everything before the encoder are the command's own. */
+function onX264(final: readonly string[]): string[] {
+  const at = final.lastIndexOf("-c:v");
+  expect(final[at + 1], "the final encodes on the chip").toBe(CHIP.codec);
+  const rate = final.findIndex(
+    (_, index) => index > at && CHIP.rate.every((arg, offset) => final[index + offset] === arg),
+  );
+  expect(rate, "the chip's rate options follow its codec").toBeGreaterThan(at);
+  const out = [...final];
+  out.splice(rate, CHIP.rate.length, "-threads:v", "1", "-preset", "ultrafast", "-crf", "18");
+  out[at + 1] = "libx264";
+  out[out.indexOf("-pix_fmt", at) + 1] = "yuv420p";
+  return out;
+}
 
 beforeAll(async () => {
   installE2EDocuments();
@@ -180,9 +224,9 @@ describe("an export that spent extra memory for speed and stopped at the memory 
     )) as Rec;
     expect(placed.ok, JSON.stringify(placed).slice(0, 400)).toBe(true);
 
-    // The app process, played by this test. The first attempt measures today's command (its final with the read on one thread, into a file of
-    // its own) and the final as built, sets the cap between them, and ends as the watcher ends a job over its cap. Every later attempt runs
-    // under that cap.
+    // The app process, played by this test (every final encoded on x264, see the top). The first attempt measures today's command (its final
+    // with the read on one thread, into a file of its own) and the final as built, sets the cap between them, and ends as the watcher ends a job
+    // over its cap. Every later attempt runs under that cap.
     const reference = joinPath(ROOT, "today.mp4");
     const seen: { spec: JobSpec; final: string[]; run?: Run }[] = [];
     const caps: { cap?: number; today?: Run } = {};
@@ -200,13 +244,13 @@ describe("an export that spent extra memory for speed and stopped at the memory 
           if (made.code !== 0) return jobs.exit(spec.id, made.code, made.stderr);
         }
         if (caps.cap === undefined) {
-          const today = [...final];
+          const today = onX264(final);
           today[readThreadsAt(today)] = "1";
           today[today.length - 1] = reference;
           caps.today = await measured(today, cwd);
           expect(caps.today.code, caps.today.stderr.slice(-600)).toBe(0);
         }
-        attempt.run = await measured(final, cwd);
+        attempt.run = await measured(onX264(final), cwd);
         if (caps.cap === undefined) caps.cap = (caps.today!.peak + attempt.run.peak) / 2;
         if (attempt.run.code === 0 && attempt.run.peak > caps.cap) {
           // What the app process prints when its watcher stops a job over its resident limit (stream.rs), in whole bytes.
@@ -229,7 +273,7 @@ describe("an export that spent extra memory for speed and stopped at the memory 
 
     const res = (await exportTimelineTool(
       { name: "pattern", resolution: "480p" },
-      { ...ctx, exportMode: "quality" },
+      { ...ctx, exportMode: "fast" },
     )) as Rec;
     expect(res.ok, JSON.stringify(res)).toBe(true);
     const ended = await whenExportEnds(String(res.job_id));
@@ -249,6 +293,10 @@ describe("an export that spent extra memory for speed and stopped at the memory 
 
     // The environment can show the stop: the faster read needs more than today's command, by more than a peak's noise.
     expect(first.spec.meta.renderTransport, "a streamed export").toBe("partition-pipes-v1");
+    for (const one of seen)
+      expect(one.final[one.final.lastIndexOf("-c:v") + 1], `${label}: on the chip`).toBe(
+        CHIP.codec,
+      );
     expect(Number(first.final[readThreadsAt(first.final)]), label).toBeGreaterThan(1);
     expect(first.run!.peak, label).toBeGreaterThan(caps.today!.peak * 1.02);
     // THE STOP, then THE RESTART: two attempts, the second on today's command, under the cap, delivered.

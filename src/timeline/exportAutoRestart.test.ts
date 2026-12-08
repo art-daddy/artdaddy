@@ -21,7 +21,9 @@ import type { ClientToolContext } from "../tools/context";
 import { __resetProjectJobs } from "../tools/genJobs";
 import { __resetJobSupervisor, __setJobSupervisor } from "../tools/jobSupervisor";
 import { joinPath, ProjectStoreAccess } from "../tools/store";
+import { findChip } from "./chipTest";
 import { ensureTimeline } from "./engine";
+import { chipVideoArgs } from "./exportEncoder";
 import { attempts, ID_ENTRY_POINTS } from "./exportAttempts";
 import {
   __resetExportQueue,
@@ -1217,19 +1219,37 @@ describe("every entry point that takes a job id works with either attempt's id o
   });
 });
 
-// art-daddy/backlog#474: an export whose command spent extra memory for speed (the streamed final's read of its intermediate on several
-// threads) and stopped at its own ceiling. The app process is played here; what is checked is what the queue hands it, the row, the words
-// and what this PC keeps of the stop.
+// art-daddy/backlog#474: an export whose command spent extra memory for speed (the streamed final's read of its intermediate on its slices,
+// which since #140's round 2 is the read of a final the graphics chip encodes) and stopped at its own ceiling. The app process is played here;
+// what is checked is what the queue hands it, the row, the words and what this PC keeps of the stop.
 describe("an export whose command spent extra memory for speed", () => {
   const CONCAT = ["-f", "concat", "-safe", "1", "-i", "segments.ffconcat"];
-  /** The streamed final's command (the last of the job's commands) and where it names its read's decoder threads. */
+  /** The streamed final's command (the last of the job's commands), where it names its read's decoder threads, and its encoder. */
   const finalOf = (spec: { args: string[]; steps?: string[][] }) => {
     const commands = [spec.args, ...(spec.steps ?? [])];
     const final = commands[commands.length - 1];
     const at = final.findIndex((_, i) => CONCAT.every((token, o) => final[i + o] === token)) - 1;
     expect(final[at - 1], "the final names its read's threads").toBe("-threads:v");
-    return { commands, at, threads: final[at] };
+    return { commands, at, threads: final[at], codec: final[final.lastIndexOf("-c:v") + 1] };
   };
+  // This PC's graphics chip passed its test at every size: the app's own rule puts these exports on it.
+  beforeEach(() => {
+    vi.mocked(findChip).mockImplementation(async (sizeClass) => ({
+      chip: {
+        maker: "amd",
+        adapter: { maker: "amd", device: "test", driver: "0" },
+        sizeClass,
+        ok: true,
+        result: "passed",
+        ssimMilli: 0,
+        ms: 0,
+      },
+      events: [],
+    }));
+  });
+  afterEach(() => {
+    vi.mocked(findChip).mockImplementation(async () => ({ chip: null, events: [] }));
+  });
   const PEAK = 3_865_470_566;
   const OWN_CEILING = `${resident(PEAK)}native render failed: render resident memory budget exceeded: sampled=${PEAK}, limit=3758096384\n`;
 
@@ -1241,6 +1261,7 @@ describe("an export whose command spent extra memory for speed", () => {
     const first = await t.exportNow();
     await flush();
     const before = finalOf(t.jobs.submitted[0]);
+    expect(before.codec, "the export runs on the chip").toBe(chipVideoArgs("amd", "medium").codec);
     expect(before.threads, "the export reads its intermediate on several threads").toBe("4");
     t.jobs.exit(first.job_id, -1, OWN_CEILING);
     await flush(40);
