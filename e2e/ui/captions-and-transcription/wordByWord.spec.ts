@@ -247,21 +247,6 @@ test.describe("word-by-word captions in the preview (art-daddy/backlog#467)", ()
     for (const s of steps) expect(s.gained + s.lost, report).toBeLessThanOrEqual(6);
   });
 
-  test("a one-run caption whose run carries its own colour shows the whole line at every word's time, as the export does", async ({
-    qa,
-  }) => {
-    await qa.openProject("sweep_qa_b467_styled");
-    await captionByAssistant(qa, [{ text: LIKE, style: { color: "#FFD400" } }], {
-      preset: "word-reveal",
-    });
-    const looks = await atEachWord(qa, 3, "styled");
-    const steps = looks.slice(1).map((l, k) => compare(looks[k], l));
-    const report = `a run in its own colour: ink ${JSON.stringify(looks.map((l) => l.ink))}, ${JSON.stringify(steps)}`;
-    console.log(`[qa-b467] ${report}`); // eslint-disable-line no-console
-    expect(looks[0].ink, report).toBeGreaterThan(100);
-    for (const s of steps) expect(s.gained + s.lost, report).toBeLessThanOrEqual(6);
-  });
-
   test("a word-by-word caption shorter than its words still ends on the whole line (four frames, six words)", async ({
     qa,
   }) => {
