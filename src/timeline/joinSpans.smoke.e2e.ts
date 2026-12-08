@@ -239,6 +239,9 @@ const make: Record<string, { file: string; args: string[] }> = {
   },
 };
 
+// Making the sources and reading them runs ffmpeg a dozen times: on a busy two-core runner that is more than the config's 30 s for a hook.
+const HOOK_MS = 180_000;
+
 beforeAll(async () => {
   await fsp.mkdir(path.join(DIR, "fonts"), { recursive: true });
   for (const [name, { file, args }] of Object.entries(make)) {
@@ -250,7 +253,7 @@ beforeAll(async () => {
       path.resolve("src-tauri/resources/fonts", font),
       path.join(DIR, "fonts", font),
     );
-});
+}, HOOK_MS);
 afterAll(async () => {
   await fsp.rm(DIR, { recursive: true, force: true }).catch(() => undefined);
 });
@@ -301,7 +304,7 @@ beforeAll(async () => {
   expect(OPAQUE.size, "every source was read").toBe(pictures.length);
   expect(OPAQUE.get(SRC.alpha), "the picture with see-through areas is known for one").toBe(false);
   expect(OPAQUE.get(SRC.a)).toBe(true);
-});
+}, HOOK_MS);
 
 /** Every frame a command hands its encoder: the raw picture's MD5, its time and its length (framemd5), from the command as built with
  *  only the encoder swapped for the raw picture (and the sound for raw samples) and the container for the frame list. `withSound` keeps the
@@ -726,7 +729,7 @@ describe("fix 4 on the render corpus: every frame as before", () => {
     ]);
     const facts = await opaqueSources(nodeRunner, Object.values(C), undefined, 60_000);
     for (const [p, opaque] of facts) OPAQUE.set(p, opaque);
-  });
+  }, HOOK_MS);
 
   const HD = { width: 1920, height: 1080, fps: 30 };
   const at = (ref: string, from: number, to: number, extra: Any = {}): Any => ({

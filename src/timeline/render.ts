@@ -2239,8 +2239,8 @@ function buildSingleRenderCommand(
       last = "span";
     }
   }
-  // What fix 4 would like ffmpeg to say about a source (joinSpans.ts `spanProbe`): the async boundary asks it after everything the lean paths
-  // asked, so a slow probe of a video never keeps a picture's zoom from its answer.
+  // The sources fix 4 would like to know about (whether each decodes without see-through areas): the async boundary reads them with the app's
+  // one reader of that (`opaqueSources`, sourceFacts.ts) after the lean paths' own probe, so a slow read never keeps a picture's zoom from its answer.
   if (lean?.spanAsks)
     for (const path of joining?.ask ?? [])
       if (!lean.spanAsks.includes(path)) lean.spanAsks.push(path);
