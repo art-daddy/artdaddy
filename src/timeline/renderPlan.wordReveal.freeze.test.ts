@@ -11,6 +11,11 @@
 // did, and every build that is not word by word (a whole line, word highlight, karaoke, typewriter, append,
 // phrase chunks, a styled run) draws exactly as it did. Only a run that holds several words under a word-by-word
 // build may change.
+//
+// art-daddy/backlog#480 (the owner, 8 Dec 2026: "A. The export reveals them word by word, keeping each word's
+// style") added the cases after "two runs, one in its own colour": runs that carry their own look (a style, or a
+// hero) under every build that is not word by word. Their entries were written once, by the code at a6445d8a
+// (art-daddy/artdaddy#141's head), before styled runs were split, and are held the same way.
 import { describe, expect, it } from "vitest";
 
 import freezeData from "./__fixtures__/wordRevealFreeze.json";
@@ -100,6 +105,38 @@ const CASES: Record<string, Any> = {
   },
   "two runs, one in its own colour": {
     content: [{ text: "Like and" }, { text: "subscribe", style: { color: "#ff2020" } }],
+  },
+  // Runs that carry their own look, under builds that are not word by word (art-daddy/backlog#480).
+  "two runs, one in its own colour, append build": {
+    content: [{ text: "Like and" }, { text: "subscribe", style: { color: "#ff2020" } }],
+    animation: { build: "append" },
+  },
+  "two runs, one in its own colour, typewriter preset": {
+    content: [{ text: "Like and" }, { text: "subscribe", style: { color: "#ff2020" } }],
+    animation: { preset: "typewriter" },
+  },
+  "one word per run, a hero word, karaoke preset": {
+    content: [{ text: "Like" }, { text: "and", emphasis: true }, { text: "subscribe" }],
+    animation: { preset: "karaoke" },
+  },
+  "two runs, a hero run, phrase-chunks preset": {
+    content: [{ text: "Like and" }, { text: "subscribe now", emphasis: true }],
+    animation: { preset: "phrase-chunks", emphasis: { kind: "color", color: "#ffd400" } },
+  },
+  "one word per run, a hero word, pop-in preset and a fade": {
+    content: [{ text: "Like" }, { text: "and", emphasis: true }, { text: "subscribe" }],
+    animation: {
+      preset: "pop-in",
+      exit: "fade",
+      emphasis: { kind: "color", color: "#ffd400" },
+    },
+  },
+  "three runs in their own font, size, underline and outline, no animation": {
+    content: [
+      { text: "Like", style: { font: "Anton", size: 60 } },
+      { text: "and", style: { underline: true, outline: { color: "#00ff00", width: 3 } } },
+      { text: "subscribe" },
+    ],
   },
   "text field, word-by-word build, with a raw ASS override": {
     text: "Like and subscribe",
