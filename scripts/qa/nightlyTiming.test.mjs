@@ -40,8 +40,11 @@ const failures = JSON.parse(process.env.STANDIN_LINES);
 say(failures.map((l) => "npm error " + l));
 `;
 
+// A pre-push hook runs with GIT_DIR and friends set, which would point the throwaway repositories' git at the pushed one.
+const cleanEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
+
 function git(cwd, ...args) {
-  const r = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd, encoding: "utf8" });
+  const r = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd, encoding: "utf8", env: cleanEnv() });
   assert.equal(r.status, 0, `git ${args.join(" ")}: ${r.stderr}`);
 }
 
@@ -88,7 +91,7 @@ function refresh(mode, lines = []) {
       "-Refresh", "-SkipDesktop", "-SkipBrowser", "-ReportRoot", path.join(root, "reports"),
     ], {
       cwd: repo, encoding: "utf8", timeout: 180_000,
-      env: { ...process.env, PATH: `${bin};${process.env.PATH}`, STANDIN_MODE: mode, STANDIN_LINES: JSON.stringify(lines), STANDIN_LOG: path.join(root, "npm.log") },
+      env: { ...cleanEnv(), PATH: `${bin};${process.env.PATH}`, STANDIN_MODE: mode, STANDIN_LINES: JSON.stringify(lines), STANDIN_LOG: path.join(root, "npm.log") },
     });
     const latest = path.join(root, "reports", "latest.txt");
     const report = existsSync(latest) ? readFileSync(latest, "utf8") : "";
