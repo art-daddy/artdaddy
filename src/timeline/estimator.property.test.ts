@@ -169,6 +169,7 @@ const onePassOnChip = (req: EstimateRequest, route: EstimateRequest["route"]): b
   req.workload.width * req.workload.height > 2560 * 1440 &&
   req.workload.peakVisualLayers <= 4 &&
   req.workload.peakMediaLayers <= 1 &&
+  req.workload.visualClips <= 8 &&
   sizeClassOf(req.output.width, req.output.height, req.output.fps) !== null;
 
 describe("estimate: properties", () => {

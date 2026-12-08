@@ -41,7 +41,12 @@ import {
 } from "./exportQueue";
 import { __resetJobNotes, pendingJobNotes } from "../store/jobNotes";
 import { useExportJob } from "../store/exportJob";
-import { EXPORT_SPEED_REVISION, estimateForDialog, finalEncoderPolicy } from "./exportOptions";
+import {
+  CHIP_ONE_PASS_MAX_CLIPS,
+  EXPORT_SPEED_REVISION,
+  estimateForDialog,
+  finalEncoderPolicy,
+} from "./exportOptions";
 import { __setExportFlag } from "../api/exportFlags";
 import * as host from "../platform/host";
 import type { ClientToolContext } from "../tools/context";
@@ -1098,7 +1103,7 @@ describe("buildRenderCommand", () => {
       }
     });
 
-    it("streams where the chip's size classes stand for no delivered picture, where the layers are many, and where the sources are many", () => {
+    it("streams where the chip's size classes stand for no delivered picture, where the layers are many, and where the clips or sources are many", () => {
       const uhd = { width: 3840, height: 2160, fps: 30 };
       const streamedOnChip = (timeline: Timeline, options: Any = {}): string | undefined =>
         buildRenderCommand(timeline, "/chip.mp4", { ...onChip, ...options }).selection?.backend;
@@ -1121,18 +1126,29 @@ describe("buildRenderCommand", () => {
         uhd,
       );
       expect(streamedOnChip(stacked)).toBe("partition-pipes-v1");
-      // More than 32 sources: the streamed engine's reader limit, whatever the encoder.
+      // One command opens every input at once: eight cuts on the chip run in one pass, a ninth keeps the streamed engine (which opens one
+      // part's inputs at a time), with the processor's reason.
+      expect(streamedOnChip(cuts(uhd, CHIP_ONE_PASS_MAX_CLIPS))).toBe("file-sequence-v1");
+      expect(
+        buildRenderCommand(cuts(uhd, CHIP_ONE_PASS_MAX_CLIPS + 1), "/nine.mp4", onChip).selection,
+      ).toMatchObject({ backend: "partition-pipes-v1", reason: "resource-pressure" });
+      // More than 32 sources (one clip and 32 sounds under it): the streamed engine's reader limit, whatever the encoder.
       const many = tl(
-        Array.from({ length: 40 }, (_, index) => ({
-          media_ref: `/video-${index}.mp4`,
-          source_in: 0,
-          source_out: 0.5,
-          timeline_in: index / 2,
-          timeline_out: (index + 1) / 2,
-        })),
+        [
+          { media_ref: "/video.mp4", source_in: 0, source_out: 2, timeline_in: 0, timeline_out: 2 },
+          ...Array.from({ length: 32 }, (_, index) => ({
+            kind: "audio",
+            media_ref: `/sound-${index}.wav`,
+            source_in: 0,
+            source_out: 2,
+            timeline_in: 0,
+            timeline_out: 2,
+          })),
+        ],
         uhd,
       );
       const manyPlan = buildRenderCommand(many, "/many.mp4", onChip);
+      expect(manyPlan.sources.length).toBeGreaterThan(32);
       expect(manyPlan.selection).toMatchObject({
         backend: "partition-pipes-v1",
         reason: "input-pressure",
@@ -1199,7 +1215,7 @@ describe("buildRenderCommand", () => {
     });
   });
 
-  it("assumes in the export dialog's estimate the engine the planner chooses, for every canvas, layer count and encoder (one rule)", () => {
+  it("assumes in the export dialog's estimate the engine the planner chooses, for every canvas, layer count, clip count and encoder (one rule)", () => {
     const encoders: { label: string; mode: "quality" | "fast"; chip?: "amd" }[] = [
       { label: "x264", mode: "quality" },
       { label: "chip", mode: "fast", chip: "amd" },
@@ -1214,20 +1230,30 @@ describe("buildRenderCommand", () => {
       { width: 7680, height: 4320, fps: 30 },
     ];
     const resolutions = ["source", "1080p", "2160p"] as const;
+    // Clips on top of each other over the same two seconds (`layers`), or one after another (`cuts`, one picture at a time); no captions, no sound.
+    const shapes = [
+      { label: "1 layer", layers: 1, cuts: 1 },
+      { label: "2 layers", layers: 2, cuts: 1 },
+      { label: "5 layers", layers: 5, cuts: 1 },
+      { label: "8 cuts", layers: 1, cuts: 8 },
+      { label: "9 cuts", layers: 1, cuts: 9 },
+    ];
     for (const canvas of canvases)
-      for (const layers of [1, 2, 5])
+      for (const shape of shapes)
         for (const resolution of resolutions)
           for (const { label, mode, chip } of encoders) {
-            const what = `${canvas.width}x${canvas.height}@${canvas.fps} ${layers} layers ${resolution} ${label}`;
-            // `layers` clips on top of each other over the same second, and a caption-free, audio-free project.
+            const what = `${canvas.width}x${canvas.height}@${canvas.fps} ${shape.label} ${resolution} ${label}`;
             const timeline = tl(
-              Array.from({ length: layers }, (_, index) => ({
-                media_ref: `/layer-${index}.mp4`,
-                source_in: 0,
-                source_out: 2,
-                timeline_in: 0,
-                timeline_out: 2,
-              })),
+              Array.from({ length: shape.layers * shape.cuts }, (_, index) => {
+                const at = Math.floor(index / shape.layers) * 2;
+                return {
+                  media_ref: `/clip-${index}.mp4`,
+                  source_in: 0,
+                  source_out: 2,
+                  timeline_in: at,
+                  timeline_out: at + 2,
+                };
+              }),
               canvas,
             );
             const plan = buildRenderCommand(timeline, "/out.mp4", {

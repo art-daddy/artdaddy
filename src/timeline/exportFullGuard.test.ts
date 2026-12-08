@@ -2388,8 +2388,9 @@ describe("what the read following the encoder and the watermark ending with the 
 // ---------------------------------------------------------------------------------------------------------------------
 
 /** How many keys of each section differ between the two fixtures: the plans (section A) and the submitted commands (section C) of exports the Automatic
- *  engine now keeps in one pass because the graphics chip encodes a picture above 2560 x 1440 (with at most four layers, one picture at a time, at most 32
- *  sources and a command that fits). The encoder choice (B, D) does not move. A later change of the rule shows up as a change of these numbers. */
+ *  engine now keeps in one pass because the graphics chip encodes a picture above 2560 x 1440 (with at most four layers, one picture at a time, at most
+ *  eight clips, at most 32 sources and a command that fits). The encoder choice (B, D) does not move. A later change of the rule shows up as a change of
+ *  these numbers. */
 const MOVED_BY_THE_CHIP_ONE_PASS: Record<SectionName, number> = { A: 2, B: 0, C: 80, D: 0 };
 
 /** The arguments of section C's calls, as the picture they deliver: the size and rate the chip's size classes are asked about. */

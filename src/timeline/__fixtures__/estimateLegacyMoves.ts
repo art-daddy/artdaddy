@@ -5,8 +5,8 @@
 // art-daddy/backlog#474, fix 2 (8 Dec 2026): a picture above 2560 x 1440 that the graphics chip encodes runs in one pass under the Automatic
 // policy (the streamed engine exists to bound x264's frame and lookahead memory, which a file the chip encodes does not have). The export
 // dialog assumes the engine the planner will choose, so the dialog's cases whose route is the chip (Fast with a chip named), whose picture is
-// above 2560 x 1440 with few layers (at most four, and one picture at a time above 1080p) and whose delivered picture one of the chip's size
-// classes stands for are read for the ONE-PASS engine: their number is 0.27.0's own function (`estimateExport`) for that engine. Every other
+// above 2560 x 1440 with few layers (at most four, and one picture at a time above 1080p) and few clips (at most eight) and whose delivered
+// picture one of the chip's size classes stands for are read for the ONE-PASS engine: their number is 0.27.0's own function (`estimateExport`) for that engine. Every other
 // case says what the golden says. A change of the rule shows up as a change of ONE_PASS_ON_CHIP_CASES or ONE_PASS_ON_CHIP_CHANGED.
 import { sizeClassOf } from "../exportEncoder";
 import { exceedsFileSequencePicture, type ExportEngine, type ExportMode } from "../exportOptions";
@@ -18,7 +18,7 @@ import type { RenderWorkload } from "../renderPlan";
 export const ONE_PASS_ON_CHIP_CASES = 35;
 export const ONE_PASS_ON_CHIP_CHANGED = 10;
 
-/** Whether fix 2's rule reaches a case: the dialog's estimate of a picture above 2560 x 1440 with few layers, on the chip, delivered at a
+/** Whether fix 2's rule reaches a case: the dialog's estimate of a picture above 2560 x 1440 with few layers and clips, on the chip, delivered at a
  *  picture a size class stands for. Written from the rule, not from the code that applies it. */
 export function onePassOnChip(
   entry: {
@@ -35,6 +35,7 @@ export function onePassOnChip(
     exceedsFileSequencePicture(workload) &&
     workload.peakVisualLayers <= 4 &&
     workload.peakMediaLayers <= 1 &&
+    workload.visualClips <= 8 &&
     sizeClassOf(output.width, output.height, output.fps) !== null
   );
 }

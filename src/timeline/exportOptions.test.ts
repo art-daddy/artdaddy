@@ -8,6 +8,7 @@ import {
   EXPORT_SPEED_REVISION,
   LONG_EXPORT_SECONDS,
   assessExport,
+  CHIP_ONE_PASS_MAX_CLIPS,
   crfFor,
   DECODER_FRAME_THREAD_BUDGET,
   decoderThreads,
@@ -918,7 +919,7 @@ describe("the estimate an export gets: measured when there is history, a guess w
 
 // The engine rule moved into one function (the planner and the export dialog both read it). The planner's
 // old inline rule is frozen here, word for word, so the move is proven to change nothing for the processor;
-// the graphics chip lifts only its picture term (art-daddy/backlog#474, fix 2).
+// the graphics chip lifts only its picture term, and only for a project of few clips (art-daddy/backlog#474, fix 2).
 describe("one rule for what leaves the one-pass encoder", () => {
   const legacy = (
     w: { width: number; height: number; peakVisualLayers: number; peakMediaLayers: number },
@@ -935,9 +936,16 @@ describe("one rule for what leaves the one-pass encoder", () => {
         fc.integer({ min: 2, max: 8192 }),
         fc.integer({ min: 0, max: 12 }),
         fc.integer({ min: 0, max: 12 }),
+        fc.integer({ min: 0, max: 40 }),
         fc.integer({ min: -1, max: 1 }),
-        (width, height, visual, media, nudge) => {
-          const workload = { width, height, peakVisualLayers: visual, peakMediaLayers: media };
+        (width, height, visual, media, clips, nudge) => {
+          const workload = {
+            width,
+            height,
+            peakVisualLayers: visual,
+            peakMediaLayers: media,
+            visualClips: clips,
+          };
           const composite = { width: width + nudge, height };
           expect(exceedsOnePass(workload, composite, "processor")).toBe(
             legacy(workload, composite),
@@ -948,20 +956,31 @@ describe("one rule for what leaves the one-pass encoder", () => {
     );
   });
 
-  it("lets the picture decide nothing when the graphics chip encodes: the same answer as a picture inside one pass, and never streamed where the processor is not", () => {
+  it("lets the picture decide nothing when the graphics chip encodes a project of few clips, and everything it did past them; never streamed where the processor is not", () => {
     fc.assert(
       fc.property(
         fc.integer({ min: 2, max: 8192 }),
         fc.integer({ min: 2, max: 8192 }),
         fc.integer({ min: 0, max: 12 }),
         fc.integer({ min: 0, max: 12 }),
+        fc.integer({ min: 0, max: 40 }),
         fc.integer({ min: -1, max: 1 }),
-        (width, height, visual, media, nudge) => {
-          const workload = { width, height, peakVisualLayers: visual, peakMediaLayers: media };
+        (width, height, visual, media, clips, nudge) => {
+          const workload = {
+            width,
+            height,
+            peakVisualLayers: visual,
+            peakMediaLayers: media,
+            visualClips: clips,
+          };
           const composite = { width: width + nudge, height };
           const onChip = exceedsOnePass(workload, composite, "chip");
-          // The layers alone: the old rule asked of a picture that fits one pass.
-          expect(onChip).toBe(legacy(workload, { width: 2, height: 2 }));
+          // Few clips: the layers alone (the old rule asked of a picture that fits one pass). More: the old rule itself.
+          expect(onChip).toBe(
+            clips <= CHIP_ONE_PASS_MAX_CLIPS
+              ? legacy(workload, { width: 2, height: 2 })
+              : legacy(workload, composite),
+          );
           if (onChip) expect(exceedsOnePass(workload, composite, "processor")).toBe(true);
           if (!exceedsFileSequencePicture(composite))
             expect(onChip).toBe(exceedsOnePass(workload, composite, "processor"));
@@ -971,8 +990,14 @@ describe("one rule for what leaves the one-pass encoder", () => {
     );
   });
 
-  it("pins the edges: five layers, more than one layer above 1080p, and a picture over 2560x1440 only for the processor", () => {
-    const plain = { width: 1920, height: 1080, peakVisualLayers: 4, peakMediaLayers: 4 };
+  it("pins the edges: five layers, more than one layer above 1080p, a picture over 2560x1440 for the processor, and for the chip past eight clips", () => {
+    const plain = {
+      width: 1920,
+      height: 1080,
+      peakVisualLayers: 4,
+      peakMediaLayers: 4,
+      visualClips: 40,
+    };
     for (const encoder of ["processor", "chip"] as const) {
       expect(exceedsOnePass(plain, plain, encoder)).toBe(false);
       expect(exceedsOnePass({ ...plain, peakVisualLayers: 5 }, plain, encoder)).toBe(true);
@@ -988,7 +1013,7 @@ describe("one rule for what leaves the one-pass encoder", () => {
       ).toBe(true);
     }
     const uhd = { width: 3840, height: 2160 };
-    const cut = { ...uhd, peakVisualLayers: 1, peakMediaLayers: 1 };
+    const cut = { ...uhd, peakVisualLayers: 1, peakMediaLayers: 1, visualClips: 1 };
     expect(exceedsOnePass(plain, uhd, "processor")).toBe(true);
     expect(exceedsOnePass(cut, uhd, "processor")).toBe(true);
     // A 4K cut with a caption over it, on the chip: one pass; a crossfade (two media layers) or five layers: streamed.
@@ -998,6 +1023,13 @@ describe("one rule for what leaves the one-pass encoder", () => {
     );
     expect(exceedsOnePass({ ...cut, peakVisualLayers: 5 }, uhd, "chip")).toBe(true);
     expect(exceedsOnePass(cut, { width: 7680, height: 4320 }, "chip")).toBe(false);
+    // Eight 4K cuts on the chip: one pass; a ninth: streamed, as the processor's (one command opens every input at once).
+    expect(exceedsOnePass({ ...cut, visualClips: 8 }, uhd, "chip")).toBe(false);
+    expect(exceedsOnePass({ ...cut, visualClips: 9 }, uhd, "chip")).toBe(true);
+    // At or below 2560x1440 the clips decide nothing for either encoder.
+    expect(exceedsOnePass({ ...cut, visualClips: 40 }, { width: 2560, height: 1440 }, "chip")).toBe(
+      false,
+    );
   });
 });
 
@@ -1194,6 +1226,19 @@ describe("what the export dialog says before the click", () => {
       seconds: Math.ceil(700 / CHIP_CAUTIOUS_GAIN),
       guessed: true,
     });
+    // Nine clips on the chip keep the streamed engine (one command would open every input at once): its measurement, not one pass's.
+    const nine: RenderWorkload = { ...cut, visualClips: CHIP_ONE_PASS_MAX_CLIPS + 1 };
+    expect(
+      estimateForDialog(
+        nine,
+        fast,
+        [
+          { ...streamed, workload: nine },
+          { ...onePass, workload: nine },
+        ],
+        { chip: "amd" },
+      ),
+    ).toMatchObject({ seconds: 110, guessed: false });
   });
 
   it("tells Fast from Full only where there is a chip to run Fast on, and then guesses it cautiously", () => {

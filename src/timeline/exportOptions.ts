@@ -75,9 +75,17 @@ export function decoderThreads(engine: ExportEngine, videoInputs: number): numbe
 // outright on a 16-processor Windows machine (the 4 GiB job limit, x264 could not allocate a frame) and finished at 74 % of the resident cutoff on
 // 8; eight clips failed on 4, 8 and 16. The streamed engine, whose final encoder is pinned to two threads, finished the same projects at 2.1-2.7
 // GiB on 4, 8 and 16 processors. Pictures above this size therefore leave the one-pass engine under the Automatic policy when the processor (x264)
-// encodes. The graphics chip keeps no such buffers on the processor, so a picture the chip encodes stays in one pass (`exceedsOnePass`). The size
-// is the one the render composites at (the authored canvas made even), and a delivery preset never exceeds it because presets never upscale.
+// encodes. The graphics chip keeps no such buffers on the processor, so a picture the chip encodes stays in one pass (`exceedsOnePass`) where the
+// project has few clips (CHIP_ONE_PASS_MAX_CLIPS). The size is the one the render composites at (the authored canvas made even), and a delivery
+// preset never exceeds it because presets never upscale.
 export const FILE_SEQUENCE_MAX_PIXELS = 2560 * 1440;
+
+// One command opens every input at the start, and each video input holds its decoder's frames until its clip is drawn, about 150 MB for a 4K
+// clip on one decoder thread; the streamed engine opens only one part's inputs at a time (a part is at most 60 s). Measured on 4K cuts (8 Dec
+// 2026, peak commit): one command held 0.75 GB with 4 clips, 1.2 GB with 8, 2.5 GB with 16 and 5.1 GB with 32, where a streamed producer held
+// 0.9 GB with 4 and 1.4 GB with 8, its final beside it. So a picture above FILE_SEQUENCE_MAX_PIXELS that the chip encodes stays in one pass only
+// for at most this many clips (video and pictures); a project with more keeps the streamed engine, as it did.
+export const CHIP_ONE_PASS_MAX_CLIPS = 8;
 
 export function exceedsFileSequencePicture(canvas: { width: number; height: number }): boolean {
   return canvas.width * canvas.height > FILE_SEQUENCE_MAX_PIXELS;
@@ -418,20 +426,24 @@ export function finalEncoderKind(
  *  streamed one. The ONE rule: the render's planner (`buildRenderCommand`) and the export dialog's estimate
  *  both read it here, with the encoder that will make the file, so the engine the estimate assumes is the one
  *  the export will choose. `composite` is the size the render composites at (the authored canvas made even).
- *  The layers decide for every encoder. The picture decides only for the processor: the streamed engine exists
+ *  The layers decide for every encoder. The picture decides for the processor: the streamed engine exists
  *  to bound x264's frame and lookahead memory above 2560 x 1440 (FILE_SEQUENCE_MAX_PIXELS), and a file the
  *  graphics chip encodes has no such buffers, so a picture the chip encodes is drawn and encoded in one command
- *  (render.ts builds that command with the streamed engine's thread limits: each input holds its decoder's
- *  frames, and one command opens all of its inputs at once, at most 32 as one streamed part may). */
+ *  (render.ts builds that command with the streamed engine's thread limits). One command opens all of its inputs
+ *  at once, so for the chip the picture decides only past CHIP_ONE_PASS_MAX_CLIPS clips. */
 export function exceedsOnePass(
-  workload: Pick<RenderWorkload, "width" | "height" | "peakVisualLayers" | "peakMediaLayers">,
+  workload: Pick<
+    RenderWorkload,
+    "width" | "height" | "peakVisualLayers" | "peakMediaLayers" | "visualClips"
+  >,
   composite: { width: number; height: number },
   encoder: FinalEncoderKind,
 ): boolean {
   return (
     workload.peakVisualLayers > 4 ||
     (workload.width * workload.height > 1920 * 1080 && workload.peakMediaLayers > 1) ||
-    (encoder === "processor" && exceedsFileSequencePicture(composite))
+    (exceedsFileSequencePicture(composite) &&
+      (encoder === "processor" || workload.visualClips > CHIP_ONE_PASS_MAX_CLIPS))
   );
 }
 
