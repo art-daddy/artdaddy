@@ -75,7 +75,9 @@ function made(name: string, recipe: string[], before?: (dir: string) => void): s
       ...recipe.map((a) => a.split("{dir}").join(MADE_MEDIA)),
       part,
     ],
-    { stdio: "inherit", timeout: 900_000 },
+    // SIGKILL: execFileSync waits for the child to exit after its kill signal, and a stuck ffmpeg need
+    // not act on a SIGTERM, so only SIGKILL makes the limit real (art-daddy/backlog#380).
+    { stdio: "inherit", timeout: 900_000, killSignal: "SIGKILL" },
   );
   renameSync(part, out);
   return out;
