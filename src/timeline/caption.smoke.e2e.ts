@@ -844,6 +844,67 @@ describe.skipIf(!FF)("caption pixel smoke (bundled libass)", () => {
     }
   });
 
+  // Round 3 of art-daddy/artdaddy#145 (the narrow confirm of round 2): a caption that starts on frame 69 at 60 fps, three
+  // words of 20 frames each, timed explicitly. Round 2 cut the caption's start (1.14 s: 69 / 60 * 100 is
+  // 114.99999999999999) and the third word's offset (0.66 s) apart, wrote the word at 1.80 s, and the shipped ffmpeg
+  // burned it on frame 108, a frame before its own, 109 (1.8167 s). Each word's time on the timeline is now cut once:
+  // 1.81 s. Read against the still caption: on frame 108 the third word's ink is still missing; on 109 none is.
+  it("a caption that starts later: an explicitly timed word comes on on its own frame (60 fps, frame 109)", async () => {
+    const [W, H] = [640, 360];
+    const caption = (animation: unknown) =>
+      ({
+        canvas: { width: W, height: H, fps: 60 },
+        tracks: [
+          {
+            id: "t",
+            kind: "text",
+            z: 0,
+            clips: [
+              {
+                kind: "text",
+                content: [
+                  { text: "one", t_in: 0, t_out: 20 / 60 },
+                  { text: "two", t_in: 20 / 60, t_out: 40 / 60 },
+                  { text: "three", t_in: 40 / 60, t_out: 1 },
+                ],
+                timeline_in: 69 / 60,
+                timeline_out: 129 / 60,
+                ...(animation ? { animation } : {}),
+                style: { color: "#ffffff", font: "Poppins", size: 40 },
+              },
+            ],
+          },
+        ],
+      }) as unknown as Timeline;
+    const reveal = await render(
+      FF!,
+      await scratch(),
+      caption({ build: "word-by-word", timing: "explicit" }),
+    );
+    const still = await render(FF!, await scratch(), caption(null));
+    // Seeking to a quarter of a frame before frame f's time reads frame f: the first frame at or after the seek.
+    const inkAt = async (f: number) => {
+      const t = (f - 0.25) / 60;
+      const [a, b] = [await gray(FF!, reveal, t, W, H), await gray(FF!, still, t, W, H)];
+      let lit = 0;
+      let missing = 0;
+      let extra = 0;
+      for (let p = 0; p < a.length; p++) {
+        if (b[p] > 160) lit++;
+        if (b[p] > 160 && a[p] < 64) missing++;
+        if (a[p] > 160 && b[p] < 64) extra++;
+      }
+      return { lit, missing, extra };
+    };
+    const before = await inkAt(108);
+    const on = await inkAt(109);
+    expect(before.lit, "frame 108: the still caption is on screen").toBeGreaterThan(500);
+    expect(before.missing, "frame 108: the third word's ink is not drawn yet").toBeGreaterThan(100);
+    expect(before.extra, "frame 108: no ink beyond the still caption's").toBe(0);
+    expect(on.missing, "frame 109: every word's ink is drawn").toBe(0);
+    expect(on.extra, "frame 109: no ink beyond the still caption's").toBe(0);
+  });
+
   // art-daddy/backlog#480: a word-by-word caption whose runs carry their own look (a run in its own colour, a hero word)
   // was burned in whole from its first frame, whatever its build. The owner chose (8 Dec 2026) that the export reveals it
   // a word at a time, each word in its run's look. Read off the exported frames by colour: two red words (one run), a

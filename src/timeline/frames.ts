@@ -23,11 +23,19 @@ export function frameAtSeconds(seconds: number, fps: number): number {
 }
 
 /** A time in whole centiseconds as a caption file writes it (ASS times are centiseconds): cut, never rounded up, so a
- *  time can only land at or before the frame it belongs to. The one rule for it: the export writes every time with it
- *  (assCaption.ts assTime), and the render plan counts a caption's length in it and cuts a run's own time with it, so
- *  a word's time reaches both painters as the export writes it. */
+ *  time can only land at or before the frame it belongs to. The export writes every time of a caption with it
+ *  (assCaption.ts assTime), and the render plan counts a caption's length in it from the same start. */
 export function wholeCentiseconds(seconds: number): number {
   return Math.max(0, Math.floor(seconds * 100));
+}
+
+/** A word's own time inside a caption, in whole centiseconds: cut like wholeCentiseconds, except that a float a hair
+ *  under a whole centisecond counts as that centisecond (0.57 * 100 is 56.99999999999999; 69 / 60 * 100 is
+ *  114.99999999999999). So it is the time as written, not its float's error: cut plainly, a word at 0.57 s came on at
+ *  0.56 s and took the step of a one-centisecond word before it. The render plan places each explicitly or
+ *  transcript-timed word with it, at the caption's start plus the word's offset, cut once (art-daddy/backlog#480). */
+export function stepCentiseconds(seconds: number): number {
+  return Math.max(0, Math.floor(seconds * 100 + 1e-6));
 }
 
 /** Short, stable id for a clip/track (e.g. clip_3f9a1c2b). */
