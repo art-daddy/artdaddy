@@ -51,14 +51,30 @@ function compare(a: Look, b: Look): { gained: number; lost: number } {
   return { gained, lost };
 }
 
-/** The stage once it has stopped changing: the same picture twice running, a tenth of a second apart. */
-async function settled(page: Page): Promise<Look> {
+/** Least ink of a caption on this stage. Every frame these tests look at is inside a caption, so a stage with less ink
+ *  than this is the preview not done drawing, never the answer. */
+const CAPTION_INK = 30;
+
+/** The stage once it shows the frame the playhead is on. The stage is drawn by a worker, a moment after the playhead
+ *  moves, and it draws a caption only once the page has rasterised the caption's text (with its fonts) and handed it
+ *  over; until then the worker draws the frame without it (previewClient.ts, answerText). On CI's Linux runner
+ *  (art-daddy/artdaddy#143, 7 Dec) the stage was still black more than a tenth of a second after the readout had moved,
+ *  so taking any two equal pictures as the answer read a black stage as the first word. Nothing on the page says which
+ *  frame the stage last drew, so the answer is the first picture that shows a caption and then holds still for two
+ *  more reads. */
+async function settled(page: Page, frame: number): Promise<Look> {
+  const deadline = Date.now() + 20_000;
   let last = await look(page);
-  for (let i = 0; i < 60; i++) {
-    await page.waitForTimeout(100);
+  let still = 0;
+  while (still < 2) {
+    if (Date.now() > deadline)
+      throw new Error(
+        `the stage never held a picture of the caption at frame ${frame} (ink ${last.ink})`,
+      );
+    await page.waitForTimeout(150);
     const now = await look(page);
     const d = compare(last, now);
-    if (d.gained + d.lost <= 2) return now;
+    still = now.ink > CAPTION_INK && d.gained + d.lost <= 2 ? still + 1 : 0;
     last = now;
   }
   return last;
@@ -77,7 +93,7 @@ async function stepTo(page: Page, frame: number): Promise<{ stage: Look; ms: num
   for (let i = 0; i < frame % 5; i++) await page.keyboard.press("ArrowRight");
   const t0 = Date.now();
   await expect.poll(() => playheadSeconds(page)).toBeCloseTo(frame / FPS, 2);
-  const stage = await settled(page);
+  const stage = await settled(page, frame);
   return { stage, ms: Date.now() - t0 };
 }
 
@@ -104,7 +120,6 @@ async function atEachWord(qa: AgentRig, words: number, what: string): Promise<Lo
   return out;
 }
 
-/** Each word adds ink where there was none, and nothing drawn before goes: the words arrive one by one. */
 /** Each word adds ink where there was none, and nothing drawn before goes: the words arrive one by one. `word` is the
  *  least ink a word adds on this small stage (a kana such as し is a handful of pixels). */
 function expectWordByWord(looks: Look[], what: string, word = 12): void {
