@@ -17,6 +17,7 @@
 // interpreted — WITHOUT dropping characters. The `rawAss` escape hatch (a clip's explicit `raw_ass`) is
 // the ONLY path that passes override tags through, and only because the author opted in.
 import { exportCell } from "./fontMetrics";
+import { wholeCentiseconds } from "./frames";
 import type { ResolvedRun } from "./renderPlan";
 import { joinMapped, wordGap } from "./wordJoin";
 
@@ -226,7 +227,13 @@ function styleRow(c: CaptionSpec): string {
  *  frame belongs to the card that owns it — and both sides move together, so butted cards stay
  *  butted. The cost is at most 10ms, under a third of a frame at 30fps. */
 export function assTime(sec: number): string {
-  let cs = Math.max(0, Math.floor(sec * 100));
+  return assTimeCs(wholeCentiseconds(sec));
+}
+
+/** Whole centiseconds -> ASS timestamp `H:MM:SS.cc`: a reveal's steps are counted in them (the render plan shares the
+ *  caption's own centiseconds out among its words), so they are written as counted, with no trip through seconds. */
+function assTimeCs(whole: number): string {
+  let cs = whole;
   const h = Math.floor(cs / 360000);
   cs -= h * 360000;
   const m = Math.floor(cs / 6000);
@@ -407,18 +414,19 @@ function dialogue(c: CaptionSpec, playResX: number, styleName: string): string[]
   // readable — the opposite of a reveal, and invisible to any test whose style has neither. So emit one Dialogue per
   // step instead, `body(i)` drawing words 0..i and hiding the not-yet words with `\alpha`, which covers fill + outline +
   // shadow at once. They stay IN the line so the text keeps its final width and does not reflow as it grows. `fill` is
-  // what the lead block gives the shown words ("" when each word keeps its run's look).
+  // what the lead block gives the shown words ("" when each word keeps its run's look). The steps are counted in whole
+  // centiseconds from the caption's own first one, as the plan shared them out, so none lands a centisecond early or
+  // late through a trip through seconds (2.51 s is 250.99999999999997 centiseconds as a float).
   const reveal = (
     words: readonly KaraokeWord[],
     fill: string,
     body: (i: number) => string,
   ): string[] => {
-    const lo = c.startSec;
-    const hi = Math.max(c.startSec, c.endSec);
-    const clamp = (s: number): number => Math.min(hi, Math.max(lo, s));
+    const lo = wholeCentiseconds(c.startSec);
+    const hi = Math.max(lo, wholeCentiseconds(c.endSec));
     let acc = 0;
     const bounds = words.map((w) => {
-      const at = clamp(lo + acc / 100);
+      const at = Math.min(hi, lo + Math.floor(acc));
       acc += Math.max(0, w.durCs);
       return at;
     });
@@ -438,7 +446,7 @@ function dialogue(c: CaptionSpec, playResX: number, styleName: string): string[]
       const stepFad = fin || fout ? `\\fad(${fin},${fout})` : "";
       const ovr = `{\\an${an}${stepPos}${fill}${emphScale}${stepPop}${stepFad}}`;
       out.push(
-        `Dialogue: 0,${assTime(from)},${assTime(to)},${styleName},,${margin},${margin},0,,${ovr}${body(i)}`,
+        `Dialogue: 0,${assTimeCs(from)},${assTimeCs(to)},${styleName},,${margin},${margin},0,,${ovr}${body(i)}`,
       );
     }
     if (out.length) return out;

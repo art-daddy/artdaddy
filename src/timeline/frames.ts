@@ -22,6 +22,13 @@ export function frameAtSeconds(seconds: number, fps: number): number {
   return Math.round(Math.max(0, seconds) * fps);
 }
 
+/** A time in whole centiseconds as a caption file writes it (ASS times are centiseconds): cut, never rounded up, so a
+ *  time can only land at or before the frame it belongs to. The one rule for it: the render plan shares a caption's
+ *  time out among its steps in these, and the export writes them (assCaption.ts assTime). */
+export function wholeCentiseconds(seconds: number): number {
+  return Math.max(0, Math.floor(seconds * 100));
+}
+
 /** Short, stable id for a clip/track (e.g. clip_3f9a1c2b). */
 export function newId(prefix: string): string {
   let hex = "";

@@ -7,6 +7,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
+import { assTime } from "./assCaption";
 import type { Timeline } from "./model";
 import { resolveRenderPlan } from "./renderPlan";
 
@@ -139,19 +140,21 @@ describe("resolveRenderPlan — phrase-chunk windows (property)", () => {
 });
 
 describe("resolveRenderPlan — karaoke durations (property)", () => {
-  it("even-split word durations are >=1cs and sum to ~durSec within rounding slack", () => {
-    // A word-highlight \k line's syllable durations must cover the clip: each >= 1cs, and the sum equals
-    // durSec (in centiseconds) up to the per-word rounding slack (<= n/2 cs). durSec >= 1 keeps every
-    // word's share >= 5cs, so the max(1,...) floor never distorts the sum.
+  it("even-split word durations are >=1cs and add up to the caption's whole centiseconds exactly", () => {
+    // A word-highlight \k line's syllable durations must cover the clip and never run past it: each >= 1cs, and the
+    // sum is the caption's length as the export writes it, its end's centiseconds less its start's, each cut to the
+    // centisecond (assTime). The old bound let the sum run n/2 centiseconds past the caption: the overflow that cut
+    // the last word of a reveal (art-daddy/backlog#479, sixty words: 1,500 of 1,470). durSec >= 1 keeps every
+    // word's share >= 5cs.
     fc.assert(
-      fc.property(fc.integer({ min: 1, max: 20 }), dbl(1, 60), (n, durSec) => {
+      fc.property(fc.integer({ min: 1, max: 20 }), dbl(0, 60), dbl(1, 60), (n, inSec, durSec) => {
         const content = Array.from({ length: n }, (_, i) => ({ text: `w${i}` }));
         const clip = {
           kind: "text",
           content,
           animation: { build: "word-highlight" },
-          timeline_in: 0,
-          timeline_out: durSec,
+          timeline_in: inSec,
+          timeline_out: inSec + durSec,
         };
         const k = (
           resolveRenderPlan(secTL([{ id: "t", kind: "text", z: 0, clips: [clip] }])).clips[0]
@@ -160,7 +163,11 @@ describe("resolveRenderPlan — karaoke durations (property)", () => {
         expect(k).toHaveLength(n);
         for (const s of k) expect(s.durCs).toBeGreaterThanOrEqual(1);
         const sum = k.reduce((a, s) => a + s.durCs, 0);
-        expect(Math.abs(sum - durSec * 100)).toBeLessThanOrEqual(n / 2 + 1e-9);
+        const cs = (stamp: string) => {
+          const [h, m, s] = stamp.split(":").map(Number);
+          return Math.round((h * 3600 + m * 60 + s) * 100);
+        };
+        expect(sum).toBe(cs(assTime(inSec + durSec)) - cs(assTime(inSec)));
       }),
       { numRuns: 250 },
     );

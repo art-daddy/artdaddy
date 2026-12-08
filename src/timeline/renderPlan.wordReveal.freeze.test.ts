@@ -16,7 +16,8 @@
 // What it protects: content already written one word per run (what add_captions writes) reveals exactly as it
 // did, and every build that is not word by word (a whole line, word highlight, karaoke, typewriter, append,
 // phrase chunks, a styled run) draws exactly as it did. Only a run that holds several words under a word-by-word
-// build may change, and (art-daddy/backlog#480) a caption whose runs carry their own look under it.
+// build may change, and (art-daddy/backlog#480) a caption whose runs carry their own look under it; and (#479, the
+// last paragraph) the times at which a karaoke or reveal caption's runs come on.
 //
 // art-daddy/backlog#480 (the owner, 8 Dec 2026: "A. The export reveals them word by word, keeping each word's
 // style") added the cases after "two runs, one in its own colour": runs that carry their own look (a style, or a
@@ -29,6 +30,25 @@
 // step's text is the old whole line's, byte for byte. Its plan's words are the same words at the same durations, each
 // naming its run (`run`). Its preview did not move (it already revealed a run, here a word, at a time). Putting back
 // only renderPlan.ts and assCaption.ts of a6445d8a gives back the old entry exactly.
+//
+// Twelve entries moved on purpose with round 2 of art-daddy/artdaddy#145 (art-daddy/backlog#479), by one rule, and
+// only they: the runs of a karaoke or reveal caption share its time as the export writes it, its whole centiseconds
+// (its end's less its start's, each cut as assTime cuts it), run k starting at k/n of them under even timing, or where
+// the spans before it add up to under explicit or transcript timing, rounded once and never at or past the caption's
+// last centisecond. Before, each run's share was rounded on its own and the shares were summed. Only times moved: 129
+// Dialogues their times (by 1 to 29 centiseconds; no step starts later than before but two, below), 3 word-highlight
+// lines their \k durations, 74 of the plan's words their durations, and 69 preview samples, each now showing what the
+// export's step shows at that frame. 3 Dialogues were added, steps that had run past the caption's end and were never
+// drawn: the last word of both sixty-word captions, and the last of the explicit times that add up past the caption
+// (on 1.99 s to 2.00 s, a centisecond no frame lands in: art-daddy/backlog#482). No word, text, look, style line or
+// header moved. By kind: three even runs over 2 s (six cases: the second boundary 1.34 s -> 1.33 s, the words'
+// 67 + 67 + 67 centiseconds 67 + 66 + 67); sixty even runs over 441 frames (two: boundary k at 24.5k rounded where it
+// was 25k, and a sixtieth step); seven runs of word highlight (one: \k 29 x 7, 203 of 200, -> 29 + 28 + ... = 200);
+// spans in frames as add_captions writes them (one: 0.26 s -> 0.27 s, the rounded 26.67 where two rounded 13.33 made
+// 26: a step that starts later); explicit spans past the caption (one: the last step added); and a caption from frame
+// 2 to 63 (one run: its words share 204 centiseconds, 2.10 s less 0.06 s, where they shared the rounded 203, so its
+// third word starts 1.42 s, not 1.41 s: the other step that starts later, on the same frame). Putting back only
+// renderPlan.ts and assCaption.ts of 573ef286 gives back every old entry exactly.
 import { describe, expect, it } from "vitest";
 
 import freezeData from "./__fixtures__/wordRevealFreeze.json";

@@ -699,20 +699,20 @@ describe("the reveal cases the browser lane holds the preview to: the export dra
     });
 });
 
-describe("known difference: the export cuts a step's start to the centisecond, the preview does not", () => {
+describe("known difference: the export counts a word's time in whole centiseconds, the preview in fractions of one", () => {
   // Found by the property below while building art-daddy/backlog#480 (8 Dec 2026), and older than it: every
   // word-by-word caption, styled or not, written one run or a run per word, at client staging a3b4351e as here. The
-  // export writes each step's start cut to the centisecond (assTime), from a sum in seconds that can land a hair under
-  // the centisecond it means; the preview starts the step when its own sum, the frame's time less the caption's start
-  // in centiseconds, reaches the word's (scene.ts), and that sum can land a hair under too. So a frame within a
-  // centisecond of a word's start can show the word in the export and not in the preview: one frame apart. Marked as
-  // expected failures: each turns red the day the two painters agree there. (The first, a word due at 2.51 s written at
-  // 2.50 s, is held below since round 2 of #480 writes a step at its own centisecond.)
+  // export writes each step at the whole centisecond the plan counts for it, from the caption's start cut to the
+  // centisecond (assTime); the preview starts the step when the frame's time less the caption's exact start, in
+  // centiseconds, reaches the word's (scene.ts), and that can land a hair under it. So a frame within a centisecond of
+  // a word's start can show the word in the export and not in the preview: one frame apart. Marked as expected
+  // failures: each turns red the day the two painters agree there. (A third, a word due at 2.51 s written at 2.50 s, is
+  // held below since round 2 of #480 writes a step at its own centisecond.)
   it.fails(
     "a word due on a frame, 2.3 s (frame 69): the export shows it there, the preview a frame later",
     () => {
-      // The export writes 2.29 s (2.3 * 100 is 229.99999999999997), and the preview's 69 / 30 * 100 is
-      // 229.99999999999997 too, short of the word's 230 centiseconds.
+      // The export writes 2.30 s, the word's 230 centiseconds; the preview's 69 / 30 * 100 is 229.99999999999997,
+      // short of them.
       const tl = timeline({
         content: [
           { text: "Like", t_in: 0, t_out: 2.3 },
