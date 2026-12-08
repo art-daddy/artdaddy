@@ -456,6 +456,8 @@ function heldToItsRules(clip: Any, frames = 90) {
     steps.map((s) => ({ from: s.from, to: s.to, text: said(s) })),
     "1. it steps as the same words without their looks",
   ).toEqual(unstyled.map((s) => ({ from: s.from, to: s.to, text: s.text.split(/\s+/).join(" ") })));
+  for (const s of steps)
+    expect(s.to, `1. the step from ${s.from} s is on screen`).toBeGreaterThan(s.from);
   const [line] = exportedWords(timeline({ ...whole(clip), timeline_out: frames }));
   for (const s of steps)
     s.words.forEach((w, i) =>
@@ -609,6 +611,32 @@ describe("a caption whose runs carry their own look reveals word by word, each w
       ["subscribe", "#ffd400", false],
       ["now", "#ffffff", false],
     ]);
+  });
+
+  it("a hero between runs spaced as the assistant writes them ('Only ', '$9', ' today '): ends on the whole line", () => {
+    // A single-word run keeps its own spaces, so the line keeps them too, and the last step still trims the line's
+    // end as the whole line does.
+    const clip = {
+      content: [{ text: "Only " }, { text: "$9", emphasis: true }, { text: " today " }],
+      animation: { preset: "word-reveal", emphasis: { kind: "color", color: "#ffd400" } },
+    };
+    const steps = heldToItsRules(clip);
+    expect(steps.map(said)).toEqual(["Only", "Only $9", "Only $9 today"]);
+    expect(steps[2].words.map((w) => w.fill)).toEqual(["#ffffff", "#ffd400", "#ffffff"]);
+  });
+
+  it("ten words of a styled run in 0.06 s: every step written is on screen, and the next run keeps its time", () => {
+    // More words than centiseconds: a word left with no centisecond comes on with the next one, as in a plain run.
+    const clip = {
+      content: [
+        { text: "a b c d e f g h i j", t_in: 0, t_out: 0.06, style: { color: "#ff2020" } },
+        { text: "next", t_in: 0.06, t_out: 3 },
+      ],
+      animation: { build: "word-by-word", timing: "explicit" },
+    };
+    const steps = heldToItsRules(clip);
+    expect(steps[steps.length - 1].from).toBe(0.06);
+    expect(said(steps[steps.length - 1])).toBe("a b c d e f g h i j next");
   });
 
   it("the entrance and the fade belong to the caption, not to each step", () => {
