@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { build } from "esbuild";
-import { newSession, projectsRoot, waitFor } from "../../e2e/desktop/webdriver.mjs";
+import { newSession, productionProjectsRoot, waitFor } from "../../e2e/desktop/webdriver.mjs";
 
 const root = path.resolve(import.meta.dirname, "../..");
 const output = path.join(root, "reports/linux-qa");
@@ -290,14 +290,14 @@ async function nativeJourney(session, profile) {
     fps: 30,
   });
   assert.equal(typeof project.created, "string", JSON.stringify(project));
-  const projectDir = path.join(projectsRoot(), project.created);
+  const projectDir = path.join(productionProjectsRoot(), project.created);
   assert.ok(projectDir.startsWith(`${profile}/`));
   const timelinePath = path.join(projectDir, "internals/timeline.json");
   const clips = () =>
     JSON.parse(readFileSync(timelinePath, "utf8")).tracks.flatMap((track) =>
       track.clips.map((clip) => ({ ...clip, trackKind: track.kind })),
     );
-  const source = path.join(projectsRoot(), "native-red-green.mp4");
+  const source = path.join(productionProjectsRoot(), "native-red-green.mp4");
   execFileSync("ffmpeg", [
     "-hide_banner",
     "-loglevel",
@@ -421,7 +421,7 @@ async function nativeJourney(session, profile) {
   writeFileSync(path.join(output, "timeline-reopened.json"), readFileSync(timelinePath));
   record("close/reopen preserves the saved document and imported references");
   await screenshot("journey-editor.png");
-  const destination = path.join(projectsRoot(), "native-journey-export.mp4");
+  const destination = path.join(productionProjectsRoot(), "native-journey-export.mp4");
   const exportArgs = { output_path: destination, resolution: "480p", quality: "low" };
   const cancelledRequest = toolResult("export", exportArgs);
   void cancelledRequest.catch(() => {});
@@ -749,7 +749,7 @@ try {
       }).catch(() => {});
       const jobs = await session.exec("return globalThis.__qaJobs??null;").catch(() => null);
       writeFileSync(path.join(output, "journey-native-jobs.json"), JSON.stringify(jobs, null, 2));
-      const destination = path.join(projectsRoot(), "native-journey-export.mp4");
+      const destination = path.join(productionProjectsRoot(), "native-journey-export.mp4");
       if (existsSync(destination))
         writeFileSync(path.join(output, "journey-partial-export.mp4"), readFileSync(destination));
       await session

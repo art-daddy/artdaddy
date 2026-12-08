@@ -359,19 +359,22 @@ jobs:
       - name: Build the app
         id: build
         run: |
-          # The generated resources were built above, before the native fixture was compiled.
-          npx tauri build --bundles dmg \
-            --config '{"bundle":{"createUpdaterArtifacts":false,"macOS":{"signingIdentity":"-"}}}'
+          # The generated resources were built above, before the native fixture was compiled. Made with the dev
+          # overlay, as every bundle but the release is: artdaddy-dev.app, com.artdaddy.dev, artdaddy-dev:// (art-daddy/backlog#465).
+          npx tauri build --bundles dmg --config src-tauri/tauri.dev.conf.json \
+            --config '{"bundle":{"macOS":{"signingIdentity":"-"}}}'
 
       - name: Install it
         run: |
+          APP_NAME="$(node -p "require('./src-tauri/tauri.dev.conf.json').productName").app"
           DMG="$(find src-tauri/target -type f -name '*.dmg' | head -n1)"
           MNT="$(mktemp -d)"
           hdiutil attach "$DMG" -mountpoint "$MNT" -nobrowse -readonly -quiet
-          rm -rf /Applications/artdaddy.app
-          cp -R "$MNT/artdaddy.app" /Applications/
+          rm -rf "/Applications/$APP_NAME"
+          cp -R "$MNT/$APP_NAME" /Applications/
           hdiutil detach "$MNT" -quiet || true
-          xattr -cr /Applications/artdaddy.app || true
+          xattr -cr "/Applications/$APP_NAME" || true
+          echo "APP=/Applications/$APP_NAME" >> "$GITHUB_ENV"
 
       # The app this runner just built, read the way a user's Mac reads it: the minimum macOS written into
       # every binary's header. A newer image's toolchain can raise it without anything else failing, so
@@ -380,7 +383,7 @@ jobs:
         id: minos
         continue-on-error: true
         run: |
-          node scripts/ci/macosMinOs.mjs /Applications/artdaddy.app \
+          node scripts/ci/macosMinOs.mjs "$APP" \
             --config src-tauri/tauri.conf.json \
             --baseline scripts/ci/macosMinOs.baseline.json \
             --expect-config src-tauri/tauri.conf.json

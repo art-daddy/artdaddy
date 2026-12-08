@@ -75,11 +75,13 @@ public class AttentionWatch : Form {
 
   static long Now() { return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalMilliseconds; }
 
+  // ASCII only: a title with a bullet or an accent must not depend on the code page of the console that carries the
+  // line (the OEM one turns VS Code's bullet into 0x07, which no JSON parser accepts in a string).
   static string Json(string s) {
     var b = new StringBuilder("\"");
     foreach (char c in s ?? "") {
       if (c == '"' || c == '\\') b.Append('\\').Append(c);
-      else if (c < ' ') b.Append("\\u").Append(((int)c).ToString("x4"));
+      else if (c < ' ' || c > '~') b.Append("\\u").Append(((int)c).ToString("x4"));
       else b.Append(c);
     }
     return b.Append('"').ToString();

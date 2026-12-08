@@ -1,15 +1,17 @@
 // The real app for the export lane: built from THIS worktree under its own identity, started, driven over
 // CDP, closed, killed and started again.
 //
-// Its own identity, not the installed app's. A debug build with the shipped config shares everything with an
+// Its own identity, not the installed app's. A debug build with the shipped config used to share everything with an
 // installed ArtDaddy on the same PC: the single-instance key (launching the installed app would only focus this
-// window), the `artdaddy://` sign-in link (a debug build on Windows registers it for itself), the web
-// view's storage and the native export journal under %LOCALAPPDATA%\com.artdaddy.app. So the shell is
+// window), the `artdaddy://` sign-in link (a debug build on Windows registered it for itself), the web
+// view's storage and the native export journal under %LOCALAPPDATA%\com.artdaddy.app. Now a debug build of that config
+// runs as com.artdaddy.dev without the link (src-tauri/src/build_profile.rs), and the lane still names its own identity
+// and link scheme so its places are its alone: the shell is
 // built with TAURI_CONFIG naming its own identifier and link scheme (the pattern of
-// scripts/qa/exporterNative.mjs), and the web view keeps its storage in the run's folder. The projects folder
-// cannot be moved (the app takes it from the OS's data folder: the ARTDADDY_DATA_DIR override in
-// src/tools/dataRoot.ts asks the shell for a `get_env` command it no longer has), so the lane names its projects
-// `sweep_qa-export …` and removes them through the app. The page is served by a
+// scripts/qa/exporterNative.mjs), and the web view keeps its storage in the run's folder. Its projects go to the test
+// builds' data folder, never the owner's (a build under its own identifier is a test build:
+// src-tauri/src/build_profile.rs; e2e/desktop/webdriver.mjs projectsRoot()). That folder is shared by every test
+// build, so the lane names its projects `sweep_qa-export …` and removes them through the app. The page is served by a
 // Vite server with hot reload off (scripts/qa/exporterVite.mjs says why: a dropped socket reloads the page
 // under a running export).
 //

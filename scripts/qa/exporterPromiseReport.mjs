@@ -4,7 +4,7 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { linuxProfileVerified } from "./exporterLinuxMemory.mjs";
-import { captionsFadedIn, estimateFailures, judgeSourcePictures, temporarySpaceFailures } from "./exporterQualification.mjs";
+import { captionsFadedIn, estimateFailures, judgePhotoPictures, judgeSourcePictures, temporarySpaceFailures } from "./exporterQualification.mjs";
 
 const repository = path.resolve(process.argv[2] ?? path.join(path.dirname(fileURLToPath(import.meta.url)), "../.."));
 const library = JSON.parse(await readFile(path.join(repository, "scripts/qa/exporterPromiseCases.json"), "utf8"));
@@ -86,10 +86,11 @@ for (const entry of entries.filter((entry) => entry.isDirectory())) {
     temporarySpaceFailures(library.temporarySpace, result.temporarySpaceEvidence).length === 0;
   const estimateProvided = result.estimateProvided === true && estimateFailures(result.estimateEvidence).length === 0;
   // The artifact flag is not evidence either: the recorded picture and caption measurements of BOTH exports are re-judged,
-  // and whether a real source needs a picture proof comes from the library, never from the record.
+  // and whether a real source needs a picture proof, or a photo line a photo proof, comes from the library, never from the record.
   const realSource = library.sourceClasses[definition.source]?.realWorld === true;
   const outputProven = (pass) => (!realSource || judgeSourcePictures(pass?.sourcePictureProof).ok) &&
-    (!definition.captions || captionsFadedIn(pass?.captionSamples));
+    (!definition.captions || captionsFadedIn(pass?.captionSamples)) &&
+    (!definition.photos || judgePhotoPictures(pass?.photoPictureProof, definition).ok);
   const outputEvidence = outputProven(result) && outputProven(result.coldVerification);
   const passed = definition.kind === "promise" && result.kind === "promise" && result.mode === "quality" && exactDefinition && complete &&
     envelope?.ok === true && result.passed === true && result.artifactVerified === true && result.publicationVerified === true &&

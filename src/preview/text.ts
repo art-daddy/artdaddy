@@ -52,23 +52,39 @@ export function rasterizeText(t: TextLayer): ImageBitmap | null {
   const blockH = lines.length * lineH;
   const top = blockTop(t.anchorV, h, blockH);
   const x = t.align === "left" ? 0 : t.align === "right" ? w : w / 2;
-  // Background box behind the whole block (mirrors the exporter's BorderStyle=3 fill + padding).
+  // A reveal build draws nothing of a word it has not reached: no fill, outline, shadow, rule or box. The export hides
+  // all of them with \alpha (art-daddy/backlog#467). A word-highlight dims only the fill, so its line is drawn whole.
+  const reveal = t.karaoke?.secondaryColor === "transparent";
+  // Background box behind the whole block (mirrors the exporter's BorderStyle=3 fill + padding). libass boxes each
+  // glyph it draws, so under a reveal the box grows with the words (measured through the bundled ffmpeg): here it
+  // covers each line's revealed part.
   if (t.bgBox) {
-    const blockW = lines.reduce((m, ln) => Math.max(m, ctx.measureText(ln.text).width), 0);
-    const bx = t.align === "left" ? 0 : t.align === "right" ? w - blockW : (w - blockW) / 2;
     const pad = t.bgBox.paddingPx;
     ctx.save();
     ctx.globalAlpha = t.bgBox.opacity;
     ctx.fillStyle = t.bgBox.color;
-    ctx.fillRect(bx - pad, top - pad, blockW + 2 * pad, blockH + 2 * pad);
+    if (reveal) {
+      lines.forEach((line, i) => {
+        const sweep = sweepOf(ctx, line, x, t);
+        const sungW = ctx.measureText(sweep.sung).width;
+        const left = line.dir === "rtl" ? sweep.start - sungW : sweep.start;
+        if (sungW > 0)
+          ctx.fillRect(left - pad, top + i * lineH - pad, sungW + 2 * pad, lineH + 2 * pad);
+      });
+    } else {
+      const blockW = lines.reduce((m, ln) => Math.max(m, ctx.measureText(ln.text).width), 0);
+      const bx = t.align === "left" ? 0 : t.align === "right" ? w - blockW : (w - blockW) / 2;
+      ctx.fillRect(bx - pad, top - pad, blockW + 2 * pad, blockH + 2 * pad);
+    }
     ctx.restore();
   }
   ctx.fillStyle = t.color;
   let y = top + lineH / 2;
-  let karaokeOffset = 0; // running char index at each line's start (for the karaoke sweep)
-  for (const { text: ln, dir } of lines) {
+  for (const line of lines) {
+    const { text: ln, dir } = line;
     // Set before drawing: an Arabic line's closing punctuation belongs at its LEFT end.
     ctx.direction = dir;
+    const sweep = t.karaoke ? sweepOf(ctx, line, x, t) : null;
     // Shadow sits behind the glyph. The outline (if any) is drawn UNDER the fill and casts the shadow;
     // the fill then goes on top without re-casting it (mirrors ASS: border, then primary fill).
     if (t.shadow) {
@@ -80,12 +96,12 @@ export function rasterizeText(t: TextLayer): ImageBitmap | null {
     if (t.outline) {
       ctx.lineWidth = t.outline.widthPx * 2; // ASS \bord is a radius; Canvas lineWidth is the full stroke
       ctx.strokeStyle = t.outline.color;
-      ctx.strokeText(ln, x, y);
+      if (reveal && sweep) drawFrom(ctx, sweep.sung, sweep.start, y, dir, "stroke");
+      else ctx.strokeText(ln, x, y);
       ctx.shadowColor = "transparent"; // don't let the fill re-cast the shadow over the outline
     }
-    if (t.karaoke) {
-      drawKaraokeLine(ctx, ln, x, y, t, karaokeOffset, dir);
-      karaokeOffset += ln.length + 1; // +1 for the wrap-collapsed inter-line space
+    if (sweep) {
+      drawKaraokeLine(ctx, sweep, y, t, dir);
       ctx.fillStyle = t.color;
     } else {
       ctx.fillText(ln, x, y);
@@ -93,10 +109,14 @@ export function rasterizeText(t: TextLayer): ImageBitmap | null {
     ctx.shadowColor = "transparent"; // reset before the next line
     // Underline / strike: Canvas2D has no glyph decoration, so draw the rules ourselves (mirrors the
     // ASS Underline/StrikeOut style fields). Baseline is "middle", so strike sits at y and underline
-    // just below the glyph bottom.
+    // just below the glyph bottom. A reveal rules only the words it has reached.
     if (t.underline || t.strike) {
-      const lw = ctx.measureText(ln).width;
-      const lx = t.align === "left" ? x : t.align === "right" ? x - lw : x - lw / 2;
+      let lw = ctx.measureText(ln).width;
+      let lx = t.align === "left" ? x : t.align === "right" ? x - lw : x - lw / 2;
+      if (reveal && sweep) {
+        lw = ctx.measureText(sweep.sung).width;
+        lx = dir === "rtl" ? sweep.start - lw : sweep.start;
+      }
       ctx.strokeStyle = t.color;
       ctx.lineWidth = Math.max(1, t.fontPx * 0.06);
       if (t.underline) {
@@ -117,36 +137,71 @@ export function rasterizeText(t: TextLayer): ImageBitmap | null {
   return cv.transferToImageBitmap();
 }
 
-/** Draw one wrapped line's karaoke sweep: the chars sung so far (global `sungChars` minus this line's
- *  `offset`) in the primary colour (`t.color`), the remainder in `secondaryColor` (skipped when
- *  "transparent" — a reveal build). The sung part starts where the line starts reading: its left edge,
- *  or its right edge in a right-to-left line. Exact for the common single line. */
+/** Where one wrapped line's karaoke sweep stands: the part of the line the sweep has reached (its characters that sit
+ *  before `sungChars` in the layer's text), the rest, and where the sung part starts: where the line starts reading,
+ *  its left edge, or its right edge in a right-to-left line. */
+function sweepOf(
+  ctx: OffscreenCanvasRenderingContext2D,
+  line: WrappedLine,
+  cx: number,
+  t: TextLayer,
+): { sung: string; unsung: string; start: number } {
+  const sungChars = t.karaoke!.sungChars;
+  let sungLocal = 0;
+  while (sungLocal < line.at.length && line.at[sungLocal] < sungChars) sungLocal++;
+  const totalW = ctx.measureText(line.text).width;
+  const left = t.align === "left" ? cx : t.align === "right" ? cx - totalW : cx - totalW / 2;
+  return {
+    sung: line.text.slice(0, sungLocal),
+    unsung: line.text.slice(sungLocal),
+    start: line.dir === "rtl" ? left + totalW : left,
+  };
+}
+
+/** Fill or stroke `text` from `start`, the way the line reads (rightward, or leftward in a right-to-left line). */
+function drawFrom(
+  ctx: OffscreenCanvasRenderingContext2D,
+  text: string,
+  start: number,
+  y: number,
+  dir: "ltr" | "rtl",
+  paint: "fill" | "stroke",
+): void {
+  const prevAlign = ctx.textAlign;
+  ctx.textAlign = dir === "rtl" ? "right" : "left";
+  if (paint === "stroke") ctx.strokeText(text, start, y);
+  else ctx.fillText(text, start, y);
+  ctx.textAlign = prevAlign;
+}
+
+/** Draw one wrapped line's karaoke sweep: the sung part in the primary colour (`t.color`), the rest in
+ *  `secondaryColor` (skipped when "transparent" — a reveal build). */
 function drawKaraokeLine(
   ctx: OffscreenCanvasRenderingContext2D,
-  line: string,
-  cx: number,
+  sweep: { sung: string; unsung: string; start: number },
   y: number,
   t: TextLayer,
-  offset: number,
   dir: "ltr" | "rtl",
 ): void {
   const k = t.karaoke!;
-  const sungLocal = Math.max(0, Math.min(line.length, k.sungChars - offset));
-  const sung = line.slice(0, sungLocal);
-  const unsung = line.slice(sungLocal);
-  const totalW = ctx.measureText(line).width;
-  const left = t.align === "left" ? cx : t.align === "right" ? cx - totalW : cx - totalW / 2;
-  const start = dir === "rtl" ? left + totalW : left;
-  const along = dir === "rtl" ? -1 : 1;
-  const prevAlign = ctx.textAlign;
-  ctx.textAlign = dir === "rtl" ? "right" : "left";
   ctx.fillStyle = t.color; // sung (primary)
-  ctx.fillText(sung, start, y);
+  drawFrom(ctx, sweep.sung, sweep.start, y, dir, "fill");
   if (k.secondaryColor !== "transparent") {
     ctx.fillStyle = k.secondaryColor; // unsung (secondary)
-    ctx.fillText(unsung, start + along * ctx.measureText(sung).width, y);
+    const along = (dir === "rtl" ? -1 : 1) * ctx.measureText(sweep.sung).width;
+    drawFrom(ctx, sweep.unsung, sweep.start + along, y, dir, "fill");
   }
-  ctx.textAlign = prevAlign;
+}
+
+/** A line to draw: its text, its paragraph's direction, and `at`, where each of its characters is in the layer's text.
+ *  A line leaves out the whitespace it wraps at and draws one space for each run of whitespace between two words (at
+ *  where the run starts). A reveal counts what it has reached in the layer's text, whitespace included, so it finds
+ *  its place on a line through `at`: counting the lines' own lengths ran a character ahead on every line after one
+ *  that ended in a space, as a wrapped Japanese caption's lines do (art-daddy/backlog#467). */
+interface WrappedLine {
+  text: string;
+  dir: "ltr" | "rtl";
+  at: number[];
 }
 
 /** Lines to draw, each with its paragraph's direction (a paragraph is one authored line). */
@@ -154,21 +209,28 @@ function wrapLines(
   ctx: OffscreenCanvasRenderingContext2D,
   text: string,
   maxW: number,
-): Array<{ text: string; dir: "ltr" | "rtl" }> {
-  const lines: Array<{ text: string; dir: "ltr" | "rtl" }> = [];
+): WrappedLine[] {
+  const lines: WrappedLine[] = [];
+  let paraAt = 0;
   for (const para of text.split("\n")) {
     const dir = lineDirection(para);
-    let line = "";
-    for (const word of para.split(/\s+/).filter(Boolean)) {
-      const test = line ? `${line} ${word}` : word;
-      if (line && ctx.measureText(test).width > maxW) {
-        lines.push({ text: line, dir });
-        line = word;
+    let line: WrappedLine = { text: "", dir, at: [] };
+    let wordEnd = 0;
+    for (const found of para.matchAll(/\S+/g)) {
+      const word = found[0];
+      const wordAt = paraAt + found.index!;
+      const chars = Array.from({ length: word.length }, (_, i) => wordAt + i);
+      const test = line.text ? `${line.text} ${word}` : word;
+      if (line.text && ctx.measureText(test).width > maxW) {
+        lines.push(line);
+        line = { text: word, dir, at: chars };
       } else {
-        line = test;
+        line = { text: test, dir, at: line.text ? [...line.at, wordEnd, ...chars] : chars };
       }
+      wordEnd = wordAt + word.length;
     }
-    lines.push({ text: line, dir });
+    lines.push(line);
+    paraAt += para.length + 1;
   }
   return lines;
 }
