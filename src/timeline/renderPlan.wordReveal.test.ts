@@ -700,15 +700,17 @@ describe("the reveal cases the browser lane holds the preview to: the export dra
     });
 });
 
-describe("known difference: the export counts a caption's steps from its start cut to the centisecond, the preview from its exact start", () => {
+describe("known difference: the export counts a caption's steps in whole centiseconds from its start as written, the preview in fractions of one from its exact start", () => {
   // Found by the property below while building art-daddy/backlog#480 (8 Dec 2026), and older than it: every
   // word-by-word caption, styled or not, written one run or a run per word, at client staging a3b4351e as here. The
   // export writes each step at the whole centisecond the plan counts for it, from the caption's start cut to the
   // centisecond (assTime); the preview starts the step when the frame's time less the caption's exact start, in
-  // centiseconds, reaches the word's (scene.ts). A caption that starts between two centiseconds (two frames in three at
-  // 30 fps) can so show a word a frame early in the export. Marked as an expected failure: it turns red the day the two
-  // painters agree there. (Two more, a word due at 2.51 s and one due on frame 69, are held below since round 2 of #480
-  // cuts a run's time to the centisecond as the export cuts every time, and both painters read that one start.)
+  // centiseconds, reaches the word's (scene.ts), and that can land a hair under a whole centisecond. So a frame can
+  // show a word in the export a frame before the preview does, in two shapes: a caption that starts between two
+  // centiseconds (two frames in three at 30 fps), and an evenly timed word due on a whole centisecond that is a frame's
+  // time. Marked as expected failures: each turns red the day the two painters agree there. (Explicit and transcript
+  // times no longer do the second, and a word due at 2.51 s agrees too: since round 2 of #480 a run's time is cut to the
+  // centisecond as the export cuts every time, and both painters read that one start. Both are held below.)
   it.fails(
     "a caption that starts between two centiseconds: a word is on a frame early in the export",
     () => {
@@ -721,6 +723,21 @@ describe("known difference: the export counts a caption's steps from its start c
         timeline_out: 110,
       });
       expect(exportedAt(exported(tl), 70 / 30)).toBe(previewed(tl, 70 / 30));
+    },
+  );
+
+  it.fails(
+    "evenly timed, a word due on a whole centisecond that is a frame's time: the export shows it a frame before the preview",
+    () => {
+      // Two runs over 138 frames: the caption is 459 centiseconds as the export writes it (4.6 * 100 is
+      // 459.99999999999994), and "subscribe" is due at half of them, rounded: 230, 2.30 s, frame 69. The export shows
+      // it on frame 69; the preview's 69 / 30 * 100 is 229.99999999999997, short of 230.
+      const tl = timeline({
+        content: [{ text: "Like" }, { text: "subscribe" }],
+        animation: { preset: "word-reveal" },
+        timeline_out: 138,
+      });
+      expect(exportedAt(exported(tl), 69 / 30)).toBe(previewed(tl, 69 / 30));
     },
   );
 });
