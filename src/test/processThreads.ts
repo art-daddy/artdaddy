@@ -92,13 +92,20 @@ async function windowsWatch(intervalMs: number): Promise<ThreadWatch> {
       let samples = 0;
       for (const line of out.split(/\r?\n/)) {
         if (!line.startsWith("S ")) continue;
-        const [, bytes, ...threads] = line.trim().split(/\s+/);
-        samples++;
-        peak = Math.max(peak ?? 0, Number(bytes));
-        for (const entry of threads) {
-          const [id, ms] = entry.split(":");
-          keepMost(seen, id, Number(ms));
+        // `S <peak> <thread>:<ms> ...`; a reading taken as the process ended can come back without its peak or its threads, and then adds
+        // only what it has (a missing peak once read as NaN and turned the whole reading's peak into NaN).
+        let read = false;
+        for (const [index, token] of line.trim().split(/\s+/).slice(1).entries()) {
+          const thread = /^(\d+):(\d+)$/.exec(token);
+          if (thread) {
+            keepMost(seen, thread[1], Number(thread[2]));
+            read = true;
+          } else if (index === 0 && /^\d+$/.test(token)) {
+            peak = Math.max(peak ?? 0, Number(token));
+            read = true;
+          }
         }
+        if (read) samples++;
       }
       return { threadsMs: [...seen.values()], peakBytes: peak, samples };
     },
