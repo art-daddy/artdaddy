@@ -2352,20 +2352,25 @@ function buildSingleRenderCommand(
     };
   }
 
+  // A single command drawn as the streamed engine draws (the graphics chip's one pass above 1440p, `planRenderCommand`) delivers the
+  // streamed engine's picture. Its producer ends where this chain does, at the canvas size in standard range, and writes a lossless FFV1
+  // intermediate that keeps none of the picture's colour tags; its final reads that, scales it to the delivery size and brands it. So the
+  // composite is put in standard range at the canvas size and its tags are dropped as the intermediate drops them: the delivery scale, the
+  // watermark and the end card are then converted as the final converts them, and the file is tagged as the streamed engine's. (A 4K clip
+  // tagged BT.709 gave another watermark and end card on every frame; a full-range photo scaled before its range was converted gave other
+  // pixels.) The producers (a part's prefix), the final (composed) and a look at one frame are left as they are.
+  if (options.engine === "partition-pipes-v1" && !composed && !win && filePrefix === "") {
+    chains.push(
+      `[${last}]scale=out_range=tv,format=yuv420p,setparams=range=unknown:colorspace=unknown:color_primaries=unknown:color_trc=unknown:chroma_location=unspecified[intermediate]`,
+    );
+    last = "intermediate";
+  }
   // Delivery size is applied once, at the END of the composite — as a chain inside the graph,
   // NOT as `-vf`. ffmpeg refuses to attach a simple filtergraph to a stream fed from a complex
   // one ("Simple and complex filtering cannot be used together"), so `-vf` here killed the whole
   // render with EINVAL before encoding a frame, while the args string looked perfectly sensible.
   const size = win ? null : outputSize(cw, ch, options.resolution);
   if (size) {
-    // A single command drawn with the streamed engine's limits (the graphics chip's one pass above 1440p, `planRenderCommand`) delivers the
-    // streamed engine's picture: its producer writes the composite in standard range at the canvas size and its final scales that to the
-    // delivery size, so the composite is put in standard range here first too (nothing to do when it already is). Scaling a full-range
-    // composite (a photo, a Motion-JPEG clip) before converting its range gives other pixels on every frame.
-    if (options.engine === "partition-pipes-v1" && !composed) {
-      chains.push(`[${last}]scale=out_range=tv,format=yuv420p[canvastv]`);
-      last = "canvastv";
-    }
     chains.push(`[${last}]scale=${size.w}:${size.h}:flags=lanczos[scaled]`);
     last = "scaled";
   }
