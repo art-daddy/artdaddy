@@ -16,7 +16,7 @@ import type { RenderWorkload } from "../renderPlan";
  *  how many of those now say another number (a measurement of the streamed engine no longer speaks for one pass; a guess from the size is the
  *  same for either engine). */
 export const ONE_PASS_ON_CHIP_CASES = 35;
-export const ONE_PASS_ON_CHIP_CHANGED = 10;
+export const ONE_PASS_ON_CHIP_CHANGED = 26;
 
 /** Whether fix 2's rule reaches a case: the dialog's estimate of a picture above 2560 x 1440 with few layers and clips, on the chip, delivered at a
  *  picture a size class stands for. Written from the rule, not from the code that applies it. */

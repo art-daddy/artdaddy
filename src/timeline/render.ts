@@ -2358,6 +2358,14 @@ function buildSingleRenderCommand(
   // render with EINVAL before encoding a frame, while the args string looked perfectly sensible.
   const size = win ? null : outputSize(cw, ch, options.resolution);
   if (size) {
+    // A single command drawn with the streamed engine's limits (the graphics chip's one pass above 1440p, `planRenderCommand`) delivers the
+    // streamed engine's picture: its producer writes the composite in standard range at the canvas size and its final scales that to the
+    // delivery size, so the composite is put in standard range here first too (nothing to do when it already is). Scaling a full-range
+    // composite (a photo, a Motion-JPEG clip) before converting its range gives other pixels on every frame.
+    if (options.engine === "partition-pipes-v1" && !composed) {
+      chains.push(`[${last}]scale=out_range=tv,format=yuv420p[canvastv]`);
+      last = "canvastv";
+    }
     chains.push(`[${last}]scale=${size.w}:${size.h}:flags=lanczos[scaled]`);
     last = "scaled";
   }
