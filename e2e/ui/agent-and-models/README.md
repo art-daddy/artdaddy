@@ -36,10 +36,10 @@ Two stand-ins, both started fresh for every test by the fixture in `lib/qa.ts`:
 What the shell does not cover: the real Rust commands, WebView2 and WKWebView themselves, real OS
 dialogs and the MCP server. Those belong to `e2e/desktop`.
 
-Do not point a real dev build at the fake server. A dev build reads the PC's own keychain entry
-(`com.artdaddy.app`), which on a shared PC is the installed app's saved session. The fake server
+Do not point a real dev build at the fake server. A dev build keeps a saved sign-in of its own
+(`<identifier>.test-build`, src-tauri/src/build_profile.rs), never the installed app's, but the fake server
 answers any token that is not the shell's own `qa-refresh-...` with "unavailable" (which never
-rotates or clears it) and never records it, but it is a stand-in for the browser lane, not for the
+rotates or clears it) and never records it: it is a stand-in for the browser lane, not for the
 real app.
 
 ## Adding a scripted reply

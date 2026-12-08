@@ -1,0 +1,15 @@
+{
+  "identifier": "com.artdaddy.dev",
+  "productName": "artdaddy-dev",
+  "mainBinaryName": "artdaddy-dev",
+  "bundle": {
+    "createUpdaterArtifacts": false
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["artdaddy-dev"]
+      }
+    }
+  }
+}
