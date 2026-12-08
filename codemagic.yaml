@@ -642,7 +642,9 @@ workflows:
           npm run build:mcpb
           npm run bundle:browser
           rm -rf dist
-          npx tauri build --bundles dmg
+          # Made with the dev overlay, as every bundle but the release is (art-daddy/backlog#465): the dmg this
+          # workflow keeps is artdaddy-dev.app, which can never install over or take the link of an installed ArtDaddy.
+          npx tauri build --bundles dmg --config src-tauri/tauri.dev.conf.json
           # The dmg that shipped 0.3.0 pointed every user at their own machine. "The workflow
           # sets the variable" is not evidence the bundle received it, and the dmg is compressed
           # so it cannot be searched after the fact. dist/ is what tauri just embedded.
@@ -659,17 +661,18 @@ workflows:
       - name: Install and walk the UI
         script: |
           set -o pipefail
+          APP_NAME="$(node -p "require('./src-tauri/tauri.dev.conf.json').productName").app"
           DMG="$(find src-tauri/target -type f -name '*.dmg' | head -n1)"
           MNT="$(mktemp -d)"
           hdiutil attach "$DMG" -mountpoint "$MNT" -nobrowse -readonly -quiet
-          rm -rf /Applications/artdaddy.app
-          cp -R "$MNT/artdaddy.app" /Applications/
+          rm -rf "/Applications/$APP_NAME"
+          cp -R "$MNT/$APP_NAME" /Applications/
           hdiutil detach "$MNT" -quiet || true
-          xattr -cr /Applications/artdaddy.app || true
+          xattr -cr "/Applications/$APP_NAME" || true
           # 78 (EX_CONFIG) means the runner cannot host a GUI, not that the app failed. The walk
           # needs CM_API_TOKEN and remote access, so trigger this workflow with both - see the
           # header. Without them it reports unrunnable rather than inventing a result.
-          bash scripts/macwalk.sh; rc=$?
+          APP="/Applications/$APP_NAME" bash scripts/macwalk.sh; rc=$?
           if [ $rc -eq 78 ]; then echo "walk=unrunnable"; else echo "walk=$rc"; fi >> $CM_BUILD_DIR/lanes.txt
 
       # The only gate. Without it the per-lane failures above are just text in a log.

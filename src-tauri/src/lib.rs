@@ -1,3 +1,7 @@
+mod build_profile;
+// build.rs compiles it into the build script; here only for its tests.
+#[cfg(test)]
+mod bundle_identity;
 mod fdlimit;
 #[cfg(desktop)]
 mod jobs;
@@ -627,6 +631,8 @@ pub fn run() {
   startup::mark_process_start();
   // Before anything can spawn: every sidecar inherits this limit (UJ-020).
   let open_files = fdlimit::raise();
+  // Before anything is built from it: a test build runs under an identity of its own (build_profile.rs).
+  let (context, profile) = app_context();
   let builder = tauri::Builder::default();
 
   // MUST be the first plugin registered, and must come before deep-link: it is what makes a
@@ -649,6 +655,8 @@ pub fn run() {
   }));
 
   let builder = builder
+    // The page learns whether this is the shipped app before any of its scripts run.
+    .plugin(build_profile::plugin(profile))
     .plugin(tauri_plugin_shell::init())
     .plugin(tauri_plugin_fs::init())
     .plugin(tauri_plugin_dialog::init())
@@ -693,6 +701,7 @@ pub fn run() {
       open_community_link,
       reveal_mcp_bundle,
       open_desktop_auth,
+      data_folder,
       store_refresh_token,
       load_refresh_token,
       clear_refresh_token,
@@ -742,7 +751,8 @@ pub fn run() {
     probe_media_file,
     read_file_head,
     read_file_range,
-    host_platform
+    host_platform,
+    data_folder
   ]);
 
   builder
@@ -772,6 +782,8 @@ pub fn run() {
       // macOS registers the scheme from tauri.conf.json at BUILD time; Linux/Windows only pick
       // it up once the app is installed unless we force it here too — otherwise the desktop-auth
       // deep link works in a packaged build but silently does nothing in dev on those platforms.
+      // A test build's config names the dev link in place of the shipped scheme (build_profile.rs),
+      // so it registers that or a lane's own scheme, never the installed app's link.
       #[cfg(any(target_os = "linux", all(debug_assertions, windows)))]
       {
         use tauri_plugin_deep_link::DeepLinkExt;
@@ -780,8 +792,25 @@ pub fn run() {
       mcp::init(app.handle());
       Ok(())
     })
-    .run(tauri::generate_context!())
+    .run(context)
     .expect("error while running tauri application");
+}
+
+/// The profile this process runs with (build_profile.rs), set once from the config the app runs with.
+static PROFILE: std::sync::OnceLock<build_profile::Profile> = std::sync::OnceLock::new();
+
+/// The context the app runs with: the one it was compiled with, made a test build's unless this is a production build
+/// of the shipped app (build_profile.rs `isolate`), before the app is built from it. Every place Tauri and its plugins
+/// derive from the identifier (the folders, the web view's data folder, the single-instance lock) comes from this.
+fn app_context() -> (tauri::Context<tauri::Wry>, &'static build_profile::Profile) {
+  let mut context = compiled_context();
+  let profile = build_profile::isolate(context.config_mut(), build_profile::PRODUCTION_BUILD);
+  (context, PROFILE.get_or_init(|| profile))
+}
+
+/// The context exactly as compiled from tauri.conf.json (and TAURI_CONFIG, which the lanes build with).
+fn compiled_context() -> tauri::Context<tauri::Wry> {
+  tauri::generate_context!()
 }
 
 /// The only URLs the webview may hand to the OS. Prefixes, not schemes: `vscode:` alone would
@@ -860,19 +889,19 @@ fn host_platform() -> (String, String) {
 /// webview at all (wrong origin for a `pk_live_` key), so sign-in happens in the SYSTEM browser
 /// on the real, verified domain instead, and hands a one-time code back via the `artdaddy://`
 /// deep link. A prefix match, not a bare host check, for the same reason as the MCP links above.
-#[cfg(desktop)]
-const DESKTOP_AUTH_PREFIX: &str = "https://artdaddy.app/auth?";
-
-#[cfg(desktop)]
-fn is_desktop_auth_url(url: &str) -> bool {
-  url.starts_with(DESKTOP_AUTH_PREFIX)
-}
-
+/// A test build opens only its own sign-in page, on this computer, and takes its code back on its
+/// own link (build_profile.rs `may_open_sign_in_page`, art-daddy/backlog#465).
 #[cfg(desktop)]
 #[tauri::command]
 fn open_desktop_auth(app: tauri::AppHandle, url: String) -> Result<(), String> {
-  if !is_desktop_auth_url(&url) {
+  let profile = build_profile_of(&app);
+  if !profile.may_open_sign_in_page(&url) {
     return Err("refused: not the desktop-auth URL".to_string());
+  }
+  if !profile.is_production() {
+    if let Some(file) = std::env::var_os(build_profile::TEST_SIGN_IN_PAGE_FILE) {
+      return std::fs::write(file, &url).map_err(|e| e.to_string());
+    }
   }
   #[allow(deprecated)]
   {
@@ -882,10 +911,9 @@ fn open_desktop_auth(app: tauri::AppHandle, url: String) -> Result<(), String> {
 }
 
 /// Where the desktop-auth refresh token lives: the OS's own secure credential store (macOS
-/// Keychain / Windows Credential Manager / Linux Secret Service). On Linux with no Secret Service
-/// at all, a file only the user can read instead (token_store.rs).
-#[cfg(desktop)]
-const KEYCHAIN_SERVICE: &str = "com.artdaddy.app";
+/// Keychain / Windows Credential Manager / Linux Secret Service), under this build's service
+/// (build_profile.rs: the shipped app's only in a production build). On Linux with no Secret
+/// Service at all, a file only the user can read instead (token_store.rs).
 #[cfg(desktop)]
 const KEYCHAIN_ACCOUNT: &str = "desktop-auth-refresh-token";
 
@@ -908,22 +936,21 @@ fn clear_refresh_token_at(service: &str, account: &str) -> Result<(), String> {
 }
 
 /// The OS credential store when the OS has one (the Linux store finds out once per process), and
-/// on Linux the private file the session falls back to without one.
+/// on Linux the private file the session falls back to without one. Both are this build's own
+/// (build_profile.rs): a test build never reads, replaces or clears the shipped app's sign-in.
 #[cfg(desktop)]
 fn token_vaults(
   app: &tauri::AppHandle,
 ) -> (Option<token_store::KeyringVault<'static>>, Option<token_store::FileVault>) {
+  let profile = build_profile_of(app);
   #[cfg(target_os = "linux")]
   let config = {
     use tauri::Manager;
-    app.path().app_config_dir().ok()
+    app.path().app_config_dir().ok().map(|dir| profile.token_folder(dir))
   };
   #[cfg(not(target_os = "linux"))]
-  let config = {
-    let _ = app;
-    None
-  };
-  token_vaults_at(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, config)
+  let config = None;
+  token_vaults_at(&profile.keychain_service, KEYCHAIN_ACCOUNT, config)
 }
 
 #[cfg(desktop)]
@@ -1199,18 +1226,26 @@ fn reveal_in_file_manager(path: &std::path::Path) {
   }
 }
 
-/// Must match `identity.dataFolder` in src/brand.json (brand.drift.test.ts enforces it).
-#[cfg(desktop)]
-const DATA_FOLDER: &str = "ArtDaddy";
-/// Must match `identity.legacyDataFolders`. Only ever append: dropping a name orphans
-/// whoever is still on it.
-#[cfg(desktop)]
-const LEGACY_DATA_FOLDERS: &[&str] = &["Akaru"];
+/// This build's places (build_profile.rs): the shipped app's data folder and saved sign-in only in
+/// a production build, a test build's own otherwise. Kept for the process: its identifier and the
+/// way it was compiled cannot change while it runs. `app_context` sets it before the app exists;
+/// the config's identifier it would otherwise be worked out from is the same one.
+fn build_profile_of<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> &'static build_profile::Profile {
+  PROFILE.get_or_init(|| build_profile::resolve(&app.config().identifier, build_profile::PRODUCTION_BUILD))
+}
 
-/// Every project lives in `<appData>/<DATA_FOLDER>`, and that folder is named after the
+/// The name of this build's data folder, which the page joins to the OS data folder
+/// (src/tools/dataRoot.ts). The page cannot work it out by itself: whether this is the shipped
+/// app is known only here.
+#[tauri::command]
+fn data_folder(app: tauri::AppHandle) -> &'static str {
+  build_profile_of(&app).data_folder
+}
+
+/// Every project lives in `<appData>/<data folder>`, and that folder is named after the
 /// app — so renaming the app would hide all of someone's work. This moves the old folder
 /// into place before the webview exists, which is the only point where nothing can be
-/// holding a path yet.
+/// holding a path yet. Only the shipped app has old names: a test build moves nothing.
 ///
 /// Deliberately re-checked on EVERY launch rather than recorded as done once: the guard is
 /// "the new name is absent and an old one is present", so a rename that loses to a lock
@@ -1224,32 +1259,34 @@ const LEGACY_DATA_FOLDERS: &[&str] = &["Akaru"];
 fn migrate_data_folder(app: &tauri::AppHandle) {
   use tauri::Manager;
   if let Ok(base) = app.path().data_dir() {
-    migrate_data_folder_in(&base);
+    migrate_data_folder_in(&base, build_profile_of(app));
   }
 }
 
 /// Split from the Tauri handle so it can be driven against a real directory in tests —
 /// the thing worth proving is that the files arrive, not that the call was made.
 #[cfg(desktop)]
-fn migrate_data_folder_in(base: &std::path::Path) {
-  let current = base.join(DATA_FOLDER);
-  let stale: Vec<&&str> = LEGACY_DATA_FOLDERS
+fn migrate_data_folder_in(base: &std::path::Path, profile: &build_profile::Profile) {
+  let folder = profile.data_folder;
+  let current = base.join(folder);
+  let stale: Vec<&&str> = profile
+    .legacy_data_folders
     .iter()
     .filter(|n| base.join(n).is_dir())
     .collect();
 
   if current.exists() {
     for old in stale {
-      log::warn!("project data exists under both {old} and {DATA_FOLDER}; leaving {old} untouched");
+      log::warn!("project data exists under both {old} and {folder}; leaving {old} untouched");
     }
     return;
   }
 
   let Some(old) = stale.first() else { return };
   match std::fs::rename(base.join(old), &current) {
-    Ok(()) => log::info!("moved project data from {old} to {DATA_FOLDER}"),
+    Ok(()) => log::info!("moved project data from {old} to {folder}"),
     // Not fatal: the projects are still under the old name and the next launch retries.
-    Err(e) => log::error!("could not move project data from {old} to {DATA_FOLDER}: {e}"),
+    Err(e) => log::error!("could not move project data from {old} to {folder}: {e}"),
   }
 }
 
@@ -2074,16 +2111,90 @@ mod tests {
     base.join(folder).join("projects/podcasts_9947b1/internals/timeline.json")
   }
 
+  /// The shipped app's places: what an installed release migrates.
+  #[cfg(desktop)]
+  fn shipped() -> super::build_profile::Profile {
+    super::build_profile::resolve(super::build_profile::SHIPPED_IDENTIFIER, true)
+  }
+
+  /// The config the app RUNS with, against the one it was compiled with (art-daddy/backlog#465). Tauri derives every
+  /// identifier-based place from the first: the export journal and work folder, the web view's data folder (the page's
+  /// storage, the pending browser sign-in), the single-instance lock. A production build of the shipped app runs with
+  /// its config untouched. Every other build, this debug test binary among them, runs under an identifier no OS would
+  /// take for the shipped app's folders and without the shipped sign-in link, with nothing else changed.
+  #[test]
+  fn the_app_runs_as_the_shipped_app_only_when_it_is_its_production_build() {
+    use super::build_profile::{SHIPPED_IDENTIFIER, SHIPPED_LINK_SCHEME};
+    let compiled = serde_json::to_value(super::compiled_context().config()).unwrap();
+    let (context, profile) = super::app_context();
+    let running = serde_json::to_value(context.config()).unwrap();
+    let schemes = |config: &serde_json::Value| -> Vec<String> {
+      let desktop = &config["plugins"]["deep-link"]["desktop"];
+      let protocols = desktop.as_array().cloned().unwrap_or_else(|| vec![desktop.clone()]);
+      protocols
+        .iter()
+        .flat_map(|p| p["schemes"].as_array().cloned().unwrap_or_default())
+        .map(|s| s.as_str().unwrap_or_default().to_ascii_lowercase())
+        .collect()
+    };
+    let identifier = running["identifier"].as_str().unwrap().to_string();
+    println!("compiled as {}, runs as {identifier} (production: {})", compiled["identifier"], profile.is_production());
+    if super::build_profile::PRODUCTION_BUILD && compiled["identifier"] == SHIPPED_IDENTIFIER {
+      assert_eq!(running, compiled, "a production build of the shipped app must run with its config as compiled");
+      assert!(profile.is_production());
+      assert_eq!(identifier, "com.artdaddy.app");
+      assert!(schemes(&running).contains(&"artdaddy".to_string()));
+    } else {
+      assert!(!profile.is_production());
+      assert_ne!(identifier.trim_end_matches(['.', ' ']).to_ascii_lowercase(), "com.artdaddy.app");
+      assert!(identifier.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'), "{identifier:?}");
+      assert!(!schemes(&running).contains(&SHIPPED_LINK_SCHEME.to_string()), "a test build takes the shipped link");
+      if schemes(&compiled).contains(&SHIPPED_LINK_SCHEME.to_string()) {
+        let dev = super::build_profile::DEV_LINK_SCHEME.to_string();
+        assert!(schemes(&running).contains(&dev), "a dev build of the shipped config takes no sign-in link of its own");
+      }
+      // Only the identity changed: the identifier, the link schemes and the macOS web view store.
+      let mut expected = compiled.clone();
+      expected["identifier"] = running["identifier"].clone();
+      expected["plugins"]["deep-link"]["desktop"] = running["plugins"]["deep-link"]["desktop"].clone();
+      for (i, window) in running["app"]["windows"].as_array().unwrap().iter().enumerate() {
+        expected["app"]["windows"][i]["dataStoreIdentifier"] = window["dataStoreIdentifier"].clone();
+      }
+      assert_eq!(running, expected, "a test build's config changed beyond its identity");
+    }
+  }
+
+  /// A test build (a dev build of the shipped identifier, a QA lane's identity) on a PC whose
+  /// shipped app has only its old folder: it must leave that folder exactly where it is, move
+  /// nothing into its own, and create neither.
+  #[test]
+  #[cfg(desktop)]
+  fn a_test_build_never_moves_the_shipped_apps_folders() {
+    for (tag, identifier) in [("mig_dev", "com.artdaddy.app"), ("mig_qa", "com.artdaddy.qa.mcp")] {
+      let test_build = super::build_profile::resolve(identifier, false);
+      let base = base_with(tag, &["Akaru/projects/podcasts_9947b1/internals"]);
+      fs::write(timeline_under(&base, "Akaru"), b"the owner's").unwrap();
+
+      super::migrate_data_folder_in(&base, &test_build);
+      super::migrate_data_folder_in(&base, &test_build);
+
+      assert_eq!(fs::read(timeline_under(&base, "Akaru")).unwrap(), b"the owner's", "{identifier}");
+      for folder in [super::build_profile::DATA_FOLDER, test_build.data_folder] {
+        assert!(!base.join(folder).exists(), "{identifier}: made {folder}");
+      }
+    }
+  }
+
   #[test]
   #[cfg(desktop)]
   fn a_project_made_under_the_old_name_is_still_there_after_the_rename() {
     let base = base_with("mig_move", &["Akaru/projects/podcasts_9947b1/internals"]);
     fs::write(timeline_under(&base, "Akaru"), b"{\"tracks\":[]}").unwrap();
 
-    super::migrate_data_folder_in(&base);
+    super::migrate_data_folder_in(&base, &shipped());
 
     assert_eq!(
-      fs::read(timeline_under(&base, super::DATA_FOLDER)).unwrap(),
+      fs::read(timeline_under(&base, super::build_profile::DATA_FOLDER)).unwrap(),
       b"{\"tracks\":[]}",
       "the timeline did not arrive under the new name"
     );
@@ -2096,10 +2207,10 @@ mod tests {
     let base = base_with("mig_twice", &["Akaru/projects/podcasts_9947b1/internals"]);
     fs::write(timeline_under(&base, "Akaru"), b"first").unwrap();
 
-    super::migrate_data_folder_in(&base);
-    super::migrate_data_folder_in(&base);
+    super::migrate_data_folder_in(&base, &shipped());
+    super::migrate_data_folder_in(&base, &shipped());
 
-    assert_eq!(fs::read(timeline_under(&base, super::DATA_FOLDER)).unwrap(), b"first");
+    assert_eq!(fs::read(timeline_under(&base, super::build_profile::DATA_FOLDER)).unwrap(), b"first");
   }
 
   /// The dangerous ordering: someone restores an old folder by hand after migrating.
@@ -2112,12 +2223,12 @@ mod tests {
       &["Akaru/projects/podcasts_9947b1/internals", "ArtDaddy/projects/podcasts_9947b1/internals"],
     );
     fs::write(timeline_under(&base, "Akaru"), b"old").unwrap();
-    fs::write(timeline_under(&base, super::DATA_FOLDER), b"new").unwrap();
+    fs::write(timeline_under(&base, super::build_profile::DATA_FOLDER), b"new").unwrap();
 
-    super::migrate_data_folder_in(&base);
+    super::migrate_data_folder_in(&base, &shipped());
 
     assert_eq!(fs::read(timeline_under(&base, "Akaru")).unwrap(), b"old");
-    assert_eq!(fs::read(timeline_under(&base, super::DATA_FOLDER)).unwrap(), b"new");
+    assert_eq!(fs::read(timeline_under(&base, super::build_profile::DATA_FOLDER)).unwrap(), b"new");
   }
 
   #[test]
@@ -2126,9 +2237,9 @@ mod tests {
     let base = base_with("mig_fresh", &[]);
     fs::create_dir_all(&base).unwrap();
 
-    super::migrate_data_folder_in(&base);
+    super::migrate_data_folder_in(&base, &shipped());
 
-    assert!(!base.join(super::DATA_FOLDER).exists(), "migration invented a data folder");
+    assert!(!base.join(super::build_profile::DATA_FOLDER).exists(), "migration invented a data folder");
   }
 
   /// Only names this app has actually used may be consumed. A neighbouring vendor's
@@ -2139,10 +2250,10 @@ mod tests {
     let base = base_with("mig_sibling", &["SomeOtherApp/projects"]);
     fs::write(base.join("SomeOtherApp/projects/theirs.json"), b"theirs").unwrap();
 
-    super::migrate_data_folder_in(&base);
+    super::migrate_data_folder_in(&base, &shipped());
 
     assert!(base.join("SomeOtherApp/projects/theirs.json").exists());
-    assert!(!base.join(super::DATA_FOLDER).exists());
+    assert!(!base.join(super::build_profile::DATA_FOLDER).exists());
   }
 
   // ── install links ──────────────────────────────────────────────────────────
@@ -2217,7 +2328,7 @@ mod tests {
   #[test]
   #[cfg(desktop)]
   fn accepts_the_real_desktop_auth_url() {
-    assert!(super::is_desktop_auth_url(
+    assert!(shipped().may_open_sign_in_page(
       "https://artdaddy.app/auth?code_challenge=abc&code_challenge_method=S256&state=xyz"
     ));
   }
@@ -2241,7 +2352,7 @@ mod tests {
       "https://evil.example/?u=https://artdaddy.app/auth?x",
       "",
     ] {
-      assert!(!super::is_desktop_auth_url(url), "should have refused {url}");
+      assert!(!shipped().may_open_sign_in_page(url), "should have refused {url}");
     }
   }
 

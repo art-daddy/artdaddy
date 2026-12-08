@@ -7,15 +7,14 @@
 // summary is in reports/uisweep/sweep.json.
 //
 // Requires the app already running with CDP. On the lab PC start it through the launcher, which builds and runs the app
-// under a QA identity and removes the fixture project afterwards (the qa skill, rule 12; `npx tauri dev` builds under the
-// default identity):
+// under a QA identity and removes the fixture project afterwards (the qa skill, rule 12):
 //   python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/uisweep/run.mjs [nameFilter]
-// By hand, on a PC where that is allowed:
-//   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9222'; npx tauri dev
+// By hand, on a PC where that is allowed, a dev build (its own identity and data folder, art-daddy/backlog#465):
+//   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9222'; npx tauri dev --config src-tauri/tauri.dev.conf.json
 // and CDP_PORT names another debugging port.
 //
-// The sweep makes one fixture project, `uisweep-<stamp>-<nonce>`, and deletes nothing: the projects folder is shared with
-// the user's own app, so a project is removed only by the run that made it, by the id the app gave it. The launcher names
+// The sweep makes one fixture project, `uisweep-<stamp>-<nonce>`, and deletes nothing: the projects folder is shared by
+// every test build, so a project is removed only by the run that made it, by the id the app gave it. The launcher names
 // a record file (lib/ledger.mjs, ARTDADDY_UISWEEP_LEDGER) and the sweep writes the project's name to it before Create and
 // the app's id the moment the app opens it; the launcher removes exactly those ids. By hand, remove the project the last
 // line names when done.

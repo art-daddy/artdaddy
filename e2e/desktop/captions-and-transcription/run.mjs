@@ -16,7 +16,8 @@
 //   whisper-cli; src-tauri/resources/whisper). The shell is built from this worktree under the export lane's own
 //   identity (../export/app.mjs: never the installed app's), and the page talks to that lane's stand-in server
 //   (../export/backend.mjs), which answers the build check and refuses everything else: no model, no vendor.
-// - The speech model must already be in the app's data folder (%APPDATA%\ArtDaddy\models). The run never
+// - The speech model must already be in the test builds' data folder (webdriver.mjs testDataRoot():
+//   %APPDATA%\ArtDaddy-test\models on Windows), where this lane's test build looks for it. The run never
 //   downloads it and never changes it: a missing model is reported "not run". The first download is the by-hand
 //   script e2e/byhand/captions-and-transcription/first-run.md.
 // - MCP: only when the port is free, so that THIS app holds it (no other program's tools are ever called). Only
@@ -41,6 +42,7 @@ import {
 import path from "node:path";
 
 import { record } from "../../lib/timing.mjs";
+import { testDataRoot } from "../webdriver.mjs";
 import { App, buildShell, IDENTIFIER, otherAppsRunning, root, startPage } from "../export/app.mjs";
 import { startBackend } from "../export/backend.mjs";
 import {
@@ -59,7 +61,7 @@ const CLIP = path.join(root, "e2e/ui/captions-and-transcription/fixtures/media/s
 const WORDS = JSON.parse(
   readFileSync(path.join(root, "src/tools/__fixtures__/speech/spoken.words.json"), "utf8"),
 );
-const MODEL = path.join(process.env.APPDATA ?? "", "ArtDaddy", "models", "ggml-small.bin");
+const MODEL = path.join(testDataRoot(), "models", "ggml-small.bin");
 const CACHE = path.join(process.env.LOCALAPPDATA ?? "", IDENTIFIER, "cache", "transcripts");
 
 const report = {

@@ -295,6 +295,8 @@ export function createPreviewClient(
     if (gone && !disposed && !failed && store === s) failureOnce(src, "unresolved");
   };
   let lastTimeline: Timeline | null = null;
+  // The page's latest time: a render sent after its look-up must not undo a seek made during it.
+  let playhead = 0;
   let token = 0; // guards against a slow resolve clobbering a newer timeline
   // What kind of FILE each ref names (a ref's file never changes kind), so a clip stored as "video"
   // whose file is a still is drawn as the still it is: the export's rule (helpers.withStillKinds).
@@ -313,7 +315,7 @@ export function createPreviewClient(
     return kind;
   }
 
-  async function resolveAndRender(timeline: Timeline, time: number): Promise<void> {
+  async function resolveAndRender(timeline: Timeline): Promise<void> {
     const mine = ++token;
     const asked = clock();
     mark("render-requested");
@@ -353,7 +355,7 @@ export function createPreviewClient(
     post({
       type: "render",
       timeline: drawn,
-      time,
+      time: playhead,
       urls,
       posters,
       animations,
@@ -378,9 +380,10 @@ export function createPreviewClient(
   return {
     render(timeline, time) {
       if (disposed || failed || !timeline) return;
+      playhead = time;
       if (timeline !== lastTimeline) {
         lastTimeline = timeline;
-        void resolveAndRender(timeline, time);
+        void resolveAndRender(timeline);
       } else {
         post({ type: "seek", time } satisfies PreviewInbound);
       }

@@ -10,19 +10,17 @@ import { createServer, normalizePath } from "vite";
 import { readLinuxMemoryCgroup, cgroupFits, sameCgroup, cgroupEncoderPids } from "./exporterLinuxMemory.mjs";
 import { qaServerOptionsForRun } from "./exporterVite.mjs";
 import { startRecovery } from "./exporterRecovery.mjs";
-import { BASE_OUTCOME_BUDGET_MS, captionsFadedIn, describePictureFailures, estimateFailures, judgeSourcePictures, outcomeBudgetMs, sha256OfFile, temporarySpaceFailures } from "./exporterQualification.mjs";
+import { BASE_OUTCOME_BUDGET_MS, captionsFadedIn, describePhotoFailures, describePictureFailures, estimateFailures, judgePhotoPictures, judgeSourcePictures, outcomeBudgetMs, photoSamples, sha256OfFile, temporarySpaceFailures } from "./exporterQualification.mjs";
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const targets = { "win32-x64": "x86_64-pc-windows-msvc", "darwin-arm64": "aarch64-apple-darwin", "linux-x64": "x86_64-unknown-linux-gnu" };
 const target = targets[`${process.platform}-${process.arch}`];
 assert.ok(target, "Use a supported native Windows x64, macOS arm64 or Linux x64 machine");
-const userData = process.platform === "win32" ? process.env.APPDATA ?? path.join(os.homedir(), "AppData", "Roaming") :
-  process.platform === "darwin" ? path.join(os.homedir(), "Library", "Application Support") : process.env.XDG_DATA_HOME ?? path.join(os.homedir(), ".local", "share");
 const present = async (filename) => {
   try { return await stat(filename); } catch (error) { if (error.code === "ENOENT") return null; throw error; }
 };
-assert.ok(await present(path.join(userData, "ArtDaddy")) || !(await present(path.join(userData, "Akaru")))?.isDirectory(),
-  "QA refused: native startup could migrate an existing legacy data folder; do not alter customer folders for this test");
+// No check of the shipped app's data folders: the app runs under a QA identity, a test build, which never moves or opens
+// them (src-tauri/src/build_profile.rs).
 const executable = (program) => path.join(repository, "src-tauri", "binaries", `${program}-${target}${process.platform === "win32" ? ".exe" : ""}`);
 // The same -count_frames check the product runs on every finished file. ffprobe decodes on ONE thread unless told otherwise, so the 30-minute
 // 4K lines spent about 16 minutes per verified output in it; `-threads 0` counts the same frames several times faster. A ffprobe that does not
@@ -63,6 +61,88 @@ function compareOriginalAudio(reference, delivered, sampleRate = 48000) {
     channels.push({ channel, startFrame: start, endFrame: end, correlation, relativeError, sourceEnergy, outputEnergy });
   }
   return { comparedFrames: frames, ignoredEdgeFrames: margin, channels };
+}
+
+// The picture a photo clip should show on the canvas at one zoom and turn, drawn here from the source photo and the line's definition, not
+// from the product's render plan: the photo covers a canvas-sized frame (cover fit, centred), the frame is zoomed about its centre and
+// turned clockwise, and the canvas is black around it. `photo` is the source photo decoded small (RGB); each output pixel averages 4x4 points.
+function photoReference(photo, definition, size, zoom, turnDegrees) {
+  const { cos, floor, max, min, sin, PI } = Math;
+  const { width, height } = definition;
+  const turn = turnDegrees * PI / 180, turnCos = cos(turn), turnSin = sin(turn);
+  const cover = max(width / definition.photos.width, height / definition.photos.height);
+  const { data, width: photoWidth, height: photoHeight } = photo;
+  const toPhotoX = photoWidth / definition.photos.width / cover, toPhotoY = photoHeight / definition.photos.height / cover;
+  const halfWidth = width / 2, halfHeight = height / 2, stepX = width / size.width, stepY = height / size.height;
+  const points = 4, weight = 1 / (points * points);
+  const reference = new Float64Array(size.width * size.height * 3);
+  for (let row = 0, out = 0; row < size.height; row++) for (let column = 0; column < size.width; column++, out += 3) {
+    let red = 0, green = 0, blue = 0;
+    for (let down = 0; down < points; down++) for (let across = 0; across < points; across++) {
+      const dx = (column + (across + 0.5) / points) * stepX - halfWidth, dy = (row + (down + 0.5) / points) * stepY - halfHeight;
+      // Undo the clockwise turn (y points down), then the zoom: the point's place in the unzoomed frame, or black outside it.
+      const x = (dx * turnCos + dy * turnSin) / zoom, y = (dy * turnCos - dx * turnSin) / zoom;
+      if (x < -halfWidth || x > halfWidth || y < -halfHeight || y > halfHeight) continue;
+      const px = min(photoWidth - 1, max(0, x * toPhotoX + photoWidth / 2 - 0.5)), py = min(photoHeight - 1, max(0, y * toPhotoY + photoHeight / 2 - 0.5));
+      const x0 = floor(px), y0 = floor(py), fx = px - x0, fy = py - y0;
+      const x1 = min(photoWidth - 1, x0 + 1), y1 = min(photoHeight - 1, y0 + 1);
+      const topLeft = (y0 * photoWidth + x0) * 3, topRight = (y0 * photoWidth + x1) * 3;
+      const bottomLeft = (y1 * photoWidth + x0) * 3, bottomRight = (y1 * photoWidth + x1) * 3;
+      const a = (1 - fx) * (1 - fy), b = fx * (1 - fy), c = (1 - fx) * fy, d = fx * fy;
+      red += data[topLeft] * a + data[topRight] * b + data[bottomLeft] * c + data[bottomRight] * d;
+      green += data[topLeft + 1] * a + data[topRight + 1] * b + data[bottomLeft + 1] * c + data[bottomRight + 1] * d;
+      blue += data[topLeft + 2] * a + data[topRight + 2] * b + data[bottomLeft + 2] * c + data[bottomRight + 2] * d;
+    }
+    reference[out] = red * weight;
+    reference[out + 1] = green * weight;
+    reference[out + 2] = blue * weight;
+  }
+  return reference;
+}
+
+function levelDifference(actual, expected) {
+  const { abs } = Math;
+  let total = 0;
+  for (let index = 0; index < actual.length; index++) total += abs(actual[index] - expected[index]);
+  return total / actual.length;
+}
+
+// The photo line's picture measurements (art-daddy/backlog#439): the first, middle and last frame of every photo, decoded from the delivered
+// file, against the reference for its zoom and turn and against the wrong pictures an export could show instead. Mean absolute RGB level
+// difference at 240 pixels on the long side; judgePhotoPictures turns these raw numbers into the verdict, here and in the report.
+function measurePhotoPictures(destination, definition, photoPaths) {
+  const shrink = 240 / Math.max(definition.width, definition.height);
+  const size = { width: Math.round(definition.width * shrink), height: Math.round(definition.height * shrink) };
+  const frameBytes = size.width * size.height * 3;
+  const decode = (args, bytes) => {
+    const decoded = spawnSync(executable("artdaddy-ffmpeg"), ["-nostdin", "-v", "error", ...args, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+      { maxBuffer: bytes + 1024 * 1024 });
+    assert.equal(decoded.status, 0, decoded.error?.message ?? String(decoded.stderr));
+    assert.equal(decoded.stdout.length, bytes, "The photo check decoded an incomplete picture");
+    return decoded.stdout;
+  };
+  const photos = photoPaths.map((photo) => {
+    const width = Math.max(1, Math.round(definition.photos.width / 4)), height = Math.max(1, Math.round(definition.photos.height / 4));
+    return { width, height, data: decode(["-i", photo, "-vf", `scale=${width}:${height}:flags=area`], width * height * 3) };
+  });
+  assert.equal(photos.length, definition.photos.count, "The photo check needs every photo of the line");
+  const samples = photoSamples(definition);
+  const frames = decode(["-i", destination, "-vf", `select='${samples.map(({ frame }) => `eq(n\\,${frame})`).join("+")}',` +
+    `scale=${size.width}:${size.height}:flags=area`, "-fps_mode", "passthrough"], frameBytes * samples.length);
+  const references = samples.map(({ photo, zoom, turnDegrees }) => photoReference(photos[photo], definition, size, zoom, turnDegrees));
+  const stills = photos.map((photo) => photoReference(photo, definition, size, 1, 0));
+  const nearest = (values) => values.length ? Math.min(...values) : null;
+  return samples.map((sample, index) => {
+    const actual = frames.subarray(index * frameBytes, (index + 1) * frameBytes);
+    const moments = samples.map((other, position) => ({ other, position })).filter(({ other }) => other.photo === sample.photo &&
+      (other.zoom !== sample.zoom || other.turnDegrees !== sample.turnDegrees));
+    return { ...sample, sourceError: levelDifference(actual, references[index]),
+      blankError: references[index].reduce((total, value) => total + value, 0) / frameBytes,
+      stillError: levelDifference(actual, stills[sample.photo]),
+      otherPhotoError: nearest(photos.flatMap((photo, number) => number === sample.photo ? [] :
+        [levelDifference(actual, photoReference(photo, definition, size, sample.zoom, sample.turnDegrees))])),
+      otherMomentError: nearest(moments.map(({ position }) => levelDifference(actual, references[position]))) };
+  });
 }
 
 const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "artdaddy-export-native-")));
@@ -143,7 +223,24 @@ if (promiseCase) {
   const paths = [];
   let mappedSource;
   try {
-  if (promiseCase.source !== "generated") {
+  if (promiseCase.source === "generated-photos") {
+    // A lead video, then photos that turn and zoom (art-daddy/backlog#276, #315): every input is made here, none is real-world.
+    const lead = path.join(root, "promise-lead.mp4");
+    const leadMade = spawnSync(executable("artdaddy-ffmpeg"), ["-y", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+      `testsrc2=s=${promiseCase.width}x${promiseCase.height}:r=${promiseCase.fps}:d=${promiseCase.photos.leadSeconds + 1}`,
+      "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p", lead], { encoding: "utf8" });
+    assert.equal(leadMade.status, 0, leadMade.error?.message ?? leadMade.stderr);
+    paths.push(lead);
+    for (let index = 0; index < promiseCase.photos.count; index++) {
+      const photo = path.join(root, `promise-photo-${index}.jpg`);
+      const made = spawnSync(executable("artdaddy-ffmpeg"), ["-y", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+        `testsrc2=s=${promiseCase.photos.width}x${promiseCase.photos.height}:r=1:d=1`,
+        "-vf", `hue=h=${index * 360 / promiseCase.photos.count}`, "-frames:v", "1", "-q:v", "3", "-pix_fmt", "yuvj420p", photo],
+        { encoding: "utf8" });
+      assert.equal(made.status, 0, made.error?.message ?? made.stderr);
+      paths.push(photo);
+    }
+  } else if (promiseCase.source !== "generated") {
     let asset = sourceClass.path ? path.join(repository, sourceClass.path) : null;
     const manifestPath = process.env.ARTDADDY_QA_SOURCE_MANIFEST;
     if (manifestPath) {
@@ -191,7 +288,9 @@ if (promiseCase) {
       "Original-audio measurement requires an actual source audio stream");
     const duration = Number(video.duration ?? metadata.format.duration);
     const required = promiseCase.durationSeconds / Math.floor(promiseCase.visualClips / promiseCase.videoLayers);
-    assert.ok(duration + 1 / promiseCase.fps >= required, "A promise fixture may not declare source footage beyond its actual end");
+    const isPhoto = !!promiseCase.photos && asset !== paths[0];
+    if (!isPhoto) assert.ok(duration + 1 / promiseCase.fps >= (promiseCase.photos ? promiseCase.photos.leadSeconds : required),
+      "A promise fixture may not declare source footage beyond its actual end");
     if (sourceClass.realWorld && promiseCase.kind === "promise")
       assert.ok(Math.max(video.width, video.height) <= 3840 && Math.min(video.width, video.height) <= 2160,
         "A source above 4K cannot qualify an inside-promise real-world case");
@@ -580,6 +679,13 @@ try {
       return createHash("sha256").update(values).digest("hex");
     });
     assert.equal(new Set(tiles).size, promiseCase.videoLayers, "Promise layers collapsed to identical pictures");
+    // A photo line's photos follow its lead video, past every time sampled above: they are read inside their own frames.
+    let photoPictureProof;
+    if (promiseCase.photos) {
+      photoPictureProof = measurePhotoPictures(native.destination, promiseCase, promiseFixture.paths.slice(1));
+      const photoVerdict = judgePhotoPictures(photoPictureProof, promiseCase);
+      assert.ok(photoVerdict.ok, describePhotoFailures(photoVerdict));
+    }
     let sourcePictureProof;
     let orientationProof;
     if (promiseFixture.realWorld) {
@@ -687,13 +793,14 @@ try {
       }
     }
     return { encodedVideo: { width: video[0].width, height: video[0].height, fps: video[0].r_frame_rate, frames: Number(video[0].nb_read_frames) },
-      sound, captionSamples, sourcePictureProof, orientationProof };
+      sound, captionSamples, sourcePictureProof, orientationProof, photoPictureProof };
     };
     const native = report.promiseResult;
     const cold = native?.coldPass ?? null;
     assert.equal(!!cold, promiseCase.kind === "promise", "A promise line is exported cold and then again; every other kind is exported once");
     const coldVerified = cold ? await verifyPromiseOutput(cold, "cold") : null;
-    const { encodedVideo, sound, captionSamples, sourcePictureProof, orientationProof } = await verifyPromiseOutput(native, cold ? "estimate" : "cold");
+    const { encodedVideo, sound, captionSamples, sourcePictureProof, orientationProof, photoPictureProof } =
+      await verifyPromiseOutput(native, cold ? "estimate" : "cold");
     const speedLimit = promiseProfile === "16gb" ? promiseCase.speedFactor16gb : null;
     const withinSpeed = (pass) => speedLimit === null || pass.elapsedMs <= promiseCase.durationSeconds * speedLimit * 1000;
     const timingQualified = withinSpeed(native) && (!cold || withinSpeed(cold));
@@ -720,7 +827,8 @@ try {
     const estimateProvided = estimateReasons.length === 0;
     const passed = promiseCase.kind === "promise" && timingQualified && profileEnforced && temporarySpaceQualified &&
       native.scratchCleaned && (!cold || cold.scratchCleaned) && estimateProvided;
-    proof.promiseResult = { ...promiseAttempt, ...native, fixture: promiseFixture, sound, captionSamples, sourcePictureProof, orientationProof, sourceReady: true,
+    proof.promiseResult = { ...promiseAttempt, ...native, fixture: promiseFixture, sound, captionSamples, sourcePictureProof, orientationProof,
+      photoPictureProof, sourceReady: true,
       mode: native.encoder === "libx264" ? "quality" : native.encoder === "h264_amf" ? "fast" : "unknown",
       encodedVideo,
       artifactVerified: true, timingQualified,

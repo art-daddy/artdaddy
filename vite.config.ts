@@ -4,7 +4,8 @@ import { defineConfig, loadEnv } from "vite";
 import pkg from "./package.json";
 
 // Web-first dev/build config. The API base URL is configurable via VITE_API_BASE_URL
-// (defaults to http://127.0.0.1:8000). Test config lives in vitest.config.ts.
+// (defaults to http://127.0.0.1:8000, except in the shipped app: src/api/config.ts).
+// Test config lives in vitest.config.ts.
 //
 // `tauri dev` serves the webview from http://localhost:5173, and the server's CORS allowlist
 // only holds the origins a shipped app uses (http://tauri.localhost, tauri://localhost,
