@@ -18,6 +18,7 @@ import {
   CHIP_CAUTIOUS_GAIN,
   FASTER_X264_GAIN,
   encoderIdFor,
+  sizeClassOf,
   type ChipMaker,
   type EncoderKind,
   type ExportEncoder,
@@ -73,8 +74,9 @@ export function decoderThreads(engine: ExportEngine, videoInputs: number): numbe
 // count (one and a half per processor), so its memory grows with the machine as well as the picture. At 4K with every default, one clip failed
 // outright on a 16-processor Windows machine (the 4 GiB job limit, x264 could not allocate a frame) and finished at 74 % of the resident cutoff on
 // 8; eight clips failed on 4, 8 and 16. The streamed engine, whose final encoder is pinned to two threads, finished the same projects at 2.1-2.7
-// GiB on 4, 8 and 16 processors. Pictures above this size therefore leave the one-pass engine under the Automatic policy. The size is the one the
-// render composites at (the authored canvas made even), and a delivery preset never exceeds it because presets never upscale.
+// GiB on 4, 8 and 16 processors. Pictures above this size therefore leave the one-pass engine under the Automatic policy when the processor (x264)
+// encodes. The graphics chip keeps no such buffers on the processor, so a picture the chip encodes stays in one pass (`exceedsOnePass`). The size
+// is the one the render composites at (the authored canvas made even), and a delivery preset never exceeds it because presets never upscale.
 export const FILE_SEQUENCE_MAX_PIXELS = 2560 * 1440;
 
 export function exceedsFileSequencePicture(canvas: { width: number; height: number }): boolean {
@@ -394,18 +396,42 @@ export function estimateExport(
   return guess === null ? measured : { ...measured, seconds: guess, secondsGuessed: true };
 }
 
-/** Whether a project's picture or layers are too much for the one-pass encoder, so that the Automatic
- *  policy uses the streamed one. The ONE rule: the render's planner (`buildRenderCommand`) and the
- *  export dialog's estimate both read it here, so the engine the estimate assumes is the one the
- *  export will choose. `composite` is the size the render composites at (the authored canvas made even). */
+/** Which encoder makes the delivered file, as the engine rule reads it: the graphics chip, or the processor's x264. */
+export type FinalEncoderKind = "chip" | "processor";
+
+/** Whether the graphics chip is the final encoder of an export with these settings: Fast with a chip named, read as
+ *  `finalEncoderPolicy` reads it (exportEncoder.ts `chooseEncoder` names only a chip that passed its test for the delivered
+ *  picture's size class), and a delivered picture one of the chip's size classes stands for. Anything else is the processor.
+ *  The ONE reading of the encoder for the engine rule: the planner, the export dialog's estimate and the held estimator ask it. */
+export function finalEncoderKind(
+  output: { width: number; height: number; fps: number },
+  mode: ExportMode | undefined,
+  route: { chip?: ChipMaker | null } = {},
+): FinalEncoderKind {
+  const chip = mode === "fast" ? (route.chip ?? null) : null;
+  return chip !== null && sizeClassOf(output.width, output.height, output.fps) !== null
+    ? "chip"
+    : "processor";
+}
+
+/** Whether a project's picture or layers are too much for one pass, so that the Automatic policy uses the
+ *  streamed one. The ONE rule: the render's planner (`buildRenderCommand`) and the export dialog's estimate
+ *  both read it here, with the encoder that will make the file, so the engine the estimate assumes is the one
+ *  the export will choose. `composite` is the size the render composites at (the authored canvas made even).
+ *  The layers decide for every encoder. The picture decides only for the processor: the streamed engine exists
+ *  to bound x264's frame and lookahead memory above 2560 x 1440 (FILE_SEQUENCE_MAX_PIXELS), and a file the
+ *  graphics chip encodes has no such buffers, so a picture the chip encodes is drawn and encoded in one command
+ *  (render.ts builds that command with the streamed engine's thread limits, so it holds no more than the
+ *  streamed engine's producer did). */
 export function exceedsOnePass(
   workload: Pick<RenderWorkload, "width" | "height" | "peakVisualLayers" | "peakMediaLayers">,
   composite: { width: number; height: number },
+  encoder: FinalEncoderKind,
 ): boolean {
   return (
     workload.peakVisualLayers > 4 ||
     (workload.width * workload.height > 1920 * 1080 && workload.peakMediaLayers > 1) ||
-    exceedsFileSequencePicture(composite)
+    (encoder === "processor" && exceedsFileSequencePicture(composite))
   );
 }
 
@@ -435,8 +461,9 @@ export function deliveredPicture(
  *  decides nothing. It is built from the same history and the same `estimateExport` the pre-start check
  *  uses, with the engine and encoder the planner would choose for these settings, so the line and the
  *  later check cannot disagree about what a measurement matches. The engine is the Automatic policy's
- *  choice from the project's size and layers (`exceedsOnePass`); the two triggers only the built plan
- *  knows (more than 32 sources, a very long command) are not visible here and are left out. */
+ *  choice from the project's size and layers and the encoder that will make the file (`exceedsOnePass`); the
+ *  two triggers only the built plan knows (more than 32 sources, a very long command) are not visible here and
+ *  are left out. */
 export function estimateForDialog(
   workload: RenderWorkload,
   settings: {
@@ -450,7 +477,11 @@ export function estimateForDialog(
   route: { chip?: ChipMaker | null; faster?: boolean } = {},
 ): DialogEstimate {
   const output = deliveredPicture(workload, settings);
-  const engine: ExportEngine = exceedsOnePass(workload, workload)
+  const engine: ExportEngine = exceedsOnePass(
+    workload,
+    workload,
+    finalEncoderKind(output, settings.mode, route),
+  )
     ? "partition-pipes-v1"
     : "file-sequence-v1";
   const { encoder } = finalEncoderPolicy(output, engine, settings.mode, route);

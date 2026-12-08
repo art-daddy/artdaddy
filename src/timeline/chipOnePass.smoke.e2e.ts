@@ -1,0 +1,391 @@
+// A picture above 1440p that the graphics chip encodes is drawn and encoded in ONE command (art-daddy/backlog#474, fix 2), through the real
+// export door, the queue and the app's job supervisor (the native test program for the streamed engine: real named pipes, the shipped ffmpeg).
+//
+// The streamed engine exists to bound x264's frame and lookahead memory above 2560 x 1440. A file the chip encodes keeps no x264 buffers, so
+// the Automatic engine gives such a picture one pass: the streamed producer's drawing, with its thread limits, straight into the chip's encoder,
+// with no lossless intermediate written and read back. What must not change is the picture. For each project the door's own Automatic export
+// (one pass) and the same project exported with the streamed engine chosen by hand (the command Automatic gave it before) are compared frame by
+// frame, on the delivered files:
+//   - the frames handed to the encoder, on any machine: in both jobs the chip's encode is swapped for a lossless one (a lossless stream decodes
+//     to exactly the frames it was given), and every decoded frame's checksum must be equal, and the sound's;
+//   - the chip's own files, where this PC's chip encodes (the lab PC's is AMD): every decoded frame equal.
+// The projects are the ones the change reaches: a 4K one-clip project with its sound, a 4K project of cuts with a full-range photo and a caption
+// delivered at 1080p, and a 4K project at 60 frames a second delivered at 30. All are branded (the watermark and the end card every export gets).
+//   npx vitest run --config vitest.smoke.config.ts src/timeline/chipOnePass.smoke.e2e.ts
+import { existsSync, promises as fsp } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+import { useExportJob } from "../store/exportJob";
+import { FakeJobs } from "../test/fakeJobs";
+import type { ClientToolContext } from "../tools/context";
+import { __resetJobSupervisor, __setJobSupervisor, type JobSpec } from "../tools/jobSupervisor";
+import { joinPath } from "../tools/store";
+import {
+  ff,
+  installE2EDocuments,
+  libRef,
+  mkCtx,
+  nodeFs,
+  nodeRunner,
+  openE2EDoc,
+  probe,
+  resetE2EDocuments,
+  runNativeRenderSequence,
+} from "../tools/__e2e";
+import { chipEncodeArgs } from "./chipTest";
+import { ensureTimeline } from "./engine";
+import { CHIP_PREFERENCE, chipVideoArgs, type ChipMaker, type SizeClass } from "./exportEncoder";
+import { exportTool } from "./exportItems";
+import { localDeliveryPort, whenExportEnds, whenExportsSettle } from "./exportQueue";
+import { setCanvasTool } from "./ops";
+import { addClipsTool, addTextClipsTool } from "./placement";
+
+type Rec = Record<string, unknown>;
+
+// The app finds the brand assets and the fonts in its resource folder; so does the test, so every export carries the branding a person's does.
+vi.mock("@tauri-apps/api/path", async () => {
+  const p = await import("node:path");
+  return { resolveResource: async (r: string) => p.resolve(process.cwd(), "src-tauri", r) };
+});
+
+// The chip's lookup answers with this PC's working maker, or with AMD as a stand-in where none works (the jobs then encode losslessly only).
+const chipState = vi.hoisted(() => ({ maker: "amd" as ChipMaker }));
+vi.mock("./chipTest", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./chipTest")>();
+  return {
+    ...real,
+    findChip: vi.fn(async (sizeClass: SizeClass) => ({
+      chip: {
+        maker: chipState.maker,
+        adapter: { maker: chipState.maker, device: "smoke", driver: "0" },
+        sizeClass,
+        ok: true as const,
+        result: "passed" as const,
+        ssimMilli: 0,
+        ms: 0,
+      },
+      events: [],
+    })),
+  };
+});
+
+const ROOT = joinPath(os.tmpdir(), `artdaddy-chip-one-pass-${Date.now()}`);
+const OUT = path.resolve(process.env.ARTDADDY_QA_CHIP_ONE_PASS_OUT || "reports/qa/chip-one-pass");
+
+/** The first maker whose encoder runs on this PC, in the app's order of preference, or null. */
+async function workingMaker(): Promise<ChipMaker | null> {
+  await fsp.mkdir(ROOT, { recursive: true });
+  for (const maker of CHIP_PREFERENCE) {
+    const out = joinPath(ROOT, `works-${maker}.mp4`);
+    const r = await nodeRunner.run("ffmpeg", chipEncodeArgs(maker, "uhd", out));
+    await fsp.rm(out, { force: true });
+    if (r.code === 0) return maker;
+  }
+  return null;
+}
+const REAL = await workingMaker();
+chipState.maker = REAL ?? "amd";
+
+const manifest: Rec[] = [];
+
+beforeAll(async () => {
+  installE2EDocuments();
+  await fsp.mkdir(OUT, { recursive: true });
+});
+afterAll(async () => {
+  await whenExportsSettle();
+  __resetJobSupervisor();
+  useExportJob.setState({ engine: "auto" });
+  await resetE2EDocuments();
+  await fsp.writeFile(
+    path.join(OUT, "manifest.json"),
+    JSON.stringify({ chip: REAL, projects: manifest }, null, 2),
+  );
+  await fsp.rm(ROOT, { recursive: true, force: true }).catch(() => undefined);
+});
+
+const sources: Record<string, string> = {};
+
+/** A moving 4K test pattern with a tone, made once per rate. */
+async function pattern(fps: number, seconds: number): Promise<string> {
+  const key = `${fps}-${seconds}`;
+  if (sources[key]) return sources[key];
+  const file = joinPath(ROOT, `pattern-${key}.mp4`);
+  await ff([
+    "-y", "-v", "error",
+    "-f", "lavfi", "-i", `testsrc2=s=3840x2160:r=${fps}:d=${seconds},noise=alls=6:allf=t`,
+    "-f", "lavfi", "-i", `sine=frequency=440:sample_rate=48000:duration=${seconds}`,
+    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p", "-g", String(fps),
+    "-c:a", "aac", "-b:a", "128k", "-shortest", file,
+  ]); // prettier-ignore
+  return (sources[key] = file);
+}
+
+/** A full-range (JPEG) photo, which the export brings to TV range on its way out. */
+async function photo(): Promise<string> {
+  const file = joinPath(ROOT, "photo.jpg");
+  if (!existsSync(file))
+    await ff(["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=3000x2000:r=1:d=1", "-frames:v", "1", "-pix_fmt", "yuvj420p", file]); // prettier-ignore
+  return file;
+}
+
+async function place(ctx: ClientToolContext, entries: Rec[]): Promise<void> {
+  const placed = (await addClipsTool({ entries }, ctx)) as Rec;
+  expect(placed.ok, JSON.stringify(placed).slice(0, 400)).toBe(true);
+}
+
+interface Project {
+  name: string;
+  canvas: { width: number; height: number; fps: number };
+  build: (ctx: ClientToolContext) => Promise<Rec>;
+}
+
+const PROJECTS: Project[] = [
+  {
+    name: "4k-one-clip",
+    canvas: { width: 3840, height: 2160, fps: 30 },
+    build: async (ctx) => {
+      const ref = await libRef(ctx, await pattern(30, 2), "video");
+      await place(ctx, [
+        { media_ref: ref, timeline_in: 0, source_span: [0.5, 1.5], with_audio: true },
+      ]);
+      return {};
+    },
+  },
+  {
+    name: "4k-cuts-photo-caption-to-1080p",
+    canvas: { width: 3840, height: 2160, fps: 30 },
+    build: async (ctx) => {
+      const ref = await libRef(ctx, await pattern(30, 2), "video");
+      const still = await libRef(ctx, await photo(), "image");
+      await place(ctx, [
+        { media_ref: ref, timeline_in: 0, source_span: [0, 0.4], with_audio: true },
+        { media_ref: ref, timeline_in: 12, source_span: [1, 1.4], with_audio: true },
+        { media_ref: still, timeline_in: 24, timeline_out: 36 },
+      ]);
+      const text = (await addTextClipsTool(
+        {
+          entries: [
+            {
+              timeline_in: 6,
+              timeline_out: 30,
+              content: "One pass",
+              style: { preset: "headline" },
+            },
+          ],
+        },
+        ctx,
+      )) as Rec;
+      expect(text.ok, JSON.stringify(text).slice(0, 400)).toBe(true);
+      return { resolution: "1080p" };
+    },
+  },
+  {
+    name: "4k60-cuts-to-30fps",
+    canvas: { width: 3840, height: 2160, fps: 60 },
+    build: async (ctx) => {
+      const ref = await libRef(ctx, await pattern(60, 2), "video");
+      await place(ctx, [
+        { media_ref: ref, timeline_in: 0, source_span: [0, 0.4], with_audio: false },
+        { media_ref: ref, timeline_in: 24, source_span: [1.2, 1.6], with_audio: false },
+      ]);
+      return { fps: 30 };
+    },
+  },
+];
+
+const tokens = (args: readonly string[], seq: readonly string[], from = 0): number => {
+  for (let i = from; i + seq.length <= args.length; i++)
+    if (seq.every((token, offset) => args[i + offset] === token)) return i;
+  return -1;
+};
+
+/** The command that encodes the delivered file: the one command of a one-pass job, the final step of a streamed one. */
+function encoding(spec: JobSpec): string[] {
+  return spec.steps?.length ? spec.steps[spec.steps.length - 1] : spec.args;
+}
+
+/** The same job with the chip's encode swapped for a lossless one: the frames it decodes to are the frames handed to the encoder. */
+function lossless(spec: JobSpec, file: string): JobSpec {
+  const copy = structuredClone(spec);
+  const args = [...encoding(copy)];
+  const at = args.lastIndexOf("-c:v");
+  const chip = chipVideoArgs(chipState.maker, "medium");
+  expect(args[at + 1], "the job encodes on the chip").toBe(chip.codec);
+  const rate = tokens(args, chip.rate, at);
+  expect(rate, "the chip's own rate control").toBeGreaterThan(at);
+  args.splice(rate, chip.rate.length, "-preset", "ultrafast", "-qp", "0");
+  args[at + 1] = "libx264";
+  args[args.length - 1] = file;
+  if (copy.steps?.length) copy.steps[copy.steps.length - 1] = args;
+  else copy.args = args;
+  return copy;
+}
+
+async function run(spec: JobSpec): Promise<{ code: number | null; stderr: string }> {
+  if (!spec.steps?.length)
+    return nodeRunner.run("ffmpeg", spec.args, undefined, spec.cwd ?? undefined);
+  return runNativeRenderSequence(spec);
+}
+
+/** Where a job's file landed: its own path, or the native program's name for a streamed delivery beside it. */
+function landed(file: string): string | null {
+  return (
+    [file, path.join(path.dirname(file), "native-sequence-delivered.mkv")].find((f) =>
+      existsSync(f),
+    ) ?? null
+  );
+}
+
+/** Every decoded frame's checksum of one stream of `file` (`v` or `a`). */
+async function checksums(file: string, stream: "v" | "a"): Promise<string[]> {
+  const r = await nodeRunner.run("ffmpeg", [
+    "-v", "error", "-threads", "0", "-i", file, "-map", `0:${stream}:0`, "-f", "framemd5", "-",
+  ]); // prettier-ignore
+  expect(r.code, r.stderr.slice(-600)).toBe(0);
+  return r.stdout
+    .split(/\r?\n/)
+    .filter((line) => line && !line.startsWith("#"))
+    .map((line) => line.split(",").at(-1)!.trim());
+}
+
+interface Exported {
+  spec: JobSpec;
+  /** The delivered file as the app made it (the chip's own encode, where this PC's chip works). */
+  delivered: string | null;
+  /** The same job with the encode swapped for a lossless one. */
+  frames: string | null;
+}
+
+async function exportOnce(
+  project: Project,
+  engine: "auto" | "partition-pipes-v1",
+): Promise<Exported> {
+  const label = `${project.name}-${engine === "auto" ? "automatic" : "streamed"}`;
+  const dir = joinPath(ROOT, label);
+  await nodeFs.mkdir(dir);
+  await openE2EDoc(dir);
+  const ctx = mkCtx(dir);
+  await ensureTimeline(ctx.store);
+  expect(((await setCanvasTool(project.canvas, ctx)) as Rec).ok).toBe(true);
+  const args = await project.build(ctx);
+  useExportJob.setState({ engine });
+  const framesDir = joinPath(ROOT, `${label}-frames`);
+  await fsp.mkdir(framesDir, { recursive: true });
+  const framesFile = joinPath(framesDir, "lossless.mp4");
+  const got: { spec?: JobSpec; lossless?: { code: number | null; stderr: string } } = {};
+  const jobs = new FakeJobs();
+  jobs.delivery = localDeliveryPort(ctx.store);
+  jobs.onStart = async (spec) => {
+    try {
+      got.spec = structuredClone(spec);
+      got.lossless = await run(lossless(spec, framesFile));
+      // As built: the chip's own encode where it works here; elsewhere the lossless job's file stands in for the delivery.
+      const made = REAL ? await run(spec) : await run(lossless(spec, encoding(spec).at(-1)!));
+      jobs.exit(spec.id, made.code, made.stderr.slice(-1500));
+    } catch (error) {
+      jobs.exit(spec.id, -1, String(error));
+    }
+  };
+  __setJobSupervisor(jobs);
+  const res = (await exportTool({ name: label, ...args }, { ...ctx, exportMode: "fast" })) as Rec;
+  expect(res.ok, JSON.stringify(res).slice(0, 600)).toBe(true);
+  const ended = await whenExportEnds(String(res.job_id));
+  expect(ended?.state, JSON.stringify(ended).slice(0, 800)).toBe("done");
+  expect(got.lossless?.code, got.lossless?.stderr.slice(-1500)).toBe(0);
+  return {
+    spec: got.spec!,
+    delivered: await ctx.store.exportPath(`${label}.mp4`),
+    frames: landed(framesFile),
+  };
+}
+
+describe("a picture above 1440p the graphics chip encodes, exported in one pass", () => {
+  for (const project of PROJECTS)
+    it(`${project.name}: one command, and the pictures and sound of the streamed export`, async () => {
+      const automatic = await exportOnce(project, "auto");
+      const streamed = await exportOnce(project, "partition-pipes-v1");
+
+      // The door's own Automatic export is ONE command on the chip, every input and the graph on one thread; the hand-picked engine streams.
+      const one = automatic.spec;
+      expect(one.meta.renderTransport, "Automatic: one pass").toBeUndefined();
+      expect(one.steps ?? [], "one command").toEqual([]);
+      const command = one.args;
+      expect(command[command.lastIndexOf("-c:v") + 1]).toBe(
+        chipVideoArgs(chipState.maker, "medium").codec,
+      );
+      expect(
+        command[command.indexOf("-filter_complex_threads") + 1],
+        "the graph on one thread",
+      ).toBe("1");
+      const inputs = command.flatMap((arg, index) => (arg === "-i" ? [index] : []));
+      for (const at of inputs) {
+        const own = command.slice(0, at);
+        const threads = own.lastIndexOf("-threads:v");
+        const before = own.lastIndexOf("-i");
+        expect(
+          threads > before && own[threads + 1] === "1",
+          `${command[at + 1]}: one decoder thread`,
+        ).toBe(true);
+      }
+      expect(streamed.spec.meta.renderTransport, "chosen by hand: streamed").toBe(
+        "partition-pipes-v1",
+      );
+
+      // The frames handed to the encoder: every decoded frame of the two lossless files, and the sound.
+      expect(automatic.frames, "the one pass delivered its lossless file").not.toBeNull();
+      expect(streamed.frames, "the streamed export delivered its lossless file").not.toBeNull();
+      const pictures = {
+        one: await checksums(automatic.frames!, "v"),
+        streamed: await checksums(streamed.frames!, "v"),
+      };
+      expect(pictures.one.length, "frames").toBeGreaterThan(0);
+      expect(pictures.one.length, "as many frames").toBe(pictures.streamed.length);
+      const differ = pictures.one.flatMap((sum, index) =>
+        sum === pictures.streamed[index] ? [] : [index],
+      );
+      expect(differ, "the frames that differ from the streamed export's").toEqual([]);
+      const audible = {
+        one: (await probe(automatic.frames!)).hasAudio,
+        streamed: (await probe(streamed.frames!)).hasAudio,
+      };
+      expect(audible.one, "sound in one and not the other").toBe(audible.streamed);
+      if (audible.one)
+        expect(await checksums(automatic.frames!, "a"), "the sound").toEqual(
+          await checksums(streamed.frames!, "a"),
+        );
+
+      // Where this PC's chip encodes, its own two files: every decoded frame equal.
+      const entry: Rec = {
+        project: project.name,
+        frames: pictures.one.length,
+        chip: REAL,
+        oneCommand: command.length,
+        streamedSteps: streamed.spec.steps?.length ?? 0,
+      };
+      if (REAL) {
+        const chipFiles = {
+          one: await checksums(automatic.delivered!, "v"),
+          streamed: await checksums(streamed.delivered!, "v"),
+        };
+        entry.chipFrames = chipFiles.one.length;
+        entry.chipBytes = [
+          (await fsp.stat(automatic.delivered!)).size,
+          (await fsp.stat(streamed.delivered!)).size,
+        ];
+        const chipDiffer = chipFiles.one.flatMap((sum, index) =>
+          sum === chipFiles.streamed[index] ? [] : [index],
+        );
+        entry.chipDiffer = chipDiffer.length;
+        expect(chipFiles.one.length, "the chip's files: as many frames").toBe(
+          chipFiles.streamed.length,
+        );
+        expect(chipDiffer, "the chip's files: the frames that differ").toEqual([]);
+      }
+      manifest.push(entry);
+      console.log(`[chip one pass] ${JSON.stringify(entry)}`);
+    }, 900_000);
+});

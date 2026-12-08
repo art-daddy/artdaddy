@@ -9,6 +9,7 @@ import {
   type FeatureLoads,
 } from "./costShape";
 import { estimate, type EstimateRequest, type PcPace } from "./estimator";
+import { sizeClassOf } from "./exportEncoder";
 import { EXPORT_SPEED_REVISION, type ExportCalibration, type ExportQuality } from "./exportOptions";
 
 const SIZES: ReadonlyArray<readonly [number, number]> = [
@@ -160,6 +161,15 @@ const known = (shape: CostShape | null): CostShape | null =>
     clips: shape.clips.map((entry) => ({ ...entry, known: true })),
     unpricedFeatures: 0,
   };
+/** Where the route is the graphics chip and the chip also takes the project to one pass (art-daddy/backlog#474, fix 2): a picture above
+ *  2560 x 1440 with at most four layers and one picture at a time, delivered at a picture one of the chip's size classes stands for. Written
+ *  from the rule, not from the code that applies it. */
+const onePassOnChip = (req: EstimateRequest, route: EstimateRequest["route"]): boolean =>
+  route.family === "chip" &&
+  req.workload.width * req.workload.height > 2560 * 1440 &&
+  req.workload.peakVisualLayers <= 4 &&
+  req.workload.peakMediaLayers <= 1 &&
+  sizeClassOf(req.output.width, req.output.height, req.output.fps) !== null;
 
 describe("estimate: properties", () => {
   it("is whole, ordered and at least a second for any usable request, and its basis follows its inputs", () => {
@@ -363,6 +373,8 @@ describe("estimate: properties", () => {
     it("the same seconds are saved however much reading and mixing the project asks for, so the share saved shrinks as that grows", () => {
       fc.assert(
         fc.property(requestArb, fc.constantFrom(...routes), (req, route) => {
+          // Where the chip also takes the project to one pass, the engine changes with the route (the property below).
+          fc.pre(!onePassOnChip(req, route));
           const saved = (times: number) => {
             const shape = withClip(known(req.shape), heavyClip(times));
             const standard = must({ ...req, shape, correction: null }).seconds;
@@ -389,11 +401,34 @@ describe("estimate: properties", () => {
     it("a project that is almost all reading and mixing saves under a tenth, on any route", () => {
       fc.assert(
         fc.property(requestArb, fc.constantFrom(...routes), (req, route) => {
+          fc.pre(!onePassOnChip(req, route));
           const shape = withClip(known(req.shape), heavyClip(20_000));
           const standard = must({ ...req, shape, correction: null }).seconds;
           const faster = must({ ...req, shape, route, correction: null }).seconds;
           expect((standard - faster) / standard).toBeLessThan(0.1);
         }),
+      );
+    });
+
+    it("where the chip also runs a picture above 1440p in one pass (art-daddy/backlog#474), it saves the streamed engine's reading and mixing too: never less than the encode term, more as that work grows", () => {
+      fc.assert(
+        fc.property(
+          requestArb,
+          fc.constantFrom(...routes.filter((route) => route.family === "chip")),
+          (req, route) => {
+            fc.pre(onePassOnChip(req, route));
+            const saved = (times: number) => {
+              const shape = withClip(known(req.shape), heavyClip(times));
+              const standard = must({ ...req, shape, correction: null }).seconds;
+              const chip = must({ ...req, shape, route, correction: null }).seconds;
+              expect(chip).toBeLessThanOrEqual(standard);
+              return standard - chip;
+            };
+            const light = saved(1);
+            expect(saved(8)).toBeGreaterThanOrEqual(light - 2);
+            expect(saved(64)).toBeGreaterThan(light);
+          },
+        ),
       );
     });
   });
@@ -415,6 +450,8 @@ describe("estimate: properties", () => {
     it("never costs more than Full quality, and saves the same seconds whatever the reading and mixing", () => {
       fc.assert(
         fc.property(requestArb, fc.boolean(), (req, chip) => {
+          // Quick on the chip takes a picture above 1440p to one pass as well, and that saves reading and mixing too (art-daddy/backlog#474).
+          fc.pre(!(chip && onePassOnChip(req, quickOf(req, chip).route)));
           const saved = (times: number) => {
             const shape = withClip(known(req.shape), heavyClip(times));
             const full = must({ ...req, shape, correction: null }).seconds;
@@ -432,6 +469,7 @@ describe("estimate: properties", () => {
     it("saves under a tenth on a project that is almost all reading and drawing", () => {
       fc.assert(
         fc.property(requestArb, fc.boolean(), (req, chip) => {
+          fc.pre(!(chip && onePassOnChip(req, quickOf(req, chip).route)));
           const shape = withClip(known(req.shape), heavyClip(20_000));
           const full = must({ ...req, shape, correction: null }).seconds;
           const quick = must({ ...quickOf(req, chip), shape, correction: null }).seconds;

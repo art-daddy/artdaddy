@@ -20,6 +20,7 @@ import {
   exceedsOnePass,
   expectationOf,
   FILE_SEQUENCE_MAX_PIXELS,
+  finalEncoderKind,
   finalEncoderPolicy,
   FRAME_THREADED_INPUTS_MAX,
   guessExportSeconds,
@@ -38,7 +39,7 @@ import {
   type ExportPreflightReason,
   type ExportResolution,
 } from "./exportOptions";
-import { CHIP_CAUTIOUS_GAIN, FASTER_X264_GAIN } from "./exportEncoder";
+import { CHIP_CAUTIOUS_GAIN, FASTER_X264_GAIN, sizeClassOf } from "./exportEncoder";
 import { UNMEASURED_RESERVE_BYTES, planRung } from "./exportPlan";
 import type { RenderWorkload } from "./renderPlan";
 
@@ -916,7 +917,8 @@ describe("the estimate an export gets: measured when there is history, a guess w
 });
 
 // The engine rule moved into one function (the planner and the export dialog both read it). The planner's
-// old inline rule is frozen here, word for word, so the move is proven to change nothing.
+// old inline rule is frozen here, word for word, so the move is proven to change nothing for the processor;
+// the graphics chip lifts only its picture term (art-daddy/backlog#474, fix 2).
 describe("one rule for what leaves the one-pass encoder", () => {
   const legacy = (
     w: { width: number; height: number; peakVisualLayers: number; peakMediaLayers: number },
@@ -926,7 +928,7 @@ describe("one rule for what leaves the one-pass encoder", () => {
     (w.width * w.height > 1920 * 1080 && w.peakMediaLayers > 1) ||
     exceedsFileSequencePicture(c);
 
-  it("answers exactly as the planner's own rule did, for every project shape", () => {
+  it("answers exactly as the planner's own rule did, for every project shape, when the processor encodes", () => {
     fc.assert(
       fc.property(
         fc.integer({ min: 2, max: 8192 }),
@@ -937,28 +939,112 @@ describe("one rule for what leaves the one-pass encoder", () => {
         (width, height, visual, media, nudge) => {
           const workload = { width, height, peakVisualLayers: visual, peakMediaLayers: media };
           const composite = { width: width + nudge, height };
-          expect(exceedsOnePass(workload, composite)).toBe(legacy(workload, composite));
+          expect(exceedsOnePass(workload, composite, "processor")).toBe(
+            legacy(workload, composite),
+          );
         },
       ),
       { numRuns: 500 },
     );
   });
 
-  it("pins the edges: five layers, more than one layer above 1080p, and a picture over 2560x1440", () => {
+  it("lets the picture decide nothing when the graphics chip encodes: the same answer as a picture inside one pass, and never streamed where the processor is not", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 2, max: 8192 }),
+        fc.integer({ min: 2, max: 8192 }),
+        fc.integer({ min: 0, max: 12 }),
+        fc.integer({ min: 0, max: 12 }),
+        fc.integer({ min: -1, max: 1 }),
+        (width, height, visual, media, nudge) => {
+          const workload = { width, height, peakVisualLayers: visual, peakMediaLayers: media };
+          const composite = { width: width + nudge, height };
+          const onChip = exceedsOnePass(workload, composite, "chip");
+          // The layers alone: the old rule asked of a picture that fits one pass.
+          expect(onChip).toBe(legacy(workload, { width: 2, height: 2 }));
+          if (onChip) expect(exceedsOnePass(workload, composite, "processor")).toBe(true);
+          if (!exceedsFileSequencePicture(composite))
+            expect(onChip).toBe(exceedsOnePass(workload, composite, "processor"));
+        },
+      ),
+      { numRuns: 500 },
+    );
+  });
+
+  it("pins the edges: five layers, more than one layer above 1080p, and a picture over 2560x1440 only for the processor", () => {
     const plain = { width: 1920, height: 1080, peakVisualLayers: 4, peakMediaLayers: 4 };
-    expect(exceedsOnePass(plain, plain)).toBe(false);
-    expect(exceedsOnePass({ ...plain, peakVisualLayers: 5 }, plain)).toBe(true);
-    // 1080x1920 has the pixels of 1920x1080 (not above them): a vertical canvas is no heavier.
-    expect(exceedsOnePass({ ...plain, width: 1080, height: 1920, peakMediaLayers: 3 }, plain)).toBe(
-      false,
-    );
-    expect(exceedsOnePass({ ...plain, width: 2560, height: 1440, peakMediaLayers: 1 }, plain)).toBe(
-      false,
-    );
-    expect(exceedsOnePass({ ...plain, width: 2560, height: 1440, peakMediaLayers: 2 }, plain)).toBe(
+    for (const encoder of ["processor", "chip"] as const) {
+      expect(exceedsOnePass(plain, plain, encoder)).toBe(false);
+      expect(exceedsOnePass({ ...plain, peakVisualLayers: 5 }, plain, encoder)).toBe(true);
+      // 1080x1920 has the pixels of 1920x1080 (not above them): a vertical canvas is no heavier.
+      expect(
+        exceedsOnePass({ ...plain, width: 1080, height: 1920, peakMediaLayers: 3 }, plain, encoder),
+      ).toBe(false);
+      expect(
+        exceedsOnePass({ ...plain, width: 2560, height: 1440, peakMediaLayers: 1 }, plain, encoder),
+      ).toBe(false);
+      expect(
+        exceedsOnePass({ ...plain, width: 2560, height: 1440, peakMediaLayers: 2 }, plain, encoder),
+      ).toBe(true);
+    }
+    const uhd = { width: 3840, height: 2160 };
+    const cut = { ...uhd, peakVisualLayers: 1, peakMediaLayers: 1 };
+    expect(exceedsOnePass(plain, uhd, "processor")).toBe(true);
+    expect(exceedsOnePass(cut, uhd, "processor")).toBe(true);
+    // A 4K cut with a caption over it, on the chip: one pass; a crossfade (two media layers) or five layers: streamed.
+    expect(exceedsOnePass({ ...cut, peakVisualLayers: 2 }, uhd, "chip")).toBe(false);
+    expect(exceedsOnePass({ ...cut, peakMediaLayers: 2, peakVisualLayers: 2 }, uhd, "chip")).toBe(
       true,
     );
-    expect(exceedsOnePass(plain, { width: 3840, height: 2160 })).toBe(true);
+    expect(exceedsOnePass({ ...cut, peakVisualLayers: 5 }, uhd, "chip")).toBe(true);
+    expect(exceedsOnePass(cut, { width: 7680, height: 4320 }, "chip")).toBe(false);
+  });
+});
+
+describe("the encoder the engine rule is decided for", () => {
+  const uhd30 = { width: 3840, height: 2160, fps: 30 };
+  it("is the graphics chip only for Fast with a chip named, on a picture one of the chip's size classes stands for", () => {
+    expect(finalEncoderKind(uhd30, "fast", { chip: "amd" })).toBe("chip");
+    expect(finalEncoderKind({ ...uhd30, fps: 60 }, "fast", { chip: "nvidia" })).toBe("chip");
+    expect(
+      finalEncoderKind({ width: 1920, height: 1080, fps: 30 }, "fast", { chip: "intel" }),
+    ).toBe("chip");
+    // Full quality, a Fast request with no chip, and no request at all: the processor.
+    expect(finalEncoderKind(uhd30, "quality", { chip: "amd" })).toBe("processor");
+    expect(finalEncoderKind(uhd30, "fast", {})).toBe("processor");
+    expect(finalEncoderKind(uhd30, "fast", { chip: null })).toBe("processor");
+    expect(finalEncoderKind(uhd30, undefined, { chip: "amd" })).toBe("processor");
+    // A picture no size class stands for (8K, 4K at 120 frames, a broken size) is never the chip's.
+    expect(finalEncoderKind({ width: 7680, height: 4320, fps: 30 }, "fast", { chip: "amd" })).toBe(
+      "processor",
+    );
+    expect(finalEncoderKind({ ...uhd30, fps: 120 }, "fast", { chip: "amd" })).toBe("processor");
+    expect(finalEncoderKind({ ...uhd30, fps: Number.NaN }, "fast", { chip: "amd" })).toBe(
+      "processor",
+    );
+  });
+
+  it("says the chip exactly where the encoder policy runs the chip, inside the size classes", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 2, max: 8192 }),
+        fc.integer({ min: 2, max: 8192 }),
+        fc.constantFrom(24, 25, 30, 50, 60, 120),
+        fc.constantFrom("quality", "fast", undefined),
+        fc.constantFrom("amd", "nvidia", "intel", null, undefined),
+        fc.constantFrom("file-sequence-v1", "partition-pipes-v1"),
+        (width, height, fps, mode, chip, engine) => {
+          const output = { width, height, fps };
+          const policy = finalEncoderPolicy(output, engine as never, mode as never, { chip });
+          const kind = finalEncoderKind(output, mode as never, { chip });
+          if (kind === "chip") expect(policy.encoder.startsWith("chip-")).toBe(true);
+          if (!policy.encoder.startsWith("chip-")) expect(kind).toBe("processor");
+          if (sizeClassOf(width, height, fps) !== null)
+            expect(kind === "chip").toBe(policy.encoder.startsWith("chip-"));
+        },
+      ),
+      { numRuns: 400 },
+    );
   });
 });
 
@@ -1051,6 +1137,63 @@ describe("what the export dialog says before the click", () => {
     expect(estimateForDialog(big, settings, [{ ...bigSample, encoder: "x264-crf" }]).guessed).toBe(
       true,
     );
+  });
+
+  it("assumes one pass for a picture above 1440p that the graphics chip encodes, and the streamed engine where the processor does (art-daddy/backlog#474)", () => {
+    const cut: RenderWorkload = {
+      ...project,
+      width: 3840,
+      height: 2160,
+      peakVisualLayers: 1,
+      peakMediaLayers: 1,
+    };
+    const output = { width: 3840, height: 2160, fps: 30 };
+    const fast = { ...settings, mode: "fast" } as const;
+    const onePass = measuredSample({
+      workload: cut,
+      output,
+      engine: "file-sequence-v1",
+      encoder: "chip-amd",
+      elapsedSeconds: 45,
+    });
+    const streamed = { ...onePass, engine: "partition-pipes-v1" as const, elapsedSeconds: 110 };
+    expect(estimateForDialog(cut, fast, [streamed, onePass], { chip: "amd" })).toMatchObject({
+      seconds: 45,
+      guessed: false,
+    });
+    // A measurement of the streamed engine is not this export's measurement any more.
+    expect(estimateForDialog(cut, fast, [streamed], { chip: "amd" }).guessed).toBe(true);
+    // The processor keeps the streamed engine and its two-thread encoder at 4K.
+    const x264 = measuredSample({
+      workload: cut,
+      output,
+      engine: "partition-pipes-v1",
+      encoder: "x264-crf-threads2",
+      elapsedSeconds: 260,
+    });
+    const x264OnePass = {
+      ...x264,
+      engine: "file-sequence-v1" as const,
+      encoder: "x264-crf" as const,
+    };
+    expect(estimateForDialog(cut, settings, [x264OnePass, x264])).toMatchObject({
+      seconds: 260,
+      guessed: false,
+    });
+    // Two media layers at once (a crossfade) stream on the chip too.
+    const fade: RenderWorkload = { ...cut, peakMediaLayers: 2, peakVisualLayers: 2 };
+    expect(
+      estimateForDialog(fade, fast, [{ ...streamed, workload: fade }], { chip: "amd" }),
+    ).toMatchObject({ seconds: 110, guessed: false });
+    // A chip named for a picture none of its size classes stands for is the processor's engine: the streamed one, whose processor
+    // measurement the chip's first estimate is inferred from.
+    const big: RenderWorkload = { ...cut, width: 7680, height: 4320 };
+    const bigOut = { width: 7680, height: 4320, fps: 30 };
+    const bigX264 = { ...x264, workload: big, output: bigOut, elapsedSeconds: 700 };
+    expect(estimateForDialog(big, fast, [bigX264], { chip: "amd" })).toMatchObject({
+      seconds: Math.ceil(700 / CHIP_CAUTIOUS_GAIN),
+      guessed: true,
+    });
   });
 
   it("tells Fast from Full only where there is a chip to run Fast on, and then guesses it cautiously", () => {

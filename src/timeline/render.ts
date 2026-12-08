@@ -37,6 +37,7 @@ import {
   crfFor,
   decoderThreads,
   exceedsOnePass,
+  finalEncoderKind,
   finalEncoderPolicy,
   outputFps,
   outputSize,
@@ -1126,7 +1127,10 @@ function planRenderCommand(
   options: ExportOptions = {},
   window?: FrameWindow,
 ): RenderPlan {
-  const plan = buildSingleRenderCommand(raw, outPath, options, window);
+  // What the lean masks have spent before this build, so a command built again below spends from the same start (leanOptions.ts `budget`).
+  const budget = options.lean?.budget;
+  const unspent = budget ? { ...budget } : null;
+  const built = buildSingleRenderCommand(raw, outPath, options, window);
   const workload = summarizeRenderWorkload(
     raw,
     window ? { from: window.frame, to: window.frame + 1 } : options.range,
@@ -1135,11 +1139,30 @@ function planRenderCommand(
   const policy = options.engine ?? "file-sequence-v1";
   if (!["file-sequence-v1", "partition-pipes-v1", "auto"].includes(policy))
     throw new Error("unsupported exporter planning policy");
-  const commandPressure =
-    commandLength(graphFromFile(plan.args, plan.assFiles).args) > COMMAND_BUDGET;
   // The size the render composites at (the authored canvas made even), not the authored one: 2561 x 1439 composites at 2562 x 1440.
   const composite = canvasPx(raw);
-  const resourcePressure = exceedsOnePass(workload, { width: composite.w, height: composite.h });
+  const picture = { width: composite.w, height: composite.h };
+  const resourcePressure = exceedsOnePass(
+    workload,
+    picture,
+    finalEncoderKind(built.output, options.mode, { chip: options.chip }),
+  );
+  // A picture above the one-pass size that the graphics chip encodes stays in one pass (exportOptions.ts `exceedsOnePass`): the streamed
+  // engine's drawing, with its thread limits (one decoder thread per input, the graph on one thread), straight into the chip's encoder,
+  // with no lossless intermediate written and read back between. So it holds no more than the streamed engine's producer did. Only the
+  // Automatic policy decides it, and a look at one frame is never streamed.
+  const keptByChip =
+    !window &&
+    policy === "auto" &&
+    built.sources.length <= 32 &&
+    !resourcePressure &&
+    exceedsOnePass(workload, picture, "processor");
+  if (keptByChip && budget && unspent) Object.assign(budget, unspent);
+  const plan = keptByChip
+    ? buildSingleRenderCommand(raw, outPath, { ...options, engine: "partition-pipes-v1" }, window)
+    : built;
+  const commandPressure =
+    commandLength(graphFromFile(plan.args, plan.assFiles).args) > COMMAND_BUDGET;
   const stream =
     !window &&
     (policy === "partition-pipes-v1" ||

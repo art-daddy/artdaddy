@@ -20,6 +20,12 @@ import {
   type ExportResolution,
 } from "./exportOptions";
 import type { RenderWorkload } from "./renderPlan";
+import {
+  ONE_PASS_ON_CHIP_CASES,
+  ONE_PASS_ON_CHIP_CHANGED,
+  engineNow,
+  onePassOnChip,
+} from "./__fixtures__/estimateLegacyMoves";
 
 const GOLDEN = "src/timeline/__fixtures__/estimateLegacy.golden.json";
 const GOLDEN_SHA256 = "d492c0974907395cf29233ab001d6ad4ad3854e5417ff04a1b960f22b9619441";
@@ -101,6 +107,29 @@ const outputOf = (entry: GoldenCase) => ({
   fps: entry.output[2],
 });
 
+/** What a case says now: the golden's own numbers, or, for a dialog case a later change of the engine rule reaches (art-daddy/backlog#474, fix 2:
+ *  __fixtures__/estimateLegacyMoves.ts), 0.27.0's own function read for the engine the dialog assumes now. */
+function wantedOf(entry: GoldenCase): GoldenCase["expected"] {
+  const workload = golden.workloads[entry.workload];
+  const engine = engineNow(entry, workload, outputOf(entry));
+  if (engine === entry.engine) return entry.expected;
+  const result = estimateExport(
+    workload,
+    outputOf(entry),
+    entry.settings.quality,
+    engine,
+    historyOf(entry),
+    entry.encoder,
+  );
+  return {
+    seconds: result.seconds,
+    guessed: result.secondsGuessed === true,
+    finalBytes: result.finalBytes,
+    memoryBytes: result.memoryBytes,
+    temporaryBytes: result.temporaryBytes,
+  };
+}
+
 describe("the legacy estimate golden (0.27.0's numbers)", () => {
   it("is the file that was captured from 0.27.0, not a regenerated one", () => {
     expect(createHash("sha256").update(text).digest("hex")).toBe(GOLDEN_SHA256);
@@ -158,6 +187,8 @@ describe("the legacy estimate golden (0.27.0's numbers)", () => {
       };
       if (JSON.stringify(now) !== JSON.stringify(entry.expected)) moved.push(entry.id);
       if (entry.call === "dialog") {
+        // The dialog reads the engine the planner chooses: a case fix 2 reaches reads the one-pass engine (wantedOf).
+        const wanted = wantedOf(entry);
         const dialog = estimateForDialog(
           workload,
           { ...entry.settings, mode: entry.route.mode },
@@ -165,14 +196,35 @@ describe("the legacy estimate golden (0.27.0's numbers)", () => {
           { chip: entry.route.chip, faster: entry.route.faster },
         );
         if (
-          dialog.seconds !== entry.expected.seconds ||
-          dialog.guessed !== entry.expected.guessed ||
-          dialog.finalBytes !== entry.expected.finalBytes
+          dialog.seconds !== wanted.seconds ||
+          dialog.guessed !== wanted.guessed ||
+          dialog.finalBytes !== wanted.finalBytes
         )
           moved.push(`${entry.id} (dialog)`);
       }
     }
     expect(moved).toEqual([]);
+  });
+
+  it("is moved by fix 2's rule (art-daddy/backlog#474) in exactly the dialog cases of a 4K picture on the chip, from the streamed engine to one pass", () => {
+    const reached = golden.cases.filter((entry) =>
+      onePassOnChip(entry, golden.workloads[entry.workload], outputOf(entry)),
+    );
+    expect(reached).toHaveLength(ONE_PASS_ON_CHIP_CASES);
+    for (const entry of reached) {
+      expect(entry.engine, `${entry.id}: 0.27.0 assumed the streamed engine`).toBe(
+        "partition-pipes-v1",
+      );
+      expect(entry.encoder.startsWith("chip-"), entry.id).toBe(true);
+    }
+    // The rule is not idle: some of those numbers do change (a measurement of the streamed engine no longer speaks for one pass).
+    const changed = reached.filter(
+      (entry) => JSON.stringify(wantedOf(entry)) !== JSON.stringify(entry.expected),
+    );
+    expect(changed).toHaveLength(ONE_PASS_ON_CHIP_CHANGED);
+    // Nothing the rule does not reach moves.
+    for (const entry of golden.cases)
+      if (!reached.includes(entry)) expect(wantedOf(entry), entry.id).toBe(entry.expected);
   });
 });
 
@@ -196,19 +248,22 @@ describe("estimate() with estimate_v2 off says exactly what the golden says", ()
     ...over,
   });
 
-  /** What the record must be, written from the golden's own numbers and nothing the estimator computes. */
-  const recordOf = (entry: GoldenCase) =>
-    entry.expected.seconds === null
+  /** What the record must be, written from the golden's own numbers (or, where fix 2 reaches a dialog case, 0.27.0's own function for the
+   *  one-pass engine: wantedOf) and nothing the estimator computes. */
+  const recordOf = (entry: GoldenCase) => {
+    const wanted = wantedOf(entry);
+    return wanted.seconds === null
       ? null
       : {
-          seconds: Math.max(1, entry.expected.seconds),
-          low: Math.max(1, entry.expected.seconds),
-          high: Math.max(1, entry.expected.seconds),
-          basis: entry.expected.guessed ? "guess" : "history",
-          bytes: entry.expected.finalBytes,
+          seconds: Math.max(1, wanted.seconds),
+          low: Math.max(1, wanted.seconds),
+          high: Math.max(1, wanted.seconds),
+          basis: wanted.guessed ? "guess" : "history",
+          bytes: wanted.finalBytes,
           muchLonger: false,
           family: entry.encoder.startsWith("chip-") ? "chip" : "processor",
         };
+  };
 
   it("gives 0.27.0's seconds, size and basis for every case, as a point", () => {
     const wrong: string[] = [];
