@@ -10,7 +10,9 @@ const layer = (first: number, end: number, alone = true): SpanLayer => ({ first,
 
 describe("joinedSpans", () => {
   it("cuts a project of plain cuts into one span per clip, end to end", () => {
-    expect(joinedSpans({ from: 0, to: 900 }, [layer(0, 300), layer(300, 600), layer(600, 900)], [])).toEqual([
+    expect(
+      joinedSpans({ from: 0, to: 900 }, [layer(0, 300), layer(300, 600), layer(600, 900)], []),
+    ).toEqual([
       { kind: "clip", layer: 0, from: 0, to: 300 },
       { kind: "clip", layer: 1, from: 300, to: 600 },
       { kind: "clip", layer: 2, from: 600, to: 900 },
@@ -66,7 +68,10 @@ describe("joinedSpans", () => {
 
   const LAYERS = fc.array(
     fc
-      .record({ first: fc.integer({ min: -20, max: 220 }), length: fc.integer({ min: -5, max: 120 }) })
+      .record({
+        first: fc.integer({ min: -20, max: 220 }),
+        length: fc.integer({ min: -5, max: 120 }),
+      })
       .chain(({ first, length }) =>
         fc.boolean().map((alone): SpanLayer => ({ first, end: first + length, alone })),
       ),
@@ -74,7 +79,10 @@ describe("joinedSpans", () => {
   );
   const COVERS = fc.array(
     fc
-      .record({ first: fc.integer({ min: -20, max: 220 }), length: fc.integer({ min: 0, max: 40 }) })
+      .record({
+        first: fc.integer({ min: -20, max: 220 }),
+        length: fc.integer({ min: 0, max: 40 }),
+      })
       .map(({ first, length }): SpanCover => ({ first, end: first + length })),
     { maxLength: 4 },
   );
@@ -147,15 +155,21 @@ describe("colourSourceFrames", () => {
       for (const frames of [0, 1, 2, 3, 29, 30, 31, 299, 900, 18000])
         for (const extra of [0, 0.25, 0.5, 0.75, 1e-7, -1e-7]) {
           const duration = Math.max(0, (frames + extra) / fps);
-          expect(colourSourceFrames(duration, fps), `${duration} s at ${fps}`).toBe(made(duration, fps));
+          expect(colourSourceFrames(duration, fps), `${duration} s at ${fps}`).toBe(
+            made(duration, fps),
+          );
         }
   });
 
   it("counts a whole number of frames as exactly that many", () => {
     fc.assert(
-      fc.property(fc.integer({ min: 0, max: 200_000 }), fc.constantFrom(24, 25, 30, 50, 60), (frames, fps) => {
-        expect(colourSourceFrames(frames / fps, fps)).toBe(frames);
-      }),
+      fc.property(
+        fc.integer({ min: 0, max: 200_000 }),
+        fc.constantFrom(24, 25, 30, 50, 60),
+        (frames, fps) => {
+          expect(colourSourceFrames(frames / fps, fps)).toBe(frames);
+        },
+      ),
       { numRuns: 300 },
     );
   });

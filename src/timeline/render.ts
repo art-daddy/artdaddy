@@ -101,12 +101,7 @@ import {
   type ResolvedTransition,
 } from "./renderPlan";
 import { buildBandAss, unrenderableFlags, type CaptionSpec } from "./assCaption";
-import {
-  colourSourceFrames,
-  joinedSpans,
-  type JoinedSpan,
-  type SpanCover,
-} from "./joinSpans";
+import { colourSourceFrames, joinedSpans, type JoinedSpan, type SpanCover } from "./joinSpans";
 import { readSourceFacts } from "./sourceFacts";
 import { withAssScratch } from "../tools/assScratch";
 import { jobOwnsScratch, jobSupervisor, supervisedRunner } from "../tools/jobSupervisor";
@@ -517,16 +512,6 @@ function effectFilters(effects: unknown, clipId: unknown, warnings: string[]): s
     } else warnings.push(`clip ${clipId}: unknown effect '${type}' skipped`);
   }
   return out;
-}
-
-/** Whether a clip's effects leave its picture as opaque as they found it: a chroma key makes see-through areas, and a custom
- *  filter could do anything, so only a stack without either (enabled) can be shown by itself (fix 4, joinSpans.ts). */
-function effectsKeepAlpha(effects: unknown): boolean {
-  if (!Array.isArray(effects)) return true;
-  return !effects.some((fx) => {
-    const e = (fx ?? {}) as Record<string, unknown>;
-    return e.enabled !== false && (e.type === "chroma" || e.type === "custom");
-  });
 }
 
 /** Ordered per-clip AUDIO effects -> ffmpeg afilters, applied in a canonical
@@ -944,8 +929,6 @@ interface VRec {
   sizeH: Animatable | undefined;
   posCenter: boolean;
   preAlpha: string[];
-  /** Its grade and effects leave its picture opaque (no chroma key, no custom filter): fix 4 may show it by itself. */
-  keepsAlpha: boolean;
   glow: unknown;
   blend: BlendKind;
   transition: ResolvedTransition | null;
@@ -1589,7 +1572,6 @@ function buildSingleRenderCommand(
         ...colorFilters(pc.media.color),
         ...effectFilters(clip.effects, clip.id, warnings),
       ],
-      keepsAlpha: effectsKeepAlpha(pc.media.effects),
       glow: clip.glow ?? glowFromEffects(clip.effects),
       blend: pc.media.blend,
       transition: pc.transition,
@@ -1762,7 +1744,12 @@ function buildSingleRenderCommand(
   };
   // How each layer is drawn over the picture below it (its dip, then its overlay or blend), kept for the drawn spans when fix 4 joins spans.
   const drawLayer: Array<
-    (below: string, input: string, suffix: string, src: (spec: string) => string) => {
+    (
+      below: string,
+      input: string,
+      suffix: string,
+      src: (spec: string) => string,
+    ) => {
       lines: string[];
       out: string;
     }
@@ -2613,12 +2600,15 @@ function bandCovers(
 
 /** Fix 4 (joinSpans.ts, art-daddy/backlog#474): the spans of one command's frames (`window`) that can be a layer's own picture, or null: the
  *  command draws every frame over the black picture as before. A layer may stand alone only when what the overlay would draw is exactly its
- *  own picture: nothing about it is drawn over the picture below (no transition, fade, crop, opacity, blend, glow, rotation, animation or
- *  effect that makes see-through areas), its box is the whole canvas, it runs at its source's own pace (so its stream holds one frame for
- *  every frame of the export and cutting the stream at a frame cuts the picture there), and ffmpeg said its source decodes without
- *  see-through areas: the lean probe's answer for its path (`lean.probed`). `ask` lists the sources nobody has read yet that would make a
- *  span by themselves (the caller asks the lean probe about them, the async boundary answers and builds again); they are drawn in this
- *  build. Read from the same records the overlays are drawn from, never from a second copy of the rule. */
+ *  own picture: nothing about it is drawn over the picture below (no transition, fade, crop, opacity, blend, glow, rotation or animation),
+ *  it has no grade and no effect, its box is the whole canvas, it runs at its source's own pace (so its stream holds one frame for every
+ *  frame of the export and cutting the stream at a frame cuts the picture there), and ffmpeg said its source decodes without see-through
+ *  areas (`lean.opaque`, read by `opaqueSources`). A grade or an effect can change what the overlay reads without the picture showing it
+ *  anywhere else: the see-through bars a contain fit pads the picture with (a lift or a blur paints them, the overlay showed black there),
+ *  the see-through plane itself (grain roughens it everywhere), or the formats ffmpeg picks inside the chain (a chain ending in a filter
+ *  that cannot carry that plane, such as a denoise, ran its last filters in 4:4:4 before the overlay). `ask` lists the sources nobody has
+ *  read yet that would make a span by themselves (the caller asks about them, the async boundary answers and builds again); they are drawn
+ *  in this build. Read from the same records the overlays are drawn from, never from a second copy of the rule. */
 function joinPlan(args: {
   lean: LeanOptions;
   window: { from: number; to: number };
@@ -2643,7 +2633,7 @@ function joinPlan(args: {
       r.rotate == null &&
       parseBlend(r.blend) === null &&
       parseGlow(r.glow) === null &&
-      r.keepsAlpha &&
+      r.preAlpha.length === 0 &&
       Math.abs(r.speed - 1) < 1e-6 &&
       isNum(r.posX) &&
       isNum(r.posY) &&
@@ -2668,7 +2658,11 @@ function joinPlan(args: {
   const layers = (alone: (index: number) => boolean) =>
     vrecs.map((r, index) => ({ ...framesOf(r.span, fps), alone: alone(index) }));
   // The spans as they would be if every source not read yet decoded opaque: only a source that would then be a span by itself is worth asking about.
-  const hoped = joinedSpans(window, layers((index) => fitting[index] && known[index] !== false), covers);
+  const hoped = joinedSpans(
+    window,
+    layers((index) => fitting[index] && known[index] !== false),
+    covers,
+  );
   if (!hoped) return { joined: null, ask: [] };
   const ask = [
     ...new Set(
@@ -2679,10 +2673,16 @@ function joinPlan(args: {
       ),
     ),
   ];
-  const spans = joinedSpans(window, layers((index) => fitting[index] && known[index] === true), covers);
+  const spans = joinedSpans(
+    window,
+    layers((index) => fitting[index] && known[index] === true),
+    covers,
+  );
   if (!spans) return { joined: null, ask };
   // Every layer feeds some span, or its chain would be left without a reader: such a command is drawn as before.
-  const reached = new Set(spans.flatMap((span) => (span.kind === "clip" ? [span.layer] : span.layers)));
+  const reached = new Set(
+    spans.flatMap((span) => (span.kind === "clip" ? [span.layer] : span.layers)),
+  );
   return { joined: vrecs.every((_, index) => reached.has(index)) ? { spans, window } : null, ask };
 }
 
@@ -2692,7 +2692,8 @@ function joinPlan(args: {
  *  is the black picture of just that span with the layers and caption bands on canvas there drawn over it exactly as the whole command draws
  *  them (`drawLayer`, the same lines). The spans are joined end to end and numbered frame by frame from 0, which is what the black picture's
  *  frames were. A layer that is its own picture somewhere is read in the pixel format the overlay would read it in (yuva420p, transparent
- *  where its fit pads it) wherever it is also drawn, and as yuv420p where it never is: the same picture without the see-through plane. The
+ *  where its fit pads it) wherever it is also drawn, and as yuv420p where it never is: the same picture without the see-through plane (its
+ *  chain has no grade and no effect, joinPlan, so only its fit's scale converts and the pad's black is the black below). The
  *  layers' chains keep the order they always had, so ffmpeg settles the colour range and matrix of the picture from the same first clip.
  *  Returns the label of the joined picture. */
 function joinSpansInGraph(args: {

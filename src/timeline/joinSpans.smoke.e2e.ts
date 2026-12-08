@@ -7,8 +7,9 @@
 // Each case also says which spans became the clip's own picture, so a builder that quietly stopped joining fails too.
 // The boundaries walked: a cut into a crossfade, a gap, a still, clips that do not fill the frame (contain with bars, cover, stretch), frame
 // rates converted at a cut, a fade, a caption over a clip, a picture in picture, a dip, a blend, a full-range clip before a 10-bit one under
-// a caption, a source that runs out before its slot, spans of one frame, a picture with see-through areas, a section export through the
-// clip's own span, and a streamed export part by part.
+// a caption, a graded clip with an effect (drawn as before) cut to a plain one, a source that runs out before its slot, spans of one frame,
+// a picture with see-through areas, a section export through the clip's own span, and a streamed export part by part; and every fit with
+// every grade knob and every effect.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/joinSpans.smoke.e2e.ts
 import { spawn } from "node:child_process";
 import { promises as fsp } from "node:fs";
@@ -32,7 +33,14 @@ const W = 320;
 const H = 180;
 const FPS = 30;
 /** The six lean render paths on, as a whole-timeline export builds with them. */
-const ON: LeanOptions = { zoom: true, fades: true, dip: true, stills: true, grade: true, decoders: true };
+const ON: LeanOptions = {
+  zoom: true,
+  fades: true,
+  dip: true,
+  stills: true,
+  grade: true,
+  decoders: true,
+};
 
 function run(args: string[], cwd = DIR): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -51,15 +59,154 @@ function run(args: string[], cwd = DIR): Promise<string> {
 
 const SRC: Record<string, string> = {};
 const make: Record<string, { file: string; args: string[] }> = {
-  a: { file: "a.mp4", args: ["-f", "lavfi", "-i", `testsrc2=s=${W}x${H}:r=30:d=4`, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-color_range", "tv", "-g", "15"] },
-  b: { file: "b.mp4", args: ["-f", "lavfi", "-i", `testsrc2=s=${W}x${H}:r=30:d=4,hue=h=120`, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "15"] },
-  c4x3: { file: "c4x3.mp4", args: ["-f", "lavfi", "-i", "testsrc2=s=240x180:r=24:d=4,hue=h=200", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "12"] },
-  v60: { file: "v60.mp4", args: ["-f", "lavfi", "-i", "testsrc2=s=180x320:r=60:d=4,hue=h=300", "-c:v", "libx264", "-pix_fmt", "yuv444p", "-g", "30"] },
-  full: { file: "full.mp4", args: ["-f", "lavfi", "-i", `testsrc2=s=${W}x${H}:r=30:d=4,hue=h=60`, "-c:v", "libx264", "-pix_fmt", "yuvj420p", "-g", "15"] },
-  deep: { file: "deep.mp4", args: ["-f", "lavfi", "-i", "testsrc2=s=400x224:r=25:d=4,hue=h=240", "-c:v", "libx264", "-pix_fmt", "yuv420p10le", "-g", "15"] },
-  short: { file: "short.mp4", args: ["-f", "lavfi", "-i", `testsrc2=s=${W}x${H}:r=30:d=1,hue=h=30`, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "15"] },
-  still: { file: "still.jpg", args: ["-f", "lavfi", "-i", "testsrc2=s=400x300:r=1:d=1,hue=h=90", "-frames:v", "1", "-pix_fmt", "yuvj420p", "-q:v", "3"] },
-  alpha: { file: "alpha.png", args: ["-f", "lavfi", "-i", `testsrc2=s=${W}x${H}:r=1:d=1,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lt(X,160),255,64)'`, "-frames:v", "1", "-pix_fmt", "rgba"] },
+  a: {
+    file: "a.mp4",
+    args: [
+      "-f",
+      "lavfi",
+      "-i",
+      `testsrc2=s=${W}x${H}:r=30:d=4`,
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      "-color_range",
+      "tv",
+      "-g",
+      "15",
+    ],
+  },
+  b: {
+    file: "b.mp4",
+    args: [
+      "-f",
+      "lavfi",
+      "-i",
+      `testsrc2=s=${W}x${H}:r=30:d=4,hue=h=120`,
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      "-g",
+      "15",
+    ],
+  },
+  c4x3: {
+    file: "c4x3.mp4",
+    args: [
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=s=240x180:r=24:d=4,hue=h=200",
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      "-g",
+      "12",
+    ],
+  },
+  v60: {
+    file: "v60.mp4",
+    args: [
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=s=180x320:r=60:d=4,hue=h=300",
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv444p",
+      "-g",
+      "30",
+    ],
+  },
+  full: {
+    file: "full.mp4",
+    args: [
+      "-f",
+      "lavfi",
+      "-i",
+      `testsrc2=s=${W}x${H}:r=30:d=4,hue=h=60`,
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuvj420p",
+      "-g",
+      "15",
+    ],
+  },
+  deep: {
+    file: "deep.mp4",
+    args: [
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=s=400x224:r=25:d=4,hue=h=240",
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p10le",
+      "-g",
+      "15",
+    ],
+  },
+  short: {
+    file: "short.mp4",
+    args: [
+      "-f",
+      "lavfi",
+      "-i",
+      `testsrc2=s=${W}x${H}:r=30:d=1,hue=h=30`,
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      "-g",
+      "15",
+    ],
+  },
+  still: {
+    file: "still.jpg",
+    args: [
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=s=400x300:r=1:d=1,hue=h=90",
+      "-frames:v",
+      "1",
+      "-pix_fmt",
+      "yuvj420p",
+      "-q:v",
+      "3",
+    ],
+  },
+  tone: {
+    file: "tone.m4a",
+    args: [
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=440:sample_rate=48000:duration=4",
+      "-c:a",
+      "aac",
+      "-b:a",
+      "128k",
+    ],
+  },
+  alpha: {
+    file: "alpha.png",
+    args: [
+      "-f",
+      "lavfi",
+      "-i",
+      `testsrc2=s=${W}x${H}:r=1:d=1,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lt(X,160),255,64)'`,
+      "-frames:v",
+      "1",
+      "-pix_fmt",
+      "rgba",
+    ],
+  },
 };
 
 beforeAll(async () => {
@@ -69,7 +216,10 @@ beforeAll(async () => {
     await run(["-y", ...args, SRC[name]]);
   }
   for (const font of await fsp.readdir(path.resolve("src-tauri/resources/fonts")))
-    await fsp.copyFile(path.resolve("src-tauri/resources/fonts", font), path.join(DIR, "fonts", font));
+    await fsp.copyFile(
+      path.resolve("src-tauri/resources/fonts", font),
+      path.join(DIR, "fonts", font),
+    );
 });
 afterAll(async () => {
   await fsp.rm(DIR, { recursive: true, force: true }).catch(() => undefined);
@@ -96,22 +246,42 @@ const caption = (text: string, from: number, to: number) => ({
   id: "cap",
   kind: "text",
   z: 9,
-  clips: [{ kind: "text", text, timeline_in: from, timeline_out: to, style: { size: 28, color: "#ffffff" } }],
+  clips: [
+    {
+      kind: "text",
+      text,
+      timeline_in: from,
+      timeline_out: to,
+      style: { size: 28, color: "#ffffff" },
+    },
+  ],
 });
 const tl = (...tracks: Any[]): Timeline => ({ canvas, tracks }) as Timeline;
 
 /** What the app's own reader says about every source (sourceFacts.ts, through `opaqueSources`), as the export's boundary asks it. */
 let OPAQUE: Map<string, boolean>;
 beforeAll(async () => {
-  OPAQUE = await opaqueSources(nodeRunner, Object.values(SRC), undefined, 60_000);
-  expect(OPAQUE.size, "every source was read").toBe(Object.keys(SRC).length);
+  const pictures = Object.entries(SRC).filter(([name]) => name !== "tone");
+  OPAQUE = await opaqueSources(
+    nodeRunner,
+    pictures.map(([, file]) => file),
+    undefined,
+    60_000,
+  );
+  expect(OPAQUE.size, "every source was read").toBe(pictures.length);
   expect(OPAQUE.get(SRC.alpha), "the picture with see-through areas is known for one").toBe(false);
   expect(OPAQUE.get(SRC.a)).toBe(true);
 });
 
-/** Every video frame a command hands its encoder: the raw picture's MD5, its time and its length (framemd5), from the command as built with
- *  only the encoder swapped for the raw picture and the container for the frame list. */
-async function frames(args: readonly string[], files: RenderPlan["assFiles"], tag: string): Promise<string[]> {
+/** Every frame a command hands its encoder: the raw picture's MD5, its time and its length (framemd5), from the command as built with
+ *  only the encoder swapped for the raw picture (and the sound for raw samples) and the container for the frame list. `withSound` keeps the
+ *  sound's frames in the list too. */
+async function frames(
+  args: readonly string[],
+  files: RenderPlan["assFiles"],
+  tag: string,
+  withSound = false,
+): Promise<string[]> {
   for (const file of files) await fsp.writeFile(path.join(DIR, file.name), file.content);
   const a = [...args];
   const codec = a.indexOf("-c:v");
@@ -129,13 +299,16 @@ async function frames(args: readonly string[], files: RenderPlan["assFiles"], ta
   await run(["-y", ...a, "-f", "framemd5", out]);
   return (await fsp.readFile(out, "utf8"))
     .split(/\r?\n/)
-    .filter((line) => /^0,/.test(line))
+    .filter((line) => (withSound ? /^[01],/ : /^0,/).test(line))
     .map((line) => line.replace(/\s+/g, ""));
 }
 
 /** The same timeline built as before and with fix 4's answers: the plans, and which spans the second one joined. */
 function plans(t: Timeline, options: ExportOptions = {}) {
-  const before = buildRenderCommand(t, path.join(DIR, "before.mp4"), { ...options, lean: { ...ON } });
+  const before = buildRenderCommand(t, path.join(DIR, "before.mp4"), {
+    ...options,
+    lean: { ...ON },
+  });
   const joined = buildRenderCommand(t, path.join(DIR, "joined.mp4"), {
     ...options,
     lean: { ...ON, opaque: OPAQUE },
@@ -145,7 +318,9 @@ function plans(t: Timeline, options: ExportOptions = {}) {
 
 /** The labels of the graph's own spans of a clip: one per `trim=start_pts` that feeds a `[seg]`. */
 const ownSpans = (graph: string): string[] =>
-  [...graph.matchAll(/trim=start_pts=(\d+):end_pts=(\d+),tpad=stop=-1/g)].map((m) => `${m[1]}-${m[2]}`);
+  [...graph.matchAll(/trim=start_pts=(\d+):end_pts=(\d+),tpad=stop=-1/g)].map(
+    (m) => `${m[1]}-${m[2]}`,
+  );
 
 interface Case {
   name: string;
@@ -154,14 +329,39 @@ interface Case {
   /** The spans (project frames, `from-to`) that must be a clip's own picture; [] when nothing may be joined. */
   own: string[];
   frames: number;
+  /** Compare the sound's frames too. */
+  sound?: true;
 }
 
 const CASES: Case[] = [
   {
     name: "plain cuts, the shape fix 4 is for",
-    timeline: () => tl(video("v", 0, [clip("a", 0, 1.5), clip("b", 1.5, 3, { source_in: 0.5, source_out: 2 })])),
+    timeline: () =>
+      tl(video("v", 0, [clip("a", 0, 1.5), clip("b", 1.5, 3, { source_in: 0.5, source_out: 2 })])),
     own: ["0-45", "45-90"],
     frames: 90,
+  },
+  {
+    name: "cuts under music: the sound is the same too",
+    timeline: () =>
+      tl(video("v", 0, [clip("a", 0, 1.5), clip("b", 1.5, 3)]), {
+        id: "m",
+        kind: "audio",
+        z: 0,
+        clips: [
+          {
+            kind: "audio",
+            media_ref: SRC.tone,
+            source_in: 0,
+            source_out: 3,
+            timeline_in: 0,
+            timeline_out: 3,
+          },
+        ],
+      }),
+    own: ["0-45", "45-90"],
+    frames: 90,
+    sound: true,
   },
   {
     name: "a cut into a crossfade and out of it",
@@ -205,7 +405,8 @@ const CASES: Case[] = [
   },
   {
     name: "frame rates converted at a cut: 24 and 60 frames a second on a 30 canvas",
-    timeline: () => tl(video("v", 0, [clip("c4x3", 0, 1.1), clip("a", 1.1, 2), clip("v60", 2, 2.9)])),
+    timeline: () =>
+      tl(video("v", 0, [clip("c4x3", 0, 1.1), clip("a", 1.1, 2), clip("v60", 2, 2.9)])),
     own: ["0-33", "33-60", "60-87"],
     frames: 87,
   },
@@ -226,7 +427,9 @@ const CASES: Case[] = [
     timeline: () =>
       tl(
         video("v", 0, [clip("a", 0, 3)]),
-        video("pip", 1, [clip("b", 1, 2, { transform: { position: { x: 0.7, y: 0.3 }, scale: 0.4 } })]),
+        video("pip", 1, [
+          clip("b", 1, 2, { transform: { position: { x: 0.7, y: 0.3 }, scale: 0.4 } }),
+        ]),
       ),
     own: ["0-30", "60-90"],
     frames: 90,
@@ -234,7 +437,12 @@ const CASES: Case[] = [
   {
     name: "a dip to black between two clips",
     timeline: () =>
-      tl(video("v", 0, [clip("a", 0, 2), clip("b", 2, 4, { transition_in: { kind: "dip-to-black", duration: 0.6 } })])),
+      tl(
+        video("v", 0, [
+          clip("a", 0, 2),
+          clip("b", 2, 4, { transition_in: { kind: "dip-to-black", duration: 0.6 } }),
+        ]),
+      ),
     own: ["0-51"],
     frames: 120,
   },
@@ -251,6 +459,27 @@ const CASES: Case[] = [
       tl(video("v", 0, [clip("full", 0, 2), clip("deep", 2, 3)]), caption("Range", 0.5, 1)),
     own: ["0-13", "32-60", "60-90"],
     frames: 90,
+  },
+  {
+    name: "a full-range clip cut to a 4:4:4 clip of another shape: each is its own picture, the range as before",
+    timeline: () => tl(video("v", 0, [clip("full", 0, 1), clip("v60", 1, 2)])),
+    own: ["0-30", "30-60"],
+    frames: 60,
+  },
+  {
+    name: "a graded clip with an effect is drawn over the black picture as before, and the clip after it is its own picture",
+    timeline: () =>
+      tl(
+        video("v", 0, [
+          clip("a", 0, 1, {
+            color: { saturation: 1.3, temperature: 5000 },
+            effects: [{ type: "clarity", params: { clarity: 0.4, dehaze: 0.2 } }],
+          }),
+          clip("b", 1, 2),
+        ]),
+      ),
+    own: ["30-60"],
+    frames: 60,
   },
   {
     name: "a source that runs out a second before its slot ends",
@@ -281,7 +510,12 @@ const CASES: Case[] = [
   {
     name: "a section export through the clip's own spans",
     timeline: () =>
-      tl(video("v", 0, [clip("a", 0, 2), clip("b", 2, 4, { transition_in: { kind: "crossfade", duration: 0.5 } })])),
+      tl(
+        video("v", 0, [
+          clip("a", 0, 2),
+          clip("b", 2, 4, { transition_in: { kind: "crossfade", duration: 0.5 } }),
+        ]),
+      ),
     options: { range: { from: 20, to: 100 } },
     own: ["20-53"],
     frames: 80,
@@ -292,12 +526,22 @@ describe("fix 4: a span joined as the clip's own picture is the picture drawn ov
   for (const c of CASES)
     it(c.name, async () => {
       const { before, joined } = plans(c.timeline(), c.options);
-      expect(before.filterComplex, "the plan as before draws every frame").not.toContain("[joined]");
-      expect(ownSpans(joined.filterComplex), "the spans that became the clip's own picture").toEqual(c.own);
+      expect(before.filterComplex, "the plan as before draws every frame").not.toContain(
+        "[joined]",
+      );
+      expect(
+        ownSpans(joined.filterComplex),
+        "the spans that became the clip's own picture",
+      ).toEqual(c.own);
       const tag = c.name.replace(/[^a-z0-9]+/gi, "-").slice(0, 40);
-      const was = await frames(before.args, before.assFiles, `${tag}-before`);
-      const now = await frames(joined.args, joined.assFiles, `${tag}-joined`);
-      expect(was).toHaveLength(c.frames);
+      const was = await frames(before.args, before.assFiles, `${tag}-before`, c.sound);
+      const now = await frames(joined.args, joined.assFiles, `${tag}-joined`, c.sound);
+      expect(was.filter((line) => line.startsWith("0,"))).toHaveLength(c.frames);
+      if (c.sound)
+        expect(
+          was.some((line) => line.startsWith("1,")),
+          "the sound is in the list",
+        ).toBe(true);
       expect(now, "every frame's picture, time and length").toEqual(was);
     });
 
@@ -324,6 +568,65 @@ describe("fix 4: a span joined as the clip's own picture is the picture drawn ov
   });
 });
 
+// Whether a clip is its own picture depends on what its chain does after the fit: a contain fit pads the picture with see-through black,
+// which the overlay shows as the black below and a joined span would show as whatever the chain left there, and a filter after the pad can
+// change that area, spread the see-through edge or (grain) roughen the see-through plane itself; a grade can also move the formats ffmpeg
+// picks inside the chain. So every fit (bars, an exact fit, cover, stretch, a still with bars) is walked with every grade knob and every
+// effect, each on a clip cut to a plain one: every frame must be as before, and only a clip with no grade and no effect (a flip is neither)
+// is its own picture. Joining any of the others gave other frames (2026-12-08, lab): a lift, a blur, a sharpen or clarity over the bars,
+// and grain on every fit.
+describe("fix 4: every fit with every grade knob and every effect", () => {
+  const FITS: Record<string, (extra: Any) => Any> = {
+    "contain with bars": (extra) => clip("c4x3", 0, 1, extra),
+    "contain, exact": (extra) => clip("a", 0, 1, extra),
+    cover: (extra) => clip("c4x3", 0, 1, { fit: "cover", ...extra }),
+    stretch: (extra) => clip("c4x3", 0, 1, { fit: "stretch", ...extra }),
+    "a still with bars": (extra) => still("still", 0, 1, extra),
+  };
+  const TREATMENTS: Record<string, Any> = {
+    nothing: {},
+    flip: { flip: { h: true, v: true } },
+    exposure: { color: { exposure: 0.5 } },
+    "brightness and contrast": { color: { brightness: 0.1, contrast: 1.2 } },
+    temperature: { color: { temperature: 4000 } },
+    tint: { color: { tint: 0.2 } },
+    vibrance: { color: { vibrance: 0.5 } },
+    "lifted blacks": { color: { blacks: 0.2, whites: -0.2 } },
+    "colour wheels": { color: { shadowsHue: 200, shadowsAmount: 0.5 } },
+    curves: {
+      color: {
+        masterCurve: [
+          [0, 0.1],
+          [1, 0.9],
+        ],
+      },
+    },
+    blur: { effects: [{ type: "blur", params: { radius: 4 } }] },
+    denoise: { effects: [{ type: "denoise", params: { strength: 5 } }] },
+    sharpen: { effects: [{ type: "sharpen", params: { sharpness: 1.2 } }] },
+    grain: { effects: [{ type: "grain", params: { grain: 20 } }] },
+    vignette: { effects: [{ type: "vignette", params: { vignette: 0.4 } }] },
+    motion: { effects: [{ type: "motion", params: { frames: 4 } }] },
+    clarity: { effects: [{ type: "clarity", params: { clarity: 0.4 } }] },
+    dehaze: { effects: [{ type: "clarity", params: { dehaze: 0.4 } }] },
+  };
+  for (const [fit, first] of Object.entries(FITS))
+    for (const [treatment, extra] of Object.entries(TREATMENTS))
+      it(`${fit}: ${treatment}`, async () => {
+        const { before, joined } = plans(tl(video("v", 0, [first(extra), clip("b", 1, 2)])));
+        const own = treatment === "nothing" || treatment === "flip";
+        expect(
+          ownSpans(joined.filterComplex),
+          own ? "both clips are their own picture" : "only the plain clip is its own picture",
+        ).toEqual(own ? ["0-30", "30-60"] : ["30-60"]);
+        const tag = `m-${fit}-${treatment}`.replace(/[^a-z0-9]+/gi, "-");
+        const was = await frames(before.args, before.assFiles, `${tag}-before`);
+        const now = await frames(joined.args, joined.assFiles, `${tag}-joined`);
+        expect(was).toHaveLength(60);
+        expect(now, "every frame's picture, time and length").toEqual(was);
+      });
+});
+
 // The graphs of render.corpus.test.ts (the thin, intricate paths: crossfades with their holds, speed, a zoom, blends, z-order, a caption
 // between videos, rotation and fades, every transition kind, effects on a picture), rendered on real 1080p pictures. Where a corpus timeline
 // has a span one layer can be by itself, the joined export must give every frame of the export as before; where it has none, the plan must
@@ -344,10 +647,36 @@ describe("fix 4 on the render corpus: every frame as before", () => {
       hd("cfg", 45, 2),
     ]) {
       C[s.name] = path.join(DIR, s.out);
-      await run(["-y", "-f", "lavfi", "-i", s.filter, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "15", C[s.name]]);
+      await run([
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        s.filter,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-g",
+        "15",
+        C[s.name],
+      ]);
     }
     C.cjpg = path.join(DIR, "cjpg.jpg");
-    await run(["-y", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=1:d=1", "-frames:v", "1", "-q:v", "3", C.cjpg]);
+    await run([
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=s=1920x1080:r=1:d=1",
+      "-frames:v",
+      "1",
+      "-q:v",
+      "3",
+      C.cjpg,
+    ]);
     const facts = await opaqueSources(nodeRunner, Object.values(C), undefined, 60_000);
     for (const [p, opaque] of facts) OPAQUE.set(p, opaque);
   });
@@ -383,7 +712,11 @@ describe("fix 4 on the render corpus: every frame as before", () => {
     corpus([video("v", 0, [{ ...at("cjpg", 0, 2), kind: "image", ...extra }])]);
   const ROWS: Array<{ name: string; t: () => Timeline; joins: boolean }> = [
     { name: "centred crossfade + outgoing tpad hold", t: () => pair("crossfade"), joins: true },
-    { name: "speed change combined with a centred crossfade", t: () => pair("crossfade", { source_out: 4, speed: 2 }), joins: true },
+    {
+      name: "speed change combined with a centred crossfade",
+      t: () => pair("crossfade", { source_out: 4, speed: 2 }),
+      joins: true,
+    },
     ...["wipe-l", "wipe-r", "whip", "dip-to-black", "dip-to-white"].map((kind) => ({
       name: `${kind} renders a centred spatial/colour transition`,
       t: () => pair(kind),
@@ -396,7 +729,19 @@ describe("fix 4 on the render corpus: every frame as before", () => {
           video("v", 0, [
             at("ca", 0, 2, {
               fit: "cover",
-              transform: { position: { x: [{ t: 0, v: 0.5 }, { t: 2, v: 0.55 }], y: 0.5 }, scale: [{ t: 0, v: 1 }, { t: 2, v: 1.2 }] },
+              transform: {
+                position: {
+                  x: [
+                    { t: 0, v: 0.5 },
+                    { t: 2, v: 0.55 },
+                  ],
+                  y: 0.5,
+                },
+                scale: [
+                  { t: 0, v: 1 },
+                  { t: 2, v: 1.2 },
+                ],
+              },
             }),
           ]),
         ]),
@@ -404,16 +749,24 @@ describe("fix 4 on the render corpus: every frame as before", () => {
     },
     {
       name: "blend mode composites via the split/alphamerge chain",
-      t: () => corpus([video("bg", 0, [at("cbg", 0, 2)]), video("fg", 1, [at("cfg", 0, 2, { blend: "screen" })])]),
+      t: () =>
+        corpus([
+          video("bg", 0, [at("cbg", 0, 2)]),
+          video("fg", 1, [at("cfg", 0, 2, { blend: "screen" })]),
+        ]),
       joins: false,
     },
     {
       name: "multi-track z-ordering stacks overlays low-z first",
       t: () =>
         corpus([
-          video("hi", 2, [at("cc", 0, 2, { transform: { position: { x: 0.7, y: 0.7 }, scale: 0.3 } })]),
+          video("hi", 2, [
+            at("cc", 0, 2, { transform: { position: { x: 0.7, y: 0.7 }, scale: 0.3 } }),
+          ]),
           video("lo", 0, [at("ca", 0, 2)]),
-          video("mid", 1, [at("cb", 0, 2, { transform: { position: { x: 0.5, y: 0.5 }, scale: 0.6 } })]),
+          video("mid", 1, [
+            at("cb", 0, 2, { transform: { position: { x: 0.5, y: 0.5 }, scale: 0.6 } }),
+          ]),
         ]),
       joins: false,
     },
@@ -426,9 +779,20 @@ describe("fix 4 on the render corpus: every frame as before", () => {
             id: "cap",
             kind: "text",
             z: 1,
-            clips: [{ kind: "text", text: "Lower third", timeline_in: 0, timeline_out: 2, style: { size: 64, color: "#ffffff", font: "Anton" }, transform: { position: { x: 0.5, y: 0.85 } } }],
+            clips: [
+              {
+                kind: "text",
+                text: "Lower third",
+                timeline_in: 0,
+                timeline_out: 2,
+                style: { size: 64, color: "#ffffff", font: "Anton" },
+                transform: { position: { x: 0.5, y: 0.85 } },
+              },
+            ],
           },
-          video("v2", 2, [at("cb", 0, 2, { transform: { position: { x: 0.5, y: 0.5 }, scale: 0.4 } })]),
+          video("v2", 2, [
+            at("cb", 0, 2, { transform: { position: { x: 0.5, y: 0.5 }, scale: 0.4 } }),
+          ]),
         ]),
       joins: false,
     },
@@ -438,20 +802,56 @@ describe("fix 4 on the render corpus: every frame as before", () => {
         corpus([
           video("v", 0, [
             at("ca", 0, 2, {
-              rotate: [{ t: 0, v: 0 }, { t: 2, v: 90 }],
-              opacity: [{ t: 0, v: 0.2 }, { t: 2, v: 1 }],
+              rotate: [
+                { t: 0, v: 0 },
+                { t: 2, v: 90 },
+              ],
+              opacity: [
+                { t: 0, v: 0.2 },
+                { t: 2, v: 1 },
+              ],
               fade: { in: 0.3, out: 0.3 },
             }),
           ]),
         ]),
       joins: false,
     },
-    { name: "every effect, cover, scaled", t: () => picture({ fit: "cover", transform: { position: { x: 0.4, y: 0.6 }, scale: 1.6 }, effects: EFFECTS }), joins: false },
-    { name: "every effect, contain (a chroma key among them)", t: () => picture({ fit: "contain", effects: EFFECTS }), joins: false },
-    { name: "every effect but the chroma key, contain: a graded picture by itself", t: () => picture({ fit: "contain", effects: EFFECTS.slice(0, 7), color: { contrast: 1.3, saturation: 1.4, temperature: 5000 } }), joins: true },
+    {
+      name: "every effect, cover, scaled",
+      t: () =>
+        picture({
+          fit: "cover",
+          transform: { position: { x: 0.4, y: 0.6 }, scale: 1.6 },
+          effects: EFFECTS,
+        }),
+      joins: false,
+    },
+    {
+      name: "every effect, contain (a chroma key among them)",
+      t: () => picture({ fit: "contain", effects: EFFECTS }),
+      joins: false,
+    },
+    {
+      name: "every effect but the chroma key, contain: a graded picture by itself",
+      t: () =>
+        picture({
+          fit: "contain",
+          effects: EFFECTS.slice(0, 7),
+          color: { contrast: 1.3, saturation: 1.4, temperature: 5000 },
+        }),
+      joins: false,
+    },
     {
       name: "grade + glow + static rotate + crop + flip",
-      t: () => picture({ color: { contrast: 1.3, saturation: 1.4, temperature: 5000 }, glow: { amount: 30 }, rotate: 12, crop: { left: 0.1, top: 0.05, right: 0, bottom: 0.1 }, flip: { h: true, v: false }, transform: { scale: 1.2 } }),
+      t: () =>
+        picture({
+          color: { contrast: 1.3, saturation: 1.4, temperature: 5000 },
+          glow: { amount: 30 },
+          rotate: 12,
+          crop: { left: 0.1, top: 0.05, right: 0, bottom: 0.1 },
+          flip: { h: true, v: false },
+          transform: { scale: 1.2 },
+        }),
       joins: false,
     },
   ];
@@ -459,7 +859,9 @@ describe("fix 4 on the render corpus: every frame as before", () => {
     it(row.name, async () => {
       const { before, joined } = plans(row.t());
       if (!row.joins) {
-        expect(joined.args, "nothing to join: the plan as before").toEqual(before.args);
+        expect(joined.args.slice(0, -1), "nothing to join: the plan as before").toEqual(
+          before.args.slice(0, -1),
+        );
         return;
       }
       expect(joined.filterComplex).toContain("[joined]");

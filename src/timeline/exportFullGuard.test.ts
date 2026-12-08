@@ -125,7 +125,7 @@ const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
 /** The combined hash of the fixture printed after an export began to join the spans of its timeline that one layer can be by itself end to end
  *  (art-daddy/backlog#474 fix 4; set once, when the fixture was made; see the header). */
-const PINNED_COMBINED = "PENDING_SPANS_COMBINED";
+const PINNED_COMBINED = "ad4faa2db679ad9e23a5f31ba9ffdab0feac00d08e5fad9b08f613e5de650643";
 /** The combined hash of the fixture printed after the streamed final began to read its intermediate on the producers' slices only when the graphics
  *  chip encodes, and the watermark began to end with the video, before the spans were joined (kept as the record; see the header). */
 const JOIN_COMBINED = "f5d0065a5bd518b4dead035cc427e02b5314fd6f625807d693900ca631edddab";
@@ -2376,7 +2376,7 @@ describe("what the read following the encoder and the watermark ending with the 
  *  its sources (a `probed` row: the boundary's second build): the encoder choice (B, D) cannot move, and the export tool (C) runs no real reader of a
  *  source here, so it never learns that one decodes opaque and draws every frame as before. A later change of the rule shows up as a change of these
  *  numbers. */
-const MOVED_BY_THE_SPANS: Record<SectionName, number> = { A: 0, B: 0, C: 0, D: 0 };
+const MOVED_BY_THE_SPANS: Record<SectionName, number> = { A: 77, B: 0, C: 0, D: 0 };
 
 /** Whether a plan joins spans: its graph, or the graph a part of it reads from a file, makes the picture from spans (`[joined]`). */
 const joinsSpans = (plan: RenderPlan): boolean =>
@@ -2435,9 +2435,10 @@ describe("what joining the spans moved: the fixture before it against the one pr
         continue;
       }
       // Reversing only this change gives back the fixture before it, for every key.
-      expect(digest(drawn, tagsOfPlan(drawn)).hash, `${row.key}: the plan without the answers`).toBe(
-        before.hashes[row.key],
-      );
+      expect(
+        digest(drawn, tagsOfPlan(drawn)).hash,
+        `${row.key}: the plan without the answers`,
+      ).toBe(before.hashes[row.key]);
       expect(joinsSpans(drawn), `${row.key}: nothing is joined without the answers`).toBe(false);
       if (!joinsSpans(joined)) continue;
       expect(row.opt.lean, `${row.key}: only a build with the answers joins`).toBe("probed");
