@@ -1062,7 +1062,7 @@ export function rebuildAtRung(plan: RenderPlan, rung: Rung): RenderPlan | null {
 }
 
 /** The same export built under a memory ceiling (ExportOptions `memoryCeiling`, decoderBudget.ts), or null for a plan not made by
- *  `buildRenderCommand`. Only thread counts differ: the clips' decoders, and the graph of a streamed part whose final the graphics chip encodes. */
+ *  `buildRenderCommand`. Only the clips' decoder thread counts of a one-pass command the graphics chip encodes can differ. */
 export function rebuildWithin(plan: RenderPlan, ceiling: number): RenderPlan | null {
   return rebuilders.get(plan)?.({ memoryCeiling: ceiling }) ?? null;
 }
@@ -1083,9 +1083,9 @@ export function rebuildOnProcessor(plan: RenderPlan): RenderPlan | null {
  *  engine has only the normal one, and a rung whose arguments are those of the rung before it saves nothing: with
  *  thirteen or more video clips the decoders already run on one thread each, so the two gentler rungs are one command,
  *  and with a graphics encoder and nine to twelve clips rung 1 is the same command as rung 0 while rung 2 is a real one
- *  (a command built under a memory ceiling gives its decoders what a share of it holds, decoderBudget.ts, so there the
- *  gentler rungs are real ones again). The plan must not count on a saving that is not there, and Try again must not
- *  promise one. [0] for a plan nothing here made. */
+ *  (a one-pass command the graphics chip encodes under a memory ceiling gives its decoders what a share of it holds,
+ *  decoderBudget.ts, so there the gentler rungs are real ones again). The plan must not count on a saving that is not
+ *  there, and Try again must not promise one. [0] for a plan nothing here made. */
 export function ladderOf(plan: RenderPlan): Ladder {
   if (plan.transport) return [0];
   const same = (a: RenderPlan, b: RenderPlan) =>
@@ -1598,9 +1598,6 @@ function buildSingleRenderCommand(
     });
   }
 
-  // The ceiling this export was planned under (ExportOptions `memoryCeiling`), for an export's own picture: a look's frame window and the sound pass
-  // keep today's thread counts. Undefined: today's command.
-  const memoryCeiling = !win && pass !== "audio" ? options.memoryCeiling : undefined;
   // `-progress pipe:1` writes machine-readable key=value blocks to stdout, which nothing else in a
   // render reads; `-nostats` drops the human stderr line it duplicates. The encoded bytes are
   // unaffected — this only makes an otherwise silent multi-minute job observable.
@@ -1609,12 +1606,7 @@ function buildSingleRenderCommand(
     "-hide_banner",
     "-loglevel",
     "warning",
-    // A streamed producer planned under a ceiling runs its graph on ffmpeg's own slice threads, as the one-pass engine always has: the filters that
-    // race between slice threads are pinned to one thread where they are made (the overlay onto a transparent canvas, vibrance, chromakey), and a
-    // slice thread holds no frame of its own. The final, and every streamed command planned with no ceiling, keep the one thread they had.
-    ...(options.engine === "partition-pipes-v1" && (composed || memoryCeiling === undefined)
-      ? ["-filter_complex_threads", "1"]
-      : []),
+    ...(options.engine === "partition-pipes-v1" ? ["-filter_complex_threads", "1"] : []),
     "-nostats",
     "-progress",
     "pipe:1",
@@ -1625,6 +1617,13 @@ function buildSingleRenderCommand(
     options.mode === "fast" && options.chip
       ? chipVideoArgs(options.chip, options.quality ?? "medium")
       : null;
+  // The ceiling this export was planned under (ExportOptions `memoryCeiling`) reaches only a one-pass command the graphics chip encodes: there
+  // the clips' decoders set the pace, and more of their threads made a 2-minute HD edit of 14 clips twice as fast. Where x264 encodes, it
+  // is the slowest stage and takes every processor it can, and in a streamed export the final paces its parts: there more decoder threads
+  // only took processor time from them (measured slower, art-daddy/backlog#474), so those keep today's counts, as do a look's frame
+  // window and the sound pass. A streamed part never names the chip, which encodes only its final. Undefined: today's command.
+  const memoryCeiling =
+    chip !== null && !composed && !win && pass !== "audio" ? options.memoryCeiling : undefined;
   // Sound, stills and branding keep the rule they always had: one decoder thread each on the streamed engine, ffmpeg's defaults otherwise.
   // Only the clips' video inputs follow the budget below, because that is what was measured, and the streamed final's read of its intermediate
   // follows its slices when the chip encodes (`intermediateDecoder`).
@@ -2567,10 +2566,6 @@ function segmentedRenderPlan(
   const persistentAudio = options.engine === "partition-pipes-v1" && original.audioExpected;
   // The slices each accepted part cut its lossless intermediate into (0 for a part left unsliced): the final reads the fewest.
   const partSlices: number[] = [];
-  // A part's decoders and graph get the export's memory ceiling (ExportOptions `memoryCeiling`, decoderBudget.ts) only when the graphics chip
-  // encodes the final: x264 is then the slowest stage of the export, so a faster part would only hold more memory and take processor time from
-  // it (the same reason the final reads its intermediate on one thread when x264 encodes, `intermediateDecoder`).
-  const partCeiling = options.mode === "fast" && options.chip ? options.memoryCeiling : undefined;
   const append = (start: number, end: number): void => {
     const spanLimit = options.__qaPieceSpanSeconds === 180 ? 180 : 60;
     if (options.engine === "partition-pipes-v1" && end - start > fps * spanLimit) {
@@ -2593,7 +2588,6 @@ function segmentedRenderPlan(
         range: { from: start, to: end },
         ...(leanForParts ? { lean: leanForParts } : {}),
         ...(options.holdPictures ? { holdPictures: true } : {}),
-        ...(partCeiling !== undefined ? { memoryCeiling: partCeiling } : {}),
       },
       undefined,
       undefined,
@@ -4381,9 +4375,9 @@ export interface Carried {
 /** The command of an export at the rung the plan chooses for this PC right now (exportPlan.ts): the gentlest
  *  rung only when this PC's own history says the normal one will not fit its free memory. Decided here, once,
  *  because the command is captured and fingerprinted from this point on. The free memory is read once, here: the
- *  command is built under its ceiling (ExportOptions `memoryCeiling`, so the clips' decoders get the threads a share
- *  of it holds, decoderBudget.ts), and the rung is chosen on the same reading, among the rungs that command really has.
- *  A PC whose free memory cannot be read gets today's command. */
+ *  command is built under its ceiling (ExportOptions `memoryCeiling`, so in a one-pass export the graphics chip encodes
+ *  the clips' decoders get the threads a share of it holds, decoderBudget.ts), and the rung is chosen on the same
+ *  reading, among the rungs that command really has. A PC whose free memory cannot be read gets today's command. */
 async function planned(
   ctx: ClientToolContext,
   job: Parameters<typeof queueRenderJob>[1],

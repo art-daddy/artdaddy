@@ -1,12 +1,12 @@
-// The decoder budget with the shipped ffmpeg (art-daddy/backlog#474, fix 3). A command built under a memory ceiling gives its clips' decoders as
-// many threads as a share of the ceiling holds and, in a streamed export whose final the graphics chip encodes, runs its parts' graphs on
-// ffmpeg's own slice threads. Judged on what the commands make and what they hold, never on their text:
-//   - THE SAME PICTURES: every frame a part draws (its lossless intermediate, what the final reads) and every frame a one-pass export hands its
-//     encoder is the frame today's command makes, over a project of every kind of layer: a crossfade, a 4K source scaled into a box, a 4:3
-//     source padded, a still, a rotated, cropped and flipped clip with fades and a grade, every effect, a zoom blended at 0.8 opacity, sound;
+// The decoder budget with the shipped ffmpeg (art-daddy/backlog#474, fix 3). A one-pass command the graphics chip encodes, built under a memory
+// ceiling, gives its clips' decoders as many threads as a share of the ceiling holds (every other command is today's: render.budget.test.ts).
+// Judged on what the commands make and what they hold, never on their text:
+//   - THE SAME PICTURES: every frame the command hands its encoder is the frame today's command makes, over a project of every kind of layer: a
+//     crossfade, a 4K source scaled into a box, a 4:3 source padded, a still, a rotated, cropped and flipped clip with fades and a grade, every
+//     effect, a zoom blended at 0.8 opacity, sound;
 //   - MEMORY: a 4K picture of 16 layers (the largest the exporter promises) built under the largest ceiling there is (8 GiB, a PC with room)
 //     stays under the ceiling, and holds no more beyond today's command than the budget counted its decoders at (which is inside the share).
-// The final command is not run: it is today's command (render.budget.test.ts), and the chip that would encode it is not on every machine.
+// The chip's encode itself is not run (the chip is not on every machine): the frames it would be handed are checksummed in its place.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/decoderBudget.smoke.e2e.ts
 import { spawn } from "node:child_process";
 import { promises as fsp } from "node:fs";
@@ -124,47 +124,6 @@ async function loaded(timeline: Timeline): Promise<Timeline> {
   return timeline;
 }
 
-/** Every frame's hash of a lossless file. */
-async function frames(file: string): Promise<string[]> {
-  const r = await nodeRunner.run("ffmpeg", [
-    "-v",
-    "error",
-    "-i",
-    file,
-    "-map",
-    "0:v",
-    "-f",
-    "framemd5",
-    "-",
-  ]);
-  expect(r.code, r.stderr.slice(-600)).toBe(0);
-  return r.stdout
-    .split(/\r?\n/)
-    .filter((line) => line && !line.startsWith("#"))
-    .map((line) => line.split(",").at(-1)!.trim());
-}
-
-/** Runs each part of a streamed plan in a folder of its own (its staged graph beside it), as the app process does, its intermediate kept in a
- *  file: what each part drew, and the most memory a part held. */
-async function parts(
-  plan: RenderPlan,
-  tag: string,
-): Promise<{ drawn: string[][]; peak: number | null; args: string[][] }> {
-  const cwd = path.join(dir, tag);
-  await fsp.mkdir(cwd, { recursive: true });
-  for (const file of plan.assFiles) await fsp.writeFile(path.join(cwd, file.name), file.content);
-  const drawn: string[][] = [];
-  let peak: number | null = null;
-  for (const step of plan.steps ?? []) {
-    const r = await ffmpeg(step.args, cwd);
-    expect(r.code, `${tag}: ${r.err.slice(-800)}`).toBe(0);
-    const out = step.args.at(-1)!;
-    drawn.push(await frames(path.join(cwd, out)));
-    if (r.use.peakBytes !== null) peak = Math.max(peak ?? 0, r.use.peakBytes);
-  }
-  return { drawn, peak, args: (plan.steps ?? []).map((step) => step.args) };
-}
-
 /** Every `-i` of a command, with the decoder threads its own options give it (null: none). */
 function inputThreads(args: readonly string[]): { input: string; threads: number | null }[] {
   const out: { input: string; threads: number | null }[] = [];
@@ -179,22 +138,30 @@ function inputThreads(args: readonly string[]): { input: string; threads: number
   return out;
 }
 
-/** The frames a one-pass command hands its encoder, written losslessly in place of the encode (its sound kept as it is). */
-async function handed(plan: RenderPlan, tag: string): Promise<string[]> {
-  const args = [...plan.args];
-  const codec = args.lastIndexOf("-c:v");
-  args[codec + 1] = "ffv1";
-  for (const option of ["-crf", "-preset"]) {
-    const at = args.indexOf(option, codec);
-    if (at >= 0) args.splice(at, 2);
+/** What a one-pass command hands its encoder, frame by frame: the command run with its encode replaced by a checksum of each frame (the
+ *  picture's own format, rate and length kept; the encoder's own options, the chip's or x264's, left out), and the most memory it held. */
+async function handed(
+  plan: RenderPlan,
+  tag: string,
+): Promise<{ drawn: string[]; peak: number | null }> {
+  const codec = plan.args.lastIndexOf("-c:v");
+  const tail = plan.args.slice(codec);
+  const keep: string[] = [];
+  for (const option of ["-pix_fmt", "-r", "-fps_mode", "-vsync", "-c:a", "-frames:v", "-t"]) {
+    const at = tail.indexOf(option);
+    if (at >= 0) keep.push(option, tail[at + 1]);
   }
-  const format = args.lastIndexOf("-f");
-  if (format > codec) args.splice(format, 2);
-  const file = path.join(dir, `${tag}.mkv`);
-  args[args.length - 1] = file;
-  const r = await ffmpeg(args, dir);
+  const file = path.join(dir, `${tag}.framemd5`);
+  const r = await ffmpeg(
+    [...plan.args.slice(0, codec), "-c:v", "rawvideo", ...keep, "-f", "framemd5", file],
+    dir,
+  );
   expect(r.code, `${tag}: ${r.err.slice(-800)}`).toBe(0);
-  return frames(file);
+  const drawn = (await fsp.readFile(file, "utf8"))
+    .split(/\r?\n/)
+    .filter((line) => /^0,/.test(line))
+    .map((line) => line.split(",").at(-1)!.trim());
+  return { drawn, peak: r.use.peakBytes };
 }
 
 const EFFECTS = [
@@ -328,58 +295,47 @@ function sixteen(): Timeline {
   } as Any as Timeline;
 }
 
-const CHIP_STREAMED: ExportOptions = { engine: "partition-pipes-v1", mode: "fast", chip: "amd" };
+/** The graphics chip's route in one pass: the one command the budget reaches. */
+const CHIP_ONE_PASS: ExportOptions = { engine: "file-sequence-v1", mode: "fast", chip: "amd" };
+const clipThreads = (args: readonly string[]) =>
+  inputThreads(args).filter((entry) => /\/(hd|wide|uhd)\.mp4$/.test(entry.input));
 
 describe.runIf(FF)("the decoder budget with the shipped ffmpeg", () => {
-  it("draws every frame of a streamed export's parts and of a one-pass export exactly as today's commands do", async () => {
+  it("draws every frame a one-pass export the graphics chip encodes hands its encoder exactly as today's command does", async () => {
     const timeline = await loaded(everything());
-    const ceiling = ceilingBytes(64 * GIB);
-    const today = await parts(
-      buildRenderCommand(timeline, "/out.mp4", CHIP_STREAMED),
-      "streamed-today",
-    );
-    const within = await parts(
-      buildRenderCommand(timeline, "/out.mp4", { ...CHIP_STREAMED, memoryCeiling: ceiling }),
-      "streamed-within",
-    );
-    // The parts really are other commands: their graphs on ffmpeg's threads, their clips on more decoder threads.
-    expect(today.args.every((args) => args.includes("-filter_complex_threads"))).toBe(true);
-    expect(within.args.some((args) => args.includes("-filter_complex_threads"))).toBe(false);
-    expect(within.drawn.flat().length).toBe(4 * 30);
+    const todayPlan = buildRenderCommand(timeline, "/out.mp4", CHIP_ONE_PASS);
+    const withinPlan = buildRenderCommand(timeline, "/out.mp4", {
+      ...CHIP_ONE_PASS,
+      memoryCeiling: ceilingBytes(64 * GIB),
+    });
+    // The command really is another: today five clips share 24 threads (4 each); under the ceiling all five fit ffmpeg's own count.
+    expect(clipThreads(todayPlan.args).map((entry) => entry.threads)).toEqual(Array(5).fill(4));
+    expect(clipThreads(withinPlan.args).map((entry) => entry.threads)).toEqual(Array(5).fill(null));
+    const today = await handed(todayPlan, "one-pass-today");
+    const within = await handed(withinPlan, "one-pass-within");
+    expect(within.drawn.length).toBe(4 * 30);
     expect(within.drawn).toEqual(today.drawn);
-
-    const onePass: ExportOptions = { engine: "file-sequence-v1" };
-    const before = await handed(
-      buildRenderCommand(timeline, "/out.mp4", onePass),
-      "one-pass-today",
-    );
-    const after = await handed(
-      buildRenderCommand(timeline, "/out.mp4", { ...onePass, memoryCeiling: ceiling }),
-      "one-pass-within",
-    );
-    expect(after.length).toBe(4 * 30);
-    expect(after).toEqual(before);
   }, 600_000);
 
-  it("keeps a 4K export of 16 layers under its ceiling, holding no more beyond today's command than the budget counted its decoders at", async () => {
+  it("keeps a 4K export of 16 layers in one pass on the graphics chip under its ceiling, holding no more beyond today's command than the budget counted its decoders at", async () => {
     const timeline = await loaded(sixteen());
-    const built = buildRenderCommand(timeline, "/out.mp4", {
-      ...CHIP_STREAMED,
+    const todayPlan = buildRenderCommand(timeline, "/out.mp4", CHIP_ONE_PASS);
+    const withinPlan = buildRenderCommand(timeline, "/out.mp4", {
+      ...CHIP_ONE_PASS,
       memoryCeiling: CEILING_CAP_BYTES,
     });
-    const today = await parts(
-      buildRenderCommand(timeline, "/out.mp4", CHIP_STREAMED),
-      "sixteen-today",
-    );
-    const within = await parts(built, "sixteen-within");
-    // The budget gave the 16 decoders more than one thread each, and every frame is today's.
-    const threads = inputThreads(within.args[0]).filter((entry) => /uhd\.mp4$/.test(entry.input));
+    expect(todayPlan.steps).toBeUndefined();
+    const today = await handed(todayPlan, "sixteen-today");
+    const within = await handed(withinPlan, "sixteen-within");
+    // The budget gave the 16 decoders more than today's one thread each, and every frame is today's.
+    const threads = clipThreads(withinPlan.args);
     expect(threads).toHaveLength(16);
+    expect(clipThreads(todayPlan.args).every((entry) => entry.threads === 1)).toBe(true);
     expect(threads.every((entry) => entry.threads !== null && entry.threads > 1)).toBe(true);
     expect(within.drawn).toEqual(today.drawn);
-    expect(within.drawn.flat().length).toBe(2 * 30);
+    expect(within.drawn.length).toBe(2 * 30);
     console.log(
-      `[decoder budget] 4K x 16 layers: part peak today ${today.peak} B, under an 8 GiB ceiling ${within.peak} B (decoder threads ${threads[0].threads})`,
+      `[decoder budget] 4K x 16 layers in one pass: peak today ${today.peak} B, under an 8 GiB ceiling ${within.peak} B (decoder threads ${threads[0].threads})`,
     );
     // Where the system reads a process's peak (Windows, Linux; not macOS): under the ceiling, and what it held beyond today's command is no more
     // than the budget counted its decoders at (clips x threads x the decoded frame x FRAMES_PER_THREAD), which is itself inside the share.

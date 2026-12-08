@@ -59,8 +59,8 @@ export function finalEncoderPolicy(
 // where there are few inputs to decode and bounds the memory where there are many. Up to FRAME_THREADED_INPUTS_MAX inputs a command keeps
 // ffmpeg's defaults, so the commands of small projects do not change. The streamed engine decodes every input on one thread. A count that is not
 // a whole number of inputs gets the most conservative answer, one thread. This is the count of a command built with no memory ceiling, and the
-// floor of one that has one: an export planned on a PC whose free memory was read raises it to what a share of its ceiling holds
-// (decoderBudget.ts, art-daddy/backlog#474).
+// floor of one that has one: a one-pass export the graphics chip encodes, planned on a PC whose free memory was read, raises it to what a share of
+// its ceiling holds (decoderBudget.ts, art-daddy/backlog#474).
 export const FRAME_THREADED_INPUTS_MAX = 2;
 export const DECODER_FRAME_THREAD_BUDGET = 24;
 
@@ -696,9 +696,10 @@ export interface ExportOptions {
   /** How gentle the export runs (exportPlan.ts): 0, the default, is today's command; 1 and 2 use fewer decoder
    *  and encoder threads, so less memory, and change nothing else about what is made. */
   rung?: Rung;
-  /** The ceiling of what this export may use (exportPlan.ts `ceilingBytes` of the memory free when it was planned), in bytes: the clips' decoders
-   *  get as many threads as fit in a share of it (decoderBudget.ts). Set by one place, the export's planner (render.ts `planned`); absent (every
-   *  other build, and a PC whose free memory cannot be read) is today's thread counts, byte for byte. */
+  /** The ceiling of what this export may use (exportPlan.ts `ceilingBytes` of the memory free when it was planned), in bytes: in a one-pass
+   *  command the graphics chip encodes, the clips' decoders get as many threads as fit in a share of it (decoderBudget.ts); every other command
+   *  ignores it. Set by one place, the export's planner (render.ts `planned`); absent (every other build, and a PC whose free memory cannot be
+   *  read) is today's thread counts, byte for byte. */
   memoryCeiling?: number;
   resolution?: ExportResolution;
   quality?: ExportQuality;

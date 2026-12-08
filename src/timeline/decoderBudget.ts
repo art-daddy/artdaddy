@@ -9,8 +9,13 @@
 // The budget gives a command as many threads as fit in a share of what the export may use: video inputs x threads x the source's decoded frame x
 // the frames a thread holds stays inside DECODER_SHARE of the plan's ceiling (exportPlan.ts `ceilingBytes` of the memory free when the export was
 // planned). A PC with room gives every clip many threads; a small one fewer; the rungs cap it further (exportPlan.ts `RUNG_THREAD_CAPS`); and it
-// never gives fewer threads than today's rule, so no export gets slower or leaner than it was. A thread count changes how a frame is decoded,
-// never what it is.
+// never gives fewer threads than today's rule. A thread count changes how a frame is decoded, never what it is.
+//
+// Where it applies (render.ts `buildSingleRenderCommand`): only a one-pass command the graphics chip encodes, where the clips' decoders set the
+// pace. Measured in the app, same-window pairs on this PC (8 Dec 2026): that 2-minute edit on the chip took 44 to 64 s against 84 to 108 s. Where
+// x264 encodes, it is the slowest stage and takes every processor it can, and in a streamed export the final paces its parts: there the same
+// threads took processor time from them, so the edit on x264 took 110 to 137 s against 101 to 111 s and a 10-minute vertical edit streamed on the
+// chip 619 to 755 s against 506 to 568 s. Those commands keep today's counts.
 //
 // FRAMES_PER_THREAD is measured (8 Dec 2026, the shipped ffmpeg, a streamed part's own command with its clips on 1 to 8 threads and ffmpeg's own,
 // the peak working set of the process): what the part held beyond today's command, plus about two frames a clip for its one thread today, came to
