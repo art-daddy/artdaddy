@@ -82,8 +82,8 @@ describe("api base configuration", () => {
 // to the local one. VITE_API_BASE_URL still wins, so the lanes and the release workflows that set it keep the server
 // they name.
 describe("the server a build talks to by default", () => {
-  const PRODUCTION =
-    "https://akaru-server.ambitioustree-4d826744.centralindia.azurecontainerapps.io";
+  // Our own name for the production server, not the hosting provider's, which earlier apps call (src/api/config.ts).
+  const PRODUCTION = "https://api.artdaddy.app";
   const LOCAL = "http://127.0.0.1:8000";
   /** What the shell tells the page (build_profile.rs `page_script`), or no shell at all. */
   const SHELLS = [{ production: true }, { production: false }, undefined] as const;
@@ -110,12 +110,44 @@ describe("the server a build talks to by default", () => {
     return { first: apiBase(), shipped: defaultApiBase() };
   }
 
-  it("is the production server in the shipped app, as it always was", async () => {
-    // Written out: the release workflows set the same address, and nothing here may move an installed app's server.
+  it("is the production server, by our own name, in the shipped app", async () => {
+    // Written out: the release workflows set the same address (brand.drift.test.ts), and only a new app moves an
+    // installed app's server.
     expect(await pageBuilt("production", undefined, { production: true })).toEqual({
       first: PRODUCTION,
       shipped: PRODUCTION,
     });
+  });
+
+  it("sends the shipped app's requests to our own name, and never tries a failed one again under another", async () => {
+    // The outcome, not the setting: the address a real request leaves with.
+    vi.stubEnv("MODE", "production");
+    vi.stubEnv("VITE_API_BASE_URL", undefined);
+    vi.stubGlobal("__ARTDADDY_BUILD__", { production: true });
+    const { api } = await import("./client");
+    const sent: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        sent.push(url);
+        return new Response('{"ok":true}', { status: 200 });
+      }),
+    );
+    await api.health();
+    expect(sent).toEqual([`${PRODUCTION}/health`]);
+
+    // Our name not answering (no record yet, a bad certificate, an outage) is no reason to try the hosting provider's:
+    // once the server moves, that name reaches the old one.
+    sent.length = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        sent.push(url);
+        throw new TypeError("Failed to fetch");
+      }),
+    );
+    await expect(api.health()).rejects.toThrow("Failed to fetch");
+    expect(sent).toEqual([`${PRODUCTION}/health`]);
   });
 
   it("is the local server for the shipped app's page in a test build's shell (a release build under a QA identifier, `tauri build --debug`)", async () => {
