@@ -7,6 +7,12 @@
 // (the .ass libass burns in, byte for byte) and the preview's text layer at every quarter second. It is never
 // regenerated to make it pass; a case whose drawing changes on purpose is a decision, made with its own evidence.
 //
+// The six cases after "three runs in their own font, size, underline and outline" (art-daddy/backlog#479, round 2 of
+// art-daddy/artdaddy#145) were written once by the code at 573ef286, before the runs' shares of a caption's time were
+// rounded once against its whole centiseconds: two long captions that lose their last word (plain, and with a hero),
+// times in frames as add_captions writes them, seven runs of word highlight, explicit times that add up past the
+// caption, and a caption whose length is not a whole number of centiseconds.
+//
 // What it protects: content already written one word per run (what add_captions writes) reveals exactly as it
 // did, and every build that is not word by word (a whole line, word highlight, karaoke, typewriter, append,
 // phrase chunks, a styled run) draws exactly as it did. Only a run that holds several words under a word-by-word
@@ -36,7 +42,8 @@ import { buildScene } from "../preview/scene";
 type Any = any;
 
 const FPS = 30;
-/** Every clip runs frames 0 to 60 (two seconds), so a quarter-second sample lands inside every step. */
+/** Every clip runs frames 0 to 60 (two seconds), so a quarter-second sample lands inside every step, unless a case
+ *  sets its own `timeline_out` (the long captions of art-daddy/backlog#479): then the preview is sampled over it. */
 const OUT = 60;
 
 const runs = (words: string[]) => words.map((text) => ({ text }));
@@ -145,6 +152,47 @@ const CASES: Record<string, Any> = {
       { text: "subscribe" },
     ],
   },
+  // How the runs of a karaoke or reveal caption share its time (art-daddy/backlog#479, round 2 of #480): written by
+  // the code at 573ef286, before the runs' shares were rounded once against the caption's whole centiseconds.
+  "sixty words one per run, word-reveal preset, 441 frames": {
+    content: runs(Array.from({ length: 60 }, (_, i) => `w${i + 1}`)),
+    animation: { preset: "word-reveal" },
+    timeline_out: 441,
+  },
+  "sixty words one per run with a hero, word-reveal preset, 441 frames": {
+    content: Array.from({ length: 60 }, (_, i) =>
+      i === 29 ? { text: `w${i + 1}`, emphasis: true } : { text: `w${i + 1}` },
+    ),
+    animation: { preset: "word-reveal", emphasis: { kind: "color", color: "#ffd400" } },
+    timeline_out: 441,
+  },
+  "one word per run, times in frames as add_captions writes them": {
+    content: [
+      { text: "Like", t_in: 0, t_out: 4 / 30 },
+      { text: "and", t_in: 5 / 30, t_out: 9 / 30 },
+      { text: "subscribe", t_in: 12 / 30, t_out: 20 / 30 },
+      { text: "now", t_in: 21 / 30, t_out: 27 / 30 },
+    ],
+    animation: { preset: "word-reveal" },
+  },
+  "seven runs, word-highlight preset": {
+    content: runs(["one", "two", "three", "four", "five", "six", "seven"]),
+    animation: { preset: "word-highlight" },
+  },
+  "one word per run, explicit times that add up past the caption": {
+    content: [
+      { text: "Like", t_in: 0, t_out: 1.5 },
+      { text: "and", t_in: 0, t_out: 1.2 },
+      { text: "subscribe", t_in: 0, t_out: 0.9 },
+    ],
+    animation: { build: "word-by-word", timing: "explicit" },
+  },
+  "one run, word-reveal preset, 61 frames from frame 2": {
+    content: runs(["Like and subscribe"]),
+    animation: { preset: "word-reveal" },
+    timeline_in: 2,
+    timeline_out: 63,
+  },
   "text field, word-by-word build, with a raw ASS override": {
     text: "Like and subscribe",
     raw_ass: "{\\c&H2020FF&}Like and subscribe",
@@ -173,7 +221,8 @@ function drawn(clip: Any) {
   const ass = buildRenderCommand(seconds, "/o.mp4").assFiles.map((f) => `${f.name}\n${f.content}`);
   const text = resolveRenderPlan(seconds).clips[0].text!;
   const preview: Record<string, unknown> = {};
-  for (let q = 0; q < (OUT / FPS) * 4; q++) {
+  const out = typeof clip.timeline_out === "number" ? clip.timeline_out : OUT;
+  for (let q = 0; q < (out / FPS) * 4; q++) {
     const at = q / 4 + 0.125;
     preview[at.toFixed(3)] = JSON.parse(
       JSON.stringify(buildScene(tl, at, new Map()).textLayers[0] ?? null),
