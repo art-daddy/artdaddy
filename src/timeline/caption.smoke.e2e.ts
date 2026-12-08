@@ -164,6 +164,25 @@ async function inkBox(
   });
 }
 
+/** The gray (luma) pixels of the frame at `t`, row by row. */
+async function gray(ff: string, mp4: string, t: number, w: number, h: number): Promise<Buffer> {
+  return trackProbe(async () => {
+    const raw = path.join(await scratch(), "frame.gray");
+    await run(
+      ff,
+      ["-y", "-ss", String(t), "-i", mp4, "-frames:v", "1", "-f", "rawvideo"].concat([
+        "-pix_fmt",
+        "gray",
+        raw,
+      ]),
+    );
+    const px = await fsp.readFile(raw);
+    if (px.length !== w * h)
+      throw new Error(`Incomplete gray frame: expected ${w * h} bytes, received ${px.length}`);
+    return px;
+  });
+}
+
 /** Stage the plan's .ass + referenced fonts into `cwd` (mirrors runRenderPlan) and render. The graph
  *  references the .ass by BARE name, so it must run with `cwd` = the scratch dir. */
 async function render(ff: string, cwd: string, timeline: Timeline): Promise<string> {
@@ -644,6 +663,107 @@ describe.skipIf(!FF)("caption pixel smoke (bundled libass)", () => {
     expect(rightEarly, "the first Arabic word should be on the right at 0.2s").toBeGreaterThan(150);
     expect(leftEarly, "words not yet revealed must leave the left half empty").toBeLessThan(60);
     expect(leftLate, "the last words should arrive on the left").toBeGreaterThan(150);
+  });
+
+  // art-daddy/backlog#467: a word-by-word caption written as ONE run ("Like and subscribe" with the word-reveal
+  // preset, as the agent often writes it) was burned in whole for its whole time. Read off the exported frames at
+  // each word's time: the ink reaches further right word by word while the first word stays put (the line does not
+  // reflow), and each frame is the picture the same words written one per run give.
+  it("a word-by-word caption written as one run grows a word at a time", async () => {
+    const [W, H] = [640, 240];
+    const caption = (content: unknown) =>
+      ({
+        canvas: { width: W, height: H, fps: 30 },
+        tracks: [
+          {
+            id: "t",
+            kind: "text",
+            z: 0,
+            clips: [
+              {
+                kind: "text",
+                content,
+                timeline_in: 0,
+                timeline_out: 3,
+                animation: { preset: "word-reveal" },
+                style: { color: "#ffffff", font: "Poppins", size: 40 },
+              },
+            ],
+          },
+        ],
+      }) as unknown as Timeline;
+    const one = await render(FF!, await scratch(), caption([{ text: "Like and subscribe" }]));
+    const perWord = await render(
+      FF!,
+      await scratch(),
+      caption([{ text: "Like" }, { text: "and" }, { text: "subscribe" }]),
+    );
+    const times = [0.5, 1.5, 2.5]; // inside the first, second and third word's third of the caption
+    const ink = [];
+    for (const t of times) ink.push(await inkBox(FF!, one, t, W, H));
+    expect(ink[0].width, "the first word is on screen").toBeGreaterThan(20);
+    expect(ink[1].x1, "the second word arrives to the right").toBeGreaterThan(ink[0].x1 + 20);
+    expect(ink[2].x1, "the third word arrives to the right").toBeGreaterThan(ink[1].x1 + 20);
+    for (const box of ink.slice(1))
+      expect(Math.abs(box.x0 - ink[0].x0), "the first word stays where it was").toBeLessThanOrEqual(
+        2,
+      );
+    for (const [i, t] of times.entries()) {
+      const [a, b] = [await gray(FF!, one, t, W, H), await gray(FF!, perWord, t, W, H)];
+      let worst = 0;
+      for (let p = 0; p < a.length; p++) worst = Math.max(worst, Math.abs(a[p] - b[p]));
+      expect(
+        worst,
+        `at ${t} s against the same words one per run (ink ${JSON.stringify(ink[i])})`,
+      ).toBeLessThanOrEqual(8);
+    }
+  });
+
+  // art-daddy/backlog#467, round 2: a run's words take exactly the run's time. Sixty words written as one run over 441
+  // frames each took a rounded 25 centiseconds, 1,476 of the caption's 1,470, so the last word was never burned in.
+  // Near the end the reveal must be the picture of the same words drawn still: every word, the last one included.
+  it("a long word-by-word caption written as one run shows its last word before it ends", async () => {
+    const [W, H] = [640, 360];
+    const words = Array.from({ length: 60 }, (_, i) => `w${i + 1}`).join(" ");
+    const caption = (animation: unknown) =>
+      ({
+        canvas: { width: W, height: H, fps: 30 },
+        tracks: [
+          {
+            id: "t",
+            kind: "text",
+            z: 0,
+            clips: [
+              {
+                kind: "text",
+                content: [{ text: words }],
+                timeline_in: 0,
+                timeline_out: 14.7,
+                ...(animation ? { animation } : {}),
+                style: { color: "#ffffff", font: "Poppins", size: 16 },
+              },
+            ],
+          },
+        ],
+      }) as unknown as Timeline;
+    const reveal = await render(FF!, await scratch(), caption({ preset: "word-reveal" }));
+    const still = await render(FF!, await scratch(), caption(null));
+    // The two files reach this picture by different paths (one changes every quarter second), so the encoder leaves
+    // them a level or a few apart around the glyphs' edges (41 at one pixel, measured). A word drawn in one and not the
+    // other is ink against black: 100 pixels for the last word at this size, before round 2.
+    const t = 14.6; // frame 438 of 441
+    const [a, b] = [await gray(FF!, reveal, t, W, H), await gray(FF!, still, t, W, H)];
+    let lit = 0;
+    let missing = 0;
+    let extra = 0;
+    for (let p = 0; p < a.length; p++) {
+      if (b[p] > 160) lit++;
+      if (b[p] > 160 && a[p] < 64) missing++;
+      if (a[p] > 160 && b[p] < 64) extra++;
+    }
+    expect(lit, "the still caption is on screen").toBeGreaterThan(500);
+    expect(missing, `at ${t} s: ink of the still caption the reveal has not drawn`).toBe(0);
+    expect(extra, `at ${t} s: ink the reveal draws that the still caption has not`).toBe(0);
   });
 
   // UJ-029: a long Japanese caption ran off both edges of the frame, because libass breaks lines only

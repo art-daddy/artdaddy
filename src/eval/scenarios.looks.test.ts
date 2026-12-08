@@ -159,12 +159,14 @@ describe("caption-look eval graders (validated without the model)", () => {
 });
 
 // "Add captions that pop up one word at a time saying like and subscribe" is graded on what the export draws
-// (art-daddy/backlog#406). The renderer reveals a word build one content run per step (renderPlan.ts resolveKaraoke,
-// assCaption.ts), so a caption written as ONE run ("Like and subscribe") is drawn whole from its first frame, whatever
-// its build or preset; a step starts once the runs before it have had their time, so a step left no time inside the
-// caption is never drawn; one-word captions that pop in one after another, or one-word phrase chunks that do, are drawn
-// one word at a time. The clips below are the release batches' own (2026-12-05-release-0-30-1 and
-// 2026-12-04-release-0-30-0, caption_word_by_word) unless they say otherwise.
+// (art-daddy/backlog#406). The renderer reveals a word-by-word build (or the word-reveal preset) a word per step, a run
+// of several words split into its words (art-daddy/backlog#467), and the append and typewriter builds one content run
+// per step (renderPlan.ts resolveKaraoke, assCaption.ts): so a caption written as ONE run ("Like and subscribe") is
+// revealed word by word under word-by-word, and drawn whole from its first frame under append, typewriter or no build;
+// a step starts once the words before it have had their time, so a step left no time inside the caption is never
+// drawn; one-word captions that pop in one after another, or one-word phrase chunks that do, are drawn one word at a
+// time. The clips below are the release batches' own (2026-12-05-release-0-30-1 and 2026-12-04-release-0-30-0,
+// caption_word_by_word) unless they say otherwise.
 describe("caption_word_by_word passes the words popping up one at a time, as the export draws them", () => {
   const graded = (tl: Timeline) => () => byId("caption_word_by_word").expect!(tl);
   const onTracks = (...tracks: Any[][]): Timeline =>
@@ -251,18 +253,9 @@ describe("caption_word_by_word passes the words popping up one at a time, as the
     expect(graded(tl)).not.toThrow();
   });
 
-  // A phrase-chunk caption is drawn one chunk at a time, each chunk its own timed caption with the caption's entrance
-  // (render.ts: a Dialogue per chunk; the preview draws the chunk whose time it is): one word per chunk, popping in, is
-  // one-word captions popping in one after another.
+  // Since art-daddy/backlog#467 a word-by-word build splits a run of several words into its words, so these runs' one-run
+  // captions (drawn whole before it) are revealed a word per step: the export draws them popping up one at a time.
   it.each([
-    ["the phrase-chunks build", line(EACH_WORD, { build: "phrase-chunks", entrance: "pop" })],
-    ["the phrase-chunks preset", line(EACH_WORD, { preset: "phrase-chunks", entrance: "pop" })],
-  ])("one word per chunk, each popping in: %s", (_how, tl) => {
-    expect(graded(tl)).not.toThrow();
-  });
-
-  it.each([
-    // Drawn whole from the first frame: a word build has one step per content run.
     [
       "0.30.1 gpt-6-luna r1: the word-reveal preset on one run",
       line([{ text: "Like and subscribe!" }], { preset: "word-reveal" }),
@@ -283,6 +276,34 @@ describe("caption_word_by_word passes the words popping up one at a time, as the
         timing: "even",
       }),
     ],
+    [
+      "two words to a run, under a word-by-word build",
+      line([{ text: "like and" }, { text: "subscribe" }], { build: "word-by-word" }),
+    ],
+  ])("one caption written in runs of several words, revealed a word per step: %s", (_how, tl) => {
+    expect(graded(tl)).not.toThrow();
+  });
+
+  // A phrase-chunk caption is drawn one chunk at a time, each chunk its own timed caption with the caption's entrance
+  // (render.ts: a Dialogue per chunk; the preview draws the chunk whose time it is): one word per chunk, popping in, is
+  // one-word captions popping in one after another.
+  it.each([
+    ["the phrase-chunks build", line(EACH_WORD, { build: "phrase-chunks", entrance: "pop" })],
+    ["the phrase-chunks preset", line(EACH_WORD, { preset: "phrase-chunks", entrance: "pop" })],
+  ])("one word per chunk, each popping in: %s", (_how, tl) => {
+    expect(graded(tl)).not.toThrow();
+  });
+
+  it.each([
+    // Drawn whole from the first frame: append and typewriter have one step per content run, and one run is one step.
+    [
+      "the typewriter preset on one run",
+      line([{ text: "Like and subscribe!" }], { preset: "typewriter" }),
+    ],
+    [
+      "an append build on one run",
+      line([{ text: "like and subscribe" }], { build: "append", entrance: "pop" }),
+    ],
     ["one run per word with no build", line(EACH_WORD, POP)],
     [
       "a karaoke highlight: every word shows from the start",
@@ -290,7 +311,7 @@ describe("caption_word_by_word passes the words popping up one at a time, as the
     ],
     [
       "a reveal two words at a time",
-      line([{ text: "like and" }, { text: "subscribe" }], { build: "word-by-word" }),
+      line([{ text: "like and" }, { text: "subscribe" }], { build: "append" }),
     ],
     // A reveal's step starts once the words before it have had their own time, held inside the caption (assCaption.ts):
     // a word whose step would start at or after the caption's end is never drawn.
@@ -405,7 +426,7 @@ describe("caption_word_by_word passes the words popping up one at a time, as the
 
   it("says, in the request's words, what the export draws instead", () => {
     const oneRun = line([{ text: "Like and subscribe" }], {
-      build: "word-by-word",
+      build: "append",
       entrance: "pop",
     });
     expect(graded(oneRun)).toThrow(/pop up one at a time.*"like and subscribe" whole/);

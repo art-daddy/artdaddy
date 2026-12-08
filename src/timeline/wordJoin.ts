@@ -113,6 +113,55 @@ export function breakUnspaced(
     .join("\n");
 }
 
+/** A token with no spaces in it, cut where the word-breaker puts the words of its Chinese or Japanese. The pieces
+ *  are the token itself, end to end: what lies between two words (punctuation, an ideographic space) stays on the
+ *  word before it. Two pieces that `joinWords` would put a space between ("iPhone" and "15") stay one. */
+function piecesOf(token: string): string[] {
+  const spans = UNSPACED_CHAR.test(token) ? wordSpans(token) : null;
+  if (!spans || spans.length < 2) return [token];
+  const pieces: string[] = [];
+  spans.forEach((span, i) => {
+    const piece = token.slice(
+      i ? span.start : 0,
+      i + 1 < spans.length ? spans[i + 1].start : token.length,
+    );
+    if (pieces.length && wordGap(pieces[pieces.length - 1], piece) !== "")
+      pieces[pieces.length - 1] += piece;
+    else pieces.push(piece);
+  });
+  return pieces;
+}
+
+/** The words of one run of caption text, as a word-by-word build reveals them: cut at spaces, and between the words
+ *  of Chinese and Japanese. `joinWords` puts them back as the run reads, with each run of spaces made one and the
+ *  spaces at the ends of a line dropped. An authored line break rides on the word after it (on the last word when
+ *  nothing follows), as `breakWords` marks one. A space `joinWords` would not put back, beside Chinese or Japanese,
+ *  is kept next to that script's side of the gap: at the end of the word before, or the start of the word after. A
+ *  run with no words has none. */
+export function splitWords(text: string): string[] {
+  const words: string[] = [];
+  let breaks = "";
+  text
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .forEach((line, i) => {
+      if (i) breaks += "\n";
+      for (const token of line.split(/[ \t]+/)) {
+        if (!token.trim()) continue; // spaces of another kind with no word in them, like a run of spaces
+        const pieces = piecesOf(token);
+        const last = words.length - 1;
+        if (!breaks && last >= 0 && wordGap(words[last], token) === "") {
+          if (UNSPACED_CHAR.test(firstChar(token))) words[last] += " ";
+          else pieces[0] = ` ${pieces[0]}`;
+        }
+        pieces.forEach((piece, j) => words.push(j ? piece : breaks + piece));
+        breaks = "";
+      }
+    });
+  if (breaks && words.length) words[words.length - 1] += breaks;
+  return words;
+}
+
 /** `words` with "\n" put in front of each one that starts a new line when they are drawn joined
  *  (joinWords) in a line `maxWidthPx` wide, so every renderer that joins them draws the same lines.
  *  Only a line holding Chinese or Japanese is broken here; others are left as they are. */
