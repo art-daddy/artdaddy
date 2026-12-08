@@ -1232,6 +1232,17 @@ describe("an export whose command spent extra memory for speed", () => {
     expect(final[at - 1], "the final names its read's threads").toBe("-threads:v");
     return { commands, at, threads: final[at], codec: final[final.lastIndexOf("-c:v") + 1] };
   };
+  /** The slices the producers cut the intermediate into (every command before the final), which they all agree on. */
+  const producersSlices = (commands: string[][]) => {
+    const counts = commands
+      .slice(0, -1)
+      .filter((command) => command.includes("-slices"))
+      .map((command) => command[command.indexOf("-slices") + 1]);
+    expect(counts.length, "the producers cut the intermediate into slices").toBeGreaterThan(0);
+    expect(new Set(counts).size, "every producer cuts it alike").toBe(1);
+    expect(Number(counts[0]), "into several").toBeGreaterThan(1);
+    return counts[0];
+  };
   // This PC's graphics chip passed its test at every size: the app's own rule puts these exports on it.
   beforeEach(() => {
     vi.mocked(findChip).mockImplementation(async (sizeClass) => ({
@@ -1262,7 +1273,10 @@ describe("an export whose command spent extra memory for speed", () => {
     await flush();
     const before = finalOf(t.jobs.submitted[0]);
     expect(before.codec, "the export runs on the chip").toBe(chipVideoArgs("amd", "medium").codec);
-    expect(before.threads, "the export reads its intermediate on several threads").toBe("4");
+    expect(
+      before.threads,
+      "the export reads its intermediate on as many threads as its producers cut it into slices",
+    ).toBe(producersSlices(before.commands));
     t.jobs.exit(first.job_id, -1, OWN_CEILING);
     await flush(40);
 
@@ -1325,7 +1339,8 @@ describe("an export whose command spent extra memory for speed", () => {
     pc.available = 8 * GIB;
     const roomy = await t.exportNow("roomy");
     await flush();
-    expect(finalOf(t.jobs.submitted[3]).threads).toBe("4");
+    const fourth = finalOf(t.jobs.submitted[3]);
+    expect(fourth.threads).toBe(producersSlices(fourth.commands));
     t.jobs.exit(roomy.job_id, 0);
     await whenExportsSettle();
   });
@@ -1366,7 +1381,8 @@ describe("an export whose command spent extra memory for speed", () => {
       useExportJob.getState().setEngine("partition-pipes-v1");
       const first = await t.exportNow();
       await flush();
-      expect(finalOf(t.jobs.submitted[0]).threads).toBe("4");
+      const built = finalOf(t.jobs.submitted[0]);
+      expect(built.threads).toBe(producersSlices(built.commands));
       const descriptor = (t.jobs.submitted[0].meta.telemetry as Any).calibration;
       t.jobs.exit(first.job_id, 0);
       await whenExportsSettle();
