@@ -38,8 +38,16 @@
 // intermediate into more slices, encoded on as many threads and read on as many when the graphics chip encodes: only the plans and the submitted
 // commands of streamed exports whose intermediate is sliced move (sections A and C), whichever encoder the final runs.
 // `exportFullGuard.slices.sha256.json` was printed from the tree after that change: it is the one the four sections below compare with.
-// The last seven describes read the files from disk and check that what differs between neighbours is what that change can reach and
+// Seven describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
 // nothing else.
+//
+// THE FRUGAL FIXTURE. `exportFullGuard.frugal.sha256.json` holds every plan of section A built frugal (render.ts `rebuildFrugal`, ExportOptions
+// `frugal`: the lean attempt the app starts again after a memory stop, and the build its check before a start picks when the memory is short),
+// printed from staging 0a8cffaf, the code the retry (art-daddy/artdaddy#152) landed with, before any later change (9 Dec 2026,
+// art-daddy/backlog#474). A frugal build is today's lean command, byte for byte: it is what an export falls back on when the memory runs short,
+// so a change that makes it hungrier breaks the retry's promise, whatever it does to the export it is built from. EVERY LATER CHANGE KEEPS
+// THIS FIXTURE AS IT IS: a change that moves one of its keys is wrong, never the fixture. Its combined hash is pinned below
+// (FRUGAL_COMBINED), and the last describe builds every frugal plan again and compares it key for key.
 //
 //   check mode (the default): every hash is recomputed and compared with the fixture: every key present and equal, no key extra.
 //   print mode: EXPORT_GUARD_PRINT=<absolute path of a NEW file> writes the hashes there (UTF-8, LF, keys sorted) and compares
@@ -107,7 +115,13 @@ import {
 import type { LeanOptions, LeanProbed } from "./leanOptions";
 import type { Clip, Timeline, Track } from "./model";
 import { setCanvasTool } from "./ops";
-import { buildRenderCommand, encoderOptions, intermediateSlices, type RenderPlan } from "./render";
+import {
+  buildRenderCommand,
+  encoderOptions,
+  intermediateSlices,
+  rebuildFrugal,
+  type RenderPlan,
+} from "./render";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -141,6 +155,12 @@ const UHD60_COMBINED = "bc08c42d43115dfe367f62b03cd2fbdd6f2777701cfbe369ed911b9e
 const ALWAYS_COMBINED = "a4e4d59c61535a7fca8c8f5b22418195caffbba86499847ea0bbef56c90bd170";
 /** The combined hash of the fixture made on 0.28.0, which is kept as the record (see the header). */
 const OLD_COMBINED = "5050b04afc969defc30a2f767c351a22104aeb3717a708f4dd03d1392bacadf5";
+/** Every plan of section A built frugal, printed from staging 0a8cffaf and never printed again (THE FRUGAL FIXTURE in the header). */
+const FRUGAL_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.frugal.sha256.json";
+/** The combined hash of the frugal fixture, set once, when it was printed from staging 0a8cffaf (see the header). */
+const FRUGAL_COMBINED = "bc6ed8d1609944a0bcb71c252dddda9d0a1412b2be64dc9f340353bddb512884";
+/** Print mode for the frugal fixture alone: used once, on staging 0a8cffaf, to make it. */
+const FRUGAL_PRINT_TO = process.env.EXPORT_GUARD_FRUGAL_PRINT;
 const SEED = 20261118;
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -2467,4 +2487,60 @@ describe("what cutting the intermediate into more slices moved: the fixture befo
     ).toEqual(MOVED_BY_THE_SLICES_BY_ENCODER.C);
     expect(movedIn(moved, "C")).toEqual(reach);
   });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A frugal build is today's lean command: every plan of section A built frugal, against THE FRUGAL FIXTURE (see the header), printed from
+// staging 0a8cffaf and never printed again. Recomputed here, so a later change to the builder that moves a frugal command fails here.
+// ---------------------------------------------------------------------------------------------------------------------
+
+const FRUGAL_ABOUT =
+  "Every plan of section A built frugal (render.ts rebuildFrugal, ExportOptions frugal: the lean attempt the app starts again after a memory " +
+  "stop, and the build its check before a start picks when the memory is short), hashed whole like section A, printed from staging 0a8cffaf " +
+  "(art-daddy/artdaddy#152, the retry) on 9 Dec 2026 (art-daddy/backlog#474). A frugal build is today's lean command, byte for byte: " +
+  "never printed again, and no later change may move a key of it.";
+
+/** A row of section A built frugal: the plan `buildA` makes, rebuilt the way the app rebuilds it (`rebuildFrugal`), hashed whole. */
+function runFrugal(row: ARow): Digest {
+  try {
+    const lean = rebuildFrugal(buildA(row));
+    return digest(lean ?? { frugal: "none" }, []);
+  } catch (error) {
+    // A refusal is behaviour too: its message is what is pinned.
+    return digest({ threw: error instanceof Error ? error.message : String(error) }, ["threw"]);
+  }
+}
+
+describe("a frugal build is today's lean command: every plan of section A built frugal is what staging 0a8cffaf built", () => {
+  it("is the frugal fixture key for key, no key more, none less, and its combined hash is the pinned one", () => {
+    const now: Record<string, string> = {};
+    for (const row of aRows()) now[`F|${row.key.slice("A|".length)}`] = runFrugal(row).hash;
+    if (FRUGAL_PRINT_TO) {
+      const hashes: Record<string, string> = {};
+      for (const key of Object.keys(now).sort()) hashes[key] = now[key];
+      const sections = { F: { count: Object.keys(hashes).length } };
+      const text = `${JSON.stringify({ format: 1, about: FRUGAL_ABOUT, sections, combined: combinedOf(hashes), hashes }, null, 1)}\n`;
+      mkdirSync(dirname(FRUGAL_PRINT_TO), { recursive: true });
+      writeFileSync(FRUGAL_PRINT_TO, text, { encoding: "utf8" });
+      return;
+    }
+    const fixture = readFixture(FRUGAL_FIXTURE);
+    expect(fixture.format).toBe(1);
+    expect(fixture.sections.F?.count, "the frugal fixture's own count").toBe(
+      Object.keys(fixture.hashes).length,
+    );
+    expect(
+      fixture.combined,
+      "the frugal fixture's combined hash is the hash of its own lines",
+    ).toBe(combinedOf(fixture.hashes));
+    expect(fixture.combined, "the frugal fixture is not the one pinned in this file").toBe(
+      FRUGAL_COMBINED,
+    );
+    const keys = [...new Set([...Object.keys(fixture.hashes), ...Object.keys(now)])].sort();
+    const differ = keys.filter((key) => fixture.hashes[key] !== now[key]);
+    expect(
+      differ.length,
+      `${differ.length} of ${keys.length} frugal plans differ from staging 0a8cffaf's (${differ.filter((key) => now[key] === undefined).length} no longer built, ${differ.filter((key) => fixture.hashes[key] === undefined).length} not in the fixture). The first: ${differ.slice(0, 10).join(" ; ")}`,
+    ).toBe(0);
+  }, 1_500_000);
 });

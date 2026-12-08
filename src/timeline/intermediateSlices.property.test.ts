@@ -59,10 +59,10 @@ describe("ffv1's test of a slice count, as ported here", () => {
 });
 
 describe("intermediateSlices", () => {
-  it("never asks ffv1 for a slice count it can refuse, and keeps every slice well inside ffv1's limit", () => {
+  it("never asks ffv1 for a slice count it can refuse, and keeps every slice well inside ffv1's limit, for an export and for its frugal build", () => {
     fc.assert(
-      fc.property(side, side, (width, height) => {
-        const slices = intermediateSlices(width, height);
+      fc.property(side, side, fc.boolean(), (width, height, frugal) => {
+        const slices = intermediateSlices(width, height, frugal);
         expect(Number.isInteger(slices) && slices >= 0).toBe(true);
         if (slices === 0) return;
         const grid = ffv1Grid(width, height, slices);
@@ -84,11 +84,27 @@ describe("intermediateSlices", () => {
         for (const [width, height] of [
           [short, long],
           [long, short],
-        ]) {
-          const slices = intermediateSlices(width, height);
-          if (slices > 0)
-            expect(ffv1Grid(width, height, slices), `${width}x${height}: ${slices}`).not.toBeNull();
-        }
+        ])
+          for (const frugal of [false, true]) {
+            const slices = intermediateSlices(width, height, frugal);
+            if (slices > 0)
+              expect(
+                ffv1Grid(width, height, slices),
+                `${width}x${height}: ${slices}`,
+              ).not.toBeNull();
+          }
+  });
+
+  it("cuts a frugal build into today's lean count, 4, wherever the export's own build is sliced, and leaves the rest alone", () => {
+    // Today's lean command (ExportOptions `frugal`) is what staging ran before #148 made the count 8: its producers cut 4 slices on as many
+    // threads. Written out here, not read from render.ts: a frugal build is held to what staging ran, and the same window decides.
+    fc.assert(
+      fc.property(side, side, (width, height) => {
+        const own = intermediateSlices(width, height);
+        expect(intermediateSlices(width, height, true), `${width}x${height}`).toBe(own > 0 ? 4 : 0);
+      }),
+      { numRuns: 3000 },
+    );
   });
 
   it("does not depend on orientation", () => {
