@@ -17,10 +17,11 @@
 // interpreted — WITHOUT dropping characters. The `rawAss` escape hatch (a clip's explicit `raw_ass`) is
 // the ONLY path that passes override tags through, and only because the author opted in.
 import { exportCell } from "./fontMetrics";
+import { wholeCentiseconds } from "./frames";
 import type { ResolvedRun } from "./renderPlan";
 import { joinMapped, wordGap } from "./wordJoin";
 
-type KaraokeWord = { readonly word: string; readonly durCs: number };
+type KaraokeWord = { readonly word: string; readonly durCs: number; readonly run?: number };
 /** A karaoke word as the gap between words is judged (plain), and as it is written to ASS. */
 const plain = (w: KaraokeWord): string => w.word;
 const escaped = (w: KaraokeWord): string => assEscape(w.word);
@@ -51,12 +52,15 @@ export interface CaptionSpec {
     readonly kind: "pop" | "slide-up" | "slide-left";
     readonly ms: number;
   } | null; // \t / \move
-  readonly karaoke: readonly { readonly word: string; readonly durCs: number }[] | null; // \k word-highlight line
+  /** \k word-highlight line, or a reveal's steps. A word's `run` (a word-by-word caption whose runs carry their own
+   *  look) is the index in `runs` of the run it is drawn in. */
+  readonly karaoke: readonly KaraokeWord[] | null;
   readonly highlightColor: string; // Primary (highlighted) colour a karaoke word turns when reached
   readonly karaokeReveal: boolean; // reveal builds (word-by-word/append/typewriter): unsung words INVISIBLE (vs dim)
-  /** A multi-run caption's per-run styled runs (whole-line build): the Dialogue composes each run inline
-   *  (font/size/colour/marks/outline diffs from the base style + emphasis) instead of the single `text`.
-   *  null = a plain single-run caption. */
+  /** A multi-run caption's per-run styled runs: the Dialogue composes each run inline (font/size/colour/marks/outline
+   *  diffs from the base style + emphasis) instead of the single `text`: the whole line, or, when every karaoke word of
+   *  a reveal names its run, one Dialogue per step with each word in its run's look. null = a plain single-run
+   *  caption. */
   readonly runs: readonly ResolvedRun[] | null;
   /** How a hero run (`emphasis:true`) is marked (animation.emphasis): pop scales, colour/highlight
    *  recolour, box-invert flips to a coloured ring. null = no emphasis treatment. */
@@ -223,7 +227,13 @@ function styleRow(c: CaptionSpec): string {
  *  frame belongs to the card that owns it — and both sides move together, so butted cards stay
  *  butted. The cost is at most 10ms, under a third of a frame at 30fps. */
 export function assTime(sec: number): string {
-  let cs = Math.max(0, Math.floor(sec * 100));
+  return assTimeCs(wholeCentiseconds(sec));
+}
+
+/** Whole centiseconds -> ASS timestamp `H:MM:SS.cc`: a reveal's steps are counted in them (the render plan shares the
+ *  caption's own centiseconds out among its words), so they are written as counted, with no trip through seconds. */
+function assTimeCs(whole: number): string {
+  let cs = whole;
   const h = Math.floor(cs / 360000);
   cs -= h * 360000;
   const m = Math.floor(cs / 6000);
@@ -326,11 +336,47 @@ function runOverride(
   return tags.join("");
 }
 
+/** A reveal's word that is drawn in its run's look: `run` is the run's index in the caption's runs. */
+type RunWord = KaraokeWord & { readonly run: number };
+
+/** Whether every word of a reveal names one of `runs`, the caption's runs that carry their own look. */
+function wordsNameRuns(
+  words: readonly KaraokeWord[],
+  runs: readonly ResolvedRun[],
+): words is readonly RunWord[] {
+  return words.every((w) => w.run !== undefined && runs[w.run] !== undefined);
+}
+
+/** One step of a reveal whose words keep their runs' looks (`looks`, each run's inline override): words 0..`shown`
+ *  drawn, the rest hidden by `\alpha&HFF&`. As the whole line is drawn, a run's words, and the spaces between them,
+ *  sit inside the run's own override block and its `{\r}`, and the gap between two runs is in the style's look. `\r`
+ *  resets the alpha too, so past the last word shown it hides again in the same block. */
+function runsLine(words: readonly RunWord[], looks: readonly string[], shown: number): string {
+  const parts: string[] = [];
+  let hidden = false;
+  words.forEach((w, j) => {
+    const prev = j ? words[j - 1] : null;
+    const enters = !prev || prev.run !== w.run;
+    if (prev) {
+      if (enters && looks[prev.run]) parts.push(hidden ? "{\\r\\alpha&HFF&}" : "{\\r}");
+      parts.push(wordGap(prev.word, w.word));
+    }
+    if (!hidden && j > shown) {
+      parts.push("{\\alpha&HFF&}");
+      hidden = true;
+    }
+    if (enters && looks[w.run]) parts.push(`{${looks[w.run]}}`);
+    parts.push(assEscape(w.word));
+  });
+  if (looks[words[words.length - 1].run]) parts.push("{\\r}");
+  return parts.join("").trimEnd();
+}
+
 /** One caption's Dialogue line(s). The STATIC look (font/size/colour/bold/italic/underline/strike/
  *  spacing/outline/shadow/box) lives in the referenced named Style; the inline override carries only what
  *  a style can't: position (`\pos`/`\an`), wrap margins, entrance motion (`\move`/`\t`), fade (`\fad`),
- *  emphasis scale, and a karaoke line's per-word reveal colours. Wrap width = PlayResX - MarginL -
- *  MarginR. Returns MANY lines only for a reveal build, which needs one per revealed word. */
+ *  emphasis scale, a karaoke line's per-word reveal colours and a run's own look. Wrap width = PlayResX -
+ *  MarginL - MarginR. Returns MANY lines only for a reveal build, which needs one per revealed word. */
 function dialogue(c: CaptionSpec, playResX: number, styleName: string): string[] {
   const start = assTime(c.startSec);
   const end = assTime(Math.max(c.startSec, c.endSec));
@@ -363,14 +409,68 @@ function dialogue(c: CaptionSpec, playResX: number, styleName: string): string[]
     c.scalePct !== 100 ? `\\fscx${Math.round(c.scalePct)}\\fscy${Math.round(c.scalePct)}` : "";
   const fad =
     c.fadeInMs || c.fadeOutMs ? `\\fad(${Math.round(c.fadeInMs)},${Math.round(c.fadeOutMs)})` : "";
+  // A reveal build (word-by-word / append / typewriter) needs each word ABSENT until its moment. `\k` cannot do it: it
+  // only swaps the FILL between Secondary and Primary, so an unsung word keeps its outline and shadow and stays plainly
+  // readable — the opposite of a reveal, and invisible to any test whose style has neither. So emit one Dialogue per
+  // step instead, `body(i)` drawing words 0..i and hiding the not-yet words with `\alpha`, which covers fill + outline +
+  // shadow at once. They stay IN the line so the text keeps its final width and does not reflow as it grows. `fill` is
+  // what the lead block gives the shown words ("" when each word keeps its run's look). The steps are counted in whole
+  // centiseconds from the caption's own first one, as the plan shared them out: word k's step starts at the caption's
+  // start as written plus the words' centiseconds before it, which the plan makes that word's own time on the timeline
+  // cut once, and which the preview reads too. Nothing here cuts a time a second time (2.51 s is 250.99999999999997
+  // centiseconds as a float).
+  const reveal = (
+    words: readonly KaraokeWord[],
+    fill: string,
+    body: (i: number) => string,
+  ): string[] => {
+    const lo = wholeCentiseconds(c.startSec);
+    const hi = Math.max(lo, wholeCentiseconds(c.endSec));
+    let acc = 0;
+    const bounds = words.map((w) => {
+      const at = Math.min(hi, lo + Math.floor(acc));
+      acc += Math.max(0, w.durCs);
+      return at;
+    });
+    const last = words.length - 1;
+    const out: string[] = [];
+    for (let i = 0; i <= last; i++) {
+      const from = bounds[i];
+      const to = i === last ? hi : bounds[i + 1];
+      if (to <= from) continue; // a zero-length step would render nothing
+      // Motion and fade belong to the CAPTION, not to each step: sliding or popping on every word
+      // would re-trigger the entrance N times, and a per-step \fad would strobe.
+      const first = out.length === 0;
+      const stepPos = first ? posTag : `\\pos(${x},${y})`;
+      const stepPop = first ? popTag : "";
+      const fin = first ? Math.round(c.fadeInMs) : 0;
+      const fout = i === last ? Math.round(c.fadeOutMs) : 0;
+      const stepFad = fin || fout ? `\\fad(${fin},${fout})` : "";
+      const ovr = `{\\an${an}${stepPos}${fill}${emphScale}${stepPop}${stepFad}}`;
+      out.push(
+        `Dialogue: 0,${assTimeCs(from)},${assTimeCs(to)},${styleName},,${margin},${margin},0,,${ovr}${body(i)}`,
+      );
+    }
+    if (out.length) return out;
+    // Every step was zero-length (all durations 0): show the whole line rather than nothing.
+    const ovr = `{\\an${an}${posTag}${fill}${emphScale}${popTag}${fad}}`;
+    return [`Dialogue: 0,${start},${end},${styleName},,${margin},${margin},0,,${ovr}${body(last)}`];
+  };
   if (c.runs && c.runs.length) {
+    const runs = c.runs;
+    const looks = runs.map((run) => runOverride(run, c, c.emphasisSpec));
+    // A word-by-word caption whose runs carry their own look (art-daddy/backlog#480): a Dialogue per step, each word
+    // in its run's look from its time on. Its last step draws the whole line below.
+    const words = c.karaokeReveal ? c.karaoke : null;
+    if (words && words.length && wordsNameRuns(words, runs))
+      return reveal(words, "", (i) => runsLine(words, looks, i));
     // Multi-run whole-line: the base look lives in the style; each run adds its inline diff, then {\r}
     // resets to the style. Position/motion/fade lead once. (Per-run styling is export-authoritative; the
     // preview draws the joined base-styled line — a NAMED residual.)
     const parts: string[] = [`{\\an${an}${posTag}${emphScale}${popTag}${fad}}`];
-    c.runs.forEach((run, i) => {
-      if (i) parts.push(wordGap(c.runs![i - 1].text, run.text));
-      const ov = runOverride(run, c, c.emphasisSpec);
+    runs.forEach((run, i) => {
+      if (i) parts.push(wordGap(runs[i - 1].text, run.text));
+      const ov = looks[i];
       if (ov) parts.push(`{${ov}}`);
       parts.push(assEscape(run.text));
       if (ov) parts.push("{\\r}");
@@ -381,51 +481,13 @@ function dialogue(c: CaptionSpec, playResX: number, styleName: string): string[]
   }
   if (c.karaoke && c.karaoke.length) {
     const words = c.karaoke;
-    if (c.karaokeReveal) {
-      // A reveal build (word-by-word / append / typewriter) needs each word ABSENT until its moment.
-      // `\k` cannot do it: it only swaps the FILL between Secondary and Primary, so an unsung word keeps
-      // its outline and shadow and stays plainly readable — the opposite of a reveal, and invisible to
-      // any test whose style has neither. So emit one Dialogue per step instead, and hide the not-yet
-      // words with `\alpha`, which covers fill + outline + shadow at once. They stay IN the line so the
-      // text keeps its final width and does not reflow as it grows.
-      const lo = c.startSec;
-      const hi = Math.max(c.startSec, c.endSec);
-      const clamp = (s: number): number => Math.min(hi, Math.max(lo, s));
-      let acc = 0;
-      const bounds = words.map((w) => {
-        const at = clamp(lo + acc / 100);
-        acc += Math.max(0, w.durCs);
-        return at;
-      });
-      const last = words.length - 1;
-      const out: string[] = [];
-      for (let i = 0; i <= last; i++) {
-        const from = bounds[i];
-        const to = i === last ? hi : bounds[i + 1];
-        if (to <= from) continue; // a zero-length step would render nothing
-        // Motion and fade belong to the CAPTION, not to each step: sliding or popping on every word
-        // would re-trigger the entrance N times, and a per-step \fad would strobe.
-        const first = out.length === 0;
-        const stepPos = first ? posTag : `\\pos(${x},${y})`;
-        const stepPop = first ? popTag : "";
-        const fin = first ? Math.round(c.fadeInMs) : 0;
-        const fout = i === last ? Math.round(c.fadeOutMs) : 0;
-        const stepFad = fin || fout ? `\\fad(${fin},${fout})` : "";
+    if (c.karaokeReveal)
+      return reveal(words, `\\1c${assColour(c.highlightColor)}\\1a&H00&`, (i) => {
         const shown = joinMapped(words.slice(0, i + 1), plain, escaped);
         const hidden = joinMapped(words.slice(i + 1), plain, escaped);
         const gap = hidden ? wordGap(words[i].word, words[i + 1].word) : "";
-        const tail = hidden ? `${gap}{\\alpha&HFF&}${hidden}` : "";
-        const ovr = `{\\an${an}${stepPos}\\1c${assColour(c.highlightColor)}\\1a&H00&${emphScale}${stepPop}${stepFad}}`;
-        out.push(
-          `Dialogue: 0,${assTime(from)},${assTime(to)},${styleName},,${margin},${margin},0,,${ovr}${shown}${tail}`,
-        );
-      }
-      if (out.length) return out;
-      // Every step was zero-length (all durations 0): show the whole line rather than nothing.
-      const all = joinMapped(words, plain, escaped);
-      const ovr = `{\\an${an}${posTag}\\1c${assColour(c.highlightColor)}\\1a&H00&${emphScale}${popTag}${fad}}`;
-      return [`Dialogue: 0,${start},${end},${styleName},,${margin},${margin},0,,${ovr}${all}`];
-    }
+        return hidden ? `${shown}${gap}{\\alpha&HFF&}${hidden}` : shown;
+      });
     // Word-highlight karaoke: each word starts DIM (Secondary = base colour @50% alpha) and turns full
     // highlight (Primary = highlightColor) as the \k sweep reaches it (durations in centiseconds). The
     // reveal colours are inline (they differ from the style's static Primary); the style supplies
