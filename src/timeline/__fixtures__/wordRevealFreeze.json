@@ -1358,22 +1358,25 @@
   },
   "one word per run, a hero word": {
     "ass": [
-      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,75.77,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,S0,,64,64,0,,{\\an5\\pos(640,360)}Like {\\1c&H00D4FF&}and{\\r} subscribe\n"
+      "cap_band0.ass\n[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: S0,Poppins,75.77,&H00FFFFFF,&HFFFFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,-1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:00.67,S0,,64,64,0,,{\\an5\\pos(640,360)}Like {\\alpha&HFF&}{\\1c&H00D4FF&}and{\\r\\alpha&HFF&} subscribe\nDialogue: 0,0:00:00.67,0:00:01.34,S0,,64,64,0,,{\\an5\\pos(640,360)}Like {\\1c&H00D4FF&}and{\\r} {\\alpha&HFF&}subscribe\nDialogue: 0,0:00:01.34,0:00:02.00,S0,,64,64,0,,{\\an5\\pos(640,360)}Like {\\1c&H00D4FF&}and{\\r} subscribe\n"
     ],
     "plan": {
       "text": "Like and subscribe",
       "karaoke": [
         {
           "word": "Like",
-          "durCs": 67
+          "durCs": 67,
+          "run": 0
         },
         {
           "word": "and",
-          "durCs": 67
+          "durCs": 67,
+          "run": 1
         },
         {
           "word": "subscribe",
-          "durCs": 67
+          "durCs": 67,
+          "run": 2
         }
       ],
       "karaokeReveal": true

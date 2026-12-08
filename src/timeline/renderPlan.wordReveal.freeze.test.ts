@@ -10,12 +10,19 @@
 // What it protects: content already written one word per run (what add_captions writes) reveals exactly as it
 // did, and every build that is not word by word (a whole line, word highlight, karaoke, typewriter, append,
 // phrase chunks, a styled run) draws exactly as it did. Only a run that holds several words under a word-by-word
-// build may change.
+// build may change, and (art-daddy/backlog#480) a caption whose runs carry their own look under it.
 //
 // art-daddy/backlog#480 (the owner, 8 Dec 2026: "A. The export reveals them word by word, keeping each word's
 // style") added the cases after "two runs, one in its own colour": runs that carry their own look (a style, or a
 // hero) under every build that is not word by word. Their entries were written once, by the code at a6445d8a
 // (art-daddy/artdaddy#141's head), before styled runs were split, and are held the same way.
+//
+// One entry moved on purpose with #480, by its rule "styled runs now split into words", and only it: "one word per
+// run, a hero word". Its export was one whole-line Dialogue from 0 to 2 s; it is now three steps at the times the same
+// words without the hero take (0.67 s and 1.34 s), "and" in the emphasis colour from its own step on, and the last
+// step's text is the old whole line's, byte for byte. Its plan's words are the same words at the same durations, each
+// naming its run (`run`). Its preview did not move (it already revealed a run, here a word, at a time). Putting back
+// only renderPlan.ts and assCaption.ts of a6445d8a gives back the old entry exactly.
 import { describe, expect, it } from "vitest";
 
 import freezeData from "./__fixtures__/wordRevealFreeze.json";

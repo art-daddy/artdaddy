@@ -123,19 +123,23 @@ export interface ResolvedText {
     readonly scalePct: number;
   } | null;
   /** A karaoke caption's words with their highlight durations in centiseconds: a `build:"word-highlight"` caption's
-   *  content[] a run per syllable, and a reveal's steps (a run each, a word each under word-by-word when no run carries
-   *  its own look). The exporter builds one \k line (words dim until the sweep reaches them), or one Dialogue per step
-   *  for a reveal; the preview sweeps the same words. null = not a karaoke clip. */
-  readonly karaoke: readonly { readonly word: string; readonly durCs: number }[] | null;
+   *  content[] a run per syllable, and a reveal's steps (a run each, a word each under word-by-word). The exporter
+   *  builds one \k line (words dim until the sweep reaches them), or one Dialogue per step for a reveal; the preview
+   *  sweeps the same words. `run`, set on every word of a word-by-word caption whose runs carry their own look, is the
+   *  index in `runs` of the run the word comes from: the export draws the word in that run's look. null = not a
+   *  karaoke clip. */
+  readonly karaoke:
+    readonly { readonly word: string; readonly durCs: number; readonly run?: number }[] | null;
   /** Word-REVEAL karaoke (word-by-word / append / typewriter): unsung words are INVISIBLE until the \k
    *  sweep reaches them (secondary transparent), vs word-highlight's DIM unsung. Only meaningful when
    *  `karaoke != null`. */
   readonly karaokeReveal: boolean;
-  /** A multi-run caption's content[] resolved into per-run styled runs (whole-line build): each run
-   *  carries its FULL resolved style (base + per-run override) + emphasis flag. null for a single-run /
-   *  plain caption (the flat `text` + base style is identical and simpler). The exporter composes one
-   *  Dialogue with per-run inline overrides; the preview draws the joined base-styled line (per-run
-   *  styling is export-authoritative — a NAMED residual, like curves/LUT). */
+  /** A multi-run caption's content[] resolved into per-run styled runs (every build but phrase-chunks and
+   *  word-highlight, which own their timed paths): each run carries its FULL resolved style (base + per-run override)
+   *  + emphasis flag. null for a single-run / plain caption (the flat `text` + base style is identical and simpler). The
+   *  exporter composes one Dialogue with per-run inline overrides, or under word-by-word one per step, each word in its
+   *  run's look (`karaoke[].run`); the preview draws the joined base-styled line (per-run styling is export-authoritative
+   *  — a NAMED residual, like curves/LUT). */
   readonly runs: readonly ResolvedRun[] | null;
   readonly rawAss: string; // a clip's raw_ass override string (verbatim escape hatch), or ""
   readonly rawStyle: Record<string, unknown>;
@@ -585,9 +589,9 @@ function resolveEmphasis(anim: Record<string, unknown>): ResolvedText["emphasis"
 }
 
 /** Builds that step a WORD at a time (art-daddy/backlog#467): a run holding several words is split into them, so a
- *  caption written as one run ("Like and subscribe") reveals word by word instead of all at once. The owner's
- *  choice of 7 Dec 2026 is for the word-by-word build (the word-reveal preset sets it); append and typewriter still
- *  step a run at a time. */
+ *  caption written as one run ("Like and subscribe") reveals word by word instead of all at once, whatever look its
+ *  runs carry (art-daddy/backlog#480). The owner's choices of 7 and 8 Dec 2026 are for the word-by-word build (the
+ *  word-reveal preset sets it); append and typewriter still step a run at a time. */
 const WORD_STEP_BUILDS: ReadonlySet<unknown> = new Set(["word-by-word"]);
 
 /** A caption written as one string, `content` as a string or a title's `text`: one run, as the tool text says ("a
@@ -605,7 +609,8 @@ function oneRun(clip: Clip): Array<{ text: string }> | null {
 }
 
 /** Whether any run of a caption carries a look of its own: a `style`, or `emphasis` (a hero run). The export then
- *  draws the caption from its runs (resolveRuns), whole, under every build that has no timed path of its own. */
+ *  draws the caption from its runs (resolveRuns), each in its look: whole under every build that has no timed path of
+ *  its own, and a word per step under word-by-word, where every word names its run (resolveKaraoke). */
 function runsCarryLook(content: unknown): boolean {
   return (
     Array.isArray(content) &&
@@ -629,9 +634,11 @@ function runsCarryLook(content: unknown): boolean {
  *  before the run ends. So the run ends where it did, no other run moves, and every word is drawn before its run ends;
  *  a word left with no centisecond of its own (more words than centiseconds) comes on with the next one. Where the
  *  centiseconds divide evenly among the words, a caption written as one run draws exactly as the same words written
- *  one per run. Runs that carry their own look are not split (runsCarryLook): the export draws such a caption whole
- *  from its runs, so a split would reveal in the preview what the export never reveals. Such a caption draws as it did
- *  before the split (one run: whole in both; several: whole in the export, run by run in the preview, a known gap). */
+ *  one per run. Runs that carry their own look are split the same way (art-daddy/backlog#480: the owner's choice of
+ *  8 Dec 2026, "the export reveals them word by word, keeping each word's style"), and each of their words names its
+ *  run (`run`, its index in content[] and so in resolveRuns' runs), so the export draws it in that run's look. The
+ *  preview reveals the same words at the same times, all in the caption's look, or all in the emphasis colour when one
+ *  is set (it draws no run's own look: the named residual above, the preview hub's row 11). */
 function resolveKaraoke(
   clip: Clip,
   caseMode: "upper" | "lower" | "none",
@@ -645,13 +652,14 @@ function resolveKaraoke(
     anim.build !== "typewriter"
   )
     return null;
-  const byWord = WORD_STEP_BUILDS.has(anim.build) && !runsCarryLook(clip.content);
+  const byWord = WORD_STEP_BUILDS.has(anim.build);
   const content: readonly unknown[] | null = Array.isArray(clip.content)
     ? clip.content
     : byWord
       ? oneRun(clip)
       : null;
   if (!content || content.length < 1) return null;
+  const looks = byWord && runsCarryLook(content);
   const explicit = anim.timing === "explicit" || anim.timing === "transcript";
   const n = content.length;
   return content.flatMap((rawItem, i) => {
@@ -674,19 +682,21 @@ function resolveKaraoke(
       spanSec = durSec / n;
     }
     const durCs = Math.max(1, Math.round(spanSec * 100));
+    const run = looks ? { run: i } : {};
     const words = byWord ? splitWords(word) : [];
-    if (words.length < 2) return [{ word, durCs }];
+    if (words.length < 2) return [{ word, durCs, ...run }];
     const m = words.length;
     const startCs = (j: number): number =>
       j === m ? durCs : Math.min(durCs - 1, Math.round((durCs * j) / m));
-    return words.map((w, j) => ({ word: w, durCs: startCs(j + 1) - startCs(j) }));
+    return words.map((w, j) => ({ word: w, durCs: startCs(j + 1) - startCs(j), ...run }));
   });
 }
 
-/** Parse a multi-run caption's content[] into per-run styled runs (whole-line build only — phrase-chunks
- *  and word-highlight own their timed paths). Each run's style resolves the item's `style` ON TOP of the
- *  clip base (unset fields inherit base). Returns null unless a per-run style/emphasis is actually
- *  present, so a plain content array still uses the simpler joined-text path. */
+/** Parse a multi-run caption's content[] into per-run styled runs (every build but phrase-chunks and word-highlight,
+ *  which own their timed paths: the export draws the runs whole, or under word-by-word a word per step, each word in
+ *  its run's look). Each run's style resolves the item's `style` ON TOP of the clip base (unset fields inherit base).
+ *  Returns null unless a per-run style/emphasis is actually present, so a plain content array still uses the simpler
+ *  joined-text path. */
 function resolveRuns(
   clip: Clip,
   base: {
@@ -863,7 +873,11 @@ function resolveText(clip: Clip, cw: number, ch: number, durSec: number): Resolv
   const chunks =
     resolveChunks(clip, caseMode, durSec)?.map((c) => ({ ...c, text: fit(c.text) })) ?? null;
   const karaoke = fitWords(
-    resolveKaraoke(clip, caseMode, durSec) as Array<{ word: string; durCs: number }> | null,
+    resolveKaraoke(clip, caseMode, durSec) as Array<{
+      word: string;
+      durCs: number;
+      run?: number;
+    }> | null,
     (k) => k.word,
     (k, word) => ({ ...k, word }),
   );
