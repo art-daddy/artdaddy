@@ -118,19 +118,30 @@ async function stepTo(
 }
 
 /** The stage at each of `frames` (stepped on from one to the next), kept (ARTDADDY_QA_FRAMES=<dir>) to compare two
- *  builds. */
+ *  builds. `shows(k, stage, earlier)`, where given, is what the k-th frame must show: the page rasterises a caption's
+ *  new words a moment after the playhead stops, and until then the stage holds the picture it had, still enough to
+ *  pass for settled (on a busy CI runner, right after update_text, "bell" was not yet drawn at frame 120 and was at
+ *  140), so the stage is read again, for up to 15 s, until it shows it; the time to it is the step's time. */
 async function stagesAt(
   qa: AgentRig,
   frames: number[],
   what: string,
   minInk = 30,
+  shows?: (k: number, stage: Look, earlier: Look[]) => boolean,
 ): Promise<Look[]> {
   const out: Look[] = [];
   const keep = process.env.ARTDADDY_QA_FRAMES;
   let at: number | null = null;
-  for (const frame of frames) {
-    const { stage, ms } = await stepTo(qa.page, frame, minInk, at);
+  for (const [k, frame] of frames.entries()) {
+    let { stage, ms } = await stepTo(qa.page, frame, minInk, at);
     at = frame;
+    if (shows) {
+      const since = Date.now() - ms;
+      const deadline = Date.now() + 15_000;
+      while (!shows(k, stage, out) && Date.now() < deadline)
+        stage = await settled(qa.page, frame, minInk);
+      ms = Date.now() - since;
+    }
     record(
       `captions: a step onto a styled word-by-word caption to its picture on the stage [${test.info().project.name}]`,
       ms,
@@ -337,7 +348,14 @@ test.describe("styled word-by-word captions in the preview (art-daddy/backlog#48
         animation: { preset: "word-reveal" },
       },
     ]);
-    const before = await stagesAt(qa, [12, 50, 90, 130], "edit-before");
+    // "Like and" is red (dark to the luma the stage is read by); "subscribe" and "now" come on at 75 and 113.
+    const before = await stagesAt(
+      qa,
+      [12, 50, 90, 130],
+      "edit-before",
+      30,
+      (k, l, earlier) => k < 2 || compare(earlier[k - 1], l).gained > 12,
+    );
     qa.server.script(
       callTools([
         {
@@ -360,7 +378,13 @@ test.describe("styled word-by-word captions in the preview (art-daddy/backlog#48
     await expect.poll(async () => captionText((await saved()) ?? {})).toBe("Hit the bell");
     // Two runs of 75 frames: "Hit", then "the" and "bell" sharing the second.
     const frames = [20, 60, 80, 100, 120, 140];
-    const after = await stagesAt(qa, frames, "edit-after");
+    const after = await stagesAt(
+      qa,
+      frames,
+      "edit-after",
+      30,
+      (k, l, earlier) => (k !== 2 && k !== 4) || compare(earlier[k - 1], l).gained > 12,
+    );
     const steps = after.slice(1).map((l, k) => compare(after[k], l));
     const report = `after update_text: ink ${JSON.stringify(after.map((l) => l.ink))}, steps ${JSON.stringify(steps)}`;
     console.log(`[qa-b480] ${report}`); // eslint-disable-line no-console
@@ -372,7 +396,13 @@ test.describe("styled word-by-word captions in the preview (art-daddy/backlog#48
     await expect
       .poll(async () => captionText((await saved()) ?? {}))
       .toBe("Like and subscribe now");
-    const undone = await stagesAt(qa, [12, 50, 90, 130], "edit-undone");
+    const undone = await stagesAt(
+      qa,
+      [12, 50, 90, 130],
+      "edit-undone",
+      30,
+      (k, l) => apart(l, before[k]) <= 10 + before[k].ink * 0.03,
+    );
     undone.forEach((l, i) =>
       expect(
         apart(l, before[i]),
@@ -381,7 +411,13 @@ test.describe("styled word-by-word captions in the preview (art-daddy/backlog#48
     );
     await qa.page.keyboard.press("ControlOrMeta+Shift+z");
     await expect.poll(async () => captionText((await saved()) ?? {})).toBe("Hit the bell");
-    const redone = await stagesAt(qa, frames, "edit-redone");
+    const redone = await stagesAt(
+      qa,
+      frames,
+      "edit-redone",
+      30,
+      (k, l) => apart(l, after[k]) <= 10 + after[k].ink * 0.03,
+    );
     redone.forEach((l, i) =>
       expect(
         apart(l, after[i]),

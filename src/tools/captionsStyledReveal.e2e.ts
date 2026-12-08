@@ -279,11 +279,12 @@ afterAll(async () => {
 
 const log = (line: string): void => console.log(`[qa-b480] ${line}`); // eslint-disable-line no-console
 
-/** A fresh project at 640x360, 30 fps, with a black clip of `seconds` (with a tone: it has sound) on its video track,
- *  as a person has before asking for a caption. */
+/** A fresh project at 640x360, 30 fps (or `fps`), with a black clip of `seconds` (with a tone: it has sound) on its
+ *  video track, as a person has before asking for a caption. */
 async function project(
   name: string,
   seconds = 5,
+  fps = FPS,
 ): Promise<{ ctx: ClientToolContext; ref: string; dir: string }> {
   const dir = path.join(ROOT, name);
   await fsp.mkdir(dir, { recursive: true });
@@ -291,7 +292,7 @@ async function project(
   await openE2EDoc(dir);
   await ensureTimeline(ctx.store);
   await applyOp(ctx.store, "canvas", (tl) => {
-    tl.canvas = { ...tl.canvas, width: W, height: H, fps: FPS };
+    tl.canvas = { ...tl.canvas, width: W, height: H, fps };
   });
   const bed = await srcSolid(path.join(dir, "bed.mp4"), {
     color: "black",
@@ -397,8 +398,14 @@ async function keepNote(name: string, note: unknown): Promise<void> {
 }
 
 /** One caption on a fresh project, exported and read. */
-async function captionOf(name: string, entry: Rec, seconds = 5, settle = 0): Promise<Series> {
-  const { ctx } = await project(name, seconds);
+async function captionOf(
+  name: string,
+  entry: Rec,
+  seconds = 5,
+  settle = 0,
+  fps = FPS,
+): Promise<Series> {
+  const { ctx } = await project(name, seconds, fps);
   await addText(ctx, entry);
   return seriesOf(
     await exported(ctx, name),
@@ -803,6 +810,40 @@ describe.skipIf(!process.env.VITEST)(
         expect(inkOf(whole.v[4]).n, `${report}: the whole line drew`).toBeGreaterThan(500);
         expect(lacks, report).toBeLessThan(WORD_PX);
         if (hero) expect(sl.yellow ?? 0, `${report}: the hero, last, in yellow`).toBeGreaterThan(8);
+      },
+      300_000,
+    );
+
+    // --- 7. A caption that starts after frame 0, its words timed by their own times, as add_captions writes them (the
+    // confirm of round 2, 8 Dec): the caption's start was floored a centisecond early (69 / 60 s is
+    // 114.99999999999999 cs), and a word starting on a frame came on the frame before. At 60 fps over [69, 129) the
+    // three 20-frame words come on at frames 69, 89 and 109; the hero twin on the same frames, yellow only from its
+    // own. ---
+
+    it.each([
+      ["with no look of their own", false],
+      ["with the last a hero", true],
+    ] as const)(
+      "a caption from frame 69 at 60 fps, three 20-frame words timed by their own times, each on its own frame (%s)",
+      async (how, hero) => {
+        if (!ffmpegAvailable) return;
+        const name = `late-start-60fps-${hero ? "hero" : "plain"}`;
+        const entry = {
+          timeline_in: 69,
+          timeline_out: 129,
+          content: ["Every", "word", "counts"].map((text, i) => ({
+            text,
+            t_in: (20 * i) / 60,
+            t_out: (20 * i + 20) / 60,
+            ...(hero && i === 2 ? { emphasis: true } : {}),
+          })),
+          animation: { preset: "word-reveal", ...(hero ? { emphasis: EMPH("yellow") } : {}) },
+        };
+        const s = await captionOf(name, entry, 3, 0, 60);
+        const report = `${name} (${how}): words arrive at timeline frames ${JSON.stringify(s.at.map((f) => 69 + f))}`;
+        log(report);
+        expect(s.at, `${report}; each is due on its own frame: 69, 89, 109`).toEqual([0, 20, 40]);
+        if (hero) await expectSteps(name, s, [["white"], ["white"], ["yellow"]]);
       },
       300_000,
     );
