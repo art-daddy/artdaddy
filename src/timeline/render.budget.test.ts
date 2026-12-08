@@ -99,6 +99,121 @@ const commands = (plan: RenderPlan): string[][] => [
 ];
 const rank = (threads: number | null): number => threads ?? Infinity;
 
+/** Four seconds with every kind of layer the graph draws (decoderBudget.smoke.e2e.ts draws most of them on real media): a crossfade, a graded,
+ *  rotated, cropped and flipped box with fades, every effect with a chroma key and a motion blur, a dip to black, a zoom blended at 0.8 opacity
+ *  onto a transparent canvas, a still, text and sound. */
+function everyLayer(): Timeline {
+  const clip = (id: string, ref: string, from: number, to: number, extra: object = {}) => ({
+    id,
+    kind: "video",
+    media_ref: ref,
+    source_in: 0,
+    source_out: to - from,
+    timeline_in: from,
+    timeline_out: to,
+    [DECODED_FRAME_FIELD]: HD,
+    ...extra,
+  });
+  return {
+    canvas: { width: 1920, height: 1080, fps: 30 },
+    tracks: [
+      {
+        id: "base",
+        kind: "video",
+        z: 0,
+        clips: [
+          clip("a", "/clip-0.mp4", 0, 2),
+          clip("b", "/clip-1.mp4", 2, 4, { transition_in: { kind: "crossfade", duration: 0.5 } }),
+        ],
+      },
+      {
+        id: "box",
+        kind: "video",
+        z: 1,
+        clips: [
+          clip("c", "/clip-2.mp4", 0, 2, {
+            transform: { position: { x: 0.7, y: 0.3 }, scale: 0.4 },
+            color: { contrast: 1.3, saturation: 1.4, temperature: 5000, vibrance: 0.25 },
+            rotate: 12,
+            crop: { left: 0.1, top: 0.05, right: 0, bottom: 0.1 },
+            flip: { h: true, v: false },
+            fade: { in: 0.3, out: 0.3 },
+          }),
+          clip("d", "/clip-0.mp4", 2, 4, {
+            effects: [
+              { type: "blur", params: { radius: 6 } },
+              { type: "denoise", params: { strength: 5 } },
+              { type: "sharpen", params: { sharpness: 1.2 } },
+              { type: "grain", params: { grain: 20 } },
+              { type: "vignette", params: { vignette: 0.4 } },
+              { type: "clarity", params: { clarity: 0.4, dehaze: 0.2 } },
+              { type: "motion", params: { frames: 3 } },
+              { type: "chroma", params: { color: "#00FF00", similarity: 0.3, blend: 0.1 } },
+            ],
+            transform: { position: { x: 0.3, y: 0.7 }, scale: 0.5 },
+            transition_in: { kind: "dip-to-black", duration: 0.4 },
+          }),
+        ],
+      },
+      {
+        id: "blend",
+        kind: "video",
+        z: 2,
+        clips: [
+          clip("e", "/clip-1.mp4", 0.5, 3.5, {
+            blend: "screen",
+            opacity: 0.8,
+            transform: {
+              position: { x: 0.5, y: 0.5 },
+              scale: [
+                { t: 0, v: 0.3 },
+                { t: 3, v: 0.6 },
+              ],
+            },
+          }),
+        ],
+      },
+      {
+        id: "still",
+        kind: "video",
+        z: 3,
+        clips: [
+          {
+            id: "f",
+            kind: "image",
+            media_ref: "/logo.png",
+            timeline_in: 1,
+            timeline_out: 4,
+            transform: { position: { x: 0.85, y: 0.15 }, scale: 0.2 },
+          },
+        ],
+      },
+      {
+        id: "words",
+        kind: "text",
+        z: 4,
+        clips: [{ id: "t", kind: "text", text: "Hello", timeline_in: 0.5, timeline_out: 3 }],
+      },
+      {
+        id: "music",
+        kind: "audio",
+        z: 5,
+        clips: [
+          {
+            id: "g",
+            kind: "audio",
+            media_ref: "/song.m4a",
+            source_in: 0,
+            source_out: 4,
+            timeline_in: 0,
+            timeline_out: 4,
+          },
+        ],
+      },
+    ],
+  } as Any as Timeline;
+}
+
 describe("a command built under a memory ceiling", () => {
   it("gives a one-pass export's clip decoders what a share of the ceiling holds, never fewer than today's, and leaves every other input alone", () => {
     for (const count of [3, 5, 14, 16, 30]) {
@@ -249,7 +364,7 @@ describe("a command built under a memory ceiling", () => {
     for (const engine of [undefined, "file-sequence-v1", "partition-pipes-v1", "auto"] as const)
       for (const route of routes)
         for (const rung of [0, 1, 2] as const)
-          for (const timeline of [cuts(4, HD), cuts(20, null), cuts(40, HD)]) {
+          for (const timeline of [cuts(4, HD), cuts(20, null), cuts(40, HD), everyLayer()]) {
             const options: ExportOptions = { ...(engine ? { engine } : {}), ...route, rung };
             const today = buildRenderCommand(timeline, "/out.mp4", options);
             const built = buildRenderCommand(timeline, "/out.mp4", {
