@@ -2,10 +2,10 @@
 // many threads as a share of the ceiling holds and, in a streamed export whose final the graphics chip encodes, runs its parts' graphs on
 // ffmpeg's own slice threads. Judged on what the commands make and what they hold, never on their text:
 //   - THE SAME PICTURES: every frame a part draws (its lossless intermediate, what the final reads) and every frame a one-pass export hands its
-//     encoder is the frame today's command makes, over a project of every kind of layer: a crossfade, a dip, a 4K source scaled into a box, a
-//     4:3 source padded, a still, a rotated and cropped clip, a blend over a semi-transparent clip, a grade, every effect, a zoom, fades, sound;
+//     encoder is the frame today's command makes, over a project of every kind of layer: a crossfade, a 4K source scaled into a box, a 4:3
+//     source padded, a still, a rotated, cropped and flipped clip with fades and a grade, every effect, a zoom blended at 0.8 opacity, sound;
 //   - MEMORY: a 4K picture of 16 layers (the largest the exporter promises) built under the largest ceiling there is (8 GiB, a PC with room)
-//     holds no more than the share of that ceiling the decoders were given beyond what today's command holds, and stays under the ceiling.
+//     stays under the ceiling, and holds no more beyond today's command than the budget counted its decoders at (which is inside the share).
 // The final command is not run: it is today's command (render.budget.test.ts), and the chip that would encode it is not on every machine.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/decoderBudget.smoke.e2e.ts
 import { spawn } from "node:child_process";
@@ -20,7 +20,7 @@ import { shippedSidecar } from "../test/sidecars";
 import { ffmpegPolicy } from "../tools/ffmpegPolicy";
 import { nodeFs, nodeRunner } from "../tools/__e2e";
 import { ProjectStoreAccess } from "../tools/store";
-import { DECODER_SHARE } from "./decoderBudget";
+import { DECODER_SHARE, FRAMES_PER_THREAD } from "./decoderBudget";
 import { DECODED_FRAME_FIELD, noteDecodedFrames } from "./decodedFrames";
 import { CEILING_CAP_BYTES, GIB, ceilingBytes } from "./exportPlan";
 import type { ExportOptions } from "./exportOptions";
@@ -361,7 +361,7 @@ describe.runIf(FF)("the decoder budget with the shipped ffmpeg", () => {
     expect(after).toEqual(before);
   }, 600_000);
 
-  it("keeps a 4K export of 16 layers under its ceiling, holding no more beyond today's command than the share its decoders were given", async () => {
+  it("keeps a 4K export of 16 layers under its ceiling, holding no more beyond today's command than the budget counted its decoders at", async () => {
     const timeline = await loaded(sixteen());
     const built = buildRenderCommand(timeline, "/out.mp4", {
       ...CHIP_STREAMED,
@@ -381,10 +381,13 @@ describe.runIf(FF)("the decoder budget with the shipped ffmpeg", () => {
     console.log(
       `[decoder budget] 4K x 16 layers: part peak today ${today.peak} B, under an 8 GiB ceiling ${within.peak} B (decoder threads ${threads[0].threads})`,
     );
-    // Where the system reads a process's peak (Windows, Linux; not macOS).
+    // Where the system reads a process's peak (Windows, Linux; not macOS): under the ceiling, and what it held beyond today's command is no more
+    // than the budget counted its decoders at (clips x threads x the decoded frame x FRAMES_PER_THREAD), which is itself inside the share.
     if (today.peak !== null && within.peak !== null) {
+      const counted = 16 * threads[0].threads! * 3840 * 2160 * 1.5 * FRAMES_PER_THREAD;
+      expect(counted).toBeLessThanOrEqual(CEILING_CAP_BYTES * DECODER_SHARE);
       expect(within.peak).toBeLessThanOrEqual(CEILING_CAP_BYTES);
-      expect(within.peak - today.peak).toBeLessThanOrEqual(CEILING_CAP_BYTES * DECODER_SHARE);
+      expect(within.peak - today.peak).toBeLessThanOrEqual(counted);
     }
   }, 600_000);
 });

@@ -92,7 +92,7 @@ describe("the decoder budget", () => {
     );
   });
 
-  it("gives the projects measured on the lab PC ffmpeg's own threads when 8 GiB may be used, and fewer on a PC with 2 GiB free", () => {
+  it("gives each clip of the projects measured on the lab PC ten threads or more when 8 GiB may be used, and two or more on a PC with 2 GiB free", () => {
     const hd = decodedFrameBytes({ width: 1920, height: 1080, pixFmt: "yuv420p" });
     const vertical = decodedFrameBytes({ width: 1080, height: 1920, pixFmt: "yuv420p" });
     const uhd = decodedFrameBytes({ width: 3840, height: 2160, pixFmt: "yuv420p" });
@@ -103,7 +103,8 @@ describe("the decoder budget", () => {
       "three 4K clips (E1)": Array(3).fill(uhd),
     };
     for (const [name, frames] of Object.entries(projects)) {
-      expect(budgetThreads(frames, ceilingBytes(40 * GIB)), name).toBeNull();
+      const roomy = budgetThreads(frames, ceilingBytes(40 * GIB));
+      expect(roomy === null || roomy >= 10, `${name}: ${roomy}`).toBe(true);
       const small = budgetThreads(frames, ceilingBytes(2 * GIB));
       expect(small, name).not.toBeNull();
       expect(small!, name).toBeGreaterThan(1);

@@ -11,6 +11,7 @@ import {
   seededCtx,
 } from "../test/timelineKit";
 import { ensureTimeline, loadTimeline } from "./engine";
+import { __resetDecodedFrames } from "./decodedFrames";
 import type { Timeline } from "./model";
 import { addClipsTool, addTextClipsTool } from "./placement";
 import {
@@ -4605,15 +4606,26 @@ describe("the rung an export is built at", () => {
   });
 
   // art-daddy/backlog#474, fix 3: the free memory the plan reads is also the ceiling the command is built under, so the clips' decoders get
-  // what a share of it holds (decoderBudget.ts); a PC whose memory cannot be read gets today's command.
-  it("builds a many-clip export under the ceiling of the free memory it reads, and today's command when it reads none", async () => {
+  // what a share of it holds for their source's decoded frame (decoderBudget.ts); a PC whose memory cannot be read gets today's command.
+  it("builds a many-clip export under the ceiling of the free memory it reads, counted at its source's frame, and today's command when it reads none", async () => {
     const clipThreads = async (): Promise<(number | null)[]> => {
+      // What an earlier test's PC said about this path is not this PC's answer.
+      __resetDecodedFrames();
       let argv: string[] = [];
       const { ctx } = await renderCtx(() => ({ code: 0, stderr: "" }));
       const run = ctx.runner.run.bind(ctx.runner);
       ctx.runner = {
         run: async (program, args, ...options) => {
           if (program === "ffmpeg") argv = args;
+          // The export's load asks each video source for its decoded frame (decodedFrames.ts): this one is 1080p at 8 bits.
+          if (program === "ffprobe" && args.includes("stream=width,height,pix_fmt"))
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                streams: [{ width: 1920, height: 1080, pix_fmt: "yuv420p" }],
+              }),
+              stderr: "",
+            };
           return run(program, args, ...options);
         },
       };
@@ -4635,14 +4647,15 @@ describe("the rung an export is built at", () => {
         .filter((entry) => entry.input.endsWith("a.mp4"))
         .map((entry) => entry.threads);
     };
-    // The probe of this fake PC says nothing about the source, so each clip counts as a 4K frame at 10 bits: two threads fit in a quarter of the
-    // 8 GiB ceiling of 40 GiB free, against today's one.
+    // 14 clips of a 1080p source: twelve threads a clip fit in a quarter of the 8 GiB ceiling of 40 GiB free, two in a quarter of the 1.5 GiB
+    // of 2 GiB free, against today's one.
     pc(40);
-    expect(await clipThreads()).toEqual(Array(14).fill(2));
+    expect(await clipThreads()).toEqual(Array(14).fill(12));
     pc(2);
-    expect(await clipThreads()).toEqual(Array(14).fill(1));
+    expect(await clipThreads()).toEqual(Array(14).fill(2));
     vi.restoreAllMocks();
     expect(await clipThreads()).toEqual(Array(14).fill(1));
+    __resetDecodedFrames();
   });
 
   // XR-28: with nothing known about the shape and less than the reserve free, the person is asked first, and

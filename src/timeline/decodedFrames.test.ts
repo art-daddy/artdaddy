@@ -102,7 +102,7 @@ describe("the decoded frames of an export's sources", () => {
     expect([...probed].sort()).toEqual(["/a.mp4", "/b.mov", "/gone.mp4"]);
   });
 
-  it("asks again only when the file has changed", async () => {
+  it("asks again only when the file has changed, or when it could not be read", async () => {
     const sizes: Record<string, number> = { "/a.mp4": 1000 };
     const { ctx, probed } = pc(
       { "/a.mp4": { width: 1280, height: 720, pix_fmt: "yuv420p" } },
@@ -114,6 +114,10 @@ describe("the decoded frames of an export's sources", () => {
     sizes["/a.mp4"] = 2000;
     await readDecodedFrame(ctx, "/a.mp4");
     expect(probed).toEqual(["/a.mp4", "/a.mp4"]);
+    // A probe that failed says nothing about the file: it is asked again rather than remembered as unknown.
+    expect(await readDecodedFrame(ctx, "/gone.mp4")).toBeNull();
+    expect(await readDecodedFrame(ctx, "/gone.mp4")).toBeNull();
+    expect(probed.filter((path) => path === "/gone.mp4")).toHaveLength(2);
   });
 
   it("never refuses an export: a runner that throws leaves the clip without a frame", async () => {

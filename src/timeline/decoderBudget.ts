@@ -1,23 +1,28 @@
 // The decoder threads an export's command may use, as a budget in bytes (art-daddy/backlog#474, fix 3). Pure: nothing here reads the PC or a file.
 //
 // ffmpeg opens every input of a command at the start and decodes each on its own pool of frame threads, and a frame thread holds the frame it is
-// decoding and its share of the frames waiting for the graph: measured on this exporter's own commands, each extra thread held 2.0 to 2.3 decoded
-// frames of its source (21 clips of 1080p: 3.2 GiB with ffmpeg's own threads against 1.4 GiB with one each; a 2-minute 1080p edit of 14 clips
-// 0.77 against 2.2 GB; three 4K clips 1.0 against 2.2 GB; a 10-minute vertical edit's producers 0.77 against 2.1 GB). Today a command shares a fixed
-// count of threads between its inputs (exportOptions.ts `decoderThreads`: 24 on the one-pass engine, one each on the streamed one), which bounds the
-// memory but holds a project of many clips to one thread a clip: its 14 clip decoders set the time of the 2-minute edit (44.9 s against 19.7 s with
-// ffmpeg's own threads, identical frames), and 16 layers took 98 s for 30 s of 1080p.
+// decoding and its share of the frames waiting for the graph. Today a command shares a fixed count of threads between its inputs
+// (exportOptions.ts `decoderThreads`: 24 on the one-pass engine, one each on the streamed one), which bounds the memory but holds a project of many
+// clips to one thread a clip: its 14 clip decoders set the time of a 2-minute 1080p edit (44.9 s against 19.7 s with ffmpeg's own threads,
+// identical frames), and 16 layers took 98 s for 30 s of 1080p (art-daddy/backlog#220).
 //
 // The budget gives a command as many threads as fit in a share of what the export may use: video inputs x threads x the source's decoded frame x
 // the frames a thread holds stays inside DECODER_SHARE of the plan's ceiling (exportPlan.ts `ceilingBytes` of the memory free when the export was
-// planned). A PC with room gives every clip ffmpeg's own count; a small one fewer; the rungs cap it further (exportPlan.ts `RUNG_THREAD_CAPS`); and
-// it never gives fewer threads than today's rule, so no export gets slower or leaner than it was. A thread count changes how a frame is decoded,
+// planned). A PC with room gives every clip many threads; a small one fewer; the rungs cap it further (exportPlan.ts `RUNG_THREAD_CAPS`); and it
+// never gives fewer threads than today's rule, so no export gets slower or leaner than it was. A thread count changes how a frame is decoded,
 // never what it is.
+//
+// FRAMES_PER_THREAD is measured (8 Dec 2026, the shipped ffmpeg, a streamed part's own command with its clips on 1 to 8 threads and ffmpeg's own,
+// the peak working set of the process): what the part held beyond today's command, plus about two frames a clip for its one thread today, came to
+// 6.1 to 6.9 frames a clip at two threads, 8.6 to 10.3 at three, 11.0 to 11.8 at four, 18.1 to 21.2 at eight and 34.5 to 38.1 at ffmpeg's own
+// sixteen, over three 4K cuts, fourteen 1080p cuts and a grid of sixteen 4K layers (with the graph on ffmpeg's threads; that alone added 30 to
+// 140 MiB). Per thread that is 3.1 to 3.5 at two threads, 2.9 to 3.4 at three and 2.2 to 3.0 from four on (each clip's first extra thread costs
+// most), so 4 errs high on every reading.
 
 /** The share of the plan's ceiling a command's video decoders may hold together; the rest is the graph's, the encoder's and the intermediate's. */
 export const DECODER_SHARE = 0.25;
-/** Decoded frames one frame thread holds, erring high on the 2.0 to 2.3 measured (see the header). */
-export const FRAMES_PER_THREAD = 2.5;
+/** Decoded frames one frame thread is counted at, erring high on every reading (see the header). */
+export const FRAMES_PER_THREAD = 4;
 /** The most frame threads ffmpeg gives a decoder of its own accord (libavcodec `MAX_AUTO_THREADS`): a budget at or above it leaves the count to ffmpeg,
  *  which also never gives more than one thread a processor and one. */
 export const FFMPEG_AUTO_THREADS = 16;

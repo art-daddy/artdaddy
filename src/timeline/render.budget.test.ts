@@ -145,15 +145,15 @@ describe("a command built under a memory ceiling", () => {
     }
   });
 
-  it("gives a 14-clip HD edit ffmpeg's own threads on a PC with room, three on one with 2 GiB free, and today's one on one with almost none", () => {
+  it("gives a 14-clip HD edit twelve threads a clip on a PC with room, two on one with 2 GiB free, and today's one on one with almost none", () => {
     const timeline = cuts(14, HD);
     const clipThreads = (options: ExportOptions) =>
       inputs(buildRenderCommand(timeline, "/out.mp4", options).args)
         .filter((entry) => isClip(entry.input))
         .map((entry) => entry.threads);
     expect(clipThreads({})).toEqual(Array(14).fill(1));
-    expect(clipThreads({ memoryCeiling: ceilingBytes(32 * GIB) })).toEqual(Array(14).fill(null));
-    expect(clipThreads({ memoryCeiling: ceilingBytes(2 * GIB) })).toEqual(Array(14).fill(3));
+    expect(clipThreads({ memoryCeiling: ceilingBytes(32 * GIB) })).toEqual(Array(14).fill(12));
+    expect(clipThreads({ memoryCeiling: ceilingBytes(2 * GIB) })).toEqual(Array(14).fill(2));
     expect(clipThreads({ memoryCeiling: ceilingBytes(0.2 * GIB) })).toEqual(Array(14).fill(1));
     // The rungs still cap it.
     expect(clipThreads({ memoryCeiling: ceilingBytes(32 * GIB), rung: 1 })).toEqual(
@@ -230,9 +230,9 @@ describe("a command built under a memory ceiling", () => {
           "-filter_complex_threads",
         );
         for (const entry of inputs(step.args))
-          expect(entry.threads, `${name} part ${index} ${entry.input}`).toBe(
-            isClip(entry.input) ? null : 1,
-          );
+          if (isClip(entry.input))
+            expect(entry.threads, `${name} part ${index} ${entry.input}`).toBe(14);
+          else expect(entry.threads, `${name} part ${index} ${entry.input}`).toBe(1);
         expect(withoutThreads(step.args), name).toEqual(withoutThreads(before));
       });
     }

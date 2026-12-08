@@ -57,6 +57,8 @@ export async function readDecodedFrame(
   const hit = stamp === null ? undefined : known.get(path);
   if (hit && hit.stamp === stamp) return hit.facts;
   let facts: DecodedFrameFacts | null = null;
+  // Only an answer is kept: a probe that failed is asked again next time, as a slower probe is better than a wrong one.
+  let answered = false;
   try {
     const run = await ctx.runner.run("ffprobe", [
       "-v",
@@ -69,11 +71,14 @@ export async function readDecodedFrame(
       "json",
       path,
     ]);
-    facts = run.code === 0 ? parseFrameProbe(run.stdout) : null;
+    if (run.code === 0) {
+      facts = parseFrameProbe(run.stdout);
+      answered = true;
+    }
   } catch {
     facts = null;
   }
-  if (stamp !== null) known.set(path, { stamp, facts });
+  if (stamp !== null && answered) known.set(path, { stamp, facts });
   return facts;
 }
 
