@@ -5,7 +5,10 @@
 
 .DESCRIPTION
   1. -Refresh first moves this checkout to the newest origin/staging (only when no tracked file is changed),
-     reinstalls the packages from the npm cache when package-lock.json changed, and then, unless -SkipDesktop, runs
+     reinstalls the packages from the npm cache when package-lock.json changed (the working node_modules is moved
+     aside first; when npm cannot get a package, e.g. the registry is unreachable and the cache lacks it, it is put
+     back, the packages that differ from the new lock are logged and the report says the run used the previous
+     packages; any other npm failure fails the refresh; a good install deletes the copy), and then, unless -SkipDesktop, runs
      scripts/fetch-sidecars.mjs: the build the desktop lanes time bundles sidecars git does not hold, and a newer
      staging can need new ones. It skips what is staged at its pin; when it fails, the desktop lanes are not run.
      The run itself is the script as it was before the move: a change to this file is pulled by one night's refresh
@@ -72,6 +75,7 @@ $log = Join-Path $outDir 'run.log'
 $results = Join-Path $outDir 'results.jsonl'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $problems = New-Object System.Collections.Generic.List[string]
+$notes = New-Object System.Collections.Generic.List[string]
 $runSummary = New-Object System.Collections.Generic.List[string]
 
 function Write-Log([string]$Text) {
@@ -151,6 +155,38 @@ function Get-Reason($Lines, [string]$Server, [string]$First = '') {
     return "the PC could not reach $Server ($why)"
   }
   return $why
+}
+
+# Why npm could not GET a package, from what an npm run printed, or $null when it failed for another reason (a corrupt
+# lock, a disk error, a package's own script). Only npm's own error lines count: ETARGET, ENOTCACHED, ECONNRESET, a TLS
+# or handshake code, an E404 on a fetch, or "request to ... failed".
+function Get-NpmFetchFailure($Lines) {
+  $errors = @($Lines | ForEach-Object { if ("$_" -match '^npm (?:error|ERR!)(?: (.*))?$') { "$($Matches[1])".Trim() } })
+  $code = ''
+  $codeLine = @($errors | Where-Object { $_ -like 'code *' } | Select-Object -First 1)
+  if ($codeLine.Count) { $code = $codeLine[0].Substring(5).Trim() }
+  if ($errors -contains 'command failed' -or $code -match '^\d+$|^ELIFECYCLE$') { return $null }
+  $request = @($errors | Where-Object { $_ -match '\brequest to https?://\S+ failed\b|\b404 Not Found - GET https?://' } | Select-Object -First 1)
+  $fetch = $code -in @('ETARGET', 'ENOTCACHED', 'ECONNRESET') -or
+    $code -match '(?:^|_)(?:SSL|TLS|CERT|HANDSHAKE|SIGNATURE)(?:_|$)|^EPROTO$' -or
+    ($code -eq 'E404' -and ($request.Count -and $request[0] -match '404 Not Found')) -or
+    ($request.Count -and $request[0] -match 'request to')
+  if (-not $fetch) { return $null }
+  $detail = if ($request.Count) { $request[0] } else { @($errors | Where-Object { $_ -and $_ -notmatch '^(code |errno |A complete log)' } | Select-Object -First 1) -join '' }
+  if ($detail.Length -gt 240) { $detail = $detail.Substring(0, 237) + '...' }
+  return "npm error code $code$(if ($detail) { ": $detail" })".Trim()
+}
+
+# The packages in $Modules that are not what package-lock.json says, one sentence each (lockDifferences.mjs: Windows
+# PowerShell 5.1 cannot read a lock, whose packages table has a "" key).
+function Get-PackageDifferences([string]$Modules, [string]$LockPath) {
+  $run = Invoke-Native 'node' @((Join-Path $PSScriptRoot 'lockDifferences.mjs'), $Modules, $LockPath)
+  if ($run.Code -ne 0) { return @("could not be compared with the lock: lockDifferences.mjs exited $($run.Code)") }
+  return @($run.Lines | Where-Object { $_.Trim() })
+}
+
+function Remove-Tree([string]$Path) {
+  if (Test-Path -LiteralPath $Path) { & cmd.exe /c rmdir /s /q "`"$Path`"" 2>&1 | Out-Null }
 }
 
 # One npm i --no-save of Playwright from $From. npm has exited 0 after a failed download, so what counts is the
@@ -242,9 +278,46 @@ try {
       $lockAfter = (Invoke-Native 'git' @('rev-parse', 'HEAD:package-lock.json')).Lines -join ''
       if ($lockBefore -ne $lockAfter) {
         Write-Log 'package-lock.json changed: npm ci from the cache'
+        # npm ci deletes node_modules first, so the working copy is moved aside and put back when npm cannot finish.
+        $modules = Join-Path $repo 'node_modules'
+        $keep = Join-Path $repo 'node_modules.nightly-keep'
+        if ((Test-Path -LiteralPath $keep) -and (Test-Path -LiteralPath (Join-Path $modules '.package-lock.json'))) {
+          Remove-Tree $keep  # left by a run that died after its install worked
+        }
+        if ((Test-Path -LiteralPath $keep) -and -not (Test-Path -LiteralPath $modules)) {
+          Move-Item -LiteralPath $keep -Destination $modules  # left by a run that died during its install
+          Write-Log 'put back the node_modules an earlier run moved aside'
+        }
+        $haveKeep = $false
+        if (Test-Path -LiteralPath $modules) {
+          Move-Item -LiteralPath $modules -Destination $keep
+          $haveKeep = $true
+        }
         $install = Invoke-Native 'cmd.exe' @('/c', 'npm', 'ci', '--os=win32', '--cpu=x64', '--offline')
-        if ($install.Code -ne 0 -or -not (Test-Path (Join-Path $repo 'node_modules\.package-lock.json'))) {
-          $problems.Add('refresh: npm ci did not finish; the lanes ran on the packages that were there')
+        if ($install.Code -eq 0 -and (Test-Path -LiteralPath (Join-Path $modules '.package-lock.json'))) {
+          if ($haveKeep) { Remove-Tree $keep }
+        } else {
+          $fetchWhy = Get-NpmFetchFailure $install.Lines
+          $restored = $false
+          if ($haveKeep) {
+            Remove-Tree $modules  # what npm left of its own install
+            if (Test-Path -LiteralPath $modules) {
+              $problems.Add("refresh: npm ci did not finish and its partial node_modules could not be removed; the previous packages are in $keep")
+            } else {
+              Move-Item -LiteralPath $keep -Destination $modules
+              $restored = $true
+              Write-Log 'npm ci did not finish: put the previous node_modules back'
+            }
+          }
+          if ($fetchWhy -and $restored) {
+            $differ = @(Get-PackageDifferences $modules (Join-Path $repo 'package-lock.json'))
+            foreach ($line in $differ) { Write-Log "  differs from package-lock.json: $line" }
+            $shown = ($differ | Select-Object -First 20) -join '; '
+            if ($differ.Count -gt 20) { $shown += "; and $($differ.Count - 20) more" }
+            $notes.Add("refresh: npm could not get a package ($fetchWhy), so this run used the previous packages; $($differ.Count) differ from package-lock.json ($shown)")
+          } else {
+            $problems.Add('refresh: npm ci did not finish; the lanes ran on the packages that were there')
+          }
         }
       }
       # The build the desktop lanes time bundles sidecars git does not hold, and the moved checkout can need new ones.
@@ -436,6 +509,10 @@ try {
   if ($runSummary.Count) {
     $report.Add('')
     foreach ($line in $runSummary) { $report.Add($line) }
+  }
+  if ($notes.Count) {
+    $report.Add('')
+    foreach ($line in $notes) { $report.Add("Note: $line") }
   }
   if ($problems.Count) {
     $report.Add('')
