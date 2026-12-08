@@ -125,7 +125,7 @@ const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
 /** The combined hash of the fixture printed after a picture above 2560 x 1440 that the graphics chip encodes began to run in one pass under the
  *  Automatic engine (set once, when the fixture was made; see the header). */
-const PINNED_COMBINED = "cc6069d96d17482c11e0d1cdeb7c186eb2cf26b0808675763ddae59a17da8772";
+const PINNED_COMBINED = "de9062bae82b02155f711be9884e7c17f12154b40cb9aa30ac931715c77bbb12";
 /** The combined hash of the fixture printed after the streamed final began to read its intermediate on the producers' slices only when the graphics
  *  chip encodes, and the watermark began to end with the video, before the chip's one pass (kept as the record; see the header). */
 const JOIN_COMBINED = "f5d0065a5bd518b4dead035cc427e02b5314fd6f625807d693900ca631edddab";

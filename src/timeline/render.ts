@@ -2355,13 +2355,15 @@ function buildSingleRenderCommand(
   // A single command drawn as the streamed engine draws (the graphics chip's one pass above 1440p, `planRenderCommand`) delivers the
   // streamed engine's picture. Its producer ends where this chain does, at the canvas size in standard range, and writes a lossless FFV1
   // intermediate that keeps none of the picture's colour tags; its final reads that, scales it to the delivery size and brands it. So the
-  // composite is put in standard range at the canvas size and its tags are dropped as the intermediate drops them: the delivery scale, the
-  // watermark and the end card are then converted as the final converts them, and the file is tagged as the streamed engine's. (A 4K clip
+  // composite is put in standard range at the canvas size and its tags are dropped as the intermediate drops them (its range is tagged
+  // standard, which the final's conversion of the untagged intermediate to standard range gives it without changing a pixel, so the chain
+  // below does not convert the canvas a second time): the delivery scale, the watermark and the end card are then converted as the final
+  // converts them, and the file is tagged as the streamed engine's. (A 4K clip
   // tagged BT.709 gave another watermark and end card on every frame; a full-range photo scaled before its range was converted gave other
   // pixels.) The producers (a part's prefix), the final (composed) and a look at one frame are left as they are.
   if (options.engine === "partition-pipes-v1" && !composed && !win && filePrefix === "") {
     chains.push(
-      `[${last}]scale=out_range=tv,format=yuv420p,setparams=range=unknown:colorspace=unknown:color_primaries=unknown:color_trc=unknown:chroma_location=unspecified[intermediate]`,
+      `[${last}]scale=out_range=tv,format=yuv420p,setparams=range=tv:colorspace=unknown:color_primaries=unknown:color_trc=unknown:chroma_location=unspecified[intermediate]`,
     );
     last = "intermediate";
   }
