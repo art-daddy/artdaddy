@@ -444,9 +444,10 @@ const whole = (clip: Any): Any => ({
  *  3. its last step draws exactly what the whole line draws (when no fade or motion makes the steps differ from it);
  *  4. the preview shows the words the export shows, on every frame. One difference is older than this and shared by
  *     every word-by-word caption, styled or not: the export cuts a step's start to the centisecond, from a sum in
- *     seconds that can land a hair under it (2.51 * 100 = 250.99999999999997), so the frame inside that centisecond
- *     shows the step in the export and the step before in the preview ("known difference" below). It is allowed only
- *     in exactly that shape. */
+ *     seconds that can land a hair under it (2.51 * 100 = 250.99999999999997), and the preview's own sum can land a
+ *     hair under a word's start too, so a frame within a centisecond after the export's step starts can show the step
+ *     in the export and the step before in the preview ("known difference" below). It is allowed only in exactly that
+ *     shape. */
 function heldToItsRules(clip: Any, frames = 90) {
   const tl = timeline({ ...clip, timeline_out: frames });
   const steps = exportedWords(tl);
@@ -475,7 +476,7 @@ function heldToItsRules(clip: Any, frames = 90) {
     const inExport = at < 0 ? "" : said(steps[at]);
     const inPreview = (previewed(tl, f / 30) ?? "").split(/\s+/).filter(Boolean).join(" ");
     if (inPreview === inExport) continue;
-    const cut = at >= 0 && f / 30 - steps[at].from < 0.01;
+    const cut = at >= 0 && f / 30 - steps[at].from <= 0.01 + 1e-9;
     expect(
       cut && inPreview === (at > 0 ? said(steps[at - 1]) : ""),
       `4. the preview at frame ${f}: "${inPreview}", the export: "${inExport}"`,
@@ -673,9 +674,11 @@ describe("the reveal cases the browser lane holds the preview to: the export dra
 describe("known difference: the export cuts a step's start to the centisecond, the preview does not", () => {
   // Found by the property below while building art-daddy/backlog#480 (8 Dec 2026), and older than it: every
   // word-by-word caption, styled or not, written one run or a run per word, at client staging a3b4351e as here. The
-  // export writes each step's start cut to the centisecond (assTime), the preview starts the step at its exact time
-  // (scene.ts), so a frame that falls inside that centisecond shows the word in the export and not in the preview: the
-  // export shows it one frame early. Marked as expected failures: each turns red the day the two painters agree there.
+  // export writes each step's start cut to the centisecond (assTime), from a sum in seconds that can land a hair under
+  // the centisecond it means; the preview starts the step when its own sum, the frame's time less the caption's start
+  // in centiseconds, reaches the word's (scene.ts), and that sum can land a hair under too. So a frame within a
+  // centisecond of a word's start can show the word in the export and not in the preview: one frame apart. Marked as
+  // expected failures: each turns red the day the two painters agree there.
   it.fails(
     "explicit times: a word due at 2.51 s is on at frame 75 (2.5 s) in the export, not in the preview",
     () => {
@@ -688,6 +691,22 @@ describe("known difference: the export cuts a step's start to the centisecond, t
         animation: { build: "word-by-word", timing: "explicit" },
       });
       expect(exportedAt(exported(tl), 2.5)).toBe(previewed(tl, 2.5));
+    },
+  );
+
+  it.fails(
+    "a word due on a frame, 2.3 s (frame 69): the export shows it there, the preview a frame later",
+    () => {
+      // The export writes 2.29 s (2.3 * 100 is 229.99999999999997), and the preview's 69 / 30 * 100 is
+      // 229.99999999999997 too, short of the word's 230 centiseconds.
+      const tl = timeline({
+        content: [
+          { text: "Like", t_in: 0, t_out: 2.3 },
+          { text: "subscribe", t_in: 2.3, t_out: 3 },
+        ],
+        animation: { build: "word-by-word", timing: "explicit" },
+      });
+      expect(exportedAt(exported(tl), 69 / 30)).toBe(previewed(tl, 69 / 30));
     },
   );
 
