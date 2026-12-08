@@ -57,6 +57,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
@@ -608,7 +609,10 @@ async function main() {
       }
       report.sweep = { ...sweep, ms: Date.now() - t0 };
       const sweepJson = path.join(root, "reports", "uisweep", "sweep.json");
-      if (existsSync(sweepJson)) copyFileSync(sweepJson, path.join(runDir, "sweep.json"));
+      // Only this sweep's own summary: a sweep ended from here (the stand-in stopped) wrote none, and the file there is
+      // an earlier run's.
+      if (existsSync(sweepJson) && statSync(sweepJson).mtimeMs >= t0)
+        copyFileSync(sweepJson, path.join(runDir, "sweep.json"));
       save();
     }
   } finally {
