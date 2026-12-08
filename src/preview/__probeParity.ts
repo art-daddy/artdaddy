@@ -1,5 +1,6 @@
 // Dev-only probe for e2e/ui/parity.spec.ts (art-daddy/backlog#83). Draws a parity case of
-// __parityCases.ts, on demand (window.__parityDraw), with the preview's OWN client -
+// __parityCases.ts, on demand (window.__parityDraw), or a timeline the spec built
+// (window.__parityDrawTimeline), with the preview's OWN client -
 // createPreviewClient: the real source resolution (resolvePreviewUrl, with its H.264 calibration), the
 // runtime the preview worker runs (startPreviewRuntime, here on the main thread, which is where the app
 // runs it when the worker has no WebGL2), the main thread's text rasteriser and the bundled fonts - at
@@ -23,6 +24,7 @@ import {
 } from "./protocol";
 import { setAssetAccessGrant, setAssetUrlConverter } from "./resolve";
 import { fromRgba, pool } from "../test/frameParity";
+import type { Timeline } from "../timeline/model";
 import type { ProjectStoreAccess } from "../tools/store";
 
 export interface ParityShot {
@@ -187,4 +189,22 @@ async function draw(name: string, frame: number): Promise<ParityShot> {
   }
 }
 
-Object.assign(window, { __parityDraw: draw, __parityReady: true });
+/** Draw a timeline the spec built (one with no media: a caption on the bare canvas) at one frame, for a test that
+ *  holds the preview to another picture the preview draws. */
+async function drawTimeline(timeline: Timeline, frame: number): Promise<ParityShot> {
+  stage(`timeline@${frame}`);
+  try {
+    return await shoot(
+      { name: "timeline", what: "", frames: [frame], timeline: () => timeline },
+      frame,
+    );
+  } finally {
+    stage("idle");
+  }
+}
+
+Object.assign(window, {
+  __parityDraw: draw,
+  __parityDrawTimeline: drawTimeline,
+  __parityReady: true,
+});

@@ -4,7 +4,7 @@
 //
 // Requires the app already running with CDP:
 //   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9222'; npx tauri dev
-import { mkdirSync, rmSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { readdir } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
@@ -13,16 +13,19 @@ import { Ctx } from "./lib/ctx.mjs";
 import { open } from "./lib/driver.mjs";
 import { ensureFixtures } from "./lib/fixtures.mjs";
 import { importMedia, newProject } from "./lib/setup.mjs";
+import { projectsRoot } from "../../e2e/desktop/webdriver.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "../..");
 const OUT = path.join(ROOT, "reports", "uisweep");
 
 const filter = process.argv[2] ?? "";
 
-/** Delete fixture projects from previous runs. Only ever touches `sweep_*` — a user's
- *  real project must never be collateral of a test run. */
+/** Delete fixture projects from previous runs. Only ever touches `sweep_*` in the test builds' projects
+ *  folder, where the dev app under test keeps them — a user's real project must never be collateral of a
+ *  test run. */
 function purgeOldFixtures() {
-  const root = path.join(process.env.APPDATA ?? "", "ArtDaddy", "projects");
+  const root = projectsRoot();
+  if (!existsSync(root)) return;
   let n = 0;
   for (const d of readdirSync(root, { withFileTypes: true })) {
     if (!d.isDirectory() || !/^sweep_/.test(d.name)) continue;

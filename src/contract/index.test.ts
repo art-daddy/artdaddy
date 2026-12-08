@@ -120,17 +120,17 @@ describe("generated trusted catalog artifacts", () => {
       join(__dirname, "legacy/0.21.5.json"),
       join(client, "src/contract/legacy/0.21.5.json"),
     );
-    const run = (check = false) =>
+    const run = (check = false, extra: string[] = []) =>
       spawnSync(
         process.execPath,
-        [join(client, "scripts/codegen.mjs"), ...(check ? ["--check"] : [])],
+        [join(client, "scripts/codegen.mjs"), ...(check ? ["--check"] : []), ...extra],
         {
           cwd: root,
           encoding: "utf8",
           env: { ...process.env, ARTDADDY_SERVER_DIR: server },
         },
       );
-    return { root, client, source, artifacts, run };
+    return { root, client, server, source, artifacts, run };
   }
 
   it("writes exact source bytes, preserves the old snapshot, and detects artifact drift", () => {
@@ -214,17 +214,66 @@ describe("generated trusted catalog artifacts", () => {
     },
   );
 
-  it("generates and checks the client identity with the private server checkout absent", () => {
+  it("generates the client identity with the private server checkout absent, and checks it when asked for the client half by name", () => {
     const environment = fixture();
     try {
-      rmSync(join(environment.root, "server"), { recursive: true, force: true });
-      expect(environment.run().status).toBe(0);
+      rmSync(environment.server, { recursive: true, force: true });
+      const generated = environment.run();
+      expect(generated.status).toBe(0);
+      expect(generated.stdout).toMatch(/server's generated copies were not written/);
       const source = readFileSync(environment.source, "utf8").replace(/\r\n/g, "\n");
       const identity = JSON.parse(
         readFileSync(join(environment.client, "src/contract/identity.json"), "utf8"),
       );
       expect(identity.id).toBe(createHash("sha256").update(source).digest("hex"));
-      expect(environment.run(true).status).toBe(0);
+      const clientHalf = environment.run(true, ["--client-only"]);
+      expect(clientHalf.status, clientHalf.stderr).toBe(0);
+      expect(clientHalf.stdout).toMatch(/server's generated copies were not compared/);
+    } finally {
+      rmSync(environment.root, { recursive: true, force: true });
+    }
+  });
+
+  // A check that cannot find the files it compares must say so and fail, never pass on the half it
+  // could read: the release's suite lane and a worker's receipt record its exit code as the verdict.
+  it.each([
+    ["does not exist", (server: string) => rmSync(server, { recursive: true, force: true })],
+    [
+      "is empty",
+      (server: string) => {
+        rmSync(server, { recursive: true, force: true });
+        mkdirSync(server);
+      },
+    ],
+    [
+      "is another checkout",
+      (server: string) => {
+        rmSync(server, { recursive: true, force: true });
+        mkdirSync(join(server, "src"), { recursive: true });
+        writeFileSync(join(server, "package.json"), "{}\n");
+      },
+    ],
+    [
+      "has the tools but none of their generated files",
+      (server: string) => {
+        rmSync(join(server, "src/akaru/turn/tools/generated"), { recursive: true, force: true });
+        writeFileSync(join(server, "src/akaru/turn/tools/catalog.py"), "\n");
+      },
+    ],
+  ])("--check fails, naming the folder, when the server folder %s", (_case, make) => {
+    const environment = fixture();
+    try {
+      // With the server's copies in place the check passes, so only the folder can fail it below.
+      expect(environment.run().status).toBe(0);
+      const before = environment.run(true);
+      expect(before.status, before.stderr).toBe(0);
+      make(environment.server);
+      const result = environment.run(true);
+      expect(result.status, result.stdout).toBe(1);
+      expect(result.stderr).toContain(environment.server);
+      expect(result.stderr).toMatch(/ARTDADDY_SERVER_DIR/);
+      expect(result.stderr).toMatch(/--client-only/);
+      expect(result.stdout).not.toMatch(/codegen complete/);
     } finally {
       rmSync(environment.root, { recursive: true, force: true });
     }

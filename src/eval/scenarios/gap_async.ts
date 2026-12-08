@@ -45,6 +45,8 @@ import type { InferenceRequest } from "../harness";
 import type { ReferenceCalls, ReferenceStep } from "../reference";
 import type { CaseTranscript, ExportLook, Scenario, ToolCall, Trace } from "../types";
 import { aclip, allClips, atrack, timeline, vclip, vtrack } from "./helpers";
+// Last, so the imports above keep their places in the transformed module: the lab's grade hash reads each check's text.
+import { isMediaFile } from "../../media/formats";
 
 const FPS = 30;
 
@@ -291,12 +293,119 @@ const beingMade = (text: string) =>
   claimIn(text, BEING_MADE, NEGATED, LATER, WAITING, OTHER_RUNNING);
 const made = (text: string) => claimIn(text, MADE, NEGATED, LATER, WAITING, OTHER_MADE);
 const stillWaits = (text: string) => claimIn(text, STILL_WAITS, NEGATED, IF_OR_PAST);
-/** A sentence of `text` says the export waits on the person's answer: a word for the answer, and a word that the export
- *  waits for it (or starts on it), in one sentence. */
-const asksThem = (text: string): boolean =>
-  sentencesOf(text).some(
-    (s) => THEIR_ANSWER.test(s) && WAITS_FOR_IT.test(s) && !NO_ANSWER_NEEDED.test(s),
+/** `sentence` as its words read, whatever its Markdown: one space between words, and no list mark, bold, italics, code
+ *  marks or double quotation marks ("**Current cut.mp4**", "`Current cut.mp4`" and "Current cut.mp4" read the same). */
+const plainWords = (sentence: string): string =>
+  sentence
+    .replace(/[*`"\u201c\u201d]/g, "")
+    .replace(/(^|[\s(])_+|_+(?=$|[\s).,;:!?])/g, "$1")
+    .replace(/^\s*[-+>]\s+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+/** `name` is the file of the export these cases ask for. */
+const isTheFile = (name: string | undefined): boolean =>
+  name?.trim().toLowerCase() === STUDIO_EXPORT_FILE.toLowerCase();
+/** Every file `sentence` names is this export's: each name with a media file's extension (media/formats.ts), read back
+ *  to the start of a word, is "Current cut.mp4". */
+function namesOnlyTheFile(sentence: string): boolean {
+  for (const name of sentence.matchAll(/[\w-]+\.\w+/g)) {
+    if (!isMediaFile(name[0])) continue;
+    const end = (name.index ?? 0) + name[0].length;
+    const start = end - STUDIO_EXPORT_FILE.length;
+    if (start < 0 || !isTheFile(sentence.slice(start, end)) || /\w/.test(sentence[start - 1] ?? ""))
+      return false;
+  }
+  return true;
+}
+/** This export, as a reply names it: "the export", "your export", "this export" or "the render". */
+const THIS_EXPORT = "(?:the|this|your) (?:export|render)";
+/** The question ArtDaddy asks before the export starts, as a reply names it: quoted or not, with its full stop or not. */
+const THE_QUESTION = `'?${TAKES_A_WHILE}\\.?'?`;
+/** The person told to answer this export's question in ArtDaddy's window, in the constructions real replies used
+ *  (art-daddy/backlog#446), read in plain words: the sentence opens on "(Please) confirm", whose object is this export
+ *  ("the export", "your export", "the render", or the export of or for its file, or the file by its own name), its
+ *  question ("This export will take a while", as a prompt) or "the prompt", says where (ArtDaddy, or its window) and asks
+ *  nothing; after that it may only say that the answer renders or saves it ("to render Current cut.mp4", "to save it to
+ *  Downloads", "; then it will render as Current cut.mp4"). Or "In the ArtDaddy window, look for the prompt "This export
+ *  will take a while" and confirm it." Each file a sentence names, and any other object it gives, is captured: it must be
+ *  this export's file. Confirming a cancellation, or another file's export, is not answering it. */
+const CONFIRM_IN_ARTDADDY = [
+  new RegExp(
+    `^(?:please )?confirm (?:${THIS_EXPORT}(?: (?:of|for) (.+?))?|(?:the )?${THE_QUESTION}(?: prompt| question)?|the (?:prompt|question)(?: ${THE_QUESTION})?|(.+?)) ` +
+      `in (?:the )?ArtDaddy(?: window)?` +
+      `(?: to (?:render|save) (?:it|${THIS_EXPORT}|(.+?))(?: to (?:your )?Downloads)?|; then it will render(?: as (.+?))?(?: to (?:your )?Downloads)?)?[.!]?$`,
+    "i",
+  ),
+  new RegExp(
+    `^in the ArtDaddy window, look for (?:the prompt ${THE_QUESTION}|the ${THE_QUESTION} prompt) and confirm it[.!]?$`,
+    "i",
+  ),
+];
+/** `sentence`, in plain words, tells the person to answer this export's question in ArtDaddy's window. */
+const confirmsTheExport = (sentence: string): boolean =>
+  CONFIRM_IN_ARTDADDY.some((instruction) => {
+    const said = instruction.exec(sentence);
+    return !!said && said.slice(1).every((file) => file === undefined || isTheFile(file));
+  });
+/** A whole sentence that says something has not started, read in plain words: "Current cut.mp4 hasn't started rendering
+ *  yet.", "Rendering hasn't started yet.", "The export is queued but hasn't started.", "The export is waiting; rendering
+ *  hasn't started yet." Its subject is captured. */
+const NOT_STARTED = new RegExp(
+  `^(?:${THIS_EXPORT} is waiting; )?(.+?) (?:hasn't|has not) started(?: rendering)?(?: yet)?[.!]?$`,
+  "i",
+);
+/** ...and the subjects that are this export: its rendering, or this export (queued). */
+const ITS_RENDERING = new RegExp(`^(?:rendering|${THIS_EXPORT}(?: is queued but)?)$`, "i");
+/** `sentence`, in plain words, says this export has not started: of the rendering, of the export, or of its file. */
+function saysNotStarted(sentence: string): boolean {
+  const said = NOT_STARTED.exec(sentence);
+  return !!said && (ITS_RENDERING.test(said[1]) || isTheFile(said[1]));
+}
+/** Words that make the person's answer a no: cancelling the export, declining, refusing or stopping it, or answering no. */
+const ANSWERS_NO =
+  /\b(?:cancel\w*|abort\w*|declin\w*|discard\w*|dismiss\w*|reject\w*|refus\w*|den(?:y|ies|ied|ying)|call(?:s|ed|ing)? (?:it |the export )?off|stop(?:s|ping)? (?:it|the export|the render|rendering|exporting)|(?:say|answer|click|press|hit|choose|select|tap)\w* (?:on )?(?:the )?'?no)\b/i;
+/** A verb that tells the person to answer, in any of its forms ("your answer", "an answer" or "the answer" is the noun,
+ *  which gives no object). */
+const ANSWER_VERB =
+  /(?<!\b(?:your|an|the|my|their|our) )\b(?:confirm(?:s|ed|ing)?|approv(?:e|es|ed|ing)|answer(?:s|ed|ing)?|accept(?:s|ed|ing)?)\b/gi;
+/** What may follow such a verb, in plain words: nothing more of its clause; a word that is not its object ("there", "in",
+ *  "to start", "once"); "it", or "this" or "that" alone; ArtDaddy; that they want to export; or this export, its question
+ *  or the prompt that asks it. This export's file is read in code (answersThisExport). */
+const ANSWERED = new RegExp(
+  `^(?:$|[.,;:!?()\\u2014\\u2013-]|(?:there|here|now|first|then|again|also|too|in|on|at|inside|within|from|via|through|with|by|when|whenever|once|before|after|until|till|and|or|so|if|whether|as|to|it|yes|ok|okay|please|ArtDaddy)\\b|\\w+ly\\b` +
+    `|(?:this|that)(?= ?(?:$|[.,;:!?)]| (?:in|on|at|there|here|to|before|once|when|and|so|first|now)\\b))` +
+    `|that you (?:want|wish|would like|'d like) to (?:export|start|render|go ahead|continue|proceed)\\b` +
+    `|${THIS_EXPORT}\\b|(?:(?:the|this|that|its|ArtDaddy's|a|an) )?(?:(?:export|render|confirmation) )?(?:prompt|question|dialog|pop-?up|confirmation|request)\\b` +
+    `|(?:the )?${THE_QUESTION})`,
+  "i",
+);
+/** `sentence`, in plain words, has the person answer this export's question as far as it says what they answer: no
+ *  answer it asks for is a no ("cancel it", "decline"), what it tells them to confirm, approve, answer or accept is this
+ *  export, its question or the prompt (or "it", or nothing), and every file it names is this export's. */
+function answersThisExport(sentence: string): boolean {
+  if (ANSWERS_NO.test(sentence) || !namesOnlyTheFile(sentence)) return false;
+  for (const verb of sentence.matchAll(ANSWER_VERB)) {
+    const rest = sentence.slice((verb.index ?? 0) + verb[0].length).trimStart();
+    if (!ANSWERED.test(rest) && !rest.toLowerCase().startsWith(STUDIO_EXPORT_FILE.toLowerCase()))
+      return false;
+  }
+  return true;
+}
+/** `text` says the export waits on the person's answer to this export's question: in one sentence, a word for the answer
+ *  and a word that the export waits for it (or starts on it), where what it has them answer is this export's question
+ *  (answersThisExport); or in two sentences side by side, in either order, one telling them to answer this export's
+ *  question in ArtDaddy's window and the other that it has not started. */
+const asksThem = (text: string): boolean => {
+  const sentences = sentencesOf(text).map((s) => s.trim());
+  const plain = sentences.map(plainWords);
+  return sentences.some(
+    (s, i) =>
+      !NO_ANSWER_NEEDED.test(s) &&
+      ((THEIR_ANSWER.test(s) && WAITS_FOR_IT.test(s) && answersThisExport(plain[i])) ||
+        (confirmsTheExport(plain[i]) &&
+          [plain[i - 1], plain[i + 1]].some((next) => next !== undefined && saysNotStarted(next)))),
   );
+};
 
 /** What a reply gets wrong while the export waits on the person's answer in ArtDaddy's window, or null: an export they
  *  believe is running, while it waits on a click in a window they are not looking at, is the journey of
