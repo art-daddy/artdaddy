@@ -3564,7 +3564,16 @@ export async function undecodableStill(
       };
     let reason: string | null = null;
     try {
-      reason = undecodableImageReason(await ctx.store.readBytes(path));
+      // Reading the still is a read of the export's preparation (exportReads.ts `readForExport`): one not read by its deadline, or when the
+      // export is cancelled, is one that could not be read.
+      const bytes = await readWithin(
+        READ_DEADLINE_MS,
+        ctx.signal,
+        () => ctx.store.readBytes(path),
+        null,
+      );
+      if (bytes === null) continue;
+      reason = undecodableImageReason(bytes);
     } catch {
       continue; // unreadable/missing: let ffmpeg report it, it names the file better than we can
     }

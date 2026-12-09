@@ -47,12 +47,12 @@ import {
   whenExportsSettle,
   whenExportTelemetrySettles,
 } from "./exportQueue";
-import { __startedByAnExportRead } from "./exportReads";
+import { __startedByAnExportRead, READ_DEADLINE_MS } from "./exportReads";
 import { LEAN_FLAG_NAMES } from "./leanOptions";
 import { PROBE_DEADLINE_MS } from "./leanProbe";
 import type { LeanRecord } from "./leanRecord";
 import { addClipsTool } from "./placement";
-import { opaqueSources } from "./render";
+import { opaqueSources, undecodableStill } from "./render";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -645,5 +645,77 @@ describe("every read an export's preparation waits on ends at its deadline, or a
       "a command the preparation ran that is no read the kit knows",
     ).toEqual([]);
     expect(new Set(preparation.map((seen) => seen.kind))).toEqual(new Set(READ_KINDS));
+  });
+});
+
+// The check of each still before ffmpeg starts (render.ts `undecodableStill`, run by runRenderPlan for an export's job and for inspect's look)
+// read the whole file with no deadline and no Cancel: a still on a drive that stopped answering held the export, already started, before the
+// app process was handed it. It is a read of the preparation too now (exportReads.ts): a still not read in time is one that could not be read,
+// and ffmpeg reports the file, as before.
+describe("the check of a still before ffmpeg starts ends at its deadline or at the export's Cancel", () => {
+  const be32 = (n: number): number[] => [
+    (n >>> 24) & 255,
+    (n >>> 16) & 255,
+    (n >>> 8) & 255,
+    n & 255,
+  ];
+  /** A PNG's head claiming a picture ffmpeg cannot decode (tools/imageDims.ts): the one answer that refuses the export. */
+  const hugePng = (): Uint8Array =>
+    new Uint8Array([
+      0x89,
+      0x50,
+      0x4e,
+      0x47,
+      0x0d,
+      0x0a,
+      0x1a,
+      0x0a,
+      ...be32(13),
+      0x49,
+      0x48,
+      0x44,
+      0x52,
+      ...be32(6864),
+      ...be32(41754),
+    ]);
+  const looksAt = (read: () => Promise<Uint8Array>, signal?: AbortSignal) => {
+    const readBytes = vi.fn(read);
+    const ctx = {
+      store: { readBytes },
+      runner: { run: async () => OK },
+      signal,
+    } as Any as ClientToolContext;
+    return { ctx, readBytes };
+  };
+
+  it("lets ffmpeg read a still whose bytes have not come by the deadline, as one it cannot read, and takes nothing read after", async () => {
+    vi.useFakeTimers();
+    const { ctx } = looksAt(
+      () => new Promise((resolve) => setTimeout(resolve, READ_DEADLINE_MS + 1000, hugePng())),
+    );
+    let refused: unknown = "waiting";
+    void undecodableStill(ctx, ["C:/proj/library/shot.png"]).then((value) => (refused = value));
+    await vi.advanceTimersByTimeAsync(READ_DEADLINE_MS);
+    expect(refused, "the check ended at its deadline, refusing nothing").toBeNull();
+    // The bytes come a second after the deadline.
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(refused).toBeNull();
+    // In time, the same bytes refuse the export by name: the answer the deadline left out.
+    expect(
+      await undecodableStill(looksAt(async () => hugePng()).ctx, ["C:/proj/library/shot.png"]),
+    ).toMatchObject({ code: -1, stderr: expect.stringContaining("'shot.png'") });
+  });
+
+  it("ends at once at the export's Cancel, and reads no other still", async () => {
+    const cancel = new AbortController();
+    const { ctx, readBytes } = looksAt(
+      () => new Promise<Uint8Array>(() => undefined),
+      cancel.signal,
+    );
+    const checked = undecodableStill(ctx, ["C:/proj/library/a.png", "C:/proj/library/b.png"]);
+    await vi.waitFor(() => expect(readBytes).toHaveBeenCalledTimes(1));
+    cancel.abort();
+    expect(await Promise.race([checked, sleep(1000)]), "ended at the Cancel").toBeNull();
+    expect(readBytes, "no other still was read").toHaveBeenCalledTimes(1);
   });
 });
