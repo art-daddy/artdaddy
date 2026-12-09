@@ -2,7 +2,8 @@
 // graph's own pre-scale. ffmpeg reports them through `showinfo`; nothing about ffmpeg's rounding (force_divisible_by, aspect-preserving scale, an
 // automatic rotation from the file's orientation) is re-implemented here, because the mask must be EXACTLY the size of the picture it is merged into.
 // A probe that fails, times out or says something unexpected simply has no answer: the caller keeps 0.27.0's recipe for that clip.
-import { untilAborted, type CommandRunner } from "../tools/command";
+import type { CommandRunner } from "../tools/command";
+import { READ_DEADLINE_MS, readDeadline, readForExport, type ReadStop } from "./exportReads";
 import type { LeanProbed, LeanProbeRequest } from "./leanOptions";
 
 const PROBE_TIMEOUT_MS = 20_000;
@@ -104,41 +105,36 @@ async function probeOne(
 }
 
 /** The whole probing phase gets this long (a probe that hangs or a slow disk must not hold an export back: every clip left without an answer keeps today's recipe). */
-export const PROBE_DEADLINE_MS = 10_000;
+export const PROBE_DEADLINE_MS = READ_DEADLINE_MS;
 
-/** Answer the builder's requests (distinct by key), a few at a time, within one overall deadline. A request with no answer is left out of the map. Never throws. */
+/** Answer the builder's requests (distinct by key), a few at a time, within one overall deadline. A request with no answer is left out of the map. Never throws.
+ *  Every probe is a read of the export's preparation (exportReads.ts `readForExport`): it ends at the deadline or at the export's Cancel (`cancel`,
+ *  required), whatever its process does, and an answer after either is dropped. */
 export async function probeLean(
   runner: CommandRunner,
   requests: readonly LeanProbeRequest[],
-  signal?: AbortSignal,
+  cancel: AbortSignal | undefined,
   deadlineMs: number = PROBE_DEADLINE_MS,
 ): Promise<Map<string, LeanProbed>> {
   const distinct = [...new Map(requests.map((r) => [r.key, r])).values()];
   const answers = new Map<string, LeanProbed>();
-  const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(), deadlineMs);
-  const onAbort = (): void => deadline.abort();
-  signal?.addEventListener("abort", onAbort, { once: true });
-  if (signal?.aborted) deadline.abort();
+  const deadline = readDeadline(deadlineMs);
+  const stop: ReadStop = { deadline: deadline.signal, cancel };
+  const over = (): boolean => deadline.signal.aborted || cancel?.aborted === true;
   let next = 0;
   const worker = async (): Promise<void> => {
     for (;;) {
-      if (deadline.signal.aborted) return;
+      if (over()) return;
       const request = distinct[next++];
       if (!request) return;
-      // Not waited for past the deadline or the export's Cancel, even through a runner that does not stop the process.
-      const probed = await untilAborted(
-        probeOne(runner, request, deadline.signal),
-        deadline.signal,
-      );
-      if (probed && !deadline.signal.aborted) answers.set(request.key, probed);
+      const probed = await readForExport(stop, (signal) => probeOne(runner, request, signal), null);
+      if (probed && !over()) answers.set(request.key, probed);
     }
   };
   try {
     await Promise.all(Array.from({ length: Math.min(PROBE_CONCURRENCY, distinct.length) }, worker));
   } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
+    deadline.done();
   }
   return answers;
 }

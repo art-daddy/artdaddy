@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { createHash } from "node:crypto";
 import { createElement } from "react";
-import { __setExportFlag } from "../api/exportFlags";
+import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import ExportCard from "../components/ExportCard";
 import ExportDialog from "../components/ExportDialog";
 import { useAuth } from "../store/auth";
@@ -13,8 +13,20 @@ import { useEditor } from "../store/editor";
 import { liveFeedOf, useExportJob } from "../store/exportJob";
 import { __setExportConfirmationForTests } from "../lib/confirm";
 import { JobLedger } from "../project/jobLedger";
+import {
+  answerRead,
+  EVERY_READ_FILES,
+  FAILED_READ,
+  followsWay,
+  placeEveryRead,
+  READ_KINDS,
+  READ_NAMES,
+  readKindOf,
+  type ReadKind,
+  type Way,
+} from "../test/exportReadKit";
 import { FakeJobs } from "../test/fakeJobs";
-import { MemFs, registerTestDocument, resetTestDocuments } from "../test/timelineKit";
+import { findClipById, MemFs, registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import { agentToolContext } from "../tools/agentStore";
 import type { CommandResult, CommandRunner } from "../tools/command";
 import type { ClientToolContext } from "../tools/context";
@@ -23,7 +35,7 @@ import { __resetJobSupervisor, __setJobSupervisor } from "../tools/jobSupervisor
 import { joinPath, ProjectStoreAccess } from "../tools/store";
 import { findChip } from "./chipTest";
 import { __resetDecodedFrames } from "./decodedFrames";
-import { ensureTimeline } from "./engine";
+import { ctxApplyOp, ensureTimeline } from "./engine";
 import { chipVideoArgs } from "./exportEncoder";
 import { attempts, ID_ENTRY_POINTS } from "./exportAttempts";
 import {
@@ -47,6 +59,7 @@ import {
   whenExportTelemetrySettles,
   whenExportsSettle,
 } from "./exportQueue";
+import { LEAN_FLAG_NAMES } from "./leanOptions";
 import { addClipsTool } from "./placement";
 import { exportTimelineTool } from "./render";
 
@@ -59,6 +72,9 @@ vi.mock("../api/exportEvents", () => ({
     reported.push(event);
   },
 }));
+// The app's resource folder holds the brand's files (exportReadKit.ts `BRAND_DIR`), and nothing is fetched from the server.
+vi.mock("@tauri-apps/api/path", () => ({ resolveResource: async () => "/res/brand" }));
+vi.mock("./brandRecovery", () => ({ recoverBrandAsset: vi.fn(async () => null) }));
 vi.mock("./chipTest", async (importOriginal) => {
   const real = await importOriginal<typeof import("./chipTest")>();
   return {
@@ -133,6 +149,14 @@ beforeEach(() => {
 });
 
 class Fs extends MemFs {
+  /** Told of every ranged read of a file (a still's own bytes) as it starts, and says whether it answers or never does. */
+  range: (path: string) => Way = () => "answer";
+  async readRange(p: string, offset: number, maxBytes: number): Promise<Uint8Array> {
+    const way = this.range(p);
+    if (way === "fail") throw new Error(`EIO ${p}`);
+    if (way !== "answer") return new Promise<Uint8Array>(() => undefined);
+    return (await this.readBytes(p)).subarray(offset, offset + maxBytes);
+  }
   async rename(from: string, to: string): Promise<void> {
     const v = this.files.get(joinPath(from));
     if (v === undefined) throw new Error(`ENOENT ${from}`);
@@ -174,8 +198,13 @@ async function flush(n = 20) {
 async function setup(
   shape: {
     opaque?: boolean;
-    /** While `on`, fix 4's read of a source (ffprobe's stream probe) never answers, whatever its signal says; `seen` gets each one's signal. */
-    hold?: { on: boolean; seen: (AbortSignal | undefined)[] };
+    /** Every read of an export's preparation (exportReadKit.ts): the project gets a zoomed clip, a plain one, a GIF, a HEIF photo, a music clip
+     *  and the brand's files, and each read answers (as ffmpeg would), fails, or never answers whatever its signal says, as `ways` says. `seen`
+     *  gets each read that did not answer, with the signal its command was given (none for a still's bytes). */
+    every?: {
+      ways: Record<ReadKind, Way>;
+      seen: { kind: ReadKind; signal?: AbortSignal }[];
+    };
   } = {},
 ) {
   const fs = new Fs();
@@ -183,14 +212,26 @@ async function setup(
   registerTestDocument(DIR);
   await ensureTimeline(store);
   let jobs: FakeJobs | undefined;
+  const every = shape.every;
+  if (every)
+    fs.range = (path) => {
+      if (joinPath(path) !== EVERY_READ_FILES.gif || every.ways.bytes === "answer") return "answer";
+      every.seen.push({ kind: "bytes" });
+      return every.ways.bytes;
+    };
   const runner: CommandRunner = {
     run: async (program, args, signal): Promise<CommandResult> => {
-      if (program === "ffprobe") {
-        const spec = jobs?.submitted.find((submitted) => submitted.meta.stagePath === args.at(-1));
-        if (!spec && shape.hold?.on && args.includes("-show_streams")) {
-          shape.hold.seen.push(signal);
-          return new Promise<CommandResult>(() => undefined);
+      const spec = jobs?.submitted.find((submitted) => submitted.meta.stagePath === args.at(-1));
+      const kind = every && !spec ? readKindOf(program, args) : null;
+      if (every && kind !== null) {
+        const way = followsWay(kind, args) ? every.ways[kind] : "answer";
+        if (way !== "answer") {
+          every.seen.push({ kind, signal });
+          return way === "fail" ? { ...FAILED_READ } : new Promise<CommandResult>(() => undefined);
         }
+        if (kind !== "source") return answerRead(fs, kind, program, args);
+      }
+      if (program === "ffprobe") {
         const plan = spec?.meta.plan as
           | {
               duration: number;
@@ -228,6 +269,29 @@ async function setup(
     { entries: [{ media_ref: "a.mp4", timeline_in: 0, timeline_out: 60 }] },
     { store, runner },
   );
+  if (every) {
+    // A push-in on the first clip, which the lean paths' probe asks about, and a plain clip after it, which fix 4 asks about.
+    const zoomed = (await ctxApplyOp({ store, runner }, "give the clip a zoom", (timeline) => {
+      const clip = timeline.tracks.flatMap((track) => track.clips ?? [])[0];
+      Object.assign(findClipById(timeline, String(clip.id)), {
+        fit: "cover",
+        transform: {
+          position: { x: 0.5, y: 0.5 },
+          scale: [
+            { t: 0, v: 1 },
+            { t: 60, v: 1.2 },
+          ],
+        },
+      });
+      return {};
+    })) as Any;
+    expect(zoomed.ok, JSON.stringify(zoomed)).toBe(true);
+    await addClipsTool(
+      { entries: [{ media_ref: "b.mp4", timeline_in: 60, timeline_out: 120 }] },
+      { store, runner },
+    );
+    await placeEveryRead({ store, runner }, fs, 120);
+  }
   jobs = new FakeJobs();
   jobs.delivery = localDeliveryPort(store);
   jobs.onStart = (spec) => fs.writeTextFile(spec.args[spec.args.length - 1], "a whole video");
@@ -1590,31 +1654,49 @@ describe("an export that joined spans (fix 4) and stopped for memory", () => {
   });
 
   // The app's restart starts on the bare runner, with the Cancel of its gap as its signal (render.ts `retryOf`): the review of fix 4 found
-  // that a Cancel did not reach the restart's read of its sources, so a probe that never answered held the export for ever.
-  it("is cancelled at once while its restart reads its sources: the probe is told to stop, nothing more starts, and nothing is left on disk", async () => {
-    const hold = { on: false, seen: [] as (AbortSignal | undefined)[] };
-    const t = await setup({ opaque: true, hold });
-    const first = await t.exportNow();
-    await flush();
-    hold.on = true;
-    t.jobs.exit(first.job_id, -1, SHORT);
-    await vi.waitFor(() => expect(hold.seen.length).toBeGreaterThan(0));
-    expect(cancelExport(first.job_id, "person_card")).toBe(true);
-    const ended = await Promise.race([
-      whenExportEnds(first.job_id),
-      new Promise<"still waiting">((r) => setTimeout(r, 3000, "still waiting")),
-    ]);
-    expect(ended, "the export ended at the Cancel").not.toBe("still waiting");
-    expect(ended).toMatchObject({ state: "cancelled" });
-    await whenExportsSettle();
-    expect(t.jobs.submitted, "the restart never started").toHaveLength(1);
-    expect(
-      hold.seen.every((signal) => signal?.aborted === true),
-      "the probe was told to stop",
-    ).toBe(true);
-    expect(
-      [...t.fs.files.keys()].filter((key) => key.startsWith("C:/Users/test/Downloads/")),
-    ).toEqual([]);
+  // that a Cancel did not reach the restart's reads, so a read that never answered held the export for ever: fix 4's read of a source (round 2),
+  // then every read of the preparation (round 3: exportReads.ts, exportReadKit.ts).
+  describe("is cancelled at once while its restart waits on a read that never answers", () => {
+    afterEach(() => __resetExportFlags());
+    it.each(READ_KINDS.map((kind) => [READ_NAMES[kind], kind] as const))(
+      "%s: the read is told to stop, nothing more starts, and nothing is left on disk",
+      async (_read, kind) => {
+        for (const name of Object.values(LEAN_FLAG_NAMES)) __setExportFlag(name as never, true);
+        const ways = Object.fromEntries(READ_KINDS.map((one) => [one, "answer"])) as Record<
+          ReadKind,
+          Way
+        >;
+        const every = { ways, seen: [] as { kind: ReadKind; signal?: AbortSignal }[] };
+        const t = await setup({ opaque: true, every });
+        // The first attempt's read fails, so the restart asks it again. A HEIF photo that cannot be decoded refuses the export, so its picture
+        // is made, then lost before the restart (the preview's stand-ins are a cache), which makes it again.
+        if (kind !== "heif") ways[kind] = "fail";
+        const first = await t.exportNow();
+        await vi.waitFor(() => expect(t.jobs.submitted).toHaveLength(1));
+        if (kind === "heif")
+          for (const key of [...t.fs.files.keys()])
+            if (key.includes("/proxies/")) t.fs.files.delete(key);
+        ways[kind] = "hang";
+        every.seen.length = 0;
+        t.jobs.exit(first.job_id, -1, SHORT);
+        await vi.waitFor(() => expect(every.seen.some((seen) => seen.kind === kind)).toBe(true));
+        expect(cancelExport(first.job_id, "person_card")).toBe(true);
+        const ended = await Promise.race([
+          whenExportEnds(first.job_id),
+          new Promise<"still waiting">((r) => setTimeout(r, 3000, "still waiting")),
+        ]);
+        expect(ended, "the export ended at the Cancel").not.toBe("still waiting");
+        expect(ended).toMatchObject({ state: "cancelled" });
+        await whenExportsSettle();
+        expect(t.jobs.submitted, "the restart never started").toHaveLength(1);
+        // Its command was told to stop (a still's bytes are read with no command).
+        for (const seen of every.seen.filter((one) => one.kind === kind && kind !== "bytes"))
+          expect(seen.signal?.aborted, "the read was told to stop").toBe(true);
+        expect(
+          [...t.fs.files.keys()].filter((key) => key.startsWith("C:/Users/test/Downloads/")),
+        ).toEqual([]);
+      },
+    );
   });
 });
 

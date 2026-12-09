@@ -103,6 +103,16 @@ import {
   type LeanProbeRequest,
 } from "./leanOptions";
 import { PROBE_DEADLINE_MS, probeLean } from "./leanProbe";
+import {
+  MAKE_DEADLINE_MS,
+  READ_DEADLINE_MS,
+  STOPPED_COMMAND,
+  readDeadline,
+  readForExport,
+  readWithin,
+  runnerForExport,
+  type ReadStop,
+} from "./exportReads";
 import { leanDecoderCap } from "./leanDecoders";
 import { leanGradeOnce } from "./leanGrade";
 import { heldPictureLoop, leanPictureLoop } from "./leanStills";
@@ -732,16 +742,28 @@ export async function exportBranding(
   store: Pick<ProjectStoreAccess, "exists">,
   runner: ClientToolContext["runner"],
   canvas: { width: number; height: number },
+  cancel: AbortSignal | undefined,
 ): Promise<{ branding: Branding | null; warning?: string }> {
   const account = useAuth.getState().profile;
   const dir = await bundledBrandDir();
   const ratio = brandRatio(canvas.width, canvas.height);
+  // Every look at the brand's files is a read of the export's preparation (exportReads.ts `readForExport`): it ends at its deadline or at the
+  // export's Cancel, and one that has not answered by then is one that could not: a file not found, an end card not measured.
+  const fetchAgain = (name: string): Promise<string | null> =>
+    readWithin(MAKE_DEADLINE_MS, cancel, () => recoverBrandAsset(name), null);
   const locate = async (name: string): Promise<string | null> => {
     if (dir) {
       const bundled = joinPath(dir, name);
-      if (await store.exists(bundled).catch(() => true)) return bundled;
+      // A file the platform will not say is there counts as there.
+      const there = await readWithin(
+        READ_DEADLINE_MS,
+        cancel,
+        () => store.exists(bundled).catch(() => true),
+        true,
+      );
+      if (there) return bundled;
     }
-    return recoverBrandAsset(name);
+    return fetchAgain(name);
   };
   let endcard = await locate(endcardFile(ratio));
   if (!endcard)
@@ -751,15 +773,17 @@ export async function exportBranding(
     };
   const measure = async (file: string): Promise<number | null> => {
     try {
-      const probe = await runner.run("ffprobe", [
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "csv=p=0",
-        file,
-      ]);
+      const probe = await readWithin(
+        READ_DEADLINE_MS,
+        cancel,
+        (signal) =>
+          runner.run(
+            "ffprobe",
+            ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file],
+            signal,
+          ),
+        { ...STOPPED_COMMAND },
+      );
       const duration = Number(probe.stdout.trim());
       return probe.code === 0 && Number.isFinite(duration) && duration > 0 ? duration : null;
     } catch {
@@ -767,8 +791,10 @@ export async function exportBranding(
     }
   };
   let endcardDuration = await measure(endcard);
+  // A cancelled export is not branded: nothing more is read or fetched for it.
+  if (cancel?.aborted) return { branding: null };
   if (endcardDuration === null) {
-    const recovered = await recoverBrandAsset(endcardFile(ratio));
+    const recovered = await fetchAgain(endcardFile(ratio));
     if (recovered) {
       endcard = recovered;
       endcardDuration = await measure(recovered);
@@ -3141,7 +3167,22 @@ export async function resolveClipSources(
         typeof clip.media_ref === "string" &&
         isMadeStill(clip.media_ref)
       ) {
-        const picture = await stillPicture(ctx.store, ctx.runner, clip.media_ref, ctx.signal);
+        // Making the picture is a read of the preparation: it ends at its deadline (a made file's) or at the Cancel, and a picture not
+        // made by then is refused by name, as one that cannot be decoded or drawn.
+        const source = clip.media_ref;
+        const name = source.split(/[\\/]/).pop() ?? source;
+        const deadline = readDeadline(MAKE_DEADLINE_MS);
+        const stop: ReadStop = { deadline: deadline.signal, cancel: ctx.signal };
+        let picture: Awaited<ReturnType<typeof stillPicture>>;
+        try {
+          picture = await readForExport(
+            stop,
+            (signal) => stillPicture(ctx.store, runnerForExport(ctx.runner, stop), source, signal),
+            { error: `'${name}' could not be made into a picture in time` },
+          );
+        } finally {
+          deadline.done();
+        }
         if ("path" in picture) clip.media_ref = picture.path;
         else warnings.push(`image clip ${clip.id ?? "?"}: ${picture.error}`);
       }
@@ -3152,20 +3193,28 @@ export async function resolveClipSources(
       if (clipKind(clip) === "image" && typeof clip.media_ref === "string") {
         const path = clip.media_ref;
         if (!stills.has(path)) {
+          // Its bytes and its probes are reads of the preparation, under one deadline for the file and the Cancel: a read that does not
+          // come leaves the file's facts unknown, as one that could not be read.
+          const deadline = readDeadline();
+          const stop: ReadStop = { deadline: deadline.signal, cancel: ctx.signal };
+          const runner = runnerForExport(ctx.runner, stop);
           const read = (offset: number, length: number) =>
-            ctx.store.readRange(path, offset, length);
-          const { reader, facts } = await probeStillFacts(read, ctx.runner, path, ctx.signal);
-          // Only a count that was read: the frame a window shows must be the export's.
-          const timed =
-            options.stillTiming &&
-            facts.known &&
-            reader &&
-            reader !== "picture" &&
-            reader !== "mov" &&
-            ctx.runner
-              ? await probeStillTiming(ctx.runner, path, reader, facts, ctx.signal)
-              : null;
-          stills.set(path, { reader, facts, timing: timed?.timing ?? null });
+            readForExport(stop, () => ctx.store.readRange(path, offset, length), null);
+          try {
+            const { reader, facts } = await probeStillFacts(read, runner, path, ctx.signal);
+            // Only a count that was read: the frame a window shows must be the export's.
+            const timed =
+              options.stillTiming &&
+              facts.known &&
+              reader &&
+              reader !== "picture" &&
+              reader !== "mov"
+                ? await probeStillTiming(runner, path, reader, facts, ctx.signal)
+                : null;
+            stills.set(path, { reader, facts, timing: timed?.timing ?? null });
+          } finally {
+            deadline.done();
+          }
         }
         const found = stills.get(path)!;
         if (found.reader) clip.still_reader = found.reader;
@@ -3203,12 +3252,22 @@ export async function resolveClipSources(
 }
 
 /** `sourceHasAudio` THROWS when ffprobe runs and fails; here that must not sink the render, so an
- *  unanswerable probe reads as "assume audio" and leaves ffmpeg to report the real problem. */
+ *  unanswerable probe reads as "assume audio" and leaves ffmpeg to report the real problem. The check is a read of
+ *  the preparation (exportReads.ts `readForExport`): one that has not answered by its deadline, or when the export is
+ *  cancelled, is one that could not answer. */
 async function hasAudioStreamForRender(ctx: ClientToolContext, abs: string): Promise<boolean> {
+  const deadline = readDeadline();
+  const stop: ReadStop = { deadline: deadline.signal, cancel: ctx.signal };
   try {
-    return await sourceHasAudio(ctx, abs);
+    return await readForExport(
+      stop,
+      () => sourceHasAudio({ ...ctx, runner: runnerForExport(ctx.runner, stop) }, abs),
+      true,
+    );
   } catch {
     return true;
+  } finally {
+    deadline.done();
   }
 }
 
@@ -3697,28 +3756,24 @@ export async function buildLeanRenderCommand(
 
 /** Fix 4 (joinSpans.ts): whether each source decodes without see-through areas, read by the app's one reader of that (sourceFacts.ts, ffprobe's
  *  pixel format), a few at a time and for at most `deadlineMs` in all: a source it could not read in time is left out, and drawn as before.
- *  One signal, the deadline or the export's `signal`, whichever comes first, reaches every probe (the runner stops its process) and ends the
- *  read at once: no probe is waited for past it, and an answer that comes after it is left out. */
+ *  The reads are reads of the export's preparation (exportReads.ts `readForExport`) under one stop, the deadline or the export's Cancel
+ *  (`cancel`, required), whichever comes first: it reaches every probe (the runner stops its process) and ends the read at once; no probe is
+ *  waited for past it, and an answer that comes after it is left out. */
 export async function opaqueSources(
   runner: ClientToolContext["runner"],
   paths: readonly string[],
-  signal?: AbortSignal,
+  cancel: AbortSignal | undefined,
   deadlineMs: number = PROBE_DEADLINE_MS,
 ): Promise<Map<string, boolean>> {
-  const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(), deadlineMs);
-  const onAbort = (): void => deadline.abort();
-  signal?.addEventListener("abort", onAbort, { once: true });
-  if (signal?.aborted) deadline.abort();
+  const deadline = readDeadline(deadlineMs);
   try {
-    const facts = await readSourceFacts(runner, paths, deadline.signal);
+    const facts = await readSourceFacts(runner, paths, { deadline: deadline.signal, cancel });
     const opaque = new Map<string, boolean>();
     for (const [path, fact] of facts)
       if (fact.kind !== "audio" && fact.hasAlpha !== null) opaque.set(path, !fact.hasAlpha);
     return opaque;
   } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
+    deadline.done();
   }
 }
 
@@ -3893,11 +3948,18 @@ export async function loadForRender(
   const extraWarnings: string[] = await resolveClipSources(ctx, seconds);
   // What each video source decodes to, for the decoder budget of the export's command (decodedFrames.ts): a deliverable only, the one build that
   // is planned under a memory ceiling.
-  if (kind === "deliverable") await noteDecodedFrames(ctx, seconds, ctx.signal);
+  if (kind === "deliverable") {
+    const frames = readDeadline();
+    try {
+      await noteDecodedFrames(ctx, seconds, { deadline: frames.signal, cancel: ctx.signal });
+    } finally {
+      frames.done();
+    }
+  }
 
   let branding: Branding | undefined;
   if (kind === "deliverable") {
-    const b = await exportBranding(ctx.store, ctx.runner, seconds.canvas);
+    const b = await exportBranding(ctx.store, ctx.runner, seconds.canvas, ctx.signal);
     branding = b.branding ?? undefined;
     if (b.warning) extraWarnings.push(b.warning);
   }

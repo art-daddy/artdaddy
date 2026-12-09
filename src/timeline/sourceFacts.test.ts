@@ -3,6 +3,7 @@ import fc from "fast-check";
 import type { CommandRunner } from "../tools/command";
 import { probePath } from "../tools/media";
 import { readOneSourceFacts, readSourceFacts, type SourceFacts } from "./sourceFacts";
+import type { ReadStop } from "./exportReads";
 
 vi.mock("../tools/media", () => ({ probePath: vi.fn() }));
 
@@ -21,6 +22,9 @@ const answer = (table: Record<string, unknown>): void => {
 };
 
 afterEach(() => probe.mockReset());
+
+/** A read of an export's preparation that nothing ends: no deadline that comes, and no Cancel (exportReads.ts). */
+const OPEN_READ: ReadStop = { deadline: new AbortController().signal, cancel: undefined };
 
 /** The rule the report bands and the cost model rely on: a value that could not be read is null, never a stand-in. */
 function isHonest(f: SourceFacts): boolean {
@@ -117,12 +121,11 @@ describe("sourceFacts: the one reader of a source's size, codec and see-through-
       "/refused.mp4": { ok: false },
       "/empty.bin": { ok: true, format: "bin" },
     });
-    const facts = await readSourceFacts(runner, [
-      "/a.mp4",
-      "/broken.mp4",
-      "/refused.mp4",
-      "/empty.bin",
-    ]);
+    const facts = await readSourceFacts(
+      runner,
+      ["/a.mp4", "/broken.mp4", "/refused.mp4", "/empty.bin"],
+      OPEN_READ,
+    );
     expect([...facts.keys()]).toEqual(["/a.mp4"]);
   });
 
@@ -143,7 +146,7 @@ describe("sourceFacts: the one reader of a source's size, codec and see-through-
       } as never;
     });
     const paths = Array.from({ length: 12 }, (_, i) => `/f${i % 8}.mp4`);
-    const facts = await readSourceFacts(runner, paths);
+    const facts = await readSourceFacts(runner, paths, OPEN_READ);
     expect(facts.size).toBe(8);
     expect(new Set(seen).size).toBe(seen.length);
     expect(most).toBeGreaterThan(1);
@@ -152,7 +155,14 @@ describe("sourceFacts: the one reader of a source's size, codec and see-through-
     seen.length = 0;
     const controller = new AbortController();
     controller.abort();
-    expect((await readSourceFacts(runner, paths, controller.signal)).size).toBe(0);
+    expect(
+      (
+        await readSourceFacts(runner, paths, {
+          deadline: OPEN_READ.deadline,
+          cancel: controller.signal,
+        })
+      ).size,
+    ).toBe(0);
     expect(seen).toHaveLength(0);
   });
 
@@ -174,7 +184,10 @@ describe("sourceFacts: the one reader of a source's size, codec and see-through-
       return VIDEO as never;
     });
     const stop = new AbortController();
-    const reading = readSourceFacts(runner, ["/quick.mp4", "/stuck.mp4"], stop.signal);
+    const reading = readSourceFacts(runner, ["/quick.mp4", "/stuck.mp4"], {
+      deadline: stop.signal,
+      cancel: undefined,
+    });
     await vi.waitFor(() => expect(given).toHaveLength(2));
     await new Promise((r) => setTimeout(r, 0)); // the quick probe's answer is in
     stop.abort();

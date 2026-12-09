@@ -98,9 +98,11 @@ describe("the size probe's log reading (leanProbe)", () => {
         return { code: 0, stdout: "", stderr: VIDEO_LOG };
       },
     };
-    await probeLean(runner, [
-      { key: "a.mp4\nscale", path: "a.mp4", filters: "setsar=1,showinfo,scale=1:1,showinfo" },
-    ]);
+    await probeLean(
+      runner,
+      [{ key: "a.mp4\nscale", path: "a.mp4", filters: "setsar=1,showinfo,scale=1:1,showinfo" }],
+      undefined,
+    );
     const map = seen.indexOf("-map");
     expect(map).toBeGreaterThan(seen.indexOf("-i"));
     expect(seen[map + 1]).toBe("0:v:0");
@@ -123,13 +125,17 @@ describe("the size probe's log reading (leanProbe)", () => {
       path: name,
       filters: "setsar=1,showinfo,scale=1:1,showinfo",
     });
-    const answers = await probeLean(runner, [
-      request("a.mp4"),
-      request("a.mp4"),
-      request("broken.mp4"),
-      request("throws.mp4"),
-      request("b.mp4"),
-    ]);
+    const answers = await probeLean(
+      runner,
+      [
+        request("a.mp4"),
+        request("a.mp4"),
+        request("broken.mp4"),
+        request("throws.mp4"),
+        request("b.mp4"),
+      ],
+      undefined,
+    );
     expect([...answers.keys()].sort()).toEqual(["a.mp4\nscale", "b.mp4\nscale"]);
     expect(asked.filter((p) => p === "a.mp4")).toHaveLength(1);
   });

@@ -16,6 +16,19 @@ import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import { useAuth } from "../store/auth";
 import { useExportJob } from "../store/exportJob";
 import { __resetJobNotes } from "../store/jobNotes";
+import {
+  answerRead,
+  deadlineOf,
+  EVERY_READ_FILES,
+  FAILED_READ,
+  followsWay,
+  placeEveryRead,
+  READ_KINDS,
+  READ_NAMES,
+  readKindOf,
+  type ReadKind,
+  type Way,
+} from "../test/exportReadKit";
 import { FakeJobs } from "../test/fakeJobs";
 import { findClipById, MemFs, registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import { agentToolContext } from "../tools/agentStore";
@@ -24,14 +37,17 @@ import type { ClientToolContext } from "../tools/context";
 import { __resetProjectJobs } from "../tools/genJobs";
 import { __resetJobSupervisor, __setJobSupervisor, type JobSpec } from "../tools/jobSupervisor";
 import { joinPath, ProjectStoreAccess } from "../tools/store";
+import { __resetDecodedFrames } from "./decodedFrames";
 import { ctxApplyOp, ensureTimeline } from "./engine";
 import { exportToolCall } from "./exportItems";
 import {
   __resetExportQueue,
   localDeliveryPort,
+  whenExportEnds,
   whenExportsSettle,
   whenExportTelemetrySettles,
 } from "./exportQueue";
+import { __startedByAnExportRead } from "./exportReads";
 import { LEAN_FLAG_NAMES } from "./leanOptions";
 import { PROBE_DEADLINE_MS } from "./leanProbe";
 import type { LeanRecord } from "./leanRecord";
@@ -42,6 +58,9 @@ import { opaqueSources } from "./render";
 type Any = any;
 
 vi.mock("../api/exportEvents", () => ({ reportExport: async () => undefined }));
+// The app's resource folder holds the brand's files (exportReadKit.ts `BRAND_DIR`), and nothing is fetched from the server.
+vi.mock("@tauri-apps/api/path", () => ({ resolveResource: async () => "/res/brand" }));
+vi.mock("./brandRecovery", () => ({ recoverBrandAsset: vi.fn(async () => null) }));
 // No graphics chip: the chip's own lookup has its own suites.
 vi.mock("./chipTest", async (importOriginal) => {
   const real = await importOriginal<typeof import("./chipTest")>();
@@ -53,6 +72,19 @@ vi.mock("./chipTest", async (importOriginal) => {
 });
 
 class Fs extends MemFs {
+  /** Told of every ranged read of a file (a still's own bytes) as it starts, and says what it does. */
+  range: (path: string) => Way = () => "answer";
+  async readRange(p: string, offset: number, maxBytes: number): Promise<Uint8Array> {
+    const way = this.range(p);
+    const read = async () => (await this.readBytes(p)).subarray(offset, offset + maxBytes);
+    if (way === "answer") return read();
+    if (way === "fail") throw new Error(`EIO ${p}`);
+    if (way === "late")
+      return new Promise((resolve, reject) =>
+        setTimeout(() => void read().then(resolve, reject), deadlineOf("bytes") + 1000),
+      );
+    return new Promise<Uint8Array>(() => undefined);
+  }
   async rename(from: string, to: string): Promise<void> {
     const value = this.files.get(joinPath(from));
     if (value === undefined) throw new Error(`ENOENT ${from}`);
@@ -102,42 +134,44 @@ afterEach(async () => {
   __resetJobSupervisor();
   __resetJobNotes();
   __resetExportFlags();
+  __resetDecodedFrames();
   useExportJob.setState({ calibrations: [] });
 });
 
-/** What a source probe does: answers at once, fails at once (the source cannot be read), never answers whatever its signal says, or
- *  answers that the source is opaque only after `PROBE_DEADLINE_MS` and a second more. */
-type Way = "answer" | "fail" | "hang" | "late";
+/** A read of the preparation as it started: which read it is (exportReadKit.ts), and the signal its command was given. */
 interface Seen {
   program: string;
   args: string[];
   signal?: AbortSignal;
+  kind: ReadKind | null;
 }
 /** The lean paths' one-frame probe (leanProbe.ts `probeOne`). */
-const isLeanProbe = (seen: Seen): boolean =>
-  seen.program === "ffmpeg" && seen.args.includes("-frames:v") && seen.args.at(-2) === "null";
+const isLeanProbe = (seen: Seen): boolean => seen.kind === "lean";
 /** Fix 4's read of a source (probePath: the stream probe, and a still's first-frame probe). */
-const isSourceProbe = (seen: Seen): boolean =>
-  seen.program === "ffprobe" &&
-  (seen.args.includes("-show_streams") || seen.args.some((arg) => arg.includes("frame_side_data")));
+const isSourceProbe = (seen: Seen): boolean => seen.kind === "source";
 
 const OK: CommandResult = { code: 0, stdout: "", stderr: "" };
-const FAILED: CommandResult = {
-  code: 1,
-  stdout: "",
-  stderr: "Invalid data found when processing input",
-};
 
 /** A project of two clips: a cover-fit clip with a push-in (the lean paths ask its size) and a plain one after it (fix 4 asks whether its
- *  source is opaque, to join its span). */
-async function world() {
+ *  source is opaque, to join its span). With `every`, also a GIF, a HEIF photo, a music clip and the brand's files (exportReadKit.ts
+ *  `placeEveryRead`): the export then asks every read of its preparation. `ways` says what each read does (answer at once, fail at once, never
+ *  answer whatever its signal says, or answer a second after its deadline); `probes` gets each read that did not answer at once, and `started`
+ *  every command and still read as it began, with whether the one shared function began it (exportReads.ts) and whether the export had been
+ *  handed over by then. */
+async function world(shape: { every?: boolean } = {}) {
   const fs = new Fs();
   const store = new ProjectStoreAccess(DIR, fs);
   registerTestDocument(DIR);
   await ensureTimeline(store);
-  const ways: { lean: Way; source: Way } = { lean: "answer", source: "answer" };
+  const ways = Object.fromEntries(READ_KINDS.map((kind) => [kind, "answer"])) as Record<
+    ReadKind,
+    Way
+  >;
   const probes: Seen[] = [];
+  const started: { kind: ReadKind | null; what: string; inRead: boolean; handedOver: boolean }[] =
+    [];
   let jobs: FakeJobs | undefined;
+  const handedOver = (): boolean => (jobs?.submitted.length ?? 0) > 0;
   const sourceAnswer = (args: string[]): CommandResult => {
     // A finished export's own file is answered as what its plan said it would be; a source as a 2 s opaque H.264 picture.
     const spec = jobs?.submitted.find((submitted) => submitted.meta.stagePath === args.at(-1));
@@ -171,19 +205,42 @@ async function world() {
       stderr: "",
     };
   };
+  fs.range = (path) => {
+    started.push({
+      kind: "bytes",
+      what: `the bytes of ${path}`,
+      inRead: __startedByAnExportRead(),
+      handedOver: handedOver(),
+    });
+    // Only the animated GIF's bytes do as `ways.bytes` says: the picture made from a photo is read at once.
+    if (joinPath(path) !== EVERY_READ_FILES.gif || ways.bytes === "answer") return "answer";
+    probes.push({ program: "read", args: [path], kind: "bytes" });
+    return ways.bytes;
+  };
   const runner: CommandRunner = {
     run: (program, args, signal) => {
-      const seen: Seen = { program, args, signal };
-      const way = isLeanProbe(seen) ? ways.lean : isSourceProbe(seen) ? ways.source : null;
-      // The check of a finished export (the file it wrote) and every other command answer at once.
-      if (way === null || jobs?.submitted.some((spec) => spec.meta.stagePath === args.at(-1)))
-        return Promise.resolve(program === "ffprobe" ? sourceAnswer(args) : OK);
-      if (way === "answer") return Promise.resolve(program === "ffprobe" ? sourceAnswer(args) : OK);
+      // The check of a finished export (the file it wrote) is no read of a preparation.
+      const finished = jobs?.submitted.some((spec) => spec.meta.stagePath === args.at(-1)) === true;
+      const kind = finished ? null : readKindOf(program, args);
+      const seen: Seen = { program, args, signal, kind };
+      started.push({
+        kind,
+        what: `${program} ${args.join(" ")}`,
+        inRead: __startedByAnExportRead(),
+        handedOver: handedOver(),
+      });
+      if (kind === null) return Promise.resolve(program === "ffprobe" ? sourceAnswer(args) : OK);
+      const answer = (): Promise<CommandResult> =>
+        kind === "source"
+          ? Promise.resolve(sourceAnswer(args))
+          : answerRead(fs, kind, program, args);
+      const way = followsWay(kind, args) ? ways[kind] : "answer";
+      if (way === "answer") return answer();
       probes.push(seen);
-      if (way === "fail") return Promise.resolve(FAILED);
+      if (way === "fail") return Promise.resolve({ ...FAILED_READ });
       if (way === "late")
         return new Promise((resolve) =>
-          setTimeout(resolve, PROBE_DEADLINE_MS + 1000, sourceAnswer(args)),
+          setTimeout(() => void answer().then(resolve), deadlineOf(kind) + 1000),
         );
       return new Promise<CommandResult>(() => undefined);
     },
@@ -214,6 +271,7 @@ async function world() {
     })) as Any;
     expect(zoomed.ok, JSON.stringify(zoomed)).toBe(true);
   }
+  if (shape.every) await placeEveryRead(base, fs, 120);
   jobs = new FakeJobs();
   liveJobs.push(jobs);
   jobs.delivery = localDeliveryPort(store);
@@ -231,7 +289,7 @@ async function world() {
         : await fs.readTextFile(joinPath(spec.cwd ?? "", spec.args[staged + 1]));
     return { graph, command: spec.args.slice(0, -1), lean: plan.lean };
   };
-  return { fs, base, ways, probes, jobs: job, look };
+  return { fs, base, ways, probes, started, jobs: job, look };
 }
 type World = Awaited<ReturnType<typeof world>>;
 
@@ -434,5 +492,158 @@ describe("opaqueSources: one signal, the deadline or the export's Cancel, reache
     expect(read, "the read ended at the deadline").toEqual(new Map());
     await vi.advanceTimersByTimeAsync(LATE);
     expect(read).toEqual(new Map());
+  });
+});
+
+// The review of fix 4, round 3 (art-daddy/backlog#474): the export's preparation awaited more reads than the two above, with neither a deadline
+// nor the Cancel: a still's own bytes and its loop count, a HEIF photo's decode, whether a music clip's file has sound, what each source decodes
+// to (fix 3), and the brand end card's length. One that never answered held the export's start for ever, and a Cancel, the bare runner's restart
+// included, did not stop it. Every one of them now goes through one function (exportReads.ts `readForExport`) that takes the deadline and the
+// Cancel as required arguments. These walk every read (exportReadKit.ts) through the real export tool, every other read answering at once.
+type Door = (typeof DOORS)[number][1];
+/** What an export came to: the graph and the command it handed the app process (its file left out), or why it was refused. */
+type Outcome = { graph: string; command: string[] } | { refused: string };
+
+/** Waits until the export `asked` is handed over (its `before`-th job) or refused, at the door or by the queue before anything is handed over,
+ *  then lets it finish and forgets it, so the next export is planned from nothing, as this one was. */
+async function outcomeOf(t: World, asked: Promise<Any>, before: number): Promise<Outcome> {
+  let result: Any;
+  let ended: Any;
+  void asked.then(
+    (value) => {
+      result = value;
+      if (value?.ok && value.job_id) void whenExportEnds(value.job_id).then((end) => (ended = end));
+    },
+    (error: unknown) => (result = { ok: false, error: String(error) }),
+  );
+  await vi.waitFor(
+    () =>
+      expect(
+        t.jobs.submitted.length > before || result?.ok === false || ended !== undefined,
+        "the export was handed over or refused",
+      ).toBe(true),
+    { timeout: 3000 },
+  );
+  t.probes.length = 0;
+  if (t.jobs.submitted.length === before) {
+    await whenExportsSettle();
+    return { refused: String(result?.ok === false ? result.error : ended?.error) };
+  }
+  const spec = t.jobs.submitted[before];
+  const { graph, command } = await t.look(spec);
+  t.jobs.exit(spec.id, 0);
+  await whenExportsSettle();
+  await whenExportTelemetrySettles();
+  useExportJob.setState({ calibrations: [] });
+  return { graph, command };
+}
+const exportOnce = (t: World, door: Door, name: string): Promise<Outcome> =>
+  outcomeOf(t, door(t, name), t.jobs.submitted.length);
+
+const byRead = <D extends readonly [string, Door]>(
+  kinds: readonly ReadKind[],
+  doors: readonly D[],
+) =>
+  kinds.flatMap((kind) =>
+    doors.map(([name, door]) => [READ_NAMES[kind], name, kind, door] as const),
+  );
+
+describe("every read an export's preparation waits on ends at its deadline, or at once at the export's Cancel, through the one shared function", () => {
+  it.each(byRead(READ_KINDS, DOORS))(
+    "%s, through %s: one that never answers is given up at its deadline and told to stop, and the export goes on as when that read fails",
+    async (_read, _door, kind, door) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const t = await world({ every: true });
+      t.ways[kind] = "fail";
+      const failed = await exportOnce(t, door, "failed");
+      t.ways[kind] = "hang";
+      const before = t.jobs.submitted.length;
+      const asked = door(t, "stuck");
+      await vi.waitFor(() => expect(t.probes.some((probe) => probe.kind === kind)).toBe(true));
+      const stuck = t.probes.filter((probe) => probe.kind === kind);
+      await vi.advanceTimersByTimeAsync(deadlineOf(kind));
+      expect(await outcomeOf(t, asked, before)).toEqual(failed);
+      // Its command was told to stop at the deadline, through every runner in the way (a still's bytes are read with no command).
+      for (const probe of stuck.filter((seen) => seen.program !== "read"))
+        expect(
+          probe.signal?.aborted,
+          `${probe.program} ${probe.args.at(-1)} was told to stop`,
+        ).toBe(true);
+    },
+    20_000,
+  );
+
+  it.each(byRead(READ_KINDS, CANCELLABLE))(
+    "%s, through %s: a Cancel while it reads ends the export at once, tells the read to stop, and leaves nothing behind",
+    async (_read, _door, kind, door) => {
+      const t = await world({ every: true });
+      const before = [...t.fs.files.keys()];
+      t.ways[kind] = "hang";
+      const stop = new AbortController();
+      const asked = door(t, "cancelled", stop.signal);
+      await vi.waitFor(() => expect(t.probes.some((probe) => probe.kind === kind)).toBe(true));
+      stop.abort();
+      const ended = await Promise.race([asked, sleep(3000)]);
+      expect(ended, "the export stopped at the Cancel, long before the deadline").not.toBe(
+        "still waiting",
+      );
+      expect((ended as Any).ok, JSON.stringify(ended)).toBe(false);
+      await whenExportsSettle();
+      expect(t.jobs.submitted, "nothing was handed to the app process").toHaveLength(0);
+      // No export file and no partial; the one file the preparation may have made is the HEIF photo's picture, which the preview shares.
+      const made = [...t.fs.files.keys()].filter((key) => !before.includes(key));
+      expect(made.filter((key) => !key.includes("/proxies/"))).toEqual([]);
+      for (const probe of t.probes.filter((seen) => seen.kind === kind && seen.program !== "read"))
+        expect(
+          probe.signal?.aborted,
+          `${probe.program} ${probe.args.at(-1)} was told to stop`,
+        ).toBe(true);
+    },
+    20_000,
+  );
+
+  // What a source decodes to changes the command only under a memory ceiling, which these exports have not: decodedFrames.test.ts shows its
+  // late answer left out.
+  it.each(
+    READ_KINDS.filter((kind) => kind !== "frames").map((kind) => [READ_NAMES[kind], kind] as const),
+  )(
+    "%s: an answer that comes after its deadline is left out, and the export goes on as when that read fails, not as when it answers",
+    async (_read, kind) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const t = await world({ every: true });
+      const menu = DOORS[0][1];
+      t.ways[kind] = "fail";
+      const failed = await exportOnce(t, menu, "failed");
+      t.ways[kind] = "late";
+      const before = t.jobs.submitted.length;
+      const asked = menu(t, "late");
+      await vi.waitFor(() => expect(t.probes.some((probe) => probe.kind === kind)).toBe(true));
+      await vi.advanceTimersByTimeAsync(deadlineOf(kind));
+      // The answer comes a second after the deadline.
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(await outcomeOf(t, asked, before)).toEqual(failed);
+      // Last, as a HEIF photo decoded once is not decoded again: the answer, had it come in time, would have changed the export.
+      t.ways[kind] = "answer";
+      expect(await exportOnce(t, menu, "answered")).not.toEqual(failed);
+    },
+    20_000,
+  );
+
+  it("starts every command and still read of the preparation inside the one shared function, and the export asks every read there is", async () => {
+    const t = await world({ every: true });
+    t.started.length = 0;
+    const asked = await exportToolCall({ name: "every" }, { ...t.base, surface: "app" });
+    expect(asked.ok, JSON.stringify(asked)).toBe(true);
+    await vi.waitFor(() => expect(t.jobs.submitted).toHaveLength(1));
+    const preparation = t.started.filter((seen) => !seen.handedOver);
+    expect(
+      preparation.filter((seen) => !seen.inRead).map((seen) => `${seen.kind}: ${seen.what}`),
+      "started outside readForExport",
+    ).toEqual([]);
+    expect(
+      preparation.filter((seen) => seen.kind === null).map((seen) => seen.what),
+      "a command the preparation ran that is no read the kit knows",
+    ).toEqual([]);
+    expect(new Set(preparation.map((seen) => seen.kind))).toEqual(new Set(READ_KINDS));
   });
 });
