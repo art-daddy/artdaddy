@@ -228,7 +228,7 @@ pub struct Supervisor {
   awake: Option<Arc<awake::ExportAwake>>,
   /// How often a slow check of an export's sources says it is still going (`VERIFY_BEAT`).
   verify_beat: std::time::Duration,
-  /// What this launch has hashed: each export's sources once, the bundled worker once (fingerprints.rs).
+  /// What this launch has hashed: each export's sources once before the encode, the bundled worker once (fingerprints.rs).
   fingerprints: Arc<fingerprints::Fingerprints>,
   #[cfg(test)]
   initial_entry_hook: Option<InitialEntryHook>,
@@ -1797,22 +1797,17 @@ impl Supervisor {
   pub fn verify_delivery(&self, id: &str) -> Result<ExportDelivery, String> {
     let _busy = self.busy();
     let root = self.journal()?;
-    // Its sources are read below outside this lock, where it can be cancelled and retired: the lease, taken under the lock,
-    // keeps a read that ends after that from being remembered (fingerprints.rs).
-    let (delivery, lease) = {
-      let deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
-      let delivery = deliveries.get(id).cloned().ok_or("unknown export intent")?;
-      (delivery, self.fingerprints.open(&deliveries, id))
-    };
+    let delivery = self.deliveries.lock().map_err(|error| error.to_string())?.get(id).cloned().ok_or("unknown export intent")?;
     if delivery.state != "prepared" && delivery.state != "verified" { return Err("export intent cannot be verified".into()); }
     if delivery.execution_queued_at_ms.is_some() { return Err("queued export cannot be verified".into()); }
     let check = || delivery.check_execution_clock(now_ms());
     check()?;
     self.require_completed_producer(&delivery)?;
+    // The last check before the file is published compares every source's content with admission's and never trusts a stamp
+    // (fingerprints.rs): a write that leaves a file's size and dates as they were (on Windows, any write through a memory-mapped
+    // view) is caught here, so a file that mixes old and new pictures is never published. Nothing read here is remembered.
     for (path, expected) in &delivery.sources {
-      // A source this launch hashed for this export, with a stamp that has not moved, is not read again (fingerprints.rs).
-      if self.fingerprints.source_unchanged(&delivery.id, Path::new(path), expected) { check()?; continue; }
-      let actual = self.fingerprints.hash_source(&lease, Path::new(path), || self.spawner.dependency_identity(Path::new(path), &check))?;
+      let actual = self.spawner.dependency_identity(Path::new(path), &check)?;
       if actual.sha256 != expected.sha256 || actual.size != expected.size { return Err("export dependency changed during rendering".into()); }
     }
     let mut next = delivery.clone();
@@ -2101,7 +2096,8 @@ impl Supervisor {
     let first_binding = next.render_job.is_none();
     let command_sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(spec).map_err(|error| error.to_string())?));
     if first_binding {
-      // The one full read of each source for this export (fingerprints.rs): every later check in this launch reads its stamp.
+      // The one full read of each source before the encode (fingerprints.rs): the checks up to the encode read its stamp, and
+      // the final verification reads it in full again.
       next.sources = paths.into_iter().map(|path| self.fingerprints
         .hash_source(&lease, Path::new(&path), || self.spawner.dependency_identity(Path::new(&path), &check))
         .map(|identity| (path, identity))).collect::<Result<Vec<_>, _>>()?;
@@ -2308,7 +2304,7 @@ impl Supervisor {
     }
     if !["published", "cancelled", "failed"].contains(&entry.state.as_str()) { return Err("active export cannot be retired".into()); }
     // Under this lock, and with the export past every check: what it fingerprinted is dropped, and a read of its sources still
-    // running (verification reads outside this lock) remembers nothing (fingerprints.rs).
+    // running (admission reads outside this lock, before the export has a job) remembers nothing (fingerprints.rs).
     self.fingerprints.forget(id);
     if let Some(scratch) = &entry.render_scratch {
       ExportDelivery::check_unconfirmed_cleanup(Path::new(&scratch.path), scratch.ownership)?;
@@ -7393,10 +7389,12 @@ mod export_delivery_tests {
   fn reads(counter: &std::sync::atomic::AtomicUsize) -> usize { counter.load(std::sync::atomic::Ordering::SeqCst) }
 
   // art-daddy/backlog#474, the owner's "Fingerprint once per export; fully again after a restart": an export reads each source
-  // to the end once, when it is admitted, and the bundled worker once per launch; its later checks (each step, each worker's
-  // start, verification) read only the file system's record. A restart forgets everything, so recovery reads it all again.
+  // to the end once before its encode, when it is admitted, and the bundled worker once per launch; its checks up to the encode
+  // (the submit's own, each step's, each worker's start guard) read only the file system's record. (The final verification
+  // reads every source in full again: `verification_reads_every_source_in_full_whatever_its_stamp_says`.) A restart forgets
+  // everything, so recovery reads it all again.
   #[test]
-  fn each_source_is_read_once_per_export_and_the_worker_once_per_launch_and_all_again_after_a_restart() {
+  fn each_source_is_read_once_before_the_encode_and_the_worker_once_per_launch_and_all_again_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("journal");
     let worker = dir.path().join("worker.bin");
@@ -7471,8 +7469,11 @@ mod export_delivery_tests {
     }
   }
 
+  // QA of #162 (the real app on 7574941b): a final verification that trusted an unmoved stamp published a file that mixed old
+  // and new pictures, because a write through a memory-mapped view moves no date on Windows. The final verification now reads
+  // every source to the end, moved or not, and a changed one still fails the export.
   #[test]
-  fn verification_reads_only_a_moved_source_and_a_changed_one_still_fails_the_export() {
+  fn verification_reads_every_source_in_full_whatever_its_stamp_says() {
     let dir = tempfile::tempdir().unwrap();
     let worker = dir.path().join("worker.bin");
     std::fs::write(&worker, b"bundled worker").unwrap();
@@ -7488,18 +7489,59 @@ mod export_delivery_tests {
       let before = reads(&source_reads);
       if changed { std::fs::write(&source, b"replaced source bytes, longer").unwrap(); }
       let verified = jobs.verify_delivery(&delivery.id);
+      // Moved or not, verification read the source to the end, once.
+      assert_eq!(reads(&source_reads), before + 1, "changed {changed}: verification did not read the source in full");
       if changed {
         assert!(verified.unwrap_err().contains("dependency changed"));
         assert!(!Path::new(&delivery.dest_path).exists());
-        // Verification reads a moved source through the same reader as admission, so the count sees it: the "no read" below
-        // is a read that did not happen, not one the count could not see.
-        assert_eq!(reads(&source_reads), before + 1, "verification's read of a moved source was not counted");
       } else {
         verified.unwrap();
-        // Its check read no source again: the one read of admission still holds.
-        assert_eq!(reads(&source_reads), before);
       }
     }
+  }
+
+  /// Rewrites `path` in place with `bytes` (of its size) through a memory-mapped view, the way QA changed a source in the real
+  /// app: Windows moves neither the file's write time nor its change time for it.
+  #[cfg(windows)]
+  fn write_through_a_map(path: &Path, bytes: &[u8]) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, FlushViewOfFile, MapViewOfFile, UnmapViewOfFile, FILE_MAP_WRITE, PAGE_READWRITE};
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), bytes.len() as u64, "a mapped write keeps the size");
+    unsafe {
+      let mapping = CreateFileMappingW(file.as_raw_handle(), std::ptr::null(), PAGE_READWRITE, 0, 0, std::ptr::null());
+      assert!(!mapping.is_null(), "{}", std::io::Error::last_os_error());
+      let view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, bytes.len());
+      assert!(!view.Value.is_null(), "{}", std::io::Error::last_os_error());
+      std::ptr::copy_nonoverlapping(bytes.as_ptr(), view.Value.cast::<u8>(), bytes.len());
+      assert_ne!(FlushViewOfFile(view.Value, bytes.len()), 0, "{}", std::io::Error::last_os_error());
+      assert_ne!(UnmapViewOfFile(view), 0, "{}", std::io::Error::last_os_error());
+      assert_ne!(CloseHandle(mapping), 0, "{}", std::io::Error::last_os_error());
+    }
+  }
+
+  // QA of #162: a source rewritten through a memory-mapped view while the export ran (same size, the same write and change
+  // times, the same file) was trusted by its stamp at the final verification, and the published file mixed old and new
+  // pictures; staging refused the same change. The final verification reads the content, so it refuses it and nothing is
+  // published.
+  #[cfg(windows)]
+  #[test]
+  fn a_source_written_through_a_memory_map_mid_export_is_refused_at_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.mp4");
+    std::fs::write(&source, b"admitted source bytes").unwrap();
+    let (jobs, delivery) = rendered(dir.path(), "mapped-write", &[&source]);
+    let stamped = fingerprints::stamp(&source).unwrap();
+    write_through_a_map(&source, b"replaced source bytes");
+    assert_eq!(std::fs::read(&source).unwrap(), b"replaced source bytes");
+    // What makes it the case QA found: nothing in the stamp moved, so only the content can tell.
+    assert_eq!(fingerprints::stamp(&source).unwrap(), stamped, "this Windows moved the stamp of a mapped write");
+    let verified = jobs.verify_delivery(&delivery.id);
+    assert!(verified.as_ref().is_err_and(|error| error.contains("dependency changed")),
+      "a source changed through a memory map was verified: {verified:?}");
+    assert!(jobs.publish_delivery(&delivery.id).is_err(), "an export whose source changed was published");
+    assert!(!Path::new(&delivery.dest_path).exists());
   }
 
   /// Sources read through the supervisor, where the first read of `held` stops once the file is hashed, before the supervisor
@@ -7574,7 +7616,8 @@ mod export_delivery_tests {
 
   // The same at verification, whose reads go on through a cancel (it refuses only at its end). The first source is being read
   // when the export is cancelled and retired: the order the review reproduced. The second is read only after that: the
-  // opposite order, a read that starts once the export is already retired. Neither is remembered.
+  // opposite order, a read that starts once the export is already retired. Neither is remembered (the final verification
+  // remembers nothing it reads; this keeps it so).
   #[test]
   fn sources_read_while_or_after_their_export_is_retired_are_not_remembered_at_verification() {
     use std::time::Duration;
