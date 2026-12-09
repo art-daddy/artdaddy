@@ -28,6 +28,7 @@ import {
   movedArgs,
   rebuildAtRung,
   rebuildFrugal,
+  rebuildWithin,
   gentlestRung,
   ladderOf,
   renderTimelineTool,
@@ -1086,6 +1087,72 @@ describe("buildRenderCommand", () => {
     const foreign = { ...buildRenderCommand(one, "/x.mp4", { engine: "partition-pipes-v1" }) };
     expect(rebuildFrugal(foreign)).toBeNull();
     expect(spendsExtraMemory(foreign)).toBe(false);
+  });
+
+  it("says a watermarked export spends extra memory exactly where the same export unbranded does: the mark made once is not one of those settings, and the frugal build reads the mark for every frame (art-daddy/backlog#474)", () => {
+    // A frugal build is today's proven command, so it draws the mark as staging 0a8cffaf did (read, decoded and scaled for every frame) where
+    // every other build makes it once. That difference spends no memory (the repeat holds the one frame the read for every frame decoded
+    // again), so it must not make an export one that "spent extra memory": a memory stop of one is started again frugal at the same rung
+    // instead of a gentler one (exportRestart.ts, the rows `memory_short` and `extra_memory`), and its peaks teach the plan the frugal build.
+    const branding = { watermark: "/wm.png", endcard: "/card.mp4", endcardDuration: 2 };
+    // The mark's own input options: what stands between the `-i` before it and its `-i`.
+    const markInput = (args: string[]) => {
+      const at = args.indexOf("/wm.png");
+      return at < 0 ? null : args.slice(args.lastIndexOf("-i", at - 2) + 2, at - 1);
+    };
+    const looped = (args: string[]) => markInput(args)?.includes("-loop") === true;
+    let compared = 0;
+    let spent = 0;
+    for (const canvas of [
+      { width: 1920, height: 1080 },
+      { width: 3840, height: 2160 },
+      { width: 1080, height: 1920 },
+    ])
+      for (const engine of ["file-sequence-v1", "partition-pipes-v1"] as const)
+        for (const encoder of [{}, { mode: "fast" as const, chip: "amd" as const }])
+          for (const mark of [branding, { ...branding, endcard: null, endcardDuration: 0 }]) {
+            const timeline = tl(
+              [
+                {
+                  media_ref: "/video.mp4",
+                  source_in: 0,
+                  source_out: 4,
+                  timeline_in: 0,
+                  timeline_out: 4,
+                },
+              ],
+              { ...canvas, fps: 30 },
+            );
+            const what = `${canvas.width}x${canvas.height}, ${engine}, ${JSON.stringify(encoder)}, ${mark.endcard ? "the mark and the card" : "the mark alone"}`;
+            const plain = buildRenderCommand(timeline, "/out.mp4", { engine, ...encoder });
+            const plan = buildRenderCommand(timeline, "/out.mp4", {
+              engine,
+              ...encoder,
+              branding: mark,
+            });
+            const frugal = rebuildFrugal(plan)!;
+            const own = markInput(plan.args);
+            expect(own, `${what}: the mark is drawn`).not.toBeNull();
+            expect(own, `${what}: the mark is made once`).not.toContain("-loop");
+            expect(looped(frugal.args), `${what}: the frugal build reads it for every frame`).toBe(
+              true,
+            );
+            expect(spendsExtraMemory(plan), what).toBe(spendsExtraMemory(plain));
+            expect(spendsExtraMemory(frugal), `${what}: a frugal plan spends nothing extra`).toBe(
+              false,
+            );
+            // Under a ceiling a one-pass command the chip encodes gives its decoders more threads: that does spend extra memory, mark or not.
+            const within = rebuildWithin(plan, 8 * 2 ** 30)!;
+            expect(spendsExtraMemory(within), `${what}: under a ceiling`).toBe(
+              spendsExtraMemory(rebuildWithin(plain, 8 * 2 ** 30)!),
+            );
+            compared++;
+            if (spendsExtraMemory(plan)) spent++;
+          }
+    expect(compared).toBe(24);
+    // The streamed exports of a sliced intermediate spend extra memory (the 1080p and the vertical canvases), branded or not.
+    expect(spent).toBeGreaterThan(0);
+    expect(spent).toBeLessThan(compared);
   });
 
   it("keeps a 4K canvas on the streamed engine for a range export and for a lower delivery resolution", () => {

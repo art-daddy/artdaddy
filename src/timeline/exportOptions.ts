@@ -767,8 +767,13 @@ export interface ExportOptions {
    *  lean 4, render.ts `LEAN_INTERMEDIATE_SLICES`), and the clips' decoder threads a memory ceiling gives a one-pass command
    *  the graphics chip encodes beyond today's count (`memoryCeiling`, decoderBudget.ts: 1.0 to 1.1 GB more on a 2-minute
    *  edit of 14 HD clips). A frugal plan never changes what is made, only how, and it is held to what staging 0a8cffaf built
-   *  (the frugal fixture of exportFullGuard.test.ts). */
+   *  (the frugal fixture of exportFullGuard.test.ts). A frugal build also draws the watermark as that build did (`markEachFrame`). */
   frugal?: boolean;
+  /** Draw the watermark as every export did before art-daddy/backlog#474 made it once: its picture read, decoded and scaled again for every
+   *  frame. Absent: read, decoded and scaled once per export and that frame repeated for every frame of the video, the same pictures (render.ts).
+   *  A frugal build always draws it this way. In the app only render.ts `spendsExtraMemory` sets it, to compare a plan with its frugal build on the
+   *  same mark: the mark made once holds one picture where this decodes one for every frame, so it is not a setting that spends extra memory. */
+  markEachFrame?: boolean;
   resolution?: ExportResolution;
   quality?: ExportQuality;
   fps?: number;

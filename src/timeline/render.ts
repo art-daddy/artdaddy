@@ -1076,24 +1076,31 @@ export function rebuildWithin(plan: RenderPlan, ceiling: number): RenderPlan | n
 }
 
 /** The same export built frugal: today's proven command, none of the settings that spend extra memory for speed
- *  (ExportOptions `frugal`), everything else as it was. Null for a plan not made by `buildRenderCommand`. */
+ *  (ExportOptions `frugal`), the watermark drawn for every frame as staging 0a8cffaf drew it, everything else as it was. Null
+ *  for a plan not made by `buildRenderCommand`. */
 export function rebuildFrugal(plan: RenderPlan): RenderPlan | null {
   return rebuilders.get(plan)?.({ frugal: true }) ?? null;
 }
 
-/** Whether an export's command spends extra memory for speed: its frugal build is a different command. Worked out, never
- *  declared (as `ladderOf` finds the rungs that are real), so a setting is covered by the restart and the plan
- *  (exportRestart.ts, the row `extra_memory`) the moment the builder leaves it out of a frugal build. False for a plan
- *  nothing here made, and for a frugal one. */
+/** Whether an export's command spends extra memory for speed: its frugal build is a different command, the watermark aside. Worked
+ *  out, never declared (as `ladderOf` finds the rungs that are real), so a setting is covered by the restart and the plan
+ *  (exportRestart.ts, the row `extra_memory`) the moment the builder leaves it out of a frugal build. The watermark made once is
+ *  not such a setting (it holds one picture where the frugal build decodes one for every frame), so the plan is compared with its
+ *  frugal build on the frugal build's mark (ExportOptions `markEachFrame`). False for a plan nothing here made, and for a frugal one. */
 export function spendsExtraMemory(plan: RenderPlan): boolean {
   // A frugal build that cannot be made has nothing to start again on: the export is planned and restarted as it always was.
   let frugal: RenderPlan | null;
+  let own: RenderPlan;
   try {
     frugal = rebuildFrugal(plan);
+    own =
+      frugal === null || commandOf(plan) === commandOf(frugal)
+        ? plan
+        : (rebuilders.get(plan)?.({ markEachFrame: true }) ?? plan);
   } catch {
     return false;
   }
-  return frugal !== null && commandOf(plan) !== commandOf(frugal);
+  return frugal !== null && commandOf(own) !== commandOf(frugal);
 }
 
 /** The same export on the processor's own encoder, whatever the plan had chosen (the graphics chip, or the faster
@@ -1730,16 +1737,20 @@ function buildSingleRenderCommand(
   const brand = win || pass === "audio" ? null : (options.branding ?? null);
   const wmIdx = composed ? (composed.audioInput !== undefined ? 2 : 1) : inputs.length;
   const ecIdx = wmIdx + (brand?.watermark ? 1 : 0);
+  // One frame longer than the picture, so the mark covers the video's last frame whatever the rounding of the two clocks; the overlay below
+  // ends with the video, not with the mark (art-daddy/backlog#484).
+  const markLength = (outDuration + 1 / fps).toFixed(6);
+  // The mark is read, decoded and scaled once per export, and that one frame is repeated on the project's clock and cut at the same length
+  // (art-daddy/backlog#474): read again for every frame, its decode and scale cost a 4K export about 34 processor-seconds, for the same pictures.
+  // A frugal build reads it for every frame, as staging 0a8cffaf built it (ExportOptions `markEachFrame`).
+  const markRepeat =
+    brand?.watermark && !options.frugal && !options.markEachFrame ? heldPictureLoop(fps) : null;
   if (brand?.watermark) {
     cmd.push(
-      "-loop",
-      "1",
+      ...(markRepeat ? [] : ["-loop", "1"]),
       "-framerate",
       String(fps),
-      // One frame longer than the picture, so the mark covers the video's last frame whatever the rounding of the two clocks; the overlay below
-      // ends with the video, not with the mark (art-daddy/backlog#484).
-      "-t",
-      (outDuration + 1 / fps).toFixed(6),
+      ...(markRepeat ? [] : ["-t", markLength]),
       ...decoder,
       "-i",
       brand.watermark,
@@ -2423,8 +2434,11 @@ function buildSingleRenderCommand(
   let totalDuration = outDuration;
   let brandedFrames: number | undefined;
   if (brand?.watermark) {
-    // Keep the TV-range delivery picture out of an RGB round-trip outside the mark.
-    chains.push(`[${wmIdx}:v]scale=${ow}:${oh}:out_range=tv,format=yuva420p[wm]`);
+    // Keep the TV-range delivery picture out of an RGB round-trip outside the mark. Made once, its one frame is repeated with the tail a held
+    // picture uses (leanStills.ts) and cut where the read for every frame stops: the same frames, the same clock.
+    chains.push(
+      `[${wmIdx}:v]scale=${ow}:${oh}:out_range=tv,format=yuva420p${markRepeat ? `,${markRepeat.graph},trim=duration=${markLength}` : ""}[wm]`,
+    );
     // `eof_action=pass`: the video alone says where the branded picture ends. With the overlay's default (`repeat`) the mark kept a say in the
     // sync, so the input that ended LAST set the end, and when that was the mark the end card's `fps` dropped the video's last frame and the
     // card began a frame early (in every such run ffmpeg's framesync logged "Sync level 1": the video had ended first). Which input ended last
