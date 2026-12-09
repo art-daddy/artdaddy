@@ -1,0 +1,71 @@
+# A one-off probe, not a check (art-daddy/backlog#474, b474-speed-extras, 9 Dec 2026): does macOS App Nap slow an export when the
+# app is hidden? NapProbe.app is shaped like the app's streamed export on macOS (two CPU-bound children, the app relaying one's
+# output into the other on its own thread, a third child beside them) and logs, per second, what it relayed, its timer's
+# lateness and the task priorities the kernel gave it and its children: shown, hidden, hidden with a user-initiated activity
+# held, hidden again. Run under load (a spinner per core) and without.
+name: probe macOS App Nap
+
+on:
+  push:
+    branches: ["probe/b474-macos-appnap"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  appnap:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-14, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the probe
+        run: |
+          set -eux
+          W="$RUNNER_TEMP/appnap"
+          mkdir -p "$W/NapProbe.app/Contents/MacOS"
+          clang -O2 -o "$W/burn" scripts/qa/probe-appnap/burn.c
+          swiftc -O -o "$W/NapProbe.app/Contents/MacOS/NapProbe" scripts/qa/probe-appnap/NapProbe.swift
+          cat > "$W/NapProbe.app/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>NapProbe</string>
+            <key>CFBundleIdentifier</key><string>app.artdaddy.probe.appnap</string>
+            <key>CFBundleName</key><string>NapProbe</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>1.0</string>
+            <key>NSPrincipalClass</key><string>NSApplication</string>
+          </dict></plist>
+          PLIST
+          codesign -s - --force --deep "$W/NapProbe.app"
+          sw_vers
+          sysctl -n machdep.cpu.brand_string hw.ncpu || true
+          sysctl hw.perflevel0.logicalcpu hw.perflevel1.logicalcpu || true
+      - name: Hidden app under load (a spinner on every core)
+        run: |
+          set -x
+          W="$RUNNER_TEMP/appnap"
+          R="$W/loaded"; mkdir -p "$R"; cp "$W/burn" "$R/"
+          for i in $(seq 1 "$(sysctl -n hw.ncpu)"); do "$W/burn" spin /dev/null & done
+          open -W -n "$W/NapProbe.app" --args "$R"
+          pkill -f "burn spin" || true
+          echo "### Under load ($RUNNER_NAME, ${{ matrix.runner }})" >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/qa/probe-appnap/summarize.py "$R" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Hidden app on an idle machine
+        run: |
+          set -x
+          W="$RUNNER_TEMP/appnap"
+          R="$W/idle"; mkdir -p "$R"; cp "$W/burn" "$R/"
+          open -W -n "$W/NapProbe.app" --args "$R"
+          echo "### Idle (${{ matrix.runner }})" >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/qa/probe-appnap/summarize.py "$R" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: appnap-${{ matrix.runner }}
+          path: ${{ runner.temp }}/appnap/*/*.jsonl
