@@ -336,7 +336,7 @@ describe("art-daddy/backlog#276: the faster route of a turning zoom leaves its p
     const out = joinPath(ROOT, "parity.mp4");
     const asked: LeanOptions = { zoom: true, requests: [] };
     buildRenderCommand(timeline, out, { lean: asked });
-    const probed = await probeLean(nodeRunner, asked.requests ?? []);
+    const probed = await probeLean(nodeRunner, asked.requests ?? [], undefined);
     expect(probed.size).toBe(1);
     const fast = buildRenderCommand(timeline, out, { lean: { zoom: true, probed } });
     const today = buildRenderCommand(timeline, out, { lean: { zoom: false } });
