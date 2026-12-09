@@ -170,6 +170,10 @@ interface Shape {
   streamed: boolean;
   /** Whether the producers can slice this canvas (intermediateSlices). */
   sliced: boolean;
+  /** The engine setting the export runs under; absent is Automatic. A 4K picture the chip encodes is one pass under Automatic since
+   *  art-daddy/backlog#474's fix 2 (chipOnePass.smoke.e2e.ts), so those shapes choose the streamed engine by hand, as Advanced can, to keep
+   *  this file about the streamed read on the chip. */
+  engine?: "partition-pipes-v1";
 }
 
 const sources: Record<string, string> = {};
@@ -227,6 +231,7 @@ const SHAPES: Shape[] = [
     mode: "fast",
     streamed: true,
     sliced: true,
+    engine: "partition-pipes-v1",
     build: async (ctx) => {
       const ref = await libRef(ctx, await pattern(3840, 2160, 3), "video");
       await place(ctx, cuts(ref, 3, 20, 1));
@@ -263,6 +268,7 @@ const SHAPES: Shape[] = [
     mode: "fast",
     streamed: true,
     sliced: true,
+    engine: "partition-pipes-v1",
     build: async (ctx) => {
       const ref = await libRef(ctx, await pattern(3840, 2160, 3), "video");
       await place(ctx, cuts(ref, 3, 10, 1));
@@ -359,6 +365,7 @@ const SHAPES: Shape[] = [
     mode: "fast",
     streamed: true,
     sliced: true,
+    engine: "partition-pipes-v1",
     build: async (ctx) => {
       const ref = await libRef(ctx, await pattern(3840, 2160, 3), "video");
       await place(ctx, [
@@ -549,7 +556,7 @@ describe("the streamed final's read of its intermediate, over the shapes the str
     it.skipIf(shape.mode === "fast" && MAKER === null)(
       `${shape.name}: the same file whatever the read's threads`,
       async () => {
-        useExportJob.setState({ engine: "auto" });
+        useExportJob.setState({ engine: shape.engine ?? "auto" });
         const got = await exportShape(shape);
         await judge(shape, shape.name, got);
       },
