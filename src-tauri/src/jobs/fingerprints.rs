@@ -11,15 +11,23 @@
 //! memory only, so after a crash or a restart recovery hashes everything in full again, as it always did. The finished file
 //! itself is still hashed at verification and again at publication.
 //!
-//! What a stamp cannot see: a file rewritten in place with the same size whose write and change times are then set back (a
-//! deliberate act; no editor does it). Recovery after a restart would still find it.
+//! An export's fingerprints last no longer than the export. They are kept only under a `Lease`, which `open` gives under the
+//! same lock that cancels and retires the export, and only while the export can still be checked; retiring it (`forget`)
+//! drops them and voids the lease. A hash still running then (verification reads its sources outside that lock) puts nothing
+//! back, so a launch keeps fingerprints only for exports its journal has not retired yet.
+//!
+//! What a stamp cannot see: a file rewritten in place with the same size whose stamp comes out the same, because its write
+//! and change times were set back afterwards or, where the file system keeps coarse times (FAT and exFAT, some network
+//! drives), because the rewrite fell within one tick of its clock. Every later check in the same launch, final verification
+//! included, then trusts it unread (the owner accepted this on 9 Dec 2026). Recovery after a restart would still find it.
 
-use super::ArtifactIdentity;
+use super::{ArtifactIdentity, ExportDelivery};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
-/// The file system's record of a file, read without reading the file: equal stamps mean nothing wrote to it between them.
+/// The file system's record of a file, read without reading the file: equal stamps are taken to mean nothing wrote to it
+/// between them (see "What a stamp cannot see" above).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Stamp {
   size: u64,
@@ -86,31 +94,78 @@ mod platform {
 /// supervisor, so it lives exactly as long as the launch.
 #[derive(Default)]
 pub(super) struct Fingerprints {
-  /// By export and path: a source is trusted only for the export that hashed it.
-  sources: Mutex<HashMap<(String, PathBuf), (ArtifactIdentity, Stamp)>>,
+  /// By export, then path: a source is trusted only for the export that hashed it, and only while that export is open.
+  sources: Mutex<Exports>,
   /// By the worker's own file: the bundled ffmpeg, once per launch.
   workers: Mutex<HashMap<PathBuf, (ArtifactIdentity, Stamp)>>,
 }
 
+/// The exports that may still remember what they hash, each under the number it was opened with.
+#[derive(Default)]
+struct Exports {
+  open: HashMap<String, Opened>,
+  /// The last number given: an id opened again after it was forgotten (a new export under an old id) gets a new one, so an
+  /// old lease never matches it.
+  opened: u64,
+}
+
+struct Opened {
+  generation: u64,
+  files: HashMap<PathBuf, (ArtifactIdentity, Stamp)>,
+}
+
+/// Leave to remember what one export hashes, from `open`. It is void from the start for an export that can no longer be
+/// checked, and becomes void when the export is forgotten, even while a hash made under it is still running.
+pub(super) struct Lease {
+  id: String,
+  generation: Option<u64>,
+}
+
 impl Fingerprints {
+  /// The lease for export `id`, decided under the deliveries' lock, the one under which an export is cancelled and retired
+  /// (`complete_delivery` forgets it while holding it). Only an export that can still be checked (prepared or verified, and
+  /// not retired) gets a live one: no new lease is live for an export that is cancelled, failed, published or retired.
+  pub(super) fn open(&self, deliveries: &MutexGuard<'_, HashMap<String, ExportDelivery>>, id: &str) -> Lease {
+    let checkable = deliveries.get(id)
+      .is_some_and(|delivery| !delivery.followups_done && matches!(delivery.state.as_str(), "prepared" | "verified"));
+    if !checkable { return Lease { id: id.to_string(), generation: None }; }
+    let mut exports = self.sources.lock().unwrap_or_else(|error| error.into_inner());
+    let generation = match exports.open.get(id) {
+      Some(opened) => opened.generation,
+      None => {
+        exports.opened += 1;
+        let generation = exports.opened;
+        exports.open.insert(id.to_string(), Opened { generation, files: HashMap::new() });
+        generation
+      }
+    };
+    Lease { id: id.to_string(), generation: Some(generation) }
+  }
+
   /// Export `id`'s source at `path` is the one fingerprinted `expected` in this launch, by a stamp that has not moved since.
   /// False whenever that cannot be shown without reading it: never fingerprinted in this launch, a different fingerprint,
-  /// a stamp that moved or cannot be read.
+  /// a stamp that moved or cannot be read, an export forgotten since.
   pub(super) fn source_unchanged(&self, id: &str, path: &Path, expected: &ArtifactIdentity) -> bool {
-    let known = self.sources.lock().unwrap_or_else(|error| error.into_inner()).get(&(id.to_string(), path.to_path_buf())).cloned();
+    let known = self.sources.lock().unwrap_or_else(|error| error.into_inner())
+      .open.get(id).and_then(|opened| opened.files.get(path)).cloned();
     known.is_some_and(|(identity, recorded)| same(&identity, expected) && stamp(path).is_ok_and(|now| now == recorded))
   }
 
-  /// Hash export `id`'s source at `path` in full with `hash` and remember it with its stamp, when the stamp held still
-  /// while it was read (a file written meanwhile is hashed in full again next time).
-  pub(super) fn hash_source(&self, id: &str, path: &Path, hash: impl FnOnce() -> Result<ArtifactIdentity, String>)
+  /// Hash a source of the lease's export at `path` in full with `hash` and remember it with its stamp, when the stamp held
+  /// still while it was read (a file written meanwhile is hashed in full again next time) and the lease is still live once
+  /// the hash is done. That last check and the insert share the lock `forget` takes, so an export retired while its file was
+  /// being read gets nothing back.
+  pub(super) fn hash_source(&self, lease: &Lease, path: &Path, hash: impl FnOnce() -> Result<ArtifactIdentity, String>)
     -> Result<ArtifactIdentity, String> {
+    let Some(generation) = lease.generation else { return hash() };
     let before = stamp(path);
     let identity = hash()?;
     if let (Ok(before), Ok(after)) = (before, stamp(path)) {
       if before == after {
-        self.sources.lock().unwrap_or_else(|error| error.into_inner())
-          .insert((id.to_string(), path.to_path_buf()), (identity.clone(), after));
+        let mut exports = self.sources.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(opened) = exports.open.get_mut(&lease.id).filter(|opened| opened.generation == generation) {
+          opened.files.insert(path.to_path_buf(), (identity.clone(), after));
+        }
       }
     }
     Ok(identity)
@@ -133,9 +188,10 @@ impl Fingerprints {
     Ok(identity)
   }
 
-  /// Export `id` is over: its sources are not trusted again without a new hash.
+  /// Export `id` is retired: what it hashed is dropped and its lease is void, so a hash still running for it remembers nothing.
+  /// Called under the deliveries' lock, once the export is past every check (`complete_delivery`).
   pub(super) fn forget(&self, id: &str) {
-    self.sources.lock().unwrap_or_else(|error| error.into_inner()).retain(|(owner, _), _| owner != id);
+    self.sources.lock().unwrap_or_else(|error| error.into_inner()).open.remove(id);
   }
 }
 
