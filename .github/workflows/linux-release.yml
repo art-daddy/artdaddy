@@ -140,7 +140,7 @@ jobs:
     runs-on: ubuntu-22.04
     env:
       TRIPLE: x86_64-unknown-linux-gnu
-      VITE_API_BASE_URL: https://akaru-server.ambitioustree-4d826744.centralindia.azurecontainerapps.io
+      VITE_API_BASE_URL: https://api.artdaddy.app
       # See macos-release.yml: without this the build ships with error reporting off.
       VITE_SENTRY_DSN: ${{ secrets.VITE_SENTRY_DSN }}
     steps:

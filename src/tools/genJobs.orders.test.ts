@@ -788,6 +788,20 @@ describe("whose generation it is", () => {
     expect(await pendingMediaState(store, ids[0])).toBe("failed");
   });
 
+  it("is still written off on a 'no such order' sent to the production server by its earlier name, which is the same server", async () => {
+    // An earlier app recorded the hosting provider's own name; this one reaches the same server by ours.
+    expect(apiBase()).toBe("https://api.artdaddy.app");
+    const ids = await stampedClosedOn({
+      owner: A,
+      api: "https://akaru-server.ambitioustree-4d826744.centralindia.azurecontainerapps.io",
+    });
+    setSessionUserReader(() => A);
+    await openProjectJobs(store);
+    await whenGenerationsSettle();
+    expect((await jobs())[0]).toMatchObject({ status: "interrupted" });
+    expect(await pendingMediaState(store, ids[0])).toBe("failed");
+  });
+
   it("is still written off for a job from before the owner was kept, and when nobody can say who is asking now", async () => {
     // A job from before the owner was kept is asked about by anyone; a job WITH an owner is asked about by nobody we can name.
     for (const [stamp, asking] of [
