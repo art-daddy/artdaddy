@@ -21,8 +21,7 @@ export default defineConfig({
     // The shipped server address, which the network guard refuses (vitest.config.ts says why).
     env: {
       VITE_SENTRY_DSN: "",
-      VITE_API_BASE_URL:
-        "https://akaru-server.ambitioustree-4d826744.centralindia.azurecontainerapps.io",
+      VITE_API_BASE_URL: "https://api.artdaddy.app",
     },
     globalSetup: ["./src/test/smokeGlobalSetup.ts"],
     setupFiles: ["./src/test/smokeSetup.ts"],

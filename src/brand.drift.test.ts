@@ -8,6 +8,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { BRAND, IDENTITY } from "./brand";
+import { PRODUCTION_HOSTS } from "./test/networkGuard";
 import { brandRatio, endcardFile, watermarkFile } from "./timeline/branding";
 
 const root = resolve(__dirname, "..");
@@ -271,31 +272,93 @@ describe("the app's names have one source of truth", () => {
     }
   });
 
-  it("every build path talks to the same backend", () => {
-    // The backend hostname is inlined at BUILD time and lives in nine copies no bundler can
-    // reach: the production default, three CI lanes, codemagic and the auth broker. The brand
-    // rename rewrote all of them to a host that was never created, so a released build would
-    // 404 on every call and sign-in would be impossible — while a developer's .env kept
-    // pointing at the real one, so nothing looked wrong locally.
-    const files = [
-      "src/api/config.ts",
-      "auth-broker/index.html",
-      "scripts/auth-broker.test.ts",
-      ".github/workflows/macos-release.yml",
-      ".github/workflows/macos-e2e.yml",
-      "codemagic.yaml",
-      "vitest.config.ts",
-      "vitest.smoke.config.ts",
-    ];
-    const hosts = new Map<string, string[]>();
-    for (const file of files) {
-      for (const [, host] of read(file).matchAll(
-        /https:\/\/([a-z0-9.-]+\.azurecontainerapps\.io)/g,
+  it("the update feed stays where every installed app looks for it, apart from the API's name", () => {
+    // Polled for ever by every installed app, so it never moves: it is a file the website serves. The API has a name of
+    // its own for a server that may move behind it, and moving one must not take the other along.
+    expect(readJson("src-tauri/tauri.conf.json").plugins.updater.endpoints).toEqual([
+      `https://${BRAND.site}/updates/latest.json`,
+    ]);
+  });
+
+  /** The production server as src/api/config.ts writes it: what the shipped app calls when no variable names one. */
+  const shippedServer = (): string => {
+    const value = read("src/api/config.ts").match(/const PRODUCTION_API\s*=\s*"([^"]+)"/)?.[1];
+    if (!value) throw new Error("src/api/config.ts no longer writes PRODUCTION_API as one string");
+    return value;
+  };
+  const isLoopback = (url: string): boolean =>
+    /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/i.test(url);
+  /** Every server a build or a lane is pointed at, where it is set; the lanes' stand-ins on this machine left out. Every
+   *  workflow is read, not a list of them: the list this replaced missed windows-release.yml and linux-release.yml. */
+  const buildPaths = (): { where: string; value: string }[] => {
+    const paths: { where: string; value: string }[] = [];
+    const workflows = readdirSync(resolve(root, ".github/workflows"))
+      .filter((name) => /\.ya?ml$/.test(name))
+      .map((name) => `.github/workflows/${name}`);
+    for (const file of [...workflows, "codemagic.yaml"]) {
+      const text = read(file);
+      for (const match of text.matchAll(
+        /^[ \t]*(VITE_API_BASE_URL|ARTDADDY_SERVER):[ \t]*["']?([^"'\s#]+)/gm,
       )) {
-        hosts.set(host, [...(hosts.get(host) ?? []), file]);
+        const line = text.slice(0, match.index).split("\n").length;
+        if (!isLoopback(match[2]))
+          paths.push({ where: `${file}:${line} ${match[1]}`, value: match[2] });
       }
     }
-    expect(hosts.size, `these name different backends: ${JSON.stringify([...hosts])}`).toBe(1);
+    for (const file of ["vitest.config.ts", "vitest.smoke.config.ts"]) {
+      const value = read(file).match(/VITE_API_BASE_URL:\s*"([^"]+)"/)?.[1];
+      if (!value) throw new Error(`${file} no longer sets VITE_API_BASE_URL`);
+      paths.push({ where: `${file} VITE_API_BASE_URL`, value });
+    }
+    return paths;
+  };
+
+  it("the shipped app's server is on a domain we own, not the hosting provider's", () => {
+    // An installed app keeps the address it shipped with until it updates. Ours, the server can move behind it (another
+    // region, another provider) the way the update feed can; a provider's name ends where its server does.
+    expect(new URL(shippedServer()).origin).toBe(`https://api.${BRAND.site}`);
+  });
+
+  it("every build path talks to the same backend", () => {
+    // The backend's address is inlined at BUILD time and lives in copies no bundler can reach:
+    // the production default, the release and end-to-end workflows, codemagic and the test
+    // configs. The brand rename rewrote all of them to a host that was never created, so a
+    // released build would 404 on every call and sign-in would be impossible — while a
+    // developer's .env kept pointing at the real one, so nothing looked wrong locally.
+    const shipped = shippedServer();
+    const paths = buildPaths();
+    const releases = readdirSync(resolve(root, ".github/workflows")).filter((name) =>
+      /-release\.ya?ml$/.test(name),
+    );
+    expect(releases.length).toBeGreaterThan(0);
+    for (const name of releases) {
+      const named = paths.some(({ where }) => where.startsWith(`.github/workflows/${name}:`));
+      expect(named, `${name} names no server for what it builds`).toBe(true);
+    }
+    const elsewhere = paths.filter(({ value }) => value.replace(/\/+$/, "") !== shipped);
+    expect(elsewhere, `these name another backend than ${shipped}`).toEqual([]);
+  });
+
+  it("the website's sign-in page and its test name the production server by one of its names", () => {
+    // The page is the website's (the landing repo serves a byte-for-byte copy, checked below), so it moves to our own
+    // name with the website, in a change of its own once that name answers and before the server moves. Until then it
+    // may name the hosting provider's, which reaches the same server.
+    const page = read("auth-broker/index.html").match(/const API_BASE = "([^"]+)"/)?.[1];
+    if (!page) throw new Error("auth-broker/index.html no longer sets API_BASE");
+    expect(read("scripts/auth-broker.test.ts")).toContain(`"${page}"`);
+    const host = new URL(page).hostname;
+    expect(PRODUCTION_HOSTS.has(host), `${host} is not a name of the production server`).toBe(true);
+  });
+
+  it("the test network guard refuses every server a build path names", () => {
+    // A server a build or a lane is pointed at is one a test could reach (src/test/networkGuard.ts).
+    for (const { where, value } of [
+      { where: "src/api/config.ts PRODUCTION_API", value: shippedServer() },
+      ...buildPaths(),
+    ]) {
+      const host = new URL(value).hostname;
+      expect(PRODUCTION_HOSTS.has(host), `${where}: ${host} is not refused`).toBe(true);
+    }
   });
 
   it("the sign-in page the website serves is the one this repo maintains", () => {

@@ -33,7 +33,7 @@ jobs:
     if: inputs.artifact_run_id == ''
     runs-on: windows-latest
     env:
-      VITE_API_BASE_URL: https://akaru-server.ambitioustree-4d826744.centralindia.azurecontainerapps.io
+      VITE_API_BASE_URL: https://api.artdaddy.app
       VITE_SENTRY_DSN: ${{ secrets.VITE_SENTRY_DSN }}
     steps:
       - uses: actions/checkout@v4
