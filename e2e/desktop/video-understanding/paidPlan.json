@@ -321,9 +321,9 @@
       "args": {
         "text": "Welcome to the test project. This is a short voice check."
       },
-      "expect": "default gemini-tts-flash, voice Charon; an audio file of about 3-5 s lands",
+      "expect": "default gemini-3.8-flash-tts, voice Charon; an audio file of about 3-5 s lands",
       "save_as": "D1",
-      "timing": "generation: voiceover gemini-tts-flash, call to landed (dev build, MCP)",
+      "timing": "generation: voiceover gemini-3.8-flash-tts, call to landed (dev build, MCP)",
       "land_timeout_s": 300,
       "paid": true
     },
@@ -332,11 +332,11 @@
       "tool": "generate_voiceover",
       "args": {
         "text": "The lighthouse stands at the edge of the rocky coast.",
-        "model": "gemini-tts-flash-2.5",
+        "model": "gemini-3.8-flash-lite-tts",
         "voice": "Kore",
         "style": "calm documentary narrator"
       },
-      "expect": "gemini-tts-flash-2.5, Kore; the style is not read out",
+      "expect": "gemini-3.8-flash-lite-tts, Kore; the style is not read out",
       "save_as": "D2",
       "land_timeout_s": 300,
       "paid": true
@@ -350,7 +350,7 @@
         "voice": "Puck",
         "language": "es"
       },
-      "expect": "gemini-tts-pro-2.5, Spanish",
+      "expect": "an old id the tool still takes: runs gemini-3.8-flash-tts, Spanish",
       "save_as": "D3",
       "land_timeout_s": 300,
       "paid": true

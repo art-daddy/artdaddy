@@ -12,10 +12,15 @@ import {
   resolveTtsBackend,
   TTS_IDS,
   TTS_VOICES,
-  voiceoverContents,
+  voiceoverScript,
 } from "./genModels";
 import { submitGeneration } from "./genJobs";
-import { decodeMusic, decodeVoiceover, musicScratchKeys } from "./generationResults";
+import {
+  decodeMusic,
+  decodeVoiceover,
+  musicScratchKeys,
+  type VoiceoverResult,
+} from "./generationResults";
 import type { ClientToolRegistry } from "./registry";
 
 type Result = Record<string, unknown>;
@@ -27,7 +32,7 @@ async function generateVoiceover(
   args: Record<string, unknown>,
 ): Promise<Result> {
   if (!ctx) return NOT_READY;
-  const text = String(args.text ?? "").trim();
+  const { text, style } = voiceoverScript(args.text, args.style);
   if (!text) return { ok: false, error: "text must be a non-empty string" };
   const voice = String(args.voice ?? "").trim() || DEFAULT_VOICE;
   if (!(voice in TTS_VOICES)) {
@@ -36,7 +41,6 @@ async function generateVoiceover(
       error: `unknown voice '${voice}'; choose one of ${JSON.stringify(Object.keys(TTS_VOICES).sort())}`,
     };
   }
-  const style = String(args.style ?? "").trim();
   const language = String(args.language ?? "").trim();
   const backend = resolveTtsBackend(args.model);
   if (!backend)
@@ -44,7 +48,6 @@ async function generateVoiceover(
       ok: false,
       error: `unknown tts model '${args.model}'; options: ${TTS_IDS.join(", ")}`,
     };
-  const contents = voiceoverContents(text, style);
 
   const sub = await submitGeneration({
     store: ctx.store,
@@ -58,14 +61,13 @@ async function generateVoiceover(
     model: backend,
     // No ctx.signal on purpose: Stop and project-close must not cancel a call already paid for.
     run: async (order) => {
-      const dto = await callAiProxy<{
-        ok?: boolean;
-        error?: string;
-        pcm_b64?: string;
-        mime?: string;
-      }>(
+      const dto = await callAiProxy<VoiceoverResult>(
         "voiceover",
-        { args: { model: backend, text: contents, voice, language }, order_id: order.orderId },
+        {
+          // The words alone in `text`, and the delivery note apart in `style` (none when it is blank).
+          args: { model: backend, text, ...(style ? { style } : {}), voice, language },
+          order_id: order.orderId,
+        },
         undefined,
         { onOrder: order.orderAccepted },
       );
@@ -78,7 +80,7 @@ async function generateVoiceover(
     status: "generating",
     voice,
     model: backend,
-    style: style || null,
+    style: style ?? null,
     language: language || null,
     media_ref: sub.media_refs[0],
     note: "Voiceover is being generated. A voice lasts as long as the speech does, so place it once it has landed (add_clips with no length fits it exactly). Word timings are available from get_transcript then.",
