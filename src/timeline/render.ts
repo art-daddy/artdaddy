@@ -38,9 +38,11 @@ import {
   decoderThreads,
   exceedsOnePass,
   extraMemoryPeaks,
+  finalEncoderKind,
   finalEncoderPolicy,
   outputFps,
   outputSize,
+  STREAMED_PART_SECONDS,
   type ExportEncoder,
   type ExportEngine,
   type ExportMode,
@@ -1233,13 +1235,80 @@ export function buildRenderCommand(
   return plan;
 }
 
+/** The frames of the timeline the streamed engine draws (`segmentedRenderPlan` reads them here), counted in the whole frames a second the render
+ *  counts (the canvas's rate cut to a whole number): from a section's first frame its own frames, else from the first frame the timeline's
+ *  length rounded to those frames; either cut at a length cap (`maxDurationSec`). `timeline` is in seconds. */
+function streamedWindow(
+  timeline: Timeline,
+  options: Pick<ExportOptions, "range" | "maxDurationSec">,
+): { fps: number; from: number; frames: number } {
+  const fps = Math.trunc(canvasFps(timeline));
+  const from = options.range ? Math.max(0, Math.trunc(options.range.from)) : 0;
+  const available = options.range
+    ? Math.trunc(options.range.to) - from
+    : Math.round(canvasDuration(timeline) * fps);
+  return {
+    fps,
+    from,
+    frames: Math.min(available, Math.ceil((options.maxDurationSec ?? Infinity) * fps)),
+  };
+}
+
+/** The section the one pass is built over so that it draws the streamed engine's window of the timeline (`streamedWindow`), or undefined where
+ *  the one pass drawn as it is draws that window already: a section (its own frames), and the whole timeline where the length it draws, cut at
+ *  a cap, is the streamed final's (the window's frames over the render's count, cut at the cap), to the last bit. An app document's always is,
+ *  its positions being frames. A timeline in seconds can end between two of the render's frames (1.000001 s at one frame a second, 1.02 s at
+ *  25), and the streamed engine draws its length rounded to them; the one pass then draws that window as a section from its first frame, as
+ *  the streamed engine's one producer draws it. No tolerance: one bit apart is another window, and gets the section. */
+function onePassSection(
+  raw: Timeline,
+  options: ExportOptions,
+): { from: number; to: number } | undefined {
+  if (options.range) return undefined;
+  const timeline = toSecondsView(raw);
+  const { fps, from, frames } = streamedWindow(timeline, options);
+  const cap = options.maxDurationSec ?? Infinity;
+  if (Math.min(canvasDuration(timeline), cap) === Math.min(frames / fps, cap)) return undefined;
+  return { from, to: from + frames };
+}
+
+/** Whether the streamed engine draws this export with one producer: its streamed build, made as the plan makes it (`segmentedRenderPlan`),
+ *  has one part. The masks' budget is put back as it was (the count spends nothing), and a build that throws is not one part. */
+function streamedByOneProducer(
+  raw: Timeline,
+  outPath: string,
+  options: ExportOptions,
+  built: CompiledRenderPlan,
+): boolean {
+  const budget = options.lean?.budget;
+  const before = budget ? { ...budget } : null;
+  try {
+    const streamed = segmentedRenderPlan(
+      raw,
+      outPath,
+      { ...options, engine: "partition-pipes-v1" },
+      built,
+    );
+    return (streamed.steps?.length ?? 0) === 1;
+  } catch {
+    return false;
+  } finally {
+    if (budget && before) Object.assign(budget, before);
+  }
+}
+
 function planRenderCommand(
   raw: Timeline,
   outPath: string,
   options: ExportOptions = {},
   window?: FrameWindow,
 ): RenderPlan {
-  const plan = buildSingleRenderCommand(raw, outPath, options, window);
+  // What the lean masks have spent before this build, so a command built again below spends from the same start (leanOptions.ts `budget`).
+  const budget = options.lean?.budget;
+  const unspent = budget ? { ...budget } : null;
+  const built = buildSingleRenderCommand(raw, outPath, options, window);
+  // What they have spent after it: an export that streams spends its parts' masks from here.
+  const spentByBuilt = budget ? { ...budget } : null;
   const workload = summarizeRenderWorkload(
     raw,
     window ? { from: window.frame, to: window.frame + 1 } : options.range,
@@ -1248,11 +1317,52 @@ function planRenderCommand(
   const policy = options.engine ?? "file-sequence-v1";
   if (!["file-sequence-v1", "partition-pipes-v1", "auto"].includes(policy))
     throw new Error("unsupported exporter planning policy");
-  const commandPressure =
-    commandLength(graphFromFile(plan.args, plan.assFiles).args) > COMMAND_BUDGET;
   // The size the render composites at (the authored canvas made even), not the authored one: 2561 x 1439 composites at 2562 x 1440.
   const composite = canvasPx(raw);
-  const resourcePressure = exceedsOnePass(workload, { width: composite.w, height: composite.h });
+  const picture = { width: composite.w, height: composite.h };
+  // A picture above the one-pass size that the graphics chip encodes stays in one pass only where its frames are today's, exactly. The
+  // chip's reading of the rule (exportOptions.ts `exceedsOnePass`: few layers, at most CHIP_ONE_PASS_MAX_CLIPS clips, a length the streamed
+  // engine draws in one part, a whole frame rate) must allow it, and so must the export itself: the streamed engine draws it with ONE producer,
+  // read on the streamed build itself (`streamedByOneProducer`: each of several producers draws only its own part's sources into its own
+  // intermediate, and one command drawing all of them can make other pictures: two clips of different colour ranges on either side of a
+  // part's end, 31 of 62 frames differed, review of art-daddy/artdaddy#154). Then it is the streamed engine's drawing of the streamed engine's
+  // own window of the timeline (`onePassSection`: a timeline in seconds whose length ends between two frames is drawn over that length rounded
+  // to frames, as the streamed engine draws it; drawn as it is, 1.000001 s at one frame a second put the end card a frame later, narrow check
+  // of #154), with its thread limits (one decoder thread per input, the graph on one thread), straight into the chip's encoder, with no
+  // lossless intermediate written and read back between. Only the Automatic policy decides it, never for a frugal build (ExportOptions
+  // `frugal`: today's proven command, so its frugal build is the streamed one and a stop at the memory cap starts it again streamed), never
+  // for a look at one frame, and the one-pass command must fit the command budget. Everywhere else the plan is today's, byte for byte: the
+  // same build, the same selection.
+  const candidate =
+    !window &&
+    !options.frugal &&
+    policy === "auto" &&
+    built.sources.length <= 32 &&
+    exceedsOnePass(workload, picture, "processor") &&
+    !exceedsOnePass(
+      workload,
+      picture,
+      finalEncoderKind(built.output, options.mode, { chip: options.chip }),
+    );
+  let onePass: CompiledRenderPlan | null = null;
+  if (candidate && streamedByOneProducer(raw, outPath, options, built)) {
+    if (budget && unspent) Object.assign(budget, unspent);
+    const section = onePassSection(raw, options);
+    const single = buildSingleRenderCommand(
+      raw,
+      outPath,
+      { ...options, engine: "partition-pipes-v1", ...(section ? { range: section } : {}) },
+      window,
+    );
+    if (commandLength(graphFromFile(single.args, single.assFiles).args) <= COMMAND_BUDGET)
+      onePass = single;
+  }
+  if (onePass === null && budget && spentByBuilt) Object.assign(budget, spentByBuilt);
+  const plan = onePass ?? built;
+  // Wherever the one pass is not kept, the picture and the layers decide as the processor's rule reads them, as before the chip's one pass.
+  const resourcePressure = onePass === null && exceedsOnePass(workload, picture, "processor");
+  const commandPressure =
+    commandLength(graphFromFile(plan.args, plan.assFiles).args) > COMMAND_BUDGET;
   const stream =
     !window &&
     (policy === "partition-pipes-v1" ||
@@ -2547,6 +2657,21 @@ function buildSingleRenderCommand(
     };
   }
 
+  // A single command drawn as the streamed engine draws (the graphics chip's one pass above 1440p, `planRenderCommand`) delivers the
+  // streamed engine's picture. Its producer ends where this chain does, at the canvas size in standard range, and writes a lossless FFV1
+  // intermediate that keeps none of the picture's colour tags; its final reads that, scales it to the delivery size and brands it. So the
+  // composite is put in standard range at the canvas size and its tags are dropped as the intermediate drops them (its range is tagged
+  // standard, which the final's conversion of the untagged intermediate to standard range gives it without changing a pixel, so the chain
+  // below does not convert the canvas a second time): the delivery scale, the watermark and the end card are then converted as the final
+  // converts them, and the file is tagged as the streamed engine's. (A 4K clip
+  // tagged BT.709 gave another watermark and end card on every frame; a full-range photo scaled before its range was converted gave other
+  // pixels.) The producers (a part's prefix), the final (composed) and a look at one frame are left as they are.
+  if (options.engine === "partition-pipes-v1" && !composed && !win && filePrefix === "") {
+    chains.push(
+      `[${last}]scale=out_range=tv,format=yuv420p,setparams=range=tv:colorspace=unknown:color_primaries=unknown:color_trc=unknown:chroma_location=unspecified[intermediate]`,
+    );
+    last = "intermediate";
+  }
   // Delivery size is applied once, at the END of the composite — as a chain inside the graph,
   // NOT as `-vf`. ffmpeg refuses to attach a simple filtergraph to a stream fed from a complex
   // one ("Simple and complex filtering cannot be used together"), so `-vf` here killed the whole
@@ -2966,17 +3091,12 @@ function segmentedRenderPlan(
   original: CompiledRenderPlan,
 ): CompiledRenderPlan {
   const timeline = toSecondsView(raw);
-  const fps = Math.trunc(canvasFps(timeline));
+  const { fps, from, frames } = streamedWindow(timeline, options);
   const videoIds = new Set(
     resolveRenderPlan(timeline)
       .clips.filter((clip) => clip.clipRef.kind !== "audio" && clip.clipRef.kind !== "text")
       .map((clip) => clip.srcClipId),
   );
-  const from = options.range ? Math.max(0, Math.trunc(options.range.from)) : 0;
-  const available = options.range
-    ? Math.trunc(options.range.to) - from
-    : Math.round(canvasDuration(timeline) * fps);
-  const frames = Math.min(available, Math.ceil((options.maxDurationSec ?? Infinity) * fps));
   const files: { name: string; content: string }[] = [];
   const fonts = new Set<string>();
   const parts: { name: string; duration: number }[] = [];
@@ -2991,7 +3111,7 @@ function segmentedRenderPlan(
   // The slices each accepted part cut its lossless intermediate into (0 for a part left unsliced): the final reads the fewest.
   const partSlices: number[] = [];
   const append = (start: number, end: number): void => {
-    const spanLimit = options.__qaPieceSpanSeconds === 180 ? 180 : 60;
+    const spanLimit = options.__qaPieceSpanSeconds === 180 ? 180 : STREAMED_PART_SECONDS;
     if (options.engine === "partition-pipes-v1" && end - start > fps * spanLimit) {
       const middle = start + Math.floor((end - start) / 2);
       append(start, middle);

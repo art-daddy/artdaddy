@@ -44,6 +44,7 @@ import {
   estimateExport,
   estimateExportFromHistory,
   exceedsOnePass,
+  finalEncoderKind,
   finalEncoderPolicy,
   type ExportCalibration,
   type ExportEngine,
@@ -156,17 +157,18 @@ function readBase(req: EstimateRequest): Base | null {
   };
   const quality: ExportQuality =
     output.quality === "high" || output.quality === "low" ? output.quality : "medium";
-  const engine: ExportEngine =
-    req.engine === "file-sequence-v1" || req.engine === "partition-pipes-v1"
-      ? req.engine
-      : exceedsOnePass(workload, workload)
-        ? "partition-pipes-v1"
-        : "file-sequence-v1";
   const maker =
     route.family === "chip" && CHIP_MAKERS.includes(route.chipMaker as ChipMaker)
       ? (route.chipMaker as ChipMaker)
       : null;
-  const { encoder } = finalEncoderPolicy(picture, engine, maker ? "fast" : "quality", {
+  const mode = maker ? "fast" : "quality";
+  const engine: ExportEngine =
+    req.engine === "file-sequence-v1" || req.engine === "partition-pipes-v1"
+      ? req.engine
+      : exceedsOnePass(workload, workload, finalEncoderKind(picture, mode, { chip: maker }))
+        ? "partition-pipes-v1"
+        : "file-sequence-v1";
+  const { encoder } = finalEncoderPolicy(picture, engine, mode, {
     chip: maker,
     faster: route.faster === true,
   });

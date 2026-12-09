@@ -18,6 +18,7 @@ import {
   CHIP_CAUTIOUS_GAIN,
   FASTER_X264_GAIN,
   encoderIdFor,
+  sizeClassOf,
   type ChipMaker,
   type EncoderKind,
   type ExportEncoder,
@@ -75,9 +76,47 @@ export function decoderThreads(engine: ExportEngine, videoInputs: number): numbe
 // count (one and a half per processor), so its memory grows with the machine as well as the picture. At 4K with every default, one clip failed
 // outright on a 16-processor Windows machine (the 4 GiB job limit, x264 could not allocate a frame) and finished at 74 % of the resident cutoff on
 // 8; eight clips failed on 4, 8 and 16. The streamed engine, whose final encoder is pinned to two threads, finished the same projects at 2.1-2.7
-// GiB on 4, 8 and 16 processors. Pictures above this size therefore leave the one-pass engine under the Automatic policy. The size is the one the
-// render composites at (the authored canvas made even), and a delivery preset never exceeds it because presets never upscale.
+// GiB on 4, 8 and 16 processors. Pictures above this size therefore leave the one-pass engine under the Automatic policy when the processor (x264)
+// encodes. The graphics chip keeps no such buffers on the processor, so a picture the chip encodes stays in one pass (`exceedsOnePass`) where the
+// project has few clips (CHIP_ONE_PASS_MAX_CLIPS). The size is the one the render composites at (the authored canvas made even), and a delivery
+// preset never exceeds it because presets never upscale.
 export const FILE_SEQUENCE_MAX_PIXELS = 2560 * 1440;
+
+// One command opens every input at the start, and each video input holds its decoder's frames until its clip is drawn, about 150 MB for a 4K
+// clip on one decoder thread; the streamed engine opens only one part's inputs at a time (a part is at most 60 s). Measured on 4K cuts (8 Dec
+// 2026, peak commit): one command held 0.75 GB with 4 clips, 1.2 GB with 8, 2.5 GB with 16 and 5.1 GB with 32, where a streamed producer held
+// 0.9 GB with 4 and 1.4 GB with 8, its final beside it. So a picture above FILE_SEQUENCE_MAX_PIXELS that the chip encodes stays in one pass only
+// for at most this many clips (video and pictures); a project with more keeps the streamed engine, as it did.
+export const CHIP_ONE_PASS_MAX_CLIPS = 8;
+
+// The streamed engine draws an export in parts of at most this many seconds of its frames, one producer each (render.ts `segmentedRenderPlan`
+// halves a longer span until each part fits), and each producer draws only its own part's sources into its own lossless intermediate. One
+// command drawing the sources of several parts is not always the same picture: with two clips of different colour ranges on either side of a
+// part's end, 31 of 62 frames differed from the streamed export's (review of art-daddy/artdaddy#154, 9 Dec 2026). So the chip keeps a picture
+// above FILE_SEQUENCE_MAX_PIXELS in one pass only for an export the streamed engine draws in one part (`streamedInOnePart`).
+export const STREAMED_PART_SECONDS = 60;
+
+/** Whether the streamed engine draws an export of this length in one part: its frames, at most STREAMED_PART_SECONDS of the whole frames a
+ *  second the streamed engine counts in (render.ts `segmentedRenderPlan` cuts a longer span). The frames are counted at the canvas's own rate,
+ *  never fewer than the streamed engine counts, so an export it cuts is never read as one part (at a rate that is not whole, a little
+ *  shorter one is read as cut too: from 58.1 s at 29.97 frames a second, from 57.6 s at 23.976; such a rate keeps the streamed engine on the
+ *  chip anyway, `streamedOnCanvasFrames`). A length that is not a number is not one part. */
+export function streamedInOnePart(
+  workload: Pick<RenderWorkload, "durationSeconds" | "fps">,
+): boolean {
+  const frames = Math.round(workload.durationSeconds * workload.fps);
+  return Number.isFinite(frames) && frames <= Math.trunc(workload.fps) * STREAMED_PART_SECONDS;
+}
+
+/** Whether the streamed engine counts an export's frames as its canvas does: at a whole frame rate. The render counts whole frames a second
+ *  (render.ts: the canvas's rate cut to a whole number), and the streamed engine draws the frames of that count that its window holds, so at a
+ *  rate that is not whole (29.97, 59.94, 23.976) its window is not the canvas's length, and one pass drawing the canvas's own length ends its
+ *  picture elsewhere: the end card one frame later at 29.97 (59 of 88 frames differed), one frame more at 59.94 (180 against 179; the narrow
+ *  check of art-daddy/artdaddy#154, 9 Dec 2026). So the chip keeps a picture above FILE_SEQUENCE_MAX_PIXELS in one pass only at a whole rate,
+ *  where the two windows are the same frames. A rate that is not a number is not whole. */
+export function streamedOnCanvasFrames(workload: Pick<RenderWorkload, "fps">): boolean {
+  return Number.isInteger(workload.fps) && workload.fps > 0;
+}
 
 export function exceedsFileSequencePicture(canvas: { width: number; height: number }): boolean {
   return canvas.width * canvas.height > FILE_SEQUENCE_MAX_PIXELS;
@@ -451,18 +490,57 @@ export function estimateExport(
   return guess === null ? measured : { ...measured, seconds: guess, secondsGuessed: true };
 }
 
-/** Whether a project's picture or layers are too much for the one-pass encoder, so that the Automatic
- *  policy uses the streamed one. The ONE rule: the render's planner (`buildRenderCommand`) and the
- *  export dialog's estimate both read it here, so the engine the estimate assumes is the one the
- *  export will choose. `composite` is the size the render composites at (the authored canvas made even). */
+/** Which encoder makes the delivered file, as the engine rule reads it: the graphics chip, or the processor's x264. */
+export type FinalEncoderKind = "chip" | "processor";
+
+/** Whether the graphics chip is the final encoder of an export with these settings: Fast with a chip named, read as
+ *  `finalEncoderPolicy` reads it (exportEncoder.ts `chooseEncoder` names only a chip that passed its test for the delivered
+ *  picture's size class), and a delivered picture one of the chip's size classes stands for. Anything else is the processor.
+ *  The ONE reading of the encoder for the engine rule: the planner, the export dialog's estimate and the held estimator ask it. */
+export function finalEncoderKind(
+  output: { width: number; height: number; fps: number },
+  mode: ExportMode | undefined,
+  route: { chip?: ChipMaker | null } = {},
+): FinalEncoderKind {
+  const chip = mode === "fast" ? (route.chip ?? null) : null;
+  return chip !== null && sizeClassOf(output.width, output.height, output.fps) !== null
+    ? "chip"
+    : "processor";
+}
+
+/** Whether a project's picture or layers are too much for one pass, so that the Automatic policy uses the
+ *  streamed one. The ONE rule: the render's planner (`buildRenderCommand`) and the export dialog's estimate
+ *  both read it here, with the encoder that will make the file, so the engine the estimate assumes is the one
+ *  the export will choose. `composite` is the size the render composites at (the authored canvas made even).
+ *  The layers decide for every encoder. The picture decides for the processor: the streamed engine exists
+ *  to bound x264's frame and lookahead memory above 2560 x 1440 (FILE_SEQUENCE_MAX_PIXELS), and a file the
+ *  graphics chip encodes has no such buffers, so a picture the chip encodes is drawn and encoded in one command
+ *  (render.ts builds that command with the streamed engine's thread limits). One command opens all of its inputs
+ *  at once, and draws what the streamed engine's producers draw part by part, so for the chip the picture decides past
+ *  CHIP_ONE_PASS_MAX_CLIPS clips, for an export the streamed engine draws in more than one part (`streamedInOnePart`), and at a
+ *  frame rate that is not whole, where the streamed engine's frame window is not the canvas's (`streamedOnCanvasFrames`). */
 export function exceedsOnePass(
-  workload: Pick<RenderWorkload, "width" | "height" | "peakVisualLayers" | "peakMediaLayers">,
+  workload: Pick<
+    RenderWorkload,
+    | "width"
+    | "height"
+    | "peakVisualLayers"
+    | "peakMediaLayers"
+    | "visualClips"
+    | "durationSeconds"
+    | "fps"
+  >,
   composite: { width: number; height: number },
+  encoder: FinalEncoderKind,
 ): boolean {
   return (
     workload.peakVisualLayers > 4 ||
     (workload.width * workload.height > 1920 * 1080 && workload.peakMediaLayers > 1) ||
-    exceedsFileSequencePicture(composite)
+    (exceedsFileSequencePicture(composite) &&
+      (encoder === "processor" ||
+        workload.visualClips > CHIP_ONE_PASS_MAX_CLIPS ||
+        !streamedInOnePart(workload) ||
+        !streamedOnCanvasFrames(workload)))
   );
 }
 
@@ -492,8 +570,9 @@ export function deliveredPicture(
  *  decides nothing. It is built from the same history and the same `estimateExport` the pre-start check
  *  uses, with the engine and encoder the planner would choose for these settings, so the line and the
  *  later check cannot disagree about what a measurement matches. The engine is the Automatic policy's
- *  choice from the project's size and layers (`exceedsOnePass`); the two triggers only the built plan
- *  knows (more than 32 sources, a very long command) are not visible here and are left out. */
+ *  choice from the project's size and layers and the encoder that will make the file (`exceedsOnePass`); the
+ *  two triggers only the built plan knows (more than 32 sources, a very long command) are not visible here and
+ *  are left out. */
 export function estimateForDialog(
   workload: RenderWorkload,
   settings: {
@@ -507,7 +586,11 @@ export function estimateForDialog(
   route: { chip?: ChipMaker | null; faster?: boolean } = {},
 ): DialogEstimate {
   const output = deliveredPicture(workload, settings);
-  const engine: ExportEngine = exceedsOnePass(workload, workload)
+  const engine: ExportEngine = exceedsOnePass(
+    workload,
+    workload,
+    finalEncoderKind(output, settings.mode, route),
+  )
     ? "partition-pipes-v1"
     : "file-sequence-v1";
   const { encoder } = finalEncoderPolicy(output, engine, settings.mode, route);
