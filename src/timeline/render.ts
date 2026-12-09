@@ -3122,10 +3122,16 @@ function assertSourcesResolved(timeline: Timeline): void {
   }
 }
 
+/** How the resolution waits on a check of the filesystem: a source's ref or a LUT's resolved to its file. */
+type CheckWait = <T>(check: () => Promise<T>) => Promise<T>;
+
 /** Resolve each clip's PORTABLE source ("library/<id>.<ext>") to an absolute
  *  path IN PLACE so ffmpeg can open it. Falls back to the raw ref if it doesn't
  *  resolve (ffmpeg then surfaces the real "No such file"). Absolute paths are
- *  internal-only — never returned to the model. */
+ *  internal-only — never returned to the model.
+ *
+ *  This is the resolution of a look (inspect_timeline, inspect_color's clip): each check is awaited as it comes, and the
+ *  look answers its own Stop. Only an export's start answers a Cancel with ExportCancelled, through {@link resolveExportSources}. */
 export async function resolveClipSources(
   ctx: ClientToolContext,
   timeline: Timeline,
@@ -3134,6 +3140,21 @@ export async function resolveClipSources(
      *  frame directly instead of replaying every pass before it (an export has no use for it). */
     stillTiming?: boolean;
   } = {},
+): Promise<string[]> {
+  return resolveSources(ctx, timeline, options, (check) => check());
+}
+
+/** The export's resolution (loadForRender, where every export's start lands): each check is a check of the export's start
+ *  (exportReads.ts `checkForExport`), which its Cancel ends with no deadline. */
+function resolveExportSources(ctx: ClientToolContext, timeline: Timeline): Promise<string[]> {
+  return resolveSources(ctx, timeline, {}, (check) => checkForExport(ctx.signal, check));
+}
+
+async function resolveSources(
+  ctx: ClientToolContext,
+  timeline: Timeline,
+  options: { stillTiming?: boolean },
+  wait: CheckWait,
 ): Promise<string[]> {
   const warnings: string[] = [];
   // One read per file, however often placed.
@@ -3148,10 +3169,10 @@ export async function resolveClipSources(
       // Leaving an unresolvable ref as-is made "nobody resolved this" and "the file is gone" the
       // same string, so neither the guard below nor a reader could tell them apart. ffmpeg still
       // reports the real "No such file", now naming where it looked. The resolution checks the file is
-      // there: a check of the export's start (exportReads.ts `checkForExport`), which its Cancel ends.
+      // there: for an export, a check of its start, which its Cancel ends (`wait`).
       if (src)
         clip.media_ref =
-          (await checkForExport(ctx.signal, () => ctx.store.resolveRef(src))) ??
+          (await wait(() => ctx.store.resolveRef(src))) ??
           joinPath(ctx.store.projectDir, "library", src);
       // A clip stored as "video" whose file is a still renders as the still it is (helpers.ts
       // rendersAsStill): every HEIC placed before 3g was stored that way. The plan is a copy, so
@@ -3246,11 +3267,11 @@ export async function resolveClipSources(
       // raw absolute / `..` path can never reach ffmpeg's `lut3d=file=`. Unsafe or unresolvable -> drop
       // it (the grade still applies without the LUT). Deepest boundary before ffmpeg; like media_ref
       // above it mutates this render-only copy, never the persisted timeline. Its resolution checks the
-      // file is there, which the Cancel ends (exportReads.ts `checkForExport`).
+      // file is there: for an export, a check its Cancel ends (`wait`).
       const color = clip.color;
       if (color && typeof color.lut === "string" && color.lut.trim()) {
         const lut = color.lut.trim();
-        color.lut = (await checkForExport(ctx.signal, () => ctx.store.resolveMediaRef(lut))) ?? "";
+        color.lut = (await wait(() => ctx.store.resolveMediaRef(lut))) ?? "";
       }
     }
   }
@@ -3894,26 +3915,31 @@ export async function loadForRender(
   let raw: Timeline;
   let admission: RenderAdmission;
   try {
-    const captured = await runProjectMutation(
-      ctx.store.projectDir,
-      "capture export snapshot",
-      async (document, lease) => {
-        if (!ctx.store.sessionLive())
-          throw new Error("project session ended before export snapshot admission");
-        const timeline = await loadTimeline(ctx.store);
-        lease?.assertCanCommit();
-        return {
-          timeline,
-          admission: {
-            version: 1 as const,
-            projectDir: ctx.store.projectDir,
-            projectId: document ? String(document.id) : projectIdOfDir(ctx.store.projectDir),
-            documentSessionId: document ? String(document.sessionId) : null,
-            projectRevision: lease?.baseRevision ?? null,
-          },
-        };
-      },
-      { origin: ctx.origin, signal: ctx.signal },
+    // The snapshot waits on the project's gate, then on the read of its timeline under the gate's lease: waits of the export's start,
+    // which its Cancel ends with no deadline (exportReads.ts `checkForExport`). The read is raced inside the lease too, so a Cancel lets go
+    // of the project's gate at once, whatever the read still waits on. The gate's own fences (the session, the lease's check) stay.
+    const captured = await checkForExport(ctx.signal, () =>
+      runProjectMutation(
+        ctx.store.projectDir,
+        "capture export snapshot",
+        async (document, lease) => {
+          if (!ctx.store.sessionLive())
+            throw new Error("project session ended before export snapshot admission");
+          const timeline = await checkForExport(ctx.signal, () => loadTimeline(ctx.store));
+          lease?.assertCanCommit();
+          return {
+            timeline,
+            admission: {
+              version: 1 as const,
+              projectDir: ctx.store.projectDir,
+              projectId: document ? String(document.id) : projectIdOfDir(ctx.store.projectDir),
+              documentSessionId: document ? String(document.sessionId) : null,
+              projectRevision: lease?.baseRevision ?? null,
+            },
+          };
+        },
+        { origin: ctx.origin, signal: ctx.signal },
+      ),
     );
     raw = captured.timeline;
     admission = { ...captured.admission, snapshotSha256: await renderFingerprint(raw) };
@@ -3964,7 +3990,7 @@ export async function loadForRender(
       result: { ok: false, error: "timeline is empty — add clips before rendering" },
     };
 
-  const extraWarnings: string[] = await resolveClipSources(ctx, seconds);
+  const extraWarnings: string[] = await resolveExportSources(ctx, seconds);
   // What each video source decodes to, for the decoder budget of the export's command (decodedFrames.ts): a deliverable only, the one build that
   // is planned under a memory ceiling.
   if (kind === "deliverable") {
@@ -5056,20 +5082,24 @@ export async function prepareRenderSubmission(
     throw new Error("captured export has no supported snapshot fingerprint");
   }
   const requestSha256 = await renderFingerprint(request);
-  await runProjectMutation(
-    ctx.store.projectDir,
-    "admit captured export request",
-    async (document, lease) => {
-      if (
-        !ctx.store.sessionLive() ||
-        request.admission.projectDir !== ctx.store.projectDir ||
-        (document && request.admission.documentSessionId !== String(document.sessionId))
-      ) {
-        throw new Error("captured export belongs to a closed or different project session");
-      }
-      lease?.assertCanCommit();
-    },
-    { origin: ctx.origin, signal: ctx.signal },
+  // The request is checked against its project in the project's gate: a wait of the export's start, which its Cancel ends with no deadline
+  // (exportReads.ts `checkForExport`). The check itself is the gate's: the session, and the lease's own check of the Cancel and the origin.
+  await checkForExport(ctx.signal, () =>
+    runProjectMutation(
+      ctx.store.projectDir,
+      "admit captured export request",
+      async (document, lease) => {
+        if (
+          !ctx.store.sessionLive() ||
+          request.admission.projectDir !== ctx.store.projectDir ||
+          (document && request.admission.documentSessionId !== String(document.sessionId))
+        ) {
+          throw new Error("captured export belongs to a closed or different project session");
+        }
+        lease?.assertCanCommit();
+      },
+      { origin: ctx.origin, signal: ctx.signal },
+    ),
   );
   const jobs = await jobSupervisor();
   if (renderPlan.transport && !jobs?.delivery)

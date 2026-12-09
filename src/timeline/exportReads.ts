@@ -13,7 +13,9 @@
 // finds them, the project's title for the default name), the destination folder and the free name in it, and the project's job ledger. The
 // export's Cancel is required and there is NO deadline: a slow network drive still answers. A Cancel ends the wait at once and the caller gets
 // `ExportCancelled`, never a value, so a Cancel is never read as a missing file, a missing folder or a free name. The app's own restart waits on
-// its new attempt the same way.
+// its new attempt the same way, and (round 5) so does the export on the project's gate for its snapshot and its request's check, on the read
+// of the timeline for its snapshot, and on the library file it copies, resolved again in the queue's admission. Only an export's start uses it:
+// a look that shares a resolution with the export (inspect_timeline, inspect_color) answers its own Stop and never sees `ExportCancelled`.
 import { anySignal, untilAborted, type CommandResult, type CommandRunner } from "../tools/command";
 
 /** How long a read of an export's preparation may take: one read, or a group of reads that share it (the lean paths' probes, the sources'
@@ -128,11 +130,12 @@ export class ExportCancelled extends Error {
 
 /** THE way an export waits, before it is handed over, on a check of the filesystem that is not a read of its media: whether a file or folder
  *  is there and what it is, alone or inside a resolution (a source's ref, a LUT's, a linked file's presence, the library's catalog that finds
- *  them, the project's title for the default name), the destination folder and the free name in it, the project's job ledger; and the way the
- *  app's own restart waits on its new attempt. `cancel` is the export's Cancel, required (undefined only where nothing can cancel the start, the
- *  Export menu's), and there is no deadline: a slow drive still answers. The check is started with the Cancel's signal and not waited for once
+ *  them, the project's title for the default name), the destination folder and the free name in it, the project's job ledger; the way the
+ *  app's own restart waits on its new attempt; and the export's waits on the project's gate and on its snapshot's read of the timeline.
+ *  `cancel` is the export's Cancel, required (undefined only where nothing can cancel the start, the Export menu's), and there is no
+ *  deadline: a slow drive still answers. The check is started with the Cancel's signal and not waited for once
  *  it fires: the caller gets {@link ExportCancelled}, never a value, and what the check gives after that is dropped. A check whose Cancel had
- *  already fired is never started. A check that answers or fails first does as it always did. */
+ *  already fired is never started. A check that answers or fails first does as it always did. Only an export's start calls it. */
 export async function checkForExport<T>(
   cancel: AbortSignal | undefined,
   check: (signal: AbortSignal | undefined) => Promise<T>,

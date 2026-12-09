@@ -2228,8 +2228,13 @@ async function admitExport(
         });
         if (given && jobId !== given)
           throw new Error("the export could not be admitted under the job id its caller was given");
-        const copyPath = spec.copyOf ? await spec.store.resolveMediaRef(spec.copyOf) : null;
-        if (spec.copyOf && !copyPath) throw new Error("copy export source is unavailable");
+        // The file a library export copies is resolved again here, after its record was begun: a check of the export's start, which the
+        // request's Cancel ends with no deadline (exportReads.ts `checkForExport`), so a Cancel reaches the rollback below at once.
+        const copyOf = spec.copyOf;
+        const copyPath = copyOf
+          ? await checkForExport(spec.submissionSignal, () => spec.store.resolveMediaRef(copyOf))
+          : null;
+        if (copyOf && !copyPath) throw new Error("copy export source is unavailable");
         lease?.assertCanCommit();
         await port.prepare(
           jobId,
