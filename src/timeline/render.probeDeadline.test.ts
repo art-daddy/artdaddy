@@ -80,7 +80,6 @@ class Fs extends MemFs {
 }
 
 const DIR = "C:/proj";
-const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 const sleep = (ms: number) =>
   new Promise<"still waiting">((r) => setTimeout(r, ms, "still waiting"));
 

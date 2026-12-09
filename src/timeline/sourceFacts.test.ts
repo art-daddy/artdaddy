@@ -169,7 +169,8 @@ describe("sourceFacts: the one reader of a source's size, codec and see-through-
     probe.mockImplementation(async (_runner, path, options) => {
       given.push(options?.signal);
       // A process that does not stop by itself, through a runner that ignores the signal.
-      if (path === "/stuck.mp4") return (await new Promise((resolve) => (late = resolve))) as never;
+      if (path === "/stuck.mp4")
+        return (await new Promise<unknown>((resolve) => (late = resolve))) as never;
       return VIDEO as never;
     });
     const stop = new AbortController();
