@@ -1,0 +1,43 @@
+# A one-off probe, not a check (art-daddy/backlog#474, b474-speed-extras, 9 Dec 2026): on Linux, the finished-file check's
+# smoke test read 150 packets of a sample that reads 210 on Windows, with the same ffprobe (BtbN N-127021). Which part of
+# the sample comes up short, and does the file differ? Encodes the smoke test's file with the same arguments and reads it
+# interval by interval, with and without -threads 0, printing the packets read.
+name: probe ffprobe read_intervals (linux)
+
+on:
+  push:
+    branches: ["probe/b474-linux-intervals"]
+
+permissions:
+  contents: read
+
+jobs:
+  intervals:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: ffmpeg N-127021 (the pinned sidecar)
+        run: |
+          set -eux
+          curl -sSL -o ff.tar.xz https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/ffmpeg-N-127021-ge0c94b2d1c-linux64-gpl.tar.xz
+          tar xf ff.tar.xz
+          echo "B=$(pwd)/$(ls -d ffmpeg-N-127021*)/bin" >> "$GITHUB_ENV"
+          nproc
+      - name: the smoke test's file, read by interval
+        run: |
+          set -x
+          "$B/ffmpeg" -v error -y -f lavfi -i testsrc2=s=320x180:r=30 -frames:v 720 -c:v libx264 -pix_fmt yuv420p -x264-params keyint=60:min-keyint=60:scenecut=0:bframes=3 long.mp4
+          sha256sum long.mp4
+          I='%+#60,6.000000%+#30,12.000000%+#30,18.000000%+#30,22.000000%'
+          for T in "" "-threads 0" "-threads 1"; do
+            echo "== whole sample, threads [$T]: $("$B/ffprobe" -v error $T -flags2 +showall -count_frames -count_packets -select_streams v -read_intervals "$I" -show_entries stream=nb_read_frames,nb_read_packets -of csv=p=0 long.mp4)"
+          done
+          for J in '%+#60' '6.000000%+#30' '12.000000%+#30' '18.000000%+#30' '22.000000%'; do
+            echo "== interval $J: $("$B/ffprobe" -v error -flags2 +showall -count_frames -count_packets -select_streams v -read_intervals "$J" -show_entries stream=nb_read_frames,nb_read_packets -of csv=p=0 long.mp4)"
+          done
+          echo "== packets read by the whole sample (pts, dts, flags), first and last of each run:"
+          "$B/ffprobe" -v error -select_streams v -read_intervals "$I" -show_entries packet=pts_time,dts_time,flags -of csv=p=0 long.mp4 > read.csv
+          wc -l read.csv; head -3 read.csv; sed -n '58,64p' read.csv; tail -3 read.csv
+          echo "== the file's key frames:"
+          "$B/ffprobe" -v error -select_streams v -show_entries packet=pts_time,dts_time,flags -of csv=p=0 long.mp4 | grep K | head -15
+          "$B/ffprobe" -v verbose -flags2 +showall -count_frames -count_packets -select_streams v -read_intervals "$I" -show_entries stream=nb_read_frames,nb_read_packets -of csv=p=0 long.mp4 2>&1 | tail -30
