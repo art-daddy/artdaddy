@@ -6,7 +6,12 @@
 // grade, effects, transitions, text clips, audio fade/duck/loop/stretch. These
 // grow toward full parity alongside the WebGL preview.
 import type { ClientToolContext } from "../tools/context";
-import { stderrExcerpt, type CommandResult, type CommandStep } from "../tools/command";
+import {
+  exportRunner,
+  stderrExcerpt,
+  type CommandResult,
+  type CommandStep,
+} from "../tools/command";
 import {
   INTERNAL_DIR,
   isAbsolutePath,
@@ -4112,9 +4117,12 @@ export async function finishRenderJob(
   job: { plan: ExportJobPlan; stagePath: string; scratch?: string | null },
   r: CommandResult,
 ): Promise<Result> {
+  // Every command the end of an export starts is the export's own (the finished-file check, the explanation of a failure): the
+  // app starts it owned by the app and at full speed (command.ts `exportRunner`, round 2 of #160's review).
+  const exportCtx: ClientToolContext = { ...ctx, runner: exportRunner(ctx.runner) };
   try {
-    const explained = await explainRenderExit(ctx, job.plan.sources, r, false);
-    return await validateRendered(ctx, job.plan, job.stagePath, explained);
+    const explained = await explainRenderExit(exportCtx, job.plan.sources, r, false);
+    return await validateRendered(exportCtx, job.plan, job.stagePath, explained);
   } finally {
     const { jobSupervisor } = await import("../tools/jobSupervisor");
     if (job.scratch && !(await jobSupervisor())?.delivery)
@@ -5201,8 +5209,12 @@ export async function prepareRenderSubmission(
       // Not bound to the turn: it is over by the time ffmpeg runs, and Stop, the next message or a
       // project switch must not kill a render nobody cancelled. Only the queue's signal reaches it.
       const base = ctx.detach?.() ?? ctx;
+      // Every command this export starts through the page (the checks of the finished file, the explanation of a failure) is the
+      // export's own: the app starts it owned by the app and at full speed (command.ts `exportRunner`, round 2 of #160's review).
+      // The render itself is the app's job, started by the app's own door (jobs/budget.rs).
+      const pageRunner = exportRunner(base.runner);
       const runner = jobs
-        ? supervisedRunner(base.runner, jobs, {
+        ? supervisedRunner(pageRunner, jobs, {
             id: jobId,
             lane: "export",
             meta: {
@@ -5226,7 +5238,7 @@ export async function prepareRenderSubmission(
               telemetry: submittedMeta ?? telemetry,
             },
           })
-        : base.runner;
+        : pageRunner;
       const detached: ClientToolContext = { ...base, runner, signal };
       const res = (await executeRender(detached, renderPlan, request.stagePath)) as {
         ok?: boolean;

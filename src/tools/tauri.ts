@@ -16,7 +16,7 @@ import {
 import { downloadDir, resolveResource } from "@tauri-apps/api/path";
 import { Channel, invoke } from "@tauri-apps/api/core";
 
-import type { CommandResult, CommandRunner } from "./command";
+import { startedForExport, type CommandResult, type CommandRunner } from "./command";
 import type { ClientToolContext } from "./context";
 import { ffmpegPolicy } from "./ffmpegPolicy";
 import { BROWSER_BIN, packagedSidecarName, resolveSidecar } from "./sidecar";
@@ -59,10 +59,13 @@ export class TauriCommandRunner implements CommandRunner {
     cwd?: string,
     onStdout?: (chunk: string) => void,
   ): Promise<CommandResult> {
+    // Asked as the run is called, before its first await: whether an export is starting this command (command.ts
+    // `launchForExport`). The app starts an export's process owned by the app and at full speed; any other as before.
+    const exportWork = startedForExport();
     if (signal?.aborted) return { code: -1, stdout: "", stderr: "cancelled" };
     try {
       const spec = await this.build(program, args, cwd);
-      return await runInApp(spec, program, signal, onStdout);
+      return await runInApp(spec, program, signal, onStdout, exportWork);
     } catch (e) {
       // Never throw: surface a spawn failure as a structured result so the tool
       // returns a readable error instead of rejecting with a raw exception.
@@ -151,6 +154,7 @@ function runInApp(
   program: string,
   signal: AbortSignal | undefined,
   onStdout?: (chunk: string) => void,
+  exportWork = false,
 ): Promise<CommandResult> {
   const runId = newRunId();
   return new Promise<CommandResult>((resolve) => {
@@ -192,6 +196,8 @@ function runInApp(
       cwd: spec.cwd,
       progress: onStdout !== undefined,
       onStdout: channel,
+      // Only an export's own command says so: every other run's request is what it always was.
+      ...(exportWork ? { exportWork: true } : {}),
     })
       .then((o) => {
         // The process has ended: from here a Stop has nothing left to stop.
