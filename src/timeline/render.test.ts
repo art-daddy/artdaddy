@@ -18,6 +18,7 @@ import type { Timeline } from "./model";
 import { addClipsTool, addTextClipsTool } from "./placement";
 import {
   buildAudioRenderCommand,
+  buildLeanRenderCommand,
   buildRenderCommand,
   canvasDuration,
   exportDestination,
@@ -35,7 +36,9 @@ import {
   resolveClipSources,
   runRenderPlan,
   spendsExtraMemory,
+  type RenderPlan,
 } from "./render";
+import { readLeanFlags } from "./leanOptions";
 import { joinPath, ProjectStoreAccess, type FsLike } from "../tools/store";
 import { buildScene } from "../preview/scene";
 import {
@@ -1153,6 +1156,171 @@ describe("buildRenderCommand", () => {
     // The streamed exports of a sliced intermediate spend extra memory (the 1080p and the vertical canvases), branded or not.
     expect(spent).toBeGreaterThan(0);
     expect(spent).toBeLessThan(compared);
+  });
+
+  // Fix 4 (joinSpans.ts) joins a span that is one layer's own picture instead of laying it over the black picture. Its command is not today's,
+  // so it is left out of a frugal build like the faster read: the app's restart after a memory stop and a start the plan knows will not fit
+  // run today's command byte for byte. It spends less memory than the overlays, not more, so it makes no export one that spends extra memory:
+  // a joined export is classed as the same export drawn is, and its memory stop takes the same row (exportAutoRestart.test.ts).
+  it("joins nothing in a frugal build: a joined export's frugal build, and its restart built frugal through the boundary, are today's command and ask nothing about the sources; and a joined export spends extra memory exactly when the same export drawn does (art-daddy/backlog#474, fix 4)", async () => {
+    const asked: string[][] = [];
+    // The app's reader of a source (sourceFacts.ts) is told by ffprobe that it decodes without see-through areas.
+    const runner = makeRunner((program, args) => {
+      asked.push([program, ...args]);
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          streams: [
+            {
+              codec_type: "video",
+              codec_name: "h264",
+              pix_fmt: "yuv420p",
+              width: 1920,
+              height: 1080,
+              avg_frame_rate: "30/1",
+              duration: "130",
+            },
+          ],
+          format: { duration: "130" },
+        }),
+        stderr: "",
+      };
+    });
+    const joins = (plan: RenderPlan): boolean =>
+      [plan.filterComplex, ...plan.assFiles.map((file) => file.content)].some((graph) =>
+        graph.includes("[joined]"),
+      );
+    const timeline = tl(
+      [
+        {
+          media_ref: "/video.mp4",
+          source_in: 0,
+          source_out: 130,
+          timeline_in: 0,
+          timeline_out: 130,
+        },
+        {
+          kind: "audio",
+          media_ref: "/a.wav",
+          source_in: 0,
+          source_out: 130,
+          timeline_in: 0,
+          timeline_out: 130,
+        },
+      ],
+      { width: 1920, height: 1080, fps: 30 },
+    );
+    // The graphics chip's streamed export also reads its intermediate on its slices: a frugal build leaves both out.
+    const encoders: { name: string; options: Any }[] = [
+      { name: "the processor", options: {} },
+      { name: "the chip", options: { mode: "fast", chip: "amd" } },
+    ];
+    for (const engine of ["file-sequence-v1", "partition-pipes-v1"] as const)
+      for (const { name, options: encoder } of encoders) {
+        const what = `${engine}, ${name}`;
+        const options = { engine, ...encoder };
+        // Today's command: the export as it is built when nothing is known about its sources (drawn), and that built frugal.
+        const drawn = buildRenderCommand(timeline, "/out.mp4", {
+          ...options,
+          lean: readLeanFlags(),
+        });
+        const today = buildRenderCommand(timeline, "/out.mp4", {
+          ...options,
+          lean: readLeanFlags(),
+          frugal: true,
+        });
+        expect(joins(drawn) || joins(today), what).toBe(false);
+        // A streamed export with a sliced intermediate spends extra memory whichever encoder the final runs: its producers' 8 slices, and on the
+        // chip the read on them too (the test above, art-daddy/artdaddy#148). A one-pass export spends none.
+        const hungry = engine === "partition-pipes-v1";
+        expect(spendsExtraMemory(drawn), what).toBe(hungry);
+
+        asked.length = 0;
+        const joined = await buildLeanRenderCommand({ runner }, timeline, "/out.mp4", options);
+        expect(joins(joined), `${what}: the export joins its span`).toBe(true);
+        expect(asked.length, `${what}: the export asked the reader`).toBeGreaterThan(0);
+        expect(rebuildFrugal(joined), `${what}: the joined export built frugal`).toEqual(today);
+        expect(spendsExtraMemory(joined), `${what}: as the same export drawn`).toBe(hungry);
+
+        asked.length = 0;
+        const restart = await buildLeanRenderCommand({ runner }, timeline, "/out.mp4", {
+          ...options,
+          frugal: true,
+        });
+        expect(restart, `${what}: the restart after a memory stop`).toEqual(today);
+        expect(asked, `${what}: a frugal build asks nothing about its sources`).toEqual([]);
+        expect(spendsExtraMemory(restart), what).toBe(false);
+      }
+  });
+
+  it("classes a joined export that draws the watermark as the same export drawn: neither the joined spans nor the mark made once spend extra memory (art-daddy/backlog#474)", async () => {
+    // Both are left out of a frugal build so that it stays today's command, and both spend less memory than what they replace, so a memory stop
+    // of such an export takes the row the same export drawn and unbranded takes (exportRestart.ts): the two exceptions together.
+    const runner = makeRunner(() => ({
+      code: 0,
+      stdout: JSON.stringify({
+        streams: [
+          {
+            codec_type: "video",
+            codec_name: "h264",
+            pix_fmt: "yuv420p",
+            width: 1920,
+            height: 1080,
+            avg_frame_rate: "30/1",
+            duration: "130",
+          },
+        ],
+        format: { duration: "130" },
+      }),
+      stderr: "",
+    }));
+    const joins = (plan: RenderPlan): boolean =>
+      [plan.filterComplex, ...plan.assFiles.map((file) => file.content)].some((graph) =>
+        graph.includes("[joined]"),
+      );
+    const markInput = (args: string[]) => {
+      const at = args.indexOf("/wm.png");
+      return at < 0 ? null : args.slice(args.lastIndexOf("-i", at - 2) + 2, at - 1);
+    };
+    const branding = { watermark: "/wm.png", endcard: "/card.mp4", endcardDuration: 2 };
+    const timeline = tl(
+      [
+        {
+          media_ref: "/video.mp4",
+          source_in: 0,
+          source_out: 130,
+          timeline_in: 0,
+          timeline_out: 130,
+        },
+        {
+          kind: "audio",
+          media_ref: "/a.wav",
+          source_in: 0,
+          source_out: 130,
+          timeline_in: 0,
+          timeline_out: 130,
+        },
+      ],
+      { width: 1920, height: 1080, fps: 30 },
+    );
+    for (const engine of ["file-sequence-v1", "partition-pipes-v1"] as const)
+      for (const encoder of [{}, { mode: "fast" as const, chip: "amd" as const }]) {
+        const what = `${engine}, ${JSON.stringify(encoder)}`;
+        const drawn = buildRenderCommand(timeline, "/out.mp4", {
+          engine,
+          ...encoder,
+          lean: readLeanFlags(),
+        });
+        const joined = await buildLeanRenderCommand({ runner }, timeline, "/out.mp4", {
+          engine,
+          ...encoder,
+          branding,
+        });
+        expect(joins(joined), `${what}: the export joins its span`).toBe(true);
+        expect(markInput(joined.args), `${what}: the mark is made once`).not.toContain("-loop");
+        expect(markInput(rebuildFrugal(joined)!.args), `${what}: frugal`).toContain("-loop");
+        expect(spendsExtraMemory(joined), what).toBe(spendsExtraMemory(drawn));
+      }
   });
 
   it("keeps a 4K canvas on the streamed engine for a range export and for a lower delivery resolution", () => {
@@ -4418,7 +4586,7 @@ describe("exportTimelineTool", () => {
         ["/", "/"],
         ["\\\\nas\\share\\", "//nas/share"],
       ] as const) {
-        const f = await exportFolder(store, raw);
+        const f = await exportFolder(store, raw, undefined);
         expect(f.ok && f.dir, raw).toBe(dir);
       }
     });
@@ -4434,11 +4602,11 @@ describe("exportTimelineTool", () => {
       isDirectory: async (p: string) => dirs.has(p.replace(/\\/g, "/").replace(/\/+$/, "")),
       exists: async () => false,
     };
-    const folder = await exportDestination(store, { outputPath: "D:/Videos" });
+    const folder = await exportDestination(store, { outputPath: "D:/Videos" }, undefined);
     expect(folder.ok).toBe(false);
     expect(folder.ok === false && folder.error).toContain("folder");
     // The failure direction: the guard must not swallow the ordinary case it sits in front of.
-    const file = await exportDestination(store, { outputPath: "D:/Videos/cut.mp4" });
+    const file = await exportDestination(store, { outputPath: "D:/Videos/cut.mp4" }, undefined);
     expect(file.ok && file.path).toBe("D:/Videos/cut.mp4");
     expect(file.ok && file.defaulted).toBe(false);
   });
@@ -4448,7 +4616,7 @@ describe("exportTimelineTool", () => {
     await fs.writeTextFile("D:/Videos/keep.txt", "x");
     const store = new ProjectStoreAccess("C:/proj", fs);
     const at = async (outputPath: string) => {
-      const d = await exportDestination(store, { outputPath });
+      const d = await exportDestination(store, { outputPath }, undefined);
       return d.ok ? d.path : `ERR:${d.error}`;
     };
     // No extension -> .mp4 appended (a bare name from the save dialog still works).
@@ -4474,13 +4642,21 @@ describe("exportTimelineTool", () => {
     const fs = new MemFs();
     await fs.writeTextFile("D:/Videos/keep.txt", "x");
     const store = new ProjectStoreAccess("C:/proj", fs);
-    const d = await exportDestination(store, {
-      name: "../../../../evil",
-      outputPath: "D:/Videos/mine.mp4",
-    });
+    const d = await exportDestination(
+      store,
+      {
+        name: "../../../../evil",
+        outputPath: "D:/Videos/mine.mp4",
+      },
+      undefined,
+    );
     expect(d.ok && d.path).toBe("D:/Videos/mine.mp4"); // the name has no influence at all
     // A relative traversal offered AS the path is refused outright.
-    const bad = await exportDestination(store, { outputPath: "../../../../Users/evil/x.mp4" });
+    const bad = await exportDestination(
+      store,
+      { outputPath: "../../../../Users/evil/x.mp4" },
+      undefined,
+    );
     expect(bad.ok).toBe(false);
   });
 

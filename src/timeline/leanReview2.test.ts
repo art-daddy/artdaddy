@@ -1027,7 +1027,12 @@ describe("Q4: the probe path through buildLeanRenderCommand", () => {
     ]);
     const run = runnerWith("ok");
     const plan = await buildLeanRenderCommand(run.ctx, long, OUT, { engine: "partition-pipes-v1" });
-    expect(run.calls).toHaveLength(2);
+    // The lean paths' questions to ffmpeg (each with its filters): once per distinct (path, pre-scale).
+    expect(run.calls.filter((args) => args.includes("-vf"))).toHaveLength(2);
+    // Besides them, only fix 4's read of the one picture that is by itself on canvas (art-daddy/backlog#474: is it opaque?), once.
+    expect(run.calls.filter((args) => !args.includes("-vf"))).toEqual([
+      expect.arrayContaining(["-show_streams", "/s.jpg"]),
+    ]);
     expect(plan.steps?.length).toBeGreaterThanOrEqual(4);
     for (const step of plan.steps ?? []) {
       const pictures = step.args.filter((a) => /^\/(z1|z2|s)\.jpg$/.test(a));

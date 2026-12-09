@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { brandRatio, endcardFile, watermarkFile } from "./branding";
 import type { ExportOptions } from "./exportOptions";
+import { MAKE_DEADLINE_MS, READ_DEADLINE_MS } from "./exportReads";
 import type { Timeline } from "./model";
 import { buildRenderCommand, exportBranding } from "./render";
 import { recoverBrandAsset } from "./brandRecovery";
@@ -122,6 +123,7 @@ describe("missing branding recovery", () => {
         run: async () => ({ code: 0, stdout: "2", stderr: "" }),
       },
       { width: 1920, height: 1080 },
+      undefined,
     );
     expect(result.branding).toEqual({
       watermark: "/verified/watermark-16x9.png",
@@ -142,6 +144,7 @@ describe("missing branding recovery", () => {
         run: async () => ({ code: 0, stdout: "2", stderr: "" }),
       },
       { width: 1080, height: 1920 },
+      undefined,
     );
     expect(result.branding).toBeNull();
     expect(result.warning).toContain("exported unbranded");
@@ -164,6 +167,7 @@ describe("missing branding recovery", () => {
         run: async () => ({ code: 0, stdout: "2", stderr: "" }),
       },
       { width: 1920, height: 1080 },
+      undefined,
     );
     expect(result.branding).toEqual({
       watermark: null,
@@ -185,6 +189,7 @@ describe("missing branding recovery", () => {
             : { code: 1, stdout: "", stderr: "corrupt asset" },
       },
       { width: 1920, height: 1080 },
+      undefined,
     );
     expect(result.branding?.endcard).toBe("/verified/endcard-16x9.mp4");
     expect(result.warning).toBeUndefined();
@@ -209,6 +214,7 @@ describe("missing branding recovery", () => {
         run: async () => ({ code: 0, stdout: "2", stderr: "" }),
       },
       { width: 1920, height: 1080 },
+      undefined,
     );
     expect(result.branding).toEqual({
       watermark: null,
@@ -247,12 +253,105 @@ describe("missing branding recovery", () => {
         run: async () => ({ code: 0, stdout: "2", stderr: "" }),
       },
       { width: 1920, height: 1080 },
+      undefined,
     );
     expect(result.branding).toBeNull();
     expect(result.warning).toContain("exported unbranded");
     expect(vi.mocked(recoverBrandAsset).mock.calls.map(([name]) => name)).toEqual([
       "endcard-16x9.mp4",
       "watermark-16x9.png",
+    ]);
+  });
+});
+
+// The review of fix 4, round 3 (art-daddy/backlog#474): every look at the brand's files is a read of the export's preparation (exportReads.ts):
+// the check of the install's own file, the fetch of one the install lost, and the end card's measure end at their deadlines or at the export's
+// Cancel. Before, a check or a fetch that never answered held the export's start for ever, and a Cancel did not reach it.
+describe("the brand's files are reads of the export's preparation", () => {
+  afterEach(() => vi.useRealTimers());
+  const canvas = { width: 1920, height: 1080 };
+  const measured = { run: async () => ({ code: 0, stdout: "2", stderr: "" }) };
+  const never = <T>(): Promise<T> => new Promise<T>(() => undefined);
+  const soon = (ms: number) =>
+    new Promise<"still waiting">((resolve) => setTimeout(resolve, ms, "still waiting"));
+  type Branded = Awaited<ReturnType<typeof exportBranding>>;
+
+  it("counts an install's file as there when the check of it never answers, from its deadline on, as when the platform will not say", async () => {
+    vi.useFakeTimers();
+    let result: Branded | undefined;
+    void exportBranding({ exists: () => never<boolean>() }, measured, canvas, undefined).then(
+      (value) => (result = value),
+    );
+    await vi.advanceTimersByTimeAsync(READ_DEADLINE_MS);
+    expect(result, "the watermark's check has a deadline of its own").toBeUndefined();
+    await vi.advanceTimersByTimeAsync(READ_DEADLINE_MS);
+    expect(result).toEqual({ branding: BRAND });
+    expect(recoverBrandAsset).not.toHaveBeenCalled();
+  });
+
+  it("goes unbranded with its warning when the fetch of a lost file never answers, at its deadline", async () => {
+    vi.useFakeTimers();
+    vi.mocked(recoverBrandAsset).mockImplementation(() => never<string | null>());
+    let result: Branded | undefined;
+    void exportBranding({ exists: async () => false }, measured, canvas, undefined).then(
+      (value) => (result = value),
+    );
+    await vi.advanceTimersByTimeAsync(MAKE_DEADLINE_MS);
+    expect(result).toEqual({
+      branding: null,
+      warning:
+        "brand asset unavailable after backend recovery (endcard-16x9.mp4) — exported unbranded",
+    });
+  });
+
+  it("leaves out a lost file fetched after its deadline: the export goes unbranded at the deadline, with its warning", async () => {
+    vi.useFakeTimers();
+    vi.mocked(recoverBrandAsset).mockImplementation(
+      (name) =>
+        new Promise((resolve) => setTimeout(resolve, MAKE_DEADLINE_MS + 1000, `/verified/${name}`)),
+    );
+    let result: Branded | undefined;
+    void exportBranding({ exists: async () => false }, measured, canvas, undefined).then(
+      (value) => (result = value),
+    );
+    await vi.advanceTimersByTimeAsync(MAKE_DEADLINE_MS);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(result?.branding, "the file fetched a second late was not taken").toBeNull();
+    expect(result?.warning).toContain("exported unbranded");
+  });
+
+  it("ends at once, unbranded, at the export's Cancel while its end card is measured, tells the probe to stop, and fetches nothing", async () => {
+    const given: (AbortSignal | undefined)[] = [];
+    const stop = new AbortController();
+    const asked = exportBranding(
+      { exists: async () => true },
+      {
+        run: (_program, _args, signal) => {
+          given.push(signal);
+          return never();
+        },
+      },
+      canvas,
+      stop.signal,
+    );
+    await vi.waitFor(() => expect(given).toHaveLength(1));
+    stop.abort();
+    expect(await Promise.race([asked, soon(1000)])).toEqual({ branding: null });
+    expect(given[0]?.aborted, "the probe was told to stop").toBe(true);
+    expect(recoverBrandAsset).not.toHaveBeenCalled();
+  });
+
+  it("ends at once at the export's Cancel while a lost file is fetched, and fetches nothing more", async () => {
+    vi.mocked(recoverBrandAsset).mockImplementation(() => never<string | null>());
+    const stop = new AbortController();
+    const asked = exportBranding({ exists: async () => false }, measured, canvas, stop.signal);
+    await vi.waitFor(() => expect(recoverBrandAsset).toHaveBeenCalledTimes(1));
+    stop.abort();
+    const result = await Promise.race([asked, soon(1000)]);
+    expect(result, "ended at the Cancel").not.toBe("still waiting");
+    expect((result as Branded).branding).toBeNull();
+    expect(vi.mocked(recoverBrandAsset).mock.calls.map(([name]) => name)).toEqual([
+      "endcard-16x9.mp4",
     ]);
   });
 });

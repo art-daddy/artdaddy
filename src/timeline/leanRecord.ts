@@ -28,6 +28,10 @@ export type LeanKeptReason = (typeof LEAN_KEPT_REASONS)[number];
 export interface LeanRecord {
   ran: LeanFix[];
   kept: LeanKeptReason[];
+  /** Fix 4 (joinSpans.ts, art-daddy/backlog#474) made some span of this export from a clip's own picture. It is not one of the six switched
+   *  paths and not a word of either list, but it is a recipe 0.27.0 did not have: an export that fails with it is started again plain
+   *  (exportQueue.ts `startsPlain`), as one that ran a lean path is, so fix 4 cannot make the same project fail twice. */
+  joined?: true;
 }
 
 /** What a builder collects while it decides, clip by clip. Counts stay HERE (the proof harness may read them);
@@ -60,17 +64,20 @@ export class LeanTally {
   }
 }
 
-/** The union of several records (the parts of a streamed export, or its pieces), still distinct and in list order. */
+/** The union of several records (the parts of a streamed export, or its pieces), still distinct and in list order; joined when any part joined. */
 export function mergeLeanRecords(records: ReadonlyArray<LeanRecord | undefined>): LeanRecord {
   const ran = new Set<LeanFix>();
   const kept = new Set<LeanKeptReason>();
+  let joined = false;
   for (const record of records) {
     if (!record) continue;
     for (const fix of record.ran) ran.add(fix);
     for (const reason of record.kept) kept.add(reason);
+    if (record.joined) joined = true;
   }
   return {
     ran: LEAN_FIXES.filter((fix) => ran.has(fix)),
     kept: LEAN_KEPT_REASONS.filter((reason) => kept.has(reason)),
+    ...(joined ? { joined: true as const } : {}),
   };
 }
