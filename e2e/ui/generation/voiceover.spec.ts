@@ -738,3 +738,184 @@ test.describe("voice-over on the 3.8 voices", () => {
     expect(gen.desk.calls()).toHaveLength(1);
   });
 });
+
+// QA of the clearer voice names (art-daddy/artdaddy#158 at c3ed66bd): what a person or the agent is offered, how the old names
+// are still taken, and a project an earlier app saved.
+test.describe("the voice names: two on offer, the old names still taken", () => {
+  test.setTimeout(150_000);
+
+  test("list_models and the tool's own choices offer the same two voices, each once under its own name, and the default is the first", async ({
+    qa,
+  }) => {
+    const answers: Array<Record<string, unknown>> = [];
+    qa.server.script(
+      callTools([{ name: "list_models", arguments: { type: "audio" } }]),
+      (round: Round) => {
+        answers.push(round.toolResults[0]?.result ?? {});
+        return callTools([{ name: "list_models", arguments: {} }]);
+      },
+      (round: Round) => {
+        answers.push(round.toolResults[0]?.result ?? {});
+        return plainText("Here are the models.");
+      },
+    );
+    await qa.openProject("sweep_qa_voice_names");
+    await qa.send("Which models can you use?");
+    await expect(qa.reply("Here are the models.")).toBeVisible({ timeout: 20_000 });
+    expect(answers).toHaveLength(2);
+    for (const [i, answer] of answers.entries()) {
+      const models = answer.models as Array<Record<string, unknown>>;
+      const tts = models.filter((m) => m.category === "tts");
+      expect(
+        tts.map((m) => [m.id, m.label]),
+        `list ${i}`,
+      ).toEqual([
+        [FLASH, "Gemini 3.8 Flash TTS"],
+        [FLASH_LITE, "Gemini 3.8 Flash-Lite TTS"],
+      ]);
+      const labels = models.map((m) => String(m.label));
+      expect(new Set(labels).size, `labels of list ${i}`).toBe(labels.length);
+      const ids = models.map((m) => String(m.id));
+      expect(new Set(ids).size, `ids of list ${i}`).toBe(ids.length);
+      expect((answer.defaults as Record<string, unknown>).tts, `default of list ${i}`).toBe(FLASH);
+    }
+    // The tool's own schema (what the agent is sent) offers the same two, the default named.
+    const catalog = JSON.parse(
+      await fsp.readFile(path.resolve("src/contract/catalog.json"), "utf8"),
+    ) as {
+      tools: Array<{
+        name: string;
+        parameters: { properties: { model: { enum: string[]; description: string } } };
+      }>;
+    };
+    const model = catalog.tools.find((t) => t.name === "generate_voiceover")!.parameters.properties
+      .model;
+    expect(model.enum).toEqual([FLASH, FLASH_LITE]);
+    expect(model.description).toContain(`default ${FLASH}`);
+  });
+
+  // The names an older chat, a note or a library row may carry that are not the app's own ids: Google's ids and the labels.
+  const OLD_NAMES: Array<{ named: string; runs: string }> = [
+    { named: "gemini-2.5-flash-preview-tts", runs: FLASH_LITE },
+    { named: "Gemini 2.5 Flash TTS", runs: FLASH_LITE },
+    { named: "gemini-2.5-pro-preview-tts", runs: FLASH },
+    { named: "Gemini 2.5 Pro TTS", runs: FLASH },
+    { named: "gemini-3.1-flash-tts-preview", runs: FLASH },
+  ];
+  for (const o of OLD_NAMES)
+    test(`the old name '${o.named}' is accepted and runs ${o.runs}: the price question and the paid call name the same model`, async ({
+      qa,
+      gen,
+    }) => {
+      gen.desk.quote.voiceover = 4;
+      gen.desk.next("voiceover", { kind: "inline", answer: voiceAnswer(1.2, 24_000, 30) });
+      const id = await qa.openProject("sweep_qa_voice_oldname");
+      let told: ToolResult | undefined;
+      qa.server.script(
+        askVoiceover({ model: o.named, style: VOICE_STYLE }),
+        (round: Round) => {
+          told = voiceToolResult(round);
+          return plainText("Recording the narration.");
+        },
+        plainText("The narration is ready."),
+      );
+      await qa.send("Record a short welcome narration");
+      await expect(gen.priceLine).toHaveText("Up to 4 credits · you have 488 left", {
+        timeout: 15_000,
+      });
+      await gen.allowButton.click();
+      const row = await gen.settled(String((await gen.placeholder(id)).id), id);
+      expect(row.status).toBeUndefined();
+      const [quote] = gen.desk.quotes;
+      const [call] = gen.desk.calls("voiceover");
+      expect(quote.args.model).toBe(o.runs);
+      expect((call.body as { args: Record<string, unknown> }).args).toMatchObject({
+        model: o.runs,
+        text: VOICE_TEXT,
+        style: VOICE_STYLE,
+      });
+      expect(row).toMatchObject({ source: { model: o.runs } });
+      expect(told?.result).toMatchObject({ ok: true, model: o.runs });
+      expect(gen.desk.calls()).toHaveLength(1);
+    });
+
+  test("a project an earlier app saved, with a voice-over made on an old voice: it opens unchanged, and a new voice-over from it runs the mapped 3.8 voice", async ({
+    qa,
+    gen,
+  }) => {
+    gen.desk.quote.voiceover = 3;
+    gen.desk.next("voiceover", { kind: "inline", answer: voiceAnswer(1.5) });
+    gen.desk.next("voiceover", { kind: "inline", answer: voiceAnswer(1.0) });
+    const name = "sweep_qa_voice_oldproject_new";
+    const id = await qa.openProject(name);
+    let oldRef = "";
+    qa.server.script(
+      askVoiceover({ style: VOICE_STYLE }),
+      (round: Round) => {
+        oldRef = String(voiceToolResult(round)?.result?.media_ref ?? "");
+        return plainText("Recording the narration.");
+      },
+      () => placeWhole(oldRef),
+      plainText("The narration is on the timeline."),
+    );
+    await qa.send("Record a short welcome narration and put it at the start");
+    await gen.allowButton.click();
+    await expect(qa.reply("The narration is on the timeline.")).toBeVisible({ timeout: 30_000 });
+    await qa.idle();
+
+    // As an earlier app saved it: Google's id of 2.5 Flash in the library row, the note in front of the words.
+    let oldRow: Record<string, unknown> = {};
+    let oldClips: Array<Record<string, unknown>> = [];
+    const whileClosed = async (): Promise<void> => {
+      const libFile = path.join(qa.shell.projectDir(id), "internals", "library.json");
+      const lib = JSON.parse(await fsp.readFile(libFile, "utf8")) as {
+        clips: Array<Record<string, unknown>>;
+      };
+      const row = lib.clips.find((c) => c.id === oldRef)!;
+      row.source = {
+        ...(row.source as Record<string, unknown>),
+        model: "gemini-2.5-flash-preview-tts",
+        prompt: `${VOICE_STYLE}: ${VOICE_TEXT}`,
+      };
+      oldRow = JSON.parse(JSON.stringify(row)) as Record<string, unknown>;
+      await fsp.writeFile(libFile, JSON.stringify(lib, null, 2));
+      oldClips = clipsOf(await qa.savedTimeline(id));
+    };
+    expect(await reopenWith(qa, name, whileClosed)).toBe(id);
+    expect(await gen.row(oldRef, id)).toEqual(oldRow);
+    expect(clipsOf(await qa.savedTimeline(id))).toEqual(oldClips);
+    await expect(qa.timelineClip(String(oldClips[0].id))).toBeVisible();
+
+    // The person (the agent) still asks for the voice the old project used, by the name its row carries.
+    let newRef = "";
+    qa.server.script(
+      askVoiceover({
+        model: "gemini-tts-flash-2.5",
+        text: "A second line for the same project.",
+        style: "bright",
+      }),
+      (round: Round) => {
+        newRef = String(voiceToolResult(round)?.result?.media_ref ?? "");
+        return plainText("Recording the second line.");
+      },
+      plainText("The second line is ready."),
+    );
+    await qa.send("Record one more line for this project in the voice it used");
+    await expect(gen.priceLine).toHaveText("Up to 3 credits · you have 488 left", {
+      timeout: 15_000,
+    });
+    await gen.allowButton.click();
+    await expect(qa.reply("Recording the second line.")).toBeVisible({ timeout: 20_000 });
+    const row = await gen.settled(newRef, id);
+    expect(row.status).toBeUndefined();
+    expect(row).toMatchObject({
+      source: { model: FLASH_LITE, prompt: "A second line for the same project." },
+    });
+    expect(gen.desk.quotes.map((q) => q.args.model)).toEqual([FLASH, FLASH_LITE]);
+    expect(
+      gen.desk.calls("voiceover").map((c) => (c.body as { args: { model: string } }).args.model),
+    ).toEqual([FLASH, FLASH_LITE]);
+    expect(await gen.row(oldRef, id)).toEqual(oldRow);
+    expect(clipsOf(await qa.savedTimeline(id))).toEqual(oldClips);
+  });
+});
