@@ -192,24 +192,28 @@ export interface AudioModel {
   interactions?: boolean;
 }
 
+// Google shuts down the voices these ids first named (3.1 Flash TTS, 2.5 Flash TTS and 2.5 Pro TTS) on 18 Dec 2026. The ids
+// stay, because the tool's schema offers them and projects, notes and outside agents name them, and each runs the 3.8 voice
+// that replaces the one it named: 3.1 Flash and 2.5 Pro by 3.8 Flash, 2.5 Flash by 3.8 Flash-Lite (art-daddy/backlog#16).
+// The server serves an older app's call for the old voices the same way.
 export const TTS_MODELS: AudioModel[] = [
   {
     id: "gemini-tts-flash",
     category: "tts",
-    backend_id: "gemini-3.1-flash-tts-preview",
-    label: "Gemini Flash TTS",
+    backend_id: "gemini-3.8-flash-tts",
+    label: "Gemini 3.8 Flash TTS",
   },
   {
     id: "gemini-tts-flash-2.5",
     category: "tts",
-    backend_id: "gemini-2.5-flash-preview-tts",
-    label: "Gemini 2.5 Flash TTS",
+    backend_id: "gemini-3.8-flash-lite-tts",
+    label: "Gemini 3.8 Flash-Lite TTS",
   },
   {
     id: "gemini-tts-pro-2.5",
     category: "tts",
-    backend_id: "gemini-2.5-pro-preview-tts",
-    label: "Gemini 2.5 Pro TTS",
+    backend_id: "gemini-3.8-flash-tts",
+    label: "Gemini 3.8 Flash TTS",
   },
 ];
 export const MUSIC_MODELS: AudioModel[] = [
@@ -517,8 +521,7 @@ export function videoAudio(requested: unknown): boolean {
   return requested !== false;
 }
 
-export const DEFAULT_TTS_BACKEND =
-  AUDIO_BY_ID[DEFAULTS.tts]?.backend_id ?? "gemini-3.1-flash-tts-preview";
+export const DEFAULT_TTS_BACKEND = AUDIO_BY_ID[DEFAULTS.tts]?.backend_id ?? "gemini-3.8-flash-tts";
 
 /** The backend a voiceover call uses for the model it names (the default when it names none), or null for anything else. */
 export function resolveTtsBackend(model: unknown): string | null {
@@ -534,7 +537,10 @@ export function resolveMusicModel(model: unknown): AudioModel | null {
   return am && am.category === "music" ? am : null;
 }
 
-/** What a voiceover call sends as its text: the style as a prefix when there is one. */
-export function voiceoverContents(text: string, style: string): string {
-  return style ? `${style.replace(/:+$/, "")}: ${text}` : text;
+/** What a voiceover call sends besides its voice and language: the words to speak as `text`, and the delivery note on its own as
+ *  `style`. The 3.8 voices read a note only there; written in front of the text they would speak it. A blank note is no note, so
+ *  the call then carries no `style` at all. */
+export function voiceoverScript(text: unknown, style: unknown): { text: string; style?: string } {
+  const note = String(style ?? "").trim();
+  return { text: String(text ?? "").trim(), ...(note ? { style: note } : {}) };
 }

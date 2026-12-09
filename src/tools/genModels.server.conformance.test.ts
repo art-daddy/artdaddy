@@ -1,4 +1,4 @@
-// The image models the app offers (genModels.ts) against the limits the server admits them by: its price table
+// The image and voice models the app offers (genModels.ts) against the limits the server admits them by: its price table
 // (src/akaru/server/pricing_table.py, whose keys are the models it runs) and its retired models
 // (src/akaru/retired_models.py). The app refuses what a model cannot take before anything is spent, and the server refuses
 // the rest after the person approved the price: a limit the two disagree on is a picture the person asked for and approved
@@ -12,7 +12,13 @@ import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { GEN_BY_ID, IMAGE_MODELS, RETIRED_IMAGE_MODELS } from "./genModels";
+import {
+  AUDIO_BY_ID,
+  GEN_BY_ID,
+  IMAGE_MODELS,
+  RETIRED_IMAGE_MODELS,
+  TTS_MODELS,
+} from "./genModels";
 
 interface ServerImageModel {
   provider: string;
@@ -24,6 +30,8 @@ interface ServerImageModel {
 }
 interface ServerLimits {
   image: Record<string, ServerImageModel>;
+  /** The voice models the server prices, by vendor id. */
+  tts: string[];
   /** Each retired model by its vendor id, and the vendor id of the model that serves its requests (null: refused). */
   retired: Record<string, string | null>;
 }
@@ -53,6 +61,7 @@ print(json.dumps({
         }
         for k, s in pt.IMAGE.items()
     },
+    "tts": list(pt.TTS.keys()),
     "retired": retired,
 }))
 `;
@@ -86,7 +95,7 @@ function readServer(): ServerLimits | string {
 
 const server = readServer();
 const skip = typeof server === "string";
-const limits = skip ? ({ image: {}, retired: {} } as ServerLimits) : server;
+const limits = skip ? ({ image: {}, tts: [], retired: {} } as ServerLimits) : server;
 if (skip) console.info(`genModels.server.conformance: skipped, ${server}`);
 
 describe.skipIf(skip)(
@@ -125,3 +134,40 @@ describe.skipIf(skip)(
     });
   },
 );
+
+/** The voice each voice id ran before the 3.8 voices, which an installed older app still sends for the same choice (frozen:
+ *  Google shuts these down on 18 Dec 2026). */
+const VOICE_BEFORE_38: Record<string, string> = {
+  "gemini-tts-flash": "gemini-3.1-flash-tts-preview",
+  "gemini-tts-flash-2.5": "gemini-2.5-flash-preview-tts",
+  "gemini-tts-pro-2.5": "gemini-2.5-pro-preview-tts",
+};
+
+describe.skipIf(skip)(`the voice models the app offers, against the server's (${SERVER})`, () => {
+  // A voice the server does not price is refused (400) after the person approved the price, on every voice-over.
+  it.each(TTS_MODELS.map((m) => [m.id, m.backend_id] as const))(
+    "%s runs on the server as itself (%s)",
+    (_id, backend) => {
+      expect(limits.tts, `the server does not run ${backend}`).toContain(backend);
+      expect(
+        Object.keys(limits.retired),
+        `the server has ${backend} as retired, so it would not run it as itself`,
+      ).not.toContain(backend);
+    },
+  );
+
+  // From Google's shutdown the server serves an older app's call for an old voice with a 3.8 voice; this app sends that
+  // voice itself. The same choice has to land on the same voice, at the same price, whichever app sent it.
+  it("serves an older app's voice with the 3.8 voice this app runs for the same choice", () => {
+    expect(Object.keys(VOICE_BEFORE_38).sort()).toEqual(TTS_MODELS.map((m) => m.id).sort());
+    for (const [id, before] of Object.entries(VOICE_BEFORE_38)) {
+      expect(
+        Object.keys(limits.retired),
+        `the server does not know ${before} as retired`,
+      ).toContain(before);
+      expect(limits.retired[before], `what the server runs for ${before}`).toBe(
+        AUDIO_BY_ID[id]?.backend_id,
+      );
+    }
+  });
+});

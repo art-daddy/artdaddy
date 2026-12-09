@@ -20,7 +20,7 @@ import {
   resolveTtsBackend,
   videoReferences,
   videoSeconds,
-  voiceoverContents,
+  voiceoverScript,
 } from "./genModels";
 
 // What a model can send: any JSON value.
@@ -188,15 +188,41 @@ describe("resolveMusicModel", () => {
   });
 });
 
-describe("voiceoverContents", () => {
-  it("is the text alone with no style, and the style as a prefix with one", () => {
-    expect(voiceoverContents("hi there", "")).toBe("hi there");
-    expect(voiceoverContents("hi there", "calm")).toBe("calm: hi there");
+describe("voiceoverScript", () => {
+  // Whitespace JavaScript trims, in any mix: a note made only of it says nothing.
+  const blank = fc
+    .array(fc.constantFrom(" ", "\t", "\n", "\r", "\u00a0", "\u2003", "\u3000", "\ufeff"), {
+      maxLength: 6,
+    })
+    .map((s) => s.join(""));
+
+  it("sends the words as they were asked, and never the note in front of them", () => {
+    fc.assert(
+      fc.property(fc.string(), fc.oneof(fc.string(), blank, json), (words, note) => {
+        expect(voiceoverScript(words, note).text).toBe(words.trim());
+      }),
+    );
+    expect(voiceoverScript("  hi there ", "calm and reassuring")).toEqual({
+      text: "hi there",
+      style: "calm and reassuring",
+    });
+    expect(voiceoverScript("hi", "calm:")).toEqual({ text: "hi", style: "calm:" });
   });
 
-  it("does not double a trailing colon on the style", () => {
-    expect(voiceoverContents("hi", "calm:")).toBe("calm: hi");
-    expect(voiceoverContents("hi", "calm::")).toBe("calm: hi");
-    expect(voiceoverContents("hi", "a:b")).toBe("a:b: hi");
+  it("sends a note that says something apart, as it was written less the space around it", () => {
+    fc.assert(
+      fc.property(blank, fc.string({ minLength: 1 }), blank, (before, note, after) => {
+        fc.pre(note.trim() !== "");
+        expect(voiceoverScript("hi", `${before}${note}${after}`).style).toBe(note.trim());
+      }),
+    );
+  });
+
+  it("sends no style at all for a note that is missing or blank", () => {
+    fc.assert(
+      fc.property(fc.oneof(blank, fc.constant(undefined), fc.constant(null)), (note) => {
+        expect(Object.keys(voiceoverScript("hi", note))).toEqual(["text"]);
+      }),
+    );
   });
 });

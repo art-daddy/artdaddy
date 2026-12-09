@@ -210,23 +210,34 @@ describe("the vendor model each offered model runs", () => {
     expect(wrong).toEqual([]);
   });
 
-  it("is, for a voice or a song, a vendor id of its own that the reply names", async () => {
-    const { run } = await load();
-    const ran = new Map<string, string>();
+  // Google shuts the voices the three voice ids first named down on 18 Dec 2026 (3.1 Flash TTS, 2.5 Flash TTS, 2.5 Pro TTS).
+  // Each id runs the 3.8 voice that replaces the one it named, by the owner's mapping (art-daddy/backlog#16): written out here,
+  // not read from genModels.ts, so a table that drifts from his choice cannot pass. Two ids run one voice by that choice; every
+  // song is still a vendor model of its own.
+  const VOICE_RUNS: Record<string, string> = {
+    "gemini-tts-flash": "gemini-3.8-flash-tts",
+    "gemini-tts-flash-2.5": "gemini-3.8-flash-lite-tts",
+    "gemini-tts-pro-2.5": "gemini-3.8-flash-tts",
+  };
+
+  it("is, for a voice, the 3.8 voice that replaces the one its id named, and for a song a vendor id of its own", async () => {
+    const { run, sent } = await load();
+    expect([...offered("generate_voiceover")].sort()).toEqual(Object.keys(VOICE_RUNS).sort());
     for (const model of offered("generate_voiceover")) {
       const reply = await run("generate_voiceover", { text: "Hello there.", model });
       expect(reply.ok, `${model}: ${reply.error}`).toBe(true);
-      expect(reply.model, model).toMatch(/^gemini-[a-z0-9.-]*tts/);
-      ran.set(reply.model, model);
+      expect(reply.model, model).toBe(VOICE_RUNS[model]);
+      expect(sent()?.args.model, `${model}: the call runs what the reply names`).toBe(reply.model);
     }
+    const ran = new Map<string, string>();
     for (const model of offered("generate_music")) {
       const reply = await run("generate_music", { prompt: "a calm bed", model });
       expect(reply.ok, `${model}: ${reply.error}`).toBe(true);
       expect(reply.model, model).toMatch(/^lyria-/);
       ran.set(reply.model, model);
     }
-    expect(ran.size, "two offered models run the same vendor model").toBe(
-      offered("generate_voiceover").length + offered("generate_music").length,
+    expect(ran.size, "two offered music models run the same vendor model").toBe(
+      offered("generate_music").length,
     );
   });
 });

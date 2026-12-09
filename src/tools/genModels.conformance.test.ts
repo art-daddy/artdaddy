@@ -109,14 +109,15 @@ const PROMPT: Record<string, Record<string, unknown>> = {
   generate_voiceover: { text: "Hello there." },
   generate_music: { prompt: "a calm bed" },
 };
-/** The model a reply says the call used, as the id the catalog offers it under. */
-function usedModel(name: string, reply: Any): string | undefined {
-  if (name === "generate_image" || name === "generate_video") return reply.model;
-  // The voice and music tools report the backend they called; map it back to the offered id.
+/** The ids the catalog offers that run the model a reply says the call used. Image and video replies name the offered id itself;
+ *  the voice and music tools report the backend they called, so it is mapped back. Two voice ids run one 3.8 voice by the owner's
+ *  mapping (genModels.ts, TTS_MODELS), so a voice backend can stand for more than one id. */
+function idsRunning(name: string, reply: Any): string[] {
+  if (name === "generate_image" || name === "generate_video") return [reply.model];
   const category = name === "generate_voiceover" ? "tts" : "music";
-  return Object.values(AUDIO_BY_ID).find(
-    (m) => m.category === category && m.backend_id === reply.model,
-  )?.id;
+  return Object.values(AUDIO_BY_ID)
+    .filter((m) => m.category === category && m.backend_id === reply.model)
+    .map((m) => m.id);
 }
 
 describe("the models the agent may name are the models the app runs", () => {
@@ -127,7 +128,7 @@ describe("the models the agent may name are the models the app runs", () => {
       const refused: string[] = [];
       for (const id of models) {
         const reply = await run(name, { ...PROMPT[name], model: id });
-        if (reply.ok !== true || usedModel(name, reply) !== id)
+        if (reply.ok !== true || !idsRunning(name, reply).includes(String(id)))
           refused.push(`${String(id)}: ${reply.error ?? `ran ${reply.model}`}`);
       }
       expect(refused).toEqual([]);
@@ -193,7 +194,7 @@ describe("the defaults the agent is told are the ones the app uses", () => {
       const defaults = (await run("list_models", {})).defaults;
       const reply = await run(name, PROMPT[name]);
       expect(reply.ok).toBe(true);
-      expect(usedModel(name, reply)).toBe(defaults[key]);
+      expect(idsRunning(name, reply)).toContain(defaults[key]);
     },
   );
 });

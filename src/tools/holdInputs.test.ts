@@ -518,6 +518,30 @@ describe("the quote carries no content of the user's", () => {
     expect(JSON.stringify(quoted)).not.toMatch(/secret|launch|Tuesday/);
   });
 
+  // The 3.8 voices take the delivery note on its own (`style`) and the server holds for the words alone, so a note is priced as
+  // nothing: the quote of a styled call is the quote of the same words with no note, and the note never travels in it.
+  it("prices a voice-over's words alone, whatever delivery note it carries", () => {
+    fc.assert(
+      fc.property(
+        fc.string({ minLength: 1, maxLength: 200 }).filter((s) => s.trim() !== ""),
+        fc.oneof(fc.string({ maxLength: 120 }), fc.constant("calm and reassuring")),
+        fc.constantFrom(undefined, ...TTS_MODELS.map((m) => m.id)),
+        (text, style, model) => {
+          const plain = holdInputs("generate_voiceover", { text, ...(model ? { model } : {}) });
+          const styled = holdInputs("generate_voiceover", {
+            text,
+            style,
+            ...(model ? { model } : {}),
+          });
+          expect(styled).toEqual(plain);
+          expect(styled?.args).not.toHaveProperty("style");
+          expect(codePoints(styled?.args.text)).toBe(codePoints(text.trim()));
+        },
+      ),
+      { numRuns: 200 },
+    );
+  });
+
   it("never carries the prompt, a media reference or a name", () => {
     const secret = "the-private-prompt";
     for (const [tool, args] of [
