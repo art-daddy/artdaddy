@@ -3614,13 +3614,15 @@ export async function buildLeanRenderCommand(
   const asks = asked.spanAsks ?? [];
   if (requests.length === 0 && asks.length === 0) return first;
   // The lean paths' own questions first, then fix 4's (joinSpans.ts): each has its own deadline, and a source left unread is drawn as before.
+  // Each read ends at its deadline or at the export's Cancel, whatever its probes are doing (leanProbe.ts, sourceFacts.ts).
   const probed = requests.length
     ? await probeLean(ctx.runner, requests, ctx.signal)
     : new Map<string, LeanProbed>();
   const opaque = asks.length
     ? await opaqueSources(ctx.runner, asks, ctx.signal)
     : new Map<string, boolean>();
-  if (probed.size === 0 && opaque.size === 0) return first;
+  // A cancelled export is not built again: it is refused as cancelled when it is handed to the queue (exportQueue.ts).
+  if (ctx.signal?.aborted || (probed.size === 0 && opaque.size === 0)) return first;
   return buildRenderCommand(raw, outPath, {
     ...options,
     lean: { ...flags, ...(probed.size ? { probed } : {}), ...(opaque.size ? { opaque } : {}) },
@@ -3628,7 +3630,9 @@ export async function buildLeanRenderCommand(
 }
 
 /** Fix 4 (joinSpans.ts): whether each source decodes without see-through areas, read by the app's one reader of that (sourceFacts.ts, ffprobe's
- *  pixel format), a few at a time and for at most `deadlineMs` in all: a source it could not read in time is left out, and drawn as before. */
+ *  pixel format), a few at a time and for at most `deadlineMs` in all: a source it could not read in time is left out, and drawn as before.
+ *  One signal, the deadline or the export's `signal`, whichever comes first, reaches every probe (the runner stops its process) and ends the
+ *  read at once: no probe is waited for past it, and an answer that comes after it is left out. */
 export async function opaqueSources(
   runner: ClientToolContext["runner"],
   paths: readonly string[],

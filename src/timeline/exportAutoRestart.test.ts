@@ -170,16 +170,26 @@ async function flush(n = 20) {
   for (let i = 0; i < n; i++) await settleTick();
 }
 
-async function setup(shape: { opaque?: boolean } = {}) {
+async function setup(
+  shape: {
+    opaque?: boolean;
+    /** While `on`, fix 4's read of a source (ffprobe's stream probe) never answers, whatever its signal says; `seen` gets each one's signal. */
+    hold?: { on: boolean; seen: (AbortSignal | undefined)[] };
+  } = {},
+) {
   const fs = new Fs();
   const store = new ProjectStoreAccess(DIR, fs);
   registerTestDocument(DIR);
   await ensureTimeline(store);
   let jobs: FakeJobs | undefined;
   const runner: CommandRunner = {
-    run: async (program, args): Promise<CommandResult> => {
+    run: async (program, args, signal): Promise<CommandResult> => {
       if (program === "ffprobe") {
         const spec = jobs?.submitted.find((submitted) => submitted.meta.stagePath === args.at(-1));
+        if (!spec && shape.hold?.on && args.includes("-show_streams")) {
+          shape.hold.seen.push(signal);
+          return new Promise<CommandResult>(() => undefined);
+        }
         const plan = spec?.meta.plan as
           | {
               duration: number;
@@ -1527,5 +1537,33 @@ describe("an export that joined spans (fix 4) and stopped for memory", () => {
       drawn.attempts[0].command,
     );
     expect(joined.attempts[1].command).toEqual(drawn.attempts[1].command);
+  });
+
+  // The app's restart starts on the bare runner, with the Cancel of its gap as its signal (render.ts `retryOf`): the review of fix 4 found
+  // that a Cancel did not reach the restart's read of its sources, so a probe that never answered held the export for ever.
+  it("is cancelled at once while its restart reads its sources: the probe is told to stop, nothing more starts, and nothing is left on disk", async () => {
+    const hold = { on: false, seen: [] as (AbortSignal | undefined)[] };
+    const t = await setup({ opaque: true, hold });
+    const first = await t.exportNow();
+    await flush();
+    hold.on = true;
+    t.jobs.exit(first.job_id, -1, SHORT);
+    await vi.waitFor(() => expect(hold.seen.length).toBeGreaterThan(0));
+    expect(cancelExport(first.job_id, "person_card")).toBe(true);
+    const ended = await Promise.race([
+      whenExportEnds(first.job_id),
+      new Promise<"still waiting">((r) => setTimeout(r, 3000, "still waiting")),
+    ]);
+    expect(ended, "the export ended at the Cancel").not.toBe("still waiting");
+    expect(ended).toMatchObject({ state: "cancelled" });
+    await whenExportsSettle();
+    expect(t.jobs.submitted, "the restart never started").toHaveLength(1);
+    expect(
+      hold.seen.every((signal) => signal?.aborted === true),
+      "the probe was told to stop",
+    ).toBe(true);
+    expect(
+      [...t.fs.files.keys()].filter((key) => key.startsWith("C:/Users/test/Downloads/")),
+    ).toEqual([]);
   });
 });

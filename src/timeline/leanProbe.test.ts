@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
-import type { CommandRunner } from "../tools/command";
+import type { CommandResult, CommandRunner } from "../tools/command";
 import { parseShowinfo, probeLean, probedFromLog } from "./leanProbe";
 
 const frameLine = (instance: number, n: number, fmt: string, size: string): string =>
@@ -186,5 +186,46 @@ describe("the size probe's log reading (leanProbe)", () => {
     );
     expect(answers.size).toBe(0);
     expect(started).toBe(0);
+  });
+
+  // A runner wrapper that replaced the probe's signal with its own (the chat's, an MCP request's) left the process running past the
+  // deadline, and the export waited on it (art-daddy/backlog#474, the review of fix 4): the read must end without the runner's help.
+  it("probeLean ends at its deadline and at the export's Cancel even when the runner never stops the process, and drops an answer after it", async () => {
+    vi.useFakeTimers();
+    try {
+      const answers: ((result: CommandResult) => void)[] = [];
+      const runner: CommandRunner = {
+        run: () => new Promise<CommandResult>((resolve) => answers.push(resolve)),
+      };
+      const request = {
+        key: "late.mp4\nscale",
+        path: "late.mp4",
+        filters: "setsar=1,showinfo,scale=1:1,showinfo",
+      };
+      let ended = false;
+      const read = probeLean(runner, [request], undefined, 100).then((map) => {
+        ended = true;
+        return map;
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(ended, "the deadline ended the read").toBe(true);
+      answers[0]({ code: 0, stdout: "", stderr: VIDEO_LOG });
+      await vi.advanceTimersByTimeAsync(0);
+      expect([...(await read).keys()], "the late answer is left out").toEqual([]);
+
+      const stop = new AbortController();
+      let stopped = false;
+      const cancelled = probeLean(runner, [request], stop.signal, 10_000).then((map) => {
+        stopped = true;
+        return map;
+      });
+      await vi.advanceTimersByTimeAsync(5);
+      stop.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(stopped, "the Cancel ended the read at once").toBe(true);
+      expect((await cancelled).size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

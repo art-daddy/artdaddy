@@ -156,6 +156,38 @@ describe("sourceFacts: the one reader of a source's size, codec and see-through-
     expect(seen).toHaveLength(0);
   });
 
+  // An export reads its sources with a deadline and its Cancel (render.ts `opaqueSources`). A probe that never answers held
+  // the export for ever: the read checked its signal only between files and gave the probe none (art-daddy/backlog#474).
+  it("gives every probe the read's signal, stops waiting the moment it aborts, and leaves out an answer that comes after it", async () => {
+    const VIDEO = {
+      ok: true,
+      format: "mp4",
+      video: { width: 2, height: 2, codec: "h264", pix_fmt: "yuv420p" },
+    };
+    const given: (AbortSignal | undefined)[] = [];
+    let late!: (value: unknown) => void;
+    probe.mockImplementation(async (_runner, path, options) => {
+      given.push(options?.signal);
+      // A process that does not stop by itself, through a runner that ignores the signal.
+      if (path === "/stuck.mp4") return (await new Promise((resolve) => (late = resolve))) as never;
+      return VIDEO as never;
+    });
+    const stop = new AbortController();
+    const reading = readSourceFacts(runner, ["/quick.mp4", "/stuck.mp4"], stop.signal);
+    await vi.waitFor(() => expect(given).toHaveLength(2));
+    await new Promise((r) => setTimeout(r, 0)); // the quick probe's answer is in
+    stop.abort();
+    const read = await Promise.race([
+      reading,
+      new Promise<"still waiting">((r) => setTimeout(r, 300, "still waiting")),
+    ]);
+    expect(read, "the read ended at the abort").not.toBe("still waiting");
+    expect(given, "every probe was given the read's signal").toEqual([stop.signal, stop.signal]);
+    late(VIDEO);
+    await new Promise((r) => setTimeout(r, 0));
+    expect([...(read as Map<string, SourceFacts>).keys()]).toEqual(["/quick.mp4"]);
+  });
+
   it("whatever the probe says, the facts are honest (property), and the checker itself rejects a stand-in", async () => {
     const value = fc.oneof(
       fc.constant(undefined),

@@ -72,6 +72,9 @@ export interface ProbeOptions {
    *  tag (`codec_tag`, from codec_tag_string) to `video`: the facts the preview's decode approval reads
    *  (preview/decodeKinds.ts). Off for the tools, whose returns the tool catalog documents. */
   decodeFacts?: boolean;
+  /** Stops both of the probe's processes, the stream's and a still's first frame (`turnByFrame`), when it aborts: an
+   *  export's read of its sources gives this its deadline and its Cancel. */
+  signal?: AbortSignal;
 }
 
 /** Parse ffprobe JSON into the trimmed contract (mirrors _probe_media_path). */
@@ -162,22 +165,18 @@ export async function probePath(
   path: string,
   options: ProbeOptions = {},
 ): Promise<Result> {
-  const r = await runner.run("ffprobe", [
-    "-v",
-    "error",
-    "-print_format",
-    "json",
-    "-show_format",
-    "-show_streams",
-    path,
-  ]);
+  const r = await runner.run(
+    "ffprobe",
+    ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
+    options.signal,
+  );
   if (r.code !== 0 || !r.stdout.trim()) {
     return { ok: false, error: stderrExcerpt(r.stderr || "ffprobe produced no output") };
   }
   const res = parseProbe(path, r.stdout, options);
   // Never expose the absolute system path in probe results (model sees refs only).
   if (res.ok) delete (res as Record<string, unknown>).path;
-  if (res.ok) await turnByFrame(runner, path, res);
+  if (res.ok) await turnByFrame(runner, path, res, options.signal);
   return res;
 }
 
@@ -191,23 +190,34 @@ const SINGLE_PICTURE = /(^|,)(\w+_pipe|image2)(,|$)/;
  *  ffprobe for all 8 orientations (JPEG and PNG eXIf): stream 640x320, frame rotation -90/90 for
  *  5-8, and ffmpeg decodes 320x640. So a single-picture file whose stream carries no turn of its
  *  own is asked about its first frame, and parseProbe's rule is applied to what it says. A frame
- *  probe that fails or says nothing leaves the stored size: no worse than before. */
-async function turnByFrame(runner: CommandRunner, path: string, res: Result): Promise<void> {
+ *  probe that fails or says nothing leaves the stored size: no worse than before. `signal` stops it,
+ *  and a probe already stopped does not start it. */
+async function turnByFrame(
+  runner: CommandRunner,
+  path: string,
+  res: Result,
+  signal?: AbortSignal,
+): Promise<void> {
   const video = res.video as Result | null;
   if (!video || video.rotation !== null || !SINGLE_PICTURE.test(String(res.format ?? ""))) return;
-  const r = await runner.run("ffprobe", [
-    "-v",
-    "error",
-    "-select_streams",
-    "v:0",
-    "-read_intervals",
-    "%+#1",
-    "-show_entries",
-    "frame_side_data=rotation",
-    "-of",
-    "json",
-    path,
-  ]);
+  if (signal?.aborted) return;
+  const r = await runner.run(
+    "ffprobe",
+    [
+      "-v",
+      "error",
+      "-select_streams",
+      "v:0",
+      "-read_intervals",
+      "%+#1",
+      "-show_entries",
+      "frame_side_data=rotation",
+      "-of",
+      "json",
+      path,
+    ],
+    signal,
+  );
   if (r.code !== 0) return;
   let rotation: number | null = null;
   try {

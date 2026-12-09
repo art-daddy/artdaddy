@@ -8,6 +8,7 @@
 // own job in the export queue (progress, Cancel), and the call wakes the agent once, after its last
 // file settles.
 import type { ClientToolContext } from "../tools/context";
+import { anySignal } from "../tools/command";
 import { importingRefError, unresolvedRefError } from "../tools/refState";
 import { importingMatch } from "../tools/importing";
 import type { LibraryClip } from "../tools/store";
@@ -110,9 +111,12 @@ export async function exportToolCall(args: Args, ctx: ClientToolContext | null):
     ...ctx,
     signal: lane.signal,
     // The request's commands stop with the request, not with the call: the runner the call came with stops with the call.
+    // A command's own signal (a source probe's deadline) still stops it too.
     runner: {
-      run: (program, argv, _signal, cwd, onStdout) =>
-        base.runner.run(program, argv, lane.signal, cwd, onStdout),
+      run: (program, argv, signal, cwd, onStdout) => {
+        const either = anySignal([signal, lane.signal]);
+        return base.runner.run(program, argv, either.signal, cwd, onStdout).finally(either.off);
+      },
     },
   });
   const first = await Promise.race([

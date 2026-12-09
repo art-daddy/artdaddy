@@ -5,7 +5,7 @@
 // UNKNOWN IS NULL. A value that could not be read is null and a file that could not be probed has no entry; no stand-in word (`other`, `unknown`, 0) is
 // ever written, so a consumer that bands a value leaves its field ABSENT when the value is null (lane L2's rule).
 import { probePath } from "../tools/media";
-import type { CommandRunner } from "../tools/command";
+import { untilAborted, type CommandRunner } from "../tools/command";
 import { pixFmtHasAlpha } from "./pixelFormats";
 
 export { pixFmtHasAlpha };
@@ -29,14 +29,15 @@ const asDimension = (v: unknown): number | null =>
 const asCodec = (v: unknown): string | null =>
   typeof v === "string" && v !== "" && !/^unknown/i.test(v) ? v : null;
 
-/** Read one file's facts, or null when the probe fails. */
+/** Read one file's facts, or null when the probe fails. `signal` stops its processes (probePath). */
 export async function readOneSourceFacts(
   runner: CommandRunner,
   path: string,
+  signal?: AbortSignal,
 ): Promise<SourceFacts | null> {
   let probed: Record<string, unknown>;
   try {
-    probed = await probePath(runner, path);
+    probed = await probePath(runner, path, signal ? { signal } : {});
   } catch {
     return null;
   }
@@ -62,7 +63,9 @@ export async function readOneSourceFacts(
   };
 }
 
-/** The facts of several files, a few probes at a time. A file that could not be read is left out of the map. Never throws. */
+/** The facts of several files, a few probes at a time. A file that could not be read is left out of the map. Never throws.
+ *  `signal` (an export gives it its deadline and its Cancel) ends the read at once when it aborts: every probe is given it, so
+ *  the runner stops the process, a probe still running is not waited for, and an answer that comes after it is left out. */
 export async function readSourceFacts(
   runner: CommandRunner,
   paths: readonly string[],
@@ -76,8 +79,13 @@ export async function readSourceFacts(
       if (signal?.aborted) return;
       const path = distinct[next++];
       if (path === undefined) return;
-      const read = await readOneSourceFacts(runner, path);
-      if (read) facts.set(path, read);
+      let read: SourceFacts | null;
+      try {
+        read = await untilAborted(readOneSourceFacts(runner, path, signal), signal);
+      } catch {
+        read = null;
+      }
+      if (read && !signal?.aborted) facts.set(path, read);
     }
   };
   await Promise.all(Array.from({ length: Math.min(3, distinct.length) }, worker));

@@ -2,7 +2,7 @@
 // graph's own pre-scale. ffmpeg reports them through `showinfo`; nothing about ffmpeg's rounding (force_divisible_by, aspect-preserving scale, an
 // automatic rotation from the file's orientation) is re-implemented here, because the mask must be EXACTLY the size of the picture it is merged into.
 // A probe that fails, times out or says something unexpected simply has no answer: the caller keeps 0.27.0's recipe for that clip.
-import type { CommandRunner } from "../tools/command";
+import { untilAborted, type CommandRunner } from "../tools/command";
 import type { LeanProbed, LeanProbeRequest } from "./leanOptions";
 
 const PROBE_TIMEOUT_MS = 20_000;
@@ -126,7 +126,11 @@ export async function probeLean(
       if (deadline.signal.aborted) return;
       const request = distinct[next++];
       if (!request) return;
-      const probed = await probeOne(runner, request, deadline.signal);
+      // Not waited for past the deadline or the export's Cancel, even through a runner that does not stop the process.
+      const probed = await untilAborted(
+        probeOne(runner, request, deadline.signal),
+        deadline.signal,
+      );
       if (probed && !deadline.signal.aborted) answers.set(request.key, probed);
     }
   };

@@ -11,6 +11,7 @@ import type { MutationOrigin } from "../project/MutationGate";
 import { loadTimeline } from "../timeline/engine";
 import type { AgentEditCall } from "../api/agentEvents";
 import { AGENT_CALL } from "./agentCall";
+import { anySignal } from "./command";
 import type { ClientToolContext } from "./context";
 import { clipAbs, isAbsolutePath, type ProjectStoreAccess } from "./store";
 
@@ -82,10 +83,15 @@ export function agentToolContext(
     store,
     signal,
     origin,
-    // Forward EVERY argument but the signal, which this wrapper exists to inject. Dropping the
-    // trailing ones silently disabled the export progress stream: the render worked, the bar
-    // never moved, and nothing failed.
-    runner: { run: (p, a, _s, cwd, onStdout) => base.runner.run(p, a, signal, cwd, onStdout) },
+    // Forward EVERY argument. Dropping the trailing ones silently disabled the export progress stream: the render worked,
+    // the bar never moved, and nothing failed. The signal is the call's own AND the turn's Stop, either one stops the
+    // process: replacing the call's lost its deadline, and a source probe of an export waited on ffprobe for ever.
+    runner: {
+      run: (p, a, s, cwd, onStdout) => {
+        const either = anySignal([s, signal]);
+        return base.runner.run(p, a, either.signal, cwd, onStdout).finally(either.off);
+      },
+    },
     detach: () => ({ ...base, store }),
   };
 }
