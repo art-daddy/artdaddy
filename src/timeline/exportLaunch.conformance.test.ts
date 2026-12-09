@@ -3,10 +3,10 @@
 // its own door (src-tauri jobs/budget.rs). Every other process an export starts (a read of its preparation, the check of the file it
 // made, the explanation of a failure) is a run of the page, and the app starts a run owned and at full speed only when the page says it
 // is the export's (command.ts `launchForExport`, tauri.ts `exportWork`); the review found the preparation's probes started outside it.
-// These drive the real export tool and the real queue through every way an export runs (each engine, a failure the person tries again,
-// the app's own restarts after a memory stop, a chip that fails and a finished file that is refused, a page that reloads while the
-// render runs) and record, as each run of the page starts, whether an export's launch is on the stack. A run started outside it fails
-// here, however it was reached.
+// These drive the real export tool and the real queue through every way an export runs (each engine, a streamed export cut into
+// sections, a failure the person tries again, the app's own restarts after a memory stop, a chip that fails and a finished file
+// that is refused, a page that reloads while the render runs) and record, as each run of the page starts, whether an export's
+// launch is on the stack. A run started outside it fails here, however it was reached.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __setExportFlag, type ExportFlagName } from "../api/exportFlags";
@@ -41,6 +41,7 @@ import {
   whenExportEnds,
   whenExportsSettle,
 } from "./exportQueue";
+import { addClipsTool } from "./placement";
 
 vi.mock("../api/exportEvents", () => ({ reportExport: async () => undefined }));
 vi.mock("./chipTest", async (importOriginal) => ({
@@ -234,6 +235,26 @@ describe("every process an export starts is the export's own: the app starts it 
       expectEveryProcessStartedByTheExport(t, seen, [...finished, second.id]);
     },
   );
+
+  it("a streamed export long enough to be cut into sections, each a step of the app's job", async () => {
+    const t = await setupExport();
+    const added = (await addClipsTool(
+      { entries: [{ media_ref: "a.mp4", timeline_in: 60, timeline_out: 60 + 30 * 150 }] },
+      t.nextPage(),
+    )) as Any;
+    expect(added.ok, JSON.stringify(added)).not.toBe(false);
+    useExportJob.getState().setEngine("partition-pipes-v1");
+    const seen = record(t);
+    const started = await t.exportNow("sections");
+    expect(started.ok, JSON.stringify(started)).toBe(true);
+    await flush();
+    const spec = t.jobs.submitted.at(-1)!;
+    expect(spec.steps?.length ?? 0, "the export was not cut into sections").toBeGreaterThan(0);
+    t.jobs.exit(started.job_id, 0);
+    expect(await whenExportEnds(started.job_id)).toMatchObject({ state: "done" });
+    await whenExportsSettle();
+    expectEveryProcessStartedByTheExport(t, seen, [started.job_id]);
+  });
 
   it("an export whose page reloads while it renders, finished by the next page", async () => {
     const t = await setupExport();
