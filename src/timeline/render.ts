@@ -1175,6 +1175,19 @@ export function buildRenderCommand(
   return plan;
 }
 
+/** Whether the one pass draws exactly the frames the streamed engine draws before the branding is added: the window of the timeline it draws
+ *  ends where the streamed engine's does. The render counts whole frames a second (the canvas's rate cut to a whole number, as
+ *  `buildSingleRenderCommand` and `segmentedRenderPlan` both count it). The streamed engine's window is a section's own frames, else the
+ *  timeline's length rounded to frames of that count, and the one pass draws a section as it is and the length as it is, so the two meet for
+ *  a section, and for the whole length only where it ends on a frame of that count (an app document's always does, its positions are frames;
+ *  a timeline in seconds may not). A length cap (`maxDurationSec`) ends both at the cap. */
+function sameFrameWindow(raw: Timeline, options: ExportOptions): boolean {
+  if (options.range) return true;
+  const timeline = toSecondsView(raw);
+  const frames = canvasDuration(timeline) * Math.trunc(canvasFps(timeline));
+  return Math.abs(frames - Math.round(frames)) < 1e-6;
+}
+
 /** Whether the streamed engine draws this export with one producer: its streamed build, made as the plan makes it (`segmentedRenderPlan`),
  *  has one part. The masks' budget is put back as it was (the count spends nothing), and a build that throws is not one part. */
 function streamedByOneProducer(
@@ -1223,16 +1236,18 @@ function planRenderCommand(
   // The size the render composites at (the authored canvas made even), not the authored one: 2561 x 1439 composites at 2562 x 1440.
   const composite = canvasPx(raw);
   const picture = { width: composite.w, height: composite.h };
-  // A picture above the one-pass size that the graphics chip encodes stays in one pass where the chip's reading of the rule allows it
-  // (exportOptions.ts `exceedsOnePass`: few layers, at most CHIP_ONE_PASS_MAX_CLIPS clips, a length the streamed engine draws in one part):
-  // the streamed engine's drawing, with its thread limits (one decoder thread per input, the graph on one thread), straight into the chip's
-  // encoder, with no lossless intermediate written and read back between. Only the Automatic policy decides it, never for a frugal build
-  // (ExportOptions `frugal`: today's proven command, so its frugal build is the streamed one and a stop at the memory cap starts it again
-  // streamed), never for a look at one frame, and only where the streamed engine draws the export with ONE producer, read from the streamed
-  // build itself (`streamedByOneProducer`): each of several producers draws only its own part's sources into its own intermediate, and one
-  // command drawing all of them can make other pictures (two clips of different colour ranges on either side of a part's end: 31 of 62
-  // frames differed, review of art-daddy/artdaddy#154). The one-pass command must also fit the command budget. Everywhere else the plan is
-  // today's, byte for byte: the same build, the same selection.
+  // A picture above the one-pass size that the graphics chip encodes stays in one pass only where its frames are today's, exactly. The
+  // chip's reading of the rule (exportOptions.ts `exceedsOnePass`: few layers, at most CHIP_ONE_PASS_MAX_CLIPS clips, a length the streamed
+  // engine draws in one part, a whole frame rate) must allow it, and so must the export itself: the streamed engine draws it with ONE producer,
+  // read on the streamed build itself (`streamedByOneProducer`: each of several producers draws only its own part's sources into its own
+  // intermediate, and one command drawing all of them can make other pictures: two clips of different colour ranges on either side of a
+  // part's end, 31 of 62 frames differed, review of art-daddy/artdaddy#154), and the one pass's window of the timeline is the streamed
+  // engine's (`sameFrameWindow`: at 29.97 frames a second the end card came one frame later, narrow check of #154). Then it is the streamed
+  // engine's drawing, with its thread limits (one decoder thread per input, the graph on one thread), straight into the chip's encoder, with
+  // no lossless intermediate written and read back between. Only the Automatic policy decides it, never for a frugal build (ExportOptions
+  // `frugal`: today's proven command, so its frugal build is the streamed one and a stop at the memory cap starts it again streamed), never
+  // for a look at one frame, and the one-pass command must fit the command budget. Everywhere else the plan is today's, byte for byte: the
+  // same build, the same selection.
   const candidate =
     !window &&
     !options.frugal &&
@@ -1243,7 +1258,8 @@ function planRenderCommand(
       workload,
       picture,
       finalEncoderKind(built.output, options.mode, { chip: options.chip }),
-    );
+    ) &&
+    sameFrameWindow(raw, options);
   let onePass: CompiledRenderPlan | null = null;
   if (candidate && streamedByOneProducer(raw, outPath, options, built)) {
     if (budget && unspent) Object.assign(budget, unspent);

@@ -1360,7 +1360,7 @@ describe("buildRenderCommand", () => {
       expect(buildRenderCommand(minute, "/chip.mp4", onChip).transport).toBeUndefined();
     });
 
-    it("keeps the one pass only where the streamed engine draws the export with one producer, read on the streamed build itself, at every length, frame rate and range", () => {
+    it("keeps the one pass only where the streamed engine draws the export with one producer, read on the streamed build itself, and at a whole frame rate, at every length, frame rate and range", () => {
       const uhd = { width: 3840, height: 2160 };
       let onePasses = 0;
       let cut = 0;
@@ -1380,14 +1380,16 @@ describe("buildRenderCommand", () => {
           cases.push({ seconds: 125, range: { from, to } });
         for (const { seconds, range } of cases) {
           const label = `${seconds} s at ${fps} fps${range ? ` frames ${range.from}-${range.to}` : ""}`;
+          // On the frame grid, as an app document's positions are (they are frames).
+          const length = Math.round(seconds * fps) / fps;
           const timeline = tl(
             [
               {
                 media_ref: "/video.mp4",
                 source_in: 0,
-                source_out: seconds,
+                source_out: length,
                 timeline_in: 0,
-                timeline_out: seconds,
+                timeline_out: length,
               },
             ],
             { ...uhd, fps },
@@ -1403,11 +1405,11 @@ describe("buildRenderCommand", () => {
             ...(range ? { range } : {}),
           });
           const onePass = plan.transport === undefined;
-          // Never one pass where the streamed engine draws more than one part.
+          // Never one pass where the streamed engine draws more than one part, nor at a rate that is not whole (its window of the
+          // timeline is then its own count of frames); at a whole rate, exactly where it draws one part.
           if (onePass) expect(producers, label).toBe(1);
-          // Exactly where it draws one part, at a whole rate and for a section; at a rate that is not whole the length is read in the
-          // canvas's own frames, which are never fewer, so a little less is kept.
-          if (Number.isInteger(fps) || range) expect(onePass, label).toBe(producers === 1);
+          if (Number.isInteger(fps)) expect(onePass, label).toBe(producers === 1);
+          else expect(onePass, label).toBe(false);
           // The export dialog reads the same rule from the export's length (exportOptions.ts `exceedsOnePass`).
           expect(exceedsOnePass(plan.workload!, uhd, "chip"), label).toBe(!onePass);
           if (onePass) onePasses++;
@@ -1416,6 +1418,78 @@ describe("buildRenderCommand", () => {
       }
       expect(onePasses, "the walk reaches exports kept in one pass").toBeGreaterThan(0);
       expect(cut, "the walk reaches exports the streamed engine cuts").toBeGreaterThan(0);
+    });
+
+    it("streams, as today, at a frame rate that is not whole: the streamed engine's window of the timeline is its own count of frames; at the whole rate the same frames are one pass", () => {
+      for (const [fps, whole] of [
+        [29.97, 30],
+        [59.94, 60],
+        [23.976, 24],
+      ] as const) {
+        // A second of the canvas's frames on one clip (30 at 29.97 is the narrow check's project: the end card came one frame later).
+        const project = (rate: number): Timeline =>
+          tl(
+            [
+              {
+                media_ref: "/video.mp4",
+                source_in: 0,
+                source_out: whole / rate,
+                timeline_in: 0,
+                timeline_out: whole / rate,
+              },
+            ],
+            { width: 3840, height: 2160, fps: rate },
+          );
+        const label = `${whole} frames at ${fps} fps`;
+        const timeline = project(fps);
+        const streamed = buildRenderCommand(timeline, "/chip.mp4", {
+          ...onChip,
+          engine: "partition-pipes-v1",
+        });
+        const plan = buildRenderCommand(timeline, "/chip.mp4", onChip);
+        expect(plan.selection, label).toMatchObject({
+          policy: "auto",
+          backend: "partition-pipes-v1",
+          reason: "resource-pressure",
+        });
+        expect([plan.args, plan.steps, plan.audio, plan.filterComplex], label).toEqual([
+          streamed.args,
+          streamed.steps,
+          streamed.audio,
+          streamed.filterComplex,
+        ]);
+        expect(
+          buildRenderCommand(project(whole), "/chip.mp4", onChip).transport,
+          `${whole} frames at ${whole} fps`,
+        ).toBeUndefined();
+      }
+    });
+
+    it("streams a timeline whose length is off its frame grid (a timeline in seconds; an app document's positions are frames), whose streamed window is that length rounded to frames; a section of it, and a length on the grid, keep the one pass", () => {
+      const at = (seconds: number): Timeline =>
+        tl(
+          [
+            {
+              media_ref: "/video.mp4",
+              source_in: 0,
+              source_out: seconds,
+              timeline_in: 0,
+              timeline_out: seconds,
+            },
+          ],
+          { width: 3840, height: 2160, fps: 25 },
+        );
+      // 2.02 s is 50.5 frames at 25 a second: the streamed engine draws 51 and ends its picture there, the one pass would end it at 2.02 s.
+      const off = at(2.02);
+      expect(buildRenderCommand(off, "/chip.mp4", onChip).selection).toMatchObject({
+        backend: "partition-pipes-v1",
+        reason: "resource-pressure",
+      });
+      // A section is drawn as the same frames either way.
+      expect(
+        buildRenderCommand(off, "/chip.mp4", { ...onChip, range: { from: 0, to: 50 } }).transport,
+      ).toBeUndefined();
+      expect(buildRenderCommand(at(2.04), "/chip.mp4", onChip).transport).toBeUndefined();
     });
 
     it("leaves the explicit engines, a look at one frame and every picture at or below 1440p as they were", () => {
@@ -1513,6 +1587,8 @@ describe("buildRenderCommand", () => {
       { width: 2560, height: 1440, fps: 30 },
       { width: 3840, height: 2160, fps: 30 },
       { width: 3840, height: 2160, fps: 60 },
+      { width: 3840, height: 2160, fps: 29.97 },
+      { width: 3840, height: 2160, fps: 59.94 },
       { width: 2160, height: 3840, fps: 30 },
       { width: 7680, height: 4320, fps: 30 },
     ];

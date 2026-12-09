@@ -173,6 +173,8 @@ const onePassOnChip = (req: EstimateRequest, route: EstimateRequest["route"]): b
   // One part of the streamed engine: it cuts a span of more than a minute of its whole frames a second.
   Math.round(req.workload.durationSeconds * req.workload.fps) <=
     Math.trunc(req.workload.fps) * 60 &&
+  // A whole frame rate: at another the streamed engine's window of the timeline is its own count of frames.
+  Number.isInteger(req.workload.fps) &&
   sizeClassOf(req.output.width, req.output.height, req.output.fps) !== null;
 
 describe("estimate: properties", () => {

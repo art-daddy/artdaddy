@@ -9,8 +9,8 @@
 // streamed engine draws in one part (at most a minute of its whole frames a second; review of art-daddy/artdaddy#154, 9 Dec 2026) and whose delivered
 // picture one of the chip's size classes stands for are read for the ONE-PASS engine: their number is 0.27.0's own function (`estimateExport`) for that engine. Every other
 // case says what the golden says. A change of the rule shows up as a change of ONE_PASS_ON_CHIP_CASES or ONE_PASS_ON_CHIP_CHANGED.
-// Since the rule asks for one part of the streamed engine, it reaches no case of the golden: the dialog's 4K project is 150 seconds and
-// longer, which the streamed engine draws in more than one part, so every case says what the golden says again.
+// Since the rule asks for one part of the streamed engine (and a whole frame rate), it reaches no case of the golden: the dialog's 4K project
+// is 150 seconds and longer, which the streamed engine draws in more than one part, so every case says what the golden says again.
 import { sizeClassOf } from "../exportEncoder";
 import { exceedsFileSequencePicture, type ExportEngine, type ExportMode } from "../exportOptions";
 import type { RenderWorkload } from "../renderPlan";
@@ -45,6 +45,8 @@ export function onePassOnChip(
     // One part of the streamed engine: it cuts a span of more than a minute of its whole frames a second.
     (!length ||
       Math.round(workload.durationSeconds * workload.fps) <= Math.trunc(workload.fps) * 60) &&
+    // A whole frame rate: at another the streamed engine's window of the timeline is its own count of frames.
+    Number.isInteger(workload.fps) &&
     sizeClassOf(output.width, output.height, output.fps) !== null
   );
 }

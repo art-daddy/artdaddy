@@ -99,12 +99,23 @@ export const STREAMED_PART_SECONDS = 60;
 /** Whether the streamed engine draws an export of this length in one part: its frames, at most STREAMED_PART_SECONDS of the whole frames a
  *  second the streamed engine counts in (render.ts `segmentedRenderPlan` cuts a longer span). The frames are counted at the canvas's own rate,
  *  never fewer than the streamed engine counts, so an export it cuts is never read as one part (at a rate that is not whole, a little
- *  shorter one is read as cut too: from 58.1 s at 29.97 frames a second, from 57.6 s at 23.976). A length that is not a number is not one part. */
+ *  shorter one is read as cut too: from 58.1 s at 29.97 frames a second, from 57.6 s at 23.976; such a rate keeps the streamed engine on the
+ *  chip anyway, `streamedOnCanvasFrames`). A length that is not a number is not one part. */
 export function streamedInOnePart(
   workload: Pick<RenderWorkload, "durationSeconds" | "fps">,
 ): boolean {
   const frames = Math.round(workload.durationSeconds * workload.fps);
   return Number.isFinite(frames) && frames <= Math.trunc(workload.fps) * STREAMED_PART_SECONDS;
+}
+
+/** Whether the streamed engine counts an export's frames as its canvas does: at a whole frame rate. The render counts whole frames a second
+ *  (render.ts: the canvas's rate cut to a whole number), and the streamed engine draws the frames of that count that its window holds, so at a
+ *  rate that is not whole (29.97, 59.94, 23.976) its window is not the canvas's length, and one pass drawing the canvas's own length ends its
+ *  picture elsewhere: the end card one frame later at 29.97 (59 of 88 frames differed), one frame more at 59.94 (180 against 179; the narrow
+ *  check of art-daddy/artdaddy#154, 9 Dec 2026). So the chip keeps a picture above FILE_SEQUENCE_MAX_PIXELS in one pass only at a whole rate,
+ *  where the two windows are the same frames. A rate that is not a number is not whole. */
+export function streamedOnCanvasFrames(workload: Pick<RenderWorkload, "fps">): boolean {
+  return Number.isInteger(workload.fps) && workload.fps > 0;
 }
 
 export function exceedsFileSequencePicture(canvas: { width: number; height: number }): boolean {
@@ -506,7 +517,8 @@ export function finalEncoderKind(
  *  graphics chip encodes has no such buffers, so a picture the chip encodes is drawn and encoded in one command
  *  (render.ts builds that command with the streamed engine's thread limits). One command opens all of its inputs
  *  at once, and draws what the streamed engine's producers draw part by part, so for the chip the picture decides past
- *  CHIP_ONE_PASS_MAX_CLIPS clips and for an export the streamed engine draws in more than one part (`streamedInOnePart`). */
+ *  CHIP_ONE_PASS_MAX_CLIPS clips, for an export the streamed engine draws in more than one part (`streamedInOnePart`), and at a
+ *  frame rate that is not whole, where the streamed engine's frame window is not the canvas's (`streamedOnCanvasFrames`). */
 export function exceedsOnePass(
   workload: Pick<
     RenderWorkload,
@@ -527,7 +539,8 @@ export function exceedsOnePass(
     (exceedsFileSequencePicture(composite) &&
       (encoder === "processor" ||
         workload.visualClips > CHIP_ONE_PASS_MAX_CLIPS ||
-        !streamedInOnePart(workload)))
+        !streamedInOnePart(workload) ||
+        !streamedOnCanvasFrames(workload)))
   );
 }
 

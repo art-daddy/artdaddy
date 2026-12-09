@@ -962,7 +962,7 @@ describe("one rule for what leaves the one-pass encoder", () => {
     );
   });
 
-  it("lets the picture decide nothing when the graphics chip encodes a project of few clips the streamed engine draws in one part, and everything it did otherwise; never streamed where the processor is not", () => {
+  it("lets the picture decide nothing when the graphics chip encodes a project of few clips the streamed engine draws in one part at a whole frame rate, and everything it did otherwise; never streamed where the processor is not", () => {
     fc.assert(
       fc.property(
         fc.integer({ min: 2, max: 8192 }),
@@ -987,9 +987,10 @@ describe("one rule for what leaves the one-pass encoder", () => {
           const onChip = exceedsOnePass(workload, composite, "chip");
           // One part: the streamed engine cuts a span of more than a minute of its whole frames a second (render.ts `segmentedRenderPlan`).
           const onePart = frames <= Math.trunc(fps) * 60;
-          // Few clips in one part: the layers alone (the old rule asked of a picture that fits one pass). Otherwise: the old rule itself.
+          // Few clips in one part at a whole rate: the layers alone (the old rule asked of a picture that fits one pass). Otherwise: the
+          // old rule itself.
           expect(onChip).toBe(
-            clips <= CHIP_ONE_PASS_MAX_CLIPS && onePart
+            clips <= CHIP_ONE_PASS_MAX_CLIPS && onePart && Number.isInteger(fps)
               ? legacy(workload, { width: 2, height: 2 })
               : legacy(workload, composite),
           );
@@ -1002,7 +1003,7 @@ describe("one rule for what leaves the one-pass encoder", () => {
     );
   });
 
-  it("pins the edges: five layers, more than one layer above 1080p, a picture over 2560x1440 for the processor, and for the chip past eight clips or one streamed part", () => {
+  it("pins the edges: five layers, more than one layer above 1080p, a picture over 2560x1440 for the processor, and for the chip past eight clips or one streamed part, or at a rate that is not whole", () => {
     const plain = {
       width: 1920,
       height: 1080,
@@ -1051,13 +1052,16 @@ describe("one rule for what leaves the one-pass encoder", () => {
     expect(exceedsOnePass({ ...cut, durationSeconds: 60 }, uhd, "chip")).toBe(false);
     expect(exceedsOnePass({ ...cut, durationSeconds: 1801 / 30 }, uhd, "chip")).toBe(true);
     expect(exceedsOnePass({ ...cut, durationSeconds: 62 }, uhd, "chip")).toBe(true);
-    // At 29.97 the streamed engine counts 29 frames a second: 1,740 frames are one part, 1,741 are two.
-    expect(exceedsOnePass({ ...cut, fps: 29.97, durationSeconds: 1740 / 29.97 }, uhd, "chip")).toBe(
-      false,
-    );
-    expect(exceedsOnePass({ ...cut, fps: 29.97, durationSeconds: 1741 / 29.97 }, uhd, "chip")).toBe(
+    // At a rate that is not whole the streamed engine's window of the timeline is its own count of frames: streamed on the chip, however
+    // short (a second of 29.97 or 59.94: the narrow check's projects); the same frames at the whole rate are one pass.
+    expect(exceedsOnePass({ ...cut, fps: 29.97, durationSeconds: 30 / 29.97 }, uhd, "chip")).toBe(
       true,
     );
+    expect(exceedsOnePass({ ...cut, fps: 59.94, durationSeconds: 60 / 59.94 }, uhd, "chip")).toBe(
+      true,
+    );
+    expect(exceedsOnePass({ ...cut, fps: 30, durationSeconds: 1 }, uhd, "chip")).toBe(false);
+    expect(exceedsOnePass({ ...cut, fps: 60, durationSeconds: 1 }, uhd, "chip")).toBe(false);
     // A length that is not a number is not one part.
     expect(exceedsOnePass({ ...cut, durationSeconds: Number.NaN }, uhd, "chip")).toBe(true);
     // At or below 2560x1440 the clips decide nothing for either encoder.

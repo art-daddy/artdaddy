@@ -10,13 +10,15 @@
 //     to exactly the frames it was given), and every decoded frame's checksum must be equal, and the sound's;
 //   - the chip's own files, where this PC's chip encodes (the lab PC's is AMD): every decoded frame equal.
 // The projects are the ones the change reaches: a 4K one-clip project with its sound, a 4K project of cuts with a full-range photo and a caption
-// delivered at 1080p, a 4K project at 60 frames a second delivered at 30, and two 40-second projects of two clips of other ranges and depths
-// (standard then full range, full range then 10-bit HDR) at one frame a second, in one part of the streamed engine, delivered at 480p. All
-// are branded (the watermark and the end card every export gets).
+// delivered at 1080p, a 4K project at 60 frames a second delivered at 30, two 40-second projects of two clips of other ranges and depths
+// (standard then full range, full range then 10-bit HDR) at one frame a second, in one part of the streamed engine, delivered at 480p, and a
+// second of 4K at 30 and at 60 frames a second delivered at 480p. All are branded (the watermark and the end card every export gets).
 // The change must not reach an export the streamed engine draws in more than one part: each part's producer draws only its own sources, and one
 // command drawing all of them is not always the same picture. Two projects cross a part's end with sources of other colour ranges (standard
 // then full range, full range then 10-bit HDR) and must be the streamed export, frame for frame (review of art-daddy/artdaddy#154: 31 of 62
-// frames differed in one pass).
+// frames differed in one pass). Nor an export at a frame rate that is not whole, whose streamed window of the timeline is the render's own
+// count of frames: a second of 4K at 29.97 and at 59.94 must be the streamed export's frames and their count (the narrow check of #154: the end
+// card came one frame later, and a frame more).
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/chipOnePass.smoke.e2e.ts
 import { existsSync, promises as fsp } from "node:fs";
 import os from "node:os";
@@ -42,7 +44,7 @@ import {
   runNativeRenderSequence,
 } from "../tools/__e2e";
 import { chipEncodeArgs } from "./chipTest";
-import { ensureTimeline } from "./engine";
+import { ctxApplyOp, ensureTimeline } from "./engine";
 import { CHIP_PREFERENCE, chipVideoArgs, type ChipMaker, type SizeClass } from "./exportEncoder";
 import { exportTool } from "./exportItems";
 import { localDeliveryPort, whenExportEnds, whenExportsSettle } from "./exportQueue";
@@ -266,6 +268,26 @@ const PROJECTS: Project[] = [
   // both, as the one pass does.
   twoLooks("bt709-tv", "bt709-pc", 20),
   twoLooks("bt709-pc", "hdr10", 20),
+  // A second at a whole rate, delivered at 480p: the narrow check's projects at 30 and 60 a second, where the streamed engine's window is the
+  // canvas's own (their rates that are not whole stream, below).
+  {
+    name: "4k-30fps-30-frames-to-480p",
+    canvas: { width: 3840, height: 2160, fps: 30 },
+    build: async (ctx) => {
+      const ref = await libRef(ctx, await pattern(30, 2), "video");
+      await place(ctx, [{ media_ref: ref, timeline_in: 0, source_span: [0, 1], with_audio: true }]);
+      return { resolution: "480p" };
+    },
+  },
+  {
+    name: "4k60-60-frames-to-480p",
+    canvas: { width: 3840, height: 2160, fps: 60 },
+    build: async (ctx) => {
+      const ref = await libRef(ctx, await pattern(60, 2), "video");
+      await place(ctx, [{ media_ref: ref, timeline_in: 0, source_span: [0, 1], with_audio: true }]);
+      return { resolution: "480p" };
+    },
+  },
 ];
 
 const tokens = (args: readonly string[], seq: readonly string[], from = 0): number => {
@@ -517,6 +539,84 @@ describe("an export the streamed engine draws in more than one part, from source
       );
 
       // Where this PC's chip encodes, its own two files: every decoded frame equal.
+      if (REAL) {
+        const chipFiles = {
+          automatic: await checksums(automatic.delivered!, "v"),
+          streamed: await checksums(streamed.delivered!, "v"),
+        };
+        expect(chipFiles.automatic, "the chip's files").toEqual(chipFiles.streamed);
+      }
+    }, 900_000);
+});
+
+// ---- A frame rate that is not whole ---------------------------------------------------------------------------------------------------
+// The render counts whole frames a second (the canvas's rate cut to a whole number), and the streamed engine draws the frames of that count
+// that its window holds, so at 29.97 or 59.94 its window of the timeline is not the canvas's own length, and one pass drawing that length puts
+// the end card elsewhere: at 29.97, 30 project frames gave 88 frames either way with 59 of them other (the card one frame later); at 59.94,
+// 60 project frames gave 180 frames against 179 (the narrow check of art-daddy/artdaddy#154, on real footage, real h264_amf and lossless).
+// Such an export keeps the streamed engine, and these pin it with the same door. The canvas tool keeps a rate whole (canvas.ts
+// `resolveCanvas`), so the document is given the rate directly, as a project made elsewhere can carry it; its frames stay its frames.
+
+/** A second of a 4K clip with its sound, `frames` project frames at `fps`, delivered at 480p. */
+function atRate(fps: number, frames: number): Project {
+  const whole = Math.round(fps);
+  return {
+    name: `4k-${fps}fps-${frames}-frames-to-480p`,
+    canvas: { width: 3840, height: 2160, fps: whole },
+    build: async (ctx) => {
+      const ref = await libRef(ctx, await pattern(whole, 2), "video");
+      await place(ctx, [
+        { media_ref: ref, timeline_in: 0, source_span: [0, frames / whole], with_audio: true },
+      ]);
+      const rated = (await ctxApplyOp(ctx, "rate", (timeline) => {
+        timeline.canvas.fps = fps;
+      })) as Rec;
+      expect(rated.ok, JSON.stringify(rated).slice(0, 400)).toBe(true);
+      return { resolution: "480p" };
+    },
+  };
+}
+
+const RATE_PROJECTS: Project[] = [atRate(29.97, 30), atRate(59.94, 60)];
+
+describe("an export at a frame rate that is not whole", () => {
+  for (const project of RATE_PROJECTS)
+    it(`${project.name}: streamed as the engine chosen by hand streams it, every frame and their count`, async () => {
+      const automatic = await exportOnce(project, "auto");
+      const streamed = await exportOnce(project, "partition-pipes-v1");
+
+      // The frames handed to the encoder: every decoded frame of the two lossless files, and the sound.
+      expect(automatic.frames, "Automatic delivered its lossless file").not.toBeNull();
+      expect(streamed.frames, "the streamed export delivered its lossless file").not.toBeNull();
+      const pictures = {
+        automatic: await checksums(automatic.frames!, "v"),
+        streamed: await checksums(streamed.frames!, "v"),
+      };
+      const differ = pictures.automatic.flatMap((sum, index) =>
+        sum === pictures.streamed[index] ? [] : [index],
+      );
+      const entry: Rec = {
+        project: project.name,
+        frames: { automatic: pictures.automatic.length, streamed: pictures.streamed.length },
+        differ: differ.length,
+        firstDiffer: differ[0] ?? null,
+        automatic: automatic.spec.meta.renderTransport ?? "one pass",
+        chip: REAL,
+      };
+      console.log(`[chip one pass, rate] ${JSON.stringify(entry)}`);
+      manifest.push(entry);
+      expect(pictures.automatic.length, "as many frames as the streamed export").toBe(
+        pictures.streamed.length,
+      );
+      expect(differ, "the frames that differ from the streamed export's").toEqual([]);
+      expect(await checksums(automatic.frames!, "a"), "the sound").toEqual(
+        await checksums(streamed.frames!, "a"),
+      );
+
+      // Automatic draws it as the streamed engine does.
+      expect(automatic.spec.meta.renderTransport, "Automatic: streamed").toBe("partition-pipes-v1");
+
+      // Where this PC's chip encodes, its own two files: as many frames, every one equal.
       if (REAL) {
         const chipFiles = {
           automatic: await checksums(automatic.delivered!, "v"),
