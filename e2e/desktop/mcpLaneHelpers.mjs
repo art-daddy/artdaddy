@@ -228,9 +228,11 @@ const requestName = (body) =>
  *    tree (its ancestors include this process); attached ("attach"), to the one app holding the port, whatever it runs.
  *    Anything else (another program, two of them, one that cannot be read) stops the link with nothing sent.
  *  - post() reads the port's listener again before every request (netstat) and sends only while it is still the bound
- *    process; after a pause of more than `gapMs` since the last check, the holder's program file and ancestry are read
- *    again too. The moment it is not the bound app (it exited, the installed app took the port), the link stops for
- *    good: that request and every later one are not sent, and LaneStopped is thrown, so the lane cleans up and fails.
+ *    process; after a pause of more than `gapMs` since the bound app last answered (or was last checked), the holder's
+ *    program file and ancestry are read again too (a pid freed and given to another program could otherwise pass). A
+ *    long request is no pause: the app was answering it. The moment the port is not the bound app's (it exited, the
+ *    installed app took the port), the link stops for good: that request and every later one are not sent, and
+ *    LaneStopped is thrown, so the lane cleans up and fails.
  *
  *  Never reconnected to whatever holds the port: the binding is made once, and a stop is final. */
 export class McpLink {
@@ -355,11 +357,14 @@ export class McpLink {
     }
     this.lastCheck = this.now();
     this.checked += 1;
-    return this.send(this.url, {
+    const res = await this.send(this.url, {
       method: "POST",
       headers: { "content-type": "application/json", ...headers },
       body: JSON.stringify(body),
     });
+    // The app was answering all along: the pause before the next identity read counts from its answer.
+    this.lastCheck = this.now();
+    return res;
   }
 
   /** Wait until the bound app answers a ping (its door may open a moment after its port). A stop is not waited out. */

@@ -758,6 +758,20 @@ test("after a pause, the holder's program and ancestry are read again before the
   await assert.rejects(other.post(create), LaneStopped);
   assert.match(other.stopped.why, /which this lane's process \(1000\) did not start/);
   assert.deepEqual(v.received, []);
+  // A long request is no pause: the app was answering it. So the request right after a long answer (the cancel after
+  // the export, in mcpBehaviour) is not delayed by an identity read.
+  const s = portWorld();
+  const slow = s.link("started", {
+    send: async () => {
+      s.clock += 5000;
+      return new Response("{}", { status: 200 });
+    },
+  });
+  await slow.bind({ build: s.build });
+  await slow.post(rpcBody("tools/call", { name: "export" }));
+  s.clock += 1500;
+  await slow.post(rpcBody("tools/call", { name: "manage_exports" }));
+  assert.equal(s.holderReads, 1, "the request after a long answer waited for an identity read");
 });
 
 test("attached, the link binds to the one app on the port, whatever its program, and stops the same way when the port changes hands", async () => {
