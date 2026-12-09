@@ -41,3 +41,20 @@ jobs:
           echo "== the file's key frames:"
           "$B/ffprobe" -v error -select_streams v -show_entries packet=pts_time,dts_time,flags -of csv=p=0 long.mp4 | grep K | head -15
           "$B/ffprobe" -v verbose -flags2 +showall -count_frames -count_packets -select_streams v -read_intervals "$I" -show_entries stream=nb_read_frames,nb_read_packets -of csv=p=0 long.mp4 2>&1 | tail -30
+      - name: each variant 25 times, and which interval came up short
+        run: |
+          I='%+#60,6.000000%+#30,12.000000%+#30,18.000000%+#30,22.000000%'
+          for T in "" "-threads 0" "-threads 1" "-threads 4"; do
+            R=""
+            for n in $(seq 1 25); do
+              R="$R $("$B/ffprobe" -v error $T -flags2 +showall -count_frames -count_packets -select_streams v -read_intervals "$I" -show_entries stream=nb_read_frames,nb_read_packets -of csv=p=0 long.mp4)"
+            done
+            echo "== threads [$T]: $(echo $R | tr ' ' '\n' | sort | uniq -c | tr '\n' ' ')"
+          done
+          echo "== without -count_frames (packets only), 25 times: $(for n in $(seq 1 25); do "$B/ffprobe" -v error -count_packets -select_streams v -read_intervals "$I" -show_entries stream=nb_read_packets -of csv=p=0 long.mp4; done | sort | uniq -c | tr '\n' ' ')"
+          for n in $(seq 1 10); do
+            "$B/ffprobe" -v error -flags2 +showall -count_frames -show_packets -select_streams v -read_intervals "$I" -show_entries packet=pts_time -of csv=p=0 long.mp4 > p.csv
+            c=$(wc -l < p.csv)
+            if [ "$c" != "210" ]; then echo "== short run $n: $c packets; first $(head -1 p.csv), runs start at: $(awk -F, 'NR==1{print $1} {if (prev != "" && $1 - prev > 1) print $1; prev=$1}' p.csv | tr '\n' ' ')"; fi
+          done
+          echo "== decoder default threads: $("$B/ffprobe" -v debug -flags2 +showall -count_frames -select_streams v -read_intervals '%+#5' -show_entries stream=nb_read_frames -of csv=p=0 long.mp4 2>&1 | grep -i -m3 thread)"
