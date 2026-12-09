@@ -10,9 +10,10 @@
 // fade, a caption over a clip, a picture in picture, a dip, a blend, a full-range clip before a 10-bit one under a caption, a graded clip
 // with an effect (drawn as before) cut to a plain one, a source that runs out before its slot, spans of one frame, a picture with
 // see-through areas, a section export through the clip's own span, and a streamed export part by part; and every fit with every grade knob
-// and every effect.
+// and every effect; and one-pass exports of sources that say what their colours are, encoded for real: the same bytes.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/joinSpans.smoke.e2e.ts
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -233,6 +234,53 @@ const make: Record<string, { file: string; args: string[] }> = {
       "libx264",
       "-pix_fmt",
       "yuv420p",
+      "-g",
+      "15",
+    ],
+  },
+  /** Sources whose file says what its colours are (a phone's or a camera's does; the generated ones above say nothing). The tags ride
+   *  on the frames (setparams): this ffmpeg's encoder takes them from the first frame, not from -color_primaries and -color_trc. */
+  hd709: {
+    file: "hd709.mp4",
+    args: [
+      "-f",
+      "lavfi",
+      "-i",
+      `testsrc2=s=${W}x${H}:r=30:d=4,hue=h=150,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv`,
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      "-g",
+      "15",
+    ],
+  },
+  sd601: {
+    file: "sd601.mp4",
+    args: [
+      "-f",
+      "lavfi",
+      "-i",
+      `testsrc2=s=${W}x${H}:r=30:d=4,hue=h=330,setparams=color_primaries=smpte170m:color_trc=smpte170m:colorspace=smpte170m`,
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      "-g",
+      "15",
+    ],
+  },
+  hlg: {
+    file: "hlg.mp4",
+    args: [
+      "-f",
+      "lavfi",
+      "-i",
+      `testsrc2=s=${W}x${H}:r=30:d=4,hue=h=270,setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc`,
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p10le",
       "-g",
       "15",
     ],
@@ -646,6 +694,67 @@ describe("fix 4: a span joined as the clip's own picture is the picture drawn ov
       expect(now, `part ${k}`).toEqual(was);
     }
   });
+});
+
+// What a file says about its colours (primaries, transfer, matrix, range) comes from the frames the encoder gets, the first one's above all:
+// the black picture's frames say nothing about primaries and transfer, a clip's own frames say what its source says. So the walk above,
+// which compares the pictures, cannot see it: a joined one-pass export of a source tagged BT.709 said bt709 primaries and transfer where
+// the drawn export said unknown (the real-app pairs of 9 Dec, the same pixels in a file 19 bytes longer). Here one-pass exports of sources
+// that say what their colours are, and of one that says nothing, are encoded for real with the app's own encoder settings, before and
+// joined, and the two files must be the same bytes.
+describe("fix 4: a one-pass export's file is the same bytes as before, whatever its sources say about their colours", () => {
+  const sha = async (file: string) =>
+    createHash("sha256")
+      .update(await fsp.readFile(file))
+      .digest("hex");
+  /** The video stream's line of ffmpeg's report on a file: its format, range, matrix, primaries and transfer. */
+  const streamLine = (file: string): Promise<string> =>
+    new Promise((resolve) => {
+      const child = spawn(FF, ["-hide_banner", "-i", file], { windowsHide: true });
+      let err = "";
+      child.stderr.on("data", (d) => (err += String(d)));
+      child.on("close", () => resolve(/Stream #0:0[^\n]*Video:[^\n]*/.exec(err)?.[0] ?? err));
+    });
+  const COLOURS: [string, () => Timeline][] = [
+    [
+      "a source tagged BT.709 first, then one that says nothing",
+      () => tl(video("v", 0, [clip("hd709", 0, 1), clip("a", 1, 2)])),
+    ],
+    [
+      "a source that says nothing first, then one tagged BT.709",
+      () => tl(video("v", 0, [clip("a", 0, 1), clip("hd709", 1, 2)])),
+    ],
+    [
+      "a source tagged BT.601 (SMPTE 170M)",
+      () => tl(video("v", 0, [clip("sd601", 0, 1), clip("b", 1, 2)])),
+    ],
+    [
+      "a 10-bit HLG source tagged BT.2020",
+      () => tl(video("v", 0, [clip("hlg", 0, 1), clip("hd709", 1, 2)])),
+    ],
+    [
+      "a full-range source, then one tagged BT.709",
+      () => tl(video("v", 0, [clip("full", 0, 1), clip("hd709", 1, 2)])),
+    ],
+  ];
+  for (const [name, timeline] of COLOURS)
+    it(name, async () => {
+      const { before, joined } = plans(timeline());
+      expect(joined.filterComplex, "the export joins spans").toContain("[joined]");
+      expect(joined.steps ?? [], "one pass: the graph's frames go straight to the encoder").toEqual(
+        [],
+      );
+      const out: string[] = [];
+      for (const plan of [before, joined]) {
+        for (const file of plan.assFiles)
+          await fsp.writeFile(path.join(DIR, file.name), file.content);
+        await run([...plan.args]);
+        out.push(plan.args[plan.args.length - 1]);
+      }
+      const [was, now] = await Promise.all(out.map(sha));
+      const lines = now === was ? [] : await Promise.all(out.map(streamLine));
+      expect(now, `the joined file's bytes (before: ${lines[0]}; joined: ${lines[1]})`).toBe(was);
+    });
 });
 
 // Whether a clip is its own picture depends on what its chain does after the fit: a contain fit pads the picture with see-through black,

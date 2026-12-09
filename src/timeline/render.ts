@@ -2781,8 +2781,12 @@ function joinSpansInGraph(args: {
     bandsBelow(Infinity);
     chains.push(`[${below}]null[seg${k}]`);
   });
+  // The black picture's frames say nothing about their colour primaries and transfer, and a clip's own frames say what its source says; a
+  // file says what its first frame says (the encoder takes it from there), so the joined picture says nothing about them either, as the
+  // drawn one did: a one-pass export of a source tagged BT.709 said bt709 where the drawn one said unknown (9 Dec 2026, the same pixels).
   chains.push(
-    `${spans.map((_, k) => `[seg${k}]`).join("")}concat=n=${spans.length}:v=1:a=0,settb=1/${fps},setpts=N[joined]`,
+    `${spans.map((_, k) => `[seg${k}]`).join("")}concat=n=${spans.length}:v=1:a=0,settb=1/${fps},setpts=N,` +
+      "setparams=color_primaries=unknown:color_trc=unknown[joined]",
   );
   return "joined";
 }
