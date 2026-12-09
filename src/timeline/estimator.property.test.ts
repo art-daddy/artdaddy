@@ -170,6 +170,9 @@ const onePassOnChip = (req: EstimateRequest, route: EstimateRequest["route"]): b
   req.workload.peakVisualLayers <= 4 &&
   req.workload.peakMediaLayers <= 1 &&
   req.workload.visualClips <= 8 &&
+  // One part of the streamed engine: it cuts a span of more than a minute of its whole frames a second.
+  Math.round(req.workload.durationSeconds * req.workload.fps) <=
+    Math.trunc(req.workload.fps) * 60 &&
   sizeClassOf(req.output.width, req.output.height, req.output.fps) !== null;
 
 describe("estimate: properties", () => {
@@ -416,7 +419,15 @@ describe("estimate: properties", () => {
         fc.property(
           requestArb,
           fc.constantFrom(...routes.filter((route) => route.family === "chip")),
-          (req, route) => {
+          (any, route) => {
+            // At most a minute: the one pass is kept only for a length the streamed engine draws in one part.
+            const req = {
+              ...any,
+              workload: {
+                ...any.workload,
+                durationSeconds: Math.min(any.workload.durationSeconds, 60),
+              },
+            };
             fc.pre(onePassOnChip(req, route));
             const saved = (times: number) => {
               const shape = withClip(known(req.shape), heavyClip(times));

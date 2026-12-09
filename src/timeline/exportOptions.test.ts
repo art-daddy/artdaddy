@@ -1206,10 +1206,12 @@ describe("what the export dialog says before the click", () => {
   });
 
   it("assumes one pass for a picture above 1440p that the graphics chip encodes, and the streamed engine where the processor does (art-daddy/backlog#474)", () => {
+    // A minute of 4K cuts: one part of the streamed engine.
     const cut: RenderWorkload = {
       ...project,
       width: 3840,
       height: 2160,
+      durationSeconds: 60,
       peakVisualLayers: 1,
       peakMediaLayers: 1,
     };
@@ -1260,6 +1262,20 @@ describe("what the export dialog says before the click", () => {
       seconds: Math.ceil(700 / CHIP_CAUTIOUS_GAIN),
       guessed: true,
     });
+    // Two minutes: the streamed engine draws it in two parts, so the chip keeps the streamed engine (one command drawing two parts' sources is
+    // not always their pictures): its measurement, not one pass's.
+    const long: RenderWorkload = { ...cut, durationSeconds: 120 };
+    expect(
+      estimateForDialog(
+        long,
+        fast,
+        [
+          { ...streamed, workload: long },
+          { ...onePass, workload: long },
+        ],
+        { chip: "amd" },
+      ),
+    ).toMatchObject({ seconds: 110, guessed: false });
     // Nine clips on the chip keep the streamed engine (one command would open every input at once): its measurement, not one pass's.
     const nine: RenderWorkload = { ...cut, visualClips: CHIP_ONE_PASS_MAX_CLIPS + 1 };
     expect(

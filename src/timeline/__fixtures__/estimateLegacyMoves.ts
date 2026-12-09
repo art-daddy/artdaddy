@@ -9,15 +9,19 @@
 // streamed engine draws in one part (at most a minute of its whole frames a second; review of art-daddy/artdaddy#154, 9 Dec 2026) and whose delivered
 // picture one of the chip's size classes stands for are read for the ONE-PASS engine: their number is 0.27.0's own function (`estimateExport`) for that engine. Every other
 // case says what the golden says. A change of the rule shows up as a change of ONE_PASS_ON_CHIP_CASES or ONE_PASS_ON_CHIP_CHANGED.
+// Since the rule asks for one part of the streamed engine, it reaches no case of the golden: the dialog's 4K project is 150 seconds and
+// longer, which the streamed engine draws in more than one part, so every case says what the golden says again.
 import { sizeClassOf } from "../exportEncoder";
 import { exceedsFileSequencePicture, type ExportEngine, type ExportMode } from "../exportOptions";
 import type { RenderWorkload } from "../renderPlan";
 
-/** How many cases of the golden the rule reaches (all of them dialog cases of the 4K project, on each maker's chip, at four delivered sizes), and
- *  how many of those now say another number (a measurement of the streamed engine no longer speaks for one pass; a guess from the size is the
- *  same for either engine). */
-export const ONE_PASS_ON_CHIP_CASES = 35;
-export const ONE_PASS_ON_CHIP_CHANGED = 26;
+/** How many cases of the golden the rule reaches, and how many of those say another number (a measurement of the streamed engine no longer
+ *  speaks for one pass; a guess from the size is the same for either engine): none since the rule asks for one part of the streamed engine. */
+export const ONE_PASS_ON_CHIP_CASES = 0;
+export const ONE_PASS_ON_CHIP_CHANGED = 0;
+/** The cases the rule reached before it asked for one part of the streamed engine (8 Dec 2026: the dialog cases of the 4K project on each
+ *  maker's chip, at four delivered sizes; 26 of them said another number): what the length keeps out. */
+export const ONE_PASS_ON_CHIP_WITHOUT_LENGTH = 35;
 
 /** Whether fix 2's rule reaches a case: the dialog's estimate of a picture above 2560 x 1440 with few layers and clips, in one streamed part, on the
  *  chip, delivered at a picture a size class stands for. Written from the rule, not from the code that applies it. */
@@ -28,6 +32,7 @@ export function onePassOnChip(
   },
   workload: RenderWorkload,
   output: { width: number; height: number; fps: number },
+  { length = true }: { length?: boolean } = {},
 ): boolean {
   return (
     entry.call === "dialog" &&
@@ -38,7 +43,8 @@ export function onePassOnChip(
     workload.peakMediaLayers <= 1 &&
     workload.visualClips <= 8 &&
     // One part of the streamed engine: it cuts a span of more than a minute of its whole frames a second.
-    Math.round(workload.durationSeconds * workload.fps) <= Math.trunc(workload.fps) * 60 &&
+    (!length ||
+      Math.round(workload.durationSeconds * workload.fps) <= Math.trunc(workload.fps) * 60) &&
     sizeClassOf(output.width, output.height, output.fps) !== null
   );
 }

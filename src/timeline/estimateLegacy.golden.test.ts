@@ -23,6 +23,7 @@ import type { RenderWorkload } from "./renderPlan";
 import {
   ONE_PASS_ON_CHIP_CASES,
   ONE_PASS_ON_CHIP_CHANGED,
+  ONE_PASS_ON_CHIP_WITHOUT_LENGTH,
   engineNow,
   onePassOnChip,
 } from "./__fixtures__/estimateLegacyMoves";
@@ -206,18 +207,25 @@ describe("the legacy estimate golden (0.27.0's numbers)", () => {
     expect(moved).toEqual([]);
   });
 
-  it("is moved by fix 2's rule (art-daddy/backlog#474) in exactly the dialog cases of a 4K picture on the chip, from the streamed engine to one pass", () => {
+  it("is moved by fix 2's rule (art-daddy/backlog#474) in exactly the dialog cases of a 4K picture on the chip in one streamed part, which are none: the length keeps the 4K project's cases on the streamed engine", () => {
     const reached = golden.cases.filter((entry) =>
       onePassOnChip(entry, golden.workloads[entry.workload], outputOf(entry)),
     );
     expect(reached).toHaveLength(ONE_PASS_ON_CHIP_CASES);
+    // Without the length the rule reaches the dialog cases of the 4K project on each maker's chip; every one is longer than one part.
+    const withoutLength = golden.cases.filter((entry) =>
+      onePassOnChip(entry, golden.workloads[entry.workload], outputOf(entry), { length: false }),
+    );
+    expect(withoutLength).toHaveLength(ONE_PASS_ON_CHIP_WITHOUT_LENGTH);
+    for (const entry of withoutLength)
+      expect(golden.workloads[entry.workload].durationSeconds, entry.id).toBeGreaterThan(60);
     for (const entry of reached) {
       expect(entry.engine, `${entry.id}: 0.27.0 assumed the streamed engine`).toBe(
         "partition-pipes-v1",
       );
       expect(entry.encoder.startsWith("chip-"), entry.id).toBe(true);
     }
-    // The rule is not idle: some of those numbers do change (a measurement of the streamed engine no longer speaks for one pass).
+    // Those it reaches would say another number where a measurement of the streamed engine no longer speaks for one pass.
     const changed = reached.filter(
       (entry) => JSON.stringify(wantedOf(entry)) !== JSON.stringify(entry.expected),
     );
