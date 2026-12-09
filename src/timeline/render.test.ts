@@ -55,6 +55,8 @@ import {
   finalEncoderPolicy,
 } from "./exportOptions";
 import { __setExportFlag } from "../api/exportFlags";
+import { estimate } from "./estimator";
+import { summarizeRenderWorkload } from "./renderPlan";
 import * as host from "../platform/host";
 import type { ClientToolContext } from "../tools/context";
 import { BUNDLED_FACES } from "./fontMetrics.data";
@@ -1465,8 +1467,8 @@ describe("buildRenderCommand", () => {
       }
     });
 
-    it("streams a timeline whose length is off its frame grid (a timeline in seconds; an app document's positions are frames), whose streamed window is that length rounded to frames; a section of it, and a length on the grid, keep the one pass", () => {
-      const at = (seconds: number): Timeline =>
+    it("draws a timeline whose length ends between two of its frames (a timeline in seconds; an app document's positions are frames) over the streamed engine's window of it: in one pass, the one pass of that window as a section, with the streamed export's length", () => {
+      const at = (seconds: number, fps: number): Timeline =>
         tl(
           [
             {
@@ -1477,19 +1479,144 @@ describe("buildRenderCommand", () => {
               timeline_out: seconds,
             },
           ],
-          { width: 3840, height: 2160, fps: 25 },
+          { width: 3840, height: 2160, fps },
         );
-      // 2.02 s is 50.5 frames at 25 a second: the streamed engine draws 51 and ends its picture there, the one pass would end it at 2.02 s.
-      const off = at(2.02);
-      expect(buildRenderCommand(off, "/chip.mp4", onChip).selection).toMatchObject({
-        backend: "partition-pipes-v1",
-        reason: "resource-pressure",
+      // [seconds, frames a second, the frames the streamed engine draws]. 1.000001 s at one frame a second is the narrow check's project (under
+      // a millionth of a frame off the grid; drawn as it is, the end card came a frame later), and 2 s and a hundred-millionth at 30 is as
+      // near on either side; 2.02 s and 1.02 s at 25 are half a frame off, which the streamed engine rounds up (to 51 and 26 frames).
+      for (const [seconds, fps, frames] of [
+        [1.000001, 1, 1],
+        [2 + 1e-8, 30, 60],
+        [2 - 1e-8, 30, 60],
+        [2.02, 25, 51],
+        [1.02, 25, 26],
+      ] as const) {
+        const label = `${seconds} s at ${fps} fps`;
+        const timeline = at(seconds, fps);
+        const plan = buildRenderCommand(timeline, "/chip.mp4", onChip);
+        expect(plan.selection, label).toMatchObject({
+          backend: "file-sequence-v1",
+          reason: "bounded-single-pass",
+        });
+        expect(plan.transport, label).toBeUndefined();
+        // The section the streamed engine's one producer draws, in one pass: byte for byte that section's own one pass.
+        const section = buildRenderCommand(timeline, "/chip.mp4", {
+          ...onChip,
+          range: { from: 0, to: frames },
+        });
+        expect([plan.args, plan.filterComplex, plan.assFiles], label).toEqual([
+          section.args,
+          section.filterComplex,
+          section.assFiles,
+        ]);
+        // The streamed export's length, to the last bit.
+        const streamed = buildRenderCommand(timeline, "/streamed.mp4", {
+          ...onChip,
+          engine: "partition-pipes-v1",
+        });
+        expect(plan.duration, label).toBe(streamed.duration);
+        expect(plan.duration, label).toBe(frames / fps);
+      }
+    });
+
+    it("gives every length, on the frame grid or between two frames, the streamed export's length, and keeps the one pass exactly where the streamed engine draws one part, as the export dialog's rule reads it", () => {
+      const uhd = { width: 3840, height: 2160 };
+      let onePasses = 0;
+      let between = 0;
+      let cut = 0;
+      for (const fps of [1, 24, 25, 30, 60]) {
+        const part = STREAMED_PART_SECONDS * fps;
+        for (const whole of [1, 2, 25, 26, part - 1, part])
+          for (const off of [-0.5, -0.4, -1e-7, 0, 1e-7, 0.4, 0.5]) {
+            const seconds = (whole + off) / fps;
+            const label = `${whole} ${off < 0 ? "-" : "+"} ${Math.abs(off)} frames at ${fps} fps`;
+            const timeline = tl(
+              [
+                {
+                  media_ref: "/video.mp4",
+                  source_in: 0,
+                  source_out: seconds,
+                  timeline_in: 0,
+                  timeline_out: seconds,
+                },
+              ],
+              { ...uhd, fps },
+            );
+            const streamed = buildRenderCommand(timeline, "/s.mp4", {
+              ...onChip,
+              engine: "partition-pipes-v1",
+            });
+            const plan = buildRenderCommand(timeline, "/chip.mp4", onChip);
+            const onePass = plan.transport === undefined;
+            const producers = streamed.steps?.length ?? 0;
+            // One pass exactly where the streamed engine draws one part; the export dialog reads the same rule from the export's length.
+            expect(onePass, label).toBe(producers === 1);
+            expect(exceedsOnePass(plan.workload!, uhd, "chip"), label).toBe(!onePass);
+            // The streamed export's window of the timeline: its length, to the last bit, whichever engine draws it.
+            expect(plan.duration, label).toBe(streamed.duration);
+            if (onePass) onePasses++;
+            if (onePass && off !== 0) between++;
+            if (producers > 1) cut++;
+          }
+      }
+      expect(onePasses, "the walk reaches exports kept in one pass").toBeGreaterThan(0);
+      expect(between, "the walk reaches one passes of lengths off the grid").toBeGreaterThan(0);
+      expect(cut, "the walk reaches exports the streamed engine cuts").toBeGreaterThan(0);
+    });
+
+    it("chooses one engine in the export dialog, the held estimator and the planner for a timeline in seconds of 1.02 s at 25 frames a second (between two frames: the narrow check of #154)", () => {
+      const timeline = tl(
+        [
+          {
+            media_ref: "/video.mp4",
+            source_in: 0,
+            source_out: 1.02,
+            timeline_in: 0,
+            timeline_out: 1.02,
+          },
+        ],
+        { width: 3840, height: 2160, fps: 25 },
+      );
+      const plan = buildRenderCommand(timeline, "/chip.mp4", onChip);
+      // What the export dialog is given (MenuBar: the open timeline's summary) is the plan's own summary.
+      const workload = summarizeRenderWorkload(timeline);
+      expect(workload).toEqual(plan.workload);
+      // A measurement under each engine, told apart by its time: each reader's estimate reads the one its engine is.
+      const sample = (engine: "file-sequence-v1" | "partition-pipes-v1", seconds: number) => ({
+        workload,
+        output: plan.output,
+        quality: "medium" as const,
+        engine,
+        encoder: finalEncoderPolicy(plan.output, engine, "fast", { chip: "amd" }).encoder,
+        revision: EXPORT_SPEED_REVISION,
+        elapsedSeconds: seconds,
+        finalBytes: 1_000_000,
+        memoryBytes: null,
+        temporaryBytes: null,
       });
-      // A section is drawn as the same frames either way.
-      expect(
-        buildRenderCommand(off, "/chip.mp4", { ...onChip, range: { from: 0, to: 50 } }).transport,
-      ).toBeUndefined();
-      expect(buildRenderCommand(at(2.04), "/chip.mp4", onChip).transport).toBeUndefined();
+      const history = [sample("file-sequence-v1", 111), sample("partition-pipes-v1", 222)];
+      const said = plan.selection!.backend === "partition-pipes-v1" ? 222 : 111;
+      const dialog = estimateForDialog(
+        workload,
+        { resolution: "source", quality: "medium", fps: null, mode: "fast" },
+        history,
+        { chip: "amd" },
+      );
+      const held = estimate({
+        workload,
+        shape: null,
+        output: { ...plan.output, quality: "medium" },
+        route: { family: "chip", faster: false, chipMaker: "amd", quick: false },
+        pace: null,
+        correction: null,
+        history,
+        flags: { estimate_v2: false, pc_check: false },
+      });
+      expect(dialog.seconds, "the export dialog").toBe(said);
+      expect(held?.seconds, "the held estimator").toBe(said);
+      // The engine they agree on: one pass, over the streamed engine's 26 frames.
+      expect(plan.transport).toBeUndefined();
+      expect(plan.duration).toBe(26 / 25);
     });
 
     it("leaves the explicit engines, a look at one frame and every picture at or below 1440p as they were", () => {

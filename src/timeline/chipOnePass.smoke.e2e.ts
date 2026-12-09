@@ -11,8 +11,10 @@
 //   - the chip's own files, where this PC's chip encodes (the lab PC's is AMD): every decoded frame equal.
 // The projects are the ones the change reaches: a 4K one-clip project with its sound, a 4K project of cuts with a full-range photo and a caption
 // delivered at 1080p, a 4K project at 60 frames a second delivered at 30, two 40-second projects of two clips of other ranges and depths
-// (standard then full range, full range then 10-bit HDR) at one frame a second, in one part of the streamed engine, delivered at 480p, and a
-// second of 4K at 30 and at 60 frames a second delivered at 480p. All are branded (the watermark and the end card every export gets).
+// (standard then full range, full range then 10-bit HDR) at one frame a second, in one part of the streamed engine, delivered at 480p, a
+// second of 4K at 30 and at 60 frames a second delivered at 480p, and two documents in seconds that end between two frames (1.000001 s at one
+// frame a second, 1.02 s at 25) delivered at 480p, which the one pass draws over the streamed engine's window of them (the narrow check of
+// #154, round 3: drawn as it is, the first put the end card a frame later). All are branded (the watermark and the end card every export gets).
 // The change must not reach an export the streamed engine draws in more than one part: each part's producer draws only its own sources, and one
 // command drawing all of them is not always the same picture. Two projects cross a part's end with sources of other colour ranges (standard
 // then full range, full range then 10-bit HDR) and must be the streamed export, frame for frame (review of art-daddy/artdaddy#154: 31 of 62
@@ -206,6 +208,32 @@ async function place(ctx: ClientToolContext, entries: Rec[]): Promise<void> {
   expect(placed.ok, JSON.stringify(placed).slice(0, 400)).toBe(true);
 }
 
+/** One 4K clip with its sound, `seconds` long, in a document whose positions are seconds (`units: "seconds"`, as a project made elsewhere can
+ *  carry them; the app's own are frames), on a 4K canvas at `fps`, delivered at 480p. */
+function inSeconds(fps: number, seconds: number): Project {
+  return {
+    // No dot in the name: the export takes what follows the last dot for an extension.
+    name: `4k-${fps}fps-${String(seconds).replace(".", "-")}s-in-seconds-to-480p`,
+    canvas: { width: 3840, height: 2160, fps },
+    build: async (ctx) => {
+      const ref = await libRef(ctx, await pattern(fps, 2), "video");
+      await place(ctx, [{ media_ref: ref, timeline_in: 0, source_span: [0, 1], with_audio: true }]);
+      const timed = (await ctxApplyOp(ctx, "seconds", (timeline) => {
+        timeline.units = "seconds";
+        for (const track of timeline.tracks)
+          for (const clip of track.clips ?? []) {
+            clip.timeline_in = 0;
+            clip.timeline_out = seconds;
+            clip.source_in = 0;
+            clip.source_out = seconds;
+          }
+      })) as Rec;
+      expect(timed.ok, JSON.stringify(timed).slice(0, 400)).toBe(true);
+      return { resolution: "480p" };
+    },
+  };
+}
+
 interface Project {
   name: string;
   canvas: { width: number; height: number; fps: number };
@@ -288,6 +316,11 @@ const PROJECTS: Project[] = [
       return { resolution: "480p" };
     },
   },
+  // A document in seconds that ends between two of the render's frames, delivered at 480p: the narrow check's project (1.000001 s at one frame
+  // a second: drawn as it is, the end card came a frame later, 2 of 4 frames other and 3 with the chip) and one the streamed engine rounds up
+  // (1.02 s at 25, 25.5 frames). The one pass draws the streamed engine's window of it: the streamed export's frames and their count.
+  inSeconds(1, 1.000001),
+  inSeconds(25, 1.02),
 ];
 
 const tokens = (args: readonly string[], seq: readonly string[], from = 0): number => {
