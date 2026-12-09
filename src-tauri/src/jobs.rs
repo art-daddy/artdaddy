@@ -25,6 +25,8 @@ mod resources;
 mod adapters;
 mod allocation;
 pub use workspace::Workspace;
+#[cfg(windows)]
+pub(crate) use budget::run_pid_at_full_speed;
 
 /// The lane every admitted export job runs on. The supervisor refuses export work on any other, and the keep-awake tracker watches
 /// this one, so the two cannot drift apart.
