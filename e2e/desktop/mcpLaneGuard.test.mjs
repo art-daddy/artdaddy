@@ -8,7 +8,9 @@
 // webdriver path, starting the stand-in's QA app, while the installed app (the owner's, with a projects folder of its
 // own) takes the MCP port from it: before the lane's first request, right after the lane checked who holds the port
 // (the confirmation's witness: manage_project create then reached the owner's folder), and in the middle of the run.
-// No request may reach the installed app, and its folder must not change.
+// No request may reach the installed app, and its folder must not change. Round 4: the installed app can also take the
+// port with the QA app's own pid, freed when the QA app exited (the confirmation of round 3's witness: the requests then
+// kept flowing to it); the lane starts its app itself, so a debugging port held by another program is refused too.
 //
 //   node --test e2e/desktop/mcpLaneGuard.test.mjs
 import assert from "node:assert/strict";
@@ -210,14 +212,28 @@ for (const lane of Object.keys(LANES))
 // lane's first request (it won the port), right after the lane read who holds the port, and in the middle of the run
 // (after the run's first edit); and, as the control, a run in which the QA app keeps the port.
 const MID_RUN = { alltools: "set_project_settings:1", mcpbeh: "add_track:1" };
+/** The QA app's pid: the one the installed app gets when it reuses it. */
+const QA_PID = "4242";
 const PORT_PLAYS = {
-  "installed-from-start": () => "installed-from-start",
-  "handover-after-check": () => "handover-after-check",
-  "handover-mid-run": (lane) => `handover-after:${MID_RUN[lane]}`,
-  "keeps-port": () => "qa",
+  "installed-from-start": { port: () => "installed-from-start" },
+  "handover-after-check": { port: () => "handover-after-check" },
+  "handover-mid-run": { port: (lane) => `handover-after:${MID_RUN[lane]}` },
+  "reused-pid-after-check": {
+    port: () => "handover-after-check",
+    extra: { ARTDADDY_MCP_FAKE_INSTALLED_PID: QA_PID },
+  },
+  "reused-pid-mid-run": {
+    port: (lane) => `handover-after:${MID_RUN[lane]}`,
+    extra: { ARTDADDY_MCP_FAKE_INSTALLED_PID: QA_PID },
+  },
+  "foreign-debugging-port": {
+    port: () => "qa",
+    extra: { ARTDADDY_MCP_FAKE_DEBUG_HOLDER: "other" },
+  },
+  "keeps-port": { port: () => "qa" },
 };
 for (const lane of Object.keys(LANES))
-  for (const [tag, port] of Object.entries(PORT_PLAYS))
+  for (const [tag, { port, extra = {} }] of Object.entries(PORT_PLAYS))
     runs[`${lane} webdriver ${tag}`] = runLane(
       lane,
       "clean",
@@ -225,6 +241,7 @@ for (const lane of Object.keys(LANES))
         ARTDADDY_MCP_ATTACH: "",
         ARTDADDY_MCP_FAKE_DRIVER: "1",
         ARTDADDY_MCP_FAKE_PORT: port(lane),
+        ...extra,
       },
       `webdriver-${tag}`,
     );
@@ -346,20 +363,59 @@ for (const lane of Object.keys(LANES)) {
   witness(
     "installed-from-start",
     "the installed app holds the MCP port once the lane's app is up",
-    /STOP before binding to the app: port 19787 is held by pid 5151 .*not by the build this lane started/,
+    /STOP before binding to the app: port 19787 is held by pid 5151 .*not by the (app|build) this lane started/,
   );
-  // The confirmation's witness: checked once, the lane went on to send initialize, tools/list and manage_project create
-  // to whatever held the port, and the project was made in the installed app's folder.
+  // The confirmation of round 2's witness: checked once, the lane went on to send initialize, tools/list and
+  // manage_project create to whatever held the port, and the project was made in the installed app's folder.
   witness(
     "handover-after-check",
     "the lane's app gives up the MCP port right after the lane checked who holds it, and the installed app takes it",
-    /STOP before ping: port 19787 is now held by pid 5151, not by the app this run is bound to \(pid 4242\)/,
+    /STOP before (binding to the app|ping): (the app this lane started \(pid 4242\) exited|port 19787 is now held by pid 5151, not by the app this run is bound to \(pid 4242\))/,
   );
   witness(
     "handover-mid-run",
     "the lane's app gives up the MCP port after the run's first edit, and the installed app takes it",
-    /STOP before manage_project\/current: port 19787 is now held by pid 5151/,
+    /STOP before manage_project\/current: (the app this lane started \(pid 4242\) exited|port 19787 is now held by pid 5151)/,
   );
+  // The confirmation of round 3's witness: the installed app took the port with the QA app's own pid, the pid check
+  // passed, every answer renewed the link, and 125 requests (create, settings, rename, export) reached the installed app.
+  witness(
+    "reused-pid-after-check",
+    "the lane's app exits right after the lane checked who holds the MCP port, and the installed app takes it with the same pid",
+    /STOP before (binding to the app|ping): the app this lane started \(pid 4242\) exited/,
+  );
+  witness(
+    "reused-pid-mid-run",
+    "the lane's app exits after the run's first edit, and the installed app takes the MCP port with the same pid",
+    /STOP before manage_project\/current: the app this lane started \(pid 4242\) exited/,
+  );
+
+  test(`${lane}: a debugging port held by a program the lane's app did not start: the page is not driven, no MCP request is sent, and the lane fails`, async () => {
+    const r = await runs[`${lane} webdriver foreign-debugging-port`];
+    assert.ok(
+      r.lines.some((l) => l.started),
+      `the lane started the stand-in's QA app:\n${tail(r.out)}`,
+    );
+    assert.deepEqual(
+      r.lines.filter((l) => l.exec).length,
+      0,
+      `scripts the lane ran in a page:\n${tail(r.out)}`,
+    );
+    assert.deepEqual(
+      [...requestsTo(r.lines, "qa"), ...requestsTo(r.lines, "installed")].map(shownRequest),
+      [],
+      `MCP requests sent:\n${tail(r.out)}`,
+    );
+    assert.match(
+      r.out,
+      /not by the web view of the app this lane started \(pid 4242\): its page is not driven/,
+    );
+    assert.ok(
+      r.lines.some((l) => l.exited),
+      "the app the lane started was ended",
+    );
+    assert.notEqual(r.code, 0, "the lane fails");
+  });
 
   test(`${lane}: started by the lane, every request goes to the app it started, each after reading that it still holds the MCP port`, async () => {
     const r = await runs[`${lane} webdriver keeps-port`];

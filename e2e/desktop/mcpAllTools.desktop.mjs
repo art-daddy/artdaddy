@@ -15,8 +15,9 @@
 //
 // Every tool call goes through the run's door (mcpLaneHelpers.mjs): after the run's own creation, a call is made only
 // while the app says its current project is the one that creation made for this run; otherwise the lane stops there,
-// cleans up and fails. And every request of the lane goes through the run's one link to its app (McpLink): sent only
-// while the MCP port is still held by the app this lane started, read again before each request.
+// cleans up and fails. And every request of the lane goes through the run's one link to its app (McpLink): the lane
+// starts the app as its own child, and a request is sent only while that child runs and alone holds the MCP port, checked
+// before each request.
 //
 //   node e2e/desktop/mcpAllTools.desktop.mjs
 import {
@@ -30,11 +31,10 @@ import {
 } from "node:fs";
 import path from "node:path";
 
-import { LaneRun, LaneStopped, removeThroughApp } from "./mcpLaneHelpers.mjs";
+import { LaneRun, LaneStopped, removeThroughApp, startOwnApp } from "./mcpLaneHelpers.mjs";
 import {
   appBinary,
   mcpPortTaken,
-  newSession,
   projectsRoot,
   sleep,
   startDriver,
@@ -194,7 +194,8 @@ try {
         "port 19787 is already held by another program: this lane starts its own app, so nothing runs",
       );
     binary = appBinary();
-    s = await newSession(binary);
+    // The lane starts the app itself, as its own child: the MCP link binds to that process's lifetime.
+    s = await startOwnApp(binary);
     await waitFor(
       () =>
         s.exec(
@@ -203,7 +204,7 @@ try {
       { label: "the app to boot" },
     );
     // Only the build this lane started, running under this lane, gets a request; nothing is sent before.
-    await link.bind({ build: binary });
+    await link.bind({ build: binary, app: s.app });
   } else await link.bind();
   await link.ready();
   await rpc("initialize", {

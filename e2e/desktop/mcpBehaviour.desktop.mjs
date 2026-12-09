@@ -10,17 +10,23 @@
 //
 // Every tool call goes through the run's door (mcpLaneHelpers.mjs): after the run's own creation, a call is made only
 // while the app says its current project is the one that creation made for this run; otherwise the lane stops there,
-// cleans up and fails. And every request of the lane goes through the run's one link to its app (McpLink): sent only
-// while the MCP port is still held by the app this lane started, read again before each request.
+// cleans up and fails. And every request of the lane goes through the run's one link to its app (McpLink): the lane
+// starts the app as its own child, and a request is sent only while that child runs and alone holds the MCP port, checked
+// before each request.
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 
-import { LaneRun, instructionsChecks, probeSession, removeThroughApp } from "./mcpLaneHelpers.mjs";
+import {
+  LaneRun,
+  instructionsChecks,
+  probeSession,
+  removeThroughApp,
+  startOwnApp,
+} from "./mcpLaneHelpers.mjs";
 import {
   appBinary,
   mcpPortTaken,
-  newSession,
   projectsRoot,
   sleep,
   startDriver,
@@ -106,7 +112,8 @@ try {
         "port 19787 is already held by another program: this lane starts its own app, so nothing runs",
       );
     binary = appBinary();
-    s = await newSession(binary);
+    // The lane starts the app itself, as its own child: the MCP link binds to that process's lifetime.
+    s = await startOwnApp(binary);
     booted = () =>
       s.exec(
         "return [...document.querySelectorAll('button')].some((b) => b.textContent.trim() === 'File');",
@@ -120,7 +127,7 @@ try {
     await sleep(2500);
     await waitFor(booted, { label: "the app to reboot against its configured server" });
     // Only the build this lane started, running under this lane, gets a request; nothing is sent before.
-    await link.bind({ build: binary });
+    await link.bind({ build: binary, app: s.app });
   } else {
     // Attached to an app we did not start, so its server base is whatever the user left it on,
     // and there is no page to ask whether it holds a session: the shared prompt is required.

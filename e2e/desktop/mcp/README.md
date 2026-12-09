@@ -68,21 +68,25 @@ appeared under the run's name with no reply naming it, or a reply naming somethi
 Windows), a lane cannot remove its projects, so such a run ends red with the list to remove by hand. It looks for them in
 the test builds' folder, so attach it only to a test build (a dev build): the installed app keeps its projects elsewhere.
 
-**Only the app it started.** A lane that starts its app speaks MCP to that app alone (the qa skill, rule 7): it runs
-nothing if anything holds port 19787 before it starts the app, and every request it sends goes through the run's one
-link to its app (`McpLink` in `mcpLaneHelpers.mjs`, art-daddy/artdaddy#134). Once the app is up the link binds to the
-one program listening on the port only when it is the very build the lane started (its file followed through every link)
-running under the lane's own process; nothing is sent before. Then, before every request, the link reads the port's
-listener again (`netstat -ano`, a few tens of ms) and sends only while it is still that process; after more than two
-seconds without an answer from it, it reads the holder's program file and ancestry again too. The moment the port is
-held by another program or by nobody (the app exited, the installed app took the port), that request and every later one
-are not sent, the clean-up runs and the lane fails (`binding.stopped` in the report; `binding.checked` counts the
-requests sent after the check). It never reconnects to whatever holds the port. Another app on the port (the installed
-one) would make and change the run's projects in its own folder, which the clean-up check never reads. Attached, the
-link binds to the one app on the port, whatever it runs, and stops the same way when the port changes hands. Who holds
-the port is read on Windows only: off Windows a lane sends nothing. What it cannot close: the port could change hands in
-the few milliseconds between the read and the request, and a pid freed and taken by another program that binds the port
-within two seconds of the app's last answer would pass the pid check until the next identity read.
+**Only the app it started.** A lane that starts its app speaks MCP to that app alone (the qa skill, rule 7). It runs
+nothing if anything holds port 19787 before it starts the app, and it starts the app itself, as its own child process
+(`startOwnApp` in `mcpLaneHelpers.mjs`: `webdriver.mjs` `launchForAttach`, then a WebDriver session attached to the
+app's web view, refused when the debugging port is held by a program the app did not start). Every request it sends goes
+through the run's one link to that app (`McpLink`, art-daddy/artdaddy#134), which is bound to the child process's
+lifetime, not to its pid number. Once the app is up, the link binds to the one program listening on the port only when
+that is the child, running the build the lane started (its file followed through every link); nothing is sent before.
+Before every request it checks it all again: the child still runs (no exit code, signal or kill, no exit, close or error
+event, and `process.kill(pid, 0)` says it runs) and the port's one listener (`netstat -ano`, a few tens of ms) is the
+child's pid. While the child runs, the lane holds the handle its spawn returned (libuv closes it only after Node has
+recorded the exit code), so Windows gives that pid to no other process: a listener with it is the child. An answer
+renews nothing. The moment a check fails (the app exited, another program holds the port, whatever pid it has), that
+request and every later one are not sent, the clean-up runs and the lane fails (`binding.stopped` in the report;
+`binding.checked` counts the requests sent after the check). It never reconnects to whatever holds the port. Another app
+on the port (the installed one) would make and change the run's projects in its own folder, which the clean-up check
+never reads. Attached (`ARTDADDY_MCP_ATTACH=1`), the lane did not start the app: the link binds to the one app on the
+port, whatever it runs, and reads the holder in full (its pid, program file and start time) before every request, about
+two seconds each. Who holds the port is read on Windows only: off Windows a lane sends nothing. What it cannot close:
+the port could change hands in the few milliseconds between the checks and the request.
 
 The lanes never write the project list and never open a project. Removing the run's open project makes the app pick the
 most recently opened one left as the active project, the one a test build opens next; a lane only reads `activeProjectId`
@@ -108,8 +112,11 @@ port, a home of the test's own) where the owner's project is open: a creation th
 current one, the app going back to the owner's project mid-run, and a run where every call must come right after the
 check. It also runs each lane's webdriver path (`mcpLaneFakeDriver.mjs` stands in for starting the driver and the app)
 while the installed app, with a projects folder of its own, takes the MCP port: before the lane's first request, right
-after the lane checked who holds it, and after the run's first edit; no request may reach the installed app and its
-folder must not change. The stand-in answers `netstat` and the holder query from the same state as its port.
+after the lane checked who holds it, and after the run's first edit, with a pid of its own and with the pid the lane's
+app had (freed when it exited); no request may reach the installed app and its folder must not change. A debugging
+port held by a program the app did not start is refused before the page is driven. The stand-in answers `netstat`,
+the holder query and `process.kill(pid, 0)` from the same state as its port, and hands the lane a child process
+object that ends when its app exits.
 
 ## Numbers written as text (`numberText.mjs`)
 

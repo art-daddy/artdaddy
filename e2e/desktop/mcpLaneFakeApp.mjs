@@ -7,8 +7,12 @@
 // Two apps can stand behind the port, as on the owner's PC: the QA app (the build the lane starts or, attached, the app
 // it attaches to; pid 4242) and the installed app (pid 5151, with the owner's own projects folder). A request goes to
 // whichever holds the port when it is sent. The lane learns who that is the way it does on a real PC, from
-// `netstat -ano` and the PowerShell query of the port's holder (its program file and ancestry): child_process.spawnSync
-// answers both here from the same state, and stops no process.
+// `netstat -ano` and the PowerShell query of the port's holder (its program file, ancestry and start time):
+// child_process.spawnSync answers both here from the same state, and stops no process. On its webdriver path the lane
+// starts the QA app as its own child: it is handed a child process object that ends (an exit code, then exit and close)
+// when the QA app exits, and process.kill(pid, 0) answers for the stand-in's pids. The installed app can get the QA
+// app's pid once the QA app has exited (ARTDADDY_MCP_FAKE_INSTALLED_PID), as Windows can give a freed pid to the next
+// process (the confirmation of round 3's witness).
 //
 // Set by the test, in the lane's environment:
 //   ARTDADDY_MCP_FAKE_LOG          the file each request is appended to, one JSON line each (`app` says which app)
@@ -17,6 +21,8 @@
 //   ARTDADDY_MCP_FAKE_BINARY       the QA app's program file
 //   ARTDADDY_MCP_FAKE_INSTALLED_PROJECTS, ARTDADDY_MCP_FAKE_INSTALLED_OWNER
 //                                  the installed app's projects folder and the project open in it
+//   ARTDADDY_MCP_FAKE_INSTALLED_PID the installed app's pid (5151 by default; 4242 is the QA app's, freed when it exits)
+//   ARTDADDY_MCP_FAKE_DEBUG_HOLDER=other  the QA app's debugging port is held by a program it did not start
 //   ARTDADDY_MCP_FAKE_PLAY         what the QA app does with projects:
 //                                  create-fails: manage_project create answers an error and no project
 //                                  not-current:  it answers a new project, but the app stays on the owner's
@@ -29,10 +35,11 @@
 //                                  handover-after-check: the QA app exits right after the lane first read who holds
 //                                                        the port, and the installed app takes the port
 //                                  handover-after:<tool>:<n>: the same, once the QA app answered its n-th call of <tool>
-//   ARTDADDY_MCP_FAKE_DRIVER=1     the lane runs its webdriver path: its `./webdriver.mjs` is mcpLaneFakeDriver.mjs
-//                                  (mcpLaneFakeHooks.mjs), whose session starts the QA app; otherwise the lane is
-//                                  attached and the QA app runs from the start
+//   ARTDADDY_MCP_FAKE_DRIVER=1     the lane runs its webdriver path: its `./webdriver.mjs` (and its helpers') is
+//                                  mcpLaneFakeDriver.mjs (mcpLaneFakeHooks.mjs), which starts the QA app; otherwise the
+//                                  lane is attached and the QA app runs from the start
 import { randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
 import {
   appendFileSync,
   existsSync,
@@ -51,6 +58,8 @@ const [SWITCH_TOOL, SWITCH_COUNT] = String(env.ARTDADDY_MCP_FAKE_SWITCH_AFTER ??
 const PORT_PLAY = env.ARTDADDY_MCP_FAKE_PORT || "qa";
 const HANDOVER_AFTER = /^handover-after:([a-z_]+):(\d+)$/.exec(PORT_PLAY);
 const DRIVER = env.ARTDADDY_MCP_FAKE_DRIVER === "1";
+const INSTALLED_PID = Number(env.ARTDADDY_MCP_FAKE_INSTALLED_PID || 5151);
+const DEBUG_HOLDER = env.ARTDADDY_MCP_FAKE_DEBUG_HOLDER || "webview";
 const PLAYS = new Set(["create-fails", "not-current", "switches", "clean"]);
 const PORT_PLAYS = /^(qa|installed-from-start|handover-after-check|handover-after:[a-z_]+:\d+)$/;
 // Never let a lane run half-configured: without these it would be talking to whatever holds the port.
@@ -64,10 +73,13 @@ if (
   !PLAYS.has(PLAY) ||
   (PLAY === "switches" && !SWITCH_TOOL) ||
   !PORT_PLAYS.test(PORT_PLAY) ||
-  (PORT_PLAY === "installed-from-start" && !DRIVER)
+  (PORT_PLAY === "installed-from-start" && !DRIVER) ||
+  !Number.isInteger(INSTALLED_PID) ||
+  INSTALLED_PID <= 0 ||
+  !["webview", "other"].includes(DEBUG_HOLDER)
 )
   throw new Error(
-    "mcpLaneFakeApp: ARTDADDY_MCP_FAKE_LOG, _PROJECTS, _OWNER, _BINARY, _INSTALLED_PROJECTS, _INSTALLED_OWNER and _PLAY (create-fails, not-current, switches, clean) must be set, _SWITCH_AFTER for switches, and _PORT, when set, one of qa, installed-from-start (with _DRIVER=1), handover-after-check, handover-after:<tool>:<n>",
+    "mcpLaneFakeApp: ARTDADDY_MCP_FAKE_LOG, _PROJECTS, _OWNER, _BINARY, _INSTALLED_PROJECTS, _INSTALLED_OWNER and _PLAY (create-fails, not-current, switches, clean) must be set, _SWITCH_AFTER for switches, _PORT, when set, one of qa, installed-from-start (with _DRIVER=1), handover-after-check, handover-after:<tool>:<n>, and _INSTALLED_PID, when set, a pid",
   );
 
 const MCP_PORT = 19787;
@@ -99,7 +111,7 @@ const text = (payload, isError = false) => ({
 });
 
 /** One app behind the port: its program, its projects folder, the project open in it, and how it answers. */
-function makeApp({ name: app, pid, file, ancestors, projects, owner, play }) {
+function makeApp({ name: app, pid, file, ancestors, started, projects, owner, play }) {
   let current = owner;
   let own = null;
   let onOwn = 0;
@@ -233,24 +245,26 @@ function makeApp({ name: app, pid, file, ancestors, projects, owner, play }) {
     });
   }
 
-  return { name: app, pid, file, ancestors, running: false, answer, removeProjects };
+  return { name: app, pid, file, ancestors, started, running: false, answer, removeProjects };
 }
 
 const qa = makeApp({
   name: "qa",
   pid: 4242,
   file: env.ARTDADDY_MCP_FAKE_BINARY,
-  // Started by the lane: under the Edge WebDriver, under tauri-driver, under the lane. Attached: by the person.
-  ancestors: DRIVER ? [4100, 4000, process.pid, process.ppid] : [900],
+  // Started by the lane, as its own child. Attached: by the person.
+  ancestors: DRIVER ? [process.pid, process.ppid] : [900],
+  started: "2026-12-09T08:00:00.0000000Z",
   projects: env.ARTDADDY_MCP_FAKE_PROJECTS,
   owner: env.ARTDADDY_MCP_FAKE_OWNER,
   play: PLAY,
 });
 const installed = makeApp({
   name: "installed",
-  pid: 5151,
+  pid: INSTALLED_PID,
   file: "C:\\Program Files\\ArtDaddy\\artdaddy.exe",
   ancestors: [900],
+  started: "2026-12-09T08:20:00.0000000Z",
   projects: env.ARTDADDY_MCP_FAKE_INSTALLED_PROJECTS,
   owner: env.ARTDADDY_MCP_FAKE_INSTALLED_OWNER,
   play: "clean",
@@ -262,15 +276,43 @@ qa.running = !DRIVER;
 let holder = DRIVER ? null : "qa";
 let handedOver = false;
 let handoverCalls = 0;
-note({ loaded: true, play: PLAY, port: PORT_PLAY, driver: DRIVER, holder });
+/** The QA app's debugging port (webdriver path), held by its web view, a child of the QA app. */
+let debugPort = 0;
+const WEBVIEW = {
+  pid: 4300,
+  file: "C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application\\msedgewebview2.exe",
+};
+note({
+  loaded: true,
+  play: PLAY,
+  port: PORT_PLAY,
+  driver: DRIVER,
+  holder,
+  installedPid: INSTALLED_PID,
+});
 
-/** The QA app exits and the installed app takes the port. */
+/** The QA app exits: its port is let go, and the child process the lane holds ends (an exit code, then exit and close). */
+function qaExit(why, code = 0) {
+  if (!qa.running) return;
+  qa.running = false;
+  if (holder === "qa") holder = null;
+  const child = qa.child;
+  if (child && child.exitCode === null && child.signalCode === null) {
+    child.exitCode = code;
+    child.emit("exit", code, null);
+    child.emit("close", code, null);
+  }
+  note({ app: "qa", exited: why });
+}
+
+/** The QA app exits and the installed app takes the port (with the QA app's pid, when ARTDADDY_MCP_FAKE_INSTALLED_PID
+ *  gives it that). */
 function handover(why) {
   if (handedOver) return;
   handedOver = true;
-  qa.running = false;
+  qaExit(why, 1);
   holder = "installed";
-  note({ handover: why, holder });
+  note({ handover: why, holder, pid: installed.pid });
 }
 
 /** What `netstat -ano` prints here: a few other sockets, and the MCP port's listener, when one holds it. */
@@ -297,11 +339,30 @@ function netstat() {
   ].join("\r\n");
 }
 
-/** What the PowerShell query of a port's holders answers here: `[{ pid, path, ancestors }]`. */
+/** What the PowerShell query of a port's holders answers here: `[{ pid, path, ancestors, started }]`. */
 function holdersOf(port) {
+  if (debugPort && port === debugPort) {
+    note({ debugHolderRead: DEBUG_HOLDER });
+    if (DEBUG_HOLDER === "other")
+      return [
+        { pid: 6161, path: "C:\\Tools\\other.exe", ancestors: [900], started: installed.started },
+      ];
+    return qa.running
+      ? [
+          {
+            pid: WEBVIEW.pid,
+            path: WEBVIEW.file,
+            ancestors: [qa.pid, ...qa.ancestors],
+            started: qa.started,
+          },
+        ]
+      : [];
+  }
   const h = port === MCP_PORT && holder ? apps[holder] : null;
   note({ holderRead: h ? h.name : null });
-  const answer = h ? [{ pid: h.pid, path: h.file, ancestors: h.ancestors }] : [];
+  const answer = h
+    ? [{ pid: h.pid, path: h.file, ancestors: h.ancestors, started: h.started }]
+    : [];
   if (h === qa && PORT_PLAY === "handover-after-check")
     handover("right after the lane read who holds the port");
   return answer;
@@ -330,6 +391,22 @@ childProcess.spawnSync = function spawnSync(command, args, options) {
   return realSpawnSync.apply(this, [command, args, options]);
 };
 syncBuiltinESMExports();
+
+// process.kill(pid, 0) for the stand-in's pids: whether a process with that pid runs now (after the QA app has exited,
+// the installed app may run with the QA app's pid). No other signal is sent to them.
+const realKill = process.kill.bind(process);
+process.kill = function kill(pid, signal) {
+  const n = Number(pid);
+  const owners = [qa, installed].filter((a) => a.pid === n);
+  if (!owners.length && n !== WEBVIEW.pid) return realKill(pid, signal);
+  const gone = () => Object.assign(new Error("kill ESRCH"), { code: "ESRCH", syscall: "kill" });
+  if (signal !== 0) {
+    note({ refusedKill: n, signal: signal ?? "SIGTERM" });
+    throw gone();
+  }
+  if (owners.some((a) => a.running) || (n === WEBVIEW.pid && qa.running)) return true;
+  throw gone();
+};
 
 globalThis.fetch = async (input, init = {}) => {
   const url = typeof input === "string" ? input : String(input?.url ?? input);
@@ -363,13 +440,32 @@ globalThis.fetch = async (input, init = {}) => {
 };
 
 if (DRIVER) {
+  /** The QA app starts: the lane is handed its process (a child process object, ended by qaExit). */
+  const startQa = (application, by) => {
+    if (application !== qa.file)
+      throw new Error(`the stand-in starts only ${qa.file}, not ${application}`);
+    const child = new EventEmitter();
+    Object.assign(child, {
+      pid: qa.pid,
+      exitCode: null,
+      signalCode: null,
+      killed: false,
+      spawnfile: application,
+    });
+    qa.child = child;
+    qa.running = true;
+    holder = PORT_PLAY === "installed-from-start" ? "installed" : "qa";
+    note({ app: "qa", started: application, by, holder });
+    return child;
+  };
   // The QA app's page, as the lane's session sees it: the menu bar, the reloads, and the two questions the lanes ask
   // through inPage (whether it holds a session: no; remove these projects). Gone once the app has exited.
   const answers = new Map();
-  const session = {
+  const session = (end) => ({
     id: "stand-in-session",
     async exec(script, args = []) {
       if (!qa.running) throw new Error("no such window: the app this session started has exited");
+      note({ app: "qa", exec: script.replace(/\s+/g, " ").slice(0, 48) });
       const asked = /window\[("__mcpLane[a-z0-9]+")\] = \{ pending: true \}/.exec(script);
       if (asked) {
         answers.set(
@@ -390,10 +486,9 @@ if (DRIVER) {
     },
     async quit() {
       note({ app: "qa", quit: true });
-      qa.running = false;
-      if (holder === "qa") holder = null;
+      await end();
     },
-  };
+  });
   globalThis.__mcpLaneFake = {
     driver: {
       binary: qa.file,
@@ -402,13 +497,21 @@ if (DRIVER) {
         note({ driver: "started" });
         return { kill: () => note({ driver: "stopped" }) };
       },
+      // Before round 4 the lanes had the Edge WebDriver start the app (webdriver.mjs newSession).
       newSession(application) {
-        if (application !== qa.file)
-          throw new Error(`the stand-in starts only ${qa.file}, not ${application}`);
-        qa.running = true;
-        holder = PORT_PLAY === "installed-from-start" ? "installed" : "qa";
-        note({ app: "qa", started: application, holder });
-        return session;
+        startQa(application, "the Edge WebDriver");
+        return session(async () => qaExit("its session ended"));
+      },
+      // Since round 4 the lane starts the app itself, as its own child, and attaches to it (mcpLaneHelpers.mjs
+      // startOwnApp: webdriver.mjs launchForAttach, then attachSession).
+      launchForAttach(application, port) {
+        debugPort = Number(port);
+        const child = startQa(application, `the lane (debugging port ${port})`);
+        return { app: child, stop: async () => qaExit("the lane ended it") };
+      },
+      attachSession(launched) {
+        if (!qa.running) throw new Error("the stand-in has no app running to attach to");
+        return { ...session(launched.stop), app: launched.app };
       },
     },
   };
