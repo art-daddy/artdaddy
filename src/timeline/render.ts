@@ -108,6 +108,7 @@ import {
   READ_DEADLINE_MS,
   STOPPED_COMMAND,
   checkForExport,
+  ExportCancelled,
   readDeadline,
   readForExport,
   readWithin,
@@ -3917,6 +3918,8 @@ export async function loadForRender(
     raw = captured.timeline;
     admission = { ...captured.admission, snapshotSha256: await renderFingerprint(raw) };
   } catch (e) {
+    // The project's gate refuses a snapshot whose export was cancelled: that is a cancel, never a timeline that could not be read.
+    if (ctx.signal?.aborted) throw new ExportCancelled();
     return {
       ok: false,
       result: { ok: false, error: timelineUnreadable(String(e)) },

@@ -34,6 +34,7 @@ import {
   whenExportTelemetrySettles,
 } from "./exportQueue";
 import { addClipsTool } from "./placement";
+import { loadForRender } from "./render";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -533,4 +534,23 @@ describe("conformance: every check the export makes before it is handed over, he
     },
     120_000,
   );
+});
+
+// The snapshot of the project is taken in its gate, which refuses an export already cancelled: the export said the timeline could not be read.
+// A Cancel is a cancel wherever it lands.
+describe("a Cancel that reaches the snapshot of the project is a cancel, not a timeline that could not be read", () => {
+  it("loadForRender rejects with the Cancel's own words, and reads nothing", async () => {
+    const t = await world();
+    const checks: Check[] = [];
+    t.fs.way = (check) => {
+      checks.push(check);
+      return "answer";
+    };
+    const stop = new AbortController();
+    stop.abort();
+    await expect(loadForRender({ ...t.base, signal: stop.signal }, "deliverable")).rejects.toThrow(
+      CANCELLED,
+    );
+    expect(checks, "nothing was checked for a cancelled export").toEqual([]);
+  });
 });
