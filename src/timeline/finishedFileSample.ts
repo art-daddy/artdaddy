@@ -70,7 +70,7 @@ export interface DecodePlan {
   /** Decoded from the first frame, by the decoder as the check always ran it (no `+showall`): the whole file, or the
    *  start and every spot whose key frame lies inside what it reads. */
   opening: DecodeRun;
-  /** The spots and the end a seek reaches, decoded with `+showall`; null when the opening holds them all. */
+  /** The spots and the end a seek reaches, decoded with `+showall`; null when the file is decoded whole. */
   seeked: DecodeRun | null;
 }
 
@@ -125,51 +125,50 @@ export function decodePlan(
   if (probe === null || landings === null || landings.length !== starts.length) return whole;
   const extra = SAMPLE.reorderFrames;
   const spot = Math.ceil(SAMPLE.spotSeconds * fps);
-  const windows: Window[] = [];
+  // The opening reads on from the first frame; a window whose key frame lies inside what it reads is read by it, without a
+  // seek, and windows that overlap are read as one.
+  let opening = Math.min(frames, Math.ceil(SAMPLE.headSeconds * fps));
+  const seeked: Window[] = [];
+  let previous = 0;
   for (let index = 0; index < starts.length; index++) {
     const start = starts[index];
     const landed = landings[index];
-    // A seek finds the key frame at or before its time; one shown later can only be a key frame whose first pictures are
-    // shown before it (an open group), and never by more than a run of B-frames.
-    if (!Number.isFinite(landed) || landed < 0 || landed > (start + 0.5 + extra) / fps)
+    // A seek finds the key frame at or before its time, so a later spot's is never an earlier one; one shown after its spot
+    // can only be a key frame whose first pictures are shown before it (an open group), and never by more than a run of
+    // B-frames. Any other answer is not a key frame these seeks found.
+    if (!Number.isFinite(landed) || landed < previous || landed > (start + 0.5 + extra) / fps)
       return whole;
+    previous = landed;
     const to = index === starts.length - 1 ? frames : Math.min(frames, start + spot);
-    windows.push({ seek: start, landed, from: Math.min(to, Math.round(landed * fps)), to });
-  }
-  windows.sort((a, b) => a.from - b.from);
-  // The opening reads on from the first frame; a window whose key frame lies inside it is read by it, without a seek.
-  let opening = Math.min(frames, Math.ceil(SAMPLE.headSeconds * fps));
-  const seeked: Window[] = [];
-  for (const window of windows) {
+    const from = Math.min(to, Math.round(landed * fps));
     const last = seeked.at(-1);
-    if (window.from <= opening) opening = Math.max(opening, window.to);
-    else if (last && window.from <= last.to) last.to = Math.max(last.to, window.to);
-    else seeked.push({ ...window });
+    if (from <= opening) opening = Math.max(opening, to);
+    else if (last && from <= last.to) last.to = Math.max(last.to, to);
+    else seeked.push({ seek: start, landed, from, to });
   }
+  // The end's window reaches the last frame, so an opening that took it reads the whole file, and costs as much.
   const cost =
-    (opening >= frames ? frames : opening + extra) +
+    opening +
+    extra +
     seeked.reduce(
       (sum, window) => sum + window.to - window.from + (window.to >= frames ? 0 : extra),
       0,
     );
-  if (opening >= frames || cost + Math.ceil(fps) >= frames) return whole;
+  if (cost + Math.ceil(fps) >= frames) return whole;
   return {
     frames,
     opening: { intervals: `%+${at((opening + extra - 0.5) / fps)}`, leastPackets: opening },
-    seeked:
-      seeked.length === 0
-        ? null
-        : {
-            // A window's end is counted from the key frame it starts at (`+duration`), so every part of it is set; the end
-            // window reads on past the last frame (`+#frames`).
-            intervals: seeked
-              .map((window) =>
-                window.to >= frames
-                  ? `${seekTo(window.seek, fps)}%+#${frames}`
-                  : `${seekTo(window.seek, fps)}%+${at((window.to + extra - 0.5) / fps - window.landed)}`,
-              )
-              .join(","),
-            leastPackets: seeked.reduce((sum, window) => sum + window.to - window.from, 0),
-          },
+    seeked: {
+      // A window's end is counted from the key frame it starts at (`+duration`), so every part of it is set; the end
+      // window reads on past the last frame (`+#frames`).
+      intervals: seeked
+        .map((window) =>
+          window.to >= frames
+            ? `${seekTo(window.seek, fps)}%+#${frames}`
+            : `${seekTo(window.seek, fps)}%+${at((window.to + extra - 0.5) / fps - window.landed)}`,
+        )
+        .join(","),
+      leastPackets: seeked.reduce((sum, window) => sum + window.to - window.from, 0),
+    },
   };
 }

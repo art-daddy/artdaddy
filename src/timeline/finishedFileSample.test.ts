@@ -172,7 +172,7 @@ describe("the finished-file check's sample (finishedFileSample.ts)", () => {
     );
   });
 
-  it("never decodes more than the whole file would: where the sample would not save a second, the file is decoded whole", () => {
+  it("never decodes more than the whole file would: a sample reads at least a second less, or the file is decoded whole", () => {
     fc.assert(
       fc.property(sampledFile, ({ duration, file }) => {
         const { plan, opening, seeked } = sampled(duration, file);
@@ -181,7 +181,8 @@ describe("the finished-file check's sample (finishedFileSample.ts)", () => {
           expect(plan.opening.leastPackets).toBe(file.frames);
           expect(opening.packets).toBe(file.frames);
         } else {
-          expect(opening.packets + (seeked?.packets ?? 0)).toBeLessThan(file.frames);
+          expect(plan.seeked).not.toBeNull();
+          expect(opening.packets + seeked!.packets + Math.ceil(file.fps)).toBeLessThan(file.frames);
         }
       }),
       { numRuns: 3000 },
@@ -209,8 +210,12 @@ describe("the finished-file check's sample (finishedFileSample.ts)", () => {
           fc.constant(null),
           fc.constant([]),
           fc.constant([4, 8, 12]),
+          // One packet too many: the seeks did not read what they were asked for.
+          fc.constant([4, 8, 12, 16, 20]),
           fc.constant([Number.NaN, 8, 12, 16]),
           fc.constant([-1, 8, 12, 16]),
+          // A later spot's key frame is never an earlier one.
+          fc.constant([8, 4, 12, 16]),
           // A key frame shown far after the spot it was asked for is no key frame a seek could find.
           fc.constant([1e9, 1e9, 1e9, 1e9]),
         ),
@@ -224,6 +229,35 @@ describe("the finished-file check's sample (finishedFileSample.ts)", () => {
       ),
       { numRuns: 500 },
     );
+    // The same when every key frame named lies inside the file, past its spot by more than a run of B-frames.
+    const late = [(450 + 17) / 30, 24, 40, 56];
+    expect(decodePlan(60, 30, late).seeked).toBeNull();
+    expect(decodePlan(60, 30, [59, 59, 59, 59]).seeked).toBeNull();
+  });
+
+  it("takes a key frame shown up to a run of B-frames after its spot (an open group's first pictures come before it), and no later", () => {
+    // A minute at 30 frames a second: the quarter's spot is frame 450.
+    const keys = (quarter: number) => decodePlan(60, 30, [quarter, 24, 40, 56]);
+    expect(keys((450 + SAMPLE.reorderFrames) / 30).seeked).not.toBeNull();
+    expect(keys((450 + 0.5 + SAMPLE.reorderFrames) / 30).seeked).not.toBeNull();
+    expect(keys((450 + 1 + SAMPLE.reorderFrames) / 30).seeked).toBeNull();
+  });
+
+  it("decodes whole a file whose length or rate it cannot sample", () => {
+    for (const [duration, fps] of [
+      [30, 0],
+      [30, -30],
+      [30, Number.NaN],
+      [30, Number.POSITIVE_INFINITY],
+      [Number.NaN, 30],
+      [Number.POSITIVE_INFINITY, 30],
+    ]) {
+      expect(sampleSpots(duration, fps).probe, `${duration} s at ${fps}`).toBeNull();
+      expect(
+        decodePlan(duration, fps, [4, 8, 12, 16]).seeked,
+        `${duration} s at ${fps}`,
+      ).toBeNull();
+    }
   });
 
   it("decodes a file of ten seconds or less whole, as every frame was before", () => {
@@ -237,11 +271,12 @@ describe("the finished-file check's sample (finishedFileSample.ts)", () => {
             starts: [],
             probe: null,
           });
-          expect(decodePlan(duration, fps, [0, 0, 0, 0])).toEqual({
-            frames: framesOf(duration, fps),
-            opening: { intervals: null, leastPackets: framesOf(duration, fps) },
-            seeked: null,
-          });
+          for (const landings of [[0, 0, 0, 0], []])
+            expect(decodePlan(duration, fps, landings)).toEqual({
+              frames: framesOf(duration, fps),
+              opening: { intervals: null, leastPackets: framesOf(duration, fps) },
+              seeked: null,
+            });
         },
       ),
       { numRuns: 1000 },
@@ -274,6 +309,29 @@ describe("the finished-file check's sample (finishedFileSample.ts)", () => {
     expect(plan.seeked).toEqual({
       intervals: "12.016667%+5.183334,18.016667%+#720",
       leastPackets: 390 - 250 + (720 - 500),
+    });
+  });
+
+  it("reads windows that share a key frame, or meet, as one, and a window that meets the start with it", () => {
+    // A minute at 30 frames a second: the spots at frames 450, 900 and 1350, the end from 1740. The quarter and the half
+    // share the key frame at 8 s: one window from it through the half's second.
+    expect(decodePlan(60, 30, [8, 8, 40, 56])).toEqual({
+      frames: 1800,
+      opening: { intervals: "%+2.516667", leastPackets: 60 },
+      seeked: {
+        intervals: "15.016667%+23.516667,45.016667%+6.516667,58.016667%+#1800",
+        leastPackets: 930 - 240 + (1380 - 1200) + (1800 - 1680),
+      },
+    });
+    // The quarter's key frame is where the start ends (2 s): the opening reads on through the quarter. The three quarters'
+    // key frame is where the half's window ends (31 s): one window from the half's key frame through the three quarters.
+    expect(decodePlan(60, 30, [2, 24, 31, 56])).toEqual({
+      frames: 1800,
+      opening: { intervals: "%+16.516667", leastPackets: 480 },
+      seeked: {
+        intervals: "30.016667%+22.516667,58.016667%+#1800",
+        leastPackets: 1380 - 720 + (1800 - 1680),
+      },
     });
   });
 });
