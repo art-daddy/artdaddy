@@ -201,21 +201,58 @@ export function nativeDialog(pid, args) {
   }
 }
 
-export function saveAs(pid, file, { overwrite = false, cancel = false, timeoutMs = 60_000 } = {}) {
-  return nativeDialog(pid, [
+function saveArgs(file, { overwrite = false, cancel = false, timeoutMs = 60_000 } = {}) {
+  return [
     "-Kind", "save", "-Title", "Export video", "-TimeoutMs", String(timeoutMs),
     ...(cancel ? ["-Button", "Cancel"] : ["-Path", file]),
     ...(overwrite ? ["-Overwrite"] : []),
-  ]);
+  ];
+}
+
+export function saveAs(pid, file, options = {}) {
+  return nativeDialog(pid, saveArgs(file, options));
+}
+
+/** saveAs without blocking this process while it waits. The page is served by a Vite server in THIS process (app.mjs startPage), and
+ *  the app's Save As path imports a module from it first (MenuBar's `chooseExportPath` imports @tauri-apps/plugin-dialog): a wait that
+ *  blocks the process (spawnSync) can hold that import, and so the dialog, until the wait gives up. Seen 9 Dec 2026 in five export runs
+ *  on one PC (the dialog appeared about two seconds after each 60 s or 180 s wait gave up); the same wait with this function was
+ *  answered in 9 s. */
+export function saveAsAsync(pid, file, options = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(
+      "powershell",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(here, "nativeDialog.ps1"), "-ProcessId", String(pid), ...saveArgs(file, options)],
+      { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let out = "";
+    let err = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (b) => (out += b));
+    child.stderr.on("data", (b) => (err += b));
+    child.on("error", (e) => resolve({ ok: false, reason: `nativeDialog.ps1 did not start: ${e.message}` }));
+    child.on("close", () => {
+      const line = out.trim().split(/\r?\n/).pop() ?? "";
+      try {
+        resolve(JSON.parse(line));
+      } catch {
+        resolve({ ok: false, reason: `nativeDialog.ps1 printed: ${(out + err).slice(0, 400)}` });
+      }
+    });
+  });
 }
 
 /** Press Export in the dialog, answer Save As with `file`, and resolve once Save is pressed (the moment the
  *  person's wait for the file begins). */
 export async function startExport(d, pid, file, { overwrite = false } = {}) {
   await pressInDialog(d, "Export");
-  const answer = saveAs(pid, file, { overwrite });
-  if (!answer.ok) throw new Error(`Save As: ${answer.reason ?? JSON.stringify(answer)}`);
-  return { answer, savedAt: performance.now() };
+  const t0 = performance.now();
+  const answer = await saveAsAsync(pid, file, { overwrite });
+  // How long the person waited from Export to the Save As dialog answered (the lane answers at once): kept for the scenario's notes.
+  d.saveAsMs = Math.round(performance.now() - t0);
+  if (!answer.ok) throw new Error(`Save As: ${answer.reason ?? JSON.stringify(answer)} (after ${d.saveAsMs} ms)`);
+  return { answer, savedAt: performance.now(), saveAsMs: d.saveAsMs };
 }
 
 /** The app's export encodes running now: its shipped ffmpeg writing an export (an export's encoder hands its
