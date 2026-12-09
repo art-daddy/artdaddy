@@ -8,7 +8,14 @@ import { DECODED_FRAME_FIELD } from "./decodedFrames";
 import { GIB, ceilingBytes } from "./exportPlan";
 import type { ExportOptions } from "./exportOptions";
 import type { Timeline } from "./model";
-import { buildRenderCommand, ladderOf, rebuildAtRung, type RenderPlan } from "./render";
+import {
+  buildRenderCommand,
+  ladderOf,
+  rebuildAtRung,
+  rebuildFrugal,
+  spendsExtraMemory,
+  type RenderPlan,
+} from "./render";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -384,5 +391,67 @@ describe("a command built under a memory ceiling", () => {
               );
             });
           }
+  });
+});
+
+// The retry (art-daddy/artdaddy#152): an export that stops at the memory cap with settings that spend extra memory for speed starts again once
+// frugal, and an export whose such settings are known not to fit is built frugal at once. A frugal build is today's command byte for byte, so
+// the budget's threads are one of those settings and never a frugal build's.
+describe("a frugal build (ExportOptions `frugal`)", () => {
+  it("is today's command under any ceiling, so an export the budget raised spends extra memory and a stop at the cap starts it again on today's command, never on the same one", () => {
+    const routes: ExportOptions[] = [
+      CHIP,
+      { mode: "fast", chip: "nvidia" },
+      { mode: "fast", chip: "intel" },
+      {},
+      { mode: "quality" },
+    ];
+    const timelines = [
+      cuts(14, HD),
+      cuts(5, HD),
+      cuts(16, UHD, { width: 3840, height: 2160, fps: 30 }),
+      cuts(14, null),
+      everyLayer(),
+    ];
+    let raised = 0;
+    for (const timeline of timelines)
+      for (const route of routes)
+        for (const rung of [0, 1, 2] as const)
+          for (const free of [2, 8, 64]) {
+            const options: ExportOptions = { ...route, rung };
+            const ceiling = ceilingBytes(free * GIB);
+            const name = `${JSON.stringify(options)}, ${free} GiB free`;
+            const today = buildRenderCommand(timeline, "/out.mp4", options);
+            const lean = buildRenderCommand(timeline, "/out.mp4", { ...options, frugal: true });
+            const within = buildRenderCommand(timeline, "/out.mp4", {
+              ...options,
+              memoryCeiling: ceiling,
+            });
+            // Built frugal under the ceiling: today's frugal command, the whole plan.
+            expect(
+              buildRenderCommand(timeline, "/out.mp4", {
+                ...options,
+                memoryCeiling: ceiling,
+                frugal: true,
+              }),
+              name,
+            ).toEqual(lean);
+            // The app's own frugal build of the export the budget built (its restart after a stop at the cap, exportRestart.ts the row
+            // `extra_memory`; and its plan when the peak those threads reached does not fit, render.ts `planned`): the same.
+            expect(rebuildFrugal(within), name).toEqual(lean);
+            expect(spendsExtraMemory(lean), `${name}: a frugal plan spends nothing extra`).toBe(
+              false,
+            );
+            const budgeted = JSON.stringify(commands(within)) !== JSON.stringify(commands(today));
+            if (!budgeted) {
+              expect(spendsExtraMemory(within), name).toBe(spendsExtraMemory(today));
+              continue;
+            }
+            // A command the ceiling raised spends extra memory, so a stop at the cap starts it again frugal: on today's command, not itself.
+            expect(spendsExtraMemory(within), name).toBe(true);
+            expect(commands(lean), name).not.toEqual(commands(within));
+            raised++;
+          }
+    expect(raised, "the budget raised some of these exports").toBeGreaterThan(0);
   });
 });
