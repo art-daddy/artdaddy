@@ -71,6 +71,7 @@ import { decideRoute, type RouteOutcome } from "./routeDecide";
 import { findChip } from "./chipTest";
 import { refusalReport, type ExportRefusalFacts } from "../api/agentEvents";
 import { decideRung, type RungDecision } from "./exportRung";
+import { decodeSample, SAMPLE } from "./finishedFileSample";
 import { exportFlag } from "../api/exportFlags";
 import { clipKind, rendersAsStill } from "./helpers";
 import { extOf, kindOf, REPLAYED_STILL_EXTS } from "../media/formats";
@@ -3627,12 +3628,11 @@ export async function finishRenderJob(
   }
 }
 
-/** The acceptance check decodes every frame of the finished file, and ffprobe decodes on ONE thread unless told otherwise:
- *  about 56 frames a second at 4K, which is 16 minutes of a 30-minute 4K export (a seventh of the time the export is
- *  allowed) with ten of sixteen processors idle. `-threads 0` lets the decoder use the machine: 7x faster on a 4K clip,
- *  the same frames counted, so the check is exactly as strong and only shorter.
- *  A decoder that does not know the option fails loudly ("Option not found", exit 1). That case, and only that case, is
- *  retried once without it, so an older ffprobe on another platform can never turn a good export into a failed one. */
+/** The finished-file check counts every frame of the file and decodes a sample of it (finishedFileSample.ts: the start, the
+ *  end and three spots between; the owner's choice of 9 Dec 2026). ffprobe decodes on ONE thread unless told otherwise:
+ *  `-threads 0` lets the decoder use the machine (7x faster on a 4K clip, the same frames decoded). A decoder that does not
+ *  know the option fails loudly ("Option not found", exit 1). That case, and only that case, is retried once without it, so
+ *  an older ffprobe on another platform can never turn a good export into a failed one. */
 const VALIDATION_DECODE_THREADS = ["-threads", "0"] as const;
 const OPTION_NOT_FOUND = /option not found|unrecognized option|unknown option/i;
 
@@ -3681,27 +3681,48 @@ async function validateRendered(
   }
   if (plan.frame !== true) {
     let probe: CommandResult;
-    const validationArgs = (threads: readonly string[]): string[] => [
+    let decoded: CommandResult | null = null;
+    const sample = decodeSample(plan.duration, plan.output.fps);
+    // The count: every packet of the picture is read and none is decoded.
+    const countArgs = [
       "-v",
       "error",
-      ...threads,
-      "-count_frames",
+      "-count_packets",
       "-select_streams",
       "v",
       "-show_entries",
-      "stream=codec_type,width,height,avg_frame_rate,nb_read_frames,duration:format=duration",
+      "stream=codec_type,width,height,avg_frame_rate,nb_read_packets,duration:format=duration",
       "-of",
       "json",
       outPath,
     ];
+    // The decode: every packet of the sample is decoded. `+showall` hands on a picture whose reference lies before the
+    // key frame a spot starts at (an open GOP after a seek), so a picture short is a packet that does not decode at all.
+    const decodeArgs = (threads: readonly string[]): string[] => [
+      "-v",
+      "error",
+      ...threads,
+      "-flags2",
+      "+showall",
+      "-count_frames",
+      "-count_packets",
+      "-select_streams",
+      "v",
+      ...(sample.intervals ? ["-read_intervals", sample.intervals] : []),
+      "-show_entries",
+      "stream=codec_type,nb_read_frames,nb_read_packets",
+      "-of",
+      "json",
+      outPath,
+    ];
+    const onlyVideo = (stdout: string): Array<Record<string, unknown>> => {
+      const payload = JSON.parse(stdout) as { streams?: Array<Record<string, unknown>> };
+      return Array.isArray(payload.streams)
+        ? payload.streams.filter((stream) => stream?.codec_type === "video")
+        : [];
+    };
     try {
-      probe = await ctx.runner.run(
-        "ffprobe",
-        validationArgs(VALIDATION_DECODE_THREADS),
-        ctx.signal,
-      );
-      if (probe.code !== 0 && OPTION_NOT_FOUND.test(String(probe.stderr ?? "")))
-        probe = await ctx.runner.run("ffprobe", validationArgs([]), ctx.signal);
+      probe = await ctx.runner.run("ffprobe", countArgs, ctx.signal);
     } catch (error) {
       return {
         ok: false,
@@ -3713,13 +3734,8 @@ async function validateRendered(
     let detail = "ffprobe returned no usable video stream";
     if (probe.code === 0) {
       try {
-        const payload = JSON.parse(probe.stdout) as {
-          streams?: Array<Record<string, unknown>>;
-          format?: { duration?: string };
-        };
-        const videos = Array.isArray(payload.streams)
-          ? payload.streams.filter((stream) => stream?.codec_type === "video")
-          : [];
+        const payload = JSON.parse(probe.stdout) as { format?: { duration?: string } };
+        const videos = onlyVideo(probe.stdout);
         const video = videos.length === 1 ? videos[0] : undefined;
         if (videos.length !== 1)
           detail = `ffprobe reported ${videos.length} video streams; expected exactly one`;
@@ -3728,9 +3744,9 @@ async function validateRendered(
             .split("/")
             .map(Number);
           const fps = rate.length === 2 && rate[1] > 0 ? rate[0] / rate[1] : NaN;
-          const frames = Number(video.nb_read_frames);
+          const frames = Number(video.nb_read_packets);
           const duration = Number(video.duration ?? payload.format?.duration);
-          const expectedFrames = Math.ceil(plan.duration * plan.output.fps - 1e-6);
+          const expectedFrames = sample.frames;
           valid =
             Number(video.width) === plan.output.width &&
             Number(video.height) === plan.output.height &&
@@ -3748,11 +3764,53 @@ async function validateRendered(
     } else {
       detail = `ffprobe failed (code=${probe.code}): ${stderrExcerpt(probe.stderr)}`;
     }
+    if (valid) {
+      try {
+        decoded = await ctx.runner.run(
+          "ffprobe",
+          decodeArgs(VALIDATION_DECODE_THREADS),
+          ctx.signal,
+        );
+        if (decoded.code !== 0 && OPTION_NOT_FOUND.test(String(decoded.stderr ?? "")))
+          decoded = await ctx.runner.run("ffprobe", decodeArgs([]), ctx.signal);
+      } catch (error) {
+        return {
+          ok: false,
+          error: `rendered video could not be validated: ${error instanceof Error ? error.message : String(error)}`,
+          warnings: plan.warnings,
+        };
+      }
+      valid = false;
+      const read = sample.intervals
+        ? `the start, the end and ${SAMPLE.spots} spots between`
+        : "the whole file";
+      if (decoded.code === 0) {
+        try {
+          const videos = onlyVideo(decoded.stdout);
+          const pictures = Number(videos[0]?.nb_read_frames);
+          const packets = Number(videos[0]?.nb_read_packets);
+          valid =
+            videos.length === 1 &&
+            Number.isSafeInteger(packets) &&
+            packets >= sample.leastPackets &&
+            pictures === packets;
+          detail =
+            `ffprobe decoded ${pictures} pictures of the ${packets} frames it read from ${read}` +
+            (packets < sample.leastPackets ? `, which hold at least ${sample.leastPackets}` : "");
+        } catch {
+          detail = "ffprobe returned malformed decode counts";
+        }
+      } else {
+        detail = `ffprobe could not decode ${read} (code=${decoded.code}): ${stderrExcerpt(decoded.stderr)}`;
+      }
+    }
     if (!valid)
       return {
         ok: false,
         error: `rendered video failed validation (${detail})`,
-        stderr_tail: stderrExcerpt([r.stderr, probe.stderr].filter(Boolean).join("\n")),
+        stderr_tail: stderrExcerpt(
+          [r.stderr, probe.stderr, decoded?.stderr].filter(Boolean).join("\n"),
+        ),
         warnings: plan.warnings,
       };
   }

@@ -3247,7 +3247,7 @@ async function renderCtx(
       if (
         program === "ffprobe" &&
         args.includes("-select_streams") &&
-        !args.includes("-count_frames")
+        !args.includes("-count_packets")
       )
         return { code: 0, stdout: "1", stderr: "" };
       if (program === "ffprobe" && args.includes("-show_entries")) {
@@ -3263,6 +3263,7 @@ async function renderCtx(
                 avg_frame_rate: `${plan.output.fps}/1`,
                 duration: String(plan.duration),
                 nb_read_frames: String(Math.ceil(plan.duration * plan.output.fps - 1e-6)),
+                nb_read_packets: String(Math.ceil(plan.duration * plan.output.fps - 1e-6)),
               },
               ...(plan.audioExpected
                 ? [{ codec_type: "audio", duration: String(plan.duration) }]
@@ -3747,6 +3748,7 @@ async function captionRenderCtx(
                 avg_frame_rate: `${plan.output.fps}/1`,
                 duration: String(plan.duration),
                 nb_read_frames: String(Math.ceil(plan.duration * plan.output.fps - 1e-6)),
+                nb_read_packets: String(Math.ceil(plan.duration * plan.output.fps - 1e-6)),
               },
               ...(plan.audioExpected
                 ? [{ codec_type: "audio", duration: String(plan.duration) }]
