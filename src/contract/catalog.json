@@ -1804,11 +1804,10 @@
           "model": {
             "type": "string",
             "enum": [
-              "gemini-tts-flash",
-              "gemini-tts-flash-2.5",
-              "gemini-tts-pro-2.5"
+              "gemini-3.8-flash-tts",
+              "gemini-3.8-flash-lite-tts"
             ],
-            "description": "Optional. TTS model id (see list_models type='audio'); omit for the default."
+            "description": "Optional. TTS model id (default gemini-3.8-flash-tts); see list_models type='audio'."
           }
         },
         "required": [
@@ -1823,7 +1822,7 @@
         "app",
         "mcp"
       ],
-      "note": "client validates + composes the text and does the PCM->WAV + word-alignment + persistence; the TTS synthesis is a thin server sub-call (/ai/voiceover)."
+      "note": "client validates the text and the delivery note, sends the note apart from the words (style), and does the PCM->WAV + word-alignment + persistence; the TTS synthesis is a thin server sub-call (/ai/voiceover)."
     },
     {
       "name": "get_page",

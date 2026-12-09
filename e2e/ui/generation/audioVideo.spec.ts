@@ -11,6 +11,7 @@ import {
   askVoiceover,
   MUSIC_PROMPT,
   VIDEO_PROMPT,
+  VOICE_STYLE,
   VOICE_TEXT,
 } from "./fixtures/replies/generate";
 import { plainText } from "../agent-and-models/fixtures/replies/plainText";
@@ -72,25 +73,29 @@ test.describe("generating video and audio", () => {
     expect(gen.desk.calls()).toHaveLength(1);
   });
 
-  test("a voice-over: the price never carries the script, and the audio lands as a WAV of the right length", async ({
+  test("a voice-over: the price never carries the script or its note, the note travels on its own, and the audio lands as a WAV as long as the speech", async ({
     qa,
     gen,
   }) => {
     gen.desk.quote.voiceover = 3;
-    gen.desk.next("voiceover", { kind: "inline", answer: voiceAnswer(1.5, 24_000) });
-    qa.server.script(askVoiceover(), plainText("Recording the narration."));
+    // 1.5 s of speech billed as 50 audio tokens (2 s): the length is the speech's, never the bill's.
+    gen.desk.next("voiceover", { kind: "inline", answer: voiceAnswer(1.5, 24_000, 50) });
+    qa.server.script(askVoiceover({ style: VOICE_STYLE }), plainText("Recording the narration."));
     const id = await qa.openProject("sweep_qa_gen_voice");
     await qa.send("Record a short welcome narration");
     await expect(qa.pane.getByText("Generate a voiceover")).toBeVisible({ timeout: 15_000 });
     await expect(gen.priceLine).toHaveText("Up to 3 credits · you have 488 left", {
       timeout: 10_000,
     });
-    // The price depends on the script's length only, so only a stand-in of that length is sent.
+    // The price depends on the script's length only, so only a stand-in of that length is sent:
+    // the words' length, since the note is sent apart and the server holds for the words alone.
     const [quote] = gen.desk.quotes;
-    expect(quote.args.model).toBe("gemini-3.1-flash-tts-preview");
+    expect(quote.args.model).toBe("gemini-3.8-flash-tts");
     expect(String(quote.args.text)).toMatch(/^x+$/);
-    expect(String(quote.args.text).length).toBeGreaterThanOrEqual(VOICE_TEXT.length);
+    expect(String(quote.args.text).length).toBe(VOICE_TEXT.length);
+    expect(quote.args).not.toHaveProperty("style");
     expect(JSON.stringify(gen.desk.quotes)).not.toContain("paper");
+    expect(JSON.stringify(gen.desk.quotes)).not.toContain("warm");
 
     qa.server.script(plainText("The narration is ready."));
     const landed = startTimer(waitName("generation", "Allow to a voice-over in the library"));
@@ -107,9 +112,13 @@ test.describe("generating video and audio", () => {
     expect(wav.subarray(0, 4).toString("latin1")).toBe("RIFF");
     expect(wav.subarray(8, 12).toString("latin1")).toBe("WAVE");
     expect(wav.length).toBe(44 + 1.5 * 24_000 * 2);
-    expect((gen.desk.calls("voiceover")[0].body as { args?: unknown }).args).toMatchObject({
-      model: "gemini-3.1-flash-tts-preview",
+    // The 3.8 voice reads the text word for word, so the words go alone and the note on its own.
+    expect((gen.desk.calls("voiceover")[0].body as { args?: unknown }).args).toEqual({
+      model: "gemini-3.8-flash-tts",
+      text: VOICE_TEXT,
+      style: VOICE_STYLE,
       voice: "Charon",
+      language: "",
     });
     await expect(qa.reply("The narration is ready.")).toBeVisible({ timeout: 20_000 });
   });

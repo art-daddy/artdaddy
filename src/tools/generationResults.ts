@@ -89,9 +89,32 @@ export function decodeVideo(dto: AiProxyResult<unknown>, model?: string): Genera
   return [{ bytes: fromB64(media[0].b64), ext: media[0].ext }];
 }
 
-export function decodeVoiceover(
-  dto: AiProxyResult<{ ok?: boolean; error?: string; pcm_b64?: string; mime?: string }>,
-): GeneratedOutput[] {
+/** A voice-over's answer: raw 16-bit PCM, the mime that says its rate and channels, and `sample_seconds`, how long those samples
+ *  last (the server measures it from the same samples; an answer from before the 3.8 voices has none). The answer also carries
+ *  `audio_seconds`, which is left out here on purpose: it is the seconds BILLED (the vendor's audio tokens at 25 a second), not a
+ *  length, and nothing about the audio's timing may be read from it. */
+export interface VoiceoverResult {
+  ok?: boolean;
+  error?: string;
+  pcm_b64?: string;
+  mime?: string;
+  sample_seconds?: number;
+}
+
+/** How long a voice-over lasts, in seconds: the answer's own `sample_seconds`, or, in an answer that has none, the samples
+ *  measured here. */
+function speechSeconds(
+  r: VoiceoverResult,
+  pcmBytes: number,
+  rate: number,
+  channels: number,
+): number {
+  const stated = r.sample_seconds;
+  if (typeof stated === "number" && Number.isFinite(stated) && stated > 0) return stated;
+  return pcmBytes / 2 / Math.max(1, channels) / rate;
+}
+
+export function decodeVoiceover(dto: AiProxyResult<VoiceoverResult>): GeneratedOutput[] {
   const r = dto.result ?? {};
   if (r.ok === false || !r.pcm_b64)
     throw new GeneratedResultError(String(r.error ?? "voiceover synthesis failed"));
@@ -101,12 +124,12 @@ export function decodeVoiceover(
     {
       bytes: pcmToWav(pcm, rate, channels),
       ext: ".wav",
-      // Only knowable here — the mime carries the real rate, and the length is the byte
-      // count. Word timings deliberately are NOT here: the library indexes every audio
+      // Only knowable here — the mime carries the real rate, and the answer says how long its
+      // samples last. Word timings deliberately are NOT here: the library indexes every audio
       // asset, so `get_transcript` serves them in project frames, already mapped through
       // the clip's trim and speed. Transcribing inline did it a second time, in seconds.
       meta: {
-        duration_s: round3(pcm.length / 2 / Math.max(1, channels) / rate),
+        duration_s: round3(speechSeconds(r, pcm.length, rate, channels)),
         sample_rate: rate,
         channels,
       },
