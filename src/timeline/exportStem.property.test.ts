@@ -160,6 +160,7 @@ describe("shared export names - canonicalization boundaries", () => {
             exists: async () => false,
           },
           { name: ".." },
+          undefined,
         );
         expect(result).toEqual({
           ok: true,
@@ -185,6 +186,7 @@ describe("shared export names - canonicalization boundaries", () => {
             isDirectory: async () => false,
           },
           raw,
+          undefined,
         );
         expect(result).toMatchObject({
           ok: false,
@@ -338,7 +340,7 @@ describe("defaultExportStem — the title first, the folder as the fallback", ()
       exists: async () => false,
       readJson: reader(json),
     });
-    const titled = await exportDestination(store({ name: "Summer Reel (final)" }), {});
+    const titled = await exportDestination(store({ name: "Summer Reel (final)" }), {}, undefined);
     expect(titled).toEqual({
       ok: true,
       filename: "Summer Reel (final).mp4",
@@ -348,7 +350,7 @@ describe("defaultExportStem — the title first, the folder as the fallback", ()
     expect(asked[0]).toMatch(/internals[\\/]project\.json$/);
     // No title in the file, a title that is not text, a file that cannot be read: the folder name, as before.
     for (const json of [{}, { name: 7 }, { name: "..." }, null]) {
-      expect(await exportDestination(store(json), {})).toMatchObject({
+      expect(await exportDestination(store(json), {}, undefined)).toMatchObject({
         filename: "summer_reel_ab12cd.mp4",
       });
     }
@@ -356,12 +358,12 @@ describe("defaultExportStem — the title first, the folder as the fallback", ()
       ...store({}),
       readJson: (async () => Promise.reject(new Error("locked"))) as ProjectStoreAccess["readJson"],
     };
-    expect(await exportDestination(unreadable, {})).toMatchObject({
+    expect(await exportDestination(unreadable, {}, undefined)).toMatchObject({
       filename: "summer_reel_ab12cd.mp4",
     });
     // A name the caller gave still wins over the title.
     expect(
-      await exportDestination(store({ name: "Summer Reel" }), { name: "hero.mp4" }),
+      await exportDestination(store({ name: "Summer Reel" }), { name: "hero.mp4" }, undefined),
     ).toMatchObject({
       filename: "hero.mp4",
     });

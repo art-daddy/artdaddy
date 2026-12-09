@@ -7,6 +7,13 @@
 // export's start for ever or outlive its Cancel. Each caller keeps the answer it always had for a read that did not come (`stopped`: a source
 // drawn as before, its sound assumed, an unknown loop count, today's decoder threads, an unbranded export with its warning, a picture refused by
 // name). `runnerForExport` is the same function for a helper that takes a runner: every command it runs is read through it.
+//
+// Its sibling `checkForExport` (round 4) waits on every other check of the filesystem an export waits on before it is handed over: whether a file
+// or folder is there and what it is, alone or inside a resolution (a source's ref, a LUT's, a linked file's presence, the library's catalog that
+// finds them, the project's title for the default name), the destination folder and the free name in it, and the project's job ledger. The
+// export's Cancel is required and there is NO deadline: a slow network drive still answers. A Cancel ends the wait at once and the caller gets
+// `ExportCancelled`, never a value, so a Cancel is never read as a missing file, a missing folder or a free name. The app's own restart waits on
+// its new attempt the same way.
 import { anySignal, untilAborted, type CommandResult, type CommandRunner } from "../tools/command";
 
 /** How long a read of an export's preparation may take: one read, or a group of reads that share it (the lean paths' probes, the sources'
@@ -108,4 +115,37 @@ export function runnerForExport(runner: CommandRunner, stop: ReadStop): CommandR
         { ...STOPPED_COMMAND },
       ),
   };
+}
+
+/** What a wait of an export ends with when its Cancel fires first (see {@link checkForExport}): in place of the check's value, so a Cancel is
+ *  never read as a missing file, a missing folder or a free name. Its words are the queue's for a request cancelled before it was admitted. */
+export class ExportCancelled extends Error {
+  constructor() {
+    super("export cancelled before submission");
+    this.name = "ExportCancelled";
+  }
+}
+
+/** THE way an export waits, before it is handed over, on a check of the filesystem that is not a read of its media: whether a file or folder
+ *  is there and what it is, alone or inside a resolution (a source's ref, a LUT's, a linked file's presence, the library's catalog that finds
+ *  them, the project's title for the default name), the destination folder and the free name in it, the project's job ledger; and the way the
+ *  app's own restart waits on its new attempt. `cancel` is the export's Cancel, required (undefined only where nothing can cancel the start, the
+ *  Export menu's), and there is no deadline: a slow drive still answers. The check is started with the Cancel's signal and not waited for once
+ *  it fires: the caller gets {@link ExportCancelled}, never a value, and what the check gives after that is dropped. A check whose Cancel had
+ *  already fired is never started. A check that answers or fails first does as it always did. */
+export async function checkForExport<T>(
+  cancel: AbortSignal | undefined,
+  check: (signal: AbortSignal | undefined) => Promise<T>,
+): Promise<T> {
+  if (cancel?.aborted) throw new ExportCancelled();
+  let work: Promise<T>;
+  starting++;
+  try {
+    work = check(cancel);
+  } finally {
+    starting--;
+  }
+  const value = await untilAborted(work, cancel);
+  if (cancel?.aborted) throw new ExportCancelled();
+  return value as T;
 }

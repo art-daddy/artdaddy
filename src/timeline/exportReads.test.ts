@@ -8,6 +8,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CommandResult, CommandRunner } from "../tools/command";
 import {
   __startedByAnExportRead,
+  checkForExport,
+  ExportCancelled,
   readForExport,
   readWithin,
   runnerForExport,
@@ -159,5 +161,74 @@ describe("runnerForExport", () => {
     const bounded = runnerForExport(runner, { deadline: aborted(), cancel: undefined });
     expect(await bounded.run("ffmpeg", ["-i", "a"])).toEqual(STOPPED_COMMAND);
     expect(given).toHaveLength(0);
+  });
+});
+
+// Round 4: every other check of the filesystem the export waits on before it is handed over, and the app's own restart, wait through the sibling
+// `checkForExport`: the export's Cancel and NO deadline (a slow network drive still answers). A Cancel is never a value: it is ExportCancelled.
+describe("checkForExport", () => {
+  it("takes a check's value or failure when it comes before the Cancel, however late, and is ExportCancelled once the Cancel fires first (property)", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 0, max: 600_000 }),
+        fc.option(fc.integer({ min: 1, max: 600_000 }), { nil: null }),
+        fc.boolean(),
+        async (answerAt, cancelAt, fails) => {
+          fc.pre(answerAt !== cancelAt);
+          vi.useFakeTimers();
+          try {
+            const cancel = cancelAt === null ? undefined : new AbortController();
+            if (cancel) setTimeout(() => cancel.abort(), cancelAt!);
+            let given: AbortSignal | undefined;
+            let outcome: unknown = "waiting";
+            void checkForExport(cancel?.signal, (signal) => {
+              given = signal;
+              return new Promise<string>((resolve, reject) =>
+                setTimeout(
+                  () => (fails ? reject(new Error("unreadable")) : resolve("its value")),
+                  answerAt,
+                ),
+              );
+            }).then(
+              (value) => (outcome = value),
+              (error: Error) =>
+                (outcome =
+                  error instanceof ExportCancelled ? "cancelled" : `failed: ${error.message}`),
+            );
+            const first = Math.min(answerAt, cancelAt ?? Infinity);
+            await vi.advanceTimersByTimeAsync(first);
+            const answered = cancelAt === null || answerAt < cancelAt;
+            const expected = answered ? (fails ? "failed: unreadable" : "its value") : "cancelled";
+            expect(outcome).toBe(expected);
+            if (!answered) expect(given?.aborted, "the check was told to stop").toBe(true);
+            // Nothing after that changes it.
+            await vi.advanceTimersByTimeAsync(600_000);
+            expect(outcome).toBe(expected);
+          } finally {
+            vi.useRealTimers();
+          }
+        },
+      ),
+      { numRuns: 300 },
+    );
+  });
+
+  it("never starts a check once the export was cancelled", async () => {
+    const check = vi.fn(async () => true);
+    await expect(checkForExport(aborted(), check)).rejects.toBeInstanceOf(ExportCancelled);
+    expect(check).not.toHaveBeenCalled();
+  });
+
+  it("gives back a check's own false or null, which a Cancel never is", async () => {
+    expect(await checkForExport(open(), async () => false)).toBe(false);
+    expect(await checkForExport(open(), async () => null)).toBeNull();
+  });
+
+  it("starts the check inside itself", async () => {
+    let inside: boolean | undefined;
+    await checkForExport(undefined, async () => {
+      inside = __startedByAnExportRead();
+    });
+    expect(inside).toBe(true);
   });
 });

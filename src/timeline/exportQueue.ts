@@ -145,6 +145,7 @@ import {
 } from "./exportWords";
 import { limitThatFired, mibBand, parseNativeDiagnostics } from "./nativeDiagnostics";
 import { attempts, type Restarted, type RestartLink } from "./exportAttempts";
+import { checkForExport } from "./exportReads";
 import {
   RESTARTED_AS,
   SEND_RESTART_FACTS,
@@ -2182,7 +2183,9 @@ async function admitExport(
   const port = supervisor?.delivery ?? localDeliveryPort(spec.store);
   let ledger: Ledger;
   try {
-    ledger = await openProjectJobs(spec.store);
+    // Opening the project's job ledger reads its file and the library's catalog: a check of the export's start, which the request's Cancel
+    // ends with no deadline (exportReads.ts `checkForExport`); the ledger goes on opening, for the next request.
+    ledger = await checkForExport(spec.submissionSignal, () => openProjectJobs(spec.store));
   } catch (error) {
     reserved.delete(key);
     throw error;
@@ -3016,38 +3019,43 @@ async function continueRestart(
   };
   if (retry && !gap.signal.aborted && !attempts.isPendingCancelled(x.jobId)) {
     try {
-      result = await retry(rungOf(decision.override.rung), rungOf(decision.failedRungN), {
-        store: x.store,
-        signal: gap.signal,
-        // A failed chip is started again on the processor's own encoder, from its normal setting, and built as Try again would build it (plain after a lean
-        // path: two of the chip's three triggers, a failed check and an idle stall, cannot tell the chip from the recipe, and the same recipe on x264 would fail
-        // the same way). The memory rows change one thing at a time, the rung: a lean export stays lean (rule E3b-09). A run that spent extra memory for speed
-        // and stopped for memory is built frugal: today's proven command, the one thing that spent it left out (the row `extra_memory`).
-        ...(decision.override.frugal ? { frugal: true as const } : {}),
-        ...(decision.override.processor
-          ? {
-              processor: true as const,
-              ...(startsPlain(
-                records.find((r) => r.job_id === x.jobId),
-                error,
-              )
-                ? { plain: true as const }
-                : {}),
-            }
-          : {}),
-        restart: {
-          kind: "auto",
-          from: x.jobId,
-          snapshot: x.meta?.snapshot_sha256,
-          ...(noticesAnswered ? { noticesAnswered } : {}),
-          meta: {
-            reason: decision.reason,
-            restarted: decision.restarted,
-            failedRung: decision.failedRungN,
-            route: decision.routeM,
+      // The restart waits on its new attempt through the export's boundary (exportReads.ts `checkForExport`): the gap's Cancel ends the wait
+      // at once, and the export ends cancelled below, whatever the new attempt is still waiting on; that attempt stops at its own next check,
+      // and the queue refuses it at its door (its signal is the gap's).
+      result = await checkForExport(gap.signal, () =>
+        retry(rungOf(decision.override.rung), rungOf(decision.failedRungN), {
+          store: x.store,
+          signal: gap.signal,
+          // A failed chip is started again on the processor's own encoder, from its normal setting, and built as Try again would build it (plain after a lean
+          // path: two of the chip's three triggers, a failed check and an idle stall, cannot tell the chip from the recipe, and the same recipe on x264 would fail
+          // the same way). The memory rows change one thing at a time, the rung: a lean export stays lean (rule E3b-09). A run that spent extra memory for speed
+          // and stopped for memory is built frugal: today's proven command, the one thing that spent it left out (the row `extra_memory`).
+          ...(decision.override.frugal ? { frugal: true as const } : {}),
+          ...(decision.override.processor
+            ? {
+                processor: true as const,
+                ...(startsPlain(
+                  records.find((r) => r.job_id === x.jobId),
+                  error,
+                )
+                  ? { plain: true as const }
+                  : {}),
+              }
+            : {}),
+          restart: {
+            kind: "auto",
+            from: x.jobId,
+            snapshot: x.meta?.snapshot_sha256,
+            ...(noticesAnswered ? { noticesAnswered } : {}),
+            meta: {
+              reason: decision.reason,
+              restarted: decision.restarted,
+              failedRung: decision.failedRungN,
+              route: decision.routeM,
+            },
           },
-        },
-      });
+        }),
+      );
     } catch (thrown) {
       result = { ok: false, error: thrown instanceof Error ? thrown.message : String(thrown) };
     }

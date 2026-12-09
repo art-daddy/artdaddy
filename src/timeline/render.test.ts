@@ -4449,7 +4449,7 @@ describe("exportTimelineTool", () => {
         ["/", "/"],
         ["\\\\nas\\share\\", "//nas/share"],
       ] as const) {
-        const f = await exportFolder(store, raw);
+        const f = await exportFolder(store, raw, undefined);
         expect(f.ok && f.dir, raw).toBe(dir);
       }
     });
@@ -4465,11 +4465,11 @@ describe("exportTimelineTool", () => {
       isDirectory: async (p: string) => dirs.has(p.replace(/\\/g, "/").replace(/\/+$/, "")),
       exists: async () => false,
     };
-    const folder = await exportDestination(store, { outputPath: "D:/Videos" });
+    const folder = await exportDestination(store, { outputPath: "D:/Videos" }, undefined);
     expect(folder.ok).toBe(false);
     expect(folder.ok === false && folder.error).toContain("folder");
     // The failure direction: the guard must not swallow the ordinary case it sits in front of.
-    const file = await exportDestination(store, { outputPath: "D:/Videos/cut.mp4" });
+    const file = await exportDestination(store, { outputPath: "D:/Videos/cut.mp4" }, undefined);
     expect(file.ok && file.path).toBe("D:/Videos/cut.mp4");
     expect(file.ok && file.defaulted).toBe(false);
   });
@@ -4479,7 +4479,7 @@ describe("exportTimelineTool", () => {
     await fs.writeTextFile("D:/Videos/keep.txt", "x");
     const store = new ProjectStoreAccess("C:/proj", fs);
     const at = async (outputPath: string) => {
-      const d = await exportDestination(store, { outputPath });
+      const d = await exportDestination(store, { outputPath }, undefined);
       return d.ok ? d.path : `ERR:${d.error}`;
     };
     // No extension -> .mp4 appended (a bare name from the save dialog still works).
@@ -4505,13 +4505,21 @@ describe("exportTimelineTool", () => {
     const fs = new MemFs();
     await fs.writeTextFile("D:/Videos/keep.txt", "x");
     const store = new ProjectStoreAccess("C:/proj", fs);
-    const d = await exportDestination(store, {
-      name: "../../../../evil",
-      outputPath: "D:/Videos/mine.mp4",
-    });
+    const d = await exportDestination(
+      store,
+      {
+        name: "../../../../evil",
+        outputPath: "D:/Videos/mine.mp4",
+      },
+      undefined,
+    );
     expect(d.ok && d.path).toBe("D:/Videos/mine.mp4"); // the name has no influence at all
     // A relative traversal offered AS the path is refused outright.
-    const bad = await exportDestination(store, { outputPath: "../../../../Users/evil/x.mp4" });
+    const bad = await exportDestination(
+      store,
+      { outputPath: "../../../../Users/evil/x.mp4" },
+      undefined,
+    );
     expect(bad.ok).toBe(false);
   });
 

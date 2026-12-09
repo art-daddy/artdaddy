@@ -13,6 +13,7 @@ import { importingRefError, unresolvedRefError } from "../tools/refState";
 import { importingMatch } from "../tools/importing";
 import type { LibraryClip } from "../tools/store";
 import { loadTimeline } from "./engine";
+import { checkForExport } from "./exportReads";
 import {
   endExportLane,
   ExportMoveRequest,
@@ -278,19 +279,23 @@ async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promi
       ok: false,
       error: `one export delivers at most ${MAX_EXPORT_ITEMS} files (asked for ${refs.length + clipIds.length}); split the request.`,
     };
-  const folder = await exportFolder(ctx.store, args.output_dir);
+  const folder = await exportFolder(ctx.store, args.output_dir, ctx.signal);
   if (!folder.ok) return folder;
-  const rows = await ctx.store.listClips();
+  // Every look at the library and its files below is a check of the export's start, which its Cancel ends with no deadline
+  // (exportReads.ts `checkForExport`): a Cancel is never read as a file that is missing or offline.
+  const rows = await checkForExport(ctx.signal, () => ctx.store.listClips());
 
   // Library files: each one the library knows, and on disk now.
   const media: { ref: string; src: string; stem: string; ext: string }[] = [];
   for (const ref of refs) {
     // Still being made, or failed: said the way every tool says it (with when to come back, and
     // who will or will not tell the caller), and with the provider's reason when it failed.
-    if (await ctx.store.pendingMedia(ref))
-      return unresolvedRefError(ctx, ref, "", undefined, "deliver");
+    if (await checkForExport(ctx.signal, () => ctx.store.pendingMedia(ref)))
+      return checkForExport(ctx.signal, () =>
+        unresolvedRefError(ctx, ref, "", undefined, "deliver"),
+      );
     const importingEarly = importingMatch(ctx.store, ref);
-    const src = await ctx.store.resolveMediaRef(ref);
+    const src = await checkForExport(ctx.signal, () => ctx.store.resolveMediaRef(ref));
     if (!src) {
       // A file the person is still importing is on its way in: the name is right (UJ-088).
       const importing = importingRefError(ctx, ref, "deliver", importingEarly);
@@ -303,7 +308,7 @@ async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promi
           : `${ref} is not in the library. media_refs take library ids (media_...); import a file first.`,
       };
     }
-    const id = await ctx.store.toMediaRef(src);
+    const id = await checkForExport(ctx.signal, () => ctx.store.toMediaRef(src));
     const display = String(rows.find((c) => c.id === id)?.filename ?? src.split(/[\\/]/).pop());
     media.push({
       ref,
@@ -325,7 +330,7 @@ async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promi
   } | null = null;
   let fps = 30;
   if (clipIds.length) {
-    const raw = await loadTimeline(ctx.store).catch(() => null);
+    const raw = await checkForExport(ctx.signal, () => loadTimeline(ctx.store).catch(() => null));
     // A stale id is the more specific problem, so it is named before any check of the whole.
     if (raw) {
       const ids = new Set((raw.tracks ?? []).flatMap((t) => (t.clips ?? []).map((c) => c.id)));
@@ -370,6 +375,7 @@ async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promi
       numbered(i++, m.stem),
       m.ext,
       taken,
+      ctx.signal,
     );
     if (isDestinationReserved(path)) return busy(filename);
     planned.push({ kind: "media", ref: m.ref, src: m.src, filename, path, stage: stageOf(path) });
@@ -381,6 +387,7 @@ async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promi
       numbered(i++, c.stem),
       ".mp4",
       taken,
+      ctx.signal,
     );
     if (isDestinationReserved(path)) return busy(filename);
     const stage = stageOf(path);
@@ -555,7 +562,7 @@ async function clipName(
     return words.trim().split(/\s+/).slice(0, 6).join(" ");
   }
   const ref = String(c.media_ref ?? "");
-  const id = await ctx.store.toMediaRef(ref);
+  const id = await checkForExport(ctx.signal, () => ctx.store.toMediaRef(ref));
   const name = String(rows.find((r) => r.id === id)?.filename ?? ref.split(/[\\/]/).pop() ?? "");
   return name.replace(/\.[^.]+$/, "");
 }

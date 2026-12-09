@@ -107,6 +107,7 @@ import {
   MAKE_DEADLINE_MS,
   READ_DEADLINE_MS,
   STOPPED_COMMAND,
+  checkForExport,
   readDeadline,
   readForExport,
   readWithin,
@@ -3145,10 +3146,12 @@ export async function resolveClipSources(
       // After this pass a source is ALWAYS a path — resolved, or the path it was expected at.
       // Leaving an unresolvable ref as-is made "nobody resolved this" and "the file is gone" the
       // same string, so neither the guard below nor a reader could tell them apart. ffmpeg still
-      // reports the real "No such file", now naming where it looked.
+      // reports the real "No such file", now naming where it looked. The resolution checks the file is
+      // there: a check of the export's start (exportReads.ts `checkForExport`), which its Cancel ends.
       if (src)
         clip.media_ref =
-          (await ctx.store.resolveRef(src)) ?? joinPath(ctx.store.projectDir, "library", src);
+          (await checkForExport(ctx.signal, () => ctx.store.resolveRef(src))) ??
+          joinPath(ctx.store.projectDir, "library", src);
       // A clip stored as "video" whose file is a still renders as the still it is (helpers.ts
       // rendersAsStill): every HEIC placed before 3g was stored that way. The plan is a copy, so
       // the document is untouched.
@@ -3241,10 +3244,12 @@ export async function resolveClipSources(
       // An agent-supplied LUT is a library .cube asset — resolve it through the NARROW resolver so a
       // raw absolute / `..` path can never reach ffmpeg's `lut3d=file=`. Unsafe or unresolvable -> drop
       // it (the grade still applies without the LUT). Deepest boundary before ffmpeg; like media_ref
-      // above it mutates this render-only copy, never the persisted timeline.
+      // above it mutates this render-only copy, never the persisted timeline. Its resolution checks the
+      // file is there, which the Cancel ends (exportReads.ts `checkForExport`).
       const color = clip.color;
       if (color && typeof color.lut === "string" && color.lut.trim()) {
-        color.lut = (await ctx.store.resolveMediaRef(color.lut.trim())) ?? "";
+        const lut = color.lut.trim();
+        color.lut = (await checkForExport(ctx.signal, () => ctx.store.resolveMediaRef(lut))) ?? "";
       }
     }
   }
@@ -3930,8 +3935,10 @@ export async function loadForRender(
   }
   // Before any work: a clip whose media is still generating has nothing to encode. Refusing here
   // covers the agent's export, the menu's Save As and the working render alike, because all three
-  // land on this function.
-  const unresolved = await unresolvedMediaBlockers(ctx.store, raw);
+  // land on this function. The library's catalog is read for it, a check its Cancel ends.
+  const unresolved = await checkForExport(ctx.signal, () =>
+    unresolvedMediaBlockers(ctx.store, raw),
+  );
   if (unresolved.length) {
     const names = unresolved.map((u) => u.clip_id || u.media_ref).join(", ");
     const stillGoing = unresolved.some((u) => u.status === "generating");
@@ -4407,19 +4414,24 @@ export function safeName(raw: string, fallback: string): string {
 }
 
 /** Where an `output_dir` is: a folder NAME inside Downloads, or an absolute path as given. Nothing
- *  is created here; the caller makes the folder only once everything else about the call is valid. */
+ *  is created here; the caller makes the folder only once everything else about the call is valid.
+ *  Each look at the filesystem is a check of the export's start, which `cancel` (the export's Cancel,
+ *  required) ends with no deadline (exportReads.ts `checkForExport`). */
 export async function exportFolder(
   store: Pick<ProjectStoreAccess, "downloadDir" | "artifactPath" | "exists" | "isDirectory">,
   raw: unknown,
+  cancel: AbortSignal | undefined,
 ): Promise<{ ok: true; dir: string; label: string } | { ok: false; error: string }> {
   const s = typeof raw === "string" ? raw.trim() : "";
-  const root = (await store.downloadDir()) ?? store.artifactPath("exports");
+  const root =
+    (await checkForExport(cancel, () => store.downloadDir())) ?? store.artifactPath("exports");
   if (!s) return { ok: true, dir: root, label: "your Downloads folder" };
   if (isAbsolutePath(s)) {
     const trimmed = s.replace(/\\/g, "/").replace(/(.)\/+$/, "$1");
     // The root of a drive stays a root: "E:" alone means the folder the process happens to be in on drive E.
     const dir = /^[A-Za-z]:$/.test(trimmed) ? `${trimmed}/` : trimmed;
-    if ((await store.exists(dir).catch(() => false)) && !(await store.isDirectory(dir)))
+    const there = await checkForExport(cancel, () => store.exists(dir).catch(() => false));
+    if (there && !(await checkForExport(cancel, () => store.isDirectory(dir))))
       return { ok: false, error: `output_dir '${s}' is a file, not a folder.` };
     return { ok: true, dir, label: dir };
   }
@@ -4434,19 +4446,21 @@ export async function exportFolder(
 }
 
 /** A name in `dir` that no file has and this call has not handed out: "stem.ext", then
- *  "stem 2.ext"... Compared without case, as Windows and macOS compare names. */
+ *  "stem 2.ext"... Compared without case, as Windows and macOS compare names. Each look is a check
+ *  of the export's start, which `cancel` (required) ends with no deadline (exportReads.ts). */
 export async function freeName(
   store: Pick<ProjectStoreAccess, "exists">,
   dir: string,
   stem: string,
   ext: string,
   taken: Set<string>,
+  cancel: AbortSignal | undefined,
 ): Promise<{ filename: string; path: string }> {
   for (let n = 1; n <= 999; n++) {
     const filename = n === 1 ? `${stem}${ext}` : `${stem} ${n}${ext}`;
     const path = joinPath(dir, filename);
     if (taken.has(path.toLowerCase())) continue;
-    if (await store.exists(path).catch(() => false)) continue;
+    if (await checkForExport(cancel, () => store.exists(path).catch(() => false))) continue;
     taken.add(path.toLowerCase());
     return { filename, path };
   }
@@ -4484,30 +4498,41 @@ export async function exportDestination(
   store: Pick<ProjectStoreAccess, "exportPath" | "projectDir" | "isDirectory" | "exists"> &
     Partial<Pick<ProjectStoreAccess, "readJson">>,
   opts: { name?: string; outputPath?: unknown },
+  /** The export's Cancel, required: every look at the filesystem here is a check of the export's start, which it ends with no deadline
+   *  (exportReads.ts `checkForExport`). */
+  cancel: AbortSignal | undefined,
 ): Promise<ExportDest> {
   const raw = typeof opts.outputPath === "string" ? opts.outputPath.trim() : "";
   if (!raw) {
     // Export is the user's DELIVERABLE: render straight into the OS Downloads dir
     // (NLE-style — never inside the project, nothing tracks it). The name is
     // sanitized to a bare basename so it can't traverse out of Downloads.
-    const stem = exportStem(String(opts.name ?? "").trim(), await defaultExportStemOf(store));
+    const stem = exportStem(
+      String(opts.name ?? "").trim(),
+      await checkForExport(cancel, () => defaultExportStemOf(store)),
+    );
     // Bounded: `exists` that always answers true (or a pathological folder) must not spin
     // forever in the render path. A thrown `exists` means "can't tell" — treat the name as
     // free, which is exactly today's behaviour rather than a refusal to export.
     for (let n = 1; n <= 999; n++) {
       const filename = n === 1 ? `${stem}.mp4` : `${stem} ${n}.mp4`;
-      const path = await store.exportPath(filename);
-      if (!(await store.exists(path).catch(() => false)))
+      const path = await checkForExport(cancel, () => store.exportPath(filename));
+      if (!(await checkForExport(cancel, () => store.exists(path).catch(() => false))))
         return { ok: true, path, filename, defaulted: true };
     }
     const filename = `${stem} ${Date.now()}.mp4`;
-    return { ok: true, path: await store.exportPath(filename), filename, defaulted: true };
+    return {
+      ok: true,
+      path: await checkForExport(cancel, () => store.exportPath(filename)),
+      filename,
+      defaulted: true,
+    };
   }
   if (!isAbsolutePath(raw))
     return { ok: false, error: `output_path must be an absolute path (got '${raw}').` };
   // An existing directory would make ffmpeg fail with an unreadable muxer error; and a bare
   // `.../folder` is far likelier to mean "put it in here" than "overwrite this folder".
-  if (await store.isDirectory(raw))
+  if (await checkForExport(cancel, () => store.isDirectory(raw)))
     return {
       ok: false,
       error: `output_path '${raw}' is a folder; include the filename, e.g. '${raw}/video.mp4'.`,
@@ -4545,16 +4570,18 @@ export async function exportDestination(
  *  references blocked every export of every timeline until the user found and deleted it.
  *  Deleting a source you have stopped using is ordinary housekeeping, so this refused a render
  *  it could have completed perfectly. `timeline` null (unreadable) falls back to checking
- *  everything — a preflight that cannot read the timeline should not go quiet. */
+ *  everything — a preflight that cannot read the timeline should not go quiet. Runs before the
+ *  export is prepared: the catalog's read and each linked file's presence are checks of the
+ *  export's start, which its Cancel (`ctx.signal`) ends with no deadline (exportReads.ts). */
 export async function offlineSources(
   ctx: ClientToolContext,
   timeline: Timeline | null,
 ): Promise<string[]> {
   const used = timeline ? usedMediaRefs(timeline) : null;
   const out: string[] = [];
-  for (const clip of await ctx.store.listClips()) {
+  for (const clip of await checkForExport(ctx.signal, () => ctx.store.listClips())) {
     if (used && !referencedBy(clip, used)) continue;
-    if (await ctx.store.isOffline(clip))
+    if (await checkForExport(ctx.signal, () => ctx.store.isOffline(clip)))
       out.push(String(clip.filename || clip.path.split(/[\\/]/).pop() || clip.id));
   }
   return out;
@@ -4631,10 +4658,14 @@ export async function exportTimelineTool(
       error: `unsupported export format '${fmt}'; the client renders 'mp4'. NLE interchange (fcpxml) is deferred.`,
     };
   }
-  const dest = await exportDestination(ctx.store, {
-    name: String(args.name ?? args.filename ?? ""),
-    outputPath: args.output_path,
-  });
+  const dest = await exportDestination(
+    ctx.store,
+    {
+      name: String(args.name ?? args.filename ?? ""),
+      outputPath: args.output_path,
+    },
+    ctx.signal,
+  );
   if (!dest.ok) return dest;
   // A named folder holds the one file under the default name, numbered past any already there.
   const dirArg = typeof args.output_dir === "string" ? args.output_dir.trim() : "";
@@ -4645,7 +4676,7 @@ export async function exportTimelineTool(
         ok: false,
         error: "pass output_dir for a folder or output_path for one file, not both.",
       };
-    const f = await exportFolder(ctx.store, dirArg);
+    const f = await exportFolder(ctx.store, dirArg, ctx.signal);
     if (!f.ok) return f;
     folder = f;
     // Once moved, the file the person named keeps exactly its name (see verbatimStem); any other file takes the
@@ -4654,16 +4685,20 @@ export async function exportTimelineTool(
       kept ??
       exportStem(
         String(args.name ?? args.filename ?? "").trim(),
-        await defaultExportStemOf(ctx.store),
+        await checkForExport(ctx.signal, () => defaultExportStemOf(ctx.store)),
       );
-    const free = await freeName(ctx.store, f.dir, stem, ".mp4", new Set());
+    const free = await freeName(ctx.store, f.dir, stem, ".mp4", new Set(), ctx.signal);
     Object.assign(dest, { path: free.path, filename: free.filename, defaulted: false });
   }
   // Media linked in place can be moved or deleted between import and export. Premiere renders
   // red "Media Offline" frames; shipping a deliverable with holes in it is worse than being told,
   // so name what is gone. Checked here rather than in runRenderPlan: preview shares that path and
-  // must keep working on a project with one missing file.
-  const offline = await offlineSources(ctx, await loadTimeline(ctx.store).catch(() => null));
+  // must keep working on a project with one missing file. The timeline is read for it as a check
+  // of the export's start, which its Cancel ends (exportReads.ts `checkForExport`).
+  const offline = await offlineSources(
+    ctx,
+    await checkForExport(ctx.signal, () => loadTimeline(ctx.store).catch(() => null)),
+  );
   if (offline.length)
     return {
       ok: false,

@@ -149,6 +149,12 @@ beforeEach(() => {
 });
 
 class Fs extends MemFs {
+  /** Says, for every check of whether a file is there as it starts, whether it never answers (a drive that stopped answering). */
+  hangs: (path: string) => boolean = () => false;
+  async exists(p: string): Promise<boolean> {
+    if (this.hangs(joinPath(p))) return new Promise<boolean>(() => undefined);
+    return super.exists(p);
+  }
   /** Told of every ranged read of a file (a still's own bytes) as it starts, and says whether it answers or never does. */
   range: (path: string) => Way = () => "answer";
   async readRange(p: string, offset: number, maxBytes: number): Promise<Uint8Array> {
@@ -1836,5 +1842,75 @@ describe("an export whose clips' decoders the memory budget raised", () => {
     } finally {
       __setExportConfirmationForTests(null);
     }
+  });
+});
+
+// art-daddy/backlog#474, fix 4, round 4: the app's own restart awaited its new attempt's start before it settled a Cancel, so a check of the
+// filesystem that never answered kept the export "Starting again" after the person cancelled it: the review saw Cancel answer true and the row
+// stay running, cancelling, until the check was let go. The restart now waits on its new attempt through the export's boundary
+// (exportReads.ts `checkForExport`), and every check of the new attempt's start ends at the Cancel too.
+describe("the app's own restart is cancelled at once, whatever its new attempt is waiting on", () => {
+  /** An export whose first attempt ran short of memory, its restart held by `hold`, and the person's Cancel on its card, with what it ended as
+   *  within 3 s. */
+  async function cancelWhileRestarting(
+    hold: (t: Awaited<ReturnType<typeof setup>>) => { reached: () => boolean },
+  ) {
+    const t = await setup();
+    const first = await t.exportNow();
+    await flush();
+    const held = hold(t);
+    t.jobs.exit(first.job_id, -1, SHORT);
+    await vi.waitFor(() => expect(held.reached(), "the restart reached its wait").toBe(true));
+    expect(listExportRecords().find((r) => r.job_id === first.job_id)).toMatchObject({
+      restarting: expect.any(String),
+    });
+    expect(cancelExport(first.job_id, "person_card")).toBe(true);
+    const ended = await Promise.race([
+      whenExportEnds(first.job_id),
+      new Promise<"still waiting">((r) => setTimeout(r, 3000, "still waiting")),
+    ]);
+    return { t, first: first.job_id as string, ended };
+  }
+
+  it("a check of the filesystem that never answers (its free name in Downloads): it ends cancelled, not starting again, and nothing more starts", async () => {
+    const { t, first, ended } = await cancelWhileRestarting((t) => {
+      let reached = false;
+      // The restart's own check of its destination's name: the first attempt's clean-up, before the restart, answers as before.
+      t.fs.hangs = (path) => {
+        if (path !== DEST || !listExportRecords().some((r) => r.restarting)) return false;
+        reached = true;
+        return true;
+      };
+      return { reached: () => reached };
+    });
+    expect(ended, "the export ended at the Cancel, the check still unanswered").not.toBe(
+      "still waiting",
+    );
+    expect(ended).toMatchObject({ state: "cancelled" });
+    expect(listExportRecords().find((r) => r.job_id === first)?.restarting).toBeUndefined();
+    await whenExportsSettle();
+    expect(t.jobs.submitted, "the restart never started").toHaveLength(1);
+    expect(
+      [...t.fs.files.keys()].filter((key) => key.startsWith("C:/Users/test/Downloads/")),
+    ).toEqual([]);
+  });
+
+  it("anything else it waits on (the PC's resources, read for the new attempt's plan, never answering): it ends cancelled at once, and the attempt let go later starts nothing", async () => {
+    let letGo!: () => void;
+    const { t, first, ended } = await cancelWhileRestarting(() => {
+      pc.hold = new Promise<void>((resolve) => (letGo = resolve));
+      pc.calls = 0;
+      pc.holdCall = 2; // 1: the decision reads the PC; 2: the new attempt's plan (render.ts `planned`)
+      return { reached: () => pc.calls >= 2 };
+    });
+    expect(ended, "the export ended at the Cancel, the read still unanswered").not.toBe(
+      "still waiting",
+    );
+    expect(ended).toMatchObject({ state: "cancelled" });
+    expect(listExportRecords().find((r) => r.job_id === first)?.restarting).toBeUndefined();
+    letGo();
+    await flush(40);
+    await whenExportsSettle();
+    expect(t.jobs.submitted, "the new attempt was not started after the Cancel").toHaveLength(1);
   });
 });
