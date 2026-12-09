@@ -170,7 +170,7 @@ async function flush(n = 20) {
   for (let i = 0; i < n; i++) await settleTick();
 }
 
-async function setup() {
+async function setup(shape: { opaque?: boolean } = {}) {
   const fs = new Fs();
   const store = new ProjectStoreAccess(DIR, fs);
   registerTestDocument(DIR);
@@ -200,6 +200,8 @@ async function setup() {
                 avg_frame_rate: `${output.fps}/1`,
                 nb_read_frames: String(Math.ceil(duration * output.fps)),
                 duration: String(duration),
+                // What fix 4's reader of a source asks (sourceFacts.ts): an opaque picture.
+                ...(!spec && shape.opaque ? { pix_fmt: "yuv420p", codec_name: "h264" } : {}),
               },
               ...(plan?.audioExpected ? [{ codec_type: "audio", duration: String(duration) }] : []),
             ],
@@ -1422,5 +1424,108 @@ describe("an export whose command spent extra memory for speed", () => {
     expect(finalOf(t.jobs.submitted[3]).threads).toBe("1");
     t.jobs.exit(t.jobs.submitted[3].id, 0);
     await whenExportsSettle();
+  });
+});
+
+// Fix 4 (joinSpans.ts, art-daddy/backlog#474) joins the spans of an export that are one layer's own picture, where the same export drawn lays them
+// over the black picture. Joining spends less memory than the overlays, not more, and a frugal build leaves it out so that it stays today's command:
+// a memory stop of a joined export takes the row the same export drawn takes, and the lean restart starts it again on exactly the command it starts
+// the drawn one again on.
+describe("an export that joined spans (fix 4) and stopped for memory", () => {
+  const PEAK = 3_865_470_566;
+  const OWN_CEILING = `${resident(PEAK)}native render failed: render resident memory budget exceeded: sampled=${PEAK}, limit=3758096384\n`;
+  afterEach(() => {
+    useExportJob.getState().setEngine("auto");
+    vi.mocked(findChip).mockImplementation(async () => ({ chip: null, events: [] }));
+  });
+
+  /** The project's one export, its source read as opaque (joined) or not read (drawn), stopped by `stderr` as it starts, and what the app did
+   *  next: each attempt's rung, whether it joined, and its command with its staged files (the staging file's random part put back), the
+   *  decisions and the row's reason. Then everything is settled and forgotten, so the next export is planned from nothing, as this one was. */
+  async function stopOnce(opaque: boolean, stderr: string) {
+    const t = await setup({ opaque });
+    const unstaged = (text: string) => text.replace(/\.[a-z0-9]{1,6}\.partial/g, ".X.partial");
+    // Read while it runs: its staged files go when it settles.
+    const look = (spec: (typeof t.jobs.submitted)[number]) => {
+      const at = spec.cwd ? `${joinPath(spec.cwd)}/` : null;
+      return {
+        rung: rungOf(spec),
+        joined: (spec.meta.telemetry as Any).plan?.lean?.joined === true,
+        command: [
+          unstaged(JSON.stringify([spec.args, spec.steps ?? []])),
+          ...(at
+            ? [...t.fs.files.entries()]
+                .filter(([key]) => key.startsWith(at))
+                .map(([key, value]) => `${key.slice(at.length)}\n${unstaged(String(value))}`)
+                .sort()
+            : []),
+        ],
+      };
+    };
+    const first = await t.exportNow();
+    await flush();
+    const tried = [look(t.jobs.submitted[0])];
+    t.jobs.exit(first.job_id, -1, stderr);
+    await flush(40);
+    tried.push(...t.jobs.submitted.slice(1).map(look));
+    const seen = {
+      attempts: tried,
+      decisions: restartDecisions().map((d) => d.record),
+      reason: listExportRecords()[0]?.restartReason ?? null,
+    };
+    for (const open of listExports()) cancelExport(open.job_id, "app");
+    await whenExportsSettle();
+    __resetExportQueue();
+    __resetProjectJobs();
+    __resetJobSupervisor();
+    useExportJob.setState({ calibrations: [] });
+    await resetTestDocuments();
+    return seen;
+  }
+
+  it("is started again one rung gentler when the PC ran short, as the same export drawn is, and the gentler rung still joins", async () => {
+    const drawn = await stopOnce(false, SHORT);
+    const joined = await stopOnce(true, SHORT);
+    expect(drawn).toMatchObject({ decisions: ["eligible"], reason: "memory_short" });
+    expect(drawn.attempts.map((attempt) => attempt.rung)).toEqual([0, 1]);
+    expect(joined.decisions).toEqual(drawn.decisions);
+    expect(joined.reason).toBe(drawn.reason);
+    expect(joined.attempts.map((attempt) => attempt.rung)).toEqual([0, 1]);
+    expect(joined.attempts.map((attempt) => attempt.joined)).toEqual([true, true]);
+  });
+
+  it("is not started again when it stops at its own ceiling, as the same export drawn is not", async () => {
+    const drawn = await stopOnce(false, OWN_CEILING);
+    const joined = await stopOnce(true, OWN_CEILING);
+    expect(drawn).toMatchObject({ decisions: ["no_route"], reason: null });
+    expect(drawn.attempts).toHaveLength(1);
+    expect(joined.decisions).toEqual(drawn.decisions);
+    expect(joined.attempts.map((attempt) => attempt.joined)).toEqual([true]);
+  });
+
+  it("on the graphics chip, streamed, where the read spends extra memory: started again once on the drawn export's own frugal command, byte for byte", async () => {
+    vi.mocked(findChip).mockImplementation(async (sizeClass) => ({
+      chip: {
+        maker: "amd",
+        adapter: { maker: "amd", device: "test", driver: "0" },
+        sizeClass,
+        ok: true,
+        result: "passed",
+        ssimMilli: 0,
+        ms: 0,
+      },
+      events: [],
+    }));
+    useExportJob.getState().setEngine("partition-pipes-v1");
+    const drawn = await stopOnce(false, OWN_CEILING);
+    const joined = await stopOnce(true, OWN_CEILING);
+    expect(drawn).toMatchObject({ decisions: ["eligible"], reason: "extra_memory" });
+    expect(joined.decisions).toEqual(drawn.decisions);
+    expect(joined.reason).toBe(drawn.reason);
+    expect(joined.attempts.map((attempt) => attempt.joined)).toEqual([true, false]);
+    expect(joined.attempts[0].command, "the joined export is not the drawn one").not.toEqual(
+      drawn.attempts[0].command,
+    );
+    expect(joined.attempts[1].command).toEqual(drawn.attempts[1].command);
   });
 });

@@ -15,6 +15,7 @@ import type { Timeline } from "./model";
 import { addClipsTool, addTextClipsTool } from "./placement";
 import {
   buildAudioRenderCommand,
+  buildLeanRenderCommand,
   buildRenderCommand,
   canvasDuration,
   exportDestination,
@@ -31,7 +32,9 @@ import {
   resolveClipSources,
   runRenderPlan,
   spendsExtraMemory,
+  type RenderPlan,
 } from "./render";
+import { readLeanFlags } from "./leanOptions";
 import { joinPath, ProjectStoreAccess, type FsLike } from "../tools/store";
 import { buildScene } from "../preview/scene";
 import {
@@ -1042,6 +1045,100 @@ describe("buildRenderCommand", () => {
     const foreign = { ...buildRenderCommand(one, "/x.mp4", { engine: "partition-pipes-v1" }) };
     expect(rebuildFrugal(foreign)).toBeNull();
     expect(spendsExtraMemory(foreign)).toBe(false);
+  });
+
+  // Fix 4 (joinSpans.ts) joins a span that is one layer's own picture instead of laying it over the black picture. Its command is not today's,
+  // so it is left out of a frugal build like the faster read: the app's restart after a memory stop and a start the plan knows will not fit
+  // run today's command byte for byte. It spends less memory than the overlays, not more, so it makes no export one that spends extra memory:
+  // a joined export is classed as the same export drawn is, and its memory stop takes the same row (exportAutoRestart.test.ts).
+  it("joins nothing in a frugal build: a joined export's frugal build, and its restart built frugal through the boundary, are today's command and ask nothing about the sources; and a joined export spends extra memory exactly when the same export drawn does (art-daddy/backlog#474, fix 4)", async () => {
+    const asked: string[][] = [];
+    // The app's reader of a source (sourceFacts.ts) is told by ffprobe that it decodes without see-through areas.
+    const runner = makeRunner((program, args) => {
+      asked.push([program, ...args]);
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          streams: [
+            {
+              codec_type: "video",
+              codec_name: "h264",
+              pix_fmt: "yuv420p",
+              width: 1920,
+              height: 1080,
+              avg_frame_rate: "30/1",
+              duration: "130",
+            },
+          ],
+          format: { duration: "130" },
+        }),
+        stderr: "",
+      };
+    });
+    const joins = (plan: RenderPlan): boolean =>
+      [plan.filterComplex, ...plan.assFiles.map((file) => file.content)].some((graph) =>
+        graph.includes("[joined]"),
+      );
+    const timeline = tl(
+      [
+        {
+          media_ref: "/video.mp4",
+          source_in: 0,
+          source_out: 130,
+          timeline_in: 0,
+          timeline_out: 130,
+        },
+        {
+          kind: "audio",
+          media_ref: "/a.wav",
+          source_in: 0,
+          source_out: 130,
+          timeline_in: 0,
+          timeline_out: 130,
+        },
+      ],
+      { width: 1920, height: 1080, fps: 30 },
+    );
+    // The graphics chip's streamed export also reads its intermediate on its slices: a frugal build leaves both out.
+    const encoders: { name: string; options: Any }[] = [
+      { name: "the processor", options: {} },
+      { name: "the chip", options: { mode: "fast", chip: "amd" } },
+    ];
+    for (const engine of ["file-sequence-v1", "partition-pipes-v1"] as const)
+      for (const { name, options: encoder } of encoders) {
+        const what = `${engine}, ${name}`;
+        const options = { engine, ...encoder };
+        // Today's command: the export as it is built when nothing is known about its sources (drawn), and that built frugal.
+        const drawn = buildRenderCommand(timeline, "/out.mp4", {
+          ...options,
+          lean: readLeanFlags(),
+        });
+        const today = buildRenderCommand(timeline, "/out.mp4", {
+          ...options,
+          lean: readLeanFlags(),
+          frugal: true,
+        });
+        expect(joins(drawn) || joins(today), what).toBe(false);
+        // Only the read of a streamed export's intermediate on its slices, when the chip encodes, spends extra memory (the test above).
+        const hungry = engine === "partition-pipes-v1" && name === "the chip";
+        expect(spendsExtraMemory(drawn), what).toBe(hungry);
+
+        asked.length = 0;
+        const joined = await buildLeanRenderCommand({ runner }, timeline, "/out.mp4", options);
+        expect(joins(joined), `${what}: the export joins its span`).toBe(true);
+        expect(asked.length, `${what}: the export asked the reader`).toBeGreaterThan(0);
+        expect(rebuildFrugal(joined), `${what}: the joined export built frugal`).toEqual(today);
+        expect(spendsExtraMemory(joined), `${what}: as the same export drawn`).toBe(hungry);
+
+        asked.length = 0;
+        const restart = await buildLeanRenderCommand({ runner }, timeline, "/out.mp4", {
+          ...options,
+          frugal: true,
+        });
+        expect(restart, `${what}: the restart after a memory stop`).toEqual(today);
+        expect(asked, `${what}: a frugal build asks nothing about its sources`).toEqual([]);
+        expect(spendsExtraMemory(restart), what).toBe(false);
+      }
   });
 
   it("keeps a 4K canvas on the streamed engine for a range export and for a lower delivery resolution", () => {

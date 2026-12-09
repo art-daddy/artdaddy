@@ -1054,6 +1054,10 @@ function atempoChain(tempo: number): number[] {
  *  plain record. */
 const rebuilders = new WeakMap<RenderPlan, (patch: Partial<ExportOptions>) => RenderPlan>();
 
+/** The same export with nothing joined (fix 4, joinSpans.ts): built without the answers about its sources, so every frame is drawn
+ *  over the black picture. Kept for a plan built with those answers only. */
+const unjoined = new WeakMap<RenderPlan, () => RenderPlan>();
+
 /** The same export built at another rung (exportPlan.ts), or null for a plan not made by
  *  `buildRenderCommand`. Only thread counts differ. */
 export function rebuildAtRung(plan: RenderPlan, rung: Rung): RenderPlan | null {
@@ -1069,19 +1073,24 @@ export function rebuildFrugal(plan: RenderPlan): RenderPlan | null {
 /** Whether an export's command spends extra memory for speed: its frugal build is a different command. Worked out, never
  *  declared (as `ladderOf` finds the rungs that are real), so a setting is covered by the restart and the plan
  *  (exportRestart.ts, the row `extra_memory`) the moment the builder leaves it out of a frugal build. False for a plan
- *  nothing here made, and for a frugal one. */
+ *  nothing here made, and for a frugal one. The one exception is fix 4's joined spans (joinSpans.ts): a frugal build
+ *  leaves them out so that it stays today's command, but they spend less memory than the overlays they replace, not
+ *  more, so the export is compared as it is drawn. A joined export spends extra memory exactly when the same export
+ *  drawn does, and a memory stop of it takes the row the drawn one takes. */
 export function spendsExtraMemory(plan: RenderPlan): boolean {
   // A frugal build that cannot be made has nothing to start again on: the export is planned and restarted as it always was.
   let frugal: RenderPlan | null;
+  let drawn: RenderPlan;
   try {
     frugal = rebuildFrugal(plan);
+    drawn = unjoined.get(plan)?.() ?? plan;
   } catch {
     return false;
   }
   // The command is its arguments, its steps and the graph and files it reads (a streamed graph travels in a file).
   const command = (one: RenderPlan) =>
     JSON.stringify([one.args, one.steps, one.audio, one.filterComplex, one.assFiles]);
-  return frugal !== null && command(plan) !== command(frugal);
+  return frugal !== null && command(drawn) !== command(frugal);
 }
 
 /** The same export on the processor's own encoder, whatever the plan had chosen (the graphics chip, or the faster
@@ -1157,6 +1166,15 @@ export function buildRenderCommand(
       if (!again.warnings.includes(warning)) again.warnings.push(warning);
     return again;
   });
+  if (options.lean?.opaque)
+    unjoined.set(plan, () =>
+      buildRenderCommand(
+        raw,
+        outPath,
+        { ...options, lean: { ...options.lean, opaque: undefined } },
+        window,
+      ),
+    );
   return plan;
 }
 
@@ -1728,10 +1746,14 @@ function buildSingleRenderCommand(
         : `color=${spec}:s=${cw}x${ch}:r=${fps}:d=${duration.toFixed(6)}`;
   // Fix 4 (joinSpans.ts, art-daddy/backlog#474): the spans of this command that are one layer's own picture, joined end to end with the
   // spans drawn as before, or null: every frame is drawn over the black picture. Only a command built with the lean render paths asks (a
-  // whole-timeline deliverable and every streamed part of one), never a plain Try again, a look, the sound, a streamed final or a capped render.
+  // whole-timeline deliverable and every streamed part of one), never a plain Try again, a look, the sound, a streamed final or a capped render,
+  // and never a frugal build (ExportOptions `frugal`): the app's restart after a memory stop, and a start the plan knows will not fit, run
+  // today's command byte for byte. Joining spends less memory than the overlays, so it makes no export one that spends extra memory
+  // (`spendsExtraMemory` compares the export as it is drawn): a joined export's memory stop takes the row the same export drawn takes.
   const joining =
     lean &&
     lean.plain !== true &&
+    !options.frugal &&
     !win &&
     !composed &&
     pass !== "audio" &&

@@ -19,7 +19,9 @@
 //   - WHAT IS SAID AND KEPT: one export, its second attempt, restarted as a gentler setting in the words of a memory restart; the stop is kept.
 // The picture is a moving test pattern on a 2560 x 1440 canvas for one second, delivered at 480p: a frame large enough for the read's extra
 // frames to stand clear of any noise in the peak, and few of them. A processor export of the same project spends nothing extra (its final
-// reads on one thread since #140's round 2), so nothing here would stop: render.test.ts and exportAutoRestart.test.ts pin that.
+// reads on one thread since #140's round 2), so nothing here would stop: render.test.ts and exportAutoRestart.test.ts pin that. Its one clip
+// fills the canvas and decodes opaque, so the export joins it as its own picture (fix 4, joinSpans.ts) and the restart, today's command,
+// draws it over the black picture: the same frames.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/extraMemoryRetry.smoke.e2e.ts
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -307,6 +309,12 @@ describe("an export that spent extra memory for speed and stopped at the memory 
     expect(second.run!.peak, label).toBeLessThanOrEqual(caps.cap!);
     expect(ended?.state, JSON.stringify(ended)).toBe("done");
     expect(restartDecisions().map((decision) => decision.record)).toEqual(["eligible"]);
+    // Fix 4 (joinSpans.ts, art-daddy/backlog#474): the one clip fills the canvas and its source decodes opaque, so the export joined it as its
+    // own picture; the restart, built frugal, drew it over the black picture as today's command does, and delivers the same frames (below).
+    const joined = (one: (typeof seen)[number]): boolean =>
+      (one.spec.meta.telemetry as { plan?: { lean?: { joined?: true } } }).plan?.lean?.joined ===
+      true;
+    expect(seen.map(joined), label).toEqual([true, false]);
 
     // TODAY'S FRAMES: every frame, and every byte (the encoder's own thread count did not move, so identical frames make identical bytes).
     const delivered = await ctx.store.exportPath("pattern.mp4");
