@@ -636,18 +636,79 @@ export const REVEAL_CASES: readonly RevealCase[] = [
     ],
   },
   {
-    // One run in its own colour: the export draws a caption whose runs carry their own look from its runs, whole,
-    // so the preview must not reveal it either. Round 1 of #467 split it into words in the preview only.
+    // One run in its own colour (art-daddy/backlog#480): the export reveals it a word at a time, each word in the run's
+    // colour, and the preview reveals the same words (it draws them in the caption's colour, the hub's row 11, as it
+    // draws the still captions: the two are compared for which words show). Round 2 of #467 drew it whole in both.
     name: "styled-one-run",
-    what: "a word-by-word caption written as one run in its own colour, drawn whole throughout",
+    what: "a word-by-word caption written as one run in its own colour, at each of its words",
     timeline: revealFrame(640, 40),
     reveal: {
       content: [{ text: "Like and subscribe", style: { color: "#ff0000" } }],
       animation: { build: "word-by-word" },
     },
-    stills: [15, 75, 165].map((frame): readonly [number, Extra] => [
+    stills: [
+      [15, { content: [{ text: "Like", style: { color: "#ff0000" } }] }],
+      [75, { content: [{ text: "Like and", style: { color: "#ff0000" } }] }],
+      [165, { content: [{ text: "Like and subscribe", style: { color: "#ff0000" } }] }],
+    ],
+  },
+  {
+    // Two runs in looks of their own (#480): each run's words come on one at a time. Before, the preview revealed a run
+    // at a time (both words of the first run at frame 30, where the export's step shows one) and the export drew the
+    // whole line throughout.
+    name: "styled-runs",
+    what: "a word-by-word caption of two runs in their own colours, two words each, at each of its words",
+    timeline: revealFrame(640, 40),
+    reveal: {
+      content: [
+        { text: "Like and", style: { color: "#ff2020" } },
+        { text: "subscribe now", style: { color: "#20ff20", bold: true } },
+      ],
+      animation: { build: "word-by-word" },
+    },
+    stills: [
+      [30, { content: [{ text: "Like", style: { color: "#ff2020" } }] }],
+      [60, { content: [{ text: "Like and", style: { color: "#ff2020" } }] }],
+      [
+        100,
+        {
+          content: [
+            { text: "Like and", style: { color: "#ff2020" } },
+            { text: "subscribe", style: { color: "#20ff20", bold: true } },
+          ],
+        },
+      ],
+      [
+        170,
+        {
+          content: [
+            { text: "Like and", style: { color: "#ff2020" } },
+            { text: "subscribe now", style: { color: "#20ff20", bold: true } },
+          ],
+        },
+      ],
+    ],
+  },
+  {
+    // A hero word, as add_captions writes one (#480): a run per word, one of them the hero. The export now reveals it
+    // at its time in the emphasis colour (it drew the whole line before). The preview draws a reveal's words in the
+    // emphasis colour (row 11), so the stills are drawn in it too: compared for which words show, not for colour.
+    name: "hero-word",
+    what: "a word-by-word caption written a run per word with a hero word, at each of its words",
+    timeline: revealFrame(640, 40),
+    reveal: {
+      content: [{ text: "Like" }, { text: "and", emphasis: true }, { text: "subscribe" }],
+      animation: { build: "word-by-word", emphasis: { kind: "color", color: "#ffd400" } },
+    },
+    stills: (
+      [
+        [15, "Like"],
+        [75, "Like and"],
+        [165, "Like and subscribe"],
+      ] as const
+    ).map(([frame, words]): readonly [number, Extra] => [
       frame,
-      { content: [{ text: "Like and subscribe", style: { color: "#ff0000" } }] },
+      { text: words, style: { size: 40, align: "left", anchor_v: "top", color: "#ffd400" } },
     ]),
   },
 ];
