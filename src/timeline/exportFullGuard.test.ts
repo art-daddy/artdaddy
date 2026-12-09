@@ -34,11 +34,14 @@
 // graphics chip encodes reads on the slices, a final the processor (x264) encodes reads on one thread again, so its plan and command go back byte
 // for byte to the shrink fixture's; and the watermark overlay ends with the video, the mark read one frame longer than the picture
 // (art-daddy/backlog#484), so every plan that carries the watermark moves. `exportFullGuard.join.sha256.json` was printed from the tree after those
-// two changes (JOIN_COMBINED), also kept untouched. Last (8 Dec 2026, phase 2 of art-daddy/backlog#474), the producers cut the lossless
+// two changes (JOIN_COMBINED), also kept untouched. Then (8 Dec 2026, phase 2 of art-daddy/backlog#474), the producers cut the lossless
 // intermediate into more slices, encoded on as many threads and read on as many when the graphics chip encodes: only the plans and the submitted
 // commands of streamed exports whose intermediate is sliced move (sections A and C), whichever encoder the final runs.
-// `exportFullGuard.slices.sha256.json` was printed from the tree after that change: it is the one the four sections below compare with.
-// Seven describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
+// `exportFullGuard.slices.sha256.json` was printed from the tree after that change (SLICES_COMBINED), also kept untouched. Last (9 Dec 2026,
+// art-daddy/backlog#474), the watermark is made once per export: read, decoded and scaled once and that frame repeated, where it was read, decoded
+// and scaled again for every frame (a frugal build still reads it for every frame), so only the plans that draw the watermark move (section A).
+// `exportFullGuard.mark.sha256.json` was printed from the tree after that change: it is the one the four sections below compare with.
+// Eight describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
 // nothing else.
 //
 // THE FRUGAL FIXTURE. `exportFullGuard.frugal.sha256.json` holds every plan of section A built frugal (render.ts `rebuildFrugal`, ExportOptions
@@ -138,7 +141,8 @@ import {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.slices.sha256.json";
+const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.mark.sha256.json";
+const SLICES_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.slices.sha256.json";
 const JOIN_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.join.sha256.json";
 const READ_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.read.sha256.json";
 const SHRINK_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.shrink.sha256.json";
@@ -148,9 +152,12 @@ const ALWAYS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.always.sha256.
 const OLD_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.sha256.json";
 const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
+/** The combined hash of the fixture printed after the watermark began to be made once per export (set once, when the fixture was made; see the
+ *  header). */
+const PINNED_COMBINED = "d72c50c89010c0678f1a9faa5c3c21c1b8d7563b7a210d14c1d0d813e7c9b12e";
 /** The combined hash of the fixture printed after the producers began to cut the streamed export's lossless intermediate into more slices, read on
- *  as many threads when the graphics chip encodes (set once, when the fixture was made; see the header). */
-const PINNED_COMBINED = "26cffb4fbe3ddd51f40ba457770bb6fa9c79211563a43d0c34575722a6eb27df";
+ *  as many threads when the graphics chip encodes, before the watermark was made once (kept as the record; see the header). */
+const SLICES_COMBINED = "26cffb4fbe3ddd51f40ba457770bb6fa9c79211563a43d0c34575722a6eb27df";
 /** The combined hash of the fixture printed after the streamed final began to read its intermediate on the producers' slices only when the graphics
  *  chip encodes, and the watermark began to end with the video, before the producers cut more slices (kept as the record; see the header). */
 const JOIN_COMBINED = "f5d0065a5bd518b4dead035cc427e02b5314fd6f625807d693900ca631edddab";
@@ -896,14 +903,17 @@ function pretendProbe(c: Canvas): LeanProbed {
   return { fmt: "yuv420p", source: [4000, 3000], scaled: [even(4000 * cover), even(3000 * cover)] };
 }
 
-/** A row's plan. `dress` changes the row's project before it is built (the budget walk describes its sources); absent, the project is the row's. */
+/** A row's plan. `dress` changes the row's project before it is built (the budget walk describes its sources); absent, the project is the row's.
+ *  `extra` adds options to the row's own (the describe of the watermark made once builds a plan with the mark read for every frame). */
 function buildA(
   row: ARow,
   dress: (timeline: Timeline) => Timeline = (timeline) => timeline,
+  extra: ExportOptions = {},
 ): RenderPlan {
   const make = (lean: LeanOptions | undefined): RenderPlan =>
     buildRenderCommand(dress(timelineOf(row.shape, row.canvas)), "/out.mp4", {
       ...optionsOf(row.opt),
+      ...extra,
       ...(lean ? { lean } : {}),
     });
   const asked = leanOf(row.opt.lean);
@@ -2411,7 +2421,7 @@ const MOVED_BY_THE_SLICES_BY_ENCODER = { A: { x264: 307, chip: 60 }, C: { x264: 
 describe("what cutting the intermediate into more slices moved: the fixture before it against the one printed after it", () => {
   const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
     const before = readFixture(JOIN_FIXTURE);
-    const now = readFixture();
+    const now = readFixture(SLICES_FIXTURE);
     const moved = Object.keys(now.hashes)
       .filter((key) => now.hashes[key] !== before.hashes[key])
       .sort();
@@ -2502,6 +2512,81 @@ describe("what cutting the intermediate into more slices moved: the fixture befo
       "the streamed calls that moved, by the final's encoder",
     ).toEqual(MOVED_BY_THE_SLICES_BY_ENCODER.C);
     expect(movedIn(moved, "C")).toEqual(reach);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What making the watermark once moved (art-daddy/backlog#474, 9 Dec 2026): the slices fixture against the one printed after it (both read from
+// disk)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures: every plan of section A that draws the watermark, and nothing else. The export
+ *  calls of section C carry no branding here and the encoder choice (B, D) cannot move. A later change of the rule shows up as a change of these
+ *  numbers. */
+const MOVED_BY_THE_MARK: Record<SectionName, number> = { A: 309, B: 0, C: 0, D: 0 };
+
+describe("what making the watermark once moved: the fixture before it against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(SLICES_FIXTURE);
+    const now = readFixture();
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps the fixture before it as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the earlier fixture's own lines").toBe(SLICES_COMBINED);
+    expect(before.combined).toBe(SLICES_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.slices.sha256.json",
+      combined: SLICES_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /the watermark began to be made once per export/,
+    );
+  });
+
+  it("has the same keys in both, and only the plans (A) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_MARK,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every plan of section A that draws the watermark, and no other; each one built with the mark read for every frame is the plan before it, byte for byte", () => {
+    const { before, now, moved } = both();
+    const reach: string[] = [];
+    let streamed = 0;
+    let onePass = 0;
+    for (const row of aRows()) {
+      let plan: RenderPlan;
+      try {
+        plan = buildA(row);
+      } catch {
+        // A refusal is the same refusal before and after.
+        expect(now.hashes[row.key], row.key).toBe(before.hashes[row.key]);
+        continue;
+      }
+      const marked = [plan.args, ...(plan.steps ?? []).map((step) => step.args)].some((args) =>
+        args.includes(BRANDS.wm().watermark!),
+      );
+      if (!marked) continue;
+      reach.push(row.key);
+      if (plan.transport === "partition-pipes-v1") streamed++;
+      else onePass++;
+      // The one thing that moved is how the mark is drawn: the same export with the mark read, decoded and scaled for every frame is the plan before.
+      expect(hashOf(buildA(row, undefined, { markEachFrame: true })), row.key).toBe(
+        before.hashes[row.key],
+      );
+    }
+    expect(streamed, "the walk reaches streamed plans that draw the mark").toBeGreaterThan(0);
+    expect(onePass, "the walk reaches one-pass plans that draw the mark").toBeGreaterThan(0);
+    expect(movedIn(moved, "A")).toEqual(reach.sort());
   });
 });
 
