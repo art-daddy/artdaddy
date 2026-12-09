@@ -30,13 +30,32 @@
 // from the tree after that change (SHRINK_COMBINED), also kept untouched. Then the final step of a streamed export began to read its lossless
 // intermediate on as many decoder threads as its producers cut it into slices (art-daddy/backlog#474): only the plans and the submitted commands
 // of streamed exports whose intermediate is sliced move (sections A and C), and `exportFullGuard.read.sha256.json` was printed from the tree after
-// that change (READ_COMBINED), also kept untouched. Last (8 Dec 2026, the QA of art-daddy/artdaddy#140), that read follows the encoder: a final the
+// that change (READ_COMBINED), also kept untouched. Then (8 Dec 2026, the QA of art-daddy/artdaddy#140), that read follows the encoder: a final the
 // graphics chip encodes reads on the slices, a final the processor (x264) encodes reads on one thread again, so its plan and command go back byte
 // for byte to the shrink fixture's; and the watermark overlay ends with the video, the mark read one frame longer than the picture
 // (art-daddy/backlog#484), so every plan that carries the watermark moves. `exportFullGuard.join.sha256.json` was printed from the tree after those
-// two changes: it is the one the four sections below compare with.
-// The last six describes read the files from disk and check that what differs between neighbours is what that change can reach and
+// two changes (JOIN_COMBINED), also kept untouched. Last (8 Dec 2026, phase 2 of art-daddy/backlog#474), the producers cut the lossless
+// intermediate into more slices, encoded on as many threads and read on as many when the graphics chip encodes: only the plans and the submitted
+// commands of streamed exports whose intermediate is sliced move (sections A and C), whichever encoder the final runs.
+// `exportFullGuard.slices.sha256.json` was printed from the tree after that change: it is the one the four sections below compare with.
+// Seven describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
 // nothing else.
+//
+// THE FRUGAL FIXTURE. `exportFullGuard.frugal.sha256.json` holds every plan of section A built frugal (render.ts `rebuildFrugal`, ExportOptions
+// `frugal`: the lean attempt the app starts again after a memory stop, and the build its check before a start picks when the memory is short),
+// printed from staging 0a8cffaf, the code the retry (art-daddy/artdaddy#152) landed with, before any later change (9 Dec 2026,
+// art-daddy/backlog#474). A frugal build is today's lean command, byte for byte: it is what an export falls back on when the memory runs short,
+// so a change that makes it hungrier breaks the retry's promise, whatever it does to the export it is built from. EVERY LATER CHANGE KEEPS
+// THIS FIXTURE AS IT IS: a change that moves one of its keys is wrong, never the fixture. Its combined hash is pinned below
+// (FRUGAL_COMBINED), and the last describe builds every frugal plan again and compares it key for key.
+//
+// THE BUDGET WALK (art-daddy/backlog#474, fix 3). Every section above builds with no memory ceiling, as every build outside the export's planner
+// does (render.ts `planned` reads the free memory and builds the export again under its ceiling, `rebuildWithin`), so none of them can see the
+// decoder budget (decoderBudget.ts). The describe after the frugal one builds every plan of section A again with its clips' sources described as
+// the export's load describes them (decodedFrames.ts), then under the ceilings of a PC with room and of one with little, and checks the budget's
+// rule on every one, every engine, route, rung, option and section export: the sources' description alone moves nothing (section A's hash); a
+// ceiling moves only the clips' decoder threads of a one-pass command the graphics chip encodes, never below today's count, and such a plan
+// spends extra memory; and every frugal build under a ceiling is the frugal fixture's, key for key. It reads the fixtures and writes nothing.
 //
 //   check mode (the default): every hash is recomputed and compared with the fixture: every key present and equal, no key extra.
 //   print mode: EXPORT_GUARD_PRINT=<absolute path of a NEW file> writes the hashes there (UTF-8, LF, keys sorted) and compares
@@ -74,6 +93,7 @@ import { __resetWorkGate } from "../tools/workGate";
 import type { Branding } from "./branding";
 import type { ChipLookup, ChipTestEvent, ChipVerdict } from "./chipTest";
 import type { ChoiceFacts } from "./exportChoice";
+import { DECODED_FRAME_FIELD } from "./decodedFrames";
 import {
   CHIP_PREFERENCE,
   type ChipMaker,
@@ -92,7 +112,7 @@ import {
   type ExportQuality,
   type ExportResolution,
 } from "./exportOptions";
-import type { Rung } from "./exportPlan";
+import { GIB, ceilingBytes, type Rung } from "./exportPlan";
 import {
   __resetExportQueue,
   cancelExport,
@@ -102,14 +122,24 @@ import {
   whenExportTelemetrySettles,
 } from "./exportQueue";
 import type { LeanOptions, LeanProbed } from "./leanOptions";
+import { clipKind } from "./helpers";
 import type { Clip, Timeline, Track } from "./model";
 import { setCanvasTool } from "./ops";
-import { buildRenderCommand, encoderOptions, intermediateSlices, type RenderPlan } from "./render";
+import {
+  buildRenderCommand,
+  encoderOptions,
+  intermediateSlices,
+  rebuildFrugal,
+  rebuildWithin,
+  spendsExtraMemory,
+  type RenderPlan,
+} from "./render";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.join.sha256.json";
+const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.slices.sha256.json";
+const JOIN_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.join.sha256.json";
 const READ_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.read.sha256.json";
 const SHRINK_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.shrink.sha256.json";
 const NOGUESS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.noguess.sha256.json";
@@ -118,9 +148,12 @@ const ALWAYS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.always.sha256.
 const OLD_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.sha256.json";
 const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
+/** The combined hash of the fixture printed after the producers began to cut the streamed export's lossless intermediate into more slices, read on
+ *  as many threads when the graphics chip encodes (set once, when the fixture was made; see the header). */
+const PINNED_COMBINED = "26cffb4fbe3ddd51f40ba457770bb6fa9c79211563a43d0c34575722a6eb27df";
 /** The combined hash of the fixture printed after the streamed final began to read its intermediate on the producers' slices only when the graphics
- *  chip encodes, and the watermark began to end with the video (set once, when the fixture was made; see the header). */
-const PINNED_COMBINED = "f5d0065a5bd518b4dead035cc427e02b5314fd6f625807d693900ca631edddab";
+ *  chip encodes, and the watermark began to end with the video, before the producers cut more slices (kept as the record; see the header). */
+const JOIN_COMBINED = "f5d0065a5bd518b4dead035cc427e02b5314fd6f625807d693900ca631edddab";
 /** The combined hash of the fixture printed after the streamed final began to read its intermediate on as many threads as it has slices, before the
  *  read followed the encoder (kept as the record; see the header). */
 const READ_COMBINED = "b7cf1a78d70913bfaba992cbd4d74375af8c9e71c9003fdd6c2aea2f93e40675";
@@ -134,6 +167,12 @@ const UHD60_COMBINED = "bc08c42d43115dfe367f62b03cd2fbdd6f2777701cfbe369ed911b9e
 const ALWAYS_COMBINED = "a4e4d59c61535a7fca8c8f5b22418195caffbba86499847ea0bbef56c90bd170";
 /** The combined hash of the fixture made on 0.28.0, which is kept as the record (see the header). */
 const OLD_COMBINED = "5050b04afc969defc30a2f767c351a22104aeb3717a708f4dd03d1392bacadf5";
+/** Every plan of section A built frugal, printed from staging 0a8cffaf and never printed again (THE FRUGAL FIXTURE in the header). */
+const FRUGAL_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.frugal.sha256.json";
+/** The combined hash of the frugal fixture, set once, when it was printed from staging 0a8cffaf (see the header). */
+const FRUGAL_COMBINED = "bc6ed8d1609944a0bcb71c252dddda9d0a1412b2be64dc9f340353bddb512884";
+/** Print mode for the frugal fixture alone: used once, on staging 0a8cffaf, to make it. */
+const FRUGAL_PRINT_TO = process.env.EXPORT_GUARD_FRUGAL_PRINT;
 const SEED = 20261118;
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -857,9 +896,13 @@ function pretendProbe(c: Canvas): LeanProbed {
   return { fmt: "yuv420p", source: [4000, 3000], scaled: [even(4000 * cover), even(3000 * cover)] };
 }
 
-function buildA(row: ARow): RenderPlan {
+/** A row's plan. `dress` changes the row's project before it is built (the budget walk describes its sources); absent, the project is the row's. */
+function buildA(
+  row: ARow,
+  dress: (timeline: Timeline) => Timeline = (timeline) => timeline,
+): RenderPlan {
   const make = (lean: LeanOptions | undefined): RenderPlan =>
-    buildRenderCommand(timelineOf(row.shape, row.canvas), "/out.mp4", {
+    buildRenderCommand(dress(timelineOf(row.shape, row.canvas)), "/out.mp4", {
       ...optionsOf(row.opt),
       ...(lean ? { lean } : {}),
     });
@@ -2258,7 +2301,7 @@ describe("what the read following the encoder and the watermark ending with the 
   const all = (): { shrink: Fixture; before: Fixture; now: Fixture; moved: string[] } => {
     const shrink = readFixture(SHRINK_FIXTURE);
     const before = readFixture(READ_FIXTURE);
-    const now = readFixture();
+    const now = readFixture(JOIN_FIXTURE);
     const moved = Object.keys(now.hashes)
       .filter((key) => now.hashes[key] !== before.hashes[key])
       .sort();
@@ -2349,4 +2392,315 @@ describe("what the read following the encoder and the watermark ending with the 
         shrink.hashes[key],
       );
   });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What cutting the intermediate into more slices moved (art-daddy/backlog#474, phase 2): the join fixture against the one printed after it (both
+// read from disk)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures. Only the producers' cut of the lossless intermediate changed (its `-slices`, and
+ *  its encode's threads with it) and the read of a final the graphics chip encodes, which follows the slices, so only the plans (section A) and the
+ *  submitted commands (section C) of streamed exports whose intermediate is sliced move, whichever encoder the final runs; the encoder choice (B, D)
+ *  cannot. A later change of the rule shows up as a change of these numbers. */
+const MOVED_BY_THE_SLICES: Record<SectionName, number> = { A: 367, B: 0, C: 700, D: 0 };
+/** The same keys of sections A and C by the encoder the final runs: the producers' cut moves whichever it is (on the processor its read stays on one
+ *  thread, so only the producers' commands move). */
+const MOVED_BY_THE_SLICES_BY_ENCODER = { A: { x264: 307, chip: 60 }, C: { x264: 420, chip: 280 } };
+
+describe("what cutting the intermediate into more slices moved: the fixture before it against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(JOIN_FIXTURE);
+    const now = readFixture();
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+  const finalEncoder = (plan: RenderPlan): string =>
+    plan.args[plan.args.lastIndexOf("-c:v") + 1] === "libx264" ? "x264" : "chip";
+
+  it("keeps the fixture before it as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the earlier fixture's own lines").toBe(JOIN_COMBINED);
+    expect(before.combined).toBe(JOIN_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.join.sha256.json",
+      combined: JOIN_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /cut the lossless intermediate into more slices/,
+    );
+  });
+
+  it("has the same keys in both, and only the plans (A) and the submitted commands (C) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    for (const name of ["B", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_SLICES,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every plan of section A that streams with a sliced intermediate, whichever encoder the final runs, and no other: none on one pass, none unsliced (8K)", () => {
+    const { moved } = both();
+    const reach: string[] = [];
+    const byEncoder: Record<string, number> = { x264: 0, chip: 0 };
+    let streamedUnsliced = 0;
+    for (const row of aRows()) {
+      let plan: RenderPlan;
+      try {
+        plan = buildA(row);
+      } catch {
+        continue; // a refusal is the same refusal before and after
+      }
+      if (plan.transport !== "partition-pipes-v1") continue;
+      const steps = plan.steps ?? [];
+      if (!steps.every((step) => step.args.includes("-slices"))) {
+        streamedUnsliced++;
+        continue;
+      }
+      reach.push(row.key);
+      byEncoder[finalEncoder(plan)]++;
+      // Every producer cuts at least eight slices, and encodes them on as many threads.
+      for (const step of steps) {
+        const codec = step.args.indexOf("-c:v");
+        const slices = step.args[step.args.indexOf("-slices") + 1];
+        expect(Number(slices), row.key).toBeGreaterThanOrEqual(8);
+        expect(step.args[step.args.indexOf("-threads:v", codec) + 1], row.key).toBe(slices);
+      }
+    }
+    expect(
+      streamedUnsliced,
+      "the walk reaches streamed plans the slices leave alone",
+    ).toBeGreaterThan(0);
+    expect(byEncoder, "the streamed plans that moved, by the final's encoder").toEqual(
+      MOVED_BY_THE_SLICES_BY_ENCODER.A,
+    );
+    expect(movedIn(moved, "A")).toEqual(reach.sort());
+  });
+
+  it("moved every export call of section C that streams a sliced intermediate, whichever encoder the final runs, and no other", () => {
+    const { now, moved } = both();
+    const reach = Object.keys(now.hashes)
+      .filter((key) => key.startsWith("C|"))
+      .filter((key) => {
+        const [w, h] = key.split("|")[1].split("@")[0].split("x").map(Number);
+        const streamed =
+          field(key, "eng") === "partition-pipes-v1" ||
+          (field(key, "eng") === "auto" && exceedsFileSequencePicture({ width: w, height: h }));
+        return streamed && intermediateSlices(w, h) > 0;
+      })
+      .sort();
+    // The door encodes on the chip when one passed its test and the call did not ask for Quality: both kinds move.
+    const onChip = (key: string) =>
+      field(key, "chip") === "amd" && field(key, "who") !== "menu-quality";
+    expect(
+      { x264: reach.filter((key) => !onChip(key)).length, chip: reach.filter(onChip).length },
+      "the streamed calls that moved, by the final's encoder",
+    ).toEqual(MOVED_BY_THE_SLICES_BY_ENCODER.C);
+    expect(movedIn(moved, "C")).toEqual(reach);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A frugal build is today's lean command: every plan of section A built frugal, against THE FRUGAL FIXTURE (see the header), printed from
+// staging 0a8cffaf and never printed again. Recomputed here, so a later change to the builder that moves a frugal command fails here.
+// ---------------------------------------------------------------------------------------------------------------------
+
+const FRUGAL_ABOUT =
+  "Every plan of section A built frugal (render.ts rebuildFrugal, ExportOptions frugal: the lean attempt the app starts again after a memory " +
+  "stop, and the build its check before a start picks when the memory is short), hashed whole like section A, printed from staging 0a8cffaf " +
+  "(art-daddy/artdaddy#152, the retry) on 9 Dec 2026 (art-daddy/backlog#474). A frugal build is today's lean command, byte for byte: " +
+  "never printed again, and no later change may move a key of it.";
+
+/** A row of section A built frugal: the plan `buildA` makes, rebuilt the way the app rebuilds it (`rebuildFrugal`), hashed whole. */
+function runFrugal(row: ARow): Digest {
+  try {
+    const lean = rebuildFrugal(buildA(row));
+    return digest(lean ?? { frugal: "none" }, []);
+  } catch (error) {
+    // A refusal is behaviour too: its message is what is pinned.
+    return digest({ threw: error instanceof Error ? error.message : String(error) }, ["threw"]);
+  }
+}
+
+describe("a frugal build is today's lean command: every plan of section A built frugal is what staging 0a8cffaf built", () => {
+  it("is the frugal fixture key for key, no key more, none less, and its combined hash is the pinned one", () => {
+    const now: Record<string, string> = {};
+    for (const row of aRows()) now[`F|${row.key.slice("A|".length)}`] = runFrugal(row).hash;
+    if (FRUGAL_PRINT_TO) {
+      const hashes: Record<string, string> = {};
+      for (const key of Object.keys(now).sort()) hashes[key] = now[key];
+      const sections = { F: { count: Object.keys(hashes).length } };
+      const text = `${JSON.stringify({ format: 1, about: FRUGAL_ABOUT, sections, combined: combinedOf(hashes), hashes }, null, 1)}\n`;
+      mkdirSync(dirname(FRUGAL_PRINT_TO), { recursive: true });
+      writeFileSync(FRUGAL_PRINT_TO, text, { encoding: "utf8" });
+      return;
+    }
+    const fixture = readFixture(FRUGAL_FIXTURE);
+    expect(fixture.format).toBe(1);
+    expect(fixture.sections.F?.count, "the frugal fixture's own count").toBe(
+      Object.keys(fixture.hashes).length,
+    );
+    expect(
+      fixture.combined,
+      "the frugal fixture's combined hash is the hash of its own lines",
+    ).toBe(combinedOf(fixture.hashes));
+    expect(fixture.combined, "the frugal fixture is not the one pinned in this file").toBe(
+      FRUGAL_COMBINED,
+    );
+    const keys = [...new Set([...Object.keys(fixture.hashes), ...Object.keys(now)])].sort();
+    const differ = keys.filter((key) => fixture.hashes[key] !== now[key]);
+    expect(
+      differ.length,
+      `${differ.length} of ${keys.length} frugal plans differ from staging 0a8cffaf's (${differ.filter((key) => now[key] === undefined).length} no longer built, ${differ.filter((key) => fixture.hashes[key] === undefined).length} not in the fixture). The first: ${differ.slice(0, 10).join(" ; ")}`,
+    ).toBe(0);
+  }, 1_500_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// THE BUDGET WALK (art-daddy/backlog#474, fix 3; see the header): every plan of section A with its sources described, built again under a ceiling
+// the way the export's planner builds it (render.ts `rebuildWithin`), against today's plan, section A's fixture and the frugal fixture. It reads
+// the two fixtures and writes nothing.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** The free memory of a PC with room (its ceiling is the 8 GiB cap) and of one with little (a ceiling of 2.25 GiB). */
+const BUDGET_FREE_GIB = [32, 3] as const;
+
+/** The project with each video clip's source described as the export's load describes it (decodedFrames.ts `noteDecodedFrames`): a picture
+ *  of the canvas's size at 8 bits 4:2:0. */
+function withSourceFrames(timeline: Timeline): Timeline {
+  const { width, height } = timeline.canvas;
+  for (const track of timeline.tracks ?? [])
+    for (const clip of track.clips ?? [])
+      if (clipKind(clip) === "video")
+        (clip as Any)[DECODED_FRAME_FIELD] = { width, height, pixFmt: "yuv420p" };
+  return timeline;
+}
+
+/** Every `-i` of a command, with its own options: what comes before it since the input before it. */
+function inputsOf(args: readonly string[]): { path: string; options: string[] }[] {
+  const out: { path: string; options: string[] }[] = [];
+  let start = 0;
+  args.forEach((arg, index) => {
+    if (arg !== "-i") return;
+    out.push({ path: args[index + 1], options: args.slice(start, index) });
+    start = index + 2;
+  });
+  return out;
+}
+
+/** An input's decoder threads (null: none named, ffmpeg's own count) and its other options. */
+function decoderThreadsOf(options: readonly string[]): { threads: number | null; rest: string[] } {
+  const at = options.lastIndexOf("-threads:v");
+  return {
+    threads: at >= 0 ? Number(options[at + 1]) : null,
+    rest: at >= 0 ? [...options.slice(0, at), ...options.slice(at + 2)] : [...options],
+  };
+}
+
+/** A plan's frugal build, hashed as the frugal fixture hashes it (`runFrugal`). */
+function frugalHashOf(plan: RenderPlan): string {
+  try {
+    return digest(rebuildFrugal(plan) ?? { frugal: "none" }, []).hash;
+  } catch (error) {
+    return digest({ threw: error instanceof Error ? error.message : String(error) }, ["threw"])
+      .hash;
+  }
+}
+
+describe("the budget walk: what a memory ceiling moves in every plan of section A, and that a frugal build never takes it (art-daddy/backlog#474, fix 3)", () => {
+  it("moves only the clips' decoder threads of a one-pass command the graphics chip encodes, never below today's count, and such a plan spends extra memory; every frugal build under a ceiling is the frugal fixture's", () => {
+    const main = readFixture();
+    const frugal = readFixture(FRUGAL_FIXTURE);
+    const moved: Record<string, number> = {};
+    let rows = 0;
+    let refused = 0;
+    let movedPlans = 0;
+    for (const row of aRows()) {
+      rows++;
+      const key = row.key;
+      const frugalKey = `F|${key.slice("A|".length)}`;
+      let today: RenderPlan;
+      try {
+        today = buildA(row, withSourceFrames);
+      } catch (error) {
+        // A refusal is the same refusal whatever its sources are: section A's message, and the frugal fixture's.
+        const threw = digest({ threw: error instanceof Error ? error.message : String(error) }, [
+          "threw",
+        ]).hash;
+        expect(threw, `${key}: refused otherwise`).toBe(main.hashes[key]);
+        expect(threw, `${frugalKey}: refused otherwise`).toBe(frugal.hashes[frugalKey]);
+        refused++;
+        continue;
+      }
+      // Without a ceiling the sources' description is never read: the plan is section A's, byte for byte.
+      expect(hashOf(today), `${key}: the description of its sources alone moved the plan`).toBe(
+        main.hashes[key],
+      );
+      const onePassOnChip =
+        (today.encoder ?? "").startsWith("chip-") && !today.transport && !today.steps?.length;
+      for (const free of BUDGET_FREE_GIB) {
+        const what = `${key} at ${free} GiB free`;
+        const within = rebuildWithin(today, ceilingBytes(free * GIB));
+        if (!within) throw new Error(`${what}: no plan under the ceiling`);
+        // Its frugal build is today's lean command: the frugal fixture's, whatever the ceiling.
+        expect(frugalHashOf(within), `${what}: its frugal build`).toBe(frugal.hashes[frugalKey]);
+        if (within === today) continue;
+        // Moved: only a one-pass command the graphics chip encodes,
+        expect(onePassOnChip, `${what}: not a one-pass command the graphics chip encodes`).toBe(
+          true,
+        );
+        // only its arguments,
+        expect(hashOf({ ...within, args: [] }), `${what}: more than its arguments`).toBe(
+          hashOf({ ...today, args: [] }),
+        );
+        const tail = (args: readonly string[]) => args.slice(args.lastIndexOf("-i") + 2);
+        expect(tail(within.args), `${what}: its graph, maps, encoder or output`).toEqual(
+          tail(today.args),
+        );
+        // of them only the decoder threads of its clips' videos, each raised above today's count,
+        const before = inputsOf(today.args);
+        const after = inputsOf(within.args);
+        expect(
+          after.map((input) => input.path),
+          `${what}: its inputs`,
+        ).toEqual(before.map((input) => input.path));
+        const clips = new Set(today.sources.map((source) => source.path));
+        let raised = 0;
+        after.forEach((input, at) => {
+          const now = decoderThreadsOf(input.options);
+          const then = decoderThreadsOf(before[at].options);
+          expect(now.rest, `${what}: the other options of ${input.path}`).toEqual(then.rest);
+          if (now.threads === then.threads) return;
+          expect(
+            clips.has(input.path) && !today.stillImages.includes(input.path),
+            `${what}: ${input.path} is not a clip's video`,
+          ).toBe(true);
+          expect(
+            now.threads ?? Infinity,
+            `${what}: ${input.path} below today's count`,
+          ).toBeGreaterThan(then.threads ?? Infinity);
+          raised++;
+        });
+        expect(raised, what).toBeGreaterThan(0);
+        // and it spends extra memory: a stop at the memory cap starts it again frugal, on the command checked above.
+        expect(spendsExtraMemory(within), `${what}: spends extra memory`).toBe(true);
+        movedPlans++;
+        const kind = `${free} GiB free|${canvasId(row.canvas)}|${row.shape}|${today.encoder}|rung ${today.rung ?? 0}`;
+        moved[kind] = (moved[kind] ?? 0) + 1;
+      }
+    }
+    console.log(
+      `[budget walk] ${rows} plans of section A (${refused} refused), ${movedPlans} moved under the ${BUDGET_FREE_GIB.length} ceilings, by kind: ${JSON.stringify(moved, null, 1)}`,
+    );
+    expect(rows, "every key of the frugal fixture is walked").toBe(
+      Object.keys(frugal.hashes).length,
+    );
+    // The rule is not vacuous: the walk reaches plans the budget moves.
+    expect(movedPlans).toBeGreaterThan(0);
+  }, 1_500_000);
 });

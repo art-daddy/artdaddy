@@ -178,6 +178,7 @@ export async function exportTool(
     minRung: Rung;
     processor?: true;
     plain?: true;
+    frugal?: true;
     restart?: RestartLink;
   },
   placed?: MovedTo,

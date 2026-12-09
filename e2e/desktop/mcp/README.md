@@ -29,6 +29,12 @@ and the logs say only whether a project id was set, never which.
 
 Output: `reports/qa/mcp/run-<stamp>/report.json`. Waits go to the shared timing file (`e2e/lib/timing.mjs`).
 
+The lanes that start the app through `app.mjs` (`App`) drive its page over the WebView2 debugging port only through a
+connection proven to be that app's: `connectOwnPage` (`scripts/uisweep/lib/appOwner.mjs`) reads the port's holder before
+the page list is asked for and again before the connection is handed back, and it must be a child of the app's process
+(art-daddy/artdaddy#136, round 3). A start whose menu bar never came up keeps no connection, and quitting reconnects the
+same way instead of reusing one that was not proven.
+
 The panel's words for the other ways a port can be lost (another copy of ArtDaddy, a port Windows reserved), the
 setups' Copy and Install, and an agent talking to a signed-out app are the browser lane's: `e2e/ui/mcp/panel.spec.ts`.
 

@@ -2,8 +2,9 @@
 //
 // A partition producer's last stage is an FFV1 encode, and intermediateSlices() decides how many slices it is cut into. ffv1
 // REFUSES a slice count it dislikes ("Unsupported number 4 of slices requested") and a refusal ends the export, so the rule
-// is only as good as what the shipped ffmpeg accepts. For every size the rule slices, the sliced encode must succeed and
-// must decode to exactly the frames the single-thread encode decodes to; every size it leaves alone must still encode on one
+// is only as good as what the shipped ffmpeg accepts. For every size the rule slices, the sliced encode must succeed, must
+// decode to exactly the frames the single-thread encode decodes to, and must be cut into the count asked for (ffv1's grid, read
+// from the file); every size it leaves alone must still encode on one
 // thread (that is the fallback, and what every export did before). Frames carry noise so a slice cannot be trivially empty,
 // and several sizes span the encoder's keyframe interval so state carried from frame to frame is exercised too.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/intermediateSlices.smoke.e2e.ts
@@ -99,6 +100,28 @@ async function frameHashes(file: string): Promise<string[]> {
     .map((line) => line.split(",").at(-1)!.trim());
 }
 
+/** How many slices ffv1 really cut a file into: its grid of columns by rows, from the line its decoder prints at debug level. */
+async function slicesIn(file: string): Promise<number> {
+  const r = await nodeRunner.run("ffmpeg", [
+    "-nostdin",
+    "-debug",
+    "pict",
+    "-loglevel",
+    "debug",
+    "-i",
+    file,
+    "-frames:v",
+    "1",
+    "-f",
+    "null",
+    "-",
+  ]);
+  expect(r.code, r.stderr.slice(-600)).toBe(0);
+  const grid = /global: ver:[\d.]+,.* slices:(\d+)x(\d+)/.exec(r.stderr);
+  expect(grid, r.stderr.slice(0, 1200)).not.toBeNull();
+  return Number(grid![1]) * Number(grid![2]);
+}
+
 describe("sliced lossless intermediate against the shipped ffmpeg", () => {
   it("the walk reaches both sides of the rule, or it proves nothing about the boundary", () => {
     const sliced = sizes.filter(([w, h]) => intermediateSlices(w, h) > 0).length;
@@ -124,6 +147,8 @@ describe("sliced lossless intermediate against the shipped ffmpeg", () => {
         sliced,
       );
       expect(await frameHashes(sliced), label).toEqual(expected);
+      // ffv1 cut it into the count asked for, not a grid of its own choosing
+      expect(await slicesIn(sliced), label).toBe(slices);
     } finally {
       await fsp.rm(sliced, { force: true });
       await fsp.rm(reference, { force: true });

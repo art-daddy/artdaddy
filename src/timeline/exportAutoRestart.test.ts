@@ -21,7 +21,10 @@ import type { ClientToolContext } from "../tools/context";
 import { __resetProjectJobs } from "../tools/genJobs";
 import { __resetJobSupervisor, __setJobSupervisor } from "../tools/jobSupervisor";
 import { joinPath, ProjectStoreAccess } from "../tools/store";
+import { findChip } from "./chipTest";
+import { __resetDecodedFrames } from "./decodedFrames";
 import { ensureTimeline } from "./engine";
+import { chipVideoArgs } from "./exportEncoder";
 import { attempts, ID_ENTRY_POINTS } from "./exportAttempts";
 import {
   __resetExportQueue,
@@ -36,6 +39,7 @@ import {
   manageExportsTool,
   offerExportRetry,
   restartDecisions,
+  restartWords,
   retryExport,
   submitExport,
   waitForExports,
@@ -1212,6 +1216,400 @@ describe("every entry point that takes a job id works with either attempt's id o
       await cases[entry](await restarted());
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+// art-daddy/backlog#474: an export whose command spent extra memory for speed (the streamed final's read of its intermediate on its slices,
+// which since #140's round 2 is the read of a final the graphics chip encodes) and stopped at its own ceiling. The app process is played here;
+// what is checked is what the queue hands it, the row, the words and what this PC keeps of the stop.
+describe("an export whose command spent extra memory for speed", () => {
+  const CONCAT = ["-f", "concat", "-safe", "1", "-i", "segments.ffconcat"];
+  /** The streamed final's command (the last of the job's commands), where it names its read's decoder threads, and its encoder. */
+  const finalOf = (spec: { args: string[]; steps?: string[][] }) => {
+    const commands = [spec.args, ...(spec.steps ?? [])];
+    const final = commands[commands.length - 1];
+    const at = final.findIndex((_, i) => CONCAT.every((token, o) => final[i + o] === token)) - 1;
+    expect(final[at - 1], "the final names its read's threads").toBe("-threads:v");
+    return { commands, at, threads: final[at], codec: final[final.lastIndexOf("-c:v") + 1] };
+  };
+  /** The slices the producers cut the intermediate into (every command before the final), which they all agree on. */
+  const producersSlices = (commands: string[][]) => {
+    const counts = commands
+      .slice(0, -1)
+      .filter((command) => command.includes("-slices"))
+      .map((command) => command[command.indexOf("-slices") + 1]);
+    expect(counts.length, "the producers cut the intermediate into slices").toBeGreaterThan(0);
+    expect(new Set(counts).size, "every producer cuts it alike").toBe(1);
+    expect(Number(counts[0]), "into several").toBeGreaterThan(1);
+    return counts[0];
+  };
+  /** Each producer's slices and its lossless encode's threads (the `-threads:v` after its `-c:v`), for every producer that slices. */
+  const producerEncodes = (commands: string[][]) =>
+    commands
+      .slice(0, -1)
+      .filter((command) => command.includes("-slices"))
+      .map((command) => ({
+        slices: command[command.indexOf("-slices") + 1],
+        threads: command[command.indexOf("-threads:v", command.indexOf("-c:v")) + 1],
+      }));
+  /** Today's lean command (ExportOptions `frugal`): its producers cut the 4 slices staging's producers cut before #148 made the count 8,
+   *  encoded on as many threads, and its final reads on one thread. Written out here, not read from render.ts: the lean attempt is held to
+   *  what staging ran. */
+  const LEAN = { slices: "4", threads: "4" };
+  /** An export's lean attempt: its final reads on one thread and every producer cuts today's lean slices. */
+  const expectLean = (spec: { args: string[]; steps?: string[][] }, what: string) => {
+    const lean = finalOf(spec);
+    expect(lean.threads, `${what}: the final reads on one thread`).toBe("1");
+    const encodes = producerEncodes(lean.commands);
+    expect(encodes.length, `${what}: its producers slice the intermediate`).toBeGreaterThan(0);
+    for (const encode of encodes)
+      expect(encode, `${what}: its producers keep today's lean slices`).toEqual(LEAN);
+    return lean;
+  };
+  // This PC's graphics chip passed its test at every size: the app's own rule puts these exports on it.
+  beforeEach(() => {
+    vi.mocked(findChip).mockImplementation(async (sizeClass) => ({
+      chip: {
+        maker: "amd",
+        adapter: { maker: "amd", device: "test", driver: "0" },
+        sizeClass,
+        ok: true,
+        result: "passed",
+        ssimMilli: 0,
+        ms: 0,
+      },
+      events: [],
+    }));
+  });
+  afterEach(() => {
+    vi.mocked(findChip).mockImplementation(async () => ({ chip: null, events: [] }));
+  });
+  const PEAK = 3_865_470_566;
+  const OWN_CEILING = `${resident(PEAK)}native render failed: render resident memory budget exceeded: sampled=${PEAK}, limit=3758096384\n`;
+
+  afterEach(() => useExportJob.getState().setEngine("auto"));
+
+  it("stops at its own ceiling early, starts again once on today's command with today's words, and the next export of its kind on this PC is built that way at once", async () => {
+    const t = await setup();
+    useExportJob.getState().setEngine("partition-pipes-v1");
+    const first = await t.exportNow();
+    await flush();
+    const before = finalOf(t.jobs.submitted[0]);
+    expect(before.codec, "the export runs on the chip").toBe(chipVideoArgs("amd", "medium").codec);
+    expect(
+      before.threads,
+      "the export reads its intermediate on as many threads as its producers cut it into slices",
+    ).toBe(producersSlices(before.commands));
+    t.jobs.exit(first.job_id, -1, OWN_CEILING);
+    await flush(40);
+
+    // Started again once, by itself, as the same export on today's lean command: the read on one thread and the producers' 4 slices on as
+    // many threads, every other argument the same (and the staging file's name, which carries a random part).
+    expect(t.jobs.submitted).toHaveLength(2);
+    const after = expectLean(t.jobs.submitted[1], "the restart");
+    const staged = (commands: string[][]) =>
+      commands.map((command) =>
+        command.map((arg) => arg.replace(/\.[a-z0-9]{1,6}\.partial$/, ".X.partial")),
+      );
+    const put = staged(after.commands);
+    put[put.length - 1][after.at] = before.threads;
+    // the export's own slices and encode threads put back in every producer that slices
+    const own = producerEncodes(before.commands)[0];
+    expect(
+      Number(own.slices),
+      "the export's own producers cut more than the lean count",
+    ).toBeGreaterThan(Number(LEAN.slices));
+    for (const command of put.slice(0, -1))
+      if (command.includes("-slices")) {
+        command[command.indexOf("-slices") + 1] = own.slices;
+        command[command.indexOf("-threads:v", command.indexOf("-c:v")) + 1] = own.threads;
+      }
+    expect(put).toEqual(staged(before.commands));
+    expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+    const [row] = listExportRecords();
+    expect(row).toMatchObject({
+      state: "running",
+      attempt: 2,
+      restarted: "gentler_setting",
+      restartReason: "extra_memory",
+    });
+    // Nothing new is said: the card's line and the assistant's note are a memory restart's own.
+    const words = restartWords(row.restartReason);
+    expect(words).toEqual(restartWords("memory_short"));
+    const [listed] = await outcomes();
+    expect(listed).toMatchObject({
+      job_id: first.job_id,
+      attempt: 2,
+      restarted: "gentler_setting",
+    });
+    expect(listed.note).toMatch(/same job_id/);
+
+    // This PC keeps the stop: a peak those settings reached, the limit it stopped at at least, with no time and no file.
+    await whenExportTelemetrySettles();
+    expect(useExportJob.getState().calibrations).toEqual([
+      expect.objectContaining({
+        engine: "partition-pipes-v1",
+        settings: "extra_memory",
+        stopped: true,
+        elapsedSeconds: 0,
+        finalBytes: 0,
+        memoryBytes: PEAK,
+      }),
+    ]);
+    t.jobs.exit(t.jobs.submitted[1].id, 0);
+    await whenExportsSettle();
+    await whenExportTelemetrySettles();
+
+    // The next export of the same project on the same PC with as little room: today's command at once, no stop to pay for first.
+    pc.available = 4 * GIB;
+    const next = await t.exportNow("again");
+    await flush();
+    expect(t.jobs.submitted).toHaveLength(3);
+    expectLean(t.jobs.submitted[2], "the next export of its kind, built frugal at once");
+    t.jobs.exit(next.job_id, 0);
+    await whenExportsSettle();
+    // With room for what the stop reached, the faster read runs again.
+    pc.available = 8 * GIB;
+    const roomy = await t.exportNow("roomy");
+    await flush();
+    const fourth = finalOf(t.jobs.submitted[3]);
+    expect(fourth.threads).toBe(producersSlices(fourth.commands));
+    t.jobs.exit(roomy.job_id, 0);
+    await whenExportsSettle();
+  });
+
+  it("is not started again a second time: a stop of today's command after it is final, in the words of a second memory stop", async () => {
+    const t = await setup();
+    useExportJob.getState().setEngine("partition-pipes-v1");
+    const first = await t.exportNow();
+    await flush();
+    t.jobs.exit(first.job_id, -1, OWN_CEILING);
+    await flush(40);
+    const second = t.jobs.submitted[1].id;
+    t.jobs.exit(second, -1, OWN_CEILING);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(2);
+    expect(restartDecisions().map((d) => d.record)).toEqual(["eligible", "second"]);
+    expect(listExportRecords()[0]).toMatchObject({
+      job_id: second,
+      state: "failed",
+      attempt: 2,
+      restartReason: "extra_memory",
+    });
+    // the stop of today's command is not kept as a stop of the faster settings
+    await whenExportTelemetrySettles();
+    expect(
+      useExportJob.getState().calibrations.filter((sample) => sample.stopped === true),
+    ).toHaveLength(1);
+  });
+
+  it("is built on today's command at once, and asked nothing about memory, where a peak the faster read reached here no longer fits", async () => {
+    const t = await setup();
+    const told: string[] = [];
+    __setExportConfirmationForTests(async (message) => {
+      told.push(message);
+      return "continue";
+    });
+    try {
+      useExportJob.getState().setEngine("partition-pipes-v1");
+      const first = await t.exportNow();
+      await flush();
+      const built = finalOf(t.jobs.submitted[0]);
+      expect(built.threads).toBe(producersSlices(built.commands));
+      const descriptor = (t.jobs.submitted[0].meta.telemetry as Any).calibration;
+      t.jobs.exit(first.job_id, 0);
+      await whenExportsSettle();
+      // What this PC measured of a run of it with more room: the faster read peaked at 3.5 GiB.
+      useExportJob.getState().rememberCalibration({
+        ...descriptor,
+        settings: "extra_memory",
+        elapsedSeconds: 60,
+        finalBytes: 10_000_000,
+        memoryBytes: 3.5 * GIB,
+        temporaryBytes: 1_000_000,
+      });
+      // Three quarters of 4 GiB is 3 GiB: no room for it now. Today's command is built, and the pre-start check judges today's command.
+      pc.available = 4 * GIB;
+      const tight = await t.exportNow("tight");
+      await flush();
+      expect(t.jobs.submitted).toHaveLength(2);
+      expectLean(t.jobs.submitted[1], "the export built frugal at once");
+      expect(told).toEqual([]);
+      t.jobs.exit(tight.job_id, 0);
+      await whenExportsSettle();
+    } finally {
+      __setExportConfirmationForTests(null);
+    }
+  });
+  it("is not started again when the person asked it to stop, or once a quarter of it was made; the same stop earlier is", async () => {
+    const t = await setup();
+    useExportJob.getState().setEngine("partition-pipes-v1");
+    const cancelled = await t.exportNow();
+    await flush();
+    expect(cancelExport(cancelled.job_id, "person_card")).toBe(true);
+    t.jobs.exit(cancelled.job_id, -1, OWN_CEILING);
+    await flush(40);
+    expect(await whenExportEnds(cancelled.job_id)).toMatchObject({ state: "cancelled" });
+    expect(t.jobs.submitted).toHaveLength(1);
+
+    const late = await t.exportNow("late");
+    await flush();
+    useExportJob.getState().update({ fraction: 0.6, step: 0, steps: 2 });
+    t.jobs.exit(late.job_id, -1, OWN_CEILING);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(2);
+    expect(restartDecisions().at(-1)?.record).toBe("late");
+
+    // the same stop before a quarter of it was made, with nobody asking it to stop: started again
+    const early = await t.exportNow("early");
+    await flush();
+    useExportJob.getState().update({ fraction: 0.1, step: 0, steps: 2 });
+    t.jobs.exit(early.job_id, -1, OWN_CEILING);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(4);
+    expect(restartDecisions().at(-1)?.record).toBe("eligible");
+    expectLean(t.jobs.submitted[3], "the early stop's restart");
+    t.jobs.exit(t.jobs.submitted[3].id, 0);
+    await whenExportsSettle();
+  });
+});
+
+// art-daddy/backlog#474, fix 3: a one-pass export the graphics chip encodes, planned on a PC whose free memory is read, gives its clips' decoders
+// the threads a share of that memory's ceiling holds (decoderBudget.ts). Those threads spend extra memory for speed, so the retry's rule holds them:
+// an export of them that stops at the memory cap starts again once on today's command, never on the same one, and the next export of its kind is
+// built on today's command at once while the peak they reached does not fit. The app process is played here, as above.
+describe("an export whose clips' decoders the memory budget raised", () => {
+  const PEAK = 3_865_470_566;
+  const OWN_CEILING = `${resident(PEAK)}native render failed: render resident memory budget exceeded: sampled=${PEAK}, limit=3758096384\n`;
+  /** The decoder threads named by the inputs of the one source the clips play, in a one-pass command: one for each of its pictures (the
+   *  sounds linked to them name none, and a count left to ffmpeg would name none either). */
+  const clipThreads = (args: readonly string[]): number[] => {
+    const out: number[] = [];
+    let start = 0;
+    args.forEach((arg, index) => {
+      if (arg !== "-i") return;
+      const own = args.slice(start, index);
+      start = index + 2;
+      if (!args[index + 1].endsWith("a.mp4")) return;
+      const at = own.lastIndexOf("-threads:v");
+      if (at >= 0) out.push(Number(own[at + 1]));
+    });
+    return out;
+  };
+  /** A command with its inputs' decoder threads and the staging file's random part set aside: what an export and its restart share. */
+  const besidesThreads = (args: readonly string[]): string[] => {
+    const last = args.lastIndexOf("-i");
+    return args
+      .filter(
+        (arg, index) => index > last || (arg !== "-threads:v" && args[index - 1] !== "-threads:v"),
+      )
+      .map((arg) => arg.replace(/\.[a-z0-9]{1,6}\.partial$/, ".X.partial"));
+  };
+  // This PC's graphics chip passed its test at every size: the app's own rule puts these exports on it.
+  beforeEach(() => {
+    __resetDecodedFrames();
+    vi.mocked(findChip).mockImplementation(async (sizeClass) => ({
+      chip: {
+        maker: "amd",
+        adapter: { maker: "amd", device: "test", driver: "0" },
+        sizeClass,
+        ok: true,
+        result: "passed",
+        ssimMilli: 0,
+        ms: 0,
+      },
+      events: [],
+    }));
+  });
+  afterEach(() => {
+    vi.mocked(findChip).mockImplementation(async () => ({ chip: null, events: [] }));
+    __resetDecodedFrames();
+  });
+
+  it("starts again once on today's command after a stop at the memory cap, never on the same one, and builds the next export of its kind on today's command at once while the peak it reached does not fit", async () => {
+    const t = await setup();
+    // Fourteen cuts of the one source, one after another: a 2-minute edit's shape, one pass on the chip.
+    await addClipsTool(
+      {
+        entries: Array.from({ length: 13 }, (_, index) => ({
+          media_ref: "a.mp4",
+          timeline_in: 60 * (index + 1),
+          timeline_out: 60 * (index + 2),
+        })),
+      },
+      t.nextPage(),
+    );
+    const told: string[] = [];
+    __setExportConfirmationForTests(async (message) => {
+      told.push(message);
+      return "continue";
+    });
+    try {
+      pc.available = 32 * GIB;
+      const first = await t.exportNow();
+      await flush();
+      const before = t.jobs.submitted[0];
+      expect(before.steps ?? [], "one pass").toEqual([]);
+      expect(before.args[before.args.lastIndexOf("-c:v") + 1], "on the chip").toBe(
+        chipVideoArgs("amd", "medium").codec,
+      );
+      // The probe of the source says 1920 x 1080 and names no pixel format (3 bytes a pixel): six threads a clip fit in a quarter of the
+      // 8 GiB ceiling of 32 GiB free, against today's one for fourteen clips. Written out here, not read from decoderBudget.ts.
+      expect(clipThreads(before.args)).toEqual(Array(14).fill(6));
+      t.jobs.exit(first.job_id, -1, OWN_CEILING);
+      await flush(40);
+
+      // Started again once, by itself, on today's command: every clip on today's one thread and every other argument the same, so not the
+      // command that stopped.
+      expect(t.jobs.submitted).toHaveLength(2);
+      const after = t.jobs.submitted[1];
+      expect(clipThreads(after.args)).toEqual(Array(14).fill(1));
+      expect(besidesThreads(after.args)).toEqual(besidesThreads(before.args));
+      expect(after.args.join(" ")).not.toBe(before.args.join(" "));
+      expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+      expect(listExportRecords()[0]).toMatchObject({
+        state: "running",
+        attempt: 2,
+        restarted: "gentler_setting",
+        restartReason: "extra_memory",
+      });
+      // This PC keeps the stop as a peak of the faster settings: what it reached, with no time and no file.
+      await whenExportTelemetrySettles();
+      expect(useExportJob.getState().calibrations).toEqual([
+        expect.objectContaining({
+          engine: "file-sequence-v1",
+          settings: "extra_memory",
+          stopped: true,
+          elapsedSeconds: 0,
+          memoryBytes: PEAK,
+        }),
+      ]);
+      t.jobs.exit(after.id, 0);
+      await whenExportsSettle();
+      await whenExportTelemetrySettles();
+
+      // The next export of the same project with less room: three quarters of 4 GiB is 3 GiB, under what the stop reached, so today's command at
+      // once (the budget alone would have given two threads a clip there).
+      pc.available = 4 * GIB;
+      const tight = await t.exportNow("tight");
+      await flush();
+      expect(t.jobs.submitted).toHaveLength(3);
+      expect(clipThreads(t.jobs.submitted[2].args)).toEqual(Array(14).fill(1));
+      t.jobs.exit(tight.job_id, 0);
+      await whenExportsSettle();
+      // With room for what the stop reached (16 GiB free: the 8 GiB ceiling), the budget's threads again.
+      pc.available = 16 * GIB;
+      const roomy = await t.exportNow("roomy");
+      await flush();
+      expect(t.jobs.submitted).toHaveLength(4);
+      expect(clipThreads(t.jobs.submitted[3].args)).toEqual(Array(14).fill(6));
+      t.jobs.exit(roomy.job_id, 0);
+      await whenExportsSettle();
+      // Nothing was asked about memory on the way.
+      expect(told).toEqual([]);
+    } finally {
+      __setExportConfirmationForTests(null);
     }
   });
 });

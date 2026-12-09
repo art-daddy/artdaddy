@@ -443,6 +443,51 @@ describe("karaoke reveal (C3)", () => {
   });
 });
 
+// art-daddy/backlog#480: a reveal whose words name the caption's runs is drawn a step at a time, each word in its run's
+// look. A word that names no run, or a run the caption does not have, cannot be drawn in its run's look: the caption
+// is then drawn whole from its runs, as it was before #480, never with a word in a look it was not given.
+describe("a reveal whose words keep their runs' looks (#480)", () => {
+  const runs = [run({ text: "Like and", color: "#ff0000" }), run({ text: "subscribe" })];
+  const words = [
+    { word: "Like", durCs: 50, run: 0 },
+    { word: "and", durCs: 50, run: 0 },
+    { word: "subscribe", durCs: 100, run: 1 },
+  ];
+  const lines = (karaoke: CaptionSpec["karaoke"]): string[] =>
+    buildBandAss(
+      [
+        cap({
+          text: "Like and subscribe",
+          runs,
+          karaoke,
+          karaokeReveal: true,
+          startSec: 0,
+          endSec: 2,
+        }),
+      ],
+      { w: 1920, h: 1080 },
+    )
+      .split("\n")
+      .filter((l) => l.startsWith("Dialogue:"));
+
+  it("steps when every word names one of the caption's runs, the last step the whole line", () => {
+    const steps = lines(words);
+    expect(steps).toHaveLength(3);
+    expect(steps[2].replace(/^(?:[^,]*,){9}/, "")).toBe(
+      lines(null)[0].replace(/^(?:[^,]*,){9}/, ""),
+    );
+  });
+
+  it("is drawn whole from its runs when a word names no run, or a run the caption does not have", () => {
+    const whole = lines(null);
+    expect(whole).toHaveLength(1);
+    expect(lines(words.map((w, i) => (i === 2 ? { word: w.word, durCs: w.durCs } : w)))).toEqual(
+      whole,
+    );
+    expect(lines(words.map((w, i) => (i === 2 ? { ...w, run: 2 } : w)))).toEqual(whole);
+  });
+});
+
 // Chinese and Japanese are read with no space between words (UJ-004): a Japanese caption that put a
 // space between every word read "藤村 の り を". Every way the export draws words obeys one rule.
 describe("captions in Chinese and Japanese have no space between words (UJ-004)", () => {

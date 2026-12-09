@@ -103,6 +103,29 @@ const isPeak = (value: unknown): value is number =>
 export interface PeakSample {
   readonly rung: Rung;
   readonly bytes: number | null;
+  /** Which settings it was measured with: `extra_memory` for a command that spent extra memory for speed (render.ts
+   *  `spendsExtraMemory`), absent for today's command. A rung reads every peak alike, the higher ones included. */
+  readonly settings?: "extra_memory";
+}
+
+/** Whether an export may run its settings that spend extra memory for speed on this PC now (art-daddy/backlog#474): yes,
+ *  unless a peak they reached on this shape (a finished run's, or a stop's, which is at least the limit it stopped at),
+ *  taken to the export's rung, is at or over the ceiling of the memory free now. Nothing measured with them, or a PC that
+ *  cannot be measured: yes, because the plan never makes an export fail, and one that stops is started again frugal
+ *  (exportRestart.ts). So a PC that stopped an export at its ceiling builds the next one of its kind frugal at once, and
+ *  one with the room for them runs them. */
+export function extraMemoryFits(
+  samples: readonly PeakSample[],
+  freeBytes: number | null,
+  rung: Rung,
+): boolean {
+  const predicted = predictPeak(
+    samples.filter((sample) => sample.settings === "extra_memory"),
+    rung,
+  );
+  const free =
+    freeBytes !== null && Number.isFinite(freeBytes) && freeBytes >= 0 ? freeBytes : null;
+  return predicted === null || free === null || predicted < ceilingBytes(free);
 }
 
 /** The predicted peak at `rung`: the largest measurement at that rung when there is one; otherwise the

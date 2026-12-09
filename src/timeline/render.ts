@@ -37,6 +37,7 @@ import {
   crfFor,
   decoderThreads,
   exceedsOnePass,
+  extraMemoryPeaks,
   finalEncoderPolicy,
   outputFps,
   outputSize,
@@ -45,7 +46,23 @@ import {
   type ExportMode,
   type ExportOptions,
 } from "./exportOptions";
-import { RUNG_THREAD_CAPS, capThreads, rungOf, type Ladder, type Rung } from "./exportPlan";
+import {
+  RUNG_THREAD_CAPS,
+  capThreads,
+  ceilingBytes,
+  extraMemoryFits,
+  rungOf,
+  type Ladder,
+  type Rung,
+} from "./exportPlan";
+import {
+  UNKNOWN_FRAME_BYTES,
+  decodedFrameBytes,
+  frameFactsOf,
+  withinBudget,
+} from "./decoderBudget";
+import { DECODED_FRAME_FIELD, noteDecodedFrames } from "./decodedFrames";
+import { resolveExportResources, type ExportResources } from "../platform/host";
 import { chipVideoArgs, sizeClassOf, type ChipMaker, type ModeRequest } from "./exportEncoder";
 import { decideExportEncoder, type ChoiceFacts } from "./exportChoice";
 import { quickSettings } from "./exportRoute";
@@ -894,6 +911,8 @@ interface Input {
   lengthArg?: string;
   /** Frame window: whole seconds the seek lands before the window's own start (see GAP_MARGIN_S). */
   marginS?: number;
+  /** A video's decoded frame in bytes (decoderBudget.ts): what each of its decoder's threads is counted at. */
+  frameBytes?: number;
 }
 /** How far a frame window moves one clip's stream: K of its output frames are never produced. */
 interface Shift {
@@ -1044,6 +1063,39 @@ export function rebuildAtRung(plan: RenderPlan, rung: Rung): RenderPlan | null {
   return rebuilders.get(plan)?.({ rung }) ?? null;
 }
 
+/** The command of a plan, as text: its arguments, its steps and the graph and files it reads (a streamed graph travels in a file). */
+const commandOf = (one: RenderPlan): string =>
+  JSON.stringify([one.args, one.steps, one.audio, one.filterComplex, one.assFiles]);
+
+/** The same export built under a memory ceiling (ExportOptions `memoryCeiling`, decoderBudget.ts), or null for a plan not made by
+ *  `buildRenderCommand`. Only the clips' decoder thread counts of a one-pass command the graphics chip encodes can differ; a plan the
+ *  ceiling does not change is given back as it was, the same object. */
+export function rebuildWithin(plan: RenderPlan, ceiling: number): RenderPlan | null {
+  const within = rebuilders.get(plan)?.({ memoryCeiling: ceiling }) ?? null;
+  return within !== null && commandOf(within) === commandOf(plan) ? plan : within;
+}
+
+/** The same export built frugal: today's proven command, none of the settings that spend extra memory for speed
+ *  (ExportOptions `frugal`), everything else as it was. Null for a plan not made by `buildRenderCommand`. */
+export function rebuildFrugal(plan: RenderPlan): RenderPlan | null {
+  return rebuilders.get(plan)?.({ frugal: true }) ?? null;
+}
+
+/** Whether an export's command spends extra memory for speed: its frugal build is a different command. Worked out, never
+ *  declared (as `ladderOf` finds the rungs that are real), so a setting is covered by the restart and the plan
+ *  (exportRestart.ts, the row `extra_memory`) the moment the builder leaves it out of a frugal build. False for a plan
+ *  nothing here made, and for a frugal one. */
+export function spendsExtraMemory(plan: RenderPlan): boolean {
+  // A frugal build that cannot be made has nothing to start again on: the export is planned and restarted as it always was.
+  let frugal: RenderPlan | null;
+  try {
+    frugal = rebuildFrugal(plan);
+  } catch {
+    return false;
+  }
+  return frugal !== null && commandOf(plan) !== commandOf(frugal);
+}
+
 /** The same export on the processor's own encoder, whatever the plan had chosen (the graphics chip, or the faster
  *  setting), or null for a plan not made by `buildRenderCommand`. The rung and everything else stay as they were; the
  *  record of how the encoder was chosen now says the processor. */
@@ -1059,9 +1111,10 @@ export function rebuildOnProcessor(plan: RenderPlan): RenderPlan | null {
 /** The rungs that really are different commands for this export, gentlest last (exportPlan.ts `Ladder`): the streamed
  *  engine has only the normal one, and a rung whose arguments are those of the rung before it saves nothing: with
  *  thirteen or more video clips the decoders already run on one thread each, so the two gentler rungs are one command,
- *  and with a graphics encoder and nine to twelve clips rung 1 is the same command as rung 0 while rung 2 is a real one.
- *  The plan must not count on a saving that is not there, and Try again must not promise one. [0] for a plan nothing
- *  here made. */
+ *  and with a graphics encoder and nine to twelve clips rung 1 is the same command as rung 0 while rung 2 is a real one
+ *  (a one-pass command the graphics chip encodes under a memory ceiling gives its decoders what a share of it holds,
+ *  decoderBudget.ts, so there the gentler rungs are real ones again). The plan must not count on a saving that is not
+ *  there, and Try again must not promise one. [0] for a plan nothing here made. */
 export function ladderOf(plan: RenderPlan): Ladder {
   if (plan.transport) return [0];
   const same = (a: RenderPlan, b: RenderPlan) =>
@@ -1464,7 +1517,7 @@ function buildSingleRenderCommand(
             const fitted = fittedPixels(box, ta.sizeW, ta.sizeH, pc.media.crop, facts);
             return { reader, loop: stillLoop(reader, fps, facts, fitted) };
           })()
-        : {}),
+        : { frameBytes: decodedFrameBytes(frameFactsOf(clip[DECODED_FRAME_FIELD])) }),
     };
     const span = onCanvasSec(pc);
     if (win) {
@@ -1593,6 +1646,17 @@ function buildSingleRenderCommand(
     options.mode === "fast" && options.chip
       ? chipVideoArgs(options.chip, options.quality ?? "medium")
       : null;
+  // The ceiling this export was planned under (ExportOptions `memoryCeiling`) reaches only a one-pass command the graphics chip encodes: there
+  // the clips' decoders set the pace, and more of their threads made a 2-minute HD edit of 14 clips twice as fast. Where x264 encodes, it
+  // is the slowest stage and takes every processor it can, and in a streamed export the final paces its parts: there more decoder threads
+  // only took processor time from them (measured slower, art-daddy/backlog#474), so those keep today's counts, as do a look's frame
+  // window and the sound pass. A streamed part never names the chip, which encodes only its final. The threads beyond today's count spend
+  // memory for speed, so a frugal build (ExportOptions `frugal`: the start again after a stop at the memory cap, or a start the plan knows
+  // will not fit) leaves them out and is today's command (`spendsExtraMemory`). Undefined: today's command.
+  const memoryCeiling =
+    chip !== null && !composed && !win && pass !== "audio" && !options.frugal
+      ? options.memoryCeiling
+      : undefined;
   // Sound, stills and branding keep the rule they always had: one decoder thread each on the streamed engine, ffmpeg's defaults otherwise.
   // Only the clips' video inputs follow the budget below, because that is what was measured, and the streamed final's read of its intermediate
   // follows its slices when the chip encodes (`intermediateDecoder`).
@@ -1602,11 +1666,17 @@ function buildSingleRenderCommand(
   const videoInputIndices = new Set(
     vrecs.filter((rec) => !inputs[rec.inputIdx].isImage).map((rec) => rec.inputIdx),
   );
+  // Today's count (exportOptions.ts `decoderThreads`), raised to what a share of the ceiling holds for these inputs' decoded frames
+  // (decoderBudget.ts), then capped by the rung.
   const videoThreads =
     pass === "audio"
       ? null
       : capThreads(
-          decoderThreads(options.engine ?? "file-sequence-v1", videoInputIndices.size),
+          withinBudget(
+            decoderThreads(options.engine ?? "file-sequence-v1", videoInputIndices.size),
+            [...videoInputIndices].map((index) => inputs[index].frameBytes ?? UNKNOWN_FRAME_BYTES),
+            memoryCeiling,
+          ),
           RUNG_THREAD_CAPS[rungOf(options.rung)].decoder,
         );
   const videoDecoder = videoThreads === null ? [] : ["-threads:v", String(videoThreads)];
@@ -1616,7 +1686,7 @@ function buildSingleRenderCommand(
   if (composed) {
     cmd.push(
       ...(options.engine === "partition-pipes-v1"
-        ? intermediateDecoder(composed.slices ?? 0, chip !== null)
+        ? intermediateDecoder(options.frugal ? 0 : (composed.slices ?? 0), chip !== null)
         : decoder),
       "-f",
       "concat",
@@ -2551,6 +2621,8 @@ function segmentedRenderPlan(
         range: { from: start, to: end },
         ...(leanForParts ? { lean: leanForParts } : {}),
         ...(options.holdPictures ? { holdPictures: true } : {}),
+        // A producer is built frugal with its export, so a setting that spends memory in the producers is left out with it.
+        ...(options.frugal ? { frugal: true } : {}),
       },
       undefined,
       undefined,
@@ -2560,7 +2632,7 @@ function segmentedRenderPlan(
     const args = [...part.args];
     const codec = args.indexOf("-c:v");
     args.splice(codec, 2, "-c:v", "ffv1");
-    const cut = sliceIntermediate(args, codec, part.output);
+    const cut = sliceIntermediate(args, codec, part.output, options.frugal === true);
     const audio = args.indexOf("-c:a");
     if (audio >= 0) args.splice(audio, 2, "-c:a", "pcm_f64le");
     const format = args.lastIndexOf("-f");
@@ -2807,20 +2879,45 @@ const GRAPH_FILE = "graph.ffgraph";
  *  stream decodes to exactly the same pixels, so slicing cannot change a byte of the delivered video; only how long
  *  the producer takes.
  *
- *  ffv1 accepts a slice count only inside a window of frame sizes, and a refusal kills the export, so slicing is
- *  confined to the sizes where it is known to work and every other canvas keeps the single-thread encode it always had:
- *  - too small: 4 slices fail at 2x2 (6 at 4x4), so a shorter side under MIN_SLICED_SIDE is left alone;
- *  - too big: ffv1 refuses a slice over 8<<24 / (3 planes * 9 bits) = 4,971,026 pixels, so 4 slices were accepted up to
- *    19.8 million pixels and refused from 19.9 million (8192x2432), whatever the aspect ratio. MAX_SLICED_PIXELS stays
- *    well inside that (4096x4096, which covers every canvas up to 5K) and 6K and 8K canvases are not sliced. */
-const INTERMEDIATE_SLICES = 4;
+ *  ffv1 accepts a slice count only where it can cut the picture into a grid of that many slices, and a refusal kills the export, so
+ *  slicing is confined to the sizes where the count is known to work and every other canvas keeps the single-thread encode it always
+ *  had. ffv1 (libavcodec/ffv1enc.c of the pinned build) cuts a picture into rows of columns, from two rows of 2 to 4 columns, then three
+ *  rows of 3 to 6, and so on, so the counts it can make are 4, 6 and 8, 9 to 18, 16 to 32 and so on, and it refuses:
+ *  - a grid with more columns than half the width or more rows than half the height (4 slices fail at 2x2, 6 at 4x4), so a shorter side
+ *    under MIN_SLICED_SIDE is left alone;
+ *  - a slice over 8<<24 / (3 planes * 9 bits) = 4,971,026 pixels: 4 slices were accepted up to 19.8 million pixels and refused from
+ *    19.9 million (8192x2432), whatever the aspect ratio. MAX_SLICED_PIXELS stays well inside that for every count from 4 up (4096x4096,
+ *    which covers every canvas up to 5K) and 6K and 8K canvases are not sliced;
+ *  - on an odd side, some cuts (they would need new slice coordinates). The canvas is always made even (`canvasPx`); an odd size is left
+ *    alone all the same.
+ *
+ *  INTERMEDIATE_SLICES is 8 (4 columns by 2 rows), twice the 4 of before. Once the final read on as many threads as there are slices when the
+ *  graphics chip encodes (`intermediateDecoder`), 4 slices capped such an export: its final's four read threads and the producer's four ffv1
+ *  threads all ran at about 100% of a core for most of it (art-daddy/backlog#474, 7 Dec 2026). At 8 they no longer set the pace of a 4K cut on
+ *  a 16-thread laptop: a one-thread stage of the producer (its decode and drawing) takes over, so 12 or 16 slices only held more frames there
+ *  (about 19 MiB per added read thread at 4K) for no speed (8 Dec 2026). The producer's encode runs on as many threads as the slices and the
+ *  chip's read on as many; a final the processor encodes reads on one thread whatever the count. The same pixels whatever the count: a
+ *  lossless stream decodes to them on any number of threads. A frugal export cuts LEAN_INTERMEDIATE_SLICES instead. */
+const INTERMEDIATE_SLICES = 8;
+/** Today's lean command: the slices a frugal export's producers cut (ExportOptions `frugal`: the lean attempt the app starts again after a
+ *  memory stop, and the build its check before a start picks when the memory is short). They are the 4 every streamed export cut before
+ *  INTERMEDIATE_SLICES went to 8 (art-daddy/artdaddy#148), encoded on as many threads. ffv1 keeps buffers for every slice (libavcodec/ffv1.c),
+ *  so more slices hold more memory, and a frugal build is today's lean command byte for byte: its producers never cut more than these. The
+ *  frugal fixture of exportFullGuard.test.ts holds every frugal plan to what staging 0a8cffaf built. */
+const LEAN_INTERMEDIATE_SLICES = 4;
 const MIN_SLICED_SIDE = 64;
 const MAX_SLICED_PIXELS = 4096 * 4096;
 
-/** How many slices a producer's lossless encode of a `width` x `height` frame is cut into; 0 keeps one thread. */
-export function intermediateSlices(width: number, height: number): number {
-  return Math.min(width, height) >= MIN_SLICED_SIDE && width * height <= MAX_SLICED_PIXELS
-    ? INTERMEDIATE_SLICES
+/** How many slices a producer's lossless encode of a `width` x `height` frame is cut into, for an export or for its frugal build (`frugal`:
+ *  today's lean command, LEAN_INTERMEDIATE_SLICES); 0 keeps one thread. The same window decides both. */
+export function intermediateSlices(width: number, height: number, frugal = false): number {
+  return Math.min(width, height) >= MIN_SLICED_SIDE &&
+    width * height <= MAX_SLICED_PIXELS &&
+    width % 2 === 0 &&
+    height % 2 === 0
+    ? frugal
+      ? LEAN_INTERMEDIATE_SLICES
+      : INTERMEDIATE_SLICES
     : 0;
 }
 
@@ -2831,24 +2928,30 @@ export function intermediateSlices(width: number, height: number): number {
  *  ran at 100% of a core for nearly the whole export while the producer and the graphics encoder waited on it (art-daddy/backlog#220, #474).
  *  ffv1 decodes a slice of a frame as soon as the same slice of the frame before it is done (a key frame waits for nothing), so a sliced
  *  intermediate decodes on as many threads as it has slices, and a lossless stream decodes to the same pixels on any number of threads: the
- *  frames handed to the encoder do not change, only how long the read takes and the few frames held while it runs. An intermediate that was
- *  not sliced keeps one thread: each of its frames waits for the whole frame before it, so more threads would hold more frames for almost no
- *  speed. A final the processor encodes keeps one thread too: x264 is that export's slowest stage, and reading on four threads made the 4K x264
+ *  frames handed to the encoder do not change, only how long the read takes and the few frames held while it runs. An intermediate the producers
+ *  did not slice keeps one thread, as it always had: ffv1 still cuts it into slices of its own choosing (about 360x288 pixels each, 325 at 8K,
+ *  read from the files on 8 Dec 2026), but it was written on one thread and its read on several has not been measured. A final the processor
+ *  encodes keeps one thread too: x264 is that export's slowest stage, and reading on four threads made the 4K x264
  *  export about 6% SLOWER in the real app (QA of art-daddy/artdaddy#140, 8 Dec 2026: 191.8 and 192.8 s on one thread, 202.1 and 206.4 s on four,
  *  one same-window pair), so its command stays the command it was before #474. The streamed engine has only the normal rung (exportPlan.ts), so
- *  no rung changes this count. */
+ *  no rung changes this count. The read on the slices holds a few frames more (a 4K export the chip encodes: +6.4% and +7.1% of its memory
+ *  on 4 threads, measured for #140; on 8, the final +50 to +61 MiB more on the lab's 4K E4 commands, one to two decoded frames per added thread,
+ *  8 Dec 2026), so it is a setting that spends memory for speed: a frugal export (ExportOptions `frugal`) reads on one thread, as every export
+ *  did before #474, and its producers cut today's lean LEAN_INTERMEDIATE_SLICES. */
 function intermediateDecoder(slices: number, onChip: boolean): string[] {
   return ["-threads:v", String(onChip && Number.isInteger(slices) && slices > 1 ? slices : 1)];
 }
 
-/** Switches a producer's lossless encode to slice threading. `codec` is the index of its `-c:v ffv1`. Returns the slices it cut the
- *  intermediate into, 0 when it left the single-thread encode alone. */
+/** Switches a producer's lossless encode to slice threading. `codec` is the index of its `-c:v ffv1`. `frugal`: the producer of a frugal
+ *  export, which cuts today's lean count (required: every producer says which it is). Returns the slices it cut the intermediate into, 0 when
+ *  it left the single-thread encode alone. */
 function sliceIntermediate(
   args: string[],
   codec: number,
   output: { width: number; height: number },
+  frugal: boolean,
 ): number {
-  const slices = intermediateSlices(output.width, output.height);
+  const slices = intermediateSlices(output.width, output.height, frugal);
   if (slices === 0) return 0;
   const threads = args.indexOf("-threads:v", codec);
   if (threads < 0) return 0;
@@ -3400,6 +3503,9 @@ export async function loadForRender(
     };
 
   const extraWarnings: string[] = await resolveClipSources(ctx, seconds);
+  // What each video source decodes to, for the decoder budget of the export's command (decodedFrames.ts): a deliverable only, the one build that
+  // is planned under a memory ceiling.
+  if (kind === "deliverable") await noteDecodedFrames(ctx, seconds, ctx.signal);
 
   let branding: Branding | undefined;
   if (kind === "deliverable") {
@@ -4048,6 +4154,8 @@ export async function exportTimelineTool(
     minRung: Rung;
     processor?: true;
     plain?: true;
+    /** The app's own restart of an export that spent extra memory for speed and stopped for memory: built frugal (ExportOptions `frugal`). */
+    frugal?: true;
     restart?: RestartLink;
   },
   moved?: MovedTo,
@@ -4131,6 +4239,8 @@ export async function exportTimelineTool(
       ...(retrying?.processor ? { mode: "quality" as const } : {}),
       // A Try again after an export that ran a lean render path builds 0.27.0's recipe (leanOptions.ts `plain`).
       ...(retrying?.plain ? { lean: { plain: true } } : {}),
+      // The app's own restart after a memory stop of an export that spent extra memory for speed: today's proven command.
+      ...(retrying?.frugal ? { frugal: true } : {}),
     },
     { args, processor: retrying?.processor === true },
   );
@@ -4266,6 +4376,7 @@ function retryOf(
         ...(options.processor ? { processor: true as const } : {}),
         ...(options.restart ? { restart: options.restart } : {}),
         ...(options.plain || staysPlain ? { plain: true as const } : {}),
+        ...(options.frugal ? { frugal: true as const } : {}),
       },
       folder ? { dir: folder } : undefined,
     );
@@ -4334,27 +4445,72 @@ export interface Carried {
 
 /** The command of an export at the rung the plan chooses for this PC right now (exportPlan.ts): the gentlest
  *  rung only when this PC's own history says the normal one will not fit its free memory. Decided here, once,
- *  because the command is captured and fingerprinted from this point on. */
+ *  because the command is captured and fingerprinted from this point on. The free memory is read once, here: the
+ *  command is built under its ceiling (ExportOptions `memoryCeiling`, so in a one-pass export the graphics chip encodes
+ *  the clips' decoders get the threads a share of it holds, decoderBudget.ts), and the rung is chosen on the same
+ *  reading, among the rungs that command really has. A PC whose free memory cannot be read gets today's command. And built
+ *  frugal (today's proven command, ExportOptions `frugal`) when its settings that spend extra memory for speed are known
+ *  not to fit: a peak they reached on this shape on this PC, a stop at a memory limit included, is over what the PC can
+ *  give the export now on that same reading (exportPlan.ts `extraMemoryFits`). Nothing measured with them: they run, and a
+ *  stop is started again frugal. */
 async function planned(
   ctx: ClientToolContext,
   job: Parameters<typeof queueRenderJob>[1],
 ): Promise<{ job: Parameters<typeof queueRenderJob>[1]; decision: RungDecision }> {
-  const built = job.plan;
-  const decision = await decideRung({
+  const resources = await resourcesNow(job.destPath, ctx.signal);
+  const raw = resources?.available_memory_bytes;
+  const free = typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : null;
+  const built = (free !== null ? rebuildWithin(job.plan, ceilingBytes(free)) : null) ?? job.plan;
+  const history = useExportJob.getState().calibrations;
+  const shape = {
     workload: built.workload,
     output: built.output,
     quality: job.quality || "medium",
     engine: built.selection?.backend ?? "file-sequence-v1",
-    encoder: built.encoder ?? "x264-crf",
-    history: useExportJob.getState().calibrations,
+    encoder: built.encoder ?? ("x264-crf" as const),
+  };
+  const decision = await decideRung({
+    ...shape,
+    history,
     destPath: job.destPath,
     signal: ctx.signal,
     minRung: Math.max(rungOf(job.minRung), rungOf(built.rung)),
     ladder: ladderOf(built),
     enabled: exportFlag("plan_rung"),
+    resolve: async () => resources,
   });
   const rebuilt = decision.rung > rungOf(built.rung) ? rebuildAtRung(built, decision.rung) : null;
-  return { job: rebuilt ? { ...job, plan: rebuilt } : job, decision };
+  const plan = rebuilt ?? built;
+  const peaks = extraMemoryPeaks(
+    shape.workload,
+    shape.output,
+    shape.quality,
+    shape.engine,
+    history,
+    shape.encoder,
+  );
+  // Worked out only for an export of a kind that has run with those settings here: every other export is planned as before.
+  const frugal =
+    peaks.length > 0 &&
+    free !== null &&
+    spendsExtraMemory(plan) &&
+    !extraMemoryFits(peaks, free, rungOf(plan.rung))
+      ? rebuildFrugal(plan)
+      : null;
+  const chosen = frugal ?? plan;
+  return { job: chosen === job.plan ? job : { ...job, plan: chosen }, decision };
+}
+
+/** What the PC has for an export now, or null when it cannot be read; never throws. */
+async function resourcesNow(
+  destPath: string,
+  signal?: AbortSignal,
+): Promise<ExportResources | null> {
+  try {
+    return await resolveExportResources(destPath, signal);
+  } catch {
+    return null;
+  }
 }
 
 /** A chip's plan is checked once more as it is handed over (exportChoice.ts, I-S4-1): the choice was made a moment ago,
@@ -4386,6 +4542,9 @@ export async function prepareRenderSubmission(
   carry?: Carried,
 ): Promise<Parameters<typeof submitExport>[0]> {
   const { job, decision } = await planned(ctx, await onProvenEncoder(ctx, original));
+  // Worked out on the plan as it was built (its rebuilds are known only by it, not by a copy): the queue keeps it beside the
+  // export, never in the job the app process is handed, for the restart and the plan to read (exportRestart.ts).
+  const extraMemory = spendsExtraMemory(job.plan);
   const request = structuredClone(job);
   const renderPlan = request.plan;
   if (
@@ -4495,6 +4654,7 @@ export async function prepareRenderSubmission(
     ...(carry?.waived?.length ? { waived: carry.waived } : {}),
     ...(carry?.restart ? { restart: carry.restart } : {}),
     ...(carry?.route ? { route: carry.route } : {}),
+    ...(extraMemory ? { extraMemory: true as const } : {}),
     submissionSignal: ctx.signal,
     workload: renderPlan.workload,
     ...(request.outputDirectory ? { outputDirectory: request.outputDirectory } : {}),
