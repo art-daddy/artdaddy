@@ -561,7 +561,8 @@ describe("an export the streamed engine draws in more than one part, from source
 function atRate(fps: number, frames: number): Project {
   const whole = Math.round(fps);
   return {
-    name: `4k-${fps}fps-${frames}-frames-to-480p`,
+    // No dot in the name: the export takes what follows the last dot for an extension.
+    name: `4k-${String(fps).replace(".", "-")}fps-${frames}-frames-to-480p`,
     canvas: { width: 3840, height: 2160, fps: whole },
     build: async (ctx) => {
       const ref = await libRef(ctx, await pattern(whole, 2), "video");

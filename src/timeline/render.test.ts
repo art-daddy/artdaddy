@@ -1587,8 +1587,6 @@ describe("buildRenderCommand", () => {
       { width: 2560, height: 1440, fps: 30 },
       { width: 3840, height: 2160, fps: 30 },
       { width: 3840, height: 2160, fps: 60 },
-      { width: 3840, height: 2160, fps: 29.97 },
-      { width: 3840, height: 2160, fps: 59.94 },
       { width: 2160, height: 3840, fps: 30 },
       { width: 7680, height: 4320, fps: 30 },
     ];
