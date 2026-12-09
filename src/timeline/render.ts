@@ -37,6 +37,7 @@ import {
   crfFor,
   decoderThreads,
   exceedsOnePass,
+  extraMemoryPeaks,
   finalEncoderPolicy,
   outputFps,
   outputSize,
@@ -45,7 +46,15 @@ import {
   type ExportMode,
   type ExportOptions,
 } from "./exportOptions";
-import { RUNG_THREAD_CAPS, capThreads, rungOf, type Ladder, type Rung } from "./exportPlan";
+import {
+  RUNG_THREAD_CAPS,
+  capThreads,
+  extraMemoryFits,
+  rungOf,
+  type Ladder,
+  type Rung,
+} from "./exportPlan";
+import { resolveExportResources } from "../platform/host";
 import { chipVideoArgs, sizeClassOf, type ChipMaker, type ModeRequest } from "./exportEncoder";
 import { decideExportEncoder, type ChoiceFacts } from "./exportChoice";
 import { quickSettings } from "./exportRoute";
@@ -1051,6 +1060,30 @@ export function rebuildAtRung(plan: RenderPlan, rung: Rung): RenderPlan | null {
   return rebuilders.get(plan)?.({ rung }) ?? null;
 }
 
+/** The same export built frugal: today's proven command, none of the settings that spend extra memory for speed
+ *  (ExportOptions `frugal`), everything else as it was. Null for a plan not made by `buildRenderCommand`. */
+export function rebuildFrugal(plan: RenderPlan): RenderPlan | null {
+  return rebuilders.get(plan)?.({ frugal: true }) ?? null;
+}
+
+/** Whether an export's command spends extra memory for speed: its frugal build is a different command. Worked out, never
+ *  declared (as `ladderOf` finds the rungs that are real), so a setting is covered by the restart and the plan
+ *  (exportRestart.ts, the row `extra_memory`) the moment the builder leaves it out of a frugal build. False for a plan
+ *  nothing here made, and for a frugal one. */
+export function spendsExtraMemory(plan: RenderPlan): boolean {
+  // A frugal build that cannot be made has nothing to start again on: the export is planned and restarted as it always was.
+  let frugal: RenderPlan | null;
+  try {
+    frugal = rebuildFrugal(plan);
+  } catch {
+    return false;
+  }
+  // The command is its arguments, its steps and the graph and files it reads (a streamed graph travels in a file).
+  const command = (one: RenderPlan) =>
+    JSON.stringify([one.args, one.steps, one.audio, one.filterComplex, one.assFiles]);
+  return frugal !== null && command(plan) !== command(frugal);
+}
+
 /** The same export on the processor's own encoder, whatever the plan had chosen (the graphics chip, or the faster
  *  setting), or null for a plan not made by `buildRenderCommand`. The rung and everything else stay as they were; the
  *  record of how the encoder was chosen now says the processor. */
@@ -1623,7 +1656,7 @@ function buildSingleRenderCommand(
   if (composed) {
     cmd.push(
       ...(options.engine === "partition-pipes-v1"
-        ? intermediateDecoder(composed.slices ?? 0, chip !== null)
+        ? intermediateDecoder(options.frugal ? 0 : (composed.slices ?? 0), chip !== null)
         : decoder),
       "-f",
       "concat",
@@ -2878,6 +2911,8 @@ function segmentedRenderPlan(
         range: { from: start, to: end },
         ...(leanForParts ? { lean: leanForParts } : {}),
         ...(options.holdPictures ? { holdPictures: true } : {}),
+        // A producer is built frugal with its export, so a setting that spends memory in the producers is left out with it.
+        ...(options.frugal ? { frugal: true } : {}),
       },
       undefined,
       undefined,
@@ -3163,7 +3198,9 @@ export function intermediateSlices(width: number, height: number): number {
  *  speed. A final the processor encodes keeps one thread too: x264 is that export's slowest stage, and reading on four threads made the 4K x264
  *  export about 6% SLOWER in the real app (QA of art-daddy/artdaddy#140, 8 Dec 2026: 191.8 and 192.8 s on one thread, 202.1 and 206.4 s on four,
  *  one same-window pair), so its command stays the command it was before #474. The streamed engine has only the normal rung (exportPlan.ts), so
- *  no rung changes this count. */
+ *  no rung changes this count. The read on the slices holds a few frames more (a 4K export the chip encodes: +6.4% and +7.1% of its memory,
+ *  measured for #140), so it is a setting that spends memory for speed: a frugal export (ExportOptions `frugal`) reads on one thread, as every
+ *  export did before #474. */
 function intermediateDecoder(slices: number, onChip: boolean): string[] {
   return ["-threads:v", String(onChip && Number.isInteger(slices) && slices > 1 ? slices : 1)];
 }
@@ -4410,6 +4447,8 @@ export async function exportTimelineTool(
     minRung: Rung;
     processor?: true;
     plain?: true;
+    /** The app's own restart of an export that spent extra memory for speed and stopped for memory: built frugal (ExportOptions `frugal`). */
+    frugal?: true;
     restart?: RestartLink;
   },
   moved?: MovedTo,
@@ -4493,6 +4532,8 @@ export async function exportTimelineTool(
       ...(retrying?.processor ? { mode: "quality" as const } : {}),
       // A Try again after an export that ran a lean render path builds 0.27.0's recipe (leanOptions.ts `plain`).
       ...(retrying?.plain ? { lean: { plain: true } } : {}),
+      // The app's own restart after a memory stop of an export that spent extra memory for speed: today's proven command.
+      ...(retrying?.frugal ? { frugal: true } : {}),
     },
     { args, processor: retrying?.processor === true },
   );
@@ -4628,6 +4669,7 @@ function retryOf(
         ...(options.processor ? { processor: true as const } : {}),
         ...(options.restart ? { restart: options.restart } : {}),
         ...(options.plain || staysPlain ? { plain: true as const } : {}),
+        ...(options.frugal ? { frugal: true as const } : {}),
       },
       folder ? { dir: folder } : undefined,
     );
@@ -4696,19 +4738,26 @@ export interface Carried {
 
 /** The command of an export at the rung the plan chooses for this PC right now (exportPlan.ts): the gentlest
  *  rung only when this PC's own history says the normal one will not fit its free memory. Decided here, once,
- *  because the command is captured and fingerprinted from this point on. */
+ *  because the command is captured and fingerprinted from this point on. And built frugal (today's proven command,
+ *  ExportOptions `frugal`) when its settings that spend extra memory for speed are known not to fit: a peak they reached
+ *  on this shape on this PC, a stop at a memory limit included, is over what the PC can give the export now
+ *  (exportPlan.ts `extraMemoryFits`). Nothing measured with them: they run, and a stop is started again frugal. */
 async function planned(
   ctx: ClientToolContext,
   job: Parameters<typeof queueRenderJob>[1],
 ): Promise<{ job: Parameters<typeof queueRenderJob>[1]; decision: RungDecision }> {
   const built = job.plan;
-  const decision = await decideRung({
+  const history = useExportJob.getState().calibrations;
+  const shape = {
     workload: built.workload,
     output: built.output,
     quality: job.quality || "medium",
     engine: built.selection?.backend ?? "file-sequence-v1",
-    encoder: built.encoder ?? "x264-crf",
-    history: useExportJob.getState().calibrations,
+    encoder: built.encoder ?? ("x264-crf" as const),
+  };
+  const decision = await decideRung({
+    ...shape,
+    history,
     destPath: job.destPath,
     signal: ctx.signal,
     minRung: Math.max(rungOf(job.minRung), rungOf(built.rung)),
@@ -4716,7 +4765,34 @@ async function planned(
     enabled: exportFlag("plan_rung"),
   });
   const rebuilt = decision.rung > rungOf(built.rung) ? rebuildAtRung(built, decision.rung) : null;
-  return { job: rebuilt ? { ...job, plan: rebuilt } : job, decision };
+  const plan = rebuilt ?? built;
+  const peaks = extraMemoryPeaks(
+    shape.workload,
+    shape.output,
+    shape.quality,
+    shape.engine,
+    history,
+    shape.encoder,
+  );
+  // Read only for an export of a kind that has run with those settings here: every other export is planned as before.
+  const free =
+    peaks.length === 0 || !spendsExtraMemory(plan)
+      ? null
+      : (decision.freeBytes ?? (await freeMemoryNow(job.destPath, ctx.signal)));
+  const frugal =
+    free !== null && !extraMemoryFits(peaks, free, rungOf(plan.rung)) ? rebuildFrugal(plan) : null;
+  const chosen = frugal ?? plan;
+  return { job: chosen === built ? job : { ...job, plan: chosen }, decision };
+}
+
+/** The memory the PC can give a new process now, or null when it cannot be read. */
+async function freeMemoryNow(destPath: string, signal?: AbortSignal): Promise<number | null> {
+  try {
+    const raw = (await resolveExportResources(destPath, signal))?.available_memory_bytes;
+    return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : null;
+  } catch {
+    return null;
+  }
 }
 
 /** A chip's plan is checked once more as it is handed over (exportChoice.ts, I-S4-1): the choice was made a moment ago,
@@ -4748,6 +4824,9 @@ export async function prepareRenderSubmission(
   carry?: Carried,
 ): Promise<Parameters<typeof submitExport>[0]> {
   const { job, decision } = await planned(ctx, await onProvenEncoder(ctx, original));
+  // Worked out on the plan as it was built (its rebuilds are known only by it, not by a copy): the queue keeps it beside the
+  // export, never in the job the app process is handed, for the restart and the plan to read (exportRestart.ts).
+  const extraMemory = spendsExtraMemory(job.plan);
   const request = structuredClone(job);
   const renderPlan = request.plan;
   if (
@@ -4864,6 +4943,7 @@ export async function prepareRenderSubmission(
     ...(carry?.waived?.length ? { waived: carry.waived } : {}),
     ...(carry?.restart ? { restart: carry.restart } : {}),
     ...(carry?.route ? { route: carry.route } : {}),
+    ...(extraMemory ? { extraMemory: true as const } : {}),
     submissionSignal: ctx.signal,
     workload: renderPlan.workload,
     ...(request.outputDirectory ? { outputDirectory: request.outputDirectory } : {}),

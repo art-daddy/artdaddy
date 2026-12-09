@@ -87,13 +87,26 @@ function calibration(value: unknown): ExportCalibration | null {
     ["width", "height", "fps"].some((key) => !number(output[key]))
   )
     return null;
+  // Which settings its peak was measured with (exportOptions.ts): anything but the one word is today's command, as every measurement saved before it.
+  const settings = raw.settings === "extra_memory" ? raw.settings : null;
+  // A stop (exportOptions.ts `stopped`) measured a peak with those settings and nothing else: no time, no file. Anything else that says it is one is
+  // not a measurement at all, so a damaged stop cannot reach the estimate as a run that took no time.
+  const stopped = raw.stopped === true;
+  if (
+    stopped &&
+    (settings === null ||
+      raw.elapsedSeconds !== 0 ||
+      raw.finalBytes !== 0 ||
+      !number(raw.memoryBytes))
+  )
+    return null;
   if (
     !number(workload.width) ||
     !number(workload.height) ||
     !number(workload.fps) ||
     !number(workload.durationSeconds) ||
-    !number(raw.elapsedSeconds) ||
-    !number(raw.finalBytes) ||
+    (!stopped && !number(raw.elapsedSeconds)) ||
+    (!stopped && !number(raw.finalBytes)) ||
     !["high", "medium", "low"].includes(String(raw.quality)) ||
     !["file-sequence-v1", "partition-pipes-v1"].includes(String(raw.engine)) ||
     (raw.encoder !== undefined && !(ENCODER_IDS as readonly string[]).includes(String(raw.encoder)))
@@ -130,6 +143,8 @@ function calibration(value: unknown): ExportCalibration | null {
     ...(cost === null ? {} : { cost }),
     ...(timing === null ? {} : { timing }),
     ...(standstill === null ? {} : { standstillSeconds: standstill }),
+    ...(settings === null ? {} : { settings }),
+    ...(stopped ? { stopped: true as const } : {}),
     elapsedSeconds: Number(raw.elapsedSeconds),
     finalBytes: Number(raw.finalBytes),
     memoryBytes: number(raw.memoryBytes),
