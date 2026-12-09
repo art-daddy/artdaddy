@@ -50,6 +50,13 @@ export interface LeanOptions {
   probed?: ReadonlyMap<string, LeanProbed>;
   /** Filled by the builder with the probes it wanted and did not have; the async boundary answers them and builds again. */
   requests?: LeanProbeRequest[];
+  /** Fix 4 of the faster exports (joinSpans.ts, art-daddy/backlog#474), which is not one of the six switched paths: the sources the builder would
+   *  show by themselves if they decode without see-through areas. The async boundary reads them with the app's one reader of that
+   *  (sourceFacts.ts) and builds again with the answers in `opaque`. */
+  spanAsks?: string[];
+  /** What the source-facts reader said about the sources asked about: true when the picture decodes without see-through areas, false when it has
+   *  them. A source it could not read is not in the map, and is drawn as before. */
+  opaque?: ReadonlyMap<string, boolean>;
   /** The mask budget of the whole export (DESIGN-3a 2.1 item 6): the builder of one command spends from it, and a streamed export passes the same object to every part. */
   budget?: LeanMaskBudget;
 }

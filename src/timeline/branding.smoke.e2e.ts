@@ -449,7 +449,7 @@ describe.skipIf(!FF || !FP)("branded export (real ffmpeg)", () => {
         run: async (program: string, args: string[]) =>
           run(program === "ffprobe" ? FP! : FF!, args),
       };
-      const ordinary = await exportBranding(assets, runner, canvas);
+      const ordinary = await exportBranding(assets, runner, canvas, undefined);
       expect(ordinary.branding).not.toBeNull();
       const baseline = await render(cwd, src, true, "ordinary", {
         branding: ordinary.branding!,
@@ -457,7 +457,7 @@ describe.skipIf(!FF || !FP)("branded export (real ffmpeg)", () => {
         withAudio: true,
       });
       watermark = false;
-      const exempt = await exportBranding(assets, runner, canvas);
+      const exempt = await exportBranding(assets, runner, canvas, undefined);
       expect(exempt.branding).not.toBeNull();
       const clean = await render(cwd, src, true, "exempt", {
         branding: exempt.branding!,
@@ -465,7 +465,7 @@ describe.skipIf(!FF || !FP)("branded export (real ffmpeg)", () => {
         withAudio: true,
       });
       watermark = true;
-      const restored = await exportBranding(assets, runner, canvas);
+      const restored = await exportBranding(assets, runner, canvas, undefined);
       const revoked = await render(cwd, src, true, "revoked", {
         branding: restored.branding!,
         canvas,
@@ -552,7 +552,12 @@ describe.skipIf(!FF || !FP)("branded export (real ffmpeg)", () => {
         run: async (program: string, args: string[]) =>
           run(program === "ffprobe" ? FP! : FF!, args),
       };
-      const recovered = await exportBranding({ exists: async () => false }, runner, canvas);
+      const recovered = await exportBranding(
+        { exists: async () => false },
+        runner,
+        canvas,
+        undefined,
+      );
       expect(recovered.warning).toBeUndefined();
       expect(path.relative(cache, recovered.branding!.watermark!)).toBe(
         path.join("branding", "v1", watermarkFile(brandRatio(canvas.width, canvas.height))),
@@ -566,7 +571,7 @@ describe.skipIf(!FF || !FP)("branded export (real ffmpeg)", () => {
         withAudio: true,
       });
       watermark = false;
-      const exempt = await exportBranding({ exists: async () => false }, runner, canvas);
+      const exempt = await exportBranding({ exists: async () => false }, runner, canvas, undefined);
       expect(exempt.warning).toBeUndefined();
       expect(exempt.branding?.watermark).toBeNull();
       expect(requested).toEqual([
@@ -614,6 +619,7 @@ describe.skipIf(!FF || !FP)("branded export (real ffmpeg)", () => {
         run: async (program, args) => run(program === "ffprobe" ? FP! : FF!, args),
       },
       { width: W, height: H },
+      undefined,
     );
     expect(result.branding).toBeNull();
     expect(result.warning).toContain("exported unbranded");

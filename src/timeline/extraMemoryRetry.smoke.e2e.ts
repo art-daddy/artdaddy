@@ -13,7 +13,7 @@
 //   - THE CAP: set between what today's command and the faster read need, as measured here: the read on one thread and the read as built, on
 //     the same intermediate, each with ffmpeg's own peak (-benchmark maxrss: the commit charge on Windows, the resident size elsewhere). The cap
 //     holds the final command, the one the setting changes most; the restart's producers differ from the first attempt's only in their slices
-//     (today's 4 instead of 8, on as many threads), which decode to the same frames.
+//     (today's 4 instead of 8, on as many threads) and in drawing the clip the first attempt joined (fix 4), which decode to the same frames.
 //   - THE STOP: the first attempt's final peaks over the cap, and the job ends as the app process ends one its watcher stopped, in its words.
 //   - THE RESTART: the app starts the same export again by itself, once, on today's command (the read on one thread, the producers' 4
 //     slices), which stays under the cap and is delivered.
@@ -23,6 +23,8 @@
 // frames to stand clear of any noise in the peak, and few of them. A processor export of the same project spends extra memory too, in its
 // producers' 8 slices (its final reads on one thread since #140's round 2), and is started again on the producers' 4 the same way:
 // render.test.ts and exportAutoRestart.test.ts pin that; this test plays the chip's export, where the read is the larger part.
+// Its one clip fills the canvas and decodes opaque, so the export joins it as its own picture (fix 4, joinSpans.ts) and the restart,
+// today's command, draws it over the black picture: the same frames.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/extraMemoryRetry.smoke.e2e.ts
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -324,6 +326,12 @@ describe("an export that spent extra memory for speed and stopped at the memory 
     expect(second.run!.peak, label).toBeLessThanOrEqual(caps.cap!);
     expect(ended?.state, JSON.stringify(ended)).toBe("done");
     expect(restartDecisions().map((decision) => decision.record)).toEqual(["eligible"]);
+    // Fix 4 (joinSpans.ts, art-daddy/backlog#474): the one clip fills the canvas and its source decodes opaque, so the export joined it as its
+    // own picture; the restart, built frugal, drew it over the black picture as today's command does, and delivers the same frames (below).
+    const joined = (one: (typeof seen)[number]): boolean =>
+      (one.spec.meta.telemetry as { plan?: { lean?: { joined?: true } } }).plan?.lean?.joined ===
+      true;
+    expect(seen.map(joined), label).toEqual([true, false]);
 
     // TODAY'S FRAMES: every frame, and every byte (the encoder's own thread count did not move, so identical frames make identical bytes).
     const delivered = await ctx.store.exportPath("pattern.mp4");

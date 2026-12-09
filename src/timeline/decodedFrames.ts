@@ -4,6 +4,7 @@
 // the clip without facts, and the budget then counts the largest frame it assumes (decoderBudget.ts `UNKNOWN_FRAME_BYTES`).
 import type { ClientToolContext } from "../tools/context";
 import { frameFactsOf, type DecodedFrameFacts } from "./decoderBudget";
+import { STOPPED_COMMAND, readForExport, type ReadStop } from "./exportReads";
 import { clipKind } from "./helpers";
 import type { Clip, Timeline } from "./model";
 
@@ -48,10 +49,13 @@ export function parseFrameProbe(stdout: string): DecodedFrameFacts | null {
   }
 }
 
-/** One source's decoded frame, from the cache while the file keeps its size. */
+/** One source's decoded frame, from the cache while the file keeps its size. The probe is a read of the export's preparation
+ *  (exportReads.ts `readForExport`): it ends at `stop` (its deadline or the export's Cancel, both required), and a probe stopped so is
+ *  not kept, so it is asked again next time. */
 export async function readDecodedFrame(
   ctx: Pick<ClientToolContext, "store" | "runner">,
   path: string,
+  stop: ReadStop,
 ): Promise<DecodedFrameFacts | null> {
   const stamp = await stampOf(ctx, path);
   const hit = stamp === null ? undefined : known.get(path);
@@ -60,17 +64,26 @@ export async function readDecodedFrame(
   // Only an answer is kept: a probe that failed is asked again next time, as a slower probe is better than a wrong one.
   let answered = false;
   try {
-    const run = await ctx.runner.run("ffprobe", [
-      "-v",
-      "error",
-      "-select_streams",
-      "v:0",
-      "-show_entries",
-      "stream=width,height,pix_fmt",
-      "-of",
-      "json",
-      path,
-    ]);
+    const run = await readForExport(
+      stop,
+      (signal) =>
+        ctx.runner.run(
+          "ffprobe",
+          [
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height,pix_fmt",
+            "-of",
+            "json",
+            path,
+          ],
+          signal,
+        ),
+      { ...STOPPED_COMMAND },
+    );
     if (run.code === 0) {
       facts = parseFrameProbe(run.stdout);
       answered = true;
@@ -83,12 +96,13 @@ export async function readDecodedFrame(
 }
 
 /** Keeps each video clip's decoded frame on the render's copy of the timeline (`decoded_frame`): one probe a source, three at a time, after the
- *  sources are resolved to paths. A clip whose probe said nothing keeps no field. Stops early when `signal` aborts (the export is refused by
- *  whoever aborted it, not here). */
+ *  sources are resolved to paths. A clip whose probe said nothing keeps no field. Every read ends at `stop` (its deadline, which they share,
+ *  or the export's Cancel; both required): a source still being read then keeps no field, as one that said nothing, and the export is refused
+ *  by whoever cancelled it, not here. */
 export async function noteDecodedFrames(
   ctx: Pick<ClientToolContext, "store" | "runner">,
   timeline: Timeline,
-  signal?: AbortSignal,
+  stop: ReadStop,
 ): Promise<void> {
   const byPath = new Map<string, Clip[]>();
   for (const track of timeline.tracks ?? [])
@@ -100,14 +114,17 @@ export async function noteDecodedFrames(
       byPath.set(clip.media_ref, list);
     }
   const paths = [...byPath.keys()];
+  const over = (): boolean => stop.deadline.aborted || stop.cancel?.aborted === true;
   let next = 0;
   const worker = async (): Promise<void> => {
     for (;;) {
-      if (signal?.aborted) return;
+      if (over()) return;
       const path = paths[next++];
       if (path === undefined) return;
-      const facts = await readDecodedFrame(ctx, path);
-      if (facts) for (const clip of byPath.get(path) ?? []) clip[DECODED_FRAME_FIELD] = facts;
+      // The file's size is read first (the cache's stamp): that wait is a read of the preparation too.
+      const facts = await readForExport(stop, () => readDecodedFrame(ctx, path, stop), null);
+      if (facts && !over())
+        for (const clip of byPath.get(path) ?? []) clip[DECODED_FRAME_FIELD] = facts;
     }
   };
   await Promise.all(Array.from({ length: Math.min(3, paths.length) }, worker));
