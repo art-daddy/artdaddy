@@ -166,29 +166,37 @@ describe.skipIf(!FF || !FP)("the finished-file check on real files", () => {
     expect(await check(open)).toMatchObject({ ok: true });
   });
 
-  it("reads exactly the sample on a real file: the start, a second at each quarter and the end, from their key frames", async () => {
+  it("reads exactly the sample on a real file, every time: the start, a second at each quarter and the end, from their key frames", async () => {
     // ffprobe is held to the model the sample's property tests use: the spots at 6, 12 and 18 s start at those key frames.
+    // Run again and again, with ffprobe's own thread default and with the check's: with a last window that named no end,
+    // ffprobe read that window's end from memory it never set, and read nothing there at random (150 of 210 on Linux).
     const sample = decodeSample(LONG_SECONDS, FPS);
-    const r = await nodeRunner.run("ffprobe", [
-      "-v",
-      "error",
-      "-flags2",
-      "+showall",
-      "-count_frames",
-      "-count_packets",
-      "-select_streams",
-      "v",
-      "-read_intervals",
-      sample.intervals!,
-      "-show_entries",
-      "stream=nb_read_frames,nb_read_packets",
-      "-of",
-      "csv=p=0",
-      long,
-    ]);
-    const [pictures, read] = r.stdout.trim().split(",").map(Number);
-    expect(read).toBe(2 * FPS + 3 * FPS + 2 * FPS);
-    expect(pictures).toBe(read);
+    const reads = new Map<string, number>();
+    for (const threads of [[], ["-threads", "0"]])
+      for (let run = 0; run < 25; run++) {
+        const r = await nodeRunner.run("ffprobe", [
+          "-v",
+          "error",
+          ...threads,
+          "-flags2",
+          "+showall",
+          "-count_frames",
+          "-count_packets",
+          "-select_streams",
+          "v",
+          "-read_intervals",
+          sample.intervals!,
+          "-show_entries",
+          "stream=nb_read_frames,nb_read_packets",
+          "-of",
+          "csv=p=0",
+          long,
+        ]);
+        const key = r.stdout.trim();
+        reads.set(key, (reads.get(key) ?? 0) + 1);
+      }
+    const read = 2 * FPS + 3 * FPS + 2 * FPS;
+    expect(Object.fromEntries(reads)).toEqual({ [`${read},${read}`]: 50 });
     expect(read).toBeGreaterThanOrEqual(sample.leastPackets);
   });
 

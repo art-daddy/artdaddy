@@ -5,7 +5,7 @@ import { decodeSample, framesOf, SAMPLE } from "./finishedFileSample";
 
 /** What ffprobe reads for `-read_intervals` from a whole file of `frames` frames at `fps` whose key frames fall every
  *  `keyEvery` frames: a window with no start reads on from where the last one stopped (the first, from the first frame);
- *  one with a start seeks to the key frame at or before it; `+#N` reads N packets, an open end reads to the last frame.
+ *  one with a start seeks to the key frame at or before it; `+#N` reads N packets, or up to the last frame if fewer remain.
  *  The real ffprobe is held to this reading in finishedFileCheck.smoke.e2e.ts. */
 function modelRead(intervals: string, frames: number, fps: number, keyEvery: number) {
   let position = 0;
@@ -129,12 +129,14 @@ describe("the finished-file check's sample (finishedFileSample.ts)", () => {
     );
   });
 
-  it("is written the way ffprobe's -read_intervals reads it", () => {
+  it("names an end for every window, so ffprobe never reads a window's end from memory it left unset", () => {
+    // ffprobe's parser leaves the end of a window that names none uninitialised, and its reader uses it: an open last window
+    // read nothing at random (Linux CI, and 1 run of 25 on Windows), so every window, the last included, ends in `%+#N`.
     fc.assert(
       fc.property(sampledFile, ({ duration, fps }) => {
-        expect(decodeSample(duration, fps).intervals).toMatch(
-          /^%\+#\d+(,\d+\.\d{6}%\+#\d+){3},\d+\.\d{6}%$/,
-        );
+        const sample = decodeSample(duration, fps);
+        expect(sample.intervals).toMatch(/^%\+#\d+(,\d+\.\d{6}%\+#\d+){4}$/);
+        expect(Number(sample.intervals!.split("%+#").at(-1))).toBe(sample.frames);
       }),
       { numRuns: 1000 },
     );
@@ -142,7 +144,7 @@ describe("the finished-file check's sample (finishedFileSample.ts)", () => {
 
   it("is, for a 22-second 4K export at 60 frames a second (E4), the first 2 seconds, 1 second at each quarter and the last 2 seconds", () => {
     expect(decodeSample(1322 / 60, 60)).toEqual({
-      intervals: "%+#120,5.508333%+#60,11.016667%+#60,16.525000%+#60,20.033333%",
+      intervals: "%+#120,5.508333%+#60,11.016667%+#60,16.525000%+#60,20.033333%+#1322",
       leastPackets: 120 + 3 * 60 + 119,
       frames: 1322,
     });

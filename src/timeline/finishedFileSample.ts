@@ -65,7 +65,10 @@ export function decodeSample(duration: number, fps: number): DecodeSample {
     leastPackets += Math.min(spot, after(seconds));
   }
   const tail = duration - SAMPLE.tailSeconds;
-  intervals.push(`${at(tail)}%`);
+  // The end window names an end too, the file's frame count, so it still reads to the last frame. ffprobe (N-127021, the
+  // pinned build) leaves the end of a window that names none unset in memory it never cleared, then reads it: such a window
+  // read nothing at random (150 of a sample's 210 packets on Linux, in 1 run of 25 on Windows), which would fail a good export.
+  intervals.push(`${at(tail)}%+#${frames}`);
   leastPackets += after(tail);
   return { intervals: intervals.join(","), leastPackets, frames };
 }
