@@ -64,7 +64,6 @@ import path from "node:path";
 
 import { APP_PID_ENV, assertAppOwnsPort } from "../../../scripts/uisweep/lib/appOwner.mjs";
 import { LEDGER_ENV, RUN_ENV, parseLedger } from "../../../scripts/uisweep/lib/ledger.mjs";
-import { connectPage } from "../export/cdp.mjs";
 import {
   App,
   CDP_PORT,
@@ -257,21 +256,9 @@ function verifiedBuild() {
   return { picked, compiled: id.value };
 }
 
-/** A connection to the app's page made only while its debugging port is held by the app's own web view, checked before
- *  the connection and once it is made (scripts/uisweep/lib/appOwner.mjs). */
-async function ownConnection(ms) {
-  assertAppOwnsPort(app.cdpPort, app.pid);
-  const d = await connectPage(app.cdpPort, ms, () => !app.running());
-  try {
-    assertAppOwnsPort(app.cdpPort, app.pid);
-  } catch (e) {
-    d.close();
-    throw e;
-  }
-  return d;
-}
-
-/** Start the app and prove it is this run's QA build; the first launch's facts also stay at the top of the report. */
+/** Start the app and prove it is this run's QA build; the first launch's facts also stay at the top of the report. App
+ *  reaches the page only through connections proven to be this copy's own (mcp/app.mjs App.connect), so nothing here is
+ *  sent to a debugging port another process holds. */
 async function launchAndProve(label) {
   if (standInStopped !== null)
     throw new Error(`the stand-in has stopped (${standInStopped}): the app is not started`);
@@ -284,13 +271,8 @@ async function launchAndProve(label) {
       `the debugging port ${cdpPort} is held by pid ${cdpHeld.join(", ")}: the app is not started`,
     );
   const launch = await app.launch(label);
-  let cdpHolder;
-  try {
-    cdpHolder = assertAppOwnsPort(app.cdpPort, app.pid);
-  } catch (e) {
-    app.kill();
-    throw e;
-  }
+  // For the report: the web view the connection was proven against.
+  const cdpHolder = assertAppOwnsPort(app.cdpPort, app.pid);
   const proof = {
     label,
     pid: app.pid,
@@ -518,9 +500,10 @@ async function cleanUp() {
   else if (!app.running()) why = `the app (pid ${app.pid}) is no longer running`;
   else {
     try {
-      // The sweep's connection is closed by now; this one removes the projects and then quits the app.
-      app.d = await ownConnection(30_000);
-      const attempt = await removeThroughApp(app.d, pending());
+      // The sweep's connection is closed by now; this one (proven to be the app's own page) removes the projects and
+      // then quits the app.
+      const d = await app.page(30_000);
+      const attempt = await removeThroughApp(d, pending());
       report.cleanUp.attempts.push({ pid: app.pid, ...attempt });
       if (attempt.lost)
         why = `the connection to the app was lost during the clean-up (${attempt.lost})`;
@@ -542,9 +525,8 @@ async function cleanUp() {
   else note(`${why}: the QA app is started to remove ${ids.join(", ")}`);
   try {
     if (app.running()) await app.stop(); // an app that runs but cannot be reached: only this run's own process tree
-    app.d = null;
     await launchAndProve("clean-up");
-    const attempt = await removeThroughApp(app.d, pending());
+    const attempt = await removeThroughApp(await app.page(30_000), pending());
     report.cleanUp.attempts.push({ pid: app.pid, ...attempt });
     if (attempt.lost) problem(`the restarted app's page was lost too (${attempt.lost})`);
   } catch (e) {
@@ -621,11 +603,11 @@ async function main() {
     } catch (e) {
       problem(`the clean-up: ${String(e?.stack ?? e)}`);
     }
-    // Quit the way a person does, File > Exit, with a connection of its own when the clean-up needed none.
+    // Quit the way a person does, File > Exit, through a connection proven to be the app's own page: the one the
+    // clean-up kept, or a new one (App.quit); never one from a start that failed, which App does not keep.
     let quit = !app.running();
     if (!quit) {
       try {
-        if (!app.d) app.d = await ownConnection(30_000);
         quit = await app.quit();
       } catch (e) {
         quit = !app.running();

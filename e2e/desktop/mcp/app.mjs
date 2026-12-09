@@ -7,12 +7,18 @@
 // a Vite server with hot reload off; the API is a stand-in on loopback that answers only the build check. What this
 // lane adds: the window says it is a test, because while it runs it holds the MCP port that every agent on the PC
 // (and the owner's own app) would otherwise use.
+//
+// Every CDP connection App makes or keeps is proven to be this copy's own page before anything is sent on it
+// (App.connect, through scripts/uisweep/lib/appOwner.mjs connectOwnPage: the debugging port's one listener must be this
+// copy's web view, a child of its process), and only the connection of a start that succeeded is kept
+// (art-daddy/artdaddy#136, round 3).
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { connectPage } from "../export/cdp.mjs";
+import { connectOwnPage } from "../../../scripts/uisweep/lib/appOwner.mjs";
+import { Driver } from "../export/cdp.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const root = path.resolve(here, "..", "..", "..");
@@ -215,15 +221,54 @@ export class App {
     return !!this.child && this.child.exitCode === null && this.child.signalCode === null;
   }
 
+  /** A CDP connection to this copy's page, proven to be its own: made by connectOwnPage (scripts/uisweep/lib/appOwner.mjs),
+   *  which sends nothing to the debugging port unless this copy's own web view holds it. Every connection this class
+   *  makes or keeps is made here. */
+  async connect(ms = 30_000) {
+    const events = [];
+    let driver = null;
+    const cdp = await connectOwnPage({
+      port: this.cdpPort,
+      appPid: this.pid,
+      ms,
+      gone: () => !this.running(),
+      onEvent: (m) => {
+        events.push(m);
+        if (events.length > 500) events.splice(0, events.length - 500);
+        driver?.onEvent?.(m);
+      },
+    });
+    await cdp.send("Runtime.enable").catch(() => {});
+    await cdp.send("Page.enable").catch(() => {});
+    driver = new Driver(cdp, events);
+    return driver;
+  }
+
+  /** The connection kept from this copy's start, or a new one made by connect(). */
+  async page(ms = 30_000) {
+    if (!this.d) this.d = await this.connect(ms);
+    return this.d;
+  }
+
   /** Start the app and wait for its menu bar. `startedAt` is the performance clock at the spawn, for the waits a
    *  scenario times from the launch. The first start waits longest: the page server compiles the app's modules then.
    *
    *  Two things keep a restart from being judged on the copy that just quit. Each start gets its own debugging port,
    *  so the page this lane drives is never the old copy's page still being torn down. And the new copy starts only
    *  once the old copy's web view processes are gone (they share the web view's data folder, and a new copy can attach
-   *  to a browser process that is about to exit): how long they lingered is kept with the launch. */
+   *  to a browser process that is about to exit): how long they lingered is kept with the launch.
+   *
+   *  The page is reached only through connect(), so nothing is sent to the debugging port before it is proven to be this
+   *  copy's; and only the connection of a start that succeeded is kept (`d`): one made for a start that failed (its menu
+   *  never came) is closed, so nothing later goes through it. */
   async launch(label = "launch", { menuMs = this.launches.length ? 120_000 : 300_000 } = {}) {
     if (this.running()) throw new Error("the app is already running");
+    try {
+      this.d?.close();
+    } catch {
+      /* the previous copy's, gone with it */
+    }
+    this.d = null;
     let lingeredMs = 0;
     if (this.lastPid) {
       const since = performance.now();
@@ -251,11 +296,17 @@ export class App {
     child.on("exit", () => writeFileSync(log, Buffer.concat(chunks)));
     this.child = child;
     this.lastPid = child.pid;
-    this.d = await connectPage(this.cdpPort, 90_000, () => !this.running());
-    await this.d.waitFor(
-      `[...document.querySelectorAll('button')].some(b => (b.innerText ?? '').trim() === 'File')`,
-      menuMs,
-    );
+    const d = await this.connect(90_000);
+    try {
+      await d.waitFor(
+        `[...document.querySelectorAll('button')].some(b => (b.innerText ?? '').trim() === 'File')`,
+        menuMs,
+      );
+    } catch (e) {
+      d.close();
+      throw e;
+    }
+    this.d = d;
     const ms = Math.round(performance.now() - t0);
     this.launches.push({
       label,
@@ -273,19 +324,23 @@ export class App {
     return pageAlive(this.cdpPort);
   }
 
-  /** Quit the way a person does: File > Exit. Resolves with whether the process ended. */
+  /** Quit the way a person does: File > Exit, through the kept connection or a new one proven to be this copy's page
+   *  (page()); none is made to a port this copy's web view does not hold, and then this throws. Resolves with whether
+   *  the process ended. */
   async quit(ms = 30_000) {
     if (!this.running()) return true;
-    await this.d.key("Escape");
-    await this.d.clickText("File", { sel: "button" });
-    await this.d.clickText("Exit", { sel: "button,[role=menuitem]" });
+    const d = await this.page(30_000);
+    await d.key("Escape");
+    await d.clickText("File", { sel: "button" });
+    await d.clickText("Exit", { sel: "button,[role=menuitem]" });
     const end = Date.now() + ms;
     while (this.running() && Date.now() < end) await sleep(100);
     try {
-      this.d.close();
+      d.close();
     } catch {
       /* gone with the app */
     }
+    if (this.d === d) this.d = null;
     return !this.running();
   }
 
@@ -297,6 +352,7 @@ export class App {
     } catch {
       /* gone */
     }
+    this.d = null;
     spawnSync("taskkill.exe", ["/PID", String(this.child.pid), "/T", "/F"], { encoding: "utf8" });
   }
 

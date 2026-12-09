@@ -11,24 +11,19 @@ import {
   pageTarget,
   pressKey,
 } from "../../cdp.mjs";
-import { APP_PID_ENV, assertAppOwnsPort } from "./appOwner.mjs";
+import { APP_PID_ENV, connectOwnPage } from "./appOwner.mjs";
 
-/** Connect to the app's page. Started by the launcher, the sweep drives only the app the launcher names: the debugging
- *  port must be held by that app's own web view, before the connection is made and once it is (lib/appOwner.mjs). */
+/** Connect to the app's page. Started by the launcher, the sweep drives only the app the launcher names: its connection
+ *  is made by connectOwnPage (lib/appOwner.mjs), which sends nothing to the debugging port unless that app's own web view
+ *  holds it. By hand (no app named), it takes the page on CDP_PORT. */
 export async function open() {
   const appPid = process.env[APP_PID_ENV];
   const port = process.env.CDP_PORT ?? "9222";
-  if (appPid) assertAppOwnsPort(port, appPid);
   const events = [];
-  const cdp = await connect(await pageTarget(), (m) => events.push(m));
-  if (appPid) {
-    try {
-      assertAppOwnsPort(port, appPid);
-    } catch (e) {
-      cdp.close();
-      throw e;
-    }
-  }
+  const onEvent = (m) => events.push(m);
+  const cdp = appPid
+    ? await connectOwnPage({ port, appPid, ms: 10_000, onEvent })
+    : await connect(await pageTarget(), onEvent);
   await cdp.send("DOM.enable").catch(() => {});
   await cdp.send("Runtime.enable").catch(() => {});
   return new Driver(cdp, events);

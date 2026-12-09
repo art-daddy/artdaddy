@@ -100,11 +100,19 @@ own) and exits 2 naming it.
   port 19797 instead (`mcpPort.mjs`: a Vite plugin rewrites the one declaration in `src/mcp/service.ts`, and refuses to
   serve the file when that declaration is not there exactly once). The launch proof reads the OS's port table: the app
   holds 19797, and not 19787.
-- **The debugging port.** Both CDP helpers take the first page of whatever answers on the port, so another program's web
+- **The debugging port.** Both CDP helpers took the first page of whatever answered on the port, so another program's web
   view there would have been driven: the sweep's clicks, the removal, File > Exit. The app's debugging port is held by its
-  WebView2 browser process, which the app starts. So the launcher starts the app only on a free debugging port, and it and
-  the sweep (told the app's pid, `ARTDADDY_UISWEEP_APP_PID`) connect only while the one process listening on the port is a
-  child of the app's process, checked before each connection and once it is made (`scripts/uisweep/lib/appOwner.mjs`).
+  WebView2 browser process, which the app starts. So the launcher starts the app only on a free debugging port, and the
+  launcher (`mcp/app.mjs` `App`, for the pid it started) and the sweep (told the app's pid, `ARTDADDY_UISWEEP_APP_PID`)
+  connect only while the one process listening on the port is a child of the app's process.
+- **Before the first request (round 3).** The confirmation of round 2's fix found the launcher's first connection, and its
+  first `Runtime.evaluate`, made before that check, and a failed start's unchecked connection used for Escape, File and
+  Exit. Now every connection, both the launcher's and the sweep's, is made by one helper (`connectOwnPage` in
+  `scripts/uisweep/lib/appOwner.mjs`): the port's holder is read before the page list is asked for and before each retry,
+  the page must be on that same port of this machine, and the holder is read again once the connection is open, before it
+  is handed back. Anything else on the port stops the start with nothing sent; while nothing listens yet it waits. The
+  launcher keeps a connection only from a start whose menu bar came up and quits only through such a connection (or
+  reconnects through the same helper); a failed start's connection is closed and dropped.
 
 ## The sweep's verdict (`scripts/uisweep/lib/verdict.mjs`)
 
