@@ -51,7 +51,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const mib = (b) => (typeof b === "number" && Number.isFinite(b) ? Math.round((b / MiB) * 10) / 10 : null);
 
 /** What the scenarios of one run share: the 4K project and the files it made under the cap. */
-const shared = { project: null, ref: {}, refFinal: {} };
+export const shared = { project: null, ref: {}, refFinal: {} };
 
 const GAP_WORDS = "Starting again on a gentler setting";
 const AFTER_WORDS =
@@ -79,7 +79,7 @@ function scratchOf(cmd) {
 
 /** A command line with what differs between any two runs of the same export taken out (folders, pipes, the broker's address and
  *  secret, the output limit), so two attempts can be compared on what they ask ffmpeg to do. */
-function normalized(cmd) {
+export function normalized(cmd) {
   return String(cmd)
     .replace(/ftp:\/\/export:[^@\s"]+@127\.0\.0\.1:\d+\/[^\s"]*/g, "<broker>")
     .replace(/\\\\\.\\pipe\\[^\s"']+/gi, "<pipe>")
@@ -160,7 +160,7 @@ function endedJobs(d) {
 }
 
 /** This PC's export history as the page keeps it (the estimates, the plan and the stops are read from it). */
-function calibrations(d) {
+export function calibrations(d) {
   return d
     .eval(
       `(() => { try { return JSON.parse(localStorage.getItem('artdaddy-export-calibration-v4') ?? '[]').map((c) => ({
@@ -226,6 +226,16 @@ function memorySeries(appPid, everyMs = 500) {
   };
 }
 
+/** An ffmpeg of an export that is not its final (a producer or the sound), from its command line: when it was first seen, how many finals
+ *  had run by then (which attempt it belongs to), and for a producer the slices its lossless intermediate is cut into and the ffv1 encoder's
+ *  threads (null where the command names none: an intermediate that is not sliced). */
+function helperOf(p, firstAt, finalsSeen) {
+  const cmd = String(p.cmd);
+  const slices = Number(/-slices\s+"?(\d+)/.exec(cmd)?.[1] ?? NaN) || null;
+  const encodeThreads = Number(/-c:v\s+"?ffv1"?(?:\s+\S+)*?\s+-threads:v\s+"?(\d+)/.exec(cmd)?.[1] ?? NaN) || null;
+  return { pid: p.pid, role: p.role, firstAt, finalsSeen, slices, encodeThreads, cmd };
+}
+
 /** Each attempt's peak, from the samples taken while its final ran: the sum over the export's processes, and the final alone. */
 function peaksByAttempt(samples, finals) {
   const out = {};
@@ -238,6 +248,10 @@ function peaksByAttempt(samples, finals) {
       wsSumMiB: mib(Math.max(0, ...mine.map(sum))),
       privateSumMiB: mib(Math.max(0, ...mine.map(priv))),
       finalWsMiB: mib(Math.max(0, ...mine.map((s) => s.procs.find((p) => p.pid === f.pid)?.ws ?? 0))),
+      // The producers' share: what the intermediate's slice count changes (art-daddy/artdaddy#148).
+      producerWsMiB: mib(Math.max(0, ...mine.map((s) => s.procs.filter((p) => p.role === "producer").reduce((n, p) => n + p.ws, 0)))),
+      producerPrivateMiB: mib(Math.max(0, ...mine.map((s) => s.procs.filter((p) => p.role === "producer").reduce((n, p) => n + p.pv, 0)))),
+      finalPrivateMiB: mib(Math.max(0, ...mine.map((s) => s.procs.find((p) => p.pid === f.pid)?.pv ?? 0))),
       leastFreeMiB: mine.length ? mib(Math.min(...mine.map((s) => s.free))) : null,
     };
   }
@@ -260,7 +274,7 @@ function others(t) {
 }
 
 /** Wait until no export a squeeze would stop runs on this PC, up to `minutes`. */
-async function noForeignEncoders(t, minutes = 20) {
+export async function noForeignEncoders(t, minutes = 20) {
   const end = Date.now() + minutes * 60_000;
   let seen = others(t);
   while (seen.stoppable.length && Date.now() < end) {
@@ -275,7 +289,7 @@ async function noForeignEncoders(t, minutes = 20) {
 /** One export through the Export dialog to `file`, watched to its end: every final command that ran (an automatic restart runs a
  *  new one), the memory of each attempt, the dialog and the card every second, the app's questions answered, the native jobs'
  *  last lines. `squeezeIf(final)` squeezes the PC while that final runs; `cancelIf(finals)` presses Cancel when it says so. */
-async function watchedRetry(t, file, { label, overwrite = existsSync(file), squeezeIf = null, cancelIf = null, endMs = 25 * 60_000, says = null, policy = "continue" } = {}) {
+export async function watchedRetry(t, file, { label, overwrite = existsSync(file), squeezeIf = null, cancelIf = null, endMs = 25 * 60_000, says = null, policy = "continue" } = {}) {
   const undoSays = says ? await pcSays(t.d, says) : null;
   const rewrittenBefore = t.d.rewritten ?? 0;
   try {
@@ -290,6 +304,7 @@ async function watchedRetry(t, file, { label, overwrite = existsSync(file), sque
     const mem = memorySeries(t.pid, 500);
     const at = () => Math.round((performance.now() - savedAt) / 100) / 10;
     const finals = new Map();
+    const helpers = new Map();
     const squeezes = [];
     const jobsSeen = new Map();
     const series = [];
@@ -325,6 +340,11 @@ async function watchedRetry(t, file, { label, overwrite = existsSync(file), sque
       while (polling) {
         try {
           const procs = appEncoders(t.pid);
+          // Every other ffmpeg of the export (producers, the sound), each from its own command line (helperOf).
+          for (const p of procs) {
+            if (p.role === "final" || helpers.has(p.pid)) continue;
+            helpers.set(p.pid, helperOf(p, at(), finals.size));
+          }
           for (const p of procs) {
             if (p.role !== "final") continue;
             let f = finals.get(p.pid);
@@ -430,6 +450,7 @@ async function watchedRetry(t, file, { label, overwrite = existsSync(file), sque
       estimateBefore: estimate,
       freeAtSaveMiB: mib(freeAtSave),
       finals: list.map((f) => ({ ...f, scratchGone: f.scratch ? !existsSync(f.scratch) : null })),
+      helpers: [...helpers.values()],
       cancelled,
       questions,
       flashes,
@@ -461,7 +482,7 @@ async function watchedRetry(t, file, { label, overwrite = existsSync(file), sque
 
 /** Where the app process said why an attempt stopped: the export jobs' last lines (from the supervisor's feed and its list) and the
  *  export rows' kept failure (a row that is not started again keeps it). */
-function stopLines(run) {
+export function stopLines(run) {
   const pick = (text) => (String(text ?? "").match(/[^\n]*(floor crossed|budget exceeded|Cannot allocate memory)[^\n]*/g) ?? []).slice(-3);
   const fromJobs = run.jobs
     .filter((j) => /floor crossed|memory budget exceeded|Cannot allocate memory/.test(j.tail ?? ""))
@@ -481,7 +502,7 @@ function leftSeconds(pace) {
 }
 
 /** The progress a person saw after the restart: the bar from the first sample of the new attempt to the end. */
-function afterRestart(run) {
+export function afterRestart(run) {
   const second = run.finals.find((f) => f.n === 2);
   if (!second) return null;
   const from = second.firstAt;
@@ -521,7 +542,7 @@ function framesCompare(a, b) {
 }
 
 /** The common judgement of a run that ended: nothing left behind. */
-function nothingLeft(t, how, run) {
+export function nothingLeft(t, how, run) {
   t.check(`${how}: no export process of the app is left within 30 s of the end`, run.encodersGoneMs !== null, `${run.encodersGoneMs} ms`);
   for (const f of run.finals)
     t.check(`${how}: attempt ${f.n}'s scratch folder is gone`, f.scratchGone !== false, f.scratch ?? "no scratch named");
@@ -531,7 +552,7 @@ function nothingLeft(t, how, run) {
 }
 
 /** The file of an attempt that was stopped and started again, against the reference this project made on the chip. */
-async function sameAsReference(t, how, file, key = "chip") {
+export async function sameAsReference(t, how, file, key = "chip") {
   const ref = shared.ref[key];
   if (!ref) return t.notRun(`${how}: no ${key} reference in this run`);
   const sha = await sha256(file);
@@ -546,7 +567,7 @@ async function sameAsReference(t, how, file, key = "chip") {
 }
 
 /** One clip of the timeline exported on its own over MCP (`clip_ids`), as an assistant asks it; the card is read meanwhile. */
-async function clipExport(t, clipId, dir, { label, squeezeFirst = false }) {
+export async function clipExport(t, clipId, dir, { label, squeezeFirst = false }) {
   mkdirSync(dir, { recursive: true });
   await watchEndedJobs(t.d);
   const endedBefore = Object.keys((await endedJobs(t.d)) ?? {});
@@ -556,6 +577,7 @@ async function clipExport(t, clipId, dir, { label, squeezeFirst = false }) {
   let reply = null;
   call.then((r) => (reply = r), (e) => (reply = { threw: String(e?.message ?? e) }));
   const finals = new Map();
+  const helpers = new Map();
   const cards = [];
   const questions = [];
   const squeezes = [];
@@ -567,6 +589,10 @@ async function clipExport(t, clipId, dir, { label, squeezeFirst = false }) {
   let replyAt = null;
   while (Date.now() < end) {
     const procs = appEncoders(t.pid);
+    for (const p of procs) {
+      if (p.role === "final" || helpers.has(p.pid)) continue;
+      helpers.set(p.pid, helperOf(p, at(), finals.size));
+    }
     for (const p of procs) {
       if (p.role !== "final" || finals.has(p.pid)) continue;
       const f = { n: finals.size + 1, pid: p.pid, encoder: encoderOf(p.cmd), readThreads: readThreads(p.cmd), firstAt: at(), cmd: String(p.cmd), scratch: scratchOf(p.cmd) };
@@ -604,6 +630,7 @@ async function clipExport(t, clipId, dir, { label, squeezeFirst = false }) {
     reply,
     replyAtS: replyAt,
     finals: list.map((f) => ({ ...f, scratchGone: f.scratch ? !existsSync(f.scratch) : null })),
+    helpers: [...helpers.values()],
     cards,
     questions,
     memory: peaksByAttempt(samples, list),
@@ -680,6 +707,15 @@ export const scenarios = [
       t.check("the app's own watcher stopped it: the native job says the PC's memory floor was crossed", stops.some((s) => s.lines.some((l) => /floor crossed/.test(l))), JSON.stringify(stops).slice(0, 700));
       t.check("the app started it again by itself, once: a second final ran, and no third", run.finals.length === 2, `${run.finals.length} final(s)`);
       t.check("the restart runs today's command: its final reads the intermediate on one thread, on the same encoder", a2?.readThreads === 1 && a2?.encoder === a1?.encoder, JSON.stringify(a2 && [a2.encoder, a2.readThreads]));
+      // The producers of each attempt, read from their own commands (art-daddy/artdaddy#148: the lean attempt's producers cut today's
+      // lean slices; e2e/desktop/export/scenarios/16-slices.mjs checks them).
+      {
+        const a1End = a1?.lastAt ?? 0;
+        const prods = (run.helpers ?? []).filter((h) => h.role === "producer");
+        const byAttempt = { attempt1: prods.filter((h) => h.firstAt <= a1End), attempt2: prods.filter((h) => h.firstAt > a1End) };
+        run.producersByAttempt = Object.fromEntries(Object.entries(byAttempt).map(([k, v]) => [k, v.map((h) => ({ pid: h.pid, firstAt: h.firstAt, slices: h.slices, encodeThreads: h.encodeThreads }))]));
+        t.note(`producers by attempt (slices, ffv1 encode threads): ${JSON.stringify(run.producersByAttempt)}`);
+      }
       if (a1 && a2) {
         const one = normalized(a1.cmd).replace(/-threads:v \d+ -f concat/, "-threads:v N -f concat");
         const two = normalized(a2.cmd).replace(/-threads:v \d+ -f concat/, "-threads:v N -f concat");

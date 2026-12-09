@@ -59,7 +59,9 @@ export function finalEncoderPolicy(
 // for 6, 3 for 8, 2 up to 12 and 1 from 13 (at least one each, so past 24 inputs the total is the number of inputs). That keeps the parallelism
 // where there are few inputs to decode and bounds the memory where there are many. Up to FRAME_THREADED_INPUTS_MAX inputs a command keeps
 // ffmpeg's defaults, so the commands of small projects do not change. The streamed engine decodes every input on one thread. A count that is not
-// a whole number of inputs gets the most conservative answer, one thread.
+// a whole number of inputs gets the most conservative answer, one thread. This is the count of a command built with no memory ceiling, and the
+// floor of one that has one: a one-pass export the graphics chip encodes, planned on a PC whose free memory was read, raises it to what a share of
+// its ceiling holds (decoderBudget.ts, art-daddy/backlog#474), except when it is built frugal (ExportOptions `frugal`), which keeps this count.
 export const FRAME_THREADED_INPUTS_MAX = 2;
 export const DECODER_FRAME_THREAD_BUDGET = 24;
 
@@ -792,16 +794,23 @@ export interface ExportOptions {
   /** How gentle the export runs (exportPlan.ts): 0, the default, is today's command; 1 and 2 use fewer decoder
    *  and encoder threads, so less memory, and change nothing else about what is made. */
   rung?: Rung;
+  /** The ceiling of what this export may use (exportPlan.ts `ceilingBytes` of the memory free when it was planned), in bytes: in a one-pass
+   *  command the graphics chip encodes, the clips' decoders get as many threads as fit in a share of it (decoderBudget.ts); every other command
+   *  ignores it, and so does a frugal build (`frugal`). Set by one place, the export's planner (render.ts `planned`); absent (every other build,
+   *  and a PC whose free memory cannot be read) is today's thread counts, byte for byte. */
+  memoryCeiling?: number;
   /** Build today's proven command: none of the settings that spend extra memory for speed (art-daddy/backlog#474). Each
    *  such setting is built only while this is not set, and that is the whole of what a new one has to do to be covered:
    *  an export whose frugal build is another command spends extra memory (render.ts `spendsExtraMemory`), and one that
    *  stops for memory is started again frugal (exportRestart.ts, the row `extra_memory`). Today's settings that spend it:
    *  the streamed final's read of its intermediate on as many threads as it has slices, when the graphics chip encodes
    *  (render.ts `intermediateDecoder`; measured +6.4% and +7.1% of a 4K chip export's memory on 4 threads, and more on
-   *  the 8 the producers' slices give it now: the final one to two decoded frames more per added thread), and the producers'
+   *  the 8 the producers' slices give it now: the final one to two decoded frames more per added thread), the producers'
    *  8 slices themselves, whichever encoder the final runs (ffv1 keeps buffers for every slice; a frugal build cuts today's
-   *  lean 4, render.ts `LEAN_INTERMEDIATE_SLICES`). A frugal plan never changes what is made, only how, and it is held to
-   *  what staging 0a8cffaf built (the frugal fixture of exportFullGuard.test.ts). */
+   *  lean 4, render.ts `LEAN_INTERMEDIATE_SLICES`), and the clips' decoder threads a memory ceiling gives a one-pass command
+   *  the graphics chip encodes beyond today's count (`memoryCeiling`, decoderBudget.ts: 1.0 to 1.1 GB more on a 2-minute
+   *  edit of 14 HD clips). A frugal plan never changes what is made, only how, and it is held to what staging 0a8cffaf built
+   *  (the frugal fixture of exportFullGuard.test.ts). */
   frugal?: boolean;
   resolution?: ExportResolution;
   quality?: ExportQuality;

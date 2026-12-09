@@ -53,6 +53,14 @@
 // THIS FIXTURE AS IT IS: a change that moves one of its keys is wrong, never the fixture. Its combined hash is pinned below
 // (FRUGAL_COMBINED), and the last describe builds every frugal plan again and compares it key for key.
 //
+// THE BUDGET WALK (art-daddy/backlog#474, fix 3). Every section above builds with no memory ceiling, as every build outside the export's planner
+// does (render.ts `planned` reads the free memory and builds the export again under its ceiling, `rebuildWithin`), so none of them can see the
+// decoder budget (decoderBudget.ts). The describe after the frugal one builds every plan of section A again with its clips' sources described as
+// the export's load describes them (decodedFrames.ts), then under the ceilings of a PC with room and of one with little, and checks the budget's
+// rule on every one, every engine, route, rung, option and section export: the sources' description alone moves nothing (section A's hash); a
+// ceiling moves only the clips' decoder threads of a one-pass command the graphics chip encodes, never below today's count, and such a plan
+// spends extra memory; and every frugal build under a ceiling is the frugal fixture's, key for key. It reads the fixtures and writes nothing.
+//
 //   check mode (the default): every hash is recomputed and compared with the fixture: every key present and equal, no key extra.
 //   print mode: EXPORT_GUARD_PRINT=<absolute path of a NEW file> writes the hashes there (UTF-8, LF, keys sorted) and compares
 //               nothing. PowerShell:  $env:EXPORT_GUARD_PRINT = 'C:\somewhere\after.json'
@@ -89,6 +97,7 @@ import { __resetWorkGate } from "../tools/workGate";
 import type { Branding } from "./branding";
 import type { ChipLookup, ChipTestEvent, ChipVerdict } from "./chipTest";
 import type { ChoiceFacts } from "./exportChoice";
+import { DECODED_FRAME_FIELD } from "./decodedFrames";
 import {
   CHIP_PREFERENCE,
   sizeClassOf,
@@ -108,7 +117,7 @@ import {
   type ExportQuality,
   type ExportResolution,
 } from "./exportOptions";
-import type { Rung } from "./exportPlan";
+import { GIB, ceilingBytes, type Rung } from "./exportPlan";
 import {
   __resetExportQueue,
   cancelExport,
@@ -118,6 +127,7 @@ import {
   whenExportTelemetrySettles,
 } from "./exportQueue";
 import type { LeanOptions, LeanProbed } from "./leanOptions";
+import { clipKind } from "./helpers";
 import type { Clip, Timeline, Track } from "./model";
 import { setCanvasTool } from "./ops";
 import {
@@ -125,6 +135,8 @@ import {
   encoderOptions,
   intermediateSlices,
   rebuildFrugal,
+  rebuildWithin,
+  spendsExtraMemory,
   type RenderPlan,
 } from "./render";
 
@@ -893,9 +905,13 @@ function pretendProbe(c: Canvas): LeanProbed {
   return { fmt: "yuv420p", source: [4000, 3000], scaled: [even(4000 * cover), even(3000 * cover)] };
 }
 
-function buildA(row: ARow): RenderPlan {
+/** A row's plan. `dress` changes the row's project before it is built (the budget walk describes its sources); absent, the project is the row's. */
+function buildA(
+  row: ARow,
+  dress: (timeline: Timeline) => Timeline = (timeline) => timeline,
+): RenderPlan {
   const make = (lean: LeanOptions | undefined): RenderPlan =>
-    buildRenderCommand(timelineOf(row.shape, row.canvas), "/out.mp4", {
+    buildRenderCommand(dress(timelineOf(row.shape, row.canvas)), "/out.mp4", {
       ...optionsOf(row.opt),
       ...(lean ? { lean } : {}),
     });
@@ -2696,5 +2712,149 @@ describe("a frugal build is today's lean command: every plan of section A built 
       differ.length,
       `${differ.length} of ${keys.length} frugal plans differ from staging 0a8cffaf's (${differ.filter((key) => now[key] === undefined).length} no longer built, ${differ.filter((key) => fixture.hashes[key] === undefined).length} not in the fixture). The first: ${differ.slice(0, 10).join(" ; ")}`,
     ).toBe(0);
+  }, 1_500_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// THE BUDGET WALK (art-daddy/backlog#474, fix 3; see the header): every plan of section A with its sources described, built again under a ceiling
+// the way the export's planner builds it (render.ts `rebuildWithin`), against today's plan, section A's fixture and the frugal fixture. It reads
+// the two fixtures and writes nothing.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** The free memory of a PC with room (its ceiling is the 8 GiB cap) and of one with little (a ceiling of 2.25 GiB). */
+const BUDGET_FREE_GIB = [32, 3] as const;
+
+/** The project with each video clip's source described as the export's load describes it (decodedFrames.ts `noteDecodedFrames`): a picture
+ *  of the canvas's size at 8 bits 4:2:0. */
+function withSourceFrames(timeline: Timeline): Timeline {
+  const { width, height } = timeline.canvas;
+  for (const track of timeline.tracks ?? [])
+    for (const clip of track.clips ?? [])
+      if (clipKind(clip) === "video")
+        (clip as Any)[DECODED_FRAME_FIELD] = { width, height, pixFmt: "yuv420p" };
+  return timeline;
+}
+
+/** Every `-i` of a command, with its own options: what comes before it since the input before it. */
+function inputsOf(args: readonly string[]): { path: string; options: string[] }[] {
+  const out: { path: string; options: string[] }[] = [];
+  let start = 0;
+  args.forEach((arg, index) => {
+    if (arg !== "-i") return;
+    out.push({ path: args[index + 1], options: args.slice(start, index) });
+    start = index + 2;
+  });
+  return out;
+}
+
+/** An input's decoder threads (null: none named, ffmpeg's own count) and its other options. */
+function decoderThreadsOf(options: readonly string[]): { threads: number | null; rest: string[] } {
+  const at = options.lastIndexOf("-threads:v");
+  return {
+    threads: at >= 0 ? Number(options[at + 1]) : null,
+    rest: at >= 0 ? [...options.slice(0, at), ...options.slice(at + 2)] : [...options],
+  };
+}
+
+/** A plan's frugal build, hashed as the frugal fixture hashes it (`runFrugal`). */
+function frugalHashOf(plan: RenderPlan): string {
+  try {
+    return digest(rebuildFrugal(plan) ?? { frugal: "none" }, []).hash;
+  } catch (error) {
+    return digest({ threw: error instanceof Error ? error.message : String(error) }, ["threw"])
+      .hash;
+  }
+}
+
+describe("the budget walk: what a memory ceiling moves in every plan of section A, and that a frugal build never takes it (art-daddy/backlog#474, fix 3)", () => {
+  it("moves only the clips' decoder threads of a one-pass command the graphics chip encodes, never below today's count, and such a plan spends extra memory; every frugal build under a ceiling is the frugal fixture's", () => {
+    const main = readFixture();
+    const frugal = readFixture(FRUGAL_FIXTURE);
+    const moved: Record<string, number> = {};
+    let rows = 0;
+    let refused = 0;
+    let movedPlans = 0;
+    for (const row of aRows()) {
+      rows++;
+      const key = row.key;
+      const frugalKey = `F|${key.slice("A|".length)}`;
+      let today: RenderPlan;
+      try {
+        today = buildA(row, withSourceFrames);
+      } catch (error) {
+        // A refusal is the same refusal whatever its sources are: section A's message, and the frugal fixture's.
+        const threw = digest({ threw: error instanceof Error ? error.message : String(error) }, [
+          "threw",
+        ]).hash;
+        expect(threw, `${key}: refused otherwise`).toBe(main.hashes[key]);
+        expect(threw, `${frugalKey}: refused otherwise`).toBe(frugal.hashes[frugalKey]);
+        refused++;
+        continue;
+      }
+      // Without a ceiling the sources' description is never read: the plan is section A's, byte for byte.
+      expect(hashOf(today), `${key}: the description of its sources alone moved the plan`).toBe(
+        main.hashes[key],
+      );
+      const onePassOnChip =
+        (today.encoder ?? "").startsWith("chip-") && !today.transport && !today.steps?.length;
+      for (const free of BUDGET_FREE_GIB) {
+        const what = `${key} at ${free} GiB free`;
+        const within = rebuildWithin(today, ceilingBytes(free * GIB));
+        if (!within) throw new Error(`${what}: no plan under the ceiling`);
+        // Its frugal build is today's lean command: the frugal fixture's, whatever the ceiling.
+        expect(frugalHashOf(within), `${what}: its frugal build`).toBe(frugal.hashes[frugalKey]);
+        if (within === today) continue;
+        // Moved: only a one-pass command the graphics chip encodes,
+        expect(onePassOnChip, `${what}: not a one-pass command the graphics chip encodes`).toBe(
+          true,
+        );
+        // only its arguments,
+        expect(hashOf({ ...within, args: [] }), `${what}: more than its arguments`).toBe(
+          hashOf({ ...today, args: [] }),
+        );
+        const tail = (args: readonly string[]) => args.slice(args.lastIndexOf("-i") + 2);
+        expect(tail(within.args), `${what}: its graph, maps, encoder or output`).toEqual(
+          tail(today.args),
+        );
+        // of them only the decoder threads of its clips' videos, each raised above today's count,
+        const before = inputsOf(today.args);
+        const after = inputsOf(within.args);
+        expect(
+          after.map((input) => input.path),
+          `${what}: its inputs`,
+        ).toEqual(before.map((input) => input.path));
+        const clips = new Set(today.sources.map((source) => source.path));
+        let raised = 0;
+        after.forEach((input, at) => {
+          const now = decoderThreadsOf(input.options);
+          const then = decoderThreadsOf(before[at].options);
+          expect(now.rest, `${what}: the other options of ${input.path}`).toEqual(then.rest);
+          if (now.threads === then.threads) return;
+          expect(
+            clips.has(input.path) && !today.stillImages.includes(input.path),
+            `${what}: ${input.path} is not a clip's video`,
+          ).toBe(true);
+          expect(
+            now.threads ?? Infinity,
+            `${what}: ${input.path} below today's count`,
+          ).toBeGreaterThan(then.threads ?? Infinity);
+          raised++;
+        });
+        expect(raised, what).toBeGreaterThan(0);
+        // and it spends extra memory: a stop at the memory cap starts it again frugal, on the command checked above.
+        expect(spendsExtraMemory(within), `${what}: spends extra memory`).toBe(true);
+        movedPlans++;
+        const kind = `${free} GiB free|${canvasId(row.canvas)}|${row.shape}|${today.encoder}|rung ${today.rung ?? 0}`;
+        moved[kind] = (moved[kind] ?? 0) + 1;
+      }
+    }
+    console.log(
+      `[budget walk] ${rows} plans of section A (${refused} refused), ${movedPlans} moved under the ${BUDGET_FREE_GIB.length} ceilings, by kind: ${JSON.stringify(moved, null, 1)}`,
+    );
+    expect(rows, "every key of the frugal fixture is walked").toBe(
+      Object.keys(frugal.hashes).length,
+    );
+    // The rule is not vacuous: the walk reaches plans the budget moves.
+    expect(movedPlans).toBeGreaterThan(0);
   }, 1_500_000);
 });
