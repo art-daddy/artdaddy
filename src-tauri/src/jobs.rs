@@ -2988,9 +2988,10 @@ struct StdoutEvent {
   chunk: String,
 }
 
-/// The one place a supervisor is joined to the keep-awake tracker: the machine stays awake while an export job runs and while the
-/// supervisor does export work between jobs, however either ends, and every notice still reaches the page untouched. Production
-/// builds its supervisor here, so the tracker cannot be left unwired.
+/// The one place a supervisor is joined to the keep-awake tracker: its hold (awake.rs: the machine kept awake on Windows, the app
+/// kept out of App Nap on macOS) lasts while an export job runs and while the supervisor does export work between jobs, however either
+/// ends, and every notice still reaches the page untouched. Production builds its supervisor here, so the tracker cannot be left
+/// unwired.
 fn supervisor_with_awake(spawner: Arc<dyn Spawner>, notify: Arc<dyn Fn(Notice) + Send + Sync>, tracker: Arc<awake::ExportAwake>) -> Supervisor {
   Supervisor::new(spawner, awake::observing(tracker.clone(), notify)).with_awake(tracker)
 }
