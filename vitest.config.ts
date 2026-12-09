@@ -25,8 +25,7 @@ export default defineConfig({
     // (src/test/networkGuard.ts), so a test that forgets to stub reaches no server at all.
     env: {
       VITE_SENTRY_DSN: "",
-      VITE_API_BASE_URL:
-        "https://akaru-server.ambitioustree-4d826744.centralindia.azurecontainerapps.io",
+      VITE_API_BASE_URL: "https://api.artdaddy.app",
     },
     setupFiles: ["./src/test/setup.ts"],
     // A wall-clock budget is not a property of a test. The pre-push run puts every test file on

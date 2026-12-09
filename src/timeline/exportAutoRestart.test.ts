@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { createHash } from "node:crypto";
 import { createElement } from "react";
-import { __setExportFlag } from "../api/exportFlags";
+import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import ExportCard from "../components/ExportCard";
 import ExportDialog from "../components/ExportDialog";
 import { useAuth } from "../store/auth";
@@ -13,8 +13,20 @@ import { useEditor } from "../store/editor";
 import { liveFeedOf, useExportJob } from "../store/exportJob";
 import { __setExportConfirmationForTests } from "../lib/confirm";
 import { JobLedger } from "../project/jobLedger";
+import {
+  answerRead,
+  EVERY_READ_FILES,
+  FAILED_READ,
+  followsWay,
+  placeEveryRead,
+  READ_KINDS,
+  READ_NAMES,
+  readKindOf,
+  type ReadKind,
+  type Way,
+} from "../test/exportReadKit";
 import { FakeJobs } from "../test/fakeJobs";
-import { MemFs, registerTestDocument, resetTestDocuments } from "../test/timelineKit";
+import { findClipById, MemFs, registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import { agentToolContext } from "../tools/agentStore";
 import type { CommandResult, CommandRunner } from "../tools/command";
 import type { ClientToolContext } from "../tools/context";
@@ -23,7 +35,7 @@ import { __resetJobSupervisor, __setJobSupervisor } from "../tools/jobSupervisor
 import { joinPath, ProjectStoreAccess } from "../tools/store";
 import { findChip } from "./chipTest";
 import { __resetDecodedFrames } from "./decodedFrames";
-import { ensureTimeline } from "./engine";
+import { ctxApplyOp, ensureTimeline } from "./engine";
 import { chipVideoArgs } from "./exportEncoder";
 import { attempts, ID_ENTRY_POINTS } from "./exportAttempts";
 import {
@@ -47,6 +59,7 @@ import {
   whenExportTelemetrySettles,
   whenExportsSettle,
 } from "./exportQueue";
+import { LEAN_FLAG_NAMES } from "./leanOptions";
 import { addClipsTool } from "./placement";
 import { exportTimelineTool } from "./render";
 
@@ -59,6 +72,9 @@ vi.mock("../api/exportEvents", () => ({
     reported.push(event);
   },
 }));
+// The app's resource folder holds the brand's files (exportReadKit.ts `BRAND_DIR`), and nothing is fetched from the server.
+vi.mock("@tauri-apps/api/path", () => ({ resolveResource: async () => "/res/brand" }));
+vi.mock("./brandRecovery", () => ({ recoverBrandAsset: vi.fn(async () => null) }));
 vi.mock("./chipTest", async (importOriginal) => {
   const real = await importOriginal<typeof import("./chipTest")>();
   return {
@@ -133,6 +149,20 @@ beforeEach(() => {
 });
 
 class Fs extends MemFs {
+  /** Says, for every check of whether a file is there as it starts, whether it never answers (a drive that stopped answering). */
+  hangs: (path: string) => boolean = () => false;
+  async exists(p: string): Promise<boolean> {
+    if (this.hangs(joinPath(p))) return new Promise<boolean>(() => undefined);
+    return super.exists(p);
+  }
+  /** Told of every ranged read of a file (a still's own bytes) as it starts, and says whether it answers or never does. */
+  range: (path: string) => Way = () => "answer";
+  async readRange(p: string, offset: number, maxBytes: number): Promise<Uint8Array> {
+    const way = this.range(p);
+    if (way === "fail") throw new Error(`EIO ${p}`);
+    if (way !== "answer") return new Promise<Uint8Array>(() => undefined);
+    return (await this.readBytes(p)).subarray(offset, offset + maxBytes);
+  }
   async rename(from: string, to: string): Promise<void> {
     const v = this.files.get(joinPath(from));
     if (v === undefined) throw new Error(`ENOENT ${from}`);
@@ -171,16 +201,43 @@ async function flush(n = 20) {
   for (let i = 0; i < n; i++) await settleTick();
 }
 
-async function setup() {
+async function setup(
+  shape: {
+    opaque?: boolean;
+    /** Every read of an export's preparation (exportReadKit.ts): the project gets a zoomed clip, a plain one, a GIF, a HEIF photo, a music clip
+     *  and the brand's files, and each read answers (as ffmpeg would), fails, or never answers whatever its signal says, as `ways` says. `seen`
+     *  gets each read that did not answer, with the signal its command was given (none for a still's bytes). */
+    every?: {
+      ways: Record<ReadKind, Way>;
+      seen: { kind: ReadKind; signal?: AbortSignal }[];
+    };
+  } = {},
+) {
   const fs = new Fs();
   const store = new ProjectStoreAccess(DIR, fs);
   registerTestDocument(DIR);
   await ensureTimeline(store);
   let jobs: FakeJobs | undefined;
+  const every = shape.every;
+  if (every)
+    fs.range = (path) => {
+      if (joinPath(path) !== EVERY_READ_FILES.gif || every.ways.bytes === "answer") return "answer";
+      every.seen.push({ kind: "bytes" });
+      return every.ways.bytes;
+    };
   const runner: CommandRunner = {
-    run: async (program, args): Promise<CommandResult> => {
+    run: async (program, args, signal): Promise<CommandResult> => {
+      const spec = jobs?.submitted.find((submitted) => submitted.meta.stagePath === args.at(-1));
+      const kind = every && !spec ? readKindOf(program, args) : null;
+      if (every && kind !== null) {
+        const way = followsWay(kind, args) ? every.ways[kind] : "answer";
+        if (way !== "answer") {
+          every.seen.push({ kind, signal });
+          return way === "fail" ? { ...FAILED_READ } : new Promise<CommandResult>(() => undefined);
+        }
+        if (kind !== "source") return answerRead(fs, kind, program, args);
+      }
       if (program === "ffprobe") {
-        const spec = jobs?.submitted.find((submitted) => submitted.meta.stagePath === args.at(-1));
         const plan = spec?.meta.plan as
           | {
               duration: number;
@@ -201,6 +258,8 @@ async function setup() {
                 avg_frame_rate: `${output.fps}/1`,
                 nb_read_frames: String(Math.ceil(duration * output.fps)),
                 duration: String(duration),
+                // What fix 4's reader of a source asks (sourceFacts.ts): an opaque picture.
+                ...(!spec && shape.opaque ? { pix_fmt: "yuv420p", codec_name: "h264" } : {}),
               },
               ...(plan?.audioExpected ? [{ codec_type: "audio", duration: String(duration) }] : []),
             ],
@@ -216,6 +275,29 @@ async function setup() {
     { entries: [{ media_ref: "a.mp4", timeline_in: 0, timeline_out: 60 }] },
     { store, runner },
   );
+  if (every) {
+    // A push-in on the first clip, which the lean paths' probe asks about, and a plain clip after it, which fix 4 asks about.
+    const zoomed = (await ctxApplyOp({ store, runner }, "give the clip a zoom", (timeline) => {
+      const clip = timeline.tracks.flatMap((track) => track.clips ?? [])[0];
+      Object.assign(findClipById(timeline, String(clip.id)), {
+        fit: "cover",
+        transform: {
+          position: { x: 0.5, y: 0.5 },
+          scale: [
+            { t: 0, v: 1 },
+            { t: 60, v: 1.2 },
+          ],
+        },
+      });
+      return {};
+    })) as Any;
+    expect(zoomed.ok, JSON.stringify(zoomed)).toBe(true);
+    await addClipsTool(
+      { entries: [{ media_ref: "b.mp4", timeline_in: 60, timeline_out: 120 }] },
+      { store, runner },
+    );
+    await placeEveryRead({ store, runner }, fs, 120);
+  }
   jobs = new FakeJobs();
   jobs.delivery = localDeliveryPort(store);
   jobs.onStart = (spec) => fs.writeTextFile(spec.args[spec.args.length - 1], "a whole video");
@@ -1475,6 +1557,155 @@ describe("an export whose command spent extra memory for speed", () => {
   });
 });
 
+// Fix 4 (joinSpans.ts, art-daddy/backlog#474) joins the spans of an export that are one layer's own picture, where the same export drawn lays them
+// over the black picture. Joining spends less memory than the overlays, not more, and a frugal build leaves it out so that it stays today's command:
+// a memory stop of a joined export takes the row the same export drawn takes, and the lean restart starts it again on exactly the command it starts
+// the drawn one again on.
+describe("an export that joined spans (fix 4) and stopped for memory", () => {
+  const PEAK = 3_865_470_566;
+  const OWN_CEILING = `${resident(PEAK)}native render failed: render resident memory budget exceeded: sampled=${PEAK}, limit=3758096384\n`;
+  afterEach(() => {
+    useExportJob.getState().setEngine("auto");
+    vi.mocked(findChip).mockImplementation(async () => ({ chip: null, events: [] }));
+  });
+
+  /** The project's one export, its source read as opaque (joined) or not read (drawn), stopped by `stderr` as it starts, and what the app did
+   *  next: each attempt's rung, whether it joined, and its command with its staged files (the staging file's random part put back), the
+   *  decisions and the row's reason. Then everything is settled and forgotten, so the next export is planned from nothing, as this one was. */
+  async function stopOnce(opaque: boolean, stderr: string) {
+    const t = await setup({ opaque });
+    const unstaged = (text: string) => text.replace(/\.[a-z0-9]{1,6}\.partial/g, ".X.partial");
+    // Read while it runs: its staged files go when it settles.
+    const look = (spec: (typeof t.jobs.submitted)[number]) => {
+      const at = spec.cwd ? `${joinPath(spec.cwd)}/` : null;
+      return {
+        rung: rungOf(spec),
+        joined: (spec.meta.telemetry as Any).plan?.lean?.joined === true,
+        command: [
+          unstaged(JSON.stringify([spec.args, spec.steps ?? []])),
+          ...(at
+            ? [...t.fs.files.entries()]
+                .filter(([key]) => key.startsWith(at))
+                .map(([key, value]) => `${key.slice(at.length)}\n${unstaged(String(value))}`)
+                .sort()
+            : []),
+        ],
+      };
+    };
+    const first = await t.exportNow();
+    await flush();
+    const tried = [look(t.jobs.submitted[0])];
+    t.jobs.exit(first.job_id, -1, stderr);
+    await flush(40);
+    tried.push(...t.jobs.submitted.slice(1).map(look));
+    const seen = {
+      attempts: tried,
+      decisions: restartDecisions().map((d) => d.record),
+      reason: listExportRecords()[0]?.restartReason ?? null,
+    };
+    for (const open of listExports()) cancelExport(open.job_id, "app");
+    await whenExportsSettle();
+    __resetExportQueue();
+    __resetProjectJobs();
+    __resetJobSupervisor();
+    useExportJob.setState({ calibrations: [] });
+    await resetTestDocuments();
+    return seen;
+  }
+
+  it("is started again one rung gentler when the PC ran short, as the same export drawn is, and the gentler rung still joins", async () => {
+    const drawn = await stopOnce(false, SHORT);
+    const joined = await stopOnce(true, SHORT);
+    expect(drawn).toMatchObject({ decisions: ["eligible"], reason: "memory_short" });
+    expect(drawn.attempts.map((attempt) => attempt.rung)).toEqual([0, 1]);
+    expect(joined.decisions).toEqual(drawn.decisions);
+    expect(joined.reason).toBe(drawn.reason);
+    expect(joined.attempts.map((attempt) => attempt.rung)).toEqual([0, 1]);
+    expect(joined.attempts.map((attempt) => attempt.joined)).toEqual([true, true]);
+  });
+
+  it("is not started again when it stops at its own ceiling, as the same export drawn is not", async () => {
+    const drawn = await stopOnce(false, OWN_CEILING);
+    const joined = await stopOnce(true, OWN_CEILING);
+    expect(drawn).toMatchObject({ decisions: ["no_route"], reason: null });
+    expect(drawn.attempts).toHaveLength(1);
+    expect(joined.decisions).toEqual(drawn.decisions);
+    expect(joined.attempts.map((attempt) => attempt.joined)).toEqual([true]);
+  });
+
+  it("on the graphics chip, streamed, where the read spends extra memory: started again once on the drawn export's own frugal command, byte for byte", async () => {
+    vi.mocked(findChip).mockImplementation(async (sizeClass) => ({
+      chip: {
+        maker: "amd",
+        adapter: { maker: "amd", device: "test", driver: "0" },
+        sizeClass,
+        ok: true,
+        result: "passed",
+        ssimMilli: 0,
+        ms: 0,
+      },
+      events: [],
+    }));
+    useExportJob.getState().setEngine("partition-pipes-v1");
+    const drawn = await stopOnce(false, OWN_CEILING);
+    const joined = await stopOnce(true, OWN_CEILING);
+    expect(drawn).toMatchObject({ decisions: ["eligible"], reason: "extra_memory" });
+    expect(joined.decisions).toEqual(drawn.decisions);
+    expect(joined.reason).toBe(drawn.reason);
+    expect(joined.attempts.map((attempt) => attempt.joined)).toEqual([true, false]);
+    expect(joined.attempts[0].command, "the joined export is not the drawn one").not.toEqual(
+      drawn.attempts[0].command,
+    );
+    expect(joined.attempts[1].command).toEqual(drawn.attempts[1].command);
+  });
+
+  // The app's restart starts on the bare runner, with the Cancel of its gap as its signal (render.ts `retryOf`): the review of fix 4 found
+  // that a Cancel did not reach the restart's reads, so a read that never answered held the export for ever: fix 4's read of a source (round 2),
+  // then every read of the preparation (round 3: exportReads.ts, exportReadKit.ts).
+  describe("is cancelled at once while its restart waits on a read that never answers", () => {
+    afterEach(() => __resetExportFlags());
+    it.each(READ_KINDS.map((kind) => [READ_NAMES[kind], kind] as const))(
+      "%s: the read is told to stop, nothing more starts, and nothing is left on disk",
+      async (_read, kind) => {
+        for (const name of Object.values(LEAN_FLAG_NAMES)) __setExportFlag(name as never, true);
+        const ways = Object.fromEntries(READ_KINDS.map((one) => [one, "answer"])) as Record<
+          ReadKind,
+          Way
+        >;
+        const every = { ways, seen: [] as { kind: ReadKind; signal?: AbortSignal }[] };
+        const t = await setup({ opaque: true, every });
+        // The first attempt's read fails, so the restart asks it again. A HEIF photo that cannot be decoded refuses the export, so its picture
+        // is made, then lost before the restart (the preview's stand-ins are a cache), which makes it again.
+        if (kind !== "heif") ways[kind] = "fail";
+        const first = await t.exportNow();
+        await vi.waitFor(() => expect(t.jobs.submitted).toHaveLength(1));
+        if (kind === "heif")
+          for (const key of [...t.fs.files.keys()])
+            if (key.includes("/proxies/")) t.fs.files.delete(key);
+        ways[kind] = "hang";
+        every.seen.length = 0;
+        t.jobs.exit(first.job_id, -1, SHORT);
+        await vi.waitFor(() => expect(every.seen.some((seen) => seen.kind === kind)).toBe(true));
+        expect(cancelExport(first.job_id, "person_card")).toBe(true);
+        const ended = await Promise.race([
+          whenExportEnds(first.job_id),
+          new Promise<"still waiting">((r) => setTimeout(r, 3000, "still waiting")),
+        ]);
+        expect(ended, "the export ended at the Cancel").not.toBe("still waiting");
+        expect(ended).toMatchObject({ state: "cancelled" });
+        await whenExportsSettle();
+        expect(t.jobs.submitted, "the restart never started").toHaveLength(1);
+        // Its command was told to stop (a still's bytes are read with no command).
+        for (const seen of every.seen.filter((one) => one.kind === kind && kind !== "bytes"))
+          expect(seen.signal?.aborted, "the read was told to stop").toBe(true);
+        expect(
+          [...t.fs.files.keys()].filter((key) => key.startsWith("C:/Users/test/Downloads/")),
+        ).toEqual([]);
+      },
+    );
+  });
+});
+
 // art-daddy/backlog#474, fix 3: a one-pass export the graphics chip encodes, planned on a PC whose free memory is read, gives its clips' decoders
 // the threads a share of that memory's ceiling holds (decoderBudget.ts). Those threads spend extra memory for speed, so the retry's rule holds them:
 // an export of them that stops at the memory cap starts again once on today's command, never on the same one, and the next export of its kind is
@@ -1611,5 +1842,75 @@ describe("an export whose clips' decoders the memory budget raised", () => {
     } finally {
       __setExportConfirmationForTests(null);
     }
+  });
+});
+
+// art-daddy/backlog#474, fix 4, round 4: the app's own restart awaited its new attempt's start before it settled a Cancel, so a check of the
+// filesystem that never answered kept the export "Starting again" after the person cancelled it: the review saw Cancel answer true and the row
+// stay running, cancelling, until the check was let go. The restart now waits on its new attempt through the export's boundary
+// (exportReads.ts `checkForExport`), and every check of the new attempt's start ends at the Cancel too.
+describe("the app's own restart is cancelled at once, whatever its new attempt is waiting on", () => {
+  /** An export whose first attempt ran short of memory, its restart held by `hold`, and the person's Cancel on its card, with what it ended as
+   *  within 3 s. */
+  async function cancelWhileRestarting(
+    hold: (t: Awaited<ReturnType<typeof setup>>) => { reached: () => boolean },
+  ) {
+    const t = await setup();
+    const first = await t.exportNow();
+    await flush();
+    const held = hold(t);
+    t.jobs.exit(first.job_id, -1, SHORT);
+    await vi.waitFor(() => expect(held.reached(), "the restart reached its wait").toBe(true));
+    expect(listExportRecords().find((r) => r.job_id === first.job_id)).toMatchObject({
+      restarting: expect.any(String),
+    });
+    expect(cancelExport(first.job_id, "person_card")).toBe(true);
+    const ended = await Promise.race([
+      whenExportEnds(first.job_id),
+      new Promise<"still waiting">((r) => setTimeout(r, 3000, "still waiting")),
+    ]);
+    return { t, first: first.job_id as string, ended };
+  }
+
+  it("a check of the filesystem that never answers (its free name in Downloads): it ends cancelled, not starting again, and nothing more starts", async () => {
+    const { t, first, ended } = await cancelWhileRestarting((t) => {
+      let reached = false;
+      // The restart's own check of its destination's name: the first attempt's clean-up, before the restart, answers as before.
+      t.fs.hangs = (path) => {
+        if (path !== DEST || !listExportRecords().some((r) => r.restarting)) return false;
+        reached = true;
+        return true;
+      };
+      return { reached: () => reached };
+    });
+    expect(ended, "the export ended at the Cancel, the check still unanswered").not.toBe(
+      "still waiting",
+    );
+    expect(ended).toMatchObject({ state: "cancelled" });
+    expect(listExportRecords().find((r) => r.job_id === first)?.restarting).toBeUndefined();
+    await whenExportsSettle();
+    expect(t.jobs.submitted, "the restart never started").toHaveLength(1);
+    expect(
+      [...t.fs.files.keys()].filter((key) => key.startsWith("C:/Users/test/Downloads/")),
+    ).toEqual([]);
+  });
+
+  it("anything else it waits on (the PC's resources, read for the new attempt's plan, never answering): it ends cancelled at once, and the attempt let go later starts nothing", async () => {
+    let letGo!: () => void;
+    const { t, first, ended } = await cancelWhileRestarting(() => {
+      pc.hold = new Promise<void>((resolve) => (letGo = resolve));
+      pc.calls = 0;
+      pc.holdCall = 2; // 1: the decision reads the PC; 2: the new attempt's plan (render.ts `planned`)
+      return { reached: () => pc.calls >= 2 };
+    });
+    expect(ended, "the export ended at the Cancel, the read still unanswered").not.toBe(
+      "still waiting",
+    );
+    expect(ended).toMatchObject({ state: "cancelled" });
+    expect(listExportRecords().find((r) => r.job_id === first)?.restarting).toBeUndefined();
+    letGo();
+    await flush(40);
+    await whenExportsSettle();
+    expect(t.jobs.submitted, "the new attempt was not started after the Cancel").toHaveLength(1);
   });
 });

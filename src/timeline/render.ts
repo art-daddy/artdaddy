@@ -96,8 +96,25 @@ import {
   transitionEnable,
   type DipLayerPlan,
 } from "./leanFades";
-import { readLeanFlags, type LeanOptions, type LeanProbeRequest } from "./leanOptions";
-import { probeLean } from "./leanProbe";
+import {
+  readLeanFlags,
+  type LeanOptions,
+  type LeanProbed,
+  type LeanProbeRequest,
+} from "./leanOptions";
+import { PROBE_DEADLINE_MS, probeLean } from "./leanProbe";
+import {
+  MAKE_DEADLINE_MS,
+  READ_DEADLINE_MS,
+  STOPPED_COMMAND,
+  checkForExport,
+  ExportCancelled,
+  readDeadline,
+  readForExport,
+  readWithin,
+  runnerForExport,
+  type ReadStop,
+} from "./exportReads";
 import { leanDecoderCap } from "./leanDecoders";
 import { leanGradeOnce } from "./leanGrade";
 import { heldPictureLoop, leanPictureLoop } from "./leanStills";
@@ -113,6 +130,8 @@ import {
   type ResolvedTransition,
 } from "./renderPlan";
 import { buildBandAss, unrenderableFlags, type CaptionSpec } from "./assCaption";
+import { colourSourceFrames, joinedSpans, type JoinedSpan, type SpanCover } from "./joinSpans";
+import { readSourceFacts } from "./sourceFacts";
 import { withAssScratch } from "../tools/assScratch";
 import { jobOwnsScratch, jobSupervisor, supervisedRunner } from "../tools/jobSupervisor";
 import { projectIdOfDir } from "../tools/dataRoot";
@@ -725,16 +744,28 @@ export async function exportBranding(
   store: Pick<ProjectStoreAccess, "exists">,
   runner: ClientToolContext["runner"],
   canvas: { width: number; height: number },
+  cancel: AbortSignal | undefined,
 ): Promise<{ branding: Branding | null; warning?: string }> {
   const account = useAuth.getState().profile;
   const dir = await bundledBrandDir();
   const ratio = brandRatio(canvas.width, canvas.height);
+  // Every look at the brand's files is a read of the export's preparation (exportReads.ts `readForExport`): it ends at its deadline or at the
+  // export's Cancel, and one that has not answered by then is one that could not: a file not found, an end card not measured.
+  const fetchAgain = (name: string): Promise<string | null> =>
+    readWithin(MAKE_DEADLINE_MS, cancel, () => recoverBrandAsset(name), null);
   const locate = async (name: string): Promise<string | null> => {
     if (dir) {
       const bundled = joinPath(dir, name);
-      if (await store.exists(bundled).catch(() => true)) return bundled;
+      // A file the platform will not say is there counts as there.
+      const there = await readWithin(
+        READ_DEADLINE_MS,
+        cancel,
+        () => store.exists(bundled).catch(() => true),
+        true,
+      );
+      if (there) return bundled;
     }
-    return recoverBrandAsset(name);
+    return fetchAgain(name);
   };
   let endcard = await locate(endcardFile(ratio));
   if (!endcard)
@@ -744,15 +775,17 @@ export async function exportBranding(
     };
   const measure = async (file: string): Promise<number | null> => {
     try {
-      const probe = await runner.run("ffprobe", [
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "csv=p=0",
-        file,
-      ]);
+      const probe = await readWithin(
+        READ_DEADLINE_MS,
+        cancel,
+        (signal) =>
+          runner.run(
+            "ffprobe",
+            ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file],
+            signal,
+          ),
+        { ...STOPPED_COMMAND },
+      );
       const duration = Number(probe.stdout.trim());
       return probe.code === 0 && Number.isFinite(duration) && duration > 0 ? duration : null;
     } catch {
@@ -760,8 +793,10 @@ export async function exportBranding(
     }
   };
   let endcardDuration = await measure(endcard);
+  // A cancelled export is not branded: nothing more is read or fetched for it.
+  if (cancel?.aborted) return { branding: null };
   if (endcardDuration === null) {
-    const recovered = await recoverBrandAsset(endcardFile(ratio));
+    const recovered = await fetchAgain(endcardFile(ratio));
     if (recovered) {
       endcard = recovered;
       endcardDuration = await measure(recovered);
@@ -1057,6 +1092,10 @@ function atempoChain(tempo: number): number[] {
  *  plain record. */
 const rebuilders = new WeakMap<RenderPlan, (patch: Partial<ExportOptions>) => RenderPlan>();
 
+/** The same export with nothing joined (fix 4, joinSpans.ts): built without the answers about its sources, so every frame is drawn
+ *  over the black picture. Kept for a plan built with those answers only. */
+const unjoined = new WeakMap<RenderPlan, () => RenderPlan>();
+
 /** The same export built at another rung (exportPlan.ts), or null for a plan not made by
  *  `buildRenderCommand`. Only thread counts differ. */
 export function rebuildAtRung(plan: RenderPlan, rung: Rung): RenderPlan | null {
@@ -1084,16 +1123,21 @@ export function rebuildFrugal(plan: RenderPlan): RenderPlan | null {
 /** Whether an export's command spends extra memory for speed: its frugal build is a different command. Worked out, never
  *  declared (as `ladderOf` finds the rungs that are real), so a setting is covered by the restart and the plan
  *  (exportRestart.ts, the row `extra_memory`) the moment the builder leaves it out of a frugal build. False for a plan
- *  nothing here made, and for a frugal one. */
+ *  nothing here made, and for a frugal one. The one exception is fix 4's joined spans (joinSpans.ts): a frugal build
+ *  leaves them out so that it stays today's command, but they spend less memory than the overlays they replace, not
+ *  more, so the export is compared as it is drawn. A joined export spends extra memory exactly when the same export
+ *  drawn does, and a memory stop of it takes the row the drawn one takes. */
 export function spendsExtraMemory(plan: RenderPlan): boolean {
   // A frugal build that cannot be made has nothing to start again on: the export is planned and restarted as it always was.
   let frugal: RenderPlan | null;
+  let drawn: RenderPlan;
   try {
     frugal = rebuildFrugal(plan);
+    drawn = unjoined.get(plan)?.() ?? plan;
   } catch {
     return false;
   }
-  return frugal !== null && commandOf(plan) !== commandOf(frugal);
+  return frugal !== null && commandOf(drawn) !== commandOf(frugal);
 }
 
 /** The same export on the processor's own encoder, whatever the plan had chosen (the graphics chip, or the faster
@@ -1170,6 +1214,15 @@ export function buildRenderCommand(
       if (!again.warnings.includes(warning)) again.warnings.push(warning);
     return again;
   });
+  if (options.lean?.opaque)
+    unjoined.set(plan, () =>
+      buildRenderCommand(
+        raw,
+        outPath,
+        { ...options, lean: { ...options.lean, opaque: undefined } },
+        window,
+      ),
+    );
   return plan;
 }
 
@@ -1756,8 +1809,39 @@ function buildSingleRenderCommand(
       : rng
         ? `color=${spec}:s=${cw}x${ch}:r=${fps}:d=${((rng.to - rng.from - 0.5) / fps).toFixed(6)},setpts=PTS+${rng.from}`
         : `color=${spec}:s=${cw}x${ch}:r=${fps}:d=${duration.toFixed(6)}`;
+  // Fix 4 (joinSpans.ts, art-daddy/backlog#474): the spans of this command that are one layer's own picture, joined end to end with the
+  // spans drawn as before, or null: every frame is drawn over the black picture. Only a command built with the lean render paths asks (a
+  // whole-timeline deliverable and every streamed part of one), never a plain Try again, a look, the sound, a streamed final or a capped render,
+  // and never a frugal build (ExportOptions `frugal`): the app's restart after a memory stop, and a start the plan knows will not fit, run
+  // today's command byte for byte. Joining spends less memory than the overlays, so it makes no export one that spends extra memory
+  // (`spendsExtraMemory` compares the export as it is drawn): a joined export's memory stop takes the row the same export drawn takes.
+  const joining =
+    lean &&
+    lean.plain !== true &&
+    !options.frugal &&
+    !win &&
+    !composed &&
+    pass !== "audio" &&
+    options.maxDurationSec === undefined
+      ? joinPlan({
+          lean,
+          window: rng
+            ? { from: rng.from, to: rng.to }
+            : { from: 0, to: colourSourceFrames(duration, fps) },
+          vrecs,
+          inputs,
+          bands: captionBands,
+          canvas: { w: cw, h: ch },
+          fps,
+        })
+      : null;
+  const joined = joining?.joined ?? null;
+  // Fix 4: the layers a joined command asks for their first picture at the start (`firstPictureLines`), as the overlays did.
+  const askFirst = joined ? picturesAskedFirst(joined.spans, vrecs.length) : null;
   const chains: string[] =
-    pass === "audio" ? [] : [composed ? "[0:v]null[base]" : `${colorSrc("c=black")}[base]`];
+    pass === "audio" || joined
+      ? []
+      : [composed ? "[0:v]null[base]" : `${colorSrc("c=black")}[base]`];
   let last = "base";
   // Caption z-bands interleave with the video overlays by `ord`: each band burns ONE libass `ass` filter
   // straight onto the running `last` (the .ass Dialogue lines carry their own timing, so NO enable= gate).
@@ -1780,8 +1864,20 @@ function buildSingleRenderCommand(
       bandPtr++;
     }
   };
+  // How each layer is drawn over the picture below it (its dip, then its overlay or blend), kept for the drawn spans when fix 4 joins spans.
+  const drawLayer: Array<
+    (
+      below: string,
+      input: string,
+      suffix: string,
+      src: (spec: string) => string,
+    ) => {
+      lines: string[];
+      out: string;
+    }
+  > = [];
   vrecs.forEach((r, i) => {
-    emitBandsBelow(r.ord); // captions strictly BELOW this video's z paint first
+    if (!joined) emitBandsBelow(r.ord); // captions strictly BELOW this video's z paint first
     const { w, h, fit } = r.box;
     // Every transition is CENTRED on the cut: leadIn = half its duration, so the incoming clip
     // renders a frozen lead-in over [tin-leadIn, tin] (tpad below) while the outgoing clip holds
@@ -1810,10 +1906,12 @@ function buildSingleRenderCommand(
       lean !== null && inp.leanStill === true
         ? leanGradeOnce({ lean, tally: leanTally, preAlpha: r.preAlpha, heldOnce: true })
         : false;
+    // The source's decoded pictures, as the decoder gives them; a layer asked for its first picture also feeds one branch that takes it.
+    const decoded = askFirst?.[i]
+      ? `[${r.inputIdx}:v]split=2[jin${i}][jpf${i}];[jin${i}]`
+      : `[${r.inputIdx}:v]`;
     const parts = [
-      margin > 0
-        ? `[${r.inputIdx}:v]setpts=PTS-${margin}/TB,setsar=1`
-        : `[${r.inputIdx}:v]setsar=1`,
+      margin > 0 ? `${decoded}setpts=PTS-${margin}/TB,setsar=1` : `${decoded}setsar=1`,
     ];
     // An animated still in a frame window: the one frame the export shows there, repeated at the
     // project rate for as long as a picture's input would run.
@@ -2168,15 +2266,17 @@ function buildSingleRenderCommand(
     // this incoming clip. Its alpha ramps clip(2p,0,1) — opaque by the midpoint — enable-gated to the
     // transition window so it vanishes after (the preview draws the same solid quad at z=track; a
     // higher-z clip, overlaid later here too, still paints over it). No xfade.
-    if (cross && (cross.kind === "dip-to-black" || cross.kind === "dip-to-white")) {
-      const dipRGB = cross.kind === "dip-to-white" ? "255" : "0";
-      const dipStart = (r.tin - leadIn).toFixed(6);
-      // The preview draws the colour on both ends of its window, tin-leadIn and tin+leadIn, and
-      // only while this clip is on canvas (it is one of the clip's layers there).
-      const gateFirst = Math.max(first, Math.ceil((r.tin - leadIn) * fps - 1e-6));
-      const gateEnd = Math.min(end, Math.floor((r.tin + leadIn) * fps + 1e-6) + 1);
-      // Fix 2 (Phase 3a): the colour layer only has to exist for the frames the overlay's gate opens (plus one on each side), not for the whole timeline.
-      const dip: DipLayerPlan = lean
+    const dipped = cross && (cross.kind === "dip-to-black" || cross.kind === "dip-to-white");
+    const dipRGB = cross?.kind === "dip-to-white" ? "255" : "0";
+    const dipStart = (r.tin - leadIn).toFixed(6);
+    // The preview draws the colour on both ends of its window, tin-leadIn and tin+leadIn, and
+    // only while this clip is on canvas (it is one of the clip's layers there).
+    const gateFirst = Math.max(first, Math.ceil((r.tin - leadIn) * fps - 1e-6));
+    const gateEnd = Math.min(end, Math.floor((r.tin + leadIn) * fps + 1e-6) + 1);
+    // Fix 2 (Phase 3a): the colour layer only has to exist for the frames the overlay's gate opens (plus one on each side), not for the whole timeline.
+    const dip: DipLayerPlan | null = !dipped
+      ? null
+      : lean
         ? dipLayerPlan(
             lean,
             leanTally,
@@ -2186,52 +2286,89 @@ function buildSingleRenderCommand(
             Math.ceil(duration * fps),
           )
         : { kind: "keep" };
-      if (dip.kind !== "skip") {
+    const blendMode = parseBlend(r.blend);
+    /** The lines that draw this layer (`input`) over the picture `below`, labelled with `suffix`, its colour layers made by `src`. */
+    const draw = (
+      below: string,
+      input: string,
+      suffix: string,
+      src: (spec: string) => string,
+    ): { lines: string[]; out: string } => {
+      const lines: string[] = [];
+      let under = below;
+      if (cross && dip && dip.kind !== "skip") {
         const source =
           dip.kind === "layer"
             ? `color=c=black:s=${cw}x${ch}:r=${fps}:d=${((dip.to - dip.from - 0.5) / fps).toFixed(6)},setpts=PTS+${dip.from}`
-            : colorSrc("c=black");
-        chains.push(
+            : src("c=black");
+        lines.push(
           `${source},format=rgba,` +
-            `geq=r='${dipRGB}':g='${dipRGB}':b='${dipRGB}':a='255*clip(2*(T-${dipStart})/${cross.durSec.toFixed(6)},0,1)'[dip${i}]`,
+            `geq=r='${dipRGB}':g='${dipRGB}':b='${dipRGB}':a='255*clip(2*(T-${dipStart})/${cross.durSec.toFixed(6)},0,1)'[dip${i}${suffix}]`,
         );
         const dipGate = frameGate(gateFirst, gateEnd, fps);
-        chains.push(
-          `[${last}][dip${i}]overlay=x=0:y=0:enable='${dipGate}':eof_action=pass[dipov${i}]`,
+        lines.push(
+          `[${under}][dip${i}${suffix}]overlay=x=0:y=0:enable='${dipGate}':eof_action=pass[dipov${i}${suffix}]`,
         );
-        last = `dipov${i}`;
+        under = `dipov${i}${suffix}`;
       }
+      if (blendMode) {
+        // Blend the clip onto the accumulated result using its own alpha as a mask.
+        const p = `bl${i}${suffix}`;
+        lines.push(`[${under}]split=2[${p}ca][${p}cb]`);
+        lines.push(`${src("c=black@0")},format=rgba[${p}ct]`);
+        // One thread: overlaying onto this transparent canvas races between slice threads when the
+        // clip is semi-transparent, so two exports of one project differed in 89 of 90 frames.
+        lines.push(
+          `[${p}ct][${input}]overlay=x=${ovX}:y=${ovY}:enable='${enable}':shortest=0:eof_action=pass:threads=1[${p}top]`,
+        );
+        lines.push(`[${p}top]split=2[${p}ta][${p}tb]`);
+        lines.push(`[${p}ca]format=rgba[${p}caf]`);
+        lines.push(`[${p}caf][${p}ta]blend=all_mode=${blendMode}:shortest=1[${p}blr]`);
+        lines.push(`[${p}tb]alphaextract[${p}bal]`);
+        lines.push(`[${p}blr][${p}bal]alphamerge[${p}brg]`);
+        lines.push(`[${p}cb][${p}brg]overlay=x=0:y=0:eof_action=pass[ov${i}${suffix}]`);
+      } else {
+        lines.push(
+          `[${under}][${input}]overlay=x=${ovX}:y=${ovY}:enable='${enable}':eof_action=pass[ov${i}${suffix}]`,
+        );
+      }
+      return { lines, out: `ov${i}${suffix}` };
+    };
+    if (joined) drawLayer[i] = draw;
+    else {
+      const drawn = draw(last, `v${i}`, "", colorSrc);
+      chains.push(...drawn.lines);
+      last = drawn.out;
     }
-    const blendMode = parseBlend(r.blend);
-    if (blendMode) {
-      // Blend the clip onto the accumulated result using its own alpha as a mask.
-      const p = `bl${i}`;
-      chains.push(`[${last}]split=2[${p}ca][${p}cb]`);
-      chains.push(`${colorSrc("c=black@0")},format=rgba[${p}ct]`);
-      // One thread: overlaying onto this transparent canvas races between slice threads when the
-      // clip is semi-transparent, so two exports of one project differed in 89 of 90 frames.
-      chains.push(
-        `[${p}ct][v${i}]overlay=x=${ovX}:y=${ovY}:enable='${enable}':shortest=0:eof_action=pass:threads=1[${p}top]`,
-      );
-      chains.push(`[${p}top]split=2[${p}ta][${p}tb]`);
-      chains.push(`[${p}ca]format=rgba[${p}caf]`);
-      chains.push(`[${p}caf][${p}ta]blend=all_mode=${blendMode}:shortest=1[${p}blr]`);
-      chains.push(`[${p}tb]alphaextract[${p}bal]`);
-      chains.push(`[${p}blr][${p}bal]alphamerge[${p}brg]`);
-      chains.push(`[${p}cb][${p}brg]overlay=x=0:y=0:eof_action=pass[ov${i}]`);
-    } else {
-      chains.push(
-        `[${last}][v${i}]overlay=x=${ovX}:y=${ovY}:enable='${enable}':eof_action=pass[ov${i}]`,
-      );
-    }
-    last = `ov${i}`;
   });
-  // Any remaining caption bands sit ABOVE all video (highest z) — composite them on top.
-  emitBandsBelow(Infinity);
-  if (rng && pass !== "audio") {
-    chains.push(`[${last}]setpts=PTS-STARTPTS[span]`);
-    last = "span";
+  if (joined) {
+    last = joinSpansInGraph({
+      spans: joined.spans,
+      vrecs,
+      bands: captionBands.map((band, index) => {
+        const name = `${filePrefix}cap_band${index}.ass`;
+        assFiles.push({ name, content: buildBandAss(band.specs, { w: cw, h: ch }) });
+        return { ord: band.ord, name, covers: bandCovers(band.specs, joined.window, fps) };
+      }),
+      drawLayer,
+      chains,
+      canvas: { w: cw, h: ch },
+      fps,
+    });
+    if (askFirst?.some(Boolean)) chains.push(...firstPictureLines(askFirst));
+  } else {
+    // Any remaining caption bands sit ABOVE all video (highest z) — composite them on top.
+    emitBandsBelow(Infinity);
+    if (rng && pass !== "audio") {
+      chains.push(`[${last}]setpts=PTS-STARTPTS[span]`);
+      last = "span";
+    }
   }
+  // The sources fix 4 would like to know about (whether each decodes without see-through areas): the async boundary reads them with the app's
+  // one reader of that (`opaqueSources`, sourceFacts.ts) after the lean paths' own probe, so a slow read never keeps a picture's zoom from its answer.
+  if (lean?.spanAsks)
+    for (const path of joining?.ask ?? [])
+      if (!lean.spanAsks.includes(path)) lean.spanAsks.push(path);
 
   let aout: string | null = composed?.audio ? "acomposed" : null;
   if (composed?.audio) chains.push(`[${composed.audioInput ?? 0}:a]asetpts=N/SR/TB[acomposed]`);
@@ -2564,8 +2701,248 @@ function buildSingleRenderCommand(
     frame: false,
     contractVersion: RENDER_CONTRACT_VERSION,
     sources: inputs.map((i) => ({ clipId: i.clipId, path: i.path })),
-    ...(lean ? { lean: leanTally.record() } : {}),
+    ...(lean
+      ? { lean: joined ? { ...leanTally.record(), joined: true as const } : leanTally.record() }
+      : {}),
   };
+}
+
+/** The frames a caption band may show text on, for fix 4 (joinSpans.ts): each caption's own time, two frames wider on each side than the
+ *  hundredths of a second its Dialogue is written in can move it (assCaption.ts `assTime`); a caption with raw ASS of its own covers the whole
+ *  command, because its text is the author's own. */
+function bandCovers(
+  specs: readonly CaptionSpec[],
+  window: { from: number; to: number },
+  fps: number,
+): SpanCover[] {
+  return specs.map((spec) =>
+    spec.rawAss.trim()
+      ? { first: window.from, end: window.to }
+      : {
+          first: Math.floor(spec.startSec * fps) - 2,
+          end: Math.ceil(Math.max(spec.startSec, spec.endSec) * fps) + 2,
+        },
+  );
+}
+
+/** Fix 4 (joinSpans.ts, art-daddy/backlog#474): the spans of one command's frames (`window`) that can be a layer's own picture, or null: the
+ *  command draws every frame over the black picture as before. A layer may stand alone only when what the overlay would draw is exactly its
+ *  own picture: nothing about it is drawn over the picture below (no transition, fade, crop, opacity, blend, glow, rotation or animation),
+ *  it has no grade and no effect, its box is the whole canvas, it runs at its source's own pace (so its stream holds one frame for every
+ *  frame of the export and cutting the stream at a frame cuts the picture there), and ffmpeg said its source decodes without see-through
+ *  areas (`lean.opaque`, read by `opaqueSources`). A grade or an effect can change what the overlay reads without the picture showing it
+ *  anywhere else: the see-through bars a contain fit pads the picture with (a lift or a blur paints them, the overlay showed black there),
+ *  the see-through plane itself (grain roughens it everywhere), or the formats ffmpeg picks inside the chain (a chain ending in a filter
+ *  that cannot carry that plane, such as a denoise, ran its last filters in 4:4:4 before the overlay). `ask` lists the sources nobody has
+ *  read yet that would make a span by themselves (the caller asks about them, the async boundary answers and builds again); they are drawn
+ *  in this build. Read from the same records the overlays are drawn from, never from a second copy of the rule. */
+function joinPlan(args: {
+  lean: LeanOptions;
+  window: { from: number; to: number };
+  vrecs: readonly VRec[];
+  inputs: readonly Input[];
+  bands: readonly { specs: CaptionSpec[] }[];
+  canvas: { w: number; h: number };
+  fps: number;
+}): {
+  joined: { spans: JoinedSpan[]; window: { from: number; to: number } } | null;
+  ask: string[];
+} {
+  const { lean, window, vrecs, inputs, canvas, fps } = args;
+  const fits = (r: VRec): boolean => {
+    const input = inputs[r.inputIdx];
+    return (
+      r.transition === null &&
+      !(r.fadeIn > 0) &&
+      !(r.fadeOut > 0) &&
+      r.cropExpr === null &&
+      (r.opacity == null || (isNum(r.opacity) && r.opacity >= 1)) &&
+      r.rotate == null &&
+      parseBlend(r.blend) === null &&
+      parseGlow(r.glow) === null &&
+      r.preAlpha.length === 0 &&
+      Math.abs(r.speed - 1) < 1e-6 &&
+      isNum(r.posX) &&
+      isNum(r.posY) &&
+      isNum(r.sizeW) &&
+      isNum(r.sizeH) &&
+      !r.posCenter &&
+      r.box.x === 0 &&
+      r.box.y === 0 &&
+      r.box.w === canvas.w &&
+      r.box.h === canvas.h &&
+      r.shift === null &&
+      input.marginS === undefined &&
+      input.seekArg === undefined &&
+      input.lengthArg === undefined &&
+      input.frozenFrame === undefined
+    );
+  };
+  const opaque = (path: string): boolean | null => lean.opaque?.get(path) ?? null;
+  const covers = args.bands.flatMap((band) => bandCovers(band.specs, window, fps));
+  const fitting = vrecs.map(fits);
+  const known = vrecs.map((r) => opaque(inputs[r.inputIdx].path));
+  const layers = (alone: (index: number) => boolean) =>
+    vrecs.map((r, index) => ({ ...framesOf(r.span, fps), alone: alone(index) }));
+  // The spans as they would be if every source not read yet decoded opaque: only a source that would then be a span by itself is worth asking about.
+  const hoped = joinedSpans(
+    window,
+    layers((index) => fitting[index] && known[index] !== false),
+    covers,
+  );
+  if (!hoped) return { joined: null, ask: [] };
+  const ask = [
+    ...new Set(
+      hoped.flatMap((span) =>
+        span.kind === "clip" && known[span.layer] === null
+          ? [inputs[vrecs[span.layer].inputIdx].path]
+          : [],
+      ),
+    ),
+  ];
+  const spans = joinedSpans(
+    window,
+    layers((index) => fitting[index] && known[index] === true),
+    covers,
+  );
+  if (!spans) return { joined: null, ask };
+  // Every layer feeds some span, or its chain would be left without a reader: such a command is drawn as before.
+  const reached = new Set(
+    spans.flatMap((span) => (span.kind === "clip" ? [span.layer] : span.layers)),
+  );
+  return { joined: vrecs.every((_, index) => reached.has(index)) ? { spans, window } : null, ask };
+}
+
+/** Fix 4: the graph lines that make the command's picture from its spans (joinSpans.ts) instead of laying every layer over one black picture.
+ *  A layer's own span is its stream cut to the span's frames (its stream holds one frame for each project frame from its own first one, so a
+ *  frame's number is its time), black where its source runs out as the overlay showed it there, with nothing drawn over it. Every other span
+ *  is the black picture of just that span with the layers and caption bands on canvas there drawn over it exactly as the whole command draws
+ *  them (`drawLayer`, the same lines). The spans are joined end to end and numbered frame by frame from 0, which is what the black picture's
+ *  frames were. A layer that is its own picture somewhere is read in the pixel format the overlay would read it in (yuva420p, transparent
+ *  where its fit pads it) wherever it is also drawn, and as yuv420p where it never is: the same picture without the see-through plane (its
+ *  chain has no grade and no effect, joinPlan, so only its fit's scale converts and the pad's black is the black below). The
+ *  layers' chains keep the order they always had, so ffmpeg settles the colour range and matrix of the picture from the same first clip.
+ *  Returns the label of the joined picture. */
+function joinSpansInGraph(args: {
+  spans: readonly JoinedSpan[];
+  vrecs: readonly VRec[];
+  bands: readonly { ord: number; name: string; covers: readonly SpanCover[] }[];
+  drawLayer: ReadonlyArray<
+    (
+      below: string,
+      input: string,
+      suffix: string,
+      src: (spec: string) => string,
+    ) => { lines: string[]; out: string }
+  >;
+  chains: string[];
+  canvas: { w: number; h: number };
+  fps: number;
+}): string {
+  const { spans, vrecs, bands, drawLayer, chains, canvas, fps } = args;
+  const uses = vrecs.map(() => [] as { span: number; alone: boolean }[]);
+  spans.forEach((span, k) => {
+    if (span.kind === "clip") uses[span.layer].push({ span: k, alone: true });
+    else for (const layer of span.layers) uses[layer].push({ span: k, alone: false });
+  });
+  const reader = new Map<string, string>();
+  uses.forEach((list, i) => {
+    const alone = list.some((use) => use.alone);
+    const drawn = list.some((use) => !use.alone);
+    const head = [
+      alone ? (drawn ? "format=yuva420p" : "format=yuv420p") : null,
+      list.length > 1 ? `split=${list.length}` : null,
+    ].filter((filter): filter is string => filter !== null);
+    if (head.length === 0) {
+      reader.set(`${i}/${list[0].span}`, `v${i}`);
+      return;
+    }
+    const outs = list.map((use) => `j${i}s${use.span}`);
+    chains.push(`[v${i}]${head.join(",")}${outs.map((out) => `[${out}]`).join("")}`);
+    list.forEach((use, n) => reader.set(`${i}/${use.span}`, outs[n]));
+  });
+  const colour = (spec: string, from: number, to: number): string =>
+    `color=${spec}:s=${canvas.w}x${canvas.h}:r=${fps}:d=${((to - from - 0.5) / fps).toFixed(6)},setpts=PTS+${from}`;
+  spans.forEach((span, k) => {
+    if (span.kind === "clip") {
+      const drawn = uses[span.layer].some((use) => !use.alone);
+      chains.push(
+        `[${reader.get(`${span.layer}/${k}`)}]trim=start_pts=${span.from}:end_pts=${span.to},` +
+          `tpad=stop=-1:color=black,trim=end_frame=${span.to - span.from},` +
+          `${drawn ? "format=yuv420p," : ""}setsar=1[seg${k}]`,
+      );
+      return;
+    }
+    let below = `base${k}`;
+    chains.push(`${colour("c=black", span.from, span.to)}[${below}]`);
+    const shows = bands.map((band) =>
+      band.covers.some((cover) => Math.max(cover.first, span.from) < Math.min(cover.end, span.to)),
+    );
+    let band = 0;
+    const bandsBelow = (ord: number): void => {
+      for (; band < bands.length && bands[band].ord < ord; band++) {
+        if (!shows[band]) continue;
+        chains.push(`[${below}]ass=f=${bands[band].name}:fontsdir=fonts[capov${band}_${k}]`);
+        below = `capov${band}_${k}`;
+      }
+    };
+    for (const i of span.layers) {
+      bandsBelow(vrecs[i].ord);
+      let input = reader.get(`${i}/${k}`)!;
+      // A layer that is also its own picture elsewhere is read once and split: this span takes only its own frames of it.
+      if (uses[i].length > 1) {
+        chains.push(`[${input}]trim=start_pts=${span.from}:end_pts=${span.to}[j${i}t${k}]`);
+        input = `j${i}t${k}`;
+      }
+      const drawn = drawLayer[i](below, input, `_${k}`, (spec) => colour(spec, span.from, span.to));
+      chains.push(...drawn.lines);
+      below = drawn.out;
+    }
+    bandsBelow(Infinity);
+    chains.push(`[${below}]null[seg${k}]`);
+  });
+  // The black picture's frames say nothing about their colour primaries and transfer, and a clip's own frames say what its source says; a
+  // file says what its first frame says (the encoder takes it from there), so the joined picture says nothing about them either, as the
+  // drawn one did: a one-pass export of a source tagged BT.709 said bt709 where the drawn one said unknown (9 Dec 2026, the same pixels).
+  chains.push(
+    `${spans.map((_, k) => `[seg${k}]`).join("")}concat=n=${spans.length}:v=1:a=0,settb=1/${fps},setpts=N,` +
+      "setparams=color_primaries=unknown:color_trc=unknown[joined]",
+  );
+  return "joined";
+}
+
+/** Fix 4: which layers of a joined command are asked for their first picture at the start (`firstPictureLines`): every layer that is only ever
+ *  its own picture (it has a span of its own and is drawn in none), when there are two or more of them; none otherwise. A layer drawn in some
+ *  span is never asked: its first picture would reach that span's overlay, whose framesync then asks for every other input it lacks (the span's
+ *  black picture and the layers below it, whatever the export wants), so the whole drawn span would be composed at the start and held in front
+ *  of concat until the export reached it (a one-pass export with four crossfades, all its layers asked, peaked at 3,685 MiB against 726 drawn,
+ *  8 Dec 2026). A layer that is
+ *  only its own picture feeds nothing but trims, a pad and concat, which keeps what it gets and asks for nothing more. */
+function picturesAskedFirst(spans: readonly JoinedSpan[], layers: number): boolean[] {
+  const drawn = new Set(spans.flatMap((span) => (span.kind === "clip" ? [] : span.layers)));
+  const own = new Set(spans.flatMap((span) => (span.kind === "clip" ? [span.layer] : [])));
+  const asked = Array.from({ length: layers }, (_, i) => own.has(i) && !drawn.has(i));
+  return asked.filter(Boolean).length > 1 ? asked : asked.map(() => false);
+}
+
+/** Fix 4: the lines that ask the layers `asked` (picturesAskedFirst) for their first picture at the start, all in one request, and throw the
+ *  pictures away. Every overlay of the black picture asked its layer for its first picture before the first frame of the export (it must know
+ *  when the layer starts), so ffmpeg decoded each source up to its first shown picture (from the key frame before the cut) on all the decoder
+ *  threads at once. Concat asks only the span it is on, so without these lines each source began that decoding only when the export reached
+ *  its span, one after the other: the two producers of an export of 40 half-second cuts took 1.47 times as long to decode and compose (timed
+ *  with nothing encoded, art-daddy/backlog#474, 8 Dec 2026). One sink per layer would not do: ffmpeg asks one sink at a time (the oldest), so a
+ *  single framesync filter (hstack) asks for all of them together. Each branch ends after its first picture (trim), so nothing is decoded
+ *  ahead of its time after that: a branch that kept asking would make ffmpeg decode the whole clip early and hold it (art-daddy/backlog#276).
+ *  The branch takes the source's pictures as the decoder gives them, before any filter of the layer, so the pictures the layer's own lines
+ *  read are the same frames in the same pixel format as before. */
+function firstPictureLines(asked: readonly boolean[]): string[] {
+  const indices = asked.flatMap((yes, i) => (yes ? [i] : []));
+  return [
+    ...indices.map(
+      (i) => `[jpf${i}]trim=end_frame=1,scale=2:2:flags=neighbor,format=gray[jpg${i}]`,
+    ),
+    `${indices.map((i) => `[jpg${i}]`).join("")}hstack=inputs=${indices.length},nullsink`,
+  ];
 }
 
 function segmentedRenderPlan(
@@ -2745,10 +3122,16 @@ function assertSourcesResolved(timeline: Timeline): void {
   }
 }
 
+/** How the resolution waits on a check of the filesystem: a source's ref or a LUT's resolved to its file. */
+type CheckWait = <T>(check: () => Promise<T>) => Promise<T>;
+
 /** Resolve each clip's PORTABLE source ("library/<id>.<ext>") to an absolute
  *  path IN PLACE so ffmpeg can open it. Falls back to the raw ref if it doesn't
  *  resolve (ffmpeg then surfaces the real "No such file"). Absolute paths are
- *  internal-only — never returned to the model. */
+ *  internal-only — never returned to the model.
+ *
+ *  This is the resolution of a look (inspect_timeline, inspect_color's clip): each check is awaited as it comes, and the
+ *  look answers its own Stop. Only an export's start answers a Cancel with ExportCancelled, through {@link resolveExportSources}. */
 export async function resolveClipSources(
   ctx: ClientToolContext,
   timeline: Timeline,
@@ -2757,6 +3140,21 @@ export async function resolveClipSources(
      *  frame directly instead of replaying every pass before it (an export has no use for it). */
     stillTiming?: boolean;
   } = {},
+): Promise<string[]> {
+  return resolveSources(ctx, timeline, options, (check) => check());
+}
+
+/** The export's resolution (loadForRender, where every export's start lands): each check is a check of the export's start
+ *  (exportReads.ts `checkForExport`), which its Cancel ends with no deadline. */
+function resolveExportSources(ctx: ClientToolContext, timeline: Timeline): Promise<string[]> {
+  return resolveSources(ctx, timeline, {}, (check) => checkForExport(ctx.signal, check));
+}
+
+async function resolveSources(
+  ctx: ClientToolContext,
+  timeline: Timeline,
+  options: { stillTiming?: boolean },
+  wait: CheckWait,
 ): Promise<string[]> {
   const warnings: string[] = [];
   // One read per file, however often placed.
@@ -2770,10 +3168,12 @@ export async function resolveClipSources(
       // After this pass a source is ALWAYS a path — resolved, or the path it was expected at.
       // Leaving an unresolvable ref as-is made "nobody resolved this" and "the file is gone" the
       // same string, so neither the guard below nor a reader could tell them apart. ffmpeg still
-      // reports the real "No such file", now naming where it looked.
+      // reports the real "No such file", now naming where it looked. The resolution checks the file is
+      // there: for an export, a check of its start, which its Cancel ends (`wait`).
       if (src)
         clip.media_ref =
-          (await ctx.store.resolveRef(src)) ?? joinPath(ctx.store.projectDir, "library", src);
+          (await wait(() => ctx.store.resolveRef(src))) ??
+          joinPath(ctx.store.projectDir, "library", src);
       // A clip stored as "video" whose file is a still renders as the still it is (helpers.ts
       // rendersAsStill): every HEIC placed before 3g was stored that way. The plan is a copy, so
       // the document is untouched.
@@ -2792,7 +3192,22 @@ export async function resolveClipSources(
         typeof clip.media_ref === "string" &&
         isMadeStill(clip.media_ref)
       ) {
-        const picture = await stillPicture(ctx.store, ctx.runner, clip.media_ref, ctx.signal);
+        // Making the picture is a read of the preparation: it ends at its deadline (a made file's) or at the Cancel, and a picture not
+        // made by then is refused by name, as one that cannot be decoded or drawn.
+        const source = clip.media_ref;
+        const name = source.split(/[\\/]/).pop() ?? source;
+        const deadline = readDeadline(MAKE_DEADLINE_MS);
+        const stop: ReadStop = { deadline: deadline.signal, cancel: ctx.signal };
+        let picture: Awaited<ReturnType<typeof stillPicture>>;
+        try {
+          picture = await readForExport(
+            stop,
+            (signal) => stillPicture(ctx.store, runnerForExport(ctx.runner, stop), source, signal),
+            { error: `'${name}' could not be made into a picture in time` },
+          );
+        } finally {
+          deadline.done();
+        }
         if ("path" in picture) clip.media_ref = picture.path;
         else warnings.push(`image clip ${clip.id ?? "?"}: ${picture.error}`);
       }
@@ -2803,20 +3218,28 @@ export async function resolveClipSources(
       if (clipKind(clip) === "image" && typeof clip.media_ref === "string") {
         const path = clip.media_ref;
         if (!stills.has(path)) {
+          // Its bytes and its probes are reads of the preparation, under one deadline for the file and the Cancel: a read that does not
+          // come leaves the file's facts unknown, as one that could not be read.
+          const deadline = readDeadline();
+          const stop: ReadStop = { deadline: deadline.signal, cancel: ctx.signal };
+          const runner = runnerForExport(ctx.runner, stop);
           const read = (offset: number, length: number) =>
-            ctx.store.readRange(path, offset, length);
-          const { reader, facts } = await probeStillFacts(read, ctx.runner, path, ctx.signal);
-          // Only a count that was read: the frame a window shows must be the export's.
-          const timed =
-            options.stillTiming &&
-            facts.known &&
-            reader &&
-            reader !== "picture" &&
-            reader !== "mov" &&
-            ctx.runner
-              ? await probeStillTiming(ctx.runner, path, reader, facts, ctx.signal)
-              : null;
-          stills.set(path, { reader, facts, timing: timed?.timing ?? null });
+            readForExport(stop, () => ctx.store.readRange(path, offset, length), null);
+          try {
+            const { reader, facts } = await probeStillFacts(read, runner, path, ctx.signal);
+            // Only a count that was read: the frame a window shows must be the export's.
+            const timed =
+              options.stillTiming &&
+              facts.known &&
+              reader &&
+              reader !== "picture" &&
+              reader !== "mov"
+                ? await probeStillTiming(runner, path, reader, facts, ctx.signal)
+                : null;
+            stills.set(path, { reader, facts, timing: timed?.timing ?? null });
+          } finally {
+            deadline.done();
+          }
         }
         const found = stills.get(path)!;
         if (found.reader) clip.still_reader = found.reader;
@@ -2843,10 +3266,12 @@ export async function resolveClipSources(
       // An agent-supplied LUT is a library .cube asset — resolve it through the NARROW resolver so a
       // raw absolute / `..` path can never reach ffmpeg's `lut3d=file=`. Unsafe or unresolvable -> drop
       // it (the grade still applies without the LUT). Deepest boundary before ffmpeg; like media_ref
-      // above it mutates this render-only copy, never the persisted timeline.
+      // above it mutates this render-only copy, never the persisted timeline. Its resolution checks the
+      // file is there: for an export, a check its Cancel ends (`wait`).
       const color = clip.color;
       if (color && typeof color.lut === "string" && color.lut.trim()) {
-        color.lut = (await ctx.store.resolveMediaRef(color.lut.trim())) ?? "";
+        const lut = color.lut.trim();
+        color.lut = (await wait(() => ctx.store.resolveMediaRef(lut))) ?? "";
       }
     }
   }
@@ -2854,12 +3279,22 @@ export async function resolveClipSources(
 }
 
 /** `sourceHasAudio` THROWS when ffprobe runs and fails; here that must not sink the render, so an
- *  unanswerable probe reads as "assume audio" and leaves ffmpeg to report the real problem. */
+ *  unanswerable probe reads as "assume audio" and leaves ffmpeg to report the real problem. The check is a read of
+ *  the preparation (exportReads.ts `readForExport`): one that has not answered by its deadline, or when the export is
+ *  cancelled, is one that could not answer. */
 async function hasAudioStreamForRender(ctx: ClientToolContext, abs: string): Promise<boolean> {
+  const deadline = readDeadline();
+  const stop: ReadStop = { deadline: deadline.signal, cancel: ctx.signal };
   try {
-    return await sourceHasAudio(ctx, abs);
+    return await readForExport(
+      stop,
+      () => sourceHasAudio({ ...ctx, runner: runnerForExport(ctx.runner, stop) }, abs),
+      true,
+    );
   } catch {
     return true;
+  } finally {
+    deadline.done();
   }
 }
 
@@ -3156,7 +3591,16 @@ export async function undecodableStill(
       };
     let reason: string | null = null;
     try {
-      reason = undecodableImageReason(await ctx.store.readBytes(path));
+      // Reading the still is a read of the export's preparation (exportReads.ts `readForExport`): one not read by its deadline, or when the
+      // export is cancelled, is one that could not be read.
+      const bytes = await readWithin(
+        READ_DEADLINE_MS,
+        ctx.signal,
+        () => ctx.store.readBytes(path),
+        null,
+      );
+      if (bytes === null) continue;
+      reason = undecodableImageReason(bytes);
     } catch {
       continue; // unreadable/missing: let ffmpeg report it, it names the file better than we can
     }
@@ -3325,13 +3769,48 @@ export async function buildLeanRenderCommand(
   if (options.lean?.plain)
     return buildRenderCommand(raw, outPath, { ...options, lean: { plain: true } });
   const flags = readLeanFlags();
-  const asked: LeanOptions = { ...flags, requests: [] };
+  const asked: LeanOptions = { ...flags, requests: [], spanAsks: [] };
   const first = buildRenderCommand(raw, outPath, { ...options, lean: asked });
   const requests: LeanProbeRequest[] = asked.requests ?? [];
-  if (requests.length === 0) return first;
-  const probed = await probeLean(ctx.runner, requests, ctx.signal);
-  if (probed.size === 0) return first;
-  return buildRenderCommand(raw, outPath, { ...options, lean: { ...flags, probed } });
+  const asks = asked.spanAsks ?? [];
+  if (requests.length === 0 && asks.length === 0) return first;
+  // The lean paths' own questions first, then fix 4's (joinSpans.ts): each has its own deadline, and a source left unread is drawn as before.
+  // Each read ends at its deadline or at the export's Cancel, whatever its probes are doing (leanProbe.ts, sourceFacts.ts).
+  const probed = requests.length
+    ? await probeLean(ctx.runner, requests, ctx.signal)
+    : new Map<string, LeanProbed>();
+  const opaque = asks.length
+    ? await opaqueSources(ctx.runner, asks, ctx.signal)
+    : new Map<string, boolean>();
+  // A cancelled export is not built again: it is refused as cancelled when it is handed to the queue (exportQueue.ts).
+  if (ctx.signal?.aborted || (probed.size === 0 && opaque.size === 0)) return first;
+  return buildRenderCommand(raw, outPath, {
+    ...options,
+    lean: { ...flags, ...(probed.size ? { probed } : {}), ...(opaque.size ? { opaque } : {}) },
+  });
+}
+
+/** Fix 4 (joinSpans.ts): whether each source decodes without see-through areas, read by the app's one reader of that (sourceFacts.ts, ffprobe's
+ *  pixel format), a few at a time and for at most `deadlineMs` in all: a source it could not read in time is left out, and drawn as before.
+ *  The reads are reads of the export's preparation (exportReads.ts `readForExport`) under one stop, the deadline or the export's Cancel
+ *  (`cancel`, required), whichever comes first: it reaches every probe (the runner stops its process) and ends the read at once; no probe is
+ *  waited for past it, and an answer that comes after it is left out. */
+export async function opaqueSources(
+  runner: ClientToolContext["runner"],
+  paths: readonly string[],
+  cancel: AbortSignal | undefined,
+  deadlineMs: number = PROBE_DEADLINE_MS,
+): Promise<Map<string, boolean>> {
+  const deadline = readDeadline(deadlineMs);
+  try {
+    const facts = await readSourceFacts(runner, paths, { deadline: deadline.signal, cancel });
+    const opaque = new Map<string, boolean>();
+    for (const [path, fact] of facts)
+      if (fact.kind !== "audio" && fact.hasAlpha !== null) opaque.set(path, !fact.hasAlpha);
+    return opaque;
+  } finally {
+    deadline.done();
+  }
 }
 
 /** What the person picked in the Export dialog, as a request: nothing picked is the app's own rule. */
@@ -3436,30 +3915,37 @@ export async function loadForRender(
   let raw: Timeline;
   let admission: RenderAdmission;
   try {
-    const captured = await runProjectMutation(
-      ctx.store.projectDir,
-      "capture export snapshot",
-      async (document, lease) => {
-        if (!ctx.store.sessionLive())
-          throw new Error("project session ended before export snapshot admission");
-        const timeline = await loadTimeline(ctx.store);
-        lease?.assertCanCommit();
-        return {
-          timeline,
-          admission: {
-            version: 1 as const,
-            projectDir: ctx.store.projectDir,
-            projectId: document ? String(document.id) : projectIdOfDir(ctx.store.projectDir),
-            documentSessionId: document ? String(document.sessionId) : null,
-            projectRevision: lease?.baseRevision ?? null,
-          },
-        };
-      },
-      { origin: ctx.origin, signal: ctx.signal },
+    // The snapshot waits on the project's gate, then on the read of its timeline under the gate's lease: waits of the export's start,
+    // which its Cancel ends with no deadline (exportReads.ts `checkForExport`). The read is raced inside the lease too, so a Cancel lets go
+    // of the project's gate at once, whatever the read still waits on. The gate's own fences (the session, the lease's check) stay.
+    const captured = await checkForExport(ctx.signal, () =>
+      runProjectMutation(
+        ctx.store.projectDir,
+        "capture export snapshot",
+        async (document, lease) => {
+          if (!ctx.store.sessionLive())
+            throw new Error("project session ended before export snapshot admission");
+          const timeline = await checkForExport(ctx.signal, () => loadTimeline(ctx.store));
+          lease?.assertCanCommit();
+          return {
+            timeline,
+            admission: {
+              version: 1 as const,
+              projectDir: ctx.store.projectDir,
+              projectId: document ? String(document.id) : projectIdOfDir(ctx.store.projectDir),
+              documentSessionId: document ? String(document.sessionId) : null,
+              projectRevision: lease?.baseRevision ?? null,
+            },
+          };
+        },
+        { origin: ctx.origin, signal: ctx.signal },
+      ),
     );
     raw = captured.timeline;
     admission = { ...captured.admission, snapshotSha256: await renderFingerprint(raw) };
   } catch (e) {
+    // The project's gate refuses a snapshot whose export was cancelled: that is a cancel, never a timeline that could not be read.
+    if (ctx.signal?.aborted) throw new ExportCancelled();
     return {
       ok: false,
       result: { ok: false, error: timelineUnreadable(String(e)) },
@@ -3478,8 +3964,10 @@ export async function loadForRender(
   }
   // Before any work: a clip whose media is still generating has nothing to encode. Refusing here
   // covers the agent's export, the menu's Save As and the working render alike, because all three
-  // land on this function.
-  const unresolved = await unresolvedMediaBlockers(ctx.store, raw);
+  // land on this function. The library's catalog is read for it, a check its Cancel ends.
+  const unresolved = await checkForExport(ctx.signal, () =>
+    unresolvedMediaBlockers(ctx.store, raw),
+  );
   if (unresolved.length) {
     const names = unresolved.map((u) => u.clip_id || u.media_ref).join(", ");
     const stillGoing = unresolved.some((u) => u.status === "generating");
@@ -3502,14 +3990,21 @@ export async function loadForRender(
       result: { ok: false, error: "timeline is empty — add clips before rendering" },
     };
 
-  const extraWarnings: string[] = await resolveClipSources(ctx, seconds);
+  const extraWarnings: string[] = await resolveExportSources(ctx, seconds);
   // What each video source decodes to, for the decoder budget of the export's command (decodedFrames.ts): a deliverable only, the one build that
   // is planned under a memory ceiling.
-  if (kind === "deliverable") await noteDecodedFrames(ctx, seconds, ctx.signal);
+  if (kind === "deliverable") {
+    const frames = readDeadline();
+    try {
+      await noteDecodedFrames(ctx, seconds, { deadline: frames.signal, cancel: ctx.signal });
+    } finally {
+      frames.done();
+    }
+  }
 
   let branding: Branding | undefined;
   if (kind === "deliverable") {
-    const b = await exportBranding(ctx.store, ctx.runner, seconds.canvas);
+    const b = await exportBranding(ctx.store, ctx.runner, seconds.canvas, ctx.signal);
     branding = b.branding ?? undefined;
     if (b.warning) extraWarnings.push(b.warning);
   }
@@ -3948,19 +4443,24 @@ export function safeName(raw: string, fallback: string): string {
 }
 
 /** Where an `output_dir` is: a folder NAME inside Downloads, or an absolute path as given. Nothing
- *  is created here; the caller makes the folder only once everything else about the call is valid. */
+ *  is created here; the caller makes the folder only once everything else about the call is valid.
+ *  Each look at the filesystem is a check of the export's start, which `cancel` (the export's Cancel,
+ *  required) ends with no deadline (exportReads.ts `checkForExport`). */
 export async function exportFolder(
   store: Pick<ProjectStoreAccess, "downloadDir" | "artifactPath" | "exists" | "isDirectory">,
   raw: unknown,
+  cancel: AbortSignal | undefined,
 ): Promise<{ ok: true; dir: string; label: string } | { ok: false; error: string }> {
   const s = typeof raw === "string" ? raw.trim() : "";
-  const root = (await store.downloadDir()) ?? store.artifactPath("exports");
+  const root =
+    (await checkForExport(cancel, () => store.downloadDir())) ?? store.artifactPath("exports");
   if (!s) return { ok: true, dir: root, label: "your Downloads folder" };
   if (isAbsolutePath(s)) {
     const trimmed = s.replace(/\\/g, "/").replace(/(.)\/+$/, "$1");
     // The root of a drive stays a root: "E:" alone means the folder the process happens to be in on drive E.
     const dir = /^[A-Za-z]:$/.test(trimmed) ? `${trimmed}/` : trimmed;
-    if ((await store.exists(dir).catch(() => false)) && !(await store.isDirectory(dir)))
+    const there = await checkForExport(cancel, () => store.exists(dir).catch(() => false));
+    if (there && !(await checkForExport(cancel, () => store.isDirectory(dir))))
       return { ok: false, error: `output_dir '${s}' is a file, not a folder.` };
     return { ok: true, dir, label: dir };
   }
@@ -3975,19 +4475,21 @@ export async function exportFolder(
 }
 
 /** A name in `dir` that no file has and this call has not handed out: "stem.ext", then
- *  "stem 2.ext"... Compared without case, as Windows and macOS compare names. */
+ *  "stem 2.ext"... Compared without case, as Windows and macOS compare names. Each look is a check
+ *  of the export's start, which `cancel` (required) ends with no deadline (exportReads.ts). */
 export async function freeName(
   store: Pick<ProjectStoreAccess, "exists">,
   dir: string,
   stem: string,
   ext: string,
   taken: Set<string>,
+  cancel: AbortSignal | undefined,
 ): Promise<{ filename: string; path: string }> {
   for (let n = 1; n <= 999; n++) {
     const filename = n === 1 ? `${stem}${ext}` : `${stem} ${n}${ext}`;
     const path = joinPath(dir, filename);
     if (taken.has(path.toLowerCase())) continue;
-    if (await store.exists(path).catch(() => false)) continue;
+    if (await checkForExport(cancel, () => store.exists(path).catch(() => false))) continue;
     taken.add(path.toLowerCase());
     return { filename, path };
   }
@@ -4025,30 +4527,41 @@ export async function exportDestination(
   store: Pick<ProjectStoreAccess, "exportPath" | "projectDir" | "isDirectory" | "exists"> &
     Partial<Pick<ProjectStoreAccess, "readJson">>,
   opts: { name?: string; outputPath?: unknown },
+  /** The export's Cancel, required: every look at the filesystem here is a check of the export's start, which it ends with no deadline
+   *  (exportReads.ts `checkForExport`). */
+  cancel: AbortSignal | undefined,
 ): Promise<ExportDest> {
   const raw = typeof opts.outputPath === "string" ? opts.outputPath.trim() : "";
   if (!raw) {
     // Export is the user's DELIVERABLE: render straight into the OS Downloads dir
     // (NLE-style — never inside the project, nothing tracks it). The name is
     // sanitized to a bare basename so it can't traverse out of Downloads.
-    const stem = exportStem(String(opts.name ?? "").trim(), await defaultExportStemOf(store));
+    const stem = exportStem(
+      String(opts.name ?? "").trim(),
+      await checkForExport(cancel, () => defaultExportStemOf(store)),
+    );
     // Bounded: `exists` that always answers true (or a pathological folder) must not spin
     // forever in the render path. A thrown `exists` means "can't tell" — treat the name as
     // free, which is exactly today's behaviour rather than a refusal to export.
     for (let n = 1; n <= 999; n++) {
       const filename = n === 1 ? `${stem}.mp4` : `${stem} ${n}.mp4`;
-      const path = await store.exportPath(filename);
-      if (!(await store.exists(path).catch(() => false)))
+      const path = await checkForExport(cancel, () => store.exportPath(filename));
+      if (!(await checkForExport(cancel, () => store.exists(path).catch(() => false))))
         return { ok: true, path, filename, defaulted: true };
     }
     const filename = `${stem} ${Date.now()}.mp4`;
-    return { ok: true, path: await store.exportPath(filename), filename, defaulted: true };
+    return {
+      ok: true,
+      path: await checkForExport(cancel, () => store.exportPath(filename)),
+      filename,
+      defaulted: true,
+    };
   }
   if (!isAbsolutePath(raw))
     return { ok: false, error: `output_path must be an absolute path (got '${raw}').` };
   // An existing directory would make ffmpeg fail with an unreadable muxer error; and a bare
   // `.../folder` is far likelier to mean "put it in here" than "overwrite this folder".
-  if (await store.isDirectory(raw))
+  if (await checkForExport(cancel, () => store.isDirectory(raw)))
     return {
       ok: false,
       error: `output_path '${raw}' is a folder; include the filename, e.g. '${raw}/video.mp4'.`,
@@ -4086,16 +4599,18 @@ export async function exportDestination(
  *  references blocked every export of every timeline until the user found and deleted it.
  *  Deleting a source you have stopped using is ordinary housekeeping, so this refused a render
  *  it could have completed perfectly. `timeline` null (unreadable) falls back to checking
- *  everything — a preflight that cannot read the timeline should not go quiet. */
+ *  everything — a preflight that cannot read the timeline should not go quiet. Runs before the
+ *  export is prepared: the catalog's read and each linked file's presence are checks of the
+ *  export's start, which its Cancel (`ctx.signal`) ends with no deadline (exportReads.ts). */
 export async function offlineSources(
   ctx: ClientToolContext,
   timeline: Timeline | null,
 ): Promise<string[]> {
   const used = timeline ? usedMediaRefs(timeline) : null;
   const out: string[] = [];
-  for (const clip of await ctx.store.listClips()) {
+  for (const clip of await checkForExport(ctx.signal, () => ctx.store.listClips())) {
     if (used && !referencedBy(clip, used)) continue;
-    if (await ctx.store.isOffline(clip))
+    if (await checkForExport(ctx.signal, () => ctx.store.isOffline(clip)))
       out.push(String(clip.filename || clip.path.split(/[\\/]/).pop() || clip.id));
   }
   return out;
@@ -4172,10 +4687,14 @@ export async function exportTimelineTool(
       error: `unsupported export format '${fmt}'; the client renders 'mp4'. NLE interchange (fcpxml) is deferred.`,
     };
   }
-  const dest = await exportDestination(ctx.store, {
-    name: String(args.name ?? args.filename ?? ""),
-    outputPath: args.output_path,
-  });
+  const dest = await exportDestination(
+    ctx.store,
+    {
+      name: String(args.name ?? args.filename ?? ""),
+      outputPath: args.output_path,
+    },
+    ctx.signal,
+  );
   if (!dest.ok) return dest;
   // A named folder holds the one file under the default name, numbered past any already there.
   const dirArg = typeof args.output_dir === "string" ? args.output_dir.trim() : "";
@@ -4186,7 +4705,7 @@ export async function exportTimelineTool(
         ok: false,
         error: "pass output_dir for a folder or output_path for one file, not both.",
       };
-    const f = await exportFolder(ctx.store, dirArg);
+    const f = await exportFolder(ctx.store, dirArg, ctx.signal);
     if (!f.ok) return f;
     folder = f;
     // Once moved, the file the person named keeps exactly its name (see verbatimStem); any other file takes the
@@ -4195,16 +4714,20 @@ export async function exportTimelineTool(
       kept ??
       exportStem(
         String(args.name ?? args.filename ?? "").trim(),
-        await defaultExportStemOf(ctx.store),
+        await checkForExport(ctx.signal, () => defaultExportStemOf(ctx.store)),
       );
-    const free = await freeName(ctx.store, f.dir, stem, ".mp4", new Set());
+    const free = await freeName(ctx.store, f.dir, stem, ".mp4", new Set(), ctx.signal);
     Object.assign(dest, { path: free.path, filename: free.filename, defaulted: false });
   }
   // Media linked in place can be moved or deleted between import and export. Premiere renders
   // red "Media Offline" frames; shipping a deliverable with holes in it is worse than being told,
   // so name what is gone. Checked here rather than in runRenderPlan: preview shares that path and
-  // must keep working on a project with one missing file.
-  const offline = await offlineSources(ctx, await loadTimeline(ctx.store).catch(() => null));
+  // must keep working on a project with one missing file. The timeline is read for it as a check
+  // of the export's start, which its Cancel ends (exportReads.ts `checkForExport`).
+  const offline = await offlineSources(
+    ctx,
+    await checkForExport(ctx.signal, () => loadTimeline(ctx.store).catch(() => null)),
+  );
   if (offline.length)
     return {
       ok: false,
@@ -4559,20 +5082,24 @@ export async function prepareRenderSubmission(
     throw new Error("captured export has no supported snapshot fingerprint");
   }
   const requestSha256 = await renderFingerprint(request);
-  await runProjectMutation(
-    ctx.store.projectDir,
-    "admit captured export request",
-    async (document, lease) => {
-      if (
-        !ctx.store.sessionLive() ||
-        request.admission.projectDir !== ctx.store.projectDir ||
-        (document && request.admission.documentSessionId !== String(document.sessionId))
-      ) {
-        throw new Error("captured export belongs to a closed or different project session");
-      }
-      lease?.assertCanCommit();
-    },
-    { origin: ctx.origin, signal: ctx.signal },
+  // The request is checked against its project in the project's gate: a wait of the export's start, which its Cancel ends with no deadline
+  // (exportReads.ts `checkForExport`). The check itself is the gate's: the session, and the lease's own check of the Cancel and the origin.
+  await checkForExport(ctx.signal, () =>
+    runProjectMutation(
+      ctx.store.projectDir,
+      "admit captured export request",
+      async (document, lease) => {
+        if (
+          !ctx.store.sessionLive() ||
+          request.admission.projectDir !== ctx.store.projectDir ||
+          (document && request.admission.documentSessionId !== String(document.sessionId))
+        ) {
+          throw new Error("captured export belongs to a closed or different project session");
+        }
+        lease?.assertCanCommit();
+      },
+      { origin: ctx.origin, signal: ctx.signal },
+    ),
   );
   const jobs = await jobSupervisor();
   if (renderPlan.transport && !jobs?.delivery)
@@ -4611,9 +5138,16 @@ export async function prepareRenderSubmission(
       free_bytes: decision.freeBytes,
       fits: decision.plan.fits,
       needed_free_bytes: decision.plan.neededFreeBytes,
-      // Which of the lean render paths ran for this export and why a clip kept 0.27.0's recipe (leanRecord.ts: two closed lists of words, no counts).
+      // Which of the lean render paths ran for this export and why a clip kept 0.27.0's recipe (leanRecord.ts: two closed lists of words, no counts),
+      // and whether fix 4 joined spans (only the queue reads it: a failure of such an export is started again plain).
       ...(renderPlan.lean
-        ? { lean: { ran: [...renderPlan.lean.ran], kept: [...renderPlan.lean.kept] } }
+        ? {
+            lean: {
+              ran: [...renderPlan.lean.ran],
+              kept: [...renderPlan.lean.kept],
+              ...(renderPlan.lean.joined ? { joined: true as const } : {}),
+            },
+          }
         : {}),
     },
     // How the encoder was chosen: the story's chip test and mode events and the report's encoder, chip and reason.

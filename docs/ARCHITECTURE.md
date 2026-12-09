@@ -374,6 +374,12 @@ Typed HTTP/SSE to the ArtDaddy cloud: `client.ts` (transport), `auth.ts`, `ai.ts
 (model/turn endpoints), `sse.ts` (stream parsing), `usage.ts` (billing/credits),
 `feedback.ts`, `config.ts`, `schema.d.ts` / `types.ts`.
 
+`config.ts` names the server: the shipped app calls `https://api.artdaddy.app`, a name we own,
+for the same reason the update manifest lives on `artdaddy.app` (section 16): an installed app
+keeps the address it shipped with, so the server behind it can move without a new app. There is
+no fallback to the hosting provider's own name. A build that sets `VITE_API_BASE_URL`, and the
+**About → Server** setting, still point the app anywhere else.
+
 ---
 
 ## 11. `components/` — React UI

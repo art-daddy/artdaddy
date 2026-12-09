@@ -434,6 +434,33 @@ describe("probePath reports the size a decoder shows", () => {
       expect(vi.mocked(runner.run).mock.calls.length, format).toBe(1);
     }
   });
+
+  // An export reads its sources through this probe with a deadline and its Cancel (sourceFacts.ts): both of its processes
+  // must be given them, or a stuck ffprobe holds the export (art-daddy/backlog#474, the review of fix 4).
+  it("gives both of its processes, the stream's and a still's first frame, the caller's signal, and starts no frame probe once stopped", async () => {
+    const stop = new AbortController();
+    const runner = ffprobeOf({ format: "png_pipe", w: 640, h: 320, frame: -90 });
+    const r = (await probePath(runner, "/p.png", { signal: stop.signal })) as Any;
+    expect([r.video.width, r.video.height]).toEqual([320, 640]);
+    expect(vi.mocked(runner.run).mock.calls.map((call) => call[2])).toEqual([
+      stop.signal,
+      stop.signal,
+    ]);
+
+    // Stopped while the stream's probe ran: the frame's is never started, and the stored size stands.
+    const halt = new AbortController();
+    const answers = ffprobeOf({ format: "png_pipe", w: 640, h: 320, frame: -90 });
+    const stopping: CommandRunner = {
+      run: vi.fn(async (program: string, args: string[], signal?: AbortSignal) => {
+        const answer = await answers.run(program, args, signal);
+        halt.abort();
+        return answer;
+      }),
+    };
+    const s = (await probePath(stopping, "/p.png", { signal: halt.signal })) as Any;
+    expect(vi.mocked(stopping.run).mock.calls).toHaveLength(1);
+    expect([s.video.width, s.video.height]).toEqual([640, 320]);
+  });
 });
 
 describe("probeMediaTool", () => {
