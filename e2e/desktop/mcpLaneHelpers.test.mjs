@@ -1,25 +1,35 @@
 // What the MCP lanes' account of a run must always do (mcpLaneHelpers.mjs), on a data folder of its own beside the run's
 // reports, with the app's project creation and removal played by stand-ins that write the folder and the project list
-// the way src/tools/project.ts does, and the app's MCP door by a stand-in that answers the lane's tool calls. No app, no
-// WebDriver, nothing of the owner's is read or written. The lanes themselves, run whole against a stand-in app:
+// the way src/tools/project.ts does, and the app's MCP door by a stand-in that answers the lane's tool calls. The run's
+// link to its app (McpLink) meets a played MCP port (who listens, who that is), and once the PC's own (Windows). No
+// app, no WebDriver, nothing of the owner's is read or written. The lanes themselves, run whole against a stand-in app:
 // mcpLaneGuard.test.mjs.
 //
 //   node --test e2e/desktop/mcpLaneHelpers.test.mjs
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
 
 import {
   LaneRun,
   LaneStopped,
+  McpLink,
+  holdersOf,
   idStemOf,
   instructionsChecks,
-  mcpPortHolders,
+  listenersOn,
   newRunId,
-  notTheLanesApp,
   probeSession,
   projectListFile,
 } from "./mcpLaneHelpers.mjs";
@@ -602,69 +612,264 @@ test("a run whose every call found its project current passes, and reports how m
   assert.deepEqual(report.guard, { project: own, checked: 3, stopped: null });
 });
 
-// ---- the MCP port belongs to the app the lane started (art-daddy/backlog#465; the qa skill, rule 7) ----
+// ---- the run's link to its app: every request goes only to the app the lane started (art-daddy/artdaddy#134) ----
 
-test("only the build the lane started, alone on the MCP port, is the lane's app", () => {
+/** The OS and the MCP port as a link sees them, played: `on` is who listens (`qa`, the build the lane started, running
+ *  under the lane; `installed`, the owner's app), `clock` the link's time, and `received` each request with the app
+ *  that held the port when it was sent. */
+function portWorld({ lanePid = 1000 } = {}) {
   const dir = path.join(BASE, "holders");
-  mkdirSync(dir, { recursive: true });
-  const built = path.join(dir, "artdaddy.exe");
-  const installed = path.join(dir, "installed", "artdaddy.exe");
-  mkdirSync(path.dirname(installed), { recursive: true });
-  writeFileSync(built, "");
-  writeFileSync(installed, "");
-  assert.equal(notTheLanesApp([{ pid: 7, path: built }], built), null);
-  if (process.platform === "win32")
-    assert.equal(notTheLanesApp([{ pid: 7, path: built.toUpperCase() }], built), null);
-  // The installed app on the port: same program name, another file.
-  const installedApp = notTheLanesApp([{ pid: 8, path: installed }], built);
-  assert.ok(installedApp, "the installed app on the port was taken for the build the lane started");
-  assert.match(installedApp, /held by pid 8 .*not by the build this lane started/);
-  assert.match(notTheLanesApp([], built) ?? "taken as the lane's app", /nothing listens/);
-  assert.match(
-    notTheLanesApp(
-      [
-        { pid: 7, path: built },
-        { pid: 8, path: installed },
-      ],
-      built,
-    ) ?? "taken as the lane's app",
-    /held by 2 programs/,
+  mkdirSync(path.join(dir, "installed"), { recursive: true });
+  const build = path.join(dir, "artdaddy.exe");
+  const installedFile = path.join(dir, "installed", "artdaddy.exe");
+  writeFileSync(build, "");
+  writeFileSync(installedFile, "");
+  const apps = {
+    qa: { pid: 7, path: build, ancestors: [70, 60, lanePid, 1] },
+    installed: { pid: 8, path: installedFile, ancestors: [900, 1] },
+  };
+  const world = { on: ["qa"], clock: 0, holderReads: 0, received: [], apps, build };
+  world.options = (extra = {}) => ({
+    port: 19787,
+    lanePid,
+    listeners: () => world.on.map((a) => apps[a].pid),
+    holders: () => {
+      world.holderReads++;
+      return world.on.map((a) => ({ ...apps[a], ancestors: [...apps[a].ancestors] }));
+    },
+    send: async (url, init) => {
+      const { method, params } = JSON.parse(init.body);
+      const what =
+        method === "tools/call" ? `${params.name}/${params.arguments?.action ?? ""}` : method;
+      world.received.push(`${world.on[0] ?? "nobody"} ${what}`);
+      return new Response("{}", { status: 200 });
+    },
+    now: () => world.clock,
+    log: () => {},
+    ...extra,
+  });
+  world.link = (mode, extra) => new McpLink({ mode, ...world.options(extra) });
+  return world;
+}
+const rpcBody = (method, params = {}) => ({ jsonrpc: "2.0", id: 1, method, params });
+const create = rpcBody("tools/call", {
+  name: "manage_project",
+  arguments: { action: "create", name: "x" },
+});
+
+test("a lane's link binds only to the build it started, alone on the MCP port and running under the lane, and sends nothing while it binds", async () => {
+  const w = portWorld();
+  assert.deepEqual(await w.link("started").bind({ build: w.build }), { pid: 7, path: w.build });
+  if (process.platform === "win32") await w.link("started").bind({ build: w.build.toUpperCase() });
+  const refused = async (why, setup, build = w.build) => {
+    const v = portWorld();
+    setup(v);
+    const link = v.link("started");
+    await assert.rejects(link.bind({ build, timeout: 30, interval: 5 }), LaneStopped, why.source);
+    assert.match(link.stopped?.why ?? "not stopped", why);
+    assert.deepEqual(v.received, [], "nothing was sent");
+    await assert.rejects(link.post(rpcBody("ping")), LaneStopped, "a stop is final");
+    assert.deepEqual(v.received, [], "nothing was sent after the stop either");
+  };
+  // The installed app on the port: the same program name, another file.
+  await refused(
+    /held by pid 8 \(.*\), not by the build this lane started/,
+    (v) => (v.on = ["installed"]),
   );
-  assert.match(
-    notTheLanesApp([{ pid: 9, path: "" }], built) ?? "taken as the lane's app",
-    /cannot be read/,
+  // The very build, started by something else than this lane.
+  await refused(/held by pid 7 \(.*\), which this lane's process \(1000\) did not start/, (v) => {
+    v.apps.qa.ancestors = [900, 1];
+  });
+  await refused(/held by 2 programs \(pids 7, 8\)/, (v) => (v.on = ["qa", "installed"]));
+  await refused(/held by pid 7, whose program cannot be read/, (v) => (v.apps.qa.path = ""));
+  await refused(/the MCP port's holder is read on Windows only/, (v) => {
+    v.options = ((options) => (extra) => ({
+      ...options(extra),
+      listeners: () => {
+        throw new Error(
+          "the MCP port's holder is read on Windows only, so no request is sent here",
+        );
+      },
+    }))(v.options);
+  });
+  const nobody = portWorld();
+  nobody.on = [];
+  const waited = nobody.link("started", { now: Date.now });
+  await assert.rejects(waited.bind({ build: nobody.build, timeout: 30, interval: 5 }), LaneStopped);
+  assert.match(waited.stopped.why, /nothing listened on port 19787 in 30 ms/);
+  await assert.rejects(w.link("started").bind(), /binds only to the build it started/);
+});
+
+test("every request goes only to the app the link is bound to: the first one after that app lost the MCP port is not sent, nor any later one", async () => {
+  for (const [after, held] of [
+    [["installed"], /now held by pid 8, not by the app this run is bound to \(pid 7\)/],
+    [[], /now held by nobody, not by the app this run is bound to \(pid 7\)/],
+  ]) {
+    const w = portWorld();
+    const link = w.link("started");
+    await link.bind({ build: w.build });
+    await link.post(rpcBody("initialize"));
+    await link.post(rpcBody("tools/list"));
+    // The app this lane started exits, and the installed app takes the port (or nobody does).
+    w.on = after;
+    await assert.rejects(link.post(create), LaneStopped);
+    assert.equal(link.stopped.request, "manage_project/create");
+    assert.match(link.stopped.why, held);
+    // Even with the lane's app back on the port, the stop holds: nothing is reconnected.
+    w.on = ["qa"];
+    await assert.rejects(link.post(rpcBody("tools/call", { name: "add_track" })), LaneStopped);
+    await assert.rejects(
+      link.ready({ timeout: 60_000 }),
+      LaneStopped,
+      "ready() does not wait out a stop",
+    );
+    assert.deepEqual(w.received, ["qa initialize", "qa tools/list"]);
+    assert.equal(link.report.checked, 2);
+  }
+});
+
+test("after a pause, the holder's program and ancestry are read again before the next request", async () => {
+  const w = portWorld();
+  const link = w.link("started");
+  await link.bind({ build: w.build });
+  assert.equal(w.holderReads, 1);
+  w.clock = 1500;
+  await link.post(rpcBody("ping"));
+  assert.equal(
+    w.holderReads,
+    1,
+    "requests close together: the listener's pid is read, not who it is",
+  );
+  w.clock = 5000;
+  await link.post(rpcBody("ping"));
+  assert.equal(w.holderReads, 2, "after more than two seconds, who holds the port is read again");
+  // The pid was freed and given to another program, which took the port.
+  w.apps.qa.path = w.apps.installed.path;
+  w.clock = 9000;
+  await assert.rejects(link.post(create), LaneStopped);
+  assert.match(link.stopped.why, /pid 7 now runs .*, not /);
+  assert.deepEqual(w.received, ["qa ping", "qa ping"]);
+  // A pid that is still the build's but no longer runs under the lane is not its app either.
+  const v = portWorld();
+  const other = v.link("started");
+  await other.bind({ build: v.build });
+  v.apps.qa.ancestors = [900, 1];
+  v.clock = 5000;
+  await assert.rejects(other.post(create), LaneStopped);
+  assert.match(other.stopped.why, /which this lane's process \(1000\) did not start/);
+  assert.deepEqual(v.received, []);
+});
+
+test("attached, the link binds to the one app on the port, whatever its program, and stops the same way when the port changes hands", async () => {
+  const w = portWorld();
+  w.apps.qa.ancestors = [900, 1];
+  const link = w.link("attach");
+  assert.equal((await link.bind()).pid, 7);
+  await link.post(rpcBody("ping"));
+  w.on = ["installed"];
+  await assert.rejects(link.post(create), LaneStopped);
+  assert.deepEqual(w.received, ["qa ping"]);
+  const unread = portWorld();
+  unread.apps.qa.path = "";
+  await assert.rejects(
+    unread.link("attach").bind(),
+    LaneStopped,
+    "an app whose program cannot be read",
   );
 });
 
+test("a run whose link stopped fails, says where, and reports the binding; one whose link held passes", async () => {
+  const stopped = await startRun("link-stopped");
+  const w = portWorld();
+  const link = stopped.run.mcpLink({ mode: "started", ...w.options() });
+  await link.bind({ build: w.build });
+  await link.post(rpcBody("initialize"));
+  w.on = ["installed"];
+  await assert.rejects(link.post(create), LaneStopped);
+  const lost = await stopped.run.finish({ mode: "webdriver" });
+  assert.equal(lost.ok, false);
+  assert.equal(lost.report.cleanupOk, true, "nothing was left: the failure is the stop");
+  assert.equal(lost.report.binding.stopped.request, "manage_project/create");
+  assert.match(
+    stopped.lines.join("\n"),
+    /FAIL the link to the app stopped before manage_project\/create/,
+  );
+  assert.throws(() => stopped.run.mcpLink({ mode: "started" }), /one link/);
+
+  const held = await startRun("link-held");
+  const v = portWorld();
+  const kept = held.run.mcpLink({ mode: "started", ...v.options() });
+  await kept.bind({ build: v.build });
+  for (const method of ["initialize", "tools/list", "ping"]) await kept.post(rpcBody(method));
+  const fine = await held.run.finish({ mode: "webdriver" });
+  assert.equal(fine.ok, true);
+  assert.deepEqual(
+    { bound: fine.report.binding.bound.pid, checked: fine.report.binding.checked },
+    { bound: 7, checked: 3 },
+  );
+  assert.match(held.lines.join("\n"), /app binding: 3 request\(s\) sent/);
+});
+
 test(
-  "the port's holders are read from the OS, each with its program file",
-  { skip: process.platform !== "win32" && "the port's holders are read on Windows" },
+  "on the PC itself: the port's listener and holder are read from the OS, and a request after another program took the port is not sent",
+  {
+    skip: process.platform !== "win32" && "the port's holders are read on Windows",
+    timeout: 60_000,
+  },
   async () => {
-    const child = spawn(
-      process.execPath,
-      [
-        "-e",
-        "const s = require('node:net').createServer(); s.listen(0, '127.0.0.1', () => console.log(s.address().port));",
-      ],
-      { stdio: ["ignore", "pipe", "ignore"] },
-    );
-    try {
-      const port = await new Promise((resolve) =>
+    /** A program of this lane's own (node, started by this process) answering on `port` (0: any free one). */
+    const answering = (port = 0) => {
+      const child = spawn(
+        process.execPath,
+        [
+          "-e",
+          `const s = require('node:http').createServer((q, r) => { r.setHeader('content-type', 'application/json'); r.end('{}'); });
+           s.once('listening', () => console.log(s.address().port));
+           s.on('error', () => setTimeout(() => s.listen(${port}, '127.0.0.1'), 100));
+           s.listen(${port}, '127.0.0.1');`,
+        ],
+        { stdio: ["ignore", "pipe", "ignore"] },
+      );
+      const ready = new Promise((resolve) =>
         child.stdout.once("data", (chunk) => resolve(Number(String(chunk).trim()))),
       );
-      const holders = mcpPortHolders(port);
-      assert.deepEqual(
-        holders.map((h) => h.pid),
-        [child.pid],
-      );
-      assert.equal(notTheLanesApp(holders, process.execPath), null);
+      return { child, ready };
+    };
+    const same = (a, b) =>
+      realpathSync.native(a).toLowerCase() === realpathSync.native(b).toLowerCase();
+    const first = answering();
+    let second = null;
+    try {
+      const port = await first.ready;
+      assert.deepEqual(listenersOn(port), [first.child.pid]);
+      const [holder, ...more] = holdersOf(port);
+      assert.deepEqual(more, []);
+      assert.equal(holder.pid, first.child.pid);
+      assert.ok(same(holder.path, process.execPath), `${holder.path} is this node`);
+      assert.ok(holder.ancestors.includes(process.pid), "its ancestry reaches this process");
+      const link = new McpLink({ mode: "started", port, log: () => {} });
+      await link.bind({ build: process.execPath });
+      assert.equal((await link.post(rpcBody("ping"))).status, 200);
+      // The program the link is bound to exits, and another takes its port.
+      first.child.kill();
+      second = answering(port);
+      assert.equal(await second.ready, port);
+      await assert.rejects(link.post(create), LaneStopped);
       assert.match(
-        notTheLanesApp(holders, path.join(BASE, "holders", "artdaddy.exe")) ??
-          "taken as the lane's app",
-        /not by the build this lane started/,
+        link.stopped.why,
+        new RegExp(
+          `now held by pid ${second.child.pid}, not by the app this run is bound to \\(pid ${first.child.pid}\\)`,
+        ),
       );
+      const notOurs = new McpLink({ mode: "started", port, log: () => {} });
+      await assert.rejects(
+        notOurs.bind({ build: path.join(BASE, "holders", "artdaddy.exe") }),
+        LaneStopped,
+      );
+      assert.match(notOurs.stopped.why, /not by the build this lane started/);
     } finally {
-      child.kill();
+      first.child.kill();
+      second?.child.kill();
     }
   },
 );

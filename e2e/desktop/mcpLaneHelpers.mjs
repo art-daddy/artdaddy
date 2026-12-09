@@ -10,9 +10,11 @@
 // reports the list's active project before and after, and warns when it changed.
 //
 // Started by the lane, the app is the only program the lane speaks MCP to: nothing may hold the MCP port before the lane
-// starts it, and the program holding it once it is up must be the very build the lane started (mcpPortHolders,
-// notTheLanesApp). Another app there (the installed one) would make and change the run's projects in its own folder,
-// which the clean-up check never reads.
+// starts it, and every request goes through the run's one link (McpLink), bound to the very build the lane started,
+// running under this lane. Before each request the link reads the port's holder again and sends only while it is that
+// app; the moment it is not (the app exited, the installed app took the port), nothing more is sent and the run fails.
+// Another app there (the installed one) would make and change the run's projects in its own folder, which the clean-up
+// check never reads.
 //
 // Every MCP tool runs on whatever project the app has open, and attached to a running app that can be the owner's. So
 // no tool call reaches the app unless the run has a project of its own (the id the app's reply to its creation named,
@@ -153,21 +155,50 @@ export async function removeThroughApp(s, ids) {
   );
 }
 
-/** The programs listening on the MCP port, from the OS's own table (Windows): `[{ pid, path }]`, `path` empty when the
- *  program file cannot be read. */
-export function mcpPortHolders(port = MCP_PORT) {
-  const r = spawnSync(
-    "powershell",
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      `ConvertTo-Json -Compress -InputObject @(Get-NetTCPConnection -LocalPort ${Number(port)} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object { [pscustomobject]@{ pid = [int]$_; path = [string](Get-Process -Id $_ -ErrorAction SilentlyContinue).Path } })`,
-    ],
-    { encoding: "utf8", windowsHide: true },
-  );
+/** The processes listening on a TCP port, from the OS's own table (Windows `netstat -ano`, a few tens of ms; a listening
+ *  socket is the one whose foreign port is 0, whatever language the state is printed in). */
+export function listenersOn(port = MCP_PORT) {
+  if (process.platform !== "win32")
+    throw new Error("the MCP port's holder is read on Windows only, so no request is sent here");
+  const r = spawnSync("netstat", ["-ano"], {
+    encoding: "utf8",
+    windowsHide: true,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (r.status !== 0) throw new Error(`the listeners of port ${port} could not be read`);
+  const pids = new Set();
+  for (const line of String(r.stdout).split(/\r?\n/)) {
+    const m = /^\s*TCP\s+\S*:(\d+)\s+\S*:(\d+)\s+.*\s(\d+)\s*$/i.exec(line);
+    if (m && Number(m[1]) === Number(port) && m[2] === "0" && Number(m[3]) > 0)
+      pids.add(Number(m[3]));
+  }
+  return [...pids].sort((a, b) => a - b);
+}
+
+/** The processes listening on a TCP port with who they are (Windows, about two seconds): `[{ pid, path, ancestors }]`,
+ *  `path` the program file (empty when it cannot be read), `ancestors` its parent, its parent's parent and so on. */
+export function holdersOf(port = MCP_PORT) {
+  if (process.platform !== "win32")
+    throw new Error("the MCP port's holder is read on Windows only, so no request is sent here");
+  const script = [
+    `$ids = @(Get-NetTCPConnection -LocalPort ${Number(port)} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)`,
+    "$all = @{}",
+    "Get-CimInstance Win32_Process | ForEach-Object { $all[[int]$_.ProcessId] = $_ }",
+    "ConvertTo-Json -Compress -Depth 3 -InputObject @(foreach ($id in $ids) { $chain = @(); $p = $all[[int]$id]; for ($n = 0; $p -and $n -lt 64 -and [int]$p.ParentProcessId -ne [int]$p.ProcessId; $n++) { $chain += [int]$p.ParentProcessId; $p = $all[[int]$p.ParentProcessId] }; [pscustomobject]@{ pid = [int]$id; path = [string]$all[[int]$id].ExecutablePath; ancestors = $chain } })",
+  ].join("; ");
+  const r = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], {
+    encoding: "utf8",
+    windowsHide: true,
+  });
   if (r.status !== 0) throw new Error(`the holders of port ${port} could not be read: ${r.stderr}`);
-  return [JSON.parse(r.stdout.trim() || "[]")].flat().filter((h) => Number.isInteger(h?.pid));
+  return [JSON.parse(r.stdout.trim() || "[]")]
+    .flat()
+    .filter((h) => Number.isInteger(h?.pid))
+    .map((h) => ({
+      pid: h.pid,
+      path: String(h.path ?? ""),
+      ancestors: [h.ancestors ?? []].flat().map(Number),
+    }));
 }
 
 const realFile = (file) => {
@@ -180,18 +211,182 @@ const realFile = (file) => {
 const samePath = (a, b) =>
   process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 
-/** Why the program answering on the MCP port is not the build this lane started (`binary`), or null when it is: one
- *  program holds the port, and its file, followed through every link, is that build's. */
-export function notTheLanesApp(holders, binary) {
-  if (!holders.length) return `nothing listens on port ${MCP_PORT}`;
-  if (holders.length > 1)
-    return `port ${MCP_PORT} is held by ${holders.length} programs (pids ${holders.map((h) => h.pid).join(", ")})`;
-  const [holder] = holders;
-  if (!holder.path)
-    return `port ${MCP_PORT} is held by pid ${holder.pid}, whose program cannot be read`;
-  if (!samePath(realFile(holder.path), realFile(binary)))
-    return `port ${MCP_PORT} is held by pid ${holder.pid} (${holder.path}), not by the build this lane started (${binary})`;
-  return null;
+/** How long a lane waits for the app (webdriver.mjs waitFor's default). */
+const E2E_TIMEOUT = Number(process.env.ARTDADDY_E2E_TIMEOUT_MS || 40_000);
+
+/** What a request is, for the run's output. */
+const requestName = (body) =>
+  body?.method === "tools/call"
+    ? `${body.params?.name}${body.params?.name === "manage_project" && body.params?.arguments?.action ? `/${body.params.arguments.action}` : ""}`
+    : String(body?.method ?? "a request");
+
+/** The run's link to the app on the MCP port (art-daddy/artdaddy#134, the confirmation of round 3: "MCP ownership is
+ *  checked only once"). Every request of a lane goes through post(), and only to the app the link is bound to:
+ *
+ *  - bind() waits until one process listens on the port and binds to it. A lane that started its app ("started") binds
+ *    only to the build it started (its program file, followed through every link) running from this lane's own process
+ *    tree (its ancestors include this process); attached ("attach"), to the one app holding the port, whatever it runs.
+ *    Anything else (another program, two of them, one that cannot be read) stops the link with nothing sent.
+ *  - post() reads the port's listener again before every request (netstat) and sends only while it is still the bound
+ *    process; after a pause of more than `gapMs` since the last check, the holder's program file and ancestry are read
+ *    again too. The moment it is not the bound app (it exited, the installed app took the port), the link stops for
+ *    good: that request and every later one are not sent, and LaneStopped is thrown, so the lane cleans up and fails.
+ *
+ *  Never reconnected to whatever holds the port: the binding is made once, and a stop is final. */
+export class McpLink {
+  constructor({
+    mode,
+    port = MCP_PORT,
+    lanePid = process.pid,
+    listeners = listenersOn,
+    holders = holdersOf,
+    send = (url, init) => fetch(url, init),
+    gapMs = 2000,
+    now = Date.now,
+    log = console.log,
+  }) {
+    if (mode !== "started" && mode !== "attach")
+      throw new Error(
+        `an MCP link is "started" (the lane started its app) or "attach", not ${mode}`,
+      );
+    Object.assign(this, { mode, port, lanePid, listeners, holders, send, gapMs, now, log });
+    /** The app this link sends to: `{ pid, path }`, set once by bind(). */
+    this.bound = null;
+    /** Set when the link stopped (`{ request, why }`): nothing is sent after it, and the run fails. */
+    this.stopped = null;
+    /** Requests sent, each after the check; identity reads of the holder (program file and ancestry). */
+    this.checked = 0;
+    this.identityChecks = 0;
+    this.lastCheck = 0;
+  }
+
+  get url() {
+    return `http://127.0.0.1:${this.port}/mcp`;
+  }
+
+  #stop(request, why) {
+    this.stopped = { request, why };
+    this.log(
+      `  STOP before ${request}: ${why}. No request reaches the MCP port after this; the clean-up runs and the run fails.`,
+    );
+    throw new LaneStopped(`stopped before ${request}: ${why}`);
+  }
+
+  #read(request, reader) {
+    try {
+      return reader(this.port);
+    } catch (e) {
+      return this.#stop(request, String(e?.message ?? e));
+    }
+  }
+
+  /** Why holder `h` is not this link's app, or null when it is (see the class). */
+  #notOurs(h, build) {
+    if (!h.path) return `port ${this.port} is held by pid ${h.pid}, whose program cannot be read`;
+    if (this.mode !== "started") return null;
+    if (!samePath(realFile(h.path), realFile(build)))
+      return `port ${this.port} is held by pid ${h.pid} (${h.path}), not by the build this lane started (${build})`;
+    if (!h.ancestors.includes(this.lanePid))
+      return `port ${this.port} is held by pid ${h.pid} (${h.path}), which this lane's process (${this.lanePid}) did not start`;
+    return null;
+  }
+
+  /** Bind to the app on the port; `build` is the program the lane started (mode "started"). Resolves `{ pid, path }`. */
+  async bind({ build = null, timeout = E2E_TIMEOUT, interval = 300 } = {}) {
+    if (this.stopped)
+      throw new LaneStopped(`the link stopped before ${this.stopped.request}: ${this.stopped.why}`);
+    if (this.bound) throw new Error("a link is bound once");
+    if (this.mode === "started" && !build)
+      throw new Error("a lane that started its app binds only to the build it started");
+    const end = this.now() + timeout;
+    for (;;) {
+      const pids = this.#read("binding to the app", this.listeners);
+      if (pids.length === 1) break;
+      if (pids.length > 1)
+        this.#stop(
+          "binding to the app",
+          `port ${this.port} is held by ${pids.length} programs (pids ${pids.join(", ")})`,
+        );
+      if (this.now() > end)
+        this.#stop("binding to the app", `nothing listened on port ${this.port} in ${timeout} ms`);
+      await sleep(interval);
+    }
+    const found = this.#read("binding to the app", this.holders);
+    if (found.length !== 1)
+      this.#stop(
+        "binding to the app",
+        `port ${this.port} is held by ${found.length ? `pids ${found.map((h) => h.pid).join(", ")}` : "nobody"}, not by one app`,
+      );
+    const why = this.#notOurs(found[0], build);
+    if (why) this.#stop("binding to the app", why);
+    this.bound = { pid: found[0].pid, path: found[0].path, build };
+    this.identityChecks += 1;
+    this.lastCheck = this.now();
+    this.log(
+      `  note the MCP port is held by ${this.mode === "started" ? "the app this lane started" : "the app this lane is attached to"} (pid ${this.bound.pid}): every request goes only to it`,
+    );
+    return { pid: this.bound.pid, path: this.bound.path };
+  }
+
+  /** Send one JSON-RPC `body` (with `headers`) to the bound app, as the class says; resolves the fetch Response. */
+  async post(body, headers = {}) {
+    const request = requestName(body);
+    if (this.stopped)
+      throw new LaneStopped(
+        `the link stopped before ${this.stopped.request}, so ${request} is not sent either: ${this.stopped.why}`,
+      );
+    if (!this.bound) this.#stop(request, "no app is bound to this run yet");
+    const pids = this.#read(request, this.listeners);
+    if (pids.length !== 1 || pids[0] !== this.bound.pid)
+      this.#stop(
+        request,
+        `port ${this.port} is now held by ${pids.length ? `pid ${pids.join(", ")}` : "nobody"}, not by the app this run is bound to (pid ${this.bound.pid})`,
+      );
+    if (this.now() - this.lastCheck > this.gapMs) {
+      const found = this.#read(request, this.holders);
+      const h = found.length === 1 && found[0].pid === this.bound.pid ? found[0] : null;
+      const why = !h
+        ? `port ${this.port} is now held by ${found.length ? `pids ${found.map((f) => f.pid).join(", ")}` : "nobody"}, not by the app this run is bound to (pid ${this.bound.pid})`
+        : !samePath(realFile(h.path), realFile(this.bound.path))
+          ? `pid ${h.pid} now runs ${h.path}, not ${this.bound.path}`
+          : this.#notOurs(h, this.bound.build);
+      if (why) this.#stop(request, why);
+      this.identityChecks += 1;
+    }
+    this.lastCheck = this.now();
+    this.checked += 1;
+    return this.send(this.url, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+  }
+
+  /** Wait until the bound app answers a ping (its door may open a moment after its port). A stop is not waited out. */
+  async ready({ timeout = E2E_TIMEOUT, interval = 300 } = {}) {
+    const end = this.now() + timeout;
+    for (;;) {
+      try {
+        const res = await this.post({ jsonrpc: "2.0", id: 0, method: "ping", params: {} });
+        if (res.status === 200) return;
+      } catch (e) {
+        if (e instanceof LaneStopped) throw e;
+      }
+      if (this.now() > end) throw new Error(`the app's MCP door did not answer in ${timeout} ms`);
+      await sleep(interval);
+    }
+  }
+
+  get report() {
+    return {
+      mode: this.mode,
+      port: this.port,
+      bound: this.bound ? { pid: this.bound.pid, path: this.bound.path } : null,
+      checked: this.checked,
+      identityChecks: this.identityChecks,
+      stopped: this.stopped,
+    };
+  }
 }
 
 /** What the app's project ids are made of (src/tools/dataRoot.ts isSafeProjectId): never a path. */
@@ -342,6 +537,15 @@ export class LaneRun {
     this.guarded = 0;
     /** Set when the door stopped the run (`{ call, why }`): no tool call reaches the app after it, and the run fails. */
     this.stopped = null;
+    /** The run's link to the app on the MCP port (mcpLink): every request of the lane goes through it. */
+    this.link = null;
+  }
+
+  /** The run's one link to the app on the MCP port (McpLink, `{ mode: "started" | "attach" }`), made once. */
+  mcpLink(options) {
+    if (this.link) throw new Error("a run has one link to its app");
+    this.link = new McpLink({ log: this.log, ...options });
+    return this.link;
   }
 
   /** Record a project that the app's reply says it created for this run, and return its id. Only such an id is ever
@@ -431,6 +635,8 @@ export class LaneRun {
     try {
       body = await send("manage_project", { action: "current" });
     } catch (e) {
+      // The link to the app stopped (McpLink): that is the run's stop, said once.
+      if (e instanceof LaneStopped) throw e;
       stop(`the app did not say which project is open: ${e?.message ?? e}`);
     }
     const payload = replyPayload(body);
@@ -515,7 +721,7 @@ export class LaneRun {
       : [];
     const cleanupOk =
       !left.length && !filesLeft.length && !appeared.length && !this.problems.length;
-    const ok = cleanupOk && !this.stopped;
+    const ok = cleanupOk && !this.stopped && !this.link?.stopped;
     const activeBefore = this.before.activeProjectId;
     const activeAfter = after ? after.activeProjectId : null;
     const changed = !!after && activeAfter !== activeBefore;
@@ -568,6 +774,14 @@ export class LaneRun {
     );
     if (this.stopped)
       log(`  FAIL the run stopped before ${this.stopped.call}: ${this.stopped.why}`);
+    if (this.link)
+      log(
+        this.link.stopped
+          ? `  FAIL the link to the app stopped before ${this.link.stopped.request}: ${this.link.stopped.why}`
+          : this.link.bound
+            ? `  app binding: ${this.link.checked} request(s) sent, each after reading that port ${this.link.port} is still held by the app this run is bound to (pid ${this.link.bound.pid}); its program and ancestry read ${this.link.identityChecks} time(s)`
+            : "  app binding: no app was bound, so no request was sent",
+      );
     log(
       `  active project (projects.json activeProjectId, read only): before ${shown(activeBefore)}, after ${after ? shown(activeAfter) : "unreadable"}`,
     );
@@ -600,6 +814,7 @@ export class LaneRun {
       appeared,
       problems: this.problems,
       guard: { project: this.project, checked: this.guarded, stopped: this.stopped },
+      binding: this.link ? this.link.report : null,
       cleanupOk,
       ...extra,
     };

@@ -15,7 +15,8 @@
 //
 // Every tool call goes through the run's door (mcpLaneHelpers.mjs): after the run's own creation, a call is made only
 // while the app says its current project is the one that creation made for this run; otherwise the lane stops there,
-// cleans up and fails.
+// cleans up and fails. And every request of the lane goes through the run's one link to its app (McpLink): sent only
+// while the MCP port is still held by the app this lane started, read again before each request.
 //
 //   node e2e/desktop/mcpAllTools.desktop.mjs
 import {
@@ -29,13 +30,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 
-import {
-  LaneRun,
-  LaneStopped,
-  mcpPortHolders,
-  notTheLanesApp,
-  removeThroughApp,
-} from "./mcpLaneHelpers.mjs";
+import { LaneRun, LaneStopped, removeThroughApp } from "./mcpLaneHelpers.mjs";
 import {
   appBinary,
   mcpPortTaken,
@@ -46,7 +41,6 @@ import {
   waitFor,
 } from "./webdriver.mjs";
 
-const URL = "http://127.0.0.1:19787/mcp";
 const PROJECTS = projectsRoot();
 // The run's own id is in every name it gives (qa skill, rule 6: `sweep_` names); the clean-up goes by the ids the app
 // answers, never by a name.
@@ -95,13 +89,9 @@ const record = (name, status, detail = "") => {
 let rpcId = 0;
 let sessionId = null;
 async function rpc(method, params) {
-  const headers = { "content-type": "application/json" };
+  const headers = {};
   if (sessionId) headers["mcp-session-id"] = sessionId;
-  const res = await fetch(URL, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params }),
-  });
+  const res = await link.post({ jsonrpc: "2.0", id: ++rpcId, method, params }, headers);
   const assigned = res.headers.get("mcp-session-id");
   if (assigned) sessionId = assigned;
   const text = await res.text();
@@ -171,11 +161,14 @@ const summarise = (p) => {
 };
 
 // ATTACH mode: drive an app that is ALREADY running instead of launching one. The driver stack
-// (tauri-driver + msedgedriver) is Windows-only, but everything below the bootstrap is plain
-// HTTP on loopback — so on macOS/Linux the sweep still runs against a real app the user started.
+// (tauri-driver + msedgedriver) is Windows-only, and so is reading who holds the MCP port, which
+// every request needs: off Windows the link stops before the first request, so nothing is sent.
 // Such an app has no page this lane can drive, so the lane cannot remove what it made there: the
 // clean-up check then fails the run and names what to remove.
 const ATTACH = process.env.ARTDADDY_MCP_ATTACH === "1" || process.platform !== "win32";
+// The run's one link to its app: bound to the build this lane starts (attached, to the one app on the port), every
+// request is sent only while that app still holds the port, and the run stops at the first that it does not.
+const link = run.mcpLink({ mode: ATTACH ? "attach" : "started" });
 
 const driver = ATTACH ? null : await startDriver();
 let s;
@@ -209,14 +202,10 @@ try {
         ),
       { label: "the app to boot" },
     );
-  }
-  await waitFor(async () => !!(await rpc("ping", {})), { label: "the MCP port" });
-  if (!ATTACH) {
-    const holders = mcpPortHolders();
-    const notOurs = notTheLanesApp(holders, binary);
-    if (notOurs) throw new Error(`${notOurs}: no tool is called`);
-    console.log(`  note the MCP port is held by the app this lane started (pid ${holders[0].pid})`);
-  }
+    // Only the build this lane started, running under this lane, gets a request; nothing is sent before.
+    await link.bind({ build: binary });
+  } else await link.bind();
+  await link.ready();
   await rpc("initialize", {
     protocolVersion: "2025-06-18",
     capabilities: {},

@@ -69,10 +69,20 @@ Windows), a lane cannot remove its projects, so such a run ends red with the lis
 the test builds' folder, so attach it only to a test build (a dev build): the installed app keeps its projects elsewhere.
 
 **Only the app it started.** A lane that starts its app speaks MCP to that app alone (the qa skill, rule 7): it runs
-nothing if anything holds port 19787 before it starts the app, and once the app is up the one program listening on the
-port must be the very build it started, its file followed through every link (`mcpPortHolders`, `notTheLanesApp` in
-`mcpLaneHelpers.mjs`); otherwise no tool is called. Another app on the port (the installed one) would make and change the
-run's projects in its own folder, which the clean-up check never reads.
+nothing if anything holds port 19787 before it starts the app, and every request it sends goes through the run's one
+link to its app (`McpLink` in `mcpLaneHelpers.mjs`, art-daddy/artdaddy#134). Once the app is up the link binds to the
+one program listening on the port only when it is the very build the lane started (its file followed through every
+link) running under the lane's own process; nothing is sent before. Then, before every request, the link reads the
+port's listener again (`netstat -ano`, a few tens of ms) and sends only while it is still that process; after a pause of
+more than two seconds it reads the holder's program file and ancestry again too. The moment the port is held by another
+program or by nobody (the app exited, the installed app took the port), that request and every later one are not sent,
+the clean-up runs and the lane fails (`binding.stopped` in the report; `binding.checked` counts the requests sent after
+the check). It never reconnects to whatever holds the port. Another app on the port (the installed one) would make and
+change the run's projects in its own folder, which the clean-up check never reads. Attached, the link binds to the one
+app on the port, whatever it runs, and stops the same way when the port changes hands. Who holds the port is read on
+Windows only: off Windows a lane sends nothing. What it cannot close: the port could change hands in the few
+milliseconds between the read and the request, and a pid freed and taken by another program that binds the port within
+two seconds would pass the pid check until the next identity read.
 
 The lanes never write the project list and never open a project. Removing the run's open project makes the app pick the
 most recently opened one left as the active project, the one a test build opens next; a lane only reads `activeProjectId`
@@ -96,7 +106,10 @@ own, that project can only be a test project (art-daddy/backlog#465). `node --te
 e2e/desktop/mcpLaneGuard.test.mjs` runs both lanes, attached, against a stand-in app (`mcpLaneFakeApp.mjs`: no app, no
 port, a home of the test's own) where the owner's project is open: a creation that fails, a project that is not the
 current one, the app going back to the owner's project mid-run, and a run where every call must come right after the
-check.
+check. It also runs each lane's webdriver path (`mcpLaneFakeDriver.mjs` stands in for starting the driver and the app)
+while the installed app, with a projects folder of its own, takes the MCP port: before the lane's first request, right
+after the lane checked who holds it, and after the run's first edit; no request may reach the installed app and its
+folder must not change. The stand-in answers `netstat` and the holder query from the same state as its port.
 
 ## Numbers written as text (`numberText.mjs`)
 

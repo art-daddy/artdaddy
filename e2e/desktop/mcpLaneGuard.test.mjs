@@ -4,6 +4,12 @@
 // runs every tool on its current project, as the app does, and notes it there, so the owner's project folder shows
 // whether a call reached it. No app, no port, no network, nothing of the owner's is read or written.
 //
+// And a lane sends its requests only to its own app (art-daddy/artdaddy#134, round 3): each lane also runs its
+// webdriver path, starting the stand-in's QA app, while the installed app (the owner's, with a projects folder of its
+// own) takes the MCP port from it: before the lane's first request, right after the lane checked who holds the port
+// (the confirmation's witness: manage_project create then reached the owner's folder), and in the middle of the run.
+// No request may reach the installed app, and its folder must not change.
+//
 //   node --test e2e/desktop/mcpLaneGuard.test.mjs
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -25,6 +31,8 @@ const BASE = path.join(
   `lane-guard-test-${process.pid}-${randomBytes(3).toString("hex")}`,
 );
 const OWNER = "owners_film_0a1b2c";
+// The installed app's own project, in its own projects folder: what a request that reached it would change.
+const INSTALLED_OWNER = "owners_real_film_9f8e7d";
 // The test builds' data folder: where the lanes look for projects (webdriver.mjs projectsRoot) since
 // art-daddy/backlog#465, so the stand-in app keeps its projects there too.
 const DATA_FOLDER = JSON.parse(readFileSync(path.join(ROOT, "src", "brand.json"), "utf8")).identity
@@ -69,9 +77,9 @@ function digest(dir) {
   return hash.digest("hex");
 }
 
-/** Run a lane against the stand-in playing `play`, in a home of its own where the owner's project is open. */
-function runLane(lane, play, extra = {}) {
-  const home = path.join(BASE, `${lane}-${play}`);
+/** Run a lane against the stand-in playing `play`, in a home of its own (`tag`) where the owner's project is open. */
+function runLane(lane, play, extra = {}, tag = play) {
+  const home = path.join(BASE, `${lane}-${tag}`);
   const projects = projectsUnder(home);
   const ownerDir = path.join(projects, OWNER);
   mkdirSync(path.join(ownerDir, "internals"), { recursive: true });
@@ -98,7 +106,15 @@ function runLane(lane, play, extra = {}) {
       ],
     }),
   );
+  const installed = path.join(home, "installed-app", "projects");
+  const installedOwnerDir = path.join(installed, INSTALLED_OWNER);
+  mkdirSync(path.join(installedOwnerDir, "internals"), { recursive: true });
+  writeFileSync(
+    path.join(installedOwnerDir, "internals", "timeline.json"),
+    JSON.stringify({ tracks: [{ id: "v1", clips: [{ id: "real_clip" }] }] }),
+  );
   const ownerBefore = digest(ownerDir);
+  const installedBefore = digest(installed);
   const log = path.join(home, "app.jsonl");
   const set = {
     APPDATA: home,
@@ -109,6 +125,9 @@ function runLane(lane, play, extra = {}) {
     ARTDADDY_MCP_FAKE_LOG: log,
     ARTDADDY_MCP_FAKE_PROJECTS: projects,
     ARTDADDY_MCP_FAKE_OWNER: OWNER,
+    ARTDADDY_MCP_FAKE_BINARY: path.join(home, "qa-build", "artdaddy.exe"),
+    ARTDADDY_MCP_FAKE_INSTALLED_PROJECTS: installed,
+    ARTDADDY_MCP_FAKE_INSTALLED_OWNER: INSTALLED_OWNER,
     ARTDADDY_MCP_FAKE_PLAY: play,
     ...extra,
   };
@@ -135,18 +154,32 @@ function runLane(lane, play, extra = {}) {
         for (const kind of ["alltools", "mcpbeh"])
           leftovers.push(path.join(ROOT, "..", `_artdaddy-${kind}-${runId}`));
       const report = /report: (.+report\.json)/.exec(out)?.[1]?.trim();
+      let reported = null;
       if (
         report &&
         path.resolve(report).startsWith(path.join(ROOT, "reports", "qa", "mcp") + path.sep)
-      )
+      ) {
         leftovers.push(path.dirname(report));
+        try {
+          reported = JSON.parse(readFileSync(report, "utf8"));
+        } catch {
+          /* the tests that need it say so */
+        }
+      }
       const lines = existsSync(log)
         ? readFileSync(log, "utf8")
             .split("\n")
             .filter(Boolean)
             .map((l) => JSON.parse(l))
         : [];
-      resolve({ code, out, lines, ownerChanged: digest(ownerDir) !== ownerBefore });
+      resolve({
+        code,
+        out,
+        lines,
+        report: reported,
+        ownerChanged: digest(ownerDir) !== ownerBefore,
+        installedChanged: digest(installed) !== installedBefore,
+      });
     });
   });
 }
@@ -172,6 +205,34 @@ for (const lane of Object.keys(LANES))
       play,
       play === "switches" ? { ARTDADDY_MCP_FAKE_SWITCH_AFTER: SWITCH_AFTER[lane] } : {},
     );
+
+// The lane's webdriver path, starting the stand-in's QA app, while the installed app takes the MCP port: before the
+// lane's first request (it won the port), right after the lane read who holds the port, and in the middle of the run
+// (after the run's first edit); and, as the control, a run in which the QA app keeps the port.
+const MID_RUN = { alltools: "set_project_settings:1", mcpbeh: "add_track:1" };
+const PORT_PLAYS = {
+  "installed-from-start": () => "installed-from-start",
+  "handover-after-check": () => "handover-after-check",
+  "handover-mid-run": (lane) => `handover-after:${MID_RUN[lane]}`,
+  "keeps-port": () => "qa",
+};
+for (const lane of Object.keys(LANES))
+  for (const [tag, port] of Object.entries(PORT_PLAYS))
+    runs[`${lane} webdriver ${tag}`] = runLane(
+      lane,
+      "clean",
+      {
+        ARTDADDY_MCP_ATTACH: "",
+        ARTDADDY_MCP_FAKE_DRIVER: "1",
+        ARTDADDY_MCP_FAKE_PORT: port(lane),
+      },
+      `webdriver-${tag}`,
+    );
+
+/** The requests an app of the stand-in received. */
+const requestsTo = (lines, app) =>
+  lines.filter((l) => l.app === app && (l.method || l.notification));
+const shownRequest = (l) => (l.method === "tools/call" ? shown(l) : l.method);
 
 /** The lane's step rows printed after the door stopped it, before its clean-up: none when it stopped at once. */
 function stepsAfterStop(out) {
@@ -255,5 +316,83 @@ for (const lane of Object.keys(LANES)) {
       "the lane fetched nothing but the MCP port",
     );
     assert.equal(r.ownerChanged, false, "the owner's open project is untouched");
+  });
+}
+
+// ---- a lane sends its requests only to its own app (art-daddy/artdaddy#134, round 3) ----
+
+for (const lane of Object.keys(LANES)) {
+  const witness = (tag, about, stopAt) =>
+    test(`${lane}: ${about}: no request reaches the installed app, nothing of it changes, and the lane fails`, async () => {
+      const r = await runs[`${lane} webdriver ${tag}`];
+      assert.ok(
+        r.lines.some((l) => l.started),
+        `the lane started the stand-in's QA app:\n${tail(r.out)}`,
+      );
+      assert.deepEqual(
+        requestsTo(r.lines, "installed").map(shownRequest),
+        [],
+        `requests that reached the installed app:\n${tail(r.out)}`,
+      );
+      assert.equal(r.installedChanged, false, "the installed app's projects folder is untouched");
+      assert.equal(
+        r.ownerChanged,
+        false,
+        "the owner's project in the test builds' folder is untouched",
+      );
+      assert.match(r.out, stopAt, "the lane says where it stopped and why");
+      assert.notEqual(r.code, 0, "the lane fails");
+    });
+  witness(
+    "installed-from-start",
+    "the installed app holds the MCP port once the lane's app is up",
+    /STOP before binding to the app: port 19787 is held by pid 5151 .*not by the build this lane started/,
+  );
+  // The confirmation's witness: checked once, the lane went on to send initialize, tools/list and manage_project create
+  // to whatever held the port, and the project was made in the installed app's folder.
+  witness(
+    "handover-after-check",
+    "the lane's app gives up the MCP port right after the lane checked who holds it, and the installed app takes it",
+    /STOP before ping: port 19787 is now held by pid 5151, not by the app this run is bound to \(pid 4242\)/,
+  );
+  witness(
+    "handover-mid-run",
+    "the lane's app gives up the MCP port after the run's first edit, and the installed app takes it",
+    /STOP before manage_project\/current: port 19787 is now held by pid 5151/,
+  );
+
+  test(`${lane}: started by the lane, every request goes to the app it started, each after reading that it still holds the MCP port`, async () => {
+    const r = await runs[`${lane} webdriver keeps-port`];
+    const toQa = requestsTo(r.lines, "qa");
+    assert.deepEqual(
+      requestsTo(r.lines, "installed").map(shownRequest),
+      [],
+      `requests that reached the installed app:\n${tail(r.out)}`,
+    );
+    const names = new Set(toQa.map((l) => l.name));
+    for (const last of lane === "alltools"
+      ? ["export", "pack_project", "web_search", "get_page_image"]
+      : ["export", "manage_exports"])
+      assert.ok(names.has(last), `${last} was reached:\n${tail(r.out)}`);
+    const binding = r.report?.binding;
+    assert.equal(binding?.mode, "started", `the report names the binding:\n${tail(r.out)}`);
+    assert.equal(binding.bound?.pid, 4242, "bound to the app the lane started");
+    assert.equal(binding.stopped, null, "the link never stopped");
+    assert.equal(
+      binding.checked,
+      toQa.length,
+      "every request the app received was sent after the check",
+    );
+    assert.ok(binding.identityChecks >= 1, "the holder's program and ancestry were read");
+    assert.ok(
+      r.lines.some((l) => l.app === "qa" && l.removed),
+      "the run's project was removed through the app it started",
+    );
+    assert.equal(r.installedChanged, false, "the installed app's projects folder is untouched");
+    assert.equal(
+      r.ownerChanged,
+      false,
+      "the owner's project in the test builds' folder is untouched",
+    );
   });
 }
