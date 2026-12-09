@@ -7,6 +7,7 @@
 // grow toward full parity alongside the WebGL preview.
 import type { ClientToolContext } from "../tools/context";
 import {
+  exportOwned,
   exportRunner,
   stderrExcerpt,
   type CommandResult,
@@ -4791,7 +4792,7 @@ function verbatimStem(path: unknown): string | null {
  *  argument: it replaces the call's destination, and every Try again after it keeps the folder. */
 export async function exportTimelineTool(
   callArgs: Args,
-  ctx: ClientToolContext | null,
+  asked: ClientToolContext | null,
   retrying?: {
     from: Rung;
     minRung: Rung;
@@ -4803,7 +4804,10 @@ export async function exportTimelineTool(
   },
   moved?: MovedTo,
 ): Promise<Result> {
-  if (!ctx) return NOT_READY;
+  if (!asked) return NOT_READY;
+  // The request is the export's from here: every command its preparation starts is the export's own, which the app starts owned
+  // and at full speed (command.ts `exportOwned`, round 3 of #160's review). A look or a working render reads the same way, never so.
+  const ctx = exportOwned(asked);
   const args = moved ? movedArgs(callArgs, moved.dir) : callArgs;
   const kept = moved ? verbatimStem(callArgs.output_path) : null;
   const fmt = String(args.format ?? "mp4")

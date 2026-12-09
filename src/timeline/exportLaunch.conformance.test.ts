@@ -3,10 +3,12 @@
 // its own door (src-tauri jobs/budget.rs). Every other process an export starts (a read of its preparation, the check of the file it
 // made, the explanation of a failure) is a run of the page, and the app starts a run owned and at full speed only when the page says it
 // is the export's (command.ts `launchForExport`, tauri.ts `exportWork`); the review found the preparation's probes started outside it.
+// Since round 3 the page says so for every run of a context the export owns (command.ts `exportOwned`) and for no other: a look and a
+// working render share the preparation's reads, and exportReads.looks.test.ts fails on any of theirs that says it is the export's.
 // These drive the real export tool and the real queue through every way an export runs (each engine, a streamed export cut into
-// sections, a failure the person tries again, the app's own restarts after a memory stop, a chip that fails and a finished file
-// that is refused, a page that reloads while the render runs) and record, as each run of the page starts, whether an export's
-// launch is on the stack. A run started outside it fails here, however it was reached.
+// sections, a clip exported on its own, a failure the person tries again, the app's own restarts after a memory stop, a chip that
+// fails and a finished file that is refused, a page that reloads while the render runs) and record, as each run of the page starts,
+// whether an export's launch is on the stack. A run started outside it fails here, however it was reached.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __setExportFlag, type ExportFlagName } from "../api/exportFlags";
@@ -27,10 +29,13 @@ import {
   type ExportRig,
 } from "../test/chipExportKit";
 import { resetTestDocuments } from "../test/timelineKit";
+import { agentToolContext } from "../tools/agentStore";
 import { startedForExport } from "../tools/command";
 import { __resetProjectJobs } from "../tools/genJobs";
 import { __resetJobSupervisor } from "../tools/jobSupervisor";
 import { findChip, markChipSuspect } from "./chipTest";
+import { loadTimeline } from "./engine";
+import { exportTool } from "./exportItems";
 import {
   __resetExportQueue,
   adoptExports,
@@ -270,5 +275,25 @@ describe("every process an export starts is the export's own: the app starts it 
     await whenExportsSettle();
     expect(await t.fs.exists(`${DOWNLOADS}/reloaded.mp4`)).toBe(true);
     expectEveryProcessStartedByTheExport(t, seen, [started.job_id]);
+  });
+
+  // The export tool prepares a clip delivered as its own file by itself (exportItems.ts `exportItemsTool`), not by the whole
+  // timeline's preparation.
+  it("a clip exported on its own, as its own file", async () => {
+    const t = await setupExport();
+    const clip = (await loadTimeline(t.store)).tracks.flatMap((track) => track.clips ?? [])[0];
+    const seen = record(t);
+    const asked = (await exportTool(
+      { clip_ids: [String(clip.id)] },
+      agentToolContext(t.nextPage(), new AbortController().signal),
+    )) as Any;
+    expect(asked.ok, JSON.stringify(asked)).not.toBe(false);
+    await flush();
+    const job = t.jobs.submitted.at(-1)!;
+    expect(job, "the clip was not rendered").toBeDefined();
+    t.jobs.exit(job.id, 0);
+    expect(await whenExportEnds(job.id)).toMatchObject({ state: "done" });
+    await whenExportsSettle();
+    expectEveryProcessStartedByTheExport(t, seen, [job.id]);
   });
 });

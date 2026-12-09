@@ -6,9 +6,10 @@
 // fires is told to stop (the signal its command is given) and is not waited for, and what it gives after that is dropped, so no read can hold an
 // export's start for ever or outlive its Cancel. Each caller keeps the answer it always had for a read that did not come (`stopped`: a source
 // drawn as before, its sound assumed, an unknown loop count, today's decoder threads, an unbranded export with its warning, a picture refused by
-// name). `runnerForExport` is the same function for a helper that takes a runner: every command it runs is read through it. The
-// commands its reads start are the export's own: the app starts them owned by the app and at full speed (command.ts
-// `launchForExport`, round 2 of #160's review).
+// name). `runnerForExport` is the same function for a helper that takes a runner: every command it runs is read through it. Whose a
+// command is, the export's or not, is not this door's to say (round 3 of #160's review): a look (inspect_timeline, inspect_color)
+// and a working render read their sources through it too. The context that starts the read says it: an export's own context runs
+// its commands through command.ts `exportRunner` (`exportOwned`), and a look's or a working render's never does.
 //
 // Its sibling `checkForExport` (round 4) waits on every other check of the filesystem an export waits on before it is handed over: whether a file
 // or folder is there and what it is, alone or inside a resolution (a source's ref, a LUT's, a linked file's presence, the library's catalog that
@@ -18,14 +19,7 @@
 // its new attempt the same way, and (round 5) so does the export on the project's gate for its snapshot and its request's check, on the read
 // of the timeline for its snapshot, and on the library file it copies, resolved again in the queue's admission. Only an export's start uses it:
 // a look that shares a resolution with the export (inspect_timeline, inspect_color) answers its own Stop and never sees `ExportCancelled`.
-import {
-  anySignal,
-  launchForExport,
-  startedForExport,
-  untilAborted,
-  type CommandResult,
-  type CommandRunner,
-} from "../tools/command";
+import { anySignal, untilAborted, type CommandResult, type CommandRunner } from "../tools/command";
 
 /** How long a read of an export's preparation may take: one read, or a group of reads that share it (the lean paths' probes, the sources'
  *  pictures, their decoded frames). */
@@ -54,12 +48,14 @@ export function readDeadline(ms: number = READ_DEADLINE_MS): {
   return { signal: controller.signal, done: () => clearTimeout(timer) };
 }
 
-/** Whether the command being started now is started by a read of `readForExport` (or a check of `checkForExport`): how a test
- *  checks that every command an export's preparation runs went through it (render.probeDeadline.test.ts). The reads start their
- *  commands for the export (command.ts `launchForExport`), so the same commands are the ones the app starts owned and at full
- *  speed. */
+/** Reads started inside `readForExport` (and checks inside `checkForExport`) that are still being started: how a test checks that every
+ *  command an export's preparation runs went through it (render.probeDeadline.test.ts). */
+let starting = 0;
+
+/** Whether the command being started now is started by a read of `readForExport` (or a check of `checkForExport`): for the conformance
+ *  test of the export's preparation. It says nothing about whose the command is (command.ts `startedForExport`). */
 export function __startedByAnExportRead(): boolean {
-  return startedForExport();
+  return starting > 0;
 }
 
 /** THE way an export's preparation waits on a read of its media. `read` is started with one signal, the deadline or the export's Cancel
@@ -75,7 +71,13 @@ export async function readForExport<T>(
   const signal = either.signal ?? stop.deadline;
   try {
     if (signal.aborted) return stopped;
-    const work: Promise<T> = launchForExport(() => read(signal));
+    let work: Promise<T>;
+    starting++;
+    try {
+      work = read(signal);
+    } finally {
+      starting--;
+    }
     const value = await untilAborted(work, signal);
     return signal.aborted ? stopped : (value as T);
   } finally {
@@ -143,7 +145,13 @@ export async function checkForExport<T>(
   check: (signal: AbortSignal | undefined) => Promise<T>,
 ): Promise<T> {
   if (cancel?.aborted) throw new ExportCancelled();
-  const work: Promise<T> = launchForExport(() => check(cancel));
+  let work: Promise<T>;
+  starting++;
+  try {
+    work = check(cancel);
+  } finally {
+    starting--;
+  }
   const value = await untilAborted(work, cancel);
   if (cancel?.aborted) throw new ExportCancelled();
   return value as T;

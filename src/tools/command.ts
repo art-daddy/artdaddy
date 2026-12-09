@@ -63,16 +63,16 @@ let exportStarts = 0;
 
 /** Whether the command a runner is asked to start now is one of an export's. A runner asks it as it is called, before its first
  *  await: the app then starts the process owned by the app and at full speed (tauri.ts `exportWork`, sidecar_run.rs), and any
- *  other command (a thumbnail, a poster frame, an agent's own ffmpeg) as it always did, at the window's speed. */
+ *  other command (a look's, a working render's, a thumbnail, a poster frame, an agent's own ffmpeg) as it always did, at the
+ *  window's speed. */
 export function startedForExport(): boolean {
   return exportStarts > 0;
 }
 
-/** THE way an export starts a command through the page (art-daddy/backlog#474, round 2 of #160's review): `start` is called at
- *  once, and every command a runner is asked to start before it returns is the export's. Its preparation's reads start theirs
- *  through it (exportReads.ts `readForExport`, `checkForExport`), the end of the export through {@link exportRunner}; its renders
- *  are jobs of the app process, started by the app's own door (jobs/budget.rs). exportLaunch.conformance.test.ts drives every
- *  kind of export and fails on any command started outside it. */
+/** THE way a command is started as an export's (art-daddy/backlog#474, #160's review): `start` is called at once, and every
+ *  command a runner is asked to start before it returns is the export's. Only an export's own runner calls it
+ *  ({@link exportRunner}, the runner of a context the export owns: {@link exportOwned}); its renders are jobs of the app process,
+ *  started by the app's own door (jobs/budget.rs). */
 export function launchForExport<T>(start: () => T): T {
   exportStarts++;
   try {
@@ -82,8 +82,8 @@ export function launchForExport<T>(start: () => T): T {
   }
 }
 
-/** `runner`, with every command it is asked to start started for an export: for a context whose commands are all the export's
- *  (render.ts: the queue's run of an export, under its supervised runner, and `finishRenderJob`). */
+/** `runner`, with every command it is asked to start started for an export: the runner of a context whose commands are all the
+ *  export's ({@link exportOwned}; render.ts: the queue's run of an export, under its supervised runner, and `finishRenderJob`). */
 export function exportRunner(runner: CommandRunner): CommandRunner {
   const forExport: CommandRunner = {
     run: (program, args, signal, cwd, onStdout) =>
@@ -94,6 +94,17 @@ export function exportRunner(runner: CommandRunner): CommandRunner {
     forExport.runSequence = (steps, signal, cwd, onStdout, audio) =>
       launchForExport(() => sequence.call(runner, steps, signal, cwd, onStdout, audio));
   return forExport;
+}
+
+/** `ctx`, as an export owns it: every command started through its runner is the export's (round 3 of #160's review). An export
+ *  takes its context so where its work starts, and only there: the export tool's preparation of a request (render.ts
+ *  `exportTimelineTool`, exportItems.ts `exportItemsTool`), the queue's run of it and the end a reloaded page gives it (render.ts
+ *  `prepareRenderSubmission`, `finishRenderJob`, through {@link exportRunner}). The reads it shares with a look or a working render
+ *  (exportReads.ts) never decide it: their contexts are no export's, so their commands are not either.
+ *  exportLaunch.conformance.test.ts fails on any command an export starts outside it, exportReads.looks.test.ts on any command of
+ *  a look or a working render that says it is the export's. */
+export function exportOwned<C extends { runner: CommandRunner }>(ctx: C): C {
+  return { ...ctx, runner: exportRunner(ctx.runner) };
 }
 
 /** What `work` resolves to, or null as soon as `signal` aborts: a caller that must not wait past a deadline or a Cancel stops

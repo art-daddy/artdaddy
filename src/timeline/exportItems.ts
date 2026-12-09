@@ -8,7 +8,7 @@
 // own job in the export queue (progress, Cancel), and the call wakes the agent once, after its last
 // file settles.
 import type { ClientToolContext } from "../tools/context";
-import { anySignal } from "../tools/command";
+import { anySignal, exportOwned } from "../tools/command";
 import { importingRefError, unresolvedRefError } from "../tools/refState";
 import { importingMatch } from "../tools/importing";
 import type { LibraryClip } from "../tools/store";
@@ -248,8 +248,11 @@ type Planned =
       plan: RenderPlan;
     };
 
-async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promise<Result> {
-  if (!ctx) return { ok: false, error: "client tool runtime not ready" };
+async function exportItemsTool(args: Args, asked: ClientToolContext | null): Promise<Result> {
+  if (!asked) return { ok: false, error: "client tool runtime not ready" };
+  // The request is the export's from here, as a whole timeline's is (render.ts `exportTimelineTool`): every command its preparation
+  // starts is the export's own (command.ts `exportOwned`, round 3 of #160's review).
+  const ctx = exportOwned(asked);
   if (!ctx.store.canRename)
     return {
       ok: false,
