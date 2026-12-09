@@ -16,6 +16,7 @@ static int task_priority(void) {
   struct proc_taskinfo info;
   return proc_pidinfo(getpid(), PROC_PIDTASKINFO, 0, &info, sizeof info) == (int)sizeof info ? info.pti_priority : -1;
 }
+static volatile unsigned long long sink;
 static unsigned long long work(unsigned long long x, int n) {
   for (int i = 0; i < n; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; }
   return x;
@@ -29,7 +30,8 @@ int main(int argc, char **argv) {
   unsigned long long x = 88172645463325252ULL, bytes = 0, loops = 0;
   double last = mono();
   for (;;) {
-    if (!strcmp(mode, "spin")) { x = work(x, 1 << 20); continue; }
+    // The result goes to a volatile, or the compiler may drop a loop with no effect and fall through to the logging below.
+    if (!strcmp(mode, "spin")) { sink = x = work(x, 1 << 20); continue; }
     if (!strcmp(mode, "produce")) {
       x = work(x, 150000);
       memcpy(block, &x, sizeof x);
