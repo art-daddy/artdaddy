@@ -13,10 +13,10 @@ import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
-  AUDIO_BY_ID,
   GEN_BY_ID,
   IMAGE_MODELS,
   RETIRED_IMAGE_MODELS,
+  resolveTtsBackend,
   TTS_MODELS,
 } from "./genModels";
 
@@ -135,8 +135,8 @@ describe.skipIf(skip)(
   },
 );
 
-/** The voice each voice id ran before the 3.8 voices, which an installed older app still sends for the same choice (frozen:
- *  Google shuts these down on 18 Dec 2026). */
+/** The voice each of the app's old voice ids ran before the 3.8 voices, which an installed older app still sends for that choice
+ *  (frozen: Google shuts these down on 18 Dec 2026). This app takes the same old ids and runs their replacement itself. */
 const VOICE_BEFORE_38: Record<string, string> = {
   "gemini-tts-flash": "gemini-3.1-flash-tts-preview",
   "gemini-tts-flash-2.5": "gemini-2.5-flash-preview-tts",
@@ -157,16 +157,19 @@ describe.skipIf(skip)(`the voice models the app offers, against the server's (${
   );
 
   // From Google's shutdown the server serves an older app's call for an old voice with a 3.8 voice; this app sends that
-  // voice itself. The same choice has to land on the same voice, at the same price, whichever app sent it.
+  // voice itself, for the old id and for the old voice's own name. The same choice has to land on the same voice, at the same
+  // price, whichever app sent it.
   it("serves an older app's voice with the 3.8 voice this app runs for the same choice", () => {
-    expect(Object.keys(VOICE_BEFORE_38).sort()).toEqual(TTS_MODELS.map((m) => m.id).sort());
     for (const [id, before] of Object.entries(VOICE_BEFORE_38)) {
       expect(
         Object.keys(limits.retired),
         `the server does not know ${before} as retired`,
       ).toContain(before);
       expect(limits.retired[before], `what the server runs for ${before}`).toBe(
-        AUDIO_BY_ID[id]?.backend_id,
+        resolveTtsBackend(id),
+      );
+      expect(resolveTtsBackend(before), `what this app runs for ${before}`).toBe(
+        limits.retired[before],
       );
     }
   });

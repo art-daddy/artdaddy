@@ -179,9 +179,12 @@ async function askAndAllow(
 test.describe("voice-over on the 3.8 voices", () => {
   test.setTimeout(150_000);
 
-  // The owner's mapping (art-daddy/backlog#16): the three ids the tool offers stay, and each runs the 3.8
-  // voice that replaces the one it first named. Written out here, not read from the app's table.
+  // The owner's mapping (art-daddy/backlog#16): the tool offers the two 3.8 voices under the ids the server knows them by, and the
+  // three ids it offered before are still taken, each running the 3.8 voice that replaces the one it first named. Written out
+  // here, not read from the app's table.
   const VOICES: Array<{ model?: string; runs: string; style?: string }> = [
+    { model: FLASH, runs: FLASH, style: "  warm and unhurried  " },
+    { model: FLASH_LITE, runs: FLASH_LITE, style: "bright, like a radio jingle" },
     { model: "gemini-tts-flash", runs: FLASH, style: "  calm and reassuring  " },
     { model: "gemini-tts-flash-2.5", runs: FLASH_LITE, style: VOICE_STYLE },
     { model: "gemini-tts-pro-2.5", runs: FLASH, style: "slow, like a documentary narrator" },
@@ -316,9 +319,15 @@ test.describe("voice-over on the 3.8 voices", () => {
   }) => {
     const told: ToolResult[] = [];
     let quotesAfterModel = -1;
-    // The vendor's own id is not one of the tool's choices either: the app offers its three ids.
+    // A voice model that does not exist (a later Gemini voice the agent might guess) is not one of the tool's choices: it offers
+    // the two 3.8 voices, and takes the names of the voices they replace.
     qa.server.script(
-      callTools([{ name: "generate_voiceover", arguments: { text: VOICE_TEXT, model: FLASH } }]),
+      callTools([
+        {
+          name: "generate_voiceover",
+          arguments: { text: VOICE_TEXT, model: "gemini-3.9-flash-tts" },
+        },
+      ]),
       (round: Round) => {
         told.push(...round.toolResults);
         quotesAfterModel = gen.desk.quotes.length;
@@ -332,7 +341,7 @@ test.describe("voice-over on the 3.8 voices", () => {
       },
     );
     const id = await qa.openProject("sweep_qa_voice_refused");
-    await qa.send("Record it with the 3.8 voice, then with Morgan");
+    await qa.send("Record it with the 3.9 voice, then with Morgan");
     await gen.allowButton.click();
     await expect.poll(() => told.length, { timeout: 20_000 }).toBe(1);
     await gen.allowButton.click();
@@ -346,12 +355,14 @@ test.describe("voice-over on the 3.8 voices", () => {
     expect(gen.desk.calls()).toHaveLength(0);
     expect(await gen.generatedRows(id)).toHaveLength(0);
     expect(told.map((t) => String(t.result.error))).toEqual([
-      expect.stringMatching(/unknown tts model 'gemini-3\.8-flash-tts'/),
+      expect.stringMatching(
+        /unknown tts model 'gemini-3\.9-flash-tts'; options: gemini-3\.8-flash-tts, gemini-3\.8-flash-lite-tts/,
+      ),
       expect.stringMatching(/unknown voice 'Morgan'/),
     ]);
   });
 
-  test("list_models names the 3.8 voices for the three voice ids", async ({ qa }) => {
+  test("list_models offers the two 3.8 voices, each under a name of its own", async ({ qa }) => {
     let models: Array<Record<string, unknown>> = [];
     qa.server.script(
       callTools([{ name: "list_models", arguments: { type: "audio" } }]),
@@ -365,13 +376,15 @@ test.describe("voice-over on the 3.8 voices", () => {
     await expect(qa.reply("Here are the voices.")).toBeVisible({ timeout: 20_000 });
     const tts = models.filter((m) => m.category === "tts");
     expect(tts.map((m) => [m.id, m.label])).toEqual([
-      ["gemini-tts-flash", "Gemini 3.8 Flash TTS"],
-      ["gemini-tts-flash-2.5", "Gemini 3.8 Flash-Lite TTS"],
-      ["gemini-tts-pro-2.5", "Gemini 3.8 Flash TTS"],
+      [FLASH, "Gemini 3.8 Flash TTS"],
+      [FLASH_LITE, "Gemini 3.8 Flash-Lite TTS"],
     ]);
+    // Never two choices under one name (the owner, 9 Dec 2026).
+    const labels = models.map((m) => String(m.label));
+    expect(new Set(labels).size).toBe(labels.length);
     // Nothing the agent is shown still names a voice Google shuts down on 18 Dec 2026.
     expect(JSON.stringify(models)).not.toMatch(
-      /3\.1 Flash|2\.5 (Flash|Pro)|preview-tts|tts-preview/,
+      /3\.1 Flash|2\.5 (Flash|Pro)|preview-tts|tts-preview|gemini-tts-/,
     );
   });
 

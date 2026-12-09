@@ -109,15 +109,14 @@ const PROMPT: Record<string, Record<string, unknown>> = {
   generate_voiceover: { text: "Hello there." },
   generate_music: { prompt: "a calm bed" },
 };
-/** The ids the catalog offers that run the model a reply says the call used. Image and video replies name the offered id itself;
- *  the voice and music tools report the backend they called, so it is mapped back. Two voice ids run one 3.8 voice by the owner's
- *  mapping (genModels.ts, TTS_MODELS), so a voice backend can stand for more than one id. */
-function idsRunning(name: string, reply: Any): string[] {
-  if (name === "generate_image" || name === "generate_video") return [reply.model];
+/** The model a reply says the call used, as the id the catalog offers it under. */
+function usedModel(name: string, reply: Any): string | undefined {
+  if (name === "generate_image" || name === "generate_video") return reply.model;
+  // The voice and music tools report the backend they called; map it back to the offered id.
   const category = name === "generate_voiceover" ? "tts" : "music";
-  return Object.values(AUDIO_BY_ID)
-    .filter((m) => m.category === category && m.backend_id === reply.model)
-    .map((m) => m.id);
+  return Object.values(AUDIO_BY_ID).find(
+    (m) => m.category === category && m.backend_id === reply.model,
+  )?.id;
 }
 
 describe("the models the agent may name are the models the app runs", () => {
@@ -128,7 +127,7 @@ describe("the models the agent may name are the models the app runs", () => {
       const refused: string[] = [];
       for (const id of models) {
         const reply = await run(name, { ...PROMPT[name], model: id });
-        if (reply.ok !== true || !idsRunning(name, reply).includes(String(id)))
+        if (reply.ok !== true || usedModel(name, reply) !== id)
           refused.push(`${String(id)}: ${reply.error ?? `ran ${reply.model}`}`);
       }
       expect(refused).toEqual([]);
@@ -154,6 +153,16 @@ describe("the models the agent may name are the models the app runs", () => {
     const reply = await run("list_models", {});
     const kinds = [...new Set((reply.models as Any[]).map((m) => m.kind))].sort();
     expect([...offered("list_models", "type")].sort()).toEqual(kinds);
+  });
+
+  // The owner's rule (9 Dec 2026, art-daddy/backlog#16): never two choices under one name. Two voice ids once listed as "Gemini
+  // 3.8 Flash TTS", and the agent (and the person it tells) could not say which was which.
+  it("list_models never offers two choices under one name, nor one id twice", async () => {
+    const models = (await run("list_models", {})).models as Any[];
+    const twice = (values: string[]) => values.filter((v, i) => values.indexOf(v) !== i);
+    expect(twice(models.map((m) => String(m.label).trim().toLowerCase()))).toEqual([]);
+    expect(twice(models.map((m) => String(m.id)))).toEqual([]);
+    expect(models.length).toBeGreaterThan(10);
   });
 });
 
@@ -194,9 +203,21 @@ describe("the defaults the agent is told are the ones the app uses", () => {
       const defaults = (await run("list_models", {})).defaults;
       const reply = await run(name, PROMPT[name]);
       expect(reply.ok).toBe(true);
-      expect(idsRunning(name, reply)).toContain(defaults[key]);
+      expect(usedModel(name, reply)).toBe(defaults[key]);
     },
   );
+
+  it("generate_voiceover runs, with no model named, the default its model parameter names", async () => {
+    const fromParam = said(
+      param("generate_voiceover", "model").description,
+      /\(default ([^)\s]+)\)/,
+      "the voice default",
+    );
+    const reply = await run("generate_voiceover", PROMPT.generate_voiceover);
+    expect(reply.ok).toBe(true);
+    expect(usedModel("generate_voiceover", reply)).toBe(fromParam);
+    expect(sent().model).toBe(AUDIO_BY_ID[fromParam].backend_id);
+  });
 });
 
 describe("what a video call may ask for is what every video model makes", () => {

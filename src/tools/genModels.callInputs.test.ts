@@ -12,6 +12,7 @@ import {
   IMAGE_MODELS,
   MUSIC_MODELS,
   RETIRED_IMAGE_MODELS,
+  RETIRED_TTS_MODELS,
   TTS_MODELS,
   VIDEO_MODELS,
   imageCount,
@@ -171,6 +172,69 @@ describe("resolveTtsBackend", () => {
     for (const other of [...IMAGE_MODELS, ...VIDEO_MODELS, ...MUSIC_MODELS])
       expect(resolveTtsBackend(other.id), other.id).toBeNull();
     expect(resolveTtsBackend("no-such-model")).toBeNull();
+  });
+
+  // The voices Google shuts down on 18 Dec 2026 can still be named, by the app's old id, Google's id or the label, written any way
+  // the server would also read them; each runs its replacement (the mapping itself is held to the owner's choice in
+  // genModels.offer.conformance.test.ts).
+  it("finds the replacement of a retired voice, however its name is written", () => {
+    for (const [name, by] of [
+      ["gemini-tts-pro-2.5", "gemini-3.8-flash-tts"],
+      [" GEMINI_TTS_PRO_2.5 ", "gemini-3.8-flash-tts"],
+      ["Gemini 2.5 Pro TTS", "gemini-3.8-flash-tts"],
+      ["gemini-2.5-pro-preview-tts", "gemini-3.8-flash-tts"],
+      ["Gemini Flash TTS", "gemini-3.8-flash-tts"],
+      ["GEMINI-3.1-FLASH-TTS-PREVIEW", "gemini-3.8-flash-tts"],
+      ["gemini tts flash 2.5", "gemini-3.8-flash-lite-tts"],
+      [
+        "\uFF47\uFF45\uFF4D\uFF49\uFF4E\uFF49\uFF0D\uFF54\uFF54\uFF53\uFF0D\uFF46\uFF4C\uFF41\uFF53\uFF48",
+        "gemini-3.8-flash-tts",
+      ], // full-width
+    ])
+      expect(resolveTtsBackend(name), JSON.stringify(name)).toBe(by);
+  });
+
+  it("finds it for any letter case and any run of spaces, underscores or dashes between the words", () => {
+    const separator = fc
+      .array(fc.constantFrom(" ", "_", "-", "\t"), { minLength: 1, maxLength: 3 })
+      .map((s) => s.join(""));
+    fc.assert(
+      fc.property(
+        fc.constantFrom(...Object.keys(RETIRED_TTS_MODELS)),
+        fc.infiniteStream(fc.boolean()),
+        fc.infiniteStream(separator),
+        (name, upper, gaps) => {
+          const written = name
+            .split("-")
+            .map((word) =>
+              [...word].map((c) => (upper.next().value ? c.toUpperCase() : c)).join(""),
+            )
+            .reduce((acc, word) => `${acc}${gaps.next().value}${word}`);
+          return resolveTtsBackend(written) === RETIRED_TTS_MODELS[name];
+        },
+      ),
+    );
+  });
+
+  it("maps only a retired voice's own name, always to a voice on offer, never one on offer to another", () => {
+    for (const near of [
+      "gemini-tts-flash-2",
+      "gemini-tts-flash-3.8",
+      "gemini-tts",
+      "gemini-tts-pro",
+      "gemini-tts-pro-2.6",
+      "gemini-3.1-flash-tts",
+      "gemini-3.9-flash-tts",
+      "gemini-2.5-flash",
+      "Gemini 3.8 Flash TTS",
+    ])
+      expect(resolveTtsBackend(near), near).toBeNull();
+    const onOffer = TTS_MODELS.map((m) => m.id);
+    for (const [gone, by] of Object.entries(RETIRED_TTS_MODELS)) {
+      expect(onOffer, `${gone} is retired, so it is not offered`).not.toContain(gone);
+      expect(AUDIO_BY_ID[by]?.category, `${gone} is spoken by a voice on offer`).toBe("tts");
+    }
+    for (const m of TTS_MODELS) expect(resolveTtsBackend(m.id), m.id).toBe(m.backend_id);
   });
 });
 

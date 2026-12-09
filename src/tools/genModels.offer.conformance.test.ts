@@ -210,35 +210,56 @@ describe("the vendor model each offered model runs", () => {
     expect(wrong).toEqual([]);
   });
 
-  // Google shuts the voices the three voice ids first named down on 18 Dec 2026 (3.1 Flash TTS, 2.5 Flash TTS, 2.5 Pro TTS).
-  // Each id runs the 3.8 voice that replaces the one it named, by the owner's mapping (art-daddy/backlog#16): written out here,
-  // not read from genModels.ts, so a table that drifts from his choice cannot pass. Two ids run one voice by that choice; every
-  // song is still a vendor model of its own.
-  const VOICE_RUNS: Record<string, string> = {
-    "gemini-tts-flash": "gemini-3.8-flash-tts",
-    "gemini-tts-flash-2.5": "gemini-3.8-flash-lite-tts",
-    "gemini-tts-pro-2.5": "gemini-3.8-flash-tts",
-  };
-
-  it("is, for a voice, the 3.8 voice that replaces the one its id named, and for a song a vendor id of its own", async () => {
-    const { run, sent } = await load();
-    expect([...offered("generate_voiceover")].sort()).toEqual(Object.keys(VOICE_RUNS).sort());
+  it("is, for a voice or a song, a vendor id of its own that the reply names", async () => {
+    const { run } = await load();
+    const ran = new Map<string, string>();
     for (const model of offered("generate_voiceover")) {
       const reply = await run("generate_voiceover", { text: "Hello there.", model });
       expect(reply.ok, `${model}: ${reply.error}`).toBe(true);
-      expect(reply.model, model).toBe(VOICE_RUNS[model]);
-      expect(sent()?.args.model, `${model}: the call runs what the reply names`).toBe(reply.model);
+      expect(reply.model, model).toMatch(/^gemini-[a-z0-9.-]*tts/);
+      ran.set(reply.model, model);
     }
-    const ran = new Map<string, string>();
     for (const model of offered("generate_music")) {
       const reply = await run("generate_music", { prompt: "a calm bed", model });
       expect(reply.ok, `${model}: ${reply.error}`).toBe(true);
       expect(reply.model, model).toMatch(/^lyria-/);
       ran.set(reply.model, model);
     }
-    expect(ran.size, "two offered music models run the same vendor model").toBe(
-      offered("generate_music").length,
+    expect(ran.size, "two offered models run the same vendor model").toBe(
+      offered("generate_voiceover").length + offered("generate_music").length,
     );
+  });
+
+  // Google shuts the voices the app offered until now down on 18 Dec 2026. Every name the app offered or recorded them under (its
+  // id, Google's id, the label) still runs, as the 3.8 voice that replaces it by the owner's mapping (art-daddy/backlog#16):
+  // 3.1 Flash TTS and 2.5 Pro TTS by 3.8 Flash, 2.5 Flash TTS by 3.8 Flash-Lite. Written out here, not read from genModels.ts,
+  // so a table that drifts from his choice cannot pass; and each replacement is a voice the schema offers.
+  const RETIRED_VOICES: Record<string, string> = {
+    "gemini-tts-flash": "gemini-3.8-flash-tts",
+    "gemini-3.1-flash-tts-preview": "gemini-3.8-flash-tts",
+    "Gemini Flash TTS": "gemini-3.8-flash-tts",
+    "gemini-tts-pro-2.5": "gemini-3.8-flash-tts",
+    "gemini-2.5-pro-preview-tts": "gemini-3.8-flash-tts",
+    "Gemini 2.5 Pro TTS": "gemini-3.8-flash-tts",
+    "gemini-tts-flash-2.5": "gemini-3.8-flash-lite-tts",
+    "gemini-2.5-flash-preview-tts": "gemini-3.8-flash-lite-tts",
+    "Gemini 2.5 Flash TTS": "gemini-3.8-flash-lite-tts",
+  };
+
+  it("is, for a voice the schema no longer offers, the 3.8 voice that replaces it", async () => {
+    const { run, sent } = await load();
+    const wrong: string[] = [];
+    for (const [name, runs] of Object.entries(RETIRED_VOICES)) {
+      expect(
+        offered("generate_voiceover"),
+        `${name} is retired, so it is not offered`,
+      ).not.toContain(name);
+      expect(offered("generate_voiceover"), `${runs} is offered`).toContain(runs);
+      const reply = await run("generate_voiceover", { text: "Hello there.", model: name });
+      if (reply.ok !== true || reply.model !== runs || sent()?.args.model !== runs)
+        wrong.push(`${name}: ${reply.error ?? `ran ${reply.model}, sent ${sent()?.args.model}`}`);
+    }
+    expect(wrong).toEqual([]);
   });
 });
 

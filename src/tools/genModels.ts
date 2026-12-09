@@ -192,30 +192,39 @@ export interface AudioModel {
   interactions?: boolean;
 }
 
-// Google shuts down the voices these ids first named (3.1 Flash TTS, 2.5 Flash TTS and 2.5 Pro TTS) on 18 Dec 2026. The ids
-// stay, because the tool's schema offers them and projects, notes and outside agents name them, and each runs the 3.8 voice
-// that replaces the one it named: 3.1 Flash and 2.5 Pro by 3.8 Flash, 2.5 Flash by 3.8 Flash-Lite (art-daddy/backlog#16).
-// The server serves an older app's call for the old voices the same way.
+// The voices on offer are Google's 3.8 voices, under the ids the server knows them by. The three the app offered before (3.1
+// Flash TTS, 2.5 Flash TTS and 2.5 Pro TTS) shut down on 18 Dec 2026: RETIRED_TTS_MODELS below still takes their names.
 export const TTS_MODELS: AudioModel[] = [
   {
-    id: "gemini-tts-flash",
+    id: "gemini-3.8-flash-tts",
     category: "tts",
     backend_id: "gemini-3.8-flash-tts",
     label: "Gemini 3.8 Flash TTS",
   },
   {
-    id: "gemini-tts-flash-2.5",
+    id: "gemini-3.8-flash-lite-tts",
     category: "tts",
     backend_id: "gemini-3.8-flash-lite-tts",
     label: "Gemini 3.8 Flash-Lite TTS",
   },
-  {
-    id: "gemini-tts-pro-2.5",
-    category: "tts",
-    backend_id: "gemini-3.8-flash-tts",
-    label: "Gemini 3.8 Flash TTS",
-  },
 ];
+
+/** The voices Google shuts down on 18 Dec 2026, by every name the app offered or recorded them under (the app's id, Google's id
+ *  and the label, as canonicalModelName writes them), and the 3.8 voice that speaks for each now, by the owner's mapping
+ *  (art-daddy/backlog#16): 3.1 Flash TTS and 2.5 Pro TTS by 3.8 Flash, 2.5 Flash TTS by 3.8 Flash-Lite. A call that still names
+ *  one (an older chat, an outside agent, a project's notes, the library row of an older voice-over) runs as its replacement
+ *  instead of being refused; the server serves an older app's call for them the same way. */
+export const RETIRED_TTS_MODELS: Readonly<Record<string, string>> = {
+  "gemini-tts-flash": "gemini-3.8-flash-tts",
+  "gemini-3.1-flash-tts-preview": "gemini-3.8-flash-tts",
+  "gemini-flash-tts": "gemini-3.8-flash-tts",
+  "gemini-tts-pro-2.5": "gemini-3.8-flash-tts",
+  "gemini-2.5-pro-preview-tts": "gemini-3.8-flash-tts",
+  "gemini-2.5-pro-tts": "gemini-3.8-flash-tts",
+  "gemini-tts-flash-2.5": "gemini-3.8-flash-lite-tts",
+  "gemini-2.5-flash-preview-tts": "gemini-3.8-flash-lite-tts",
+  "gemini-2.5-flash-tts": "gemini-3.8-flash-lite-tts",
+};
 export const MUSIC_MODELS: AudioModel[] = [
   {
     id: "lyria",
@@ -369,7 +378,7 @@ export const DEFAULT_VOICE = "Charon";
 export const DEFAULTS = {
   image: "nano-banana-pro",
   video: "veo-3.1-fast",
-  tts: "gemini-tts-flash",
+  tts: "gemini-3.8-flash-tts",
   music: "lyria",
 };
 
@@ -523,10 +532,12 @@ export function videoAudio(requested: unknown): boolean {
 
 export const DEFAULT_TTS_BACKEND = AUDIO_BY_ID[DEFAULTS.tts]?.backend_id ?? "gemini-3.8-flash-tts";
 
-/** The backend a voiceover call uses for the model it names (the default when it names none), or null for anything else. */
+/** The backend a voiceover call uses for the model it names (the default when it names none; the 3.8 voice that replaces it when
+ *  it names a retired one), or null for anything else. */
 export function resolveTtsBackend(model: unknown): string | null {
   if (!model) return DEFAULT_TTS_BACKEND;
-  const am = AUDIO_BY_ID[String(model).trim()];
+  const name = String(model).trim();
+  const am = AUDIO_BY_ID[name] ?? AUDIO_BY_ID[RETIRED_TTS_MODELS[canonicalModelName(name)] ?? ""];
   return am && am.category === "tts" ? am.backend_id : null;
 }
 
