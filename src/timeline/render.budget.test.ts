@@ -3,7 +3,12 @@
 // input by input: the clips' decoder threads of a one-pass command the graphics chip encodes, and nothing else anywhere.
 import { describe, expect, it } from "vitest";
 
-import { DECODER_SHARE, FRAMES_PER_THREAD, UNKNOWN_FRAME_BYTES } from "./decoderBudget";
+import {
+  DECODER_SHARE,
+  FFMPEG_AUTO_THREADS,
+  FRAMES_PER_THREAD,
+  UNKNOWN_FRAME_BYTES,
+} from "./decoderBudget";
 import { DECODED_FRAME_FIELD } from "./decodedFrames";
 import { GIB, ceilingBytes } from "./exportPlan";
 import type { ExportOptions } from "./exportOptions";
@@ -355,6 +360,72 @@ describe("a command built under a memory ceiling", () => {
           expect(built.audio?.args, name).toEqual(today.audio?.args);
         }
       }
+  });
+
+  it("gives the chip's one pass of a picture above 1440p (the Automatic engine, art-daddy/backlog#474 fix 2) the budget over every clip it opens, each at its source's own size and depth, and keeps its frugal build today's streamed command", () => {
+    const AUTO: ExportOptions = { engine: "auto", ...CHIP };
+    const canvas = { width: 3840, height: 2160, fps: 30 };
+    const TEN_BIT = { width: 3840, height: 2160, pixFmt: "yuv420p10le" };
+    const ceiling = ceilingBytes(32 * GIB);
+    const share = ceiling * DECODER_SHARE;
+    const perClip: Record<string, number> = {};
+    for (const count of [2, 4, 8])
+      for (const [label, facts, frame] of [
+        ["8-bit 4K", UHD, 3840 * 2160 * 1.5],
+        ["10-bit 4K", TEN_BIT, 3840 * 2160 * 3],
+        ["unknown", null, UNKNOWN_FRAME_BYTES],
+      ] as const) {
+        const name = `${count} ${label} clips`;
+        // The cuts and their sound, without the still over the first clip (two pictures at once above 1080p keep the streamed engine).
+        const all = cuts(count, facts, canvas);
+        const timeline = {
+          ...all,
+          tracks: all.tracks.filter((track) => track.id !== "p"),
+        } as Timeline;
+        const today = buildRenderCommand(timeline, "/out.mp4", AUTO);
+        expect(today.transport, `${name}: the chip's one pass`).toBeUndefined();
+        expect(today.steps, name).toBeUndefined();
+        expect(
+          inputs(today.args)
+            .filter((entry) => isClip(entry.input))
+            .map((entry) => entry.threads),
+          `${name}: today one thread a clip`,
+        ).toEqual(Array(count).fill(1));
+        const within = buildRenderCommand(timeline, "/out.mp4", {
+          ...AUTO,
+          memoryCeiling: ceiling,
+        });
+        expect(within.transport, name).toBeUndefined();
+        const clips = inputs(within.args).filter((entry) => isClip(entry.input));
+        expect(clips, `${name}: every clip an input of the one command`).toHaveLength(count);
+        expect(new Set(clips.map((entry) => entry.threads)).size, `${name}: one count`).toBe(1);
+        const threads = clips[0].threads;
+        // Every clip the command opens is counted, at its own decoded frame: together they fit the share, and a thread more each would
+        // not (or ffmpeg's own count, once sixteen each fit).
+        if (threads === null)
+          expect(count * FFMPEG_AUTO_THREADS * frame * FRAMES_PER_THREAD, name).toBeLessThanOrEqual(
+            share,
+          );
+        else {
+          expect(count * threads * frame * FRAMES_PER_THREAD, name).toBeLessThanOrEqual(share);
+          expect(count * (threads + 1) * frame * FRAMES_PER_THREAD, name).toBeGreaterThan(share);
+        }
+        perClip[name] = rank(threads);
+        // Only thread counts differ, and the graph keeps its one thread.
+        expect(withoutThreads(within.args), name).toEqual(withoutThreads(today.args));
+        expect(within.args[within.args.indexOf("-filter_complex_threads") + 1], name).toBe("1");
+        // Its frugal build is today's streamed command whatever the ceiling, so the budget is a setting that spends extra memory.
+        const lean = rebuildFrugal(within)!;
+        expect(lean.transport, name).toBe("partition-pipes-v1");
+        expect(lean, name).toEqual(
+          buildRenderCommand(timeline, "/out.mp4", { ...AUTO, frugal: true }),
+        );
+        expect(spendsExtraMemory(within), name).toBe(true);
+      }
+    // More clips open at once, fewer threads each; a deeper source, fewer; and a PC with room gives 4K clips more than today's one.
+    expect(perClip["8 8-bit 4K clips"]).toBeLessThan(perClip["2 8-bit 4K clips"]);
+    expect(perClip["4 10-bit 4K clips"]).toBeLessThan(perClip["4 8-bit 4K clips"]);
+    expect(perClip["4 8-bit 4K clips"]).toBeGreaterThan(1);
   });
 
   it("moves only thread counts, over every engine, encoder and rung", () => {
