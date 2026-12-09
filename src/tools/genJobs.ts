@@ -13,7 +13,7 @@ import { JobLedger, JobLedgerUnreadableError, type JobRecord } from "../project/
 import { ProjectClosingError, type MutationOrigin } from "../project/MutationGate";
 import type { AiProxyResult } from "../api/ai";
 import { reportAppError } from "../api/appEvents";
-import { apiBase } from "../api/config";
+import { apiBase, sameServer } from "../api/config";
 import { signedInUser } from "../api/exportOwner";
 import { CreditLimitError, getUsage, refreshUsage } from "../api/usage";
 import {
@@ -368,7 +368,7 @@ interface JobInfo {
 function askedAsSomeoneElse(job: JobInfo): boolean {
   const now = signedInUser();
   if (job.owner && now && job.owner !== now) return true;
-  return !!job.api && job.api !== apiBase();
+  return !!job.api && !sameServer(job.api, apiBase());
 }
 
 async function settleLater(
