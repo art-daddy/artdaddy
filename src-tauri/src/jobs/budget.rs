@@ -174,8 +174,41 @@ mod platform {
     QueryInformationJobObject, SetInformationJobObject, JobObjectBasicAndIoAccountingInformation, JobObjectExtendedLimitInformation,
     JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
-  use windows_sys::Win32::System::Threading::{OpenProcess, OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-    PROCESS_SET_QUOTA, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME};
+  use windows_sys::Win32::System::Threading::{OpenProcess, OpenThread, ResumeThread, SetProcessInformation, CREATE_NO_WINDOW,
+    CREATE_SUSPENDED, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_STATE, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE, ProcessPowerThrottling,
+    THREAD_SUSPEND_RESUME};
+
+  /// Asks Windows to run `process` at full speed whatever the app's window does (art-daddy/backlog#474; the owner, 9 Dec 2026:
+  /// "Full speed always", on mains and on battery alike).
+  ///
+  /// A process started under a window takes that window's quality of service: High while the window has the focus, Medium
+  /// while it is only visible, Low once it is minimised or fully covered, and Windows runs a Low process on slower,
+  /// power-saving clocks. On the lab laptop E4's commands ran 74.9 s at 2.8 GHz under the covered app window and 60.0 s at
+  /// 3.2 GHz once tagged like this, with the same file byte for byte. Taking execution-speed throttling under the process's
+  /// own control and switching it off is Microsoft's documented way to keep it at High; only the processor's speed choice
+  /// changes, never the scheduling priority. A Windows older than 10 1709 does not know the setting and refuses it: the
+  /// process then runs as every earlier release ran it, so a refusal is never a reason to fail the work.
+  fn run_at_full_speed(process: &OwnedHandle) -> Result<(), String> {
+    let state = PROCESS_POWER_THROTTLING_STATE {
+      Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+      ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+      StateMask: 0,
+    };
+    if unsafe { SetProcessInformation(process.as_raw_handle(), ProcessPowerThrottling,
+      (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(), std::mem::size_of_val(&state) as u32) } == 0 {
+      return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+  }
+
+  /// `run_at_full_speed` for a process the app started some other way (the page's ffprobe: sidecar_run.rs), by its id. A
+  /// process that has already exited cannot be opened: the caller notes that and goes on.
+  pub(crate) fn run_pid_at_full_speed(pid: u32) -> Result<(), String> {
+    let process = unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, pid) };
+    if process.is_null() { return Err(std::io::Error::last_os_error().to_string()); }
+    run_at_full_speed(&unsafe { OwnedHandle::from_raw_handle(process) })
+  }
 
   pub struct Budget { job: OwnedHandle }
 
@@ -200,11 +233,15 @@ mod platform {
       command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
       let child = SharedChild::spawn(command).map_err(|error| error.to_string())?;
       let admitted = (|| -> Result<(), String> {
-        let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, child.id()) };
+        let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SET_INFORMATION, 0, child.id()) };
         if process.is_null() { return Err(std::io::Error::last_os_error().to_string()); }
         let process = unsafe { OwnedHandle::from_raw_handle(process) };
         if unsafe { AssignProcessToJobObject(self.job.as_raw_handle(), process.as_raw_handle()) } == 0 {
           return Err(format!("could not enforce render commit budget: {}", std::io::Error::last_os_error()));
+        }
+        // Before its first instruction runs, so no part of the work is done on the covered window's slow clocks.
+        if let Err(error) = run_at_full_speed(&process) {
+          log::warn!("render worker {} keeps the window's speed: Windows refused to run it at full speed: {error}", child.id());
         }
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
         if snapshot == INVALID_HANDLE_VALUE { return Err(std::io::Error::last_os_error().to_string()); }
@@ -280,6 +317,8 @@ mod platform {
 }
 
 pub(super) use platform::Budget;
+#[cfg(windows)]
+pub(crate) use platform::run_pid_at_full_speed;
 
 // The floor is a pure function of the PC's memory and the watch over it is a small state machine, so the rules
 // that keep it from locking a tight PC out, or stopping an export for a blip, are properties of those two.
@@ -695,5 +734,60 @@ mod tests {
     assert_eq!(unsafe { WaitForSingleObject(process.as_raw_handle(), 10_000) }, 0, "job closure did not terminate its live worker");
     child.wait().unwrap();
     assert!(!survived.exists(), "worker reached the side effect after its owning budget closed");
+  }
+
+  /// What Windows reports about a live process's execution-speed throttling, read back from the process itself: (whether
+  /// the process controls it, whether it is on). Two zeros: Windows decides from the window the process runs under.
+  fn execution_speed_throttling(pid: u32) -> (bool, bool) {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{GetProcessInformation, OpenProcess, ProcessPowerThrottling,
+      PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+      PROCESS_QUERY_LIMITED_INFORMATION};
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    assert!(!process.is_null(), "{}", std::io::Error::last_os_error());
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    let mut state = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: 0, StateMask: 0 };
+    assert_ne!(unsafe { GetProcessInformation(process.as_raw_handle(), ProcessPowerThrottling,
+      (&mut state as *mut PROCESS_POWER_THROTTLING_STATE).cast(), std::mem::size_of_val(&state) as u32) }, 0,
+      "{}", std::io::Error::last_os_error());
+    (state.ControlMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0, state.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0)
+  }
+
+  /// A worker that holds until its stdin closes, so its state can be read while it lives.
+  fn holding_worker(survived: &std::path::Path) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "jobs::budget::tests::allocation_child", "--ignored", "--nocapture"])
+      .env("ARTDADDY_BUDGET_ALLOCATION", "hold").env("ARTDADDY_BUDGET_SURVIVAL", survived)
+      .stdin(Stdio::piped()).stdout(Stdio::piped());
+    command
+  }
+
+  /// art-daddy/backlog#474, the owner's "Full speed always": every export worker controls its own speed and is never
+  /// throttled, so a covered or minimised app window cannot put it on Windows' power-saving clocks. Read back from the
+  /// live worker, as Windows holds it.
+  #[test]
+  fn every_render_worker_runs_at_full_speed_whatever_the_window_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = Budget::new(128 * 1024 * 1024).unwrap();
+    let child = budget.spawn(&mut holding_worker(&dir.path().join("survived.txt"))).unwrap();
+    let _input = child.take_stdin().unwrap();
+    assert_eq!(execution_speed_throttling(child.id()), (true, false),
+      "(controls its speed, throttled): Windows still sets the worker's speed from the app's window");
+    drop(budget);
+    child.wait().unwrap();
+  }
+
+  /// The door the page's ffprobe takes (sidecar_run.rs): a process the app started without a job, already running, is
+  /// switched to full speed by its id.
+  #[test]
+  fn a_running_process_is_switched_to_full_speed_by_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = holding_worker(&dir.path().join("survived.txt")).spawn().unwrap();
+    let _input = child.stdin.take().unwrap();
+    assert_eq!(execution_speed_throttling(child.id()), (false, false), "a plain child starts under the window's rule");
+    super::platform::run_pid_at_full_speed(child.id()).unwrap();
+    assert_eq!(execution_speed_throttling(child.id()), (true, false));
+    child.kill().unwrap();
+    child.wait().unwrap();
   }
 }

@@ -15,7 +15,11 @@
 //! when a request is cleared, so a user who left long ago would otherwise have the machine sleep in the seconds between one export and
 //! the next of a batch, or between the page's calls to verify and to publish, which is exactly when nothing holds it.
 //!
-//! Windows only for now: other platforms hold nothing, which is the behaviour they had before this module existed.
+//! Windows holds a power request. macOS holds an activity that keeps the app out of App Nap while export work runs
+//! (art-daddy/backlog#474; `macos_activity.m`): once the window is hidden or covered, App Nap would drop the app's own threads, which
+//! relay the streamed export between its ffmpeg processes and hash its files, to background priority. That activity does not hold
+//! off idle sleep, which stays as macOS had it. Other platforms hold nothing, which is the behaviour they had before this module
+//! existed.
 
 use super::{JobState, Notice, EXPORT_LANE};
 use std::collections::HashSet;
@@ -258,7 +262,46 @@ mod platform {
   }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod platform {
+  use super::Request;
+  use std::ffi::{c_char, c_void, CString};
+
+  // macos_activity.m, compiled by build.rs into the app's Objective-C library.
+  extern "C" {
+    fn artdaddy_begin_export_activity(reason: *const c_char) -> *mut c_void;
+    fn artdaddy_end_export_activity(token: *mut c_void);
+  }
+
+  /// An NSProcessInfo activity (`NSActivityUserInitiatedAllowingIdleSystemSleep`), retained until dropped.
+  struct Held(*mut c_void);
+
+  // NSProcessInfo may end an activity from any thread.
+  unsafe impl Send for Held {}
+  impl Request for Held {}
+
+  /// A request can be taken here.
+  pub(super) const AVAILABLE: bool = true;
+
+  impl Drop for Held {
+    fn drop(&mut self) {
+      unsafe { artdaddy_end_export_activity(self.0) };
+    }
+  }
+
+  /// Keeps the app out of App Nap while export work runs; idle sleep stays allowed.
+  pub(super) fn request(reason: &str) -> Option<Box<dyn Request>> {
+    let reason = CString::new(reason).ok()?;
+    let token = unsafe { artdaddy_begin_export_activity(reason.as_ptr()) };
+    if token.is_null() {
+      log::warn!("macOS refused the export's activity; App Nap may slow this export while the app is hidden");
+      return None;
+    }
+    Some(Box::new(Held(token)))
+  }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
   use super::Request;
 
@@ -774,9 +817,9 @@ mod tests {
     assert_eq!(ExportAwake::new().lane, EXPORT_LANE);
   }
 
-  /// Where no request can be taken (every platform but Windows, for now) the production tracker does nothing at all: it tracks
+  /// Where no request can be taken (every platform but Windows and macOS) the production tracker does nothing at all: it tracks
   /// nothing, starts no timer thread and never retries, which is how those platforms behaved before this module existed.
-  #[cfg(not(windows))]
+  #[cfg(not(any(windows, target_os = "macos")))]
   #[test]
   fn where_no_request_can_be_taken_the_production_tracker_is_inert() {
     let awake = ExportAwake::new();
@@ -990,6 +1033,26 @@ mod tests {
     let awake = ExportAwake::new();
     awake.observe("job", EXPORT_LANE, JobState::Running);
     assert!(awake.locked().held.is_some(), "the production tracker holds nothing for a running export job on Windows");
+  }
+
+  /// macOS (art-daddy/backlog#474): the production tracker takes a real activity from macOS for a running export job and for
+  /// delivery work, and macOS takes it back when it is dropped, again and again. A test binary is not an app, so App Nap never
+  /// applies to it here; that the activity keeps a hidden app's relay at full speed was measured on a real macOS with this same
+  /// Objective-C file (the PR's probe).
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn the_production_tracker_takes_a_real_activity_for_export_work_on_macos() {
+    let awake = ExportAwake::new();
+    awake.observe("job", EXPORT_LANE, JobState::Running);
+    assert!(awake.locked().held.is_some(), "the production tracker holds nothing for a running export job on macOS");
+    let verifying = ExportAwake::new();
+    let claim = verifying.busy();
+    assert!(verifying.locked().held.is_some(), "delivery work took no activity on macOS");
+    drop(claim);
+    for _ in 0..100 {
+      let activity = platform::request(REASON).expect("macOS refused an activity to an ordinary process");
+      drop(activity);
+    }
   }
 
   /// Everything real at once: the real request, the real timer thread and Windows' own report of both, until the request is gone. The

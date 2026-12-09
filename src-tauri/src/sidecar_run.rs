@@ -248,6 +248,16 @@ pub fn is_bundled(external_bin: &[String], name: &str) -> bool {
     && external_bin.iter().any(|b| b.strip_prefix("binaries/") == Some(name))
 }
 
+/// Does `program` run at full speed whatever the app's window does? An export's ffmpeg is started by its job
+/// (jobs/budget.rs `run_at_full_speed`, before it resumes); its ffprobes (the finished-file check, the end card's length) are
+/// the page's runs, started here, and the runner cannot tell an export's ffprobe from another. An ffprobe only ever looks at
+/// a file for a moment, and the longest look is the export's own check, so the rule is the program's: every ffprobe, from the
+/// moment it exists (it is not started suspended). Every other program keeps the window's speed (art-daddy/backlog#474).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn runs_at_full_speed(program: &str) -> bool {
+  program == "artdaddy-ffprobe"
+}
+
 /// Run a bundled sidecar to its end and return what it wrote. `run_id` is the page's handle
 /// for Stop (`sidecar_kill`); `progress` sends stdout to `on_stdout` as it arrives, coalesced.
 #[tauri::command]
@@ -295,6 +305,12 @@ pub async fn sidecar_run<R: Runtime>(
     }
   };
   let pid = child.pid();
+  #[cfg(windows)]
+  if runs_at_full_speed(&program) {
+    if let Err(e) = crate::jobs::run_pid_at_full_speed(pid) {
+      log::debug!("sidecar {program} (pid {pid}) keeps the window's speed: {e}");
+    }
+  }
   if !runs.started(&run_id, pid) {
     if let Err(e) = crate::kill_tree(pid) {
       log::warn!("sidecar {program} (pid {pid}) was stopped while starting and could not be killed: {e}");
@@ -505,6 +521,26 @@ mod tests {
     ] {
       assert!(!is_bundled(&bins, bad), "{bad}");
     }
+  }
+
+  /// The rule walks the bundle itself, so a renamed sidecar cannot silently lose full speed and no other program can gain
+  /// it by accident: of every program tauri.conf.json bundles, exactly the ffprobe runs at full speed.
+  #[test]
+  fn of_every_bundled_sidecar_exactly_the_ffprobe_runs_at_full_speed() {
+    let conf: serde_json::Value = serde_json::from_str(
+      &std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json")).unwrap(),
+    )
+    .unwrap();
+    let bundled: Vec<&str> = conf["bundle"]["externalBin"]
+      .as_array()
+      .expect("the bundle names its sidecars")
+      .iter()
+      .map(|entry| entry.as_str().unwrap().strip_prefix("binaries/").unwrap())
+      .collect();
+    assert!(bundled.len() >= 5, "{bundled:?}");
+    let fast: Vec<&str> = bundled.iter().copied().filter(|name| runs_at_full_speed(name)).collect();
+    assert_eq!(fast.len(), 1, "{fast:?} of {bundled:?}");
+    assert!(fast[0].ends_with("-ffprobe"), "{fast:?}");
   }
 
   fn events(list: Vec<CommandEvent>) -> Receiver<CommandEvent> {
