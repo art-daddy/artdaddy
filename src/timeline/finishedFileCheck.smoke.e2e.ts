@@ -350,21 +350,23 @@ describe.skipIf(!FF || !FP)("the finished-file check on real files", () => {
   it.each([
     ["x264 as an export runs it (key frames at 0, 8.3 and 16.7 s)", "x264-long"],
     ["x264 over 90 seconds", "x264-longer"],
-    ["a key frame every 20 seconds", "sparse"],
+    ["a key frame every 20 seconds, over 24 seconds (decoded whole)", "sparse"],
+    ["a key frame every 20 seconds, over 90 seconds", "sparse-longer"],
     ["a key frame one or two frames after each spot, over 90 seconds", "late"],
     ["16 B-frames between references", "b16"],
     ["open groups of pictures", "open"],
   ])("decodes every frame it states, wherever the key frames fall: %s", async (_, shape) => {
+    const sparse = ["-x264-params", "keyint=600:min-keyint=600:scenecut=0"];
     const files: Record<string, () => Promise<[string, number]>> = {
       "x264-long": async () => [x264Long, LONG_SECONDS],
       "x264-longer": async () => [x264Longer, 90],
       sparse: async () => [
-        await encode("sparse.mp4", LONG_SECONDS * FPS, [
-          ...X264,
-          "-x264-params",
-          "keyint=600:min-keyint=600:scenecut=0",
-        ]),
+        await encode("sparse.mp4", LONG_SECONDS * FPS, [...X264, ...sparse]),
         LONG_SECONDS,
+      ],
+      "sparse-longer": async () => [
+        await encode("sparse-longer.mp4", 90 * FPS, [...X264, ...sparse]),
+        90,
       ],
       late: async () => [
         // x264's own key frames, and one a frame or two after each spot and after the end's first frame.
@@ -397,10 +399,12 @@ describe.skipIf(!FF || !FP)("the finished-file check on real files", () => {
     expect(result).toMatchObject({ ok: true });
     const seen = await pictured(decodes);
     expect(stated(duration).filter((frame) => !seen.has(frame))).toEqual([]);
-    // Never more decoding than the whole file: where the sample would not save a second, the whole file is decoded.
+    // Never more decoding than the whole file: where the sample would not save a second (one key frame in 20 s of a 24 s
+    // file), the whole file is decoded; everywhere else the sample is read, and it is less.
     const frames = framesOf(duration, FPS);
-    if (decodes.length === 1 && !decodes[0].includes("-read_intervals"))
-      expect(seen.size).toBe(frames);
+    const whole = decodes.length === 1 && !decodes[0].includes("-read_intervals");
+    expect(whole).toBe(shape === "sparse");
+    if (whole) expect(seen.size).toBe(frames);
     else expect(seen.size).toBeLessThan(frames);
   });
 
