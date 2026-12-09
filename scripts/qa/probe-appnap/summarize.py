@@ -64,3 +64,4 @@ for phase in ["shown", "hidden", "hidden+activity", "hidden again"]:
     rows.append(row)
 for row in rows:
     print(json.dumps(row))
+print(json.dumps({"the app's export activity held": [r["held"] for r in load("app.jsonl") if r.get("event") == "activity"]}))

@@ -1,8 +1,9 @@
 // The macOS App Nap probe (art-daddy/backlog#474, b474-speed-extras). An app shaped like ArtDaddy's export on macOS: it starts a
 // producer and a consumer and copies the producer's stream into the consumer on a thread of its own, 64 KiB at a time, as the
 // streamed export's relay does (src-tauri/src/jobs/stream/pipe.rs), with a counter beside them. Its window is shown and in
-// front for 30 s, hidden for 90 s, hidden with a user-initiated activity held (NSActivityUserInitiatedAllowingIdleSystemSleep)
-// for 90 s, then hidden without it for 90 s. Once a second it logs what it relayed, the longest gap of its 0.1 s timer (App
+// front for 30 s, hidden for 90 s, hidden with the app's own export activity held (src-tauri/src/macos_activity.m, compiled in:
+// NSActivityUserInitiatedAllowingIdleSystemSleep)
+// for 90 s, then hidden without it for 150 s. Once a second it logs what it relayed, the longest gap of its 0.1 s timer (App
 // Nap coalesces timers) and its own task priority.
 //   NapProbe <dir with burn>    (launched as NapProbe.app through `open`, as a person's app is)
 import Cocoa
@@ -24,7 +25,7 @@ func taskPriority() -> Int32 {
 final class Probe: NSObject, NSApplicationDelegate {
   var window: NSWindow!
   var children: [Process] = []
-  var activity: NSObjectProtocol?
+  var activity: UnsafeMutableRawPointer?
   var start = 0.0, lastTick = 0.0, lastLog = 0.0, maxGap = 0.0
   var phase = "shown"
   let lock = NSLock()
@@ -75,11 +76,12 @@ final class Probe: NSObject, NSApplicationDelegate {
     let elapsed = now - start
     if elapsed >= 30 && phase == "shown" { NSApp.hide(nil); phase = "hidden" }
     if elapsed >= 120 && phase == "hidden" {
-      activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep], reason: "export in progress")
+      activity = artdaddy_begin_export_activity("Akaru is exporting a video")
+      log("{\"t\":\(wall()),\"event\":\"activity\",\"held\":\(activity != nil)}")
       phase = "hidden+activity"
     }
     if elapsed >= 210 && phase == "hidden+activity" {
-      ProcessInfo.processInfo.endActivity(activity!)
+      artdaddy_end_export_activity(activity)
       activity = nil
       phase = "hidden again"
     }
@@ -89,7 +91,7 @@ final class Probe: NSObject, NSApplicationDelegate {
       maxGap = 0
       lastLog = now
     }
-    if elapsed >= 300 {
+    if elapsed >= 360 {
       for process in children where process.isRunning { process.terminate() }
       log("{\"t\":\(now),\"event\":\"end\"}")
       NSApp.terminate(nil)
