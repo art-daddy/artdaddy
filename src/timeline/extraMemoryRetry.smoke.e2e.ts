@@ -2,8 +2,9 @@
 // command, and delivers today's frames (art-daddy/backlog#474, the retry that every later fix of its phase 2 relies on).
 //
 // When the graphics chip encodes, the streamed engine's final step reads its lossless intermediate on as many threads as the producers cut it
-// into slices: faster, and a few frames hungrier (a 4K chip export: +6.4% and +7.1% of its memory, measured for #140). Today's command, the one
-// every export before #474 ran, reads it on one thread. Judged on what the processes did and made, for a real export through the export door,
+// into slices: faster, and a few frames hungrier (a 4K chip export: +6.4% and +7.1% of its memory on 4 threads, measured for #140; more on
+// the 8 slices the producers cut since #148). Today's command, the one every export before #474 ran, reads it on one thread. Judged on what
+// the processes did and made, for a real export through the export door,
 // with the shipped ffmpeg; FakeJobs plays the app process and holds the job to a forced low cap of its own (the app's own ceiling is three
 // quarters of the free memory and at least 3.5 GiB, which no export this small reaches). The export runs on the chip (this PC's chip is said
 // to have passed its test); the app process played here encodes every final on x264 instead, one thread, the same settings each time,
@@ -11,15 +12,17 @@
 // deterministic encoder turns equal frames into equal files:
 //   - THE CAP: set between what today's command and the faster read need, as measured here: the read on one thread and the read as built, on
 //     the same intermediate, each with ffmpeg's own peak (-benchmark maxrss: the commit charge on Windows, the resident size elsewhere). The cap
-//     holds the final command, the one the setting changes; the producers are the same command in both attempts.
+//     holds the final command, the one the setting changes most; the restart's producers differ from the first attempt's only in their slices
+//     (today's 4 instead of 8, on as many threads), which decode to the same frames.
 //   - THE STOP: the first attempt's final peaks over the cap, and the job ends as the app process ends one its watcher stopped, in its words.
-//   - THE RESTART: the app starts the same export again by itself, once, on today's command (the read on one thread), which stays under the cap
-//     and is delivered.
+//   - THE RESTART: the app starts the same export again by itself, once, on today's command (the read on one thread, the producers' 4
+//     slices), which stays under the cap and is delivered.
 //   - TODAY'S FRAMES: every frame of the delivered file is the frame today's command makes, and the file is byte for byte today's.
 //   - WHAT IS SAID AND KEPT: one export, its second attempt, restarted as a gentler setting in the words of a memory restart; the stop is kept.
 // The picture is a moving test pattern on a 2560 x 1440 canvas for one second, delivered at 480p: a frame large enough for the read's extra
-// frames to stand clear of any noise in the peak, and few of them. A processor export of the same project spends nothing extra (its final
-// reads on one thread since #140's round 2), so nothing here would stop: render.test.ts and exportAutoRestart.test.ts pin that.
+// frames to stand clear of any noise in the peak, and few of them. A processor export of the same project spends extra memory too, in its
+// producers' 8 slices (its final reads on one thread since #140's round 2), and is started again on the producers' 4 the same way:
+// render.test.ts and exportAutoRestart.test.ts pin that; this test plays the chip's export, where the read is the larger part.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/extraMemoryRetry.smoke.e2e.ts
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -303,6 +306,20 @@ describe("an export that spent extra memory for speed and stopped at the memory 
     expect(seen, label).toHaveLength(2);
     expect(first.run!.peak, label).toBeGreaterThan(caps.cap!);
     expect(second.final[readThreadsAt(second.final)], label).toBe("1");
+    // The restart's producers are today's too: the 4 slices staging's producers cut, on as many threads, where the first attempt's cut more.
+    const encodes = (one: (typeof seen)[number]) =>
+      [one.spec.args, ...(one.spec.steps ?? [])]
+        .slice(0, -1)
+        .filter((command) => command.includes("-slices"))
+        .map((command) => ({
+          slices: command[command.indexOf("-slices") + 1],
+          threads: command[command.indexOf("-threads:v", command.indexOf("-c:v")) + 1],
+        }));
+    expect(encodes(first).length, label).toBeGreaterThan(0);
+    for (const encode of encodes(first)) expect(Number(encode.slices), label).toBeGreaterThan(4);
+    expect(encodes(second).length, label).toBe(encodes(first).length);
+    for (const encode of encodes(second))
+      expect(encode, label).toEqual({ slices: "4", threads: "4" });
     expect(second.run!.code, second.run!.stderr.slice(-600)).toBe(0);
     expect(second.run!.peak, label).toBeLessThanOrEqual(caps.cap!);
     expect(ended?.state, JSON.stringify(ended)).toBe("done");

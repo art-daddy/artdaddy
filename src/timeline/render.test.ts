@@ -730,7 +730,7 @@ describe("buildRenderCommand", () => {
     }
     // Beyond 32 sources the automatic policy streams, and its producers decode every input on one thread as well. Its final decodes no
     // clip: it reads the producers' lossless intermediate, on one thread when the processor encodes (its command as before #474), and on as
-    // many threads as they cut it into slices (4 at this canvas) when the graphics chip encodes.
+    // many threads as they cut it into slices when the graphics chip encodes.
     const crowded = buildRenderCommand(sequence(40), "/out.mp4", { engine: "auto" });
     expect(crowded.selection?.backend).toBe("partition-pipes-v1");
     for (const step of crowded.steps!)
@@ -742,7 +742,12 @@ describe("buildRenderCommand", () => {
       chip: "amd",
     });
     expect(crowdedChip.selection?.backend).toBe("partition-pipes-v1");
-    expect(decoderFlags(crowdedChip.args)).toEqual([{ input: "segments.ffconcat", threads: 4 }]);
+    const producer = crowdedChip.steps![0].args;
+    const slices = Number(producer[producer.indexOf("-slices") + 1]);
+    expect(slices).toBeGreaterThan(1);
+    expect(decoderFlags(crowdedChip.args)).toEqual([
+      { input: "segments.ffconcat", threads: slices },
+    ]);
   });
 
   it("counts only the inputs that decode video: stills and sound do not take a clip over the threshold", () => {
@@ -829,6 +834,9 @@ describe("buildRenderCommand", () => {
         branding,
         ...(chip ? { mode: "fast" as const, chip: "amd" as const } : {}),
       });
+      const producer = streamed.steps![0].args;
+      const slices = Number(producer[producer.indexOf("-slices") + 1]);
+      expect(slices).toBeGreaterThan(1);
       const finalInputs = decoderFlags(streamed.args);
       expect(finalInputs.map((entry) => entry.input)).toEqual(
         expect.arrayContaining(["segments.ffconcat", "/wm.png", "/card.mp4"]),
@@ -836,7 +844,7 @@ describe("buildRenderCommand", () => {
       for (const entry of finalInputs)
         if (entry.input !== "audio.nut")
           expect(entry.threads, `${entry.input}, chip ${chip}`).toBe(
-            chip && entry.input === "segments.ffconcat" ? 4 : 1,
+            chip && entry.input === "segments.ffconcat" ? slices : 1,
           );
     }
     // A one-pass plan too long for one command is cut into steps: the concat input of its final command is not a clip and carries no
@@ -945,6 +953,15 @@ describe("buildRenderCommand", () => {
           const slices = plan.steps!.map((step) => sliceCount(step.args));
           expect(new Set(slices).size, `${what}: every part is cut alike`).toBe(1);
           expect(slices[0] > 1, what).toBe(label !== "tiny" && label !== "8K");
+          // Each producer's ffv1 encode runs on as many threads as it cuts slices (one when it cuts none).
+          for (const step of plan.steps!) {
+            const codec = step.args.indexOf("-c:v");
+            expect(step.args[codec + 1], what).toBe("ffv1");
+            expect(
+              step.args[step.args.indexOf("-threads:v", codec) + 1],
+              `${what}: the producer's encode`,
+            ).toBe(String(Math.max(1, sliceCount(step.args))));
+          }
           // The encoder the final really runs decides, not the request: the chip's codec, or x264.
           const codec = plan.args[plan.args.lastIndexOf("-c:v") + 1];
           expect(codec === "libx264", `${what}: ${codec}`).toBe(!parallel);
@@ -956,12 +973,23 @@ describe("buildRenderCommand", () => {
         }
   });
 
-  it("builds today's proven command when asked frugal, the read on one thread and nothing else, and says an export spends extra memory exactly where those differ: a sliced read the chip encodes (art-daddy/backlog#474)", () => {
+  it("builds today's proven command when asked frugal, the producers' 4 slices on as many threads and the read on one thread and nothing else, and says an export spends extra memory exactly where those differ: every streamed export with a sliced intermediate, whichever encoder the final runs (art-daddy/backlog#474)", () => {
     const CONCAT = ["-f", "concat", "-safe", "1", "-i", "segments.ffconcat"];
     const readAt = (args: string[]): number =>
       args.findIndex((_, index) =>
         CONCAT.every((token, offset) => args[index + offset] === token),
       ) - 1;
+    /** Each producer's slices and its lossless encode's threads (the `-threads:v` after its `-c:v`), for every producer that slices. */
+    const encodesOf = (plan: { steps?: { args: string[] }[] }) =>
+      (plan.steps ?? [])
+        .filter((step) => step.args.includes("-slices"))
+        .map((step) => ({
+          slices: step.args[step.args.indexOf("-slices") + 1],
+          threads: step.args[step.args.indexOf("-threads:v", step.args.indexOf("-c:v")) + 1],
+        }));
+    // Today's lean command: the 4 slices staging's producers cut before #148 made the count 8, encoded on as many threads. Written out here,
+    // not read from render.ts: a frugal build is held to what staging ran.
+    const LEAN = { slices: "4", threads: "4" };
     const cases: { label: string; canvas: { width: number; height: number }; options: Any }[] = [
       { label: "1080p", canvas: { width: 1920, height: 1080 }, options: {} },
       {
@@ -1023,17 +1051,30 @@ describe("buildRenderCommand", () => {
             expect(spendsExtraMemory(plan), what).toBe(false);
             continue;
           }
-          // the frugal read is today's (one thread), and putting the one count back gives the export's own plan, whole
+          // the frugal read is today's (one thread), and so are the frugal producers' slices (4, on as many threads)
           expect(frugal.args[at], what).toBe("1");
-          const sliced = plan.args[at] !== "1";
-          expect(sliced, what).toBe(
-            name === "the chip" && (label === "1080p" || label === "4K to 1080p"),
-          );
-          expect({ ...frugal, args: plan.args }, what).toEqual(plan);
+          const own = encodesOf(plan);
+          const lean = encodesOf(frugal);
+          expect(lean.length, what).toBe(own.length);
+          for (const encode of lean) expect(encode, `${what}: a frugal producer`).toEqual(LEAN);
+          const sliced = own.length > 0;
+          expect(sliced, what).toBe(label === "1080p" || label === "4K to 1080p");
+          // the chip reads on the producers' slices, the processor on one thread (#140's round 2)
+          expect(plan.args[at], what).toBe(sliced && name === "the chip" ? own[0].slices : "1");
+          // putting the export's own read and slices back gives the export's own plan, whole
+          const back = structuredClone(frugal);
+          back.args[at] = plan.args[at];
+          for (const step of back.steps ?? [])
+            if (step.args.includes("-slices")) {
+              step.args[step.args.indexOf("-slices") + 1] = own[0].slices;
+              step.args[step.args.indexOf("-threads:v", step.args.indexOf("-c:v")) + 1] =
+                own[0].threads;
+            }
+          expect(back, what).toEqual(plan);
           expect(spendsExtraMemory(plan), what).toBe(sliced);
           if (sliced) spent++;
         }
-    expect(spent).toBe(4);
+    expect(spent).toBe(8);
     // a plan nothing here made has no frugal build, and spends nothing it could leave out
     const one = tl(
       [{ media_ref: "/video.mp4", source_in: 0, source_out: 2, timeline_in: 0, timeline_out: 2 }],

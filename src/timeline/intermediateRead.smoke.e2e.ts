@@ -5,11 +5,14 @@
 // command reads it back and encodes the delivered file. That read ran on ONE decoder thread and set the time of a streamed export the chip
 // encodes (on a 30-second 4K cut its one thread ran at 100% of a core for nearly the whole export, art-daddy/backlog#220); now such a final reads
 // on as many threads as the producers cut slices. A final x264 encodes keeps its one thread: x264 is its slowest stage, and the read on four
-// threads made the 4K x264 export about 6% slower in the real app (QA of art-daddy/artdaddy#140). Judged on what the processes did and made,
+// threads made the 4K x264 export about 6% slower in the real app (QA of art-daddy/artdaddy#140). Four slices then capped the chip's read at four
+// threads, all four at 100% of a core for most of the export, so the producers cut at least eight. Judged on what the processes did and made,
 // never on the command's text, for a real export through the export door (a processor export, which every machine can run):
+//   - HOW THE INTERMEDIATE IS CUT: every part the producers wrote is cut into at least eight slices, read from the file's own header (ffv1's
+//     grid of columns by rows), and into exactly the count the final reads on when the chip encodes;
 //   - WHERE THE READ RUNS: the final command the export hands the app process, run by the shipped ffmpeg, reads on one thread and puts most of
-//     the work on it; the same command reading on the producers' slices, as a final the chip encodes reads, spreads it over several threads
-//     (no thread does half of it);
+//     the work on it; the same command reading on the producers' slices, as a final the chip encodes reads, spreads it over them (no thread
+//     does more than about a sixth of it, which a read on four threads cannot do);
 //   - THE SAME FILE: the file of the read on the producers' slices is byte for byte the delivered file, so the frames handed to the encoder do
 //     not depend on the read's threads;
 //   - MEMORY: the faster read holds at most about two frames more (a decoded frame and its packet) for each slice past the first, never more.
@@ -132,8 +135,30 @@ async function frameHashes(file: string): Promise<string[]> {
     .map((line) => line.split(",").at(-1)!.trim());
 }
 
+/** The grid of slices ffv1 cut an intermediate into, read from the file's own header: the line ffv1's decoder prints at debug level,
+ *  `global: ver:3.4, ... slices:<columns>x<rows> ...`. */
+async function sliceGrid(file: string): Promise<{ columns: number; rows: number }> {
+  const r = await nodeRunner.run("ffmpeg", [
+    "-debug",
+    "pict",
+    "-loglevel",
+    "debug",
+    "-i",
+    file,
+    "-frames:v",
+    "1",
+    "-f",
+    "null",
+    "-",
+  ]);
+  const grid = /global: ver:[\d.]+,.* slices:(\d+)x(\d+)/.exec(r.stderr);
+  expect(r.code, r.stderr.slice(-600)).toBe(0);
+  expect(grid, `ffv1's header of ${file}: ${r.stderr.slice(0, 1200)}`).not.toBeNull();
+  return { columns: Number(grid![1]), rows: Number(grid![2]) };
+}
+
 describe("the streamed final's read of its intermediate", () => {
-  it("runs on one thread for a processor export, and on the producers' slices makes the same file over several threads, holding only a few frames more", async () => {
+  it("runs on one thread for a processor export, and on the producers' slices (at least eight, as the files are cut) makes the same file over them, holding only a few frames more", async () => {
     const dir = joinPath(ROOT, "still-noise");
     await nodeFs.mkdir(dir);
     await openE2EDoc(dir);
@@ -177,7 +202,12 @@ describe("the streamed final's read of its intermediate", () => {
     // The app process, played by this test: the producers write their parts, then the final reads them, once as the export built it and once
     // on the producers' slices (as a final the chip encodes reads), each into a file of its own and each watched.
     const parallelFile = joinPath(ROOT, "read-on-slices.mp4");
-    const runs: { built?: Watched; parallel?: Watched; spec?: JobSpec } = {};
+    const runs: {
+      built?: Watched;
+      parallel?: Watched;
+      spec?: JobSpec;
+      grids?: { columns: number; rows: number }[];
+    } = {};
     const jobs = new FakeJobs();
     jobs.delivery = localDeliveryPort(ctx.store);
     jobs.onStart = async (spec) => {
@@ -190,6 +220,10 @@ describe("the streamed final's read of its intermediate", () => {
           const made = await nodeRunner.run("ffmpeg", producer, undefined, cwd);
           if (made.code !== 0) return jobs.exit(spec.id, made.code, made.stderr);
         }
+        // Each producer writes its part into the file its command names last.
+        runs.grids = [];
+        for (const producer of commands)
+          runs.grids.push(await sliceGrid(joinPath(cwd, producer[producer.length - 1])));
         const slices = spec.args[spec.args.indexOf("-slices") + 1];
         const parallel = [...final];
         parallel[readThreadsAt(parallel)] = slices;
@@ -244,11 +278,21 @@ describe("the streamed final's read of its intermediate", () => {
       0,
     );
     expect(builtShare, `the export's own read: ${label(built!.use)}`).toBeGreaterThan(0.6);
-    expect(parallelShare, `the read on the slices: ${label(parallel!.use)}`).toBeLessThan(0.5);
+    // On the producers' slices the read spreads over them: no thread does more than about a sixth of the work, which four read threads (a
+    // quarter each, 0.22 to 0.23 measured on Windows, Linux and macOS) cannot do.
+    expect(parallelShare, `the read on the slices: ${label(parallel!.use)}`).toBeLessThan(0.18);
+
+    // How the intermediate is cut, read from each part's own header: at least eight slices, and the count the final reads on when the chip
+    // encodes, in every part.
+    const sliced = runs.spec!.args[runs.spec!.args.indexOf("-slices") + 1];
+    expect(runs.grids?.length, "every part's header was read").toBeGreaterThan(0);
+    for (const grid of runs.grids!) {
+      expect(grid.columns * grid.rows, JSON.stringify(runs.grids)).toBe(Number(sliced));
+      expect(grid.columns * grid.rows, JSON.stringify(runs.grids)).toBeGreaterThanOrEqual(8);
+    }
 
     // Memory: the faster read holds at most about two frames more (a decoded frame and its packet) for each slice past the first, whatever
     // the machine's processor count, and nothing else grows with it.
-    const sliced = runs.spec!.args[runs.spec!.args.indexOf("-slices") + 1];
     expect(Number(sliced), "the producers sliced the intermediate").toBeGreaterThan(1);
     if (built!.use.peakBytes !== null && parallel!.use.peakBytes !== null) {
       expect(parallel!.use.peakBytes - built!.use.peakBytes).toBeLessThanOrEqual(
