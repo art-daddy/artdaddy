@@ -42,6 +42,7 @@ import {
   finalEncoderPolicy,
   outputFps,
   outputSize,
+  STREAMED_PART_SECONDS,
   type ExportEncoder,
   type ExportEngine,
   type ExportMode,
@@ -1174,6 +1175,31 @@ export function buildRenderCommand(
   return plan;
 }
 
+/** Whether the streamed engine draws this export with one producer: its streamed build, made as the plan makes it (`segmentedRenderPlan`),
+ *  has one part. The masks' budget is put back as it was (the count spends nothing), and a build that throws is not one part. */
+function streamedByOneProducer(
+  raw: Timeline,
+  outPath: string,
+  options: ExportOptions,
+  built: CompiledRenderPlan,
+): boolean {
+  const budget = options.lean?.budget;
+  const before = budget ? { ...budget } : null;
+  try {
+    const streamed = segmentedRenderPlan(
+      raw,
+      outPath,
+      { ...options, engine: "partition-pipes-v1" },
+      built,
+    );
+    return (streamed.steps?.length ?? 0) === 1;
+  } catch {
+    return false;
+  } finally {
+    if (budget && before) Object.assign(budget, before);
+  }
+}
+
 function planRenderCommand(
   raw: Timeline,
   outPath: string,
@@ -1184,6 +1210,8 @@ function planRenderCommand(
   const budget = options.lean?.budget;
   const unspent = budget ? { ...budget } : null;
   const built = buildSingleRenderCommand(raw, outPath, options, window);
+  // What they have spent after it: an export that streams spends its parts' masks from here.
+  const spentByBuilt = budget ? { ...budget } : null;
   const workload = summarizeRenderWorkload(
     raw,
     window ? { from: window.frame, to: window.frame + 1 } : options.range,
@@ -1195,31 +1223,43 @@ function planRenderCommand(
   // The size the render composites at (the authored canvas made even), not the authored one: 2561 x 1439 composites at 2562 x 1440.
   const composite = canvasPx(raw);
   const picture = { width: composite.w, height: composite.h };
-  // A frugal build (ExportOptions `frugal`: the start again after a stop at the memory cap, or a start the plan knows will not fit) is
-  // today's proven command, so the picture decides as it does for the processor: above 1440p it streams, as before the chip's one pass.
-  const resourcePressure = exceedsOnePass(
-    workload,
-    picture,
-    options.frugal
-      ? "processor"
-      : finalEncoderKind(built.output, options.mode, { chip: options.chip }),
-  );
-  // A picture above the one-pass size that the graphics chip encodes stays in one pass where the project has few clips (exportOptions.ts
-  // `exceedsOnePass`, CHIP_ONE_PASS_MAX_CLIPS): the streamed engine's drawing, with its thread limits (one decoder thread per input, the
-  // graph on one thread), straight into the chip's encoder, with no lossless intermediate written and read back between. Only the
-  // Automatic policy decides it, never for a frugal build, and a look at one frame is never streamed. Its frugal build is therefore the
-  // streamed command, so a stop at the memory cap starts it again streamed (`spendsExtraMemory`, exportRestart.ts row `extra_memory`).
-  const keptByChip =
+  // A picture above the one-pass size that the graphics chip encodes stays in one pass where the chip's reading of the rule allows it
+  // (exportOptions.ts `exceedsOnePass`: few layers, at most CHIP_ONE_PASS_MAX_CLIPS clips, a length the streamed engine draws in one part):
+  // the streamed engine's drawing, with its thread limits (one decoder thread per input, the graph on one thread), straight into the chip's
+  // encoder, with no lossless intermediate written and read back between. Only the Automatic policy decides it, never for a frugal build
+  // (ExportOptions `frugal`: today's proven command, so its frugal build is the streamed one and a stop at the memory cap starts it again
+  // streamed), never for a look at one frame, and only where the streamed engine draws the export with ONE producer, read from the streamed
+  // build itself (`streamedByOneProducer`): each of several producers draws only its own part's sources into its own intermediate, and one
+  // command drawing all of them can make other pictures (two clips of different colour ranges on either side of a part's end: 31 of 62
+  // frames differed, review of art-daddy/artdaddy#154). The one-pass command must also fit the command budget. Everywhere else the plan is
+  // today's, byte for byte: the same build, the same selection.
+  const candidate =
     !window &&
     !options.frugal &&
     policy === "auto" &&
     built.sources.length <= 32 &&
-    !resourcePressure &&
-    exceedsOnePass(workload, picture, "processor");
-  if (keptByChip && budget && unspent) Object.assign(budget, unspent);
-  const plan = keptByChip
-    ? buildSingleRenderCommand(raw, outPath, { ...options, engine: "partition-pipes-v1" }, window)
-    : built;
+    exceedsOnePass(workload, picture, "processor") &&
+    !exceedsOnePass(
+      workload,
+      picture,
+      finalEncoderKind(built.output, options.mode, { chip: options.chip }),
+    );
+  let onePass: CompiledRenderPlan | null = null;
+  if (candidate && streamedByOneProducer(raw, outPath, options, built)) {
+    if (budget && unspent) Object.assign(budget, unspent);
+    const single = buildSingleRenderCommand(
+      raw,
+      outPath,
+      { ...options, engine: "partition-pipes-v1" },
+      window,
+    );
+    if (commandLength(graphFromFile(single.args, single.assFiles).args) <= COMMAND_BUDGET)
+      onePass = single;
+  }
+  if (onePass === null && budget && spentByBuilt) Object.assign(budget, spentByBuilt);
+  const plan = onePass ?? built;
+  // Wherever the one pass is not kept, the picture and the layers decide as the processor's rule reads them, as before the chip's one pass.
+  const resourcePressure = onePass === null && exceedsOnePass(workload, picture, "processor");
   const commandPressure =
     commandLength(graphFromFile(plan.args, plan.assFiles).args) > COMMAND_BUDGET;
   const stream =
@@ -2644,7 +2684,7 @@ function segmentedRenderPlan(
   // The slices each accepted part cut its lossless intermediate into (0 for a part left unsliced): the final reads the fewest.
   const partSlices: number[] = [];
   const append = (start: number, end: number): void => {
-    const spanLimit = options.__qaPieceSpanSeconds === 180 ? 180 : 60;
+    const spanLimit = options.__qaPieceSpanSeconds === 180 ? 180 : STREAMED_PART_SECONDS;
     if (options.engine === "partition-pipes-v1" && end - start > fps * spanLimit) {
       const middle = start + Math.floor((end - start) / 2);
       append(start, middle);

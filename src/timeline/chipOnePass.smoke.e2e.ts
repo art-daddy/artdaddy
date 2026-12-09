@@ -11,6 +11,10 @@
 //   - the chip's own files, where this PC's chip encodes (the lab PC's is AMD): every decoded frame equal.
 // The projects are the ones the change reaches: a 4K one-clip project with its sound, a 4K project of cuts with a full-range photo and a caption
 // delivered at 1080p, and a 4K project at 60 frames a second delivered at 30. All are branded (the watermark and the end card every export gets).
+// The change must not reach an export the streamed engine draws in more than one part: each part's producer draws only its own sources, and one
+// command drawing all of them is not always the same picture. Two projects cross a part's end with sources of other colour ranges (standard
+// then full range, full range then 10-bit HDR) and must be the streamed export, frame for frame (review of art-daddy/artdaddy#154: 31 of 62
+// frames differed in one pass).
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/chipOnePass.smoke.e2e.ts
 import { existsSync, promises as fsp } from "node:fs";
 import os from "node:os";
@@ -390,5 +394,126 @@ describe("a picture above 1440p the graphics chip encodes, exported in one pass"
       }
       manifest.push(entry);
       console.log(`[chip one pass] ${JSON.stringify(entry)}`);
+    }, 900_000);
+});
+
+// ---- An export the streamed engine draws in more than one part -----------------------------------------------------------------------------
+// The streamed engine draws an export longer than one part (exportOptions.ts STREAMED_PART_SECONDS) with several producers, each drawing only
+// its own part's sources into its own lossless intermediate. One command drawing all of them is not always the same picture: two 31-second
+// clips of different colour ranges on either side of a part's end, at one frame a second on a 4K canvas delivered at 480p, gave 31 of 62
+// other frames from frame 31 (review of art-daddy/artdaddy#154). Such an export keeps the streamed engine, and these pin it on real media.
+
+/** How a source's frames are stored and tagged. */
+const LOOKS = {
+  // A camera's or a phone's file: BT.709, standard range.
+  "bt709-tv": {
+    pixFmt: "yuv420p",
+    scale: "out_color_matrix=bt709:out_range=tv",
+    params: "color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+    extra: [] as string[],
+  },
+  // Full range: a screen recording, some phones.
+  "bt709-pc": {
+    pixFmt: "yuv420p",
+    scale: "out_color_matrix=bt709:out_range=pc",
+    params: "color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=pc",
+    extra: [] as string[],
+  },
+  // 10-bit HDR: BT.2020 with the PQ curve, standard range.
+  hdr10: {
+    pixFmt: "yuv420p10le",
+    scale: "out_color_matrix=bt2020:out_range=tv",
+    params: "color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv",
+    extra: ["-profile:v", "high10"],
+  },
+};
+type Look = keyof typeof LOOKS;
+
+/** `seconds` of a moving 4K test pattern at one frame a second in one look, made once per look. */
+async function looked(look: Look, seconds: number): Promise<string> {
+  const key = `look-${look}-${seconds}`;
+  if (sources[key]) return sources[key];
+  const l = LOOKS[look];
+  const file = joinPath(ROOT, `${key}.mp4`);
+  await ff([
+    "-y", "-v", "error",
+    "-f", "lavfi", "-i", `testsrc2=s=3840x2160:r=1:d=${seconds}`,
+    "-vf", `scale=${l.scale},format=${l.pixFmt},setparams=${l.params}`,
+    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", l.pixFmt, ...l.extra, file,
+  ]); // prettier-ignore
+  return (sources[key] = file);
+}
+
+/** Two clips of 31 seconds, `first` then `second`, at one frame a second on a 4K canvas, delivered at 480p: the streamed engine draws them in
+ *  two parts, a clip each. */
+const acrossParts = (first: Look, second: Look): Project => ({
+  name: `4k-1fps-${first}-then-${second}-to-480p`,
+  canvas: { width: 3840, height: 2160, fps: 1 },
+  build: async (ctx) => {
+    const a = await libRef(ctx, await looked(first, 31), "video");
+    const b = await libRef(ctx, await looked(second, 31), "video");
+    await place(ctx, [
+      { media_ref: a, timeline_in: 0, source_span: [0, 31], with_audio: false },
+      { media_ref: b, timeline_in: 31, source_span: [0, 31], with_audio: false },
+    ]);
+    return { resolution: "480p" };
+  },
+});
+
+const PART_PROJECTS: Project[] = [
+  acrossParts("bt709-tv", "bt709-pc"),
+  acrossParts("bt709-pc", "hdr10"),
+];
+
+/** The producers of a streamed job: its steps that write the lossless intermediate. */
+const producers = (spec: JobSpec): number =>
+  (spec.steps ?? []).filter((step) => step.includes("ffv1")).length;
+
+describe("an export the streamed engine draws in more than one part, from sources of other colour ranges across a part's end", () => {
+  for (const project of PART_PROJECTS)
+    it(`${project.name}: streamed as the engine chosen by hand streams it, frame for frame`, async () => {
+      const automatic = await exportOnce(project, "auto");
+      const streamed = await exportOnce(project, "partition-pipes-v1");
+
+      // The frames handed to the encoder: every decoded frame of the two lossless files.
+      expect(automatic.frames, "Automatic delivered its lossless file").not.toBeNull();
+      expect(streamed.frames, "the streamed export delivered its lossless file").not.toBeNull();
+      const pictures = {
+        automatic: await checksums(automatic.frames!, "v"),
+        streamed: await checksums(streamed.frames!, "v"),
+      };
+      const differ = pictures.automatic.flatMap((sum, index) =>
+        sum === pictures.streamed[index] ? [] : [index],
+      );
+      const entry: Rec = {
+        project: project.name,
+        frames: pictures.automatic.length,
+        differ: differ.length,
+        firstDiffer: differ[0] ?? null,
+        automatic: automatic.spec.meta.renderTransport ?? "one pass",
+        producers: { automatic: producers(automatic.spec), streamed: producers(streamed.spec) },
+        chip: REAL,
+      };
+      console.log(`[chip one pass, parts] ${JSON.stringify(entry)}`);
+      manifest.push(entry);
+      expect(pictures.automatic.length, "frames").toBeGreaterThan(60);
+      expect(pictures.automatic.length, "as many frames").toBe(pictures.streamed.length);
+      expect(differ, "the frames that differ from the streamed export's").toEqual([]);
+
+      // Automatic draws it as the streamed engine does: in more than one part, never in one command.
+      expect(producers(streamed.spec), "the streamed engine's producers").toBeGreaterThan(1);
+      expect(automatic.spec.meta.renderTransport, "Automatic: streamed").toBe("partition-pipes-v1");
+      expect(producers(automatic.spec), "Automatic: as many producers").toBe(
+        producers(streamed.spec),
+      );
+
+      // Where this PC's chip encodes, its own two files: every decoded frame equal.
+      if (REAL) {
+        const chipFiles = {
+          automatic: await checksums(automatic.delivered!, "v"),
+          streamed: await checksums(streamed.delivered!, "v"),
+        };
+        expect(chipFiles.automatic, "the chip's files").toEqual(chipFiles.streamed);
+      }
     }, 900_000);
 });

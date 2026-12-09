@@ -89,6 +89,24 @@ export const FILE_SEQUENCE_MAX_PIXELS = 2560 * 1440;
 // for at most this many clips (video and pictures); a project with more keeps the streamed engine, as it did.
 export const CHIP_ONE_PASS_MAX_CLIPS = 8;
 
+// The streamed engine draws an export in parts of at most this many seconds of its frames, one producer each (render.ts `segmentedRenderPlan`
+// halves a longer span until each part fits), and each producer draws only its own part's sources into its own lossless intermediate. One
+// command drawing the sources of several parts is not always the same picture: with two clips of different colour ranges on either side of a
+// part's end, 31 of 62 frames differed from the streamed export's (review of art-daddy/artdaddy#154, 9 Dec 2026). So the chip keeps a picture
+// above FILE_SEQUENCE_MAX_PIXELS in one pass only for an export the streamed engine draws in one part (`streamedInOnePart`).
+export const STREAMED_PART_SECONDS = 60;
+
+/** Whether the streamed engine draws an export of this length in one part: its frames, at most STREAMED_PART_SECONDS of the whole frames a
+ *  second the streamed engine counts in (render.ts `segmentedRenderPlan` cuts a longer span). The frames are counted at the canvas's own rate,
+ *  never fewer than the streamed engine counts, so an export it cuts is never read as one part (at a rate that is not whole, a little
+ *  shorter one is read as cut too: from 58.1 s at 29.97 frames a second, from 57.6 s at 23.976). A length that is not a number is not one part. */
+export function streamedInOnePart(
+  workload: Pick<RenderWorkload, "durationSeconds" | "fps">,
+): boolean {
+  const frames = Math.round(workload.durationSeconds * workload.fps);
+  return Number.isFinite(frames) && frames <= Math.trunc(workload.fps) * STREAMED_PART_SECONDS;
+}
+
 export function exceedsFileSequencePicture(canvas: { width: number; height: number }): boolean {
   return canvas.width * canvas.height > FILE_SEQUENCE_MAX_PIXELS;
 }
@@ -487,11 +505,18 @@ export function finalEncoderKind(
  *  to bound x264's frame and lookahead memory above 2560 x 1440 (FILE_SEQUENCE_MAX_PIXELS), and a file the
  *  graphics chip encodes has no such buffers, so a picture the chip encodes is drawn and encoded in one command
  *  (render.ts builds that command with the streamed engine's thread limits). One command opens all of its inputs
- *  at once, so for the chip the picture decides only past CHIP_ONE_PASS_MAX_CLIPS clips. */
+ *  at once, and draws what the streamed engine's producers draw part by part, so for the chip the picture decides past
+ *  CHIP_ONE_PASS_MAX_CLIPS clips and for an export the streamed engine draws in more than one part (`streamedInOnePart`). */
 export function exceedsOnePass(
   workload: Pick<
     RenderWorkload,
-    "width" | "height" | "peakVisualLayers" | "peakMediaLayers" | "visualClips"
+    | "width"
+    | "height"
+    | "peakVisualLayers"
+    | "peakMediaLayers"
+    | "visualClips"
+    | "durationSeconds"
+    | "fps"
   >,
   composite: { width: number; height: number },
   encoder: FinalEncoderKind,
@@ -500,7 +525,9 @@ export function exceedsOnePass(
     workload.peakVisualLayers > 4 ||
     (workload.width * workload.height > 1920 * 1080 && workload.peakMediaLayers > 1) ||
     (exceedsFileSequencePicture(composite) &&
-      (encoder === "processor" || workload.visualClips > CHIP_ONE_PASS_MAX_CLIPS))
+      (encoder === "processor" ||
+        workload.visualClips > CHIP_ONE_PASS_MAX_CLIPS ||
+        !streamedInOnePart(workload)))
   );
 }
 

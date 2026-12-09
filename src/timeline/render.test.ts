@@ -49,7 +49,9 @@ import { useExportJob } from "../store/exportJob";
 import {
   CHIP_ONE_PASS_MAX_CLIPS,
   EXPORT_SPEED_REVISION,
+  STREAMED_PART_SECONDS,
   estimateForDialog,
+  exceedsOnePass,
   finalEncoderPolicy,
 } from "./exportOptions";
 import { __setExportFlag } from "../api/exportFlags";
@@ -1266,7 +1268,7 @@ describe("buildRenderCommand", () => {
       expect(
         buildRenderCommand(cuts(uhd, CHIP_ONE_PASS_MAX_CLIPS + 1), "/nine.mp4", onChip).selection,
       ).toMatchObject({ backend: "partition-pipes-v1", reason: "resource-pressure" });
-      // More than 32 sources (one clip and 32 sounds under it): the streamed engine's reader limit, whatever the encoder.
+      // More than 32 sources (one clip and 32 sounds under it): the streamed engine's reader limit, whatever the encoder, with today's reason.
       const many = tl(
         [
           { media_ref: "/video.mp4", source_in: 0, source_out: 2, timeline_in: 0, timeline_out: 2 },
@@ -1285,7 +1287,7 @@ describe("buildRenderCommand", () => {
       expect(manyPlan.sources.length).toBeGreaterThan(32);
       expect(manyPlan.selection).toMatchObject({
         backend: "partition-pipes-v1",
-        reason: "input-pressure",
+        reason: "resource-pressure",
       });
       // Quality, a Fast request with no chip, and the chip named without Fast: the processor encodes, so the streamed engine.
       for (const options of [
@@ -1296,6 +1298,124 @@ describe("buildRenderCommand", () => {
         expect(buildRenderCommand(cuts(uhd), "/x264.mp4", options).selection?.backend).toBe(
           "partition-pipes-v1",
         );
+    });
+
+    it("streams, as today, an export the streamed engine draws in more than one part: one command over several parts' sources is not their pictures", () => {
+      // Two clips, one on either side of the end of the streamed engine's first part (a part is at most STREAMED_PART_SECONDS of frames).
+      const halves = (seconds: number, fps: number): Timeline =>
+        tl(
+          [
+            {
+              media_ref: "/limited.mp4",
+              source_in: 0,
+              source_out: seconds / 2,
+              timeline_in: 0,
+              timeline_out: seconds / 2,
+            },
+            {
+              media_ref: "/full.mp4",
+              source_in: 0,
+              source_out: seconds / 2,
+              timeline_in: seconds / 2,
+              timeline_out: seconds,
+            },
+          ],
+          { width: 3840, height: 2160, fps },
+        );
+      for (const [seconds, fps] of [
+        [62, 1],
+        [62, 30],
+        [61, 60],
+        [130, 24],
+      ] as const) {
+        const label = `${seconds} s at ${fps} fps`;
+        const timeline = halves(seconds, fps);
+        const streamed = buildRenderCommand(timeline, "/chip.mp4", {
+          ...onChip,
+          engine: "partition-pipes-v1",
+        });
+        expect(streamed.steps!.length, `${label}: the streamed engine's producers`).toBeGreaterThan(
+          1,
+        );
+        const plan = buildRenderCommand(timeline, "/chip.mp4", onChip);
+        expect(plan.selection, label).toMatchObject({
+          policy: "auto",
+          backend: "partition-pipes-v1",
+          reason: "resource-pressure",
+        });
+        expect(plan.transport, label).toBe("partition-pipes-v1");
+        // The streamed engine's command, part by part, as the engine chosen by hand builds it.
+        expect([plan.args, plan.steps, plan.audio, plan.filterComplex], label).toEqual([
+          streamed.args,
+          streamed.steps,
+          streamed.audio,
+          streamed.filterComplex,
+        ]);
+      }
+      // Up to the part's span, one producer: one pass.
+      const minute = halves(STREAMED_PART_SECONDS, 30);
+      expect(
+        buildRenderCommand(minute, "/s.mp4", { ...onChip, engine: "partition-pipes-v1" }).steps,
+      ).toHaveLength(1);
+      expect(buildRenderCommand(minute, "/chip.mp4", onChip).transport).toBeUndefined();
+    });
+
+    it("keeps the one pass only where the streamed engine draws the export with one producer, read on the streamed build itself, at every length, frame rate and range", () => {
+      const uhd = { width: 3840, height: 2160 };
+      let onePasses = 0;
+      let cut = 0;
+      for (const fps of [1, 23.976, 24, 25, 29.97, 30, 59.94, 60]) {
+        const span = Math.trunc(fps) * STREAMED_PART_SECONDS;
+        const cases: { seconds: number; range?: { from: number; to: number } }[] = [
+          2, 30, 57.5, 58, 58.2, 59, 59.99, 60, 60.01, 60.04, 61, 90, 121,
+        ].map((seconds) => ({ seconds }));
+        // A section of a longer export: its frames, at the canvas's rate.
+        for (const [from, to] of [
+          [0, span - 1],
+          [0, span],
+          [0, span + 1],
+          [0, Math.round(STREAMED_PART_SECONDS * fps)],
+          [Math.round(10 * fps), Math.round(10 * fps) + span + 1],
+        ])
+          cases.push({ seconds: 125, range: { from, to } });
+        for (const { seconds, range } of cases) {
+          const label = `${seconds} s at ${fps} fps${range ? ` frames ${range.from}-${range.to}` : ""}`;
+          const timeline = tl(
+            [
+              {
+                media_ref: "/video.mp4",
+                source_in: 0,
+                source_out: seconds,
+                timeline_in: 0,
+                timeline_out: seconds,
+              },
+            ],
+            { ...uhd, fps },
+          );
+          const producers =
+            buildRenderCommand(timeline, "/s.mp4", {
+              ...onChip,
+              engine: "partition-pipes-v1",
+              ...(range ? { range } : {}),
+            }).steps?.length ?? 0;
+          const plan = buildRenderCommand(timeline, "/chip.mp4", {
+            ...onChip,
+            ...(range ? { range } : {}),
+          });
+          const onePass = plan.transport === undefined;
+          // Never one pass where the streamed engine draws more than one part.
+          if (onePass) expect(producers, label).toBe(1);
+          // Exactly where it draws one part, at a whole rate and for a section; at a rate that is not whole the length is read in the
+          // canvas's own frames, which are never fewer, so a little less is kept.
+          if (Number.isInteger(fps) || range) expect(onePass, label).toBe(producers === 1);
+          // The export dialog reads the same rule from the export's length (exportOptions.ts `exceedsOnePass`).
+          expect(exceedsOnePass(plan.workload!, uhd, "chip"), label).toBe(!onePass);
+          if (onePass) onePasses++;
+          if (producers > 1) cut++;
+        }
+      }
+      expect(onePasses, "the walk reaches exports kept in one pass").toBeGreaterThan(0);
+      expect(cut, "the walk reaches exports the streamed engine cuts").toBeGreaterThan(0);
     });
 
     it("leaves the explicit engines, a look at one frame and every picture at or below 1440p as they were", () => {
