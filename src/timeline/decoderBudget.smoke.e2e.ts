@@ -25,7 +25,11 @@ import { DECODED_FRAME_FIELD, noteDecodedFrames } from "./decodedFrames";
 import { CEILING_CAP_BYTES, GIB, ceilingBytes } from "./exportPlan";
 import type { ExportOptions } from "./exportOptions";
 import type { Timeline } from "./model";
+import type { ReadStop } from "./exportReads";
 import { buildRenderCommand, type RenderPlan } from "./render";
+
+/** A read of an export's preparation that nothing ends: no deadline that comes, and no Cancel (exportReads.ts). */
+const OPEN_READ: ReadStop = { deadline: new AbortController().signal, cancel: undefined };
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -117,6 +121,7 @@ async function loaded(timeline: Timeline): Promise<Timeline> {
   await noteDecodedFrames(
     { store: new ProjectStoreAccess(dir, nodeFs), runner: nodeRunner },
     timeline,
+    OPEN_READ,
   );
   for (const track of timeline.tracks)
     for (const clip of track.clips ?? [])
