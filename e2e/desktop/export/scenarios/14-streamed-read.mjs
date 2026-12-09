@@ -46,7 +46,7 @@ function tone(dir, seconds) {
   return file;
 }
 
-function fixtures(t) {
+export function fixtures(t) {
   const dir = path.join(path.dirname(t.dir), "..", "fixtures");
   return {
     fourK: () => mediaFile(/4k.*\.mp4$/i) ?? busyClip(dir, { seconds: 30, width: 3840, height: 2160 }),
@@ -56,7 +56,7 @@ function fixtures(t) {
 }
 
 /** The app's ffmpeg processes now (children of the app), each with its role in a streamed export. */
-function appEncoders(appPid) {
+export function appEncoders(appPid) {
   const r = spawnSync(
     "powershell",
     ["-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter \"Name='artdaddy-ffmpeg.exe'\" | ForEach-Object { [pscustomobject]@{ pid = $_.ProcessId; parent = $_.ParentProcessId; ws = [int64]$_.WorkingSetSize; cmd = $_.CommandLine } } | ConvertTo-Json -Compress"],
@@ -82,7 +82,7 @@ function appEncoders(appPid) {
 /** ffmpeg processes seen that are not the app's children (another worker's, or a tree this lane misreads): kept for the report. */
 const strangers = new Map();
 
-function roleOf(cmd) {
+export function roleOf(cmd) {
   if (/segments\.ffconcat/.test(cmd)) return "final";
   if (/-c:v\s+"?ffv1/.test(cmd)) return "producer";
   if (/-f\s+"?nut/.test(cmd)) return "sound";
@@ -91,14 +91,14 @@ function roleOf(cmd) {
 
 /** The decoder threads the final gives its read of the intermediate (the value before `-f concat ... segments.ffconcat`; the app's
  *  supervisor names the list by its full path and turns `-safe 1` into `-safe 0`). */
-function readThreads(cmd) {
+export function readThreads(cmd) {
   const m = /-threads:v\s+"?(\d+)"?\s+-f\s+"?concat"?\s+-safe\s+"?\d"?\s+-i\s+"?[^"\s]*segments\.ffconcat/.exec(String(cmd));
   return m ? Number(m[1]) : null;
 }
 
 /** The video encoder the final writes the delivered file with, with its preset when it names one (the processor's faster setting is
  *  libx264 at `veryfast`: another encoder as far as the bytes go). */
-function encoderOf(cmd) {
+export function encoderOf(cmd) {
   const tail = String(cmd).split(/segments\.ffconcat/)[1] ?? "";
   const codec = /-c:v\s+"?([\w]+)/.exec(tail)?.[1] ?? null;
   const preset = /-preset\s+"?([\w]+)/.exec(tail)?.[1];
@@ -146,7 +146,7 @@ function memorySampler(appPid, everyMs = 1000) {
 }
 
 /** What this identity's native export journal holds now: each intent's name and the top-level fields it carries. */
-function journal() {
+export function journal() {
   const dir = journalDir();
   if (!existsSync(dir)) return [];
   return readdirSync(dir)
@@ -161,32 +161,32 @@ function journal() {
     });
 }
 
-async function mcp(t) {
+export async function mcp(t) {
   const holder = spawnSync("powershell", ["-NoProfile", "-Command", "(Get-NetTCPConnection -LocalPort 19787 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess"], { encoding: "utf8" }).stdout.trim();
   if (Number(holder) !== Number(t.pid)) throw new Error(`MCP port 19787 is held by ${holder || "nobody"}, not this run's app (pid ${t.pid})`);
   return mcpClient();
 }
 
-async function importLinked(client, file) {
+export async function importLinked(client, file) {
   const r = await client.call("import_media", { source: { path: file } });
   const ref = r?.media_ref ?? r?.payload?.media_ref ?? r?.refs?.[0]?.media_ref ?? null;
   if (!ref) throw new Error(`import_media ${path.basename(file)}: ${JSON.stringify(r).slice(0, 400)}`);
   return ref;
 }
 
-async function addClips(client, entries) {
+export async function addClips(client, entries) {
   for (let i = 0; i < entries.length; i += 60) {
     const r = await client.call("add_clips", { entries: entries.slice(i, i + 60) });
     if (r?.ok === false || r?.error) throw new Error(`add_clips: ${JSON.stringify(r).slice(0, 400)}`);
   }
 }
 
-function clipsOn(project) {
+export function clipsOn(project) {
   return (savedTimeline(project)?.tracks ?? []).flatMap((tr) => (tr.clips ?? []).map((c) => ({ ...c, track: tr.id, trackKind: tr.kind })));
 }
 
 /** Wait until the saved project holds at least `count` clips that `pick` accepts (the editor saves a moment after a change). */
-async function savedClips(project, count, pick = () => true, ms = 30_000) {
+export async function savedClips(project, count, pick = () => true, ms = 30_000) {
   const end = Date.now() + ms;
   for (;;) {
     const clips = clipsOn(project).filter(pick);
@@ -196,7 +196,7 @@ async function savedClips(project, count, pick = () => true, ms = 30_000) {
 }
 
 /** The 4K project of b474-4k-cuts: three hard cuts of ten seconds each from one 4K clip (the shape of the research's E1). */
-async function fourKProject(t, label) {
+export async function fourKProject(t, label) {
   const p = await t.project(label);
   const client = await mcp(t);
   const settings = await client.call("set_project_settings", { size: "3840x2160", fps: 30 });
@@ -220,7 +220,7 @@ function waitForPercent(d, percent, ms = 300_000) {
 }
 
 /** Until no ffmpeg of the app is left (ms), or null after `ms`. */
-async function encodersGone(appPid, ms = 30_000) {
+export async function encodersGone(appPid, ms = 30_000) {
   const t0 = performance.now();
   while (performance.now() - t0 < ms) {
     if (appEncoders(appPid).length === 0) return performance.now() - t0;
@@ -342,7 +342,7 @@ async function watchedExport(t, file, { overwrite = false, label, onRunning, end
  *  distances cannot tell (the video ends on a picture like the end card's). Null when the frames cannot be read.
  *  `-fps_mode passthrough`: without it ffmpeg pads a long file's trimmed frames from zero with copies of the first one (a 600 s
  *  export gave 12,958 copies of one frame, overflowed the buffer and read as "lost", 8 Dec 2026). */
-function joinOf(file, videoFrames) {
+export function joinOf(file, videoFrames) {
   const n = 96 * 54;
   const r = spawnSync(ffmpeg(), ["-v", "error", "-i", file, "-map", "0:v", "-vf", `trim=start_frame=${videoFrames - 2}:end_frame=${videoFrames + 1},scale=96:54:flags=area,format=gray`, "-fps_mode", "passthrough", "-f", "rawvideo", "-"], { maxBuffer: 1024 * 1024, windowsHide: true });
   const b = r.stdout;
@@ -358,7 +358,7 @@ function joinOf(file, videoFrames) {
 }
 
 /** The delivered file, judged: its streams and length, every frame decoding, the frame before the end card, and its SHA-256 and frame count. */
-async function judged(t, file, { width, height, seconds }) {
+export async function judged(t, file, { width, height, seconds }) {
   const info = probe(file);
   t.check(`the picture is ${width}x${height}`, info.video?.width === width && info.video?.height === height, JSON.stringify(info.video));
   t.check(`the length is ${seconds} s plus the end card`, near(info.duration, seconds + endCardSeconds(width, height), 0.3), `${info.duration} s`);
@@ -387,12 +387,12 @@ function keep(t, name, value) {
 }
 
 /** Kill one process by id, as Task Manager's End task does (nothing else of the tree). */
-function killPid(pid) {
+export function killPid(pid) {
   return spawnSync("taskkill.exe", ["/PID", String(pid), "/F"], { encoding: "utf8", windowsHide: true }).status === 0;
 }
 
 /** Wait until the card above the chat says the export of `name` ended. */
-async function cardEnded(d, name, ms = 3600_000) {
+export async function cardEnded(d, name, ms = 3600_000) {
   const end = Date.now() + ms;
   for (;;) {
     const c = await cardState(d);
@@ -506,7 +506,7 @@ async function stopThenAgain(t, how, oldFile) {
 
 /** Open the Export dialog and wait until this PC's graphics-chip test for `sizeClass` is remembered (the dialog runs it when it opens; a
  *  fresh profile has none, and an export that starts before it ends runs on the processor). Resolves with what is remembered. */
-async function chipKnown(t, sizeClass, ms = 120_000) {
+export async function chipKnown(t, sizeClass, ms = 120_000) {
   await openExportDialog(t.d);
   const end = Date.now() + ms;
   let said = null;

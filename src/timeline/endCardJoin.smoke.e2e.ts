@@ -14,8 +14,8 @@
 //
 // Judged on the delivered files: the frame before the end card must be the video's own last frame (it differs a little from the frame
 // before it and a lot from the end card's first frame), in every one of several exports of the same project, read as built (this is a
-// processor export: its final reads on one thread) and read on four threads (as a graphics-chip export reads it), and every file must be
-// the same file: with the join decided by the video alone, the read's threads change no byte either.
+// processor export: its final reads on one thread) and read on the producers' slices (as a graphics-chip export reads it), and every file
+// must be the same file: with the join decided by the video alone, the read's threads change no byte either.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/endCardJoin.smoke.e2e.ts
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -133,6 +133,17 @@ function readOn(spec: JobSpec, threads: number, file: string): JobSpec {
   return copy;
 }
 
+/** The slices the job's producers cut the intermediate into: what a final the graphics chip encodes reads on. */
+function producersSlices(spec: JobSpec): number {
+  const producers = [spec.args, ...(spec.steps ?? [])].filter((args) => args.includes("-slices"));
+  expect(producers.length, "the producers sliced the intermediate").toBeGreaterThan(0);
+  const cuts = new Set(producers.map((args) => Number(args[args.indexOf("-slices") + 1])));
+  expect(cuts.size, "every part is cut alike").toBe(1);
+  const [slices] = cuts;
+  expect(slices, "the producers sliced the intermediate").toBeGreaterThan(1);
+  return slices;
+}
+
 describe("a watermarked streamed export's join to the end card", () => {
   // What each file showed at its join and its bytes, filled by the first case (which fails loudly if the exports themselves do not work)
   // and judged by the second, so a failure of the second can only be the join.
@@ -153,7 +164,7 @@ describe("a watermarked streamed export's join to the end card", () => {
     });
   }
 
-  it(`exports the same watermarked 4K project ${EXPORTS} times through the streamed engine, each read as built and on four threads`, async () => {
+  it(`exports the same watermarked 4K project ${EXPORTS} times through the streamed engine, each read as built and on the producers' slices`, async () => {
     useExportJob.setState({ engine: "auto" });
     const dir = joinPath(ROOT, "join");
     await nodeFs.mkdir(dir);
@@ -185,20 +196,22 @@ describe("a watermarked streamed export's join to the end card", () => {
     expect(placed.ok, JSON.stringify(placed).slice(0, 300)).toBe(true);
 
     for (let n = 1; n <= EXPORTS; n++) {
-      const four = joinPath(ROOT, `join-${n}-read-on-four.mp4`);
-      const replay: { code?: number | null; stderr?: string; landed?: boolean } = {};
+      const onSlices = joinPath(ROOT, `join-${n}-read-on-slices.mp4`);
+      const replay: { code?: number | null; stderr?: string; landed?: boolean; threads?: number } =
+        {};
       const jobs = new FakeJobs();
       jobs.delivery = localDeliveryPort(ctx.store);
       jobs.onStart = async (spec) => {
         try {
-          // The same job with its final step reading on four threads, as a graphics-chip export reads it, delivered beside the export.
-          const r4 = await runNativeRenderSequence(readOn(spec, 4, four));
+          // The same job with its final step reading on the producers' slices, as a graphics-chip export reads it, delivered beside the export.
+          replay.threads = producersSlices(spec);
+          const rs = await runNativeRenderSequence(readOn(spec, replay.threads, onSlices));
           const published = joinPath(ROOT, "native-sequence-delivered.mkv");
-          if (!existsSync(four) && existsSync(published)) await fsp.rename(published, four);
+          if (!existsSync(onSlices) && existsSync(published)) await fsp.rename(published, onSlices);
           Object.assign(replay, {
-            code: r4.code,
-            stderr: r4.stderr.slice(-1500),
-            landed: existsSync(four),
+            code: rs.code,
+            stderr: rs.stderr.slice(-1500),
+            landed: existsSync(onSlices),
           });
           const r = await runNativeRenderSequence(spec);
           jobs.exit(spec.id, r.code, r.stderr);
@@ -221,13 +234,13 @@ describe("a watermarked streamed export's join to the end card", () => {
       expect(final[readAt(final)], "the processor export's own read").toBe("1");
       await measure(n, "as built, one thread", await ctx.store.exportPath(`join-${n}.mp4`));
       expect(replay.code, replay.stderr).toBe(0);
-      expect(replay.landed, "the four-thread read delivered a file").toBe(true);
-      await measure(n, "on four threads", four);
+      expect(replay.landed, "the read on the producers' slices delivered a file").toBe(true);
+      await measure(n, `on the producers' ${replay.threads} slices`, onSlices);
     }
     console.log(`[end card join] ${JSON.stringify(joins)}`);
   }, 900_000);
 
-  it("keeps the video's last frame before the end card in every export, read on one thread and on four, and every file is the same file", () => {
+  it("keeps the video's last frame before the end card in every export, read on one thread and on the producers' slices, and every file is the same file", () => {
     expect(joins, "the exports ran").toHaveLength(EXPORTS * 2);
     // The frame before the end card is the video's own: close to the frame before it, far from the end card's first frame.
     for (const j of joins)

@@ -1232,6 +1232,40 @@ describe("an export whose command spent extra memory for speed", () => {
     expect(final[at - 1], "the final names its read's threads").toBe("-threads:v");
     return { commands, at, threads: final[at], codec: final[final.lastIndexOf("-c:v") + 1] };
   };
+  /** The slices the producers cut the intermediate into (every command before the final), which they all agree on. */
+  const producersSlices = (commands: string[][]) => {
+    const counts = commands
+      .slice(0, -1)
+      .filter((command) => command.includes("-slices"))
+      .map((command) => command[command.indexOf("-slices") + 1]);
+    expect(counts.length, "the producers cut the intermediate into slices").toBeGreaterThan(0);
+    expect(new Set(counts).size, "every producer cuts it alike").toBe(1);
+    expect(Number(counts[0]), "into several").toBeGreaterThan(1);
+    return counts[0];
+  };
+  /** Each producer's slices and its lossless encode's threads (the `-threads:v` after its `-c:v`), for every producer that slices. */
+  const producerEncodes = (commands: string[][]) =>
+    commands
+      .slice(0, -1)
+      .filter((command) => command.includes("-slices"))
+      .map((command) => ({
+        slices: command[command.indexOf("-slices") + 1],
+        threads: command[command.indexOf("-threads:v", command.indexOf("-c:v")) + 1],
+      }));
+  /** Today's lean command (ExportOptions `frugal`): its producers cut the 4 slices staging's producers cut before #148 made the count 8,
+   *  encoded on as many threads, and its final reads on one thread. Written out here, not read from render.ts: the lean attempt is held to
+   *  what staging ran. */
+  const LEAN = { slices: "4", threads: "4" };
+  /** An export's lean attempt: its final reads on one thread and every producer cuts today's lean slices. */
+  const expectLean = (spec: { args: string[]; steps?: string[][] }, what: string) => {
+    const lean = finalOf(spec);
+    expect(lean.threads, `${what}: the final reads on one thread`).toBe("1");
+    const encodes = producerEncodes(lean.commands);
+    expect(encodes.length, `${what}: its producers slice the intermediate`).toBeGreaterThan(0);
+    for (const encode of encodes)
+      expect(encode, `${what}: its producers keep today's lean slices`).toEqual(LEAN);
+    return lean;
+  };
   // This PC's graphics chip passed its test at every size: the app's own rule puts these exports on it.
   beforeEach(() => {
     vi.mocked(findChip).mockImplementation(async (sizeClass) => ({
@@ -1262,21 +1296,34 @@ describe("an export whose command spent extra memory for speed", () => {
     await flush();
     const before = finalOf(t.jobs.submitted[0]);
     expect(before.codec, "the export runs on the chip").toBe(chipVideoArgs("amd", "medium").codec);
-    expect(before.threads, "the export reads its intermediate on several threads").toBe("4");
+    expect(
+      before.threads,
+      "the export reads its intermediate on as many threads as its producers cut it into slices",
+    ).toBe(producersSlices(before.commands));
     t.jobs.exit(first.job_id, -1, OWN_CEILING);
     await flush(40);
 
-    // Started again once, by itself, as the same export: frugal, every command the same but for the read, which is today's one thread
-    // (and the staging file's name, which carries a random part).
+    // Started again once, by itself, as the same export on today's lean command: the read on one thread and the producers' 4 slices on as
+    // many threads, every other argument the same (and the staging file's name, which carries a random part).
     expect(t.jobs.submitted).toHaveLength(2);
-    const after = finalOf(t.jobs.submitted[1]);
-    expect(after.threads).toBe("1");
+    const after = expectLean(t.jobs.submitted[1], "the restart");
     const staged = (commands: string[][]) =>
       commands.map((command) =>
         command.map((arg) => arg.replace(/\.[a-z0-9]{1,6}\.partial$/, ".X.partial")),
       );
     const put = staged(after.commands);
     put[put.length - 1][after.at] = before.threads;
+    // the export's own slices and encode threads put back in every producer that slices
+    const own = producerEncodes(before.commands)[0];
+    expect(
+      Number(own.slices),
+      "the export's own producers cut more than the lean count",
+    ).toBeGreaterThan(Number(LEAN.slices));
+    for (const command of put.slice(0, -1))
+      if (command.includes("-slices")) {
+        command[command.indexOf("-slices") + 1] = own.slices;
+        command[command.indexOf("-threads:v", command.indexOf("-c:v")) + 1] = own.threads;
+      }
     expect(put).toEqual(staged(before.commands));
     expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
     const [row] = listExportRecords();
@@ -1318,14 +1365,15 @@ describe("an export whose command spent extra memory for speed", () => {
     const next = await t.exportNow("again");
     await flush();
     expect(t.jobs.submitted).toHaveLength(3);
-    expect(finalOf(t.jobs.submitted[2]).threads).toBe("1");
+    expectLean(t.jobs.submitted[2], "the next export of its kind, built frugal at once");
     t.jobs.exit(next.job_id, 0);
     await whenExportsSettle();
     // With room for what the stop reached, the faster read runs again.
     pc.available = 8 * GIB;
     const roomy = await t.exportNow("roomy");
     await flush();
-    expect(finalOf(t.jobs.submitted[3]).threads).toBe("4");
+    const fourth = finalOf(t.jobs.submitted[3]);
+    expect(fourth.threads).toBe(producersSlices(fourth.commands));
     t.jobs.exit(roomy.job_id, 0);
     await whenExportsSettle();
   });
@@ -1366,7 +1414,8 @@ describe("an export whose command spent extra memory for speed", () => {
       useExportJob.getState().setEngine("partition-pipes-v1");
       const first = await t.exportNow();
       await flush();
-      expect(finalOf(t.jobs.submitted[0]).threads).toBe("4");
+      const built = finalOf(t.jobs.submitted[0]);
+      expect(built.threads).toBe(producersSlices(built.commands));
       const descriptor = (t.jobs.submitted[0].meta.telemetry as Any).calibration;
       t.jobs.exit(first.job_id, 0);
       await whenExportsSettle();
@@ -1384,7 +1433,7 @@ describe("an export whose command spent extra memory for speed", () => {
       const tight = await t.exportNow("tight");
       await flush();
       expect(t.jobs.submitted).toHaveLength(2);
-      expect(finalOf(t.jobs.submitted[1]).threads).toBe("1");
+      expectLean(t.jobs.submitted[1], "the export built frugal at once");
       expect(told).toEqual([]);
       t.jobs.exit(tight.job_id, 0);
       await whenExportsSettle();
@@ -1419,7 +1468,7 @@ describe("an export whose command spent extra memory for speed", () => {
     await flush(40);
     expect(t.jobs.submitted).toHaveLength(4);
     expect(restartDecisions().at(-1)?.record).toBe("eligible");
-    expect(finalOf(t.jobs.submitted[3]).threads).toBe("1");
+    expectLean(t.jobs.submitted[3], "the early stop's restart");
     t.jobs.exit(t.jobs.submitted[3].id, 0);
     await whenExportsSettle();
   });
