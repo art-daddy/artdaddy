@@ -1,0 +1,114 @@
+// The decoded frame of each video source an export reads (art-daddy/backlog#474, fix 3): what the decoder budget (decoderBudget.ts) counts per
+// thread. One ffprobe of a source's first video stream, read when a deliverable is loaded (render.ts `loadForRender`) and kept on the render's
+// copy of each clip that plays it, the way a still's facts are (`still_facts`). Never refuses an export: a probe that fails or says nothing leaves
+// the clip without facts, and the budget then counts the largest frame it assumes (decoderBudget.ts `UNKNOWN_FRAME_BYTES`).
+import type { ClientToolContext } from "../tools/context";
+import { frameFactsOf, type DecodedFrameFacts } from "./decoderBudget";
+import { clipKind } from "./helpers";
+import type { Clip, Timeline } from "./model";
+
+/** The field of a render's clip copy that carries its source's decoded frame (absent: unknown). Never written to the project. */
+export const DECODED_FRAME_FIELD = "decoded_frame";
+
+interface Known {
+  /** The size of the file the answer describes: a file replaced in place is read again. */
+  stamp: string;
+  facts: DecodedFrameFacts | null;
+}
+
+const known = new Map<string, Known>();
+
+/** Test hook: forget every probe. */
+export function __resetDecodedFrames(): void {
+  known.clear();
+}
+
+async function stampOf(
+  ctx: Pick<ClientToolContext, "store">,
+  path: string,
+): Promise<string | null> {
+  try {
+    const size = await ctx.store.byteSize(path);
+    return size === null ? null : String(size);
+  } catch {
+    return null;
+  }
+}
+
+/** The facts ffprobe gives for a source's first video stream, or null. */
+export function parseFrameProbe(stdout: string): DecodedFrameFacts | null {
+  try {
+    const streams = (JSON.parse(stdout) as { streams?: unknown }).streams;
+    const first = Array.isArray(streams) ? streams[0] : null;
+    if (!first || typeof first !== "object") return null;
+    const { width, height, pix_fmt: pixFmt } = first as Record<string, unknown>;
+    return frameFactsOf({ width, height, pixFmt });
+  } catch {
+    return null;
+  }
+}
+
+/** One source's decoded frame, from the cache while the file keeps its size. */
+export async function readDecodedFrame(
+  ctx: Pick<ClientToolContext, "store" | "runner">,
+  path: string,
+): Promise<DecodedFrameFacts | null> {
+  const stamp = await stampOf(ctx, path);
+  const hit = stamp === null ? undefined : known.get(path);
+  if (hit && hit.stamp === stamp) return hit.facts;
+  let facts: DecodedFrameFacts | null = null;
+  // Only an answer is kept: a probe that failed is asked again next time, as a slower probe is better than a wrong one.
+  let answered = false;
+  try {
+    const run = await ctx.runner.run("ffprobe", [
+      "-v",
+      "error",
+      "-select_streams",
+      "v:0",
+      "-show_entries",
+      "stream=width,height,pix_fmt",
+      "-of",
+      "json",
+      path,
+    ]);
+    if (run.code === 0) {
+      facts = parseFrameProbe(run.stdout);
+      answered = true;
+    }
+  } catch {
+    facts = null;
+  }
+  if (stamp !== null && answered) known.set(path, { stamp, facts });
+  return facts;
+}
+
+/** Keeps each video clip's decoded frame on the render's copy of the timeline (`decoded_frame`): one probe a source, three at a time, after the
+ *  sources are resolved to paths. A clip whose probe said nothing keeps no field. Stops early when `signal` aborts (the export is refused by
+ *  whoever aborted it, not here). */
+export async function noteDecodedFrames(
+  ctx: Pick<ClientToolContext, "store" | "runner">,
+  timeline: Timeline,
+  signal?: AbortSignal,
+): Promise<void> {
+  const byPath = new Map<string, Clip[]>();
+  for (const track of timeline.tracks ?? [])
+    for (const clip of track.clips ?? []) {
+      if (clipKind(clip) !== "video" || typeof clip.media_ref !== "string" || !clip.media_ref)
+        continue;
+      const list = byPath.get(clip.media_ref) ?? [];
+      list.push(clip);
+      byPath.set(clip.media_ref, list);
+    }
+  const paths = [...byPath.keys()];
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      if (signal?.aborted) return;
+      const path = paths[next++];
+      if (path === undefined) return;
+      const facts = await readDecodedFrame(ctx, path);
+      if (facts) for (const clip of byPath.get(path) ?? []) clip[DECODED_FRAME_FIELD] = facts;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(3, paths.length) }, worker));
+}

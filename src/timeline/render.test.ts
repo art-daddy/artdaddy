@@ -11,6 +11,9 @@ import {
   seededCtx,
 } from "../test/timelineKit";
 import { ensureTimeline, loadTimeline } from "./engine";
+import * as chipTest from "./chipTest";
+import type { ChipVerdict } from "./chipTest";
+import { __resetDecodedFrames } from "./decodedFrames";
 import type { Timeline } from "./model";
 import { addClipsTool, addTextClipsTool } from "./placement";
 import {
@@ -4733,6 +4736,80 @@ describe("the rung an export is built at", () => {
     pc(4);
     __setExportFlag("plan_rung", false);
     expect(threads(await exported(3.52))).toEqual([]);
+  });
+
+  // art-daddy/backlog#474, fix 3: the free memory the plan reads is also the ceiling the command is built under, so in a one-pass export the
+  // graphics chip encodes the clips' decoders get what a share of it holds for their source's decoded frame (decoderBudget.ts); the same export
+  // on the processor, and a PC whose memory cannot be read, get today's command.
+  it("builds a many-clip export the graphics chip encodes under the ceiling of the free memory it reads, counted at its source's frame, and today's command on the processor or when it reads none", async () => {
+    const passed: ChipVerdict = {
+      maker: "amd",
+      adapter: { maker: "amd", device: "15bf", driver: "32.0.1" },
+      sizeClass: "hd",
+      ok: true,
+      result: "passed",
+      ssimMilli: 870,
+      ms: 1800,
+    };
+    const clipThreads = async (
+      onChip: boolean,
+    ): Promise<{ encoder: string | undefined; threads: (number | null)[] }> => {
+      // What an earlier test's PC said about this path is not this PC's answer.
+      __resetDecodedFrames();
+      vi.spyOn(chipTest, "findChip").mockResolvedValue({
+        chip: onChip ? passed : null,
+        events: [],
+      });
+      let argv: string[] = [];
+      const { ctx } = await renderCtx(() => ({ code: 0, stderr: "" }));
+      const run = ctx.runner.run.bind(ctx.runner);
+      ctx.runner = {
+        run: async (program, args, ...options) => {
+          if (program === "ffmpeg") argv = args;
+          // The export's load asks each video source for its decoded frame (decodedFrames.ts): this one is 1080p at 8 bits.
+          if (program === "ffprobe" && args.includes("stream=width,height,pix_fmt"))
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                streams: [{ width: 1920, height: 1080, pix_fmt: "yuv420p" }],
+              }),
+              stderr: "",
+            };
+          return run(program, args, ...options);
+        },
+      };
+      await addClipsTool(
+        {
+          entries: Array.from({ length: 14 }, (_, index) => ({
+            media_ref: "a.mp4",
+            timeline_in: index * 30,
+            timeline_out: (index + 1) * 30,
+            with_audio: false,
+          })),
+        },
+        ctx,
+      );
+      const result = (await exportTimelineTool({ name: "many" }, ctx)) as Any;
+      await whenExportsSettle();
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      return {
+        encoder: argv[argv.lastIndexOf("-c:v") + 1],
+        threads: decoderFlags(argv)
+          .filter((entry) => entry.input.endsWith("a.mp4"))
+          .map((entry) => entry.threads),
+      };
+    };
+    // 14 clips of a 1080p source: twelve threads a clip fit in a quarter of the 8 GiB ceiling of 40 GiB free, two in a quarter of the 1.5 GiB
+    // of 2 GiB free, against today's one.
+    pc(40);
+    expect(await clipThreads(true)).toEqual({ encoder: "h264_amf", threads: Array(14).fill(12) });
+    expect(await clipThreads(false)).toEqual({ encoder: "libx264", threads: Array(14).fill(1) });
+    pc(2);
+    expect(await clipThreads(true)).toEqual({ encoder: "h264_amf", threads: Array(14).fill(2) });
+    vi.restoreAllMocks();
+    expect(await clipThreads(true)).toEqual({ encoder: "h264_amf", threads: Array(14).fill(1) });
+    vi.restoreAllMocks();
+    __resetDecodedFrames();
   });
 
   // XR-28: with nothing known about the shape and less than the reserve free, the person is asked first, and

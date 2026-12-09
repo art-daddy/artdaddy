@@ -49,12 +49,20 @@ import {
 import {
   RUNG_THREAD_CAPS,
   capThreads,
+  ceilingBytes,
   extraMemoryFits,
   rungOf,
   type Ladder,
   type Rung,
 } from "./exportPlan";
-import { resolveExportResources } from "../platform/host";
+import {
+  UNKNOWN_FRAME_BYTES,
+  decodedFrameBytes,
+  frameFactsOf,
+  withinBudget,
+} from "./decoderBudget";
+import { DECODED_FRAME_FIELD, noteDecodedFrames } from "./decodedFrames";
+import { resolveExportResources, type ExportResources } from "../platform/host";
 import { chipVideoArgs, sizeClassOf, type ChipMaker, type ModeRequest } from "./exportEncoder";
 import { decideExportEncoder, type ChoiceFacts } from "./exportChoice";
 import { quickSettings } from "./exportRoute";
@@ -903,6 +911,8 @@ interface Input {
   lengthArg?: string;
   /** Frame window: whole seconds the seek lands before the window's own start (see GAP_MARGIN_S). */
   marginS?: number;
+  /** A video's decoded frame in bytes (decoderBudget.ts): what each of its decoder's threads is counted at. */
+  frameBytes?: number;
 }
 /** How far a frame window moves one clip's stream: K of its output frames are never produced. */
 interface Shift {
@@ -1053,6 +1063,18 @@ export function rebuildAtRung(plan: RenderPlan, rung: Rung): RenderPlan | null {
   return rebuilders.get(plan)?.({ rung }) ?? null;
 }
 
+/** The command of a plan, as text: its arguments, its steps and the graph and files it reads (a streamed graph travels in a file). */
+const commandOf = (one: RenderPlan): string =>
+  JSON.stringify([one.args, one.steps, one.audio, one.filterComplex, one.assFiles]);
+
+/** The same export built under a memory ceiling (ExportOptions `memoryCeiling`, decoderBudget.ts), or null for a plan not made by
+ *  `buildRenderCommand`. Only the clips' decoder thread counts of a one-pass command the graphics chip encodes can differ; a plan the
+ *  ceiling does not change is given back as it was, the same object. */
+export function rebuildWithin(plan: RenderPlan, ceiling: number): RenderPlan | null {
+  const within = rebuilders.get(plan)?.({ memoryCeiling: ceiling }) ?? null;
+  return within !== null && commandOf(within) === commandOf(plan) ? plan : within;
+}
+
 /** The same export built frugal: today's proven command, none of the settings that spend extra memory for speed
  *  (ExportOptions `frugal`), everything else as it was. Null for a plan not made by `buildRenderCommand`. */
 export function rebuildFrugal(plan: RenderPlan): RenderPlan | null {
@@ -1071,10 +1093,7 @@ export function spendsExtraMemory(plan: RenderPlan): boolean {
   } catch {
     return false;
   }
-  // The command is its arguments, its steps and the graph and files it reads (a streamed graph travels in a file).
-  const command = (one: RenderPlan) =>
-    JSON.stringify([one.args, one.steps, one.audio, one.filterComplex, one.assFiles]);
-  return frugal !== null && command(plan) !== command(frugal);
+  return frugal !== null && commandOf(plan) !== commandOf(frugal);
 }
 
 /** The same export on the processor's own encoder, whatever the plan had chosen (the graphics chip, or the faster
@@ -1092,9 +1111,10 @@ export function rebuildOnProcessor(plan: RenderPlan): RenderPlan | null {
 /** The rungs that really are different commands for this export, gentlest last (exportPlan.ts `Ladder`): the streamed
  *  engine has only the normal one, and a rung whose arguments are those of the rung before it saves nothing: with
  *  thirteen or more video clips the decoders already run on one thread each, so the two gentler rungs are one command,
- *  and with a graphics encoder and nine to twelve clips rung 1 is the same command as rung 0 while rung 2 is a real one.
- *  The plan must not count on a saving that is not there, and Try again must not promise one. [0] for a plan nothing
- *  here made. */
+ *  and with a graphics encoder and nine to twelve clips rung 1 is the same command as rung 0 while rung 2 is a real one
+ *  (a one-pass command the graphics chip encodes under a memory ceiling gives its decoders what a share of it holds,
+ *  decoderBudget.ts, so there the gentler rungs are real ones again). The plan must not count on a saving that is not
+ *  there, and Try again must not promise one. [0] for a plan nothing here made. */
 export function ladderOf(plan: RenderPlan): Ladder {
   if (plan.transport) return [0];
   const same = (a: RenderPlan, b: RenderPlan) =>
@@ -1497,7 +1517,7 @@ function buildSingleRenderCommand(
             const fitted = fittedPixels(box, ta.sizeW, ta.sizeH, pc.media.crop, facts);
             return { reader, loop: stillLoop(reader, fps, facts, fitted) };
           })()
-        : {}),
+        : { frameBytes: decodedFrameBytes(frameFactsOf(clip[DECODED_FRAME_FIELD])) }),
     };
     const span = onCanvasSec(pc);
     if (win) {
@@ -1626,6 +1646,17 @@ function buildSingleRenderCommand(
     options.mode === "fast" && options.chip
       ? chipVideoArgs(options.chip, options.quality ?? "medium")
       : null;
+  // The ceiling this export was planned under (ExportOptions `memoryCeiling`) reaches only a one-pass command the graphics chip encodes: there
+  // the clips' decoders set the pace, and more of their threads made a 2-minute HD edit of 14 clips twice as fast. Where x264 encodes, it
+  // is the slowest stage and takes every processor it can, and in a streamed export the final paces its parts: there more decoder threads
+  // only took processor time from them (measured slower, art-daddy/backlog#474), so those keep today's counts, as do a look's frame
+  // window and the sound pass. A streamed part never names the chip, which encodes only its final. The threads beyond today's count spend
+  // memory for speed, so a frugal build (ExportOptions `frugal`: the start again after a stop at the memory cap, or a start the plan knows
+  // will not fit) leaves them out and is today's command (`spendsExtraMemory`). Undefined: today's command.
+  const memoryCeiling =
+    chip !== null && !composed && !win && pass !== "audio" && !options.frugal
+      ? options.memoryCeiling
+      : undefined;
   // Sound, stills and branding keep the rule they always had: one decoder thread each on the streamed engine, ffmpeg's defaults otherwise.
   // Only the clips' video inputs follow the budget below, because that is what was measured, and the streamed final's read of its intermediate
   // follows its slices when the chip encodes (`intermediateDecoder`).
@@ -1635,11 +1666,17 @@ function buildSingleRenderCommand(
   const videoInputIndices = new Set(
     vrecs.filter((rec) => !inputs[rec.inputIdx].isImage).map((rec) => rec.inputIdx),
   );
+  // Today's count (exportOptions.ts `decoderThreads`), raised to what a share of the ceiling holds for these inputs' decoded frames
+  // (decoderBudget.ts), then capped by the rung.
   const videoThreads =
     pass === "audio"
       ? null
       : capThreads(
-          decoderThreads(options.engine ?? "file-sequence-v1", videoInputIndices.size),
+          withinBudget(
+            decoderThreads(options.engine ?? "file-sequence-v1", videoInputIndices.size),
+            [...videoInputIndices].map((index) => inputs[index].frameBytes ?? UNKNOWN_FRAME_BYTES),
+            memoryCeiling,
+          ),
           RUNG_THREAD_CAPS[rungOf(options.rung)].decoder,
         );
   const videoDecoder = videoThreads === null ? [] : ["-threads:v", String(videoThreads)];
@@ -3466,6 +3503,9 @@ export async function loadForRender(
     };
 
   const extraWarnings: string[] = await resolveClipSources(ctx, seconds);
+  // What each video source decodes to, for the decoder budget of the export's command (decodedFrames.ts): a deliverable only, the one build that
+  // is planned under a memory ceiling.
+  if (kind === "deliverable") await noteDecodedFrames(ctx, seconds, ctx.signal);
 
   let branding: Branding | undefined;
   if (kind === "deliverable") {
@@ -4405,15 +4445,22 @@ export interface Carried {
 
 /** The command of an export at the rung the plan chooses for this PC right now (exportPlan.ts): the gentlest
  *  rung only when this PC's own history says the normal one will not fit its free memory. Decided here, once,
- *  because the command is captured and fingerprinted from this point on. And built frugal (today's proven command,
- *  ExportOptions `frugal`) when its settings that spend extra memory for speed are known not to fit: a peak they reached
- *  on this shape on this PC, a stop at a memory limit included, is over what the PC can give the export now
- *  (exportPlan.ts `extraMemoryFits`). Nothing measured with them: they run, and a stop is started again frugal. */
+ *  because the command is captured and fingerprinted from this point on. The free memory is read once, here: the
+ *  command is built under its ceiling (ExportOptions `memoryCeiling`, so in a one-pass export the graphics chip encodes
+ *  the clips' decoders get the threads a share of it holds, decoderBudget.ts), and the rung is chosen on the same
+ *  reading, among the rungs that command really has. A PC whose free memory cannot be read gets today's command. And built
+ *  frugal (today's proven command, ExportOptions `frugal`) when its settings that spend extra memory for speed are known
+ *  not to fit: a peak they reached on this shape on this PC, a stop at a memory limit included, is over what the PC can
+ *  give the export now on that same reading (exportPlan.ts `extraMemoryFits`). Nothing measured with them: they run, and a
+ *  stop is started again frugal. */
 async function planned(
   ctx: ClientToolContext,
   job: Parameters<typeof queueRenderJob>[1],
 ): Promise<{ job: Parameters<typeof queueRenderJob>[1]; decision: RungDecision }> {
-  const built = job.plan;
+  const resources = await resourcesNow(job.destPath, ctx.signal);
+  const raw = resources?.available_memory_bytes;
+  const free = typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : null;
+  const built = (free !== null ? rebuildWithin(job.plan, ceilingBytes(free)) : null) ?? job.plan;
   const history = useExportJob.getState().calibrations;
   const shape = {
     workload: built.workload,
@@ -4430,6 +4477,7 @@ async function planned(
     minRung: Math.max(rungOf(job.minRung), rungOf(built.rung)),
     ladder: ladderOf(built),
     enabled: exportFlag("plan_rung"),
+    resolve: async () => resources,
   });
   const rebuilt = decision.rung > rungOf(built.rung) ? rebuildAtRung(built, decision.rung) : null;
   const plan = rebuilt ?? built;
@@ -4441,22 +4489,25 @@ async function planned(
     history,
     shape.encoder,
   );
-  // Read only for an export of a kind that has run with those settings here: every other export is planned as before.
-  const free =
-    peaks.length === 0 || !spendsExtraMemory(plan)
-      ? null
-      : (decision.freeBytes ?? (await freeMemoryNow(job.destPath, ctx.signal)));
+  // Worked out only for an export of a kind that has run with those settings here: every other export is planned as before.
   const frugal =
-    free !== null && !extraMemoryFits(peaks, free, rungOf(plan.rung)) ? rebuildFrugal(plan) : null;
+    peaks.length > 0 &&
+    free !== null &&
+    spendsExtraMemory(plan) &&
+    !extraMemoryFits(peaks, free, rungOf(plan.rung))
+      ? rebuildFrugal(plan)
+      : null;
   const chosen = frugal ?? plan;
-  return { job: chosen === built ? job : { ...job, plan: chosen }, decision };
+  return { job: chosen === job.plan ? job : { ...job, plan: chosen }, decision };
 }
 
-/** The memory the PC can give a new process now, or null when it cannot be read. */
-async function freeMemoryNow(destPath: string, signal?: AbortSignal): Promise<number | null> {
+/** What the PC has for an export now, or null when it cannot be read; never throws. */
+async function resourcesNow(
+  destPath: string,
+  signal?: AbortSignal,
+): Promise<ExportResources | null> {
   try {
-    const raw = (await resolveExportResources(destPath, signal))?.available_memory_bytes;
-    return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : null;
+    return await resolveExportResources(destPath, signal);
   } catch {
     return null;
   }
