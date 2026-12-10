@@ -4197,8 +4197,8 @@ export function segmentedProgress(
   const carried = joins.length ? 1 - JOIN_SHARE : 1;
   const started = joins.filter((i) => said.has(i));
   const overBefore = started.length ? Math.min(...started) : 0;
-  let fraction = 0;
   let pictures = 0;
+  let joined = 0;
   let speed = 0;
   let joining: StepProgress | null = null;
   let joinMs = 0;
@@ -4209,21 +4209,25 @@ export function segmentedProgress(
     const outMs = step && Number.isFinite(step.outMs) ? Math.max(0, step.outMs) : 0;
     if (steps[i].role === "segment") {
       const size = sizeOf(i);
-      const made = over ? size : Math.min(size, byFrame ? frame : outMs);
-      fraction += (carried * made) / all;
-      pictures += made;
+      pictures += over ? size : Math.min(size, byFrame ? frame : outMs);
       if (step && !over && Number.isFinite(step.speed) && step.speed > 0) speed += step.speed;
     } else if (steps[i].role === "join") {
       const total = seconds(i) * 1000;
-      fraction +=
-        (JOIN_SHARE / joins.length) * (over ? 1 : total > 0 ? Math.min(1, outMs / total) : 0);
+      joined += over ? 1 : total > 0 ? Math.min(1, outMs / total) : 0;
       if (step && !over) {
         joining = step;
         joinMs = total;
       }
     }
   }
-  fraction = Math.min(1, Math.max(0, fraction));
+  // Summed whole, so that every picture made and the join ended give a full bar, not one short of it by a rounding.
+  const fraction = Math.min(
+    1,
+    Math.max(
+      0,
+      carried * (pictures / all) + (joins.length ? JOIN_SHARE * (joined / joins.length) : 0),
+    ),
+  );
   // The whole bar in seconds at the segments' pace: their own seconds, with the join's share counted at it.
   const totalMs = ((segmentSeconds + endCard) * 1000) / carried;
   const etaSec = joining
