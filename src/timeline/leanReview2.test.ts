@@ -696,14 +696,21 @@ function canon(plan: Plan, strip: { windows?: boolean; caps?: boolean; loops?: b
 }
 const loopsOf = (plan: Plan): number =>
   Number(JSON.parse(canon(plan, { loops: true })).removedLoops);
-const tailsOf = (plan: Plan): number =>
-  [
+/** The repeats of the held pictures: every `loop` + `settb` tail in the plan's graphs, less the watermark's. The mark is made once and repeated in every build
+ *  alike, lean or not (render.ts, art-daddy/backlog#474), and its repeat ends its own chain (`[wm]`) where a held picture's runs on into the clip's filters. */
+const MARK_TAIL = /loop=loop=-1:size=1:start=0,settb=1\/\d+,setpts=N,trim=duration=[\d.]+\[wm]/g;
+const tailsOf = (plan: Plan): number => {
+  const text = [
     plan.filterComplex,
     ...plan.assFiles.map((f) => f.content),
     ...(plan.steps ?? []).flatMap((s) => s.args),
-  ]
-    .join("\n")
-    .split("loop=loop=-1:size=1:start=0,settb=1/").length - 1;
+  ].join("\n");
+  return (
+    text.split("loop=loop=-1:size=1:start=0,settb=1/").length -
+    1 -
+    (text.match(MARK_TAIL) ?? []).length
+  );
+};
 
 const MIXED_KINDS = ["crossfade", "whip", "wipe-l", "wipe-r", "dip-to-black", "dip-to-white"];
 const knob = fc.option(fc.double({ min: -0.5, max: 0.5, noNaN: true }), { nil: undefined });

@@ -248,9 +248,131 @@ pub fn is_bundled(external_bin: &[String], name: &str) -> bool {
     && external_bin.iter().any(|b| b.strip_prefix("binaries/") == Some(name))
 }
 
+/// A run's process, as it was started.
+enum Started {
+  /// By the shell plugin, as every run was started before: at the window's speed, ended by the app's exit handler.
+  Shell(tauri_plugin_shell::process::CommandChild),
+  /// By the app's door for an export's own processes (jobs/budget.rs `spawn_for_export`).
+  #[cfg(windows)]
+  Owned(owned::Child),
+}
+
+impl Started {
+  fn pid(&self) -> u32 {
+    match self {
+      Started::Shell(child) => child.pid(),
+      #[cfg(windows)]
+      Started::Owned(child) => child.pid(),
+    }
+  }
+}
+
+/// Start a run's process. An export's own command (`export_work`, which the page sets only inside an export's launch: command.ts
+/// `launchForExport`) is started on Windows by the app's door: owned by a job that dies with the app however the app ends, and
+/// at full speed whatever the window does, from before its first instruction (art-daddy/backlog#474, round 2 of #160's review:
+/// the export's preparation and its finished-file check are the page's runs, not jobs). Every other run is started as it always
+/// was, and so is an export's when the door is refused: it is never let run at full speed unowned. Elsewhere there is nothing
+/// to change: macOS keeps the app out of App Nap while export work runs (jobs/awake.rs).
+fn start(
+  make: impl Fn() -> Result<tauri_plugin_shell::process::Command, String>,
+  export_work: bool,
+  program: &str,
+) -> Result<(Receiver<CommandEvent>, Started), String> {
+  #[cfg(windows)]
+  if export_work {
+    match owned::start(make()?.into()) {
+      Ok((rx, child)) => return Ok((rx, Started::Owned(child))),
+      Err(e) => log::warn!("an export's {program} runs as an ordinary run, at the window's speed: {e}"),
+    }
+  }
+  #[cfg(not(windows))]
+  let _ = (export_work, program);
+  let (rx, child) = make()?.spawn().map_err(|e| e.to_string())?;
+  Ok((rx, Started::Shell(child)))
+}
+
+/// A process started by the app's door, reported as the shell plugin reports one: its stdout and stderr as raw chunks while
+/// they arrive, then its exit once both are read to their end, then the channel closes.
+#[cfg(windows)]
+mod owned {
+  use std::io::Read;
+  use std::process::{ChildStdin, Command};
+  use std::sync::Arc;
+
+  use shared_child::SharedChild;
+  use tauri::async_runtime::{channel, Receiver, Sender};
+  use tauri_plugin_shell::process::{CommandEvent, TerminatedPayload};
+
+  /// The process, and its stdin, held until the run ends as the plugin held it for the page.
+  pub struct Child {
+    process: Arc<SharedChild>,
+    _stdin: Option<ChildStdin>,
+  }
+
+  impl Child {
+    pub fn pid(&self) -> u32 {
+      self.process.id()
+    }
+  }
+
+  pub fn start(mut command: Command) -> Result<(Receiver<CommandEvent>, Child), String> {
+    let process = Arc::new(crate::jobs::spawn_for_export(&mut command)?);
+    let stdin = process.take_stdin();
+    let (tx, rx) = channel(16);
+    let readers: Vec<_> = [
+      process.take_stdout().map(|out| read(out, tx.clone(), CommandEvent::Stdout)),
+      process.take_stderr().map(|err| read(err, tx.clone(), CommandEvent::Stderr)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let waited = process.clone();
+    std::thread::spawn(move || {
+      let ended = waited.wait();
+      // As the plugin does: the exit is reported after every byte the process wrote.
+      for reader in readers {
+        let _ = reader.join();
+      }
+      let _ = tx.blocking_send(match ended {
+        Ok(status) => CommandEvent::Terminated(TerminatedPayload { code: status.code(), signal: None }),
+        Err(e) => CommandEvent::Error(e.to_string()),
+      });
+    });
+    Ok((rx, Child { process, _stdin: stdin }))
+  }
+
+  /// Reads one of the process's outputs to its end. A run that stopped listening is still read to the end, so the process
+  /// never blocks on a full pipe.
+  fn read(
+    mut from: impl Read + Send + 'static,
+    to: Sender<CommandEvent>,
+    event: fn(Vec<u8>) -> CommandEvent,
+  ) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+      let mut buf = vec![0u8; 8 * 1024];
+      loop {
+        match from.read(&mut buf) {
+          Ok(0) => break,
+          Ok(n) => {
+            let _ = to.blocking_send(event(buf[..n].to_vec()));
+          }
+          Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+          Err(e) => {
+            let _ = to.blocking_send(CommandEvent::Error(e.to_string()));
+            break;
+          }
+        }
+      }
+    })
+  }
+}
+
 /// Run a bundled sidecar to its end and return what it wrote. `run_id` is the page's handle
-/// for Stop (`sidecar_kill`); `progress` sends stdout to `on_stdout` as it arrives, coalesced.
+/// for Stop (`sidecar_kill`); `progress` sends stdout to `on_stdout` as it arrives, coalesced;
+/// `export_work` says the command is an export's own (see `start`). A page that does not send it
+/// runs every command as before.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn sidecar_run<R: Runtime>(
   app: AppHandle<R>,
   run_id: String,
@@ -259,6 +381,7 @@ pub async fn sidecar_run<R: Runtime>(
   cwd: Option<String>,
   progress: bool,
   on_stdout: Channel<String>,
+  export_work: Option<bool>,
 ) -> Result<RunOutput, String> {
   let bundled = app.config().bundle.external_bin.clone().unwrap_or_default();
   if !is_bundled(&bundled, &program) {
@@ -273,21 +396,22 @@ pub async fn sidecar_run<R: Runtime>(
   // The other sidecars do not read the variable; the shipped app sets nothing, as before.
   let browser_profiles =
     app.path().data_dir().ok().and_then(|dir| crate::build_profile_of(&app).browser_profiles(&dir));
-  let spawned = app.shell().sidecar(&program).map_err(|e| e.to_string()).and_then(|cmd| {
+  let make = || -> Result<tauri_plugin_shell::process::Command, String> {
+    let cmd = app.shell().sidecar(&program).map_err(|e| e.to_string())?;
     // The environment is INHERITED, as the plugin did for the page (its `env` option defaults to
     // an empty map: nothing added, nothing removed). Clearing it is not a hardening: yt-dlp's
     // bundle cannot make its temp dir without TEMP, and Playwright's tmpdir becomes
     // "undefined\temp" (both seen live, 2026-10-07).
-    let mut cmd = cmd.args(args).set_raw_out(true);
-    if let Some(dir) = cwd.filter(|d| !d.is_empty()) {
+    let mut cmd = cmd.args(&args).set_raw_out(true);
+    if let Some(dir) = cwd.as_deref().filter(|d| !d.is_empty()) {
       cmd = cmd.current_dir(dir);
     }
-    if let Some(profiles) = browser_profiles {
+    if let Some(profiles) = browser_profiles.as_ref() {
       cmd = cmd.env("ARTDADDY_BROWSER_PROFILE_DIR", profiles);
     }
-    cmd.spawn().map_err(|e| e.to_string())
-  });
-  let (rx, child) = match spawned {
+    Ok(cmd)
+  };
+  let (rx, child) = match start(make, export_work == Some(true), &program) {
     Ok(x) => x,
     Err(e) => {
       runs.end(&run_id);
@@ -505,6 +629,27 @@ mod tests {
     ] {
       assert!(!is_bundled(&bins, bad), "{bad}");
     }
+  }
+
+  /// art-daddy/backlog#474, round 2 of #160's review: an export's own command, started by the app's door, is owned by the job
+  /// that dies with the app and runs at full speed while it runs, and reports to the page as the plugin's runs do: both streams
+  /// whole, then its exit code.
+  #[cfg(windows)]
+  #[test]
+  fn an_exports_own_run_is_owned_and_at_full_speed_and_reports_as_the_plugin_did() {
+    use std::process::{Command, Stdio};
+    let mut command = Command::new("cmd");
+    // Waits on its stdin first, so it can be looked at while it runs; the run holds its stdin until it ends.
+    command.args(["/C", "set /p line=& echo hello& echo oops 1>&2& exit /b 3"])
+      .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (rx, child) = owned::start(command).unwrap();
+    assert!(crate::jobs::in_export_job(child.pid()), "an export's run is not owned by the job that dies with the app");
+    assert_eq!(crate::jobs::execution_speed_throttling(child.pid()), (true, false), "an export's run keeps the window's speed");
+    drop(child);
+    let out = tauri::async_runtime::block_on(collect(rx, false, |_| true));
+    assert_eq!(out.code, Some(3));
+    assert_eq!(out.stdout.trim_end(), "hello");
+    assert_eq!(out.stderr.trim_end(), "oops");
   }
 
   fn events(list: Vec<CommandEvent>) -> Receiver<CommandEvent> {

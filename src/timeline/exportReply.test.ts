@@ -56,7 +56,7 @@ async function exportNineSeconds(o: {
       if (
         program === "ffprobe" &&
         args.includes("-select_streams") &&
-        !args.includes("-count_frames")
+        !args.includes("-count_packets")
       )
         return {
           code: 0,
@@ -83,6 +83,7 @@ async function exportNineSeconds(o: {
                 height: 1920,
                 avg_frame_rate: "30/1",
                 nb_read_frames: frames,
+                nb_read_packets: frames,
                 duration: String(frames / 30),
               },
             ],

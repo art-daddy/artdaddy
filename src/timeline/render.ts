@@ -6,7 +6,12 @@
 // grade, effects, transitions, text clips, audio fade/duck/loop/stretch. These
 // grow toward full parity alongside the WebGL preview.
 import type { ClientToolContext } from "../tools/context";
-import { stderrExcerpt, type CommandResult, type CommandStep } from "../tools/command";
+import {
+  exportRunner,
+  stderrExcerpt,
+  type CommandResult,
+  type CommandStep,
+} from "../tools/command";
 import {
   INTERNAL_DIR,
   isAbsolutePath,
@@ -73,6 +78,7 @@ import { decideRoute, type RouteOutcome } from "./routeDecide";
 import { findChip } from "./chipTest";
 import { refusalReport, type ExportRefusalFacts } from "../api/agentEvents";
 import { decideRung, type RungDecision } from "./exportRung";
+import { decodePlan, sampleSpots } from "./finishedFileSample";
 import { exportFlag } from "../api/exportFlags";
 import { clipKind, rendersAsStill } from "./helpers";
 import { extOf, kindOf, REPLAYED_STILL_EXTS } from "../media/formats";
@@ -1117,7 +1123,8 @@ export function rebuildWithin(plan: RenderPlan, ceiling: number): RenderPlan | n
 }
 
 /** The same export built frugal: today's proven command, none of the settings that spend extra memory for speed
- *  (ExportOptions `frugal`), everything else as it was. Null for a plan not made by `buildRenderCommand`. */
+ *  (ExportOptions `frugal`), the watermark drawn for every frame as staging 0a8cffaf drew it, everything else as it was. Null
+ *  for a plan not made by `buildRenderCommand`. */
 export function rebuildFrugal(plan: RenderPlan): RenderPlan | null {
   return rebuilders.get(plan)?.({ frugal: true }) ?? null;
 }
@@ -1125,17 +1132,23 @@ export function rebuildFrugal(plan: RenderPlan): RenderPlan | null {
 /** Whether an export's command spends extra memory for speed: its frugal build is a different command. Worked out, never
  *  declared (as `ladderOf` finds the rungs that are real), so a setting is covered by the restart and the plan
  *  (exportRestart.ts, the row `extra_memory`) the moment the builder leaves it out of a frugal build. False for a plan
- *  nothing here made, and for a frugal one. The one exception is fix 4's joined spans (joinSpans.ts): a frugal build
- *  leaves them out so that it stays today's command, but they spend less memory than the overlays they replace, not
- *  more, so the export is compared as it is drawn. A joined export spends extra memory exactly when the same export
- *  drawn does, and a memory stop of it takes the row the drawn one takes. */
+ *  nothing here made, and for a frugal one. Two exceptions: a frugal build leaves out fix 4's joined spans (joinSpans.ts)
+ *  and draws the watermark for every frame (ExportOptions `markEachFrame`), so that it stays today's command, but the joined
+ *  spans spend less memory than the overlays they replace and the watermark made once holds one picture where the frugal
+ *  build decodes one for every frame, not more. So the export is compared as the frugal build draws those two: a joined or
+ *  watermarked export spends extra memory exactly when the same export drawn that way does, and a memory stop of it takes
+ *  the row that one takes. */
 export function spendsExtraMemory(plan: RenderPlan): boolean {
   // A frugal build that cannot be made has nothing to start again on: the export is planned and restarted as it always was.
   let frugal: RenderPlan | null;
   let drawn: RenderPlan;
   try {
     frugal = rebuildFrugal(plan);
-    drawn = unjoined.get(plan)?.() ?? plan;
+    const flat = unjoined.get(plan)?.() ?? plan;
+    drawn =
+      frugal === null || commandOf(flat) === commandOf(frugal)
+        ? flat
+        : (rebuilders.get(flat)?.({ markEachFrame: true }) ?? flat);
   } catch {
     return false;
   }
@@ -1893,16 +1906,20 @@ function buildSingleRenderCommand(
   const brand = win || pass === "audio" ? null : (options.branding ?? null);
   const wmIdx = composed ? (composed.audioInput !== undefined ? 2 : 1) : inputs.length;
   const ecIdx = wmIdx + (brand?.watermark ? 1 : 0);
+  // One frame longer than the picture, so the mark covers the video's last frame whatever the rounding of the two clocks; the overlay below
+  // ends with the video, not with the mark (art-daddy/backlog#484).
+  const markLength = (outDuration + 1 / fps).toFixed(6);
+  // The mark is read, decoded and scaled once per export, and that one frame is repeated on the project's clock and cut at the same length
+  // (art-daddy/backlog#474): read again for every frame, its decode and scale cost a 4K export about 34 processor-seconds, for the same pictures.
+  // A frugal build reads it for every frame, as staging 0a8cffaf built it (ExportOptions `markEachFrame`).
+  const markRepeat =
+    brand?.watermark && !options.frugal && !options.markEachFrame ? heldPictureLoop(fps) : null;
   if (brand?.watermark) {
     cmd.push(
-      "-loop",
-      "1",
+      ...(markRepeat ? [] : ["-loop", "1"]),
       "-framerate",
       String(fps),
-      // One frame longer than the picture, so the mark covers the video's last frame whatever the rounding of the two clocks; the overlay below
-      // ends with the video, not with the mark (art-daddy/backlog#484).
-      "-t",
-      (outDuration + 1 / fps).toFixed(6),
+      ...(markRepeat ? [] : ["-t", markLength]),
       ...decoder,
       "-i",
       brand.watermark,
@@ -2685,8 +2702,11 @@ function buildSingleRenderCommand(
   let totalDuration = outDuration;
   let brandedFrames: number | undefined;
   if (brand?.watermark) {
-    // Keep the TV-range delivery picture out of an RGB round-trip outside the mark.
-    chains.push(`[${wmIdx}:v]scale=${ow}:${oh}:out_range=tv,format=yuva420p[wm]`);
+    // Keep the TV-range delivery picture out of an RGB round-trip outside the mark. Made once, its one frame is repeated with the tail a held
+    // picture uses (leanStills.ts) and cut where the read for every frame stops: the same frames, the same clock.
+    chains.push(
+      `[${wmIdx}:v]scale=${ow}:${oh}:out_range=tv,format=yuva420p${markRepeat ? `,${markRepeat.graph},trim=duration=${markLength}` : ""}[wm]`,
+    );
     // `eof_action=pass`: the video alone says where the branded picture ends. With the overlay's default (`repeat`) the mark kept a say in the
     // sync, so the input that ended LAST set the end, and when that was the mark the end card's `fps` dropped the video's last frame and the
     // card began a frame early (in every such run ffmpeg's framesync logged "Sync level 1": the video had ended first). Which input ended last
@@ -4232,9 +4252,12 @@ export async function finishRenderJob(
   job: { plan: ExportJobPlan; stagePath: string; scratch?: string | null },
   r: CommandResult,
 ): Promise<Result> {
+  // Every command the end of an export starts is the export's own (the finished-file check, the explanation of a failure): the
+  // app starts it owned by the app and at full speed (command.ts `exportRunner`, round 2 of #160's review).
+  const exportCtx: ClientToolContext = { ...ctx, runner: exportRunner(ctx.runner) };
   try {
-    const explained = await explainRenderExit(ctx, job.plan.sources, r, false);
-    return await validateRendered(ctx, job.plan, job.stagePath, explained);
+    const explained = await explainRenderExit(exportCtx, job.plan.sources, r, false);
+    return await validateRendered(exportCtx, job.plan, job.stagePath, explained);
   } finally {
     const { jobSupervisor } = await import("../tools/jobSupervisor");
     if (job.scratch && !(await jobSupervisor())?.delivery)
@@ -4242,12 +4265,13 @@ export async function finishRenderJob(
   }
 }
 
-/** The acceptance check decodes every frame of the finished file, and ffprobe decodes on ONE thread unless told otherwise:
- *  about 56 frames a second at 4K, which is 16 minutes of a 30-minute 4K export (a seventh of the time the export is
- *  allowed) with ten of sixteen processors idle. `-threads 0` lets the decoder use the machine: 7x faster on a 4K clip,
- *  the same frames counted, so the check is exactly as strong and only shorter.
- *  A decoder that does not know the option fails loudly ("Option not found", exit 1). That case, and only that case, is
- *  retried once without it, so an older ffprobe on another platform can never turn a good export into a failed one. */
+/** The finished-file check counts every frame of the file and decodes a sample of it (finishedFileSample.ts: the start, the
+ *  end and three spots between, each from its key frame and through its last frame; the owner's choice of 9 Dec 2026). The
+ *  start is decoded as the check always decoded, without `+showall`, so a file whose first key frame is broken is refused as
+ *  before; the spots and the end, reached by a seek, are decoded with it. ffprobe decodes on ONE thread unless told
+ *  otherwise: `-threads 0` lets the decoder use the machine (7x faster on a 4K clip, the same frames decoded). A decoder
+ *  that does not know the option fails loudly ("Option not found", exit 1). That case, and only that case, is retried once
+ *  without it, so an older ffprobe on another platform can never turn a good export into a failed one. */
 const VALIDATION_DECODE_THREADS = ["-threads", "0"] as const;
 const OPTION_NOT_FOUND = /option not found|unrecognized option|unknown option/i;
 
@@ -4296,27 +4320,53 @@ async function validateRendered(
   }
   if (plan.frame !== true) {
     let probe: CommandResult;
-    const validationArgs = (threads: readonly string[]): string[] => [
+    const stderrs: string[] = [];
+    const spots = sampleSpots(plan.duration, plan.output.fps);
+    // The count: every packet of the picture is read and none is decoded.
+    const countArgs = [
       "-v",
       "error",
-      ...threads,
-      "-count_frames",
+      "-count_packets",
       "-select_streams",
       "v",
       "-show_entries",
-      "stream=codec_type,width,height,avg_frame_rate,nb_read_frames,duration:format=duration",
+      "stream=codec_type,width,height,avg_frame_rate,nb_read_packets,duration:format=duration",
       "-of",
       "json",
       outPath,
     ];
+    // A decode: every packet it reads must make a picture. The opening is decoded as the check always decoded the file, so a
+    // picture before the file's first real key frame is not shown; the windows a seek reaches add `+showall`, which hands
+    // on a picture whose reference lies before the key frame the seek found (an open group of pictures), as the decode of
+    // every frame did once past the file's first key frame. So a picture short is a packet that does not decode at all.
+    const decodeArgs = (
+      threads: readonly string[],
+      showAll: boolean,
+      intervals: string | null,
+    ): string[] => [
+      "-v",
+      "error",
+      ...threads,
+      ...(showAll ? ["-flags2", "+showall"] : []),
+      "-count_frames",
+      "-count_packets",
+      "-select_streams",
+      "v",
+      ...(intervals ? ["-read_intervals", intervals] : []),
+      "-show_entries",
+      "stream=codec_type,nb_read_frames,nb_read_packets",
+      "-of",
+      "json",
+      outPath,
+    ];
+    const onlyVideo = (stdout: string): Array<Record<string, unknown>> => {
+      const payload = JSON.parse(stdout) as { streams?: Array<Record<string, unknown>> };
+      return Array.isArray(payload.streams)
+        ? payload.streams.filter((stream) => stream?.codec_type === "video")
+        : [];
+    };
     try {
-      probe = await ctx.runner.run(
-        "ffprobe",
-        validationArgs(VALIDATION_DECODE_THREADS),
-        ctx.signal,
-      );
-      if (probe.code !== 0 && OPTION_NOT_FOUND.test(String(probe.stderr ?? "")))
-        probe = await ctx.runner.run("ffprobe", validationArgs([]), ctx.signal);
+      probe = await ctx.runner.run("ffprobe", countArgs, ctx.signal);
     } catch (error) {
       return {
         ok: false,
@@ -4328,13 +4378,8 @@ async function validateRendered(
     let detail = "ffprobe returned no usable video stream";
     if (probe.code === 0) {
       try {
-        const payload = JSON.parse(probe.stdout) as {
-          streams?: Array<Record<string, unknown>>;
-          format?: { duration?: string };
-        };
-        const videos = Array.isArray(payload.streams)
-          ? payload.streams.filter((stream) => stream?.codec_type === "video")
-          : [];
+        const payload = JSON.parse(probe.stdout) as { format?: { duration?: string } };
+        const videos = onlyVideo(probe.stdout);
         const video = videos.length === 1 ? videos[0] : undefined;
         if (videos.length !== 1)
           detail = `ffprobe reported ${videos.length} video streams; expected exactly one`;
@@ -4343,9 +4388,9 @@ async function validateRendered(
             .split("/")
             .map(Number);
           const fps = rate.length === 2 && rate[1] > 0 ? rate[0] / rate[1] : NaN;
-          const frames = Number(video.nb_read_frames);
+          const frames = Number(video.nb_read_packets);
           const duration = Number(video.duration ?? payload.format?.duration);
-          const expectedFrames = Math.ceil(plan.duration * plan.output.fps - 1e-6);
+          const expectedFrames = spots.frames;
           valid =
             Number(video.width) === plan.output.width &&
             Number(video.height) === plan.output.height &&
@@ -4363,11 +4408,108 @@ async function validateRendered(
     } else {
       detail = `ffprobe failed (code=${probe.code}): ${stderrExcerpt(probe.stderr)}`;
     }
+    if (valid) {
+      const unvalidated = (error: unknown): Result => ({
+        ok: false,
+        error: `rendered video could not be validated: ${error instanceof Error ? error.message : String(error)}`,
+        warnings: plan.warnings,
+      });
+      // Where the spots and the end are read from: one packet read after each seek names the key frame it finds. Any
+      // answer that does not name them all leaves the plan to decode the whole file.
+      let landings: number[] | null = null;
+      if (spots.probe) {
+        let found: CommandResult;
+        try {
+          found = await ctx.runner.run(
+            "ffprobe",
+            [
+              "-v",
+              "error",
+              "-select_streams",
+              "v",
+              "-read_intervals",
+              spots.probe,
+              "-show_entries",
+              "packet=pts_time",
+              "-of",
+              "json",
+              outPath,
+            ],
+            ctx.signal,
+          );
+        } catch (error) {
+          return unvalidated(error);
+        }
+        if (found.stderr) stderrs.push(found.stderr);
+        if (found.code === 0) {
+          try {
+            const payload = JSON.parse(found.stdout) as { packets?: Array<{ pts_time?: unknown }> };
+            landings = Array.isArray(payload.packets)
+              ? payload.packets.map((packet) => Number(packet?.pts_time))
+              : null;
+          } catch {
+            landings = null;
+          }
+        }
+      }
+      const sample = decodePlan(plan.duration, plan.output.fps, landings);
+      const decodes = [
+        {
+          run: sample.opening,
+          showAll: false,
+          read: sample.opening.intervals ? "the start" : "the whole file",
+        },
+        ...(sample.seeked
+          ? [{ run: sample.seeked, showAll: true, read: "the spots and the end" }]
+          : []),
+      ];
+      for (const { run, showAll, read } of decodes) {
+        let decoded: CommandResult;
+        try {
+          decoded = await ctx.runner.run(
+            "ffprobe",
+            decodeArgs(VALIDATION_DECODE_THREADS, showAll, run.intervals),
+            ctx.signal,
+          );
+          if (decoded.code !== 0 && OPTION_NOT_FOUND.test(String(decoded.stderr ?? "")))
+            decoded = await ctx.runner.run(
+              "ffprobe",
+              decodeArgs([], showAll, run.intervals),
+              ctx.signal,
+            );
+        } catch (error) {
+          return unvalidated(error);
+        }
+        if (decoded.stderr) stderrs.push(decoded.stderr);
+        valid = false;
+        if (decoded.code === 0) {
+          try {
+            const videos = onlyVideo(decoded.stdout);
+            // ffprobe leaves the pictures out when it made none.
+            const pictures = Number(videos[0]?.nb_read_frames ?? 0);
+            const packets = Number(videos[0]?.nb_read_packets);
+            valid =
+              videos.length === 1 &&
+              Number.isSafeInteger(packets) &&
+              packets >= run.leastPackets &&
+              pictures === packets;
+            detail =
+              `ffprobe decoded ${pictures} pictures of the ${packets} frames it read from ${read}` +
+              (packets < run.leastPackets ? `, which hold at least ${run.leastPackets}` : "");
+          } catch {
+            detail = "ffprobe returned malformed decode counts";
+          }
+        } else {
+          detail = `ffprobe could not decode ${read} (code=${decoded.code}): ${stderrExcerpt(decoded.stderr)}`;
+        }
+        if (!valid) break;
+      }
+    }
     if (!valid)
       return {
         ok: false,
         error: `rendered video failed validation (${detail})`,
-        stderr_tail: stderrExcerpt([r.stderr, probe.stderr].filter(Boolean).join("\n")),
+        stderr_tail: stderrExcerpt([r.stderr, probe.stderr, ...stderrs].filter(Boolean).join("\n")),
         warnings: plan.warnings,
       };
   }
@@ -5321,8 +5463,12 @@ export async function prepareRenderSubmission(
       // Not bound to the turn: it is over by the time ffmpeg runs, and Stop, the next message or a
       // project switch must not kill a render nobody cancelled. Only the queue's signal reaches it.
       const base = ctx.detach?.() ?? ctx;
+      // Every command this export starts through the page (the checks of the finished file, the explanation of a failure) is the
+      // export's own: the app starts it owned by the app and at full speed (command.ts `exportRunner`, round 2 of #160's review).
+      // The render itself is the app's job, started by the app's own door (jobs/budget.rs).
+      const pageRunner = exportRunner(base.runner);
       const runner = jobs
-        ? supervisedRunner(base.runner, jobs, {
+        ? supervisedRunner(pageRunner, jobs, {
             id: jobId,
             lane: "export",
             meta: {
@@ -5346,7 +5492,7 @@ export async function prepareRenderSubmission(
               telemetry: submittedMeta ?? telemetry,
             },
           })
-        : base.runner;
+        : pageRunner;
       const detached: ClientToolContext = { ...base, runner, signal };
       const res = (await executeRender(detached, renderPlan, request.stagePath)) as {
         ok?: boolean;

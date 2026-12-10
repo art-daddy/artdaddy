@@ -16,6 +16,7 @@ import path from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 import { brandRatio, endcardFile, watermarkFile, type Branding } from "./branding";
+import type { ExportOptions } from "./exportOptions";
 import type { Timeline } from "./model";
 import { buildRenderCommand, exportBranding, finishRenderJob } from "./render";
 import { shippedSidecar } from "../test/sidecars";
@@ -814,3 +815,208 @@ describe.skipIf(!FF || !FP)("branded export (real ffmpeg)", () => {
     expect(await durationOf(plain)).toBeCloseTo(DUR, 1);
   }, 120_000);
 });
+
+/** Every decoded video frame of a file as ffmpeg's own MD5 of its pixels, in order. */
+async function frameHashes(file: string): Promise<string[]> {
+  const r = await run(FF!, ["-v", "error", "-i", file, "-map", "0:v", "-f", "framemd5", "-"]);
+  expect(r.code, r.stderr.slice(-400)).toBe(0);
+  return r.stdout
+    .split(/\r?\n/)
+    .filter((line) => line && !line.startsWith("#"))
+    .map((line) => line.split(",").at(-1)!.trim());
+}
+
+/** Every decoded video frame of a file as its luma plane, read raw (never through the text `run` helper). */
+function lumaPlanes(file: string, w: number, h: number): Promise<Buffer[]> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      FF!,
+      ["-v", "error", "-i", file, "-map", "0:v", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+      {
+        windowsHide: true,
+      },
+    );
+    const chunks: Buffer[] = [];
+    child.stdout?.on("data", (d: Buffer) => chunks.push(d));
+    child.on("error", reject);
+    child.on("close", () => {
+      const all = Buffer.concat(chunks);
+      const planes: Buffer[] = [];
+      for (let at = 0; at + w * h <= all.length; at += w * h)
+        planes.push(all.subarray(at, at + w * h));
+      resolve(planes);
+    });
+  });
+}
+
+/** How many frames ffmpeg says it decoded from the input it opened as `file` (its own count, printed at the verbose level). */
+function framesDecoded(stderr: string, file: string): number {
+  const lines = stderr.split(/\r?\n/);
+  const opened = lines.findIndex((line) => /Input file #\d+ \(/.test(line) && line.includes(file));
+  expect(opened, `ffmpeg reported no input ${file}`).toBeGreaterThanOrEqual(0);
+  const stream = lines.slice(opened + 1).find((line) => /Input stream #\d+:0 \(video\)/.test(line));
+  const count = /(\d+) frames decoded/.exec(stream ?? "")?.[1];
+  expect(count, `no count of decoded frames for ${file}: ${stream}`).toBeDefined();
+  return Number(count);
+}
+
+describe.skipIf(!FF || !FP)(
+  "the watermark made once per export (real ffmpeg, art-daddy/backlog#474)",
+  () => {
+    // Read with `-loop 1`, the mark was decoded and scaled to the delivered size again for every frame of the video: about 34 processor-seconds of a
+    // 4K export of 1,200 frames. It is read once now, decoded and scaled once, and that one frame repeated. Each shape is exported three times by the
+    // app's own command builder, lossless (x264 at crf 0, so a decoded frame is the picture the graph made): as built, with the mark read for every
+    // frame (ExportOptions markEachFrame: the command every export ran before), and unbranded. As built, ffmpeg decodes the mark once (its own count);
+    // every frame of the file is the frame the old command gives; and every frame of the video carries the mark (it differs from the unbranded one).
+    const SHAPES: {
+      label: string;
+      canvas: { width: number; height: number };
+      fps: number;
+      seconds: number;
+      options: ExportOptions;
+      card: boolean;
+      /** The delivered picture, and how many of its frames are the video (the rest are the end card). */
+      out: { w: number; h: number; video: number };
+    }[] = [
+      {
+        label:
+          "16:9 at an odd authored size (1001 x 563, made 1002 x 564), 30 fps, the mark and the end card",
+        canvas: { width: 1001, height: 563 },
+        fps: 30,
+        seconds: 1.5,
+        options: {},
+        card: true,
+        out: { w: 1002, h: 564, video: 45 },
+      },
+      {
+        label:
+          "9:16 at 25 fps, a clip exported on its own (frames 5 to 45): the mark and no end card",
+        canvas: { width: 360, height: 640 },
+        fps: 25,
+        seconds: 2,
+        options: { range: { from: 5, to: 45 } },
+        card: false,
+        out: { w: 360, h: 640, video: 40 },
+      },
+      {
+        label: "1:1 at 60 fps delivered at 480p, the mark and the end card",
+        canvas: { width: 720, height: 720 },
+        fps: 60,
+        seconds: 1,
+        options: { resolution: "480p" },
+        card: true,
+        out: { w: 480, h: 480, video: 60 },
+      },
+    ];
+
+    it.each(SHAPES)(
+      "$label: decodes the mark once, every frame is the one the mark read for every frame gives, and every frame of the video carries it",
+      async (shape) => {
+        const cwd = await scratch();
+        const { width, height } = shape.canvas;
+        const src = path.join(cwd, "noise.mp4");
+        // Grey with moving noise: every frame differs, and the white mark changes every pixel it covers. Made at even sides (x264 needs them); the
+        // export fits it to the canvas.
+        const made = await run(FF!, [
+          "-y",
+          "-v",
+          "error",
+          "-f",
+          "lavfi",
+          "-i",
+          `color=c=gray:s=${width + (width % 2)}x${height + (height % 2)}:r=${shape.fps}:d=${shape.seconds},noise=alls=12:allf=t`,
+          "-c:v",
+          "libx264",
+          "-preset",
+          "ultrafast",
+          "-crf",
+          "12",
+          "-pix_fmt",
+          "yuv420p",
+          src,
+        ]);
+        expect(made.code, made.stderr.slice(-400)).toBe(0);
+        const project = {
+          canvas: { width, height, fps: shape.fps },
+          tracks: [
+            {
+              id: "v0",
+              kind: "video",
+              z: 0,
+              clips: [
+                {
+                  id: "a",
+                  media_ref: src,
+                  source_in: 0,
+                  source_out: shape.seconds,
+                  timeline_in: 0,
+                  timeline_out: shape.seconds,
+                },
+              ],
+            },
+          ],
+        } as unknown as Timeline;
+        const ratio = brandRatio(width, height);
+        const mark = path.join(BRAND_DIR, watermarkFile(ratio));
+        const card = path.join(BRAND_DIR, endcardFile(ratio));
+        const branding: Branding = shape.card
+          ? { watermark: mark, endcard: card, endcardDuration: await durationOf(card) }
+          : { watermark: mark, endcard: null, endcardDuration: 0 };
+        const exported = async (
+          tag: string,
+          options: ExportOptions,
+        ): Promise<{ file: string; stderr: string }> => {
+          const file = path.join(cwd, `${tag}.mp4`);
+          const args = [
+            ...buildRenderCommand(project, file, { ...shape.options, ...options }).args,
+          ];
+          args[args.indexOf("-loglevel") + 1] = "verbose";
+          const crf = args.indexOf("-crf");
+          if (crf >= 0) args[crf + 1] = "0";
+          else args.splice(args.length - 1, 0, "-crf", "0");
+          const r = await run(FF!, args, cwd);
+          expect(r.code, `${tag}: ${r.stderr.slice(-800)}`).toBe(0);
+          return { file, stderr: r.stderr };
+        };
+        const once = await exported("once", { branding });
+        const each = await exported("each", { branding, markEachFrame: true });
+        const plain = await exported("plain", {});
+
+        // ffmpeg's own count: the mark decoded once as built, and for every frame (and the few it reads ahead) the way it was.
+        expect(framesDecoded(once.stderr, mark), "decoded once").toBe(1);
+        expect(framesDecoded(each.stderr, mark), "decoded for every frame before").toBeGreaterThan(
+          shape.out.video,
+        );
+
+        // Every frame of the file, the end card's included, is the picture the mark read for every frame gives.
+        const built = await frameHashes(once.file);
+        const before = await frameHashes(each.file);
+        expect(built.length, "the video and the end card").toBe(
+          shape.card
+            ? Math.ceil((shape.out.video / shape.fps + branding.endcardDuration) * shape.fps - 1e-6)
+            : shape.out.video,
+        );
+        expect(built).toEqual(before);
+
+        // Every frame of the video carries the mark: it differs from the same frame unbranded, by about as many pixels as every other frame does.
+        const marked = await lumaPlanes(once.file, shape.out.w, shape.out.h);
+        const bare = await lumaPlanes(plain.file, shape.out.w, shape.out.h);
+        expect(bare.length).toBe(shape.out.video);
+        const covered = bare.map((frame, n) => {
+          let differ = 0;
+          for (let i = 0; i < frame.length; i++) if (marked[n][i] !== frame[i]) differ++;
+          return differ;
+        });
+        const median = [...covered].sort((a, b) => a - b)[covered.length >> 1];
+        expect(median, "the mark covers some of the picture").toBeGreaterThan(
+          0.001 * shape.out.w * shape.out.h,
+        );
+        const unmarked = covered.flatMap((differ, n) =>
+          differ < median / 2 ? [`frame ${n}: ${differ}`] : [],
+        );
+        expect(unmarked, `frames without the mark (median ${median} pixels)`).toEqual([]);
+      },
+      120_000,
+    );
+  },
+);

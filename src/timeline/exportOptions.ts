@@ -852,8 +852,13 @@ export interface ExportOptions {
    *  edit of 14 HD clips). A frugal plan never changes what is made, only how, and it is held to what staging 0a8cffaf built
    *  (the frugal fixture of exportFullGuard.test.ts). Left out of a frugal build too, so that it stays today's command, though
    *  they spend less memory and so make no export one that spends extra memory: the spans fix 4 joins end to end (render.ts
-   *  `joinPlan`). */
+   *  `joinPlan`), and the watermark made once (a frugal build draws it as that build did, `markEachFrame`). */
   frugal?: boolean;
+  /** Draw the watermark as every export did before art-daddy/backlog#474 made it once: its picture read, decoded and scaled again for every
+   *  frame. Absent: read, decoded and scaled once per export and that frame repeated for every frame of the video, the same pictures (render.ts).
+   *  A frugal build always draws it this way. In the app only render.ts `spendsExtraMemory` sets it, to compare a plan with its frugal build on the
+   *  same mark: the mark made once holds one picture where this decodes one for every frame, so it is not a setting that spends extra memory. */
+  markEachFrame?: boolean;
   resolution?: ExportResolution;
   quality?: ExportQuality;
   fps?: number;
