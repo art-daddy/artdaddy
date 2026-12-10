@@ -8828,4 +8828,70 @@ mod tests {
     jobs.account_workspace(&jobs.deliveries.lock().unwrap()).unwrap();
     assert!(fired.load(Ordering::SeqCst), "the staging file was never measured");
   }
+
+  // art-daddy/backlog#474 P3, review round 3 (the owner, 10 Dec 2026: "tell our temporary files apart by the export's own
+  // records, not by names"). Only the export's records make an entry one of its own transient entries. A staged input or an
+  // installed part named like one (like a capture, `.tmp`, or like the streamed engine's folder, `native-stream-`) is an input or
+  // a part: when one goes missing between a walk of the scratch listing it and measuring it, the export fails there, the failure
+  // names it, and the step being admitted never starts.
+  #[test]
+  fn a_lookalike_of_the_exports_own_entries_going_missing_fails_the_export_and_names_it() {
+    let mut failures = Vec::new();
+    for (index, missing, staged) in [(0, "native-stream-input.ffconcat", true), (1, ".tmpinput.ffconcat", true),
+      (2, "native-stream-seg0.nut", false), (3, ".tmpseg0.nut", false)] {
+      let dir = tempfile::tempdir().unwrap();
+      let fake = Arc::new(Fake::default());
+      let jobs = Supervisor::new(fake.clone(), Arc::new(|_| {})).with_export_work_root(dir.path().join("work")).unwrap()
+        .with_export_root(dir.path().join("journal")).unwrap();
+      let id = format!("lookalike-{index}");
+      let delivery = jobs.prepare_delivery(id.clone(), "project".into(), dir.path().join(format!("{id}.partial")).to_string_lossy().into(),
+        dir.path().join(format!("{id}.mp4")).to_string_lossy().into(), DeliverySource::Render { paths: vec![] }).unwrap();
+      let first = if staged { "seg0.nut" } else { missing };
+      let mut files = vec![RenderScratchFile { name: "segments.ffconcat".into(),
+        content: format!("ffconcat version 1.0\nfile '{first}'\nfile 'seg1.nut'\n") }];
+      if staged { files.push(RenderScratchFile { name: missing.into(), content: "ffconcat version 1.0\n".into() }); }
+      let scratch = PathBuf::from(jobs.stage_render_scratch(&id, files, vec![]).unwrap());
+      // Each segment's process leaves its part installed, as its capture does when the segment ends well.
+      *fake.during_spawn.lock().unwrap() = Some(Box::new(|spec, _| {
+        if let Some(part) = spec.meta.pointer("/_native_scratch_capture/path").and_then(|path| path.as_str()) {
+          std::fs::write(part, b"part").unwrap();
+        }
+      }));
+      // The first walk that lists the entry, once it is there, finds it gone when it measures it.
+      let taken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+      let once = taken.clone();
+      let folder = scratch.file_name().unwrap().to_owned();
+      let _hook = ScratchWalkHookGuard::install(Arc::new(move |listed: &Path| {
+        if listed.file_name().is_some_and(|name| name == missing) && listed.parent().and_then(Path::file_name) == Some(folder.as_os_str()) &&
+          !once.swap(true, Ordering::SeqCst) {
+          std::fs::remove_file(listed).unwrap();
+        }
+      }));
+      let segment = |part: &str| -> Vec<String> { vec!["-f".into(), "nut".into(), part.into()] };
+      // The export's first admission runs inside its submission, the input's walk among it: a failure there refuses the export.
+      let submitted = jobs.submit(JobSpec { id: id.clone(), lane: EXPORT_LANE.into(), program: "ffmpeg".into(), args: segment(first),
+        steps: vec![segment("seg1.nut"), vec!["-f".into(), "concat".into(), "-i".into(), "segments.ffconcat".into(), delivery.stage_path.clone()]],
+        cwd: Some(scratch.to_string_lossy().into()), meta: serde_json::json!({ "kind": "export" }) });
+      // Every step that starts ends well, until the export has ended.
+      let mut ended = 0;
+      while submitted.is_ok() && state(&jobs, &id).state == JobState::Running && fake.spawned_ids().len() > ended {
+        ended += 1;
+        fake.emit(&id, ProcEvent::Exit(Some(0)));
+      }
+      let (failed, said) = match &submitted {
+        Err(error) => (true, format!("refused at submission: {error}")),
+        Ok(_) => {
+          let job = state(&jobs, &id);
+          (job.state == JobState::Exited && job.code != Some(0), format!("{:?}, code {:?}: {}{}", job.state, job.code, job.stderr_head, job.stderr_tail))
+        }
+      };
+      // An input goes missing while the export is submitted, a part while its second step is admitted: neither step starts.
+      let (started, expected) = (fake.spawned_ids().len(), usize::from(!staged));
+      if !taken.load(Ordering::SeqCst) { failures.push(format!("{missing}: no walk listed it")); }
+      else if !failed { failures.push(format!("{missing}: the export did not fail: {said}")); }
+      else if !said.contains(&format!("export scratch entry '{missing}' went missing")) { failures.push(format!("{missing}: the failure does not name it: {said}")); }
+      else if started != expected { failures.push(format!("{missing}: {started} steps started, {expected} expected")); }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+  }
 }
