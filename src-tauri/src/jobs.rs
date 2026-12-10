@@ -1280,6 +1280,8 @@ fn measured_scratch_usage(path: &Path, exclude: &Path) -> Result<allocation::Inv
       entries += 1;
       if entries > 16384 { return Err("export scratch entry budget exceeded".into()); }
       let child = child.map_err(|error| error.to_string())?;
+      #[cfg(test)]
+      scratch_walk_hook(&child.path());
       let kind = child.file_type().map_err(|error| error.to_string())?;
       if kind.is_symlink() { return Err("export scratch cannot contain symbolic links".into()); }
       if kind.is_dir() {
@@ -1294,6 +1296,38 @@ fn measured_scratch_usage(path: &Path, exclude: &Path) -> Result<allocation::Inv
     }
   }
   Ok(allocation::Inventory { bytes, allocated, entries: entries as u64 + 1, volume })
+}
+
+/// What a test runs inside every walk of a scratch, with each entry the walk has listed and is about to measure: a test holds a
+/// walk there to put another thread's work between the listing and the measuring. Each hook looks only at its own test's paths.
+#[cfg(test)]
+type ScratchWalkHook = Arc<dyn Fn(&Path) + Send + Sync>;
+#[cfg(test)]
+static SCRATCH_WALK_HOOKS: Mutex<Vec<(u64, ScratchWalkHook)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn scratch_walk_hook(listed: &Path) {
+  let hooks = SCRATCH_WALK_HOOKS.lock().unwrap_or_else(|error| error.into_inner()).iter().map(|(_, hook)| hook.clone()).collect::<Vec<_>>();
+  for hook in hooks { hook(listed); }
+}
+
+/// A walk hook, installed until the returned guard is dropped.
+#[cfg(test)]
+struct ScratchWalkHookGuard(u64);
+
+#[cfg(test)]
+impl ScratchWalkHookGuard {
+  fn install(hook: ScratchWalkHook) -> Self {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    SCRATCH_WALK_HOOKS.lock().unwrap_or_else(|error| error.into_inner()).push((id, hook));
+    Self(id)
+  }
+}
+
+#[cfg(test)]
+impl Drop for ScratchWalkHookGuard {
+  fn drop(&mut self) { SCRATCH_WALK_HOOKS.lock().unwrap_or_else(|error| error.into_inner()).retain(|(id, _)| *id != self.0); }
 }
 
 fn scratch_capture(spec: &JobSpec, stage_path: &str, final_step: bool) -> Result<Option<serde_json::Value>, String> {
@@ -1465,6 +1499,8 @@ impl Supervisor {
       for path in std::iter::once(Path::new(&delivery.stage_path)).chain(delivery.copy_scratch_path()?) {
         match std::fs::metadata(path) {
           Ok(metadata) if metadata.is_file() => {
+            #[cfg(test)]
+            scratch_walk_hook(path);
             let usage = allocation::usage(path)?;
             bytes = bytes.checked_add(usage.bytes).ok_or("export staging size overflow")?;
             allocated = allocated.checked_add(usage.allocated).ok_or("export staging allocation size overflow")?;
@@ -8652,5 +8688,84 @@ mod tests {
     for (_, file) in SIDECARS {
       assert!(bins.contains(&format!("binaries/{file}")), "{file} is not bundled: {bins:?}");
     }
+  }
+
+  // art-daddy/backlog#474 P3, review round 2, finding 1. A walk of a scratch lists its entries, then measures each one, and the
+  // export's own transient entries can settle in between. Each case changes the scratch at the moment the walk has listed an
+  // entry and is about to measure it. A capture installed under its own name or removed, or a streamed render's folder removed,
+  // is the scratch changing under the walk: the walk measures the scratch as it is now, as a walk after the change does. A staged
+  // input or an installed part going missing is not: the walk fails, as it always did. And a scratch whose captures never stop
+  // settling fails the walk after a few attempts instead of holding it for ever.
+  #[test]
+  fn a_scratch_walk_measures_through_its_own_entries_settling_and_fails_on_anything_else() {
+    let cases: [(&str, &str, fn(&Path, &Path), bool); 5] = [
+      ("a capture installed", ".tmpcapture", |scratch, listed| std::fs::rename(listed, scratch.join("seg1.nut")).unwrap(), true),
+      ("a capture removed", ".tmpcapture", |_, listed| std::fs::remove_file(listed).unwrap(), true),
+      ("a streamed render's folder removed", "native-stream-render", |_, listed| std::fs::remove_dir_all(listed).unwrap(), true),
+      ("a staged input removed", "segments.ffconcat", |_, listed| std::fs::remove_file(listed).unwrap(), false),
+      ("an installed part removed", "seg0.nut", |_, listed| std::fs::remove_file(listed).unwrap(), false),
+    ];
+    for (case, target, change, measured) in cases {
+      let scratch = tempfile::tempdir().unwrap();
+      std::fs::write(scratch.path().join("segments.ffconcat"), [b'c'; 100]).unwrap();
+      std::fs::write(scratch.path().join("seg0.nut"), [b'p'; 1000]).unwrap();
+      std::fs::write(scratch.path().join(".tmpcapture"), [b't'; 500]).unwrap();
+      std::fs::create_dir(scratch.path().join("native-stream-render")).unwrap();
+      std::fs::write(scratch.path().join("native-stream-render").join("producers.ffconcat"), [b'm'; 50]).unwrap();
+      let root = scratch.path().to_path_buf();
+      let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+      let once = fired.clone();
+      let hook = ScratchWalkHookGuard::install(Arc::new(move |listed: &Path| {
+        if listed.parent() == Some(root.as_path()) && listed.file_name().is_some_and(|name| name == target) && !once.swap(true, Ordering::SeqCst) {
+          change(&root, listed);
+        }
+      }));
+      let walked = measured_scratch_usage(scratch.path(), Path::new(""));
+      drop(hook);
+      assert!(fired.load(Ordering::SeqCst), "{case}: the scratch was never changed");
+      if measured {
+        let walked = walked.unwrap_or_else(|error| panic!("{case}: the walk failed: {error}"));
+        let after = measured_scratch_usage(scratch.path(), Path::new("")).unwrap();
+        assert_eq!((walked.bytes, walked.allocated, walked.entries), (after.bytes, after.allocated, after.entries), "{case}");
+      } else {
+        assert!(walked.is_err(), "{case}: the walk measured past a missing entry");
+      }
+    }
+
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::write(scratch.path().join(".tmp0"), b"t").unwrap();
+    let root = scratch.path().to_path_buf();
+    let renames = Arc::new(AtomicU32::new(0));
+    let counted = renames.clone();
+    let _hook = ScratchWalkHookGuard::install(Arc::new(move |listed: &Path| {
+      if listed.parent() == Some(root.as_path()) && listed.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".tmp")) {
+        let next = counted.fetch_add(1, Ordering::SeqCst) + 1;
+        std::fs::rename(listed, root.join(format!(".tmp{next}"))).unwrap();
+      }
+    }));
+    let error = measured_scratch_usage(scratch.path(), Path::new("")).unwrap_err();
+    assert!(error.contains("kept changing"), "{error}");
+    assert!(renames.load(Ordering::SeqCst) < 32, "the walk went on for {} changes", renames.load(Ordering::SeqCst));
+  }
+
+  // The same rule for the export files measured beside the scratches (each export's staging file, a copy's pending output): one
+  // installed or removed between being found and being measured is absent, as one that is not there at all, and the measurement
+  // of the workspace (every step's admission takes it) goes on.
+  #[test]
+  fn an_export_file_settling_while_the_workspace_is_measured_is_absent_not_a_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = Supervisor::new(Arc::new(Fake::default()), Arc::new(|_| {})).with_export_work_root(dir.path().join("work")).unwrap()
+      .with_export_root(dir.path().join("journal")).unwrap();
+    let delivery = jobs.prepare_delivery("settling".into(), "project".into(), dir.path().join("settling.partial").to_string_lossy().into(),
+      dir.path().join("settling.mp4").to_string_lossy().into(), DeliverySource::Render { paths: vec![] }).unwrap();
+    let stage = PathBuf::from(&delivery.stage_path);
+    assert!(stage.is_file());
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let once = fired.clone();
+    let _hook = ScratchWalkHookGuard::install(Arc::new(move |seen: &Path| {
+      if seen == stage && !once.swap(true, Ordering::SeqCst) { std::fs::remove_file(seen).unwrap(); }
+    }));
+    jobs.account_workspace(&jobs.deliveries.lock().unwrap()).unwrap();
+    assert!(fired.load(Ordering::SeqCst), "the staging file was never measured");
   }
 }

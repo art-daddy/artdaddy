@@ -434,6 +434,61 @@ fn the_view_names_the_first_step_not_yet_done() {
   seen(4);
 }
 
+// art-daddy/backlog#474 P3, review round 2, finding 2. A page that reloads while steps run at once learns every step already done,
+// not only those below `step`. One slow segment holds the first step not yet done while three later ones end, each starting the
+// next: at every point the view a reloading page reads (jobs_list) lets it count exactly the steps that ended well (every step below
+// `step`, and those its meta names as done above it), never one that still runs or failed. Counting only those below `step`, its
+// bar would come back with none of the later segments in it (here 0 of 5 segments instead of 3) and stay short until the slow one
+// ended or the join started.
+#[test]
+fn a_page_that_reloads_beside_a_slow_step_counts_every_step_already_done() {
+  let dir = tempfile::tempdir().unwrap();
+  let recorder = Arc::new(Recorder::default());
+  let jobs = traced(&recorder, dir.path());
+  // What a page that reloads now counts as over: every step below `step`, and every step the view's meta names as done (the key
+  // P2's reader is given, art-daddy/artdaddy#171).
+  let counted = |id: &str| {
+    let view = shown(&jobs, id);
+    let mut over = (0..view["step"].as_u64().unwrap()).collect::<std::collections::BTreeSet<_>>();
+    if let Some(done) = view["meta"]["_native_steps_done"].as_array() { over.extend(done.iter().map(|step| step.as_u64().unwrap())); }
+    over.into_iter().collect::<Vec<_>>()
+  };
+
+  let parts = ["audio.nut", "seg1.nut", "seg2.nut", "seg3.nut", "seg4.nut", "seg5.nut"];
+  let mut spec = admitted(&jobs, dir.path(), "reload", &parts);
+  parallel(&mut spec, 2, 0, 5);
+  jobs.submit(spec).unwrap();
+  let mut ended_well = Vec::new();
+  for (part, next) in [("audio.nut", "seg2.nut"), ("seg2.nut", "seg3.nut"), ("seg3.nut", "seg4.nut"), ("seg4.nut", "seg5.nut")] {
+    recorder.exit(recorder.pid_of(part).unwrap(), 0);
+    ended_well.push(parts.iter().position(|one| *one == part).unwrap() as u64);
+    assert_eq!(recorder.running(), ["seg1.nut", next], "the slow segment and the next one run");
+    assert_eq!(view(&jobs, "reload").step, 1, "the slow segment is the first step not yet done");
+    assert_eq!(counted("reload"), ended_well, "a page that reloads now counts other steps than those that ended well");
+  }
+  recorder.exit(recorder.pid_of("seg5.nut").unwrap(), 0);
+  ended_well.push(5);
+  assert_eq!(counted("reload"), ended_well);
+  recorder.exit(recorder.pid_of("seg1.nut").unwrap(), 0);
+  assert_eq!(recorder.running(), ["reload.partial"], "the join runs once the slow segment has ended");
+  assert_eq!(counted("reload"), [0, 1, 2, 3, 4, 5]);
+  recorder.exit(recorder.pid_of("reload.partial").unwrap(), 0);
+  assert_eq!(view(&jobs, "reload").code, Some(0));
+
+  // A step that fails is never counted, nor the slow one being stopped because of it.
+  let mut spec = admitted(&jobs, dir.path(), "reload-fails", &["audio.nut", "seg1.nut", "seg2.nut", "seg3.nut"]);
+  parallel(&mut spec, 2, 0, 3);
+  jobs.submit(spec).unwrap();
+  let pid = |part: &str| recorder.processes.lock().unwrap().iter().rev().find(|(_, output, _)| output == part).map(|(pid, _, _)| *pid).unwrap();
+  recorder.exit(pid("audio.nut"), 0);
+  recorder.exit(pid("seg2.nut"), 0);
+  recorder.exit(pid("seg3.nut"), 1);
+  assert_eq!(view(&jobs, "reload-fails").state, JobState::Running, "the slow segment is still being stopped");
+  assert_eq!(counted("reload-fails"), [0, 2]);
+  recorder.exit(pid("seg1.nut"), 255);
+  assert_ne!(view(&jobs, "reload-fails").code, Some(0));
+}
+
 /// What `a_sequence_without_parallel_steps_runs_exactly_as_it_did_before` printed on staging c9f79d60, line by line.
 const UNCHANGED_TRACE: &[&str] = &[
   r#"changed trace-ok Queued step=0 code=None killed=false committed=false"#,
