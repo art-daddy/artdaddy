@@ -29,6 +29,11 @@ export const SEGMENT_BITS_PER_PIXEL = 0.3;
 /** One second of today's continuous sound as the segments' sound step writes it: lossless 64-bit samples, two channels at 48 kHz. */
 export const SOUND_BYTES_PER_SECOND = 48_000 * 2 * 8;
 
+/** How many segments the app process may encode at once: the job's `renderParallel` width (render.ts `prepareRenderSubmission`; the app process
+ *  runs that many side by side, art-daddy/artdaddy#172). Each segment's clip decoders are budgeted on this share of the export's memory ceiling
+ *  (render.ts `segmentedChipPlan`, decoderBudget.ts), so that the segments running at once hold no more than one command may. */
+export const SEGMENTS_AT_ONCE = 2;
+
 /** What the rule reads about one export, as its planner knows it. */
 export interface SegmentFacts {
   /** The engine policy the export asked for: only the Automatic one segments, never an engine chosen by hand. */

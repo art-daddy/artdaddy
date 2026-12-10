@@ -12,7 +12,10 @@
 // never gives fewer threads than today's rule. A thread count changes how a frame is decoded, never what it is.
 //
 // Where it applies (render.ts `buildSingleRenderCommand`): only a one-pass command the graphics chip encodes, where the clips' decoders set the
-// pace. Measured in the app, same-window pairs on this PC (8 Dec 2026): that 2-minute edit on the chip took 44 to 64 s against 84 to 108 s. Where
+// pace, and the segments of a long export (exportSegments.ts), each budgeted on its share of the ceiling (`SEGMENTS_AT_ONCE` may run at once):
+// no final paces a segment either, and one segment of a 10-minute vertical edit on the chip took 40.0 s on one thread a clip against 19.6 s on
+// four, every packet the chip made the same (E-THREADS, 10 Dec 2026). Measured in the app, same-window pairs on this PC (8 Dec 2026): that
+// 2-minute edit on the chip took 44 to 64 s against 84 to 108 s. Where
 // x264 encodes, it is the slowest stage and takes every processor it can, and in a streamed export the final paces its parts: there the same
 // threads took processor time from them, so the edit on x264 took 110 to 137 s against 101 to 111 s and a 10-minute vertical edit streamed on the
 // chip 619 to 755 s against 506 to 568 s. Those commands keep today's counts.

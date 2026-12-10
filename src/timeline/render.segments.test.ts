@@ -6,8 +6,10 @@
 import { describe, expect, it } from "vitest";
 
 import { DECODED_FRAME_FIELD } from "./decodedFrames";
+import { DECODER_SHARE, FFMPEG_AUTO_THREADS, FRAMES_PER_THREAD } from "./decoderBudget";
 import { deliveredPicture, dialogCalibrationEngine } from "./exportOptions";
 import { GIB, ceilingBytes } from "./exportPlan";
+import { SEGMENTS_AT_ONCE } from "./exportSegments";
 import type { Timeline } from "./model";
 import {
   buildRenderCommand,
@@ -323,18 +325,83 @@ describe("the ways back from a segmented export are today's commands", () => {
     expect(gentle.segments).toEqual({ count: 2, frames: [1200, 1200] });
   });
 
-  it("a memory ceiling leaves it as it is: its segments keep their producers' decoder threads, as today's streamed export does", () => {
+  it("under a memory ceiling only its segments' clip decoders take more threads, so many segments at once within one command's share, and the ways back stay today's", () => {
     // The clips' sources described as the export's load describes them, so the decoder budget (fix 3) has frames to count.
+    const FRAME = { width: 1080, height: 1920, pixFmt: "yuv420p" };
     const described = structuredClone(LONG) as Any;
-    for (const clip of described.tracks[0].clips)
-      clip[DECODED_FRAME_FIELD] = { width: 1080, height: 1920, pixFmt: "yuv420p" };
+    for (const clip of described.tracks[0].clips) clip[DECODED_FRAME_FIELD] = FRAME;
     const plan = build(described);
-    expect(plan.segments?.count).toBe(2);
-    for (const free of [64, 32, 3])
-      expect(rebuildWithin(plan, ceilingBytes(free * GIB))).toBe(plan);
-    expect(ladderOf(plan), "no gentler rung either, as today's streamed export has none").toEqual([
-      0,
-    ]);
+    expect(plan.segments?.count, "drawn in segments").toBe(2);
+    const clipPaths = new Set(
+      described.tracks[0].clips.map((clip: Any) => clip.media_ref as string),
+    );
+    /** Each input of a command with its decoder threads (null: none named) and its other options. */
+    const decoders = (args: string[]) =>
+      inputsOf(args).map((input) => {
+        const options = input.slice(0, -2);
+        const at = options.lastIndexOf("-threads:v");
+        return {
+          path: input[input.length - 1],
+          threads: at >= 0 ? Number(options[at + 1]) : null,
+          rest: at >= 0 ? [...options.slice(0, at), ...options.slice(at + 2)] : options,
+        };
+      });
+    const roomiest: number[] = [];
+    for (const free of [64, 32, 8, 3]) {
+      const ceiling = ceilingBytes(free * GIB);
+      const what = `${free} GiB free`;
+      const within = rebuildWithin(plan, ceiling)!;
+      // The sound, the join, the graphs and every list are the plan's; so are the segments but for their clips' decoder threads.
+      expect(within.args, what).toEqual(plan.args);
+      expect(within.steps![0], what).toEqual(plan.steps![0]);
+      expect(within.assFiles, what).toEqual(plan.assFiles);
+      expect(within.segments, what).toEqual(plan.segments);
+      let held = 0;
+      for (const [index, step] of within.steps!.entries()) {
+        if (step.role !== "segment") continue;
+        const before = decoders(plan.steps![index].args);
+        const after = decoders(step.args);
+        expect(
+          after.map((one) => [one.path, one.rest]),
+          `${what}: segment ${index}`,
+        ).toEqual(before.map((one) => [one.path, one.rest]));
+        expect(
+          step.args.slice(step.args.lastIndexOf("-i") + 2),
+          `${what}: segment ${index}`,
+        ).toEqual(plan.steps![index].args.slice(plan.steps![index].args.lastIndexOf("-i") + 2));
+        let segmentHeld = 0;
+        after.forEach((input, at) => {
+          if (!clipPaths.has(input.path)) {
+            expect(input.threads, `${what}: ${input.path} is not a clip's video`).toBe(
+              before[at].threads,
+            );
+            return;
+          }
+          // Never fewer than the producer's one thread; ffmpeg's own count (none named) is at most its sixteen.
+          const threads = input.threads ?? FFMPEG_AUTO_THREADS;
+          expect(threads, `${what}: ${input.path}`).toBeGreaterThanOrEqual(1);
+          segmentHeld += threads * FRAME.width * FRAME.height * 1.5 * FRAMES_PER_THREAD;
+          if (free === 64) roomiest.push(threads);
+        });
+        held = Math.max(held, segmentHeld);
+      }
+      // As many segments as may run at once hold no more decoded frames than one command may (decoderBudget.ts).
+      expect(held * SEGMENTS_AT_ONCE, what).toBeLessThanOrEqual(DECODER_SHARE * ceiling);
+      // The ways back are today's: its frugal build is today's streamed lean command, and it spends extra memory.
+      expect(JSON.stringify(rebuildFrugal(within)), what).toBe(
+        JSON.stringify(build(described, { ...DELIVERABLE, frugal: true })),
+      );
+      expect(spendsExtraMemory(within), what).toBe(true);
+    }
+    // A PC with room gives the clips more than one thread, and a gentler rung gives them fewer again.
+    expect(Math.min(...roomiest)).toBeGreaterThan(1);
+    const roomy = rebuildWithin(plan, ceilingBytes(64 * GIB))!;
+    expect(ladderOf(roomy).length).toBeGreaterThan(1);
+    // Without a ceiling, the producer's one thread a clip, and no gentler rung.
+    for (const step of plan.steps!.filter((one) => one.role === "segment"))
+      for (const input of decoders(step.args))
+        if (clipPaths.has(input.path)) expect(input.threads).toBe(1);
+    expect(ladderOf(plan)).toEqual([0]);
   });
 });
 
