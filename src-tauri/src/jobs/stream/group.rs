@@ -29,6 +29,10 @@ const LINE_LIMIT: usize = 8 * 1024;
 pub struct Group {
   control: Arc<Control>,
   scratch: Arc<ScratchTally>,
+  /// Each step's own process as the group started it, kept from before its waiter can reap it: the tests watch a process
+  /// through it, never through its id, which the system may give to another process once it has ended.
+  #[cfg(test)]
+  spawned: std::sync::Mutex<Vec<(usize, Arc<shared_child::SharedChild>)>>,
 }
 
 impl Group {
@@ -43,7 +47,7 @@ impl Group {
     let control = Arc::new(control.with_pc_floor(pc_floor_enabled(spec)));
     control.watch();
     if activity::wanted(spec) { activity::start(&control, observer); }
-    Ok(Arc::new(Self { control, scratch }))
+    Ok(Arc::new(Self { control, scratch, #[cfg(test)] spawned: Default::default() }))
   }
 
   /// Start step `step` of the job, `spec` being that step's own command with the native contract the supervisor gave it. Its
@@ -71,6 +75,8 @@ impl Group {
       Err(error) => return Err(match capture { Some(capture) => capture.abort(error), None => error }),
     };
     let pid = worker.child().id();
+    #[cfg(test)]
+    self.spawned.lock().unwrap_or_else(|error| error.into_inner()).push((step, process.clone()));
     let key = (spec.id.clone(), pid);
     registry.lock().unwrap_or_else(|error| error.into_inner()).insert(key.clone(), self.control.clone());
     let group = self.clone();
@@ -282,45 +288,20 @@ mod tests {
     Group::with_control(spec, Arc::new(|_| {}), Control::with_limits(None, None, limits).unwrap()).unwrap()
   }
 
-  /// A process a test started, watched through a handle of its own, opened while the process surely runs. Windows gives a freed
-  /// process id to the next process at once, so asking about the id after the process has ended can find another one (a busy
-  /// machine did, in this file's first runs); the handle always means this process.
-  struct Watched {
-    #[cfg(windows)]
-    handle: std::os::windows::io::OwnedHandle,
-    #[cfg(not(windows))]
-    pid: u32,
-  }
+  /// A process a test started, watched through the very child its group started (`Group::spawned`, kept from before its waiter
+  /// could reap it), never through its process id: the system may give a freed id to another process at once (a busy machine
+  /// did, in this file's first runs), and a process that failed fast may be gone before its start has even returned.
+  struct Watched(Arc<shared_child::SharedChild>);
 
   impl Watched {
-    fn new(pid: u32) -> Self {
-      #[cfg(windows)]
-      {
-        use std::os::windows::io::FromRawHandle;
-        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
-        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        assert!(!raw.is_null(), "process {pid} could not be watched: {}", std::io::Error::last_os_error());
-        Self { handle: unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(raw) } }
-      }
-      #[cfg(not(windows))]
-      {
-        Self { pid }
-      }
+    /// The process `group` started for step `step` (each step starts once in a group).
+    fn of(group: &Group, step: usize) -> Self {
+      let spawned = group.spawned.lock().unwrap();
+      Self(spawned.iter().rev().find(|(started, _)| *started == step).map(|(_, child)| child.clone()).expect("the group started that step"))
     }
 
-    /// Still running: on Windows its handle is not yet signalled (an ended process signals it, whoever else holds one).
-    fn alive(&self) -> bool {
-      #[cfg(windows)]
-      {
-        use std::os::windows::io::AsRawHandle;
-        unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(self.handle.as_raw_handle(), 0) != 0 }
-      }
-      #[cfg(not(windows))]
-      {
-        let mut system = sysinfo::System::new();
-        system.refresh_process_specifics(sysinfo::Pid::from_u32(self.pid), sysinfo::ProcessRefreshKind::new())
-      }
-    }
+    /// Still running: its own child has no exit status yet.
+    fn alive(&self) -> bool { matches!(self.0.try_wait(), Ok(None)) }
   }
 
   // The memory of steps that run at once is accounted once: two steps are held to ONE commit budget (one job object, the
@@ -367,15 +348,16 @@ mod tests {
     let (exits, ended) = mpsc::channel();
     let registry: Registry = Arc::default();
     let workspace = Workspace::new(20_000_000_000);
-    let first = Watched::new(shared.spawn(&std::env::current_exe().unwrap(), &spec, 1, heard.observer(1, exits.clone()),
-      registry.clone(), workspace.clone()).unwrap());
+    shared.spawn(&std::env::current_exe().unwrap(), &spec, 1, heard.observer(1, exits.clone()), registry.clone(), workspace.clone())
+      .unwrap();
+    let first = Watched::of(&shared, 1);
     heard.wait_for(1, "touched");
     // One step alone keeps under the limit: the group lets it run.
     std::thread::sleep(Duration::from_millis(400));
     assert!(heard.code(1).is_none() && first.alive(), "one step alone was stopped: {}", heard.said(1));
     let started = Instant::now();
-    let second = Watched::new(shared.spawn(&std::env::current_exe().unwrap(), &spec, 2, heard.observer(2, exits), registry.clone(),
-      workspace).unwrap());
+    shared.spawn(&std::env::current_exe().unwrap(), &spec, 2, heard.observer(2, exits), registry.clone(), workspace).unwrap();
+    let second = Watched::of(&shared, 2);
     let mut ended_steps = (0..2).map(|_| ended.recv_timeout(Duration::from_secs(15)).expect("a step was never stopped")).collect::<Vec<_>>();
     ended_steps.sort();
     assert_eq!(ended_steps, [1, 2]);
@@ -433,8 +415,9 @@ mod tests {
     let workspace = Workspace::new(20_000_000_000);
     let mut held = member("one-failure", holding.path(), Some("seg1.nut"));
     held.meta["_native_scratch_capture"] = serde_json::json!({ "path": holding.path().join("seg1.nut"), "used": 0, "limit": 1_000_000 });
-    let holder = Watched::new(shared.spawn(&std::env::current_exe().unwrap(), &held, 1, heard.observer(1, exits.clone()),
-      registry.clone(), workspace.clone()).unwrap());
+    shared.spawn(&std::env::current_exe().unwrap(), &held, 1, heard.observer(1, exits.clone()), registry.clone(), workspace.clone())
+      .unwrap();
+    let holder = Watched::of(&shared, 1);
     let temporary = || std::fs::read_dir(holding.path()).unwrap().filter(|entry| entry.as_ref().unwrap().file_name().to_string_lossy()
       .starts_with(".tmp")).count();
     assert_eq!(temporary(), 1, "the holding step's capture is open");
@@ -471,7 +454,7 @@ mod tests {
       spec.meta["_native_scratch_capture"] = serde_json::json!({ "path": scratch.path().join(part), "used": 0, "limit": 1_000_000 });
       pids.push(shared.spawn(&std::env::current_exe().unwrap(), &spec, step, heard.observer(step, exits.clone()), registry.clone(),
         workspace.clone()).unwrap());
-      watched.push(Watched::new(*pids.last().unwrap()));
+      watched.push(Watched::of(&shared, step));
     }
     std::thread::sleep(Duration::from_millis(300));
     assert!(watched.iter().all(Watched::alive));
@@ -562,21 +545,29 @@ mod tests {
     }
     fn spawn_member(&self, spec: &JobSpec, step: usize, on_event: Observer, workspace: Arc<Workspace>, group: Option<&StepGroup>)
       -> Result<u32, String> {
-      let pid = group.ok_or("no shared control")?.0.spawn(&ffmpeg(), spec, step, on_event, self.registry.clone(), workspace)?;
-      self.members.lock().unwrap().push((step, Watched::new(pid)));
+      let group = group.ok_or("no shared control")?;
+      let pid = group.0.spawn(&ffmpeg(), spec, step, on_event, self.registry.clone(), workspace)?;
+      self.members.lock().unwrap().push((step, Watched::of(&group.0, step)));
       Ok(pid)
     }
     fn kill(&self, id: &str, pid: u32) { let _ = super::super::cancel(&self.registry, id, pid); }
   }
 
-  /// A real export of two segments and a join, through the supervisor and the bundled ffmpeg: segment 0 and 1 are `seconds`
-  /// of two test patterns, read at their own pace (`-re`), so each takes that long; the join copies them into the staging file.
-  /// `parallel` asks for the two segments at once. Returns the supervisor, the spawner, the job's id, the staging file, the
-  /// scratch, every notice and the job's end.
+  /// A real export of segments and a join, through the supervisor and the bundled ffmpeg: each segment is a test pattern
+  /// (`PATTERNS`, in order) of its own length in seconds, read at its own pace (`-re`), so it takes that long, through its own
+  /// filter; the join copies them into the staging file. `parallel` asks for the segments two at once. Returns the supervisor, the
+  /// spawner, the job's id, the staging file, the scratch, every notice and the job's end.
   struct RealRun { jobs: Supervisor, spawner: Arc<Bundled>, id: String, stage: std::path::PathBuf, destination: std::path::PathBuf,
     scratch: std::path::PathBuf, notices: Arc<Mutex<Vec<(Instant, String)>>>, ended: mpsc::Receiver<JobView>, _dir: tempfile::TempDir }
 
+  const PATTERNS: [&str; 3] = ["testsrc2", "testsrc", "rgbtestsrc"];
+
+  /// Two segments of `seconds` each, the second through `second_filter`.
   fn real_run(name: &str, seconds: &str, second_filter: &str, parallel: bool) -> RealRun {
+    real_segments(name, &[(seconds, "null"), (seconds, second_filter)], parallel)
+  }
+
+  fn real_segments(name: &str, segments: &[(&str, &str)], parallel: bool) -> RealRun {
     let dir = tempfile::tempdir().unwrap();
     let spawner = Arc::new(Bundled::default());
     let notices = Arc::new(Mutex::new(Vec::new()));
@@ -591,18 +582,21 @@ mod tests {
     let destination = dir.path().join(format!("{name}.nut"));
     jobs.prepare_delivery(name.into(), "real-project".into(), stage.to_string_lossy().into(), destination.to_string_lossy().into(),
       DeliverySource::Render { paths: Vec::new() }).unwrap();
+    let parts = segments.iter().enumerate().map(|(index, (seconds, _))| format!("file 'seg{index}.nut'\nduration {seconds}\n"))
+      .collect::<String>();
     let scratch = std::path::PathBuf::from(jobs.stage_render_scratch(name, vec![RenderScratchFile { name: "segments.ffconcat".into(),
-      content: format!("ffconcat version 1.0\nfile 'seg0.nut'\nduration {seconds}\nfile 'seg1.nut'\nduration {seconds}\n") }], vec![]).unwrap());
-    let segment = |pattern: &str, filter: &str, output: &str| strings(&["-y", "-nostdin", "-v", "error", "-progress", "pipe:1", "-re",
-      "-f", "lavfi", "-i", &format!("{pattern}=s=320x180:r=30:d={seconds}"), "-vf", filter, "-c:v", "ffv1", "-pix_fmt", "yuv420p",
-      "-f", "nut", output]);
+      content: format!("ffconcat version 1.0\n{parts}") }], vec![]).unwrap());
+    let segment = |index: usize, seconds: &str, filter: &str| strings(&["-y", "-nostdin", "-v", "error", "-progress", "pipe:1", "-re",
+      "-f", "lavfi", "-i", &format!("{}=s=320x180:r=30:d={seconds}", PATTERNS[index]), "-vf", filter, "-c:v", "ffv1", "-pix_fmt",
+      "yuv420p", "-f", "nut", &format!("seg{index}.nut")]);
     let staged = stage.to_string_lossy().into_owned();
-    let mut spec = JobSpec { id: name.into(), lane: "export".into(), program: "ffmpeg".into(),
-      args: segment("testsrc2", "null", "seg0.nut"),
-      steps: vec![segment("testsrc", second_filter, "seg1.nut"), strings(&["-y", "-nostdin", "-v", "error", "-f", "concat", "-safe", "1",
-        "-i", "segments.ffconcat", "-map", "0:v:0", "-c", "copy", "-f", "nut", &staged])],
+    let mut commands = segments.iter().enumerate().map(|(index, (seconds, filter))| segment(index, seconds, filter)).collect::<Vec<_>>();
+    commands.push(strings(&["-y", "-nostdin", "-v", "error", "-f", "concat", "-safe", "1", "-i", "segments.ffconcat", "-map", "0:v:0",
+      "-c", "copy", "-f", "nut", &staged]));
+    let args = commands.remove(0);
+    let mut spec = JobSpec { id: name.into(), lane: "export".into(), program: "ffmpeg".into(), args, steps: commands,
       cwd: Some(scratch.to_string_lossy().into_owned()), meta: serde_json::json!({ "kind": "export", "pcFloor": false }) };
-    if parallel { spec.meta["renderParallel"] = serde_json::json!({ "width": 2, "independent": [0, 1] }); }
+    if parallel { spec.meta["renderParallel"] = serde_json::json!({ "width": 2, "independent": [0, segments.len() - 1] }); }
     jobs.submit(spec).unwrap();
     RealRun { jobs, spawner, id: name.into(), stage, destination, scratch, notices, ended, _dir: dir }
   }
@@ -698,5 +692,57 @@ mod tests {
     assert!(!run.stage.exists() || std::fs::metadata(&run.stage).unwrap().len() == 0, "the join ran");
     let left = std::fs::read_dir(&run.scratch).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
     assert_eq!(left, ["segments.ffconcat"]);
+  }
+
+  /// What the walk held by `a_capture_installed_while_the_next_segment_is_admitted_does_not_fail_the_export` saw.
+  #[derive(Clone, Copy, Default)]
+  struct HeldWalk { held: bool, third_already_there: bool, installed_while_held: bool }
+
+  // art-daddy/backlog#474 P3, review round 2, finding 1. Three segments, two at once: when the first of segments 0 and 1 ends, the
+  // third is admitted while the other still runs, and its admission measures the scratch (the export workspace, the room left in
+  // the scratch, its capture's start), each walk listing the scratch's entries and then measuring each one. The first walk to list
+  // the running segment's capture (its `.tmp*` file) once the other's part is installed is held between the two until the running
+  // segment has ended and its capture has been installed under its own name, then let go: the name it listed is gone. That is one
+  // of the export's own captures settling, not a part or an input going missing, so the export goes on and is delivered whole.
+  #[test]
+  fn a_capture_installed_while_the_next_segment_is_admitted_does_not_fail_the_export() {
+    let name = "real-settle";
+    let seen = Arc::new(Mutex::new(HeldWalk::default()));
+    let watch = seen.clone();
+    let _hook = super::super::super::ScratchWalkHookGuard::install(Arc::new(move |listed: &Path| {
+      let Some(scratch) = listed.parent() else { return };
+      let ours = scratch.file_name().is_some_and(|folder| folder.to_string_lossy().starts_with(&format!("render-{name}-")));
+      if !ours || !listed.file_name().is_some_and(|file| file.to_string_lossy().starts_with(".tmp")) { return; }
+      let installed = |part: &str| scratch.join(part).exists();
+      {
+        let mut seen = watch.lock().unwrap();
+        if seen.held || installed("seg0.nut") == installed("seg1.nut") { return; }
+        seen.held = true;
+        seen.third_already_there = installed("seg2.nut");
+      }
+      let until = Instant::now() + Duration::from_secs(30);
+      while !(installed("seg0.nut") && installed("seg1.nut")) && Instant::now() < until { std::thread::sleep(Duration::from_millis(10)); }
+      watch.lock().unwrap().installed_while_held = installed("seg0.nut") && installed("seg1.nut");
+    }));
+    let run = real_segments(name, &[("1", "null"), ("3", "null"), ("1", "null")], true);
+    let job = run.ended.recv_timeout(Duration::from_secs(60)).expect("the export ended");
+    let seen = *seen.lock().unwrap();
+    assert!(seen.held, "no walk listed a running segment's capture once the other segment's part was installed");
+    assert!(!seen.third_already_there, "the held walk was not the third segment's admission");
+    assert!(seen.installed_while_held, "the running segment's capture was not installed while the walk was held");
+    assert_eq!(job.code, Some(0), "the export failed: {}{}", job.stderr_head, job.stderr_tail);
+    assert!(!job.killed);
+    let members = run.spawner.members.lock().unwrap();
+    assert_eq!(members.iter().map(|(step, _)| *step).collect::<Vec<_>>(), [0, 1, 2]);
+    assert!(!members.iter().any(|(_, watched)| watched.alive()), "a segment outlived the export");
+    drop(members);
+    // Delivered whole: the file holds every picture of the three segments, in order.
+    let parts = (0..3).flat_map(|index| frames(&run.scratch.join(format!("seg{index}.nut")))).collect::<Vec<_>>();
+    assert_eq!(parts.len(), 320 * 180 * 3 / 2 * 30 * 5);
+    run.jobs.verify_delivery(&run.id).unwrap();
+    run.jobs.publish_delivery(&run.id).unwrap();
+    assert!(frames(&run.destination) == parts, "the delivered file is not the three segments joined");
+    assert!(run.jobs.complete_delivery(&run.id).unwrap());
+    assert!(!run.scratch.exists() && !run.stage.exists());
   }
 }

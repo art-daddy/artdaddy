@@ -27,7 +27,7 @@ impl ManifestScratch {
     let usage = super::measured_scratch_usage(cwd, Path::new(""))?;
     workspace.account_allocated(key, usage)?;
     let charge = workspace.reserve_in(key, 0, entries, usage.volume)?;
-    let directory = tempfile::Builder::new().prefix("native-stream-").tempdir_in(cwd).map_err(|error| error.to_string())?;
+    let directory = tempfile::Builder::new().prefix(super::STREAM_SCRATCH_PREFIX).tempdir_in(cwd).map_err(|error| error.to_string())?;
     let scratch = Self { owned: Some((directory, charge)) };
     #[cfg(unix)]
     {
