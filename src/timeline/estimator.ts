@@ -45,7 +45,9 @@ import {
   dialogCalibrationEngine,
   estimateExport,
   estimateExportFromHistory,
+  exceedsOnePass,
   executionEngineOf,
+  finalEncoderKind,
   finalEncoderPolicy,
   processorPopulationOf,
   type CalibrationEngine,
@@ -169,11 +171,18 @@ function readBase(req: EstimateRequest): Base | null {
       ? (route.chipMaker as ChipMaker)
       : null;
   const mode = maker ? "fast" : "quality";
+  // The population the history is read from (a segmented export's own runs), and the engine the price reads: the plan's where the caller
+  // knows it, else the dialog's readings of the project, the engine as before segments were measured apart.
+  const known =
+    req.engine !== undefined && CALIBRATION_ENGINES.includes(req.engine) ? req.engine : null;
   const population: CalibrationEngine =
-    req.engine !== undefined && CALIBRATION_ENGINES.includes(req.engine)
-      ? req.engine
-      : dialogCalibrationEngine(workload, picture, mode, { chip: maker });
-  const engine = executionEngineOf(population);
+    known ?? dialogCalibrationEngine(workload, picture, mode, { chip: maker });
+  const engine: ExportEngine =
+    known !== null
+      ? executionEngineOf(known)
+      : exceedsOnePass(workload, workload, finalEncoderKind(picture, mode, { chip: maker }))
+        ? "partition-pipes-v1"
+        : "file-sequence-v1";
   const { encoder } = finalEncoderPolicy(picture, engine, mode, {
     chip: maker,
     faster: route.faster === true,
@@ -438,7 +447,12 @@ function measuredFor(
 function fromHistory(context: Context, route: Route): HonestEstimate | null {
   const { base } = context;
   const family = familyOf(base.encoder);
-  const own = measuredFor(base, base.encoder);
+  // A segmented export this PC has not run yet reads the streamed export it replaces, as 0.27.0's reading does (exportOptions.ts).
+  const own =
+    measuredFor(base, base.encoder) ??
+    (base.population === "segments-v1"
+      ? measuredFor(base, base.encoder, "partition-pipes-v1")
+      : null);
   if (own) {
     const high = RANGE.history.high * own.max;
     const low = Math.min(own.min, RANGE.history.low * own.max);

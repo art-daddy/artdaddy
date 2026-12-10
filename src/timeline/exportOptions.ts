@@ -184,8 +184,9 @@ export type CalibrationTiming = "watched" | "disproved";
 /** Which population of this PC's measurements an export's time, memory and size are kept under and read from: the engine that runs it, except
  *  a long export drawn in segments (exportSegments.ts), which is `segments-v1` whatever runs its steps. Its steps run as a plain sequence on the
  *  one-pass engine's backend (its selection's `file-sequence-v1`), so the backend cannot say it: a segmented run kept under the backend shared a
- *  key with real one-pass runs of the same shape, and a dialog that reads a long 4K export as streamed never read it (review of #170, S4). Local
- *  only: what the app reports names the engine as it did ("one_pass"), with no new value (exportQueue.ts). The plan's own is render.ts
+ *  key with real one-pass runs of the same shape, and a dialog that reads a long 4K export as streamed never read it (review of #170, S4). Until
+ *  this PC has a segmented run of a kind, its estimate is the streamed export's time and file ({@link estimateExport}), and its memory nobody's.
+ *  Local only: what the app reports names the engine as it did ("one_pass"), with no new value (exportQueue.ts). The plan's own is render.ts
  *  `calibrationEngineOf`; the Export dialog's reading of it from the project, before a plan exists, is {@link dialogCalibrationEngine}. */
 export type CalibrationEngine = ExportEngine | "segments-v1";
 
@@ -436,8 +437,7 @@ function encoderGain(encoder: ExportEncoder): number {
 }
 
 /** The processor's normal setting that an encoder is measured against: the same threading, so a streamed 4K export is
- *  compared with the two-thread processor run it would have been. `engine` is the population the processor's run is kept
- *  under ({@link processorPopulationOf}). */
+ *  compared with the two-thread processor run it would have been. */
 function processorEquivalent(
   encoder: ExportEncoder,
   engine: CalibrationEngine,
@@ -491,7 +491,9 @@ export function guessExportSeconds(
  *  graphics chip, the faster setting) is estimated from the processor's measurement of the same export when this PC has
  *  one, divided by the cautious gain: a ten-minute export is never "eight seconds" on a chip that has not run here. Only
  *  the time is inferred; sizes and memory are not claimed for an encoder that has not run on this PC. An export drawn in
- *  segments is read from segmented runs only; the processor's run of it is a streamed one. */
+ *  segments is read from segmented runs; until this PC has one of its kind, its time and file are those of the streamed
+ *  export it replaces (the same project on today's path), and its memory is unknown: the segments read their clips on
+ *  other threads, so no other population's peak speaks for theirs. */
 export function estimateExport(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
@@ -502,16 +504,30 @@ export function estimateExport(
 ): ExportEstimates {
   const measured = estimateExportFromHistory(workload, output, quality, engine, history, encoder);
   if (measured.seconds !== null) return measured;
+  if (engine === "segments-v1") {
+    const streamed = estimateExport(
+      workload,
+      output,
+      quality,
+      "partition-pipes-v1",
+      history,
+      encoder,
+    );
+    return {
+      ...streamed,
+      memoryBytes: measured.memoryBytes,
+      temporaryBytes: measured.temporaryBytes,
+    };
+  }
   const gain = encoderGain(encoder);
   if (gain > 1) {
-    const onProcessor = processorPopulationOf(engine);
     const processor = estimateExportFromHistory(
       workload,
       output,
       quality,
-      onProcessor,
+      engine,
       history,
-      processorEquivalent(encoder, onProcessor, output),
+      processorEquivalent(encoder, engine, output),
     );
     if (processor.seconds !== null)
       return { ...measured, seconds: Math.ceil(processor.seconds / gain), secondsGuessed: true };

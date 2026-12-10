@@ -253,15 +253,37 @@ describe("the legacy estimate golden (0.27.0's numbers)", () => {
       expect(entry.encoder, entry.id).toBe("chip-amd");
       expect(golden.workloads[entry.workload].durationSeconds, entry.id).toBeGreaterThan(60);
     }
-    // The golden has no segmented run: such a case says what 0.27.0 says where nothing of its kind has run, never a measurement.
+    // The golden has no segmented run: such a case says what 0.27.0's own function says of the streamed export it replaces.
     for (const entry of reached) {
-      const wanted = wantedOf(entry);
-      expect(wanted.seconds === null || wanted.guessed, entry.id).toBe(true);
+      const workload = golden.workloads[entry.workload];
+      const streamed = estimateExport(
+        workload,
+        outputOf(entry),
+        entry.settings.quality,
+        "partition-pipes-v1",
+        historyOf(entry),
+        entry.encoder,
+      );
+      expect(wantedOf(entry), entry.id).toEqual({
+        seconds: streamed.seconds,
+        guessed: streamed.secondsGuessed === true,
+        finalBytes: streamed.finalBytes,
+        memoryBytes: null,
+        temporaryBytes: null,
+      });
     }
-    const changed = reached.filter(
-      (entry) => JSON.stringify(wantedOf(entry)) !== JSON.stringify(entry.expected),
-    );
+    // What the dialog says (its time, whether it is a guess, its file) moves only where the golden read another engine than the streamed one; the
+    // memory a segmented export is expected to need is nobody's until it has run (exportOptions.ts `estimateExport`).
+    const changed = reached.filter((entry) => {
+      const wanted = wantedOf(entry);
+      return (
+        wanted.seconds !== entry.expected.seconds ||
+        wanted.guessed !== entry.expected.guessed ||
+        wanted.finalBytes !== entry.expected.finalBytes
+      );
+    });
     expect(changed).toHaveLength(SEGMENTS_ON_CHIP_CHANGED);
+    for (const entry of changed) expect(entry.engine, entry.id).not.toBe("partition-pipes-v1");
     // Nothing either rule does not reach moves.
     for (const entry of golden.cases)
       if (

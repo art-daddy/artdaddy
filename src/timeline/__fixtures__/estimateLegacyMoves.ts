@@ -15,8 +15,8 @@
 // art-daddy/backlog#474, phase 3 (10 Dec 2026, review of art-daddy/artdaddy#170, S4): a long export the AMD chip encodes is drawn in segments
 // (exportSegments.ts), and its runs are measured as a population of their own (exportOptions.ts `CalibrationEngine`, `segments-v1`), which the
 // dialog reads for such an export: its number is 0.27.0's own function (`estimateExport`) for that population. The golden has no run of it, so
-// such a case says what 0.27.0 says of an export nothing like it has run for (the processor's streamed run of it, divided by the chip's cautious
-// gain, or the guess from its size). A change of that rule shows up as a change of SEGMENTS_ON_CHIP_CASES or SEGMENTS_ON_CHIP_CHANGED.
+// such a case says what 0.27.0 says of the streamed export it replaces (its time and file; the memory of segments is nobody's until they have
+// run). A change of that rule shows up as a change of SEGMENTS_ON_CHIP_CASES or SEGMENTS_ON_CHIP_CHANGED.
 import { sizeClassOf } from "../exportEncoder";
 import {
   exceedsFileSequencePicture,
@@ -100,9 +100,11 @@ export function segmentsOnChip(
   );
 }
 
-/** How many cases of the golden the segments' population reaches, and how many of those say another number than the golden. */
-export const SEGMENTS_ON_CHIP_CASES = -1;
-export const SEGMENTS_ON_CHIP_CHANGED = -1;
+/** How many cases of the golden the segments' population reaches (the dialog cases of the long 4K and busy projects on the AMD chip), and how
+ *  many of those say another time, guess or file than the golden: none, since the golden has no segmented run and each of them read the streamed
+ *  export, which is what a segmented export reads until it has run. */
+export const SEGMENTS_ON_CHIP_CASES = 15;
+export const SEGMENTS_ON_CHIP_CHANGED = 0;
 
 /** The population a case's dialog estimate reads now: the one-pass engine where fix 2 reaches it, the segments where they reach it, else the
  *  engine the golden recorded. */

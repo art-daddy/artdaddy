@@ -20,6 +20,7 @@ import {
   exceedsFileSequencePicture,
   exceedsOnePass,
   expectationOf,
+  extraMemoryPeaks,
   FILE_SEQUENCE_MAX_PIXELS,
   finalEncoderKind,
   finalEncoderPolicy,
@@ -34,6 +35,7 @@ import {
   resolutionChoices,
   totalExpectation,
   usableCanvas,
+  type CalibrationEngine,
   type ExportCalibration,
   type ExportEncoder,
   type ExportEstimates,
@@ -1284,7 +1286,7 @@ describe("what the export dialog says before the click", () => {
         { chip: "amd" },
       ),
     ).toMatchObject({ seconds: 80, guessed: false });
-    // With no segmented run on this PC it is a guess, never the streamed engine's or one pass's measurement.
+    // With no segmented run on this PC it reads the streamed export it replaces (its time; never one pass's measurement).
     expect(
       estimateForDialog(
         long,
@@ -1294,7 +1296,10 @@ describe("what the export dialog says before the click", () => {
           { ...onePass, workload: long },
         ],
         { chip: "amd" },
-      ).guessed,
+      ),
+    ).toMatchObject({ seconds: 110, guessed: false });
+    expect(
+      estimateForDialog(long, fast, [{ ...onePass, workload: long }], { chip: "amd" }).guessed,
     ).toBe(true);
     // On a chip whose joins were not measured (NVIDIA), it keeps the streamed engine: its measurement.
     expect(
@@ -1842,5 +1847,90 @@ describe("the encoder an export runs and is remembered under", () => {
     expect(
       finalEncoderPolicy(phone, "file-sequence-v1", "fast", { chip: "amd", faster: true }).encoder,
     ).toBe("chip-amd");
+  });
+});
+
+describe("a long export drawn in segments reads its own runs (review of #170, S4)", () => {
+  const workload: RenderWorkload = {
+    width: 3840,
+    height: 2160,
+    fps: 30,
+    durationSeconds: 120,
+    visualClips: 6,
+    captionClips: 0,
+    audioClips: 1,
+    peakVisualLayers: 1,
+    peakMediaLayers: 1,
+  };
+  const output = { width: 3840, height: 2160, fps: 30 };
+  const run = (
+    engine: CalibrationEngine,
+    over: Partial<ExportCalibration> = {},
+  ): ExportCalibration => ({
+    workload,
+    output,
+    quality: "medium",
+    engine,
+    encoder: "chip-amd",
+    revision: EXPORT_SPEED_REVISION,
+    elapsedSeconds: 100,
+    finalBytes: 100_000_000,
+    memoryBytes: 2_000_000_000,
+    temporaryBytes: 500_000_000,
+    ...over,
+  });
+
+  it("reads its own run's time, file and memory once it has one, and no other population's", () => {
+    const own = run("segments-v1", {
+      elapsedSeconds: 60,
+      finalBytes: 90_000_000,
+      memoryBytes: 3e9,
+    });
+    const history = [
+      run("partition-pipes-v1"),
+      run("file-sequence-v1", { elapsedSeconds: 40 }),
+      own,
+    ];
+    expect(
+      estimateExport(workload, output, "medium", "segments-v1", history, "chip-amd"),
+    ).toMatchObject({
+      seconds: 60,
+      finalBytes: 90_000_000,
+      memoryBytes: 3e9,
+    });
+    expect(
+      peakSamples(workload, output, "medium", "segments-v1", history, "chip-amd").map(
+        (peak) => peak.bytes,
+      ),
+    ).toEqual([3e9]);
+  });
+
+  it("until it has one, the streamed export's time and file, and no memory: another population's peak never speaks for its segments", () => {
+    const history = [
+      run("partition-pipes-v1"),
+      run("file-sequence-v1", { elapsedSeconds: 40, memoryBytes: 1e9 }),
+      run("partition-pipes-v1", {
+        settings: "extra_memory",
+        stopped: true,
+        elapsedSeconds: 0,
+        finalBytes: 0,
+      }),
+    ];
+    const estimate = estimateExport(workload, output, "medium", "segments-v1", history, "chip-amd");
+    expect(estimate).toMatchObject({
+      seconds: 100,
+      finalBytes: 100_000_000,
+      memoryBytes: null,
+      temporaryBytes: null,
+    });
+    expect(estimate.secondsGuessed).toBeUndefined();
+    expect(peakSamples(workload, output, "medium", "segments-v1", history, "chip-amd")).toEqual([]);
+    expect(
+      extraMemoryPeaks(workload, output, "medium", "segments-v1", history, "chip-amd"),
+    ).toEqual([]);
+    // With nothing of the streamed export either, the guess every unmeasured chip export gets.
+    expect(
+      estimateExport(workload, output, "medium", "segments-v1", [], "chip-amd").secondsGuessed,
+    ).toBe(true);
   });
 });
