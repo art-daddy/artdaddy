@@ -879,6 +879,13 @@ export interface ExportOptions {
    *  (exportItems.ts) passes the `lean_stills` switch here and keeps every other part of 0.27.0's recipe. A whole-timeline export holds its pictures
    *  through `lean.stills` instead. Absent or false: each picture is read for every frame, as in 0.27.0. */
   holdPictures?: boolean;
+  /** Long exports in segments (exportSegments.ts, art-daddy/backlog#474 phase 3): false keeps today's streamed plan for an export the rule would
+   *  draw in segments (the export's door passes the server's switch here). Absent: segments wherever `segmentRefusal` admits them. */
+  segments?: boolean;
+  /** Set by render.ts alone, on the build of ONE segment of a segmented export: the part drawn as its producer draws it, then finished as the
+   *  streamed final finishes it (the step that drops the colour tags the lossless intermediate drops, the delivery scale, the watermark, and the
+   *  end card on the last segment) and encoded by the chip into its own file. */
+  segmentPart?: true;
 }
 
 /** The SHORTER side each preset targets. Reading presets off the short side means "1080p" is the

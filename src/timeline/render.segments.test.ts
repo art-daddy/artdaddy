@@ -1,0 +1,278 @@
+// Long exports in segments (exportSegments.ts, art-daddy/backlog#474 phase 3): the plan a long export the AMD chip encodes gets, against
+// today's streamed plan of the same export. The rules held here are the ones the owner's choice A keeps: the segments are today's parts, each
+// drawn by its producer's own graph and finished by the streamed final's own chain; the sound is today's command; the delivered file's
+// frames, length and sound are the streamed final's; and every export outside the rule, a frugal build and a rebuild on the processor are
+// today's plans. The frames themselves are compared on real ffmpeg in exportSegments.smoke.e2e.ts; the whole table of exports in the guard.
+import { describe, expect, it } from "vitest";
+
+import type { Timeline } from "./model";
+import {
+  buildRenderCommand,
+  rebuildAtRung,
+  rebuildFrugal,
+  rebuildOnProcessor,
+  spendsExtraMemory,
+  type RenderPlan,
+} from "./render";
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Any = any;
+
+const VERTICAL = { width: 1080, height: 1920, fps: 30 };
+
+/** `count` cuts of `each` seconds one after another on one track, from four sources, with music under them: the research's L10, shorter. */
+function cuts(count: number, each: number, canvas = VERTICAL): Timeline {
+  return {
+    canvas,
+    tracks: [
+      {
+        id: "video",
+        kind: "video",
+        z: 0,
+        clips: Array.from({ length: count }, (_, index) => ({
+          id: `cut${index}`,
+          kind: "video",
+          media_ref: `/clips/source${index % 4}.mp4`,
+          source_in: 10 + index,
+          source_out: 10 + index + each,
+          timeline_in: index * each,
+          timeline_out: (index + 1) * each,
+        })),
+      },
+      {
+        id: "music",
+        kind: "audio",
+        z: 1,
+        clips: [
+          {
+            id: "song",
+            kind: "audio",
+            media_ref: "/music.m4a",
+            source_in: 0,
+            source_out: count * each,
+            timeline_in: 0,
+            timeline_out: count * each,
+          },
+        ],
+      },
+    ],
+  } as Any as Timeline;
+}
+
+const BRAND = {
+  watermark: "/brand/watermark.png",
+  endcard: "/brand/endcard.mp4",
+  endcardDuration: 2,
+};
+/** A deliverable from the Export dialog on a PC whose AMD chip passed its test: Automatic, Fast on the chip, the lean paths, branded. */
+const DELIVERABLE = {
+  engine: "auto",
+  mode: "fast",
+  chip: "amd",
+  quality: "medium",
+  lean: { zoom: true, fades: true, dip: true, stills: true, grade: true, decoders: true },
+  branding: BRAND,
+} as const;
+/** 40 cuts of 2 s: 41 sources stream it, and 80 s of frames are two parts of 1,200. */
+const LONG = cuts(40, 2);
+
+const build = (timeline: Timeline, options: Any = DELIVERABLE): RenderPlan =>
+  buildRenderCommand(timeline, "C:/out/film.partial", options);
+const streamedOf = (timeline: Timeline, options: Any = DELIVERABLE): RenderPlan =>
+  build(timeline, { ...options, segments: false });
+
+/** A staged command's filter graph: the file it reads it from (`-/filter_complex <name>`), else its inline graph. */
+function graphOf(plan: RenderPlan, args: string[]): string {
+  const file = args.indexOf("-/filter_complex");
+  if (file >= 0) return plan.assFiles.find((one) => one.name === args[file + 1])!.content;
+  return args[args.indexOf("-filter_complex") + 1];
+}
+
+/** The inputs of a command, each with the options before it. */
+function inputsOf(args: string[]): string[][] {
+  const out: string[][] = [];
+  let start = 0;
+  args.forEach((arg, index) => {
+    if (arg !== "-i") return;
+    out.push(args.slice(start, index + 2).filter((one) => !one.startsWith("-y")));
+    start = index + 2;
+  });
+  return out;
+}
+
+/** The file names a command's graph names for its own files, the same for a part and the segment drawn over the same frames. */
+const unprefixed = (text: string): string => text.replace(/\b(part|seg)(\d+)_/g, "K$2_");
+
+const BOUNDARY =
+  "scale=out_range=tv,format=yuv420p,setparams=range=tv:colorspace=unknown:color_primaries=unknown:color_trc=unknown:chroma_location=unspecified[intermediate]";
+
+describe("a long export the AMD chip encodes is drawn in segments", () => {
+  it("cuts it at today's parts, a step of sound and one step per part, joined last, and says so on the plan", () => {
+    const plan = build(LONG);
+    const streamed = streamedOf(LONG);
+    expect(streamed.transport).toBe("partition-pipes-v1");
+    expect(streamed.steps?.length).toBe(2);
+    expect(plan.transport).toBeUndefined();
+    expect(plan.selection).toEqual({ ...streamed.selection, backend: "file-sequence-v1" });
+    expect(plan.encoder).toBe("chip-amd");
+    expect(plan.steps?.map((step) => step.role)).toEqual(["audio", "segment", "segment"]);
+    expect(plan.segments).toEqual({ count: 2, frames: [1200, 1200] });
+    expect(plan.lean?.segmented).toBe(true);
+    // Each part's frames are the segment's: the producers' own lengths.
+    expect(streamed.steps?.map((step) => Math.round(step.duration * 30))).toEqual(
+      plan.segments?.frames,
+    );
+  });
+
+  it("delivers the streamed final's file: the same picture size, rate, length, frames and sound", () => {
+    const plan = build(LONG);
+    const streamed = streamedOf(LONG);
+    for (const key of [
+      "output",
+      "duration",
+      "audioExpected",
+      "audioMustSpanVideo",
+      "frame",
+      "contractVersion",
+      "sources",
+      "dependencies",
+      "stillImages",
+      "warnings",
+    ] as const)
+      expect(plan[key], key).toEqual(streamed[key]);
+    const framesOf = (args: string[]) => args[args.indexOf("-frames:v") + 1];
+    const lengthOf = (args: string[]) => args[args.lastIndexOf("-t") + 1];
+    expect(framesOf(plan.args)).toBe(framesOf(streamed.args));
+    expect(lengthOf(plan.args)).toBe(lengthOf(streamed.args));
+    expect(plan.args.slice(-3)).toEqual(["-f", "mp4", "C:/out/film.partial"]);
+  });
+
+  it("makes the sound with today's command, and finishes it with the streamed final's own chain", () => {
+    const plan = build(LONG);
+    const streamed = streamedOf(LONG);
+    expect(plan.steps?.[0].args).toEqual(streamed.audio?.args);
+    const graph = (name: string, of: RenderPlan) =>
+      of.assFiles.find((one) => one.name === name)?.content;
+    expect(graph("audio_graph.ffgraph", plan)).toBe(graph("audio_graph.ffgraph", streamed));
+    // The final's sound: the same chains, in the same order, as the streamed final's (which also draws the picture).
+    const sound = (text: string) =>
+      text.split(";").filter((chain) => /\[a\w*\]$|asetpts|apad/.test(chain));
+    expect(sound(plan.filterComplex)).toEqual(sound(graphOf(streamed, streamed.args)));
+    expect(plan.args).toContain("audio.nut");
+    expect(plan.args[plan.args.indexOf("-c:a") + 1]).toBe("aac");
+  });
+
+  it("copies the segments' video as the chip made it, in order, each at its own frames over the rate", () => {
+    const plan = build(LONG);
+    expect(plan.args[plan.args.indexOf("-c:v") + 1]).toBe("copy");
+    expect(plan.args).toEqual(
+      expect.arrayContaining(["-f", "concat", "-safe", "1", "-i", "segments.ffconcat"]),
+    );
+    expect(plan.args).not.toContain("h264_amf");
+    const list = plan.assFiles.find((one) => one.name === "segments.ffconcat")?.content;
+    expect(list).toBe(
+      "ffconcat version 1.0\nfile 'seg0.nut'\nduration 40.000000000\nfile 'seg1.nut'\nduration 40.000000000\n",
+    );
+  });
+
+  it("draws each segment with its producer's own graph and inputs, then finishes it with the final's chain and encodes it on the chip", () => {
+    const plan = build(LONG);
+    const streamed = streamedOf(LONG);
+    const segments = plan.steps!.filter((step) => step.role === "segment");
+    for (const [index, segment] of segments.entries()) {
+      const producer = streamed.steps![index];
+      const drawn = unprefixed(graphOf(streamed, producer.args)).split(";");
+      const made = unprefixed(graphOf(plan, segment.args)).split(";");
+      // The producer's last chain puts its picture in standard range for the lossless intermediate; the segment's drops the tags the
+      // intermediate drops (the step the one pass on the chip takes) and goes on as the final does.
+      const last = drawn[drawn.length - 1];
+      expect(last).toMatch(/scale=out_range=tv,format=yuv420p\[tv\]$/);
+      expect(made.slice(0, drawn.length - 1), `segment ${index}`).toEqual(drawn.slice(0, -1));
+      expect(made[drawn.length - 1]).toBe(
+        last.replace("scale=out_range=tv,format=yuv420p[tv]", BOUNDARY),
+      );
+      // The same inputs with the same options, then the brand's.
+      const producerInputs = inputsOf(producer.args).map((one) => unprefixed(one.join(" ")));
+      const segmentInputs = inputsOf(segment.args).map((one) => unprefixed(one.join(" ")));
+      expect(segmentInputs.slice(0, producerInputs.length)).toEqual(producerInputs);
+      const brand = segmentInputs.slice(producerInputs.length).join(" ");
+      expect(brand).toContain(BRAND.watermark);
+      expect(brand.includes(BRAND.endcard), `segment ${index}`).toBe(index === segments.length - 1);
+      expect(segment.args[segment.args.indexOf("-c:v") + 1]).toBe("h264_amf");
+      expect(segment.args.slice(-3)).toEqual(["-f", "nut", `seg${index}.nut`]);
+      expect(segment.args).toContain("-an");
+    }
+  });
+
+  it("segments a section of a long project over the section's own frames", () => {
+    const plan = build(LONG, { ...DELIVERABLE, range: { from: 300, to: 2400 } });
+    const streamed = streamedOf(LONG, { ...DELIVERABLE, range: { from: 300, to: 2400 } });
+    expect(plan.segments?.frames.reduce((sum, frames) => sum + frames, 0)).toBe(2100);
+    expect(plan.duration).toBe(streamed.duration);
+    expect(plan.output).toEqual(streamed.output);
+  });
+});
+
+describe("everything outside the rule keeps today's plan", () => {
+  const today = (timeline: Timeline, options: Any) => {
+    const plan = build(timeline, options);
+    expect(plan.segments, JSON.stringify(options)).toBeUndefined();
+    expect(JSON.stringify(plan), JSON.stringify(options)).toBe(
+      JSON.stringify(build(timeline, { ...options, segments: false })),
+    );
+    return plan;
+  };
+
+  it("the processor, the other makers, a frugal or plain or capped build, no lean paths, a hand-picked engine, a frame-rate change, the switch off", () => {
+    const variants: Any[] = [
+      { ...DELIVERABLE, mode: "quality", chip: undefined },
+      { ...DELIVERABLE, chip: "nvidia" },
+      { ...DELIVERABLE, chip: "intel" },
+      { ...DELIVERABLE, frugal: true },
+      { ...DELIVERABLE, lean: { ...DELIVERABLE.lean, plain: true } },
+      { ...DELIVERABLE, lean: undefined },
+      { ...DELIVERABLE, maxDurationSec: 70 },
+      { ...DELIVERABLE, engine: "partition-pipes-v1" },
+      { ...DELIVERABLE, fps: 25 },
+    ];
+    for (const options of variants) today(LONG, options);
+    expect(today(LONG, { ...DELIVERABLE, segments: false }).transport).toBe("partition-pipes-v1");
+  });
+
+  it("an export the streamed engine draws in one part, a minute or less it draws in two, and one it does not stream", () => {
+    // Ten 4 s cuts of a 4K picture: more clips than the chip's one pass takes, so the picture streams it, in one part of 40 s.
+    const onePart = today(cuts(10, 4, { width: 3840, height: 2160, fps: 30 }), DELIVERABLE);
+    expect(onePart.transport).toBe("partition-pipes-v1");
+    expect(onePart.steps).toHaveLength(1);
+    // Forty 1 s cuts: more sources than one producer reads, so two parts of 20 s; not a long export.
+    const short = today(cuts(40, 1), DELIVERABLE);
+    expect(short.transport).toBe("partition-pipes-v1");
+    expect(short.steps).toHaveLength(2);
+    expect(today(cuts(10, 20), DELIVERABLE).transport).toBeUndefined();
+  });
+});
+
+describe("the ways back from a segmented export are today's commands", () => {
+  it("its frugal build is today's streamed lean command, so a stop at the memory cap starts it again there", () => {
+    const plan = build(LONG);
+    const frugal = rebuildFrugal(plan)!;
+    expect(frugal.transport).toBe("partition-pipes-v1");
+    expect(frugal.segments).toBeUndefined();
+    expect(JSON.stringify(frugal)).toBe(
+      JSON.stringify(build(LONG, { ...DELIVERABLE, frugal: true })),
+    );
+    expect(spendsExtraMemory(plan)).toBe(true);
+  });
+
+  it("its rebuild on the processor, after a chip failure, is today's streamed x264 command", () => {
+    const back = rebuildOnProcessor(build(LONG))!;
+    expect(back.transport).toBe("partition-pipes-v1");
+    expect(back.segments).toBeUndefined();
+    expect(back.encoder).toMatch(/^x264/);
+  });
+
+  it("a gentler rung is still segmented, at today's parts", () => {
+    const gentle = rebuildAtRung(build(LONG), 2)!;
+    expect(gentle.segments).toEqual({ count: 2, frames: [1200, 1200] });
+  });
+});
