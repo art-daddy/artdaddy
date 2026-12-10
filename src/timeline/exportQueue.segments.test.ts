@@ -752,7 +752,12 @@ describe("the no-progress question about a long export made in segments", () => 
     expect(asking(run.id), "not before its own 15 minutes").toBe(false);
     await every5(20, going);
     expect(asking(run.id), "at its own 15 minutes").toBe(true);
-    // The others making pictures do not answer it ...
+    // The others making pictures do not answer it, not even the moment one of them moves, and neither does the app process's beat while more
+    // than one runs (it cannot say whose it is) ...
+    run.jobs.stdout(run.id, going());
+    expect(asking(run.id), "a sibling's picture is no answer").toBe(true);
+    run.jobs.stdout(run.id, "artdaddy_verify=1\n");
+    expect(asking(run.id), "nor a beat while two run").toBe(true);
     await every5(30, going);
     expect(asking(run.id)).toBe(true);
     // ... the silent one making a picture does.
