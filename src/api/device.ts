@@ -25,7 +25,11 @@ export interface DevicePermit {
 }
 
 let asked: DevicePermit | null = null;
-let read: { permit: DevicePermit; hash: Promise<string | null> } | null = null;
+interface HashRead {
+  permit: DevicePermit;
+  hash: Promise<string | null>;
+}
+let read: HashRead | null = null;
 let listening = false;
 
 function forget(): void {
@@ -90,23 +94,23 @@ export function deviceHashWanted(url: string): boolean {
 export function deviceHash(permit: DevicePermit): Promise<string | null> {
   if (platform.name !== "tauri") return Promise.resolve(null);
   if (read !== null && read.permit === permit) return read.hash;
-  const mine: { permit: DevicePermit; hash: Promise<string | null> } = {
-    permit,
-    hash: (async () => {
-      try {
-        const { invoke } = await import("@tauri-apps/api/core");
-        const value = await invoke<unknown>("device_hash");
-        // Rust says null when no usable ID exists: that is an answer, so it is kept while the permission lasts.
-        return typeof value === "string" && HASH.test(value) ? value : null;
-      } catch {
-        // The call itself failed (the app is still starting): ask again next time.
-        if (read === mine) read = null;
-        return null;
-      }
-    })(),
-  };
+  const mine: HashRead = { permit, hash: Promise.resolve(null) };
+  mine.hash = askTheDesktop(mine);
   read = mine;
   return mine.hash;
+}
+
+async function askTheDesktop(mine: HashRead): Promise<string | null> {
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const value = await invoke<unknown>("device_hash");
+    // Rust says null when no usable ID exists: that is an answer, so it is kept while the permission lasts.
+    return typeof value === "string" && HASH.test(value) ? value : null;
+  } catch {
+    // The call itself failed (the app is still starting): ask again next time.
+    if (read === mine) read = null;
+    return null;
+  }
 }
 
 export function __resetDeviceHash(): void {

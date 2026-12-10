@@ -127,7 +127,7 @@ describe("what each call sends, and what it makes of the answer", () => {
 describe("the grant, checked at the last moment", () => {
   /** authedFetch as it really behaves: it waits for the session's token, then hands the request to `send`. */
   function sendsAfter(token: Promise<void>) {
-    const sent = vi.fn(async () => json(samples.state_new));
+    const sent = vi.fn(async (_url: string, _init?: RequestInit) => json(samples.state_new));
     vi.stubGlobal("fetch", sent);
     mocks.authedFetch.mockImplementation(
       async (url: string, init: RequestInit, send: (u: string, i: RequestInit) => unknown) => {
