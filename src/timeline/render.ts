@@ -80,6 +80,7 @@ import { refusalReport, type ExportRefusalFacts } from "../api/agentEvents";
 import { decideRung, type RungDecision } from "./exportRung";
 import { decodePlan, sampleSpots } from "./finishedFileSample";
 import {
+  SEGMENTS_AT_ONCE,
   segmentFile,
   segmentPrefix,
   segmentRefusal,
@@ -1126,8 +1127,8 @@ const commandOf = (one: RenderPlan): string =>
   JSON.stringify([one.args, one.steps, one.audio, one.filterComplex, one.assFiles]);
 
 /** The same export built under a memory ceiling (ExportOptions `memoryCeiling`, decoderBudget.ts), or null for a plan not made by
- *  `buildRenderCommand`. Only the clips' decoder thread counts of a one-pass command the graphics chip encodes can differ; a plan the
- *  ceiling does not change is given back as it was, the same object. */
+ *  `buildRenderCommand`. Only the clips' decoder thread counts of a one-pass command the graphics chip encodes, or of the segments of a long
+ *  export (exportSegments.ts), can differ; a plan the ceiling does not change is given back as it was, the same object. */
 export function rebuildWithin(plan: RenderPlan, ceiling: number): RenderPlan | null {
   const within = rebuilders.get(plan)?.({ memoryCeiling: ceiling }) ?? null;
   return within !== null && commandOf(within) === commandOf(plan) ? plan : within;
@@ -1894,8 +1895,9 @@ function buildSingleRenderCommand(
     options.mode === "fast" && options.chip
       ? chipVideoArgs(options.chip, options.quality ?? "medium")
       : null;
-  // The ceiling this export was planned under (ExportOptions `memoryCeiling`) reaches only a one-pass command the graphics chip encodes: there
-  // the clips' decoders set the pace, and more of their threads made a 2-minute HD edit of 14 clips twice as fast. Where x264 encodes, it
+  // The ceiling this export was planned under (ExportOptions `memoryCeiling`) reaches only a command the graphics chip encodes and nothing paces
+  // from outside, a one-pass command or a segment of a long export (exportSegments.ts, given its share of the ceiling): there the clips'
+  // decoders set the pace, and more of their threads made a 2-minute HD edit of 14 clips twice as fast. Where x264 encodes, it
   // is the slowest stage and takes every processor it can, and in a streamed export the final paces its parts: there more decoder threads
   // only took processor time from them (measured slower, art-daddy/backlog#474), so those keep today's counts, as do a look's frame
   // window and the sound pass. A streamed part never names the chip, which encodes only its final. The threads beyond today's count spend
@@ -3390,8 +3392,11 @@ function segmentedChipPlan(
     const name = segmentFile(index);
     const prefix = segmentPrefix(index);
     // The end card follows the video's last frame, so only the last segment draws it; every segment carries the watermark over its own frames.
-    // A segment's clips keep its producer's decoder threads, whatever the export's memory ceiling: the decoder budget (fix 3, decoderBudget.ts)
-    // was measured on one command for the whole export, and segments may run side by side.
+    // No final paces a segment, so, as in the chip's one pass, its clips' decoders set its pace: they take the threads the decoder budget gives
+    // them (fix 3, decoderBudget.ts) on the export's memory ceiling shared by the segments that may run at once (SEGMENTS_AT_ONCE), so those
+    // segments' decoders together hold no more than one command's may. One segment of the 10-minute vertical edit on this PC's AMD chip took
+    // 40.0 s on one decoder thread a clip and 19.6 s on four, every packet the chip made the same (E-THREADS, 10 Dec 2026). Without a ceiling
+    // (a plan not built for this PC's memory) they keep their producer's one thread a clip.
     const branding =
       options.branding && index < ranges.length - 1
         ? { ...options.branding, endcard: null, endcardDuration: 0 }
@@ -3404,7 +3409,10 @@ function segmentedChipPlan(
         range: { from: range.from, to: range.to },
         ...(leanForParts ? { lean: leanForParts } : {}),
         branding,
-        memoryCeiling: undefined,
+        memoryCeiling:
+          options.memoryCeiling === undefined
+            ? undefined
+            : options.memoryCeiling / SEGMENTS_AT_ONCE,
         segmentPart: true,
       },
       undefined,
@@ -5781,7 +5789,7 @@ export async function prepareRenderSubmission(
                 ? {
                     renderParallel: {
                       independent: [0, renderPlan.steps.length - 1],
-                      width: 2,
+                      width: SEGMENTS_AT_ONCE,
                     },
                   }
                 : {}),

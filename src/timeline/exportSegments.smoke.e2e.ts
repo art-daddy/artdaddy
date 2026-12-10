@@ -19,9 +19,11 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { ff, nodeRunner } from "../tools/__e2e";
+import { DECODED_FRAME_FIELD } from "./decodedFrames";
 import { chipVideoArgs } from "./exportEncoder";
+import { GIB, ceilingBytes } from "./exportPlan";
 import type { Timeline } from "./model";
-import { buildRenderCommand, type RenderPlan } from "./render";
+import { buildRenderCommand, rebuildWithin, type RenderPlan } from "./render";
 
 type Rec = Record<string, unknown>;
 
@@ -246,19 +248,43 @@ describe("a long export the AMD chip encodes, in segments", () => {
     expect(streamed.steps?.length).toBe(2);
   });
 
-  it("hands the encoder the streamed export's frames, at its times, with its sound", async () => {
+  it("hands the encoder the streamed export's frames, at its times, with its sound, its clips decoded on the threads a PC with room gives them", async () => {
     const dir = path.join(ROOT, "lossless");
-    const segmented = buildRenderCommand(
-      timeline(),
+    // As the app plans it on a PC with room: the clips' sources described as the export's load describes them, the plan built again under the
+    // export's memory ceiling (render.ts `planned`), so each segment's clip decoders take the threads the decoder budget gives them.
+    const described = timeline() as unknown as { tracks: { kind: string; clips: Rec[] }[] };
+    for (const clip of described.tracks[0].clips)
+      clip[DECODED_FRAME_FIELD] = { width: CANVAS.width, height: CANVAS.height, pixFmt: "yuv420p" };
+    const plain = buildRenderCommand(
+      described as unknown as Timeline,
       path.join(dir, "segmented", "film.mp4"),
       deliverable(true),
     );
+    const segmented = rebuildWithin(plain, ceilingBytes(16 * GIB))!;
     const streamed = buildRenderCommand(
       timeline(),
       path.join(dir, "streamed", "film.mp4"),
       deliverable(false),
     );
     expect(segmented.segments?.count).toBe(2);
+    // Each clip's decoder: one thread as its producer has, and more under the ceiling (none named: ffmpeg's own count).
+    const oneThreadClips = (plan: RenderPlan) =>
+      (plan.steps ?? [])
+        .filter((step) => step.role === "segment")
+        .flatMap((step) =>
+          step.args.flatMap((arg, at) =>
+            arg === "-i" && step.args[at + 1] === pattern && step.args[at - 2] === "-threads:v"
+              ? [step.args[at - 1]]
+              : arg === "-i" && step.args[at + 1] === pattern
+                ? ["ffmpeg's own"]
+                : [],
+          ),
+        );
+    expect(new Set(oneThreadClips(plain)), "the producer's one thread a clip").toEqual(
+      new Set(["1"]),
+    );
+    expect(oneThreadClips(segmented).length, "every clip").toBe(CUTS);
+    expect(oneThreadClips(segmented), "more threads a clip under the ceiling").not.toContain("1");
     await runPlan(segmented, path.join(dir, "segmented"), true);
     await runPlan(streamed, path.join(dir, "streamed"), true);
     const a = path.join(dir, "segmented", "film.mp4");
