@@ -6,17 +6,26 @@ import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __resetExportFlags, __setExportFlag, refreshExportFlags } from "../api/exportFlags";
+import { resolveExportResources } from "../platform/host";
 import { useAuth } from "../store/auth";
 import { liveFeedOf, useExportJob } from "../store/exportJob";
+import {
+  __resetExportQuestions,
+  answerQuestion,
+  mountQuestionHost,
+  useExportQuestions,
+} from "../store/exportQuestionHost";
 import { amdChip, flush, setupExport, type Any, type ExportRig } from "../test/chipExportKit";
 import { resetTestDocuments } from "../test/timelineKit";
 import { __resetProjectJobs } from "../tools/genJobs";
 import { __resetJobSupervisor } from "../tools/jobSupervisor";
 import { joinPath } from "../tools/store";
 import { findChip } from "./chipTest";
+import { exportAskedNow } from "./exportAsk";
 import {
   __resetExportQueue,
   cancelExport,
+  dismissExport,
   listExportRecords,
   listExports,
   restartDecisions,
@@ -32,16 +41,18 @@ vi.mock("./chipTest", async (importOriginal) => ({
   findChip: vi.fn(async () => ({ chip: null, events: [] })),
   markChipSuspect: vi.fn(),
 }));
+/** What the PC says it has for an export: memory to spare, and drives that say nothing of their room. */
+const ROOMY = vi.hoisted(() => ({
+  total_memory_bytes: null,
+  available_memory_bytes: 8 * 1024 ** 3,
+  scratch_free_bytes: null,
+  destination_free_bytes: null as number | null,
+  budgets: { memoryBytes: null, temporaryBytes: null, executionSeconds: null },
+  adapters: [],
+}));
 vi.mock("../platform/host", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../platform/host")>()),
-  resolveExportResources: vi.fn(async () => ({
-    total_memory_bytes: null,
-    available_memory_bytes: 8 * 1024 ** 3,
-    scratch_free_bytes: null,
-    destination_free_bytes: null,
-    budgets: { memoryBytes: null, temporaryBytes: null, executionSeconds: null },
-    adapters: [],
-  })),
+  resolveExportResources: vi.fn(async () => ROOMY),
 }));
 
 beforeEach(() => {
@@ -58,11 +69,13 @@ afterEach(async () => {
   for (const open of listExports()) cancelExport(open.job_id, "app");
   await Promise.race([whenExportsSettle(), new Promise((resolve) => setTimeout(resolve, 4_000))]);
   __resetExportQueue();
+  __resetExportQuestions();
   __resetProjectJobs();
   __resetJobSupervisor();
   __resetExportFlags();
   useExportJob.setState({ calibrations: [] });
   vi.mocked(findChip).mockImplementation(async () => ({ chip: null, events: [] }));
+  vi.mocked(resolveExportResources).mockImplementation(async () => ROOMY);
 });
 
 const FPS = 30;
@@ -105,6 +118,9 @@ const hashOf = (text: string): string => createHash("sha256").update(text).diges
 /** The job staging (c9f79d60) hands the app process for `longCuts` exported from the chat ("long"), captured by this file's own export on staging's
  *  code: its commands and staged files, hashed (`handed`). */
 const STAGING_JOB = "d7a1dda583c00b143f9939347acc4aa07e77d614785fbc9e7aa95c872191fdd1";
+/** The job staging (c9f79d60) hands the app process for `longCuts` exported as "long" after an earlier export of it was measured, the request held
+ *  by the question about its room while the project was edited: captured by the same journey on staging's code. */
+const STAGING_JOB_HELD = "TO_CAPTURE";
 
 describe("the job the app process is handed for a long export the AMD chip encodes", () => {
   it("is drawn in segments: the sound, each of today's parts encoded by the chip into a file of its own, and the join", async () => {
@@ -151,6 +167,114 @@ describe("the job the app process is handed for a long export the AMD chip encod
       "segment",
       "join",
     ]);
+  });
+
+  // The switch is read again as the export is handed to the app process (art-daddy/artdaddy#171, review round 2, S5): a request planned in segments
+  // that the app hears are off before it is handed over is built again, on the snapshot it was asked on, as today's command.
+
+  /** A finished export of the same project, measured, so that the next request's room is weighed against its files. */
+  async function measuredBefore(t: ExportRig): Promise<void> {
+    const before = await t.exportNow("before");
+    await flush();
+    const calibration = (t.jobs.submitted[0].meta.telemetry as Any).calibration;
+    t.jobs.exit(before.job_id, 0);
+    await whenExportEnds(before.job_id);
+    await whenExportsSettle();
+    dismissExport(before.job_id);
+    useExportJob.getState().rememberCalibration({
+      ...calibration,
+      elapsedSeconds: 100,
+      finalBytes: 50_000_000,
+      memoryBytes: 1_000_000_000,
+      temporaryBytes: 1_000_000_000,
+    });
+  }
+
+  it("is today's job, byte for byte and of the project as it was asked, when the server switches segments off while the request waits on a question", async () => {
+    const t = await longCuts();
+    await measuredBefore(t);
+    // A drive with no room for its files: the request is held by the question about the room.
+    vi.mocked(resolveExportResources).mockImplementation(async () => ({
+      ...ROOMY,
+      destination_free_bytes: 1,
+    }));
+    const unmount = mountQuestionHost();
+    try {
+      const pending = t.exportNow("long");
+      await vi.waitFor(() =>
+        expect(useExportQuestions.getState().open?.question.kind).toBe("output_space"),
+      );
+      // While it is up, the project is edited (two more seconds), and the app hears that segments are off.
+      await addClipsTool(
+        { entries: [{ media_ref: "a.mp4", timeline_in: 60 * 41, timeline_out: 60 * 42 }] },
+        t.nextPage(),
+      );
+      __setExportFlag("segments", false);
+      answerQuestion(useExportQuestions.getState().open!.id, "start_anyway", "dialog");
+      const started = await pending;
+      expect(started.ok, JSON.stringify(started)).toBe(true);
+      const job = t.jobs.submitted.at(-1)!;
+      expect(job.id).toBe(started.job_id);
+      expect((job.meta.plan as Any).transport).toBe("partition-pipes-v1");
+      expect((job.meta.plan as Any).stepRoles).toBeUndefined();
+      expect(job.meta.renderParallel, "nothing to run side by side").toBeUndefined();
+      expect((job.meta.telemetry as Any).plan.lean?.segmented).toBeUndefined();
+      expect(hashOf(handed(t, job)), "today's job, of the project as it was asked").toBe(
+        STAGING_JOB_HELD,
+      );
+      expect(listExportRecords().find((r) => r.job_id === started.job_id)).not.toHaveProperty(
+        "segmented",
+      );
+    } finally {
+      unmount();
+    }
+  });
+
+  it("is today's job, byte for byte, when the server switches segments off while the request is measured for its room, with nothing to ask", async () => {
+    const t = await longCuts();
+    // The app hears that segments are off while the queue measures the PC for the request: after the request was planned in segments.
+    vi.mocked(resolveExportResources).mockImplementation(async () => {
+      if (exportAskedNow()) __setExportFlag("segments", false);
+      return ROOMY;
+    });
+    const started = await t.exportNow("long");
+    await flush();
+    expect(started.ok, JSON.stringify(started)).toBe(true);
+    const job = t.jobs.submitted[0];
+    expect((job.meta.plan as Any).stepRoles).toBeUndefined();
+    expect(hashOf(handed(t, job))).toBe(STAGING_JOB);
+  });
+
+  it("goes on as it was handed over once the app process holds it, queued there behind another export, when the switch goes off: the switch reaches the exports not handed over yet", async () => {
+    const t = await longCuts();
+    const running = await t.exportNow("long");
+    await flush();
+    const queued = await t.exportNow("queued");
+    await flush();
+    expect(t.jobs.view(queued.job_id)?.state, "held by the app process behind the first").toBe(
+      "queued",
+    );
+    __setExportFlag("segments", false);
+    t.jobs.exit(running.job_id, 0);
+    await whenExportEnds(running.job_id);
+    await flush(40);
+    expect(t.jobs.view(queued.job_id)?.state).toBe("running");
+    expect((t.jobs.submitted[1].meta.plan as Any).stepRoles, "as it was handed over").toEqual([
+      "audio",
+      "segment",
+      "segment",
+      "join",
+    ]);
+    t.jobs.exit(queued.job_id, 0);
+    await whenExportsSettle();
+    const after = await t.exportNow("after");
+    await flush();
+    expect(after.ok, JSON.stringify(after)).toBe(true);
+    expect(
+      (t.jobs.submitted[2].meta.plan as Any).stepRoles,
+      "asked after: today's",
+    ).toBeUndefined();
+    expect((t.jobs.submitted[2].meta.plan as Any).transport).toBe("partition-pipes-v1");
   });
 });
 

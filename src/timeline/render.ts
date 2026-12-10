@@ -5595,7 +5595,7 @@ export async function exportTimelineTool(
       // The app's own restart after a memory stop of an export that spent extra memory for speed: today's proven command.
       ...(retrying?.frugal ? { frugal: true } : {}),
       // Long exports in segments (exportSegments.ts): the server's switch takes them away, and so does a start again of one that was drawn in them, and
-      // today's streamed plan is built. On, nothing is added.
+      // today's streamed plan is built. On, nothing is added. The switch is read again as the export is handed over (`prepareRenderSubmission`, `replan`).
       ...(exportFlag("segments") && !retrying?.unsegmented ? {} : { segments: false }),
     },
     { args, processor: retrying?.processor === true },
@@ -5898,6 +5898,19 @@ async function onProvenEncoder(
   return { ...job, plan: back };
 }
 
+/** The submission of an export built in segments, built again without them from the same snapshot (the plan's own builder, everything else as
+ *  it was: `segments: false` is today's command, byte for byte), as the queue asks for it once the server's switch is off (`replan`). Throws
+ *  when the plan cannot be built again: the switch is not passed over. */
+async function unsegmentedSubmission(
+  ctx: ClientToolContext,
+  original: Parameters<typeof queueRenderJob>[1],
+  carry?: Carried,
+): Promise<Parameters<typeof submitExport>[0]> {
+  const plan = rebuilders.get(original.plan)?.({ segments: false });
+  if (!plan) throw new Error("the export could not be built without segments; export it again");
+  return prepareRenderSubmission(ctx, { ...original, plan }, carry);
+}
+
 export async function prepareRenderSubmission(
   ctx: ClientToolContext,
   original: Parameters<typeof queueRenderJob>[1],
@@ -6039,6 +6052,16 @@ export async function prepareRenderSubmission(
     ...(carry?.restart ? { restart: carry.restart } : {}),
     ...(carry?.route ? { route: carry.route } : {}),
     ...(extraMemory ? { extraMemory: true as const } : {}),
+    // A long export drawn in segments is handed to the app process only while the server's switch allows them. Read here, at the queue's door
+    // (exportQueue.ts `confirmExportRequest`): once it is off, the same export is built again from the same snapshot without them, today's
+    // command, and goes through this function again (planned, its request fingerprinted afresh, its job described anew). An export the app
+    // process already holds, queued there behind another or running, runs as it was handed over: that guarantee is for exports not handed over.
+    ...(renderPlan.segments
+      ? {
+          replan: async () =>
+            exportFlag("segments") ? null : unsegmentedSubmission(ctx, original, carry),
+        }
+      : {}),
     submissionSignal: ctx.signal,
     workload: renderPlan.workload,
     ...(request.outputDirectory ? { outputDirectory: request.outputDirectory } : {}),

@@ -1388,6 +1388,12 @@ export interface ExportSpec {
   /** What happened to this export so far (see exportTrace.ts). Set by the queue when the request
    *  arrives; a caller leaves it out. */
   story?: ExportStory;
+  /** The same export as the server's switches allow it now, or null while they still allow it as it was built (render.ts: a long export drawn
+   *  in segments, once the `segments` switch is off, is built again on the same snapshot as today's command and fingerprinted afresh). Asked at
+   *  the queue's door ({@link confirmExportRequest}), before the export is measured and again before it is admitted: an export is handed to the
+   *  app process as the switches stand then. One the app process holds already (queued there behind another export, or running) runs as it was
+   *  handed over, as with every switch that shapes a command. */
+  replan?: () => Promise<ExportSpec | null>;
   /** Runs the encode. Rejects with a message on failure. `jobId` names the job everywhere: the
    *  ledger, this queue and the supervisor. */
   run: (
@@ -1980,8 +1986,14 @@ async function askNatively(
  *  space really counts and a repeat is the same question with the new numbers. Resolves with whether the
  *  room for the files is established; throws {@link ExportRequestError} when nothing may start. A request asked over
  *  MCP (`lane`) has its caller answered the moment it first asks the person, and goes on waiting without the call
- *  (exportAwaiting.ts). */
-async function confirmExportRequest(specs: readonly ExportSpec[], lane?: Lane): Promise<boolean> {
+ *  (exportAwaiting.ts).
+ *
+ *  It is also the queue's door for the server's switches that shape a command (ExportSpec `replan`): every export, from the menu, the chat,
+ *  MCP, Try again or the app's own restart, is admitted through here and handed to the app process at once after it, so a plan a switch took
+ *  away since it was built (planned, or held by a question here) is built again on the same snapshot before the PC is measured for it, and
+ *  once more as the request is let through; one built again is measured again before it is admitted, and a heads-up the person already
+ *  continued past is not put again about it. `specs` is replaced in place. */
+async function confirmExportRequest(specs: ExportSpec[], lane?: Lane): Promise<boolean> {
   const refuse = async (status: "cancelled" | "declined" | "blocked"): Promise<never> => {
     throw new ExportRequestError(
       status === "blocked"
@@ -1995,6 +2007,35 @@ async function confirmExportRequest(specs: readonly ExportSpec[], lane?: Lane): 
   };
   const stopped = () =>
     specs.some((spec) => spec.submissionSignal?.aborted || !spec.store.sessionLive());
+  // Whether a plan of the request was built again for the switches: from then on, a heads-up the person already continued past says nothing new.
+  let replanned = false;
+  /** Builds again, in place, every plan of the request a switch no longer allows as it was built (ExportSpec `replan`), keeping what the queue
+   *  gave the request (its owner and its story). True when one was. */
+  const replan = async (): Promise<boolean> => {
+    let any = false;
+    for (let index = 0; index < specs.length; index++) {
+      const spec = specs[index];
+      if (!spec.replan) continue;
+      let next: ExportSpec | null;
+      try {
+        next = await spec.replan();
+      } catch {
+        return refuse(stopped() ? "cancelled" : "blocked");
+      }
+      if (!next) continue;
+      specs[index] = {
+        ...next,
+        ...(spec.owner ? { owner: spec.owner } : {}),
+        dependencies: [...next.dependencies],
+        ...(next.meta ? { meta: structuredClone(next.meta) } : {}),
+        ...(next.workload ? { workload: structuredClone(next.workload) } : {}),
+        story: spec.story,
+      };
+      any = true;
+    }
+    if (any) replanned = true;
+    return any;
+  };
   // Over MCP, the person is about to be asked: the caller is answered now with the ids its files will be admitted under,
   // and from here the request no longer follows the call, so the question stays until the person answers it.
   const waitOnPerson = (question: ExportQuestion): void => {
@@ -2024,9 +2065,18 @@ async function confirmExportRequest(specs: readonly ExportSpec[], lane?: Lane): 
   // starts again at a folder they chose (a restart carries what was waived before the move).
   const waived = new Set<ExportQuestionKind>(specs[0].waived ?? []);
   for (let round = 0; round < MAX_QUESTION_ROUNDS; round++) {
+    await replan();
     const { picture, storageReady } = await measurePreflight(specs, refuse);
-    const questions = planQuestions(picture, waived);
-    if (questions.length === 0) return storageReady;
+    const continued = specs[0].story ? (noticesContinued.get(specs[0].story) ?? 0) : 0;
+    const questions = planQuestions(picture, waived).filter(
+      (question) =>
+        !(replanned && question.kind === "notice" && (question.bands.m & ~continued) === 0),
+    );
+    // The request is let through as the switches stand now; a plan built again is measured again first.
+    if (questions.length === 0) {
+      if (await replan()) continue;
+      return storageReady;
+    }
     // An export the app starts again by itself asks nobody anything: no one may be there (an assistant started it), and a
     // question means the room it bet on is not there. It is a refusal, and the first attempt's plain failure stands. The one
     // exception is a heads-up whose every reason the person already continued past in the first attempt: it is not a
@@ -2036,7 +2086,9 @@ async function confirmExportRequest(specs: readonly ExportSpec[], lane?: Lane): 
       const nothingNew = questions.every(
         (question) => question.kind === "notice" && (question.bands.m & ~seen) === 0,
       );
-      return nothingNew ? storageReady : refuse("declined");
+      if (!nothingNew) return refuse("declined");
+      if (await replan()) continue;
+      return storageReady;
     }
     if (!hostMounted()) {
       for (const question of questions) {
@@ -2047,6 +2099,7 @@ async function confirmExportRequest(specs: readonly ExportSpec[], lane?: Lane): 
         if (decision === "unavailable") return refuse("blocked");
         noteNoticeContinued(specs, question);
       }
+      if (await replan()) continue;
       return storageReady;
     }
     const question = questions[0];
@@ -2064,9 +2117,10 @@ async function confirmExportRequest(specs: readonly ExportSpec[], lane?: Lane): 
         waived.add(question.kind);
         break;
       case "continue":
-        // A notice is a heads-up, not a shortage: nothing to measure again.
+        // A notice is a heads-up, not a shortage: nothing to measure again, unless a plan was built again while it was up.
         if (question.kind === "notice") {
           noteNoticeContinued(specs, question);
+          if (await replan()) continue;
           return storageReady;
         }
         // The person chose another folder for the video: this request ends here and the caller starts it
