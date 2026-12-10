@@ -1,7 +1,7 @@
 // The full-quality guard: proof that a change to Quick export moved not one byte of an export that does not name Quick.
 //
 // It makes a SHA-256 of the stable JSON text of what four doors of the exporter produce for a large, fixed table of projects and
-// options, and compares every hash with the fixture `currentFixture` makes from the files on disk (see FOUR FIXTURES):
+// options, and compares every hash with the fixture the constant `FIXTURE` names (see FOUR FIXTURES):
 //   A  the command builder, `buildRenderCommand`: the WHOLE plan (arguments, graph, steps, files, facts), not only the arguments, for
 //      ten project shapes on twelve canvases under every option, singly and in pairs and in a seeded sample of everything at once
 //   B  the encoder choice as the export tool makes it, `encoderOptions`, for the requests auto, full and fast: its answer AND the
@@ -47,9 +47,14 @@
 // Fix 2 (9 Dec 2026): a picture above 2560 x 1440 that the graphics chip encodes runs in ONE pass under the Automatic engine, with the streamed
 // engine's thread limits (the streamed engine exists to bound x264's buffers, which a file the chip encodes does not have): only the plans and
 // the submitted commands of such exports move (sections A and C): `exportFullGuard.onepass.sha256.json` (ONEPASS_COMBINED). No key is moved by
-// both, so the tree with both changes is the two fixtures side by side, and that is what the four sections below compare with
-// (`currentFixture`: each key's hash from the fixture of the change that moved it, else the slices fixture's), with nothing printed for it.
-// Nine describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
+// both, so the tree with both changes is the two fixtures side by side (`currentFixture`: each key's hash from the fixture of the change that
+// moved it, else the slices fixture's). That tree was printed as it is (staging b69b3184) into `exportFullGuard.base.sha256.json`
+// (BASE_COMBINED), kept untouched and checked to be the two fixtures side by side. Last (9 Dec 2026, art-daddy/backlog#474), the watermark is
+// made once per export: read, decoded and scaled once and that frame repeated, where it was read, decoded and scaled again for every frame (a
+// frugal build still reads it for every frame), so only the plans that draw the watermark move (section A), some of them plans the two changes
+// above had moved already. `exportFullGuard.mark.sha256.json` was printed from the tree after that change, derived from the base fixture: it is
+// the one the four sections below compare with.
+// Ten describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
 // nothing else.
 //
 // THE FRUGAL FIXTURE. `exportFullGuard.frugal.sha256.json` holds every plan of section A built frugal (render.ts `rebuildFrugal`, ExportOptions
@@ -150,6 +155,8 @@ import {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
+const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.mark.sha256.json";
+const BASE_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.base.sha256.json";
 const ONEPASS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.onepass.sha256.json";
 const SPANS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.spans.sha256.json";
 const SLICES_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.slices.sha256.json";
@@ -162,6 +169,12 @@ const ALWAYS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.always.sha256.
 const OLD_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.sha256.json";
 const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
+/** The combined hash of the fixture printed after the watermark began to be made once per export (set once, when the fixture was made; see the
+ *  header). */
+const PINNED_COMBINED = "72aef2ad99a9d35561fa5c8df352b123acac5e62aef0c6e5994f44cea1fd6dba";
+/** The combined hash of the fixture printed from the tree with fix 2 and fix 4 (staging b69b3184), before the watermark was made once: the one-pass
+ *  and spans fixtures side by side (`currentFixture`), printed as they are (kept as the record; see the header). */
+const BASE_COMBINED = "fcb3cbbdfb437208b7aac2f455c4d6d14740ff9498cafb5bbaf31c3dc4d514c3";
 /** The combined hash of the fixture printed after an export began to join the spans of its timeline that one layer can be by itself end to end
  *  and to ask the layers of a joined command that are only ever their own picture for their first picture at the start, its picture saying
  *  nothing about colour primaries and transfer (art-daddy/backlog#474 fix 4; set once, when the fixture was made; see the header). */
@@ -340,9 +353,10 @@ function readFixture(file: string): Fixture {
   return JSON.parse(text.replace(/\r\n/g, "\n")) as Fixture;
 }
 
-/** What the four sections compare with (FOUR FIXTURES in the header): the two changes made side by side from the slices fixture, each key's hash
- *  from the fixture of the change that moved it (fix 2's one pass, fix 4's joined spans), else the slices fixture's. Made from the three files as
- *  they are and never printed: a key that both changes moved would need a fixture of its own, and stops the guard here. */
+/** What the four sections compared with before the watermark was made once (FOUR FIXTURES in the header): the two changes made side by side from
+ *  the slices fixture, each key's hash from the fixture of the change that moved it (fix 2's one pass, fix 4's joined spans), else the slices
+ *  fixture's. Made from the three files as they are; the base fixture is that tree printed, and is checked to be it. A key that both changes moved
+ *  would need a fixture of its own, and stops the guard here. */
 let current: Fixture | undefined;
 function currentFixture(): Fixture {
   if (current) return current;
@@ -365,7 +379,7 @@ function currentFixture(): Fixture {
 }
 
 function expectSectionMatches(name: SectionName, now: Record<string, string>): void {
-  const fixture = currentFixture().hashes;
+  const fixture = readFixture(FIXTURE).hashes;
   const then: Record<string, string> = {};
   for (const [key, hash] of Object.entries(fixture))
     if (key.startsWith(`${name}|`)) then[key] = hash;
@@ -944,16 +958,22 @@ function pretendProbe(c: Canvas): LeanProbed {
 /** A row's plan as the export's async boundary builds it: a first build, then, for a `probed` row that asked something, a second build with
  *  the answers. Since fix 4 (art-daddy/backlog#474, joinSpans.ts) the boundary also answers which sources decode without see-through areas
  *  (`spanAsks`, here every one of them does); `spans: false` answers only the lean paths' own questions, as the boundary did before it.
- *  `dress` changes the row's project before it is built (the budget walk describes its sources); absent, the project is the row's. */
+ *  `dress` changes the row's project before it is built (the budget walk describes its sources); absent, the project is the row's. `extra`
+ *  adds options to the row's own (a plan with the watermark read for every frame, as every plan drew it before the mark was made once). */
 function buildA(
   row: ARow,
-  how: { spans?: boolean; dress?: (timeline: Timeline) => Timeline } = {},
+  how: {
+    spans?: boolean;
+    dress?: (timeline: Timeline) => Timeline;
+    extra?: ExportOptions;
+  } = {},
 ): RenderPlan {
   const spans = how.spans ?? true;
   const dress = how.dress ?? ((timeline: Timeline) => timeline);
   const make = (lean: LeanOptions | undefined): RenderPlan =>
     buildRenderCommand(dress(timelineOf(row.shape, row.canvas)), "/out.mp4", {
       ...optionsOf(row.opt),
+      ...(how.extra ?? {}),
       ...(lean ? { lean } : {}),
     });
   const asked = leanOf(row.opt.lean);
@@ -988,7 +1008,10 @@ function keptInOnePassByChip(row: ARow, plan: RenderPlan): boolean {
 /** A plan of section A as the builder made it before the chip's one pass: a plan the Automatic engine now keeps in one pass on the chip above 1440p
  *  was a streamed one then, and the streamed engine chosen by hand builds that command again (the same producers and final; only the record of the
  *  policy differs). The describes of the changes before it classify plans by this, so what they say stays true of the fixtures they compare. */
-function buildBeforeOnePassOnChip(row: ARow, how: { spans?: boolean } = {}): RenderPlan {
+function buildBeforeOnePassOnChip(
+  row: ARow,
+  how: { spans?: boolean; extra?: ExportOptions } = {},
+): RenderPlan {
   const plan = buildA(row, how);
   return keptInOnePassByChip(row, plan)
     ? buildA({ ...row, opt: { ...row.opt, eng: "partition-pipes-v1" } }, how)
@@ -1894,7 +1917,7 @@ describe("the full-quality guard", () => {
       return;
     }
 
-    const fixture = currentFixture();
+    const fixture = readFixture(FIXTURE);
     expect(fixture.format).toBe(1);
     for (const [key, hash] of Object.entries(fixture.hashes)) {
       expect(key, "a key of the fixture belongs to no section").toMatch(/^[ABCD]\|/);
@@ -1909,6 +1932,25 @@ describe("the full-quality guard", () => {
     expect(Object.keys(fixture.sections).sort()).toEqual([...SECTIONS]);
     expect(fixture.combined, "the fixture's combined hash is the hash of its own lines").toBe(
       combinedOf(fixture.hashes),
+    );
+    expect(fixture.combined, "the fixture is not the one pinned in this file").toBe(
+      PINNED_COMBINED,
+    );
+    expect(fixture.derivedFrom, "the fixture is made from the base fixture").toEqual({
+      file: "exportFullGuard.base.sha256.json",
+      combined: BASE_COMBINED,
+    });
+    // The base fixture is the tree with the two changes made side by side from the slices fixture, printed: the two fixtures' hashes, as
+    // `currentFixture` puts them together, key for key.
+    const base = readFixture(BASE_FIXTURE);
+    expect(base.combined, "the base fixture's combined hash is the hash of its own lines").toBe(
+      combinedOf(base.hashes),
+    );
+    expect(base.combined, "the base fixture is not the one pinned in this file").toBe(
+      BASE_COMBINED,
+    );
+    expect(base.hashes, "the base fixture is the two changes side by side").toEqual(
+      currentFixture().hashes,
     );
     for (const [file, pinned] of [
       [ONEPASS_FIXTURE, ONEPASS_COMBINED],
@@ -1928,7 +1970,7 @@ describe("the full-quality guard", () => {
         Object.keys(fixture.hashes).sort(),
       );
     }
-    if (complete) expect(combinedOf(all)).toBe(fixture.combined);
+    if (complete) expect(combinedOf(all)).toBe(PINNED_COMBINED);
   });
 
   it("does not depend on the hold on the estimate and the speed check: 300 entries of A and B are the same with it lifted", async () => {
@@ -2658,8 +2700,11 @@ describe("what joining the spans moved: the fixture before it against the one pr
       let joined: RenderPlan;
       let drawn: RenderPlan;
       try {
-        joined = buildA(row);
-        drawn = buildA(row, { spans: false });
+        // Built with the watermark read for every frame (ExportOptions `markEachFrame`), as every plan drew it when these fixtures were printed:
+        // making the mark once moved the plans that draw it later (the describe of the mark).
+        const asPrinted = { extra: { markEachFrame: true } };
+        joined = buildA(row, asPrinted);
+        drawn = buildA(row, { ...asPrinted, spans: false });
       } catch (error) {
         // A refusal is behaviour too: the same refusal before and after.
         const refused = digest({ threw: error instanceof Error ? error.message : String(error) }, [
@@ -2811,6 +2856,103 @@ describe("what the graphics chip's one pass moved: the fixture before it against
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
+// What making the watermark once moved (art-daddy/backlog#474, 9 Dec 2026): the base fixture (fix 2's and fix 4's fixtures side by side, printed
+// from staging b69b3184) against the one printed after it (both read from disk)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures: every plan of section A that draws the watermark, and nothing else. The export
+ *  calls of section C carry no branding here and the encoder choice (B, D) cannot move. A later change of the rule shows up as a change of these
+ *  numbers. */
+const MOVED_BY_THE_MARK: Record<SectionName, number> = { A: 309, B: 0, C: 0, D: 0 };
+
+/** The plans the mark moved, by how they run (streamed or one pass, one pass because the graphics chip encodes above 1440p, joined spans) and how
+ *  many of them fix 2 or fix 4 had moved already from the slices fixture. */
+const MARKED_BY_KIND = {
+  streamed: 86,
+  onePass: 223,
+  onePassOnChip: 1,
+  joined: 25,
+  movedBefore: 26,
+};
+
+describe("what making the watermark once moved: the base fixture against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(BASE_FIXTURE);
+    const now = readFixture(FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps the base fixture as the record, the new one names it as its origin, and the base is fix 2's and fix 4's fixtures side by side", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the base fixture's own lines").toBe(BASE_COMBINED);
+    expect(before.combined).toBe(BASE_COMBINED);
+    expect(before.hashes, "the base fixture is the two fixtures side by side").toEqual(
+      currentFixture().hashes,
+    );
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.base.sha256.json",
+      combined: BASE_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /the watermark began to be made once per export/,
+    );
+  });
+
+  it("has the same keys in both, and only the plans (A) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_MARK,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every plan of section A that draws the watermark, and no other; with the mark read for every frame again, every plan of A is the base fixture's, byte for byte, those fix 2 and fix 4 had moved included", () => {
+    const { before, moved } = both();
+    const slices = readFixture(SLICES_FIXTURE);
+    const marks = new Set(Object.values(BRANDS).map((brand) => brand().watermark));
+    const reach: string[] = [];
+    const kinds = { streamed: 0, onePass: 0, onePassOnChip: 0, joined: 0, movedBefore: 0 };
+    for (const row of aRows()) {
+      // Reversing only this change gives back the base fixture, for every key: the plan with the mark read for every frame, or the same refusal.
+      let reversed: string;
+      try {
+        reversed = hashOf(buildA(row, { extra: { markEachFrame: true } }));
+      } catch (error) {
+        reversed = digest({ threw: error instanceof Error ? error.message : String(error) }, [
+          "threw",
+        ]).hash;
+      }
+      expect(reversed, `${row.key}: the plan with the mark read for every frame`).toBe(
+        before.hashes[row.key],
+      );
+      let plan: RenderPlan;
+      try {
+        plan = buildA(row);
+      } catch {
+        continue; // a refusal is the same refusal before and after
+      }
+      const marked = [plan.args, ...(plan.steps ?? []).map((step) => step.args)].some((args) =>
+        args.some((arg) => marks.has(arg)),
+      );
+      if (!marked) continue;
+      reach.push(row.key);
+      if (plan.transport === "partition-pipes-v1") kinds.streamed++;
+      else kinds.onePass++;
+      if (keptInOnePassByChip(row, plan)) kinds.onePassOnChip++;
+      if (joinsSpans(plan)) kinds.joined++;
+      if (slices.hashes[row.key] !== before.hashes[row.key]) kinds.movedBefore++;
+    }
+    expect(kinds, "the plans that moved, by kind").toEqual(MARKED_BY_KIND);
+    expect(movedIn(moved, "A")).toEqual(reach.sort());
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
 // A frugal build is today's lean command: every plan of section A built frugal, against THE FRUGAL FIXTURE (see the header), printed from
 // staging 0a8cffaf and never printed again. Recomputed here, so a later change to the builder that moves a frugal command fails here.
 // ---------------------------------------------------------------------------------------------------------------------
@@ -2919,7 +3061,7 @@ function frugalHashOf(plan: RenderPlan): string {
 
 describe("the budget walk: what a memory ceiling moves in every plan of section A, and that a frugal build never takes it (art-daddy/backlog#474, fix 3)", () => {
   it("moves only the clips' decoder threads of a one-pass command the graphics chip encodes, never below today's count, and such a plan spends extra memory; every frugal build under a ceiling is the frugal fixture's", () => {
-    const main = currentFixture();
+    const main = readFixture(FIXTURE);
     const frugal = readFixture(FRUGAL_FIXTURE);
     const moved: Record<string, number> = {};
     let rows = 0;

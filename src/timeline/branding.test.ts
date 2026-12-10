@@ -4,6 +4,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { brandRatio, endcardFile, watermarkFile } from "./branding";
+import type { ExportOptions } from "./exportOptions";
 import { MAKE_DEADLINE_MS, READ_DEADLINE_MS } from "./exportReads";
 import type { Timeline } from "./model";
 import { buildRenderCommand, exportBranding } from "./render";
@@ -386,45 +387,138 @@ describe("branded render plan", () => {
     // The bug is inset for the frame it was authored at, so it must be scaled to whatever the
     // export actually delivers. Overlaying a 1920-wide asset onto a 1280-wide frame would push
     // the bug off the right edge — invisible, and the string assertion would still pass.
-    expect(branded.filterComplex).toContain("[1:v]scale=1280:720:out_range=tv,format=yuva420p[wm]");
+    expect(branded.filterComplex).toMatch(
+      /\[1:v]scale=1280:720:out_range=tv,format=yuva420p[,[][^;]*\[wm]/,
+    );
     expect(branded.filterComplex).toContain("[scaled]scale=out_range=tv,format=yuv420p[tv]");
     expect(branded.filterComplex).toContain(
       "[tv][wm]overlay=0:0:format=yuv420:eof_action=pass[branded]",
     );
   });
 
+  // The mark's own input options (between the `-i` before it and its `-i`) and its chain in the graph.
+  const markOf = (plan: { args: string[]; filterComplex: string }, mark = BRAND.watermark) => {
+    const at = plan.args.indexOf(mark);
+    const previous = plan.args.lastIndexOf("-i", at - 2);
+    const index = plan.args.filter((arg, i) => arg === "-i" && i < at).length - 1;
+    const chain = plan.filterComplex.split(";").find((c) => c.startsWith(`[${index}:v]`)) ?? "";
+    return { input: plan.args.slice(previous + 2, at - 1), chain };
+  };
+  /** Every way a watermarked export is built: the rates, deliveries and engines a person can pick, a clip exported on its own (the mark, no
+   *  end card), and the rebuilds the app makes of an export on its way (a gentler rung, the processor after a chip failure, a memory ceiling). */
+  const MARKED: { label: string; options: ExportOptions }[] = [
+    { label: "one pass", options: {} },
+    { label: "720p", options: { resolution: "720p" } },
+    { label: "streamed", options: { engine: "partition-pipes-v1" } },
+    {
+      label: "streamed on the chip",
+      options: { engine: "partition-pipes-v1", mode: "fast", chip: "amd" },
+    },
+    { label: "one pass on the chip", options: { mode: "fast", chip: "amd" } },
+    { label: "a range", options: { range: { from: 6, to: 30 } } },
+    {
+      label: "the mark alone",
+      options: { branding: { ...BRAND, endcard: null, endcardDuration: 0 } },
+    },
+    { label: "a gentler rung", options: { rung: 2 } },
+    { label: "x264's faster setting", options: { faster: true } },
+    {
+      label: "a memory ceiling",
+      options: { mode: "fast", chip: "amd", memoryCeiling: 8 * 2 ** 30 },
+    },
+  ];
+
   it("ends the watermarked picture with the video, never with the mark (art-daddy/backlog#484)", () => {
     // The overlay's default let the input that ended last set the end of the branded picture: when that was the mark, the end card's
-    // fps dropped the video's last frame, from run to run (endCardJoin.smoke.e2e.ts shows it on real files). The mark is read one frame
+    // fps dropped the video's last frame, from run to run (endCardJoin.smoke.e2e.ts shows it on real files). The mark lasts one frame
     // longer than the picture, so it still covers the video's last frame, and the overlay passes the video through once the mark ends, so
-    // the video alone decides the end. At every rate, delivery and engine, and for a clip exported on its own (the mark, no end card).
-    const inputOptions = (args: string[], input: string): string[] => {
-      const at = args.indexOf(input);
-      const previous = args.lastIndexOf("-i", at - 2);
-      return args.slice(previous + 2, at - 1);
-    };
+    // the video alone decides the end. At every rate, delivery and engine, for a clip exported on its own (the mark, no end card), and in
+    // the frugal build, which reads the mark for every frame (`-t`) where every other build repeats its one frame (`trim=duration`).
     for (const fps of [24, 25, 30, 60])
-      for (const options of [
-        {},
-        { resolution: "720p" as const },
-        { engine: "partition-pipes-v1" as const },
-        { engine: "partition-pipes-v1" as const, mode: "fast" as const, chip: "amd" as const },
-        { range: { from: 6, to: 30 } },
-        { branding: { ...BRAND, endcard: null, endcardDuration: 0 } },
-      ]) {
-        const what = `${fps} fps, ${JSON.stringify(options)}`;
+      for (const { label, options } of MARKED)
+        for (const frugal of [false, true]) {
+          const what = `${fps} fps, ${label}${frugal ? ", frugal" : ""}`;
+          const plan = buildRenderCommand(timeline({ width: 1920, height: 1080, fps }), "/o.mp4", {
+            branding: BRAND,
+            ...options,
+            ...(frugal ? { frugal: true } : {}),
+          });
+          const { input, chain } = markOf(plan);
+          const length = Number(
+            frugal
+              ? input[input.indexOf("-t") + 1]
+              : /trim=duration=([\d.]+)\[wm]$/.exec(chain)?.[1],
+          );
+          // The video runs 2 s (the timeline), or the span's frames for a range.
+          const video = options.range ? (options.range.to - options.range.from) / fps : 2;
+          expect(length - video, what).toBeCloseTo(1 / fps, 5);
+          const overlays = plan.filterComplex.match(/\[wm\]overlay=[^[;]*/g) ?? [];
+          expect(overlays, what).toEqual(["[wm]overlay=0:0:format=yuv420:eof_action=pass"]);
+        }
+  });
+
+  it("reads, decodes and scales the watermark once per export and repeats that one frame, on every path that draws it; a frugal build reads it for every frame, as staging 0a8cffaf did (art-daddy/backlog#474)", () => {
+    // Read for every frame (`-loop 1`), the mark was decoded and scaled to the delivered size again for each of a 4K export's 1,200
+    // frames: about 34 processor-seconds for the same pixels. Read without `-loop`, the picture decoder gets one frame; the scale runs on
+    // it before the repeat, so it scales once; the repeat holds that frame (size=1) on the project's clock, cut at the length the read for
+    // every frame had: the same frames (b474-watermark: 924 lengths and rates, frame for frame, on the shipped ffmpeg).
+    for (const fps of [24, 25, 30, 60])
+      for (const { label, options } of MARKED) {
+        const what = `${fps} fps, ${label}`;
         const plan = buildRenderCommand(timeline({ width: 1920, height: 1080, fps }), "/o.mp4", {
           branding: BRAND,
           ...options,
         });
-        const mark = inputOptions(plan.args, BRAND.watermark);
-        const length = Number(mark[mark.indexOf("-t") + 1]);
-        expect(mark.slice(0, 4), what).toEqual(["-loop", "1", "-framerate", String(fps)]);
-        // The video runs 2 s (the timeline), or the span's frames for a range.
-        const video = options.range ? (options.range.to - options.range.from) / fps : 2;
-        expect(length - video, what).toBeCloseTo(1 / fps, 5);
-        const overlays = plan.filterComplex.match(/\[wm\]overlay=[^[;]*/g) ?? [];
-        expect(overlays, what).toEqual(["[wm]overlay=0:0:format=yuv420:eof_action=pass"]);
+        const final = [plan, ...(plan.steps ?? [])].filter((one) =>
+          one.args.includes(BRAND.watermark),
+        );
+        expect(final.length, `${what}: one command draws the mark`).toBe(1);
+        const { input, chain } = markOf({
+          args: final[0].args,
+          filterComplex: plan.filterComplex,
+        });
+        expect(input, `${what}: read once`).toEqual([
+          "-framerate",
+          String(fps),
+          ...(input.includes("-threads:v") ? ["-threads:v", "1"] : []),
+        ]);
+        const filters = chain
+          .replace(/^\[\d+:v]/, "")
+          .replace(/\[wm]$/, "")
+          .split(",");
+        expect(filters.slice(0, 2), `${what}: scaled once, before the repeat`).toEqual([
+          expect.stringMatching(/^scale=\d+:\d+:out_range=tv$/),
+          "format=yuva420p",
+        ]);
+        expect(filters.slice(2, 6), `${what}: one frame repeated on the project's clock`).toEqual([
+          "loop=loop=-1:size=1:start=0",
+          `settb=1/${fps}`,
+          "setpts=N",
+          expect.stringMatching(/^trim=duration=[\d.]+$/),
+        ]);
+        expect(filters, what).toHaveLength(6);
+        // The frugal build is the same export with the mark read for every frame, as staging 0a8cffaf built it, and nothing else of it moves.
+        const frugal = buildRenderCommand(timeline({ width: 1920, height: 1080, fps }), "/o.mp4", {
+          branding: BRAND,
+          ...options,
+          frugal: true,
+        });
+        const old = markOf({
+          args: [frugal, ...(frugal.steps ?? [])].find((one) => one.args.includes(BRAND.watermark))!
+            .args,
+          filterComplex: frugal.filterComplex,
+        });
+        expect(old.input.slice(0, 6), `${what}: frugal`).toEqual([
+          "-loop",
+          "1",
+          "-framerate",
+          String(fps),
+          "-t",
+          /trim=duration=([\d.]+)$/.exec(filters[5])![1],
+        ]);
+        expect(old.chain, `${what}: frugal`).toMatch(
+          /^\[\d+:v]scale=\d+:\d+:out_range=tv,format=yuva420p\[wm]$/,
+        );
       }
   });
 
