@@ -11,7 +11,7 @@
 // the length and the sound are today's.
 
 import type { ChipMaker } from "./exportEncoder";
-import { STREAMED_PART_SECONDS } from "./exportOptions";
+import { STREAMED_PART_SECONDS } from "./exportParts";
 
 /** The makers whose chip encodes segments. The picture difference a join makes was measured on AMD only; NVIDIA and Intel encode with other
  *  rate control and B-frames, and join the list once their difference is measured on such a PC. */

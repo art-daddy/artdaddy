@@ -6,6 +6,7 @@
 import { describe, expect, it } from "vitest";
 
 import { DECODED_FRAME_FIELD } from "./decodedFrames";
+import { deliveredPicture, dialogCalibrationEngine } from "./exportOptions";
 import { GIB, ceilingBytes } from "./exportPlan";
 import type { Timeline } from "./model";
 import {
@@ -334,5 +335,48 @@ describe("the ways back from a segmented export are today's commands", () => {
     expect(ladderOf(plan), "no gentler rung either, as today's streamed export has none").toEqual([
       0,
     ]);
+  });
+});
+
+describe("the Export dialog reads a segmented export's own runs exactly where the planner draws it in segments", () => {
+  // Every row is a project and the options the dialog can see (the maker, the mode, the delivered size and rate). Not here: what it cannot see
+  // (a frugal build, a plain Try again, a cap, a command too long), which keeps the plan's own population apart from the dialog's reading.
+  const fourK = (fps: number) => ({ width: 3840, height: 2160, fps });
+  const rows: Array<[string, Timeline, Any]> = [
+    ["HD, 41 sources, 80 s, AMD", LONG, DELIVERABLE],
+    ["HD, 41 sources, 80 s, NVIDIA", LONG, { ...DELIVERABLE, chip: "nvidia" }],
+    ["HD, 41 sources, 80 s, processor", LONG, { ...DELIVERABLE, mode: "quality", chip: undefined }],
+    ["HD, 41 sources, 80 s, AMD at 25", LONG, { ...DELIVERABLE, fps: 25 }],
+    ["HD, 41 sources, 40 s, AMD", cuts(40, 1), DELIVERABLE],
+    ["HD, 31 sources, 90 s, AMD (one pass)", cuts(30, 3), DELIVERABLE],
+    ["HD, 41 sources, 80 s at 29.97, AMD", cuts(40, 2, { ...VERTICAL, fps: 29.97 }), DELIVERABLE],
+    ["4K, 11 sources, 80 s, AMD", cuts(10, 8, fourK(30)), DELIVERABLE],
+    [
+      "4K, 11 sources, 80 s, AMD, to 480p",
+      cuts(10, 8, fourK(30)),
+      { ...DELIVERABLE, resolution: "480p" },
+    ],
+    ["4K, 11 sources, 80 s at 59.94, AMD", cuts(10, 8, fourK(59.94)), DELIVERABLE],
+    ["4K, 5 sources, 40 s, AMD", cuts(4, 10, fourK(30)), DELIVERABLE],
+  ];
+
+  it.each(rows)("%s", (_name, timeline, options) => {
+    const plan = build(timeline, options);
+    const output = deliveredPicture(plan.workload, {
+      resolution: options.resolution,
+      fps: options.fps ?? null,
+    });
+    const read = dialogCalibrationEngine(plan.workload, output, options.mode ?? "quality", {
+      chip: options.chip,
+    });
+    expect(read === "segments-v1", "the dialog reads the segmented runs").toBe(
+      plan.segments !== undefined,
+    );
+  });
+
+  it("covers both answers: some of the rows are drawn in segments and some are not", () => {
+    const segmented = rows.filter(([, timeline, options]) => build(timeline, options).segments);
+    expect(segmented.length).toBeGreaterThanOrEqual(3);
+    expect(segmented.length).toBeLessThan(rows.length - 3);
   });
 });

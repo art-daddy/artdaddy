@@ -48,6 +48,8 @@ import {
   outputFps,
   outputSize,
   STREAMED_PART_SECONDS,
+  STREAMED_SOURCE_INPUTS,
+  type CalibrationEngine,
   type ExportEncoder,
   type ExportEngine,
   type ExportMode,
@@ -1354,7 +1356,7 @@ function planRenderCommand(
     !window &&
     !options.frugal &&
     policy === "auto" &&
-    built.sources.length <= 32 &&
+    built.sources.length <= STREAMED_SOURCE_INPUTS &&
     exceedsOnePass(workload, picture, "processor") &&
     !exceedsOnePass(
       workload,
@@ -1383,7 +1385,8 @@ function planRenderCommand(
   const stream =
     !window &&
     (policy === "partition-pipes-v1" ||
-      (policy === "auto" && (plan.sources.length > 32 || commandPressure || resourcePressure)));
+      (policy === "auto" &&
+        (plan.sources.length > STREAMED_SOURCE_INPUTS || commandPressure || resourcePressure)));
   const selection: BackendSelection = {
     version: 1,
     policy,
@@ -5521,6 +5524,14 @@ export interface Carried {
   route?: RouteKind;
 }
 
+/** The population this PC's measurements of a plan's export are kept under and read from (exportOptions.ts `CalibrationEngine`): its
+ *  selection's backend, except a long export drawn in segments (`segmentedChipPlan`), which runs on the one-pass engine's backend as a plain
+ *  step sequence but is measured apart, as `segments-v1`. The ONE reading for a plan: what its run is learned under (`prepareRenderSubmission`)
+ *  and what its rung, its frugal build and its estimate read (`planned`, the queue through the recorded descriptor). */
+function calibrationEngineOf(plan: RenderPlan): CalibrationEngine {
+  return plan.segments ? "segments-v1" : (plan.selection?.backend ?? "file-sequence-v1");
+}
+
 /** The command of an export at the rung the plan chooses for this PC right now (exportPlan.ts): the gentlest
  *  rung only when this PC's own history says the normal one will not fit its free memory. Decided here, once,
  *  because the command is captured and fingerprinted from this point on. The free memory is read once, here: the
@@ -5544,7 +5555,7 @@ async function planned(
     workload: built.workload,
     output: built.output,
     quality: job.quality || "medium",
-    engine: built.selection?.backend ?? "file-sequence-v1",
+    engine: calibrationEngineOf(built),
     encoder: built.encoder ?? ("x264-crf" as const),
   };
   const decision = await decideRung({
@@ -5677,7 +5688,7 @@ export async function prepareRenderSubmission(
       workload: renderPlan.workload,
       output: renderPlan.output,
       quality: request.quality || "medium",
-      engine: renderPlan.selection.backend,
+      engine: calibrationEngineOf(renderPlan),
       encoder: renderPlan.encoder ?? ("x264-crf" as const),
       revision: EXPORT_SPEED_REVISION,
       // Left out at the normal rung, so every measurement made before rungs existed reads the same.

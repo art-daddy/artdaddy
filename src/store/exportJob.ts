@@ -9,8 +9,10 @@ import { COST_FEATURES, type FeatureLoads } from "../timeline/costShape";
 import { attempts } from "../timeline/exportAttempts";
 import { ENCODER_IDS, type ExportEncoder } from "../timeline/exportEncoder";
 import {
+  CALIBRATION_ENGINES,
   learnedHistory,
   withLearned,
+  type CalibrationEngine,
   type ExportCalibration,
   type ExportEngine,
 } from "../timeline/exportOptions";
@@ -108,7 +110,7 @@ function calibration(value: unknown): ExportCalibration | null {
     (!stopped && !number(raw.elapsedSeconds)) ||
     (!stopped && !number(raw.finalBytes)) ||
     !["high", "medium", "low"].includes(String(raw.quality)) ||
-    !["file-sequence-v1", "partition-pipes-v1"].includes(String(raw.engine)) ||
+    !(CALIBRATION_ENGINES as readonly string[]).includes(String(raw.engine)) ||
     (raw.encoder !== undefined && !(ENCODER_IDS as readonly string[]).includes(String(raw.encoder)))
   )
     return null;
@@ -133,7 +135,7 @@ function calibration(value: unknown): ExportCalibration | null {
     ) as unknown as ExportCalibration["workload"],
     output: { width: Number(output.width), height: Number(output.height), fps: Number(output.fps) },
     quality: String(raw.quality),
-    engine: raw.engine as ExportEngine,
+    engine: raw.engine as CalibrationEngine,
     // An encoder that is not named is the processor's normal one (every measurement made before S4 says nothing).
     encoder: (ENCODER_IDS as readonly string[]).includes(String(raw.encoder))
       ? (raw.encoder as ExportEncoder)

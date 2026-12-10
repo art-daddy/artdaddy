@@ -24,8 +24,11 @@ import {
   ONE_PASS_ON_CHIP_CASES,
   ONE_PASS_ON_CHIP_CHANGED,
   ONE_PASS_ON_CHIP_WITHOUT_LENGTH,
+  SEGMENTS_ON_CHIP_CASES,
+  SEGMENTS_ON_CHIP_CHANGED,
   engineNow,
   onePassOnChip,
+  segmentsOnChip,
 } from "./__fixtures__/estimateLegacyMoves";
 
 const GOLDEN = "src/timeline/__fixtures__/estimateLegacy.golden.json";
@@ -108,8 +111,9 @@ const outputOf = (entry: GoldenCase) => ({
   fps: entry.output[2],
 });
 
-/** What a case says now: the golden's own numbers, or, for a dialog case a later change of the engine rule reaches (art-daddy/backlog#474, fix 2:
- *  __fixtures__/estimateLegacyMoves.ts), 0.27.0's own function read for the engine the dialog assumes now. */
+/** What a case says now: the golden's own numbers, or, for a dialog case a later change of the engine rule reaches (art-daddy/backlog#474, fix 2,
+ *  and the segments' own population of phase 3: __fixtures__/estimateLegacyMoves.ts), 0.27.0's own function read for the population the dialog
+ *  reads now. */
 function wantedOf(entry: GoldenCase): GoldenCase["expected"] {
   const workload = golden.workloads[entry.workload];
   const engine = engineNow(entry, workload, outputOf(entry));
@@ -230,9 +234,41 @@ describe("the legacy estimate golden (0.27.0's numbers)", () => {
       (entry) => JSON.stringify(wantedOf(entry)) !== JSON.stringify(entry.expected),
     );
     expect(changed).toHaveLength(ONE_PASS_ON_CHIP_CHANGED);
-    // Nothing the rule does not reach moves.
+    // Nothing the rule does not reach moves, but for the segments' population (the next test).
     for (const entry of golden.cases)
-      if (!reached.includes(entry)) expect(wantedOf(entry), entry.id).toBe(entry.expected);
+      if (
+        !reached.includes(entry) &&
+        !segmentsOnChip(entry, golden.workloads[entry.workload], outputOf(entry))
+      )
+        expect(wantedOf(entry), entry.id).toBe(entry.expected);
+  });
+
+  it("is moved by the segments' own population (art-daddy/backlog#474 phase 3, review of #170 S4) in exactly the dialog cases of a long export the AMD chip draws in segments, read from segmented runs, and nowhere else", () => {
+    const reached = golden.cases.filter((entry) =>
+      segmentsOnChip(entry, golden.workloads[entry.workload], outputOf(entry)),
+    );
+    expect(reached).toHaveLength(SEGMENTS_ON_CHIP_CASES);
+    for (const entry of reached) {
+      expect(entry.call, entry.id).toBe("dialog");
+      expect(entry.encoder, entry.id).toBe("chip-amd");
+      expect(golden.workloads[entry.workload].durationSeconds, entry.id).toBeGreaterThan(60);
+    }
+    // The golden has no segmented run: such a case says what 0.27.0 says where nothing of its kind has run, never a measurement.
+    for (const entry of reached) {
+      const wanted = wantedOf(entry);
+      expect(wanted.seconds === null || wanted.guessed, entry.id).toBe(true);
+    }
+    const changed = reached.filter(
+      (entry) => JSON.stringify(wantedOf(entry)) !== JSON.stringify(entry.expected),
+    );
+    expect(changed).toHaveLength(SEGMENTS_ON_CHIP_CHANGED);
+    // Nothing either rule does not reach moves.
+    for (const entry of golden.cases)
+      if (
+        !reached.includes(entry) &&
+        !onePassOnChip(entry, golden.workloads[entry.workload], outputOf(entry))
+      )
+        expect(wantedOf(entry), entry.id).toBe(entry.expected);
   });
 });
 

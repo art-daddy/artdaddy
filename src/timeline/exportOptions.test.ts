@@ -1266,9 +1266,25 @@ describe("what the export dialog says before the click", () => {
       seconds: Math.ceil(700 / CHIP_CAUTIOUS_GAIN),
       guessed: true,
     });
-    // Two minutes: the streamed engine draws it in two parts, so the chip keeps the streamed engine (one command drawing two parts' sources is
-    // not always their pictures): its measurement, not one pass's.
+    // Two minutes: the streamed engine draws it in two parts, so the chip does not take it in one pass (one command drawing two parts' sources is
+    // not always their pictures), and the AMD chip draws those parts in segments (exportSegments.ts): the dialog reads segmented runs, not one
+    // pass's and not the streamed engine's (review of #170, S4).
     const long: RenderWorkload = { ...cut, durationSeconds: 120 };
+    const segmented = {
+      ...onePass,
+      workload: long,
+      engine: "segments-v1" as const,
+      elapsedSeconds: 80,
+    };
+    expect(
+      estimateForDialog(
+        long,
+        fast,
+        [{ ...streamed, workload: long }, { ...onePass, workload: long }, segmented],
+        { chip: "amd" },
+      ),
+    ).toMatchObject({ seconds: 80, guessed: false });
+    // With no segmented run on this PC it is a guess, never the streamed engine's or one pass's measurement.
     expect(
       estimateForDialog(
         long,
@@ -1278,6 +1294,19 @@ describe("what the export dialog says before the click", () => {
           { ...onePass, workload: long },
         ],
         { chip: "amd" },
+      ).guessed,
+    ).toBe(true);
+    // On a chip whose joins were not measured (NVIDIA), it keeps the streamed engine: its measurement.
+    expect(
+      estimateForDialog(
+        long,
+        fast,
+        [
+          { ...streamed, workload: long, encoder: "chip-nvidia" },
+          { ...onePass, workload: long, encoder: "chip-nvidia" },
+          { ...segmented, encoder: "chip-nvidia" },
+        ],
+        { chip: "nvidia" },
       ),
     ).toMatchObject({ seconds: 110, guessed: false });
     // Nine clips on the chip keep the streamed engine (one command would open every input at once): its measurement, not one pass's.
