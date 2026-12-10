@@ -404,6 +404,58 @@ fn a_parallel_contract_the_supervisor_cannot_run_is_refused_before_anything_star
   }
 }
 
+// The page says how many of a segmented export's steps may run at once (render.ts sends `renderParallel.width`, the count its
+// decoders' memory is split by), and this supervisor refuses more than PARALLEL_STEPS_MAX at submit. The two numbers live in two
+// languages: were the page to ask for more, every segmented export would be refused before it started. This reads the page's own
+// sources, so they cannot drift apart unnoticed: every `renderParallel` the page builds asks for a width this supervisor runs,
+// written as a number or as an exported constant of the page.
+#[test]
+fn the_page_never_asks_for_more_steps_at_once_than_the_supervisor_runs() {
+  let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("src");
+  let (mut sources, mut folders) = (Vec::new(), vec![root.clone()]);
+  while let Some(folder) = folders.pop() {
+    for entry in std::fs::read_dir(&folder).unwrap() {
+      let path = entry.unwrap().path();
+      let name = path.file_name().unwrap().to_string_lossy().into_owned();
+      if path.is_dir() { folders.push(path); }
+      else if (name.ends_with(".ts") || name.ends_with(".tsx")) && !name.ends_with(".d.ts")
+        && ![".test.ts", ".test.tsx", ".e2e.ts", ".e2e.tsx"].iter().any(|test| name.ends_with(test)) {
+        sources.push((name, std::fs::read_to_string(&path).unwrap()));
+      }
+    }
+  }
+  assert!(sources.iter().any(|(name, text)| name == "render.ts" && text.contains("export function buildRenderCommand(")),
+    "the page's sources were not read from {}", root.display());
+  let constant = |wanted: &str| sources.iter().find_map(|(_, text)| {
+    let declaration = format!("export const {wanted}");
+    text.match_indices(&declaration).find_map(|(at, _)| {
+      let rest = &text[at + declaration.len()..];
+      if wanted.is_empty() || rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') { return None; }
+      let value = rest[rest.find('=')? + 1..].trim_start();
+      value[..value.find(|c: char| !c.is_ascii_digit()).unwrap_or(value.len())].parse::<u64>().ok()
+    })
+  });
+  let mut asked = Vec::new();
+  for (file, text) in &sources {
+    for (at, _) in text.match_indices("renderParallel: {") {
+      let object = &text[at..];
+      let object = &object[..object.find('}').unwrap_or(object.len())];
+      let width = object.find("width:").map(|start| object[start + "width:".len()..].trim_start())
+        .map(|rest| rest[..rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len())].to_string())
+        .unwrap_or_default();
+      let value = width.parse::<u64>().ok().or_else(|| constant(&width))
+        .unwrap_or_else(|| panic!("{file}: the width its renderParallel asks for ({width:?}) is not a number or an exported constant"));
+      asked.push((file.clone(), value));
+    }
+  }
+  println!("steps at once the page asks for: {asked:?}");
+  for (file, width) in &asked {
+    assert!((1..=super::parallel::PARALLEL_STEPS_MAX).contains(width),
+      "{file} asks for {width} steps at once; this supervisor runs 1 to {} and refuses the export otherwise",
+      super::parallel::PARALLEL_STEPS_MAX);
+  }
+}
+
 // What a page that reloads reads (jobs_list) while steps run at once: `step` is the first step not yet done, so the page counts
 // every step before it as done, as it does today. The view has no field it did not have before, at any point.
 #[test]
