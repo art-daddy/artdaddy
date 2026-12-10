@@ -529,7 +529,8 @@ async function timing(file: string, stream: "v" | "a"): Promise<Timing> {
   };
   const [num, den] = String(read.streams?.[0]?.time_base ?? "0/1").split("/");
   const base = [BigInt(num), BigInt(den)] as const;
-  const packets = read.packets ?? [];
+  // In presentation order: a stream with B-frames stores its packets in another order than it shows them.
+  const packets = [...(read.packets ?? [])].sort((a, b) => Number(a.pts ?? 0) - Number(b.pts ?? 0));
   return {
     times: packets.map((p) => exact(p.pts, base)),
     lengths: packets.map((p) => exact(p.duration, base)),
