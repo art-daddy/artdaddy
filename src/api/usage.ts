@@ -212,13 +212,9 @@ export function markOverLimit(detail: unknown): void {
     limit,
     remaining: globalPaused ? Math.max(0, headroom) : 0,
     globalPaused: globalPaused ? true : undefined,
-    // A refusal says why an account without free credits has none, shown at once; only where billing is on.
-    ...(state.billing !== undefined
-      ? {
-          freeGrant:
-            parseFreeGrant((detail as { free_grant?: unknown } | null)?.free_grant) ?? undefined,
-        }
-      : {}),
+    // A refusal says why an account without free credits has none, shown at once. Kept only where billing is on
+    // (`set` drops it otherwise).
+    freeGrant: parseFreeGrant((detail as { free_grant?: unknown } | null)?.free_grant) ?? undefined,
   });
   // Reported HERE rather than at the three 402 call sites: ai.ts and both agent round senders
   // all funnel through this, so one of them growing a fourth caller cannot miss it. A hard stop
