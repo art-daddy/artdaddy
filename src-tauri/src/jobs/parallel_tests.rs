@@ -1,0 +1,441 @@
+// The supervisor's side of a job whose steps run at once (art-daddy/backlog#474, export phase 3, slice P3): which steps start
+// when, what Cancel and a failure do to the others, and that a job without `renderParallel` runs exactly as it always did.
+// The shared memory control those steps run under, and the real processes, are tested in stream/group.rs.
+
+use super::*;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+type Events = Arc<dyn Fn(ProcEvent) + Send + Sync>;
+
+/// Starts nothing: it writes down what the supervisor asks it to start and to kill, and a test drives each process's output and
+/// exit by hand, by its process id. It counts the full reads of an export's sources, as the supervisor's reader would make them.
+#[derive(Default)]
+struct Recorder {
+  next: AtomicU32,
+  log: Arc<Mutex<Vec<String>>>,
+  processes: Mutex<Vec<(u32, String, Events)>>,
+  killed: Mutex<Vec<u32>>,
+  running: Mutex<Vec<u32>>,
+  most_at_once: AtomicU32,
+  /// The steps (by the file they write) whose process ends with success before its start has returned.
+  ends_inside_start: Mutex<Vec<String>>,
+  /// Called with the file a step writes once its process exists, before its start returns.
+  during_start: Mutex<Option<Box<dyn Fn(&str) + Send + Sync>>>,
+  source_reads: AtomicU32,
+}
+
+impl Spawner for Recorder {
+  fn identity(&self, program: &str) -> Result<ArtifactIdentity, String> {
+    Ok(ArtifactIdentity { sha256: format!("{:x}", Sha256::digest(program.as_bytes())), size: program.len() as u64 })
+  }
+  fn dependency_identity(&self, path: &Path, check: &dyn Fn() -> Result<(), String>) -> Result<ArtifactIdentity, String> {
+    self.source_reads.fetch_add(1, Ordering::SeqCst);
+    artifact_identity_checked(path, check)
+  }
+  fn spawn(&self, spec: &JobSpec, on_event: Events, _: Arc<Workspace>) -> Result<u32, String> {
+    let pid = 500 + self.next.fetch_add(1, Ordering::SeqCst);
+    let output = file_name(spec.args.last().map(String::as_str).unwrap_or(""));
+    self.log.lock().unwrap().push(format!("spawn {} pid={pid} output={output} {}", spec.id, native_contract(spec)));
+    self.processes.lock().unwrap().push((pid, output.clone(), on_event));
+    {
+      let mut running = self.running.lock().unwrap();
+      running.push(pid);
+      self.most_at_once.fetch_max(running.len() as u32, Ordering::SeqCst);
+    }
+    if let Some(during) = self.during_start.lock().unwrap().as_ref() { during(&output); }
+    if self.ends_inside_start.lock().unwrap().contains(&output) { self.exit(pid, 0); }
+    Ok(pid)
+  }
+  fn kill(&self, id: &str, pid: u32) {
+    self.log.lock().unwrap().push(format!("kill {id} pid={pid}"));
+    self.killed.lock().unwrap().push(pid);
+  }
+}
+
+impl Recorder {
+  fn events(&self, pid: u32) -> Events {
+    self.processes.lock().unwrap().iter().find(|(id, _, _)| *id == pid).map(|(_, _, events)| events.clone()).expect("started")
+  }
+  /// The process `pid` ends with `code`, as its waiter would report it.
+  fn exit(&self, pid: u32, code: i32) {
+    self.running.lock().unwrap().retain(|running| *running != pid);
+    self.events(pid)(ProcEvent::Exit(Some(code)));
+  }
+  fn say(&self, pid: u32, chunk: &str) { self.events(pid)(ProcEvent::Stdout(chunk.into())); }
+  fn complain(&self, pid: u32, chunk: &str) { self.events(pid)(ProcEvent::Stderr(chunk.into())); }
+  /// The process that writes `output`, once it has been started.
+  fn pid_of(&self, output: &str) -> Option<u32> {
+    self.processes.lock().unwrap().iter().find(|(_, written, _)| written == output).map(|(pid, _, _)| *pid)
+  }
+  fn started(&self) -> Vec<String> { self.processes.lock().unwrap().iter().map(|(_, output, _)| output.clone()).collect() }
+  fn running(&self) -> Vec<String> {
+    let running = self.running.lock().unwrap().clone();
+    self.processes.lock().unwrap().iter().filter(|(pid, _, _)| running.contains(pid)).map(|(_, output, _)| output.clone()).collect()
+  }
+  fn killed(&self) -> Vec<u32> {
+    let mut killed = self.killed.lock().unwrap().clone();
+    killed.sort();
+    killed
+  }
+}
+fn file_name(path: &str) -> String {
+  path.rsplit(['/', '\\']).next().unwrap_or("").to_string()
+}
+
+/// The native contract the supervisor hands the spawner with a step: where its output is captured, the final file it may
+/// write, whether it has a deadline. Names only, so the trace is the same on every machine.
+fn native_contract(spec: &JobSpec) -> String {
+  let mut parts = Vec::new();
+  if let Some(capture) = spec.meta.get("_native_scratch_capture") {
+    parts.push(format!("capture={} used={} limit={}", file_name(capture["path"].as_str().unwrap_or("")), capture["used"], capture["limit"]));
+  }
+  if let Some(stage) = spec.meta.get("_native_final_stage") { parts.push(format!("final={}", file_name(stage.as_str().unwrap_or("")))); }
+  if spec.meta.get("_native_execution_deadline").is_some() { parts.push("deadline".into()); }
+  parts.push(format!("cwd={}", spec.cwd.as_deref().map(|cwd| if cwd.contains("render-") { "scratch" } else { "other" }).unwrap_or("none")));
+  parts.push(format!("steps={}", spec.steps.len()));
+  parts.join(" ")
+}
+
+/// A supervisor whose spawner is `recorder`, with its notices written to the recorder's log.
+fn traced(recorder: &Arc<Recorder>, root: &Path) -> Supervisor {
+  let log = recorder.log.clone();
+  Supervisor::new(recorder.clone(), Arc::new(move |notice| {
+    let line = match notice {
+      Notice::Changed(view) => format!("changed {} {:?} step={} code={:?} killed={} committed={}", view.id, view.state, view.step,
+        view.code, view.killed, view.committed),
+      // The beat of a slow check depends on the clock, not on the rules: it is left out.
+      Notice::Stdout { chunk, .. } if chunk.starts_with("artdaddy_verify=") => return,
+      Notice::Stdout { id, chunk } => format!("stdout {id} {chunk:?}"),
+    };
+    log.lock().unwrap().push(line);
+  })).with_export_work_root(root.join("work")).unwrap().with_export_root(root.join("journal")).unwrap()
+}
+
+/// An admitted export of one source, staged in its own scratch, whose steps write `parts` (NUT files in the scratch) and whose
+/// last step writes the export's staging file.
+fn admitted(jobs: &Supervisor, root: &Path, id: &str, parts: &[&str]) -> JobSpec {
+  let source = root.join(format!("{id}-source.mp4"));
+  std::fs::write(&source, format!("{id} source bytes")).unwrap();
+  let delivery = jobs.prepare_delivery(id.into(), "trace-project".into(), root.join(format!("{id}.partial")).to_string_lossy().into(),
+    root.join(format!("{id}.mp4")).to_string_lossy().into(), DeliverySource::Render { paths: Vec::new() }).unwrap();
+  let scratch = jobs.stage_render_scratch(id, vec![], vec![]).unwrap();
+  let input = || vec!["-i".to_string(), source.to_string_lossy().into_owned()];
+  let mut commands = parts.iter().map(|part| [input(), vec!["-f".into(), "nut".into(), (*part).to_string()]].concat()).collect::<Vec<_>>();
+  commands.push([input(), vec![delivery.stage_path.clone()]].concat());
+  let args = commands.remove(0);
+  JobSpec { id: id.into(), lane: EXPORT_LANE.into(), program: "ffmpeg".into(), args, steps: commands, cwd: Some(scratch),
+    meta: serde_json::json!({ "kind": "export", "plan": { "sources": [{ "path": source }] } }) }
+}
+
+fn view(jobs: &Supervisor, id: &str) -> JobView { jobs.list().into_iter().find(|job| job.id == id).expect("listed") }
+
+fn ending(jobs: &Supervisor, id: &str) -> String {
+  let job = view(jobs, id);
+  format!("final {id} {:?} step={} code={:?} killed={} stderr={:?}", job.state, job.step, job.code, job.killed,
+    format!("{}{}", job.stderr_head, job.stderr_tail))
+}
+
+// art-daddy/backlog#474, phase 3 P3: a job without `renderParallel` runs its steps one at a time exactly as before. This is
+// everything the supervisor did for four sequences (an export that completes, one cancelled in its last step, one whose
+// second step fails, and a job of another lane): each start with its native contract, each kill, every notice and how each
+// job ended. It was printed from the code before steps could run at once (staging c9f79d60) and is pinned here.
+#[test]
+fn a_sequence_without_parallel_steps_runs_exactly_as_it_did_before() {
+  let dir = tempfile::tempdir().unwrap();
+  let recorder = Arc::new(Recorder::default());
+  let jobs = traced(&recorder, dir.path());
+  let mut trace = Vec::new();
+  let mut take = |jobs: &Supervisor, id: &str| {
+    trace.append(&mut recorder.log.lock().unwrap());
+    trace.push(ending(jobs, id));
+  };
+
+  jobs.submit(admitted(&jobs, dir.path(), "trace-ok", &["part0.nut", "part1.nut"])).unwrap();
+  let first = recorder.pid_of("part0.nut").unwrap();
+  recorder.say(first, "out_time_us=500000\nprogress=continue\n");
+  recorder.exit(first, 0);
+  recorder.exit(recorder.pid_of("part1.nut").unwrap(), 0);
+  let last = recorder.pid_of("trace-ok.partial").unwrap();
+  recorder.say(last, "out_time_us=1000000\nprogress=end\n");
+  recorder.exit(last, 0);
+  take(&jobs, "trace-ok");
+
+  let newest = || recorder.processes.lock().unwrap().last().map(|(pid, _, _)| *pid).unwrap();
+  jobs.submit(admitted(&jobs, dir.path(), "trace-cancel", &["part0.nut"])).unwrap();
+  recorder.exit(newest(), 0);
+  assert!(jobs.kill("trace-cancel"));
+  recorder.exit(recorder.pid_of("trace-cancel.partial").unwrap(), 255);
+  take(&jobs, "trace-cancel");
+
+  jobs.submit(admitted(&jobs, dir.path(), "trace-fail", &["part0.nut", "part1.nut"])).unwrap();
+  recorder.exit(newest(), 0);
+  recorder.exit(newest(), 1);
+  take(&jobs, "trace-fail");
+
+  let mut working = JobSpec { id: "trace-working".into(), lane: "working".into(), program: "ffmpeg".into(),
+    args: vec!["-i".into(), "in.mp4".into(), "a.nut".into()], steps: vec![vec!["b.nut".into()], vec!["out.mp4".into()]], cwd: None,
+    meta: serde_json::json!({}) };
+  working.meta["dest"] = serde_json::json!("out.mp4");
+  jobs.submit(working).unwrap();
+  for output in ["a.nut", "b.nut", "out.mp4"] { recorder.exit(recorder.pid_of(output).unwrap(), 0); }
+  take(&jobs, "trace-working");
+
+  let printed = trace.join("\n");
+  println!("{printed}");
+  assert_eq!(printed, UNCHANGED_TRACE);
+}
+
+/// Asks for steps `first` to `last` of `spec`, `width` at a time.
+fn parallel(spec: &mut JobSpec, width: i64, first: i64, last: i64) {
+  spec.meta["renderParallel"] = serde_json::json!({ "width": width, "independent": [first, last] });
+}
+
+fn shown(jobs: &Supervisor, id: &str) -> serde_json::Value { serde_json::to_value(view(jobs, id)).unwrap() }
+
+// art-daddy/backlog#474 P3: the independent steps (an export's segments) run two at once once the steps before them have run,
+// the next one starts as soon as one of them ends, in whichever order they end, and the join starts only after all of them.
+#[test]
+fn independent_steps_run_two_at_once_and_the_join_waits_for_all_of_them() {
+  let dir = tempfile::tempdir().unwrap();
+  let recorder = Arc::new(Recorder::default());
+  let jobs = traced(&recorder, dir.path());
+  let mut spec = admitted(&jobs, dir.path(), "at-once", &["audio.nut", "seg1.nut", "seg2.nut", "seg3.nut"]);
+  parallel(&mut spec, 2, 1, 3);
+  jobs.submit(spec).unwrap();
+  assert_eq!(recorder.running(), ["audio.nut"], "a step before the independent ones runs alone");
+  recorder.exit(recorder.pid_of("audio.nut").unwrap(), 0);
+  assert_eq!(recorder.running(), ["seg1.nut", "seg2.nut"], "two independent steps run at once");
+  recorder.exit(recorder.pid_of("seg2.nut").unwrap(), 0);
+  assert_eq!(recorder.running(), ["seg1.nut", "seg3.nut"], "the next one starts as soon as one ends, whichever it is");
+  recorder.exit(recorder.pid_of("seg1.nut").unwrap(), 0);
+  assert_eq!(recorder.running(), ["seg3.nut"], "the join waits for every independent step");
+  recorder.exit(recorder.pid_of("seg3.nut").unwrap(), 0);
+  assert_eq!(recorder.running(), ["at-once.partial"]);
+  recorder.exit(recorder.pid_of("at-once.partial").unwrap(), 0);
+  let job = view(&jobs, "at-once");
+  assert_eq!((job.state, job.code, job.killed), (JobState::Exited, Some(0), false));
+  assert_eq!(recorder.most_at_once.load(Ordering::SeqCst), 2);
+  assert!(jobs.delivery_list().iter().any(|delivery| delivery.id == "at-once" && delivery.producer_complete));
+  // Each was started with the contract of a step on its own: its part captured in the scratch, the join writing the staging file.
+  let log = recorder.log.lock().unwrap().join("\n");
+  for part in ["seg1.nut", "seg2.nut", "seg3.nut"] { assert!(log.contains(&format!("output={part} capture={part}")), "{log}"); }
+  assert!(log.contains("output=at-once.partial final=at-once.partial"), "{log}");
+  for step in 1..=3 { assert!(log.contains(&format!("stdout at-once \"artdaddy_step={step}\\n\"")), "{log}"); }
+}
+
+// Cancel while two steps run: both processes are killed, no step starts after it, and the job reads cancelled, and its scratch
+// can be released, only once both have ended. Once the export is retired nothing of it is left.
+#[test]
+fn cancel_kills_every_step_that_runs_and_the_job_ends_only_after_all_of_them() {
+  for last_out in [0, 1] {
+    let dir = tempfile::tempdir().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let jobs = traced(&recorder, dir.path());
+    let mut spec = admitted(&jobs, dir.path(), "cancel-both", &["seg0.nut", "seg1.nut", "seg2.nut"]);
+    let scratch = PathBuf::from(spec.cwd.clone().unwrap());
+    parallel(&mut spec, 2, 0, 2);
+    jobs.submit(spec).unwrap();
+    assert_eq!(recorder.running(), ["seg0.nut", "seg1.nut"]);
+    let both = [recorder.pid_of("seg0.nut").unwrap(), recorder.pid_of("seg1.nut").unwrap()];
+    assert!(jobs.kill("cancel-both"));
+    assert_eq!(recorder.killed(), both, "Cancel did not reach every step that runs");
+    recorder.exit(both[1 - last_out], 255);
+    assert_eq!(view(&jobs, "cancel-both").state, JobState::Running, "a step still runs: the job has not ended");
+    assert!(jobs.complete_delivery("cancel-both").is_err(), "the scratch was released while a step still ran");
+    recorder.exit(both[last_out], 255);
+    let job = view(&jobs, "cancel-both");
+    assert_eq!((job.state, job.killed), (JobState::Exited, true));
+    assert_eq!(recorder.started(), ["seg0.nut", "seg1.nut"], "a step started after the cancel");
+    assert!(jobs.complete_delivery("cancel-both").unwrap());
+    assert!(!scratch.exists());
+    assert!(!dir.path().join("cancel-both.partial").exists() && !dir.path().join("cancel-both.mp4").exists());
+  }
+}
+
+// The first step that fails stops the one running beside it (whichever of the two fails): it is killed, no further step starts,
+// the join never runs, and once the other has ended the export fails on the step that failed, with that step's own words last.
+#[test]
+fn the_first_step_that_fails_stops_the_other_and_the_export_fails_on_it() {
+  for (failing, other, number) in [("seg1.nut", "seg2.nut", 2), ("seg2.nut", "seg1.nut", 3)] {
+    let dir = tempfile::tempdir().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let jobs = traced(&recorder, dir.path());
+    let id = format!("fails-{number}");
+    let mut spec = admitted(&jobs, dir.path(), &id, &["audio.nut", "seg1.nut", "seg2.nut", "seg3.nut"]);
+    parallel(&mut spec, 2, 1, 3);
+    jobs.submit(spec).unwrap();
+    recorder.exit(recorder.pid_of("audio.nut").unwrap(), 0);
+    assert_eq!(recorder.running(), ["seg1.nut", "seg2.nut"]);
+    let (failed, stopped) = (recorder.pid_of(failing).unwrap(), recorder.pid_of(other).unwrap());
+    recorder.complain(failed, "Invalid data found when processing input\n");
+    recorder.exit(failed, 1);
+    assert_eq!(recorder.killed(), [stopped], "the step beside the failure was not stopped");
+    assert_eq!(view(&jobs, &id).state, JobState::Running, "the stopped step has not ended yet");
+    recorder.complain(stopped, "Exiting normally, received signal 2.\n");
+    recorder.exit(stopped, 255);
+    let job = view(&jobs, &id);
+    assert_eq!((job.state, job.code, job.killed), (JobState::Exited, Some(1), false));
+    let stderr = format!("{}{}", job.stderr_head, job.stderr_tail);
+    assert!(stderr.contains("Invalid data found when processing input"), "{stderr}");
+    assert!(!stderr.contains("received signal"), "the stopped step's words buried the failure: {stderr}");
+    assert!(stderr.ends_with(&format!("render step {number} of 5 failed\n")), "{stderr}");
+    assert_eq!(recorder.started(), ["audio.nut", "seg1.nut", "seg2.nut"], "a step started after the failure");
+    assert!(!jobs.delivery_list()[0].producer_complete);
+  }
+}
+
+// The orders a real process can take: a step that ends before its start has returned (the next one still starts, and the join
+// still waits for the one left), and a Cancel that arrives while a step is being started (that step is killed the moment its
+// process exists, with the one already running).
+#[test]
+fn a_step_ending_inside_its_start_and_a_cancel_inside_a_start_are_both_kept() {
+  let dir = tempfile::tempdir().unwrap();
+  let recorder = Arc::new(Recorder::default());
+  let jobs = traced(&recorder, dir.path());
+  recorder.ends_inside_start.lock().unwrap().extend(["seg0.nut".to_string(), "seg1.nut".to_string()]);
+  let mut spec = admitted(&jobs, dir.path(), "inside", &["seg0.nut", "seg1.nut", "seg2.nut"]);
+  parallel(&mut spec, 2, 0, 2);
+  jobs.submit(spec).unwrap();
+  assert_eq!(recorder.started(), ["seg0.nut", "seg1.nut", "seg2.nut"]);
+  assert_eq!(recorder.running(), ["seg2.nut"], "the join started before every independent step had ended");
+  recorder.exit(recorder.pid_of("seg2.nut").unwrap(), 0);
+  recorder.exit(recorder.pid_of("inside.partial").unwrap(), 0);
+  assert_eq!(view(&jobs, "inside").code, Some(0));
+
+  let dir = tempfile::tempdir().unwrap();
+  let recorder = Arc::new(Recorder::default());
+  let jobs = traced(&recorder, dir.path());
+  let canceller = jobs.clone();
+  *recorder.during_start.lock().unwrap() = Some(Box::new(move |output| if output == "seg1.nut" { assert!(canceller.kill("racing")); }));
+  let mut spec = admitted(&jobs, dir.path(), "racing", &["seg0.nut", "seg1.nut", "seg2.nut"]);
+  parallel(&mut spec, 2, 0, 2);
+  jobs.submit(spec).unwrap();
+  assert_eq!(recorder.started(), ["seg0.nut", "seg1.nut"], "the second step was not started beside the first");
+  let both = [recorder.pid_of("seg0.nut").unwrap(), recorder.pid_of("seg1.nut").unwrap()];
+  assert_eq!(recorder.killed(), both, "a step being started when Cancel came was left running");
+  for pid in both { recorder.exit(pid, 255); }
+  let job = view(&jobs, "racing");
+  assert_eq!((job.state, job.killed), (JobState::Exited, true));
+  assert_eq!(recorder.started(), ["seg0.nut", "seg1.nut"]);
+  *recorder.during_start.lock().unwrap() = None;
+}
+
+// #162's rules hold for every step that runs at once: each source was read in full once, when the export was admitted, and
+// every step's start reads only its stamp; a source that changes while steps run is caught at the next step's start, which
+// stops the step beside it; verification still reads every source in full.
+#[test]
+fn steps_that_run_at_once_keep_the_fingerprint_rules() {
+  let dir = tempfile::tempdir().unwrap();
+  let recorder = Arc::new(Recorder::default());
+  let jobs = traced(&recorder, dir.path());
+  let mut spec = admitted(&jobs, dir.path(), "stamps", &["audio.nut", "seg1.nut", "seg2.nut", "seg3.nut"]);
+  parallel(&mut spec, 2, 1, 3);
+  jobs.submit(spec).unwrap();
+  assert_eq!(recorder.source_reads.load(Ordering::SeqCst), 1, "admission reads the source once");
+  recorder.exit(recorder.pid_of("audio.nut").unwrap(), 0);
+  for part in ["seg1.nut", "seg2.nut", "seg3.nut", "stamps.partial"] { recorder.exit(recorder.pid_of(part).unwrap(), 0); }
+  assert_eq!(view(&jobs, "stamps").code, Some(0));
+  assert_eq!(recorder.source_reads.load(Ordering::SeqCst), 1, "a step's start read the source again");
+  std::fs::write(dir.path().join("stamps.partial"), b"rendered").unwrap();
+  jobs.verify_delivery("stamps").unwrap();
+  assert_eq!(recorder.source_reads.load(Ordering::SeqCst), 2, "verification did not read the source in full");
+
+  let dir = tempfile::tempdir().unwrap();
+  let recorder = Arc::new(Recorder::default());
+  let jobs = traced(&recorder, dir.path());
+  let source = dir.path().join("changed-source.mp4");
+  *recorder.during_start.lock().unwrap() = Some(Box::new(move |output| {
+    if output == "seg1.nut" { std::fs::write(&source, b"changed while the first segment runs").unwrap(); }
+  }));
+  let mut spec = admitted(&jobs, dir.path(), "changed", &["audio.nut", "seg1.nut", "seg2.nut", "seg3.nut"]);
+  parallel(&mut spec, 2, 1, 3);
+  jobs.submit(spec).unwrap();
+  recorder.exit(recorder.pid_of("audio.nut").unwrap(), 0);
+  assert_eq!(recorder.started(), ["audio.nut", "seg1.nut"], "a step started on a changed source");
+  assert_eq!(recorder.killed(), [recorder.pid_of("seg1.nut").unwrap()], "the step beside the refused one was not stopped");
+  recorder.exit(recorder.pid_of("seg1.nut").unwrap(), 255);
+  let job = view(&jobs, "changed");
+  assert_eq!(job.state, JobState::Exited);
+  assert_ne!(job.code, Some(0));
+  let stderr = format!("{}{}", job.stderr_head, job.stderr_tail);
+  assert!(stderr.contains("export source changed") && stderr.ends_with("render step 3 of 5 failed\n"), "{stderr}");
+}
+
+// A request for steps at once that the supervisor cannot honour is refused before anything starts or is bound: the final step
+// is never one of them, no more than two run at once, only an export's ffmpeg sequence on the file transport.
+#[test]
+fn a_parallel_contract_the_supervisor_cannot_run_is_refused_before_anything_starts() {
+  let dir = tempfile::tempdir().unwrap();
+  let recorder = Arc::new(Recorder::default());
+  let jobs = traced(&recorder, dir.path());
+  let refused = |name: &str, change: &dyn Fn(&mut JobSpec)| {
+    let mut spec = admitted(&jobs, dir.path(), name, &["seg0.nut", "seg1.nut"]);
+    change(&mut spec);
+    let error = jobs.submit(spec).expect_err(name);
+    assert!(error.contains("parallel"), "{name}: {error}");
+    assert!(jobs.list().iter().all(|job| job.id != name), "{name} was queued");
+    assert!(jobs.delivery_list().iter().find(|delivery| delivery.id == name).unwrap().render_job.is_none(), "{name} was bound");
+  };
+  refused("p-join", &|spec| parallel(spec, 2, 1, 2));
+  refused("p-three", &|spec| parallel(spec, 3, 0, 1));
+  refused("p-none", &|spec| parallel(spec, 0, 0, 1));
+  refused("p-reversed", &|spec| parallel(spec, 2, 1, 0));
+  refused("p-negative", &|spec| parallel(spec, 2, -1, 1));
+  refused("p-width-only", &|spec| spec.meta["renderParallel"] = serde_json::json!({ "width": 2 }));
+  refused("p-text", &|spec| spec.meta["renderParallel"] = serde_json::json!("two at once"));
+  refused("p-streamed", &|spec| { parallel(spec, 2, 0, 1); spec.meta["renderTransport"] = serde_json::json!("partition-pipes-v1"); });
+  let mut working = JobSpec { id: "p-working".into(), lane: "working".into(), program: "ffmpeg".into(), args: vec!["a.nut".into()],
+    steps: vec![vec!["b.nut".into()], vec!["out.mp4".into()]], cwd: None, meta: serde_json::json!({}) };
+  parallel(&mut working, 2, 0, 1);
+  assert!(jobs.submit(working).unwrap_err().contains("parallel"));
+  assert!(recorder.started().is_empty(), "a refused job started");
+}
+
+// Asking for one step at a time in so many words (a width of 1, or a range of one step) is the same as not asking.
+#[test]
+fn a_width_of_one_or_a_single_step_runs_one_step_at_a_time() {
+  for (name, width, first, last) in [("one-wide", 1, 0, 1), ("one-step", 2, 1, 1)] {
+    let dir = tempfile::tempdir().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let jobs = traced(&recorder, dir.path());
+    let mut spec = admitted(&jobs, dir.path(), name, &["seg0.nut", "seg1.nut"]);
+    parallel(&mut spec, width, first, last);
+    jobs.submit(spec).unwrap();
+    for part in ["seg0.nut", "seg1.nut", &format!("{name}.partial")] {
+      assert_eq!(recorder.running(), [part.to_string()], "{name}");
+      assert!(shown(&jobs, name).get("steps_running").is_none(), "{name} ran its steps as steps at once");
+      recorder.exit(recorder.pid_of(part).unwrap(), 0);
+    }
+    assert_eq!(view(&jobs, name).code, Some(0));
+    assert_eq!(recorder.most_at_once.load(Ordering::SeqCst), 1, "{name}");
+  }
+}
+
+// What a page that reloads reads (jobs_list) while steps run at once: the steps running and those of them already done, the
+// step before them being the first not done. A job of steps one at a time shows neither, as before.
+#[test]
+fn the_view_says_which_steps_run_and_which_are_done() {
+  let dir = tempfile::tempdir().unwrap();
+  let recorder = Arc::new(Recorder::default());
+  let jobs = traced(&recorder, dir.path());
+  let mut spec = admitted(&jobs, dir.path(), "shown", &["audio.nut", "seg1.nut", "seg2.nut", "seg3.nut"]);
+  parallel(&mut spec, 2, 1, 3);
+  jobs.submit(spec).unwrap();
+  let seen = |running: serde_json::Value, done: serde_json::Value, step: usize| {
+    let shown = shown(&jobs, "shown");
+    assert_eq!((shown["steps_running"].clone(), shown["steps_done"].clone(), shown["step"].as_u64()), (running, done, Some(step as u64)));
+  };
+  seen(serde_json::Value::Null, serde_json::Value::Null, 0);
+  recorder.exit(recorder.pid_of("audio.nut").unwrap(), 0);
+  seen(serde_json::json!([1, 2]), serde_json::Value::Null, 1);
+  recorder.exit(recorder.pid_of("seg2.nut").unwrap(), 0);
+  seen(serde_json::json!([1, 3]), serde_json::json!([2]), 1);
+  recorder.exit(recorder.pid_of("seg1.nut").unwrap(), 0);
+  seen(serde_json::json!([3]), serde_json::json!([1, 2]), 1);
+  recorder.exit(recorder.pid_of("seg3.nut").unwrap(), 0);
+  seen(serde_json::Value::Null, serde_json::Value::Null, 4);
+  recorder.exit(recorder.pid_of("shown.partial").unwrap(), 0);
+  let ended = shown(&jobs, "shown");
+  assert!(ended.get("steps_running").is_none() && ended.get("steps_done").is_none());
+}
+const UNCHANGED_TRACE: &str = "";

@@ -25,6 +25,9 @@ mod workspace;
 mod resources;
 mod adapters;
 mod allocation;
+mod parallel;
+#[cfg(test)]
+mod parallel_tests;
 pub use workspace::Workspace;
 #[cfg(windows)]
 pub(crate) use budget::spawn_for_export;
@@ -99,6 +102,12 @@ pub struct JobView {
   pub queued_at: u64,
   pub started_at: Option<u64>,
   pub ended_at: Option<u64>,
+  /// While steps of the job run at once (`renderParallel`, jobs/parallel.rs): the ones running now and the ones of them already
+  /// done; `step` is then the first of them, and every step before it is done. Absent otherwise.
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  pub steps_running: Vec<usize>,
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  pub steps_done: Vec<usize>,
 }
 
 pub enum ProcEvent {
@@ -127,7 +136,22 @@ pub trait Spawner: Send + Sync {
   }
   /// Stop the process owned by this logical job, or every member of its streaming group.
   fn kill(&self, id: &str, pid: u32);
+  /// The one memory control the steps of a job that run at once share (`renderParallel`; jobs/parallel.rs, stream/group.rs):
+  /// opened before the first of them starts, ended once the last has ended. `on_event` hears what the control itself says (its
+  /// activity marks). A spawner without one (a test's) gives none.
+  fn open_group(&self, _spec: &JobSpec, _on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>) -> Result<Option<StepGroup>, String> {
+    Ok(None)
+  }
+  /// Start step `step` of a job's steps that run at once, inside `group`; without a group, as any step starts.
+  fn spawn_member(&self, spec: &JobSpec, _step: usize, on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>, workspace: Arc<Workspace>,
+    _group: Option<&StepGroup>) -> Result<u32, String> {
+    self.spawn(spec, on_event, workspace)
+  }
 }
+
+/// The memory control a job's steps that run at once share (stream/group.rs), as the supervisor holds it.
+#[derive(Clone)]
+pub struct StepGroup(Arc<stream::group::Group>);
 
 pub enum Notice {
   Changed(JobView),
@@ -149,6 +173,10 @@ struct Job {
   queued_at: u64,
   started_at: Option<u64>,
   ended_at: Option<u64>,
+  /// The steps of this job that run at once, as its meta asks (jobs/parallel.rs); None: one step at a time.
+  parallel_plan: Option<parallel::ParallelPlan>,
+  /// Those steps, while they run.
+  parallel: Option<parallel::ParallelRun>,
 }
 
 impl Job {
@@ -169,6 +197,8 @@ impl Job {
       queued_at: self.queued_at,
       started_at: self.started_at,
       ended_at: self.ended_at,
+      steps_running: self.parallel.as_ref().map(parallel::ParallelRun::running).unwrap_or_default(),
+      steps_done: self.parallel.as_ref().map(parallel::ParallelRun::done).unwrap_or_default(),
     }
   }
 }
@@ -1079,6 +1109,34 @@ struct ScratchOutput {
   previous_exists: bool,
   workspace: Arc<Workspace>,
   workspace_key: String,
+  /// The scratch's one total, when the step runs beside others (stream/group.rs): its writes are held to the limit there too.
+  tally: Option<Arc<ScratchTally>>,
+}
+
+/// The bytes in a job's scratch while some of its steps run at once (stream/group.rs): what was there when they began, plus
+/// every byte their captures have written since. Each capture holds its writes to the scratch's limit against this one total,
+/// so steps that run together share the limit instead of each counting only what it saw when it started. It only grows: a part
+/// that replaces an older file of its name keeps the older one counted, so it is never below what the scratch holds.
+struct ScratchTally(Mutex<u64>);
+
+impl ScratchTally {
+  /// The tally of the scratch at `cwd` as it is now (no scratch: nothing).
+  fn measure(cwd: Option<&str>) -> Result<Arc<Self>, String> {
+    let bytes = cwd.map(|cwd| scratch_bytes(Path::new(cwd), Path::new(""))).transpose()?.unwrap_or(0);
+    Ok(Arc::new(Self(Mutex::new(bytes))))
+  }
+
+  /// Count `bytes` more, unless that takes the total past `limit`.
+  fn admit(&self, bytes: u64, limit: u64) -> Result<(), String> {
+    let mut total = self.0.lock().unwrap_or_else(|error| error.into_inner());
+    let next = total.checked_add(bytes).ok_or("export scratch byte count overflow")?;
+    if next > limit { return Err("export scratch budget exceeded before write".into()); }
+    *total = next;
+    Ok(())
+  }
+
+  #[cfg(test)]
+  fn bytes(&self) -> u64 { *self.0.lock().unwrap() }
 }
 
 impl ScratchOutput {
@@ -1118,7 +1176,7 @@ impl ScratchOutput {
       tempfile::Builder::new().prefix(".tmp").tempfile_in(parent).map_err(|error| error.to_string())?
     };
     Ok(Self { owned: Some((file, charge)), target: path.to_path_buf(), used, limit, failed: false,
-      previous_bytes: previous, previous_exists, workspace, workspace_key: key.to_string() })
+      previous_bytes: previous, previous_exists, workspace, workspace_key: key.to_string(), tally: None })
   }
 
   fn open_workspace(path: &Path, used: u64, limit: u64, workspace: Arc<Workspace>, key: &str) -> Result<Self, String> {
@@ -1126,6 +1184,12 @@ impl ScratchOutput {
   }
 
   fn capture(spec: &JobSpec, workspace: Arc<Workspace>) -> Result<Option<(Self, Vec<String>)>, String> {
+    Self::capture_in(spec, workspace, None)
+  }
+
+  /// `capture`, with every write also held to the scratch's limit against `tally`, the scratch's one total, when the step runs
+  /// beside others (stream/group.rs).
+  fn capture_in(spec: &JobSpec, workspace: Arc<Workspace>, tally: Option<Arc<ScratchTally>>) -> Result<Option<(Self, Vec<String>)>, String> {
     let Some(contract) = spec.meta.get("_native_scratch_capture") else { return Ok(None) };
     let path = contract.get("path").and_then(|value| value.as_str()).ok_or("native scratch capture path missing")?;
     let used = contract.get("used").and_then(|value| value.as_u64()).ok_or("native scratch capture byte count missing")?;
@@ -1135,7 +1199,9 @@ impl ScratchOutput {
     let key = Supervisor::workspace_key(cwd);
     let usage = measured_scratch_usage(cwd, Path::new(""))?;
     workspace.account_allocated(&key, usage)?;
-    Ok(Some((Self::open_workspace(Path::new(path), used, limit, workspace, &key)?, args)))
+    let mut output = Self::open_workspace(Path::new(path), used, limit, workspace, &key)?;
+    output.tally = tally;
+    Ok(Some((output, args)))
   }
 
   fn file(&self) -> &tempfile::NamedTempFile {
@@ -1166,6 +1232,9 @@ impl ScratchOutput {
       self.failed = true; return Err("export scratch byte count overflow".into());
     };
     if next > self.limit { self.failed = true; return Err("export scratch budget exceeded before write".into()); }
+    if let Some(tally) = &self.tally {
+      if let Err(error) = tally.admit(bytes.len() as u64, self.limit) { self.failed = true; return Err(error); }
+    }
     let (file, charge) = self.owned.as_mut().expect("temporary output is owned until settlement");
     if let Err(error) = charge.grow(bytes.len() as u64) { self.failed = true; return Err(error); }
     if let Err(error) = file.write_all(bytes) { self.failed = true; return Err(error.to_string()); }
@@ -2223,7 +2292,7 @@ impl Supervisor {
     state.order.push(spec.id.clone());
     state.jobs.insert(spec.id.clone(), Job { spec, state: JobState::Exited, pid: None, step: 0, code: Some(0),
       kill_requested: false, committed: false, stdout: String::new(), stderr_head: String::new(), stderr_elided: 0,
-      stderr: String::new(), queued_at, started_at: None, ended_at: Some(now_ms()) });
+      stderr: String::new(), queued_at, started_at: None, ended_at: Some(now_ms()), parallel_plan: None, parallel: None });
   }
 
   fn restore_delivery_view(&self, delivery: &ExportDelivery) {
@@ -2271,7 +2340,8 @@ impl Supervisor {
       if !state.jobs.contains_key(&delivery.id) { state.order.push(delivery.id.clone()); }
       state.jobs.insert(delivery.id.clone(), Job { spec, state: phase, pid: None, step: 0, code: None,
         kill_requested: false, committed: false, stdout: String::new(), stderr_head: String::new(), stderr_elided: 0,
-        stderr: String::new(), queued_at: delivery.created_at, started_at: (phase == JobState::Running).then(now_ms), ended_at: None });
+        stderr: String::new(), queued_at: delivery.created_at, started_at: (phase == JobState::Running).then(now_ms), ended_at: None,
+        parallel_plan: None, parallel: None });
       state.jobs[&delivery.id].view()
     };
     Ok(view)
@@ -2523,6 +2593,8 @@ impl Supervisor {
     if spec.id.is_empty() || spec.lane.is_empty() {
       return Err("a job needs an id and a lane".into());
     }
+    // Refused before anything is bound or queued: steps at once the supervisor cannot run (jobs/parallel.rs).
+    let parallel_plan = parallel::parallel_plan(&spec)?;
     self.retain_render_job(&spec)?;
     self.transition_execution_clock(&spec.id, true)?;
     let lane = spec.lane.clone();
@@ -2549,6 +2621,8 @@ impl Supervisor {
         queued_at: now_ms(),
         started_at: None,
         ended_at: None,
+        parallel_plan,
+        parallel: None,
       };
       let view = job.view();
       st.order.push(job.spec.id.clone());
@@ -2593,6 +2667,8 @@ impl Supervisor {
       self.finish(&spec.id, step, None, None);
       return;
     }
+    // Steps that run at once begin here, when the job asks for them (jobs/parallel.rs); otherwise one step at a time.
+    if self.begin_parallel(job_id, step) { return; }
     let dependency_spec = spec.clone();
     if !spec.steps.is_empty() {
       (self.notify)(Notice::Stdout {
@@ -2610,65 +2686,10 @@ impl Supervisor {
       self.finish(&spec.id, step, None, None);
       return;
     }
-    let admitted_render = self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).get(&spec.id)
-      .is_some_and(|delivery| matches!(delivery.source, DeliverySource::Render { .. }));
-    let output_claim = if admitted_render {
-      match self.transition_execution_clock(&spec.id, true).and_then(|_| self.claim_export_output(&spec.id)) {
-        Ok(claim) => Some(claim),
-        Err(error) => { self.finish(&spec.id, step, Some(-1), Some(error)); return; }
-      }
-    } else { None };
-    if let Err(error) = self.retain_render_job(&dependency_spec) {
+    let mut output_claim = None;
+    if let Err(error) = self.admit_step(&mut spec, &dependency_spec, step, &mut output_claim) {
       self.finish(&spec.id, step, Some(-1), Some(error));
       return;
-    }
-    let delivery = self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).get(&spec.id).cloned();
-    // An export is given no execution deadline: nothing stops it for the time it has run (the owner, 2 Dec 2026). Every
-    // other ffmpeg job keeps the one below.
-    let exporting = delivery.is_some();
-    if let Some(delivery) = delivery {
-      if let Err(error) = delivery.check_execution_clock(now_ms()) {
-        self.finish(&spec.id, step, Some(-1), Some(error)); return;
-      }
-      if matches!(&delivery.source, DeliverySource::Render { .. }) {
-        if let (Some(cwd), Some(work_root)) = (&spec.cwd, &self.export_work_root) {
-          let valid = Path::new(cwd).canonicalize().ok().zip(work_root.canonicalize().ok())
-            .is_some_and(|(scratch, work)| scratch.starts_with(&work) && scratch != work);
-          if !valid { self.finish(&spec.id, step, Some(-1), Some("export scratch is outside its owned work root".into())); return; }
-        }
-        if is_streamed(&spec) {
-          spec.meta["_native_final_stage"] = serde_json::json!(delivery.stage_path);
-          for (index, args) in std::iter::once(&spec.args).chain(spec.steps.iter()).enumerate() {
-            let mut command = spec.clone();
-            command.args = args.clone();
-            command.steps.clear();
-            if let Err(error) = scratch_capture(&command, &delivery.stage_path, index == spec.steps.len()) {
-              self.finish(&spec.id, step, Some(-1), Some(error)); return;
-            }
-          }
-          let audio = match stream::audio_producer(&spec) {
-            Ok(audio) => audio,
-            Err(error) => { self.finish(&spec.id, step, Some(-1), Some(error)); return; }
-          };
-          if let Some(audio) = audio {
-            let mut command = spec.clone();
-            command.args = audio.args;
-            command.steps.clear();
-            if let Err(error) = scratch_capture(&command, &delivery.stage_path, false) {
-              self.finish(&spec.id, step, Some(-1), Some(error)); return;
-            }
-          }
-        } else {
-          match scratch_capture(&spec, &delivery.stage_path, step == dependency_spec.steps.len()) {
-            Ok(Some(capture)) => { spec.meta["_native_scratch_capture"] = capture; }
-            Ok(None) => { spec.meta["_native_final_stage"] = serde_json::json!(delivery.stage_path); }
-            Err(error) => { self.finish(&spec.id, step, Some(-1), Some(error)); return; }
-          }
-        }
-      }
-    }
-    if spec.program == "ffmpeg" && !exporting && spec.meta.get("_native_execution_deadline").is_none() {
-      spec.meta["_native_execution_deadline"] = serde_json::json!(now_ms().saturating_add(EXPORT_EXECUTION_LIMIT_MS));
     }
     let me = self.clone();
     let id = spec.id.clone();
@@ -2705,6 +2726,57 @@ impl Supervisor {
       }
       Err(e) => self.finish(&spec.id, step, None, Some(format!("could not start {}: {e}", spec.program))),
     }
+  }
+
+  /// What a step must pass before its process starts, on its own or beside others (jobs/parallel.rs): its export's output claim,
+  /// the check of its sources and worker against what admission fingerprinted (`retain_render_job`, #162), the export's clock
+  /// and scratch, and the native contract of its output. `output_claim` is the caller's, kept until the process is handed over.
+  fn admit_step(&self, spec: &mut JobSpec, dependency_spec: &JobSpec, step: usize,
+    output_claim: &mut Option<workspace::OutputClaim>) -> Result<(), String> {
+    let admitted_render = self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).get(&spec.id)
+      .is_some_and(|delivery| matches!(delivery.source, DeliverySource::Render { .. }));
+    if admitted_render {
+      *output_claim = Some(self.transition_execution_clock(&spec.id, true).and_then(|_| self.claim_export_output(&spec.id))?);
+    }
+    self.retain_render_job(dependency_spec)?;
+    let delivery = self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).get(&spec.id).cloned();
+    // An export is given no execution deadline: nothing stops it for the time it has run (the owner, 2 Dec 2026). Every
+    // other ffmpeg job keeps the one below.
+    let exporting = delivery.is_some();
+    if let Some(delivery) = delivery {
+      delivery.check_execution_clock(now_ms())?;
+      if matches!(&delivery.source, DeliverySource::Render { .. }) {
+        if let (Some(cwd), Some(work_root)) = (&spec.cwd, &self.export_work_root) {
+          let valid = Path::new(cwd).canonicalize().ok().zip(work_root.canonicalize().ok())
+            .is_some_and(|(scratch, work)| scratch.starts_with(&work) && scratch != work);
+          if !valid { return Err("export scratch is outside its owned work root".into()); }
+        }
+        if is_streamed(spec) {
+          spec.meta["_native_final_stage"] = serde_json::json!(delivery.stage_path);
+          for (index, args) in std::iter::once(&spec.args).chain(spec.steps.iter()).enumerate() {
+            let mut command = spec.clone();
+            command.args = args.clone();
+            command.steps.clear();
+            scratch_capture(&command, &delivery.stage_path, index == spec.steps.len())?;
+          }
+          if let Some(audio) = stream::audio_producer(spec)? {
+            let mut command = spec.clone();
+            command.args = audio.args;
+            command.steps.clear();
+            scratch_capture(&command, &delivery.stage_path, false)?;
+          }
+        } else {
+          match scratch_capture(spec, &delivery.stage_path, step == dependency_spec.steps.len())? {
+            Some(capture) => { spec.meta["_native_scratch_capture"] = capture; }
+            None => { spec.meta["_native_final_stage"] = serde_json::json!(delivery.stage_path); }
+          }
+        }
+      }
+    }
+    if spec.program == "ffmpeg" && !exporting && spec.meta.get("_native_execution_deadline").is_none() {
+      spec.meta["_native_execution_deadline"] = serde_json::json!(now_ms().saturating_add(EXPORT_EXECUTION_LIMIT_MS));
+    }
+    Ok(())
   }
 
   fn on_event(&self, id: &str, step: usize, ev: ProcEvent) {
@@ -2801,7 +2873,7 @@ impl Supervisor {
     enum Act {
       Nothing,
       Dequeued(JobView),
-      Running(Option<u32>),
+      Running(Vec<u32>),
     }
     let act = {
       let mut st = self.lock();
@@ -2821,7 +2893,8 @@ impl Supervisor {
         Some(JobState::Running) => {
           let job = st.jobs.get_mut(id).expect("present");
           job.kill_requested = true;
-          Act::Running(job.pid)
+          // Its one step's process, or the process of each of its steps that run at once (jobs/parallel.rs).
+          Act::Running(job.parallel.as_ref().map_or_else(|| job.pid.into_iter().collect(), parallel::ParallelRun::pids))
         }
         _ => Act::Nothing,
       }
@@ -2832,9 +2905,9 @@ impl Supervisor {
         (self.notify)(Notice::Changed(view));
         true
       }
-      Act::Running(pid) => {
+      Act::Running(pids) => {
         // No pid yet: `pump` kills it the moment it has one.
-        if let Some(pid) = pid {
+        for pid in pids {
           self.spawner.kill(id, pid);
         }
         true
@@ -3017,6 +3090,20 @@ impl<R: Runtime> Spawner for ShellSpawner<R> {
   fn kill(&self, id: &str, pid: u32) {
     if stream::cancel(&self.streams, id, pid) { return; }
     if let Err(error) = stop_shell_child(&self.children, &(id.to_owned(), pid)) { log::warn!("jobs: could not stop owned process: {error}"); }
+  }
+
+  fn open_group(&self, spec: &JobSpec, on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>) -> Result<Option<StepGroup>, String> {
+    stream::group::Group::open(spec, on_event).map(|group| Some(StepGroup(group)))
+  }
+
+  /// A step beside others runs the same bundled ffmpeg as any step (the file `worker_file` stamps and `identity` hashes), inside
+  /// their one control.
+  fn spawn_member(&self, spec: &JobSpec, step: usize, on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>, workspace: Arc<Workspace>,
+    group: Option<&StepGroup>) -> Result<u32, String> {
+    let group = group.ok_or("steps that run at once need their shared memory control")?;
+    let file = sidecar_file(&spec.program).ok_or("unknown bundled worker")?;
+    let command: std::process::Command = self.app.shell().sidecar(file).map_err(|error| error.to_string())?.into();
+    group.0.spawn(Path::new(command.get_program()), spec, step, on_event, self.streams.clone(), workspace)
   }
 }
 
@@ -8278,6 +8365,14 @@ mod tests {
       fn spawn_stream(&self, spec: &JobSpec, on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>,
         guard: stream::StartGuard, workspace: Arc<Workspace>) -> Result<u32, String> {
         stream::spawn(Path::new(&self.0), spec, on_event, guard, self.1.clone(), workspace)
+      }
+      // A spec whose steps run at once (`renderParallel`) runs them as the app does: inside one shared control.
+      fn open_group(&self, spec: &JobSpec, on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>) -> Result<Option<StepGroup>, String> {
+        stream::group::Group::open(spec, on_event).map(|group| Some(StepGroup(group)))
+      }
+      fn spawn_member(&self, spec: &JobSpec, step: usize, on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>, workspace: Arc<Workspace>,
+        group: Option<&StepGroup>) -> Result<u32, String> {
+        group.ok_or("steps at once without their shared control")?.0.spawn(Path::new(&self.0), spec, step, on_event, self.1.clone(), workspace)
       }
       fn kill(&self, id: &str, pid: u32) {
         if stream::cancel(&self.1, id, pid) { return; }
