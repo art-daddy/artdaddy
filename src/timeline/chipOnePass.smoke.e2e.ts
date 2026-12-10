@@ -32,7 +32,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { useExportJob } from "../store/exportJob";
 import { FakeJobs } from "../test/fakeJobs";
-import { PICTURE_RULE, scoresAcrossJoin } from "../test/pictureRule";
+import { PICTURE_RULE, scoresAcrossJoin, type Population } from "../test/pictureRule";
 import type { ClientToolContext } from "../tools/context";
 import { __resetJobSupervisor, __setJobSupervisor, type JobSpec } from "../tools/jobSupervisor";
 import { joinPath } from "../tools/store";
@@ -608,7 +608,9 @@ describe("an export the streamed engine draws in more than one part, from source
 
       // Where this PC's chip encodes, its own two files: as many frames at the same times, the first segment the same encode of the same frames,
       // and the picture from the first join on within the picture rule (the frames before it are the same encode: pooled with them, the frames
-      // that differ would carry an average they do not have). The whole file's numbers are kept beside them, with every frame's scores.
+      // that differ would carry an average they do not have). The whole file's numbers are kept beside them, with every frame's scores, and
+      // both are logged before the rule is held, so a run that fails it still says by how much.
+      let afterJoin: Population | undefined;
       if (REAL) {
         const chipFiles = {
           automatic: await checksums(automatic.delivered!, "v"),
@@ -641,16 +643,19 @@ describe("an export the streamed engine draws in more than one part, from source
           (sum, index) => sum !== chipFiles.streamed[index],
         ).length;
         entry.picture = scores;
-        const after = scores.afterFirstJoin;
-        expect(after.vmaf.mean, "VMAF on average, from the first join on").toBeGreaterThanOrEqual(
-          PICTURE_RULE.vmafMean,
-        );
+        afterJoin = scores.afterFirstJoin;
+      }
+      console.log(`[chip one pass, parts in segments] ${JSON.stringify(entry)}`);
+      if (afterJoin) {
         expect(
-          after.vmaf.min,
+          afterJoin.vmaf.mean,
+          "VMAF on average, from the first join on",
+        ).toBeGreaterThanOrEqual(PICTURE_RULE.vmafMean);
+        expect(
+          afterJoin.vmaf.min,
           "VMAF at the lowest frame, from the first join on",
         ).toBeGreaterThanOrEqual(PICTURE_RULE.vmafMin);
       }
-      console.log(`[chip one pass, parts in segments] ${JSON.stringify(entry)}`);
     }, 900_000);
 });
 
