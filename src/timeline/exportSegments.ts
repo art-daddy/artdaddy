@@ -140,13 +140,28 @@ export function segmentPrefix(index: number): string {
   return `seg${index}_`;
 }
 
-/** The list the join reads (the concat demuxer): every segment in order, each with its exact length, its frames over the render's rate, as
- *  today's final lists its parts, so frame k of the export is at k / fps after the join whatever each segment's file says. */
+/** The list the join reads (the concat demuxer): every segment in order, each with its length, so frame k of the export is at k / fps after
+ *  the join whatever each segment's file says. The demuxer reads a duration to whole microseconds and drops any further digits
+ *  (av_parse_time), and starts each file at the sum of the durations before it: lengths written to nine places lost up to a microsecond a
+ *  segment, and on LONG's 64 segments of 1,687 and 1,688 frames at 30 the loss passed half a tick of the join's time base, so every frame
+ *  from segment 17 came a tick early and the sound lost its last AAC frame (P4, art-daddy/backlog#474). Each length is therefore the
+ *  difference of the segment's two boundaries rounded to whole microseconds, written to six places: every segment starts within half a
+ *  microsecond of its first frame's time, however many there are. (Today's streamed final keeps its own nine-place list, render.ts: it
+ *  encodes its frames again at the rate, so the list's times never reach its file; this list is copied, so its times are the file's.) */
 export function segmentsConcat(
   segments: readonly { name: string; frames: number }[],
   fps: number,
 ): string {
+  const boundary = (frame: number): number => Math.round((frame * 1_000_000) / fps);
+  const seconds = (microseconds: number): string =>
+    `${(microseconds - (microseconds % 1_000_000)) / 1_000_000}.${String(microseconds % 1_000_000).padStart(6, "0")}`;
+  let start = 0;
   return `ffconcat version 1.0\n${segments
-    .map((segment) => `file '${segment.name}'\nduration ${(segment.frames / fps).toFixed(9)}`)
+    .map((segment) => {
+      const end = start + segment.frames;
+      const length = boundary(end) - boundary(start);
+      start = end;
+      return `file '${segment.name}'\nduration ${seconds(length)}`;
+    })
     .join("\n")}\n`;
 }
