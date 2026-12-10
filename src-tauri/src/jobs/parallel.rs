@@ -13,7 +13,7 @@
 // either.
 
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// The most steps of one job that run at once: the design's "two at once", well inside the three processes one memory
 /// control admits.
@@ -51,8 +51,6 @@ pub(super) struct ParallelRun {
   next: usize,
   /// The steps started and not yet ended, with their process once it is known.
   running: BTreeMap<usize, Option<u32>>,
-  /// The steps that ended successfully.
-  done: BTreeSet<usize>,
   /// The first step that failed: its number, its exit code and what went wrong.
   failure: Option<(usize, Option<i32>, Option<String>)>,
   /// The exit code of the step that ended last, for a job that ends cancelled.
@@ -64,10 +62,11 @@ pub(super) struct ParallelRun {
 }
 
 impl ParallelRun {
-  pub(super) fn running(&self) -> Vec<usize> { self.running.keys().copied().collect() }
-  pub(super) fn done(&self) -> Vec<usize> { self.done.iter().copied().collect() }
   /// The processes of the steps running now.
   pub(super) fn pids(&self) -> Vec<u32> { self.running.values().flatten().copied().collect() }
+  /// The first step not yet done: every step before it has ended successfully. What the job's `step` says while the steps
+  /// run, so a page that reloads counts those as done, as it counts the steps before `step` today.
+  fn frontier(&self) -> usize { self.running.keys().next().copied().unwrap_or(self.next) }
   /// Whether what step `step` says still belongs to the job: it runs, and no step has failed (after a failure the others are
   /// being killed, and what they say on their way out would bury the failure's own words).
   fn current(&self, step: usize) -> bool { self.running.contains_key(&step) && self.failure.is_none() }
@@ -88,8 +87,8 @@ impl Supervisor {
       let Some(job) = st.jobs.get_mut(id) else { return false };
       let Some(plan) = job.parallel_plan.filter(|plan| plan.first == step) else { return false };
       if job.parallel.is_some() || job.state != JobState::Running || job.step != step { return false; }
-      job.parallel = Some(ParallelRun { plan, next: plan.first, running: BTreeMap::new(), done: BTreeSet::new(), failure: None,
-        last_code: None, starting: false, group: None });
+      job.parallel = Some(ParallelRun { plan, next: plan.first, running: BTreeMap::new(), failure: None, last_code: None,
+        starting: false, group: None });
       job.spec.clone()
     };
     let me = self.clone();
@@ -254,7 +253,11 @@ impl Supervisor {
       run.last_code = code;
       let succeeded = code == Some(0) && error.is_none();
       if cancelled || run.failure.is_some() { Vec::new() }
-      else if succeeded { run.done.insert(step); Vec::new() }
+      else if succeeded {
+        let first_not_done = run.frontier();
+        job.step = first_not_done;
+        Vec::new()
+      }
       else {
         run.failure = Some((step, code, error));
         run.pids()

@@ -52,6 +52,8 @@ impl Group {
     workspace: Arc<Workspace>) -> Result<u32, String> {
     // A group stopped for memory or for the PC's floor starts nothing more, and says why: that is the job's failure.
     self.outcome()?;
+    // The export's own file is written by its last step alone (`spawn_single`'s final-output contract), never beside others.
+    if spec.meta.get("_native_final_stage").is_some() { return Err("the step that writes the export's file cannot run beside others".into()); }
     let workspace_key = spec.cwd.as_deref().map(|cwd| Supervisor::workspace_key(Path::new(cwd)));
     let (capture, args) = match ScratchOutput::capture_in(spec, workspace.clone(), Some(self.scratch.clone()))? {
       Some((capture, args)) => (Some(capture), args),
@@ -444,6 +446,22 @@ mod tests {
     assert!(!super::super::cancel(&registry, "one-cancel", pids[1]));
   }
 
+  // The export's own file is written by its last step alone, under `spawn_single`'s final-output contract: a group refuses that
+  // step, and starts and writes nothing for it.
+  #[test]
+  fn a_group_refuses_the_step_that_writes_the_exports_file() {
+    let scratch = folder("hold");
+    let mut spec = member("one-final", scratch.path(), Some("out.mp4"));
+    let shared = group(&spec, RenderLimits { resident: 8 * 1024 * MIB, commit: 8 * 1024 * MIB as usize });
+    spec.meta["_native_final_stage"] = serde_json::json!(scratch.path().join("out.mp4"));
+    let registry: Registry = Arc::default();
+    let refused = shared.spawn(&std::env::current_exe().unwrap(), &spec, 1, Arc::new(|_| {}), registry.clone(),
+      Workspace::new(20_000_000_000));
+    assert!(refused.as_ref().is_err_and(|error| error.contains("cannot run beside others")), "{refused:?}");
+    assert!(registry.lock().unwrap().is_empty(), "a process was started");
+    assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 1, "something was written beside the plan");
+  }
+
   // Two steps print on the job's one output at once: every piece the page gets is led by its step and holds whole lines, so
   // the page can always tell whose progress it reads, however the reads were cut.
   #[test]
@@ -562,9 +580,10 @@ mod tests {
     (first, end)
   }
 
-  // The synthetic real run (no L10 plan exists yet, P1 builds it): the same two-segment export run one step at a time and with
-  // its two segments at once. At once, each segment's progress is heard while the other runs, and the delivered file is the
-  // one-at-a-time export's, frame for frame; it is then verified and published as any export.
+  // The real run small enough for every test pass (the captured L10 export is replayed by hand, see the pull request): the same
+  // two-segment export run one step at a time and with its two segments at once. At once, each segment's progress is heard while
+  // the other runs, and the delivered file is the one-at-a-time export's, frame for frame; it is then verified and published as
+  // any export.
   #[test]
   fn a_real_export_runs_its_two_segments_at_once_and_delivers_the_same_frames() {
     let one_at_a_time = real_run("real-sequence", "1.5", "null", false);

@@ -102,12 +102,6 @@ pub struct JobView {
   pub queued_at: u64,
   pub started_at: Option<u64>,
   pub ended_at: Option<u64>,
-  /// While steps of the job run at once (`renderParallel`, jobs/parallel.rs): the ones running now and the ones of them already
-  /// done; `step` is then the first of them, and every step before it is done. Absent otherwise.
-  #[serde(skip_serializing_if = "Vec::is_empty")]
-  pub steps_running: Vec<usize>,
-  #[serde(skip_serializing_if = "Vec::is_empty")]
-  pub steps_done: Vec<usize>,
 }
 
 pub enum ProcEvent {
@@ -175,7 +169,8 @@ struct Job {
   ended_at: Option<u64>,
   /// The steps of this job that run at once, as its meta asks (jobs/parallel.rs); None: one step at a time.
   parallel_plan: Option<parallel::ParallelPlan>,
-  /// Those steps, while they run.
+  /// Those steps, while they run. `step` is then the first of the job's steps not yet done: every step before it is done (a
+  /// later one may be done too, out of order).
   parallel: Option<parallel::ParallelRun>,
 }
 
@@ -197,8 +192,6 @@ impl Job {
       queued_at: self.queued_at,
       started_at: self.started_at,
       ended_at: self.ended_at,
-      steps_running: self.parallel.as_ref().map(parallel::ParallelRun::running).unwrap_or_default(),
-      steps_done: self.parallel.as_ref().map(parallel::ParallelRun::done).unwrap_or_default(),
     }
   }
 }

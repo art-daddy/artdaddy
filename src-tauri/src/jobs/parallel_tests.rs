@@ -138,7 +138,8 @@ fn ending(jobs: &Supervisor, id: &str) -> String {
 // art-daddy/backlog#474, phase 3 P3: a job without `renderParallel` runs its steps one at a time exactly as before. This is
 // everything the supervisor did for four sequences (an export that completes, one cancelled in its last step, one whose
 // second step fails, and a job of another lane): each start with its native contract, each kill, every notice and how each
-// job ended. It was printed from the code before steps could run at once (staging c9f79d60) and is pinned here.
+// job ended. It was printed from the code before steps could run at once (staging c9f79d60, this test on staging's jobs.rs,
+// 10 Dec 2026 14:37 IST) and is pinned here.
 #[test]
 fn a_sequence_without_parallel_steps_runs_exactly_as_it_did_before() {
   let dir = tempfile::tempdir().unwrap();
@@ -180,9 +181,8 @@ fn a_sequence_without_parallel_steps_runs_exactly_as_it_did_before() {
   for output in ["a.nut", "b.nut", "out.mp4"] { recorder.exit(recorder.pid_of(output).unwrap(), 0); }
   take(&jobs, "trace-working");
 
-  let printed = trace.join("\n");
-  println!("{printed}");
-  assert_eq!(printed, UNCHANGED_TRACE);
+  println!("{}", trace.join("\n"));
+  assert_eq!(trace, UNCHANGED_TRACE);
 }
 
 /// Asks for steps `first` to `last` of `spec`, `width` at a time.
@@ -389,53 +389,90 @@ fn a_parallel_contract_the_supervisor_cannot_run_is_refused_before_anything_star
   parallel(&mut working, 2, 0, 1);
   assert!(jobs.submit(working).unwrap_err().contains("parallel"));
   assert!(recorder.started().is_empty(), "a refused job started");
-}
 
-// Asking for one step at a time in so many words (a width of 1, or a range of one step) is the same as not asking.
-#[test]
-fn a_width_of_one_or_a_single_step_runs_one_step_at_a_time() {
+  // One step at a time in so many words (a width of one, or a range of one step) is not refused: it runs as without the meta.
   for (name, width, first, last) in [("one-wide", 1, 0, 1), ("one-step", 2, 1, 1)] {
-    let dir = tempfile::tempdir().unwrap();
-    let recorder = Arc::new(Recorder::default());
-    let jobs = traced(&recorder, dir.path());
-    let mut spec = admitted(&jobs, dir.path(), name, &["seg0.nut", "seg1.nut"]);
+    let parts = [format!("{name}-0.nut"), format!("{name}-1.nut")];
+    let mut spec = admitted(&jobs, dir.path(), name, &[parts[0].as_str(), parts[1].as_str()]);
     parallel(&mut spec, width, first, last);
     jobs.submit(spec).unwrap();
-    for part in ["seg0.nut", "seg1.nut", &format!("{name}.partial")] {
-      assert_eq!(recorder.running(), [part.to_string()], "{name}");
-      assert!(shown(&jobs, name).get("steps_running").is_none(), "{name} ran its steps as steps at once");
-      recorder.exit(recorder.pid_of(part).unwrap(), 0);
+    for part in [parts[0].clone(), parts[1].clone(), format!("{name}.partial")] {
+      assert_eq!(recorder.running(), [part.clone()], "{name}");
+      recorder.exit(recorder.pid_of(&part).unwrap(), 0);
     }
-    assert_eq!(view(&jobs, name).code, Some(0));
-    assert_eq!(recorder.most_at_once.load(Ordering::SeqCst), 1, "{name}");
+    assert_eq!(view(&jobs, name).code, Some(0), "{name}");
   }
 }
 
-// What a page that reloads reads (jobs_list) while steps run at once: the steps running and those of them already done, the
-// step before them being the first not done. A job of steps one at a time shows neither, as before.
+// What a page that reloads reads (jobs_list) while steps run at once: `step` is the first step not yet done, so the page counts
+// every step before it as done, as it does today. The view has no field it did not have before, at any point.
 #[test]
-fn the_view_says_which_steps_run_and_which_are_done() {
+fn the_view_names_the_first_step_not_yet_done() {
   let dir = tempfile::tempdir().unwrap();
   let recorder = Arc::new(Recorder::default());
   let jobs = traced(&recorder, dir.path());
   let mut spec = admitted(&jobs, dir.path(), "shown", &["audio.nut", "seg1.nut", "seg2.nut", "seg3.nut"]);
   parallel(&mut spec, 2, 1, 3);
   jobs.submit(spec).unwrap();
-  let seen = |running: serde_json::Value, done: serde_json::Value, step: usize| {
-    let shown = shown(&jobs, "shown");
-    assert_eq!((shown["steps_running"].clone(), shown["steps_done"].clone(), shown["step"].as_u64()), (running, done, Some(step as u64)));
+  let keys = |view: serde_json::Value| view.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+  let today = keys(shown(&jobs, "shown"));
+  let seen = |step: u64| {
+    let view = shown(&jobs, "shown");
+    assert_eq!(view["step"].as_u64(), Some(step));
+    assert_eq!(keys(view), today, "the view changed shape");
   };
-  seen(serde_json::Value::Null, serde_json::Value::Null, 0);
   recorder.exit(recorder.pid_of("audio.nut").unwrap(), 0);
-  seen(serde_json::json!([1, 2]), serde_json::Value::Null, 1);
+  assert_eq!(recorder.running(), ["seg1.nut", "seg2.nut"]);
+  seen(1);
   recorder.exit(recorder.pid_of("seg2.nut").unwrap(), 0);
-  seen(serde_json::json!([1, 3]), serde_json::json!([2]), 1);
+  seen(1);
   recorder.exit(recorder.pid_of("seg1.nut").unwrap(), 0);
-  seen(serde_json::json!([3]), serde_json::json!([1, 2]), 1);
+  seen(3);
   recorder.exit(recorder.pid_of("seg3.nut").unwrap(), 0);
-  seen(serde_json::Value::Null, serde_json::Value::Null, 4);
+  seen(4);
   recorder.exit(recorder.pid_of("shown.partial").unwrap(), 0);
-  let ended = shown(&jobs, "shown");
-  assert!(ended.get("steps_running").is_none() && ended.get("steps_done").is_none());
+  seen(4);
 }
-const UNCHANGED_TRACE: &str = "";
+
+/// What `a_sequence_without_parallel_steps_runs_exactly_as_it_did_before` printed on staging c9f79d60, line by line.
+const UNCHANGED_TRACE: &[&str] = &[
+  r#"changed trace-ok Queued step=0 code=None killed=false committed=false"#,
+  r#"changed trace-ok Running step=0 code=None killed=false committed=false"#,
+  r#"stdout trace-ok "artdaddy_step=0\n""#,
+  r#"spawn trace-ok pid=500 output=part0.nut capture=part0.nut used=0 limit=20000000000 cwd=scratch steps=0"#,
+  r#"stdout trace-ok "out_time_us=500000\nprogress=continue\n""#,
+  r#"stdout trace-ok "artdaddy_step=1\n""#,
+  r#"spawn trace-ok pid=501 output=part1.nut capture=part1.nut used=0 limit=20000000000 cwd=scratch steps=0"#,
+  r#"stdout trace-ok "artdaddy_step=2\n""#,
+  r#"spawn trace-ok pid=502 output=trace-ok.partial final=trace-ok.partial cwd=scratch steps=0"#,
+  r#"stdout trace-ok "out_time_us=1000000\nprogress=end\n""#,
+  r#"changed trace-ok Exited step=2 code=Some(0) killed=false committed=false"#,
+  r#"final trace-ok Exited step=2 code=Some(0) killed=false stderr="""#,
+  r#"changed trace-cancel Queued step=0 code=None killed=false committed=false"#,
+  r#"changed trace-cancel Running step=0 code=None killed=false committed=false"#,
+  r#"stdout trace-cancel "artdaddy_step=0\n""#,
+  r#"spawn trace-cancel pid=503 output=part0.nut capture=part0.nut used=0 limit=20000000000 cwd=scratch steps=0"#,
+  r#"stdout trace-cancel "artdaddy_step=1\n""#,
+  r#"spawn trace-cancel pid=504 output=trace-cancel.partial final=trace-cancel.partial cwd=scratch steps=0"#,
+  r#"kill trace-cancel pid=504"#,
+  r#"changed trace-cancel Exited step=1 code=Some(255) killed=true committed=false"#,
+  r#"final trace-cancel Exited step=1 code=Some(255) killed=true stderr="""#,
+  r#"changed trace-fail Queued step=0 code=None killed=false committed=false"#,
+  r#"changed trace-fail Running step=0 code=None killed=false committed=false"#,
+  r#"stdout trace-fail "artdaddy_step=0\n""#,
+  r#"spawn trace-fail pid=505 output=part0.nut capture=part0.nut used=0 limit=20000000000 cwd=scratch steps=0"#,
+  r#"stdout trace-fail "artdaddy_step=1\n""#,
+  r#"spawn trace-fail pid=506 output=part1.nut capture=part1.nut used=0 limit=20000000000 cwd=scratch steps=0"#,
+  r#"changed trace-fail Exited step=1 code=Some(1) killed=false committed=false"#,
+  r#"final trace-fail Exited step=1 code=Some(1) killed=false stderr="\nrender step 2 of 3 failed\n""#,
+  r#"changed trace-working Queued step=0 code=None killed=false committed=false"#,
+  r#"changed trace-working Running step=0 code=None killed=false committed=false"#,
+  r#"stdout trace-working "artdaddy_step=0\n""#,
+  r#"spawn trace-working pid=507 output=a.nut deadline cwd=none steps=0"#,
+  r#"stdout trace-working "artdaddy_step=1\n""#,
+  r#"spawn trace-working pid=508 output=b.nut deadline cwd=none steps=0"#,
+  r#"stdout trace-working "artdaddy_step=2\n""#,
+  r#"spawn trace-working pid=509 output=out.mp4 deadline cwd=none steps=0"#,
+  r#"changed trace-working Exited step=2 code=Some(0) killed=false committed=false"#,
+  r#"final trace-working Exited step=2 code=Some(0) killed=false stderr="""#,
+];
