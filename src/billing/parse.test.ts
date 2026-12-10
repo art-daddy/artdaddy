@@ -1,0 +1,233 @@
+// The parsers against payloads CAPTURED from the real billing service (fixtures/server.json), never
+// against samples written here. Every field of every captured payload is walked, so a field the
+// parser stops reading, or starts trusting without checking, is caught wherever it is.
+import { describe, expect, it } from "vitest";
+
+import fixtures from "./fixtures/server.json";
+import {
+  BillingParseError,
+  parseBillingState,
+  parseCheckout,
+  parseFreeGrant,
+  parsePlanChange,
+  parsePlanPreview,
+  parsePlans,
+  parsePortal,
+} from "./parse";
+
+type Sample = Record<string, unknown>;
+const samples = fixtures.samples as unknown as Record<string, Sample>;
+const group = (prefix: string): [string, Sample][] =>
+  Object.entries(samples).filter(([name]) => name.startsWith(prefix));
+
+/** Fields the app deliberately does not read: the parser tolerates them being wrong or absent. */
+const UNREAD = new Set(["environment", "provider"]);
+
+/** Fields of the paid-credit summary the app never shows, so never reads. */
+const UNREAD_IN_WALLET = ["standing", "lots"];
+
+/** A captured payload as the app reads it: its wallet without the fields the app never shows. */
+function asRead(sample: Sample): Sample {
+  const wallet = sample.wallet;
+  if (typeof wallet !== "object" || wallet === null) return sample;
+  return {
+    ...sample,
+    wallet: Object.fromEntries(
+      Object.entries(wallet).filter(([key]) => !UNREAD_IN_WALLET.includes(key)),
+    ),
+  };
+}
+
+const PARSERS: { prefix: string; parse: (value: unknown) => unknown }[] = [
+  { prefix: "state_", parse: parseBillingState },
+  { prefix: "checkout_", parse: parseCheckout },
+  { prefix: "change_", parse: parsePlanChange },
+  { prefix: "preview_", parse: parsePlanPreview },
+  { prefix: "plans", parse: parsePlans },
+  { prefix: "portal", parse: parsePortal },
+];
+
+describe("the captured payloads", () => {
+  it("cover every parser (an empty group would pass every test below vacuously)", () => {
+    for (const { prefix } of PARSERS) expect(group(prefix).length, prefix).toBeGreaterThan(0);
+  });
+
+  it("parse without loss: nothing the server said is dropped or invented", () => {
+    for (const prefix of ["state_", "change_", "preview_"]) {
+      const parse = PARSERS.find((p) => p.prefix === prefix)!.parse;
+      for (const [name, sample] of group(prefix)) {
+        expect(parse(sample), name).toEqual(asRead(sample));
+      }
+    }
+  });
+
+  it("read every field of the paid-credit summary the app shows, and none it does not", () => {
+    for (const [name, sample] of group("state_")) {
+      if (!sample.wallet) continue;
+      const wallet = sample.wallet as Sample;
+      for (const key of Object.keys(wallet)) {
+        const broken = { ...sample, wallet: { ...wallet, [key]: { not: "valid" } } };
+        if (UNREAD_IN_WALLET.includes(key)) {
+          expect(
+            () => parseBillingState(broken),
+            `${name}.wallet.${key} is not read`,
+          ).not.toThrow();
+          const { [key]: _gone, ...without } = wallet;
+          expect(() => parseBillingState({ ...sample, wallet: without }), key).not.toThrow();
+        } else {
+          expect(() => parseBillingState(broken), `${name}.wallet.${key}`).toThrow(
+            BillingParseError,
+          );
+        }
+      }
+    }
+  });
+
+  it("parse the plan list and the catalogue of checkouts as the server wrote them", () => {
+    const plans = parsePlans(samples.plans);
+    expect(plans.plans.length).toBeGreaterThan(0);
+    for (const [i, plan] of plans.plans.entries()) {
+      expect(plan).toMatchObject((samples.plans.plans as Sample[])[i] as Record<string, unknown>);
+    }
+    for (const [name, sample] of group("checkout_")) {
+      expect(parseCheckout(sample), name).toMatchObject({
+        request_id: sample.request_id,
+        state: sample.state,
+        checkout_url: sample.checkout_url,
+        payment_status: sample.payment_status,
+      });
+    }
+    expect(parsePortal(samples.portal).portal_url).toBe(samples.portal.portal_url);
+  });
+
+  it("refuse any field of any payload that is replaced by something of the wrong shape", () => {
+    // `{}` is never valid text, a number, a flag, a list, or a complete nested record, so a parser
+    // that actually reads the field must refuse it; only the fields it is documented not to read pass.
+    for (const { prefix, parse } of PARSERS) {
+      for (const [name, sample] of group(prefix)) {
+        for (const key of Object.keys(sample)) {
+          const broken = { ...sample, [key]: { not: "valid" } };
+          if (UNREAD.has(key)) {
+            expect(() => parse(broken), `${name}.${key} is not read`).not.toThrow();
+          } else {
+            expect(() => parse(broken), `${name}.${key}`).toThrow(BillingParseError);
+          }
+        }
+      }
+    }
+  });
+
+  it("refuse an unknown attempt state, mode, collection or direction", () => {
+    expect(() => parseCheckout({ ...samples.checkout_plan_ready, state: "done" })).toThrow(
+      BillingParseError,
+    );
+    expect(() => parseBillingState({ ...samples.state_new, mode: "staging" })).toThrow(
+      BillingParseError,
+    );
+    expect(() => parsePlanPreview({ ...samples.preview_upgrade, collect: "invoice" })).toThrow(
+      BillingParseError,
+    );
+    expect(() => parsePlanChange({ ...samples.change_upgrade, kind: "sidegrade" })).toThrow(
+      BillingParseError,
+    );
+  });
+
+  it("refuse anything that is not an object", () => {
+    for (const bad of [null, undefined, "x", 7, [], true]) {
+      for (const { parse } of PARSERS) expect(() => parse(bad)).toThrow(BillingParseError);
+    }
+  });
+
+  it("refuse a number that is not finite where a number is optional (it would print as money)", () => {
+    expect(() =>
+      parsePlanPreview({ ...samples.preview_upgrade, total_amount: Number.POSITIVE_INFINITY }),
+    ).toThrow(BillingParseError);
+    expect(() =>
+      parsePlanPreview({ ...samples.preview_upgrade, total_amount: Number.NaN }),
+    ).toThrow(BillingParseError);
+  });
+
+  it("refuse a number that is not finite where a number must be there (a plan's price or credits)", () => {
+    for (const field of ["price_cents", "monthly_credits", "rank"]) {
+      for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        const plans = (samples.plans.plans as Sample[]).map((p, i) =>
+          i === 0 ? { ...p, [field]: bad } : p,
+        );
+        expect(() => parsePlans({ ...samples.plans, plans }), `${field} ${bad}`).toThrow(
+          BillingParseError,
+        );
+      }
+    }
+  });
+});
+
+describe("a server and an app that ship separately", () => {
+  it("ignore a field the app does not know", () => {
+    const newer = { ...samples.state_subscribed, a_field_from_the_future: { x: 1 } };
+    expect(parseBillingState(newer)).toEqual(asRead(samples.state_subscribed));
+  });
+
+  it("an older server that never says launch_eligible promises no introductory price", () => {
+    const { launch_eligible: _dropped, ...older } = samples.state_new;
+    expect(parseBillingState(older).launch_eligible).toBe(false);
+  });
+
+  it("but a launch_eligible that is the wrong type is refused, not defaulted", () => {
+    expect(() => parseBillingState({ ...samples.state_new, launch_eligible: "yes" })).toThrow(
+      BillingParseError,
+    );
+  });
+});
+
+describe("the free-grant reason", () => {
+  it("is read from every captured /usage and 402", () => {
+    for (const reason of fixtures.free_grant_reasons) {
+      const usage = samples[`usage_no_free_credits_${reason}`];
+      const refused = samples[`refused_402_no_free_credits_${reason}`];
+      expect(parseFreeGrant(usage.free_grant), `usage ${reason}`).toMatchObject({
+        state: "pending",
+        reason,
+      });
+      const detail = (refused.body as { detail: { free_grant: unknown } }).detail;
+      expect(parseFreeGrant(detail.free_grant), `402 ${reason}`).toMatchObject({
+        state: "pending",
+        reason,
+      });
+    }
+  });
+
+  it("is absent for an account that holds its grant", () => {
+    expect(parseFreeGrant(undefined)).toBeNull();
+    expect(parseFreeGrant(samples.usage_free_account.free_grant)).toBeNull();
+  });
+
+  it("is dropped, never thrown on, when it is malformed (the reason is a courtesy)", () => {
+    for (const bad of [
+      null,
+      "pending",
+      [],
+      {},
+      { state: "pending" },
+      { state: "pending", reason: "" },
+      { state: "done", reason: "no_device" },
+      { state: "pending", reason: 5 },
+    ]) {
+      expect(parseFreeGrant(bad)).toBeNull();
+    }
+  });
+
+  it("keeps a reason the app has never heard of, so it is shown generically, not hidden", () => {
+    expect(parseFreeGrant({ state: "pending", reason: "brand_new" })?.reason).toBe("brand_new");
+  });
+
+  it("only believes a finite resume time", () => {
+    expect(
+      parseFreeGrant({ state: "pending", reason: "grants_paused", resumes_at: Number.NaN })
+        ?.resumes_at,
+    ).toBeNull();
+    expect(
+      parseFreeGrant({ state: "pending", reason: "grants_paused", resumes_at: 1_900_000_000 })
+        ?.resumes_at,
+    ).toBe(1_900_000_000);
+  });
+});

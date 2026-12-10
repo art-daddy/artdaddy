@@ -1,7 +1,13 @@
 mod build_profile;
+// The pages billing may open in the person's browser, and nothing else (billing_links.rs).
+#[cfg(desktop)]
+mod billing_links;
 // build.rs compiles it into the build script; here only for its tests.
 #[cfg(test)]
 mod bundle_identity;
+// This computer's hash for the free-grant rule; the page asks for it only once the server does (src/api/device.ts).
+#[cfg(desktop)]
+mod device;
 mod fdlimit;
 #[cfg(desktop)]
 mod jobs;
@@ -699,6 +705,8 @@ pub fn run() {
       install_update,
       open_install_link,
       open_community_link,
+      billing_links::open_billing_link,
+      device::device_hash,
       reveal_mcp_bundle,
       open_desktop_auth,
       data_folder,

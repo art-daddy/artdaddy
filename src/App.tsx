@@ -1,8 +1,10 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import { Route, Routes, useLocation, useParams } from "react-router-dom";
 
 import AuthProvider from "./components/AuthProvider";
 import ProfilePage from "./components/ProfilePage";
+import BillingNavigator from "./billing/BillingNavigator";
+import BillingPage from "./billing/BillingPage";
 import CloseFailedDialog from "./components/CloseFailedDialog";
 import ExportQuestionDialog from "./components/ExportQuestionDialog";
 import MenuBar from "./components/MenuBar";
@@ -19,6 +21,7 @@ import { asProjectId } from "./project/types";
 import { useCloseCoordinator } from "./store/closeCoordinator";
 import { useEditor } from "./store/editor";
 import { hasFreshAccessToken } from "./api/desktopAuth";
+import { getUsage, subscribeUsage } from "./api/usage";
 import { installUpdate } from "./update/updater";
 import { flushAgentEventsForExit } from "./api/agentEvents";
 import { flushEditorEventsForExit } from "./api/editorEvents";
@@ -36,6 +39,12 @@ export default function App() {
   const location = useLocation();
   const editingLocation = useRef(location);
   if (workAllowed) editingLocation.current = location;
+  // Billing exists in the app only once the server says paid plans are open for this account (src/api/usage.ts).
+  // Until then nothing of it is mounted, so the app is exactly what it was. Once seen, its screen stays reachable for
+  // the rest of the run: a person on it when billing closes is told so instead of being left on an empty page.
+  const billing = useSyncExternalStore(subscribeUsage, () => getUsage().billing !== undefined);
+  const billingSeen = useRef(false);
+  if (billing) billingSeen.current = true;
   // On desktop Tauri owns file drops, so they arrive as PATHS and are routed to whatever zone is
   // under the cursor — and the page must NOT claim the drag, or macOS delivers a preview image
   // to the webview instead of the file to Tauri. On web there is no such handler: keep blocking
@@ -214,11 +223,13 @@ export default function App() {
             <Routes location={editingLocation.current}>
               <Route path="/" element={<Shell projectId={null} />} />
               <Route path="/profile" element={<ProfilePage />} />
+              {billingSeen.current && <Route path="/billing" element={<BillingPage />} />}
               <Route path="/p/:projectId" element={<ShellRoute />} />
             </Routes>
           </div>
           <StatusBar />
         </div>
+        {billing && <BillingNavigator />}
       </CompatibilityGate>
       <CloseFailedDialog />
       <ExportQuestionDialog />
