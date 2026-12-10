@@ -179,8 +179,32 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
     expect(plan.args).not.toContain("h264_amf");
     const list = plan.assFiles.find((one) => one.name === "segments.ffconcat")?.content;
     expect(list).toBe(
-      "ffconcat version 1.0\nfile 'seg0.nut'\nduration 40.000000000\nfile 'seg1.nut'\nduration 40.000000000\n",
+      "ffconcat version 1.0\nfile 'seg0.nut'\nduration 40.000000\nfile 'seg1.nut'\nduration 40.000000\n",
     );
+  });
+
+  it("starts each of an hour's segments, as ffmpeg reads the plan's list, within half a microsecond of its first frame's time", () => {
+    // An hour at 30 is cut as the research's LONG is, into 64 parts of 1,687 and 1,688 frames. The concat demuxer keeps whole microseconds
+    // of each duration (av_parse_time drops the further digits) and starts each segment at their sum: with the lengths written to nine
+    // places LONG's join drifted a tick of its time base by segment 17 (review of #170, P4).
+    const plan = build(cuts(60, 60));
+    const frames = plan.segments!.frames;
+    expect(frames).toHaveLength(64);
+    const list = plan.assFiles.find((one) => one.name === "segments.ffconcat")!.content;
+    const durations = [...list.matchAll(/^duration (\d+)(?:\.(\d+))?$/gm)].map(
+      ([, whole, fraction = ""]) =>
+        Number(whole) * 1_000_000 + Number(fraction.slice(0, 6).padEnd(6, "0")),
+    );
+    expect(durations).toHaveLength(64);
+    const off: number[] = [];
+    let start = 0;
+    let frame = 0;
+    for (let index = 0; index <= durations.length; index++) {
+      if (Math.abs(start * 30 - frame * 1_000_000) * 2 > 30) off.push(index);
+      start += durations[index] ?? 0;
+      frame += frames[index] ?? 0;
+    }
+    expect(off, "the segments (and the end, 64) off their first frame's time").toEqual([]);
   });
 
   it("draws each segment with its producer's own graph and inputs, then finishes it with the final's chain and encodes it on the chip", () => {

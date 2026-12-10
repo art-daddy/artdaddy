@@ -1,7 +1,8 @@
 // Long exports in segments (art-daddy/backlog#474, phase 3): the rule that decides which exports are drawn in segments, the scratch they are
 // counted at, and the list the join reads. Each is asserted as the rule, not as the arithmetic: an export is segmented exactly when every
 // condition holds, any one condition failing keeps today's path and says which, more frames or a bigger picture never take less scratch, and
-// the list gives every segment back with its own frames, in order, whatever their lengths.
+// the list gives every segment back with its own frames, in order, whatever their lengths, and starts each, as ffmpeg reads it, within half a
+// microsecond of its first frame's time however many there are.
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
@@ -289,12 +290,41 @@ describe("the list the join reads", () => {
     const out: { name: string; frames: number }[] = [];
     for (let at = 1; at < lines.length - 1; at += 2) {
       const file = /^file '([^']+)'$/.exec(lines[at]);
-      const duration = /^duration (\d+\.\d{9})$/.exec(lines[at + 1]);
+      const duration = /^duration (\d+\.\d{6})$/.exec(lines[at + 1]);
       expect(file, lines[at]).not.toBeNull();
       expect(duration, lines[at + 1]).not.toBeNull();
       out.push({ name: file![1], frames: Math.round(Number(duration![1]) * fps) });
     }
     return out;
+  };
+
+  /** Where ffmpeg's concat demuxer starts each file of a list, and where the last one ends, in microseconds: the sum of the durations before
+   *  it, each read as av_parse_time reads one (whole microseconds; any further digits are dropped, not rounded). */
+  const startsAsRead = (text: string): number[] => {
+    const starts = [0];
+    for (const [, whole, fraction = ""] of text.matchAll(/^duration (\d+)(?:\.(\d+))?$/gm))
+      starts.push(
+        starts[starts.length - 1] +
+          Number(whole) * 1_000_000 +
+          Number(fraction.slice(0, 6).padEnd(6, "0")),
+      );
+    return starts;
+  };
+  /** The segments (by index; the last index is the end of the list) whose start, as the join reads the list, is more than half a
+   *  microsecond from its first frame's time, frame / fps. */
+  const startsOff = (lengths: readonly number[], fps: number): number[] => {
+    const list = segmentsConcat(
+      lengths.map((frames, index) => ({ name: segmentFile(index), frames })),
+      fps,
+    );
+    const off: number[] = [];
+    let frame = 0;
+    for (const [index, start] of startsAsRead(list).entries()) {
+      // |start - frame * 1e6 / fps| <= 0.5 us, in whole numbers.
+      if (Math.abs(start * fps - frame * 1_000_000) * 2 > fps) off.push(index);
+      frame += lengths[index] ?? 0;
+    }
+    return off;
   };
 
   it("gives back every segment in order with its own frames, for any lengths and any whole rate", () => {
@@ -310,7 +340,54 @@ describe("the list the join reads", () => {
     );
   });
 
-  it("writes each length as today's final lists its parts: the seconds to nine places", () => {
+  it("starts every segment, as ffmpeg reads the list, within half a microsecond of its first frame's time, however many there are", () => {
+    // ffmpeg keeps whole microseconds of each duration and starts each file at their sum, so a loss on each segment would add up over a long
+    // export (review of #170, P4 on LONG).
+    fc.assert(
+      fc.property(
+        fc.array(fc.integer({ min: 1, max: 60 * 120 }), { minLength: 1, maxLength: 400 }),
+        fc.integer({ min: 1, max: 120 }),
+        (lengths, fps) => {
+          expect(startsOff(lengths, fps), `${lengths.length} segments at ${fps}`).toEqual([]);
+        },
+      ),
+    );
+  });
+
+  it("joins LONG's 64 segments with every frame at its own time, and any export of up to three hours at 24, 25, 30, 50 or 60", () => {
+    // LONG, the research's hour at 30: the streamed engine halves it into 64 parts of 1,687 and 1,688 frames, the end card's 61 frames in
+    // the last. With each length written to nine places its join put every frame from segment 17 one tick of the file's 1/61,440 s early
+    // (two from segment 50), ended two ticks short and lost the sound's last AAC frame (P4, on the AMD chip): where each segment starts, as
+    // the demuxer reads the list, rounded to that time base, must be its first frame's own tick (2,048 a frame at 30).
+    const long = Array.from({ length: 64 }, (_, index) => (index % 2 === 0 ? 1_687 : 1_688));
+    long[63] += 61;
+    const list = segmentsConcat(
+      long.map((frames, index) => ({ name: segmentFile(index), frames })),
+      30,
+    );
+    const late: number[] = [];
+    let frame = 0;
+    for (const [index, start] of startsAsRead(list).entries()) {
+      if (Math.round((start * 61_440) / 1_000_000) !== frame * 2_048) late.push(index);
+      frame += long[index] ?? 0;
+    }
+    expect(frame, "LONG's frames").toBe(108_061);
+    expect(late, "the segments that start off their first frame's tick").toEqual([]);
+    // Any long export the rule takes at the usual whole rates (it refuses 23.976 and the like), cut as the streamed engine cuts it (halved
+    // until a part is a minute or less), with a two-second end card in the last segment.
+    const halve = (frames: number, fps: number): number[] =>
+      frames > fps * STREAMED_PART_SECONDS
+        ? [...halve(Math.floor(frames / 2), fps), ...halve(frames - Math.floor(frames / 2), fps)]
+        : [frames];
+    for (const fps of [24, 25, 30, 50, 60])
+      for (const minutes of [1.5, 10, 37, 60, 180]) {
+        const lengths = halve(Math.round(minutes * 60 * fps), fps);
+        lengths[lengths.length - 1] += 2 * fps;
+        expect(startsOff(lengths, fps), `${minutes} min at ${fps}`).toEqual([]);
+      }
+  });
+
+  it("writes each length as the difference of its boundaries rounded to whole microseconds, to six places", () => {
     expect(
       segmentsConcat(
         [
@@ -320,7 +397,19 @@ describe("the list the join reads", () => {
         30,
       ),
     ).toBe(
-      "ffconcat version 1.0\nfile 'seg0.nut'\nduration 37.500000000\nfile 'seg1.nut'\nduration 0.033333333\n",
+      "ffconcat version 1.0\nfile 'seg0.nut'\nduration 37.500000\nfile 'seg1.nut'\nduration 0.033333\n",
+    );
+    // 1,687 frames end at 56.2333333 s and 3,375 at 112.5 s: the second segment is 56.266667 s, not 56.266666.
+    expect(
+      segmentsConcat(
+        [
+          { name: "seg0.nut", frames: 1687 },
+          { name: "seg1.nut", frames: 1688 },
+        ],
+        30,
+      ),
+    ).toBe(
+      "ffconcat version 1.0\nfile 'seg0.nut'\nduration 56.233333\nfile 'seg1.nut'\nduration 56.266667\n",
     );
   });
 
