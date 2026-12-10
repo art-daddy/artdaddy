@@ -142,10 +142,22 @@ async function outOfCreditsCall() {
   return { name: "generate_image", args: {}, result, text, running, ok, error };
 }
 
-const settle = () =>
-  act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  });
+/** What a surface has done so far, while one is being watched: its markup and how many requests and desktop
+ *  commands it made. Settling waits until this stops changing, not for a fixed time. */
+let watched: (() => string) | null = null;
+
+const settle = async () => {
+  let before = watched?.() ?? "";
+  let quiet = 0;
+  for (let turn = 0; turn < 200 && quiet < 2; turn++) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    const now = watched?.() ?? "";
+    quiet = now === before ? quiet + 1 : 0;
+    before = now;
+  }
+};
 
 /** Press the first button offering more credits, as a person stuck there would. */
 const pressTheWayOut = async () => {
@@ -270,6 +282,7 @@ async function observe(surface: string, reply: Reply, refusal?: Reply): Promise<
     await refreshUsage();
     if (refusal) markOverLimit(refusal);
     const view = render(await show());
+    watched = () => `${view.container.innerHTML}|${requests.length}|${mocks.invoked.length}`;
     await settle();
     await then?.();
     const observed: Observed = {
@@ -281,6 +294,7 @@ async function observe(surface: string, reply: Reply, refusal?: Reply): Promise<
     view.unmount();
     return observed;
   } finally {
+    watched = null;
     removeToken();
     vi.unstubAllGlobals();
   }
