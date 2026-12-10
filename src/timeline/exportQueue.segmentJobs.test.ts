@@ -102,8 +102,9 @@ function handed(t: ExportRig, spec: (typeof t.jobs.submitted)[number]): string {
 }
 const hashOf = (text: string): string => createHash("sha256").update(text).digest("hex");
 
-/** The job staging (c9f79d60) hands the app process for `longCuts` exported from the chat, captured by this file's own export on staging's code. */
-const STAGING_JOB = "";
+/** The job staging (c9f79d60) hands the app process for `longCuts` exported from the chat ("long"), captured by this file's own export on staging's
+ *  code: its commands and staged files, hashed (`handed`). */
+const STAGING_JOB = "d7a1dda583c00b143f9939347acc4aa07e77d614785fbc9e7aa95c872191fdd1";
 
 describe("the job the app process is handed for a long export the AMD chip encodes", () => {
   it("is drawn in segments: the sound, each of today's parts encoded by the chip into a file of its own, and the join", async () => {
