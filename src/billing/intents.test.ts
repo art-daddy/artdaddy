@@ -102,10 +102,20 @@ describe("the id of a purchase", () => {
       "42",
       '{"plan:pro":"x"}',
       '{"plan:pro":{"id":1,"at":"no"}}',
+      '{"plan:pro":{"id":5,"at":1000}}',
+      '{"plan:pro":{"at":1000}}',
+      '{"plan:pro":null}',
     ]) {
       const store = memory({ "artdaddy.billing.intents.v1": rubbish });
-      expect(intentId("plan:pro", 1_000, store)).toMatch(UUID4);
+      expect(intentId("plan:pro", 1_000, store), rubbish).toMatch(UUID4);
     }
+  });
+
+  it("is read back from the webview's own storage after the page reloads (its memory is gone)", async () => {
+    const first = intentId("plan:pro", 1_000);
+    vi.resetModules();
+    const reloaded = await import("./intents");
+    expect(reloaded.intentId("plan:pro", 2_000)).toBe(first);
   });
 
   it("drops the ones that have grown old while writing a new one, so storage does not fill up", () => {

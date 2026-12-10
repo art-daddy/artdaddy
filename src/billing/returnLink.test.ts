@@ -62,6 +62,7 @@ describe("isBillingReturnUrl", () => {
     for (const url of [
       "artdaddy://user@billing/return",
       "artdaddy://user:pass@billing/return",
+      "artdaddy://:pass@billing/return",
       "artdaddy://evil.example@billing/return",
     ]) {
       expect(isBillingReturnUrl(url), url).toBe(false);
