@@ -72,11 +72,11 @@ export const FFMPEG_PINS = {
  *  Assets: the Windows and Linux builds are x64, the macOS one is a universal binary. */
 // <yt-dlp-pin>
 export const YT_DLP_PIN = {
-  version: "2026.11.23",
+  version: "2026.12.06",
   assets: {
-    win: { name: "yt-dlp.exe", sha256: "622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c" },
-    mac: { name: "yt-dlp_macos", sha256: "57654854886d0398a798895aadf5173e2749fbb5e249b9f3728022ab376e11fb" },
-    linux: { name: "yt-dlp_linux", sha256: "249ddb058234276bc449b9cd9492aad9f133bda5923c61a9e39983ae114ef17d" },
+    win: { name: "yt-dlp.exe", sha256: "ac8abef21e2c2a6a341cff7969b05497aad40390b22beb5ab1bd1cdcf8792df5" },
+    mac: { name: "yt-dlp_macos", sha256: "4cc85940e10e5d7f8705d1461dba87fda6d9f703fc3ea3de978349c4492c1417" },
+    linux: { name: "yt-dlp_linux", sha256: "babeaad74de6d6457ea026b3934fff8de57e0d65a353d93895957af07c427046" },
   },
 };
 // </yt-dlp-pin>
