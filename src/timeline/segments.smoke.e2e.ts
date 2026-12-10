@@ -524,17 +524,19 @@ interface Timing {
   keys: boolean[];
   /** The stream's length, exact. */
   duration: string;
+  /** The sound's samples a second (0 for a picture). */
+  rate: number;
 }
 
 /** The packets of one stream of `file`, read by ffprobe: when each one is shown and for how long, exactly. */
 async function timing(file: string, stream: "v" | "a"): Promise<Timing> {
   const r = await nodeRunner.run("ffprobe", [
     "-v", "error", "-select_streams", `${stream}:0`,
-    "-show_entries", "stream=time_base,duration_ts:packet=pts,duration,flags", "-of", "json", file,
+    "-show_entries", "stream=time_base,duration_ts,sample_rate:packet=pts,duration,flags", "-of", "json", file,
   ]); // prettier-ignore
   expect(r.code, r.stderr.slice(-600)).toBe(0);
   const read = JSON.parse(r.stdout) as {
-    streams?: { time_base?: string; duration_ts?: number }[];
+    streams?: { time_base?: string; duration_ts?: number; sample_rate?: string }[];
     packets?: { pts?: number; duration?: number; flags?: string }[];
   };
   const [num, den] = String(read.streams?.[0]?.time_base ?? "0/1").split("/");
@@ -546,7 +548,27 @@ async function timing(file: string, stream: "v" | "a"): Promise<Timing> {
     lengths: packets.map((p) => exact(p.duration, base)),
     keys: packets.map((p) => String(p.flags ?? "").includes("K")),
     duration: exact(read.streams?.[0]?.duration_ts, base),
+    rate: Number(read.streams?.[0]?.sample_rate ?? 0),
   };
+}
+
+/** Two streams' packet times (`timing`): how many differ, and the most any one differs by, in samples of `rate`. Today's streamed
+ *  transport stamps a sound packet one sample early or late from run to run of one command (the one-part shape below, inv2 of
+ *  art-daddy/backlog#474: packet 1,525 of 2,884 at 32.53 s, its bytes identical); the samples themselves are compared exactly. */
+function moved(a: string[], b: string[], rate: number): { differ: number; samples: number } {
+  const seconds = (time: string | undefined): number => {
+    const [n, d] = String(time ?? "none").split("/");
+    return d === undefined ? Number.NaN : Number(n) / Number(d);
+  };
+  let differ = Math.abs(a.length - b.length);
+  let samples = differ ? Number.POSITIVE_INFINITY : 0;
+  a.forEach((time, index) => {
+    if (time === b[index]) return;
+    differ += 1;
+    const apart = Math.abs(seconds(time) - seconds(b[index])) * rate;
+    samples = Math.max(samples, Number.isNaN(apart) ? Number.POSITIVE_INFINITY : apart);
+  });
+  return { differ, samples: Math.round(samples * 1e6) / 1e6 };
 }
 
 /** The container's length as ffprobe reads it. */
@@ -564,22 +586,32 @@ async function sha256(file: string): Promise<string> {
     .digest("hex");
 }
 
-/** Two files that must be the same file: their SHA-256s, and when those differ, what else does: every encoded packet of the picture and of the
- *  sound (their bytes and times, `-c copy`), every decoded frame and sample, the length and the size. ffmpeg interleaves the sound's and the
- *  picture's packets in the file in an order that can change from run to run of one command at a low frame rate (2 frames a second: the same
- *  packets, 8 to 80 bytes of the file elsewhere); the packets are what the export made. */
+/** Two files that must be the same file: their SHA-256s, and when those differ, what else does: every encoded packet of the picture (its
+ *  bytes and times, `-c copy`) and of the sound (its bytes, and how far its times moved), every decoded frame and sample, the length and the
+ *  size. Two runs of one command of today's streamed transport can differ in two ways, both seen at 2 frames a second (inv1 and inv2 of
+ *  art-daddy/backlog#474): ffmpeg interleaves the same packets in another order (8 to 80 bytes of the file elsewhere), and it stamps one
+ *  sound packet one sample early or late (24 bytes of the file's time table); the packets are what the export made. */
 async function sameFile(a: string, b: string): Promise<Rec> {
   const sums = [await sha256(a), await sha256(b)];
   if (sums[0] === sums[1]) return { bytes: true, sha256: sums[0] };
   const audible = (await probe(a)).hasAudio && (await probe(b)).hasAudio;
   const same = async (read: (file: string) => Promise<unknown>): Promise<boolean> =>
     JSON.stringify(await read(a)) === JSON.stringify(await read(b));
+  const stored = (line: string): string => line.split(",").slice(4).join(",").trim();
+  let soundStamps: Rec | null = null;
+  if (audible) {
+    const [ta, tb] = [await timing(a, "a"), await timing(b, "a")];
+    soundStamps = { ...moved(ta.times, tb.times, ta.rate), rate: [ta.rate, tb.rate] };
+  }
   return {
     bytes: false,
     sha256: sums,
     size: [(await fsp.stat(a)).size, (await fsp.stat(b)).size],
     videoPackets: await same((file) => packetSums(file, "v")),
-    soundPackets: audible ? await same((file) => packetSums(file, "a")) : null,
+    soundPackets: audible
+      ? await same(async (file) => (await packetSums(file, "a")).map(stored))
+      : null,
+    soundStamps,
     frames: await same((file) => checksums(file, "v")),
     sound: audible ? await same((file) => checksums(file, "a")) : null,
     length: await same(length),
@@ -725,6 +757,8 @@ describe("a long export the AMD chip encodes, drawn in segments and joined: toda
       expect((await probe(automatic.frames!)).hasAudio, "sound in one and not the other").toBe(
         audible,
       );
+      // How many sound packets' times moved by a sample against today's (`moved`), in the lossless files and in the chip's.
+      const soundStamps: Rec = {};
       if (audible) {
         expect(await checksums(automatic.frames!, "a"), "the sound, sample for sample").toEqual(
           await checksums(today.frames!, "a"),
@@ -733,8 +767,13 @@ describe("a long export the AMD chip encodes, drawn in segments and joined: toda
           segments: await timing(automatic.frames!, "a"),
           today: await timing(today.frames!, "a"),
         };
-        expect(sound.segments.times, "the sound's times").toEqual(sound.today.times);
+        const stamps = moved(sound.segments.times, sound.today.times, sound.today.rate);
+        expect(
+          stamps.differ === 0 || stamps.samples <= 1,
+          "the sound's times, within a sample",
+        ).toBe(true);
         expect(sound.segments.duration, "the sound's length").toBe(sound.today.duration);
+        soundStamps.lossless = stamps.differ;
       }
       expect(roles[0] === "audio", "a sound step exactly when the export has sound").toBe(audible);
 
@@ -744,6 +783,7 @@ describe("a long export the AMD chip encodes, drawn in segments and joined: toda
         joins,
         frames: pictures.segments.length,
         sound: audible,
+        soundStamps,
         chip: REAL ? "amd" : null,
       };
 
@@ -782,12 +822,15 @@ describe("a long export the AMD chip encodes, drawn in segments and joined: toda
             segments: await timing(files.segments, "a"),
             today: await timing(files.today, "a"),
           };
-          expect(sound.segments.times, "the chip's files: the sound's times").toEqual(
-            sound.today.times,
-          );
+          const stamps = moved(sound.segments.times, sound.today.times, sound.today.rate);
+          expect(
+            stamps.differ === 0 || stamps.samples <= 1,
+            "the chip's files: the sound's times, within a sample",
+          ).toBe(true);
           expect(sound.segments.duration, "the chip's files: the sound's length").toBe(
             sound.today.duration,
           );
+          soundStamps.chip = stamps.differ;
         }
         // Before the first join the first segment is the same encode of the same frames: today's frames exactly.
         expect(
@@ -858,11 +901,20 @@ describe("an export the rule leaves alone is today's export: the same job, and t
       entry.delivered = await sameFile(automatic.delivered, today.delivered);
       manifest.push(entry);
       console.log(`[segments door, today's path] ${JSON.stringify(entry)}`);
-      // Today's file: byte for byte, or, where ffmpeg interleaved the same packets in another order, every encoded packet of the picture and the
-      // sound with its times, and the length.
-      const todays = (same: Rec): boolean =>
-        same.bytes === true ||
-        (same.videoPackets === true && same.soundPackets !== false && same.length === true);
+      // Today's file: byte for byte, or, where ffmpeg moved the same packets (`sameFile`), every encoded packet of the picture with its
+      // times, every encoded packet of the sound, its times within a sample, every decoded frame and sample, and the length.
+      const todays = (same: Rec): boolean => {
+        if (same.bytes === true) return true;
+        const stamps = same.soundStamps as { differ: number; samples: number } | null;
+        return (
+          same.videoPackets === true &&
+          same.frames === true &&
+          same.soundPackets !== false &&
+          same.sound !== false &&
+          (stamps === null || stamps.differ === 0 || stamps.samples <= 1) &&
+          same.length === true
+        );
+      };
       if (entry.lossless)
         expect(todays(entry.lossless as Rec), "the lossless file: today's packets").toBe(true);
       expect(todays(entry.delivered as Rec), "the delivered file: today's packets").toBe(true);
