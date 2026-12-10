@@ -5,12 +5,16 @@
 // today's plans. The frames themselves are compared on real ffmpeg in exportSegments.smoke.e2e.ts; the whole table of exports in the guard.
 import { describe, expect, it } from "vitest";
 
+import { DECODED_FRAME_FIELD } from "./decodedFrames";
+import { GIB, ceilingBytes } from "./exportPlan";
 import type { Timeline } from "./model";
 import {
   buildRenderCommand,
+  ladderOf,
   rebuildAtRung,
   rebuildFrugal,
   rebuildOnProcessor,
+  rebuildWithin,
   spendsExtraMemory,
   type RenderPlan,
 } from "./render";
@@ -274,5 +278,19 @@ describe("the ways back from a segmented export are today's commands", () => {
   it("a gentler rung is still segmented, at today's parts", () => {
     const gentle = rebuildAtRung(build(LONG), 2)!;
     expect(gentle.segments).toEqual({ count: 2, frames: [1200, 1200] });
+  });
+
+  it("a memory ceiling leaves it as it is: its segments keep their producers' decoder threads, as today's streamed export does", () => {
+    // The clips' sources described as the export's load describes them, so the decoder budget (fix 3) has frames to count.
+    const described = structuredClone(LONG) as Any;
+    for (const clip of described.tracks[0].clips)
+      clip[DECODED_FRAME_FIELD] = { width: 1080, height: 1920, pixFmt: "yuv420p" };
+    const plan = build(described);
+    expect(plan.segments?.count).toBe(2);
+    for (const free of [64, 32, 3])
+      expect(rebuildWithin(plan, ceilingBytes(free * GIB))).toBe(plan);
+    expect(ladderOf(plan), "no gentler rung either, as today's streamed export has none").toEqual([
+      0,
+    ]);
   });
 });
