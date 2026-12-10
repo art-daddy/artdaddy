@@ -5,12 +5,16 @@
 // today's plans. The frames themselves are compared on real ffmpeg in exportSegments.smoke.e2e.ts; the whole table of exports in the guard.
 import { describe, expect, it } from "vitest";
 
+import { DECODED_FRAME_FIELD } from "./decodedFrames";
+import { GIB, ceilingBytes } from "./exportPlan";
 import type { Timeline } from "./model";
 import {
   buildRenderCommand,
+  ladderOf,
   rebuildAtRung,
   rebuildFrugal,
   rebuildOnProcessor,
+  rebuildWithin,
   spendsExtraMemory,
   type RenderPlan,
 } from "./render";
@@ -127,6 +131,7 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
   it("delivers the streamed final's file: the same picture size, rate, length, frames and sound", () => {
     const plan = build(LONG);
     const streamed = streamedOf(LONG);
+    expect(plan.segments?.count, "drawn in segments").toBe(2);
     for (const key of [
       "output",
       "duration",
@@ -179,6 +184,9 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
     const plan = build(LONG);
     const streamed = streamedOf(LONG);
     const segments = plan.steps!.filter((step) => step.role === "segment");
+    expect(segments, "one segment for each of the streamed engine's parts").toHaveLength(
+      streamed.steps!.length,
+    );
     for (const [index, segment] of segments.entries()) {
       const producer = streamed.steps![index];
       const drawn = unprefixed(graphOf(streamed, producer.args)).split(";");
@@ -255,6 +263,7 @@ describe("everything outside the rule keeps today's plan", () => {
 describe("the ways back from a segmented export are today's commands", () => {
   it("its frugal build is today's streamed lean command, so a stop at the memory cap starts it again there", () => {
     const plan = build(LONG);
+    expect(plan.segments?.count, "drawn in segments").toBe(2);
     const frugal = rebuildFrugal(plan)!;
     expect(frugal.transport).toBe("partition-pipes-v1");
     expect(frugal.segments).toBeUndefined();
@@ -265,14 +274,31 @@ describe("the ways back from a segmented export are today's commands", () => {
   });
 
   it("its rebuild on the processor, after a chip failure, is today's streamed x264 command", () => {
-    const back = rebuildOnProcessor(build(LONG))!;
+    const plan = build(LONG);
+    expect(plan.segments?.count, "drawn in segments").toBe(2);
+    const back = rebuildOnProcessor(plan)!;
     expect(back.transport).toBe("partition-pipes-v1");
     expect(back.segments).toBeUndefined();
     expect(back.encoder).toMatch(/^x264/);
+    expect(JSON.stringify(back)).toBe(JSON.stringify(rebuildOnProcessor(streamedOf(LONG))));
   });
 
   it("a gentler rung is still segmented, at today's parts", () => {
     const gentle = rebuildAtRung(build(LONG), 2)!;
     expect(gentle.segments).toEqual({ count: 2, frames: [1200, 1200] });
+  });
+
+  it("a memory ceiling leaves it as it is: its segments keep their producers' decoder threads, as today's streamed export does", () => {
+    // The clips' sources described as the export's load describes them, so the decoder budget (fix 3) has frames to count.
+    const described = structuredClone(LONG) as Any;
+    for (const clip of described.tracks[0].clips)
+      clip[DECODED_FRAME_FIELD] = { width: 1080, height: 1920, pixFmt: "yuv420p" };
+    const plan = build(described);
+    expect(plan.segments?.count).toBe(2);
+    for (const free of [64, 32, 3])
+      expect(rebuildWithin(plan, ceilingBytes(free * GIB))).toBe(plan);
+    expect(ladderOf(plan), "no gentler rung either, as today's streamed export has none").toEqual([
+      0,
+    ]);
   });
 });

@@ -3390,6 +3390,8 @@ function segmentedChipPlan(
     const name = segmentFile(index);
     const prefix = segmentPrefix(index);
     // The end card follows the video's last frame, so only the last segment draws it; every segment carries the watermark over its own frames.
+    // A segment's clips keep its producer's decoder threads, whatever the export's memory ceiling: the decoder budget (fix 3, decoderBudget.ts)
+    // was measured on one command for the whole export, and segments may run side by side.
     const branding =
       options.branding && index < ranges.length - 1
         ? { ...options.branding, endcard: null, endcardDuration: 0 }
@@ -3402,6 +3404,7 @@ function segmentedChipPlan(
         range: { from: range.from, to: range.to },
         ...(leanForParts ? { lean: leanForParts } : {}),
         branding,
+        memoryCeiling: undefined,
         segmentPart: true,
       },
       undefined,
