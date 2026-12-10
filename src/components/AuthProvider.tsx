@@ -18,6 +18,7 @@ import {
 } from "../api/desktopAuth";
 import { onAuthFailure, setClerkTokenProvider, setSessionRenewer } from "../api/auth";
 import { reportLaunchOnce } from "../api/appEvents";
+import { handleBillingLink } from "../billing/returnLink";
 import { identifyUser } from "../observability/sentry";
 import { platform } from "../platform";
 import { hostInfo } from "../platform/host";
@@ -131,6 +132,11 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
       const handled = new Set<string>();
       const onUrls = async (urls: string[]) => {
         for (const url of urls) {
+          // The way back from a payment page is a nudge to show the billing screen, never a sign-in, and must not reach
+          // the sign-in handler, which uses up a sign-in in progress and counts a failed one. It is never acted on
+          // unless the server says billing is open (src/billing/BillingNavigator.tsx). Not deduplicated: the same link
+          // comes back after every payment.
+          if (handleBillingLink(url)) continue;
           if (handled.has(url)) continue;
           handled.add(url);
           const result = await handleDeepLinkCallback(url);

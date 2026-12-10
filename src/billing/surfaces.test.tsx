@@ -1,0 +1,237 @@
+// The places an existing screen points at billing: the out-of-credits offer, the status bar, the
+// account menu and the profile page. Each must show the billing way in ONLY for an account the server
+// says can buy, and must leave the old behaviour (Discord) exactly as it was for every other account
+// (billingOff.test.tsx proves that half whole, against everything the screens show and do).
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { MemoryRouter, useLocation } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { UsageState } from "../api/usage";
+
+const mocks = vi.hoisted(() => ({
+  usage: null as unknown as UsageState,
+  listeners: new Set<() => void>(),
+  openDiscord: vi.fn(),
+  signOutDesktop: vi.fn(async () => {}),
+}));
+
+vi.mock("../api/usage", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/usage")>()),
+  getUsage: () => mocks.usage,
+  subscribeUsage: (fn: () => void) => {
+    mocks.listeners.add(fn);
+    return () => {
+      mocks.listeners.delete(fn);
+    };
+  },
+  refreshUsage: async () => {},
+}));
+vi.mock("../api/desktopAuth", () => ({ signOutDesktop: mocks.signOutDesktop }));
+vi.mock("../lib/community", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/community")>()),
+  openDiscord: mocks.openDiscord,
+}));
+vi.mock("../store/auth", () => {
+  const state = () => ({
+    status: "unlocked",
+    markLocked: vi.fn(),
+    verify: vi.fn(),
+    profile: {
+      user_id: "user_abc",
+      email: "alice@example.com",
+      display_name: "Alice Example",
+      image_url: "",
+      metered: true,
+    },
+  });
+  return {
+    useAuth: Object.assign(
+      (selector: (s: ReturnType<typeof state>) => unknown) => selector(state()),
+      {
+        getState: state,
+      },
+    ),
+  };
+});
+
+import AccountMenu from "../components/AccountMenu";
+import DiscordCreditsCta from "../components/DiscordCreditsCta";
+import ProfilePage from "../components/ProfilePage";
+import StatusBar from "../components/StatusBar";
+import { __resetBillingRequests, getBillingRequest } from "./returnLink";
+
+const usageWith = (extra: Partial<UsageState> = {}): UsageState => ({
+  metered: true,
+  used: 40,
+  limit: 100,
+  remaining: 60,
+  over: false,
+  ...extra,
+});
+
+function setUsage(next: UsageState) {
+  mocks.usage = next;
+  act(() => {
+    for (const fn of [...mocks.listeners]) fn();
+  });
+}
+
+function Where() {
+  return <span data-testid="where">{useLocation().pathname}</span>;
+}
+
+beforeEach(() => {
+  mocks.usage = usageWith();
+  mocks.openDiscord.mockReset();
+});
+afterEach(() => {
+  mocks.listeners.clear();
+  __resetBillingRequests();
+});
+
+describe("the out-of-credits offer", () => {
+  it("is Discord for an account that cannot buy, exactly as before", () => {
+    render(<DiscordCreditsCta />);
+    fireEvent.click(screen.getByRole("button", { name: "Join our Discord" }));
+    expect(mocks.openDiscord).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: /get more credits/i })).toBeNull();
+    expect(getBillingRequest().version).toBe(0);
+  });
+
+  it("is the plans screen for an account the server says can buy, and not Discord", () => {
+    mocks.usage = usageWith({ billing: "live" });
+    render(<DiscordCreditsCta />);
+    expect(screen.queryByRole("button", { name: "Join our Discord" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
+    expect(mocks.openDiscord).not.toHaveBeenCalled();
+    expect(getBillingRequest()).toEqual({ version: 1, kind: "open" });
+  });
+
+  it("changes with the account, live (billing opening for it, or going away on sign-out)", () => {
+    render(<DiscordCreditsCta />);
+    expect(screen.getByRole("button", { name: "Join our Discord" })).toBeInTheDocument();
+    setUsage(usageWith({ billing: "test" }));
+    expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
+    setUsage(usageWith());
+    expect(screen.getByRole("button", { name: "Join our Discord" })).toBeInTheDocument();
+  });
+
+  it("works where there is no router (it files a request instead of navigating)", () => {
+    mocks.usage = usageWith({ billing: "live" });
+    expect(() => render(<DiscordCreditsCta className="block" />)).not.toThrow();
+  });
+
+  it("offers neither plans nor Discord while AI is paused for everyone and billing is open: more credits would not help", () => {
+    mocks.usage = usageWith({ billing: "live", over: true, globalPaused: true });
+    const { container } = render(<DiscordCreditsCta />);
+    expect(container.innerHTML).toBe("");
+    expect(getBillingRequest().version).toBe(0);
+  });
+});
+
+describe("the status bar at zero", () => {
+  const OVER = { over: true, used: 100, limit: 100, remaining: 0 } as const;
+
+  it("is the Discord for an account that cannot buy, exactly as before", () => {
+    mocks.usage = usageWith(OVER);
+    render(<StatusBar />);
+    fireEvent.click(screen.getByRole("button", { name: "0 cr — Join our Discord to get more" }));
+    expect(mocks.openDiscord).toHaveBeenCalledTimes(1);
+    expect(getBillingRequest().version).toBe(0);
+  });
+
+  it("is the plans screen for an account the server says can buy, and keeps the numbers on hover", () => {
+    mocks.usage = usageWith({ ...OVER, billing: "test" });
+    render(<StatusBar />);
+    expect(screen.queryByRole("button", { name: /discord/i })).toBeNull();
+    const button = screen.getByRole("button", { name: "0 cr — Get more credits" });
+    expect(button).toHaveAttribute("title", "100 / 100 credits used");
+    fireEvent.click(button);
+    expect(mocks.openDiscord).not.toHaveBeenCalled();
+    expect(getBillingRequest()).toEqual({ version: 1, kind: "open" });
+  });
+
+  it("still says AI is paused for everyone, and offers nothing, whether billing is open or not", () => {
+    for (const billing of [undefined, "live"] as const) {
+      mocks.usage = usageWith({ over: true, globalPaused: true, remaining: 40, billing });
+      const { unmount } = render(<StatusBar />);
+      expect(screen.getByText("AI paused - 40 cr left")).toBeInTheDocument();
+      expect(screen.queryByRole("button")).toBeNull();
+      unmount();
+    }
+  });
+});
+
+describe("the account menu", () => {
+  const openMenu = () => {
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <AccountMenu />
+        <Where />
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Alice Example/ }));
+  };
+
+  it("has no plans entry for an account that cannot buy", () => {
+    openMenu();
+    expect(screen.getByRole("menuitem", { name: "Profile" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: /plans/i })).toBeNull();
+  });
+
+  it("has one for an account that can, and it opens the billing screen", () => {
+    mocks.usage = usageWith({ billing: "live" });
+    openMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Plans & credits" }));
+    expect(screen.getByTestId("where").textContent).toBe("/billing");
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+});
+
+describe("the profile page", () => {
+  const show = () =>
+    render(
+      <MemoryRouter initialEntries={["/profile"]}>
+        <ProfilePage />
+        <Where />
+      </MemoryRouter>,
+    );
+
+  it("has no billing way in for an account that cannot buy, and says nothing about free credits it holds", () => {
+    show();
+    expect(screen.queryByRole("button", { name: "Plans & credits" })).toBeNull();
+    expect(screen.queryByText(/free credits/i)).toBeNull();
+  });
+
+  it("opens the billing screen for an account that can buy", () => {
+    mocks.usage = usageWith({ billing: "test" });
+    show();
+    fireEvent.click(screen.getByRole("button", { name: "Plans & credits" }));
+    expect(screen.getByTestId("where").textContent).toBe("/billing");
+  });
+
+  it("says why free credits are missing, and does not promise a purchase it cannot vouch for here", () => {
+    mocks.usage = usageWith({
+      billing: "test",
+      freeGrant: { state: "pending", reason: "device_claimed", resumes_at: null },
+    });
+    show();
+    expect(screen.getByText(/already received its free credits/)).toBeInTheDocument();
+    expect(screen.queryByText(/You can still buy a plan/)).toBeNull();
+  });
+
+  it("says nothing about free credits while billing is off, even with a reason in hand", () => {
+    mocks.usage = usageWith({
+      freeGrant: { state: "pending", reason: "device_claimed", resumes_at: null },
+    });
+    show();
+    expect(screen.queryByText(/free credits/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Plans & credits" })).toBeNull();
+  });
+
+  it("keeps the out-of-credits message and its offer", () => {
+    mocks.usage = usageWith({ over: true, remaining: 0, billing: "live" });
+    show();
+    expect(screen.getByText(/Out of credits\./)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
+  });
+});

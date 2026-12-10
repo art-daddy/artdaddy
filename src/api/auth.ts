@@ -3,6 +3,7 @@
 // call. The app re-verifies against the server whenever Clerk's sign-in state
 // changes, so a signed-out user (or a revoked session) re-prompts.
 import { apiBase, onApiBaseChange } from "./config";
+import { DEVICE_HEADER, deviceHash, deviceHashWanted } from "./device";
 import { settledWithin } from "../lib/settledWithin";
 import { noteFailedRequest, noteFailedResponse } from "../observability/paidCallFailures";
 import { platform } from "../platform";
@@ -72,6 +73,10 @@ export async function authedFetch(
 async function sendRenewing(url: string, init: RequestInit, send: Send): Promise<Response> {
   const attempt = async () => {
     const token = await getAccessToken();
+    // The computer's hash goes only where the server asked for it (src/api/device.ts: off until then, and the desktop
+    // is not even asked), only with a session, and only to that server. Asked again after the read, so a sign-out or a
+    // change of server while it was read keeps it home.
+    const device = token && deviceHashWanted(url) ? await deviceHash() : null;
     const headers = {
       ...(init.headers as Record<string, string> | undefined),
       // The server tags its error reports with this, so a failure there can be read per release of the app. Only the
@@ -80,6 +85,7 @@ async function sendRenewing(url: string, init: RequestInit, send: Send): Promise
       // reports that failure as an uncaught error and the boot test fails. A plain signed-out request has none.
       ...(platform.name === "tauri" ? { "X-Client-Version": __ARTDADDY_RELEASE__ } : {}),
       ...(token ? { Authorization: ["Bearer", token].join(" ") } : {}),
+      ...(device && deviceHashWanted(url) ? { [DEVICE_HEADER]: device } : {}),
     };
     return { token, res: await send(url, { ...init, headers }) };
   };

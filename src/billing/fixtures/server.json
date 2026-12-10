@@ -1,0 +1,678 @@
+{
+  "_about": "Captured from the real billing service by utils/export_billing_fixtures.py in the server repository. Do not edit by hand: change the server, run that script, and fix whatever the client's tests then say.",
+  "error_codes": [
+    "billing_auth_unavailable",
+    "billing_blocked",
+    "billing_change_pending",
+    "billing_change_unresolved",
+    "billing_checkout_not_found",
+    "billing_checkout_open",
+    "billing_checkout_unresolved",
+    "billing_conflict",
+    "billing_customer_not_found",
+    "billing_customer_unresolved",
+    "billing_ledger_unavailable",
+    "billing_no_scheduled_change",
+    "billing_no_subscription",
+    "billing_not_available",
+    "billing_plan_exists",
+    "billing_plan_not_active",
+    "billing_plan_unknown",
+    "billing_price_unexpected",
+    "billing_product_not_supported",
+    "billing_profile_unavailable",
+    "billing_provider_unavailable",
+    "billing_request_conflict",
+    "billing_same_plan",
+    "billing_storage_unavailable",
+    "billing_subscription_mismatch",
+    "billing_topup_amount",
+    "billing_topup_needs_plan",
+    "billing_unauthorized"
+  ],
+  "free_grant_reasons": [
+    "device_claimed",
+    "grants_paused",
+    "no_device",
+    "unavailable"
+  ],
+  "samples": {
+    "change_downgrade": {
+      "effective_at": 1802592000.0,
+      "expires_at": null,
+      "from_plan": "pro",
+      "kind": "downgrade",
+      "payment_link": null,
+      "request_id": "00000010-0000-0000-0000-000000000003",
+      "state": "ready",
+      "to_plan": "starter"
+    },
+    "change_upgrade": {
+      "effective_at": null,
+      "expires_at": 1800086400.0,
+      "from_plan": "starter",
+      "kind": "upgrade",
+      "payment_link": "https://test.checkout.dodopayments.com/pay/pay_5",
+      "request_id": "00000010-0000-0000-0000-000000000002",
+      "state": "ready",
+      "to_plan": "pro"
+    },
+    "checkout_plan_paid": {
+      "checkout_url": "https://test.checkout.dodopayments.com/cks_2",
+      "environment": "test_mode",
+      "kind": "plan",
+      "payment_id": "pay_4",
+      "payment_status": "succeeded",
+      "provider": "dodo",
+      "request_id": "00000010-0000-0000-0000-000000000001",
+      "session_id": "cks_2",
+      "state": "ready"
+    },
+    "checkout_plan_ready": {
+      "checkout_url": "https://test.checkout.dodopayments.com/cks_2",
+      "environment": "test_mode",
+      "kind": "plan",
+      "payment_id": null,
+      "payment_status": null,
+      "provider": "dodo",
+      "request_id": "00000010-0000-0000-0000-000000000001",
+      "session_id": "cks_2",
+      "state": "ready"
+    },
+    "checkout_topup_ready": {
+      "checkout_url": "https://test.checkout.dodopayments.com/cks_6",
+      "environment": "test_mode",
+      "kind": "topup",
+      "payment_id": null,
+      "payment_status": null,
+      "provider": "dodo",
+      "request_id": "00000010-0000-0000-0000-000000000002",
+      "session_id": "cks_6",
+      "state": "ready"
+    },
+    "checkout_unconfirmed": {
+      "checkout_url": null,
+      "environment": "test_mode",
+      "kind": "plan",
+      "payment_id": null,
+      "payment_status": null,
+      "provider": "dodo",
+      "request_id": "00000010-0000-0000-0000-000000000001",
+      "session_id": null,
+      "state": "unknown"
+    },
+    "error_another_checkout_is_open": {
+      "body": {
+        "detail": {
+          "error": "billing_checkout_open",
+          "reason": "You have an unfinished checkout for another plan. Finish it (you can change plan afterwards), or try again when it has expired, within 24 hours."
+        }
+      },
+      "status": 409
+    },
+    "error_billing_not_available": {
+      "body": {
+        "detail": {
+          "error": "billing_not_available",
+          "reason": "Billing is not available for this account yet."
+        }
+      },
+      "status": 403
+    },
+    "error_blocked": {
+      "body": {
+        "detail": {
+          "error": "billing_blocked",
+          "reason": "Buying is paused on this account. Please contact support."
+        }
+      },
+      "status": 403
+    },
+    "error_topup_amount": {
+      "body": {
+        "detail": {
+          "error": "billing_topup_amount",
+          "reason": "A top-up is a whole number of dollars from 10 to 50."
+        }
+      },
+      "status": 400
+    },
+    "error_topup_needs_a_plan": {
+      "body": {
+        "detail": {
+          "error": "billing_topup_needs_plan",
+          "reason": "Top-ups are for accounts with an active plan."
+        }
+      },
+      "status": 403
+    },
+    "error_unknown_plan": {
+      "body": {
+        "detail": {
+          "error": "billing_plan_unknown",
+          "reason": "Unknown plan."
+        }
+      },
+      "status": 400
+    },
+    "error_you_already_have_a_plan": {
+      "body": {
+        "detail": {
+          "error": "billing_plan_exists",
+          "reason": "You already have a plan. Change it from your billing page, or manage it in the billing portal."
+        }
+      },
+      "status": 409
+    },
+    "plans": {
+      "launch_cycles": 3,
+      "mode": "test",
+      "plans": [
+        {
+          "key": "starter",
+          "label": "Starter",
+          "launch_price_cents": 1200,
+          "monthly_credits": 3000,
+          "price_cents": 1500,
+          "rank": 1
+        },
+        {
+          "key": "pro",
+          "label": "Pro",
+          "launch_price_cents": 2300,
+          "monthly_credits": 6500,
+          "price_cents": 2900,
+          "rank": 2
+        },
+        {
+          "key": "max",
+          "label": "Max",
+          "launch_price_cents": 6300,
+          "monthly_credits": 18000,
+          "price_cents": 7900,
+          "rank": 3
+        }
+      ],
+      "topup": {
+        "credits_per_usd": 175,
+        "label": "Top-up",
+        "max_usd": 50,
+        "min_usd": 10,
+        "validity_months": 12
+      },
+      "upgrade_collection": "payment_link"
+    },
+    "portal": {
+      "environment": "test_mode",
+      "portal_url": "https://customer.dodopayments.com/session/portal_5",
+      "provider": "dodo"
+    },
+    "preview_downgrade": {
+      "collect": "none",
+      "credits_added": null,
+      "currency": null,
+      "effective_at": 1802592000.0,
+      "from_plan": "pro",
+      "kind": "downgrade",
+      "new_price_cents": 1500,
+      "renews_at": null,
+      "tax_amount": null,
+      "to_plan": "starter",
+      "total_amount": null
+    },
+    "preview_upgrade": {
+      "collect": "payment_link",
+      "credits_added": 3500.0,
+      "currency": "USD",
+      "effective_at": null,
+      "from_plan": "starter",
+      "kind": "upgrade",
+      "new_price_cents": null,
+      "renews_at": 1802592000.0,
+      "tax_amount": 0,
+      "to_plan": "pro",
+      "total_amount": 1700
+    },
+    "refused_402_no_free_credits_device_claimed": {
+      "body": {
+        "detail": {
+          "error": "credit_limit_reached",
+          "free_grant": {
+            "reason": "device_claimed",
+            "state": "pending"
+          },
+          "limit": 0.0,
+          "scope": "user",
+          "used": 0.0
+        }
+      },
+      "status": 402
+    },
+    "refused_402_no_free_credits_grants_paused": {
+      "body": {
+        "detail": {
+          "error": "credit_limit_reached",
+          "free_grant": {
+            "reason": "grants_paused",
+            "resumes_at": 1900000000.0,
+            "state": "pending"
+          },
+          "limit": 0.0,
+          "scope": "user",
+          "used": 0.0
+        }
+      },
+      "status": 402
+    },
+    "refused_402_no_free_credits_no_device": {
+      "body": {
+        "detail": {
+          "error": "credit_limit_reached",
+          "free_grant": {
+            "reason": "no_device",
+            "state": "pending"
+          },
+          "limit": 0.0,
+          "scope": "user",
+          "used": 0.0
+        }
+      },
+      "status": 402
+    },
+    "refused_402_no_free_credits_unavailable": {
+      "body": {
+        "detail": {
+          "error": "credit_limit_reached",
+          "free_grant": {
+            "reason": "unavailable",
+            "state": "pending"
+          },
+          "limit": 0.0,
+          "scope": "user",
+          "used": 0.0
+        }
+      },
+      "status": 402
+    },
+    "state_after_cancelling_the_change": {
+      "blocked": false,
+      "can_change_plan": true,
+      "can_start_plan": false,
+      "can_topup": true,
+      "launch_eligible": false,
+      "mode": "test",
+      "pending_change": null,
+      "subscription": {
+        "cancels_at": null,
+        "past_due_until": null,
+        "plan": "pro",
+        "renews_at": 1802592000.0,
+        "scheduled_at": null,
+        "scheduled_plan": null,
+        "status": "active"
+      },
+      "upgrade_collection": "payment_link",
+      "wallet": {
+        "frozen": false,
+        "lots": 2,
+        "operator": 0.0,
+        "plan": 6500.0,
+        "spendable": 10000.0,
+        "standing": true,
+        "topup": 3500.0
+      }
+    },
+    "state_blocked": {
+      "blocked": true,
+      "can_change_plan": false,
+      "can_start_plan": false,
+      "can_topup": false,
+      "launch_eligible": false,
+      "mode": "test",
+      "pending_change": null,
+      "subscription": {
+        "cancels_at": null,
+        "past_due_until": null,
+        "plan": "pro",
+        "renews_at": 1802592000.0,
+        "scheduled_at": null,
+        "scheduled_plan": null,
+        "status": "active"
+      },
+      "upgrade_collection": "payment_link",
+      "wallet": {
+        "frozen": false,
+        "lots": 0,
+        "operator": 0.0,
+        "plan": 0.0,
+        "spendable": 0,
+        "standing": false,
+        "topup": 0.0
+      }
+    },
+    "state_cancelling": {
+      "blocked": false,
+      "can_change_plan": true,
+      "can_start_plan": false,
+      "can_topup": true,
+      "launch_eligible": false,
+      "mode": "test",
+      "pending_change": null,
+      "subscription": {
+        "cancels_at": 1802592000.0,
+        "past_due_until": null,
+        "plan": "pro",
+        "renews_at": 1802592000.0,
+        "scheduled_at": null,
+        "scheduled_plan": null,
+        "status": "active"
+      },
+      "upgrade_collection": "payment_link",
+      "wallet": {
+        "frozen": false,
+        "lots": 1,
+        "operator": 0.0,
+        "plan": 6500.0,
+        "spendable": 6500.0,
+        "standing": true,
+        "topup": 0.0
+      }
+    },
+    "state_frozen": {
+      "blocked": false,
+      "can_change_plan": true,
+      "can_start_plan": false,
+      "can_topup": true,
+      "launch_eligible": false,
+      "mode": "test",
+      "pending_change": null,
+      "subscription": {
+        "cancels_at": null,
+        "past_due_until": null,
+        "plan": "pro",
+        "renews_at": 1802592000.0,
+        "scheduled_at": null,
+        "scheduled_plan": null,
+        "status": "active"
+      },
+      "upgrade_collection": "payment_link",
+      "wallet": {
+        "frozen": true,
+        "lots": 1,
+        "operator": 0.0,
+        "plan": 6500.0,
+        "spendable": 0.0,
+        "standing": true,
+        "topup": 0.0
+      }
+    },
+    "state_new": {
+      "blocked": false,
+      "can_change_plan": false,
+      "can_start_plan": true,
+      "can_topup": false,
+      "launch_eligible": true,
+      "mode": "test",
+      "pending_change": null,
+      "subscription": null,
+      "upgrade_collection": "payment_link",
+      "wallet": null
+    },
+    "state_past_due": {
+      "blocked": false,
+      "can_change_plan": false,
+      "can_start_plan": false,
+      "can_topup": true,
+      "launch_eligible": false,
+      "mode": "test",
+      "pending_change": null,
+      "subscription": {
+        "cancels_at": null,
+        "past_due_until": 1802851200.0,
+        "plan": "pro",
+        "renews_at": 1802592000.0,
+        "scheduled_at": null,
+        "scheduled_plan": null,
+        "status": "past_due"
+      },
+      "upgrade_collection": "payment_link",
+      "wallet": {
+        "frozen": false,
+        "lots": 1,
+        "operator": 0.0,
+        "plan": 6500.0,
+        "spendable": 6500.0,
+        "standing": true,
+        "topup": 0.0
+      }
+    },
+    "state_pending_upgrade": {
+      "blocked": false,
+      "can_change_plan": false,
+      "can_start_plan": false,
+      "can_topup": true,
+      "launch_eligible": false,
+      "mode": "test",
+      "pending_change": {
+        "expires_at": 1800086400.0,
+        "payment_link": "https://test.checkout.dodopayments.com/pay/pay_5",
+        "to_plan": "pro"
+      },
+      "subscription": {
+        "cancels_at": null,
+        "past_due_until": null,
+        "plan": "starter",
+        "renews_at": 1802592000.0,
+        "scheduled_at": null,
+        "scheduled_plan": null,
+        "status": "active"
+      },
+      "upgrade_collection": "payment_link",
+      "wallet": {
+        "frozen": false,
+        "lots": 1,
+        "operator": 0.0,
+        "plan": 3000.0,
+        "spendable": 3000.0,
+        "standing": true,
+        "topup": 0.0
+      }
+    },
+    "state_returning": {
+      "blocked": false,
+      "can_change_plan": false,
+      "can_start_plan": true,
+      "can_topup": false,
+      "launch_eligible": false,
+      "mode": "test",
+      "pending_change": null,
+      "subscription": null,
+      "upgrade_collection": "payment_link",
+      "wallet": {
+        "frozen": false,
+        "lots": 0,
+        "operator": 0.0,
+        "plan": 0.0,
+        "spendable": 0,
+        "standing": false,
+        "topup": 0.0
+      }
+    },
+    "state_scheduled_downgrade": {
+      "blocked": false,
+      "can_change_plan": true,
+      "can_start_plan": false,
+      "can_topup": true,
+      "launch_eligible": false,
+      "mode": "test",
+      "pending_change": null,
+      "subscription": {
+        "cancels_at": null,
+        "past_due_until": null,
+        "plan": "pro",
+        "renews_at": 1802592000.0,
+        "scheduled_at": 1802592000.0,
+        "scheduled_plan": "starter",
+        "status": "active"
+      },
+      "upgrade_collection": "payment_link",
+      "wallet": {
+        "frozen": false,
+        "lots": 2,
+        "operator": 0.0,
+        "plan": 6500.0,
+        "spendable": 10000.0,
+        "standing": true,
+        "topup": 3500.0
+      }
+    },
+    "state_subscribed": {
+      "blocked": false,
+      "can_change_plan": true,
+      "can_start_plan": false,
+      "can_topup": true,
+      "launch_eligible": false,
+      "mode": "test",
+      "pending_change": null,
+      "subscription": {
+        "cancels_at": null,
+        "past_due_until": null,
+        "plan": "pro",
+        "renews_at": 1802592000.0,
+        "scheduled_at": null,
+        "scheduled_plan": null,
+        "status": "active"
+      },
+      "upgrade_collection": "payment_link",
+      "wallet": {
+        "frozen": false,
+        "lots": 1,
+        "operator": 0.0,
+        "plan": 6500.0,
+        "spendable": 6500.0,
+        "standing": true,
+        "topup": 0.0
+      }
+    },
+    "state_with_topup": {
+      "blocked": false,
+      "can_change_plan": true,
+      "can_start_plan": false,
+      "can_topup": true,
+      "launch_eligible": false,
+      "mode": "test",
+      "pending_change": null,
+      "subscription": {
+        "cancels_at": null,
+        "past_due_until": null,
+        "plan": "pro",
+        "renews_at": 1802592000.0,
+        "scheduled_at": null,
+        "scheduled_plan": null,
+        "status": "active"
+      },
+      "upgrade_collection": "payment_link",
+      "wallet": {
+        "frozen": false,
+        "lots": 2,
+        "operator": 0.0,
+        "plan": 6500.0,
+        "spendable": 10000.0,
+        "standing": true,
+        "topup": 3500.0
+      }
+    },
+    "usage_billing_off": {
+      "limit": 750.0,
+      "metered": true,
+      "over": false,
+      "pause_scope": null,
+      "remaining": 750.0,
+      "used": 0.0
+    },
+    "usage_free_account": {
+      "billing": "test",
+      "limit": 750.0,
+      "metered": true,
+      "over": false,
+      "pause_scope": null,
+      "remaining": 750.0,
+      "used": 0.0
+    },
+    "usage_no_free_credits_device_claimed": {
+      "billing": "test",
+      "free_grant": {
+        "reason": "device_claimed",
+        "state": "pending"
+      },
+      "limit": 0.0,
+      "metered": true,
+      "over": true,
+      "pause_scope": "user",
+      "remaining": 0.0,
+      "used": 0.0
+    },
+    "usage_no_free_credits_grants_paused": {
+      "billing": "test",
+      "free_grant": {
+        "reason": "grants_paused",
+        "resumes_at": 1900000000.0,
+        "state": "pending"
+      },
+      "limit": 0.0,
+      "metered": true,
+      "over": true,
+      "pause_scope": "user",
+      "remaining": 0.0,
+      "used": 0.0
+    },
+    "usage_no_free_credits_no_device": {
+      "billing": "test",
+      "free_grant": {
+        "reason": "no_device",
+        "state": "pending"
+      },
+      "limit": 0.0,
+      "metered": true,
+      "over": true,
+      "pause_scope": "user",
+      "remaining": 0.0,
+      "used": 0.0
+    },
+    "usage_no_free_credits_unavailable": {
+      "billing": "test",
+      "free_grant": {
+        "reason": "unavailable",
+        "state": "pending"
+      },
+      "limit": 0.0,
+      "metered": true,
+      "over": true,
+      "pause_scope": "user",
+      "remaining": 0.0,
+      "used": 0.0
+    },
+    "usage_subscriber": {
+      "billing": "test",
+      "limit": 10750.0,
+      "metered": true,
+      "over": false,
+      "pause_scope": null,
+      "pool": "paid",
+      "remaining": 10750.0,
+      "used": 0.0,
+      "wallet": {
+        "frozen": false,
+        "lots": 2,
+        "operator": 0.0,
+        "plan": 6500.0,
+        "spendable": 10000.0,
+        "standing": true,
+        "topup": 3500.0
+      }
+    },
+    "usage_unmetered": {
+      "metered": false
+    }
+  }
+}

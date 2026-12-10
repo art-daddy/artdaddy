@@ -342,3 +342,31 @@ describe("billing off is the app as it was", () => {
     }
   });
 });
+
+// Controls: the same harness, with a server that opens billing or asks for the hash, sees the difference. Without
+// them every test above could pass because the harness never showed billing at all.
+describe("the harness sees billing and the hash when a server turns them on", () => {
+  it("billing open: the way in appears where billing belongs, and only there", async () => {
+    const live = { billing: "live" };
+    const menu = await observe("account menu, open", { ...TODAY.balance, ...live });
+    expect(menu.dom).toMatch(/Plans &amp; credits/);
+    const profile = await observe("profile page", { ...TODAY.balance, ...live });
+    expect(profile.dom).toMatch(/Plans &amp; credits/);
+    const bar = await observe("status bar", { ...TODAY["out of credits"], ...live });
+    expect(bar.dom).toMatch(/Get more credits/);
+    expect(bar.desktop).not.toContain("open_community_link");
+    const offer = await observe("out-of-credits offer", { ...TODAY["out of credits"], ...live });
+    expect(offer.dom).toMatch(/Get more credits/);
+    const page = await observe("app at /billing", { ...TODAY.balance, ...live });
+    expect(page.dom).toMatch(/Plans &amp; credits/);
+    expect(page.requests.some((r) => r.startsWith("GET /billing/plans"))).toBe(true);
+  });
+
+  it("the hash asked for: it rides along, and the desktop is asked for it", async () => {
+    const seen = await observe("profile page", { ...TODAY.balance, device_hash: "send" });
+    expect(seen.requests.join("\n")).toMatch(/x-artdaddy-device/i);
+    expect(seen.desktop).toContain("device_hash");
+    // and still nothing of billing, which is a switch of its own
+    expect(seen.dom).not.toMatch(/Plans &amp; credits/);
+  });
+});

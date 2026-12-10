@@ -2,10 +2,16 @@
 // "limit reached" UX. Metering is a server concern; this just reflects what the
 // backend reports (via GET /usage) and any 402 it returns. A tiny external
 // store (useSyncExternalStore-friendly) so the meter re-renders on change.
+//
+// The same reply says whether paid plans are open for this account (`billing`), and whether the server wants this
+// computer's hash (`device_hash`). Each is off unless the newest reply says exactly so: an older server says neither.
 import { authedFetch } from "./auth";
 import { apiBase } from "./config";
+import { forgetDeviceHashAnswer, noteDeviceHashAnswer } from "./device";
 import { ArtDaddyError } from "../lib/errors";
 import { DISCORD_URL } from "../lib/community";
+import { parseFreeGrant } from "../billing/parse";
+import type { FreeGrant } from "../billing/types";
 import {
   CREDIT_LIMIT,
   CREDITS_PAUSED,
@@ -22,6 +28,52 @@ export interface UsageState {
   globalPaused?: true;
   /** The part of `used` reserved for generations still running; it comes back if they fail. Absent when nothing is held. */
   held?: number;
+  /** `live` or `test` while paid plans are open for this account. Absent otherwise, and then the app shows nothing of
+   *  billing at all. */
+  billing?: "live" | "test";
+  /** Paid credits by kind, for an account that has paid for any. Only while `billing` is set. */
+  wallet?: { plan: number; topup: number; spendable: number; frozen: boolean };
+  /** Why the account has no free credits, when it has none. Only while `billing` is set. */
+  freeGrant?: FreeGrant;
+}
+
+type BillingFields = Pick<UsageState, "billing" | "wallet" | "freeGrant">;
+
+const NO_BILLING: BillingFields = { billing: undefined, wallet: undefined, freeGrant: undefined };
+
+/** The billing fields of a /usage reply. Billing is on only for exactly `live` or `test`; anything else is off, and
+ *  then the other fields are not read at all. A field that is not what it should be is dropped. */
+function billingFields(raw: Record<string, unknown>): BillingFields {
+  if (raw.billing !== "live" && raw.billing !== "test") return NO_BILLING;
+  const w =
+    typeof raw.wallet === "object" && raw.wallet !== null && !Array.isArray(raw.wallet)
+      ? (raw.wallet as Record<string, unknown>)
+      : null;
+  return {
+    billing: raw.billing,
+    wallet:
+      w && [w.plan, w.topup, w.spendable].every(Number.isFinite)
+        ? {
+            plan: Number(w.plan),
+            topup: Number(w.topup),
+            spendable: Number(w.spendable),
+            frozen: w.frozen === true,
+          }
+        : undefined,
+    freeGrant: parseFreeGrant(raw.free_grant) ?? undefined,
+  };
+}
+
+function sameBilling(a: UsageState, b: UsageState): boolean {
+  return (
+    a.billing === b.billing &&
+    a.wallet?.plan === b.wallet?.plan &&
+    a.wallet?.topup === b.wallet?.topup &&
+    a.wallet?.spendable === b.wallet?.spendable &&
+    a.wallet?.frozen === b.wallet?.frozen &&
+    a.freeGrant?.reason === b.freeGrant?.reason &&
+    a.freeGrant?.resumes_at === b.freeGrant?.resumes_at
+  );
 }
 
 let state: UsageState = { metered: false, used: 0, limit: 0, remaining: 0, over: false };
@@ -60,6 +112,14 @@ function set(next: Partial<UsageState>): void {
   const merged = { ...state, ...next };
   if (!merged.metered || !merged.over || merged.globalPaused !== true) delete merged.globalPaused;
   if (!merged.metered || !(typeof merged.held === "number" && merged.held > 0)) delete merged.held;
+  // Billing exists only for a metered account whose server said so; without it, nothing of it is kept.
+  if (!merged.metered || merged.billing === undefined) {
+    delete merged.billing;
+    delete merged.wallet;
+    delete merged.freeGrant;
+  }
+  if (merged.wallet === undefined) delete merged.wallet;
+  if (merged.freeGrant === undefined) delete merged.freeGrant;
   // Keep object identity stable when nothing changed (avoids useSyncExternalStore churn).
   if (
     merged.metered === state.metered &&
@@ -68,7 +128,8 @@ function set(next: Partial<UsageState>): void {
     merged.remaining === state.remaining &&
     merged.over === state.over &&
     merged.globalPaused === state.globalPaused &&
-    merged.held === state.held
+    merged.held === state.held &&
+    sameBilling(merged, state)
   ) {
     return;
   }
@@ -79,13 +140,16 @@ function set(next: Partial<UsageState>): void {
 /** Fetch the caller's credit balance. No-op visual when unmetered/unreachable. */
 export async function refreshUsage(): Promise<void> {
   const revision = ++balanceRevision;
+  let askedForTheHash = false;
   try {
     const res = await authedFetch(`${apiBase()}/usage`);
     if (!res.ok) return;
     const j = (await res.json()) as Partial<UsageState> & { pause_scope?: unknown };
     if (revision !== balanceRevision) return;
+    const raw = j as unknown as Record<string, unknown>;
+    askedForTheHash = noteDeviceHashAnswer(raw.device_hash === "send");
     if (!j.metered) {
-      set({ metered: false, over: false, globalPaused: undefined });
+      set({ metered: false, over: false, globalPaused: undefined, ...NO_BILLING });
       return;
     }
     const limit = Number(j.limit ?? 0);
@@ -101,9 +165,14 @@ export async function refreshUsage(): Promise<void> {
       over: globalPaused === true || j.over === true || (limit > 0 && remaining <= 0),
       globalPaused,
       held: heldFrom(j.held),
+      ...billingFields(raw),
     });
   } catch {
     /* offline / unreachable — leave the last known balance */
+  } finally {
+    // The reply that asked for the hash was sent without it, so what it says about free credits was decided without
+    // this computer: read again, this time with it.
+    if (askedForTheHash) void refreshUsage();
   }
 }
 
@@ -143,6 +212,13 @@ export function markOverLimit(detail: unknown): void {
     limit,
     remaining: globalPaused ? Math.max(0, headroom) : 0,
     globalPaused: globalPaused ? true : undefined,
+    // A refusal says why an account without free credits has none, shown at once; only where billing is on.
+    ...(state.billing !== undefined
+      ? {
+          freeGrant:
+            parseFreeGrant((detail as { free_grant?: unknown } | null)?.free_grant) ?? undefined,
+        }
+      : {}),
   });
   // Reported HERE rather than at the three 402 call sites: ai.ts and both agent round senders
   // all funnel through this, so one of them growing a fourth caller cannot miss it. A hard stop
@@ -158,10 +234,20 @@ export function markOverLimit(detail: unknown): void {
 }
 
 /** Drop the balance when the identity goes away — a signed-out or revoked session
- *  must never keep showing the previous account's credits. */
+ *  must never keep showing the previous account's credits. Billing and the server's answer about the device hash go
+ *  with it: they belong to that account. */
 export function clearUsage(): void {
   balanceRevision += 1;
-  set({ metered: false, used: 0, limit: 0, remaining: 0, over: false, globalPaused: undefined });
+  forgetDeviceHashAnswer();
+  set({
+    metered: false,
+    used: 0,
+    limit: 0,
+    remaining: 0,
+    over: false,
+    globalPaused: undefined,
+    ...NO_BILLING,
+  });
   // A new identity gets a fresh wall; without this, the next account's first 402 is silent.
   void import("./appEvents").then((m) => m.resetCreditsExhausted()).catch(() => undefined);
 }
