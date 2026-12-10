@@ -5,21 +5,25 @@
 //! to the end and hash it again before each of its workers started and once more at verification: about 3.4 s of a 22-second
 //! 4K export (E4) and 17 s of a 10-minute one (L10, 19 passes over 0.6 GB), most of it while the final ffmpeg already waited.
 //!
-//! Now each source is hashed once per export, when the export is admitted, and the bundled ffmpeg once per launch. Every later
-//! check in the same launch reads the file system's record of the file instead (`Stamp`: its size, its last write and change
-//! times, and which file it is) and hashes the file again only when that record differs. A launch keeps what it learned in
-//! memory only, so after a crash or a restart recovery hashes everything in full again, as it always did. The finished file
-//! itself is still hashed at verification and again at publication.
+//! Now each source is hashed in full when the export is admitted, and the bundled ffmpeg once per launch. The checks up to the
+//! encode (the submit's own, each step's, each worker's start guard) read the file system's record of the file instead
+//! (`Stamp`: its size, its last write and change times, and which file it is) and hash it again only when that record
+//! differs. The final verification, before the file is published, reads every source in full again and never trusts a stamp
+//! (see "What a stamp cannot see"). A launch keeps what it learned in memory only, so after a crash or a restart recovery
+//! hashes everything in full again, as it always did. The finished file itself is still hashed at verification and again at
+//! publication.
 //!
 //! An export's fingerprints last no longer than the export. They are kept only under a `Lease`, which `open` gives under the
 //! same lock that cancels and retires the export, and only while the export can still be checked; retiring it (`forget`)
-//! drops them and voids the lease. A hash still running then (verification reads its sources outside that lock) puts nothing
-//! back, so a launch keeps fingerprints only for exports its journal has not retired yet.
+//! drops them and voids the lease. A hash still running then (admission reads its sources outside that lock, before the
+//! export has a job) puts nothing back, so a launch keeps fingerprints only for exports its journal has not retired yet.
 //!
-//! What a stamp cannot see: a file rewritten in place with the same size whose stamp comes out the same, because its write
-//! and change times were set back afterwards or, where the file system keeps coarse times (FAT and exFAT, some network
-//! drives), because the rewrite fell within one tick of its clock. Every later check in the same launch, final verification
-//! included, then trusts it unread (the owner accepted this on 9 Dec 2026). Recovery after a restart would still find it.
+//! What a stamp cannot see: a file rewritten in place with the same size whose stamp comes out the same. On Windows that needs
+//! nothing deliberate: a write through a memory-mapped view moves neither the write time nor the change time (QA of #162, 10
+//! Dec 2026). A program can also set both times back, and where the file system keeps coarse times (FAT and exFAT, some
+//! network drives) a rewrite within one tick of its clock leaves them as they were. The checks up to the encode then trust
+//! the file unread, so an encode can read changed bytes; the final verification reads every source in full and refuses the
+//! export, so no file that mixes old and new pictures is published. Recovery after a restart reads everything in full too.
 
 use super::{ArtifactIdentity, ExportDelivery};
 use std::collections::HashMap;
