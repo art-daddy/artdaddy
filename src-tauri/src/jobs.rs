@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 mod stream;
 mod awake;
 mod budget;
+mod fingerprints;
 mod workspace;
 mod resources;
 mod adapters;
@@ -110,6 +111,9 @@ pub enum ProcEvent {
 /// spawner is the shell plugin's sidecar.
 pub trait Spawner: Send + Sync {
   fn identity(&self, program: &str) -> Result<ArtifactIdentity, String>;
+  /// The file `identity` hashes for `program`, when there is one: its stamp lets a launch hash it once (fingerprints.rs).
+  /// None hashes it at every check, as a spawner without a file of its own must.
+  fn worker_file(&self, _program: &str) -> Option<PathBuf> { None }
   fn dependency_identity(&self, path: &Path, check: &dyn Fn() -> Result<(), String>) -> Result<ArtifactIdentity, String> {
     artifact_identity_checked(path, check)
   }
@@ -228,6 +232,8 @@ pub struct Supervisor {
   awake: Option<Arc<awake::ExportAwake>>,
   /// How often a slow check of an export's sources says it is still going (`VERIFY_BEAT`).
   verify_beat: std::time::Duration,
+  /// What this launch has hashed: each export's sources once before the encode, the bundled worker once (fingerprints.rs).
+  fingerprints: Arc<fingerprints::Fingerprints>,
   #[cfg(test)]
   initial_entry_hook: Option<InitialEntryHook>,
 }
@@ -1296,6 +1302,7 @@ impl Supervisor {
       copy_settled: Arc::default(),
       awake: None,
       verify_beat: VERIFY_BEAT,
+      fingerprints: Arc::default(),
       #[cfg(test)]
       initial_entry_hook: None,
     }
@@ -1800,8 +1807,11 @@ impl Supervisor {
     let check = || delivery.check_execution_clock(now_ms());
     check()?;
     self.require_completed_producer(&delivery)?;
+    // The last check before the file is published compares every source's content with admission's and never trusts a stamp
+    // (fingerprints.rs): a write that leaves a file's size and dates as they were (on Windows, any write through a memory-mapped
+    // view) is caught here, so a file that mixes old and new pictures is never published. Nothing read here is remembered.
     for (path, expected) in &delivery.sources {
-      let actual = artifact_identity_checked(Path::new(path), &check)?;
+      let actual = self.spawner.dependency_identity(Path::new(path), &check)?;
       if actual.sha256 != expected.sha256 || actual.size != expected.size { return Err("export dependency changed during rendering".into()); }
     }
     let mut next = delivery.clone();
@@ -2019,6 +2029,15 @@ impl Supervisor {
     Ok(true)
   }
 
+  /// The bundled worker's fingerprint: read and hashed once per launch, and again only when its file's stamp moved
+  /// (fingerprints.rs). A spawner with no file of its own is asked every time.
+  fn worker_identity(&self, program: &str) -> Result<ArtifactIdentity, String> {
+    match self.spawner.worker_file(program) {
+      Some(file) => self.fingerprints.worker(&file, || self.spawner.identity(program)),
+      None => self.spawner.identity(program),
+    }
+  }
+
   fn retain_render_job(&self, spec: &JobSpec) -> Result<(), String> {
     // Export work: it hashes every source before the job can start. The claim comes first so it is dropped after the lock below.
     let export_work = spec.lane == EXPORT_LANE || spec.meta.get("kind").and_then(|value| value.as_str()) == Some("export");
@@ -2033,6 +2052,9 @@ impl Supervisor {
     if spec.program != "ffmpeg" { return Err("export intent requires the admitted render backend".into()); }
     if spec.lane != EXPORT_LANE { return Err("admitted render work must use the shared export lane".into()); }
     let delivery = self.record_execution_clock(current, false)?;
+    // Leave to remember what the reads below fingerprint, taken under this lock while the export is still prepared: a read
+    // that ends after the export is retired is not remembered (fingerprints.rs).
+    let lease = self.fingerprints.open(&entries, &spec.id);
     drop(entries);
     self.validate_render_scratch(&delivery, spec.cwd.as_deref())?;
     let before = serde_json::to_vec(&delivery).map_err(|error| error.to_string())?;
@@ -2055,7 +2077,7 @@ impl Supervisor {
       Ok(())
     };
     check()?;
-    let worker = self.spawner.identity(&spec.program)?;
+    let worker = self.worker_identity(&spec.program)?;
     check()?;
     let mut paths = Vec::new();
     if let DeliverySource::Render { paths: declared } = &delivery.source { paths.extend(declared.iter().cloned()); }
@@ -2078,7 +2100,10 @@ impl Supervisor {
     let first_binding = next.render_job.is_none();
     let command_sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(spec).map_err(|error| error.to_string())?));
     if first_binding {
-      next.sources = paths.into_iter().map(|path| self.spawner.dependency_identity(Path::new(&path), &check)
+      // The one full read of each source before the encode (fingerprints.rs): the checks up to the encode read its stamp, and
+      // the final verification reads it in full again.
+      next.sources = paths.into_iter().map(|path| self.fingerprints
+        .hash_source(&lease, Path::new(&path), || self.spawner.dependency_identity(Path::new(&path), &check))
         .map(|identity| (path, identity))).collect::<Result<Vec<_>, _>>()?;
       next.render_job = Some(spec.clone());
       next.command_sha256 = Some(command_sha256);
@@ -2090,7 +2115,11 @@ impl Supervisor {
         return Err("export worker identity changed; recovery refused".into());
       }
       for (path, expected) in &next.sources {
-        let actual = self.spawner.dependency_identity(Path::new(path), &check)?;
+        // Unchanged since this launch hashed it for this export: its stamp says so. Otherwise (a write, another file in its
+        // place, or a launch that never hashed it: a recovery) it is read and hashed in full again.
+        if self.fingerprints.source_unchanged(&spec.id, Path::new(path), expected) { check()?; continue; }
+        let actual = self.fingerprints
+          .hash_source(&lease, Path::new(path), || self.spawner.dependency_identity(Path::new(path), &check))?;
         if actual.sha256 != expected.sha256 || actual.size != expected.size { return Err("export source changed; recovery refused".into()); }
       }
     }
@@ -2278,6 +2307,9 @@ impl Supervisor {
       return Err("running export dependencies cannot be released".into());
     }
     if !["published", "cancelled", "failed"].contains(&entry.state.as_str()) { return Err("active export cannot be retired".into()); }
+    // Under this lock, and with the export past every check: what it fingerprinted is dropped, and a read of its sources still
+    // running (admission reads outside this lock, before the export has a job) remembers nothing (fingerprints.rs).
+    self.fingerprints.forget(id);
     if let Some(scratch) = &entry.render_scratch {
       ExportDelivery::check_unconfirmed_cleanup(Path::new(&scratch.path), scratch.ownership)?;
       if self.export_work_root.is_none() { return Err("render work root is unavailable for cleanup".into()); }
@@ -2909,6 +2941,10 @@ impl<R: Runtime> Spawner for ShellSpawner<R> {
     let file = sidecar_file(program).ok_or("unknown bundled worker")?;
     let command: std::process::Command = self.app.shell().sidecar(file).map_err(|error| error.to_string())?.into();
     artifact_identity(Path::new(command.get_program()))
+  }
+  fn worker_file(&self, program: &str) -> Option<PathBuf> {
+    let command: std::process::Command = self.app.shell().sidecar(sidecar_file(program)?).ok()?.into();
+    Some(PathBuf::from(command.get_program()))
   }
   fn spawn(
     &self,
@@ -7325,6 +7361,347 @@ mod export_delivery_tests {
     assert!(!Path::new(&delivery.dest_path).exists());
     std::fs::write(&delivery.stage_path, b"success-looking rendered bytes").unwrap();
     assert!(jobs.verify_delivery(&delivery.id).is_err());
+  }
+
+  /// A worker with a file of its own and sources read through the supervisor, counting every full read of either.
+  struct CountedReads { worker: PathBuf, worker_reads: Arc<std::sync::atomic::AtomicUsize>, source_reads: Arc<std::sync::atomic::AtomicUsize>,
+    output: Option<Vec<u8>> }
+  impl Spawner for CountedReads {
+    fn identity(&self, _: &str) -> Result<ArtifactIdentity, String> {
+      self.worker_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+      artifact_identity(&self.worker)
+    }
+    fn worker_file(&self, _: &str) -> Option<PathBuf> { Some(self.worker.clone()) }
+    fn dependency_identity(&self, path: &Path, check: &dyn Fn() -> Result<(), String>) -> Result<ArtifactIdentity, String> {
+      self.source_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+      artifact_identity_checked(path, check)
+    }
+    fn spawn(&self, spec: &JobSpec, notify: Arc<dyn Fn(ProcEvent) + Send + Sync>, _: Arc<Workspace>) -> Result<u32, String> {
+      let Some(bytes) = &self.output else { return Err("not started here".into()) };
+      std::fs::write(spec.args.last().ok_or("fixture output missing")?, bytes).map_err(|error| error.to_string())?;
+      notify(ProcEvent::Exit(Some(0)));
+      Ok(123)
+    }
+    fn kill(&self, _: &str, _: u32) {}
+  }
+  fn reading_spec(delivery: &ExportDelivery, sources: &[&Path]) -> JobSpec {
+    let mut args = Vec::new();
+    for source in sources { args.extend(["-i".to_string(), source.to_string_lossy().into_owned()]); }
+    args.push(delivery.stage_path.clone());
+    JobSpec { id: delivery.id.clone(), lane: "export".into(), program: "ffmpeg".into(), args, steps: vec![], cwd: None,
+      meta: serde_json::json!({ "kind": "export", "plan": { "sources": sources.iter().map(|path| serde_json::json!({ "path": path })).collect::<Vec<_>>() } }) }
+  }
+  fn reads(counter: &std::sync::atomic::AtomicUsize) -> usize { counter.load(std::sync::atomic::Ordering::SeqCst) }
+
+  // art-daddy/backlog#474, the owner's "Fingerprint once per export; fully again after a restart": an export reads each source
+  // to the end once before its encode, when it is admitted, and the bundled worker once per launch; its checks up to the encode
+  // (the submit's own, each step's, each worker's start guard) read only the file system's record. (The final verification
+  // reads every source in full again: `verification_reads_every_source_in_full_whatever_its_stamp_says`.) A restart forgets
+  // everything, so recovery reads it all again.
+  #[test]
+  fn each_source_is_read_once_before_the_encode_and_the_worker_once_per_launch_and_all_again_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("journal");
+    let worker = dir.path().join("worker.bin");
+    std::fs::write(&worker, b"bundled worker").unwrap();
+    let (worker_reads, source_reads) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let launch = || Supervisor::new(Arc::new(CountedReads { worker: worker.clone(), worker_reads: worker_reads.clone(),
+      source_reads: source_reads.clone(), output: None }), Arc::new(|_| {})).with_export_root(root.clone()).unwrap();
+    let (clip, music) = (dir.path().join("clip.mp4"), dir.path().join("music.m4a"));
+    std::fs::write(&clip, b"clip bytes").unwrap();
+    std::fs::write(&music, b"music bytes").unwrap();
+    let jobs = launch();
+    let first = intent(&jobs, dir.path(), "read-once-a");
+    let spec = reading_spec(&first, &[&clip, &music]);
+    jobs.retain_render_job(&spec).unwrap();
+    assert_eq!((reads(&worker_reads), reads(&source_reads)), (1, 2), "admission reads the worker and each source once");
+    // The submit's own check, the first step's and every worker's start guard: none reads a file again.
+    for _ in 0..4 { jobs.retain_render_job(&spec).unwrap(); }
+    assert_eq!((reads(&worker_reads), reads(&source_reads)), (1, 2));
+    // Another export of the same files in the same launch reads its sources once (once per export), never the worker.
+    let second = intent(&jobs, dir.path(), "read-once-b");
+    let other = reading_spec(&second, &[&clip, &music]);
+    jobs.retain_render_job(&other).unwrap();
+    jobs.retain_render_job(&other).unwrap();
+    assert_eq!((reads(&worker_reads), reads(&source_reads)), (1, 4));
+    // After a restart recovery reads the worker and every source of both exports in full again, then trusts its own reads.
+    let reopened = launch();
+    reopened.recover_exports();
+    assert_eq!((reads(&worker_reads), reads(&source_reads)), (2, 8));
+  }
+
+  #[test]
+  fn a_source_changed_mid_export_is_caught_by_its_size_its_write_time_or_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = dir.path().join("worker.bin");
+    std::fs::write(&worker, b"bundled worker").unwrap();
+    let source_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let jobs = Supervisor::new(Arc::new(CountedReads { worker: worker.clone(), worker_reads: Arc::default(), source_reads: source_reads.clone(),
+      output: None }), Arc::new(|_| {})).with_export_root(dir.path().join("journal")).unwrap();
+    let later = |path: &Path, seconds: u64| {
+      let at = std::fs::metadata(path).unwrap().modified().unwrap() + std::time::Duration::from_secs(seconds);
+      std::fs::File::options().write(true).open(path).unwrap().set_times(std::fs::FileTimes::new().set_modified(at)).unwrap();
+    };
+    for change in ["size", "write time", "file", "nothing but the time"] {
+      let source = dir.path().join(format!("source-{}.mp4", change.replace(' ', "-")));
+      std::fs::write(&source, b"admitted source bytes").unwrap();
+      let delivery = intent(&jobs, dir.path(), &change.replace(' ', "-"));
+      let spec = reading_spec(&delivery, &[&source]);
+      jobs.retain_render_job(&spec).unwrap();
+      let before = reads(&source_reads);
+      match change {
+        // Longer: the size alone tells.
+        "size" => std::fs::write(&source, b"admitted source bytes, and more").unwrap(),
+        // The same size rewritten in place: its write time tells.
+        "write time" => { std::fs::write(&source, b"replaced source bytes").unwrap(); later(&source, 2); }
+        // Another file of the same size and the same write time put in its place: which file it is tells (its change time too).
+        "file" => {
+          let written = std::fs::metadata(&source).unwrap().modified().unwrap();
+          let other = dir.path().join("other.mp4");
+          std::fs::write(&other, b"replaced source bytes").unwrap();
+          std::fs::File::options().write(true).open(&other).unwrap().set_times(std::fs::FileTimes::new().set_modified(written)).unwrap();
+          std::fs::rename(&other, &source).unwrap();
+          assert_eq!(std::fs::metadata(&source).unwrap().modified().unwrap(), written);
+        }
+        // The same bytes with a new time: read again, found unchanged, and the export goes on.
+        _ => { std::fs::write(&source, b"admitted source bytes").unwrap(); later(&source, 2); }
+      }
+      let checked = jobs.retain_render_job(&spec);
+      assert_eq!(reads(&source_reads), before + 1, "{change}: a moved stamp reads the source in full again");
+      if change == "nothing but the time" { checked.unwrap(); } else {
+        assert!(checked.unwrap_err().contains("source changed"), "{change}");
+      }
+    }
+  }
+
+  // QA of #162 (the real app on 7574941b): a final verification that trusted an unmoved stamp published a file that mixed old
+  // and new pictures, because a write through a memory-mapped view moves no date on Windows. The final verification now reads
+  // every source to the end, moved or not, and a changed one still fails the export.
+  #[test]
+  fn verification_reads_every_source_in_full_whatever_its_stamp_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = dir.path().join("worker.bin");
+    std::fs::write(&worker, b"bundled worker").unwrap();
+    let source_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let jobs = Supervisor::new(Arc::new(CountedReads { worker: worker.clone(), worker_reads: Arc::default(), source_reads: source_reads.clone(),
+      output: Some(b"rendered bytes".to_vec()) }), Arc::new(|_| {})).with_export_root(dir.path().join("journal")).unwrap();
+    for changed in [false, true] {
+      let source = dir.path().join(format!("source-{changed}.mp4"));
+      std::fs::write(&source, b"admitted source bytes").unwrap();
+      let delivery = intent(&jobs, dir.path(), &format!("verify-{changed}"));
+      jobs.submit(reading_spec(&delivery, &[&source])).unwrap();
+      assert_eq!(jobs.list().iter().find(|job| job.id == delivery.id).unwrap().code, Some(0));
+      let before = reads(&source_reads);
+      if changed { std::fs::write(&source, b"replaced source bytes, longer").unwrap(); }
+      let verified = jobs.verify_delivery(&delivery.id);
+      // Moved or not, verification read the source to the end, once.
+      assert_eq!(reads(&source_reads), before + 1, "changed {changed}: verification did not read the source in full");
+      if changed {
+        assert!(verified.unwrap_err().contains("dependency changed"));
+        assert!(!Path::new(&delivery.dest_path).exists());
+      } else {
+        verified.unwrap();
+      }
+    }
+  }
+
+  /// Rewrites `path` in place with `bytes` (of its size) through a memory-mapped view, the way QA changed a source in the real
+  /// app: Windows moves neither the file's write time nor its change time for it.
+  #[cfg(windows)]
+  fn write_through_a_map(path: &Path, bytes: &[u8]) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, FlushViewOfFile, MapViewOfFile, UnmapViewOfFile, FILE_MAP_WRITE, PAGE_READWRITE};
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), bytes.len() as u64, "a mapped write keeps the size");
+    unsafe {
+      let mapping = CreateFileMappingW(file.as_raw_handle(), std::ptr::null(), PAGE_READWRITE, 0, 0, std::ptr::null());
+      assert!(!mapping.is_null(), "{}", std::io::Error::last_os_error());
+      let view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, bytes.len());
+      assert!(!view.Value.is_null(), "{}", std::io::Error::last_os_error());
+      std::ptr::copy_nonoverlapping(bytes.as_ptr(), view.Value.cast::<u8>(), bytes.len());
+      assert_ne!(FlushViewOfFile(view.Value, bytes.len()), 0, "{}", std::io::Error::last_os_error());
+      assert_ne!(UnmapViewOfFile(view), 0, "{}", std::io::Error::last_os_error());
+      assert_ne!(CloseHandle(mapping), 0, "{}", std::io::Error::last_os_error());
+    }
+  }
+
+  // QA of #162: a source rewritten through a memory-mapped view while the export ran (same size, the same write and change
+  // times, the same file) was trusted by its stamp at the final verification, and the published file mixed old and new
+  // pictures; staging refused the same change. The final verification reads the content, so it refuses it and nothing is
+  // published.
+  #[cfg(windows)]
+  #[test]
+  fn a_source_written_through_a_memory_map_mid_export_is_refused_at_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.mp4");
+    std::fs::write(&source, b"admitted source bytes").unwrap();
+    let (jobs, delivery) = rendered(dir.path(), "mapped-write", &[&source]);
+    let stamped = fingerprints::stamp(&source).unwrap();
+    write_through_a_map(&source, b"replaced source bytes");
+    assert_eq!(std::fs::read(&source).unwrap(), b"replaced source bytes");
+    // What makes it the case QA found: nothing in the stamp moved, so only the content can tell.
+    assert_eq!(fingerprints::stamp(&source).unwrap(), stamped, "this Windows moved the stamp of a mapped write");
+    let verified = jobs.verify_delivery(&delivery.id);
+    assert!(verified.as_ref().is_err_and(|error| error.contains("dependency changed")),
+      "a source changed through a memory map was verified: {verified:?}");
+    assert!(jobs.publish_delivery(&delivery.id).is_err(), "an export whose source changed was published");
+    assert!(!Path::new(&delivery.dest_path).exists());
+  }
+
+  /// Sources read through the supervisor, where the first read of `held` stops once the file is hashed, before the supervisor
+  /// can remember it, until the test lets it go.
+  struct HeldRead { held: PathBuf, reached: Mutex<Option<std::sync::mpsc::Sender<()>>>, release: Mutex<std::sync::mpsc::Receiver<()>> }
+  impl Spawner for HeldRead {
+    fn identity(&self, program: &str) -> Result<ArtifactIdentity, String> { NoSpawn.identity(program) }
+    fn dependency_identity(&self, path: &Path, check: &dyn Fn() -> Result<(), String>) -> Result<ArtifactIdentity, String> {
+      let identity = artifact_identity_checked(path, check)?;
+      let reached = if path == self.held.as_path() { self.reached.lock().unwrap().take() } else { None };
+      if let Some(reached) = reached {
+        reached.send(()).map_err(|error| error.to_string())?;
+        self.release.lock().unwrap().recv().map_err(|error| error.to_string())?;
+      }
+      Ok(identity)
+    }
+    fn spawn(&self, _: &JobSpec, _: Arc<dyn Fn(ProcEvent) + Send + Sync>, _: Arc<Workspace>) -> Result<u32, String> { Err("not started here".into()) }
+    fn kill(&self, _: &str, _: u32) {}
+  }
+  /// A reader that stops once on `held`, with the end that says it has stopped and the end that lets it go.
+  fn held_read(held: &Path) -> (HeldRead, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (reached, reaching) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    (HeldRead { held: held.to_path_buf(), reached: Mutex::new(Some(reached)), release: Mutex::new(released) }, reaching, release)
+  }
+  /// The same bytes with a write time two seconds later: a moved stamp, so the next check reads the file in full.
+  fn touch_later(path: &Path) {
+    let at = std::fs::metadata(path).unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
+    std::fs::File::options().write(true).open(path).unwrap().set_times(std::fs::FileTimes::new().set_modified(at)).unwrap();
+  }
+  /// An export admitted with `sources` and rendered, its producer settled, ready to be verified.
+  fn rendered(dir: &Path, id: &str, sources: &[&Path]) -> (Supervisor, ExportDelivery) {
+    let worker = dir.join("worker.bin");
+    std::fs::write(&worker, b"bundled worker").unwrap();
+    let jobs = Supervisor::new(Arc::new(CountedReads { worker, worker_reads: Arc::default(), source_reads: Arc::default(),
+      output: Some(b"rendered bytes".to_vec()) }), Arc::new(|_| {})).with_export_root(dir.join("journal")).unwrap();
+    let delivery = intent(&jobs, dir, id);
+    jobs.submit(reading_spec(&delivery, sources)).unwrap();
+    assert_eq!(jobs.list().iter().find(|job| job.id == delivery.id).unwrap().code, Some(0));
+    (jobs, delivery)
+  }
+  fn remembered(jobs: &Supervisor, id: &str, source: &Path) -> bool {
+    jobs.fingerprints.source_unchanged(id, source, &artifact_identity(source).unwrap())
+  }
+
+  // Review of #162, round 2: what a launch remembers of an export must not outlive the export. Retirement forgets it under the
+  // deliveries' lock, but the sources are read outside that lock, and a read used to record its result whatever had happened
+  // meanwhile: an export cancelled and retired while one of its sources was being read kept that source trusted, unread, for
+  // the rest of the launch, beyond the journal's own bounds. Here the read is admission's, held after the hash and before the
+  // result is recorded, while the export is cancelled and retired.
+  #[test]
+  fn a_source_read_while_its_export_is_retired_is_not_remembered_at_admission() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.mp4");
+    std::fs::write(&source, b"admitted source bytes").unwrap();
+    let (reader, reaching, release) = held_read(&source);
+    let jobs = Supervisor::new(Arc::new(reader), Arc::new(|_| {})).with_export_root(dir.path().join("journal")).unwrap();
+    let delivery = intent(&jobs, dir.path(), "retired-while-admitted");
+    let admitting = { let (jobs, spec) = (jobs.clone(), reading_spec(&delivery, &[&source])); std::thread::spawn(move || jobs.submit(spec)) };
+    reaching.recv_timeout(Duration::from_secs(10)).expect("admission never read its source");
+    assert!(jobs.cancel_delivery(&delivery.id).unwrap());
+    assert!(jobs.complete_delivery(&delivery.id).unwrap());
+    release.send(()).unwrap();
+    assert!(admitting.join().unwrap().unwrap_err().contains("cancelled"));
+    assert!(!remembered(&jobs, &delivery.id, &source), "a retired export still trusts its source unread");
+    // The same read for an export that is not retired is remembered: what the line above sees is the retirement.
+    let other = intent(&jobs, dir.path(), "admitted");
+    jobs.retain_render_job(&reading_spec(&other, &[&source])).unwrap();
+    assert!(remembered(&jobs, &other.id, &source));
+  }
+
+  // The same at verification, whose reads go on through a cancel (it refuses only at its end). The first source is being read
+  // when the export is cancelled and retired: the order the review reproduced. The second is read only after that: the
+  // opposite order, a read that starts once the export is already retired. Neither is remembered (the final verification
+  // remembers nothing it reads; this keeps it so).
+  #[test]
+  fn sources_read_while_or_after_their_export_is_retired_are_not_remembered_at_verification() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = (dir.path().join("first.mp4"), dir.path().join("second.mp4"));
+    std::fs::write(&first, b"first source bytes").unwrap();
+    std::fs::write(&second, b"second source bytes").unwrap();
+    let (jobs, delivery) = rendered(dir.path(), "retired-while-verified", &[&first, &second]);
+    assert!(remembered(&jobs, &delivery.id, &first) && remembered(&jobs, &delivery.id, &second));
+    touch_later(&first);
+    touch_later(&second);
+    let (reader, reaching, release) = held_read(&first);
+    let verifier = Supervisor { spawner: Arc::new(reader), ..jobs.clone() };
+    let verifying = { let id = delivery.id.clone(); std::thread::spawn(move || verifier.verify_delivery(&id)) };
+    reaching.recv_timeout(Duration::from_secs(10)).expect("verification did not read its first source through the supervisor's reader");
+    assert!(jobs.cancel_delivery(&delivery.id).unwrap());
+    assert!(jobs.complete_delivery(&delivery.id).unwrap());
+    release.send(()).unwrap();
+    assert!(verifying.join().unwrap().is_err(), "a retired export was verified");
+    for source in [&first, &second] {
+      assert!(!remembered(&jobs, &delivery.id, source), "{}: a retired export still trusts it unread", source.display());
+    }
+    assert!(!Path::new(&delivery.dest_path).exists());
+  }
+
+  // A cancel while a source is being read, the export retired only after the read: admission stops at its next check, and
+  // verification, which reads on, refuses at its end. Neither admits, verifies or publishes anything, and once the export is
+  // retired nothing of it is remembered.
+  #[test]
+  fn a_cancel_while_a_source_is_read_refuses_the_export_and_its_retirement_leaves_nothing_remembered() {
+    use std::time::Duration;
+    for verifying in [false, true] {
+      let dir = tempfile::tempdir().unwrap();
+      let source = dir.path().join("source.mp4");
+      std::fs::write(&source, b"admitted source bytes").unwrap();
+      let (reader, reaching, release) = held_read(&source);
+      let (jobs, delivery, outcome) = if verifying {
+        let (jobs, delivery) = rendered(dir.path(), "cancelled-while-verified", &[&source]);
+        touch_later(&source);
+        let verifier = Supervisor { spawner: Arc::new(reader), ..jobs.clone() };
+        let id = delivery.id.clone();
+        let outcome = std::thread::spawn(move || verifier.verify_delivery(&id).map(|_| ()));
+        (jobs, delivery, outcome)
+      } else {
+        let jobs = Supervisor::new(Arc::new(reader), Arc::new(|_| {})).with_export_root(dir.path().join("journal")).unwrap();
+        let delivery = intent(&jobs, dir.path(), "cancelled-while-admitted");
+        let (submitter, spec) = (jobs.clone(), reading_spec(&delivery, &[&source]));
+        let outcome = std::thread::spawn(move || submitter.submit(spec).map(|_| ()));
+        (jobs, delivery, outcome)
+      };
+      reaching.recv_timeout(Duration::from_secs(10)).expect("the source was never read");
+      assert!(jobs.cancel_delivery(&delivery.id).unwrap());
+      release.send(()).unwrap();
+      let refused = outcome.join().unwrap().unwrap_err();
+      assert!(refused.contains("cancelled"), "verifying {verifying}: {refused}");
+      assert!(!Path::new(&delivery.dest_path).exists());
+      assert!(jobs.complete_delivery(&delivery.id).unwrap());
+      assert!(!remembered(&jobs, &delivery.id, &source), "verifying {verifying}: a retired export still trusts its source unread");
+    }
+  }
+
+  // The finished file keeps its own check: it is hashed at verification and hashed again at publication, never trusted by its
+  // stamp. Rewritten in place with the same size and its write time put back, it is still refused.
+  #[test]
+  fn a_finished_file_that_differs_from_the_verified_one_is_still_refused_at_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("journal");
+    let jobs = owner(&root);
+    let delivery = intent(&jobs, dir.path(), "tampered");
+    render_bytes(&jobs, &delivery, b"verified rendered bytes");
+    jobs.verify_delivery(&delivery.id).unwrap();
+    let written = std::fs::metadata(&delivery.stage_path).unwrap().modified().unwrap();
+    std::fs::write(&delivery.stage_path, b"tampered rendered bytes").unwrap();
+    std::fs::File::options().write(true).open(&delivery.stage_path).unwrap()
+      .set_times(std::fs::FileTimes::new().set_modified(written)).unwrap();
+    let refused = jobs.publish_delivery(&delivery.id).unwrap_err();
+    assert!(refused.contains("identity differs") || refused.contains("changed after verification"), "{refused}");
+    assert!(!Path::new(&delivery.dest_path).exists());
+    assert_eq!(std::fs::read(&delivery.stage_path).unwrap(), b"tampered rendered bytes");
   }
   #[test]
   fn copied_library_bytes_recover_under_the_same_identity_boundary() {
