@@ -409,6 +409,21 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
   // Every row is a project and the options the dialog can see (the maker, the mode, the delivered size and rate). Not here: what it cannot see
   // (a frugal build, a plain Try again, a cap, a command too long), which keeps the plan's own population apart from the dialog's reading.
   const fourK = (fps: number) => ({ width: 3840, height: 2160, fps });
+  /** The same project with its music cut into `count` clips one after another: each a source of its own. */
+  const songs = (timeline: Timeline, count: number): Timeline => {
+    const [video, music] = (timeline as Any).tracks;
+    const song = music.clips[0];
+    const each = (song.timeline_out - song.timeline_in) / count;
+    const clips = Array.from({ length: count }, (_, index) => ({
+      ...song,
+      id: `song${index}`,
+      source_in: index * each,
+      source_out: (index + 1) * each,
+      timeline_in: index * each,
+      timeline_out: (index + 1) * each,
+    }));
+    return { ...timeline, tracks: [video, { ...music, clips }] } as Any as Timeline;
+  };
   const rows: Array<[string, Timeline, Any]> = [
     ["HD, 41 sources, 80 s, AMD", LONG, DELIVERABLE],
     ["HD, 41 sources, 80 s, NVIDIA", LONG, { ...DELIVERABLE, chip: "nvidia" }],
@@ -416,6 +431,10 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
     ["HD, 41 sources, 80 s, AMD at 25", LONG, { ...DELIVERABLE, fps: 25 }],
     ["HD, 41 sources, 40 s, AMD", cuts(40, 1), DELIVERABLE],
     ["HD, 31 sources, 90 s, AMD (one pass)", cuts(30, 3), DELIVERABLE],
+    // The planner streams an export for its sources past STREAMED_SOURCE_INPUTS, its sound's clips among them.
+    ["HD, 32 sources, 62 s, AMD (one pass)", cuts(31, 2), DELIVERABLE],
+    ["HD, 33 sources, 64 s, AMD", cuts(32, 2), DELIVERABLE],
+    ["HD, 30 cuts and 3 songs, 90 s, AMD", songs(cuts(30, 3), 3), DELIVERABLE],
     ["HD, 41 sources, 80 s at 29.97, AMD", cuts(40, 2, { ...VERTICAL, fps: 29.97 }), DELIVERABLE],
     ["4K, 11 sources, 80 s, AMD", cuts(10, 8, fourK(30)), DELIVERABLE],
     [
@@ -425,6 +444,12 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
     ],
     ["4K, 11 sources, 80 s at 59.94, AMD", cuts(10, 8, fourK(59.94)), DELIVERABLE],
     ["4K, 5 sources, 40 s, AMD", cuts(4, 10, fourK(30)), DELIVERABLE],
+    // Twenty minutes of 4K: its segments alone fit the scratch, with its sound they do not (exportSegments.ts `segmentScratchBytes`).
+    [
+      "4K, 11 sources, 20 min, AMD (past the scratch with its sound)",
+      cuts(10, 120, fourK(30)),
+      DELIVERABLE,
+    ],
   ];
 
   it.each(rows)("%s", (_name, timeline, options) => {
@@ -445,5 +470,20 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
     const segmented = rows.filter(([, timeline, options]) => build(timeline, options).segments);
     expect(segmented.length).toBeGreaterThanOrEqual(3);
     expect(segmented.length).toBeLessThan(rows.length - 3);
+  });
+
+  it("holds the edges on the side their rows name: 32 sources one pass, 33 and three songs streamed in segments, 20 min of 4K streamed whole", () => {
+    const of = (name: string) =>
+      build(...(rows.find(([row]) => row === name)!.slice(1) as [Timeline, Any]));
+    const thirtyTwo = of("HD, 32 sources, 62 s, AMD (one pass)");
+    expect(thirtyTwo.sources).toHaveLength(32);
+    expect(thirtyTwo.transport).toBeUndefined();
+    for (const name of ["HD, 33 sources, 64 s, AMD", "HD, 30 cuts and 3 songs, 90 s, AMD"]) {
+      expect(of(name).sources, name).toHaveLength(33);
+      expect(of(name).segments, name).toBeDefined();
+    }
+    const twenty = of("4K, 11 sources, 20 min, AMD (past the scratch with its sound)");
+    expect(twenty.transport).toBe("partition-pipes-v1");
+    expect(twenty.segments).toBeUndefined();
   });
 });
