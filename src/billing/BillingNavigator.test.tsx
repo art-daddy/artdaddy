@@ -1,11 +1,13 @@
-// The link back from the payment page brings the billing screen forward, once, wherever the app is.
+// The link back from the payment page brings the billing screen forward, once, wherever the app is, and only under
+// the billing grant it was asked under.
 import { act, render, screen } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({ refresh: vi.fn() }));
 vi.mock("./store", () => ({ useBilling: { getState: () => ({ refresh: mocks.refresh }) } }));
 
+import { endBilling, grantBilling } from "../test/billingKit";
 import BillingNavigator from "./BillingNavigator";
 import { __resetBillingRequests, handleBillingLink, requestBillingScreen } from "./returnLink";
 
@@ -23,9 +25,13 @@ function mount(path = "/") {
   );
 }
 
+beforeEach(() => {
+  grantBilling();
+});
 afterEach(() => {
   __resetBillingRequests();
   mocks.refresh.mockReset();
+  endBilling();
 });
 
 describe("BillingNavigator", () => {
@@ -78,6 +84,15 @@ describe("BillingNavigator", () => {
   it("does nothing when nobody asked", () => {
     mount("/p/x");
     expect(where()).toBe("/p/x");
+    expect(mocks.refresh).not.toHaveBeenCalled();
+  });
+
+  it("does nothing for a request made before billing ended, even once it opens again", () => {
+    requestBillingScreen("return");
+    endBilling();
+    grantBilling();
+    mount("/");
+    expect(where()).toBe("/");
     expect(mocks.refresh).not.toHaveBeenCalled();
   });
 });

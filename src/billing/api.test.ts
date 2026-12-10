@@ -1,6 +1,8 @@
-// The nine billing calls: the right request out, the right parser on the way back, and a failure
-// that is reported and never silently retried (a retried charge is a second charge).
-import { afterEach, describe, expect, it, vi } from "vitest";
+// The nine billing calls: the right request out, to the server that opened billing and under its grant; the right
+// parser on the way back; and a failure that is reported and never silently retried (a retried charge is a second
+// charge). The grant is checked a last time inside the request itself, after its token and every other await: a
+// grant that ended by then sends nothing.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({ authedFetch: vi.fn(), notifyAuthFailure: vi.fn() }));
 vi.mock("../api/auth", () => ({
@@ -9,19 +11,26 @@ vi.mock("../api/auth", () => ({
 }));
 
 import { apiBase } from "../api/config";
+import { deferred, endBilling, grantBilling } from "../test/billingKit";
 import { billingApi } from "./api";
 import { BillingError } from "./errors";
 import fixtures from "./fixtures/server.json";
 import { BillingParseError } from "./parse";
+import { BillingClosed, type BillingGrant } from "./session";
 
 type Sample = Record<string, unknown>;
 const samples = fixtures.samples as unknown as Record<string, Sample>;
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
+let grant: BillingGrant;
+beforeEach(() => {
+  grant = grantBilling();
+});
 afterEach(() => {
   mocks.authedFetch.mockReset();
   mocks.notifyAuthFailure.mockReset();
+  endBilling();
 });
 
 const lastCall = () => {
@@ -31,22 +40,28 @@ const lastCall = () => {
 
 describe("what each call sends, and what it makes of the answer", () => {
   it.each([
-    ["plans", () => billingApi.plans(), "GET", "/billing/plans", samples.plans],
-    ["state", () => billingApi.state(), "GET", "/billing/state", samples.state_new],
-    ["refresh", () => billingApi.refresh(), "POST", "/billing/refresh", samples.state_subscribed],
+    ["plans", () => billingApi.plans(grant), "GET", "/billing/plans", samples.plans],
+    ["state", () => billingApi.state(grant), "GET", "/billing/state", samples.state_new],
+    [
+      "refresh",
+      () => billingApi.refresh(grant),
+      "POST",
+      "/billing/refresh",
+      samples.state_subscribed,
+    ],
     [
       "cancelScheduledChange",
-      () => billingApi.cancelScheduledChange(),
+      () => billingApi.cancelScheduledChange(grant),
       "DELETE",
       "/billing/plan-change/scheduled",
       samples.state_after_cancelling_the_change,
     ],
-    ["portal", () => billingApi.portal(), "POST", "/billing/portal", samples.portal],
+    ["portal", () => billingApi.portal(grant), "POST", "/billing/portal", samples.portal],
   ])("%s", async (_name, call, method, path, answer) => {
     mocks.authedFetch.mockResolvedValue(json(answer));
     const result = await call();
     const { url, init, body } = lastCall();
-    expect(url).toBe(`${apiBase()}${path}`);
+    expect(url).toBe(`${grant.server}${path}`);
     expect(init.method).toBe(method);
     expect(body).toBeUndefined();
     expect(init.cache).toBe("no-store");
@@ -61,7 +76,11 @@ describe("what each call sends, and what it makes of the answer", () => {
 
   it("creates a plan checkout with its request id, the plan, and nothing else", async () => {
     mocks.authedFetch.mockResolvedValue(json(samples.checkout_plan_ready));
-    const view = await billingApi.createCheckout({ request_id: "r-1", kind: "plan", plan: "pro" });
+    const view = await billingApi.createCheckout(grant, {
+      request_id: "r-1",
+      kind: "plan",
+      plan: "pro",
+    });
     const { url, init, body } = lastCall();
     expect(url).toBe(`${apiBase()}/billing/checkouts`);
     expect(init.method).toBe("POST");
@@ -72,20 +91,20 @@ describe("what each call sends, and what it makes of the answer", () => {
 
   it("creates a top-up checkout with its dollars", async () => {
     mocks.authedFetch.mockResolvedValue(json(samples.checkout_topup_ready));
-    await billingApi.createCheckout({ request_id: "r-2", kind: "topup", topup_usd: 25 });
+    await billingApi.createCheckout(grant, { request_id: "r-2", kind: "topup", topup_usd: 25 });
     expect(lastCall().body).toEqual({ request_id: "r-2", kind: "topup", topup_usd: 25 });
   });
 
   it("reads a checkout's status by its request id, encoded into the path", async () => {
     mocks.authedFetch.mockResolvedValue(json(samples.checkout_plan_paid));
-    const view = await billingApi.checkout("a/b c?d");
+    const view = await billingApi.checkout(grant, "a/b c?d");
     expect(lastCall().url).toBe(`${apiBase()}/billing/checkouts/a%2Fb%20c%3Fd`);
     expect(view.payment_status).toBe(samples.checkout_plan_paid.payment_status);
   });
 
   it("previews a plan change by plan", async () => {
     mocks.authedFetch.mockResolvedValue(json(samples.preview_upgrade));
-    const preview = await billingApi.previewChange("max");
+    const preview = await billingApi.previewChange(grant, "max");
     expect(lastCall().body).toEqual({ plan: "max" });
     expect(lastCall().url).toBe(`${apiBase()}/billing/plan-change/preview`);
     expect(preview).toEqual(samples.preview_upgrade);
@@ -93,15 +112,77 @@ describe("what each call sends, and what it makes of the answer", () => {
 
   it("changes plan with its request id and the plan", async () => {
     mocks.authedFetch.mockResolvedValue(json(samples.change_upgrade));
-    const view = await billingApi.changePlan("r-3", "max");
+    const view = await billingApi.changePlan(grant, "r-3", "max");
     expect(lastCall().body).toEqual({ request_id: "r-3", plan: "max" });
     expect(view).toEqual(samples.change_upgrade);
   });
 
   it("gives every call a deadline, so a hung server cannot hold the screen forever", async () => {
     mocks.authedFetch.mockResolvedValue(json(samples.plans));
-    await billingApi.plans();
+    await billingApi.plans(grant);
     expect(lastCall().init.signal).toBeInstanceOf(AbortSignal);
+  });
+});
+
+describe("the grant, checked at the last moment", () => {
+  /** authedFetch as it really behaves: it waits for the session's token, then hands the request to `send`. */
+  function sendsAfter(token: Promise<void>) {
+    const sent = vi.fn(async () => json(samples.state_new));
+    vi.stubGlobal("fetch", sent);
+    mocks.authedFetch.mockImplementation(
+      async (url: string, init: RequestInit, send: (u: string, i: RequestInit) => unknown) => {
+        await token;
+        return send(url, init);
+      },
+    );
+    return sent;
+  }
+
+  it("a grant that ended while the request waited for its token sends nothing", async () => {
+    const token = deferred<void>();
+    const sent = sendsAfter(token.promise);
+    const call = billingApi.refresh(grant);
+    endBilling();
+    token.resolve();
+    await expect(call).rejects.toBeInstanceOf(BillingClosed);
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it("nor does one replaced by a new grant (billing closed and opened again)", async () => {
+    const token = deferred<void>();
+    const sent = sendsAfter(token.promise);
+    const call = billingApi.createCheckout(grant, { request_id: "r", kind: "plan", plan: "pro" });
+    grantBilling();
+    token.resolve();
+    await expect(call).rejects.toBeInstanceOf(BillingClosed);
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it("a grant still open sends, once, to its own server", async () => {
+    const token = deferred<void>();
+    const sent = sendsAfter(token.promise);
+    const call = billingApi.refresh(grant);
+    token.resolve();
+    await call;
+    expect(sent).toHaveBeenCalledTimes(1);
+    expect(sent.mock.calls[0][0]).toBe(`${grant.server}/billing/refresh`);
+  });
+
+  it("a call under a grant that already ended asks nothing at all", async () => {
+    endBilling();
+    for (const call of [
+      () => billingApi.plans(grant),
+      () => billingApi.state(grant),
+      () => billingApi.refresh(grant),
+      () => billingApi.createCheckout(grant, { request_id: "r", kind: "plan", plan: "pro" }),
+      () => billingApi.checkout(grant, "r"),
+      () => billingApi.previewChange(grant, "pro"),
+      () => billingApi.changePlan(grant, "r", "pro"),
+      () => billingApi.cancelScheduledChange(grant),
+      () => billingApi.portal(grant),
+    ])
+      await expect(call()).rejects.toBeInstanceOf(BillingClosed);
+    expect(mocks.authedFetch).not.toHaveBeenCalled();
   });
 });
 
@@ -110,7 +191,7 @@ describe("a call that fails", () => {
     mocks.authedFetch.mockResolvedValue(
       json((samples.error_you_already_have_a_plan as { body: unknown }).body, 409),
     );
-    const error = await billingApi.state().catch((e: unknown) => e);
+    const error = await billingApi.state(grant).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(BillingError);
     expect(error).toMatchObject({ code: "billing_plan_exists", status: 409 });
   });
@@ -119,40 +200,40 @@ describe("a call that fails", () => {
     mocks.authedFetch.mockResolvedValue(
       json({ detail: { error: "billing_unauthorized", reason: "x" } }, 401),
     );
-    await expect(billingApi.state()).rejects.toMatchObject({ status: 401 });
+    await expect(billingApi.state(grant)).rejects.toMatchObject({ status: 401 });
     expect(mocks.notifyAuthFailure).toHaveBeenCalledTimes(1);
   });
 
   it("does not sign the person out for any other refusal", async () => {
     for (const status of [400, 403, 404, 409, 429, 500, 502]) {
       mocks.authedFetch.mockResolvedValue(json({ detail: "no" }, status));
-      await expect(billingApi.state()).rejects.toMatchObject({ status });
+      await expect(billingApi.state(grant)).rejects.toMatchObject({ status });
     }
     expect(mocks.notifyAuthFailure).not.toHaveBeenCalled();
   });
 
   it("is 'network' when nothing answered, and 'timeout' when the deadline passed", async () => {
     mocks.authedFetch.mockRejectedValueOnce(new TypeError("Failed to fetch"));
-    await expect(billingApi.state()).rejects.toMatchObject({ code: "network", status: 0 });
+    await expect(billingApi.state(grant)).rejects.toMatchObject({ code: "network", status: 0 });
     mocks.authedFetch.mockRejectedValueOnce(new DOMException("too slow", "TimeoutError"));
-    await expect(billingApi.state()).rejects.toMatchObject({ code: "timeout", status: 0 });
+    await expect(billingApi.state(grant)).rejects.toMatchObject({ code: "timeout", status: 0 });
   });
 
   it("is a parse error, never a half-filled screen, when the reply is not what billing sends", async () => {
     mocks.authedFetch.mockResolvedValueOnce(new Response("<html>oops</html>", { status: 200 }));
-    await expect(billingApi.state()).rejects.toBeInstanceOf(BillingParseError);
+    await expect(billingApi.state(grant)).rejects.toBeInstanceOf(BillingParseError);
     mocks.authedFetch.mockResolvedValueOnce(json({ mode: "live" }));
-    await expect(billingApi.state()).rejects.toBeInstanceOf(BillingParseError);
+    await expect(billingApi.state(grant)).rejects.toBeInstanceOf(BillingParseError);
     mocks.authedFetch.mockResolvedValueOnce(json([]));
-    await expect(billingApi.plans()).rejects.toBeInstanceOf(BillingParseError);
+    await expect(billingApi.plans(grant)).rejects.toBeInstanceOf(BillingParseError);
   });
 
   it("is never retried by this layer: one attempt, whatever went wrong (a retried charge is a second charge)", async () => {
     const attempts: (() => Promise<unknown>)[] = [
-      () => billingApi.createCheckout({ request_id: "r", kind: "plan", plan: "pro" }),
-      () => billingApi.changePlan("r", "pro"),
-      () => billingApi.cancelScheduledChange(),
-      () => billingApi.portal(),
+      () => billingApi.createCheckout(grant, { request_id: "r", kind: "plan", plan: "pro" }),
+      () => billingApi.changePlan(grant, "r", "pro"),
+      () => billingApi.cancelScheduledChange(grant),
+      () => billingApi.portal(grant),
     ];
     for (const attempt of attempts) {
       for (const failure of [

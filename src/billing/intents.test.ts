@@ -1,11 +1,13 @@
-// A purchase's request id: kept across a retry, dropped when it is finished. Both directions matter
-// and both cost money when wrong: a lost id on a retry can make a second checkout, and a kept id
-// after success hands the next purchase the old, already-paid one.
+// A purchase's request id: kept until the server says how its purchase ended, then dropped. Both directions matter
+// and both cost money when wrong: a lost id on a retry can make a second checkout, and a kept id after the end hands
+// the next purchase the old, already-paid one. Time plays no part. Ids belong to one account on one server, and
+// writing one is billing work: it happens only under the billing grant.
 import fc from "fast-check";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { setApiBase } from "../api/config";
+import { endBilling, grantBilling } from "../test/billingKit";
 import {
-  INTENT_TTL_MS,
   __resetIntents,
   changeIntent,
   clearIntent,
@@ -15,8 +17,11 @@ import {
   topupIntent,
   type IntentStorage,
 } from "./intents";
+import { BillingClosed, type BillingGrant } from "./session";
 
 const UUID4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const STORED = "artdaddy.billing.intents.v2";
+const ME = "user_me";
 
 function memory(
   initial: Record<string, string> = {},
@@ -29,49 +34,99 @@ function memory(
   };
 }
 
-afterEach(() => __resetIntents());
+let grant: BillingGrant;
+beforeEach(() => {
+  grant = grantBilling();
+});
+afterEach(() => {
+  endBilling();
+  setApiBase(null);
+  __resetIntents();
+});
 
 describe("the id of a purchase", () => {
   it("is the same on a retry, so the server can hand back what it already made", () => {
     const store = memory();
-    const first = intentId("plan:pro", 1_000, store);
-    expect(intentId("plan:pro", 2_000, store)).toBe(first);
-    expect(intentId("plan:pro", 1_000 + INTENT_TTL_MS - 1, store)).toBe(first);
+    const first = intentId(grant, ME, "plan:pro", store);
+    expect(intentId(grant, ME, "plan:pro", store)).toBe(first);
   });
 
-  it("is new once the purchase is finished (re-sending the old id would return the old paid checkout)", () => {
+  it("is new once the server said the purchase ended (re-sending the old id would return the old paid checkout)", () => {
     const store = memory();
-    const first = intentId("topup:10", 1_000, store);
-    clearIntent("topup:10", store);
-    const second = intentId("topup:10", 1_001, store);
+    const first = intentId(grant, ME, "topup:10", store);
+    clearIntent(grant, ME, "topup:10", first, store);
+    const second = intentId(grant, ME, "topup:10", store);
     expect(second).not.toBe(first);
   });
 
-  it("is new once it is too old to matter", () => {
+  it("is never given up because time passed: there is no clock in it at all", () => {
     const store = memory();
-    const first = intentId("plan:pro", 1_000, store);
-    expect(intentId("plan:pro", 1_000 + INTENT_TTL_MS, store)).not.toBe(first);
+    const first = intentId(grant, ME, "plan:pro", store);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      for (const at of ["2026-12-10T10:11:00Z", "2027-06-01T00:00:00Z", "1999-01-01T00:00:00Z"]) {
+        vi.setSystemTime(new Date(at));
+        expect(intentId(grant, ME, "plan:pro", store), at).toBe(first);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it("is new when the clock has gone backwards (an id from the future is not trusted)", () => {
+  it("an end said about an OLD id does not drop a newer one", () => {
     const store = memory();
-    const first = intentId("plan:pro", 5_000_000, store);
-    expect(intentId("plan:pro", 1_000, store)).not.toBe(first);
+    const first = intentId(grant, ME, "plan:pro", store);
+    clearIntent(grant, ME, "plan:pro", first, store);
+    const second = intentId(grant, ME, "plan:pro", store);
+    clearIntent(grant, ME, "plan:pro", first, store); // a late word about the first purchase
+    expect(intentId(grant, ME, "plan:pro", store)).toBe(second);
   });
 
   it("is separate for separate purchases, and finishing one leaves the others alone", () => {
     const store = memory();
-    const pro = intentId(planIntent("pro"), 1, store);
-    const max = intentId(planIntent("max"), 1, store);
-    const ten = intentId(topupIntent(10), 1, store);
-    const fifty = intentId(topupIntent(50), 1, store);
+    const pro = intentId(grant, ME, planIntent("pro"), store);
+    const max = intentId(grant, ME, planIntent("max"), store);
+    const ten = intentId(grant, ME, topupIntent(10), store);
+    const fifty = intentId(grant, ME, topupIntent(50), store);
     expect(new Set([pro, max, ten, fifty]).size).toBe(4);
-    clearIntent(planIntent("pro"), store);
-    expect(intentId(planIntent("max"), 2, store)).toBe(max);
-    expect(intentId(topupIntent(10), 2, store)).toBe(ten);
-    expect(intentId(topupIntent(50), 2, store)).toBe(fifty);
-    expect(intentId(planIntent("pro"), 2, store)).not.toBe(pro);
+    clearIntent(grant, ME, planIntent("pro"), pro, store);
+    expect(intentId(grant, ME, planIntent("max"), store)).toBe(max);
+    expect(intentId(grant, ME, topupIntent(10), store)).toBe(ten);
+    expect(intentId(grant, ME, topupIntent(50), store)).toBe(fifty);
+    expect(intentId(grant, ME, planIntent("pro"), store)).not.toBe(pro);
     expect(changeIntent("pro")).not.toBe(planIntent("pro"));
+  });
+
+  it("belongs to one account: another account on this computer never gets it, nor clears it", () => {
+    const store = memory();
+    const mine = intentId(grant, ME, "plan:pro", store);
+    const theirs = intentId(grant, "user_other", "plan:pro", store);
+    expect(theirs).not.toBe(mine);
+    clearIntent(grant, "user_other", "plan:pro", mine, store);
+    clearIntent(grant, "user_other", "plan:pro", theirs, store);
+    expect(intentId(grant, ME, "plan:pro", store)).toBe(mine);
+  });
+
+  it("belongs to one server: the same account on another server gets its own", () => {
+    const store = memory();
+    const onFirst = intentId(grant, ME, "plan:pro", store);
+    setApiBase("https://other.billing.test");
+    const other = grantBilling();
+    const onSecond = intentId(other, ME, "plan:pro", store);
+    expect(onSecond).not.toBe(onFirst);
+    setApiBase(null);
+    const back = grantBilling();
+    expect(intentId(back, ME, "plan:pro", store)).toBe(onFirst);
+  });
+
+  it("is written only under the billing grant: once it ends, nothing new is written or cleared", () => {
+    const store = memory();
+    const kept = intentId(grant, ME, "plan:pro", store);
+    const before = store.items.get(STORED);
+    endBilling();
+    expect(() => intentId(grant, ME, "topup:10", store)).toThrow(BillingClosed);
+    expect(() => clearIntent(grant, ME, "plan:pro", kept, store)).toThrow(BillingClosed);
+    expect(store.items.get(STORED)).toBe(before);
   });
 
   it("is a valid version-4 UUID, and different every time one is made", () => {
@@ -88,9 +143,9 @@ describe("the id of a purchase", () => {
 
   it("survives a reload: it is read back from storage, not from memory", () => {
     const store = memory();
-    const first = intentId("plan:pro", 1_000, store);
+    const first = intentId(grant, ME, "plan:pro", store);
     const reloaded = memory(Object.fromEntries(store.items));
-    expect(intentId("plan:pro", 2_000, reloaded)).toBe(first);
+    expect(intentId(grant, ME, "plan:pro", reloaded)).toBe(first);
   });
 
   it("does not stumble on storage that holds rubbish", () => {
@@ -100,33 +155,22 @@ describe("the id of a purchase", () => {
       "null",
       "[]",
       "42",
-      '{"plan:pro":"x"}',
-      '{"plan:pro":{"id":1,"at":"no"}}',
-      '{"plan:pro":{"id":5,"at":1000}}',
-      '{"plan:pro":{"at":1000}}',
-      '{"plan:pro":null}',
+      '{"x":"x"}',
+      '{"x":{"id":1}}',
+      '{"x":{"id":""}}',
+      '{"x":{}}',
+      '{"x":null}',
     ]) {
-      const store = memory({ "artdaddy.billing.intents.v1": rubbish });
-      expect(intentId("plan:pro", 1_000, store), rubbish).toMatch(UUID4);
+      const store = memory({ [STORED]: rubbish });
+      expect(intentId(grant, ME, "plan:pro", store), rubbish).toMatch(UUID4);
     }
   });
 
   it("is read back from the webview's own storage after the page reloads (its memory is gone)", async () => {
-    const first = intentId("plan:pro", 1_000);
+    const first = intentId(grant, ME, "plan:pro");
     vi.resetModules();
     const reloaded = await import("./intents");
-    expect(reloaded.intentId("plan:pro", 2_000)).toBe(first);
-  });
-
-  it("drops the ones that have grown old while writing a new one, so storage does not fill up", () => {
-    const store = memory();
-    intentId("plan:old", 1, store);
-    intentId("plan:new", INTENT_TTL_MS + 10, store);
-    const kept = JSON.parse(store.items.get("artdaddy.billing.intents.v1")!) as Record<
-      string,
-      unknown
-    >;
-    expect(Object.keys(kept)).toEqual(["plan:new"]);
+    expect(reloaded.intentId(grant, ME, "plan:pro")).toBe(first);
   });
 
   it("a store that refuses to write still lets a retry in the same session reuse its id", () => {
@@ -141,40 +185,42 @@ describe("the id of a purchase", () => {
         throw new Error("blocked");
       },
     });
-    const first = intentId("plan:pro", 1_000);
-    expect(intentId("plan:pro", 2_000)).toBe(first);
-    clearIntent("plan:pro");
-    expect(intentId("plan:pro", 3_000)).not.toBe(first);
+    const first = intentId(grant, ME, "plan:pro");
+    expect(intentId(grant, ME, "plan:pro")).toBe(first);
+    clearIntent(grant, ME, "plan:pro", first);
+    expect(intentId(grant, ME, "plan:pro")).not.toBe(first);
   });
 
-  it("holds as a property: young ids repeat, finished ids never come back", () => {
+  it("holds as a property: an id repeats until its purchase ends, and an ended id never comes back", () => {
     fc.assert(
       fc.property(
-        fc.array(fc.constantFrom("plan:pro", "plan:max", "topup:10", "topup:25", "change:pro"), {
-          minLength: 1,
-          maxLength: 30,
-        }),
-        fc.array(fc.boolean(), { minLength: 30, maxLength: 30 }),
-        (keys, finishes) => {
+        fc.array(
+          fc.tuple(
+            fc.constantFrom("plan:pro", "plan:max", "topup:10", "topup:25", "change:pro"),
+            fc.constantFrom("user_a", "user_b"),
+            fc.boolean(),
+          ),
+          { minLength: 1, maxLength: 40 },
+        ),
+        (steps) => {
           const store = memory();
           const issued = new Map<string, string>();
-          const finished = new Set<string>();
-          let now = 1_000;
-          keys.forEach((key, i) => {
-            now += 1_000;
-            const id = intentId(key, now, store);
-            const before = issued.get(key);
-            // an id the person has not finished is the one they get again
+          const ended = new Set<string>();
+          for (const [key, account, ends] of steps) {
+            const id = intentId(grant, account, key, store);
+            const before = issued.get(`${account} ${key}`);
             if (before !== undefined) expect(id).toBe(before);
-            // a finished id is never handed out again
-            expect(finished.has(id) && before === undefined).toBe(false);
-            issued.set(key, id);
-            if (finishes[i]) {
-              clearIntent(key, store);
-              issued.delete(key);
-              finished.add(id);
+            expect(ended.has(id)).toBe(false);
+            issued.set(`${account} ${key}`, id);
+            if (ends) {
+              clearIntent(grant, account, key, id, store);
+              issued.delete(`${account} ${key}`);
+              ended.add(id);
             }
-          });
+          }
+          // and no id was ever handed to two accounts
+          const all = [...issued.values(), ...ended];
+          expect(new Set(all).size).toBe(all.length);
         },
       ),
       { numRuns: 200 },

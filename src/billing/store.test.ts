@@ -1,6 +1,6 @@
 // The billing store: every rule that touches money, driven through a fake server built from the
 // payloads the real service produced. What is asserted is what was SENT (which request id, how many
-// times) and what the person is left looking at, not how the store arranges its own variables.
+// times, under which grant) and what the person is left looking at, not how the store arranges its own variables.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({ captureError: vi.fn() }));
@@ -18,22 +18,27 @@ import {
   TOPUP_READY,
   UPGRADE,
   deferred,
+  endBilling,
+  grantBilling,
   harness,
   loaded,
   samples,
   stateOf,
 } from "../test/billingKit";
 import { BillingError } from "./errors";
-import { __resetIntents, INTENT_TTL_MS } from "./intents";
+import { __resetIntents } from "./intents";
 import { BillingParseError } from "./parse";
-import { signatureOf } from "./store";
+import { checkoutEnded, signatureOf } from "./store";
 import type { BillingState, CheckoutView } from "./types";
 
 beforeEach(() => __resetIntents());
 afterEach(() => {
   mocks.captureError.mockReset();
+  endBilling();
   __resetIntents();
 });
+
+const HOUR = 60 * 60 * 1000;
 
 describe("opening the screen", () => {
   it("shows the fast read, then asks the server to look at Dodo (which finds a missed notification)", async () => {
@@ -56,6 +61,62 @@ describe("opening the screen", () => {
     expect(h.s().loading).toBe(false);
     expect(h.api.refresh).not.toHaveBeenCalled();
   });
+
+  it("every request goes under the grant billing was opened with", async () => {
+    const h = harness();
+    await h.s().load();
+    await vi.waitFor(() => expect(h.api.refresh).toHaveBeenCalled());
+    for (const call of [
+      ...h.api.plans.mock.calls,
+      ...h.api.state.mock.calls,
+      ...h.api.refresh.mock.calls,
+    ])
+      expect(call[0]).toBe(h.grant);
+  });
+});
+
+describe("with billing closed, the store does nothing at all", () => {
+  it("no read, no purchase, no payment page, and nothing written", async () => {
+    const h = harness();
+    endBilling();
+    await h.s().load();
+    await h.s().refresh({ force: true });
+    await h.s().buyPlan("pro");
+    await h.s().buyTopup(20);
+    await h.s().previewChange("max");
+    await h.s().keepPlan();
+    await h.s().openPortal();
+    await h.s().continueUpgrade();
+    for (const call of Object.values(h.api)) expect(call).not.toHaveBeenCalled();
+    expect(h.openLink).not.toHaveBeenCalled();
+    expect(localStorage.length).toBe(0);
+    expect(h.s()).toMatchObject({ plans: null, state: null, busy: null, error: null });
+  });
+
+  it("a grant that ends empties the screen at once, and an answer still out is dropped", async () => {
+    const h = await loaded(STATE_SUBSCRIBED);
+    const gate = deferred<BillingState>();
+    h.api.refresh.mockReturnValueOnce(gate.promise);
+    const reading = h.s().refresh({ force: true });
+    endBilling();
+    expect(h.s()).toMatchObject({ plans: null, state: null, busy: null });
+    gate.resolve(STATE_NEW);
+    await reading;
+    expect(h.s().state).toBeNull();
+    expect(h.onChanged).not.toHaveBeenCalled();
+  });
+
+  it("work from before a new grant never commits under it (the old grant does not come back)", async () => {
+    const h = await loaded();
+    const gate = deferred<CheckoutView>();
+    h.api.createCheckout.mockReturnValueOnce(gate.promise);
+    const buying = h.s().buyPlan("pro");
+    grantBilling(); // billing closed and opened again: a new grant
+    gate.resolve(READY);
+    await buying;
+    expect(h.openLink).not.toHaveBeenCalled();
+    expect(h.s().waiting).toBeNull();
+  });
 });
 
 describe("buying a plan", () => {
@@ -63,9 +124,10 @@ describe("buying a plan", () => {
     const h = await loaded();
     await h.s().buyPlan("pro");
     expect(h.api.createCheckout).toHaveBeenCalledWith(
+      h.grant,
       expect.objectContaining({ kind: "plan", plan: "pro" }),
     );
-    expect(h.openLink).toHaveBeenCalledWith(READY.checkout_url);
+    expect(h.openLink).toHaveBeenCalledWith(READY.checkout_url, h.grant);
     expect(h.s().waiting).not.toBeNull();
     expect(h.s().error).toBeNull();
     expect(h.s().busy).toBeNull();
@@ -102,23 +164,48 @@ describe("buying a plan", () => {
     expect(second).toBe(first);
   });
 
-  it("a LATER purchase (after the page was opened) is a new request with a new id", async () => {
+  it("time alone never replaces an id: a retry hours (or a clock set back) later re-sends it", async () => {
+    const h = await loaded();
+    h.api.createCheckout.mockRejectedValue(new BillingError(0, "network", "down"));
+    await h.s().buyPlan("pro");
+    h.advance(11 * 60 * 1000);
+    await h.s().buyPlan("pro");
+    h.advance(30 * 24 * HOUR);
+    await h.s().buyPlan("pro");
+    h.advance(-60 * 24 * HOUR);
+    await h.s().buyPlan("pro");
+    expect(new Set(h.idsSent()).size).toBe(1);
+  });
+
+  it("opening the payment page does not end the purchase: buying it again re-sends its id", async () => {
     const h = await loaded();
     await h.s().buyPlan("pro");
     h.s().stopWaiting();
     await h.s().buyPlan("pro");
     const [first, second] = h.idsSent();
-    expect(second).not.toBe(first);
+    expect(second).toBe(first);
   });
 
-  it("an id older than its few minutes is not re-sent", async () => {
+  it("each account keeps its own ids: another account never sends this one's", async () => {
     const h = await loaded();
-    h.api.createCheckout.mockRejectedValueOnce(new BillingError(0, "network", "down"));
+    h.api.createCheckout.mockRejectedValue(new BillingError(0, "network", "down"));
     await h.s().buyPlan("pro");
-    h.advance(INTENT_TTL_MS + 1);
+    h.signInAs("someone_else");
     await h.s().buyPlan("pro");
-    const [first, second] = h.idsSent();
-    expect(second).not.toBe(first);
+    h.signInAs("user_test");
+    await h.s().buyPlan("pro");
+    const [mine, theirs, mineAgain] = h.idsSent();
+    expect(theirs).not.toBe(mine);
+    expect(mineAgain).toBe(mine);
+  });
+
+  it("buys nothing while the account is not known yet, and says so", async () => {
+    const h = await loaded();
+    h.signInAs(null);
+    await h.s().buyPlan("pro");
+    expect(h.api.createCheckout).not.toHaveBeenCalled();
+    expect(h.s().error).toMatch(/couldn't confirm your account/);
+    expect(localStorage.length).toBe(0);
   });
 
   it("different plans are different purchases", async () => {
@@ -139,6 +226,30 @@ describe("buying a plan", () => {
     await h.s().buyPlan("pro");
     const [first, second] = h.idsSent();
     expect(second).toBe(first);
+  });
+
+  it("a page that finishes opening after the screen was reset writes nothing and keeps the id", async () => {
+    const h = await loaded();
+    const opening = deferred<boolean>();
+    h.openLink.mockReturnValueOnce(opening.promise);
+    const buying = h.s().buyPlan("pro");
+    await vi.waitFor(() => expect(h.openLink).toHaveBeenCalled());
+    const kept = JSON.stringify({ ...localStorage });
+    h.s().reset();
+    opening.resolve(true);
+    await buying;
+    expect(h.s()).toMatchObject({ waiting: null, error: null, notice: null, busy: null });
+    expect(JSON.stringify({ ...localStorage })).toBe(kept);
+    // and a page that failed to open after the reset says nothing either
+    const h2 = await loaded();
+    const failing = deferred<boolean>();
+    h2.openLink.mockReturnValueOnce(failing.promise);
+    const again = h2.s().buyPlan("pro");
+    await vi.waitFor(() => expect(h2.openLink).toHaveBeenCalled());
+    endBilling();
+    failing.resolve(false);
+    await again;
+    expect(h2.s().error).toBeNull();
   });
 
   it("a payment page already paid is not opened again, and the account is read at once", async () => {
@@ -174,15 +285,22 @@ describe("buying a plan", () => {
     expect(second).toBe(first);
   });
 
-  it("a failed payment attempt opens the same page again so the person can pay again", async () => {
-    const h = await loaded();
-    h.api.createCheckout.mockResolvedValueOnce({
-      ...READY,
-      payment_id: "pay_1",
-      payment_status: "failed",
-    });
-    await h.s().buyPlan("pro");
-    expect(h.openLink).toHaveBeenCalledWith(READY.checkout_url);
+  it("a payment that failed without taking money ends that purchase: no dead page opens, the next try is new", async () => {
+    for (const status of ["failed", "cancelled"]) {
+      const h = await loaded();
+      h.api.createCheckout.mockResolvedValueOnce({
+        ...READY,
+        payment_id: "pay_1",
+        payment_status: status,
+      });
+      await h.s().buyPlan("pro");
+      expect(h.openLink, status).not.toHaveBeenCalled();
+      expect(h.s().error, status).toMatch(/didn't go through/);
+      await h.s().buyPlan("pro");
+      const [first, second] = h.idsSent();
+      expect(second, status).not.toBe(first);
+      __resetIntents();
+    }
   });
 
   it("an outright rejection is told as such and the next try is a new request", async () => {
@@ -197,6 +315,62 @@ describe("buying a plan", () => {
   });
 });
 
+describe("a purchase landing settles its id by asking the server", () => {
+  it("once the account changes, the checkout is read by its id; paid, the next purchase is new", async () => {
+    const h = await loaded();
+    await h.s().buyPlan("pro");
+    const [id] = h.idsSent();
+    h.api.checkout.mockResolvedValueOnce({ ...PAID, request_id: id });
+    h.api.refresh.mockResolvedValue(STATE_SUBSCRIBED);
+    await h.s().refresh({ force: true });
+    expect(h.s().notice).toMatch(/account has been updated/);
+    await vi.waitFor(() => expect(h.api.checkout).toHaveBeenCalledWith(h.grant, id));
+    await vi.waitFor(() => expect(JSON.stringify({ ...localStorage })).not.toContain(id));
+    await h.s().buyPlan("pro");
+    expect(h.idsSent()[1]).not.toBe(id);
+  });
+
+  it("if the server says it has not ended (or does not answer), the id stays", async () => {
+    for (const answer of ["unpaid", "unreachable"] as const) {
+      const h = await loaded();
+      await h.s().buyPlan("pro");
+      const [id] = h.idsSent();
+      if (answer === "unpaid") h.api.checkout.mockResolvedValueOnce(READY);
+      else h.api.checkout.mockRejectedValueOnce(new BillingError(0, "network", "down"));
+      h.api.refresh.mockResolvedValue(STATE_SUBSCRIBED);
+      await h.s().refresh({ force: true });
+      await vi.waitFor(() => expect(h.api.checkout).toHaveBeenCalled());
+      await h.s().buyPlan("pro");
+      expect(h.idsSent()[1], answer).toBe(id);
+      __resetIntents();
+    }
+  });
+
+  it("what counts as ended: paid, refused outright, or failed without money, and nothing else", () => {
+    const view = (over: Partial<CheckoutView>): CheckoutView => ({ ...READY, ...over });
+    expect(checkoutEnded(view({ payment_status: "succeeded" }))).toBe(true);
+    expect(checkoutEnded(view({ payment_status: "failed" }))).toBe(true);
+    expect(checkoutEnded(view({ payment_status: "cancelled" }))).toBe(true);
+    expect(checkoutEnded(view({ state: "rejected", checkout_url: null }))).toBe(true);
+    for (const status of [
+      null,
+      "processing",
+      "requires_payment_method",
+      "requires_customer_action",
+    ])
+      expect(checkoutEnded(view({ payment_status: status })), String(status)).toBe(false);
+    for (const state of [
+      "pending",
+      "preparing",
+      "dispatching",
+      "retryable",
+      "unknown",
+      "ready",
+    ] as const)
+      expect(checkoutEnded(view({ state })), state).toBe(false);
+  });
+});
+
 describe("a checkout the server cannot yet vouch for", () => {
   it("is READ by its own id (the server says never to start a new one), and opened if it turns out ready", async () => {
     const h = await loaded();
@@ -206,8 +380,8 @@ describe("a checkout the server cannot yet vouch for", () => {
     h.api.checkout.mockResolvedValueOnce(READY);
     await h.s().buyPlan("pro");
     const [id] = h.idsSent();
-    expect(h.api.checkout).toHaveBeenCalledWith(id);
-    expect(h.openLink).toHaveBeenCalledWith(READY.checkout_url);
+    expect(h.api.checkout).toHaveBeenCalledWith(h.grant, id);
+    expect(h.openLink).toHaveBeenCalledWith(READY.checkout_url, h.grant);
     expect(h.s().error).toBeNull();
   });
 
@@ -233,6 +407,10 @@ describe("a checkout the server cannot yet vouch for", () => {
       expect(h.openLink, state).not.toHaveBeenCalled();
       expect(h.s().error, state).toMatch(/couldn't confirm/);
       expect(h.s().waiting, state).toBeNull();
+      await h.s().buyPlan("pro");
+      const [first, second] = h.idsSent();
+      expect(second, state).toBe(first);
+      __resetIntents();
     }
   });
 
@@ -251,9 +429,10 @@ describe("topping up", () => {
     h.api.createCheckout.mockResolvedValueOnce(TOPUP_READY);
     await h.s().buyTopup(25);
     expect(h.api.createCheckout).toHaveBeenCalledWith(
+      h.grant,
       expect.objectContaining({ kind: "topup", topup_usd: 25 }),
     );
-    expect(h.openLink).toHaveBeenCalledWith(TOPUP_READY.checkout_url);
+    expect(h.openLink).toHaveBeenCalledWith(TOPUP_READY.checkout_url, h.grant);
   });
 
   it("a retry of the same amount repeats its id; another amount is another purchase", async () => {
@@ -404,7 +583,7 @@ describe("changing plan", () => {
   it("shows what it would do first, and does nothing until it is confirmed", async () => {
     const h = await loaded(STATE_SUBSCRIBED);
     await h.s().previewChange("max");
-    expect(h.api.previewChange).toHaveBeenCalledWith("max");
+    expect(h.api.previewChange).toHaveBeenCalledWith(h.grant, "max");
     expect(h.s().preview).toEqual(PREVIEW_UPGRADE);
     expect(h.api.changePlan).not.toHaveBeenCalled();
     h.s().dismissPreview();
@@ -418,8 +597,8 @@ describe("changing plan", () => {
     await h.s().previewChange("max");
     await h.s().confirmChange();
     expect(h.api.changePlan).toHaveBeenCalledTimes(1);
-    expect(h.api.changePlan.mock.calls[0][1]).toBe(PREVIEW_UPGRADE.to_plan);
-    expect(h.openLink).toHaveBeenCalledWith(UPGRADE.payment_link);
+    expect(h.api.changePlan.mock.calls[0][2]).toBe(PREVIEW_UPGRADE.to_plan);
+    expect(h.openLink).toHaveBeenCalledWith(UPGRADE.payment_link, h.grant);
     expect(h.s().waiting).not.toBeNull();
     expect(h.s().preview).toBeNull();
   });
@@ -435,23 +614,39 @@ describe("changing plan", () => {
     expect(h.s().notice).toMatch(/keep your current plan until then/);
   });
 
-  it("a retry after a failure re-sends the same change id; after success it does not", async () => {
+  it("a change the server could not confirm keeps its id however long it takes; once made, the next is new", async () => {
     const h = await loaded(STATE_SUBSCRIBED);
-    h.api.changePlan.mockRejectedValueOnce(
-      new BillingError(409, "billing_change_unresolved", "unknown"),
-    );
+    h.api.changePlan
+      .mockRejectedValueOnce(new BillingError(409, "billing_change_unresolved", "unknown"))
+      .mockRejectedValueOnce(new BillingError(0, "timeout", "timed out"));
+    for (let i = 0; i < 3; i++) {
+      await h.s().previewChange("max");
+      await h.s().confirmChange();
+      h.advance(2 * 24 * HOUR);
+    }
     await h.s().previewChange("max");
     await h.s().confirmChange();
-    await h.s().previewChange("max");
-    await h.s().confirmChange();
-    await h.s().previewChange("max");
-    await h.s().confirmChange();
-    const ids = h.api.changePlan.mock.calls.map((c) => c[0]);
-    expect(ids[1]).toBe(ids[0]); // the server says: read the status, never use a new id
-    expect(ids[2]).not.toBe(ids[1]); // that one succeeded: the next change is a new decision
+    const ids = h.api.changePlan.mock.calls.map((c) => c[1]);
+    // the server says: read the status, never use a new id (and it keeps no status route of its own for a change)
+    expect(ids[1]).toBe(ids[0]);
+    expect(ids[2]).toBe(ids[0]);
+    expect(ids[3]).not.toBe(ids[2]); // that one was made: the next change is a new decision
   });
 
-  it("an unresolved change closes the preview, re-reads the account and says to check the plan", async () => {
+  it("a reply that is not a finished change keeps the id and says to check later", async () => {
+    const h = await loaded(STATE_SUBSCRIBED);
+    h.api.changePlan.mockResolvedValueOnce({ ...UPGRADE, state: "unknown", payment_link: null });
+    await h.s().previewChange("max");
+    await h.s().confirmChange();
+    expect(h.openLink).not.toHaveBeenCalled();
+    expect(h.s().error).toMatch(/check your plan again later/);
+    await h.s().previewChange("max");
+    await h.s().confirmChange();
+    const ids = h.api.changePlan.mock.calls.map((c) => c[1]);
+    expect(ids[1]).toBe(ids[0]);
+  });
+
+  it("an unresolved change closes the preview, re-reads the account and says to check again later", async () => {
     const h = await loaded(STATE_SUBSCRIBED);
     h.api.changePlan.mockRejectedValueOnce(
       new BillingError(409, "billing_change_unresolved", "unknown"),
@@ -460,7 +655,7 @@ describe("changing plan", () => {
     await h.s().previewChange("max");
     await h.s().confirmChange();
     expect(h.s().preview).toBeNull();
-    expect(h.s().error).toMatch(/Check your plan below/);
+    expect(h.s().error).toMatch(/check your plan again later/);
     await vi.waitFor(() => expect(h.api.refresh).toHaveBeenCalled());
   });
 
@@ -488,6 +683,7 @@ describe("changing plan", () => {
     await h.s().continueUpgrade();
     expect(h.openLink).toHaveBeenCalledWith(
       stateOf("state_pending_upgrade").pending_change!.payment_link,
+      h.grant,
     );
     expect(h.s().waiting).not.toBeNull();
   });
@@ -503,7 +699,10 @@ describe("the billing portal", () => {
   it("opens the page the server made", async () => {
     const h = await loaded(STATE_SUBSCRIBED);
     await h.s().openPortal();
-    expect(h.openLink).toHaveBeenCalledWith((samples.portal as { portal_url: string }).portal_url);
+    expect(h.openLink).toHaveBeenCalledWith(
+      (samples.portal as { portal_url: string }).portal_url,
+      h.grant,
+    );
     expect(h.s().error).toBeNull();
   });
 
@@ -536,6 +735,19 @@ describe("signing out while something is in flight", () => {
     expect(h.s().error).toBeNull();
     expect(h.s().waiting).toBeNull();
     expect(h.s().busy).toBeNull();
+  });
+
+  it("drops an answer that arrives after billing ended (a sign-out, a change of server): nothing opens", async () => {
+    const h = await loaded();
+    const gate = deferred<CheckoutView>();
+    h.api.createCheckout.mockReturnValueOnce(gate.promise);
+    const buying = h.s().buyPlan("pro");
+    endBilling();
+    gate.resolve({ ...PAID });
+    await buying;
+    expect(h.openLink).not.toHaveBeenCalled();
+    expect(h.s()).toMatchObject({ notice: null, error: null, waiting: null, busy: null });
+    expect(h.api.refresh).not.toHaveBeenCalled();
   });
 
   it("drops a FAILURE that arrives after the reset too: the next account is not shown the last one's error", async () => {
@@ -633,5 +845,17 @@ describe("reporting", () => {
     await h.s().buyPlan("pro");
     expect(h.s().error).toBe("Something went wrong. Please try again.");
     expect(mocks.captureError).toHaveBeenCalledTimes(1);
+  });
+
+  it("never reports or shows an action that billing closing stopped", async () => {
+    const h = await loaded();
+    const gate = deferred<CheckoutView>();
+    h.api.createCheckout.mockReturnValueOnce(gate.promise);
+    const buying = h.s().buyPlan("pro");
+    endBilling();
+    gate.reject(new Error("the connection went away with the account"));
+    await buying;
+    expect(mocks.captureError).not.toHaveBeenCalled();
+    expect(h.s().error).toBeNull();
   });
 });

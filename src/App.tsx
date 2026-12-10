@@ -1,5 +1,5 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
-import { Route, Routes, useLocation, useParams } from "react-router-dom";
+import { Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
 
 import AuthProvider from "./components/AuthProvider";
 import ProfilePage from "./components/ProfilePage";
@@ -21,7 +21,8 @@ import { asProjectId } from "./project/types";
 import { useCloseCoordinator } from "./store/closeCoordinator";
 import { useEditor } from "./store/editor";
 import { hasFreshAccessToken } from "./api/desktopAuth";
-import { getUsage, subscribeUsage } from "./api/usage";
+import { subscribeUsage } from "./api/usage";
+import { billingGrant } from "./billing/session";
 import { installUpdate } from "./update/updater";
 import { flushAgentEventsForExit } from "./api/agentEvents";
 import { flushEditorEventsForExit } from "./api/editorEvents";
@@ -37,14 +38,19 @@ export default function App() {
   const compatibility = useCompatibility((state) => state.status);
   const workAllowed = platform.name !== "tauri" || compatibility === "allowed";
   const location = useLocation();
+  const navigate = useNavigate();
   const editingLocation = useRef(location);
   if (workAllowed) editingLocation.current = location;
-  // Billing exists in the app only once the server says paid plans are open for this account (src/api/usage.ts).
-  // Until then nothing of it is mounted, so the app is exactly what it was. Once seen, its screen stays reachable for
-  // the rest of the run: a person on it when billing closes is told so instead of being left on an empty page.
-  const billing = useSyncExternalStore(subscribeUsage, () => getUsage().billing !== undefined);
-  const billingSeen = useRef(false);
-  if (billing) billingSeen.current = true;
+  // Billing exists in the app only while the current server says paid plans are open for the signed-in account
+  // (src/billing/session.ts). Until then nothing of it is mounted, so the app is exactly what it was; and when it
+  // ends (a sign-out, a change of server, billing closing) its screen goes, and the app leaves it for its home screen.
+  const billing = useSyncExternalStore(subscribeUsage, () => billingGrant() !== null);
+  const billingWasOpen = useRef(false);
+  useEffect(() => {
+    if (billing) billingWasOpen.current = true;
+    else if (billingWasOpen.current && location.pathname === "/billing")
+      navigate("/", { replace: true });
+  }, [billing, location.pathname, navigate]);
   // On desktop Tauri owns file drops, so they arrive as PATHS and are routed to whatever zone is
   // under the cursor — and the page must NOT claim the drag, or macOS delivers a preview image
   // to the webview instead of the file to Tauri. On web there is no such handler: keep blocking
@@ -223,7 +229,7 @@ export default function App() {
             <Routes location={editingLocation.current}>
               <Route path="/" element={<Shell projectId={null} />} />
               <Route path="/profile" element={<ProfilePage />} />
-              {billingSeen.current && <Route path="/billing" element={<BillingPage />} />}
+              {billing && <Route path="/billing" element={<BillingPage />} />}
               <Route path="/p/:projectId" element={<ShellRoute />} />
             </Routes>
           </div>

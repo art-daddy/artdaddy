@@ -57,7 +57,8 @@ import AccountMenu from "../components/AccountMenu";
 import DiscordCreditsCta from "../components/DiscordCreditsCta";
 import ProfilePage from "../components/ProfilePage";
 import StatusBar from "../components/StatusBar";
-import { __resetBillingRequests, getBillingRequest } from "./returnLink";
+import { endBilling, grantBilling } from "../test/billingKit";
+import { __resetBillingRequests, billingRequestVersion, takeBillingRequest } from "./returnLink";
 
 const usageWith = (extra: Partial<UsageState> = {}): UsageState => ({
   metered: true,
@@ -79,13 +80,17 @@ function Where() {
   return <span data-testid="where">{useLocation().pathname}</span>;
 }
 
+// The screens here read the usage stand-in above; a request to show billing is made under the grant (src/billing/
+// session.ts), held throughout so that only what each screen does decides whether one is made.
 beforeEach(() => {
   mocks.usage = usageWith();
   mocks.openDiscord.mockReset();
+  grantBilling();
 });
 afterEach(() => {
   mocks.listeners.clear();
   __resetBillingRequests();
+  endBilling();
 });
 
 describe("the out-of-credits offer", () => {
@@ -94,7 +99,7 @@ describe("the out-of-credits offer", () => {
     fireEvent.click(screen.getByRole("button", { name: "Join our Discord" }));
     expect(mocks.openDiscord).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("button", { name: /get more credits/i })).toBeNull();
-    expect(getBillingRequest().version).toBe(0);
+    expect(billingRequestVersion()).toBe(0);
   });
 
   it("is the plans screen for an account the server says can buy, and not Discord", () => {
@@ -103,7 +108,7 @@ describe("the out-of-credits offer", () => {
     expect(screen.queryByRole("button", { name: "Join our Discord" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
     expect(mocks.openDiscord).not.toHaveBeenCalled();
-    expect(getBillingRequest()).toEqual({ version: 1, kind: "open" });
+    expect(takeBillingRequest()).toMatchObject({ version: 1, kind: "open" });
   });
 
   it("changes with the account, live (billing opening for it, or going away on sign-out)", () => {
@@ -124,7 +129,7 @@ describe("the out-of-credits offer", () => {
     mocks.usage = usageWith({ billing: "live", over: true, globalPaused: true });
     const { container } = render(<DiscordCreditsCta />);
     expect(container.innerHTML).toBe("");
-    expect(getBillingRequest().version).toBe(0);
+    expect(billingRequestVersion()).toBe(0);
   });
 });
 
@@ -136,7 +141,7 @@ describe("the status bar at zero", () => {
     render(<StatusBar />);
     fireEvent.click(screen.getByRole("button", { name: "0 cr — Join our Discord to get more" }));
     expect(mocks.openDiscord).toHaveBeenCalledTimes(1);
-    expect(getBillingRequest().version).toBe(0);
+    expect(billingRequestVersion()).toBe(0);
   });
 
   it("is the plans screen for an account the server says can buy, and keeps the numbers on hover", () => {
@@ -147,7 +152,7 @@ describe("the status bar at zero", () => {
     expect(button).toHaveAttribute("title", "100 / 100 credits used");
     fireEvent.click(button);
     expect(mocks.openDiscord).not.toHaveBeenCalled();
-    expect(getBillingRequest()).toEqual({ version: 1, kind: "open" });
+    expect(takeBillingRequest()).toMatchObject({ version: 1, kind: "open" });
   });
 
   it("still says AI is paused for everyone, and offers nothing, whether billing is open or not", () => {

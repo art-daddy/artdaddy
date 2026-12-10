@@ -1,13 +1,18 @@
-// The request id of a purchase, kept across a retry.
+// The request id of a purchase, kept until the server says how the purchase ended.
 //
-// Every request that creates something at Dodo carries a UUID the person's intent owns. When an
-// answer is lost (a dropped connection, a timeout, the app closing), the same UUID goes out again
-// and the server hands back what it made, instead of making a second checkout. A NEW intent gets a
-// new UUID. So an id lives only as long as a retry could need it: it is dropped when the request
-// succeeded (a later purchase of the same thing is a different intent, and re-sending the old id
-// would return the old, already-paid checkout) and when it is older than a few minutes.
-export const INTENT_TTL_MS = 10 * 60 * 1000;
-const STORED_INTENTS = "artdaddy.billing.intents.v1";
+// Every request that creates something at Dodo carries a UUID the person's intent owns. When an answer is lost (a
+// dropped connection, a timeout, the app closing), the same UUID goes out again and the server hands back what it made
+// (or makes it now, under that same id), instead of making a second purchase. So an id is replaced only when the
+// SERVER has said how its purchase ended: paid, refused outright, or a payment that failed without taking money (see
+// ./store.ts). Time alone never replaces it: an answer that has not come back for an hour is still an answer that may
+// have created something.
+//
+// Ids belong to the server and the account they were made for: another account on this computer, or another server,
+// never sends (or clears) them. Writing one is billing work, so it is done only under the billing grant (./session.ts),
+// checked right before the write.
+import { assertBilling, type BillingGrant } from "./session";
+
+const STORED_INTENTS = "artdaddy.billing.intents.v2";
 
 export interface IntentStorage {
   getItem(key: string): string | null;
@@ -16,7 +21,6 @@ export interface IntentStorage {
 
 interface Stored {
   id: string;
-  at: number;
 }
 
 const memoryItems = new Map<string, string>();
@@ -60,6 +64,10 @@ export function newRequestId(): string {
   ].join("-");
 }
 
+/** Where one intent of one account on one server is kept. */
+const slot = (server: string, account: string, key: string): string =>
+  JSON.stringify([server, account, key]);
+
 function read(storage: IntentStorage): Record<string, Stored> {
   try {
     const parsed: unknown = JSON.parse(storage.getItem(STORED_INTENTS) ?? "{}");
@@ -67,8 +75,7 @@ function read(storage: IntentStorage): Record<string, Stored> {
     const kept: Record<string, Stored> = {};
     for (const [key, value] of Object.entries(parsed)) {
       const v = value as Partial<Stored> | null;
-      if (v && typeof v.id === "string" && typeof v.at === "number")
-        kept[key] = { id: v.id, at: v.at };
+      if (v && typeof v.id === "string" && v.id !== "") kept[key] = { id: v.id };
     }
     return kept;
   } catch {
@@ -84,32 +91,38 @@ function write(storage: IntentStorage, entries: Record<string, Stored>): void {
   }
 }
 
-const young = (entry: Stored, now: number): boolean =>
-  now - entry.at >= 0 && now - entry.at < INTENT_TTL_MS;
-
-/** The id for this intent: the one already issued if it is still young, else a new one. */
+/** The id for this purchase: the one already issued until the server has said how it ended, else a new one. */
 export function intentId(
+  grant: BillingGrant,
+  account: string,
   key: string,
-  now: number = Date.now(),
   storage: IntentStorage = resilientStorage,
 ): string {
   const entries = read(storage);
-  const current = entries[key];
-  if (current && young(current, now)) return current.id;
-  const next: Record<string, Stored> = {};
-  for (const [k, v] of Object.entries(entries)) if (young(v, now)) next[k] = v;
-  next[key] = { id: newRequestId(), at: now };
-  write(storage, next);
-  return next[key].id;
+  const name = slot(grant.server, account, key);
+  const held = entries[name];
+  if (held) return held.id;
+  const id = newRequestId();
+  assertBilling(grant);
+  write(storage, { ...entries, [name]: { id } });
+  return id;
 }
 
-/** Forget an intent: its request finished, so the next purchase of the same thing is a new one. */
-export function clearIntent(key: string, storage: IntentStorage = resilientStorage): void {
+/** Forget an intent whose purchase the server has said is over (paid, refused outright, or failed without taking
+ *  money): the next purchase of the same thing is a new one. Only that id: one issued since is left alone. */
+export function clearIntent(
+  grant: BillingGrant,
+  account: string,
+  key: string,
+  id: string,
+  storage: IntentStorage = resilientStorage,
+): void {
   const entries = read(storage);
-  if (key in entries) {
-    delete entries[key];
-    write(storage, entries);
-  }
+  const name = slot(grant.server, account, key);
+  if (entries[name]?.id !== id) return;
+  delete entries[name];
+  assertBilling(grant);
+  write(storage, entries);
 }
 
 export const planIntent = (plan: string): string => `plan:${plan}`;

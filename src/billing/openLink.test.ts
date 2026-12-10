@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+// Opening a billing page: only a page the billing link rule allows (./linkPolicy.ts, the same rule as the desktop's),
+// on every platform, and only while billing is open under the grant it was asked under, checked last, after the
+// desktop command was loaded.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   platform: { name: "tauri" as "tauri" | "web" },
@@ -8,11 +11,16 @@ const mocks = vi.hoisted(() => ({
 vi.mock("../platform", () => ({ platform: mocks.platform }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 
+import { endBilling, grantBilling } from "../test/billingKit";
 import { RULE_PAGES, openBillingLink } from "./openLink";
 
+beforeEach(() => {
+  grantBilling();
+});
 afterEach(() => {
   mocks.platform.name = "tauri";
   mocks.invoke.mockReset();
+  endBilling();
 });
 
 describe("opening a payment page", () => {
@@ -75,5 +83,32 @@ describe("opening a payment page", () => {
       terms: "https://artdaddy.app/terms",
       refunds: "https://artdaddy.app/refunds",
     });
+  });
+});
+
+describe("only while billing is open", () => {
+  it("opens nothing, anywhere, once billing has closed", async () => {
+    endBilling();
+    expect(await openBillingLink("https://checkout.dodopayments.com/x")).toBe(false);
+    mocks.platform.name = "web";
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    expect(await openBillingLink(RULE_PAGES.pricing)).toBe(false);
+    expect(open).not.toHaveBeenCalled();
+    expect(mocks.invoke).not.toHaveBeenCalled();
+  });
+
+  it("asks the desktop nothing when billing closed while the command was being loaded", async () => {
+    const opening = openBillingLink("https://checkout.dodopayments.com/x");
+    endBilling();
+    expect(await opening).toBe(false);
+    expect(mocks.invoke).not.toHaveBeenCalled();
+  });
+
+  it("asks the desktop nothing for work from before billing was opened again (a new grant)", async () => {
+    const before = grantBilling();
+    const opening = openBillingLink("https://checkout.dodopayments.com/x", before);
+    grantBilling();
+    expect(await opening).toBe(false);
+    expect(mocks.invoke).not.toHaveBeenCalled();
   });
 });

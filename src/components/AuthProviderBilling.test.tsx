@@ -1,10 +1,11 @@
-// The deep link must NEVER reach the sign-in handler: `completeDeepLinkCallback` drops a pending
-// sign-in before it looks at what the link is, so a stray billing link would cancel a sign-in the
-// person is in the middle of (and be counted as a failed one). These tests drive the real
-// AuthProvider and the real link filter. Whether the billing screen then opens is the server's call
-// (src/billing/BillingNavigator.tsx is mounted only while billing is open).
+// The way back from a payment page, `artdaddy://billing/return`, while billing is open for the account on this server:
+// it is a nudge to show the billing screen and never reaches the sign-in handler (which drops a sign-in in progress
+// before it looks at what the link is, and counts a failed one), and it is acted on after every payment. While billing
+// is off (every server today) it is not claimed at all: it goes exactly where it went before billing existed, the
+// sign-in handler with its de-duplication, so the app behaves as it always did (src/billing/billingOff.test.tsx
+// proves that against the code before billing). These tests drive the real AuthProvider and the real link filter.
 import { render, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   handleDeepLinkCallback: vi.fn(async () => ({ ok: false }) as { ok: boolean }),
@@ -54,11 +55,17 @@ vi.mock("@tauri-apps/plugin-deep-link", () => ({
 vi.mock("../observability/sentry", () => ({ identifyUser: vi.fn() }));
 vi.mock("../api/appEvents", () => ({ reportLaunchOnce: vi.fn() }));
 
-import { __resetBillingRequests, getBillingRequest } from "../billing/returnLink";
+import { endBilling, grantBilling } from "../test/billingKit";
+import {
+  __resetBillingRequests,
+  billingRequestVersion,
+  takeBillingRequest,
+} from "../billing/returnLink";
 import AuthProvider from "./AuthProvider";
 
 afterEach(() => {
   __resetBillingRequests();
+  endBilling();
   mocks.onOpenUrlCb = null;
   mocks.startUrls = null;
   mocks.handleDeepLinkCallback.mockReset().mockResolvedValue({ ok: false });
@@ -74,12 +81,16 @@ async function mount() {
   return view;
 }
 
-describe("a link that arrives while the app is running", () => {
+describe("while billing is open, a link that arrives while the app is running", () => {
+  beforeEach(() => {
+    grantBilling();
+  });
+
   it("is a billing return: it files a request and does not touch the sign-in handler", async () => {
     await mount();
     await mocks.onOpenUrlCb!(["artdaddy://billing/return"]);
     expect(mocks.handleDeepLinkCallback).not.toHaveBeenCalled();
-    expect(getBillingRequest()).toEqual({ version: 1, kind: "return" });
+    expect(takeBillingRequest()).toMatchObject({ version: 1, kind: "return" });
   });
 
   it("is a sign-in callback: it still reaches the sign-in handler, and files no billing request", async () => {
@@ -88,7 +99,7 @@ describe("a link that arrives while the app is running", () => {
     expect(mocks.handleDeepLinkCallback).toHaveBeenCalledWith(
       "artdaddy://auth/callback?code=x&state=y",
     );
-    expect(getBillingRequest().version).toBe(0);
+    expect(billingRequestVersion()).toBe(0);
   });
 
   it("is both, in one batch: each goes where it belongs, once", async () => {
@@ -102,7 +113,7 @@ describe("a link that arrives while the app is running", () => {
     expect(mocks.handleDeepLinkCallback).toHaveBeenCalledWith(
       "artdaddy://auth/callback?code=x&state=y",
     );
-    expect(getBillingRequest().version).toBe(2);
+    expect(billingRequestVersion()).toBe(2);
   });
 
   it("does not claim a link that only looks like the billing return", async () => {
@@ -115,14 +126,14 @@ describe("a link that arrives while the app is running", () => {
       await mocks.onOpenUrlCb!([url]);
     }
     expect(mocks.handleDeepLinkCallback).toHaveBeenCalledTimes(3);
-    expect(getBillingRequest().version).toBe(0);
+    expect(billingRequestVersion()).toBe(0);
   });
 
   it("acts on the way back after every payment, though the link is the same each time", async () => {
     await mount();
     await mocks.onOpenUrlCb!(["artdaddy://billing/return"]);
     await mocks.onOpenUrlCb!(["artdaddy://billing/return"]);
-    expect(getBillingRequest()).toEqual({ version: 2, kind: "return" });
+    expect(takeBillingRequest()).toMatchObject({ version: 2, kind: "return" });
     expect(mocks.handleDeepLinkCallback).not.toHaveBeenCalled();
   });
 
@@ -135,11 +146,34 @@ describe("a link that arrives while the app is running", () => {
   });
 });
 
-describe("a link that started the app", () => {
-  it("is handled the same way (this is the common case on Windows)", async () => {
+describe("while billing is off (every server today), the return link goes where it always went", () => {
+  it("to the sign-in handler, de-duplicated like any other link, and nothing of billing is kept", async () => {
+    await mount();
+    await mocks.onOpenUrlCb!(["artdaddy://billing/return"]);
+    await mocks.onOpenUrlCb!(["artdaddy://billing/return"]);
+    expect(mocks.handleDeepLinkCallback).toHaveBeenCalledTimes(1);
+    expect(mocks.handleDeepLinkCallback).toHaveBeenCalledWith("artdaddy://billing/return");
+    expect(billingRequestVersion()).toBe(0);
+    grantBilling(); // opening billing later does not bring back a link that arrived before
+    expect(takeBillingRequest()).toBeNull();
+  });
+
+  it("the same for one that started the app before any server had said anything", async () => {
     mocks.startUrls = ["artdaddy://billing/return"];
     await mount();
-    await waitFor(() => expect(getBillingRequest().version).toBe(1));
+    await waitFor(() =>
+      expect(mocks.handleDeepLinkCallback).toHaveBeenCalledWith("artdaddy://billing/return"),
+    );
+    expect(billingRequestVersion()).toBe(0);
+  });
+});
+
+describe("a link that started the app while billing was open", () => {
+  it("is handled the same way as one that arrives while it runs", async () => {
+    grantBilling();
+    mocks.startUrls = ["artdaddy://billing/return"];
+    await mount();
+    await waitFor(() => expect(billingRequestVersion()).toBe(1));
     expect(mocks.handleDeepLinkCallback).not.toHaveBeenCalled();
   });
 });

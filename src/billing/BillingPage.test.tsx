@@ -33,6 +33,7 @@ vi.mock("./openLink", async (importOriginal) => ({
 import {
   PLANS,
   PREVIEW_DOWNGRADE,
+  endBilling,
   PREVIEW_UPGRADE,
   READY,
   STATE_NEW,
@@ -82,6 +83,7 @@ beforeEach(() => {
 afterEach(() => {
   mocks.listeners.clear();
   __resetIntents();
+  endBilling();
 });
 
 async function open(
@@ -108,35 +110,35 @@ async function open(
 const rowValue = (label: string) => screen.getByText(label).nextElementSibling?.textContent;
 
 describe("the screen exists only where billing does", () => {
-  it("says plans are not available, and asks the server nothing, when billing is not offered", async () => {
+  it("shows nothing and asks the server nothing when billing is not open", async () => {
     mocks.usage = usageWith({ billing: undefined });
     const h = harness();
-    render(
-      <MemoryRouter>
-        <BillingPage store={h.store} />
-      </MemoryRouter>,
-    );
-    expect(await screen.findByText(/aren't available right now/)).toBeInTheDocument();
-    expect(h.api.plans).not.toHaveBeenCalled();
-    expect(h.api.state).not.toHaveBeenCalled();
-    expect(
-      screen.queryByRole("button", {
-        name: /choose|upgrade|downgrade|add credits|manage billing/i,
-      }),
-    ).toBeNull();
-  });
-
-  it("says nothing about availability until the account's usage has been read", async () => {
-    mocks.usage = usageWith({ billing: undefined });
-    mocks.refreshUsage.mockReturnValue(new Promise(() => {}));
-    const h = harness();
-    render(
+    endBilling();
+    const { container } = render(
       <MemoryRouter>
         <BillingPage store={h.store} />
       </MemoryRouter>,
     );
     await act(async () => {});
-    expect(screen.queryByText(/aren't available/)).toBeNull();
+    expect(container.innerHTML).toBe("");
+    expect(h.api.plans).not.toHaveBeenCalled();
+    expect(h.api.state).not.toHaveBeenCalled();
+  });
+
+  it("listens for nothing without billing: a window focus and the clock ask the server nothing", async () => {
+    mocks.usage = usageWith({ billing: undefined });
+    const h = harness();
+    endBilling();
+    render(
+      <MemoryRouter>
+        <BillingPage store={h.store} pollDelay={() => 5} />
+      </MemoryRouter>,
+    );
+    fireEvent(window, new Event("focus"));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    for (const call of Object.values(h.api)) expect(call).not.toHaveBeenCalled();
   });
 
   it("shows a test-mode badge only in test mode", async () => {
@@ -150,10 +152,26 @@ describe("the screen exists only where billing does", () => {
   it("drops the account's plan from the screen the moment billing goes away (signing out)", async () => {
     const { h } = await open(STATE_SUBSCRIBED);
     expect(screen.getByText("Your plan")).toBeInTheDocument();
+    endBilling();
     setUsage(usageWith({ billing: undefined }));
-    expect(await screen.findByText(/aren't available right now/)).toBeInTheDocument();
     expect(screen.queryByText("Your plan")).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Plans & credits" })).toBeNull();
     expect(h.s().state).toBeNull();
+  });
+
+  it("stops listening for the window and stops the payment look-ups the moment billing goes away", async () => {
+    const { h } = await open(STATE_NEW, { pollDelay: () => 10 });
+    fireEvent.click(screen.getByRole("button", { name: "Choose Pro" }));
+    await screen.findByText(/Waiting for your payment/);
+    endBilling();
+    setUsage(usageWith({ billing: undefined }));
+    h.advance(10_000);
+    h.api.refresh.mockClear();
+    fireEvent(window, new Event("focus"));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    });
+    expect(h.api.refresh).not.toHaveBeenCalled();
   });
 
   it("forgets everything when the person leaves the page", async () => {
@@ -228,8 +246,9 @@ describe("choosing a plan", () => {
     fireEvent.click(screen.getByRole("button", { name: "Choose Pro" }));
     expect(await screen.findByText(/Waiting for your payment/)).toBeInTheDocument();
     expect(mocks.openLink).not.toHaveBeenCalledWith(expect.stringContaining("artdaddy.app"));
-    expect(h.openLink).toHaveBeenCalledWith(READY.checkout_url);
+    expect(h.openLink).toHaveBeenCalledWith(READY.checkout_url, h.grant);
     expect(h.api.createCheckout).toHaveBeenCalledWith(
+      h.grant,
       expect.objectContaining({ kind: "plan", plan: "pro" }),
     );
   });
@@ -407,7 +426,7 @@ describe("changing plan", () => {
     expect(panel).toHaveTextContent(/11500 credits/);
     expect(h.api.changePlan).not.toHaveBeenCalled();
     fireEvent.click(within(panel).getByRole("button", { name: "Continue to payment" }));
-    await waitFor(() => expect(h.openLink).toHaveBeenCalledWith(UPGRADE.payment_link));
+    await waitFor(() => expect(h.openLink).toHaveBeenCalledWith(UPGRADE.payment_link, h.grant));
     expect(screen.queryByRole("group", { name: "Confirm plan change" })).toBeNull();
   });
 
@@ -464,6 +483,7 @@ describe("changing plan", () => {
     await waitFor(() =>
       expect(h.openLink).toHaveBeenCalledWith(
         stateOf("state_pending_upgrade").pending_change!.payment_link,
+        h.grant,
       ),
     );
   });
@@ -674,6 +694,7 @@ describe("adding credits", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add credits" }));
     await waitFor(() =>
       expect(h.api.createCheckout).toHaveBeenCalledWith(
+        h.grant,
         expect.objectContaining({ kind: "topup", topup_usd: 25 }),
       ),
     );
@@ -759,6 +780,7 @@ describe("the next plan up, beside the top-up", () => {
     fireEvent.click(buy);
     await waitFor(() =>
       expect(h.api.createCheckout).toHaveBeenCalledWith(
+        h.grant,
         expect.objectContaining({ kind: "topup", topup_usd: usd }),
       ),
     );
@@ -843,6 +865,7 @@ describe("billing details and the rules", () => {
     await waitFor(() =>
       expect(h.openLink).toHaveBeenCalledWith(
         (samples.portal as { portal_url: string }).portal_url,
+        h.grant,
       ),
     );
   });

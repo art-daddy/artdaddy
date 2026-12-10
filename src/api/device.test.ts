@@ -1,6 +1,8 @@
 // The computer's hash and the rules about when and where it may go. It is OFF until the server asks for it: today's
 // server never does, so no request carries it and the desktop is never asked for it. Once a server asks, it goes only to
-// that server, only with a signed-in session, and never in place of a hash the computer cannot give.
+// that server, only with a signed-in session, and never in place of a hash the computer cannot give. And it belongs to
+// the account and server that asked: any change drops the permission AND the hash read for it, so the next account or
+// server gets a fresh read, and a read still out at the change is not handed on.
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -19,10 +21,12 @@ import {
   __resetDeviceHash,
   deviceHash,
   deviceHashWanted,
-  forgetDeviceHashAnswer,
+  devicePermit,
   isOurApi,
   noteDeviceHashAnswer,
+  type DevicePermit,
 } from "./device";
+import { identityChanged, identityEpoch } from "./identity";
 import { clearUsage, refreshUsage } from "./usage";
 
 const HASH = "a".repeat(32) + "0123456789abcdef".repeat(2);
@@ -46,23 +50,59 @@ const sent = (send: SendMock, call = 0) =>
   send.mock.calls[call][1].headers as Record<string, string>;
 const sender = () => vi.fn<(url: string, init: RequestInit) => Promise<Response>>(async () => ok());
 
+/** The server in use asks for the hash, for the account signed in now (what a /usage reply saying send does). */
+const ask = (send = true) => noteDeviceHashAnswer(send, apiBase(), identityEpoch());
+/** Asked, and the permission a request to that server now goes under. */
+const permitNow = (): DevicePermit => {
+  ask();
+  return devicePermit(`${apiBase()}/x`)!;
+};
+
 describe("deviceHash", () => {
   it("is null in a browser, and never asks the desktop", async () => {
     mocks.platform.name = "web";
-    expect(await deviceHash()).toBeNull();
+    expect(await deviceHash(permitNow())).toBeNull();
     expect(mocks.invoke).not.toHaveBeenCalled();
   });
 
   it("is the 64 hex characters the desktop answers with", async () => {
-    expect(await deviceHash()).toBe(HASH);
+    expect(await deviceHash(permitNow())).toBe(HASH);
     expect(mocks.invoke).toHaveBeenCalledWith("device_hash");
   });
 
-  it("is read once, even when several requests ask together", async () => {
-    const answers = await Promise.all([deviceHash(), deviceHash(), deviceHash()]);
+  it("is read once per permission, even when several requests ask together", async () => {
+    const permit = permitNow();
+    const answers = await Promise.all([deviceHash(permit), deviceHash(permit), deviceHash(permit)]);
     expect(answers).toEqual([HASH, HASH, HASH]);
-    expect(await deviceHash()).toBe(HASH);
+    expect(await deviceHash(permit)).toBe(HASH);
     expect(mocks.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("is read afresh under a new permission: another account, or another server", async () => {
+    expect(await deviceHash(permitNow())).toBe(HASH);
+    identityChanged(); // a sign-out, a sign-in
+    expect(await deviceHash(permitNow())).toBe(HASH);
+    setApiBase("https://other.example.com");
+    expect(await deviceHash(permitNow())).toBe(HASH);
+    expect(mocks.invoke).toHaveBeenCalledTimes(3);
+  });
+
+  it("a read still out when the permission ends is not handed to the next one", async () => {
+    let release!: (value: string) => void;
+    mocks.invoke.mockImplementationOnce(
+      () => new Promise<string>((resolve) => (release = resolve)),
+    );
+    const old = deviceHash(permitNow());
+    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledTimes(1));
+    identityChanged();
+    const next = permitNow();
+    const fresh = deviceHash(next);
+    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledTimes(2));
+    release(HASH);
+    expect(await old).toBe(HASH); // its own caller checks its permission before using it
+    expect(await fresh).toBe(HASH);
+    expect(mocks.invoke).toHaveBeenCalledTimes(2);
+    expect(devicePermit(`${apiBase()}/x`)).toBe(next);
   });
 
   it("is null for anything that is not exactly a lowercase 64-digit hash (nothing odd is sent)", async () => {
@@ -83,21 +123,23 @@ describe("deviceHash", () => {
     ]) {
       __resetDeviceHash();
       mocks.invoke.mockResolvedValue(bad);
-      expect(await deviceHash(), JSON.stringify(bad)).toBeNull();
+      expect(await deviceHash(permitNow()), JSON.stringify(bad)).toBeNull();
     }
   });
 
-  it("remembers that this computer has no usable ID (no hammering the desktop)", async () => {
+  it("remembers, while the permission lasts, that this computer has no usable ID (no hammering the desktop)", async () => {
     mocks.invoke.mockResolvedValue(null);
-    expect(await deviceHash()).toBeNull();
-    expect(await deviceHash()).toBeNull();
+    const permit = permitNow();
+    expect(await deviceHash(permit)).toBeNull();
+    expect(await deviceHash(permit)).toBeNull();
     expect(mocks.invoke).toHaveBeenCalledTimes(1);
   });
 
   it("asks again after a failed call, because the app may still have been starting", async () => {
     mocks.invoke.mockRejectedValueOnce(new Error("not ready")).mockResolvedValue(HASH);
-    expect(await deviceHash()).toBeNull();
-    expect(await deviceHash()).toBe(HASH);
+    const permit = permitNow();
+    expect(await deviceHash(permit)).toBeNull();
+    expect(await deviceHash(permit)).toBe(HASH);
   });
 });
 
@@ -189,25 +231,25 @@ describe("the switch: off until the server asks", () => {
   });
 
   it("turns on only when asked, for the server that asked, and says when it turned on", () => {
-    expect(noteDeviceHashAnswer(false)).toBe(false);
+    expect(ask(false)).toBe(false);
     expect(deviceHashWanted(`${apiBase()}/x`)).toBe(false);
-    expect(noteDeviceHashAnswer(true)).toBe(true);
+    expect(ask(true)).toBe(true);
     expect(deviceHashWanted(`${apiBase()}/x`)).toBe(true);
-    expect(noteDeviceHashAnswer(true)).toBe(false); // already on: not a new turn-on
-    expect(noteDeviceHashAnswer(false)).toBe(false);
+    expect(ask(true)).toBe(false); // already on: not a new turn-on
+    expect(ask(false)).toBe(false);
     expect(deviceHashWanted(`${apiBase()}/x`)).toBe(false);
   });
 
-  it("goes off when the account signs out, and when the app is pointed at another server", () => {
-    noteDeviceHashAnswer(true);
-    forgetDeviceHashAnswer();
+  it("goes off when the account signs out or in, and when the app is pointed at another server, even back again", () => {
+    ask();
+    identityChanged();
     expect(deviceHashWanted(`${apiBase()}/x`)).toBe(false);
 
-    noteDeviceHashAnswer(true);
+    ask();
     clearUsage();
     expect(deviceHashWanted(`${apiBase()}/x`)).toBe(false);
 
-    noteDeviceHashAnswer(true);
+    ask();
     setApiBase("https://other.example.com");
     expect(deviceHashWanted("https://other.example.com/x")).toBe(false);
     setApiBase(null);
@@ -216,20 +258,28 @@ describe("the switch: off until the server asks", () => {
 
   it("ignores an answer from a server the app no longer talks to (a reply still on its way when the server changed)", () => {
     const first = apiBase();
+    const before = identityEpoch();
     setApiBase("https://other.example.com");
-    expect(noteDeviceHashAnswer(true, first)).toBe(false);
+    expect(noteDeviceHashAnswer(true, first, before)).toBe(false);
     expect(deviceHashWanted("https://other.example.com/x")).toBe(false);
     expect(deviceHashWanted(`${first}/x`)).toBe(false);
     // The server the app now talks to is heard, and only for itself.
-    expect(noteDeviceHashAnswer(true, "https://other.example.com")).toBe(true);
+    expect(noteDeviceHashAnswer(true, "https://other.example.com", identityEpoch())).toBe(true);
     expect(deviceHashWanted("https://other.example.com/x")).toBe(true);
     expect(deviceHashWanted(`${first}/x`)).toBe(false);
+  });
+
+  it("ignores an answer sent for an account that has since signed out, even from the same server", () => {
+    const before = identityEpoch();
+    identityChanged();
+    expect(noteDeviceHashAnswer(true, apiBase(), before)).toBe(false);
+    expect(deviceHashWanted(`${apiBase()}/x`)).toBe(false);
   });
 });
 
 describe("the header on a request, once a server asked", () => {
   beforeEach(() => {
-    noteDeviceHashAnswer(true);
+    ask();
   });
 
   it("rides along with a signed-in call to that server, next to the session, under the name the server reads", async () => {
@@ -377,7 +427,7 @@ describe("the switch, as /usage sets it", () => {
       vi.fn(async () => new Response(JSON.stringify({ metered: false }), { status: 200 })),
     );
     setClerkTokenProvider(async () => "jwt-1");
-    noteDeviceHashAnswer(true);
+    ask();
     await refreshUsage();
     expect(deviceHashWanted(`${apiBase()}/usage`)).toBe(false);
   });

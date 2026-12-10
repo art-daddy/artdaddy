@@ -1,20 +1,29 @@
-// Open a payment page in the person's own browser.
+// Open a billing page (a payment page, the billing portal, one of our rule pages) in the person's own browser.
 //
-// Only a page the billing link rule allows (./linkPolicy.ts), on every platform. On the desktop this goes through a
-// command of ours whose Rust side (billing_links.rs) checks the same rule again and refuses anything else however it is
-// asked: the shell plugin's own open command is deliberately not granted to the page. In a browser build the rule here
-// is the only check. It says whether the page opened, so the screen can tell the person when it did not.
+// Billing work, so it happens only under the billing grant it was asked under (./session.ts), checked last, right
+// before the browser is asked (after the desktop command was loaded): a sign-out, a change of server or billing
+// closing in between opens nothing. And only for a page the billing link rule allows (./linkPolicy.ts), on every
+// platform: on the desktop the command's own Rust side (billing_links.rs) checks the same rule again and refuses
+// anything else however it is asked (the shell plugin's own open command is deliberately not granted to the page); in
+// a browser build this is the only check. It says whether the page opened, so the screen can tell the person when it
+// did not.
 import { platform } from "../platform";
 import { isBillingLink } from "./linkPolicy";
+import { billingAllowed, billingGrant, type BillingGrant } from "./session";
 
-export async function openBillingLink(url: string): Promise<boolean> {
+export async function openBillingLink(
+  url: string,
+  grant: BillingGrant | null = billingGrant(),
+): Promise<boolean> {
   if (!isBillingLink(url)) return false;
   if (platform.name !== "tauri") {
+    if (!billingAllowed(grant)) return false;
     window.open(url, "_blank", "noopener,noreferrer");
     return true;
   }
   try {
     const { invoke } = await import("@tauri-apps/api/core");
+    if (!billingAllowed(grant)) return false;
     await invoke("open_billing_link", { url });
     return true;
   } catch {
