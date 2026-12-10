@@ -258,6 +258,40 @@ describe("everything outside the rule keeps today's plan", () => {
     expect(short.steps).toHaveLength(2);
     expect(today(cuts(10, 20), DELIVERABLE).transport).toBeUndefined();
   });
+
+  it("a long project whose own rate is not whole (29.97, 59.94, 23.976), whatever the render counts it at and whatever rate is asked", () => {
+    // The render counts the canvas's rate cut to a whole number (29 at 29.97), and the delivered rate follows that count, so the frames a
+    // second the rule would read off the render's clock are whole and equal: the project's own rate is what is not (review of #170, S1).
+    const rates: Array<[number, number]> = [
+      [29.97, 30],
+      [59.94, 60],
+      [23.976, 24],
+    ];
+    for (const [fps, whole] of rates)
+      for (const canvas of [
+        { ...VERTICAL, fps },
+        { width: 3840, height: 2160, fps },
+      ]) {
+        const project = cuts(40, 2, canvas);
+        // The same project at the whole rate is drawn in segments: the rate alone keeps it on today's plan.
+        expect(
+          build(cuts(40, 2, { ...canvas, fps: whole })).segments?.count,
+          `${canvas.width} x ${canvas.height} at ${whole}: drawn in segments`,
+        ).toBeGreaterThan(1);
+        for (const options of [
+          DELIVERABLE,
+          { ...DELIVERABLE, fps: Math.trunc(fps) },
+          { ...DELIVERABLE, fps: whole },
+        ]) {
+          const plan = today(project, options);
+          expect(plan.transport, `${canvas.width} x ${canvas.height} at ${fps}: streamed`).toBe(
+            "partition-pipes-v1",
+          );
+          expect(plan.steps!.length, `${fps}: in more than one part`).toBeGreaterThan(1);
+          expect(plan.encoder, `${fps}: on the chip`).toBe("chip-amd");
+        }
+      }
+  });
 });
 
 describe("the ways back from a segmented export are today's commands", () => {
