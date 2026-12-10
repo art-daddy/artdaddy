@@ -3,7 +3,6 @@
 // parser stops reading, or starts trusting without checking, is caught wherever it is.
 import { describe, expect, it } from "vitest";
 
-import { UNREAD_IN_WALLET, asRead } from "../test/billingKit";
 import fixtures from "./fixtures/server.json";
 import {
   BillingParseError,
@@ -42,31 +41,26 @@ describe("the captured payloads", () => {
     for (const prefix of ["state_", "change_", "preview_"]) {
       const parse = PARSERS.find((p) => p.prefix === prefix)!.parse;
       for (const [name, sample] of group(prefix)) {
-        expect(parse(sample), name).toEqual(asRead(sample));
+        expect(parse(sample), name).toEqual(sample);
       }
     }
   });
 
-  it("read every field of the paid-credit summary the app shows, and none it does not", () => {
+  it("read every field of the paid-credit summary the server sends, checking each one", () => {
     for (const [name, sample] of group("state_")) {
       if (!sample.wallet) continue;
       const wallet = sample.wallet as Sample;
       for (const key of Object.keys(wallet)) {
         const broken = { ...sample, wallet: { ...wallet, [key]: { not: "valid" } } };
-        if (UNREAD_IN_WALLET.includes(key)) {
-          expect(
-            () => parseBillingState(broken),
-            `${name}.wallet.${key} is not read`,
-          ).not.toThrow();
-          const { [key]: _gone, ...without } = wallet;
-          expect(() => parseBillingState({ ...sample, wallet: without }), key).not.toThrow();
-        } else {
-          expect(() => parseBillingState(broken), `${name}.wallet.${key}`).toThrow(
-            BillingParseError,
-          );
-        }
+        expect(() => parseBillingState(broken), `${name}.wallet.${key}`).toThrow(BillingParseError);
       }
     }
+  });
+
+  it("ignore a field of the paid-credit summary the app does not read, whatever it holds", () => {
+    const sample = samples.state_with_topup;
+    const wallet = { ...(sample.wallet as Sample), kept_by_the_ledger: { anything: [1, 2] } };
+    expect(parseBillingState({ ...sample, wallet })).toEqual(sample);
   });
 
   it("parse the plan list and the catalogue of checkouts as the server wrote them", () => {
@@ -150,7 +144,7 @@ describe("the captured payloads", () => {
 describe("a server and an app that ship separately", () => {
   it("ignore a field the app does not know", () => {
     const newer = { ...samples.state_subscribed, a_field_from_the_future: { x: 1 } };
-    expect(parseBillingState(newer)).toEqual(asRead(samples.state_subscribed));
+    expect(parseBillingState(newer)).toEqual(samples.state_subscribed);
   });
 
   it("an older server that never says launch_eligible promises no introductory price", () => {
