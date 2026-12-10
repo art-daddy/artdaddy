@@ -109,8 +109,8 @@
 //               (speechVoiceFilter.ts) (off: as in 0.29.1: every transcription runs without the voice filter, and
 //               transcripts made with it are no longer read)
 //   segments
-//               a long export that the graphics chip encodes is drawn and encoded in segments, one after another, and
-//               the segments are joined into the file without encoding again, a key frame at each join
+//               a long export that the graphics chip encodes is drawn and encoded in segments, each into a file of
+//               its own, and the segments are joined into the file without encoding again, a key frame at each join
 //               (exportSegments.ts decides which exports: this switch only takes it away) (off: as in 0.31.0: a long
 //               export is drawn in parts and encoded once, into one file)
 //
