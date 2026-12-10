@@ -184,13 +184,17 @@ async function frames(file: string, stream: "v" | "a"): Promise<string[]> {
     .map((line) => line.split(",").at(-1)!.trim());
 }
 
-/** Every video frame's time, from the file's own packets. */
+/** Every video frame's time, from the file's own packets. (A frame that carries side data, as an encode's first frame carries its encoder's
+ *  note, gets a field more in ffprobe's csv: only the time is kept.) */
 async function times(file: string): Promise<string[]> {
   const r = await nodeRunner.run("ffprobe", [
     "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pts_time", "-of", "csv=p=0", file,
   ]); // prettier-ignore
   expect(r.code, r.stderr.slice(-600)).toBe(0);
-  return r.stdout.split(/\r?\n/).filter(Boolean);
+  return r.stdout
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => line.split(",")[0]);
 }
 
 async function duration(file: string): Promise<number> {
