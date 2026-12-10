@@ -1166,7 +1166,7 @@ impl ScratchOutput {
       temporary.disable_cleanup(false);
       tempfile::NamedTempFile::from_parts(file, temporary)
     } else {
-      tempfile::Builder::new().prefix(".tmp").tempfile_in(parent).map_err(|error| error.to_string())?
+      tempfile::Builder::new().prefix(CAPTURE_PREFIX).tempfile_in(parent).map_err(|error| error.to_string())?
     };
     Ok(Self { owned: Some((file, charge)), target: path.to_path_buf(), used, limit, failed: false,
       previous_bytes: previous, previous_exists, workspace, workspace_key: key.to_string(), tally: None })
@@ -1270,32 +1270,81 @@ fn scratch_usage(path: &Path, exclude: &Path) -> Result<(u64, u64), String> {
 }
 
 fn measured_scratch_usage(path: &Path, exclude: &Path) -> Result<allocation::Inventory, String> {
-  let volume = allocation::AllocationUnit::for_directory(path)?;
-  let mut pending = vec![path.to_path_buf()];
-  let mut bytes = 0u64;
-  let mut allocated = allocation::usage(path)?.allocated;
-  let mut entries = 0usize;
-  while let Some(directory) = pending.pop() {
-    for child in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
+  // A walk lists a folder's entries, then measures each one. The export's own transient entries can settle in between: steps
+  // that run at once (jobs/parallel.rs) install or remove their captures while another step's admission walks the same scratch,
+  // and a running export's do while another export is admitted. A walk that finds such an entry gone saw the scratch change
+  // under it, so it is taken again, whole. Anything else it cannot list or measure (a staged input, an installed part, a link,
+  // the scratch itself) fails it, as it always did.
+  let mut attempt = 1;
+  loop {
+    match walk_scratch(path, exclude) {
+      Ok(inventory) => return Ok(inventory),
+      Err(ScratchWalk::Settled(_)) if attempt < SCRATCH_WALK_ATTEMPTS => attempt += 1,
+      Err(ScratchWalk::Settled(error)) => return Err(format!("export scratch kept changing while it was measured: {error}")),
+      Err(ScratchWalk::Failed(error)) => return Err(error),
+    }
+  }
+}
+
+/// The names the export's own entries in its scratch have only while they settle: a step's captured part (`ScratchOutput`,
+/// installed under its own name when the step ends well, removed otherwise) and the streamed engine's folder (stream.rs
+/// `ManifestScratch`, removed with what it holds when its render ends).
+const CAPTURE_PREFIX: &str = ".tmp";
+const STREAM_SCRATCH_PREFIX: &str = "native-stream-";
+/// How many times one measurement of a scratch is taken again because one of those settled while it was taken.
+const SCRATCH_WALK_ATTEMPTS: usize = 8;
+
+/// Why a walk of a scratch stopped.
+enum ScratchWalk {
+  /// One of the export's own transient entries settled between being listed and being measured: it is gone now.
+  Settled(String),
+  Failed(String),
+}
+
+fn walk_scratch(path: &Path, exclude: &Path) -> Result<allocation::Inventory, ScratchWalk> {
+  let volume = allocation::AllocationUnit::for_directory(path).map_err(ScratchWalk::Failed)?;
+  let mut allocated = allocation::usage(path).map_err(ScratchWalk::Failed)?.allocated;
+  let (mut bytes, mut entries) = (0u64, 0u64);
+  // Each folder still to list, and whether it is, or lies in, a transient entry.
+  let mut pending = vec![(path.to_path_buf(), false)];
+  while let Some((directory, inside)) = pending.pop() {
+    let listing = std::fs::read_dir(&directory).map_err(|error| walk_failure(&directory, inside, error.to_string()))?;
+    for child in listing {
       entries += 1;
-      if entries > 16384 { return Err("export scratch entry budget exceeded".into()); }
-      let child = child.map_err(|error| error.to_string())?;
+      if entries > 16384 { return Err(ScratchWalk::Failed("export scratch entry budget exceeded".into())); }
+      let child = child.map_err(|error| walk_failure(&directory, inside, error.to_string()))?;
+      let child_path = child.path();
+      let name = child.file_name().to_string_lossy().into_owned();
+      let transient = inside || name.starts_with(CAPTURE_PREFIX) || name.starts_with(STREAM_SCRATCH_PREFIX);
       #[cfg(test)]
-      scratch_walk_hook(&child.path());
-      let kind = child.file_type().map_err(|error| error.to_string())?;
-      if kind.is_symlink() { return Err("export scratch cannot contain symbolic links".into()); }
+      scratch_walk_hook(&child_path);
+      let measure = |path: &Path| allocation::usage(path).map_err(|error| walk_failure(path, transient, error));
+      let overflow = |message: &str| ScratchWalk::Failed(message.into());
+      let kind = child.file_type().map_err(|error| walk_failure(&child_path, transient, error.to_string()))?;
+      if kind.is_symlink() { return Err(ScratchWalk::Failed("export scratch cannot contain symbolic links".into())); }
       if kind.is_dir() {
-        allocated = allocated.checked_add(allocation::usage(&child.path())?.allocated).ok_or("scratch allocation size overflow")?;
-        pending.push(child.path());
+        allocated = allocated.checked_add(measure(&child_path)?.allocated).ok_or_else(|| overflow("scratch allocation size overflow"))?;
+        pending.push((child_path, transient));
       }
-      else if kind.is_file() && child.path() != exclude {
-        let usage = allocation::usage(&child.path())?;
-        bytes = bytes.checked_add(usage.bytes).ok_or("scratch size overflow")?;
-        allocated = allocated.checked_add(usage.allocated).ok_or("scratch allocation size overflow")?;
+      else if kind.is_file() && child_path != exclude {
+        let usage = measure(&child_path)?;
+        bytes = bytes.checked_add(usage.bytes).ok_or_else(|| overflow("scratch size overflow"))?;
+        allocated = allocated.checked_add(usage.allocated).ok_or_else(|| overflow("scratch allocation size overflow"))?;
       }
     }
   }
-  Ok(allocation::Inventory { bytes, allocated, entries: entries as u64 + 1, volume })
+  Ok(allocation::Inventory { bytes, allocated, entries: entries + 1, volume })
+}
+
+/// What a walk that could not list or measure `path` met: a transient entry that is gone now settled while the walk ran;
+/// anything else fails the walk.
+fn walk_failure(path: &Path, transient: bool, error: String) -> ScratchWalk {
+  if transient && gone(path) { ScratchWalk::Settled(error) } else { ScratchWalk::Failed(error) }
+}
+
+/// Nothing is at `path` any more.
+fn gone(path: &Path) -> bool {
+  std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// What a test runs inside every walk of a scratch, with each entry the walk has listed and is about to measure: a test holds a
@@ -1501,7 +1550,13 @@ impl Supervisor {
           Ok(metadata) if metadata.is_file() => {
             #[cfg(test)]
             scratch_walk_hook(path);
-            let usage = allocation::usage(path)?;
+            // An export file removed between the two looks (a copy's pending output, removed when the copy fails or is cancelled,
+            // outside the lock this runs under): absent here, as the branch below takes a file that is not there.
+            let usage = match allocation::usage(path) {
+              Ok(usage) => usage,
+              Err(_) if gone(path) => continue,
+              Err(error) => return Err(error),
+            };
             bytes = bytes.checked_add(usage.bytes).ok_or("export staging size overflow")?;
             allocated = allocated.checked_add(usage.allocated).ok_or("export staging allocation size overflow")?;
             count += 1;
