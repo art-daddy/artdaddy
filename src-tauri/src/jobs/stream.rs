@@ -20,6 +20,8 @@ type Observer = Arc<dyn Fn(ProcEvent) + Send + Sync>;
 
 struct ManifestScratch {
   owned: Option<(tempfile::TempDir, super::workspace::Charge)>,
+  /// The export's record that the folder is its own (`super::TRANSIENTS`), dropped with this, once the folder has settled.
+  _transient: super::TransientEntry,
 }
 
 impl ManifestScratch {
@@ -27,8 +29,9 @@ impl ManifestScratch {
     let usage = super::measured_scratch_usage(cwd, Path::new(""))?;
     workspace.account_allocated(key, usage)?;
     let charge = workspace.reserve_in(key, 0, entries, usage.volume)?;
-    let directory = tempfile::Builder::new().prefix(super::STREAM_SCRATCH_PREFIX).tempdir_in(cwd).map_err(|error| error.to_string())?;
-    let scratch = Self { owned: Some((directory, charge)) };
+    let directory = tempfile::Builder::new().prefix("native-stream-").tempdir_in(cwd).map_err(|error| error.to_string())?;
+    let transient = super::TransientEntry::own(directory.path());
+    let scratch = Self { owned: Some((directory, charge)), _transient: transient };
     #[cfg(unix)]
     {
       use std::os::unix::fs::PermissionsExt;
@@ -787,6 +790,31 @@ mod tests {
     fresh.close().unwrap();
     workspace.release_root(&fresh_key);
     assert_eq!(workspace.available_bytes(), cap);
+  }
+
+  // art-daddy/backlog#474 P3, review round 3: a streamed render's folder is one of the export's own transient entries by the
+  // export's records, from when it is made until it has been removed. A walk of its scratch that lists it and then finds it
+  // removed (its render ended in between) measures the scratch as it is now, as a walk after the removal does.
+  #[test]
+  fn a_walk_measures_through_a_streamed_renders_folder_being_removed() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("segments.ffconcat"), [b'c'; 100]).unwrap();
+    let workspace = super::super::Workspace::new(1024 * 1024);
+    let key = Supervisor::workspace_key(directory.path());
+    let scratch = ManifestScratch::open(directory.path(), &workspace, &key, 2).unwrap();
+    let folder = scratch.path().to_path_buf();
+    std::fs::write(folder.join("producers.ffconcat"), [b'm'; 50]).unwrap();
+    let owner = Arc::new(Mutex::new(Some(scratch)));
+    let ending = owner.clone();
+    let listed_folder = folder.clone();
+    let _hook = super::super::ScratchWalkHookGuard::install(Arc::new(move |listed: &Path| {
+      if listed == listed_folder { if let Some(scratch) = ending.lock().unwrap().take() { scratch.close().unwrap(); } }
+    }));
+    let walked = super::super::measured_scratch_usage(directory.path(), Path::new(""))
+      .unwrap_or_else(|error| panic!("the walk failed: {error}"));
+    assert!(owner.lock().unwrap().is_none() && !folder.exists(), "the walk never listed the folder");
+    let after = super::super::measured_scratch_usage(directory.path(), Path::new("")).unwrap();
+    assert_eq!((walked.bytes, walked.allocated, walked.entries), (after.bytes, after.allocated, after.entries));
   }
 
   fn ffmpeg() -> std::path::PathBuf {
