@@ -8,7 +8,8 @@
 //   - today's frame count, every frame's time, today's length and today's sound, sample for sample;
 //   - after each join, the chip's encode of today's frames from a key frame of its own: a difference under the picture rule of 14 Nov 2026, a
 //     VMAF of 98 or more on average with no frame below 95 against today's file; before the first join, today's frames exactly;
-//   - every export the rule leaves alone: today's job, command for command, and today's file, byte for byte.
+//   - every export the rule leaves alone: today's job, command for command, and today's file: byte for byte, or every encoded packet of its
+//     picture and sound with its times where ffmpeg interleaves the same packets in another order (it can, run to run, at 2 frames a second).
 // Each project is built once and exported twice through the door on Automatic: as it is, and with the rule switched off, which is today's
 // export (render.ts keeps the streamed plan, byte for byte, wherever the rule says no).
 //   - On any machine (CI has no chip): every chip encode of both jobs is swapped for a lossless one, so each file decodes to exactly the frames
@@ -317,9 +318,9 @@ const looks: Project = {
   },
 };
 
-/** Drawn in segments: 42 cuts at 30 frames a second, 1,831 frames (two parts of 915 and 916 frames, lengths in seconds that do not end), and
- *  the 4K looks. */
-const SEGMENTED: Project[] = [cuts("cuts-30fps-1831-frames", 30, 1831, 45), looks];
+/** Drawn in segments: 42 cuts at 30 frames a second, 1,833 frames (two parts, of 916 and 917 frames: the first one's length in seconds,
+ *  30.5333..., does not end, so the second segment's times rest on how the list writes it), and the 4K looks. */
+const SEGMENTED: Project[] = [cuts("cuts-30fps-1833-frames", 30, 1833, 45), looks];
 
 /** Left on today's path by the rule (exportSegments.ts `segmentRefusal`), each a cut export like the first, at 2 frames a second (the fewest
  *  frames that still make two parts): 61.5 s delivered at another frame rate, encoded by the processor (Quality), encoded by another maker's
@@ -563,26 +564,35 @@ async function sha256(file: string): Promise<string> {
     .digest("hex");
 }
 
-/** Two files that must be the same file: their SHA-256s, and when those differ, what else does (every decoded frame, every sample of the sound,
- *  every frame's and sound packet's time, the length, the size), so a failure says whether the picture, the sound or only the container moved. */
+/** Two files that must be the same file: their SHA-256s, and when those differ, what else does: every encoded packet of the picture and of the
+ *  sound (their bytes and times, `-c copy`), every decoded frame and sample, the length and the size. ffmpeg interleaves the sound's and the
+ *  picture's packets in the file in an order that can change from run to run of one command at a low frame rate (2 frames a second: the same
+ *  packets, 8 to 80 bytes of the file elsewhere); the packets are what the export made. */
 async function sameFile(a: string, b: string): Promise<Rec> {
   const sums = [await sha256(a), await sha256(b)];
   if (sums[0] === sums[1]) return { bytes: true, sha256: sums[0] };
   const audible = (await probe(a)).hasAudio && (await probe(b)).hasAudio;
+  const same = async (read: (file: string) => Promise<unknown>): Promise<boolean> =>
+    JSON.stringify(await read(a)) === JSON.stringify(await read(b));
   return {
     bytes: false,
     sha256: sums,
     size: [(await fsp.stat(a)).size, (await fsp.stat(b)).size],
-    frames: JSON.stringify(await checksums(a, "v")) === JSON.stringify(await checksums(b, "v")),
-    frameTimes: JSON.stringify(await timing(a, "v")) === JSON.stringify(await timing(b, "v")),
-    sound: audible
-      ? JSON.stringify(await checksums(a, "a")) === JSON.stringify(await checksums(b, "a"))
-      : null,
-    soundTimes: audible
-      ? JSON.stringify(await timing(a, "a")) === JSON.stringify(await timing(b, "a"))
-      : null,
-    length: [await length(a), await length(b)],
+    videoPackets: await same((file) => packetSums(file, "v")),
+    soundPackets: audible ? await same((file) => packetSums(file, "a")) : null,
+    frames: await same((file) => checksums(file, "v")),
+    sound: audible ? await same((file) => checksums(file, "a")) : null,
+    length: await same(length),
   };
+}
+
+/** Every encoded packet of one stream of `file`: its times, size and checksum, as stored (nothing decoded). */
+async function packetSums(file: string, stream: "v" | "a"): Promise<string[]> {
+  const r = await nodeRunner.run("ffmpeg", [
+    "-v", "error", "-i", file, "-map", `0:${stream}:0`, "-c", "copy", "-f", "framemd5", "-",
+  ]); // prettier-ignore
+  expect(r.code, r.stderr.slice(-600)).toBe(0);
+  return r.stdout.split(/\r?\n/).filter((line) => line && !line.startsWith("#"));
 }
 
 /** Every frame of `test` scored against `ref` by ffmpeg's VMAF (libvmaf, model 0.6.1), with PSNR (Y) and SSIM beside it. */
@@ -831,7 +841,7 @@ describe("a long export the AMD chip encodes, drawn in segments and joined: toda
     }, 900_000);
 });
 
-describe("an export the rule leaves alone is today's export: the same job and the same file, byte for byte", () => {
+describe("an export the rule leaves alone is today's export: the same job, and the same file packet for packet", () => {
   for (const project of TODAYS)
     it(`${project.name}: today's job and today's file`, async () => {
       const { automatic, today } = await bothWays(project);
@@ -848,8 +858,13 @@ describe("an export the rule leaves alone is today's export: the same job and th
       entry.delivered = await sameFile(automatic.delivered, today.delivered);
       manifest.push(entry);
       console.log(`[segments door, today's path] ${JSON.stringify(entry)}`);
+      // Today's file: byte for byte, or, where ffmpeg interleaved the same packets in another order, every encoded packet of the picture and the
+      // sound with its times, and the length.
+      const todays = (same: Rec): boolean =>
+        same.bytes === true ||
+        (same.videoPackets === true && same.soundPackets !== false && same.length === true);
       if (entry.lossless)
-        expect((entry.lossless as Rec).bytes, "the lossless file, byte for byte").toBe(true);
-      expect((entry.delivered as Rec).bytes, "the delivered file, byte for byte").toBe(true);
+        expect(todays(entry.lossless as Rec), "the lossless file: today's packets").toBe(true);
+      expect(todays(entry.delivered as Rec), "the delivered file: today's packets").toBe(true);
     }, 900_000);
 });
