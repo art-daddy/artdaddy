@@ -11,7 +11,6 @@ import {
   SEGMENT_BITS_PER_PIXEL,
   SEGMENT_MAKERS,
   SEGMENT_SCRATCH_BYTES,
-  SOUND_BYTES_PER_SECOND,
   segmentFile,
   segmentPrefix,
   segmentRefusal,
@@ -68,7 +67,8 @@ const BREAKS: ReadonlyArray<[SegmentRefusal, Partial<SegmentFacts>]> = [
   ["scratch", { width: 7680, height: 4320, frames: 30 * 60 * 30 }],
 ];
 
-const factsArb: fc.Arbitrary<SegmentFacts> = fc.record({
+/** Any export at all: most of them refused for several reasons at once. */
+const anyFactsArb: fc.Arbitrary<SegmentFacts> = fc.record({
   policy: fc.constantFrom("auto", "file-sequence-v1", "partition-pipes-v1"),
   streamed: fc.boolean(),
   parts: fc.integer({ min: 0, max: 200 }),
@@ -86,6 +86,37 @@ const factsArb: fc.Arbitrary<SegmentFacts> = fc.record({
   height: fc.integer({ min: 16, max: 4320 }),
   sound: fc.boolean(),
 });
+
+/** An export the design admits, of any whole rate, length over a minute, picture, number of parts and sound. */
+const admittedArb: fc.Arbitrary<SegmentFacts> = fc
+  .record({
+    fps: fc.constantFrom(1, 24, 25, 30, 50, 60, 120),
+    minutes: fc.double({ min: 1.0001, max: 20, noNaN: true }),
+    parts: fc.integer({ min: 2, max: 200 }),
+    width: fc.integer({ min: 16, max: 1920 }),
+    height: fc.integer({ min: 16, max: 1920 }),
+    sound: fc.boolean(),
+  })
+  .map(({ fps, minutes, ...rest }) => ({
+    ...L10,
+    ...rest,
+    fps,
+    outFps: fps,
+    frames: Math.floor(minutes * 60 * fps) + 1,
+  }))
+  .filter((facts) => segmentScratchBytes(facts) <= SEGMENT_SCRATCH_BYTES);
+
+const FIELDS = Object.keys(L10) as (keyof SegmentFacts)[];
+
+/** An admitted export with up to three of its facts taken from any export: the exports at the rule's edges, admitted ones among them. */
+const factsArb: fc.Arbitrary<SegmentFacts> = fc
+  .tuple(admittedArb, anyFactsArb, fc.uniqueArray(fc.constantFrom(...FIELDS), { maxLength: 3 }))
+  .map(
+    ([good, any, changed]) =>
+      Object.fromEntries(
+        FIELDS.map((field) => [field, changed.includes(field) ? any[field] : good[field]]),
+      ) as unknown as SegmentFacts,
+  );
 
 /** The rule written out as the conditions the design names, one by one, for the property below to hold the code to. */
 function admitted(facts: SegmentFacts): boolean {
@@ -121,9 +152,19 @@ describe("which exports are drawn in segments", () => {
       expect(segmentRefusal({ ...L10, ...change }), JSON.stringify(change)).toBe(word);
   });
 
-  it("segments exactly when every condition holds, for any export", () => {
+  it("segments exactly when every condition holds, for an export at the rule's edges and for any export", () => {
+    let admittedRuns = 0;
     fc.assert(
       fc.property(factsArb, (facts) => {
+        if (admitted(facts)) admittedRuns++;
+        expect(segmentRefusal(facts) === null).toBe(admitted(facts));
+      }),
+      { numRuns: 2000 },
+    );
+    // The edges are walked from both sides: a good share of the exports drawn are admitted.
+    expect(admittedRuns).toBeGreaterThan(100);
+    fc.assert(
+      fc.property(anyFactsArb, (facts) => {
         expect(segmentRefusal(facts) === null).toBe(admitted(facts));
       }),
       { numRuns: 2000 },
@@ -132,8 +173,9 @@ describe("which exports are drawn in segments", () => {
 
   it("never segments what the processor encodes, a maker not measured, a frugal build, a look or an export of a minute or less, whatever else holds", () => {
     fc.assert(
-      fc.property(factsArb, (facts) => {
-        const minute = Math.max(1, Math.trunc(facts.fps)) * STREAMED_PART_SECONDS;
+      fc.property(admittedArb, (facts) => {
+        expect(segmentRefusal(facts)).toBeNull();
+        const minute = facts.fps * STREAMED_PART_SECONDS;
         const anyOf = [
           { ...facts, encoder: "processor" as const },
           { ...facts, maker: "nvidia" as const },
@@ -142,9 +184,10 @@ describe("which exports are drawn in segments", () => {
           { ...facts, look: true },
           { ...facts, parts: 1 },
           { ...facts, lean: "plain" as const },
-          { ...facts, frames: Math.min(facts.frames, minute) },
+          { ...facts, frames: minute },
+          { ...facts, frames: 1 + (facts.frames % minute) },
         ];
-        for (const one of anyOf) expect(segmentRefusal(one)).not.toBeNull();
+        for (const one of anyOf) expect(segmentRefusal(one), JSON.stringify(one)).not.toBeNull();
       }),
       { numRuns: 500 },
     );
@@ -156,16 +199,30 @@ describe("which exports are drawn in segments", () => {
 });
 
 describe("the scratch segments are counted at", () => {
-  it("counts the picture at the bits a pixel and the sound at today's lossless mix", () => {
+  it("counts the picture at the bits a pixel and the sound at what today's lossless mix writes", () => {
     const picture = (18_000 * 1080 * 1920 * SEGMENT_BITS_PER_PIXEL) / 8;
     expect(segmentScratchBytes({ ...L10, sound: false })).toBe(Math.ceil(picture));
-    expect(segmentScratchBytes(L10)).toBe(Math.ceil(picture + 600 * SOUND_BYTES_PER_SECOND));
+    // The mix is stereo at 48 kHz (render.ts MIX_FORMAT), written as 64-bit samples (pcm_f64le): 48,000 x 2 x 8 bytes a second, so an
+    // hour of it is 2,764,800,000 bytes.
+    const hour = { ...L10, frames: 108_000 };
+    expect(
+      segmentScratchBytes({ ...hour, sound: true }) -
+        segmentScratchBytes({ ...hour, sound: false }),
+    ).toBe(2_764_800_000);
+  });
+
+  it("admits an export whose segments and sound fill the limit exactly, and refuses one more frame", () => {
+    // 320,000 frames of 1000 x 1000 at 0.3 bits a pixel: 12,000,000,000 bytes, no sound.
+    const full = { ...L10, sound: false, width: 1000, height: 1000, frames: 320_000 };
+    expect(segmentScratchBytes(full)).toBe(SEGMENT_SCRATCH_BYTES);
+    expect(segmentRefusal(full)).toBeNull();
+    expect(segmentRefusal({ ...full, frames: full.frames + 1 })).toBe("scratch");
   });
 
   it("never takes less for more frames, a bigger picture or sound", () => {
     fc.assert(
       fc.property(
-        factsArb,
+        anyFactsArb,
         fc.integer({ min: 0, max: 100_000 }),
         fc.integer({ min: 0, max: 400 }),
         (facts, more, wider) => {

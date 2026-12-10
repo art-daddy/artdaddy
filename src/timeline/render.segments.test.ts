@@ -131,6 +131,7 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
   it("delivers the streamed final's file: the same picture size, rate, length, frames and sound", () => {
     const plan = build(LONG);
     const streamed = streamedOf(LONG);
+    expect(plan.segments?.count, "drawn in segments").toBe(2);
     for (const key of [
       "output",
       "duration",
@@ -183,6 +184,9 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
     const plan = build(LONG);
     const streamed = streamedOf(LONG);
     const segments = plan.steps!.filter((step) => step.role === "segment");
+    expect(segments, "one segment for each of the streamed engine's parts").toHaveLength(
+      streamed.steps!.length,
+    );
     for (const [index, segment] of segments.entries()) {
       const producer = streamed.steps![index];
       const drawn = unprefixed(graphOf(streamed, producer.args)).split(";");
@@ -259,6 +263,7 @@ describe("everything outside the rule keeps today's plan", () => {
 describe("the ways back from a segmented export are today's commands", () => {
   it("its frugal build is today's streamed lean command, so a stop at the memory cap starts it again there", () => {
     const plan = build(LONG);
+    expect(plan.segments?.count, "drawn in segments").toBe(2);
     const frugal = rebuildFrugal(plan)!;
     expect(frugal.transport).toBe("partition-pipes-v1");
     expect(frugal.segments).toBeUndefined();
@@ -269,10 +274,13 @@ describe("the ways back from a segmented export are today's commands", () => {
   });
 
   it("its rebuild on the processor, after a chip failure, is today's streamed x264 command", () => {
-    const back = rebuildOnProcessor(build(LONG))!;
+    const plan = build(LONG);
+    expect(plan.segments?.count, "drawn in segments").toBe(2);
+    const back = rebuildOnProcessor(plan)!;
     expect(back.transport).toBe("partition-pipes-v1");
     expect(back.segments).toBeUndefined();
     expect(back.encoder).toMatch(/^x264/);
+    expect(JSON.stringify(back)).toBe(JSON.stringify(rebuildOnProcessor(streamedOf(LONG))));
   });
 
   it("a gentler rung is still segmented, at today's parts", () => {
