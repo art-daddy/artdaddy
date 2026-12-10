@@ -183,12 +183,12 @@ describe("the bar of a long export made in segments", () => {
     for (const report of output.slice(reloadAt + 1)) read(report.text);
     expect(end().fraction).toBe(1);
 
-    // Steps side by side, joined late: the app process says the range's first step and which of its steps are over (`steps_done`); the newest
-    // block is the second segment's. The first segment, still running, counts what it made only from its next block on.
+    // Steps side by side, joined late: the app process says the first of them not yet done (every step below it ended), here the first segment,
+    // the sound being made; the newest block is the second segment's. The first segment, still running, counts what it made only from its next
+    // block on.
     const side = following("side-by-side");
     const late = await joinedProgressReader(SEGMENTED, {
-      step: 0,
-      steps_done: [0],
+      step: 1,
       stdout_tail:
         mark(0) +
         block(0, 82_000, 40, true) +

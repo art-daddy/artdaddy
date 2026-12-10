@@ -3122,21 +3122,18 @@ function exportMeta(v: JobView): ExportJobMeta | null {
 
 /** The reader of a render's progress for a page that joins the render where it is: the way the page that started it read it, from the newest block of what the app process kept of its output
  *  (a step marker first for a render made in parts, so that block is read as the part it belongs to). Not the whole of that output: it holds minutes of a long render, and read in one instant it
- *  would look like progress made in no time (ffmpegProgress.ts, `newestProgressBlock`). A long export made in segments is told which of its steps are over: every step before the one the
- *  app process is at, and those it says ended while its steps run side by side (`steps_done`, absent otherwise), so its one bar counts them in full. */
+ *  would look like progress made in no time (ffmpegProgress.ts, `newestProgressBlock`). A long export made in segments is told that every step before the one the app process is at is over
+ *  (the first step not yet done, when its steps run side by side), so its one bar counts them in full. */
 export async function joinedProgressReader(
   plan: Parameters<(typeof import("./render"))["exportProgressReporter"]>[0],
-  v: Pick<JobView, "stdout_tail" | "step"> & { steps_done?: unknown },
+  v: Pick<JobView, "stdout_tail" | "step">,
 ): Promise<(chunk: string) => void> {
   const { exportProgressReporter } = await import("./render");
   const step = v.step ?? 0;
-  const done = Array.isArray(v.steps_done)
-    ? v.steps_done.filter((one): one is number => typeof one === "number")
-    : [];
-  const read = exportProgressReporter(plan, [
-    ...Array.from({ length: Math.max(0, step) }, (_, index) => index),
-    ...done,
-  ]);
+  const read = exportProgressReporter(
+    plan,
+    Array.from({ length: Math.max(0, step) }, (_, index) => index),
+  );
   if (plan.stepDurations) read(`artdaddy_step=${step}\n`);
   read(newestProgressBlock(v.stdout_tail));
   return read;
