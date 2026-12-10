@@ -8803,7 +8803,7 @@ mod tests {
         std::fs::rename(listed, root.join(format!(".tmp{next}"))).unwrap();
       }
     }));
-    let error = measured_scratch_usage(scratch.path(), Path::new("")).unwrap_err();
+    let error = measured_scratch_usage(scratch.path(), Path::new("")).err().expect("a scratch that never settles was measured");
     assert!(error.contains("kept changing"), "{error}");
     assert!(renames.load(Ordering::SeqCst) < 32, "the walk went on for {} changes", renames.load(Ordering::SeqCst));
   }
