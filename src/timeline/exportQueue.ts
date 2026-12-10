@@ -3139,20 +3139,40 @@ function exportMeta(v: JobView): ExportJobMeta | null {
   return m as ExportJobMeta;
 }
 
+/** The steps of a job the app process says have ended well while its steps run side by side (src-tauri/src/jobs.rs, art-daddy/artdaddy#172: the
+ *  job's view carries `_native_steps_done` in its meta, the job's command numbers in ascending order, every step below `JobView.step` among them;
+ *  absent outside such a range, and written by the app process alone). Anything else is not read at all: a value that is not a list of whole
+ *  numbers, none below 0, in ascending order says nothing a page may count on, and the page counts what it would without it. */
+function stepsDoneOf(meta: JobView["meta"] | undefined): number[] {
+  const told = meta?._native_steps_done;
+  if (!Array.isArray(told)) return [];
+  const steps: number[] = [];
+  for (const step of told) {
+    if (typeof step !== "number" || !Number.isSafeInteger(step) || step < 0) return [];
+    if (steps.length > 0 && step <= steps[steps.length - 1]) return [];
+    steps.push(step);
+  }
+  return steps;
+}
+
 /** The reader of a render's progress for a page that joins the render where it is: the way the page that started it read it, from the newest block of what the app process kept of its output
  *  (a step marker first for a render made in parts, so that block is read as the part it belongs to). Not the whole of that output: it holds minutes of a long render, and read in one instant it
- *  would look like progress made in no time (ffmpegProgress.ts, `newestProgressBlock`). A long export made in segments is told that every step before the one the app process is at is over
- *  (the first step not yet done, when its steps run side by side), so its one bar counts them in full. */
+ *  would look like progress made in no time (ffmpegProgress.ts, `newestProgressBlock`). A long export made in segments is told, once, every step the app process says is over (each one before
+ *  the step it is at, and each it names done while its steps run side by side) and each other step's newest report in that output (render.ts `joinedSegmentsReporter`), so its one bar counts
+ *  them all from the start and nothing it made before the page came is taken for progress made since. */
 export async function joinedProgressReader(
   plan: Parameters<(typeof import("./render"))["exportProgressReporter"]>[0],
-  v: Pick<JobView, "stdout_tail" | "step">,
+  v: Pick<JobView, "stdout_tail" | "step"> & { meta?: JobView["meta"] },
 ): Promise<(chunk: string) => void> {
-  const { exportProgressReporter } = await import("./render");
+  const { exportProgressReporter, joinedSegmentsReporter } = await import("./render");
   const step = v.step ?? 0;
-  const read = exportProgressReporter(
-    plan,
-    Array.from({ length: Math.max(0, step) }, (_, index) => index),
-  );
+  const segmented = joinedSegmentsReporter(plan, {
+    step,
+    done: stepsDoneOf(v.meta),
+    tail: v.stdout_tail,
+  });
+  if (segmented) return segmented;
+  const read = exportProgressReporter(plan);
   if (plan.stepDurations) read(`artdaddy_step=${step}\n`);
   read(newestProgressBlock(v.stdout_tail));
   return read;

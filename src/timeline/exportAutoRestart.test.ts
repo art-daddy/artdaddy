@@ -63,6 +63,7 @@ import {
 import { LEAN_FLAG_NAMES } from "./leanOptions";
 import { addClipsTool } from "./placement";
 import { exportTimelineTool } from "./render";
+import { producedFraction } from "./exportRestart";
 import { failureOf } from "./exportWords";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -2131,6 +2132,85 @@ describe("a long export drawn in segments, when it stops", () => {
       await whenExportsSettle();
     },
   );
+
+  // The quarter rule counts pictures (art-daddy/artdaddy#171, review round 2, S1). A quarter of this export's 2,460 pictures is 615. Its bar keeps the
+  // last tenth for the join, so it shows nine tenths of the pictures' share; what the restart reads is the share itself, whether one segment made
+  // the pictures or two side by side, each chunk after its own step's mark.
+  /** The sound made, then the pictures each running segment has made: the first segment's alone, or the first's and the second's side by side. */
+  const pictured =
+    (made: readonly number[]) => (t: Awaited<ReturnType<typeof setup>>, id: string) =>
+      t.jobs.stdout(
+        id,
+        mark(0) +
+          block(0, 82_000, 40, true) +
+          made.map((frames, i) => mark(1 + i) + block(frames, (frames / FPS) * 1000, 6)).join(""),
+      );
+
+  it.each([
+    ["one short of a quarter of its pictures, all made by its first segment,", [614], "eligible"],
+    ["a quarter of its pictures exactly, all made by its first segment,", [615], "late"],
+    ["one past a quarter of its pictures, all made by its first segment,", [616], "late"],
+    [
+      "one short of a quarter of its pictures, made by two segments side by side,",
+      [400, 214],
+      "eligible",
+    ],
+    ["a quarter of its pictures exactly, made by two segments side by side,", [400, 215], "late"],
+    ["one past a quarter of its pictures, made by two segments side by side,", [400, 216], "late"],
+  ] as const)(
+    "stopped at its own memory ceiling with %s the restart reads the share of its pictures, not the bar: before a quarter it starts again once, from a quarter on the stop is final",
+    async (_made, made, verdict) => {
+      const { t, first } = await longEdit();
+      pictured(made)(t, first);
+      const pictures = made.reduce((total, frames) => total + frames, 0);
+      const feed = liveFeedOf(useExportJob.getState(), first)!;
+      expect(feed.fraction, "the card's bar: nine tenths of the pictures' share").toBeCloseTo(
+        (0.9 * pictures) / 2460,
+        12,
+      );
+      expect(producedFraction(feed), "what the restart will read").toBe(pictures / 2460);
+      t.jobs.exit(first, -1, OWN_CEILING);
+      await flush(40);
+      expect((decided.at(-1) as Any).progress.producedFraction, "what the restart read").toBe(
+        pictures / 2460,
+      );
+      expect(restartDecisions().map((d) => d.record)).toEqual([verdict]);
+      if (verdict === "eligible") {
+        expect(t.jobs.submitted).toHaveLength(2);
+        expect(handed(t, t.jobs.submitted[1])).toBe(STAGING_FRUGAL);
+        t.jobs.exit(t.jobs.submitted[1].id, 0);
+        expect(await whenExportEnds(first)).toMatchObject({ state: "done" });
+      } else {
+        expect(t.jobs.submitted).toHaveLength(1);
+        expect(listExportRecords()[0]).toMatchObject({ job_id: first, state: "failed" });
+      }
+      await whenExportsSettle();
+    },
+  );
+
+  it("has made all of its pictures from its last picture on and through its join, as the restart reads it, wherever its bar stands in the last tenth", async () => {
+    const { t, first } = await longEdit();
+    const feed = () => liveFeedOf(useExportJob.getState(), first)!;
+    t.jobs.stdout(
+      first,
+      mark(0) +
+        block(0, 82_000, 40, true) +
+        mark(1) +
+        block(1230, 41_000, 6, true) +
+        mark(2) +
+        block(1230, 41_000, 6, true),
+    );
+    expect(feed().fraction, "every picture made, the join not started").toBeCloseTo(0.9, 12);
+    expect(producedFraction(feed())).toBe(1);
+    t.jobs.stdout(first, mark(3) + block(1230, 41_000, 20));
+    expect(feed().fraction, "the join halfway").toBeCloseTo(0.95, 12);
+    expect(producedFraction(feed())).toBe(1);
+    t.jobs.exit(first, -1, OWN_CEILING);
+    await flush(40);
+    expect((decided.at(-1) as Any).progress.producedFraction).toBe(1);
+    expect(restartDecisions().map((d) => d.record)).toEqual(["late"]);
+    expect(t.jobs.submitted).toHaveLength(1);
+  });
 
   // A failure no recipe can cause (a full drive, one that cannot be written, a source that is gone) is not the segments' doing, but segments write
   // files of their own that today's command does not: the person's Try again is today's command all the same, never in segments, and so is the

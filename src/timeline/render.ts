@@ -4078,27 +4078,13 @@ function progressReporter(durationSec: number, fps?: number): (chunk: string) =>
 function sequenceProgressReporter(
   steps: readonly ProgressStep[],
   fps?: number,
-  over: readonly number[] = [],
 ): (chunk: string) => void {
-  if (segmentedProgress(steps, fps, new Map()) !== null) {
+  if (segmentedProgress(steps, fps, new Map()) !== null)
     // A long export made in segments is one run with one bar: no step of it is reported as a part (exportTimeLeft.ts reads the segments'
     // pace from its first picture, and the card says what a render in one go says).
-    return segmentedReader(steps.length, over, (said, report) => {
-      const at = segmentedProgress(steps, fps, said);
-      if (!at) return;
-      useExportJob.getState().update({
-        phase: "rendering",
-        fraction: at.fraction,
-        etaSec: at.etaSec,
-        speed: report.speed,
-        frame: at.pictures ?? report.frame,
-        bytes: report.bytes,
-        position: [...said.values()].reduce((total, step) => total + step.outMs, 0),
-        step: null,
-        steps: null,
-      });
-    });
-  }
+    return segmentedReader(steps.length, new Map(), (said, report) =>
+      publishSegmented(steps, fps, said, report),
+    );
   const durations = steps.map((step) => step.duration);
   const totalMs = durations.reduce((total, duration) => total + duration * 1000, 0);
   return createSequenceProgressReader(durations, (report) => {
@@ -4171,14 +4157,16 @@ export function progressStepsOf(
  *  is the segments' own. A step that is over counts in full, and so does every step before a join that started (the app process starts the join
  *  only once all of them ended well). The steps may run one after another or side by side.
  *
- *  `pictures` is how many the segments have made, where the rate is known; `etaSec` the time left at the pace the running steps report (the
- *  render's own raw pace, which the slow banner reads): the rest of the bar at the running segments' speeds together, or the rest of the join
- *  at its own; none while no segment and no join runs. */
+ *  `pictures` is how many the segments have made, where the rate is known, and `made` their share of all the segments' pictures, unweighted:
+ *  what the export has produced, as the restart's quarter rule reads it (exportRestart.ts `producedFraction`), 1 from the last picture on and
+ *  through the join, which makes none; the bar is not that share, since it keeps the join's. `etaSec` is the time left at the pace the running
+ *  steps report (the render's own raw pace, which the slow banner reads): the rest of the bar at the running segments' speeds together, or the
+ *  rest of the join at its own; none while no segment and no join runs. */
 export function segmentedProgress(
   steps: readonly ProgressStep[],
   fps: number | undefined,
   said: ReadonlyMap<number, StepProgress>,
-): { fraction: number; pictures: number | null; etaSec: number | null } | null {
+): { fraction: number; made: number; pictures: number | null; etaSec: number | null } | null {
   const seconds = (i: number): number => {
     const duration = steps[i].duration;
     return Number.isFinite(duration) && duration > 0 ? duration : 0;
@@ -4238,22 +4226,51 @@ export function segmentedProgress(
     : speed > 0
       ? etaSeconds(fraction * totalMs, totalMs, speed)
       : null;
-  return { fraction, pictures: byFrame ? pictures : null, etaSec };
+  return {
+    fraction,
+    made: Math.min(1, pictures / all),
+    pictures: byFrame ? pictures : null,
+    etaSec,
+  };
+}
+
+/** What the card, the Export dialog and the assistant's list are told of a segmented export, from what its steps have said: its one bar, the
+ *  share of its pictures made beside it (the restart reads that one), the pace and the time left `segmentedProgress` reads, and no part. */
+function publishSegmented(
+  steps: readonly ProgressStep[],
+  fps: number | undefined,
+  said: ReadonlyMap<number, StepProgress>,
+  report: Pick<RenderProgress, "speed" | "frame" | "bytes">,
+): void {
+  const at = segmentedProgress(steps, fps, said);
+  if (!at) return;
+  useExportJob.getState().update({
+    phase: "rendering",
+    fraction: at.fraction,
+    made: at.made,
+    etaSec: at.etaSec,
+    speed: report.speed,
+    frame: at.pictures ?? report.frame,
+    bytes: report.bytes,
+    position: [...said.values()].reduce((total, step) => total + step.outMs, 0),
+    step: null,
+    steps: null,
+  });
 }
 
 /** The reader of a segmented export's output, which may be several steps' at once (ffmpegProgress.ts `createSteppedReader`): each step's
  *  `-progress` blocks go to that step's own parser (which takes out the app process's own beats), a step's mark says it started, and what every
- *  step has said so far goes to `onSaid` after each block. `over` are the steps the app process told a page that joined the export late were
- *  over (none for the page that started it). A step past the plan's is no step of it. */
+ *  step has said so far goes to `onSaid` after each block. `seeds` are what a page that joined the export late was told each step had said
+ *  (`joinedSegmentsReporter`; none for the page that started it): a step's later reports move it on from there. A step past the plan's is no
+ *  step of it. */
 function segmentedReader(
   count: number,
-  over: readonly number[],
+  seeds: ReadonlyMap<number, StepProgress>,
   onSaid: (said: ReadonlyMap<number, StepProgress>, report: RenderProgress) => void,
 ): (chunk: string) => void {
   const said = new Map<number, StepProgress>();
-  for (const step of over)
-    if (Number.isInteger(step) && step >= 0 && step < count)
-      said.set(step, { frame: 0, outMs: 0, speed: 0, over: true });
+  for (const [step, seed] of seeds)
+    if (Number.isInteger(step) && step >= 0 && step < count) said.set(step, { ...seed });
   return createSteppedReader(
     (step) =>
       step < count
@@ -4275,27 +4292,88 @@ function segmentedReader(
   );
 }
 
-export function exportProgressReporter(
-  plan: Pick<ExportJobPlan, "duration" | "stepDurations"> & {
-    /** What each of `stepDurations` makes (ExportJobPlan `stepRoles`): a segmented export's. */
-    stepRoles?: readonly unknown[];
-    output?: Pick<ExportJobPlan["output"], "fps">;
-  },
-  /** The steps of a render made in steps that the app process says are over, for a page that joins the export late. */
-  over: readonly number[] = [],
-): (chunk: string) => void {
+/** What a reporter of a job's progress reads of its plan (ExportJobPlan, as the job keeps it). */
+type ProgressPlan = Pick<ExportJobPlan, "duration" | "stepDurations"> & {
+  /** What each of `stepDurations` makes (ExportJobPlan `stepRoles`): a segmented export's. */
+  stepRoles?: readonly unknown[];
+  output?: Pick<ExportJobPlan["output"], "fps">;
+};
+
+const progressStepsOfPlan = (plan: ProgressPlan): ProgressStep[] =>
+  progressStepsOf(
+    (plan.stepDurations ?? []).map((duration, index) => ({
+      duration,
+      role: plan.stepRoles?.[index],
+    })),
+  );
+
+export function exportProgressReporter(plan: ProgressPlan): (chunk: string) => void {
   return plan.stepDurations
-    ? sequenceProgressReporter(
-        progressStepsOf(
-          plan.stepDurations.map((duration, index) => ({
-            duration,
-            role: plan.stepRoles?.[index],
-          })),
-        ),
-        plan.output?.fps,
-        over,
-      )
+    ? sequenceProgressReporter(progressStepsOfPlan(plan), plan.output?.fps)
     : progressReporter(plan.duration, plan.output?.fps);
+}
+
+/** A step mark at the start of a line, as the app process prints it (ffmpegProgress.ts `createSteppedReader` reads the same). */
+const FIRST_STEP_MARK = /(?:^|\n)artdaddy_step=\d+\r?\n/;
+
+/** The reporter of a long export made in segments for a page that takes it over while it runs (exportQueue.ts `joinedProgressReader`), already
+ *  told where the export stands, or null for a plan that is not a segmented export's. The page is told once, as one report, and reads on from
+ *  there: every step the app process says is over counts in full (each step below the one it is at, `step`, and each it names done while steps
+ *  run side by side, `done`), and each other step its newest report in what the app process kept of the job's output (`tail`), read by the
+ *  mark the app process prints before each step's text. Not the reports as they came: read in one instant they would be minutes of progress
+ *  made in no time, and a step left uncounted until its next report would jump by everything it made before the page came; either is old
+ *  progress taken for new, which the time left (exportTimeLeft.ts) would be read from. Text before the first mark is no step's when there is a
+ *  mark (steps side by side mark every chunk, and one after another it is an earlier step's, which is over); with none, it is the step the app
+ *  process is at. */
+export function joinedSegmentsReporter(
+  plan: ProgressPlan,
+  joined: { readonly step: number; readonly done: readonly number[]; readonly tail: string },
+): ((chunk: string) => void) | null {
+  if (!plan.stepDurations) return null;
+  const steps = progressStepsOfPlan(plan);
+  const fps = plan.output?.fps;
+  if (segmentedProgress(steps, fps, new Map()) === null) return null;
+  const latest = new Map<number, RenderProgress>();
+  const kept: { newest: RenderProgress | null } = { newest: null };
+  const first = FIRST_STEP_MARK.exec(joined.tail);
+  createSteppedReader((step) =>
+    createProgressReader((report) => {
+      latest.set(step, report);
+      kept.newest = report;
+    }),
+  )(
+    first
+      ? joined.tail.slice(first[0].startsWith("\n") ? first.index + 1 : first.index)
+      : `artdaddy_step=${joined.step}\n${joined.tail}`,
+  );
+  const over = new Set(joined.done);
+  const seeds = new Map<number, StepProgress>();
+  steps.forEach((_, index) => {
+    const report = latest.get(index);
+    const ended = index < joined.step || over.has(index) || report?.done === true;
+    if (!report && !ended) return;
+    seeds.set(index, {
+      frame: report?.frame ?? 0,
+      outMs: report?.outMs ?? 0,
+      speed: report?.speed ?? 0,
+      over: ended,
+    });
+  });
+  const publish = (
+    said: ReadonlyMap<number, StepProgress>,
+    report: Pick<RenderProgress, "speed" | "frame" | "bytes">,
+  ) => publishSegmented(steps, fps, said, report);
+  if (seeds.size > 0) publish(seeds, kept.newest ?? { speed: 0, frame: 0, bytes: 0 });
+  const read = segmentedReader(steps.length, seeds, publish);
+  // The output goes on where the kept output stops: in the step that printed its last whole block (one step after another, and in the join, a
+  // step's text carries its mark only once, at its start), with whatever it holds of a block not yet whole. No whole block is read again here.
+  const ends = [...joined.tail.matchAll(/^progress=[^\r\n]*\r?\n/gm)];
+  const lastEnd = ends.length > 0 ? ends[ends.length - 1] : null;
+  const cut = lastEnd ? (lastEnd.index ?? 0) + lastEnd[0].length : 0;
+  const marks = [...joined.tail.slice(0, cut).matchAll(/(?:^|\n)artdaddy_step=(\d+)\r?\n/g)];
+  const goingOn = marks.length ? Number(marks[marks.length - 1][1]) : joined.step;
+  read(`artdaddy_step=${goingOn}\n${joined.tail.slice(cut)}`);
+  return read;
 }
 
 /** Clips whose media is still being generated, or whose generation failed. A render cannot

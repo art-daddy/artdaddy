@@ -184,8 +184,8 @@ describe("the bar of a long export made in segments", () => {
     expect(end().fraction).toBe(1);
 
     // Steps side by side, joined late: the app process says the first of them not yet done (every step below it ended), here the first segment,
-    // the sound being made; the newest block is the second segment's. The first segment, still running, counts what it made only from its next
-    // block on.
+    // the sound being made; the newest block is the second segment's. The first segment, still running, counts what its newest kept block says
+    // from the moment the page takes over: nothing it made before is counted later as new (art-daddy/artdaddy#171, review round 2, S3).
     const side = following("side-by-side");
     const late = await joinedProgressReader(SEGMENTED, {
       step: 1,
@@ -198,10 +198,175 @@ describe("the bar of a long export made in segments", () => {
         block(300, 10_000),
     });
     const perPicture = (full - 0) / (1230 + 600);
-    expect(side().fraction).toBeCloseTo(300 * perPicture, 9);
+    expect(side().fraction).toBeCloseTo((900 + 300) * perPicture, 9);
     late(mark(1) + block(960, 32_000));
     expect(side().fraction).toBeCloseTo((960 + 300) * perPicture, 9);
   });
+});
+
+/** One block of a step's `-progress` output with every line ffmpeg writes (about 190 bytes), as the app process keeps it with the job. */
+function fullBlock(frame: number, outMs: number, speed: number, last = false): string {
+  const us = Math.round(outMs * 1000);
+  return [
+    `frame=${frame}`,
+    "fps=30.00",
+    "stream_0_0_q=28.0",
+    "bitrate=N/A",
+    "total_size=N/A",
+    `out_time_us=${us}`,
+    `out_time_ms=${us}`,
+    "out_time=00:00:00.000000",
+    "dup_frames=0",
+    "drop_frames=0",
+    `speed=${speed.toFixed(2)}x`,
+    `progress=${last ? "end" : "continue"}`,
+    "",
+  ].join("\n");
+}
+
+/** A long export of five segments, 150 s at 30 pictures a second (its sound, five segments of 900 pictures, the join), run two steps at a time as
+ *  the app process runs them (art-daddy/artdaddy#172): the sound and the first segment start together; the first segment is slow, 3 pictures a
+ *  second, and each other one, started as a place frees, makes 30 a second, so the second to the fifth all end while the first is still at it. The
+ *  join is as long as the bar's last tenth at the first segment's pace, so the time left read from the bar can be held to the truth. */
+const FIVE = {
+  duration: 150,
+  output: { fps: FPS },
+  stepDurations: [150, 30, 30, 30, 30, 30, 150],
+  stepRoles: ["audio", "segment", "segment", "segment", "segment", "segment", "join"],
+};
+const FIVE_PICTURES = 4500;
+const FIVE_JOIN_SECONDS = (0.1 * FIVE_PICTURES) / (0.9 * 3);
+const FIVE_END = 300 + FIVE_JOIN_SECONDS;
+
+/** What the app process prints of FIVE, every half second: a chunk for each running step after its mark, and a bare mark for a step as it starts. */
+function fiveTicks(): Array<{ t: number; chunks: string[] }> {
+  const ticks: Array<{ t: number; chunks: string[] }> = [{ t: 0, chunks: [mark(0), mark(1)] }];
+  const fastFrom = (step: number) => 4 + 30 * (step - 2);
+  for (let k = 1; k / 2 <= Math.ceil(FIVE_END) + 1; k++) {
+    const t = k / 2;
+    const chunks: string[] = [];
+    if (t <= 4) chunks.push(mark(0) + fullBlock(0, Math.min(150_000, 40_000 * t), 40, t >= 3.75));
+    if (t <= 300)
+      chunks.push(
+        mark(1) +
+          fullBlock(
+            Math.min(900, Math.floor(3 * t)),
+            (Math.min(900, Math.floor(3 * t)) / FPS) * 1000,
+            0.1,
+            t >= 300,
+          ),
+      );
+    for (let step = 2; step <= 5; step++) {
+      const from = fastFrom(step);
+      if (t > from && t <= from + 30) {
+        const frame = Math.min(900, Math.round(30 * (t - from)));
+        chunks.push(mark(step) + fullBlock(frame, (frame / FPS) * 1000, 1, t >= from + 30));
+      }
+      if (t === from) chunks.push(mark(step));
+    }
+    if (t === 300) chunks.push(mark(6));
+    if (t > 300 && t - 0.5 < FIVE_END) {
+      const share = Math.min(1, (t - 300) / FIVE_JOIN_SECONDS);
+      chunks.push(
+        mark(6) + fullBlock(Math.round(FIVE_PICTURES * share), 150_000 * share, 0.9, share >= 1),
+      );
+    }
+    ticks.push({ t, chunks });
+  }
+  return ticks;
+}
+
+/** What the app process keeps of FIVE's output at wall second `at`: everything printed so far, cut to its last 64 KiB (jobs.rs TAIL_BYTES). */
+function fiveKeptAt(at: number): string {
+  return fiveTicks()
+    .filter((tick) => tick.t <= at)
+    .flatMap((tick) => tick.chunks)
+    .join("")
+    .slice(-64 * 1024);
+}
+
+describe("the bar of a long export made in segments, taken over by a page after a reload", () => {
+  const RELOAD = 125;
+  /** The look of the card at each half second from the reload on, by a page that watched the export from its start (`joined` null) or one that took
+   *  it over at RELOAD, told by the app process's view of the job (JobView: the first step not yet done is the first segment) what `done` says. */
+  async function play(joined: { done: unknown } | null) {
+    const feed = following(joined ? "joined" : "watched");
+    vi.setSystemTime(START + (joined ? RELOAD : 0) * 1000);
+    const read = joined
+      ? await joinedProgressReader(FIVE, {
+          step: 1,
+          stdout_tail: fiveKeptAt(RELOAD),
+          meta: { _native_steps_done: joined.done },
+        })
+      : exportProgressReporter(FIVE);
+    const looks: Array<{ t: number; bar: number; eta: number | null; said: number | string }> = [];
+    const look = (t: number) => {
+      const now = timeLeftNow(feed(), Date.now());
+      looks.push({
+        t,
+        bar: feed().fraction ?? 0,
+        eta: feed().etaSec,
+        said: now.kind === "left" ? now.seconds : now.kind,
+      });
+    };
+    if (joined) look(RELOAD);
+    for (const tick of fiveTicks()) {
+      if (joined && tick.t <= RELOAD) continue;
+      vi.setSystemTime(START + tick.t * 1000);
+      for (const chunk of tick.chunks) read(chunk);
+      if (tick.t >= RELOAD && !(joined && tick.t === RELOAD)) look(tick.t);
+    }
+    return looks;
+  }
+
+  it("counts in full every segment the app process says is done, far above a slow first one, and reads on as the page that watched it: nothing it made before is counted later as new, and the time left is the time the export has left", async () => {
+    const kept = fiveKeptAt(RELOAD);
+    expect(kept, "the second segment is gone from the kept output").not.toContain(mark(2));
+    expect(kept, "the third one's end is still in it").toContain(mark(3));
+    const watched = await play(null);
+    const joined = await play({ done: [0, 2, 3, 4, 5] });
+    // At the reload: the sound and four segments done, the first one at 375 of its 900 pictures, as the page that watched it all says.
+    expect(joined[0].bar).toBeCloseTo((0.9 * (4 * 900 + 375)) / FIVE_PICTURES, 12);
+    expect(watched[0].t).toBe(RELOAD);
+    expect(joined[0].bar).toBeCloseTo(watched[0].bar, 12);
+    // From there on, the same bar and the same raw pace at every look: nothing is counted twice, and nothing late.
+    expect(joined.map((l) => l.t)).toEqual(watched.map((l) => l.t));
+    joined.forEach((l, i) => {
+      expect(l.bar, `${l.t} s`).toBeCloseTo(watched[i].bar, 12);
+      expect(l.eta ?? -1, `${l.t} s`).toBeCloseTo(watched[i].eta ?? -1, 6);
+    });
+    // The page that took over says a figure once it has read 5 s of pictures, and from there to the last tenth it is the time the export has
+    // left: the slow segment's pictures still to make at 3 a second, and the join.
+    expect(joined.find((l) => typeof l.said === "number")?.t).toBe(RELOAD + 5);
+    const figures = joined.filter((l) => typeof l.said === "number" && l.bar < FINISHING_FROM);
+    expect(figures.length).toBeGreaterThan(300);
+    for (const l of figures) {
+      const truly = FIVE_END - l.t;
+      expect(
+        Math.abs((l.said as number) - truly),
+        `${l.t} s: said ${l.said} s, ${truly} s left`,
+      ).toBeLessThanOrEqual(Math.max(60, 0.15 * truly));
+    }
+    expect(joined.some((l) => l.said === "longer")).toBe(false);
+  });
+
+  it.each([
+    ["a text", "0,2,3,4,5"],
+    ["a step twice", [0, 2, 2, 3, 4, 5]],
+    ["not in order", [0, 3, 2, 4, 5]],
+    ["a step that is not a whole number", [0, 2.5, 3, 4, 5]],
+    ["a step below 0", [-1, 2, 3, 4, 5]],
+    ["a step as text", [0, "2", 3, 4, 5]],
+    ["an object", { 0: 0, 1: 2 }],
+  ])(
+    "does not read the app process's list of done steps when it is %s: it counts what it would without it",
+    async (_what, done) => {
+      const joined = await play({ done });
+      // The sound (below the first step not yet done) and what the kept output shows: the third to the fifth segments' ends and the first one's
+      // newest report; the second segment's end is no longer in it.
+      expect(joined[0].bar).toBeCloseTo((0.9 * (3 * 900 + 375)) / FIVE_PICTURES, 12);
+    },
+  );
 });
 
 describe("the time left of a long export made in segments", () => {
