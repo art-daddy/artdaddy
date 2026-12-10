@@ -208,9 +208,10 @@ describe("the time left of a long export made in segments", () => {
   it("is read from the segments' pace: nothing while the sound is made, a figure 5 s into the pictures, and the figure the pace leaves", () => {
     const feed = following();
     const read = exportProgressReporter(SEGMENTED);
-    // One report a second: the sound for 4 s, the segments one after the other at 10 pictures a second (246 s), and the join for 19 s, the share
-    // of the segments' time it took in the 10-minute replays one segment at a time (art-daddy/backlog#474, 10 Dec 2026: 49 s against 629.5 s).
-    const JOIN_SECONDS = 19;
+    // One report a second: the sound for 4 s, the segments one after the other at 10 pictures a second (246 s), and the join for 20 s, the share
+    // of the segments' time it took in the 10-minute replays one segment at a time (art-daddy/backlog#474, 10 Dec 2026: 49 s against 614 s of
+    // segments from the first picture).
+    const JOIN_SECONDS = 20;
     const seconds: Array<{
       t: number;
       made: number;

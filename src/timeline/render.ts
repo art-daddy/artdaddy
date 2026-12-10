@@ -4143,7 +4143,7 @@ export interface StepProgress {
  *  encodes the sound. It is the share of the export's time, from its first picture, the join took in the 10-minute replays through the app
  *  process with two segments at a time (art-daddy/backlog#474, 10 Dec 2026, the lab PC's AMD chip on a busy PC: 0.108 and 0.089), so the bar
  *  moves at one pace from the first picture to the file and the time left read from it counts the join for as long as it lasts. One segment
- *  at a time the join took 0.072, and the time left comes out a little long, not short. With it the last picture starts "Finishing"
+ *  at a time the join took 0.074, and the time left comes out a little long, not short. With it the last picture starts "Finishing"
  *  (exportTimeLeft.ts `FINISHING_FROM`). */
 export const JOIN_SHARE = 0.1;
 
