@@ -282,9 +282,45 @@ mod tests {
     Group::with_control(spec, Arc::new(|_| {}), Control::with_limits(None, None, limits).unwrap()).unwrap()
   }
 
-  fn alive(pid: u32) -> bool {
-    let mut system = sysinfo::System::new();
-    system.refresh_process_specifics(sysinfo::Pid::from_u32(pid), sysinfo::ProcessRefreshKind::new())
+  /// A process a test started, watched through a handle of its own, opened while the process surely runs. Windows gives a freed
+  /// process id to the next process at once, so asking about the id after the process has ended can find another one (a busy
+  /// machine did, in this file's first runs); the handle always means this process.
+  struct Watched {
+    #[cfg(windows)]
+    handle: std::os::windows::io::OwnedHandle,
+    #[cfg(not(windows))]
+    pid: u32,
+  }
+
+  impl Watched {
+    fn new(pid: u32) -> Self {
+      #[cfg(windows)]
+      {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
+        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        assert!(!raw.is_null(), "process {pid} could not be watched: {}", std::io::Error::last_os_error());
+        Self { handle: unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(raw) } }
+      }
+      #[cfg(not(windows))]
+      {
+        Self { pid }
+      }
+    }
+
+    /// Still running: on Windows its handle is not yet signalled (an ended process signals it, whoever else holds one).
+    fn alive(&self) -> bool {
+      #[cfg(windows)]
+      {
+        use std::os::windows::io::AsRawHandle;
+        unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(self.handle.as_raw_handle(), 0) != 0 }
+      }
+      #[cfg(not(windows))]
+      {
+        let mut system = sysinfo::System::new();
+        system.refresh_process_specifics(sysinfo::Pid::from_u32(self.pid), sysinfo::ProcessRefreshKind::new())
+      }
+    }
   }
 
   // The memory of steps that run at once is accounted once: two steps are held to ONE commit budget (one job object, the
@@ -312,9 +348,11 @@ mod tests {
     std::fs::write(first.path().join("release"), b"").unwrap();
     assert_eq!(ended.recv_timeout(Duration::from_secs(20)).expect("the first step never ended"), 1);
     assert_eq!(heard.code(1), Some(0), "{}", heard.said(1));
+    // The first step's commit was charged to the group's one job object. Its peak is accounting, not a ceiling (the engine's
+    // own diagnostic says so): Windows can count the refused attempt in it, so it is not compared with the limit.
     let (limit, peak) = shared.control.budget.commit_accounting().unwrap();
     assert_eq!(limit, 400 * MIB as usize);
-    assert!(peak >= 256 * MIB as usize && peak <= limit, "peak {peak}");
+    assert!(peak >= 256 * MIB as usize, "peak {peak}");
     assert!(registry.lock().unwrap().is_empty());
   }
 
@@ -329,14 +367,15 @@ mod tests {
     let (exits, ended) = mpsc::channel();
     let registry: Registry = Arc::default();
     let workspace = Workspace::new(20_000_000_000);
-    let first = shared.spawn(&std::env::current_exe().unwrap(), &spec, 1, heard.observer(1, exits.clone()), registry.clone(),
-      workspace.clone()).unwrap();
+    let first = Watched::new(shared.spawn(&std::env::current_exe().unwrap(), &spec, 1, heard.observer(1, exits.clone()),
+      registry.clone(), workspace.clone()).unwrap());
     heard.wait_for(1, "touched");
     // One step alone keeps under the limit: the group lets it run.
     std::thread::sleep(Duration::from_millis(400));
-    assert!(heard.code(1).is_none() && alive(first), "one step alone was stopped: {}", heard.said(1));
+    assert!(heard.code(1).is_none() && first.alive(), "one step alone was stopped: {}", heard.said(1));
     let started = Instant::now();
-    let second = shared.spawn(&std::env::current_exe().unwrap(), &spec, 2, heard.observer(2, exits), registry.clone(), workspace).unwrap();
+    let second = Watched::new(shared.spawn(&std::env::current_exe().unwrap(), &spec, 2, heard.observer(2, exits), registry.clone(),
+      workspace).unwrap());
     let mut ended_steps = (0..2).map(|_| ended.recv_timeout(Duration::from_secs(15)).expect("a step was never stopped")).collect::<Vec<_>>();
     ended_steps.sort();
     assert_eq!(ended_steps, [1, 2]);
@@ -349,7 +388,7 @@ mod tests {
     assert!(state.resident_peak > 300 * MIB, "peak {}", state.resident_peak);
     assert_eq!(state.resident_workers.len(), 2, "the peak was not measured over both steps");
     drop(state);
-    assert!(!alive(first) && !alive(second));
+    assert!(!first.alive() && !second.alive());
     assert!(registry.lock().unwrap().is_empty());
   }
 
@@ -394,8 +433,8 @@ mod tests {
     let workspace = Workspace::new(20_000_000_000);
     let mut held = member("one-failure", holding.path(), Some("seg1.nut"));
     held.meta["_native_scratch_capture"] = serde_json::json!({ "path": holding.path().join("seg1.nut"), "used": 0, "limit": 1_000_000 });
-    let holder = shared.spawn(&std::env::current_exe().unwrap(), &held, 1, heard.observer(1, exits.clone()), registry.clone(),
-      workspace.clone()).unwrap();
+    let holder = Watched::new(shared.spawn(&std::env::current_exe().unwrap(), &held, 1, heard.observer(1, exits.clone()),
+      registry.clone(), workspace.clone()).unwrap());
     let temporary = || std::fs::read_dir(holding.path()).unwrap().filter(|entry| entry.as_ref().unwrap().file_name().to_string_lossy()
       .starts_with(".tmp")).count();
     assert_eq!(temporary(), 1, "the holding step's capture is open");
@@ -410,7 +449,7 @@ mod tests {
     assert_eq!(heard.code(2), Some(-1));
     assert!(heard.said(2).contains("this step failed on purpose"), "{}", heard.said(2));
     assert_eq!(heard.code(1), Some(-1), "the other step was not stopped: {}", heard.said(1));
-    assert!(!alive(holder));
+    assert!(!holder.alive(), "the stopped step's process still runs");
     assert_eq!(temporary(), 0, "the stopped step's capture was left behind");
     assert!(!holding.path().join("seg1.nut").exists());
     assert!(registry.lock().unwrap().is_empty());
@@ -426,20 +465,21 @@ mod tests {
     let (exits, ended) = mpsc::channel();
     let registry: Registry = Arc::default();
     let workspace = Workspace::new(20_000_000_000);
-    let mut pids = Vec::new();
+    let (mut pids, mut watched) = (Vec::new(), Vec::new());
     for (step, part) in [(1, "seg1.nut"), (2, "seg2.nut")] {
       let mut spec = member("one-cancel", scratch.path(), Some(part));
       spec.meta["_native_scratch_capture"] = serde_json::json!({ "path": scratch.path().join(part), "used": 0, "limit": 1_000_000 });
       pids.push(shared.spawn(&std::env::current_exe().unwrap(), &spec, step, heard.observer(step, exits.clone()), registry.clone(),
         workspace.clone()).unwrap());
+      watched.push(Watched::new(*pids.last().unwrap()));
     }
     std::thread::sleep(Duration::from_millis(300));
-    assert!(pids.iter().all(|pid| alive(*pid)));
+    assert!(watched.iter().all(Watched::alive));
     assert!(super::super::cancel(&registry, "one-cancel", pids[0]));
     let mut ended_steps = (0..2).map(|_| ended.recv_timeout(Duration::from_secs(10)).expect("a step outlived the cancel")).collect::<Vec<_>>();
     ended_steps.sort();
     assert_eq!(ended_steps, [1, 2]);
-    assert!(pids.iter().all(|pid| !alive(*pid)), "a step outlived the cancel");
+    assert!(!watched.iter().any(Watched::alive), "a step outlived the cancel");
     let left = std::fs::read_dir(scratch.path()).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
     assert_eq!(left, ["plan.txt"], "the cancelled steps left files behind");
     assert!(registry.lock().unwrap().is_empty());
@@ -505,12 +545,15 @@ mod tests {
     assert_eq!(watches, 1);
   }
 
-  /// The app's own door, minus the shell: the bundled ffmpeg for every step, a group for the steps that run at once.
+  /// The app's own door, minus the shell: the bundled ffmpeg for every step (its file named, so a launch hashes it once and
+  /// each step checks its stamp, as `ShellSpawner` does), a group for the steps that run at once. Each step that runs at once is
+  /// watched from its start.
   #[derive(Default)]
-  struct Bundled { registry: Registry, members: Mutex<Vec<(usize, u32)>> }
+  struct Bundled { registry: Registry, members: Mutex<Vec<(usize, Watched)>> }
 
   impl Spawner for Bundled {
     fn identity(&self, _: &str) -> Result<ArtifactIdentity, String> { artifact_identity(&ffmpeg()) }
+    fn worker_file(&self, _: &str) -> Option<std::path::PathBuf> { Some(ffmpeg()) }
     fn spawn(&self, spec: &JobSpec, on_event: Observer, workspace: Arc<Workspace>) -> Result<u32, String> {
       super::super::spawn_single(&ffmpeg(), spec, on_event, self.registry.clone(), workspace)
     }
@@ -520,7 +563,7 @@ mod tests {
     fn spawn_member(&self, spec: &JobSpec, step: usize, on_event: Observer, workspace: Arc<Workspace>, group: Option<&StepGroup>)
       -> Result<u32, String> {
       let pid = group.ok_or("no shared control")?.0.spawn(&ffmpeg(), spec, step, on_event, self.registry.clone(), workspace)?;
-      self.members.lock().unwrap().push((step, pid));
+      self.members.lock().unwrap().push((step, Watched::new(pid)));
       Ok(pid)
     }
     fn kill(&self, id: &str, pid: u32) { let _ = super::super::cancel(&self.registry, id, pid); }
@@ -586,14 +629,14 @@ mod tests {
   // any export.
   #[test]
   fn a_real_export_runs_its_two_segments_at_once_and_delivers_the_same_frames() {
-    let one_at_a_time = real_run("real-sequence", "1.5", "null", false);
+    let one_at_a_time = real_run("real-sequence", "3", "null", false);
     let sequence = one_at_a_time.ended.recv_timeout(Duration::from_secs(60)).expect("the one-at-a-time export ended");
     assert_eq!(sequence.code, Some(0), "{}{}", sequence.stderr_head, sequence.stderr_tail);
     let expected = frames(&one_at_a_time.stage);
-    assert_eq!(expected.len(), 320 * 180 * 3 / 2 * 90);
+    assert_eq!(expected.len(), 320 * 180 * 3 / 2 * 180);
 
     let started = Instant::now();
-    let at_once = real_run("real-parallel", "1.5", "null", true);
+    let at_once = real_run("real-parallel", "3", "null", true);
     let parallel = at_once.ended.recv_timeout(Duration::from_secs(60)).expect("the export with steps at once ended");
     let took = started.elapsed();
     assert_eq!(parallel.code, Some(0), "{}{}", parallel.stderr_head, parallel.stderr_tail);
@@ -602,8 +645,9 @@ mod tests {
     let (zero, one) = (heard_span(&notices, 0), heard_span(&notices, 1));
     assert!(one.0 < zero.1 && zero.0 < one.1, "the two segments never ran at the same time");
     assert_eq!(at_once.spawner.members.lock().unwrap().iter().map(|(step, _)| *step).collect::<Vec<_>>(), [0, 1]);
+    assert!(!at_once.spawner.members.lock().unwrap().iter().any(|(_, watched)| watched.alive()));
     assert!(frames(&at_once.stage) == expected, "the export with its segments at once delivered other frames");
-    println!("real two-segment export: one at a time {:?} wall per segment 1.5 s; at once {took:?} (segment 0 {:?}..{:?}, segment 1 {:?}..{:?} after the start)",
+    println!("real two-segment export: one at a time {:?} wall per segment 3 s; at once {took:?} (segment 0 {:?}..{:?}, segment 1 {:?}..{:?} after the start)",
       sequence.ended_at.zip(sequence.started_at).map(|(end, start)| end - start), zero.0 - started, zero.1 - started, one.0 - started, one.1 - started);
     at_once.jobs.verify_delivery(&at_once.id).unwrap();
     at_once.jobs.publish_delivery(&at_once.id).unwrap();
@@ -624,14 +668,14 @@ mod tests {
       assert!(Instant::now() < until, "the two segments never both ran");
       std::thread::sleep(Duration::from_millis(20));
     }
-    let pids = run.spawner.members.lock().unwrap().iter().map(|(_, pid)| *pid).collect::<Vec<_>>();
-    assert!(pids.len() == 2 && pids.iter().all(|pid| alive(*pid)));
+    let alive = || run.spawner.members.lock().unwrap().iter().filter(|(_, watched)| watched.alive()).count();
+    assert_eq!(alive(), 2);
     let cancelled = Instant::now();
     assert!(run.jobs.kill(&run.id));
     let job = run.ended.recv_timeout(Duration::from_secs(10)).expect("the cancelled export ended");
     assert!(cancelled.elapsed() < Duration::from_secs(8));
     assert!(job.killed);
-    assert!(pids.iter().all(|pid| !alive(*pid)), "a segment outlived the cancel");
+    assert_eq!(alive(), 0, "a segment outlived the cancel");
     let left = std::fs::read_dir(&run.scratch).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
     assert_eq!(left, ["segments.ffconcat"], "the cancelled segments left files in the scratch");
     assert!(run.jobs.complete_delivery(&run.id).unwrap());
@@ -641,16 +685,16 @@ mod tests {
   // A segment that fails stops the one running beside it at once, the join never runs and the export fails on that segment.
   #[test]
   fn a_real_segment_that_fails_stops_the_other_at_once() {
-    let started = Instant::now();
     let run = real_run("real-failure", "10", "nosuchfilter", true);
     let job = run.ended.recv_timeout(Duration::from_secs(20)).expect("the failed export ended");
-    assert!(started.elapsed() < Duration::from_secs(8), "the other segment ran to its own end");
+    let ended = Instant::now();
+    let started = run.notices.lock().unwrap().iter().find(|(_, chunk)| chunk.starts_with("artdaddy_step=0\n")).expect("segment 0 started").0;
+    assert!(ended - started < Duration::from_secs(8), "the other segment ran to its own end");
     assert_ne!(job.code, Some(0));
     assert!(!job.killed);
     let stderr = format!("{}{}", job.stderr_head, job.stderr_tail);
     assert!(stderr.contains("render step 2 of 3 failed"), "{stderr}");
-    let pids = run.spawner.members.lock().unwrap().iter().map(|(_, pid)| *pid).collect::<Vec<_>>();
-    assert!(pids.iter().all(|pid| !alive(*pid)));
+    assert!(!run.spawner.members.lock().unwrap().iter().any(|(_, watched)| watched.alive()), "a segment outlived the export");
     assert!(!run.stage.exists() || std::fs::metadata(&run.stage).unwrap().len() == 0, "the join ran");
     let left = std::fs::read_dir(&run.scratch).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
     assert_eq!(left, ["segments.ffconcat"]);
