@@ -1109,6 +1109,8 @@ struct ScratchOutput {
   workspace_key: String,
   /// The scratch's one total, when the step runs beside others (stream/group.rs): its writes are held to the limit there too.
   tally: Option<Arc<ScratchTally>>,
+  /// The export's record that the temporary file is its own (`TRANSIENTS`), dropped with this, once the file has settled.
+  _transient: TransientEntry,
 }
 
 /// The bytes in a job's scratch while some of its steps run at once (stream/group.rs): what was there when they began, plus
@@ -1171,10 +1173,11 @@ impl ScratchOutput {
       temporary.disable_cleanup(false);
       tempfile::NamedTempFile::from_parts(file, temporary)
     } else {
-      tempfile::Builder::new().prefix(CAPTURE_PREFIX).tempfile_in(parent).map_err(|error| error.to_string())?
+      tempfile::Builder::new().prefix(".tmp").tempfile_in(parent).map_err(|error| error.to_string())?
     };
+    let transient = TransientEntry::own(file.path());
     Ok(Self { owned: Some((file, charge)), target: path.to_path_buf(), used, limit, failed: false,
-      previous_bytes: previous, previous_exists, workspace, workspace_key: key.to_string(), tally: None })
+      previous_bytes: previous, previous_exists, workspace, workspace_key: key.to_string(), tally: None, _transient: transient })
   }
 
   fn open_workspace(path: &Path, used: u64, limit: u64, workspace: Arc<Workspace>, key: &str) -> Result<Self, String> {
@@ -1278,8 +1281,9 @@ fn measured_scratch_usage(path: &Path, exclude: &Path) -> Result<allocation::Inv
   // A walk lists a folder's entries, then measures each one. The export's own transient entries can settle in between: steps
   // that run at once (jobs/parallel.rs) install or remove their captures while another step's admission walks the same scratch,
   // and a running export's do while another export is admitted. A walk that finds such an entry gone saw the scratch change
-  // under it, so it is taken again, whole. Anything else it cannot list or measure (a staged input, an installed part, a link,
-  // the scratch itself) fails it, as it always did.
+  // under it, so it is taken again, whole. Which entries are the export's own is read from its records (`TRANSIENTS`), never
+  // from a name: anything else it cannot list or measure (a staged input, an installed part, a link, the scratch itself) fails
+  // it, as it always did, whatever it is called.
   let mut attempt = 1;
   loop {
     match walk_scratch(path, exclude) {
@@ -1291,12 +1295,8 @@ fn measured_scratch_usage(path: &Path, exclude: &Path) -> Result<allocation::Inv
   }
 }
 
-/// The names the export's own entries in its scratch have only while they settle: a step's captured part (`ScratchOutput`,
-/// installed under its own name when the step ends well, removed otherwise) and the streamed engine's folder (stream.rs
-/// `ManifestScratch`, removed with what it holds when its render ends).
-const CAPTURE_PREFIX: &str = ".tmp";
-const STREAM_SCRATCH_PREFIX: &str = "native-stream-";
-/// How many times one measurement of a scratch is taken again because one of those settled while it was taken.
+/// How many times one measurement of a scratch is taken again because one of the export's own transient entries settled while
+/// it was taken.
 const SCRATCH_WALK_ATTEMPTS: usize = 8;
 
 /// Why a walk of a scratch stopped.
@@ -1306,30 +1306,114 @@ enum ScratchWalk {
   Failed(String),
 }
 
+/// The export's own transient entries, each by its exact path (`Supervisor::workspace_key`): a step's capture while it is
+/// written (`ScratchOutput`, installed under its own name when the step ends well, removed otherwise) and a streamed render's
+/// folder (stream.rs `ManifestScratch`, removed with what it holds when its render ends). Each owner records its entry just
+/// after making it and drops the record once the entry has settled (`TransientEntry`). An entry that settles while walks run
+/// stays here until every walk that began before it has ended (`WalkRecords`), so a walk that listed it still finds it.
+struct TransientRecords {
+  owned: Vec<String>,
+  /// Each entry that settled while walks ran, with its place in the order they settled in.
+  settled: Vec<(String, u64)>,
+  settlements: u64,
+  /// Where each walk still running began in that order.
+  walks: Vec<u64>,
+}
+
+static TRANSIENTS: Mutex<TransientRecords> =
+  Mutex::new(TransientRecords { owned: Vec::new(), settled: Vec::new(), settlements: 0, walks: Vec::new() });
+
+fn transient_records() -> MutexGuard<'static, TransientRecords> { TRANSIENTS.lock().unwrap_or_else(|error| error.into_inner()) }
+
+/// The record that one of the export's own transient entries is its own, held by the entry's owner until the entry has settled.
+struct TransientEntry(String);
+
+impl TransientEntry {
+  fn own(path: &Path) -> Self {
+    let key = Supervisor::workspace_key(path);
+    transient_records().owned.push(key.clone());
+    Self(key)
+  }
+}
+
+impl Drop for TransientEntry {
+  fn drop(&mut self) {
+    let mut records = transient_records();
+    if let Some(index) = records.owned.iter().position(|owned| *owned == self.0) { records.owned.swap_remove(index); }
+    if !records.walks.is_empty() {
+      records.settlements += 1;
+      let order = records.settlements;
+      records.settled.push((std::mem::take(&mut self.0), order));
+    }
+  }
+}
+
+/// A walk's hold on the records while it runs, taken before it lists anything: what settles from then on stays recorded until
+/// it ends.
+struct WalkRecords { began: u64 }
+
+impl WalkRecords {
+  fn begin() -> Self {
+    let mut records = transient_records();
+    let began = records.settlements;
+    records.walks.push(began);
+    Self { began }
+  }
+
+  /// What a walk of the scratch at `root` that could not list or measure `entry` met. When the entry is gone and the scratch's
+  /// own entry that is or holds it was one of the export's own at some time since this walk began, that entry settled while the
+  /// walk ran. When it is gone otherwise, it went missing, whatever it is called: the walk fails and names it. When it is not
+  /// gone, the walk fails as it is.
+  fn failure(&self, root: &Path, entry: &Path, error: String) -> ScratchWalk {
+    if !gone(entry) { return ScratchWalk::Failed(error); }
+    let relative = match entry.strip_prefix(root) {
+      Ok(relative) if !relative.as_os_str().is_empty() => relative,
+      _ => return ScratchWalk::Failed(error),
+    };
+    if relative.components().next().is_some_and(|first| self.owned(&root.join(first))) { return ScratchWalk::Settled(error); }
+    ScratchWalk::Failed(format!("export scratch entry '{}' went missing while it was measured: {error}", relative.display()))
+  }
+
+  /// The export owns the entry at `path` now, or it settled since this walk began.
+  fn owned(&self, path: &Path) -> bool {
+    let key = Supervisor::workspace_key(path);
+    let records = transient_records();
+    records.owned.contains(&key) || records.settled.iter().any(|(settled, order)| *settled == key && *order > self.began)
+  }
+}
+
+impl Drop for WalkRecords {
+  fn drop(&mut self) {
+    let mut records = transient_records();
+    if let Some(index) = records.walks.iter().position(|began| *began == self.began) { records.walks.swap_remove(index); }
+    let oldest = records.walks.iter().min().copied();
+    records.settled.retain(|(_, order)| oldest.is_some_and(|oldest| *order > oldest));
+  }
+}
+
 fn walk_scratch(path: &Path, exclude: &Path) -> Result<allocation::Inventory, ScratchWalk> {
+  let records = WalkRecords::begin();
+  let failure = |entry: &Path, error: String| records.failure(path, entry, error);
   let volume = allocation::AllocationUnit::for_directory(path).map_err(ScratchWalk::Failed)?;
   let mut allocated = allocation::usage(path).map_err(ScratchWalk::Failed)?.allocated;
   let (mut bytes, mut entries) = (0u64, 0u64);
-  // Each folder still to list, and whether it is, or lies in, a transient entry.
-  let mut pending = vec![(path.to_path_buf(), false)];
-  while let Some((directory, inside)) = pending.pop() {
-    let listing = std::fs::read_dir(&directory).map_err(|error| walk_failure(&directory, inside, error.to_string()))?;
+  let mut pending = vec![path.to_path_buf()];
+  while let Some(directory) = pending.pop() {
+    let listing = std::fs::read_dir(&directory).map_err(|error| failure(&directory, error.to_string()))?;
     for child in listing {
       entries += 1;
       if entries > 16384 { return Err(ScratchWalk::Failed("export scratch entry budget exceeded".into())); }
-      let child = child.map_err(|error| walk_failure(&directory, inside, error.to_string()))?;
+      let child = child.map_err(|error| failure(&directory, error.to_string()))?;
       let child_path = child.path();
-      let name = child.file_name().to_string_lossy().into_owned();
-      let transient = inside || name.starts_with(CAPTURE_PREFIX) || name.starts_with(STREAM_SCRATCH_PREFIX);
       #[cfg(test)]
       scratch_walk_hook(&child_path);
-      let measure = |path: &Path| allocation::usage(path).map_err(|error| walk_failure(path, transient, error));
+      let measure = |entry: &Path| allocation::usage(entry).map_err(|error| failure(entry, error));
       let overflow = |message: &str| ScratchWalk::Failed(message.into());
-      let kind = child.file_type().map_err(|error| walk_failure(&child_path, transient, error.to_string()))?;
+      let kind = child.file_type().map_err(|error| failure(&child_path, error.to_string()))?;
       if kind.is_symlink() { return Err(ScratchWalk::Failed("export scratch cannot contain symbolic links".into())); }
       if kind.is_dir() {
         allocated = allocated.checked_add(measure(&child_path)?.allocated).ok_or_else(|| overflow("scratch allocation size overflow"))?;
-        pending.push((child_path, transient));
+        pending.push(child_path);
       }
       else if kind.is_file() && child_path != exclude {
         let usage = measure(&child_path)?;
@@ -1339,12 +1423,6 @@ fn walk_scratch(path: &Path, exclude: &Path) -> Result<allocation::Inventory, Sc
     }
   }
   Ok(allocation::Inventory { bytes, allocated, entries: entries + 1, volume })
-}
-
-/// What a walk that could not list or measure `path` met: a transient entry that is gone now settled while the walk ran;
-/// anything else fails the walk.
-fn walk_failure(path: &Path, transient: bool, error: String) -> ScratchWalk {
-  if transient && gone(path) { ScratchWalk::Settled(error) } else { ScratchWalk::Failed(error) }
 }
 
 /// Nothing is at `path` any more.
@@ -8772,6 +8850,8 @@ mod tests {
       std::fs::write(scratch.path().join(".tmpcapture"), [b't'; 500]).unwrap();
       std::fs::create_dir(scratch.path().join("native-stream-render")).unwrap();
       std::fs::write(scratch.path().join("native-stream-render").join("producers.ffconcat"), [b'm'; 50]).unwrap();
+      // The capture and the folder are the export's own because its records say so (round 3), as their owners record them.
+      let _own = [".tmpcapture", "native-stream-render"].map(|name| TransientEntry::own(&scratch.path().join(name)));
       let root = scratch.path().to_path_buf();
       let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
       let once = fired.clone();
@@ -8795,12 +8875,15 @@ mod tests {
     let scratch = tempfile::tempdir().unwrap();
     std::fs::write(scratch.path().join(".tmp0"), b"t").unwrap();
     let root = scratch.path().to_path_buf();
+    // Each name the capture takes is recorded as the export's own while it holds it, as its owner records it.
+    let owned = Arc::new(Mutex::new(vec![TransientEntry::own(&root.join(".tmp0"))]));
     let renames = Arc::new(AtomicU32::new(0));
     let counted = renames.clone();
     let _hook = ScratchWalkHookGuard::install(Arc::new(move |listed: &Path| {
       if listed.parent() == Some(root.as_path()) && listed.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".tmp")) {
         let next = counted.fetch_add(1, Ordering::SeqCst) + 1;
         std::fs::rename(listed, root.join(format!(".tmp{next}"))).unwrap();
+        *owned.lock().unwrap() = vec![TransientEntry::own(&root.join(format!(".tmp{next}")))];
       }
     }));
     let error = measured_scratch_usage(scratch.path(), Path::new("")).err().expect("a scratch that never settles was measured");

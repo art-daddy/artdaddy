@@ -20,6 +20,8 @@ type Observer = Arc<dyn Fn(ProcEvent) + Send + Sync>;
 
 struct ManifestScratch {
   owned: Option<(tempfile::TempDir, super::workspace::Charge)>,
+  /// The export's record that the folder is its own (`super::TRANSIENTS`), dropped with this, once the folder has settled.
+  _transient: super::TransientEntry,
 }
 
 impl ManifestScratch {
@@ -27,8 +29,9 @@ impl ManifestScratch {
     let usage = super::measured_scratch_usage(cwd, Path::new(""))?;
     workspace.account_allocated(key, usage)?;
     let charge = workspace.reserve_in(key, 0, entries, usage.volume)?;
-    let directory = tempfile::Builder::new().prefix(super::STREAM_SCRATCH_PREFIX).tempdir_in(cwd).map_err(|error| error.to_string())?;
-    let scratch = Self { owned: Some((directory, charge)) };
+    let directory = tempfile::Builder::new().prefix("native-stream-").tempdir_in(cwd).map_err(|error| error.to_string())?;
+    let transient = super::TransientEntry::own(directory.path());
+    let scratch = Self { owned: Some((directory, charge)), _transient: transient };
     #[cfg(unix)]
     {
       use std::os::unix::fs::PermissionsExt;
