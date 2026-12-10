@@ -1,0 +1,250 @@
+// Long exports in segments (art-daddy/backlog#474, phase 3): the rule that decides which exports are drawn in segments, the scratch they are
+// counted at, and the list the join reads. Each is asserted as the rule, not as the arithmetic: an export is segmented exactly when every
+// condition holds, any one condition failing keeps today's path and says which, more frames or a bigger picture never take less scratch, and
+// the list gives every segment back with its own frames, in order, whatever their lengths.
+import fc from "fast-check";
+import { describe, expect, it } from "vitest";
+
+import { CHIP_MAKERS } from "./exportEncoder";
+import { STREAMED_PART_SECONDS } from "./exportOptions";
+import {
+  SEGMENT_BITS_PER_PIXEL,
+  SEGMENT_MAKERS,
+  SEGMENT_SCRATCH_BYTES,
+  SOUND_BYTES_PER_SECOND,
+  segmentFile,
+  segmentPrefix,
+  segmentRefusal,
+  segmentScratchBytes,
+  segmentsConcat,
+  type SegmentFacts,
+  type SegmentRefusal,
+} from "./exportSegments";
+
+/** L10 of the export research: a 10-minute vertical edit, 16 parts, with music, on an AMD chip. */
+const L10: SegmentFacts = {
+  policy: "auto",
+  streamed: true,
+  parts: 16,
+  frugal: false,
+  look: false,
+  lean: "on",
+  capped: false,
+  switchedOff: false,
+  encoder: "chip",
+  maker: "amd",
+  fps: 30,
+  outFps: 30,
+  frames: 18_000,
+  width: 1080,
+  height: 1920,
+  sound: true,
+};
+
+/** Every way one condition can fail, with the word the rule must give for it. */
+const BREAKS: ReadonlyArray<[SegmentRefusal, Partial<SegmentFacts>]> = [
+  ["switched_off", { switchedOff: true }],
+  ["policy", { policy: "partition-pipes-v1" }],
+  ["policy", { policy: "file-sequence-v1" }],
+  ["look", { look: true }],
+  ["frugal", { frugal: true }],
+  ["capped", { capped: true }],
+  ["not_lean", { lean: "none" }],
+  ["plain", { lean: "plain" }],
+  ["not_streamed", { streamed: false }],
+  ["one_part", { parts: 1 }],
+  ["one_part", { parts: 0 }],
+  // A minute exactly, and 40 s the streamed engine draws in two parts for its many sources: not long.
+  ["short", { frames: 1_800 }],
+  ["short", { frames: 1_200, parts: 2 }],
+  ["processor", { encoder: "processor", maker: null }],
+  ["maker", { maker: "nvidia" }],
+  ["maker", { maker: "intel" }],
+  ["maker", { maker: null }],
+  ["frame_rate", { outFps: 25 }],
+  ["frame_rate", { outFps: 60 }],
+  ["frame_rate", { fps: 29.97, outFps: 29.97 }],
+  ["frame_rate", { fps: 0, outFps: 0 }],
+  ["scratch", { width: 7680, height: 4320, frames: 30 * 60 * 30 }],
+];
+
+const factsArb: fc.Arbitrary<SegmentFacts> = fc.record({
+  policy: fc.constantFrom("auto", "file-sequence-v1", "partition-pipes-v1"),
+  streamed: fc.boolean(),
+  parts: fc.integer({ min: 0, max: 200 }),
+  frugal: fc.boolean(),
+  look: fc.boolean(),
+  lean: fc.constantFrom("none" as const, "plain" as const, "on" as const),
+  capped: fc.boolean(),
+  switchedOff: fc.boolean(),
+  encoder: fc.constantFrom("chip" as const, "processor" as const),
+  maker: fc.constantFrom(null, ...CHIP_MAKERS),
+  fps: fc.constantFrom(0, 1, 23.976, 24, 25, 29.97, 30, 50, 60, 120),
+  outFps: fc.constantFrom(1, 24, 25, 30, 50, 60, 120),
+  frames: fc.integer({ min: 1, max: 4 * 60 * 60 * 60 }),
+  width: fc.integer({ min: 16, max: 7680 }),
+  height: fc.integer({ min: 16, max: 4320 }),
+  sound: fc.boolean(),
+});
+
+/** The rule written out as the conditions the design names, one by one, for the property below to hold the code to. */
+function admitted(facts: SegmentFacts): boolean {
+  return (
+    !facts.switchedOff &&
+    facts.policy === "auto" &&
+    !facts.look &&
+    !facts.frugal &&
+    !facts.capped &&
+    facts.lean === "on" &&
+    facts.streamed &&
+    facts.parts > 1 &&
+    facts.frames > facts.fps * 60 &&
+    facts.encoder === "chip" &&
+    facts.maker === "amd" &&
+    Number.isInteger(facts.fps) &&
+    facts.fps > 0 &&
+    facts.outFps === facts.fps &&
+    segmentScratchBytes(facts) <= SEGMENT_SCRATCH_BYTES
+  );
+}
+
+describe("which exports are drawn in segments", () => {
+  it("takes the research's 10- and 60-minute edits on an AMD chip", () => {
+    expect(segmentRefusal(L10)).toBeNull();
+    expect(
+      segmentRefusal({ ...L10, parts: 64, frames: 108_000, width: 1920, height: 1080 }),
+    ).toBeNull();
+  });
+
+  it("keeps today's path for each condition that fails, and names that condition", () => {
+    for (const [word, change] of BREAKS)
+      expect(segmentRefusal({ ...L10, ...change }), JSON.stringify(change)).toBe(word);
+  });
+
+  it("segments exactly when every condition holds, for any export", () => {
+    fc.assert(
+      fc.property(factsArb, (facts) => {
+        expect(segmentRefusal(facts) === null).toBe(admitted(facts));
+      }),
+      { numRuns: 2000 },
+    );
+  });
+
+  it("never segments what the processor encodes, a maker not measured, a frugal build, a look or an export of a minute or less, whatever else holds", () => {
+    fc.assert(
+      fc.property(factsArb, (facts) => {
+        const minute = Math.max(1, Math.trunc(facts.fps)) * STREAMED_PART_SECONDS;
+        const anyOf = [
+          { ...facts, encoder: "processor" as const },
+          { ...facts, maker: "nvidia" as const },
+          { ...facts, maker: "intel" as const },
+          { ...facts, frugal: true },
+          { ...facts, look: true },
+          { ...facts, parts: 1 },
+          { ...facts, lean: "plain" as const },
+          { ...facts, frames: Math.min(facts.frames, minute) },
+        ];
+        for (const one of anyOf) expect(segmentRefusal(one)).not.toBeNull();
+      }),
+      { numRuns: 500 },
+    );
+  });
+
+  it("measures only the makers whose joined picture was measured: AMD", () => {
+    expect(SEGMENT_MAKERS).toEqual(["amd"]);
+  });
+});
+
+describe("the scratch segments are counted at", () => {
+  it("counts the picture at the bits a pixel and the sound at today's lossless mix", () => {
+    const picture = (18_000 * 1080 * 1920 * SEGMENT_BITS_PER_PIXEL) / 8;
+    expect(segmentScratchBytes({ ...L10, sound: false })).toBe(Math.ceil(picture));
+    expect(segmentScratchBytes(L10)).toBe(Math.ceil(picture + 600 * SOUND_BYTES_PER_SECOND));
+  });
+
+  it("never takes less for more frames, a bigger picture or sound", () => {
+    fc.assert(
+      fc.property(
+        factsArb,
+        fc.integer({ min: 0, max: 100_000 }),
+        fc.integer({ min: 0, max: 400 }),
+        (facts, more, wider) => {
+          const fps = facts.fps > 0 ? facts.fps : 30;
+          const base = { ...facts, fps };
+          const bytes = segmentScratchBytes(base);
+          expect(
+            segmentScratchBytes({ ...base, frames: base.frames + more }),
+          ).toBeGreaterThanOrEqual(bytes);
+          expect(
+            segmentScratchBytes({ ...base, width: base.width + wider }),
+          ).toBeGreaterThanOrEqual(bytes);
+          expect(segmentScratchBytes({ ...base, sound: true })).toBeGreaterThanOrEqual(
+            segmentScratchBytes({ ...base, sound: false }),
+          );
+        },
+      ),
+    );
+  });
+
+  it("keeps an hour of 1080p with sound inside the limit, and refuses an hour of 8K", () => {
+    const hour = { ...L10, frames: 108_000, width: 1920, height: 1080 };
+    expect(segmentScratchBytes(hour)).toBeLessThanOrEqual(SEGMENT_SCRATCH_BYTES);
+    expect(segmentRefusal(hour)).toBeNull();
+    expect(segmentRefusal({ ...hour, width: 7680, height: 4320 })).toBe("scratch");
+  });
+});
+
+describe("the list the join reads", () => {
+  /** Reads a list back: each file with its length in frames at `fps`. */
+  const read = (text: string, fps: number): { name: string; frames: number }[] => {
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("ffconcat version 1.0");
+    expect(lines[lines.length - 1]).toBe("");
+    const out: { name: string; frames: number }[] = [];
+    for (let at = 1; at < lines.length - 1; at += 2) {
+      const file = /^file '([^']+)'$/.exec(lines[at]);
+      const duration = /^duration (\d+\.\d{9})$/.exec(lines[at + 1]);
+      expect(file, lines[at]).not.toBeNull();
+      expect(duration, lines[at + 1]).not.toBeNull();
+      out.push({ name: file![1], frames: Math.round(Number(duration![1]) * fps) });
+    }
+    return out;
+  };
+
+  it("gives back every segment in order with its own frames, for any lengths and any whole rate", () => {
+    fc.assert(
+      fc.property(
+        fc.array(fc.integer({ min: 1, max: 3_600 * 120 }), { minLength: 1, maxLength: 128 }),
+        fc.integer({ min: 1, max: 120 }),
+        (lengths, fps) => {
+          const segments = lengths.map((frames, index) => ({ name: segmentFile(index), frames }));
+          expect(read(segmentsConcat(segments, fps), fps)).toEqual(segments);
+        },
+      ),
+    );
+  });
+
+  it("writes each length as today's final lists its parts: the seconds to nine places", () => {
+    expect(
+      segmentsConcat(
+        [
+          { name: "seg0.nut", frames: 1125 },
+          { name: "seg1.nut", frames: 1 },
+        ],
+        30,
+      ),
+    ).toBe(
+      "ffconcat version 1.0\nfile 'seg0.nut'\nduration 37.500000000\nfile 'seg1.nut'\nduration 0.033333333\n",
+    );
+  });
+
+  it("names each segment's file and its command's files apart from every other segment's and from today's parts", () => {
+    const names = Array.from({ length: 200 }, (_, index) => segmentFile(index));
+    expect(new Set(names).size).toBe(names.length);
+    for (const [index, name] of names.entries()) {
+      expect(name).toMatch(/^seg\d+\.nut$/);
+      expect(segmentPrefix(index)).toBe(`seg${index}_`);
+      expect(name.startsWith("part")).toBe(false);
+    }
+  });
+});

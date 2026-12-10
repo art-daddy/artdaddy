@@ -79,6 +79,13 @@ import { findChip } from "./chipTest";
 import { refusalReport, type ExportRefusalFacts } from "../api/agentEvents";
 import { decideRung, type RungDecision } from "./exportRung";
 import { decodePlan, sampleSpots } from "./finishedFileSample";
+import {
+  segmentFile,
+  segmentPrefix,
+  segmentRefusal,
+  segmentsConcat,
+  type SegmentFacts,
+} from "./exportSegments";
 import { exportFlag } from "../api/exportFlags";
 import { clipKind, rendersAsStill } from "./helpers";
 import { extOf, kindOf, REPLAYED_STILL_EXTS } from "../media/formats";
@@ -887,6 +894,10 @@ export interface RenderPlan {
   /** What the lean render paths did in this export (leanRecord.ts). Absent for a plan built without the `lean` option (a look, a test). Plain data: it
    *  travels with the job to the report, which maps it to the two lean facts. */
   lean?: LeanRecord;
+  /** A long export drawn in segments, each encoded by the graphics chip into a file of its own and joined by copying (exportSegments.ts,
+   *  art-daddy/backlog#474 phase 3): how many, and each one's frames in order (their sum is the export's window). Absent on every other plan.
+   *  Its `steps` are the continuous sound (role `audio`, when it has sound) and the segments (role `segment`), and `args` is the join. */
+  segments?: { count: number; frames: number[] };
 }
 
 type CompiledRenderPlan = Omit<RenderPlan, "workload">;
@@ -1397,16 +1408,77 @@ function planRenderCommand(
     faster: options.faster,
   }).encoder;
   if (window) return { ...plan, selection, workload };
-  if (stream)
-    return {
-      ...segmentedRenderPlan(raw, outPath, { ...options, engine: "partition-pipes-v1" }, plan),
-      selection,
-      workload,
-      encoder,
-      transport: "partition-pipes-v1",
-    };
+  if (stream) {
+    const streamOptions: ExportOptions = { ...options, engine: "partition-pipes-v1" };
+    const beforeParts = budget ? { ...budget } : null;
+    const streamed = segmentedRenderPlan(raw, outPath, streamOptions, plan);
+    // A long export the graphics chip encodes is drawn in today's parts and each part is encoded into a segment of its own, joined by copying
+    // (exportSegments.ts): only where the rule admits it, and only where every segment's command can be built. Everywhere else the plan is
+    // today's streamed one, byte for byte.
+    const segmented =
+      segmentRefusal(segmentFacts(raw, streamOptions, policy, streamed)) === null
+        ? segmentedOnTheSameBudget(raw, outPath, streamOptions, streamed, beforeParts)
+        : null;
+    if (segmented)
+      return {
+        ...segmented,
+        selection: { ...selection, backend: "file-sequence-v1" },
+        workload,
+        encoder,
+      };
+    return { ...streamed, selection, workload, encoder, transport: "partition-pipes-v1" };
+  }
   if (!commandPressure) return { ...plan, selection, workload, encoder };
   return { ...segmentedRenderPlan(raw, outPath, options, plan), selection, workload, encoder };
+}
+
+/** What the rule of exportSegments.ts reads about an export the planner streams, from its streamed plan. */
+function segmentFacts(
+  raw: Timeline,
+  options: ExportOptions,
+  policy: string,
+  streamed: CompiledRenderPlan,
+): SegmentFacts {
+  const { fps, frames } = streamedWindow(toSecondsView(raw), options);
+  return {
+    policy,
+    streamed: true,
+    parts: streamedParts.get(streamed)?.length ?? 0,
+    frugal: options.frugal === true,
+    look: false,
+    lean: !options.lean ? "none" : options.lean.plain === true ? "plain" : "on",
+    capped: options.maxDurationSec !== undefined,
+    switchedOff: options.segments === false,
+    encoder: finalEncoderKind(streamed.output, options.mode, { chip: options.chip }),
+    maker: options.chip ?? null,
+    fps,
+    outFps: streamed.output.fps,
+    frames,
+    width: streamed.output.width,
+    height: streamed.output.height,
+    sound: streamed.audio !== undefined,
+  };
+}
+
+/** The segmented plan, its segments spending the lean mask budget from where the streamed plan's producers started (`before`), as theirs did,
+ *  and leaving it where they left it: a segment is drawn by the builder its producer is drawn by, so it must decide every mask as that producer
+ *  decided it. Null (with the budget where the producers left it) when it cannot be built or its segments did not spend exactly what the
+ *  producers spent. */
+function segmentedOnTheSameBudget(
+  raw: Timeline,
+  outPath: string,
+  options: ExportOptions,
+  streamed: CompiledRenderPlan,
+  before: LeanMaskBudget | null,
+): CompiledRenderPlan | null {
+  const budget = options.lean?.budget;
+  const after = budget ? { ...budget } : null;
+  if (budget && before) Object.assign(budget, before);
+  const segmented = segmentedChipPlan(raw, outPath, options, streamed);
+  const same = !budget || JSON.stringify(budget) === JSON.stringify(after);
+  if (segmented && same) return segmented;
+  if (budget && after) Object.assign(budget, after);
+  return null;
 }
 
 export function buildAudioRenderCommand(
@@ -2498,7 +2570,7 @@ function buildSingleRenderCommand(
       if (!lean.spanAsks.includes(path)) lean.spanAsks.push(path);
 
   let aout: string | null = composed?.audio ? "acomposed" : null;
-  if (composed?.audio) chains.push(`[${composed.audioInput ?? 0}:a]asetpts=N/SR/TB[acomposed]`);
+  if (composed?.audio) chains.push(composedSound(composed.audioInput ?? 0));
   if (arecs.length) {
     const DECLICK_SEC = 0.005; // 5ms edge micro-fade: declick hard cuts (pops)
     const MIX_FORMAT = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo";
@@ -2671,8 +2743,15 @@ function buildSingleRenderCommand(
   // below does not convert the canvas a second time): the delivery scale, the watermark and the end card are then converted as the final
   // converts them, and the file is tagged as the streamed engine's. (A 4K clip
   // tagged BT.709 gave another watermark and end card on every frame; a full-range photo scaled before its range was converted gave other
-  // pixels.) The producers (a part's prefix), the final (composed) and a look at one frame are left as they are.
-  if (options.engine === "partition-pipes-v1" && !composed && !win && filePrefix === "") {
+  // pixels.) The producers (a part's prefix), the final (composed) and a look at one frame are left as they are. A segment of a long export
+  // (ExportOptions `segmentPart`, exportSegments.ts) is one part drawn as its producer draws it and finished as the final finishes it, under its
+  // own prefix, so it takes the same step.
+  if (
+    options.engine === "partition-pipes-v1" &&
+    !composed &&
+    !win &&
+    (filePrefix === "" || options.segmentPart === true)
+  ) {
     chains.push(
       `[${last}]scale=out_range=tv,format=yuv420p,setparams=range=tv:colorspace=unknown:color_primaries=unknown:color_trc=unknown:chroma_location=unspecified[intermediate]`,
     );
@@ -2726,7 +2805,7 @@ function buildSingleRenderCommand(
     chains.push(
       `[${ecIdx}:v]scale=${ow}:${oh}:flags=lanczos,fps=${outFps},format=yuv420p,setsar=1,setpts=PTS-STARTPTS[ecv]`,
     );
-    brandedFrames = Math.ceil((outDuration + brand.endcardDuration) * outFps - 1e-6);
+    brandedFrames = brandedFrameCount(outDuration, brand.endcardDuration, outFps);
     totalDuration = brandedFrames / outFps;
     chains.push(`[mainv][ecv]concat=n=2:v=1:a=0[brandjoined]`);
     chains.push(
@@ -2735,12 +2814,7 @@ function buildSingleRenderCommand(
     last = "outv";
     // The card carries no audio; pad silence to the same frame-aligned video endpoint.
     if (aout) {
-      // Reset timestamps BEFORE padding. ffmpeg 9 can otherwise send INT64_MAX out of apad,
-      // after which every AAC packet is clamped to prev+1 and the delivered track is effectively
-      // one silent frame. Bound both the pad and the output to the video frame budget.
-      chains.push(
-        `[${aout}]asetpts=N/SR/TB${durationCapped ? `,atrim=duration=${outDuration.toFixed(6)}` : ""},apad=whole_dur=${totalDuration.toFixed(9)},atrim=duration=${totalDuration.toFixed(9)}[abrand]`,
-      );
+      chains.push(soundThroughEndCard(aout, durationCapped ? outDuration : null, totalDuration));
       aout = "abrand";
     }
   }
@@ -3116,6 +3190,8 @@ function segmentedRenderPlan(
   const persistentAudio = options.engine === "partition-pipes-v1" && original.audioExpected;
   // The slices each accepted part cut its lossless intermediate into (0 for a part left unsliced): the final reads the fewest.
   const partSlices: number[] = [];
+  // The project frames of each accepted part, in order (`streamedParts`).
+  const ranges: { from: number; to: number }[] = [];
   const append = (start: number, end: number): void => {
     const spanLimit = options.__qaPieceSpanSeconds === 180 ? 180 : STREAMED_PART_SECONDS;
     if (options.engine === "partition-pipes-v1" && end - start > fps * spanLimit) {
@@ -3187,6 +3263,7 @@ function segmentedRenderPlan(
     }
     steps.push({ args: staged.args, duration: (end - start) / fps });
     parts.push({ name, duration: (end - start) / fps });
+    ranges.push({ from: start, to: end });
     partSlices.push(cut);
     leanRecords.push(part.lean);
     files.push(...staged.files);
@@ -3195,17 +3272,9 @@ function segmentedRenderPlan(
   append(from, from + frames);
   let audio: CommandStep | undefined;
   if (persistentAudio) {
-    const mix = buildAudioRenderCommand(timeline, "audio.nut", {
-      range: { from, to: from + frames },
-    });
-    let staged = graphFromFile(mix.args, mix.assFiles, "audio_graph.ffgraph", true);
-    if (commandLength(staged.args) > COMMAND_BUDGET) staged = shortInputPaths(staged, [], "audio_");
-    if (commandLength(staged.args) > COMMAND_BUDGET)
-      throw new Error(
-        "continuous audio mix exceeds the native command budget; active-source audio scheduling is required",
-      );
-    files.push(...staged.files);
-    audio = { args: staged.args, duration: mix.duration };
+    const sound = continuousAudio(timeline, from, frames);
+    files.push(...sound.files);
+    audio = sound.step;
   }
   files.push({
     name: "segments.ffconcat",
@@ -3223,7 +3292,7 @@ function segmentedRenderPlan(
       slices: partSlices.length ? partSlices.reduce((fewest, cut) => Math.min(fewest, cut)) : 0,
     },
   );
-  return {
+  const streamed: CompiledRenderPlan = {
     ...final,
     steps,
     ...(audio ? { audio } : {}),
@@ -3234,6 +3303,223 @@ function segmentedRenderPlan(
     assFiles: [...files, ...final.assFiles],
     fonts: [...fonts, ...final.fonts],
     ...(options.lean ? { lean: mergeLeanRecords(leanRecords) } : {}),
+  };
+  streamedParts.set(streamed, ranges);
+  return streamed;
+}
+
+/** The project frames each part of a streamed plan draws, in order, as `segmentedRenderPlan` accepted them: where a segmented export cuts
+ *  (`segmentedChipPlan`). Kept beside the plan, never in it, so the streamed plan is byte for byte what it was. */
+const streamedParts = new WeakMap<
+  CompiledRenderPlan,
+  ReadonlyArray<{ from: number; to: number }>
+>();
+
+/** An export's continuous sound: one lossless mix of its window, written as `audio.nut` (the streamed engine's sound, and a segmented export's
+ *  sound step). The one builder of that command, so the two engines mix the same samples. */
+function continuousAudio(
+  timeline: Timeline,
+  from: number,
+  frames: number,
+): { step: CommandStep; files: { name: string; content: string }[] } {
+  const mix = buildAudioRenderCommand(timeline, "audio.nut", {
+    range: { from, to: from + frames },
+  });
+  let staged = graphFromFile(mix.args, mix.assFiles, "audio_graph.ffgraph", true);
+  if (commandLength(staged.args) > COMMAND_BUDGET) staged = shortInputPaths(staged, [], "audio_");
+  if (commandLength(staged.args) > COMMAND_BUDGET)
+    throw new Error(
+      "continuous audio mix exceeds the native command budget; active-source audio scheduling is required",
+    );
+  return { step: { args: staged.args, duration: mix.duration }, files: staged.files };
+}
+
+/** How many frames a branded file has: the video's own, then the end card's, the card's last frame counted whole. The ONE reading, for the
+ *  final that draws the card and for the join of a segmented export, whose last segment drew it. */
+function brandedFrameCount(outDuration: number, endcardDuration: number, outFps: number): number {
+  return Math.ceil((outDuration + endcardDuration) * outFps - 1e-6);
+}
+
+/** The continuous sound as a final reads it: its samples renumbered from the first. The ONE chain, for the streamed final and the join. */
+function composedSound(audioInput: number): string {
+  return `[${audioInput}:a]asetpts=N/SR/TB[acomposed]`;
+}
+
+/** The sound of a branded file, padded with silence through the end card to the file's last frame (`totalDuration`), and cut first at a length cap
+ *  (`capped`) when there is one. The ONE chain, for every command that draws or joins an end card. */
+function soundThroughEndCard(aout: string, capped: number | null, totalDuration: number): string {
+  // Reset timestamps BEFORE padding. ffmpeg 9 can otherwise send INT64_MAX out of apad,
+  // after which every AAC packet is clamped to prev+1 and the delivered track is effectively
+  // one silent frame. Bound both the pad and the output to the video frame budget.
+  return `[${aout}]asetpts=N/SR/TB${capped !== null ? `,atrim=duration=${capped.toFixed(6)}` : ""},apad=whole_dur=${totalDuration.toFixed(9)},atrim=duration=${totalDuration.toFixed(9)}[abrand]`;
+}
+
+/** A long export the graphics chip encodes, drawn in segments (exportSegments.ts, art-daddy/backlog#474 phase 3): each of today's parts
+ *  (`streamedParts` of its streamed plan, the same frames in the same order) is drawn by the builder its producer is drawn by, finished as the
+ *  streamed final finishes those frames (the step that drops the colour tags the lossless intermediate drops, the delivery scale, the
+ *  watermark, and the end card on the last segment), and encoded by the chip with the export's own settings into a file of its own; the sound
+ *  is today's continuous mix, written once; the join copies the segments' video in order, each at its exact length (`segments.ffconcat`), and
+ *  finishes and encodes the sound as today's final does. No lossless intermediate is written or read. The lean mask budget is spent part by
+ *  part from where the producers started, as theirs is. Null when a segment's command does not fit the command budget: the export then keeps
+ *  its streamed plan, whose parts are cut at the same frames. */
+function segmentedChipPlan(
+  raw: Timeline,
+  outPath: string,
+  options: ExportOptions,
+  streamed: CompiledRenderPlan,
+): CompiledRenderPlan | null {
+  const ranges = streamedParts.get(streamed);
+  if (!ranges || ranges.length < 2) return null;
+  const timeline = toSecondsView(raw);
+  const { fps, from, frames } = streamedWindow(timeline, options);
+  const sound = streamed.audio !== undefined;
+  const leanForParts: LeanOptions | undefined = options.lean
+    ? { ...options.lean, budget: options.lean.budget ?? { chars: 0, boxes: 0 } }
+    : undefined;
+  const files: { name: string; content: string }[] = [];
+  const fonts = new Set<string>();
+  const steps: CommandStep[] = [];
+  const leanRecords: Array<LeanRecord | undefined> = [];
+  const listed: { name: string; frames: number }[] = [];
+  if (sound) {
+    const mix = continuousAudio(timeline, from, frames);
+    files.push(...mix.files);
+    steps.push({ ...mix.step, role: "audio" });
+  }
+  for (const [index, range] of ranges.entries()) {
+    const name = segmentFile(index);
+    const prefix = segmentPrefix(index);
+    // The end card follows the video's last frame, so only the last segment draws it; every segment carries the watermark over its own frames.
+    // A segment's clips keep its producer's decoder threads, whatever the export's memory ceiling: the decoder budget (fix 3, decoderBudget.ts)
+    // was measured on one command for the whole export, and segments may run side by side.
+    const branding =
+      options.branding && index < ranges.length - 1
+        ? { ...options.branding, endcard: null, endcardDuration: 0 }
+        : options.branding;
+    const segment = buildSingleRenderCommand(
+      timeline,
+      name,
+      {
+        ...options,
+        range: { from: range.from, to: range.to },
+        ...(leanForParts ? { lean: leanForParts } : {}),
+        branding,
+        memoryCeiling: undefined,
+        segmentPart: true,
+      },
+      undefined,
+      undefined,
+      prefix,
+      sound ? "video" : "all",
+    );
+    const args = [...segment.args];
+    const format = args.lastIndexOf("-f");
+    args.splice(format, 2, "-f", "nut");
+    let staged = graphFromFile(args, segment.assFiles, `${prefix}${GRAPH_FILE}`, true);
+    if (commandLength(staged.args) > COMMAND_BUDGET)
+      staged = shortInputPaths(staged, segment.stillImages, prefix);
+    if (commandLength(staged.args) > COMMAND_BUDGET) return null;
+    steps.push({ args: staged.args, duration: segment.duration, role: "segment" });
+    listed.push({ name, frames: range.to - range.from });
+    leanRecords.push(segment.lean);
+    files.push(...staged.files);
+    for (const font of segment.fonts) fonts.add(font);
+  }
+  files.push({ name: "segments.ffconcat", content: segmentsConcat(listed, fps) });
+  const join = buildJoinCommand(timeline, outPath, options, { duration: frames / fps, sound });
+  return {
+    ...join,
+    steps,
+    warnings: streamed.warnings,
+    sources: streamed.sources,
+    stillImages: streamed.stillImages,
+    dependencies: streamed.dependencies,
+    assFiles: files,
+    fonts: [...fonts],
+    ...(options.lean
+      ? { lean: { ...mergeLeanRecords(leanRecords), segmented: true as const } }
+      : {}),
+    segments: { count: listed.length, frames: listed.map((segment) => segment.frames) },
+  };
+}
+
+/** The join of a segmented export: the segments' video copied as the chip made it, in the order and at the lengths `segments.ffconcat` lists
+ *  (frame k at k / fps), and the continuous sound (`audio.nut`) finished as the streamed final finishes it (`composedSound`, and
+ *  `soundThroughEndCard` when the last segment drew the end card) and encoded once, as the final encodes it. The file's frames and length are
+ *  the final's: the video's frames, then the card's (`brandedFrameCount`). */
+function buildJoinCommand(
+  timeline: Timeline,
+  outPath: string,
+  options: ExportOptions,
+  composed: { duration: number; sound: boolean },
+): CompiledRenderPlan {
+  const { w: cw, h: ch } = canvasPx(timeline);
+  const fps = Math.trunc(canvasFps(timeline));
+  const outFps = outputFps(fps, options.fps);
+  const size = outputSize(cw, ch, options.resolution);
+  const output = { width: size ? size.w : cw, height: size ? size.h : ch, fps: outFps };
+  const outDuration = composed.duration;
+  const card = options.branding?.endcard ? options.branding : null;
+  const chains: string[] = [];
+  let aout: string | null = null;
+  if (composed.sound) {
+    chains.push(composedSound(1));
+    aout = "acomposed";
+  }
+  let totalDuration = outDuration;
+  let brandedFrames: number | undefined;
+  if (card) {
+    brandedFrames = brandedFrameCount(outDuration, card.endcardDuration, outFps);
+    totalDuration = brandedFrames / outFps;
+    if (aout) {
+      chains.push(soundThroughEndCard(aout, null, totalDuration));
+      aout = "abrand";
+    }
+  }
+  const filterComplex = chains.join(";");
+  const cmd = [
+    "-y",
+    "-hide_banner",
+    "-loglevel",
+    "warning",
+    "-nostats",
+    "-progress",
+    "pipe:1",
+    "-f",
+    "concat",
+    "-safe",
+    "1",
+    "-i",
+    "segments.ffconcat",
+    ...(composed.sound ? ["-f", "nut", "-i", "audio.nut"] : []),
+    ...(filterComplex ? ["-filter_complex", filterComplex] : []),
+    "-map",
+    "0:v",
+    ...(aout ? ["-map", `[${aout}]`] : []),
+    "-c:v",
+    "copy",
+    ...(aout ? ["-c:a", "aac"] : ["-an"]),
+    ...(brandedFrames !== undefined
+      ? ["-frames:v", String(brandedFrames), "-t", totalDuration.toFixed(9)]
+      : ["-t", outDuration.toFixed(6)]),
+    ...(/\.mp4$/i.test(outPath) ? [] : ["-f", "mp4"]),
+    outPath,
+  ];
+  return {
+    contractVersion: RENDER_CONTRACT_VERSION,
+    args: cmd,
+    dependencies: [],
+    filterComplex,
+    duration: totalDuration,
+    warnings: [],
+    assFiles: [],
+    fonts: [],
+    stillImages: [],
+    audioMustSpanVideo: card !== null && aout !== null,
+    audioExpected: aout !== null,
+    output,
+    frame: false,
+    sources: [],
   };
 }
 
@@ -4221,6 +4507,9 @@ export interface ExportJobPlan {
   output: RenderPlan["output"];
   frame: boolean;
   stepDurations?: number[];
+  /** What each command of a segmented export makes (exportSegments.ts), in the order of `stepDurations`: its continuous sound, its segments, and
+   *  the join last. Absent on every other export. */
+  stepRoles?: Array<"audio" | "segment" | "join">;
   audioMustSpanVideo: boolean;
   audioExpected: boolean;
   warnings: string[];
@@ -5408,6 +5697,9 @@ export async function prepareRenderSubmission(
               ran: [...renderPlan.lean.ran],
               kept: [...renderPlan.lean.kept],
               ...(renderPlan.lean.joined ? { joined: true as const } : {}),
+              // Drawn in segments and joined by copying (exportSegments.ts): read only by the queue, as `joined` is: a failure of such an
+              // export is started again plain, and a plain build never segments.
+              ...(renderPlan.lean.segmented ? { segmented: true as const } : {}),
             },
           }
         : {}),
@@ -5426,6 +5718,14 @@ export async function prepareRenderSubmission(
     frame: renderPlan.frame,
     ...(renderPlan.steps
       ? { stepDurations: [...renderPlan.steps.map((step) => step.duration), renderPlan.duration] }
+      : {}),
+    ...(renderPlan.segments && renderPlan.steps
+      ? {
+          stepRoles: [
+            ...renderPlan.steps.map((step) => step.role ?? ("segment" as const)),
+            "join" as const,
+          ],
+        }
       : {}),
     audioMustSpanVideo: renderPlan.audioMustSpanVideo,
     audioExpected: renderPlan.audioExpected,
@@ -5474,6 +5774,17 @@ export async function prepareRenderSubmission(
             meta: {
               kind: "export",
               ...(renderPlan.transport ? { renderTransport: renderPlan.transport } : {}),
+              // A segmented export (exportSegments.ts): its sound and its segments depend on nothing but the export's sources, and the join on
+              // all of them, so the app process may run several of them at once (the commands' indices, inclusive, and how many at once). An
+              // app process that does not read it runs them one after another, as every step sequence runs.
+              ...(renderPlan.segments && renderPlan.steps
+                ? {
+                    renderParallel: {
+                      independent: [0, renderPlan.steps.length - 1],
+                      width: 2,
+                    },
+                  }
+                : {}),
               // Whether the app process stops this job when the PC itself runs short of memory: the server's
               // switch (api/exportFlags.ts), read as the job is handed over. The process treats silence as on.
               pcFloor: exportFlag("pc_floor"),
