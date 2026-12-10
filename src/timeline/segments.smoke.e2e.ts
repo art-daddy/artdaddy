@@ -132,7 +132,10 @@ afterAll(async () => {
     path.join(OUT, "manifest.json"),
     JSON.stringify({ chip: REAL ? "amd" : null, bar: BAR, projects: manifest }, null, 2),
   );
-  await fsp.rm(ROOT, { recursive: true, force: true }).catch(() => undefined);
+  // ARTDADDY_QA_SEGMENTS_KEEP=1 keeps every file the test made (sources, delivered and lossless files) for a look after the run.
+  if (process.env.ARTDADDY_QA_SEGMENTS_KEEP !== "1")
+    await fsp.rm(ROOT, { recursive: true, force: true }).catch(() => undefined);
+  else console.log(`[segments door] files kept in ${ROOT}`);
 });
 
 // ---- Sources -----------------------------------------------------------------------------------------------------------------------------
@@ -560,6 +563,28 @@ async function sha256(file: string): Promise<string> {
     .digest("hex");
 }
 
+/** Two files that must be the same file: their SHA-256s, and when those differ, what else does (every decoded frame, every sample of the sound,
+ *  every frame's and sound packet's time, the length, the size), so a failure says whether the picture, the sound or only the container moved. */
+async function sameFile(a: string, b: string): Promise<Rec> {
+  const sums = [await sha256(a), await sha256(b)];
+  if (sums[0] === sums[1]) return { bytes: true, sha256: sums[0] };
+  const audible = (await probe(a)).hasAudio && (await probe(b)).hasAudio;
+  return {
+    bytes: false,
+    sha256: sums,
+    size: [(await fsp.stat(a)).size, (await fsp.stat(b)).size],
+    frames: JSON.stringify(await checksums(a, "v")) === JSON.stringify(await checksums(b, "v")),
+    frameTimes: JSON.stringify(await timing(a, "v")) === JSON.stringify(await timing(b, "v")),
+    sound: audible
+      ? JSON.stringify(await checksums(a, "a")) === JSON.stringify(await checksums(b, "a"))
+      : null,
+    soundTimes: audible
+      ? JSON.stringify(await timing(a, "a")) === JSON.stringify(await timing(b, "a"))
+      : null,
+    length: [await length(a), await length(b)],
+  };
+}
+
 /** Every frame of `test` scored against `ref` by ffmpeg's VMAF (libvmaf, model 0.6.1), with PSNR (Y) and SSIM beside it. */
 async function scores(
   test: string,
@@ -818,17 +843,13 @@ describe("an export the rule leaves alone is today's export: the same job and th
         shape(today),
       );
       const entry: Rec = { project: project.name, maker: project.maker, mode: project.mode };
-      if (automatic.frames && today.frames) {
-        entry.lossless = await sha256(automatic.frames);
-        expect(entry.lossless, "the lossless file, byte for byte").toBe(await sha256(today.frames));
-      }
-      if (project.mode === "quality" || (REAL && project.maker === "amd")) {
-        entry.delivered = await sha256(automatic.delivered);
-        expect(entry.delivered, "the delivered file, byte for byte").toBe(
-          await sha256(today.delivered),
-        );
-      }
+      if (automatic.frames && today.frames && automatic.frames !== automatic.delivered)
+        entry.lossless = await sameFile(automatic.frames, today.frames);
+      entry.delivered = await sameFile(automatic.delivered, today.delivered);
       manifest.push(entry);
       console.log(`[segments door, today's path] ${JSON.stringify(entry)}`);
+      if (entry.lossless)
+        expect((entry.lossless as Rec).bytes, "the lossless file, byte for byte").toBe(true);
+      expect((entry.delivered as Rec).bytes, "the delivered file, byte for byte").toBe(true);
     }, 900_000);
 });
