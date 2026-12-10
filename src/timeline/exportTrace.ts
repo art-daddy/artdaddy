@@ -310,6 +310,15 @@ export class SleepWatch {
   }
 }
 
+/** What a {@link RunWatch} keeps of one step of the run (one ffmpeg process of the job): when it last moved (its start, or a block of its
+ *  own that differed from its last), its last progress, whether it has made its first picture, and whether it is over. */
+interface StepWatch {
+  lastMove: number;
+  last: { frame: number; outMs: number; bytes: number } | null;
+  pictured: boolean;
+  over: boolean;
+}
+
 /** Watches one running export for movement.
  *
  *  Feed it the progress the process prints (`chunk`) and call `tick` every few seconds. Movement is what ffmpeg really
@@ -328,15 +337,25 @@ export class SleepWatch {
  *  the export: the question goes by itself when the export moves again, and after Keep waiting it comes back only once
  *  the export has stood still for the whole interval again.
  *
+ *  The silence is each step's own. A step is followed from its start (step 0 from the run's: a render in one process prints
+ *  no mark) until its last block says it is over, or, where steps run one after another, until the next one starts. Where
+ *  they may run side by side (a long export's segments, `sideBySide`), a step is over only when it says so: a step that
+ *  stands still is asked about after its own limits however much a sibling moves, a step that starts waits for its own
+ *  first picture whatever a sibling has made, and the question is about the step that is silent: it goes when that step
+ *  moves or ends, not when a sibling moves. What cannot be told apart by step (the app process's own beats, the bytes it
+ *  writes for the job, the processors' activity) is life for the run, and for a step only while it is the only one running.
+ *  With no step running (between two steps, or after the last one's end) the silence is the run's.
+ *
  *  With a four-hour policy it also asks, once, about an export that has been running for {@link LONG_RUN_SECONDS}
  *  (Still exporting after 4 hours: Keep going / Stop), counting its running as the rule above counts silence: the PC
  *  asleep is not running. Only one question is up at a time; the no-progress one takes the four-hour one's place, which
  *  comes back once it has gone, until the person says Keep going. */
 export class RunWatch {
-  /** The last progress of each step of the run, by the step's index: steps that run side by side (a long export's segments, jobs.rs)
-   *  print their blocks in turns, and a block is new only against its own step's last one. */
-  private readonly lasts = new Map<number, { frame: number; outMs: number; bytes: number }>();
+  /** Each step of the run the watch follows, by the step's index (see {@link StepWatch}): steps that run side by side (a long export's segments,
+   *  jobs.rs) print their blocks in turns, and a block is new only against its own step's last one. */
+  private readonly steps = new Map<number, StepWatch>();
   private lastWritten = -1;
+  /** When the run last moved: any step, or the app process's life. */
   private lastMove: number;
   private lastTick: number;
   private longestGapMs = 0;
@@ -345,10 +364,11 @@ export class RunWatch {
   private percent = 0;
   private moving = false;
   /** A picture (a frame counted) has been made since the last step began: the first picture of this step is no longer
-   *  awaited, so the shorter ceiling applies. */
+   *  awaited, so the shorter ceiling applies. The run's, read while no step is running; a running step has its own. */
   private pictured = false;
-  /** The question that is up, and whether the story told it was shown (so it tells how it went). */
-  private question: (NoProgressQuestion & { logged: boolean }) | null = null;
+  /** The question that is up, the step it is about (null: the run, no step running when it was asked), and whether the story
+   *  told it was shown (so it tells how it went). */
+  private question: (NoProgressQuestion & { logged: boolean; about: number | null }) | null = null;
   /** When the person last said Keep waiting: the rule counts its interval from then while the export has not moved
    *  since, so a question comes back only after a whole interval more. */
   private keptWaitingAt = Number.NEGATIVE_INFINITY;
@@ -388,11 +408,20 @@ export class RunWatch {
     private readonly onFirstMovement?: () => void,
     /** What a long stall does: put the question to the person. Without it a stall is only logged. */
     private readonly policy?: StallPolicy,
+    /** The job's steps may run side by side (a long export made in segments, exportSegments.ts): a step is over only when its last block
+     *  says so, never because another one started. */
+    private readonly sideBySide = false,
   ) {
     this.lastMove = clock();
     this.lastTick = this.lastMove;
     this.runStart = this.lastMove;
     this.keptGoing = policy?.longRun?.keptGoing === true;
+    this.steps.set(0, { lastMove: this.lastMove, last: null, pictured: false, over: false });
+  }
+
+  /** The steps that are running: started and not over. */
+  private running(): number[] {
+    return [...this.steps].filter(([, step]) => !step.over).map(([index]) => index);
   }
 
   /** The process's own progress output, as it arrives. */
@@ -409,11 +438,20 @@ export class RunWatch {
         if (this.started.has(value)) continue;
         this.started.add(value);
         this.pictured = false;
+        // One after another, a step that starts is the end of the ones before it.
+        if (!this.sideBySide) for (const step of this.steps.values()) step.over = true;
+        this.steps.set(value, {
+          lastMove: this.clock(),
+          last: this.steps.get(value)?.last ?? null,
+          pictured: false,
+          over: false,
+        });
+        this.alive(value);
       } else {
         if (this.marks.verify === value) continue;
         this.marks.verify = value;
+        this.alive();
       }
-      this.alive();
     }
     // What the processors and the disk have done is not life: it is kept for the one question of whether a silent
     // export is idle. What the app wrote to the output file for the export is: ffmpeg made those bytes, even when its
@@ -428,20 +466,35 @@ export class RunWatch {
     this.reader(text);
   }
 
-  private alive(): void {
+  /** Life the app process shows: the run's, and the step's it belongs to (`step`: the one that started), or, when it cannot be told whose it
+   *  is (a beat, the bytes written), the one running step's while there is only one. */
+  private alive(step?: number): void {
     const now = this.clock();
     this.longestGapMs = Math.max(this.longestGapMs, now - this.lastMove);
     this.lastMove = now;
     this.loggedThisGap = false;
-    this.withdraw();
+    const running = this.running();
+    const whose = step ?? (running.length === 1 ? running[0] : null);
+    const moved = whose === null ? undefined : this.steps.get(whose);
+    if (moved) moved.lastMove = now;
+    this.withdraw(whose);
   }
 
-  progress(record: Pick<RenderProgress, "frame" | "outMs"> & { bytes?: number }, step = 0): void {
+  progress(
+    record: Pick<RenderProgress, "frame" | "outMs"> & { bytes?: number; done?: boolean },
+    step = 0,
+  ): void {
     const now = this.clock();
     // The output time can move with no picture made (an audio stream, an extra output), so only a counted frame ends
     // the wait for a first picture.
     if (record.frame >= 1) this.pictured = true;
-    const last = this.lasts.get(step);
+    let own = this.steps.get(step);
+    if (!own) {
+      own = { lastMove: now, last: null, pictured: false, over: false };
+      this.steps.set(step, own);
+    }
+    if (record.frame >= 1) own.pictured = true;
+    const last = own.last;
     const bytes =
       record.bytes !== undefined && record.bytes > 0 ? record.bytes : (last?.bytes ?? 0);
     if (
@@ -452,17 +505,20 @@ export class RunWatch {
     ) {
       this.longestGapMs = Math.max(this.longestGapMs, now - this.lastMove);
       this.lastMove = now;
-      this.lasts.set(step, { frame: record.frame, outMs: record.outMs, bytes });
+      own.lastMove = now;
+      own.last = { frame: record.frame, outMs: record.outMs, bytes };
       this.loggedThisGap = false;
       if (this.totalMs > 0)
         this.percent = Math.min(100, Math.max(0, Math.round((record.outMs / this.totalMs) * 100)));
-      this.withdraw();
+      this.withdraw(step);
       if (!this.moving) {
         this.moving = true;
         if (this.onFirstMovement) this.onFirstMovement();
         else if (!this.trace.lastIs("stage", "rendering")) this.trace.record("stage", "rendering");
       }
     }
+    // Its last block: the step is over, and its silence from here is no step's.
+    if (record.done === true) own.over = true;
   }
 
   /** Call every few seconds while the export runs. */
@@ -496,6 +552,7 @@ export class RunWatch {
       this.unwatched = true;
       if (this.policy) {
         this.lastMove += slept;
+        for (const step of this.steps.values()) step.lastMove += slept;
         this.keptWaitingAt += slept;
         this.runStart += slept;
         this.loggedThisGap = false;
@@ -545,17 +602,17 @@ export class RunWatch {
     if (fired) this.stood = true;
     if (!policy.enforce()) return this.withdraw();
     if (this.question || !fired) return;
-    const { kind, idle } = fired;
+    const { kind, idle, about, since } = fired;
     // One question at a time: the four-hour one makes way for this one, which says more, and comes back once it has gone.
     this.closeLong("dismiss", ANSWERER_CODE.app);
-    // How long the export has made no progress, which is what the person is told: the whole silence, not only the part
-    // since Keep waiting.
-    const seconds = Math.round((now - this.lastMove) / 1000);
+    // How long the silent step (or the run, with no step running) has made no progress, which is what the person is told: the
+    // whole silence, not only the part since Keep waiting.
+    const seconds = Math.round((now - since) / 1000);
     const logged =
       this.asksLogged < MAX_ASKS_LOGGED &&
       this.trace.record("dialog_shown", kind, seconds, this.percent);
     if (logged) this.asksLogged++;
-    this.question = { kind, seconds, askedAt: now, idle, logged };
+    this.question = { kind, seconds, askedAt: now, idle, logged, about };
     try {
       policy.onStall(kind, seconds, this.percent);
     } catch {
@@ -563,21 +620,38 @@ export class RunWatch {
     }
   }
 
-  /** The no-progress rule as it reads now: the limit the run has reached and whether it was the idle one, or null. It counts
-   *  the silence from the last movement, or from the person's Keep waiting when that came later. With `idleRule` off the idle
-   *  limits are the whole rule (the 0.27.0 timing); with it on an idle limit needs the processes idle for the window, and a busy
-   *  run is asked about at the ceilings. Reads only: it changes nothing. */
-  private stallRule(policy: StallPolicy, now: number): { kind: StallKind; idle: boolean } | null {
-    const gapMs = now - Math.max(this.lastMove, this.keptWaitingAt);
+  /** The no-progress rule as it reads now: the limit reached and whether it was the idle one, by the step that reached it
+   *  (`about`, null for the run when no step is running) and the time it last moved (`since`), or null. Each running step's
+   *  silence is its own, counted from its own last movement, or from the person's Keep waiting when that came later, against
+   *  its own first-picture state; with none running, the run's. Of the steps that reached a limit, the one silent longest is
+   *  the one asked about. With `idleRule` off the idle limits are the whole rule (the 0.27.0 timing); with it on an idle limit
+   *  needs the processes idle for the window, and a busy run is asked about at the ceilings. Reads only: it changes nothing. */
+  private stallRule(
+    policy: StallPolicy,
+    now: number,
+  ): { kind: StallKind; idle: boolean; about: number | null; since: number } | null {
     const idleKind: StallKind = this.moving ? "frozen" : "slow_start";
     const idleLimit = this.moving ? STALL_STOP_SECONDS : SLOW_START_SECONDS;
-    if (!policy.idleRule())
-      return gapMs >= idleLimit * 1000 ? { kind: idleKind, idle: true } : null;
-    if (gapMs >= idleLimit * 1000 && this.ring.verdict(now / 1000) === "idle")
-      return { kind: idleKind, idle: true };
-    if (gapMs >= (this.pictured ? BUSY_RUN_CEILING_SECONDS : BUSY_START_CEILING_SECONDS) * 1000)
-      return { kind: this.pictured ? "spinning" : "slow_start", idle: false };
-    return null;
+    const running = this.running();
+    const subjects =
+      running.length > 0
+        ? running.map((index) => ({ about: index as number | null, ...this.steps.get(index)! }))
+        : [{ about: null, lastMove: this.lastMove, pictured: this.pictured }];
+    let fired: { kind: StallKind; idle: boolean; about: number | null; since: number } | null =
+      null;
+    for (const { about, lastMove, pictured } of subjects) {
+      const gapMs = now - Math.max(lastMove, this.keptWaitingAt);
+      let reached: { kind: StallKind; idle: boolean } | null = null;
+      if (!policy.idleRule())
+        reached = gapMs >= idleLimit * 1000 ? { kind: idleKind, idle: true } : null;
+      else if (gapMs >= idleLimit * 1000 && this.ring.verdict(now / 1000) === "idle")
+        reached = { kind: idleKind, idle: true };
+      else if (gapMs >= (pictured ? BUSY_RUN_CEILING_SECONDS : BUSY_START_CEILING_SECONDS) * 1000)
+        reached = { kind: pictured ? "spinning" : "slow_start", idle: false };
+      if (reached && (fired === null || lastMove < fired.since))
+        fired = { ...reached, about, since: lastMove };
+    }
+    return fired;
   }
 
   /** The four-hour question: once the run has gone on for {@link LONG_RUN_SECONDS} (with its earlier attempts, and as the
@@ -651,9 +725,20 @@ export class RunWatch {
     return false;
   }
 
-  /** The question goes without an answer: the export moved again, the switch was turned off, or the run ended. */
-  private withdraw(): void {
-    if (this.question) this.close("dismiss", ANSWERER_CODE.app);
+  /** The question goes without an answer: the export moved again, the switch was turned off, or the run ended. With `moved`, only a
+   *  question that movement answers goes: one about the run (no step was running when it was asked), one about the step that moved, or one
+   *  about a step that has since ended; `null` is life the watch cannot give to a step, which answers only a question about the run. Without
+   *  it, whatever is up goes. */
+  private withdraw(moved?: number | null): void {
+    const q = this.question;
+    if (!q) return;
+    if (
+      moved === undefined ||
+      q.about === null ||
+      q.about === moved ||
+      this.steps.get(q.about)?.over !== false
+    )
+      this.close("dismiss", ANSWERER_CODE.app);
   }
 
   private close(choice: "continue" | "cancel" | "dismiss", who: number): void {

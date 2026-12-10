@@ -12,7 +12,11 @@ import { formatActivityMark } from "./exportActivity";
 import { __resetFacts3c } from "./exportFacts3c";
 import { cancelExport, joinedProgressReader, listExportRecords } from "./exportQueue";
 import { FINISHING_FROM } from "./exportTimeLeft";
-import { STALL_STOP_SECONDS } from "./exportTrace";
+import {
+  BUSY_RUN_CEILING_SECONDS,
+  BUSY_START_CEILING_SECONDS,
+  STALL_STOP_SECONDS,
+} from "./exportTrace";
 import { describeLiveStatus, timeLeftNow } from "./exportWords";
 import { exportProgressReporter } from "./render";
 
@@ -645,13 +649,16 @@ const TODAY: Array<[number | null, number | null, number | null, number | null]>
 ];
 
 describe("the no-progress question about a long export made in segments", () => {
-  /** Prints `text` as the app process would, every five seconds for `seconds`, with the export's processors idle (one counter for the run). */
-  function printer(run: Awaited<ReturnType<typeof startRun>>) {
+  /** What the export's own record says of a long export drawn in segments (render.ts `prepareRenderSubmission`): its steps may run side by side. */
+  const SEGMENTED_RUN = { plan: { rung: 0, lean: { ran: [], kept: [], segmented: true } } };
+  /** Prints `text` as the app process would, every five seconds for `seconds`, with the export's processors idle (one counter for the run) or
+   *  busy. */
+  function printer(run: Awaited<ReturnType<typeof startRun>>, activity: "idle" | "busy" = "idle") {
     let cpu = 0;
     return async (seconds: number, text: () => string) => {
       for (let s = 0; s < seconds; s += 5) {
         run.jobs.stdout(run.id, text());
-        cpu += 5;
+        cpu += activity === "busy" ? 7_500 : 5;
         run.jobs.stdout(run.id, formatActivityMark({ cpuMs: cpu, readBytes: 0 }));
         await vi.advanceTimersByTimeAsync(5000);
       }
@@ -660,9 +667,10 @@ describe("the no-progress question about a long export made in segments", () => 
   const asking = (id: string): boolean => liveFeedOf(useExportJob.getState(), id)?.asking === true;
 
   it("asks about two segments side by side that keep printing the same blocks: their turns are not progress", async () => {
-    const run = await startRun();
+    const run = await startRun({ meta: SEGMENTED_RUN });
     const every5 = printer(run);
-    run.jobs.stdout(run.id, mark(0) + mark(1) + mark(2));
+    // The sound is made, and the two segments start side by side.
+    run.jobs.stdout(run.id, mark(0) + block(0, 82_000, 40, true) + mark(1) + mark(2));
     // They make pictures for 40 s ...
     let frame = 0;
     await every5(40, () => {
@@ -707,6 +715,76 @@ describe("the no-progress question about a long export made in segments", () => 
     expect(asking(run.id)).toBe(false);
     await every5(20, () => "");
     expect(asking(run.id)).toBe(true);
+    expect(cancelExport(run.id, "person_card")).toBe(true);
+    await run.end("finish");
+  });
+
+  // Each step's silence is its own (art-daddy/artdaddy#171, review round 2, S4): one that stands still beside a sibling that keeps making pictures,
+  // and beside the next one that takes the sibling's place, is asked about at its own limit; the question goes when it moves, not when they do.
+  it("asks about a segment that stands still beside segments that keep making pictures, at its own 15 minutes, and the question stays until that segment moves", async () => {
+    const run = await startRun({ meta: SEGMENTED_RUN });
+    const every5 = printer(run, "busy");
+    run.jobs.stdout(run.id, mark(0) + block(0, 82_000, 40, true) + mark(1) + mark(2));
+    let first = 0;
+    let other = 0;
+    const at = (frame: number) => (frame / FPS) * 1000;
+    // Both make pictures for 40 s.
+    await every5(40, () => {
+      first += 50;
+      other += 50;
+      return mark(1) + block(first, at(first), 2) + mark(2) + block(other, at(other), 2);
+    });
+    // The first stands still, printing its last block again and again, the processors busy; the second goes on to its end, and the third takes
+    // its place and goes on.
+    const still = () => mark(1) + block(first, at(first), 0);
+    let step = 2;
+    const going = () => {
+      other += 5;
+      if (step === 2 && other >= 1230) {
+        step = 3;
+        other = 0;
+        return still() + mark(2) + block(1230, 41_000, 2, true) + mark(3);
+      }
+      return still() + mark(step) + block(other, at(other), 2);
+    };
+    await every5(BUSY_RUN_CEILING_SECONDS - 10, going);
+    expect(step, "the second segment ended and the third took its place").toBe(3);
+    expect(asking(run.id), "not before its own 15 minutes").toBe(false);
+    await every5(20, going);
+    expect(asking(run.id), "at its own 15 minutes").toBe(true);
+    // The others making pictures do not answer it ...
+    await every5(30, going);
+    expect(asking(run.id)).toBe(true);
+    // ... the silent one making a picture does.
+    first += 1;
+    run.jobs.stdout(run.id, mark(1) + block(first, at(first), 1));
+    expect(asking(run.id)).toBe(false);
+    expect(cancelExport(run.id, "person_card")).toBe(true);
+    await run.end("finish");
+  });
+
+  it("gives a segment that starts beside one that has made pictures its own 30 minutes for its first picture, not that one's 15", async () => {
+    const run = await startRun({ meta: SEGMENTED_RUN });
+    const every5 = printer(run, "busy");
+    run.jobs.stdout(run.id, mark(0) + block(0, 82_000, 40, true) + mark(1));
+    let first = 0;
+    const at = (frame: number) => (frame / FPS) * 1000;
+    await every5(40, () => {
+      first += 20;
+      return mark(1) + block(first, at(first), 2);
+    });
+    // The second starts beside it and makes no picture yet (its blocks say none, its output time standing), the processors busy; the first goes on.
+    run.jobs.stdout(run.id, mark(2));
+    const beside = () => {
+      first += 1;
+      return mark(1) + block(first, at(first), 1) + mark(2) + block(0, 0, 0);
+    };
+    await every5(BUSY_RUN_CEILING_SECONDS + 60, beside);
+    expect(asking(run.id), "not at the 15 minutes of a step that has made pictures").toBe(false);
+    await every5(BUSY_START_CEILING_SECONDS - BUSY_RUN_CEILING_SECONDS - 60 - 10, beside);
+    expect(asking(run.id), "not before its own 30 minutes").toBe(false);
+    await every5(20, beside);
+    expect(asking(run.id), "at its own 30 minutes").toBe(true);
     expect(cancelExport(run.id, "person_card")).toBe(true);
     await run.end("finish");
   });

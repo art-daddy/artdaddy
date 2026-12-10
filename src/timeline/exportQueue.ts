@@ -2486,6 +2486,8 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
       Date.now,
       () => story.enter("rendering"),
       stallPolicy,
+      // A long export drawn in segments may run its steps side by side (render.ts `renderParallel`): each is watched for its own silence.
+      spec.meta?.plan?.lean?.segmented === true,
     );
     // A sleep is a gap between two marks of the same clock, so the first mark is the run's start.
     noteWatchTick3c(jobId);
