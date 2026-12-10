@@ -317,15 +317,15 @@ const looks: Project = {
  *  the 4K looks. */
 const SEGMENTED: Project[] = [cuts("cuts-30fps-1831-frames", 30, 1831, 45), looks];
 
-/** Left on today's path by the rule (exportSegments.ts `segmentRefusal`), each a cut export like the first, at 10 frames a second: 61.1 s
- *  delivered at another frame rate, encoded by the processor (Quality), encoded by another maker's chip (NVIDIA: not measured); and 59 s, in one
- *  part (30 cuts), or in two parts for its 44 cuts' readers but no longer than a part (short). */
+/** Left on today's path by the rule (exportSegments.ts `segmentRefusal`), each a cut export like the first, at 2 frames a second (the fewest
+ *  frames that still make two parts): 61.5 s delivered at another frame rate, encoded by the processor (Quality), encoded by another maker's
+ *  chip (NVIDIA: not measured); and 59 s, in one part (30 cuts), or in two parts for its 60 cuts' readers but no longer than a part (short). */
 const TODAYS: Project[] = [
-  cuts("cuts-10fps-at-5fps", 10, 611, 15, { fps: 5 }, { answer: "frame_rate" }),
-  cuts("cuts-10fps-on-x264", 10, 611, 15, {}, { mode: "quality", answer: "processor" }),
-  cuts("cuts-10fps-nvidia", 10, 611, 15, {}, { maker: "nvidia", answer: "maker" }),
-  cuts("cuts-10fps-59s-one-part", 10, 590, 20, {}, { answer: "one_part" }),
-  cuts("cuts-10fps-59s-two-parts", 10, 590, 14, {}, { answer: "short" }),
+  cuts("cuts-2fps-at-1fps", 2, 123, 3, { fps: 1 }, { answer: "frame_rate" }),
+  cuts("cuts-2fps-on-x264", 2, 123, 3, {}, { mode: "quality", answer: "processor" }),
+  cuts("cuts-2fps-nvidia", 2, 123, 3, {}, { maker: "nvidia", answer: "maker" }),
+  cuts("cuts-2fps-59s-one-part", 2, 118, 4, {}, { answer: "one_part" }),
+  cuts("cuts-2fps-59s-two-parts", 2, 118, 2, {}, { answer: "short" }),
 ];
 
 // ---- The door ----------------------------------------------------------------------------------------------------------------------------
