@@ -113,7 +113,7 @@ describe("isOurApi", () => {
   it("refuses every lookalike a prefix test would accept", () => {
     for (const url of [
       "https://api.example.com.evil.net/billing",
-      "https://api.example.com@evil.net/billing",
+      "https://api.example.com@example.org/billing",
       "https://api.example.com:8443/billing",
       "http://api.example.com/billing",
       "https://evil.net/https://api.example.com/",

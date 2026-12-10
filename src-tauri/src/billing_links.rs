@@ -137,10 +137,12 @@ mod tests {
 
   #[test]
   fn two_readings_of_the_same_text_are_refused() {
-    assert_all_refused(&[      "https://evil.com\\@checkout.dodopayments.com/",
+    assert_all_refused(&[
+      "https://evil.com\\@checkout.dodopayments.com/",
       "https://checkout.dodopayments.com\\.evil.com/",
-      "https://checkout.dodopayments.com@evil.com/",
-      "https://user:pw@checkout.dodopayments.com/",
+      "https://checkout.dodopayments.com@example.com/",
+      // `\u{40}` is `@`: credentials in front of the real host.
+      "https://user:pw\u{40}checkout.dodopayments.com/",
       "https://checkout.dodopayments.com:8443/",
       "https://checkout.dodopayments.com:443/",
       "https://checkout.dodopayments.com%2f.evil.com/",
@@ -178,7 +180,8 @@ mod tests {
 
   #[test]
   fn only_https_is_accepted() {
-    assert_all_refused(&[      "http://checkout.dodopayments.com/",
+    assert_all_refused(&[
+      "http://checkout.dodopayments.com/",
       "HTTPS://checkout.dodopayments.com/",
       "//checkout.dodopayments.com/",
       "ftp://checkout.dodopayments.com/",

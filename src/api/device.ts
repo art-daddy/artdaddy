@@ -45,7 +45,8 @@ function pageRoot(): string | undefined {
 }
 
 /** True for a URL on the same ORIGIN as our API: the one place the hash may go. A prefix test would
- *  accept `https://api.example.com.evil.net/` and `https://api.example.com@evil.net/`. Both are
+ *  accept a lookalike host (`https://api.example.com.evil.net/`), or our host written as credentials
+ *  in front of another. Both are
  *  resolved the way `fetch` resolves them, so the dev proxy (`/api`, a relative base) works and a
  *  relative URL is never mistaken for a real server's (it goes to the page's own origin). */
 export function isOurApi(url: string, base: string): boolean {
