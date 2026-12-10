@@ -108,7 +108,8 @@ export function segmentRefusal(facts: SegmentFacts): SegmentRefusal | null {
   if (!(facts.parts > 1)) return "one_part";
   if (!(facts.frames > facts.fps * STREAMED_PART_SECONDS)) return "short";
   if (facts.encoder !== "chip") return "processor";
-  if (facts.maker === null || !SEGMENT_MAKERS.includes(facts.maker)) return "maker";
+  const measured: readonly (ChipMaker | null)[] = SEGMENT_MAKERS;
+  if (!measured.includes(facts.maker)) return "maker";
   if (!(Number.isInteger(facts.fps) && facts.fps > 0 && facts.outFps === facts.fps))
     return "frame_rate";
   const scratch = segmentScratchBytes(facts);

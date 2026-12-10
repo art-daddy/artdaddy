@@ -11,7 +11,6 @@ import {
   SEGMENT_BITS_PER_PIXEL,
   SEGMENT_MAKERS,
   SEGMENT_SCRATCH_BYTES,
-  SOUND_BYTES_PER_SECOND,
   segmentFile,
   segmentPrefix,
   segmentRefusal,
@@ -200,10 +199,24 @@ describe("which exports are drawn in segments", () => {
 });
 
 describe("the scratch segments are counted at", () => {
-  it("counts the picture at the bits a pixel and the sound at today's lossless mix", () => {
+  it("counts the picture at the bits a pixel and the sound at what today's lossless mix writes", () => {
     const picture = (18_000 * 1080 * 1920 * SEGMENT_BITS_PER_PIXEL) / 8;
     expect(segmentScratchBytes({ ...L10, sound: false })).toBe(Math.ceil(picture));
-    expect(segmentScratchBytes(L10)).toBe(Math.ceil(picture + 600 * SOUND_BYTES_PER_SECOND));
+    // The mix is stereo at 48 kHz (render.ts MIX_FORMAT), written as 64-bit samples (pcm_f64le): 48,000 x 2 x 8 bytes a second, so an
+    // hour of it is 2,764,800,000 bytes.
+    const hour = { ...L10, frames: 108_000 };
+    expect(
+      segmentScratchBytes({ ...hour, sound: true }) -
+        segmentScratchBytes({ ...hour, sound: false }),
+    ).toBe(2_764_800_000);
+  });
+
+  it("admits an export whose segments and sound fill the limit exactly, and refuses one more frame", () => {
+    // 320,000 frames of 1000 x 1000 at 0.3 bits a pixel: 12,000,000,000 bytes, no sound.
+    const full = { ...L10, sound: false, width: 1000, height: 1000, frames: 320_000 };
+    expect(segmentScratchBytes(full)).toBe(SEGMENT_SCRATCH_BYTES);
+    expect(segmentRefusal(full)).toBeNull();
+    expect(segmentRefusal({ ...full, frames: full.frames + 1 })).toBe("scratch");
   });
 
   it("never takes less for more frames, a bigger picture or sound", () => {
