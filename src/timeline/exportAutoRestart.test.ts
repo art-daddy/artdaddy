@@ -1993,12 +1993,28 @@ describe("a long export drawn in segments, when it stops", () => {
     const text = JSON.stringify([unstaged(JSON.stringify([spec.args, spec.steps ?? []])), files]);
     return createHash("sha256").update(text).digest("hex");
   };
+  /** The app process reports the sound made, and the first segment started with no picture yet. */
+  const afterSound = (t: Awaited<ReturnType<typeof setup>>, id: string) =>
+    t.jobs.stdout(id, mark(0) + block(0, 82_000, 40, true) + mark(1) + block(0, 0, 0));
   /** The app process reports the sound made and the first 300 pictures of the first segment (12 % of them): early in the export. */
   const early = (t: Awaited<ReturnType<typeof setup>>, id: string) =>
     t.jobs.stdout(id, mark(0) + block(0, 82_000, 40, true) + mark(1) + block(300, 10_000, 6));
   /** ... and on: the first segment made, and 600 pictures of the second (74 % of them). */
   const late = (t: Awaited<ReturnType<typeof setup>>, id: string) =>
     t.jobs.stdout(id, block(1230, 41_000, 6, true) + mark(2) + block(600, 20_000, 6));
+  /** The sound and both segments made, and the join halfway: it copies the segments into the file and encodes the sound. */
+  const inTheJoin = (t: Awaited<ReturnType<typeof setup>>, id: string) =>
+    t.jobs.stdout(
+      id,
+      mark(0) +
+        block(0, 82_000, 40, true) +
+        mark(1) +
+        block(1230, 41_000, 6, true) +
+        mark(2) +
+        block(1230, 41_000, 6, true) +
+        mark(3) +
+        block(1230, 41_000, 20),
+    );
 
   /** What staging (c9f79d60) hands the app process for the same edit, after the same stop, captured on staging's code by these journeys (the
    *  segments left out of them, which staging does not draw): the frugal build after a memory stop, the processor's after the chip's failure,
@@ -2008,13 +2024,19 @@ describe("a long export drawn in segments, when it stops", () => {
   const STAGING_TRY_AGAIN = "1f0c148bd68937131d3470e908e23d63d42aac82581a5378a222388a57a30089";
 
   it.each([
-    ["at its own memory ceiling", () => OWN_CEILING],
-    ["with the PC short of memory", () => SHORT],
+    ["at its own memory ceiling early", () => OWN_CEILING, early],
+    ["with the PC short of memory early", () => SHORT, early],
+    // The sound runs first and makes no picture: the stop is as early as an export's can be (art-daddy/artdaddy#170 review, B1).
+    [
+      "at its own memory ceiling right after its sound, before its first picture",
+      () => OWN_CEILING,
+      afterSound,
+    ],
   ])(
-    "stopped %s early, it starts again once by itself on today's streamed command, byte for byte staging's, with a memory restart's words",
-    async (_how, stderr) => {
+    "stopped %s, it starts again once by itself on today's streamed command, byte for byte staging's, with a memory restart's words",
+    async (_how, stderr, upTo) => {
       const { t, first } = await longEdit();
-      early(t, first);
+      upTo(t, first);
       t.jobs.exit(first, -1, stderr());
       await flush(40);
       expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
@@ -2073,24 +2095,35 @@ describe("a long export drawn in segments, when it stops", () => {
     await whenExportsSettle();
   });
 
-  it("failed for a reason the chip does not explain, it is not started again, and the person's Try again is today's command, never in segments", async () => {
-    const { t, first } = await longEdit();
-    early(t, first);
-    t.jobs.exit(first, -1, FILTER_ERROR);
-    await flush(40);
-    expect(t.jobs.submitted).toHaveLength(1);
-    expect(listExportRecords()[0]).toMatchObject({
-      job_id: first,
-      state: "failed",
-      canRetry: true,
-    });
-    await retryExport(first);
-    await flush(40);
-    expect(t.jobs.submitted).toHaveLength(2);
-    const again = t.jobs.submitted[1];
-    expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
-    expect(handed(t, again)).toBe(STAGING_TRY_AGAIN);
-    t.jobs.exit(again.id, 0);
-    await whenExportsSettle();
-  });
+  it.each([
+    ["early", early],
+    // A plain cut project (no lean path ran, no spans joined) whose join failed (art-daddy/artdaddy#170 review, S3).
+    ["in its join, after both segments ended", inTheJoin],
+  ])(
+    "failed %s for a reason the chip does not explain, it is not started again, and the person's Try again is today's command, never in segments",
+    async (_when, upTo) => {
+      const { t, first } = await longEdit();
+      const lean = (t.jobs.submitted[0].meta.telemetry as Any).plan.lean;
+      expect(lean, "a plain cut project").toMatchObject({ ran: [], segmented: true });
+      expect(lean.joined, "no spans joined").toBeUndefined();
+      upTo(t, first);
+      t.jobs.exit(first, -1, FILTER_ERROR);
+      await flush(40);
+      expect(t.jobs.submitted).toHaveLength(1);
+      expect(listExportRecords()[0]).toMatchObject({
+        job_id: first,
+        state: "failed",
+        canRetry: true,
+      });
+      await retryExport(first);
+      await flush(40);
+      expect(t.jobs.submitted).toHaveLength(2);
+      const again = t.jobs.submitted[1];
+      expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+      expect((again.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
+      expect(handed(t, again)).toBe(STAGING_TRY_AGAIN);
+      t.jobs.exit(again.id, 0);
+      await whenExportsSettle();
+    },
+  );
 });
