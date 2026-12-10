@@ -413,7 +413,9 @@ async function exportAs(
   await fsp.mkdir(framesDir, { recursive: true });
   const framesFile = joinPath(framesDir, "lossless.mp4");
   const chipEncodes = project.mode === "fast";
-  const realHere = !chipEncodes || (REAL && project.maker === "amd");
+  // The chip encodes here: its own file is delivered, and the lossless job runs beside it. It does not (CI, another maker): the lossless job's
+  // file is delivered and is the one compared, so each export runs one job, not two.
+  const chipHere = chipEncodes && REAL && project.maker === "amd";
   const got: {
     spec?: JobSpec;
     staged?: Record<string, string>;
@@ -425,10 +427,13 @@ async function exportAs(
     try {
       got.spec = structuredClone(spec);
       got.staged = await stagedFiles(spec.cwd);
-      if (chipEncodes) got.lossless = await run(lossless(spec, project.maker, framesFile));
       const stage = commands(spec).at(-1)!.at(-1)!;
-      // As built: the chip's own encode where it works here (the processor's for Quality); elsewhere the lossless job's file stands in.
-      const made = realHere ? await run(spec) : await run(lossless(spec, project.maker, stage));
+      let made: { code: number | null; stderr: string };
+      if (!chipEncodes) made = await run(spec);
+      else if (chipHere) {
+        got.lossless = await run(lossless(spec, project.maker, framesFile));
+        made = await run(spec);
+      } else made = got.lossless = await run(lossless(spec, project.maker, stage));
       jobs.exit(spec.id, made.code, made.stderr.slice(-1500));
     } catch (error) {
       jobs.exit(spec.id, -1, String(error));
@@ -460,7 +465,7 @@ async function exportAs(
     staged: got.staged ?? {},
     answer: rule.answers.at(-1),
     delivered,
-    frames: chipEncodes ? landed(framesFile) : null,
+    frames: !chipEncodes ? null : chipHere ? landed(framesFile) : delivered,
   };
 }
 
