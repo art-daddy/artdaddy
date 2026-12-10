@@ -32,6 +32,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { useExportJob } from "../store/exportJob";
 import { FakeJobs } from "../test/fakeJobs";
+import { PICTURE_RULE, scoresAcrossJoin, type Population } from "../test/pictureRule";
 import type { ClientToolContext } from "../tools/context";
 import { __resetJobSupervisor, __setJobSupervisor, type JobSpec } from "../tools/jobSupervisor";
 import { joinPath } from "../tools/store";
@@ -535,8 +536,9 @@ describe("a picture above 1440p the graphics chip encodes, exported in one pass"
 // art-daddy/backlog#474 (exportSegments.ts), Automatic draws such a long export the chip encodes in segments: each of the streamed engine's parts
 // drawn by a command of its own, as its producer draws it, and encoded by the chip into a file of its own, the files joined by copying. These
 // pin it on real media: the frames handed to the chip are the streamed export's, frame for frame; the chip's own files have as many frames at
-// the same times, the first segment is the same encode of the same frames, and the picture after the join is within the picture rule (VMAF 98
-// or higher on average, no frame below 95: the owner's choice for long exports, 10 Dec 2026).
+// the same times, the first segment is the same encode of the same frames, and the picture from the first join on is within the picture rule
+// (VMAF 98 or higher on average and no frame below 95 over those frames, never pooled with the identical ones before the join: the owner's
+// choice for long exports, 10 Dec 2026; src/test/pictureRule.ts).
 
 /** Two clips of 31 seconds, `first` then `second`: the streamed engine draws them in two parts, a clip each. */
 const PART_PROJECTS: Project[] = [
@@ -560,38 +562,6 @@ async function frameTimes(file: string): Promise<string[]> {
     .split(/\r?\n/)
     .filter(Boolean)
     .map((line) => line.split(",")[0]);
-}
-
-/** VMAF, PSNR and SSIM of `distorted` against `reference`, frame by frame: the mean and the lowest frame of each. */
-async function pictureScores(reference: string, distorted: string, dir: string): Promise<Rec> {
-  await fsp.mkdir(dir, { recursive: true });
-  const r = await nodeRunner.run(
-    "ffmpeg",
-    [
-      "-v", "error", "-i", distorted, "-i", reference,
-      "-lavfi", "[0:v][1:v]libvmaf=log_fmt=json:log_path=vmaf.json:feature=name=psnr|name=float_ssim:n_threads=4",
-      "-f", "null", "-",
-    ],
-    undefined,
-    dir,
-  ); // prettier-ignore
-  expect(r.code, r.stderr.slice(-800)).toBe(0);
-  const report = JSON.parse(await fsp.readFile(path.join(dir, "vmaf.json"), "utf8")) as {
-    frames: { metrics: Record<string, number> }[];
-  };
-  const summary = (name: string) => {
-    const values = report.frames.map((frame) => frame.metrics[name]);
-    return {
-      mean: values.reduce((sum, value) => sum + value, 0) / values.length,
-      min: Math.min(...values),
-    };
-  };
-  return {
-    frames: report.frames.length,
-    vmaf: summary("vmaf"),
-    psnr_y: summary("psnr_y"),
-    ssim: summary("float_ssim"),
-  };
 }
 
 describe("an export the streamed engine draws in more than one part, from sources of other colour ranges across a part's end", () => {
@@ -637,7 +607,10 @@ describe("an export the streamed engine draws in more than one part, from source
       expect(producers(automatic.spec), "Automatic: no lossless intermediate").toBe(0);
 
       // Where this PC's chip encodes, its own two files: as many frames at the same times, the first segment the same encode of the same frames,
-      // and the picture after the join within the picture rule.
+      // and the picture from the first join on within the picture rule (the frames before it are the same encode: pooled with them, the frames
+      // that differ would carry an average they do not have). The whole file's numbers are kept beside them, with every frame's scores, and
+      // both are logged before the rule is held, so a run that fails it still says by how much.
+      let afterJoin: Population | undefined;
       if (REAL) {
         const chipFiles = {
           automatic: await checksums(automatic.delivered!, "v"),
@@ -655,20 +628,34 @@ describe("an export the streamed engine draws in more than one part, from source
         expect(chipFiles.automatic.slice(0, first), "the first segment: the same encode").toEqual(
           chipFiles.streamed.slice(0, first),
         );
-        const scores = await pictureScores(
+        const dir = joinPath(ROOT, `${project.name}-picture`);
+        const scores = await scoresAcrossJoin(
           streamed.delivered!,
           automatic.delivered!,
-          joinPath(ROOT, `${project.name}-picture`),
+          dir,
+          first,
+        );
+        await fsp.copyFile(
+          path.join(dir, "vmaf.json"),
+          path.join(OUT, `${project.name}.vmaf.json`),
         );
         entry.chipDiffer = chipFiles.automatic.filter(
           (sum, index) => sum !== chipFiles.streamed[index],
         ).length;
         entry.picture = scores;
-        const vmaf = scores.vmaf as { mean: number; min: number };
-        expect(vmaf.mean, "VMAF on average").toBeGreaterThanOrEqual(98);
-        expect(vmaf.min, "VMAF at the lowest frame").toBeGreaterThanOrEqual(95);
+        afterJoin = scores.afterFirstJoin;
       }
       console.log(`[chip one pass, parts in segments] ${JSON.stringify(entry)}`);
+      if (afterJoin) {
+        expect(
+          afterJoin.vmaf.mean,
+          "VMAF on average, from the first join on",
+        ).toBeGreaterThanOrEqual(PICTURE_RULE.vmafMean);
+        expect(
+          afterJoin.vmaf.min,
+          "VMAF at the lowest frame, from the first join on",
+        ).toBeGreaterThanOrEqual(PICTURE_RULE.vmafMin);
+      }
     }, 900_000);
 });
 

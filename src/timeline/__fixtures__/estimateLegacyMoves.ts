@@ -11,8 +11,24 @@
 // case says what the golden says. A change of the rule shows up as a change of ONE_PASS_ON_CHIP_CASES or ONE_PASS_ON_CHIP_CHANGED.
 // Since the rule asks for one part of the streamed engine (and a whole frame rate), it reaches no case of the golden: the dialog's 4K project
 // is 150 seconds and longer, which the streamed engine draws in more than one part, so every case says what the golden says again.
+//
+// art-daddy/backlog#474, phase 3 (10 Dec 2026, review of art-daddy/artdaddy#170, S4): a long export the AMD chip encodes is drawn in segments
+// (exportSegments.ts), and its runs are measured as a population of their own (exportOptions.ts `CalibrationEngine`, `segments-v1`), which the
+// dialog reads for such an export: its number is 0.27.0's own function (`estimateExport`) for that population. The golden has no run of it, so
+// such a case says what 0.27.0 says of the streamed export it replaces (its time and file; the memory of segments is nobody's until they have
+// run). A change of that rule shows up as a change of SEGMENTS_ON_CHIP_CASES or SEGMENTS_ON_CHIP_CHANGED.
 import { sizeClassOf } from "../exportEncoder";
-import { exceedsFileSequencePicture, type ExportEngine, type ExportMode } from "../exportOptions";
+import {
+  exceedsFileSequencePicture,
+  type CalibrationEngine,
+  type ExportEngine,
+  type ExportMode,
+} from "../exportOptions";
+import {
+  SEGMENT_BITS_PER_PIXEL,
+  SEGMENT_SCRATCH_BYTES,
+  SOUND_BYTES_PER_SECOND,
+} from "../exportSegments";
 import type { RenderWorkload } from "../renderPlan";
 
 /** How many cases of the golden the rule reaches, and how many of those say another number (a measurement of the streamed engine no longer
@@ -51,7 +67,47 @@ export function onePassOnChip(
   );
 }
 
-/** The engine a case's dialog estimate reads now: the one-pass engine where fix 2 reaches it, else the one the golden recorded. */
+/** Whether the segments' population reaches a case: the dialog's estimate of an export the planner draws in segments. Written from the rule
+ *  (exportSegments.ts and its design), not from the code that applies it: Fast on an AMD chip at a picture a size class stands for; an export
+ *  the Automatic policy streams (the golden recorded the streamed engine for it, or it has more than 32 sources); longer than one part of the
+ *  streamed engine (a minute of its whole frames a second); a whole frame rate, delivered at that rate; and its segments (0.3 bits a delivered
+ *  pixel) and its sound (64-bit stereo at 48 kHz) within 12 GB of scratch. */
+export function segmentsOnChip(
+  entry: {
+    call: "dialog" | "export";
+    route: { mode: ExportMode; chip: string | null };
+    engine: ExportEngine;
+  },
+  workload: RenderWorkload,
+  output: { width: number; height: number; fps: number },
+): boolean {
+  const fps = Math.trunc(workload.fps);
+  const frames = Math.round(workload.durationSeconds * fps);
+  const scratch =
+    (frames * output.width * output.height * SEGMENT_BITS_PER_PIXEL) / 8 +
+    (frames / fps) * SOUND_BYTES_PER_SECOND;
+  return (
+    entry.call === "dialog" &&
+    entry.route.mode === "fast" &&
+    entry.route.chip === "amd" &&
+    sizeClassOf(output.width, output.height, output.fps) !== null &&
+    (entry.engine === "partition-pipes-v1" || workload.visualClips + workload.audioClips > 32) &&
+    frames > fps * 60 &&
+    Number.isInteger(workload.fps) &&
+    workload.fps > 0 &&
+    output.fps === workload.fps &&
+    scratch <= SEGMENT_SCRATCH_BYTES
+  );
+}
+
+/** How many cases of the golden the segments' population reaches (the dialog cases of the long 4K and busy projects on the AMD chip), and how
+ *  many of those say another time, guess or file than the golden: none, since the golden has no segmented run and each of them read the streamed
+ *  export, which is what a segmented export reads until it has run. */
+export const SEGMENTS_ON_CHIP_CASES = 15;
+export const SEGMENTS_ON_CHIP_CHANGED = 0;
+
+/** The population a case's dialog estimate reads now: the one-pass engine where fix 2 reaches it, the segments where they reach it, else the
+ *  engine the golden recorded. */
 export function engineNow(
   entry: {
     call: "dialog" | "export";
@@ -60,6 +116,8 @@ export function engineNow(
   },
   workload: RenderWorkload,
   output: { width: number; height: number; fps: number },
-): ExportEngine {
-  return onePassOnChip(entry, workload, output) ? "file-sequence-v1" : entry.engine;
+): CalibrationEngine {
+  if (onePassOnChip(entry, workload, output)) return "file-sequence-v1";
+  if (segmentsOnChip(entry, workload, output)) return "segments-v1";
+  return entry.engine;
 }

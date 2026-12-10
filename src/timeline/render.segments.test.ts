@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 
 import { DECODED_FRAME_FIELD } from "./decodedFrames";
 import { DECODER_SHARE, FFMPEG_AUTO_THREADS, FRAMES_PER_THREAD } from "./decoderBudget";
+import { deliveredPicture, dialogCalibrationEngine } from "./exportOptions";
 import { GIB, ceilingBytes } from "./exportPlan";
 import { SEGMENTS_AT_ONCE } from "./exportSegments";
 import type { Timeline } from "./model";
@@ -178,8 +179,32 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
     expect(plan.args).not.toContain("h264_amf");
     const list = plan.assFiles.find((one) => one.name === "segments.ffconcat")?.content;
     expect(list).toBe(
-      "ffconcat version 1.0\nfile 'seg0.nut'\nduration 40.000000000\nfile 'seg1.nut'\nduration 40.000000000\n",
+      "ffconcat version 1.0\nfile 'seg0.nut'\nduration 40.000000\nfile 'seg1.nut'\nduration 40.000000\n",
     );
+  });
+
+  it("starts each of an hour's segments, as ffmpeg reads the plan's list, within half a microsecond of its first frame's time", () => {
+    // An hour at 30 is cut as the research's LONG is, into 64 parts of 1,687 and 1,688 frames. The concat demuxer keeps whole microseconds
+    // of each duration (av_parse_time drops the further digits) and starts each segment at their sum: with the lengths written to nine
+    // places LONG's join drifted a tick of its time base by segment 17 (review of #170, P4).
+    const plan = build(cuts(60, 60));
+    const frames = plan.segments!.frames;
+    expect(frames).toHaveLength(64);
+    const list = plan.assFiles.find((one) => one.name === "segments.ffconcat")!.content;
+    const durations = [...list.matchAll(/^duration (\d+)(?:\.(\d+))?$/gm)].map(
+      ([, whole, fraction = ""]) =>
+        Number(whole) * 1_000_000 + Number(fraction.slice(0, 6).padEnd(6, "0")),
+    );
+    expect(durations).toHaveLength(64);
+    const off: number[] = [];
+    let start = 0;
+    let frame = 0;
+    for (let index = 0; index <= durations.length; index++) {
+      if (Math.abs(start * 30 - frame * 1_000_000) * 2 > 30) off.push(index);
+      start += durations[index] ?? 0;
+      frame += frames[index] ?? 0;
+    }
+    expect(off, "the segments (and the end, 64) off their first frame's time").toEqual([]);
   });
 
   it("draws each segment with its producer's own graph and inputs, then finishes it with the final's chain and encodes it on the chip", () => {
@@ -259,6 +284,40 @@ describe("everything outside the rule keeps today's plan", () => {
     expect(short.transport).toBe("partition-pipes-v1");
     expect(short.steps).toHaveLength(2);
     expect(today(cuts(10, 20), DELIVERABLE).transport).toBeUndefined();
+  });
+
+  it("a long project whose own rate is not whole (29.97, 59.94, 23.976), whatever the render counts it at and whatever rate is asked", () => {
+    // The render counts the canvas's rate cut to a whole number (29 at 29.97), and the delivered rate follows that count, so the frames a
+    // second the rule would read off the render's clock are whole and equal: the project's own rate is what is not (review of #170, S1).
+    const rates: Array<[number, number]> = [
+      [29.97, 30],
+      [59.94, 60],
+      [23.976, 24],
+    ];
+    for (const [fps, whole] of rates)
+      for (const canvas of [
+        { ...VERTICAL, fps },
+        { width: 3840, height: 2160, fps },
+      ]) {
+        const project = cuts(40, 2, canvas);
+        // The same project at the whole rate is drawn in segments: the rate alone keeps it on today's plan.
+        expect(
+          build(cuts(40, 2, { ...canvas, fps: whole })).segments?.count,
+          `${canvas.width} x ${canvas.height} at ${whole}: drawn in segments`,
+        ).toBeGreaterThan(1);
+        for (const options of [
+          DELIVERABLE,
+          { ...DELIVERABLE, fps: Math.trunc(fps) },
+          { ...DELIVERABLE, fps: whole },
+        ]) {
+          const plan = today(project, options);
+          expect(plan.transport, `${canvas.width} x ${canvas.height} at ${fps}: streamed`).toBe(
+            "partition-pipes-v1",
+          );
+          expect(plan.steps!.length, `${fps}: in more than one part`).toBeGreaterThan(1);
+          expect(plan.encoder, `${fps}: on the chip`).toBe("chip-amd");
+        }
+      }
   });
 });
 
@@ -367,5 +426,88 @@ describe("the ways back from a segmented export are today's commands", () => {
       for (const input of decoders(step.args))
         if (clipPaths.has(input.path)) expect(input.threads).toBe(1);
     expect(ladderOf(plan)).toEqual([0]);
+  });
+});
+
+describe("the Export dialog reads a segmented export's own runs exactly where the planner draws it in segments", () => {
+  // Every row is a project and the options the dialog can see (the maker, the mode, the delivered size and rate). Not here: what it cannot see
+  // (a frugal build, a plain Try again, a cap, a command too long), which keeps the plan's own population apart from the dialog's reading.
+  const fourK = (fps: number) => ({ width: 3840, height: 2160, fps });
+  /** The same project with its music cut into `count` clips one after another: each a source of its own. */
+  const songs = (timeline: Timeline, count: number): Timeline => {
+    const [video, music] = (timeline as Any).tracks;
+    const song = music.clips[0];
+    const each = (song.timeline_out - song.timeline_in) / count;
+    const clips = Array.from({ length: count }, (_, index) => ({
+      ...song,
+      id: `song${index}`,
+      source_in: index * each,
+      source_out: (index + 1) * each,
+      timeline_in: index * each,
+      timeline_out: (index + 1) * each,
+    }));
+    return { ...timeline, tracks: [video, { ...music, clips }] } as Any as Timeline;
+  };
+  const rows: Array<[string, Timeline, Any]> = [
+    ["HD, 41 sources, 80 s, AMD", LONG, DELIVERABLE],
+    ["HD, 41 sources, 80 s, NVIDIA", LONG, { ...DELIVERABLE, chip: "nvidia" }],
+    ["HD, 41 sources, 80 s, processor", LONG, { ...DELIVERABLE, mode: "quality", chip: undefined }],
+    ["HD, 41 sources, 80 s, AMD at 25", LONG, { ...DELIVERABLE, fps: 25 }],
+    ["HD, 41 sources, 40 s, AMD", cuts(40, 1), DELIVERABLE],
+    ["HD, 31 sources, 90 s, AMD (one pass)", cuts(30, 3), DELIVERABLE],
+    // The planner streams an export for its sources past STREAMED_SOURCE_INPUTS, its sound's clips among them.
+    ["HD, 32 sources, 62 s, AMD (one pass)", cuts(31, 2), DELIVERABLE],
+    ["HD, 33 sources, 64 s, AMD", cuts(32, 2), DELIVERABLE],
+    ["HD, 30 cuts and 3 songs, 90 s, AMD", songs(cuts(30, 3), 3), DELIVERABLE],
+    ["HD, 41 sources, 80 s at 29.97, AMD", cuts(40, 2, { ...VERTICAL, fps: 29.97 }), DELIVERABLE],
+    ["4K, 11 sources, 80 s, AMD", cuts(10, 8, fourK(30)), DELIVERABLE],
+    [
+      "4K, 11 sources, 80 s, AMD, to 480p",
+      cuts(10, 8, fourK(30)),
+      { ...DELIVERABLE, resolution: "480p" },
+    ],
+    ["4K, 11 sources, 80 s at 59.94, AMD", cuts(10, 8, fourK(59.94)), DELIVERABLE],
+    ["4K, 5 sources, 40 s, AMD", cuts(4, 10, fourK(30)), DELIVERABLE],
+    // Twenty minutes of 4K: its segments alone fit the scratch, with its sound they do not (exportSegments.ts `segmentScratchBytes`).
+    [
+      "4K, 11 sources, 20 min, AMD (past the scratch with its sound)",
+      cuts(10, 120, fourK(30)),
+      DELIVERABLE,
+    ],
+  ];
+
+  it.each(rows)("%s", (_name, timeline, options) => {
+    const plan = build(timeline, options);
+    const output = deliveredPicture(plan.workload, {
+      resolution: options.resolution,
+      fps: options.fps ?? null,
+    });
+    const read = dialogCalibrationEngine(plan.workload, output, options.mode ?? "quality", {
+      chip: options.chip,
+    });
+    expect(read === "segments-v1", "the dialog reads the segmented runs").toBe(
+      plan.segments !== undefined,
+    );
+  });
+
+  it("covers both answers: some of the rows are drawn in segments and some are not", () => {
+    const segmented = rows.filter(([, timeline, options]) => build(timeline, options).segments);
+    expect(segmented.length).toBeGreaterThanOrEqual(3);
+    expect(segmented.length).toBeLessThan(rows.length - 3);
+  });
+
+  it("holds the edges on the side their rows name: 32 sources one pass, 33 and three songs streamed in segments, 20 min of 4K streamed whole", () => {
+    const of = (name: string) =>
+      build(...(rows.find(([row]) => row === name)!.slice(1) as [Timeline, Any]));
+    const thirtyTwo = of("HD, 32 sources, 62 s, AMD (one pass)");
+    expect(thirtyTwo.sources).toHaveLength(32);
+    expect(thirtyTwo.transport).toBeUndefined();
+    for (const name of ["HD, 33 sources, 64 s, AMD", "HD, 30 cuts and 3 songs, 90 s, AMD"]) {
+      expect(of(name).sources, name).toHaveLength(33);
+      expect(of(name).segments, name).toBeDefined();
+    }
+    const twenty = of("4K, 11 sources, 20 min, AMD (past the scratch with its sound)");
+    expect(twenty.transport).toBe("partition-pipes-v1");
+    expect(twenty.segments).toBeUndefined();
   });
 });

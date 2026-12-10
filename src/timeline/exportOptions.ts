@@ -24,6 +24,8 @@ import {
   type ExportEncoder,
 } from "./exportEncoder";
 import { rungOf, type PeakSample, type Plan, type Rung } from "./exportPlan";
+import { STREAMED_PART_SECONDS, STREAMED_SOURCE_INPUTS } from "./exportParts";
+import { segmentRefusal } from "./exportSegments";
 import type { LeanOptions } from "./leanOptions";
 import type { RenderWorkload } from "./renderPlan";
 import type { ExportResources } from "../platform/host";
@@ -89,12 +91,9 @@ export const FILE_SEQUENCE_MAX_PIXELS = 2560 * 1440;
 // for at most this many clips (video and pictures); a project with more keeps the streamed engine, as it did.
 export const CHIP_ONE_PASS_MAX_CLIPS = 8;
 
-// The streamed engine draws an export in parts of at most this many seconds of its frames, one producer each (render.ts `segmentedRenderPlan`
-// halves a longer span until each part fits), and each producer draws only its own part's sources into its own lossless intermediate. One
-// command drawing the sources of several parts is not always the same picture: with two clips of different colour ranges on either side of a
-// part's end, 31 of 62 frames differed from the streamed export's (review of art-daddy/artdaddy#154, 9 Dec 2026). So the chip keeps a picture
-// above FILE_SEQUENCE_MAX_PIXELS in one pass only for an export the streamed engine draws in one part (`streamedInOnePart`).
-export const STREAMED_PART_SECONDS = 60;
+// How the streamed engine divides an export (its parts' length, the sources one command reads) lives in exportParts.ts, which the rule of long
+// exports in segments reads too; re-exported here for everything that reads it from the export's options.
+export { STREAMED_PART_SECONDS, STREAMED_SOURCE_INPUTS } from "./exportParts";
 
 /** Whether the streamed engine draws an export of this length in one part: its frames, at most STREAMED_PART_SECONDS of the whole frames a
  *  second the streamed engine counts in (render.ts `segmentedRenderPlan` cuts a longer span). The frames are counted at the canvas's own rate,
@@ -145,7 +144,9 @@ export interface ExportCalibration {
   readonly workload: RenderWorkload;
   readonly output: { width: number; height: number; fps: number };
   readonly quality: string;
-  readonly engine: ExportEngine;
+  /** The population this measurement belongs to ({@link CalibrationEngine}): the engine that ran it, or `segments-v1` for a long export drawn in
+   *  segments, whose steps run as a plain sequence on the one-pass engine's backend but whose time and memory are their own. */
+  readonly engine: CalibrationEngine;
   readonly encoder?: ExportEncoder;
   readonly revision?: number;
   readonly elapsedSeconds: number;
@@ -180,17 +181,44 @@ export interface ExportCalibration {
 
 export type CalibrationTiming = "watched" | "disproved";
 
+/** Which population of this PC's measurements an export's time, memory and size are kept under and read from: the engine that runs it, except
+ *  a long export drawn in segments (exportSegments.ts), which is `segments-v1` whatever runs its steps. Its steps run as a plain sequence on the
+ *  one-pass engine's backend (its selection's `file-sequence-v1`), so the backend cannot say it: a segmented run kept under the backend shared a
+ *  key with real one-pass runs of the same shape, and a dialog that reads a long 4K export as streamed never read it (review of #170, S4). Until
+ *  this PC has a segmented run of a kind, its estimate is the streamed export's time and file ({@link estimateExport}), and its memory nobody's.
+ *  Local only: what the app reports names the engine as it did ("one_pass"), with no new value (exportQueue.ts). The plan's own is render.ts
+ *  `calibrationEngineOf`; the Export dialog's reading of it from the project, before a plan exists, is {@link dialogCalibrationEngine}. */
+export type CalibrationEngine = ExportEngine | "segments-v1";
+
+/** The populations a measurement may be saved under (store/exportJob.ts keeps no other). */
+export const CALIBRATION_ENGINES: readonly CalibrationEngine[] = [
+  "file-sequence-v1",
+  "partition-pipes-v1",
+  "segments-v1",
+];
+
+/** The engine a population's exports run on: a segmented export's steps run as a plain sequence, as the one-pass engine's backend runs. */
+export function executionEngineOf(population: CalibrationEngine): ExportEngine {
+  return population === "segments-v1" ? "file-sequence-v1" : population;
+}
+
+/** Where the processor's measurements of the same export are kept: the processor never segments (x264 runs across a join), so an export the
+ *  chip draws in segments is one the processor streams. */
+export function processorPopulationOf(population: CalibrationEngine): CalibrationEngine {
+  return population === "segments-v1" ? "partition-pipes-v1" : population;
+}
+
 /** Whether the estimate reads a measurement's time ({@link ExportCalibration.timing}). */
 const timeCounts = (sample: ExportCalibration): boolean => sample.timing !== "disproved";
 
-/** Whether a measurement is of the same kind of export: the same picture, layers, rate, quality, engine and encoder, under the current
- *  speed revision. */
+/** Whether a measurement is of the same kind of export: the same picture, layers, rate, quality, population ({@link CalibrationEngine}) and
+ *  encoder, under the current speed revision. */
 function ofKind(
   sample: ExportCalibration,
   workload: RenderWorkload,
   output: ExportCalibration["output"],
   quality: string,
-  engine: ExportEngine,
+  engine: CalibrationEngine,
   encoder: ExportEncoder,
 ): boolean {
   return (
@@ -217,7 +245,7 @@ function matchingCalibrations(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
   quality: string,
-  engine: ExportEngine,
+  engine: CalibrationEngine,
   history: readonly ExportCalibration[],
   encoder: ExportEncoder,
 ): ExportCalibration[] {
@@ -238,7 +266,7 @@ export function peakSamples(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
   quality: string,
-  engine: ExportEngine,
+  engine: CalibrationEngine,
   history: readonly ExportCalibration[],
   encoder: ExportEncoder = "x264-crf",
 ): PeakSample[] {
@@ -257,7 +285,7 @@ export function extraMemoryPeaks(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
   quality: string,
-  engine: ExportEngine,
+  engine: CalibrationEngine,
   history: readonly ExportCalibration[],
   encoder: ExportEncoder = "x264-crf",
 ): PeakSample[] {
@@ -283,7 +311,7 @@ export function estimateExportFromHistory(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
   quality: string,
-  engine: ExportEngine,
+  engine: CalibrationEngine,
   history: readonly ExportCalibration[],
   encoder: ExportEncoder = "x264-crf",
 ): ExportEstimates {
@@ -412,7 +440,7 @@ function encoderGain(encoder: ExportEncoder): number {
  *  compared with the two-thread processor run it would have been. */
 function processorEquivalent(
   encoder: ExportEncoder,
-  engine: ExportEngine,
+  engine: CalibrationEngine,
   output: { width: number; height: number },
 ): ExportEncoder {
   if (encoder === "x264-fast") return "x264-crf";
@@ -462,17 +490,35 @@ export function guessExportSeconds(
 /** What the history says, and a guess at the time where it says nothing. An encoder nothing was measured for yet (the
  *  graphics chip, the faster setting) is estimated from the processor's measurement of the same export when this PC has
  *  one, divided by the cautious gain: a ten-minute export is never "eight seconds" on a chip that has not run here. Only
- *  the time is inferred; sizes and memory are not claimed for an encoder that has not run on this PC. */
+ *  the time is inferred; sizes and memory are not claimed for an encoder that has not run on this PC. An export drawn in
+ *  segments is read from segmented runs; until this PC has one of its kind, its time and file are those of the streamed
+ *  export it replaces (the same project on today's path), and its memory is unknown: the segments read their clips on
+ *  other threads, so no other population's peak speaks for theirs. */
 export function estimateExport(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
   quality: string,
-  engine: ExportEngine,
+  engine: CalibrationEngine,
   history: readonly ExportCalibration[],
   encoder: ExportEncoder = "x264-crf",
 ): ExportEstimates {
   const measured = estimateExportFromHistory(workload, output, quality, engine, history, encoder);
   if (measured.seconds !== null) return measured;
+  if (engine === "segments-v1") {
+    const streamed = estimateExport(
+      workload,
+      output,
+      quality,
+      "partition-pipes-v1",
+      history,
+      encoder,
+    );
+    return {
+      ...streamed,
+      memoryBytes: measured.memoryBytes,
+      temporaryBytes: measured.temporaryBytes,
+    };
+  }
   const gain = encoderGain(encoder);
   if (gain > 1) {
     const processor = estimateExportFromHistory(
@@ -565,6 +611,50 @@ export function deliveredPicture(
   };
 }
 
+/** The population ({@link CalibrationEngine}) an export's measurements are kept under, as the Export dialog can tell it from the project before a
+ *  plan exists: the streamed engine where the Automatic policy streams it for its picture or layers (`exceedsOnePass`), the segments where the
+ *  rule of exportSegments.ts would draw that streamed export in segments, read with the facts the dialog has (Automatic, a deliverable with the
+ *  lean paths, not frugal, not capped, the delivered picture and rate, the length at the render's whole count of frames a second, sound
+ *  counted in), else the one-pass engine. The planner also streams an export for its many sources, and for those the segments are told by the
+ *  same count of sources the planner reads (its clips' inputs: STREAMED_SOURCE_INPUTS); outside the rule nothing here moves (the
+ *  dialog still reads such an export as one pass, as before). What the dialog cannot see keeps the plan's own population apart from this one: a
+ *  frugal build, a plain Try again, a command too long, or the scratch of an export without sound at the edge of the limit. */
+export function dialogCalibrationEngine(
+  workload: RenderWorkload,
+  output: ExportCalibration["output"],
+  mode: ExportMode,
+  route: { chip?: ChipMaker | null } = {},
+): CalibrationEngine {
+  const encoder = finalEncoderKind(output, mode, route);
+  const byPicture = exceedsOnePass(workload, workload, encoder);
+  const bySources = workload.visualClips + workload.audioClips > STREAMED_SOURCE_INPUTS;
+  if (byPicture || bySources) {
+    const fps = Math.trunc(workload.fps);
+    const frames = Math.round(workload.durationSeconds * fps);
+    const refusal = segmentRefusal({
+      policy: "auto",
+      streamed: true,
+      parts: frames > fps * STREAMED_PART_SECONDS ? 2 : 1,
+      frugal: false,
+      look: false,
+      lean: "on",
+      capped: false,
+      switchedOff: false,
+      encoder,
+      maker: route.chip ?? null,
+      fps,
+      canvasFps: workload.fps,
+      outFps: output.fps,
+      frames,
+      width: output.width,
+      height: output.height,
+      sound: true,
+    });
+    if (refusal === null) return "segments-v1";
+  }
+  return byPicture ? "partition-pipes-v1" : "file-sequence-v1";
+}
+
 /** What the export dialog tells the person before they click Export: roughly how long it will take and
  *  how big the file will be, for the settings they have chosen. Read-only information: it starts and
  *  decides nothing. It is built from the same history and the same `estimateExport` the pre-start check
@@ -572,7 +662,8 @@ export function deliveredPicture(
  *  later check cannot disagree about what a measurement matches. The engine is the Automatic policy's
  *  choice from the project's size and layers and the encoder that will make the file (`exceedsOnePass`); the
  *  two triggers only the built plan knows (more than 32 sources, a very long command) are not visible here and
- *  are left out. */
+ *  are left out, except that an export the planner would draw in segments is read from segmented runs
+ *  ({@link dialogCalibrationEngine}). */
 export function estimateForDialog(
   workload: RenderWorkload,
   settings: {
@@ -586,15 +677,14 @@ export function estimateForDialog(
   route: { chip?: ChipMaker | null; faster?: boolean } = {},
 ): DialogEstimate {
   const output = deliveredPicture(workload, settings);
-  const engine: ExportEngine = exceedsOnePass(
-    workload,
-    workload,
-    finalEncoderKind(output, settings.mode, route),
-  )
-    ? "partition-pipes-v1"
-    : "file-sequence-v1";
-  const { encoder } = finalEncoderPolicy(output, engine, settings.mode, route);
-  const estimate = estimateExport(workload, output, settings.quality, engine, history, encoder);
+  const population = dialogCalibrationEngine(workload, output, settings.mode, route);
+  const { encoder } = finalEncoderPolicy(
+    output,
+    executionEngineOf(population),
+    settings.mode,
+    route,
+  );
+  const estimate = estimateExport(workload, output, settings.quality, population, history, encoder);
   return {
     seconds: estimate.seconds,
     guessed: estimate.secondsGuessed === true,
