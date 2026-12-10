@@ -251,7 +251,7 @@ describe("the time left of a long export made in segments", () => {
     // The first picture comes at 5 s; five seconds of pictures later there is a figure, and from there one every second until the last tenth.
     const firstPicture = seconds.find((s) => s.made > 0)!.t;
     const figures = seconds.filter((s) => s.left !== null);
-    expect(figures[0].t).toBe(firstPicture + 5);
+    expect(figures[0]?.t, "the first figure").toBe(firstPicture + 5);
     const pictured = seconds.filter((s) => s.t >= firstPicture + 5 && s.bar < FINISHING_FROM);
     expect(pictured.length).toBeGreaterThan(150);
     expect(pictured.every((s) => s.left !== null)).toBe(true);
