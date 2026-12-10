@@ -2098,7 +2098,7 @@ describe("a long export drawn in segments, when it stops", () => {
   it.each([
     ["early", early],
     // A plain cut project (no lean path ran, no spans joined) whose join failed (art-daddy/artdaddy#170 review, S3).
-    ["in its join, after both segments ended", inTheJoin],
+    ["in its join, after both segments ended,", inTheJoin],
   ])(
     "failed %s for a reason the chip does not explain, it is not started again, and the person's Try again is today's command, never in segments",
     async (_when, upTo) => {
