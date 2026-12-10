@@ -4140,9 +4140,12 @@ export interface StepProgress {
 }
 
 /** The share of a segmented export's bar its join takes, after the last segment's last picture: the join copies the pictures into the file and
- *  encodes the sound, about a twentieth of the time the segments take on the lab PC (art-daddy/backlog#474, phase 3: the sound about 5 s for
- *  ten minutes of video and 30 s for an hour, against about 100 s and 600 s of segments). The time left counts it at the segments' pace. */
-export const JOIN_SHARE = 0.05;
+ *  encodes the sound. It is the share of the export's time, from its first picture, the join took in the 10-minute replays through the app
+ *  process with two segments at a time (art-daddy/backlog#474, 10 Dec 2026, the lab PC's AMD chip on a busy PC: 0.108 and 0.089), so the bar
+ *  moves at one pace from the first picture to the file and the time left read from it counts the join for as long as it lasts. One segment
+ *  at a time the join took 0.072, and the time left comes out a little long, not short. With it the last picture starts "Finishing"
+ *  (exportTimeLeft.ts `FINISHING_FROM`). */
+export const JOIN_SHARE = 0.1;
 
 /** The steps of a render made in steps as its bar reads them: each one's length and what it makes. A segmented export's join is its `args`, run
  *  after its steps with no role of its own (the page that runs the plan) or named `join` (the job's record, ExportJobPlan `stepRoles`): the last

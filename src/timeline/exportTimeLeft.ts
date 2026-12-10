@@ -42,7 +42,7 @@
 // A render made in parts says nothing until its final encode, which is the only part whose pace is the pace of what is left. A long export
 // made in segments (exportSegments.ts) is not such a render here: each segment is drawn and encoded in one go, so the segments' pace is the
 // pace of what is left. Its reporter (render.ts `segmentedProgress`) gives the share of its pictures made across all its segments, nothing
-// for the sound made before them and the last twentieth for the join, and names no part, so the rule reads it as one run whose figure comes
+// for the sound made before them and the last tenth for the join, and names no part, so the rule reads it as one run whose figure comes
 // from the segments' pictures, from the first of them on.
 
 /** What may be said about the time left of a running export. */

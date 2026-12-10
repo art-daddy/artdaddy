@@ -208,7 +208,9 @@ describe("the time left of a long export made in segments", () => {
   it("is read from the segments' pace: nothing while the sound is made, a figure 5 s into the pictures, and the figure the pace leaves", () => {
     const feed = following();
     const read = exportProgressReporter(SEGMENTED);
-    // One report a second: the sound for 4 s, the segments at 10 pictures a second (246 s), the join for 4 s.
+    // One report a second: the sound for 4 s, the segments one after the other at 10 pictures a second (246 s), and the join for 19 s, the share
+    // of the segments' time it took in the 10-minute replays one segment at a time (art-daddy/backlog#474, 10 Dec 2026: 49 s against 629.5 s).
+    const JOIN_SECONDS = 19;
     const seconds: Array<{
       t: number;
       made: number;
@@ -243,8 +245,11 @@ describe("the time left of a long export made in segments", () => {
       made += 1230;
     }
     read(mark(3));
-    for (let s = 1; s <= 4; s++)
-      say(block(Math.round(s * 20.5 * FPS), s * 20.5 * 1000, 20.5, s === 4), PICTURES);
+    for (let s = 1; s <= JOIN_SECONDS; s++) {
+      const frame = Math.round((PICTURES * s) / JOIN_SECONDS);
+      const outMs = (82_000 * s) / JOIN_SECONDS;
+      say(block(frame, outMs, 82 / JOIN_SECONDS, s === JOIN_SECONDS), PICTURES);
+    }
 
     // While the sound is made: no figure. The sound's pace (20 times real time) says nothing of the pictures still to make.
     expect(seconds.filter((s) => s.made === 0).every((s) => s.left === null)).toBe(true);
@@ -255,9 +260,9 @@ describe("the time left of a long export made in segments", () => {
     const pictured = seconds.filter((s) => s.t >= firstPicture + 5 && s.bar < FINISHING_FROM);
     expect(pictured.length).toBeGreaterThan(150);
     expect(pictured.every((s) => s.left !== null)).toBe(true);
-    // Each figure is the time this run really had left: the pictures still to make at 10 a second, and the join's 4 s.
+    // Each figure is the time this run really had left: the pictures still to make at 10 a second, and the join's 19 s.
     for (const s of pictured) {
-      const truly = (PICTURES - s.made) / 10 + 4;
+      const truly = (PICTURES - s.made) / 10 + JOIN_SECONDS;
       expect(
         Math.abs(s.left! - truly),
         `${s.t} s: said ${s.left} s, ${truly} s left`,
@@ -268,6 +273,53 @@ describe("the time left of a long export made in segments", () => {
       seconds.filter((s) => s.bar >= FINISHING_FROM).every((s) => s.kind === "finishing"),
     ).toBe(true);
     for (const s of seconds) expect(s.card).not.toMatch(/part \d|Encoding/);
+  });
+
+  it("is the time the export really has left when its segments run two at a time at the pace measured on the lab PC, the join's included", () => {
+    // The 10-minute replays through the app process with two segments at a time (art-daddy/backlog#474, 10 Dec 2026, the lab PC's AMD chip):
+    // the join took 0.121 and 0.098 of the time the segments took. Here: the sound alone for 4 s, the two segments side by side at 5 pictures a
+    // second each (246 s), and a join of 27 s, a ninth of the segments' time.
+    const JOIN_SECONDS = 27;
+    const feed = following();
+    const read = exportProgressReporter(SEGMENTED);
+    const reports: Array<{ t: number; made: number; eta: number | null }> = [];
+    let t = 0;
+    const report = (made: number, ...chunks: string[]) => {
+      t += 1;
+      vi.setSystemTime(START + t * 1000);
+      for (const chunk of chunks) read(chunk);
+      reports.push({ t, made, eta: feed().etaSec });
+    };
+    vi.setSystemTime(START);
+    read(mark(0));
+    for (let s = 1; s <= 4; s++) report(0, mark(0) + block(0, s * 20_500, 20.5, s === 4));
+    read(mark(1));
+    read(mark(2));
+    for (let frame = 5; frame <= 1230; frame += 5) {
+      const each = block(frame, (frame / FPS) * 1000, 5 / FPS, frame === 1230);
+      report(2 * frame, mark(1) + each, mark(2) + each);
+    }
+    const end = t + JOIN_SECONDS;
+    read(mark(3));
+    for (let s = 1; s <= JOIN_SECONDS; s++) {
+      const frame = Math.round((PICTURES * s) / JOIN_SECONDS);
+      const outMs = (82_000 * s) / JOIN_SECONDS;
+      report(PICTURES, mark(3) + block(frame, outMs, 82 / JOIN_SECONDS, s === JOIN_SECONDS));
+    }
+
+    // What the slow banner and the assistant's projected total read: the render's own time left, unrounded. From the segments' first pictures to
+    // their last, and through the join, it is the time the export really has left, within 3 % or 5 s, about the spread of the replays' joins.
+    const drawn = reports.filter((r) => r.made > 0 && r.made < PICTURES);
+    expect(drawn).toHaveLength(245);
+    const joining = reports.filter((r) => r.t > end - JOIN_SECONDS && r.t < end);
+    for (const r of [...drawn, ...joining]) {
+      const truly = end - r.t;
+      expect(r.eta, `${r.t} s`).not.toBeNull();
+      expect(
+        Math.abs(r.eta! - truly),
+        `${r.t} s: ${r.eta} s said, ${truly} s left`,
+      ).toBeLessThanOrEqual(Math.max(5, 0.03 * truly));
+    }
   });
 });
 
