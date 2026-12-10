@@ -549,13 +549,17 @@ const PART_PROJECTS: Project[] = [
 const producers = (spec: JobSpec): number =>
   [spec.args, ...(spec.steps ?? [])].filter((command) => command.includes("ffv1")).length;
 
-/** Every video frame's time in `file`, from its own packets. */
+/** Every video frame's time in `file`, from its own packets. (A frame that carries side data, as an encode's first frame carries its encoder's
+ *  note, gets a field more in ffprobe's csv: only the time is kept.) */
 async function frameTimes(file: string): Promise<string[]> {
   const r = await nodeRunner.run("ffprobe", [
     "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pts_time", "-of", "csv=p=0", file,
   ]); // prettier-ignore
   expect(r.code, r.stderr.slice(-600)).toBe(0);
-  return r.stdout.split(/\r?\n/).filter(Boolean);
+  return r.stdout
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => line.split(",")[0]);
 }
 
 /** VMAF, PSNR and SSIM of `distorted` against `reference`, frame by frame: the mean and the lowest frame of each. */
