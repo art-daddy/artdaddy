@@ -2,8 +2,10 @@
 //! customer portal, and a few pages of our own. Nothing else, whatever the webview asks for.
 //!
 //! The server only ever hands out links on Dodo's own hosts, so this list is the same rule seen from
-//! the other side: a second lock on the same door. It is deliberately a parser and not a prefix
-//! test. A bare prefix such as
+//! the other side: a second lock on the same door. The page applies the same rule before it asks
+//! (src/billing/linkPolicy.ts, the only check in a browser build); one table of cases,
+//! src/billing/billingLinks.cases.json, is run against both, so the two cannot drift apart. It is
+//! deliberately a parser and not a prefix test. A bare prefix such as
 //! `https://checkout.dodopayments.com` also matches `https://checkout.dodopayments.com.evil.com`,
 //! and a browser reads `https://evil.com\@checkout.dodopayments.com/` as a visit to `evil.com`.
 //! So the host is cut out first and judged on its own, and anything a browser might read two ways
@@ -109,6 +111,29 @@ mod tests {
   fn every_page_the_server_can_hand_out_is_allowed() {
     for url in ALLOWED {
       assert!(is_billing_link(url), "{url}");
+    }
+  }
+
+  // The table the page's own check runs too (src/billing/linkPolicy.test.ts): a case added there is judged here.
+  #[test]
+  fn the_shared_table_is_judged_here_exactly_as_the_page_judges_it() {
+    let table: serde_json::Value =
+      serde_json::from_str(include_str!("../../src/billing/billingLinks.cases.json")).unwrap();
+    let list = |name: &str| -> Vec<String> {
+      table[name]
+        .as_array()
+        .unwrap_or_else(|| panic!("no {name} list"))
+        .iter()
+        .map(|v| v.as_str().expect("a case is text").to_string())
+        .collect()
+    };
+    let (allowed, refused) = (list("allowed"), list("refused"));
+    assert!(allowed.len() >= 10 && refused.len() >= 40);
+    for url in &allowed {
+      assert!(is_billing_link(url), "{url:?} must be allowed");
+    }
+    for url in &refused {
+      assert!(!is_billing_link(url), "{url:?} must be refused");
     }
   }
 

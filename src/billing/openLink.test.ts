@@ -26,7 +26,12 @@ describe("opening a payment page", () => {
 
   it("says it did NOT open when the desktop refuses (so the screen can tell the person)", async () => {
     mocks.invoke.mockRejectedValue("that link is not allowed");
+    expect(await openBillingLink("https://checkout.dodopayments.com/x")).toBe(false);
+  });
+
+  it("does not even ask the desktop for a page the rule refuses", async () => {
     expect(await openBillingLink("https://evil.example/")).toBe(false);
+    expect(mocks.invoke).not.toHaveBeenCalled();
   });
 
   it("says it did not open when the command itself cannot be reached", async () => {
@@ -46,6 +51,22 @@ describe("opening a payment page", () => {
       "noopener,noreferrer",
     );
     expect(mocks.invoke).not.toHaveBeenCalled();
+  });
+
+  it("in a browser refuses every page the desktop refuses: nothing opens", async () => {
+    mocks.platform.name = "web";
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    for (const url of [
+      "https://evil.example/",
+      "https://checkout.dodopayments.com.evil.com/",
+      "https://evil.com\\@checkout.dodopayments.com/",
+      "http://checkout.dodopayments.com/",
+      "javascript:alert(1)",
+      "https://artdaddy.app/auth?code_challenge=x",
+    ]) {
+      expect(await openBillingLink(url), url).toBe(false);
+    }
+    expect(open).not.toHaveBeenCalled();
   });
 
   it("links the rule pages at exact paths on our own site, and only those", () => {
