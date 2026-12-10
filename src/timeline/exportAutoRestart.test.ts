@@ -26,6 +26,7 @@ import {
   type Way,
 } from "../test/exportReadKit";
 import { FakeJobs } from "../test/fakeJobs";
+import { FAILURE_TEXTS } from "../test/failureTexts";
 import { findClipById, MemFs, registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import { agentToolContext } from "../tools/agentStore";
 import type { CommandResult, CommandRunner } from "../tools/command";
@@ -62,6 +63,7 @@ import {
 import { LEAN_FLAG_NAMES } from "./leanOptions";
 import { addClipsTool } from "./placement";
 import { exportTimelineTool } from "./render";
+import { failureOf } from "./exportWords";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -2022,6 +2024,9 @@ describe("a long export drawn in segments, when it stops", () => {
   const STAGING_FRUGAL = "f2de36c3ff2631d0dd90ea5388cbd35625a5d82d0c158524d2504d123991f7eb";
   const STAGING_PROCESSOR = "566c90dc990e7d6568b2b0ef4f3999588afba2eed4b187e773ad9a265dccc84c";
   const STAGING_TRY_AGAIN = "1f0c148bd68937131d3470e908e23d63d42aac82581a5378a222388a57a30089";
+  /** ... and the person's Try again after the app's own restart (its frugal build, after a memory stop) failed too, captured on staging's code
+   *  (c9f79d60) by that journey, the progress before the stop left out. */
+  const STAGING_CHAIN_TRY_AGAIN = "TO_CAPTURE";
 
   it.each([
     ["at its own memory ceiling early", () => OWN_CEILING, early],
@@ -2126,4 +2131,70 @@ describe("a long export drawn in segments, when it stops", () => {
       await whenExportsSettle();
     },
   );
+
+  // A failure no recipe can cause (a full drive, one that cannot be written, a source that is gone) is not the segments' doing, but segments write
+  // files of their own that today's command does not: the person's Try again is today's command all the same, never in segments, and so is the
+  // Try again after the same failure again (art-daddy/artdaddy#171, review round 2, S2). A lean export keeps its recipe after such a failure, as
+  // before: exportRetryPlain.test.ts.
+  it.each(["storage_full", "storage_unavailable", "source_unavailable"] as const)(
+    "failed for %s, a failure no recipe can cause, the person's Try again is today's command, never in segments, and so is the one after it",
+    async (reason) => {
+      const { t, first } = await longEdit();
+      early(t, first);
+      const error = `native render failed: ${FAILURE_TEXTS[reason]}\n`;
+      t.jobs.exit(first, -1, error);
+      await flush(40);
+      expect(t.jobs.submitted, "not started again by itself").toHaveLength(1);
+      const failed = listExportRecords()[0];
+      expect(failed).toMatchObject({ job_id: first, state: "failed", canRetry: true });
+      expect(failureOf(failed.error).code).toBe(reason);
+      await retryExport(first);
+      await flush(40);
+      expect(t.jobs.submitted).toHaveLength(2);
+      const again = t.jobs.submitted[1];
+      expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+      expect((again.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
+      expect(handed(t, again)).toBe(STAGING_TRY_AGAIN);
+      // The same failure once more, and Try again once more: still today's command.
+      t.jobs.exit(again.id, -1, error);
+      await flush(40);
+      expect(listExportRecords().find((r) => r.job_id === again.id)).toMatchObject({
+        state: "failed",
+        canRetry: true,
+      });
+      await retryExport(again.id);
+      await flush(40);
+      expect(t.jobs.submitted).toHaveLength(3);
+      const third = t.jobs.submitted[2];
+      expect((third.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+      expect((third.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
+      expect(handed(t, third)).toBe(STAGING_TRY_AGAIN);
+      t.jobs.exit(third.id, 0);
+      await whenExportsSettle();
+    },
+  );
+
+  it("started again by itself after a memory stop, and failed again for another reason, its person's Try again is today's command, never in segments", async () => {
+    const { t, first } = await longEdit();
+    early(t, first);
+    t.jobs.exit(first, -1, OWN_CEILING);
+    await flush(40);
+    expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+    expect(t.jobs.submitted).toHaveLength(2);
+    const again = t.jobs.submitted[1];
+    expect(handed(t, again)).toBe(STAGING_FRUGAL);
+    t.jobs.exit(again.id, -1, FILTER_ERROR);
+    await flush(40);
+    expect(t.jobs.submitted, "one restart by itself, never two").toHaveLength(2);
+    expect(listExportRecords()[0]).toMatchObject({ state: "failed", canRetry: true });
+    await retryExport(first);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(3);
+    const third = t.jobs.submitted[2];
+    expect((third.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+    expect((third.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
+    expect(handed(t, third)).toBe(STAGING_CHAIN_TRY_AGAIN);
+    t.jobs.exit(third.id, 0);
+    await whenExportsSettle();
+  });
 });

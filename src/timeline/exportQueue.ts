@@ -477,10 +477,13 @@ export interface ExportRecord {
   route?: RouteKind;
   /** The export failed in a way a chip can cause, and it ran on one: Try again runs it on the processor. */
   chipFailed?: true;
-  /** Its plan ran a lean render path (leanRecord.ts, Phase 3a), joined spans (fix 4, `LeanRecord.joined`) or was drawn in segments (`LeanRecord.segmented`,
-   *  exportSegments.ts): when it fails, Try again builds 0.27.0's recipe (`plain` of {@link ExportRetry}), which never segments, so a lean path or a segment
-   *  cannot make the same project fail twice; not after a failure no recipe can cause (ENVIRONMENT_FAILURES). */
+  /** Its plan ran a lean render path (leanRecord.ts, Phase 3a) or joined spans (fix 4, `LeanRecord.joined`): when it fails, Try again builds 0.27.0's recipe
+   *  (`plain` of {@link ExportRetry}), so a lean path cannot make the same project fail twice; not after a failure no recipe can cause (ENVIRONMENT_FAILURES). */
   lean?: true;
+  /** It was drawn in segments (`LeanRecord.segmented`, exportSegments.ts): whatever it failed of, a full drive included, it is never started again in
+   *  segments (`unsegmented` of {@link ExportRetry}), and neither is any later attempt of it. Segments write files of their own that today's streamed
+   *  command does not, so a retry in segments could fail the same way. */
+  segmented?: true;
   /** A way to start this export again is offered (see {@link offerExportRetry}): the card shows Try again on it
    *  once it has failed. */
   canRetry?: true;
@@ -602,6 +605,9 @@ export type ExportRetry = (
     processor?: true;
     /** The export that failed ran a lean render path (Phase 3a): the new export is built with 0.27.0's recipe. */
     plain?: true;
+    /** The export that failed was drawn in segments (exportSegments.ts): the new export, and every one started again after it, is built without them,
+     *  on today's command, whatever the failure was. */
+    unsegmented?: true;
     /** The export that failed spent extra memory for speed and stopped for memory: the new export is built frugal, today's proven
      *  command (ExportOptions `frugal`). Only the app's own restart asks it; a person's Try again is planned as any export is. */
     frugal?: true;
@@ -629,14 +635,22 @@ const ENVIRONMENT_FAILURES: ReadonlySet<string> = new Set([
   "storage_full",
 ]);
 
-/** Whether starting a failed export again builds 0.27.0's recipe (`plain` of {@link ExportRetry}): it ran a lean render path, joined spans (fix 4) or was drawn in
- *  segments, so that recipe, which does none of them, cannot fail the same project twice. Not after a failure no recipe can cause (ENVIRONMENT_FAILURES). The ONE rule: the person's Try again ({@link retryExport}) and the app's own restart on the
+/** Whether starting a failed export again builds 0.27.0's recipe (`plain` of {@link ExportRetry}): it ran a lean render path or joined spans (fix 4), so that
+ *  recipe cannot fail the same project twice. Not after a failure no recipe can cause (ENVIRONMENT_FAILURES). The ONE rule: the person's Try again ({@link retryExport}) and the app's own restart on the
  *  processor ({@link continueRestart}) both read it, so after the same failure they build the same export. */
 function startsPlain(
   record: Pick<ExportRecord, "lean"> | undefined,
   error: string | undefined,
 ): boolean {
   return record?.lean === true && !ENVIRONMENT_FAILURES.has(failureOf(error).code);
+}
+
+/** Whether starting a failed export again builds it without segments (`unsegmented` of {@link ExportRetry}): it was drawn in segments. Whatever the
+ *  failure, those no recipe can cause included: unlike 0.27.0's recipe, today's command is not slower, and segments write files of their own. The ONE rule
+ *  beside {@link startsPlain}: the person's Try again and every restart the app starts by itself read it, and the attempt started from it carries it on
+ *  (render.ts `retryOf`), so no later attempt of the export is drawn in segments either. */
+function startsUnsegmented(record: Pick<ExportRecord, "segmented"> | undefined): boolean {
+  return record?.segmented === true;
 }
 
 /** The rungs Try again may step through on this export: the ones its command really has, and only the normal one
@@ -687,6 +701,8 @@ export async function retryExport(
       // A lean render path ran: the person's click builds 0.27.0's recipe. Not after a failure no recipe can cause (a full or unwritable drive, a source file
       // that is gone): 0.27.0's recipe would only be slower there, and a retry in another folder keeps the speed.
       ...(startsPlain(record, record.error) ? { plain: true as const } : {}),
+      // Drawn in segments: never again in segments, whatever the failure (a full drive included).
+      ...(startsUnsegmented(record) ? { unsegmented: true as const } : {}),
       ...(options.saveTo ? { saveTo: options.saveTo } : {}),
     });
   } catch (error) {
@@ -2327,11 +2343,10 @@ async function admitExport(
       ? { maxRung: rungOf(spec.meta.plan.max_rung) }
       : {}),
     ...(spec.meta?.plan?.ladder ? { ladder: cleanLadder(spec.meta.plan.ladder) } : {}),
-    ...(spec.meta?.plan?.lean?.ran?.length ||
-    spec.meta?.plan?.lean?.joined ||
-    spec.meta?.plan?.lean?.segmented
+    ...(spec.meta?.plan?.lean?.ran?.length || spec.meta?.plan?.lean?.joined
       ? { lean: true as const }
       : {}),
+    ...(spec.meta?.plan?.lean?.segmented ? { segmented: true as const } : {}),
     ...(spec.meta?.choice && spec.meta.choice.encoder !== "x264"
       ? { encoder: spec.meta.choice.encoder, reason: spec.meta.choice.reason }
       : {}),
@@ -3049,6 +3064,10 @@ async function continueRestart(
                   ? { plain: true as const }
                   : {}),
               }
+            : {}),
+          // Drawn in segments: the restart is not, whatever its row (the frugal and the processor's builds never are), and neither is any Try again after it.
+          ...(startsUnsegmented(records.find((r) => r.job_id === x.jobId))
+            ? { unsegmented: true as const }
             : {}),
           restart: {
             kind: "auto",

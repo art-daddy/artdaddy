@@ -5419,6 +5419,8 @@ export async function exportTimelineTool(
     minRung: Rung;
     processor?: true;
     plain?: true;
+    /** A Try again, or the app's own restart, of an export drawn in segments (exportQueue.ts `startsUnsegmented`): built without them. */
+    unsegmented?: true;
     /** The app's own restart of an export that spent extra memory for speed and stopped for memory: built frugal (ExportOptions `frugal`). */
     frugal?: true;
     restart?: RestartLink;
@@ -5514,8 +5516,9 @@ export async function exportTimelineTool(
       ...(retrying?.plain ? { lean: { plain: true } } : {}),
       // The app's own restart after a memory stop of an export that spent extra memory for speed: today's proven command.
       ...(retrying?.frugal ? { frugal: true } : {}),
-      // Long exports in segments (exportSegments.ts): the server's switch takes them away, and today's streamed plan is built. On, nothing is added.
-      ...(exportFlag("segments") ? {} : { segments: false }),
+      // Long exports in segments (exportSegments.ts): the server's switch takes them away, and so does a start again of one that was drawn in them, and
+      // today's streamed plan is built. On, nothing is added.
+      ...(exportFlag("segments") && !retrying?.unsegmented ? {} : { segments: false }),
     },
     { args, processor: retrying?.processor === true },
   );
@@ -5559,7 +5562,10 @@ export async function exportTimelineTool(
     },
   );
   // If it fails, one click on the chat card starts it again.
-  offerExportRetry(sub.job_id, retryOf(callArgs, ctx, moved, retrying?.plain));
+  offerExportRetry(
+    sub.job_id,
+    retryOf(callArgs, ctx, moved, retrying?.plain, retrying?.unsegmented),
+  );
 
   // Don't leak the OS Downloads path to the model — return only the filename. When the caller
   // NAMED the destination it already knows the path, so there is nothing to disclose either way.
@@ -5614,12 +5620,14 @@ export async function exportTimelineTool(
  *  was made, and `placed` the folder the person had chosen for it, if any: a Try again starts in that folder, and the
  *  card's Save somewhere else replaces it for this and every later try. `staysPlain` says this export was itself started
  *  plain (a Try again of one that ran a lean render path): it has no lean path of its own on its record, so every Try again
- *  after it stays plain, as the folder does. */
+ *  after it stays plain, as the folder does. `staysUnsegmented` says the same of an export started again without segments
+ *  (exportQueue.ts `startsUnsegmented`): its own plan is not segmented, so its record cannot say so, and no later attempt is drawn in them. */
 function retryOf(
   args: Args,
   ctx: ClientToolContext,
   placed?: MovedTo,
   staysPlain?: true,
+  staysUnsegmented?: true,
 ): ExportRetry {
   const request = { ...args };
   const later = ctx.detach?.() ?? ctx;
@@ -5651,6 +5659,7 @@ function retryOf(
         ...(options.processor ? { processor: true as const } : {}),
         ...(options.restart ? { restart: options.restart } : {}),
         ...(options.plain || staysPlain ? { plain: true as const } : {}),
+        ...(options.unsegmented || staysUnsegmented ? { unsegmented: true as const } : {}),
         ...(options.frugal ? { frugal: true as const } : {}),
       },
       folder ? { dir: folder } : undefined,
@@ -5899,7 +5908,7 @@ export async function prepareRenderSubmission(
               kept: [...renderPlan.lean.kept],
               ...(renderPlan.lean.joined ? { joined: true as const } : {}),
               // Drawn in segments and joined by copying (exportSegments.ts): read only by the queue, as `joined` is: a failure of such an
-              // export is started again plain, and a plain build never segments.
+              // export is never started again in segments (exportQueue.ts `startsUnsegmented`).
               ...(renderPlan.lean.segmented ? { segmented: true as const } : {}),
             },
           }
