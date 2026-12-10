@@ -16,6 +16,7 @@ const HASH = /^[0-9a-f]{64}$/;
 
 /** The server address whose newest /usage reply asked for the hash; null while none has. */
 let askedBy: string | null = null;
+let listening = false;
 
 /** What the newest /usage reply of `server` said. An answer from a server the app no longer talks to is ignored. True
  *  when this is the reply that turned the switch on. */
@@ -23,6 +24,11 @@ export function noteDeviceHashAnswer(send: boolean, server: string = apiBase()):
   if (server !== apiBase()) return false;
   const wasOn = askedBy === server;
   askedBy = send ? server : null;
+  if (send && !listening) {
+    // Pointing the app at another server forgets the answer, even if it is pointed back later.
+    listening = true;
+    onApiBaseChange(() => forgetDeviceHashAnswer());
+  }
   return send && !wasOn;
 }
 
@@ -30,8 +36,6 @@ export function noteDeviceHashAnswer(send: boolean, server: string = apiBase()):
 export function forgetDeviceHashAnswer(): void {
   askedBy = null;
 }
-
-onApiBaseChange(() => forgetDeviceHashAnswer());
 
 /** The page's own address when it is a real web origin (the desktop webview, a browser): a relative
  *  address resolves against it, exactly as `fetch` would resolve it. None under a bare test runtime. */
