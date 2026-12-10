@@ -197,7 +197,7 @@ async function project(
           stderr: "",
         };
       }
-      if (program === "ffprobe" && args.includes("-count_frames")) {
+      if (program === "ffprobe" && args.includes("-count_packets")) {
         const command = ffmpeg.find((command) => command.at(-1) === args.at(-1));
         const graph = command?.[command.indexOf("-filter_complex") + 1] ?? "";
         const canvas = /color=(?:c=)?[^:;]+:s=(\d+)x(\d+):r=([\d.]+):d=([\d.]+)/.exec(graph);
@@ -218,6 +218,7 @@ async function project(
                 height: Number(canvas?.[2] ?? 1080),
                 avg_frame_rate: `${fps}/1`,
                 nb_read_frames: String(frames),
+                nb_read_packets: String(frames),
                 duration: String(frames / fps),
               },
             ],

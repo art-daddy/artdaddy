@@ -22,7 +22,8 @@ const present = async (filename) => {
 // No check of the shipped app's data folders: the app runs under a QA identity, a test build, which never moves or opens
 // them (src-tauri/src/build_profile.rs).
 const executable = (program) => path.join(repository, "src-tauri", "binaries", `${program}-${target}${process.platform === "win32" ? ".exe" : ""}`);
-// The same -count_frames check the product runs on every finished file. ffprobe decodes on ONE thread unless told otherwise, so the 30-minute
+// The harness decodes every frame of a promise output (-count_frames), as the product's own check did until 9 Dec 2026 (it now counts every
+// frame and decodes a sample: src/timeline/finishedFileSample.ts). ffprobe decodes on ONE thread unless told otherwise, so the 30-minute
 // 4K lines spent about 16 minutes per verified output in it; `-threads 0` counts the same frames several times faster. A ffprobe that does not
 // know the option fails loudly and is retried once without it, exactly as the product does.
 function probeFrames(args, options) {

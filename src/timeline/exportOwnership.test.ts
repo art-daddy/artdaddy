@@ -66,6 +66,7 @@ function processLikeRunner(fs: RenamingFs) {
                 height: 1920,
                 avg_frame_rate: "30/1",
                 nb_read_frames: 60,
+                nb_read_packets: 60,
                 duration: "2",
               },
               { codec_type: "audio", duration: "2" },

@@ -257,6 +257,7 @@ async function setup(
                 height: output.height,
                 avg_frame_rate: `${output.fps}/1`,
                 nb_read_frames: String(Math.ceil(duration * output.fps)),
+                nb_read_packets: String(Math.ceil(duration * output.fps)),
                 duration: String(duration),
                 // What fix 4's reader of a source asks (sourceFacts.ts): an opaque picture.
                 ...(!spec && shape.opaque ? { pix_fmt: "yuv420p", codec_name: "h264" } : {}),
