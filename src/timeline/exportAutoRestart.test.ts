@@ -1954,6 +1954,8 @@ describe("a long export drawn in segments, when it stops", () => {
    *  in segments: its sound, two segments of 1,230 frames, the join. */
   async function longEdit() {
     const t = await setup();
+    // A job of several commands writes the file its last command makes: the staged file the export was handed.
+    t.jobs.onStart = (spec) => t.fs.writeTextFile(String(spec.meta.stagePath), "a whole video");
     await addClipsTool(
       {
         entries: Array.from({ length: 40 }, (_, index) => ({
@@ -1998,10 +2000,12 @@ describe("a long export drawn in segments, when it stops", () => {
   const late = (t: Awaited<ReturnType<typeof setup>>, id: string) =>
     t.jobs.stdout(id, block(1230, 41_000, 6, true) + mark(2) + block(600, 20_000, 6));
 
-  /** What staging (c9f79d60) hands the app process for the same edit, after the same stop. */
-  const STAGING_FRUGAL = "";
-  const STAGING_PROCESSOR = "";
-  const STAGING_TRY_AGAIN = "";
+  /** What staging (c9f79d60) hands the app process for the same edit, after the same stop, captured on staging's code by these journeys (the
+   *  segments left out of them, which staging does not draw): the frugal build after a memory stop, the processor's after the chip's failure,
+   *  and the person's Try again after another failure. */
+  const STAGING_FRUGAL = "f2de36c3ff2631d0dd90ea5388cbd35625a5d82d0c158524d2504d123991f7eb";
+  const STAGING_PROCESSOR = "566c90dc990e7d6568b2b0ef4f3999588afba2eed4b187e773ad9a265dccc84c";
+  const STAGING_TRY_AGAIN = "1f0c148bd68937131d3470e908e23d63d42aac82581a5378a222388a57a30089";
 
   it.each([
     ["at its own memory ceiling", () => OWN_CEILING],
