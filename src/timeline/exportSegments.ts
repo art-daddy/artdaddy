@@ -52,8 +52,12 @@ export interface SegmentFacts {
   readonly encoder: "chip" | "processor";
   /** The chip's maker, when the chip makes it. */
   readonly maker: ChipMaker | null;
-  /** The whole frames a second the render counts (the canvas's rate cut to a whole number). */
+  /** The whole frames a second the render counts (the canvas's rate cut to a whole number: 29 at 29.97). The render's clock: the export's
+   *  frames, its length and the join's list are counted in it. */
   readonly fps: number;
+  /** The frames a second the project itself states (its canvas's rate as it carries it, never cut: 29.97 at 29.97). Only a project whose own
+   *  rate is whole is drawn at the rate it states, so only such a project is segmented. */
+  readonly canvasFps: number;
   /** The frames a second of the delivered file. */
   readonly outFps: number;
   /** The frames of the export's window (render.ts `streamedWindow`). */
@@ -95,7 +99,8 @@ export function segmentScratchBytes(
  *  (over one part's STREAMED_PART_SECONDS) is segmented: the owner's choice was for long videos, one part has nothing to join, and fix 2
  *  already draws a 4K picture the chip encodes in one pass; a shorter export the streamed engine draws in several parts for its many sources
  *  keeps today's frames. The processor never segments: x264 is that export's slowest stage, and its bits run across a join (lookahead). A
- *  frame-rate change is left alone, because each segment would change its rate from its own start. */
+ *  frame-rate change is left alone, because each segment would change its rate from its own start; so is a project whose own rate is not
+ *  whole (29.97, 59.94, 23.976), which the render counts at another rate than the one it states (`canvasFps` against `fps`). */
 export function segmentRefusal(facts: SegmentFacts): SegmentRefusal | null {
   if (facts.switchedOff) return "switched_off";
   if (facts.policy !== "auto") return "policy";
@@ -110,7 +115,12 @@ export function segmentRefusal(facts: SegmentFacts): SegmentRefusal | null {
   if (facts.encoder !== "chip") return "processor";
   const measured: readonly (ChipMaker | null)[] = SEGMENT_MAKERS;
   if (!measured.includes(facts.maker)) return "maker";
-  if (!(Number.isInteger(facts.fps) && facts.fps > 0 && facts.outFps === facts.fps))
+  if (!(
+    Number.isInteger(facts.canvasFps) &&
+    facts.canvasFps > 0 &&
+    facts.fps === facts.canvasFps &&
+    facts.outFps === facts.fps
+  ))
     return "frame_rate";
   const scratch = segmentScratchBytes(facts);
   if (!(Number.isFinite(scratch) && scratch <= SEGMENT_SCRATCH_BYTES)) return "scratch";

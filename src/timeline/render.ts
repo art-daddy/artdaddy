@@ -1432,14 +1432,17 @@ function planRenderCommand(
   return { ...segmentedRenderPlan(raw, outPath, options, plan), selection, workload, encoder };
 }
 
-/** What the rule of exportSegments.ts reads about an export the planner streams, from its streamed plan. */
+/** What the rule of exportSegments.ts reads about an export the planner streams, from its streamed plan. The project's own rate is read as it
+ *  states it (`canvasFps`, never cut): the render's clock (`streamedWindow`) and the delivered rate are counted at its whole part, where a
+ *  rate that is not whole reads as one that is (29.97 as 29, review of #170, S1). */
 function segmentFacts(
   raw: Timeline,
   options: ExportOptions,
   policy: string,
   streamed: CompiledRenderPlan,
 ): SegmentFacts {
-  const { fps, frames } = streamedWindow(toSecondsView(raw), options);
+  const timeline = toSecondsView(raw);
+  const { fps, frames } = streamedWindow(timeline, options);
   return {
     policy,
     streamed: true,
@@ -1452,6 +1455,7 @@ function segmentFacts(
     encoder: finalEncoderKind(streamed.output, options.mode, { chip: options.chip }),
     maker: options.chip ?? null,
     fps,
+    canvasFps: canvasFps(timeline),
     outFps: streamed.output.fps,
     frames,
     width: streamed.output.width,

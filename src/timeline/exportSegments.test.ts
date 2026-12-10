@@ -33,6 +33,7 @@ const L10: SegmentFacts = {
   encoder: "chip",
   maker: "amd",
   fps: 30,
+  canvasFps: 30,
   outFps: 30,
   frames: 18_000,
   width: 1080,
@@ -62,8 +63,14 @@ const BREAKS: ReadonlyArray<[SegmentRefusal, Partial<SegmentFacts>]> = [
   ["maker", { maker: null }],
   ["frame_rate", { outFps: 25 }],
   ["frame_rate", { outFps: 60 }],
-  ["frame_rate", { fps: 29.97, outFps: 29.97 }],
-  ["frame_rate", { fps: 0, outFps: 0 }],
+  ["frame_rate", { fps: 29.97, canvasFps: 29.97, outFps: 29.97 }],
+  ["frame_rate", { fps: 0, canvasFps: 0, outFps: 0 }],
+  // A project whose own rate is not whole: the render counts it at the rate cut to a whole number and delivers that (review of #170, S1).
+  ["frame_rate", { canvasFps: 29.97, fps: 29, outFps: 29 }],
+  ["frame_rate", { canvasFps: 59.94, fps: 59, outFps: 59 }],
+  ["frame_rate", { canvasFps: 23.976, fps: 23, outFps: 23 }],
+  // The render's clock and the project's rate disagreeing at all.
+  ["frame_rate", { canvasFps: 25 }],
   ["scratch", { width: 7680, height: 4320, frames: 30 * 60 * 30 }],
 ];
 
@@ -80,6 +87,7 @@ const anyFactsArb: fc.Arbitrary<SegmentFacts> = fc.record({
   encoder: fc.constantFrom("chip" as const, "processor" as const),
   maker: fc.constantFrom(null, ...CHIP_MAKERS),
   fps: fc.constantFrom(0, 1, 23.976, 24, 25, 29.97, 30, 50, 60, 120),
+  canvasFps: fc.constantFrom(0, 1, 23.976, 24, 25, 29.97, 30, 50, 59.94, 60, 120),
   outFps: fc.constantFrom(1, 24, 25, 30, 50, 60, 120),
   frames: fc.integer({ min: 1, max: 4 * 60 * 60 * 60 }),
   width: fc.integer({ min: 16, max: 7680 }),
@@ -101,6 +109,7 @@ const admittedArb: fc.Arbitrary<SegmentFacts> = fc
     ...L10,
     ...rest,
     fps,
+    canvasFps: fps,
     outFps: fps,
     frames: Math.floor(minutes * 60 * fps) + 1,
   }))
@@ -132,8 +141,9 @@ function admitted(facts: SegmentFacts): boolean {
     facts.frames > facts.fps * 60 &&
     facts.encoder === "chip" &&
     facts.maker === "amd" &&
-    Number.isInteger(facts.fps) &&
-    facts.fps > 0 &&
+    Number.isInteger(facts.canvasFps) &&
+    facts.canvasFps > 0 &&
+    facts.fps === facts.canvasFps &&
     facts.outFps === facts.fps &&
     segmentScratchBytes(facts) <= SEGMENT_SCRATCH_BYTES
   );
@@ -189,6 +199,25 @@ describe("which exports are drawn in segments", () => {
         ];
         for (const one of anyOf) expect(segmentRefusal(one), JSON.stringify(one)).not.toBeNull();
       }),
+      { numRuns: 500 },
+    );
+  });
+
+  it("never segments a project whose own rate is not whole, though the render counts it at a whole rate and delivers that rate", () => {
+    fc.assert(
+      fc.property(
+        admittedArb,
+        fc.constantFrom(0.5, 1.5, 23.976, 29.97, 47.952, 59.94, 119.88),
+        (facts, rate) => {
+          const fps = Math.trunc(rate);
+          const counted = { ...facts, canvasFps: rate, fps, outFps: fps };
+          const refusal = segmentRefusal(counted);
+          expect(refusal, JSON.stringify(counted)).not.toBeNull();
+          // Long enough at the render's count: the rate is what refuses it.
+          if (fps > 0 && counted.frames > fps * STREAMED_PART_SECONDS)
+            expect(refusal, JSON.stringify(counted)).toBe("frame_rate");
+        },
+      ),
       { numRuns: 500 },
     );
   });
