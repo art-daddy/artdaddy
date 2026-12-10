@@ -18,6 +18,21 @@ export type Sample = Record<string, unknown>;
 export const samples = fixtures.samples as unknown as Record<string, Sample>;
 export { fixtures };
 
+/** Fields of the paid-credit summary the app never shows, so never reads. */
+export const UNREAD_IN_WALLET = ["standing", "lots"];
+
+/** A captured payload as the app reads it: its wallet without the fields the app never shows. */
+export function asRead(sample: Sample): Sample {
+  const wallet = sample.wallet;
+  if (typeof wallet !== "object" || wallet === null) return sample;
+  return {
+    ...sample,
+    wallet: Object.fromEntries(
+      Object.entries(wallet).filter(([key]) => !UNREAD_IN_WALLET.includes(key)),
+    ),
+  };
+}
+
 export const PLANS = parsePlans(samples.plans);
 export const stateOf = (name: string): BillingState => parseBillingState(samples[name]);
 export const STATE_NEW = stateOf("state_new");

@@ -14,14 +14,15 @@ import { platform } from "../platform";
 export const DEVICE_HEADER = "X-ArtDaddy-Device";
 const HASH = /^[0-9a-f]{64}$/;
 
-/** The server address whose newest /usage reply asked for the hash; null while nobody has. */
+/** The server address whose newest /usage reply asked for the hash; null while none has. */
 let askedBy: string | null = null;
 
-/** What the newest /usage reply said. True when this is the reply that turned the switch on. */
-export function noteDeviceHashAnswer(send: boolean): boolean {
-  const base = apiBase();
-  const wasOn = askedBy !== null && askedBy === base;
-  askedBy = send ? base : null;
+/** What the newest /usage reply of `server` said. An answer from a server the app no longer talks to is ignored. True
+ *  when this is the reply that turned the switch on. */
+export function noteDeviceHashAnswer(send: boolean, server: string = apiBase()): boolean {
+  if (server !== apiBase()) return false;
+  const wasOn = askedBy === server;
+  askedBy = send ? server : null;
   return send && !wasOn;
 }
 
@@ -56,7 +57,7 @@ export function isOurApi(url: string, base: string): boolean {
 /** May a request to `url` carry the hash now? Only once the server it goes to asked for it. */
 export function deviceHashWanted(url: string): boolean {
   const base = apiBase();
-  return askedBy !== null && askedBy === base && isOurApi(url, base);
+  return askedBy === base && isOurApi(url, base);
 }
 
 let cached: Promise<string | null> | null = null;

@@ -82,6 +82,11 @@ describe("planLabel", () => {
     expect(planLabel("pro", plans)).toBe("Pro");
   });
 
+  it("uses the server's name even where it is not the key in capitals", () => {
+    const renamed: PlanInfo[] = [{ ...plans[0], key: "pro_plus", label: "Pro Plus" }];
+    expect(planLabel("pro_plus", renamed)).toBe("Pro Plus");
+  });
+
   it("makes a readable name of a plan the list does not know, instead of showing nothing", () => {
     expect(planLabel("ultra", plans)).toBe("Ultra");
   });

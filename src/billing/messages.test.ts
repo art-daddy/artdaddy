@@ -62,7 +62,9 @@ describe("error messages", () => {
     expect(billingMessage("brand_new_code", 403)).toMatch(/access/i);
     expect(billingMessage("brand_new_code", 404)).toMatch(/couldn't find/i);
     expect(billingMessage("brand_new_code", 429)).toMatch(/busy/i);
+    expect(billingMessage("brand_new_code", 500)).toMatch(/problem/i);
     expect(billingMessage("brand_new_code", 503)).toMatch(/problem/i);
+    expect(billingMessage("brand_new_code", 499)).toMatch(/went wrong/i);
     expect(billingMessage("brand_new_code", 418)).toMatch(/went wrong/i);
   });
 

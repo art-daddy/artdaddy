@@ -9,6 +9,7 @@ vi.mock("../api/auth", () => ({
 }));
 
 import { apiBase } from "../api/config";
+import { asRead } from "../test/billingKit";
 import { billingApi } from "./api";
 import { BillingError } from "./errors";
 import fixtures from "./fixtures/server.json";
@@ -51,9 +52,11 @@ describe("what each call sends, and what it makes of the answer", () => {
     expect(body).toBeUndefined();
     expect(init.cache).toBe("no-store");
     expect(result).toMatchObject(
-      Object.fromEntries(
-        Object.entries(answer).filter(
-          ([k]) => !["environment", "provider", "plans", "topup"].includes(k),
+      asRead(
+        Object.fromEntries(
+          Object.entries(answer).filter(
+            ([k]) => !["environment", "provider", "plans", "topup"].includes(k),
+          ),
         ),
       ),
     );

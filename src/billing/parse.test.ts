@@ -3,6 +3,7 @@
 // parser stops reading, or starts trusting without checking, is caught wherever it is.
 import { describe, expect, it } from "vitest";
 
+import { UNREAD_IN_WALLET, asRead } from "../test/billingKit";
 import fixtures from "./fixtures/server.json";
 import {
   BillingParseError,
@@ -22,21 +23,6 @@ const group = (prefix: string): [string, Sample][] =>
 
 /** Fields the app deliberately does not read: the parser tolerates them being wrong or absent. */
 const UNREAD = new Set(["environment", "provider"]);
-
-/** Fields of the paid-credit summary the app never shows, so never reads. */
-const UNREAD_IN_WALLET = ["standing", "lots"];
-
-/** A captured payload as the app reads it: its wallet without the fields the app never shows. */
-function asRead(sample: Sample): Sample {
-  const wallet = sample.wallet;
-  if (typeof wallet !== "object" || wallet === null) return sample;
-  return {
-    ...sample,
-    wallet: Object.fromEntries(
-      Object.entries(wallet).filter(([key]) => !UNREAD_IN_WALLET.includes(key)),
-    ),
-  };
-}
 
 const PARSERS: { prefix: string; parse: (value: unknown) => unknown }[] = [
   { prefix: "state_", parse: parseBillingState },
@@ -229,5 +215,53 @@ describe("the free-grant reason", () => {
       parseFreeGrant({ state: "pending", reason: "grants_paused", resumes_at: 1_900_000_000 })
         ?.resumes_at,
     ).toBe(1_900_000_000);
+    for (const notATime of ["1900000000", "soon", true, [1_900_000_000], {}]) {
+      expect(
+        parseFreeGrant({ state: "pending", reason: "grants_paused", resumes_at: notATime })
+          ?.resumes_at,
+        JSON.stringify(notATime),
+      ).toBeNull();
+    }
+  });
+});
+
+describe("a field that may be empty", () => {
+  it("can also be missing: it reads as empty, as a server that leaves it out means", () => {
+    for (const { prefix, parse } of PARSERS) {
+      for (const [name, sample] of group(prefix)) {
+        for (const [key, value] of Object.entries(sample)) {
+          if (value !== null) continue;
+          const { [key]: _missing, ...without } = sample;
+          const read = parse(without) as Record<string, unknown>;
+          expect(read[key], `${name}.${key}`).toBeNull();
+        }
+      }
+    }
+  });
+});
+
+describe("a checkout's kind", () => {
+  it("is a plan, a top-up or not said; anything else is refused", () => {
+    const sample = samples.checkout_plan_ready;
+    expect(parseCheckout({ ...sample, kind: "topup" }).kind).toBe("topup");
+    expect(parseCheckout({ ...sample, kind: null }).kind).toBeNull();
+    for (const other of ["subscription", "Plan", "", "plan "]) {
+      expect(() => parseCheckout({ ...sample, kind: other }), other).toThrow(BillingParseError);
+    }
+  });
+});
+
+describe("a reply the app cannot read", () => {
+  it("tells the person to update the app, never what was wrong inside it", () => {
+    let caught: unknown;
+    try {
+      parseBillingState({ mode: "live" });
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(BillingParseError);
+    expect((caught as BillingParseError).userMessage).toBe(
+      "The billing service sent a reply this version of the app does not understand. Please update the app and try again.",
+    );
   });
 });

@@ -127,9 +127,15 @@ describe("isOurApi", () => {
   });
 
   it("refuses when there is no usable API address to compare with", () => {
-    for (const bad of ["", "not a url", "data:text/plain,hi", "file:///c:/x"]) {
+    for (const bad of ["", "not a url", "data:text/plain,hi", "file:///c:/x", "http://["]) {
       expect(isOurApi("https://api.example.com/x", bad), bad).toBe(false);
     }
+  });
+
+  it("never takes two addresses with no origin of their own for the same server", () => {
+    expect(isOurApi("file:///c:/y", "file:///c:/x")).toBe(false);
+    expect(isOurApi("data:text/plain,a", "data:text/plain,b")).toBe(false);
+    expect(isOurApi("http://[", "https://api.example.com")).toBe(false);
   });
 
   it("only ever accepts a URL whose parsed origin is ours (property)", () => {
@@ -207,6 +213,18 @@ describe("the switch: off until the server asks", () => {
     setApiBase(null);
     expect(deviceHashWanted(`${apiBase()}/x`)).toBe(false);
   });
+
+  it("ignores an answer from a server the app no longer talks to (a reply still on its way when the server changed)", () => {
+    const first = apiBase();
+    setApiBase("https://other.example.com");
+    expect(noteDeviceHashAnswer(true, first)).toBe(false);
+    expect(deviceHashWanted("https://other.example.com/x")).toBe(false);
+    expect(deviceHashWanted(`${first}/x`)).toBe(false);
+    // The server the app now talks to is heard, and only for itself.
+    expect(noteDeviceHashAnswer(true, "https://other.example.com")).toBe(true);
+    expect(deviceHashWanted("https://other.example.com/x")).toBe(true);
+    expect(deviceHashWanted(`${first}/x`)).toBe(false);
+  });
 });
 
 describe("the header on a request, once a server asked", () => {
@@ -214,7 +232,7 @@ describe("the header on a request, once a server asked", () => {
     noteDeviceHashAnswer(true);
   });
 
-  it("rides along with a signed-in call to that server, next to the session", async () => {
+  it("rides along with a signed-in call to that server, next to the session, under the name the server reads", async () => {
     setClerkTokenProvider(async () => "jwt-1");
     const send = sender();
     await authedFetch(`${apiBase()}/usage`, { headers: { Accept: "application/json" } }, send);
@@ -222,7 +240,7 @@ describe("the header on a request, once a server asked", () => {
       Accept: "application/json",
       Authorization: "Bearer jwt-1",
       "X-Client-Version": "artdaddy@test",
-      [DEVICE_HEADER]: HASH,
+      "X-ArtDaddy-Device": HASH,
     });
   });
 

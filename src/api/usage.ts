@@ -140,14 +140,15 @@ function set(next: Partial<UsageState>): void {
 /** Fetch the caller's credit balance. No-op visual when unmetered/unreachable. */
 export async function refreshUsage(): Promise<void> {
   const revision = ++balanceRevision;
+  const server = apiBase();
   let askedForTheHash = false;
   try {
-    const res = await authedFetch(`${apiBase()}/usage`);
+    const res = await authedFetch(`${server}/usage`);
     if (!res.ok) return;
     const j = (await res.json()) as Partial<UsageState> & { pause_scope?: unknown };
     if (revision !== balanceRevision) return;
     const raw = j as unknown as Record<string, unknown>;
-    askedForTheHash = noteDeviceHashAnswer(raw.device_hash === "send");
+    askedForTheHash = noteDeviceHashAnswer(raw.device_hash === "send", server);
     if (!j.metered) {
       set({ metered: false, over: false, globalPaused: undefined, ...NO_BILLING });
       return;
