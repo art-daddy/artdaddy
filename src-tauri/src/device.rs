@@ -2,12 +2,13 @@
 //!
 //! The operating system's own machine ID is read here and never leaves this module. The page
 //! receives only a SHA-256 of it under an app-specific prefix (64 hexadecimal characters), and asks
-//! for it only once the server has asked for it (src/api/device.ts). Nothing is written to disk.
+//! for it only once the server has asked for it (src/api/device.ts). Nothing is written to disk and
+//! nothing is kept between calls: the page keeps the answer for the account and server that asked,
+//! and no longer, so this side keeps none of its own.
 //! When no usable ID can be read the answer is `None` and the app sends nothing at all: there is
 //! deliberately no random fallback, because a reinstall would then mint a fresh identity.
 
 use sha2::{Digest, Sha256};
-use std::sync::OnceLock;
 
 /// Mixed into the hash so that it is not the bare SHA-256 of the machine ID, which any other
 /// program on the computer could also compute and compare.
@@ -136,18 +137,19 @@ fn machine_id() -> Option<String> {
   None
 }
 
-/// Worked out once per run: the ID does not change while the app is open, and a failure is kept
-/// too (the next start tries again) so a broken lookup cannot be retried on every request.
-static DEVICE_HASH: OnceLock<Option<String>> = OnceLock::new();
+/// Read and hash now. Nothing is kept between calls: the page keeps the answer only as long as the account and the
+/// server that asked for it (src/api/device.ts) and drops it the moment either changes, so nothing here may outlive
+/// that. A failed read is not kept either: the next call simply reads again.
+fn hash_now(read_id: impl FnOnce() -> Option<String>) -> Option<String> {
+  read_id().as_deref().and_then(device_hash_of)
+}
 
 pub fn current() -> Option<String> {
-  DEVICE_HASH
-    .get_or_init(|| machine_id().as_deref().and_then(device_hash_of))
-    .clone()
+  hash_now(machine_id)
 }
 
 /// The hash the app sends as `X-ArtDaddy-Device`, or `None` when this computer has no usable ID.
-/// On a blocking thread: on macOS the first call starts a process.
+/// On a blocking thread: on macOS each call starts a process (the page asks once per account and server).
 #[tauri::command]
 pub async fn device_hash() -> Option<String> {
   tauri::async_runtime::spawn_blocking(current)
@@ -271,6 +273,24 @@ mod tests {
     assert_eq!(parse_ioreg("\"IOPlatformSerialNumber\" = \"C02XXXXXXXXX\"\n"), None);
     assert_eq!(parse_ioreg("\"IOPlatformUUID\" = <not a string>\n"), None);
     assert_eq!(parse_ioreg(""), None);
+  }
+
+  // The page drops the hash when the account or the server changes, so this side must not hand back one it read
+  // earlier: every call reads the machine again, and a read that found nothing is not remembered either.
+  #[test]
+  fn every_call_reads_the_machine_again_and_keeps_nothing() {
+    let reads = std::cell::Cell::new(0);
+    let read = |id: Option<&str>| {
+      reads.set(reads.get() + 1);
+      id.map(str::to_string)
+    };
+    let first = "abcdef01-2345-6789-abcd-ef0123456789";
+    let second = "fedcba98-7654-3210-fedc-ba9876543210";
+    assert_eq!(hash_now(|| read(Some(first))), device_hash_of(first));
+    assert_eq!(hash_now(|| read(Some(second))), device_hash_of(second));
+    assert_eq!(hash_now(|| read(None)), None);
+    assert_eq!(hash_now(|| read(Some(first))), device_hash_of(first));
+    assert_eq!(reads.get(), 4);
   }
 
   // The unsafe registry read is the one part no table test can reach: on Windows every
