@@ -276,6 +276,38 @@ describe("finding 1: billing switched off while its screen is open", () => {
     await settle(250);
     expect(billingRequests(mark)).toEqual([]);
   });
+
+  it("a reply that says the account is no longer metered closes it the same way", async () => {
+    await readUsage();
+    render(
+      <MemoryRouter initialEntries={["/billing"]}>
+        <App />
+        <Where />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByRole("heading", { name: "Choose a plan" })).toBeInTheDocument();
+    server(A).usage = { metered: false };
+    await readUsage();
+    await waitFor(() => expect(screen.getByTestId("where").textContent).toBe("/"));
+    const mark = seen.length;
+    fireEvent.focus(window);
+    await settle(60);
+    expect(billingRequests(mark)).toEqual([]);
+  });
+
+  it("nothing is left listening for a window focus once it closed", async () => {
+    await readUsage();
+    const added = vi.spyOn(window, "addEventListener");
+    const removed = vi.spyOn(window, "removeEventListener");
+    await showBillingPage();
+    const focusListeners = () =>
+      added.mock.calls.filter(([type]) => type === "focus").length -
+      removed.mock.calls.filter(([type]) => type === "focus").length;
+    expect(focusListeners()).toBe(1);
+    server(A).usage = { ...samples.usage_billing_off };
+    await readUsage();
+    expect(focusListeners()).toBe(0);
+  });
 });
 
 describe("finding 2: a change of server ends billing at once", () => {
