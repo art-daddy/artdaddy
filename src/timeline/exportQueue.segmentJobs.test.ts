@@ -118,9 +118,6 @@ const hashOf = (text: string): string => createHash("sha256").update(text).diges
 /** The job staging (c9f79d60) hands the app process for `longCuts` exported from the chat ("long"), captured by this file's own export on staging's
  *  code: its commands and staged files, hashed (`handed`). */
 const STAGING_JOB = "d7a1dda583c00b143f9939347acc4aa07e77d614785fbc9e7aa95c872191fdd1";
-/** The job staging (c9f79d60) hands the app process for `longCuts` exported as "long" after an earlier export of it was measured, the request held
- *  by the question about its room while the project was edited: captured by the same journey on staging's code. */
-const STAGING_JOB_HELD = "TO_CAPTURE";
 
 describe("the job the app process is handed for a long export the AMD chip encodes", () => {
   it("is drawn in segments: the sound, each of today's parts encoded by the chip into a file of its own, and the join", async () => {
@@ -212,6 +209,7 @@ describe("the job the app process is handed for a long export the AMD chip encod
       __setExportFlag("segments", false);
       answerQuestion(useExportQuestions.getState().open!.id, "start_anyway", "dialog");
       const started = await pending;
+      await flush();
       expect(started.ok, JSON.stringify(started)).toBe(true);
       const job = t.jobs.submitted.at(-1)!;
       expect(job.id).toBe(started.job_id);
@@ -219,8 +217,10 @@ describe("the job the app process is handed for a long export the AMD chip encod
       expect((job.meta.plan as Any).stepRoles).toBeUndefined();
       expect(job.meta.renderParallel, "nothing to run side by side").toBeUndefined();
       expect((job.meta.telemetry as Any).plan.lean?.segmented).toBeUndefined();
+      // Staging (c9f79d60) hands the app process this same job after this journey (an earlier export measured, the request held by the question
+      // about its room while the project was edited): captured on its code by it.
       expect(hashOf(handed(t, job)), "today's job, of the project as it was asked").toBe(
-        STAGING_JOB_HELD,
+        STAGING_JOB,
       );
       expect(listExportRecords().find((r) => r.job_id === started.job_id)).not.toHaveProperty(
         "segmented",

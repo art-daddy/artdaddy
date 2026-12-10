@@ -2025,9 +2025,6 @@ describe("a long export drawn in segments, when it stops", () => {
   const STAGING_FRUGAL = "f2de36c3ff2631d0dd90ea5388cbd35625a5d82d0c158524d2504d123991f7eb";
   const STAGING_PROCESSOR = "566c90dc990e7d6568b2b0ef4f3999588afba2eed4b187e773ad9a265dccc84c";
   const STAGING_TRY_AGAIN = "1f0c148bd68937131d3470e908e23d63d42aac82581a5378a222388a57a30089";
-  /** ... and the person's Try again after the app's own restart (its frugal build, after a memory stop) failed too, captured on staging's code
-   *  (c9f79d60) by that journey, the progress before the stop left out. */
-  const STAGING_CHAIN_TRY_AGAIN = "TO_CAPTURE";
 
   it.each([
     ["at its own memory ceiling early", () => OWN_CEILING, early],
@@ -2273,7 +2270,9 @@ describe("a long export drawn in segments, when it stops", () => {
     const third = t.jobs.submitted[2];
     expect((third.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
     expect((third.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
-    expect(handed(t, third)).toBe(STAGING_CHAIN_TRY_AGAIN);
+    // Staging (c9f79d60) hands the app process the same Try again after this journey: captured on its code by it, the progress before the stop
+    // left out.
+    expect(handed(t, third)).toBe(STAGING_TRY_AGAIN);
     t.jobs.exit(third.id, 0);
     await whenExportsSettle();
   });
