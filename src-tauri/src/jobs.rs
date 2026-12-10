@@ -170,12 +170,17 @@ struct Job {
   /// The steps of this job that run at once, as its meta asks (jobs/parallel.rs); None: one step at a time.
   parallel_plan: Option<parallel::ParallelPlan>,
   /// Those steps, while they run. `step` is then the first of the job's steps not yet done: every step before it is done (a
-  /// later one may be done too, out of order).
+  /// later one may be done too, out of order: the view's meta names every step done, `parallel::STEPS_DONE`).
   parallel: Option<parallel::ParallelRun>,
 }
 
 impl Job {
   fn view(&self) -> JobView {
+    let mut meta = self.spec.meta.clone();
+    // While steps run at once, every step that has ended well: `step` alone tells a page that reloads only of those below it.
+    if let (Some(run), Some(fields)) = (&self.parallel, meta.as_object_mut()) {
+      fields.insert(parallel::STEPS_DONE.into(), serde_json::json!(run.steps_done()));
+    }
     JobView {
       id: self.spec.id.clone(),
       lane: self.spec.lane.clone(),
@@ -184,7 +189,7 @@ impl Job {
       code: self.code,
       killed: self.kill_requested,
       committed: self.committed,
-      meta: self.spec.meta.clone(),
+      meta,
       stdout_tail: self.stdout.clone(),
       stderr_head: self.stderr_head.clone(),
       stderr_elided: self.stderr_elided,

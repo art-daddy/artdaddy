@@ -405,7 +405,8 @@ fn a_parallel_contract_the_supervisor_cannot_run_is_refused_before_anything_star
 }
 
 // What a page that reloads reads (jobs_list) while steps run at once: `step` is the first step not yet done, so the page counts
-// every step before it as done, as it does today. The view has no field it did not have before, at any point.
+// every step before it as done, as it does today. The view has no top-level field it did not have before, at any point (the
+// steps done above `step` travel in its meta: `a_page_that_reloads_beside_a_slow_step_counts_every_step_already_done`).
 #[test]
 fn the_view_names_the_first_step_not_yet_done() {
   let dir = tempfile::tempdir().unwrap();

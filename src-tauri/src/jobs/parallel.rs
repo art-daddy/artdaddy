@@ -11,13 +11,20 @@
 // (stream/group.rs). Starts are made one at a time (`starting`), so two admissions never interleave. A job ends only once every
 // step it started has ended: Cancel kills them all, the first step that fails kills the others, and no step starts after
 // either.
+//
+// While they run, the job's `step` is the first step not yet done, and its view's meta names every step done (`STEPS_DONE`): a
+// slow step holds `step` while later ones end and are replaced, and a page that reloads reads both to count each step done.
 
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The most steps of one job that run at once: the design's "two at once", well inside the three processes one memory
 /// control admits.
 pub(super) const PARALLEL_STEPS_MAX: u64 = 2;
+
+/// The key of a job's view (`JobView.meta`, beside the page's own) that names, while its steps run at once, every step that has
+/// ended well so far (`ParallelRun::steps_done`). `submit` refuses `_native_` keys from the page, so only this process writes it.
+pub(super) const STEPS_DONE: &str = "_native_steps_done";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ParallelPlan {
@@ -51,6 +58,8 @@ pub(super) struct ParallelRun {
   next: usize,
   /// The steps started and not yet ended, with their process once it is known.
   running: BTreeMap<usize, Option<u32>>,
+  /// The steps started here that have ended well, in whatever order they ended.
+  done: BTreeSet<usize>,
   /// The first step that failed: its number, its exit code and what went wrong.
   failure: Option<(usize, Option<i32>, Option<String>)>,
   /// The exit code of the step that ended last, for a job that ends cancelled.
@@ -67,6 +76,10 @@ impl ParallelRun {
   /// The first step not yet done: every step before it has ended successfully. What the job's `step` says while the steps
   /// run, so a page that reloads counts those as done, as it counts the steps before `step` today.
   fn frontier(&self) -> usize { self.running.keys().next().copied().unwrap_or(self.next) }
+  /// Every step of the job that has ended well so far, in order: those before the steps that run at once, and those of them that
+  /// have. A slow step holds `step` (the frontier) while later ones end and are replaced, so `step` alone would tell a page that
+  /// reloads of none of those: the job's view names them all (`STEPS_DONE`).
+  pub(super) fn steps_done(&self) -> Vec<usize> { (0..self.plan.first).chain(self.done.iter().copied()).collect() }
   /// Whether what step `step` says still belongs to the job: it runs, and no step has failed (after a failure the others are
   /// being killed, and what they say on their way out would bury the failure's own words).
   fn current(&self, step: usize) -> bool { self.running.contains_key(&step) && self.failure.is_none() }
@@ -87,8 +100,8 @@ impl Supervisor {
       let Some(job) = st.jobs.get_mut(id) else { return false };
       let Some(plan) = job.parallel_plan.filter(|plan| plan.first == step) else { return false };
       if job.parallel.is_some() || job.state != JobState::Running || job.step != step { return false; }
-      job.parallel = Some(ParallelRun { plan, next: plan.first, running: BTreeMap::new(), failure: None, last_code: None,
-        starting: false, group: None });
+      job.parallel = Some(ParallelRun { plan, next: plan.first, running: BTreeMap::new(), done: BTreeSet::new(), failure: None,
+        last_code: None, starting: false, group: None });
       job.spec.clone()
     };
     let me = self.clone();
@@ -252,6 +265,7 @@ impl Supervisor {
       if run.running.remove(&step).is_none() { return; }
       run.last_code = code;
       let succeeded = code == Some(0) && error.is_none();
+      if succeeded { run.done.insert(step); }
       if cancelled || run.failure.is_some() { Vec::new() }
       else if succeeded {
         let first_not_done = run.frontier();
