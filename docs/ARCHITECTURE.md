@@ -65,6 +65,7 @@ adjacent entries cannot skip one and saved keys need not be enumerable object pr
 | `agent/` | The client side of the orchestrator turn loop (SSE stream, message compose, tool dispatch). |
 | `store/` | App/UI state stores (editor view state, projects, chat/session, indexing). |
 | `api/` | Typed cloud HTTP/SSE client (auth, ai, usage, feedback, config). |
+| `billing/` | The plans screen (plans, credits, top-ups, plan changes), its store and parsers, and the way back from a payment page. Mounted only while the server says billing is open for the account. |
 | `components/` | React UI (shell, timeline editor, inspector, preview canvas, chat, menus). |
 | `lib/`, `platform/`, `observability/`, `types/`, `test/` | Desktop/file helpers, capability detection, Sentry, shared types, test fixtures. |
 
@@ -379,6 +380,17 @@ for the same reason the update manifest lives on `artdaddy.app` (section 16): an
 keeps the address it shipped with, so the server behind it can move without a new app. There is
 no fallback to the hosting provider's own name. A build that sets `VITE_API_BASE_URL`, and the
 **About → Server** setting, still point the app anywhere else.
+
+`usage.ts` also reads two switches from the server's `/usage` reply, each off unless the newest reply
+says exactly so. `billing` (`live` or `test`) mounts the plans screen (`src/billing/`), the plans entry
+in the account menu and on the profile page, and the plans offer where credits run out; without it the
+app shows and asks nothing of billing, exactly as before (`src/billing/billingOff.test.tsx`).
+`device_hash` (`send`) lets `device.ts` add this computer's hash, made in Rust by
+`src-tauri/src/device.rs`, to signed-in requests to that server; without it the desktop is not even
+asked for the hash. Payment pages open in the person's browser through
+`src-tauri/src/billing_links.rs`, which accepts only the payment provider's hosted pages and four pages
+of our own site. `artdaddy://billing/return` brings the plans screen forward and never reaches the
+sign-in handler.
 
 ---
 
