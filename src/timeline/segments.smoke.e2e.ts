@@ -100,9 +100,10 @@ const OUT = path.resolve(process.env.ARTDADDY_QA_SEGMENTS_DOOR_OUT || "reports/q
 /** The picture rule of 14 Nov 2026 for a change that is not the same pixels: against today's file, VMAF on average and at its lowest frame. */
 const BAR = { mean: 98, min: 95 };
 
-/** Whether this PC's AMD chip encodes with the app's own arguments. */
+/** Whether this PC's AMD chip encodes with the app's own arguments. ARTDADDY_QA_NO_CHIP=1 runs the test as a PC without one does (CI). */
 async function amdEncodes(): Promise<boolean> {
   await fsp.mkdir(ROOT, { recursive: true });
+  if (process.env.ARTDADDY_QA_NO_CHIP === "1") return false;
   const chip = chipVideoArgs("amd", "medium");
   const out = joinPath(ROOT, "works-amd.mp4");
   const r = await nodeRunner.run("ffmpeg", [
