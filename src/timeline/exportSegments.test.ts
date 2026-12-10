@@ -68,7 +68,8 @@ const BREAKS: ReadonlyArray<[SegmentRefusal, Partial<SegmentFacts>]> = [
   ["scratch", { width: 7680, height: 4320, frames: 30 * 60 * 30 }],
 ];
 
-const factsArb: fc.Arbitrary<SegmentFacts> = fc.record({
+/** Any export at all: most of them refused for several reasons at once. */
+const anyFactsArb: fc.Arbitrary<SegmentFacts> = fc.record({
   policy: fc.constantFrom("auto", "file-sequence-v1", "partition-pipes-v1"),
   streamed: fc.boolean(),
   parts: fc.integer({ min: 0, max: 200 }),
@@ -86,6 +87,37 @@ const factsArb: fc.Arbitrary<SegmentFacts> = fc.record({
   height: fc.integer({ min: 16, max: 4320 }),
   sound: fc.boolean(),
 });
+
+/** An export the design admits, of any whole rate, length over a minute, picture, number of parts and sound. */
+const admittedArb: fc.Arbitrary<SegmentFacts> = fc
+  .record({
+    fps: fc.constantFrom(1, 24, 25, 30, 50, 60, 120),
+    minutes: fc.double({ min: 1.0001, max: 20, noNaN: true }),
+    parts: fc.integer({ min: 2, max: 200 }),
+    width: fc.integer({ min: 16, max: 1920 }),
+    height: fc.integer({ min: 16, max: 1920 }),
+    sound: fc.boolean(),
+  })
+  .map(({ fps, minutes, ...rest }) => ({
+    ...L10,
+    ...rest,
+    fps,
+    outFps: fps,
+    frames: Math.floor(minutes * 60 * fps) + 1,
+  }))
+  .filter((facts) => segmentScratchBytes(facts) <= SEGMENT_SCRATCH_BYTES);
+
+const FIELDS = Object.keys(L10) as (keyof SegmentFacts)[];
+
+/** An admitted export with up to three of its facts taken from any export: the exports at the rule's edges, admitted ones among them. */
+const factsArb: fc.Arbitrary<SegmentFacts> = fc
+  .tuple(admittedArb, anyFactsArb, fc.uniqueArray(fc.constantFrom(...FIELDS), { maxLength: 3 }))
+  .map(
+    ([good, any, changed]) =>
+      Object.fromEntries(
+        FIELDS.map((field) => [field, changed.includes(field) ? any[field] : good[field]]),
+      ) as unknown as SegmentFacts,
+  );
 
 /** The rule written out as the conditions the design names, one by one, for the property below to hold the code to. */
 function admitted(facts: SegmentFacts): boolean {
@@ -121,9 +153,19 @@ describe("which exports are drawn in segments", () => {
       expect(segmentRefusal({ ...L10, ...change }), JSON.stringify(change)).toBe(word);
   });
 
-  it("segments exactly when every condition holds, for any export", () => {
+  it("segments exactly when every condition holds, for an export at the rule's edges and for any export", () => {
+    let admittedRuns = 0;
     fc.assert(
       fc.property(factsArb, (facts) => {
+        if (admitted(facts)) admittedRuns++;
+        expect(segmentRefusal(facts) === null).toBe(admitted(facts));
+      }),
+      { numRuns: 2000 },
+    );
+    // The edges are walked from both sides: a good share of the exports drawn are admitted.
+    expect(admittedRuns).toBeGreaterThan(100);
+    fc.assert(
+      fc.property(anyFactsArb, (facts) => {
         expect(segmentRefusal(facts) === null).toBe(admitted(facts));
       }),
       { numRuns: 2000 },
@@ -132,8 +174,9 @@ describe("which exports are drawn in segments", () => {
 
   it("never segments what the processor encodes, a maker not measured, a frugal build, a look or an export of a minute or less, whatever else holds", () => {
     fc.assert(
-      fc.property(factsArb, (facts) => {
-        const minute = Math.max(1, Math.trunc(facts.fps)) * STREAMED_PART_SECONDS;
+      fc.property(admittedArb, (facts) => {
+        expect(segmentRefusal(facts)).toBeNull();
+        const minute = facts.fps * STREAMED_PART_SECONDS;
         const anyOf = [
           { ...facts, encoder: "processor" as const },
           { ...facts, maker: "nvidia" as const },
@@ -142,9 +185,10 @@ describe("which exports are drawn in segments", () => {
           { ...facts, look: true },
           { ...facts, parts: 1 },
           { ...facts, lean: "plain" as const },
-          { ...facts, frames: Math.min(facts.frames, minute) },
+          { ...facts, frames: minute },
+          { ...facts, frames: 1 + (facts.frames % minute) },
         ];
-        for (const one of anyOf) expect(segmentRefusal(one)).not.toBeNull();
+        for (const one of anyOf) expect(segmentRefusal(one), JSON.stringify(one)).not.toBeNull();
       }),
       { numRuns: 500 },
     );
@@ -165,7 +209,7 @@ describe("the scratch segments are counted at", () => {
   it("never takes less for more frames, a bigger picture or sound", () => {
     fc.assert(
       fc.property(
-        factsArb,
+        anyFactsArb,
         fc.integer({ min: 0, max: 100_000 }),
         fc.integer({ min: 0, max: 400 }),
         (facts, more, wider) => {
