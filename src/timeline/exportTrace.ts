@@ -19,7 +19,7 @@ import {
   parseActivityMarks,
   type BusyPart,
 } from "./exportActivity";
-import { createProgressReader, type RenderProgress } from "./ffmpegProgress";
+import { createProgressReader, createSteppedReader, type RenderProgress } from "./ffmpegProgress";
 
 /** Slots kept back for the end of the story, so a long run cannot crowd out how it ended. Enough for
  *  every kind of ending a story can hold: the stalls (capped below), a guard, a retry, the Stop that answered the
@@ -333,9 +333,9 @@ export class SleepWatch {
  *  asleep is not running. Only one question is up at a time; the no-progress one takes the four-hour one's place, which
  *  comes back once it has gone, until the person says Keep going. */
 export class RunWatch {
-  private lastFrame = -1;
-  private lastOutMs = -1;
-  private lastBytes = 0;
+  /** The last progress of each step of the run, by the step's index: steps that run side by side (a long export's segments, jobs.rs)
+   *  print their blocks in turns, and a block is new only against its own step's last one. */
+  private readonly lasts = new Map<number, { frame: number; outMs: number; bytes: number }>();
   private lastWritten = -1;
   private lastMove: number;
   private lastTick: number;
@@ -370,9 +370,14 @@ export class RunWatch {
   /** The run waited: it stood still for {@link STANDSTILL_SECONDS} while its processes were idle, however short of the
    *  no-progress rule's limits. Seen with or without a policy. See {@link timedWork}. */
   private waited = false;
-  private readonly marks: { verify?: number; step?: number } = {};
+  private readonly marks: { verify?: number } = {};
+  /** The steps of this run whose start was seen. */
+  private readonly started = new Set<number>();
   private readonly ring = new ActivityRing();
-  private readonly reader: (chunk: string) => void;
+  /** Each step's progress to that step's own reader: steps that run side by side print their blocks in turns. */
+  private readonly reader = createSteppedReader((step) =>
+    createProgressReader((record) => this.progress(record, step)),
+  );
 
   constructor(
     private readonly trace: ExportTrace,
@@ -388,21 +393,26 @@ export class RunWatch {
     this.lastTick = this.lastMove;
     this.runStart = this.lastMove;
     this.keptGoing = policy?.longRun?.keptGoing === true;
-    this.reader = createProgressReader((record) => this.progress(record));
   }
 
   /** The process's own progress output, as it arrives. */
   chunk(text: string): void {
     // The app process says it is still working when ffmpeg prints nothing: it checks every source before a job
-    // starts and at every step, which can take minutes on a big project. A beat or a step that differs from the
-    // last is life, as a progress block that differs is; the render itself is not moving yet, so only the clock
-    // restarts.
+    // starts and at every step, which can take minutes on a big project. A beat that differs from the last is life,
+    // as a progress block that differs is, and so is a step that starts; the render itself is not moving yet, so only
+    // the clock restarts. A mark of a step that started already only says whose output follows: the app process marks
+    // every chunk of steps that run side by side, and their turns are not life.
     for (const mark of text.matchAll(PROCESS_MARKS)) {
       const kind = mark[1] as "verify" | "step";
       const value = Number(mark[2]);
-      if (this.marks[kind] === value) continue;
-      this.marks[kind] = value;
-      if (kind === "step") this.pictured = false;
+      if (kind === "step") {
+        if (this.started.has(value)) continue;
+        this.started.add(value);
+        this.pictured = false;
+      } else {
+        if (this.marks.verify === value) continue;
+        this.marks.verify = value;
+      }
       this.alive();
     }
     // What the processors and the disk have done is not life: it is kept for the one question of whether a silent
@@ -426,22 +436,23 @@ export class RunWatch {
     this.withdraw();
   }
 
-  progress(record: Pick<RenderProgress, "frame" | "outMs"> & { bytes?: number }): void {
+  progress(record: Pick<RenderProgress, "frame" | "outMs"> & { bytes?: number }, step = 0): void {
     const now = this.clock();
     // The output time can move with no picture made (an audio stream, an extra output), so only a counted frame ends
     // the wait for a first picture.
     if (record.frame >= 1) this.pictured = true;
-    const bytes = record.bytes !== undefined && record.bytes > 0 ? record.bytes : this.lastBytes;
+    const last = this.lasts.get(step);
+    const bytes =
+      record.bytes !== undefined && record.bytes > 0 ? record.bytes : (last?.bytes ?? 0);
     if (
-      record.frame !== this.lastFrame ||
-      record.outMs !== this.lastOutMs ||
-      bytes !== this.lastBytes
+      !last ||
+      record.frame !== last.frame ||
+      record.outMs !== last.outMs ||
+      bytes !== last.bytes
     ) {
       this.longestGapMs = Math.max(this.longestGapMs, now - this.lastMove);
       this.lastMove = now;
-      this.lastFrame = record.frame;
-      this.lastOutMs = record.outMs;
-      this.lastBytes = bytes;
+      this.lasts.set(step, { frame: record.frame, outMs: record.outMs, bytes });
       this.loggedThisGap = false;
       if (this.totalMs > 0)
         this.percent = Math.min(100, Math.max(0, Math.round((record.outMs / this.totalMs) * 100)));
