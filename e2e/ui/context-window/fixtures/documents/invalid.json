@@ -1,0 +1,17 @@
+{
+  "project": "Ember & Oak winter blend promo",
+  "needle": "NEEDLE-JSON-INVALID",
+  "tracks": [
+    {
+      "id": "trk-v1",
+      "clips": [
+        {
+          "id": "clip-1-001",
+          "timeline_in": 0,
+          "timeline_out": 45,
+          "label": "steam by the window"
+        },
+        {
+          "id": "clip-1-002",
+          "timeline_in": 45,
+          "timeline_
