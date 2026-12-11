@@ -7,9 +7,9 @@
 //
 // The raw ID is read and hashed in Rust (device.rs) and never reaches this page: all that arrives is 64 hexadecimal
 // characters. Nothing is kept on disk, and nothing is kept past the account and server it was read for: the read is
-// tied to the permission it was made under, a change drops it (a read still out is not kept either), and Rust keeps
-// nothing between calls. When the computer has no usable ID the answer is null and NOTHING is sent (there is
-// deliberately no substitute identifier).
+// tied to the permission it was made under, a change drops it (a read still out is not kept either, and one that has
+// not reached the desktop yet does not ask it), and Rust keeps nothing between calls. When the computer has no usable
+// ID the answer is null and NOTHING is sent (there is deliberately no substitute identifier).
 import { apiBase } from "./config";
 import { identityEpoch, onIdentityChange } from "./identity";
 import { platform } from "../platform";
@@ -100,9 +100,18 @@ export function deviceHash(permit: DevicePermit): Promise<string | null> {
   return mine.hash;
 }
 
+/** Is `permit` still the permission in force: the one the newest answer gave, for the server and the identity the app
+ *  acts for now? */
+function stillAsked(permit: DevicePermit): boolean {
+  return asked === permit && permit.server === apiBase() && permit.epoch === identityEpoch();
+}
+
 async function askTheDesktop(mine: HashRead): Promise<string | null> {
   try {
     const { invoke } = await import("@tauri-apps/api/core");
+    // The last moment before the machine ID is read: a permission that ended while the call was getting ready (a
+    // sign-out, a change of server, a reply that stopped asking) asks the desktop nothing at all.
+    if (!stillAsked(mine.permit)) return null;
     const value = await invoke<unknown>("device_hash");
     // Rust says null when no usable ID exists: that is an answer, so it is kept while the permission lasts.
     return typeof value === "string" && HASH.test(value) ? value : null;

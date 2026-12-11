@@ -105,6 +105,25 @@ describe("deviceHash", () => {
     expect(devicePermit(`${apiBase()}/x`)).toBe(next);
   });
 
+  it.each([
+    ["the account signs out or in", () => identityChanged()],
+    ["the session is found gone", () => clearUsage()],
+    ["the app is pointed at another server", () => setApiBase("https://other.example.com")],
+    [
+      "the server's newest reply stops asking",
+      () => noteDeviceHashAnswer(false, apiBase(), identityEpoch()),
+    ],
+  ])(
+    "asks the desktop nothing at all when the permission ends before the call goes out: %s",
+    async (_when, end) => {
+      const reading = deviceHash(permitNow());
+      end();
+      const hash = await reading;
+      expect(mocks.invoke).not.toHaveBeenCalled();
+      expect(hash).toBeNull();
+    },
+  );
+
   it("is null for anything that is not exactly a lowercase 64-digit hash (nothing odd is sent)", async () => {
     for (const bad of [
       null,
