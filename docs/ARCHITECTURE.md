@@ -397,12 +397,14 @@ app shows, asks, writes and opens nothing of billing, exactly as before billing 
 a frozen record of the code before billing (`src/billing/billingOff.test.tsx` and
 `src/billing/__fixtures__/billingOff.baseline.json`, rewritten only by an explicit command for an
 intended change that is not billing, as that file says). A purchase's request id is kept per server and
-account until the server says how that purchase ended (`src/billing/intents.ts`).
+account until the server says how that purchase ended (`src/billing/intents.ts`). The account is the one
+`/me` named for the grant's own server and sign-in: `src/store/auth.ts` keeps a `/me` answer only while
+both are still the ones it was asked under, and until one is known for them nothing is bought.
 
 `device_hash` (`send`) lets `device.ts` add this computer's hash, made in Rust by
 `src-tauri/src/device.rs`, to signed-in requests to that server; without it the desktop is not even
-asked for the hash. The hash is read again for each account and server that asks; neither side keeps
-it past a change. Payment pages open in the person's browser only for links the billing link rule
+asked for the hash, and a read whose permission ends before it reaches the desktop does not ask it. The
+hash is read again for each account and server that asks; neither side keeps it past a change. Payment pages open in the person's browser only for links the billing link rule
 allows (`src/billing/linkPolicy.ts`, the same rule `src-tauri/src/billing_links.rs` applies on the
 desktop, both run against one table of cases): the payment provider's hosted pages and four pages of
 our own site. While billing is open, `artdaddy://billing/return` brings the plans screen forward and
