@@ -170,7 +170,7 @@ describe("the credits of a chat's paid tools, at the edges", () => {
     }
   });
 
-  it("is unknown for a record whose charge is not a count of credits", () => {
+  it("is unknown for a record whose charge is not a count of credits, and counts a charge of nothing as known", () => {
     for (const odd of [-5, Number.NaN, Number.POSITIVE_INFINITY, "24"] as unknown[])
       expect(
         paidToolCredits(
@@ -180,6 +180,8 @@ describe("the credits of a chat's paid tools, at the edges", () => {
         ),
         String(odd),
       ).toBeNull();
+    // A failed order is never charged: its 0 is a known charge, not an unknown one.
+    expect(paidToolCredits([turn([image("media_gen_a")])], [done("media_gen_a", 0)], PAID)).toBe(0);
   });
 
   it("reads placeholders only where a result names them, and matches a record by any it shares", () => {
