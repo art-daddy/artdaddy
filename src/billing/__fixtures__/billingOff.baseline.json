@@ -1,0 +1,777 @@
+{
+  "_about": "What the app did before billing existed, observed by src/billing/billingOff.test.tsx. Rewritten only by ARTDADDY_BILLING_OFF_BASELINE=write npx vitest run src/billing/billingOff.test.tsx, for an intended change that is not billing, and reviewed in its pull request. First captured on the merge base of art-daddy/artdaddy#169 (706c4b87), the code before any billing work.",
+  "observed": {
+    "account menu, open | balance": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"alice@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">AE</span><span class=\"max-w-[120px] truncate\">Alice Example</span></button></div>",
+          "where": "/",
+          "storage": {}
+        },
+        "pressed": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"true\" title=\"alice@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">AE</span><span class=\"max-w-[120px] truncate\">Alice Example</span></button><div class=\"fixed inset-0 z-[90]\" aria-hidden=\"true\"></div><div role=\"menu\" class=\"absolute right-0 z-[91] mt-1 w-56 rounded-md border border-edge bg-panel py-1 shadow-2xl\"><div class=\"border-b border-edge px-3 pb-2 pt-1\"><div class=\"truncate text-xs font-medium text-ink\">Alice Example</div><div class=\"truncate text-[11px] text-ink-dim\">alice@example.com</div></div><button role=\"menuitem\" class=\"block w-full px-3 py-1.5 text-left text-xs text-neutral-300 hover:bg-neutral-800\">Profile</button><button role=\"menuitem\" class=\"block w-full px-3 py-1.5 text-left text-xs text-neutral-300 hover:bg-neutral-800 disabled:opacity-50\">Sign out</button></div></div>",
+          "where": "/",
+          "storage": {}
+        }
+      }
+    },
+    "account menu, open | not metered": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"alice@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">AE</span><span class=\"max-w-[120px] truncate\">Alice Example</span></button></div>",
+          "where": "/",
+          "storage": {}
+        },
+        "pressed": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"true\" title=\"alice@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">AE</span><span class=\"max-w-[120px] truncate\">Alice Example</span></button><div class=\"fixed inset-0 z-[90]\" aria-hidden=\"true\"></div><div role=\"menu\" class=\"absolute right-0 z-[91] mt-1 w-56 rounded-md border border-edge bg-panel py-1 shadow-2xl\"><div class=\"border-b border-edge px-3 pb-2 pt-1\"><div class=\"truncate text-xs font-medium text-ink\">Alice Example</div><div class=\"truncate text-[11px] text-ink-dim\">alice@example.com</div></div><button role=\"menuitem\" class=\"block w-full px-3 py-1.5 text-left text-xs text-neutral-300 hover:bg-neutral-800\">Profile</button><button role=\"menuitem\" class=\"block w-full px-3 py-1.5 text-left text-xs text-neutral-300 hover:bg-neutral-800 disabled:opacity-50\">Sign out</button></div></div>",
+          "where": "/",
+          "storage": {}
+        }
+      }
+    },
+    "account menu, open | out of credits": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"alice@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">AE</span><span class=\"max-w-[120px] truncate\">Alice Example</span></button></div>",
+          "where": "/",
+          "storage": {}
+        },
+        "pressed": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"true\" title=\"alice@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">AE</span><span class=\"max-w-[120px] truncate\">Alice Example</span></button><div class=\"fixed inset-0 z-[90]\" aria-hidden=\"true\"></div><div role=\"menu\" class=\"absolute right-0 z-[91] mt-1 w-56 rounded-md border border-edge bg-panel py-1 shadow-2xl\"><div class=\"border-b border-edge px-3 pb-2 pt-1\"><div class=\"truncate text-xs font-medium text-ink\">Alice Example</div><div class=\"truncate text-[11px] text-ink-dim\">alice@example.com</div></div><button role=\"menuitem\" class=\"block w-full px-3 py-1.5 text-left text-xs text-neutral-300 hover:bg-neutral-800\">Profile</button><button role=\"menuitem\" class=\"block w-full px-3 py-1.5 text-left text-xs text-neutral-300 hover:bg-neutral-800 disabled:opacity-50\">Sign out</button></div></div>",
+          "where": "/",
+          "storage": {}
+        }
+      }
+    },
+    "account menu, open | paused for everyone": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"alice@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">AE</span><span class=\"max-w-[120px] truncate\">Alice Example</span></button></div>",
+          "where": "/",
+          "storage": {}
+        },
+        "pressed": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"true\" title=\"alice@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">AE</span><span class=\"max-w-[120px] truncate\">Alice Example</span></button><div class=\"fixed inset-0 z-[90]\" aria-hidden=\"true\"></div><div role=\"menu\" class=\"absolute right-0 z-[91] mt-1 w-56 rounded-md border border-edge bg-panel py-1 shadow-2xl\"><div class=\"border-b border-edge px-3 pb-2 pt-1\"><div class=\"truncate text-xs font-medium text-ink\">Alice Example</div><div class=\"truncate text-[11px] text-ink-dim\">alice@example.com</div></div><button role=\"menuitem\" class=\"block w-full px-3 py-1.5 text-left text-xs text-neutral-300 hover:bg-neutral-800\">Profile</button><button role=\"menuitem\" class=\"block w-full px-3 py-1.5 text-left text-xs text-neutral-300 hover:bg-neutral-800 disabled:opacity-50\">Sign out</button></div></div>",
+          "where": "/",
+          "storage": {}
+        }
+      }
+    },
+    "app at / | balance": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/auth/verify | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/me | Authorization: Bearer token-of-user_abc | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"h-full\" aria-hidden=\"false\"><div class=\"flex h-full flex-col\"><input type=\"file\" accept=\"image/*,video/*,audio/*\" multiple=\"\" class=\"hidden\"><div class=\"flex h-7 shrink-0 items-center gap-0.5 border-b border-edge bg-neutral-950 px-2 text-[12px] text-neutral-300 select-none\"><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">File</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Edit</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">View</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Window</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Help</button></div><button title=\"Join the ArtDaddy Discord\" class=\"flex items-center gap-1.5 rounded px-2 py-0.5 text-neutral-300 hover:bg-neutral-800 hover:text-[#5865F2]\"><svg viewBox=\"0 0 127.14 96.36\" aria-hidden=\"true\" class=\"h-3 w-3\" fill=\"currentColor\"><path d=\"M107.7 8.07A105.15 105.15 0 0 0 81.47 0a72.06 72.06 0 0 0-3.36 6.83 97.68 97.68 0 0 0-29.11 0A72.37 72.37 0 0 0 45.64 0a105.89 105.89 0 0 0-26.25 8.09C2.79 32.65-1.71 56.6.54 80.21a105.73 105.73 0 0 0 32.17 16.15 77.7 77.7 0 0 0 6.89-11.11 68.42 68.42 0 0 1-10.85-5.18c.91-.66 1.8-1.34 2.66-2a75.57 75.57 0 0 0 64.32 0c.87.71 1.76 1.39 2.66 2a68.68 68.68 0 0 1-10.87 5.19 77 77 0 0 0 6.89 11.1 105.25 105.25 0 0 0 32.19-16.14c2.64-27.38-4.51-51.11-18.9-72.14ZM42.45 65.69C36.18 65.69 31 60 31 53s5-12.74 11.43-12.74S54 46 53.89 53s-5.05 12.69-11.44 12.69Zm42.24 0C78.41 65.69 73.25 60 73.25 53s5-12.74 11.44-12.74S96.23 46 96.12 53s-5.04 12.69-11.43 12.69Z\"></path></svg>Discord</button><div class=\"ml-auto flex min-w-0 items-center gap-1 [&amp;>*]:shrink-0\"><div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_abc@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_abc</span></button></div></div></div><div class=\"min-h-0 flex-1\"><div>shell:none</div></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><span class=\"tabular-nums text-neutral-400\" title=\"112 / 500 credits used (24 reserved for generations in progress)\">388 cr left</span></div></div></div></div>",
+          "where": "/",
+          "storage": {}
+        }
+      }
+    },
+    "app at / | not metered": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/auth/verify | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/me | Authorization: Bearer token-of-user_abc | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"h-full\" aria-hidden=\"false\"><div class=\"flex h-full flex-col\"><input type=\"file\" accept=\"image/*,video/*,audio/*\" multiple=\"\" class=\"hidden\"><div class=\"flex h-7 shrink-0 items-center gap-0.5 border-b border-edge bg-neutral-950 px-2 text-[12px] text-neutral-300 select-none\"><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">File</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Edit</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">View</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Window</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Help</button></div><button title=\"Join the ArtDaddy Discord\" class=\"flex items-center gap-1.5 rounded px-2 py-0.5 text-neutral-300 hover:bg-neutral-800 hover:text-[#5865F2]\"><svg viewBox=\"0 0 127.14 96.36\" aria-hidden=\"true\" class=\"h-3 w-3\" fill=\"currentColor\"><path d=\"M107.7 8.07A105.15 105.15 0 0 0 81.47 0a72.06 72.06 0 0 0-3.36 6.83 97.68 97.68 0 0 0-29.11 0A72.37 72.37 0 0 0 45.64 0a105.89 105.89 0 0 0-26.25 8.09C2.79 32.65-1.71 56.6.54 80.21a105.73 105.73 0 0 0 32.17 16.15 77.7 77.7 0 0 0 6.89-11.11 68.42 68.42 0 0 1-10.85-5.18c.91-.66 1.8-1.34 2.66-2a75.57 75.57 0 0 0 64.32 0c.87.71 1.76 1.39 2.66 2a68.68 68.68 0 0 1-10.87 5.19 77 77 0 0 0 6.89 11.1 105.25 105.25 0 0 0 32.19-16.14c2.64-27.38-4.51-51.11-18.9-72.14ZM42.45 65.69C36.18 65.69 31 60 31 53s5-12.74 11.43-12.74S54 46 53.89 53s-5.05 12.69-11.44 12.69Zm42.24 0C78.41 65.69 73.25 60 73.25 53s5-12.74 11.44-12.74S96.23 46 96.12 53s-5.04 12.69-11.43 12.69Z\"></path></svg>Discord</button><div class=\"ml-auto flex min-w-0 items-center gap-1 [&amp;>*]:shrink-0\"><div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_abc@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_abc</span></button></div></div></div><div class=\"min-h-0 flex-1\"><div>shell:none</div></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"></div></div></div></div>",
+          "where": "/",
+          "storage": {}
+        }
+      }
+    },
+    "app at / | out of credits": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/auth/verify | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/me | Authorization: Bearer token-of-user_abc | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"h-full\" aria-hidden=\"false\"><div class=\"flex h-full flex-col\"><input type=\"file\" accept=\"image/*,video/*,audio/*\" multiple=\"\" class=\"hidden\"><div class=\"flex h-7 shrink-0 items-center gap-0.5 border-b border-edge bg-neutral-950 px-2 text-[12px] text-neutral-300 select-none\"><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">File</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Edit</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">View</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Window</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Help</button></div><button title=\"Join the ArtDaddy Discord\" class=\"flex items-center gap-1.5 rounded px-2 py-0.5 text-neutral-300 hover:bg-neutral-800 hover:text-[#5865F2]\"><svg viewBox=\"0 0 127.14 96.36\" aria-hidden=\"true\" class=\"h-3 w-3\" fill=\"currentColor\"><path d=\"M107.7 8.07A105.15 105.15 0 0 0 81.47 0a72.06 72.06 0 0 0-3.36 6.83 97.68 97.68 0 0 0-29.11 0A72.37 72.37 0 0 0 45.64 0a105.89 105.89 0 0 0-26.25 8.09C2.79 32.65-1.71 56.6.54 80.21a105.73 105.73 0 0 0 32.17 16.15 77.7 77.7 0 0 0 6.89-11.11 68.42 68.42 0 0 1-10.85-5.18c.91-.66 1.8-1.34 2.66-2a75.57 75.57 0 0 0 64.32 0c.87.71 1.76 1.39 2.66 2a68.68 68.68 0 0 1-10.87 5.19 77 77 0 0 0 6.89 11.1 105.25 105.25 0 0 0 32.19-16.14c2.64-27.38-4.51-51.11-18.9-72.14ZM42.45 65.69C36.18 65.69 31 60 31 53s5-12.74 11.43-12.74S54 46 53.89 53s-5.05 12.69-11.44 12.69Zm42.24 0C78.41 65.69 73.25 60 73.25 53s5-12.74 11.44-12.74S96.23 46 96.12 53s-5.04 12.69-11.43 12.69Z\"></path></svg>Discord</button><div class=\"ml-auto flex min-w-0 items-center gap-1 [&amp;>*]:shrink-0\"><div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_abc@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_abc</span></button></div></div></div><div class=\"min-h-0 flex-1\"><div>shell:none</div></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><button type=\"button\" title=\"500 / 500 credits used\" class=\"whitespace-nowrap font-medium text-red-400 underline underline-offset-2 hover:text-red-300\">0 cr — Join our Discord to get more</button></div></div></div></div>",
+          "where": "/",
+          "storage": {}
+        }
+      }
+    },
+    "app at / | paused for everyone": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/auth/verify | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/me | Authorization: Bearer token-of-user_abc | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"h-full\" aria-hidden=\"false\"><div class=\"flex h-full flex-col\"><input type=\"file\" accept=\"image/*,video/*,audio/*\" multiple=\"\" class=\"hidden\"><div class=\"flex h-7 shrink-0 items-center gap-0.5 border-b border-edge bg-neutral-950 px-2 text-[12px] text-neutral-300 select-none\"><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">File</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Edit</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">View</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Window</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Help</button></div><button title=\"Join the ArtDaddy Discord\" class=\"flex items-center gap-1.5 rounded px-2 py-0.5 text-neutral-300 hover:bg-neutral-800 hover:text-[#5865F2]\"><svg viewBox=\"0 0 127.14 96.36\" aria-hidden=\"true\" class=\"h-3 w-3\" fill=\"currentColor\"><path d=\"M107.7 8.07A105.15 105.15 0 0 0 81.47 0a72.06 72.06 0 0 0-3.36 6.83 97.68 97.68 0 0 0-29.11 0A72.37 72.37 0 0 0 45.64 0a105.89 105.89 0 0 0-26.25 8.09C2.79 32.65-1.71 56.6.54 80.21a105.73 105.73 0 0 0 32.17 16.15 77.7 77.7 0 0 0 6.89-11.11 68.42 68.42 0 0 1-10.85-5.18c.91-.66 1.8-1.34 2.66-2a75.57 75.57 0 0 0 64.32 0c.87.71 1.76 1.39 2.66 2a68.68 68.68 0 0 1-10.87 5.19 77 77 0 0 0 6.89 11.1 105.25 105.25 0 0 0 32.19-16.14c2.64-27.38-4.51-51.11-18.9-72.14ZM42.45 65.69C36.18 65.69 31 60 31 53s5-12.74 11.43-12.74S54 46 53.89 53s-5.05 12.69-11.44 12.69Zm42.24 0C78.41 65.69 73.25 60 73.25 53s5-12.74 11.44-12.74S96.23 46 96.12 53s-5.04 12.69-11.43 12.69Z\"></path></svg>Discord</button><div class=\"ml-auto flex min-w-0 items-center gap-1 [&amp;>*]:shrink-0\"><div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_abc@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_abc</span></button></div></div></div><div class=\"min-h-0 flex-1\"><div>shell:none</div></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><span class=\"tabular-nums text-amber-400\" title=\"AI generation is paused for everyone right now.\">AI paused - 380 cr left</span></div></div></div></div>",
+          "where": "/",
+          "storage": {}
+        }
+      }
+    },
+    "app at /billing | balance": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/auth/verify | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/me | Authorization: Bearer token-of-user_abc | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"h-full\" aria-hidden=\"false\"><div class=\"flex h-full flex-col\"><input type=\"file\" accept=\"image/*,video/*,audio/*\" multiple=\"\" class=\"hidden\"><div class=\"flex h-7 shrink-0 items-center gap-0.5 border-b border-edge bg-neutral-950 px-2 text-[12px] text-neutral-300 select-none\"><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">File</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Edit</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">View</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Window</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Help</button></div><button title=\"Join the ArtDaddy Discord\" class=\"flex items-center gap-1.5 rounded px-2 py-0.5 text-neutral-300 hover:bg-neutral-800 hover:text-[#5865F2]\"><svg viewBox=\"0 0 127.14 96.36\" aria-hidden=\"true\" class=\"h-3 w-3\" fill=\"currentColor\"><path d=\"M107.7 8.07A105.15 105.15 0 0 0 81.47 0a72.06 72.06 0 0 0-3.36 6.83 97.68 97.68 0 0 0-29.11 0A72.37 72.37 0 0 0 45.64 0a105.89 105.89 0 0 0-26.25 8.09C2.79 32.65-1.71 56.6.54 80.21a105.73 105.73 0 0 0 32.17 16.15 77.7 77.7 0 0 0 6.89-11.11 68.42 68.42 0 0 1-10.85-5.18c.91-.66 1.8-1.34 2.66-2a75.57 75.57 0 0 0 64.32 0c.87.71 1.76 1.39 2.66 2a68.68 68.68 0 0 1-10.87 5.19 77 77 0 0 0 6.89 11.1 105.25 105.25 0 0 0 32.19-16.14c2.64-27.38-4.51-51.11-18.9-72.14ZM42.45 65.69C36.18 65.69 31 60 31 53s5-12.74 11.43-12.74S54 46 53.89 53s-5.05 12.69-11.44 12.69Zm42.24 0C78.41 65.69 73.25 60 73.25 53s5-12.74 11.44-12.74S96.23 46 96.12 53s-5.04 12.69-11.43 12.69Z\"></path></svg>Discord</button><div class=\"ml-auto flex min-w-0 items-center gap-1 [&amp;>*]:shrink-0\"><div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_abc@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_abc</span></button></div></div></div><div class=\"min-h-0 flex-1\"></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><span class=\"tabular-nums text-neutral-400\" title=\"112 / 500 credits used (24 reserved for generations in progress)\">388 cr left</span></div></div></div></div>",
+          "where": "/billing",
+          "storage": {}
+        }
+      }
+    },
+    "app at /billing | not metered": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/auth/verify | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/me | Authorization: Bearer token-of-user_abc | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"h-full\" aria-hidden=\"false\"><div class=\"flex h-full flex-col\"><input type=\"file\" accept=\"image/*,video/*,audio/*\" multiple=\"\" class=\"hidden\"><div class=\"flex h-7 shrink-0 items-center gap-0.5 border-b border-edge bg-neutral-950 px-2 text-[12px] text-neutral-300 select-none\"><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">File</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Edit</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">View</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Window</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Help</button></div><button title=\"Join the ArtDaddy Discord\" class=\"flex items-center gap-1.5 rounded px-2 py-0.5 text-neutral-300 hover:bg-neutral-800 hover:text-[#5865F2]\"><svg viewBox=\"0 0 127.14 96.36\" aria-hidden=\"true\" class=\"h-3 w-3\" fill=\"currentColor\"><path d=\"M107.7 8.07A105.15 105.15 0 0 0 81.47 0a72.06 72.06 0 0 0-3.36 6.83 97.68 97.68 0 0 0-29.11 0A72.37 72.37 0 0 0 45.64 0a105.89 105.89 0 0 0-26.25 8.09C2.79 32.65-1.71 56.6.54 80.21a105.73 105.73 0 0 0 32.17 16.15 77.7 77.7 0 0 0 6.89-11.11 68.42 68.42 0 0 1-10.85-5.18c.91-.66 1.8-1.34 2.66-2a75.57 75.57 0 0 0 64.32 0c.87.71 1.76 1.39 2.66 2a68.68 68.68 0 0 1-10.87 5.19 77 77 0 0 0 6.89 11.1 105.25 105.25 0 0 0 32.19-16.14c2.64-27.38-4.51-51.11-18.9-72.14ZM42.45 65.69C36.18 65.69 31 60 31 53s5-12.74 11.43-12.74S54 46 53.89 53s-5.05 12.69-11.44 12.69Zm42.24 0C78.41 65.69 73.25 60 73.25 53s5-12.74 11.44-12.74S96.23 46 96.12 53s-5.04 12.69-11.43 12.69Z\"></path></svg>Discord</button><div class=\"ml-auto flex min-w-0 items-center gap-1 [&amp;>*]:shrink-0\"><div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_abc@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_abc</span></button></div></div></div><div class=\"min-h-0 flex-1\"></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"></div></div></div></div>",
+          "where": "/billing",
+          "storage": {}
+        }
+      }
+    },
+    "app at /billing | out of credits": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/auth/verify | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/me | Authorization: Bearer token-of-user_abc | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"h-full\" aria-hidden=\"false\"><div class=\"flex h-full flex-col\"><input type=\"file\" accept=\"image/*,video/*,audio/*\" multiple=\"\" class=\"hidden\"><div class=\"flex h-7 shrink-0 items-center gap-0.5 border-b border-edge bg-neutral-950 px-2 text-[12px] text-neutral-300 select-none\"><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">File</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Edit</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">View</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Window</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Help</button></div><button title=\"Join the ArtDaddy Discord\" class=\"flex items-center gap-1.5 rounded px-2 py-0.5 text-neutral-300 hover:bg-neutral-800 hover:text-[#5865F2]\"><svg viewBox=\"0 0 127.14 96.36\" aria-hidden=\"true\" class=\"h-3 w-3\" fill=\"currentColor\"><path d=\"M107.7 8.07A105.15 105.15 0 0 0 81.47 0a72.06 72.06 0 0 0-3.36 6.83 97.68 97.68 0 0 0-29.11 0A72.37 72.37 0 0 0 45.64 0a105.89 105.89 0 0 0-26.25 8.09C2.79 32.65-1.71 56.6.54 80.21a105.73 105.73 0 0 0 32.17 16.15 77.7 77.7 0 0 0 6.89-11.11 68.42 68.42 0 0 1-10.85-5.18c.91-.66 1.8-1.34 2.66-2a75.57 75.57 0 0 0 64.32 0c.87.71 1.76 1.39 2.66 2a68.68 68.68 0 0 1-10.87 5.19 77 77 0 0 0 6.89 11.1 105.25 105.25 0 0 0 32.19-16.14c2.64-27.38-4.51-51.11-18.9-72.14ZM42.45 65.69C36.18 65.69 31 60 31 53s5-12.74 11.43-12.74S54 46 53.89 53s-5.05 12.69-11.44 12.69Zm42.24 0C78.41 65.69 73.25 60 73.25 53s5-12.74 11.44-12.74S96.23 46 96.12 53s-5.04 12.69-11.43 12.69Z\"></path></svg>Discord</button><div class=\"ml-auto flex min-w-0 items-center gap-1 [&amp;>*]:shrink-0\"><div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_abc@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_abc</span></button></div></div></div><div class=\"min-h-0 flex-1\"></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><button type=\"button\" title=\"500 / 500 credits used\" class=\"whitespace-nowrap font-medium text-red-400 underline underline-offset-2 hover:text-red-300\">0 cr — Join our Discord to get more</button></div></div></div></div>",
+          "where": "/billing",
+          "storage": {}
+        }
+      }
+    },
+    "app at /billing | paused for everyone": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/auth/verify | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc | -",
+        "fetch GET https://api.artdaddy.app/me | Authorization: Bearer token-of-user_abc | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"h-full\" aria-hidden=\"false\"><div class=\"flex h-full flex-col\"><input type=\"file\" accept=\"image/*,video/*,audio/*\" multiple=\"\" class=\"hidden\"><div class=\"flex h-7 shrink-0 items-center gap-0.5 border-b border-edge bg-neutral-950 px-2 text-[12px] text-neutral-300 select-none\"><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">File</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Edit</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">View</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Window</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Help</button></div><button title=\"Join the ArtDaddy Discord\" class=\"flex items-center gap-1.5 rounded px-2 py-0.5 text-neutral-300 hover:bg-neutral-800 hover:text-[#5865F2]\"><svg viewBox=\"0 0 127.14 96.36\" aria-hidden=\"true\" class=\"h-3 w-3\" fill=\"currentColor\"><path d=\"M107.7 8.07A105.15 105.15 0 0 0 81.47 0a72.06 72.06 0 0 0-3.36 6.83 97.68 97.68 0 0 0-29.11 0A72.37 72.37 0 0 0 45.64 0a105.89 105.89 0 0 0-26.25 8.09C2.79 32.65-1.71 56.6.54 80.21a105.73 105.73 0 0 0 32.17 16.15 77.7 77.7 0 0 0 6.89-11.11 68.42 68.42 0 0 1-10.85-5.18c.91-.66 1.8-1.34 2.66-2a75.57 75.57 0 0 0 64.32 0c.87.71 1.76 1.39 2.66 2a68.68 68.68 0 0 1-10.87 5.19 77 77 0 0 0 6.89 11.1 105.25 105.25 0 0 0 32.19-16.14c2.64-27.38-4.51-51.11-18.9-72.14ZM42.45 65.69C36.18 65.69 31 60 31 53s5-12.74 11.43-12.74S54 46 53.89 53s-5.05 12.69-11.44 12.69Zm42.24 0C78.41 65.69 73.25 60 73.25 53s5-12.74 11.44-12.74S96.23 46 96.12 53s-5.04 12.69-11.43 12.69Z\"></path></svg>Discord</button><div class=\"ml-auto flex min-w-0 items-center gap-1 [&amp;>*]:shrink-0\"><div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_abc@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_abc</span></button></div></div></div><div class=\"min-h-0 flex-1\"></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><span class=\"tabular-nums text-amber-400\" title=\"AI generation is paused for everyone right now.\">AI paused - 380 cr left</span></div></div></div></div>",
+          "where": "/billing",
+          "storage": {}
+        }
+      }
+    },
+    "chat error | balance": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"rounded bg-red-500/10 px-3 py-2 text-xs text-red-300\">⚠ Out of credits.<span class=\"mt-1 block\">For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></div>",
+          "where": null,
+          "storage": {}
+        }
+      }
+    },
+    "chat error | not metered": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"rounded bg-red-500/10 px-3 py-2 text-xs text-red-300\">⚠ Out of credits.<span class=\"mt-1 block\">For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></div>",
+          "where": null,
+          "storage": {}
+        }
+      }
+    },
+    "chat error | out of credits": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"rounded bg-red-500/10 px-3 py-2 text-xs text-red-300\">⚠ Out of credits.<span class=\"mt-1 block\">For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></div>",
+          "where": null,
+          "storage": {}
+        }
+      }
+    },
+    "chat error | paused for everyone": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"rounded bg-red-500/10 px-3 py-2 text-xs text-red-300\">⚠ Out of credits.<span class=\"mt-1 block\">For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></div>",
+          "where": null,
+          "storage": {}
+        }
+      }
+    },
+    "journey | a session: links back from a payment page, a focus, the profile, a sign-out, another account": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/auth/verify | Authorization: Bearer token-of-user_a; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_a; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://api.artdaddy.app/me | Authorization: Bearer token-of-user_a; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_a; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_a; X-Client-Version: artdaddy@test | -",
+        "desktop open_community_link {\"url\":\"https://discord.gg/cQqZfchard\"}",
+        "desktop load_refresh_token null",
+        "desktop clear_refresh_token null",
+        "fetch POST https://api.artdaddy.app/auth/desktop/revoke | content-type: application/json | {\"refresh_token\":\"refresh-of-user_a\"}",
+        "fetch GET https://api.artdaddy.app/auth/verify | Authorization: Bearer token-of-user_b; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_b; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://api.artdaddy.app/me | Authorization: Bearer token-of-user_b; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_b; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_b; X-Client-Version: artdaddy@test | -"
+      ],
+      "reports": [
+        "identifyUser [\"user_a\",\"user_a@example.com\"]",
+        "reportAuthStep [\"callback\",{\"ok\":false,\"reason\":\"no_attempt\"}]",
+        "reportAuthStep [\"callback\",{\"ok\":false,\"reason\":\"unrecognized\",\"attempt\":\"abcdefghijkl\",\"ms\":0}]",
+        "reportAuthStep [\"screen\",{\"reason\":\"new\"}]",
+        "reportLaunchOnce []",
+        "resetCreditsExhausted []",
+        "resetInstallId []"
+      ],
+      "marks": {
+        "restored": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_a@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_a</span></button></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><button type=\"button\" title=\"500 / 500 credits used\" class=\"whitespace-nowrap font-medium text-red-400 underline underline-offset-2 hover:text-red-300\">0 cr — Join our Discord to get more</button></div></div><div>home</div>",
+          "where": "/",
+          "storage": {}
+        },
+        "the return link": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_a@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_a</span></button></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><button type=\"button\" title=\"500 / 500 credits used\" class=\"whitespace-nowrap font-medium text-red-400 underline underline-offset-2 hover:text-red-300\">0 cr — Join our Discord to get more</button></div></div><div>home</div>",
+          "where": "/",
+          "storage": {}
+        },
+        "the return link during a sign-in": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_a@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_a</span></button></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><button type=\"button\" title=\"500 / 500 credits used\" class=\"whitespace-nowrap font-medium text-red-400 underline underline-offset-2 hover:text-red-300\">0 cr — Join our Discord to get more</button></div></div><div>home</div>",
+          "where": "/",
+          "storage": {}
+        },
+        "the return link again": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_a@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_a</span></button></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><button type=\"button\" title=\"500 / 500 credits used\" class=\"whitespace-nowrap font-medium text-red-400 underline underline-offset-2 hover:text-red-300\">0 cr — Join our Discord to get more</button></div></div><div>home</div>",
+          "where": "/",
+          "storage": {}
+        },
+        "focus": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_a@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_a</span></button></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><button type=\"button\" title=\"500 / 500 credits used\" class=\"whitespace-nowrap font-medium text-red-400 underline underline-offset-2 hover:text-red-300\">0 cr — Join our Discord to get more</button></div></div><div>home</div>",
+          "where": "/",
+          "storage": {}
+        },
+        "menu": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"true\" title=\"user_a@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_a</span></button><div class=\"fixed inset-0 z-[90]\" aria-hidden=\"true\"></div><div role=\"menu\" class=\"absolute right-0 z-[91] mt-1 w-56 rounded-md border border-edge bg-panel py-1 shadow-2xl\"><div class=\"border-b border-edge px-3 pb-2 pt-1\"><div class=\"truncate text-xs font-medium text-ink\">Name of user_a</div><div class=\"truncate text-[11px] text-ink-dim\">user_a@example.com</div></div><button role=\"menuitem\" class=\"block w-full px-3 py-1.5 text-left text-xs text-neutral-300 hover:bg-neutral-800\">Profile</button><button role=\"menuitem\" class=\"block w-full px-3 py-1.5 text-left text-xs text-neutral-300 hover:bg-neutral-800 disabled:opacity-50\">Sign out</button></div></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><button type=\"button\" title=\"500 / 500 credits used\" class=\"whitespace-nowrap font-medium text-red-400 underline underline-offset-2 hover:text-red-300\">0 cr — Join our Discord to get more</button></div></div><div>home</div>",
+          "where": "/",
+          "storage": {}
+        },
+        "profile": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_a@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_a</span></button></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><button type=\"button\" title=\"500 / 500 credits used\" class=\"whitespace-nowrap font-medium text-red-400 underline underline-offset-2 hover:text-red-300\">0 cr — Join our Discord to get more</button></div></div><div class=\"h-full overflow-auto bg-bg\"><div class=\"mx-auto w-full max-w-2xl px-8 py-10\"><button class=\"text-xs text-ink-dim hover:text-ink\" aria-label=\"Go back\">← Back</button><header class=\"mt-4 flex items-center gap-4\"><div class=\"flex h-16 w-16 items-center justify-center rounded-full bg-neutral-800 text-lg font-semibold text-neutral-200\">N</div><div class=\"min-w-0\"><h1 class=\"truncate text-xl font-semibold text-ink\">Name of user_a</h1><p class=\"truncate text-sm text-ink-dim\">user_a@example.com</p></div></header><section class=\"mt-6 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">Credits</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Remaining</span><span class=\"truncate text-xs text-ink\">0</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Used</span><span class=\"truncate text-xs text-ink\">500</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Limit</span><span class=\"truncate text-xs text-ink\">500</span></div><p class=\"mt-2 text-xs text-red-400\">Out of credits. <span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></p></div></section><section class=\"mt-4 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">About</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">App</span><span class=\"truncate text-xs text-ink\">ArtDaddy</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Version</span><span class=\"truncate text-xs text-ink\">artdaddy@test</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">User id</span><span class=\"truncate text-xs text-ink\">user_a</span></div></div></section><button class=\"px-3 py-1.5 rounded-md text-sm font-medium transition disabled:opacity-40 disabled:cursor-not-allowed bg-red-600/80 hover:bg-red-600 text-white mt-6\">Sign out</button></div></div>",
+          "where": "/profile",
+          "storage": {}
+        },
+        "the way out": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_a@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_a</span></button></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><button type=\"button\" title=\"500 / 500 credits used\" class=\"whitespace-nowrap font-medium text-red-400 underline underline-offset-2 hover:text-red-300\">0 cr — Join our Discord to get more</button></div></div><div class=\"h-full overflow-auto bg-bg\"><div class=\"mx-auto w-full max-w-2xl px-8 py-10\"><button class=\"text-xs text-ink-dim hover:text-ink\" aria-label=\"Go back\">← Back</button><header class=\"mt-4 flex items-center gap-4\"><div class=\"flex h-16 w-16 items-center justify-center rounded-full bg-neutral-800 text-lg font-semibold text-neutral-200\">N</div><div class=\"min-w-0\"><h1 class=\"truncate text-xl font-semibold text-ink\">Name of user_a</h1><p class=\"truncate text-sm text-ink-dim\">user_a@example.com</p></div></header><section class=\"mt-6 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">Credits</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Remaining</span><span class=\"truncate text-xs text-ink\">0</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Used</span><span class=\"truncate text-xs text-ink\">500</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Limit</span><span class=\"truncate text-xs text-ink\">500</span></div><p class=\"mt-2 text-xs text-red-400\">Out of credits. <span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></p></div></section><section class=\"mt-4 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">About</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">App</span><span class=\"truncate text-xs text-ink\">ArtDaddy</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Version</span><span class=\"truncate text-xs text-ink\">artdaddy@test</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">User id</span><span class=\"truncate text-xs text-ink\">user_a</span></div></div></section><button class=\"px-3 py-1.5 rounded-md text-sm font-medium transition disabled:opacity-40 disabled:cursor-not-allowed bg-red-600/80 hover:bg-red-600 text-white mt-6\">Sign out</button></div></div>",
+          "where": "/profile",
+          "storage": {}
+        },
+        "signed out": {
+          "dom": "<div class=\"flex h-full w-full flex-col\"><div class=\"min-h-0 flex-1\"><div class=\"flex h-full w-full items-center justify-center bg-bg p-8\"><div class=\"w-[420px] max-w-full\"><header class=\"flex items-center gap-3\"><img src=\"/icon.png\" alt=\"\" width=\"52\" height=\"52\" class=\"shrink-0 rounded-[13px]\"><div><h1 class=\"text-2xl font-semibold text-ink\">ArtDaddy</h1><p class=\"mt-0.5 text-sm text-ink-dim\">AI video editor</p></div></header><section class=\"mt-6 rounded-lg border border-edge bg-surface p-5\"><h2 class=\"text-sm font-semibold text-ink\">Sign in to continue</h2><p class=\"mt-1 text-sm text-ink-dim\">Signing in opens your browser. Create an account there if you don't have one.</p><button class=\"px-3 py-1.5 rounded-md text-sm font-medium transition disabled:opacity-40 disabled:cursor-not-allowed bg-accent hover:bg-indigo-500 text-white mt-4 w-full\">Log in or sign up</button></section><button class=\"mt-4 flex w-full items-center justify-center gap-2 text-xs text-ink-dim hover:text-ink\"><svg viewBox=\"0 0 127.14 96.36\" aria-hidden=\"true\" class=\"h-3.5 w-3.5\" fill=\"currentColor\"><path d=\"M107.7 8.07A105.15 105.15 0 0 0 81.47 0a72.06 72.06 0 0 0-3.36 6.83 97.68 97.68 0 0 0-29.11 0A72.37 72.37 0 0 0 45.64 0a105.89 105.89 0 0 0-26.25 8.09C2.79 32.65-1.71 56.6.54 80.21a105.73 105.73 0 0 0 32.17 16.15 77.7 77.7 0 0 0 6.89-11.11 68.42 68.42 0 0 1-10.85-5.18c.91-.66 1.8-1.34 2.66-2a75.57 75.57 0 0 0 64.32 0c.87.71 1.76 1.39 2.66 2a68.68 68.68 0 0 1-10.87 5.19 77 77 0 0 0 6.89 11.1 105.25 105.25 0 0 0 32.19-16.14c2.64-27.38-4.51-51.11-18.9-72.14ZM42.45 65.69C36.18 65.69 31 60 31 53s5-12.74 11.43-12.74S54 46 53.89 53s-5.05 12.69-11.44 12.69Zm42.24 0C78.41 65.69 73.25 60 73.25 53s5-12.74 11.44-12.74S96.23 46 96.12 53s-5.04 12.69-11.43 12.69Z\"></path></svg>Join our Discord for support</button></div></div></div></div>",
+          "where": "/profile",
+          "storage": {}
+        },
+        "another account": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_b@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_b</span></button></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><button type=\"button\" title=\"500 / 500 credits used\" class=\"whitespace-nowrap font-medium text-red-400 underline underline-offset-2 hover:text-red-300\">0 cr — Join our Discord to get more</button></div></div><div class=\"h-full overflow-auto bg-bg\"><div class=\"mx-auto w-full max-w-2xl px-8 py-10\"><button class=\"text-xs text-ink-dim hover:text-ink\" aria-label=\"Go back\">← Back</button><header class=\"mt-4 flex items-center gap-4\"><div class=\"flex h-16 w-16 items-center justify-center rounded-full bg-neutral-800 text-lg font-semibold text-neutral-200\">N</div><div class=\"min-w-0\"><h1 class=\"truncate text-xl font-semibold text-ink\">Name of user_b</h1><p class=\"truncate text-sm text-ink-dim\">user_b@example.com</p></div></header><section class=\"mt-6 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">Credits</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Remaining</span><span class=\"truncate text-xs text-ink\">0</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Used</span><span class=\"truncate text-xs text-ink\">500</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Limit</span><span class=\"truncate text-xs text-ink\">500</span></div><p class=\"mt-2 text-xs text-red-400\">Out of credits. <span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></p></div></section><section class=\"mt-4 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">About</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">App</span><span class=\"truncate text-xs text-ink\">ArtDaddy</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Version</span><span class=\"truncate text-xs text-ink\">artdaddy@test</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">User id</span><span class=\"truncate text-xs text-ink\">user_b</span></div></div></section><button class=\"px-3 py-1.5 rounded-md text-sm font-medium transition disabled:opacity-40 disabled:cursor-not-allowed bg-red-600/80 hover:bg-red-600 text-white mt-6\">Sign out</button></div></div>",
+          "where": "/profile",
+          "storage": {}
+        }
+      }
+    },
+    "journey | servers: a reply from the old one landing late, the new one down, then up, then the old one again": {
+      "log": [
+        "fetch GET https://a.billing-off.test/auth/verify | Authorization: Bearer token-of-user_a; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://a.billing-off.test/usage | Authorization: Bearer token-of-user_a; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://a.billing-off.test/me | Authorization: Bearer token-of-user_a; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://a.billing-off.test/usage | Authorization: Bearer token-of-user_a; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://a.billing-off.test/usage | Authorization: Bearer token-of-user_a; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://b.billing-off.test/auth/verify | Authorization: Bearer token-of-user_a; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://b.billing-off.test/auth/verify | Authorization: Bearer token-of-user_a; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://b.billing-off.test/usage | Authorization: Bearer token-of-user_a; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://b.billing-off.test/me | Authorization: Bearer token-of-user_a; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://a.billing-off.test/auth/verify | Authorization: Bearer token-of-user_a; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://a.billing-off.test/usage | Authorization: Bearer token-of-user_a; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://a.billing-off.test/me | Authorization: Bearer token-of-user_a; X-Client-Version: artdaddy@test | -"
+      ],
+      "reports": [
+        "identifyUser [\"user_a\",\"user_a@example.com\"]",
+        "reportLaunchOnce []"
+      ],
+      "marks": {
+        "on A": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_a@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_a</span></button></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><span class=\"tabular-nums text-neutral-400\" title=\"112 / 500 credits used (24 reserved for generations in progress)\">388 cr left</span></div></div><div>home</div>",
+          "where": "/",
+          "storage": {
+            "artdaddy.api_base": "https://a.billing-off.test"
+          }
+        },
+        "on B, down, after A's late reply": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_a@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_a</span></button></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><button type=\"button\" title=\"500 / 500 credits used\" class=\"whitespace-nowrap font-medium text-red-400 underline underline-offset-2 hover:text-red-300\">0 cr — Join our Discord to get more</button></div></div><div>home</div>",
+          "where": "/",
+          "storage": {
+            "artdaddy.api_base": "https://b.billing-off.test"
+          }
+        },
+        "on B, up": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_a@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_a</span></button></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><span class=\"tabular-nums text-neutral-400\" title=\"112 / 500 credits used (24 reserved for generations in progress)\">388 cr left</span></div></div><div>home</div>",
+          "where": "/",
+          "storage": {
+            "artdaddy.api_base": "https://b.billing-off.test"
+          }
+        },
+        "back on A": {
+          "dom": "<div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_a@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_a</span></button></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><button type=\"button\" title=\"500 / 500 credits used\" class=\"whitespace-nowrap font-medium text-red-400 underline underline-offset-2 hover:text-red-300\">0 cr — Join our Discord to get more</button></div></div><div>home</div>",
+          "where": "/",
+          "storage": {
+            "artdaddy.api_base": "https://a.billing-off.test"
+          }
+        }
+      }
+    },
+    "journey | the app parked at /billing through a change of server and a sign-out": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/auth/verify | Authorization: Bearer token-of-user_a | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_a | -",
+        "fetch GET https://api.artdaddy.app/me | Authorization: Bearer token-of-user_a | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_a | -",
+        "fetch GET https://api.artdaddy.app/auth/verify | Authorization: Bearer token-of-user_b | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_b | -",
+        "fetch GET https://api.artdaddy.app/me | Authorization: Bearer token-of-user_b | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_b | -"
+      ],
+      "reports": [
+        "reportAuthStep [\"screen\",{\"reason\":\"new\"}]",
+        "resetCreditsExhausted []",
+        "resetCreditsExhausted []"
+      ],
+      "marks": {
+        "at /billing": {
+          "dom": "<div class=\"h-full\" aria-hidden=\"false\"><div class=\"flex h-full flex-col\"><input type=\"file\" accept=\"image/*,video/*,audio/*\" multiple=\"\" class=\"hidden\"><div class=\"flex h-7 shrink-0 items-center gap-0.5 border-b border-edge bg-neutral-950 px-2 text-[12px] text-neutral-300 select-none\"><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">File</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Edit</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">View</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Window</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Help</button></div><button title=\"Join the ArtDaddy Discord\" class=\"flex items-center gap-1.5 rounded px-2 py-0.5 text-neutral-300 hover:bg-neutral-800 hover:text-[#5865F2]\"><svg viewBox=\"0 0 127.14 96.36\" aria-hidden=\"true\" class=\"h-3 w-3\" fill=\"currentColor\"><path d=\"M107.7 8.07A105.15 105.15 0 0 0 81.47 0a72.06 72.06 0 0 0-3.36 6.83 97.68 97.68 0 0 0-29.11 0A72.37 72.37 0 0 0 45.64 0a105.89 105.89 0 0 0-26.25 8.09C2.79 32.65-1.71 56.6.54 80.21a105.73 105.73 0 0 0 32.17 16.15 77.7 77.7 0 0 0 6.89-11.11 68.42 68.42 0 0 1-10.85-5.18c.91-.66 1.8-1.34 2.66-2a75.57 75.57 0 0 0 64.32 0c.87.71 1.76 1.39 2.66 2a68.68 68.68 0 0 1-10.87 5.19 77 77 0 0 0 6.89 11.1 105.25 105.25 0 0 0 32.19-16.14c2.64-27.38-4.51-51.11-18.9-72.14ZM42.45 65.69C36.18 65.69 31 60 31 53s5-12.74 11.43-12.74S54 46 53.89 53s-5.05 12.69-11.44 12.69Zm42.24 0C78.41 65.69 73.25 60 73.25 53s5-12.74 11.44-12.74S96.23 46 96.12 53s-5.04 12.69-11.43 12.69Z\"></path></svg>Discord</button><div class=\"ml-auto flex min-w-0 items-center gap-1 [&amp;>*]:shrink-0\"><div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_a@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_a</span></button></div></div></div><div class=\"min-h-0 flex-1\"></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><span class=\"tabular-nums text-neutral-400\" title=\"112 / 500 credits used (24 reserved for generations in progress)\">388 cr left</span></div></div></div></div>",
+          "where": "/billing",
+          "storage": {}
+        },
+        "after the change of server": {
+          "dom": "<div class=\"flex h-full w-full flex-col\"><div class=\"min-h-0 flex-1\"><div class=\"flex h-full w-full items-center justify-center bg-bg p-8\"><div class=\"w-[420px] max-w-full\"><header class=\"flex items-center gap-3\"><img src=\"/icon.png\" alt=\"\" width=\"52\" height=\"52\" class=\"shrink-0 rounded-[13px]\"><div><h1 class=\"text-2xl font-semibold text-ink\">ArtDaddy</h1><p class=\"mt-0.5 text-sm text-ink-dim\">AI video editor</p></div></header><section class=\"mt-6 rounded-lg border border-edge bg-surface p-5\"><h2 class=\"text-sm font-semibold text-ink\">Open the desktop app</h2><p class=\"mt-1 text-sm text-ink-dim\">Sign-in uses a system-browser handoff that only the desktop app can receive, so it cannot be completed here.</p></section><button class=\"mt-4 flex w-full items-center justify-center gap-2 text-xs text-ink-dim hover:text-ink\"><svg viewBox=\"0 0 127.14 96.36\" aria-hidden=\"true\" class=\"h-3.5 w-3.5\" fill=\"currentColor\"><path d=\"M107.7 8.07A105.15 105.15 0 0 0 81.47 0a72.06 72.06 0 0 0-3.36 6.83 97.68 97.68 0 0 0-29.11 0A72.37 72.37 0 0 0 45.64 0a105.89 105.89 0 0 0-26.25 8.09C2.79 32.65-1.71 56.6.54 80.21a105.73 105.73 0 0 0 32.17 16.15 77.7 77.7 0 0 0 6.89-11.11 68.42 68.42 0 0 1-10.85-5.18c.91-.66 1.8-1.34 2.66-2a75.57 75.57 0 0 0 64.32 0c.87.71 1.76 1.39 2.66 2a68.68 68.68 0 0 1-10.87 5.19 77 77 0 0 0 6.89 11.1 105.25 105.25 0 0 0 32.19-16.14c2.64-27.38-4.51-51.11-18.9-72.14ZM42.45 65.69C36.18 65.69 31 60 31 53s5-12.74 11.43-12.74S54 46 53.89 53s-5.05 12.69-11.44 12.69Zm42.24 0C78.41 65.69 73.25 60 73.25 53s5-12.74 11.44-12.74S96.23 46 96.12 53s-5.04 12.69-11.43 12.69Z\"></path></svg>Join our Discord for support</button></div></div></div></div>",
+          "where": "/billing",
+          "storage": {
+            "artdaddy.api_base": "https://b.billing-off.test"
+          }
+        },
+        "another account": {
+          "dom": "<div class=\"h-full\" aria-hidden=\"false\"><div class=\"flex h-full flex-col\"><input type=\"file\" accept=\"image/*,video/*,audio/*\" multiple=\"\" class=\"hidden\"><div class=\"flex h-7 shrink-0 items-center gap-0.5 border-b border-edge bg-neutral-950 px-2 text-[12px] text-neutral-300 select-none\"><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">File</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Edit</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">View</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Window</button></div><div class=\"relative\"><button class=\"rounded px-2 py-0.5 hover:bg-neutral-800\">Help</button></div><button title=\"Join the ArtDaddy Discord\" class=\"flex items-center gap-1.5 rounded px-2 py-0.5 text-neutral-300 hover:bg-neutral-800 hover:text-[#5865F2]\"><svg viewBox=\"0 0 127.14 96.36\" aria-hidden=\"true\" class=\"h-3 w-3\" fill=\"currentColor\"><path d=\"M107.7 8.07A105.15 105.15 0 0 0 81.47 0a72.06 72.06 0 0 0-3.36 6.83 97.68 97.68 0 0 0-29.11 0A72.37 72.37 0 0 0 45.64 0a105.89 105.89 0 0 0-26.25 8.09C2.79 32.65-1.71 56.6.54 80.21a105.73 105.73 0 0 0 32.17 16.15 77.7 77.7 0 0 0 6.89-11.11 68.42 68.42 0 0 1-10.85-5.18c.91-.66 1.8-1.34 2.66-2a75.57 75.57 0 0 0 64.32 0c.87.71 1.76 1.39 2.66 2a68.68 68.68 0 0 1-10.87 5.19 77 77 0 0 0 6.89 11.1 105.25 105.25 0 0 0 32.19-16.14c2.64-27.38-4.51-51.11-18.9-72.14ZM42.45 65.69C36.18 65.69 31 60 31 53s5-12.74 11.43-12.74S54 46 53.89 53s-5.05 12.69-11.44 12.69Zm42.24 0C78.41 65.69 73.25 60 73.25 53s5-12.74 11.44-12.74S96.23 46 96.12 53s-5.04 12.69-11.43 12.69Z\"></path></svg>Discord</button><div class=\"ml-auto flex min-w-0 items-center gap-1 [&amp;>*]:shrink-0\"><div class=\"relative\"><button aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"user_b@example.com\" class=\"flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800\"><span class=\"flex h-5 w-5 items-center justify-center rounded-full bg-neutral-700 text-[9px] font-semibold text-neutral-200\">NO</span><span class=\"max-w-[120px] truncate\">Name of user_b</span></button></div></div></div><div class=\"min-h-0 flex-1\"></div><div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><span class=\"tabular-nums text-neutral-400\" title=\"112 / 500 credits used (24 reserved for generations in progress)\">388 cr left</span></div></div></div></div>",
+          "where": "/billing",
+          "storage": {}
+        }
+      }
+    },
+    "out-of-credits offer | balance": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -",
+        "desktop open_community_link {\"url\":\"https://discord.gg/cQqZfchard\"}"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span>",
+          "where": null,
+          "storage": {}
+        },
+        "pressed": {
+          "dom": "<span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span>",
+          "where": null,
+          "storage": {}
+        }
+      }
+    },
+    "out-of-credits offer | not metered": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -",
+        "desktop open_community_link {\"url\":\"https://discord.gg/cQqZfchard\"}"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span>",
+          "where": null,
+          "storage": {}
+        },
+        "pressed": {
+          "dom": "<span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span>",
+          "where": null,
+          "storage": {}
+        }
+      }
+    },
+    "out-of-credits offer | out of credits": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -",
+        "desktop open_community_link {\"url\":\"https://discord.gg/cQqZfchard\"}"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span>",
+          "where": null,
+          "storage": {}
+        },
+        "pressed": {
+          "dom": "<span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span>",
+          "where": null,
+          "storage": {}
+        }
+      }
+    },
+    "out-of-credits offer | paused for everyone": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -",
+        "desktop open_community_link {\"url\":\"https://discord.gg/cQqZfchard\"}"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span>",
+          "where": null,
+          "storage": {}
+        },
+        "pressed": {
+          "dom": "<span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span>",
+          "where": null,
+          "storage": {}
+        }
+      }
+    },
+    "out-of-credits offer | refused": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -",
+        "desktop open_community_link {\"url\":\"https://discord.gg/cQqZfchard\"}"
+      ],
+      "reports": [
+        "reportCreditsExhausted [\"user limit: 500/500\"]"
+      ],
+      "marks": {
+        "shown": {
+          "dom": "<span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span>",
+          "where": null,
+          "storage": {}
+        },
+        "pressed": {
+          "dom": "<span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span>",
+          "where": null,
+          "storage": {}
+        }
+      }
+    },
+    "profile page | balance": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"h-full overflow-auto bg-bg\"><div class=\"mx-auto w-full max-w-2xl px-8 py-10\"><button class=\"text-xs text-ink-dim hover:text-ink\" aria-label=\"Go back\">← Back</button><header class=\"mt-4 flex items-center gap-4\"><div class=\"flex h-16 w-16 items-center justify-center rounded-full bg-neutral-800 text-lg font-semibold text-neutral-200\">A</div><div class=\"min-w-0\"><h1 class=\"truncate text-xl font-semibold text-ink\">Alice Example</h1><p class=\"truncate text-sm text-ink-dim\">alice@example.com</p></div></header><section class=\"mt-6 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">Credits</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Remaining</span><span class=\"truncate text-xs text-ink\">388</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Used</span><span class=\"truncate text-xs text-ink\">112</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Limit</span><span class=\"truncate text-xs text-ink\">500</span></div></div></section><section class=\"mt-4 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">About</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">App</span><span class=\"truncate text-xs text-ink\">ArtDaddy</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Version</span><span class=\"truncate text-xs text-ink\">artdaddy@test</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">User id</span><span class=\"truncate text-xs text-ink\">user_abc</span></div></div></section><button class=\"px-3 py-1.5 rounded-md text-sm font-medium transition disabled:opacity-40 disabled:cursor-not-allowed bg-red-600/80 hover:bg-red-600 text-white mt-6\">Sign out</button></div></div>",
+          "where": "/profile",
+          "storage": {}
+        },
+        "pressed": {
+          "dom": "<div class=\"h-full overflow-auto bg-bg\"><div class=\"mx-auto w-full max-w-2xl px-8 py-10\"><button class=\"text-xs text-ink-dim hover:text-ink\" aria-label=\"Go back\">← Back</button><header class=\"mt-4 flex items-center gap-4\"><div class=\"flex h-16 w-16 items-center justify-center rounded-full bg-neutral-800 text-lg font-semibold text-neutral-200\">A</div><div class=\"min-w-0\"><h1 class=\"truncate text-xl font-semibold text-ink\">Alice Example</h1><p class=\"truncate text-sm text-ink-dim\">alice@example.com</p></div></header><section class=\"mt-6 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">Credits</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Remaining</span><span class=\"truncate text-xs text-ink\">388</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Used</span><span class=\"truncate text-xs text-ink\">112</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Limit</span><span class=\"truncate text-xs text-ink\">500</span></div></div></section><section class=\"mt-4 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">About</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">App</span><span class=\"truncate text-xs text-ink\">ArtDaddy</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Version</span><span class=\"truncate text-xs text-ink\">artdaddy@test</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">User id</span><span class=\"truncate text-xs text-ink\">user_abc</span></div></div></section><button class=\"px-3 py-1.5 rounded-md text-sm font-medium transition disabled:opacity-40 disabled:cursor-not-allowed bg-red-600/80 hover:bg-red-600 text-white mt-6\">Sign out</button></div></div>",
+          "where": "/profile",
+          "storage": {}
+        }
+      }
+    },
+    "profile page | not metered": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"h-full overflow-auto bg-bg\"><div class=\"mx-auto w-full max-w-2xl px-8 py-10\"><button class=\"text-xs text-ink-dim hover:text-ink\" aria-label=\"Go back\">← Back</button><header class=\"mt-4 flex items-center gap-4\"><div class=\"flex h-16 w-16 items-center justify-center rounded-full bg-neutral-800 text-lg font-semibold text-neutral-200\">A</div><div class=\"min-w-0\"><h1 class=\"truncate text-xl font-semibold text-ink\">Alice Example</h1><p class=\"truncate text-sm text-ink-dim\">alice@example.com</p></div></header><section class=\"mt-6 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">Credits</h2><p class=\"mt-1 text-xs text-ink-dim\">This account is not metered.</p></section><section class=\"mt-4 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">About</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">App</span><span class=\"truncate text-xs text-ink\">ArtDaddy</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Version</span><span class=\"truncate text-xs text-ink\">artdaddy@test</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">User id</span><span class=\"truncate text-xs text-ink\">user_abc</span></div></div></section><button class=\"px-3 py-1.5 rounded-md text-sm font-medium transition disabled:opacity-40 disabled:cursor-not-allowed bg-red-600/80 hover:bg-red-600 text-white mt-6\">Sign out</button></div></div>",
+          "where": "/profile",
+          "storage": {}
+        },
+        "pressed": {
+          "dom": "<div class=\"h-full overflow-auto bg-bg\"><div class=\"mx-auto w-full max-w-2xl px-8 py-10\"><button class=\"text-xs text-ink-dim hover:text-ink\" aria-label=\"Go back\">← Back</button><header class=\"mt-4 flex items-center gap-4\"><div class=\"flex h-16 w-16 items-center justify-center rounded-full bg-neutral-800 text-lg font-semibold text-neutral-200\">A</div><div class=\"min-w-0\"><h1 class=\"truncate text-xl font-semibold text-ink\">Alice Example</h1><p class=\"truncate text-sm text-ink-dim\">alice@example.com</p></div></header><section class=\"mt-6 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">Credits</h2><p class=\"mt-1 text-xs text-ink-dim\">This account is not metered.</p></section><section class=\"mt-4 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">About</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">App</span><span class=\"truncate text-xs text-ink\">ArtDaddy</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Version</span><span class=\"truncate text-xs text-ink\">artdaddy@test</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">User id</span><span class=\"truncate text-xs text-ink\">user_abc</span></div></div></section><button class=\"px-3 py-1.5 rounded-md text-sm font-medium transition disabled:opacity-40 disabled:cursor-not-allowed bg-red-600/80 hover:bg-red-600 text-white mt-6\">Sign out</button></div></div>",
+          "where": "/profile",
+          "storage": {}
+        }
+      }
+    },
+    "profile page | out of credits": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -",
+        "desktop open_community_link {\"url\":\"https://discord.gg/cQqZfchard\"}"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"h-full overflow-auto bg-bg\"><div class=\"mx-auto w-full max-w-2xl px-8 py-10\"><button class=\"text-xs text-ink-dim hover:text-ink\" aria-label=\"Go back\">← Back</button><header class=\"mt-4 flex items-center gap-4\"><div class=\"flex h-16 w-16 items-center justify-center rounded-full bg-neutral-800 text-lg font-semibold text-neutral-200\">A</div><div class=\"min-w-0\"><h1 class=\"truncate text-xl font-semibold text-ink\">Alice Example</h1><p class=\"truncate text-sm text-ink-dim\">alice@example.com</p></div></header><section class=\"mt-6 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">Credits</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Remaining</span><span class=\"truncate text-xs text-ink\">0</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Used</span><span class=\"truncate text-xs text-ink\">500</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Limit</span><span class=\"truncate text-xs text-ink\">500</span></div><p class=\"mt-2 text-xs text-red-400\">Out of credits. <span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></p></div></section><section class=\"mt-4 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">About</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">App</span><span class=\"truncate text-xs text-ink\">ArtDaddy</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Version</span><span class=\"truncate text-xs text-ink\">artdaddy@test</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">User id</span><span class=\"truncate text-xs text-ink\">user_abc</span></div></div></section><button class=\"px-3 py-1.5 rounded-md text-sm font-medium transition disabled:opacity-40 disabled:cursor-not-allowed bg-red-600/80 hover:bg-red-600 text-white mt-6\">Sign out</button></div></div>",
+          "where": "/profile",
+          "storage": {}
+        },
+        "pressed": {
+          "dom": "<div class=\"h-full overflow-auto bg-bg\"><div class=\"mx-auto w-full max-w-2xl px-8 py-10\"><button class=\"text-xs text-ink-dim hover:text-ink\" aria-label=\"Go back\">← Back</button><header class=\"mt-4 flex items-center gap-4\"><div class=\"flex h-16 w-16 items-center justify-center rounded-full bg-neutral-800 text-lg font-semibold text-neutral-200\">A</div><div class=\"min-w-0\"><h1 class=\"truncate text-xl font-semibold text-ink\">Alice Example</h1><p class=\"truncate text-sm text-ink-dim\">alice@example.com</p></div></header><section class=\"mt-6 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">Credits</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Remaining</span><span class=\"truncate text-xs text-ink\">0</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Used</span><span class=\"truncate text-xs text-ink\">500</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Limit</span><span class=\"truncate text-xs text-ink\">500</span></div><p class=\"mt-2 text-xs text-red-400\">Out of credits. <span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></p></div></section><section class=\"mt-4 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">About</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">App</span><span class=\"truncate text-xs text-ink\">ArtDaddy</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Version</span><span class=\"truncate text-xs text-ink\">artdaddy@test</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">User id</span><span class=\"truncate text-xs text-ink\">user_abc</span></div></div></section><button class=\"px-3 py-1.5 rounded-md text-sm font-medium transition disabled:opacity-40 disabled:cursor-not-allowed bg-red-600/80 hover:bg-red-600 text-white mt-6\">Sign out</button></div></div>",
+          "where": "/profile",
+          "storage": {}
+        }
+      }
+    },
+    "profile page | paused for everyone": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"h-full overflow-auto bg-bg\"><div class=\"mx-auto w-full max-w-2xl px-8 py-10\"><button class=\"text-xs text-ink-dim hover:text-ink\" aria-label=\"Go back\">← Back</button><header class=\"mt-4 flex items-center gap-4\"><div class=\"flex h-16 w-16 items-center justify-center rounded-full bg-neutral-800 text-lg font-semibold text-neutral-200\">A</div><div class=\"min-w-0\"><h1 class=\"truncate text-xl font-semibold text-ink\">Alice Example</h1><p class=\"truncate text-sm text-ink-dim\">alice@example.com</p></div></header><section class=\"mt-6 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">Credits</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Remaining</span><span class=\"truncate text-xs text-ink\">380</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Used</span><span class=\"truncate text-xs text-ink\">120</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Limit</span><span class=\"truncate text-xs text-ink\">500</span></div><p class=\"mt-2 text-xs text-red-400\">AI generation is paused for everyone right now.</p></div></section><section class=\"mt-4 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">About</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">App</span><span class=\"truncate text-xs text-ink\">ArtDaddy</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Version</span><span class=\"truncate text-xs text-ink\">artdaddy@test</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">User id</span><span class=\"truncate text-xs text-ink\">user_abc</span></div></div></section><button class=\"px-3 py-1.5 rounded-md text-sm font-medium transition disabled:opacity-40 disabled:cursor-not-allowed bg-red-600/80 hover:bg-red-600 text-white mt-6\">Sign out</button></div></div>",
+          "where": "/profile",
+          "storage": {}
+        },
+        "pressed": {
+          "dom": "<div class=\"h-full overflow-auto bg-bg\"><div class=\"mx-auto w-full max-w-2xl px-8 py-10\"><button class=\"text-xs text-ink-dim hover:text-ink\" aria-label=\"Go back\">← Back</button><header class=\"mt-4 flex items-center gap-4\"><div class=\"flex h-16 w-16 items-center justify-center rounded-full bg-neutral-800 text-lg font-semibold text-neutral-200\">A</div><div class=\"min-w-0\"><h1 class=\"truncate text-xl font-semibold text-ink\">Alice Example</h1><p class=\"truncate text-sm text-ink-dim\">alice@example.com</p></div></header><section class=\"mt-6 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">Credits</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Remaining</span><span class=\"truncate text-xs text-ink\">380</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Used</span><span class=\"truncate text-xs text-ink\">120</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Limit</span><span class=\"truncate text-xs text-ink\">500</span></div><p class=\"mt-2 text-xs text-red-400\">AI generation is paused for everyone right now.</p></div></section><section class=\"mt-4 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">About</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">App</span><span class=\"truncate text-xs text-ink\">ArtDaddy</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Version</span><span class=\"truncate text-xs text-ink\">artdaddy@test</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">User id</span><span class=\"truncate text-xs text-ink\">user_abc</span></div></div></section><button class=\"px-3 py-1.5 rounded-md text-sm font-medium transition disabled:opacity-40 disabled:cursor-not-allowed bg-red-600/80 hover:bg-red-600 text-white mt-6\">Sign out</button></div></div>",
+          "where": "/profile",
+          "storage": {}
+        }
+      }
+    },
+    "profile page | refused": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -",
+        "desktop open_community_link {\"url\":\"https://discord.gg/cQqZfchard\"}"
+      ],
+      "reports": [
+        "reportCreditsExhausted [\"user limit: 500/500\"]"
+      ],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"h-full overflow-auto bg-bg\"><div class=\"mx-auto w-full max-w-2xl px-8 py-10\"><button class=\"text-xs text-ink-dim hover:text-ink\" aria-label=\"Go back\">← Back</button><header class=\"mt-4 flex items-center gap-4\"><div class=\"flex h-16 w-16 items-center justify-center rounded-full bg-neutral-800 text-lg font-semibold text-neutral-200\">A</div><div class=\"min-w-0\"><h1 class=\"truncate text-xl font-semibold text-ink\">Alice Example</h1><p class=\"truncate text-sm text-ink-dim\">alice@example.com</p></div></header><section class=\"mt-6 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">Credits</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Remaining</span><span class=\"truncate text-xs text-ink\">0</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Used</span><span class=\"truncate text-xs text-ink\">500</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Limit</span><span class=\"truncate text-xs text-ink\">500</span></div><p class=\"mt-2 text-xs text-red-400\">Out of credits. <span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></p></div></section><section class=\"mt-4 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">About</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">App</span><span class=\"truncate text-xs text-ink\">ArtDaddy</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Version</span><span class=\"truncate text-xs text-ink\">artdaddy@test</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">User id</span><span class=\"truncate text-xs text-ink\">user_abc</span></div></div></section><button class=\"px-3 py-1.5 rounded-md text-sm font-medium transition disabled:opacity-40 disabled:cursor-not-allowed bg-red-600/80 hover:bg-red-600 text-white mt-6\">Sign out</button></div></div>",
+          "where": "/profile",
+          "storage": {}
+        },
+        "pressed": {
+          "dom": "<div class=\"h-full overflow-auto bg-bg\"><div class=\"mx-auto w-full max-w-2xl px-8 py-10\"><button class=\"text-xs text-ink-dim hover:text-ink\" aria-label=\"Go back\">← Back</button><header class=\"mt-4 flex items-center gap-4\"><div class=\"flex h-16 w-16 items-center justify-center rounded-full bg-neutral-800 text-lg font-semibold text-neutral-200\">A</div><div class=\"min-w-0\"><h1 class=\"truncate text-xl font-semibold text-ink\">Alice Example</h1><p class=\"truncate text-sm text-ink-dim\">alice@example.com</p></div></header><section class=\"mt-6 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">Credits</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Remaining</span><span class=\"truncate text-xs text-ink\">0</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Used</span><span class=\"truncate text-xs text-ink\">500</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Limit</span><span class=\"truncate text-xs text-ink\">500</span></div><p class=\"mt-2 text-xs text-red-400\">Out of credits. <span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></p></div></section><section class=\"mt-4 rounded-lg border border-edge bg-surface p-4\"><h2 class=\"text-sm font-semibold text-ink\">About</h2><div class=\"mt-2\"><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">App</span><span class=\"truncate text-xs text-ink\">ArtDaddy</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">Version</span><span class=\"truncate text-xs text-ink\">artdaddy@test</span></div><div class=\"flex items-baseline justify-between gap-4 py-1.5\"><span class=\"text-xs text-ink-dim\">User id</span><span class=\"truncate text-xs text-ink\">user_abc</span></div></div></section><button class=\"px-3 py-1.5 rounded-md text-sm font-medium transition disabled:opacity-40 disabled:cursor-not-allowed bg-red-600/80 hover:bg-red-600 text-white mt-6\">Sign out</button></div></div>",
+          "where": "/profile",
+          "storage": {}
+        }
+      }
+    },
+    "status bar | balance": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><span class=\"tabular-nums text-neutral-400\" title=\"112 / 500 credits used (24 reserved for generations in progress)\">388 cr left</span></div></div>",
+          "where": null,
+          "storage": {}
+        },
+        "pressed": {
+          "dom": "<div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><span class=\"tabular-nums text-neutral-400\" title=\"112 / 500 credits used (24 reserved for generations in progress)\">388 cr left</span></div></div>",
+          "where": null,
+          "storage": {}
+        }
+      }
+    },
+    "status bar | not metered": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"></div></div>",
+          "where": null,
+          "storage": {}
+        },
+        "pressed": {
+          "dom": "<div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"></div></div>",
+          "where": null,
+          "storage": {}
+        }
+      }
+    },
+    "status bar | out of credits": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -",
+        "desktop open_community_link {\"url\":\"https://discord.gg/cQqZfchard\"}"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><button type=\"button\" title=\"500 / 500 credits used\" class=\"whitespace-nowrap font-medium text-red-400 underline underline-offset-2 hover:text-red-300\">0 cr — Join our Discord to get more</button></div></div>",
+          "where": null,
+          "storage": {}
+        },
+        "pressed": {
+          "dom": "<div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><button type=\"button\" title=\"500 / 500 credits used\" class=\"whitespace-nowrap font-medium text-red-400 underline underline-offset-2 hover:text-red-300\">0 cr — Join our Discord to get more</button></div></div>",
+          "where": null,
+          "storage": {}
+        }
+      }
+    },
+    "status bar | paused for everyone": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><span class=\"tabular-nums text-amber-400\" title=\"AI generation is paused for everyone right now.\">AI paused - 380 cr left</span></div></div>",
+          "where": null,
+          "storage": {}
+        },
+        "pressed": {
+          "dom": "<div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><span class=\"tabular-nums text-amber-400\" title=\"AI generation is paused for everyone right now.\">AI paused - 380 cr left</span></div></div>",
+          "where": null,
+          "storage": {}
+        }
+      }
+    },
+    "status bar | refused": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -",
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -",
+        "desktop open_community_link {\"url\":\"https://discord.gg/cQqZfchard\"}"
+      ],
+      "reports": [
+        "reportCreditsExhausted [\"user limit: 500/500\"]"
+      ],
+      "marks": {
+        "shown": {
+          "dom": "<div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><button type=\"button\" title=\"500 / 500 credits used\" class=\"whitespace-nowrap font-medium text-red-400 underline underline-offset-2 hover:text-red-300\">0 cr — Join our Discord to get more</button></div></div>",
+          "where": null,
+          "storage": {}
+        },
+        "pressed": {
+          "dom": "<div data-testid=\"status-bar\" role=\"group\" aria-label=\"status bar\" class=\"relative z-10 flex h-6 shrink-0 select-none items-center gap-2 border-t border-edge bg-neutral-950 px-2 text-[11px] text-neutral-400\"><div class=\"flex min-w-0 items-center gap-2\"></div><div class=\"ml-auto flex shrink-0 items-center gap-2\"><button type=\"button\" title=\"500 / 500 credits used\" class=\"whitespace-nowrap font-medium text-red-400 underline underline-offset-2 hover:text-red-300\">0 cr — Join our Discord to get more</button></div></div>",
+          "where": null,
+          "storage": {}
+        }
+      }
+    },
+    "tool row | balance": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"text-xs\"><button class=\"flex w-full items-center gap-1.5 text-left text-neutral-400 hover:text-neutral-200\" aria-expanded=\"false\"><span class=\"text-neutral-600\">▸</span><span class=\"text-red-400\">✗</span><span class=\"truncate\">Couldn't generate an image</span></button><div class=\"mt-0.5 pl-5 text-red-300/80\">Out of credits. <span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></div></div>",
+          "where": null,
+          "storage": {}
+        }
+      }
+    },
+    "tool row | not metered": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"text-xs\"><button class=\"flex w-full items-center gap-1.5 text-left text-neutral-400 hover:text-neutral-200\" aria-expanded=\"false\"><span class=\"text-neutral-600\">▸</span><span class=\"text-red-400\">✗</span><span class=\"truncate\">Couldn't generate an image</span></button><div class=\"mt-0.5 pl-5 text-red-300/80\">Out of credits. <span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></div></div>",
+          "where": null,
+          "storage": {}
+        }
+      }
+    },
+    "tool row | out of credits": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"text-xs\"><button class=\"flex w-full items-center gap-1.5 text-left text-neutral-400 hover:text-neutral-200\" aria-expanded=\"false\"><span class=\"text-neutral-600\">▸</span><span class=\"text-red-400\">✗</span><span class=\"truncate\">Couldn't generate an image</span></button><div class=\"mt-0.5 pl-5 text-red-300/80\">Out of credits. <span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></div></div>",
+          "where": null,
+          "storage": {}
+        }
+      }
+    },
+    "tool row | paused for everyone": {
+      "log": [
+        "fetch GET https://api.artdaddy.app/usage | Authorization: Bearer token-of-user_abc; X-Client-Version: artdaddy@test | -"
+      ],
+      "reports": [],
+      "marks": {
+        "shown": {
+          "dom": "<div class=\"text-xs\"><button class=\"flex w-full items-center gap-1.5 text-left text-neutral-400 hover:text-neutral-200\" aria-expanded=\"false\"><span class=\"text-neutral-600\">▸</span><span class=\"text-red-400\">✗</span><span class=\"truncate\">Couldn't generate an image</span></button><div class=\"mt-0.5 pl-5 text-red-300/80\">Out of credits. <span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></div></div>",
+          "where": null,
+          "storage": {}
+        }
+      }
+    }
+  }
+}

@@ -6,6 +6,7 @@
 import { useEffect, useId, useState, useSyncExternalStore } from "react";
 
 import { creditsTitle, formatCredits, getUsage, refreshUsage, subscribeUsage } from "../api/usage";
+import { requestBillingScreen } from "../billing/returnLink";
 import { openDiscord } from "../lib/community";
 import { CREDITS_PAUSED } from "../lib/outOfCredits";
 import {
@@ -173,8 +174,18 @@ function Credits(): JSX.Element | null {
     );
   if (usage.over)
     // At zero the number is the least useful thing we can show: it states the dead end
-    // without the way out, which is the one thing someone stuck here needs.
-    return (
+    // without the way out, which is the one thing someone stuck here needs. Where the server says
+    // paid plans are open for the account, that is the plans screen; otherwise the Discord.
+    return usage.billing !== undefined ? (
+      <button
+        type="button"
+        onClick={() => requestBillingScreen("open")}
+        title={creditsTitle(usage)}
+        className="whitespace-nowrap font-medium text-red-400 underline underline-offset-2 hover:text-red-300"
+      >
+        0 cr — Get more credits
+      </button>
+    ) : (
       <button
         type="button"
         onClick={() => void openDiscord()}
