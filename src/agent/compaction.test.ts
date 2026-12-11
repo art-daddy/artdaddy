@@ -2,6 +2,7 @@
 // clears, how big the next request is, and the facts a compaction keeps. The parts are built as the agent loop writes
 // them (loop.ts): a tool call with its round, and a result spread for the chat with what the model saw whole under
 // model_result and the frames it was shown.
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
 import type { TranscriptPart } from "../api/types";
@@ -11,6 +12,7 @@ import {
   CARRY_MAX_CHARS,
   CHAT_POINTER,
   COMPACTION_PART,
+  CONTEXT_TOO_LONG,
   DEFAULT_OVERHEAD_TOKENS,
   FRAME_TOKENS,
   LEAD_HEAD,
@@ -28,12 +30,17 @@ import {
   historyUnits,
   historyView,
   isCalibration,
+  isCutReply,
   isHiddenCompaction,
   isTooLongPart,
+  keepStreamedText,
   lastAppliedTurn,
   leadText,
   modelLabel,
   parseCompactReply,
+  refusalCost,
+  refusedForFree,
+  refusedWindow,
   requestUnits,
   sessionAfterCompaction,
   sessionAfterUndo,
@@ -1367,6 +1374,199 @@ describe("the too-long refusal: modelLabel, tooLongSentence, isTooLongPart", () 
     expect(isTooLongPart({ kind: "text", text: "Too long", error_code: "context_too_long" })).toBe(
       false,
     );
+  });
+});
+
+// After the server's round 2 (art-daddy/Akaru#50): a refusal can come before any model call (free) or after one ran
+// (charged, or of a cost not known). What a refusal cost decides whether the app may send the round again by itself, what
+// the card says, and what happens to the text the stream showed.
+describe("what a too-long refusal cost: refusalCost, refusedForFree", () => {
+  const ran = { window: 272_000, reply_reserve: 32_768, input_tokens: 231_000, continued: 1 };
+  const refusal = (fields: Record<string, unknown>) => ({
+    kind: "error",
+    error_code: CONTEXT_TOO_LONG,
+    ...fields,
+  });
+
+  it.each<[string, Record<string, unknown>, { ran: boolean; credits: number | null }, boolean]>([
+    [
+      "before any call: nothing booked, no account of the window",
+      { usage: { credits: 0 } },
+      { ran: false, credits: 0 },
+      true,
+    ],
+    [
+      "after a call that was charged",
+      { usage: { credits: 2.35 }, context: ran },
+      { ran: true, credits: 2.35 },
+      false,
+    ],
+    [
+      "after a call, the charge alone",
+      { usage: { credits: 0.4 } },
+      { ran: true, credits: 0.4 },
+      false,
+    ],
+    [
+      "after a call of an unmetered account",
+      { usage: { credits: 0 }, context: ran },
+      { ran: true, credits: 0 },
+      false,
+    ],
+    [
+      "after a cut stream: the charge not known",
+      { usage: {} },
+      { ran: false, credits: null },
+      false,
+    ],
+    [
+      "with a charge that does not read",
+      { usage: { credits: "0" } },
+      { ran: false, credits: null },
+      false,
+    ],
+    [
+      "with a charge below nothing",
+      { usage: { credits: -1 } },
+      { ran: false, credits: null },
+      false,
+    ],
+    ["with no usage at all", {}, { ran: false, credits: null }, false],
+    [
+      "with an account of the window that does not read",
+      { usage: { credits: 0 }, context: { window: "big" } },
+      { ran: false, credits: 0 },
+      true,
+    ],
+  ])("reads a refusal %s", (_what, fields, cost, free) => {
+    expect(refusalCost(refusal(fields))).toEqual(cost);
+    expect(refusedForFree(refusal(fields))).toBe(free);
+  });
+
+  it("is free only for the too-long refusal: no other answer is ever sent again on its account", () => {
+    const nothing = { usage: { credits: 0 } };
+    expect(refusedForFree({ kind: "error", error_code: "provider_timeout", ...nothing })).toBe(
+      false,
+    );
+    expect(refusedForFree({ kind: "text", error_code: CONTEXT_TOO_LONG, ...nothing })).toBe(false);
+    expect(refusedForFree({ kind: "error", ...nothing })).toBe(false);
+  });
+});
+
+describe("refusedWindow: what a compaction after the server's refusal aims under", () => {
+  it("scales the window by how much higher the server counted the refused request", () => {
+    expect(refusedWindow(272_000, 209_000, 300_000)).toBe(
+      Math.floor((272_000 * 209_000) / 300_000),
+    );
+    // The server refused it, so it counted it over the window at least, whatever figure it gave (or none).
+    expect(refusedWindow(272_000, 209_000, null)).toBe(209_000);
+    expect(refusedWindow(272_000, 209_000, 100_000)).toBe(209_000);
+  });
+
+  it("is never looser than the window, and never nothing", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 2_000_000 }),
+        fc.integer({ min: 1, max: 4_000_000 }),
+        fc.option(fc.integer({ min: 0, max: 8_000_000 }), { nil: null }),
+        (window, ours, theirs) => {
+          const aim = refusedWindow(window, ours, theirs);
+          expect(aim).toBeLessThanOrEqual(window);
+          expect(aim).toBeGreaterThanOrEqual(1);
+          // Counted as the server counted the refused request, the aim is the window at most (to the one token the
+          // rounding may add): a request under the aim is under the window as the server counts.
+          const counted = Math.max(theirs ?? 0, window);
+          expect(aim * counted).toBeLessThanOrEqual(window * ours + counted);
+        },
+      ),
+    );
+    expect(refusedWindow(272_000, 0, 300_000)).toBe(272_000);
+    expect(refusedWindow(272_000, Number.NaN, 300_000)).toBe(272_000);
+  });
+
+  it("aims lower the higher the server counted", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1_000, max: 1_000_000 }),
+        fc.integer({ min: 1_000, max: 1_000_000 }),
+        fc.integer({ min: 0, max: 2_000_000 }),
+        fc.integer({ min: 0, max: 2_000_000 }),
+        (window, ours, a, b) => {
+          const [low, high] = a <= b ? [a, b] : [b, a];
+          expect(refusedWindow(window, ours, high)).toBeLessThanOrEqual(
+            refusedWindow(window, ours, low),
+          );
+        },
+      ),
+    );
+  });
+});
+
+describe("keepStreamedText: the text a refused round's stream showed", () => {
+  it("keeps it whole, as one finished text marked cut, where it began; the rest of the preview stays a preview", () => {
+    const parts: Part[] = [
+      call("c1", "get_timeline"),
+      { kind: "reasoning", text: "Thinking", partial: true },
+      { kind: "text", text: "Here is the plan. ", partial: true },
+      { kind: "reasoning", text: " more", partial: true },
+      { kind: "text", text: "First the hook", partial: true },
+    ];
+    expect(keepStreamedText(parts)).toEqual([
+      call("c1", "get_timeline"),
+      { kind: "reasoning", text: "Thinking", partial: true },
+      { kind: "text", text: "Here is the plan. First the hook", cut: true },
+      { kind: "reasoning", text: " more", partial: true },
+    ]);
+  });
+
+  it("keeps nothing when the stream showed no words", () => {
+    expect(keepStreamedText([])).toBeNull();
+    expect(keepStreamedText([{ kind: "reasoning", text: "Thinking", partial: true }])).toBeNull();
+    expect(keepStreamedText([{ kind: "text", text: "  ", partial: true }])).toBeNull();
+    expect(keepStreamedText([{ kind: "text", text: "Done.", partial: false }])).toBeNull();
+  });
+
+  it("loses no word the stream showed and keeps every finished part in its order", () => {
+    const arbPart = fc.oneof(
+      fc.record({ kind: fc.constant("text"), text: fc.string(), partial: fc.constant(true) }),
+      fc.record({ kind: fc.constant("reasoning"), text: fc.string(), partial: fc.constant(true) }),
+      fc.record({
+        kind: fc.constant("tool_call"),
+        call_id: fc.string(),
+        name: fc.constant("get_timeline"),
+      }),
+      fc.record({ kind: fc.constant("text"), text: fc.string() }),
+    );
+    fc.assert(
+      fc.property(fc.array(arbPart, { maxLength: 12 }), (parts) => {
+        const kept = keepStreamedText(parts as Part[]);
+        const shown = parts
+          .filter((p) => p.kind === "text" && "partial" in p)
+          .map((p) => (p as { text: string }).text)
+          .join("");
+        if (!shown.trim()) {
+          expect(kept).toBeNull();
+          return;
+        }
+        const cut = kept!.filter((p) => isCutReply(p));
+        expect(cut).toEqual([{ kind: "text", text: shown, cut: true }]);
+        expect(kept!.filter((p) => p.kind === "text" && p.partial)).toEqual([]);
+        const others = (list: Part[]) =>
+          list.filter((p) => !(p.kind === "text" && (p.partial || p.cut)));
+        expect(others(kept!)).toEqual(others(parts as Part[]));
+      }),
+    );
+  });
+
+  it("never sends what it kept to the model, and keeps it in the chat's file", () => {
+    const kept = keepStreamedText([{ kind: "text", text: "Here is the plan.", partial: true }])!;
+    const turns = [
+      turn("t0", [{ kind: "text", text: "Ready." }]),
+      turn("t1", kept, { status: "error" }),
+    ];
+    expect(JSON.stringify(buildRequests(turns))).toContain("Here is the plan.");
+    expect(JSON.stringify(requestsForHistory(turns))).not.toContain("Here is the plan.");
+    expect(JSON.stringify(requestsForHistory(turns))).toContain("Ready.");
   });
 });
 

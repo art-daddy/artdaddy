@@ -6,6 +6,7 @@
 // The chats are built from the parts the agent loop writes (loop.ts): a call with its round, and an answer spread for
 // the chat with the result whole under model_result. `commit` writes into the chat as the chat store does, and `send`
 // stands for POST /inference/compact.
+import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 
 import { SessionExpiredError } from "../api/http";
@@ -28,10 +29,12 @@ import {
   type WindowReading,
 } from "./compaction";
 import {
+  canSummarize,
   compactOnce,
   historyEstimate,
   historyFrameCount,
   prepareRound,
+  sendRound,
   withPart,
   type CompactOptions,
   type CompactorDeps,
@@ -1267,5 +1270,309 @@ describe("a turn the person took back", () => {
     expect(await roundAnswer(h.deps, g.gate, signal())).toBeNull();
     expect(h.send).not.toHaveBeenCalled();
     expect(h.commit).not.toHaveBeenCalled();
+  });
+});
+
+// ── sendRound: the server's refusal of a round as too long (art-daddy/Akaru#50, round 2) ─────────────────────────────────
+//
+// The server refuses, before any model call and for free, a request its own estimate (high on purpose against the real
+// count) puts over the window. Such a refusal is met as the app's own line would have been: one compaction, no question,
+// and the same round once more. A refusal after which something ran or may have been charged is never sent again unasked.
+// The card is what is left when the compaction cannot run or help, Stop comes first, or the round is refused again; it
+// offers "Compact and retry" only while a compaction can still help. One call: at most two sends and one summary.
+describe("sendRound: a round the server refuses as too long", () => {
+  /** The server's refusal before any model call: nothing ran, nothing was charged. */
+  const unsent = (inputTokens = 300_000): RoundResultDTO =>
+    ({
+      kind: "error",
+      pending_calls: [],
+      final_text: "",
+      error: "too long",
+      error_code: CONTEXT_TOO_LONG,
+      finish_reason: "",
+      usage: { credits: 0 },
+      provider_snapshot: {},
+      input_tokens: inputTokens,
+      window: 272_000,
+    }) as RoundResultDTO;
+  /** A refusal after a model call of the round ran: charged `credits`, or not known (absent). */
+  const ranFirst = (credits?: number): RoundResultDTO =>
+    ({
+      ...unsent(290_000),
+      usage: credits === undefined ? {} : { input_tokens: 231_000, credits },
+      ...(credits === undefined
+        ? {}
+        : { context: { window: 272_000, reply_reserve: 32_768, input_tokens: 231_000 } }),
+    }) as RoundResultDTO;
+  const answered: RoundResultDTO = {
+    kind: "text",
+    pending_calls: [],
+    final_text: "Done.",
+    error: "",
+    finish_reason: "stop",
+    usage: { credits: 1 },
+    provider_snapshot: {},
+  };
+  const httpRefusal = () =>
+    new RoundHttpError(
+      413,
+      CONTEXT_TOO_LONG,
+      JSON.stringify({
+        detail: { error: CONTEXT_TOO_LONG, input_tokens: 300_000, window: 272_000 },
+      }),
+    );
+
+  /** The server's answers to the round's sends, in order; what each send carried. */
+  function server(answers: Array<RoundResultDTO | Error>) {
+    const sent: OutgoingRound[] = [];
+    const send = vi.fn(async (round: OutgoingRound): Promise<RoundResultDTO> => {
+      sent.push(round);
+      const next = answers.shift();
+      if (!next) throw new Error("the server was sent more than it was scripted for");
+      if (next instanceof Error) throw next;
+      return next;
+    });
+    return { send, sent };
+  }
+
+  /** A window the chat's estimate is far under: no compaction is due by the app's own line. */
+  const roomy = (turns: Turn[]) => reading(roomFor(historyEstimate(turns, null)) * 2);
+
+  it("compacts once after a refusal that ran and charged nothing, sends the same round once more, and hands back its answer", async () => {
+    const h = harness(longChat());
+    const g = gate(h, { reading: roomy(longChat()) });
+    const s = server([unsent(), answered]);
+    expect(await sendRound(h.deps, g.gate, s.send, signal())).toBe(answered);
+    expect(s.send).toHaveBeenCalledTimes(2);
+    expect(h.send).toHaveBeenCalledTimes(1);
+    expect(h.send.mock.calls[0][0].trigger).toBe("auto");
+    expect(g.log).toEqual(["started auto", "ended compacted"]);
+    // The second request is built from the compacted chat: it opens with the summary.
+    const opening = (r: OutgoingRound) =>
+      (r.body.transcript?.requests?.[0] as { message?: { text?: string } }).message?.text ?? "";
+    expect(opening(s.sent[0]).startsWith(LEAD_HEAD)).toBe(false);
+    expect(opening(s.sent[1]).startsWith(LEAD_HEAD)).toBe(true);
+  });
+
+  it("reads the server's HTTP refusal (a refusal before the round runs: nothing spent) the same way", async () => {
+    const h = harness(longChat());
+    const g = gate(h, { reading: roomy(longChat()) });
+    const s = server([httpRefusal(), answered]);
+    expect(await sendRound(h.deps, g.gate, s.send, signal())).toBe(answered);
+    expect(s.send).toHaveBeenCalledTimes(2);
+    expect(h.send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<[string, RoundResultDTO]>([
+    ["charged", ranFirst(2.35)],
+    ["of a cost not known", ranFirst()],
+  ])(
+    "never sends again, nor compacts, after a refusal that ran a model call and was %s",
+    async (_what, refusal) => {
+      const h = harness(longChat());
+      const g = gate(h, { reading: roomy(longChat()) });
+      const s = server([refusal, answered]);
+      expect(await sendRound(h.deps, g.gate, s.send, signal())).toEqual(refusal);
+      expect(s.send).toHaveBeenCalledTimes(1);
+      expect(h.send).not.toHaveBeenCalled();
+      expect(g.log).toEqual([]);
+    },
+  );
+
+  it("does not compact by itself where the person's Undo said no: the card, with Compact and retry", async () => {
+    const h = harness(longChat());
+    const g = gate(h, { reading: roomy(longChat()), auto: false });
+    const s = server([unsent(), answered]);
+    expect(await sendRound(h.deps, g.gate, s.send, signal())).toMatchObject({
+      error_code: CONTEXT_TOO_LONG,
+      compactable: true,
+    });
+    expect(s.send).toHaveBeenCalledTimes(1);
+    expect(h.send).not.toHaveBeenCalled();
+  });
+
+  it("never compacts for an older server, which is sent the chat as it is: the card offers only a new chat", async () => {
+    const h = harness(longChat());
+    const g = gate(h, { reading: roomy(longChat()), history: "legacy" });
+    const s = server([unsent(), answered]);
+    expect(await sendRound(h.deps, g.gate, s.send, signal())).toMatchObject({ compactable: false });
+    expect(s.send).toHaveBeenCalledTimes(1);
+    expect(h.send).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, Send | undefined, Turn[], boolean]>([
+    // Even the summary request does not fit: the server's 413. Asking again would be refused the same way.
+    [
+      "refused as too large",
+      async () => {
+        throw httpRefusal();
+      },
+      longChat(),
+      false,
+    ],
+    // Nothing before the last turn to summarize, and nothing to clear.
+    ["found nothing to compact", undefined, [turn("t0", "Hello.", [say("Hi.")])], false],
+    // The summary call failed: the chat is unchanged, and a later try may work.
+    [
+      "failed",
+      async () => {
+        throw new RoundHttpError(
+          502,
+          "compaction_failed",
+          '{"detail":{"error":"compaction_failed"}}',
+        );
+      },
+      longChat(),
+      true,
+    ],
+  ])(
+    "sends nothing more when the compaction %s, and says whether Compact and retry can still help",
+    async (_why, summary, chat, helps) => {
+      const h = harness(chat, summary ? { send: summary } : {});
+      const g = gate(h, { reading: roomy(chat) });
+      const s = server([unsent(), answered]);
+      expect(await sendRound(h.deps, g.gate, s.send, signal())).toMatchObject({
+        error_code: CONTEXT_TOO_LONG,
+        compactable: helps,
+      });
+      expect(s.send).toHaveBeenCalledTimes(1);
+      expect(h.commit).not.toHaveBeenCalled();
+    },
+  );
+
+  it("hands back the card when the round is refused again, and never sends a third time", async () => {
+    const h = harness(longChat());
+    const g = gate(h, { reading: roomy(longChat()) });
+    const s = server([unsent(), unsent(), answered]);
+    // After a summary no other can be made this turn: Compact and retry could not help.
+    expect(await sendRound(h.deps, g.gate, s.send, signal())).toMatchObject({
+      error_code: CONTEXT_TOO_LONG,
+      compactable: false,
+    });
+    expect(s.send).toHaveBeenCalledTimes(2);
+    expect(h.send).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks no summary after the round's own compaction was refused as too large: the card offers only a new chat", async () => {
+    // The chat passed the app's own line, so its compaction ran before the first send, and the server refused it (413).
+    const start = longChat();
+    const h = harness(start, {
+      send: async () => {
+        throw httpRefusal();
+      },
+    });
+    const g = gate(h, { reading: reading(reachedBy(historyEstimate(start, null))) });
+    const s = server([unsent(), answered]);
+    expect(await sendRound(h.deps, g.gate, s.send, signal())).toMatchObject({ compactable: false });
+    expect(h.send).toHaveBeenCalledTimes(1);
+    expect(s.send).toHaveBeenCalledTimes(1);
+  });
+
+  it("measures that compaction as the server counted: a clearing it would still refuse is not taken as enough", async () => {
+    // A long chat with one old read of the timeline the free step can clear (`size` characters), a later read of it, and
+    // the message. The app measures it at 77% of the window, under its own line; the server counted it just over.
+    const chatWith = (size: number): Turn[] => [
+      ...longChat(),
+      turn("t6", "Look at the timeline.", [...read("g0", "get_timeline", {}, size), say("Seen.")]),
+      turn("t7", "Look again.", [...read("g1", "get_timeline", {}, 3_000), say("Seen again.")]),
+      turn("t8", "Now add the title.", [say("On it.")]),
+    ];
+    const run = async (size: number) => {
+      const chat = chatWith(size);
+      const ours = historyEstimate(chat, null);
+      const window = Math.ceil(ours / 0.77);
+      const cut = 1 - clearedEstimate(chat, "t8", ["g0"]) / ours;
+      const h = harness(chat);
+      const g = gate(h, { reading: reading(window) });
+      const s = server([unsent(window + 1), answered]);
+      expect(await sendRound(h.deps, g.gate, s.send, signal())).toBe(answered);
+      return { cut, h, ours, window, chat };
+    };
+
+    // The clearing cuts about a tenth. By the app's own line that would be enough (it lands well under 80%), but counted
+    // as the server counts, the request would still be over its line: a summary is asked for.
+    const small = await run(40_000);
+    expect(small.cut).toBeGreaterThan(0.05);
+    expect(small.cut).toBeLessThan(0.2);
+    expect(clearedEstimate(small.chat, "t8", ["g0"])).toBeLessThan(COMPACT_AT * small.window);
+    expect(small.h.send).toHaveBeenCalledTimes(1);
+    expect(small.h.commit.mock.calls.map(([, part]) => part.method)).toEqual(["summary"]);
+
+    // The clearing cuts well over a fifth: enough as the server counts too, and no summary is paid for.
+    const big = await run(250_000);
+    expect(big.cut).toBeGreaterThan(0.3);
+    expect(big.h.send).not.toHaveBeenCalled();
+    expect(big.h.commit.mock.calls.map(([, part]) => part.method)).toEqual(["cleared"]);
+  });
+
+  it("sends nothing more when Stop comes during that compaction, and leaves the refusal, from which the person may retry", async () => {
+    const controller = new AbortController();
+    const { send: summary, sending } = waitingSend();
+    const h = harness(longChat(), { send: summary });
+    const g = gate(h, { reading: roomy(longChat()) });
+    const s = server([unsent(), answered]);
+    const pending = sendRound(h.deps, g.gate, s.send, controller.signal);
+    await sending;
+    controller.abort();
+    expect(await pending).toMatchObject({ error_code: CONTEXT_TOO_LONG, compactable: true });
+    expect(s.send).toHaveBeenCalledTimes(1);
+    expect(h.commit).not.toHaveBeenCalled();
+  });
+
+  // The rule under every case: whatever the server and the summary call answer, one round is sent at most twice, at most
+  // one summary is asked for, and the second send follows only a refusal that ran nothing and charged nothing.
+  it("sends a round at most twice and asks at most one summary, the second send only after a refusal that charged nothing", async () => {
+    const answers = {
+      unsent: () => unsent(),
+      unsentHttp: httpRefusal,
+      charged: () => ranFirst(2.35),
+      unknown: () => ranFirst(),
+      answered: () => answered,
+    };
+    type Kind = keyof typeof answers;
+    const summaries = {
+      made: async () => reply(),
+      tooLarge: async () => {
+        throw httpRefusal();
+      },
+      failed: async () => {
+        throw new RoundHttpError(502, "compaction_failed", "{}");
+      },
+    };
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(fc.constantFrom(...(Object.keys(answers) as Kind[])), {
+          minLength: 3,
+          maxLength: 3,
+        }),
+        fc.constantFrom(...(Object.keys(summaries) as (keyof typeof summaries)[])),
+        fc.boolean(),
+        fc.constantFrom<HistoryMode>("client", "unknown", "legacy"),
+        async (given, summary, auto, history) => {
+          const h = harness(longChat(), { send: summaries[summary] });
+          const g = gate(h, { reading: roomy(longChat()), auto, history });
+          const s = server(given.map((k) => answers[k]()));
+          await sendRound(h.deps, g.gate, s.send, signal());
+          expect(s.send.mock.calls.length).toBeLessThanOrEqual(2);
+          expect(h.send.mock.calls.length).toBeLessThanOrEqual(1);
+          if (s.send.mock.calls.length === 2) {
+            expect(["unsent", "unsentHttp"]).toContain(given[0]);
+            expect(h.commit).toHaveBeenCalledTimes(1);
+          }
+        },
+      ),
+      { numRuns: 80 },
+    );
+  });
+});
+
+describe("canSummarize: whether a summary could still be made", () => {
+  it("is so for turns before the last that no summary stands for, and not after one made in the last turn", () => {
+    const chat = longChat();
+    expect(canSummarize(chat)).toBe(true);
+    const keep = chat.filter((t) => !t.undone).at(-1)!;
+    expect(canSummarize(withPart(chat, keep.id, summaryPart("s1")))).toBe(false);
+    expect(canSummarize([turn("t0", "Hello.", [say("Hi.")])])).toBe(false);
+    expect(canSummarize([])).toBe(false);
   });
 });

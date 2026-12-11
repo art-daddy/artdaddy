@@ -20,6 +20,7 @@ import { COMPACT_AT, clearableReads } from "../agent/compaction";
 import { historyEstimate } from "../agent/compactor";
 import { RoundHttpError } from "../agent/failureCopy";
 import { PAID_TOOLS } from "../agent/loop";
+import type { RoundResultDTO } from "../agent/types";
 import { DEFAULT_MODEL } from "../store/chatControls";
 import type { Turn } from "../store/chatTranscript";
 import { STAND_IN_COST_USD, compactStandIn } from "./compactStandIn";
@@ -257,6 +258,82 @@ describe("a summary call that cannot be counted or that fails sends no round", (
     expect(result.harnessError).toMatch(/the compaction before round 1 ended failed/);
     expect(requests).toHaveLength(0);
     expect(result.trace.compactions).toMatchObject([{ outcome: "failed" }]);
+  });
+});
+
+// The server's refusal of a round over the window, before any model call and for free (art-daddy/Akaru#50, round 2): its
+// estimate runs high on purpose, so it can refuse a chat the app measures under its own line. The harness meets it as the
+// app does (agent/compactor.ts sendRound): one compaction, no question, and the same round sent once more.
+describe("a round the server refuses as too long before any model call", () => {
+  /** A lighter chat before the request: the rule, one recording read, and the question. */
+  const lighterChat = () => {
+    const all = tastingChat();
+    return [all[0], all[1], all[4]];
+  };
+  const LIGHTER: Scenario = { ...CASE, priorChat: lighterChat };
+  const refusal = (): RoundResultDTO =>
+    ({
+      kind: "error",
+      pending_calls: [],
+      final_text: "",
+      error: "This chat has grown too long for the AI model to read, so it could not answer.",
+      error_code: "context_too_long",
+      finish_reason: "",
+      usage: { credits: 0 },
+      provider_snapshot: {},
+      history_mode: "client",
+      input_tokens: 300_000,
+      window: EVAL_CHAT_WINDOW.window,
+    }) as RoundResultDTO;
+
+  /** The case driven with the server refusing its first `times` requests, as the real one refuses them. */
+  async function driveRefused(times: number) {
+    const { send, requests, compact, compactions } = scripted(CASE.reference!);
+    let refused = 0;
+    const refusing = async (request: (typeof requests)[number]): Promise<RoundResultDTO> => {
+      if (refused >= times) return send(request);
+      refused += 1;
+      requests.push(request);
+      return refusal();
+    };
+    const result = await driveScenario(LIGHTER, DEFAULT_MODEL, {
+      server: OFFLINE_SERVER,
+      budget: new Budget(2),
+      send: refusing,
+      compact,
+      workDir: WORK,
+    });
+    return { result, requests, compactions };
+  }
+
+  it("is a chat the app measures under its own line, so nothing compacts before it is sent", () => {
+    const turns: Turn[] = [
+      ...priorTurns(lighterChat()),
+      { id: "turn-1", userText: CASE.prompt, attachments: [], parts: [], status: "streaming" },
+    ];
+    expect(historyEstimate(turns, null)).toBeLessThan(COMPACT_AT * EVAL_CHAT_WINDOW.window);
+  });
+
+  it("compacts once and sends the same round once more; the run passes on the rule from the first message", async () => {
+    const { result, requests, compactions } = await driveRefused(1);
+    expect(problems(result)).toEqual([]);
+    expect(result.passed).toBe(true);
+    expect(compactions).toHaveLength(1);
+    expect(compactions[0].trigger).toBe("auto");
+    expect(result.trace.compactions).toMatchObject([
+      { trigger: "auto", outcome: "compacted", method: "summary", summarySentInRound: 2 },
+    ]);
+    // The refused request and the one sent after the compaction carry the same round; the second opens with the summary.
+    expect(requests[0].transcript!.requests[0].id).not.toMatch(/^compaction-/);
+    expect(requests[1].transcript!.requests[0].id).toMatch(/^compaction-/);
+    expect(requests[1].round_input).toEqual(requests[0].round_input);
+  });
+
+  it("ends the run, with no third request, when the round is refused again", async () => {
+    const { result, requests, compactions } = await driveRefused(2);
+    expect(result.harnessError).toMatch(/provider error/);
+    expect(compactions).toHaveLength(1);
+    expect(requests).toHaveLength(2);
   });
 });
 
