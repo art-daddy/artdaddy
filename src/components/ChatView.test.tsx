@@ -88,7 +88,7 @@ import {
   type Settled,
 } from "../store/speechWakeHost";
 import ChatView from "./ChatView";
-import { provideCompactNow } from "../store/compactNow";
+import { closeCompactDialog } from "../store/compactDialog";
 import { __resetDocumentReader, provideDocumentReader } from "../store/documentReader";
 import { useProjectNotice } from "../store/projectNotice";
 import { resetLiveWait, useLiveWait } from "../store/liveWait";
@@ -1940,19 +1940,17 @@ describe("ChatView: chats of a project", () => {
       expect(ring()).toHaveAccessibleName("Context window: about 150K of 272K used (55%)");
     });
 
-    // A seam check only: it proves the button hands over to whatever the compaction flow provides, not that a
-    // compaction happens. The outcome (the dialog, the compacted chat) is checked on the integration branch, where
-    // ctxw-compaction's flow is wired in (review of #180, finding 6).
-    it("hands Compact now to the compaction flow, whatever it provides", () => {
+    it("hands Compact now to the compaction flow: the dialog that asks what to keep opens", () => {
       withContext(200_000);
-      const opened = vi.fn();
-      const takeBack = provideCompactNow(opened);
       try {
         render(<ChatView />);
         fireEvent.click(within(openRing()).getByRole("button", { name: "Compact now" }));
-        expect(opened).toHaveBeenCalledTimes(1);
+        // ChatView provides the compaction flow's opener to the ring's seam (store/compactNow.ts).
+        expect(
+          screen.getByRole("dialog", { name: "Compact the conversation" }),
+        ).toBeInTheDocument();
       } finally {
-        takeBack();
+        closeCompactDialog();
       }
     });
 

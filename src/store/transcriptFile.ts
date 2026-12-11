@@ -5,10 +5,18 @@
 // today; later slices flip write-ownership + undo to the client.
 import { storeForProject } from "../lib/desktop";
 import type { SessionState, TranscriptRequest } from "../api/types";
+import { isCalibration, type Calibration } from "../agent/compaction";
 import { withProjectLock } from "../tools/coordinator";
 import { INTERNAL_DIR, joinPath, type ProjectStoreAccess } from "../tools/store";
 import { chatFilePath, chatFileId, chatMetaPath, isChatId, readChatDir } from "./chatFiles";
-import { chatTitle, isRestoreRecord, type RestoreRecord } from "./chatTranscript";
+import {
+  chatHistory,
+  chatTitle,
+  isRestoreRecord,
+  mapRequests,
+  type ChatHistoryEntry,
+  type RestoreRecord,
+} from "./chatTranscript";
 
 /** Co-located session transcript, relative to the project dir. */
 export const TRANSCRIPT_REL = `${INTERNAL_DIR}/chat/transcript.json`;
@@ -49,6 +57,36 @@ export interface ClientSession {
   session?: SessionState | null;
   /** The chat's last Restore Checkpoint, kept until its next message so it can be undone. */
   restore?: RestoreRecord | null;
+  /** The chat's last real count of the model's input against the size of what it sent (agent/compaction.ts), so the
+   *  first message after a reopen is measured as the last one was. */
+  estimate?: Calibration | null;
+  /** What has been noted once for this chat (its first pass of three quarters of the window). */
+  marks?: ChatMarks | null;
+}
+
+/** What is noted once per chat. */
+export interface ChatMarks {
+  passed_75?: true;
+}
+
+function marksOf(v: unknown): ChatMarks | null {
+  return v && typeof v === "object" && (v as ChatMarks).passed_75 === true
+    ? { passed_75: true }
+    : null;
+}
+
+/** The context fields a chat file keeps beside its session, read back only in their own shape. */
+function contextFields(data: { estimate?: unknown; marks?: unknown }): {
+  estimate?: Calibration;
+  marks?: ChatMarks;
+} {
+  const marks = marksOf(data.marks);
+  return {
+    ...(isCalibration(data.estimate)
+      ? { estimate: { input_tokens: data.estimate.input_tokens, units: data.estimate.units } }
+      : {}),
+    ...(marks ? { marks } : {}),
+  };
 }
 
 /** Client-owned session file (hidden from the user, inside `internals/`). */
@@ -68,6 +106,8 @@ export async function loadSession(store: ProjectStoreAccess): Promise<ClientSess
       session?: SessionState | null;
       id?: string;
       restore?: unknown;
+      estimate?: unknown;
+      marks?: unknown;
     } | null>(p, null);
     if (data && Array.isArray(data.requests)) {
       return {
@@ -76,10 +116,17 @@ export async function loadSession(store: ProjectStoreAccess): Promise<ClientSess
         transcriptId: data.id,
         session: data.session ?? null,
         ...(isRestoreRecord(data.restore) ? { restore: data.restore } : {}),
+        ...contextFields(data),
       };
     }
   }
   return { requests: [], providerSnapshot: null };
+}
+
+/** The open chat of a project as read_file's chat input reads it: the WHOLE conversation, the compacted part included,
+ *  oldest first (chatTranscript.ts chatHistory). Read-only; empty when the project has no chat yet. */
+export async function readChatHistory(store: ProjectStoreAccess): Promise<ChatHistoryEntry[]> {
+  return chatHistory(mapRequests((await loadSession(store)).requests));
 }
 
 /** The JSON a chat file holds. The open chat and a put-away one share it, so a chat moves between
@@ -94,6 +141,8 @@ function sessionJson(session: ClientSession, extra: Record<string, unknown> = {}
       provider_snapshot: session.providerSnapshot ?? null,
       session: session.session ?? null,
       ...(session.restore ? { restore: session.restore } : {}),
+      ...(session.estimate ? { estimate: session.estimate } : {}),
+      ...(session.marks ? { marks: session.marks } : {}),
     },
     null,
     2,
@@ -336,6 +385,8 @@ export async function readArchivedSession(
     provider_snapshot?: Record<string, unknown> | null;
     session?: SessionState | null;
     restore?: unknown;
+    estimate?: unknown;
+    marks?: unknown;
   } | null>(chatFilePath(store.projectDir, id), null);
   if (!data || !Array.isArray(data.requests)) return null;
   return {
@@ -344,6 +395,7 @@ export async function readArchivedSession(
     transcriptId: id,
     session: data.session ?? null,
     ...(isRestoreRecord(data.restore) ? { restore: data.restore } : {}),
+    ...contextFields(data),
   };
 }
 
