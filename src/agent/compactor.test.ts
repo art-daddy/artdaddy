@@ -485,7 +485,6 @@ describe("compactOnce: the summary", () => {
     expect(part).not.toHaveProperty("carried");
     expect(part.before_tokens).toBe(historyEstimate(start, null));
     expect(part.after_tokens).toBeLessThan(part.before_tokens);
-    expect(part.after_tokens).toBe(historyEstimate(h.chat(), null));
     // From now on the model gets the summary as one opening message, then the turn it was made in.
     const next = requestsForHistory(h.chat());
     expect(next.slice(0, 2).map((r) => r.id)).toEqual(["compaction-k1", "t4"]);
@@ -584,6 +583,38 @@ describe("compactOnce: the summary", () => {
       expect((await compactOnce(h.deps, options({ force: true }))).kind).toBe("compacted");
       expect(h.commit.mock.calls[0][1]).not.toHaveProperty("state_block");
     }
+  });
+
+  describe("its size after, as the folded line shows it", () => {
+    /** The part a summary writes when the server counts `after` and the turn kept in full ends with `said`. */
+    async function made(after: unknown, said = "Adding captions."): Promise<CompactionPart> {
+      const chat = longChat().map((t) =>
+        t.id === "t4" ? { ...t, parts: [...t.parts.slice(0, -1), say(said)] } : t,
+      );
+      const h = harness(chat, { send: async () => reply({ after_tokens: after }) });
+      await compactOnce(h.deps, options({ force: true }));
+      return h.commit.mock.calls[0][1];
+    }
+
+    it("takes the server's own count as it is, and adds what only the app sends", async () => {
+      const base = await made(47_000);
+      // The server's count moves the line by exactly as much as it moves.
+      expect((await made(57_000)).after_tokens).toBe(base.after_tokens + 10_000);
+      // The turn kept in full is sent by the app alone: it is counted on top, never left out.
+      expect(base.after_tokens).toBeGreaterThan(47_000);
+      const longer = await made(47_000, `Adding captions. ${"y".repeat(40_000)}`);
+      expect(longer.after_tokens - base.after_tokens).toBeGreaterThanOrEqual(10_000);
+      expect(longer.after_tokens - base.after_tokens).toBeLessThanOrEqual(10_010);
+    });
+
+    it.each([undefined, 0, -5, "47K", Number.NaN])(
+      "is the app's own estimate of the next request when the server gives no count (%s)",
+      async (after) => {
+        const h = harness(longChat(), { send: async () => reply({ after_tokens: after }) });
+        await compactOnce(h.deps, options({ force: true }));
+        expect(h.commit.mock.calls[0][1].after_tokens).toBe(historyEstimate(h.chat(), null));
+      },
+    );
   });
 });
 

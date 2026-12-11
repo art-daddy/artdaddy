@@ -16,6 +16,7 @@ import {
   COMPACT_AT,
   COMPACTION_PART,
   CONTEXT_TOO_LONG,
+  afterSummaryTokens,
   carriedRequests,
   clearableReads,
   estimateTokens,
@@ -168,8 +169,13 @@ export async function compactOnce(
       at: new Date(now).toISOString(),
       ...extra,
     }) as CompactionPart;
-  const finish = (part: CompactionPart): CompactionOutcome => {
-    part.after_tokens = historyEstimate(withPart(turns, keep.id, part), calibration);
+  const finish = (part: CompactionPart, server: number | null = null): CompactionOutcome => {
+    const next = withPart(turns, keep.id, part);
+    // After a summary the server's own count stands for what it built; the app adds what only it sends.
+    part.after_tokens =
+      server === null
+        ? historyEstimate(next, calibration)
+        : afterSummaryTokens(server, historyUnitsOf(next), part.summary_text ?? "", calibration);
     if (opts.signal.aborted || !deps.commit(keep.id, part)) throw abortError();
     return { kind: "compacted", part };
   };
@@ -232,6 +238,7 @@ export async function compactOnce(
       ...(state ? { state_block: state } : {}),
       ...(reply.credits !== null ? { credits: reply.credits } : {}),
     }),
+    reply.after_tokens,
   );
 }
 

@@ -553,6 +553,8 @@ export interface CompactReply {
   summary_text: string;
   /** Null when the server did not say what it cost (unknown, never zero). */
   credits: number | null;
+  /** The server's own count of the instructions, the tools and the summary (an estimate); null when it gave none. */
+  after_tokens: number | null;
 }
 
 export function parseCompactReply(raw: unknown): CompactReply | null {
@@ -564,7 +566,25 @@ export function parseCompactReply(raw: unknown): CompactReply | null {
     summary: summaryOf(s),
     summary_text: summaryText,
     credits: finiteNumber(raw.credits) && raw.credits >= 0 ? raw.credits : null,
+    after_tokens: finiteNumber(raw.after_tokens) && raw.after_tokens > 0 ? raw.after_tokens : null,
   };
+}
+
+/** The next request's size after a summary: the server's own count of the instructions, the tools and the summary
+ *  (`server`, api-contract.md section 3), plus what only the app sends, measured in {@link historyUnits} and scaled like
+ *  any estimate: the rest of the opening message (the requests carried, the files read, the state block, the pointer to
+ *  the chat), the turns kept in full and their pictures. `units` is the whole next request; the summary is in it once. */
+export function afterSummaryTokens(
+  server: number,
+  units: number,
+  summaryText: string,
+  calibration: Calibration | null,
+): number {
+  const summaryUnits = Math.ceil(
+    (utf8Length(JSON.stringify(summaryText)) - 2) / TEXT_BYTES_PER_TOKEN,
+  );
+  const appOnly = Math.max(0, units - DEFAULT_OVERHEAD_TOKENS - summaryUnits);
+  return Math.round(server) + estimateTokens(appOnly, calibration);
 }
 
 /** A transcript request as the summary call takes it: the person's own words beside the text the model got (`typed`),

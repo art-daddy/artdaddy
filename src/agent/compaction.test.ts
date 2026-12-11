@@ -1013,12 +1013,21 @@ describe("parseCompactReply: the server's summary answer", () => {
     credits: 2,
   };
 
-  it("reads the summary, its text and what it cost, and nothing else", () => {
+  it("reads the summary, its text, what it cost and the server's count after, and nothing else", () => {
     expect(parseCompactReply(reply)).toStrictEqual({
       summary: reply.summary,
       summary_text: reply.summary_text,
       credits: 2,
+      after_tokens: 47_000,
     });
+  });
+
+  it("reads no count after unless the server gave a positive number", () => {
+    for (const after_tokens of [undefined, null, 0, -1, NaN, Infinity, "47000"])
+      expect(
+        parseCompactReply({ ...reply, after_tokens })?.after_tokens,
+        String(after_tokens),
+      ).toBeNull();
   });
 
   it("keeps only the text of each list, and fills a missing section in empty", () => {
