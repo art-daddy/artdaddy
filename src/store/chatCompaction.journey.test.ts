@@ -489,6 +489,15 @@ describe("Stop with an approval waiting and a compaction asked for", () => {
   /** What was started after the person pressed Stop. */
   const afterStop = () => journey.log.slice(journey.log.indexOf("stop") + 1);
 
+  it("does not compact over the approval: the dialog's Compact does nothing, and the approval still waits", async () => {
+    await waitingForAllow();
+    expect(await useChat.getState().compactNow("keep the brand colours")).toBe(false);
+    expect(summaries).toHaveLength(0);
+    expect(useChat.getState().pending?.map((p) => p.call_id)).toEqual(["g1"]);
+    expect(useChat.getState().compacting).toBeNull();
+    expect(useChat.getState().streaming).toBe(false);
+  });
+
   it("starts nothing billed after Stop: Compact, then Allow, then Stop", async () => {
     await waitingForAllow();
     const compacting = useChat.getState().compactNow("keep the brand colours");
@@ -517,6 +526,31 @@ describe("Stop with an approval waiting and a compaction asked for", () => {
     expect(journey.log).not.toContain("tool generate_image");
     expect(summaries).toHaveLength(0);
     expect(useChat.getState().pending ?? []).toEqual([]);
+  });
+
+  it("sends no round for a turn Stop ended while that round was being built", async () => {
+    // The project's settings, read while the round is built, take a while to come back.
+    let release!: () => void;
+    const settings = new Promise<string>((resolve) => (release = () => resolve("{}")));
+    const readText = vi.fn((path: string) =>
+      path.endsWith("project.json") ? settings : Promise.reject(new Error("ENOENT")),
+    );
+    useEditor.setState({
+      store: { projectDir: "C:/proj", writeProjectText: vi.fn(), readText } as Any,
+    });
+    script = [textRound("never sent", 1)];
+    const sending = useChat.getState().send("Add a title that says Winter Blend.");
+    await vi.waitFor(() =>
+      expect(readText.mock.calls.some(([p]) => String(p).endsWith("project.json"))).toBe(true),
+    );
+    journey.log.push("stop");
+    await useChat.getState().stop();
+    release();
+    await sending;
+
+    expect(afterStop()).toEqual([]);
+    expect(rounds).toHaveLength(0);
+    expect(useChat.getState().streaming).toBe(false);
   });
 });
 
