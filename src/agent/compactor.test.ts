@@ -587,11 +587,17 @@ describe("compactOnce: the summary", () => {
 
   describe("its size after, as the folded line shows it", () => {
     /** The part a summary writes when the server counts `after` and the turn kept in full ends with `said`. */
-    async function made(after: unknown, said = "Adding captions."): Promise<CompactionPart> {
+    async function made(
+      after: unknown,
+      said = "Adding captions.",
+      summaryText = SUMMARY_TEXT,
+    ): Promise<CompactionPart> {
       const chat = longChat().map((t) =>
         t.id === "t4" ? { ...t, parts: [...t.parts.slice(0, -1), say(said)] } : t,
       );
-      const h = harness(chat, { send: async () => reply({ after_tokens: after }) });
+      const h = harness(chat, {
+        send: async () => reply({ after_tokens: after, summary_text: summaryText }),
+      });
       await compactOnce(h.deps, options({ force: true }));
       return h.commit.mock.calls[0][1];
     }
@@ -605,6 +611,9 @@ describe("compactOnce: the summary", () => {
       const longer = await made(47_000, `Adding captions. ${"y".repeat(40_000)}`);
       expect(longer.after_tokens - base.after_tokens).toBeGreaterThanOrEqual(10_000);
       expect(longer.after_tokens - base.after_tokens).toBeLessThanOrEqual(10_010);
+      // The summary is in the server's count already: a longer one is not counted a second time.
+      const wordier = await made(47_000, undefined, `${SUMMARY_TEXT}\n${"z".repeat(40_000)}`);
+      expect(Math.abs(wordier.after_tokens - base.after_tokens)).toBeLessThanOrEqual(2);
     });
 
     it.each([undefined, 0, -5, "47K", Number.NaN])(

@@ -14,6 +14,7 @@ import {
   DEFAULT_OVERHEAD_TOKENS,
   FRAME_TOKENS,
   LEAD_HEAD,
+  afterSummaryTokens,
   autoCompactionAllowed,
   carriedRequests,
   clearableReads,
@@ -165,6 +166,42 @@ describe("compactionOf: a compaction read back from the transcript", () => {
 
   it.each(refused)("is null for %s", (_what, value) => {
     expect(compactionOf(value)).toBeNull();
+  });
+
+  it("keeps a known cost, zero included, and drops one that does not read: the line never shows a made-up cost", () => {
+    expect(compactionOf(raw({ credits: 0 }))?.credits).toBe(0);
+    expect(compactionOf(raw({ credits: 2.5 }))?.credits).toBe(2.5);
+    for (const credits of [-1, "2", Number.NaN, Infinity, null]) {
+      const c = compactionOf(raw({ credits }));
+      expect(c, String(credits)).not.toBeNull();
+      expect("credits" in c!, String(credits)).toBe(false);
+    }
+  });
+
+  it("keeps when it was made, as written, and drops a time that is not text", () => {
+    const at = "2026-12-11T13:05:00.000Z";
+    expect(compactionOf(raw({ at }))?.at).toBe(at);
+    expect("at" in compactionOf(raw({ at: 1_765_458_300_000 }))!).toBe(false);
+  });
+
+  it("keeps the files read that name a path in text, and only the fields of each that read", () => {
+    const c = compactionOf(
+      raw({
+        method: "summary",
+        summary_text: "Goal: a teaser.",
+        files_read: [
+          { path: 5, kind: "pdf" },
+          { path: "", kind: "pdf" },
+          "notes.txt",
+          { path: "a.pdf", kind: 5, shown: { pages: 3 } },
+          { path: "b.srt", kind: "srt", shown: "cues 1-40" },
+        ],
+      }),
+    );
+    expect(c?.files_read).toStrictEqual([
+      { path: "a.pdf" },
+      { path: "b.srt", kind: "srt", shown: "cues 1-40" },
+    ]);
   });
 
   it("hides a compaction taken back or one that does not read, and shows one in force", () => {
@@ -398,7 +435,8 @@ describe("leadText: the opening message a summary is sent as", () => {
     );
     expect(text).toMatch(/\b3 older request\(s\) are in the whole chat/);
     expect(text).toMatch(/read them again with read_file/);
-    expect(text).toContain("- D:/scripts/episode-3.pdf (pdf): pages 1-20 of 48\n- notes.txt");
+    // Each file on its own line, and a file the reader said nothing more about is its path alone.
+    expect(text).toContain("\n- D:/scripts/episode-3.pdf (pdf): pages 1-20 of 48\n- notes.txt\n\n");
     expect(text).toMatch(/read_file, path "chat"/);
     const order = [
       LEAD_HEAD,
@@ -579,6 +617,16 @@ describe("clearableReads: the old outputs the free step clears", () => {
       turn("t1", read("c3", "get_timeline")),
     ];
     expect(clearableReads(turns, isPaid)).toEqual([]);
+    // Only an answer is a read: an error or a notice that names the call does not make an older read stale.
+    const noted = [
+      turn("t0", read("c4", "get_timeline")),
+      turn("t1", [
+        call("c5", "get_timeline"),
+        { kind: "error", call_id: "c5", error: "the timeline could not be read" },
+        { kind: "notice", call_id: "c5", text: "frames were refused" },
+      ]),
+    ];
+    expect(clearableReads(noted, isPaid)).toEqual([]);
   });
 
   it("does not count an output already cleared, nor the turns a summary stands for", () => {
@@ -902,6 +950,12 @@ describe("carriedRequests: the person's words a new summary carries forward", ()
     });
     const noSummary = compaction({ id: "s1", method: "summary", carried: ["make a teaser"] });
     expect(carriedRequests(noSummary)).toEqual({ carried: ["make a teaser"], dropped: 0 });
+    // The first summary carried nothing: the second carries exactly the requests it kept, and nothing else.
+    const { carried: _none, ...first } = previous([], ["keep the music", "export at 1080p"]);
+    expect(carriedRequests(first as CompactionPart)).toEqual({
+      carried: ["keep the music", "export at 1080p"],
+      dropped: 0,
+    });
   });
 
   it("keeps the newest that fit in CARRY_MAX_CHARS, and counts the older ones as dropped", () => {
@@ -946,7 +1000,7 @@ describe("filesRead: the files a summary lists", () => {
     ]);
   });
 
-  it("leaves out the chat itself, a failed read, a cleared one, a turn taken back, a call never answered", () => {
+  it("leaves out the chat itself, a failed read, a cleared one, a turn taken back, a call never answered, a path that is not text and another tool's path", () => {
     const turns = [
       turn("t0", [
         ...readFile("r1", { path: "chat", find: "music" }, shown("chat", "3 matches")),
@@ -960,6 +1014,10 @@ describe("filesRead: the files a summary lists", () => {
           model_result: { ok: true, cleared: clearedNote("read_file") },
         },
         ...readFile("r5", { path: 42 }, shown("txt", "all")),
+        ...readFile("r7", { path_or_key: 42 }, shown("txt", "all")),
+        // Another tool that takes a path read no file for the summary to list.
+        call("r8", "import_media", { path: "D:/footage/a.mp4" }),
+        answer("r8", "import_media", shown("video", "all")),
       ]),
       turn("t1", readFile("r6", { path: "undone.docx" }, shown("docx", "section 1")), {
         undone: true,
@@ -1057,6 +1115,18 @@ describe("parseCompactReply: the server's summary answer", () => {
     expect(parseCompactReply({ ...reply, credits: 2.5 })?.credits).toBe(2.5);
   });
 
+  it("afterSummaryTokens: adds to the server's count what only the app sends, never the summary a second time", () => {
+    // A summary of 8 plain bytes is 2 tokens of the server's count; the app sends 100 more besides its instructions.
+    const units = DEFAULT_OVERHEAD_TOKENS + 2 + 100;
+    expect(afterSummaryTokens(20_000, units, "abcdefgh", null)).toBe(20_100);
+    // What the app adds is scaled by the chat's last real count, like any estimate; the server's count is not.
+    expect(afterSummaryTokens(20_000, units, "abcdefgh", { input_tokens: 2, units: 1 })).toBe(
+      20_200,
+    );
+    // Never below the server's own count.
+    expect(afterSummaryTokens(20_000, 10, "abcdefgh", null)).toBe(20_000);
+  });
+
   const unusable: [string, unknown][] = [
     ["nothing", null],
     ["a list", [reply]],
@@ -1111,6 +1181,12 @@ describe("sessionAfterCompaction and sessionAfterUndo: the ring's numbers", () =
         null,
       ],
       ["keeps an unknown total unknown", { credits: null, cost_usd: 0.4 }, { credits: 2 }, null],
+      [
+        "keeps an unknown total unknown, even in a chat that spent nothing else",
+        { credits: null, cost_usd: 0 },
+        { credits: 2 },
+        null,
+      ],
       ["starts the total of a chat that has spent nothing", { cost_usd: 0 }, { credits: 2 }, 2],
       ["starts the total of a new chat", {}, { credits: 2 }, 2],
       [
@@ -1296,5 +1372,22 @@ describe("contextBreakdown: where the window's tokens go", () => {
     const summary = compaction({ id: "s1", method: "summary", state_block: block });
     const turns = [...chat(), turn("t1", [summary])];
     expect(breakdown(turns, { requests: [] }).conversation).toBe(0);
+  });
+
+  it("counts the chat's words as conversation and the project state as project, a token per four bytes", () => {
+    const longer = chat().map((t) => ({ ...t, userText: `${t.userText} ${"w".repeat(40_000)}` }));
+    const grown = breakdown(longer).conversation - breakdown(chat()).conversation;
+    expect(grown).toBeGreaterThanOrEqual(10_000);
+    expect(grown).toBeLessThanOrEqual(10_002);
+    const project = breakdown(chat(block)).project;
+    expect(project).toBeGreaterThanOrEqual(utf8Length(block) / 4);
+    expect(project).toBeLessThanOrEqual(utf8Length(block) / 4 + 1);
+  });
+
+  it("scales nothing and puts nothing in other when the real count is missing or not a count", () => {
+    const unscaled = breakdown(chat(block), { total: 0 });
+    expect(unscaled.other).toBe(0);
+    for (const total of [-5, Number.NaN, Infinity, -Infinity])
+      expect(breakdown(chat(block), { total }), String(total)).toStrictEqual(unscaled);
   });
 });
