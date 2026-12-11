@@ -133,10 +133,14 @@ interface Para {
 function readBody(xml: string): Array<Para | { row: string }> {
   const out: Array<Para | { row: string }> = [];
   let para: Para | null = null;
+  // A text box is a paragraph inside a paragraph: the one around it waits here until it closes.
+  const outer: Para[] = [];
   let pPr = 0;
   let run = 0;
   let inText = 0; // inside a w:t: the only text that is the document's
-  let skip = 0; // inside deleted or moved-away text, or a field's instruction
+  // Inside deleted or moved-away text, a field's instruction, or the copy of a text box Word keeps
+  // for older readers (mc:Fallback), which would show its text a second time.
+  let skip = 0;
   const cells: string[][] = []; // the open table cells (a nested table opens another)
   const rows: string[][] = []; // the open table rows
   for (const t of scan(xml)) {
@@ -147,7 +151,13 @@ function readBody(xml: string): Array<Para | { row: string }> {
     const tag = t.tag!;
     const opens = !t.close;
     const closes = t.close || t.self;
-    if (tag === "del" || tag === "moveFrom" || tag === "instrText" || tag === "delText") {
+    if (
+      tag === "del" ||
+      tag === "moveFrom" ||
+      tag === "instrText" ||
+      tag === "delText" ||
+      tag === "Fallback"
+    ) {
       if (opens && !t.self) skip++;
       else if (t.close) skip = Math.max(0, skip - 1);
       continue;
@@ -158,10 +168,14 @@ function readBody(xml: string): Array<Para | { row: string }> {
         else if (t.close) inText = Math.max(0, inText - 1);
         break;
       case "p":
-        if (opens) para = { text: "", style: null, outline: null, list: false };
+        if (skip > 0) break;
+        if (opens) {
+          if (para) outer.push(para);
+          para = { text: "", style: null, outline: null, list: false };
+        }
         if (closes && para) {
           const p = para;
-          para = null;
+          para = outer.pop() ?? null;
           if (cells.length) cells[cells.length - 1].push(p.text.replace(/\n/g, " ").trim());
           else out.push(p);
         }

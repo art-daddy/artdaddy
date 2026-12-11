@@ -1,4 +1,5 @@
 import fc from "fast-check";
+import { strToU8, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 
 import { makeDocx, oleBytes, type DocxBlock } from "../../test/docxWriter";
@@ -118,6 +119,34 @@ describe("parseDocx", () => {
   it("takes its title from the document's properties", () => {
     const doc = parseDocx(makeDocx([{ p: ["x"] }], { title: "Shoot & script" }));
     expect(isRefusal(doc) ? null : doc.title).toBe("Shoot & script");
+  });
+
+  it("reads a text box once, and keeps the words of the paragraph around it", () => {
+    const doc = parseDocx(
+      makeDocx([
+        { p: ["before ", { textbox: "BOXED words" }, "after"] },
+        { p: ["next paragraph"] },
+      ]),
+    );
+    const lines = isRefusal(doc) ? [] : doc.lines;
+    expect(lines.filter((l) => l.includes("BOXED words"))).toHaveLength(1);
+    expect(lines).toContain("before after");
+    expect(lines.indexOf("next paragraph")).toBeGreaterThan(lines.indexOf("before after"));
+  });
+
+  it("drops empty paragraphs at the start and keeps one blank line for a run of them", () => {
+    const doc = parseDocx(
+      makeDocx([{ p: [""] }, { p: ["a"] }, { p: [""] }, { p: [""] }, { p: ["b"] }, { p: [""] }]),
+    );
+    expect(isRefusal(doc) ? [] : doc.lines).toEqual(["a", "", "b"]);
+  });
+
+  it("refuses a zip with no document part, and does not call other bytes an old .doc", () => {
+    const noDocument = zipSync({ "word/styles.xml": strToU8("<w:styles/>") });
+    expect((parseDocx(noDocument) as Any).error).toMatch(/no document part/);
+    expect((parseDocx(new Uint8Array([0xd0, 0xcf, 1, 2, 3, 4])) as Any).error).toMatch(
+      /not a valid \.docx/,
+    );
   });
 
   it("finds Heading1 by its id when the file has no styles part", () => {

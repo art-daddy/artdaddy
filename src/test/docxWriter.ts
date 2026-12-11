@@ -12,7 +12,10 @@ export type DocxRun =
   /** A no-break hyphen, written as Word writes it: an element, not a character. */
   | { nbh: true }
   /** Text written into the XML as it is, for character references such as &#8217;. */
-  | { raw: string };
+  | { raw: string }
+  /** A text box, as Word writes it: the drawing for today's readers (mc:Choice) and a copy of it for
+   *  older ones (mc:Fallback), each holding its own paragraph inside this run's paragraph. */
+  | { textbox: string };
 
 export type DocxBlock =
   | { heading: number; text: string; style?: string }
@@ -31,6 +34,15 @@ function run(r: DocxRun): string {
   if ("br" in r) return "<w:r><w:br/></w:r>";
   if ("nbh" in r) return "<w:r><w:noBreakHyphen/></w:r>";
   if ("raw" in r) return `<w:r><w:t xml:space="preserve">${r.raw}</w:t></w:r>`;
+  if ("textbox" in r) {
+    const inner = `<w:txbxContent><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>${esc(r.textbox)}</w:t></w:r></w:p></w:txbxContent>`;
+    return (
+      `<w:r><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">` +
+      `<mc:Choice Requires="wps"><w:drawing><wp:anchor><a:graphic><a:graphicData><wps:wsp><wps:txbx>${inner}</wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice>` +
+      `<mc:Fallback><w:pict><v:shape><v:textbox>${inner}</v:textbox></v:shape></w:pict></mc:Fallback>` +
+      `</mc:AlternateContent></w:r>`
+    );
+  }
   if ("deleted" in r)
     return `<w:del w:id="1" w:author="x"><w:r><w:delText>${esc(r.deleted)}</w:delText></w:r></w:del>`;
   return (
