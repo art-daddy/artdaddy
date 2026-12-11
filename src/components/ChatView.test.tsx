@@ -90,6 +90,7 @@ import {
   type Settled,
 } from "../store/speechWakeHost";
 import ChatView from "./ChatView";
+import { provideCompactNow } from "../store/compactNow";
 import { resetLiveWait, useLiveWait } from "../store/liveWait";
 import { STARTER_PROMPTS } from "./starterPrompts";
 import { useCompatibility } from "../update/compatibility";
@@ -296,6 +297,59 @@ describe("ChatView", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(state.send).toHaveBeenCalledWith("do it", []);
+  });
+
+  // The owner's message box (11 Dec 2026): attach and @ on its top row, the model and the "Effort · Window" button on
+  // its bottom row, Send on the right, all inside the box; the permission mode, the MCP chip and the ring below it.
+  it("holds attach, @, the text, the model, Effort · Window and Send in the box, in that order, and the mode and the ring below it", () => {
+    render(<ChatView />);
+    const box = screen.getByRole("group", { name: "Message box" });
+    const inBox = [
+      screen.getByTitle("Attach images, video, or audio"),
+      screen.getByTitle(/^Add editor context/),
+      screen.getByPlaceholderText("Message the editor…"),
+      screen.getByRole("button", { name: "Model: GPT-6 Luna" }),
+      screen.getByRole("button", { name: "Effort and context size: Medium · 272K" }),
+      screen.getByRole("button", { name: "Send" }),
+    ];
+    const follows = (a: Element, b: Element) =>
+      Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+    for (const el of inBox) expect(box).toContainElement(el);
+    for (let i = 1; i < inBox.length; i++) expect(follows(inBox[i - 1], inBox[i])).toBe(true);
+    const below = [
+      screen.getByRole("button", { name: "Permissions: Ask" }),
+      screen.getByText("Connect your own agent/MCP"),
+      screen.getByRole("button", { name: /^Context window:/ }),
+    ];
+    for (const el of below) {
+      expect(box).not.toContainElement(el);
+      expect(follows(box, el)).toBe(true);
+    }
+    for (let i = 1; i < below.length; i++) expect(follows(below[i - 1], below[i])).toBe(true);
+  });
+
+  it("shows a document handed back to the box with its own mark, beside attach and @", async () => {
+    state.turns = [
+      {
+        id: "t1",
+        userText: "read this",
+        attachments: [],
+        parts: [],
+        status: "done",
+        checkpoint: true,
+      },
+    ];
+    state.restoreTo = vi.fn(async () => ({
+      text: "read this",
+      attachments: [{ path: "doc_0123456789ab", kind: "document", caption: "script.pdf" }],
+    }));
+    render(<ChatView />);
+    fireEvent.click(screen.getByRole("button", { name: /Restore Checkpoint/ }));
+    const box = screen.getByRole("group", { name: "Message box" });
+    const name = await within(box).findByText("script.pdf");
+    expect(name.parentElement?.textContent).toContain("\uD83D\uDCC4");
+    fireEvent.click(within(box).getByRole("button", { name: "remove attachment" }));
+    expect(within(box).queryByText("script.pdf")).toBeNull();
   });
 
   it("uploads a picked file and sends it as an attachment", async () => {
@@ -590,10 +644,11 @@ describe("ChatView", () => {
     expect(live.container.querySelector(".halo-on")).not.toBeNull();
   });
 
-  it("changing the mode selector calls setControls", () => {
+  it("choosing Auto under the message box sets the autopilot mode, by its new name", () => {
     render(<ChatView />);
-    const selects = screen.getAllByRole("combobox");
-    fireEvent.change(selects[2], { target: { value: "autopilot" } });
+    expect(screen.queryByText(/Default permissions|Autopilot/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Permissions: Ask" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Auto" }));
     expect(state.setControls).toHaveBeenCalledWith({ mode: "autopilot" });
   });
 
@@ -654,7 +709,9 @@ describe("ChatView", () => {
     open.mockRestore();
   });
 
-  it("undo/redo call the store when enabled", () => {
+  // The owner, 11 Dec 2026: the composer's undo and redo are dropped; the per-message Restore Checkpoint and Undo
+  // restore stay. Even with undo and redo available in the session, the box offers neither.
+  it("offers no Undo or Redo of its own, while each message keeps its Restore Checkpoint", () => {
     state.session = {
       can_undo: true,
       can_redo: true,
@@ -666,11 +723,16 @@ describe("ChatView", () => {
       finished: true,
       pending: false,
     };
+    state.turns = [
+      { id: "t1", userText: "hi", attachments: [], parts: [], status: "done", checkpoint: true },
+    ];
     render(<ChatView />);
-    fireEvent.click(screen.getByRole("button", { name: /Undo/ }));
-    fireEvent.click(screen.getByRole("button", { name: /Redo/ }));
-    expect(state.undo).toHaveBeenCalled();
-    expect(state.redo).toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: /^(Undo|Redo)$/ })).toBeNull();
+    expect(screen.queryByText(/^[↶↷]$/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Restore Checkpoint/ }));
+    expect(state.restoreTo).toHaveBeenCalledWith("t1");
+    expect(state.undo).not.toHaveBeenCalled();
+    expect(state.redo).not.toHaveBeenCalled();
   });
 
   it("does not send blank text", () => {
@@ -784,41 +846,51 @@ describe("ChatView", () => {
     expect(state.removeMention).toHaveBeenCalled();
   });
 
-  it("changes model and effort selectors", () => {
+  it("changes the model from the box's model menu and the effort from its Effort · Window panel", () => {
     render(<ChatView />);
-    const selects = screen.getAllByRole("combobox");
-    fireEvent.change(selects[0], { target: { value: "gpt-6.1-sol" } });
+    fireEvent.click(screen.getByRole("button", { name: "Model: GPT-6 Luna" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "GPT-6.1 Sol" }));
     expect(state.setControls).toHaveBeenCalledWith({ model: "gpt-6.1-sol" });
-    fireEvent.change(selects[1], { target: { value: "low" } });
+    fireEvent.click(
+      screen.getByRole("button", { name: /^Effort and context size: Medium · 272K$/ }),
+    );
+    const efforts = screen.getByRole("radiogroup", { name: "Effort" });
+    fireEvent.click(within(efforts).getByRole("radio", { name: "Low" }));
     expect(state.setControls).toHaveBeenCalledWith({ effort: "low" });
   });
 
-  it("offers the two served models, Luna first", () => {
+  it("offers the two served models by name, Luna first", () => {
     render(<ChatView />);
-    const models = [...(screen.getAllByRole("combobox")[0] as HTMLSelectElement).options].map(
-      (o) => o.value,
-    );
-    expect(models).toEqual(["gpt-6-luna", "gpt-6.1-sol"]);
+    fireEvent.click(screen.getByRole("button", { name: /^Model:/ }));
+    const models = within(screen.getByRole("menu", { name: "Model" }))
+      .getAllByRole("menuitemradio")
+      .map((item) => item.textContent?.replace("✓", ""));
+    expect(models).toEqual(["GPT-6 Luna", "GPT-6.1 Sol"]);
   });
 
   // gpt-6.1-sol 400s on effort "none"; Luna accepts it. Both directions, or a filter that hid
   // "none" everywhere would pass.
   it("never offers Sol an effort it rejects, and Luna keeps it", () => {
-    const efforts = () =>
-      [...(screen.getAllByRole("combobox")[1] as HTMLSelectElement).options].map((o) => o.value);
+    const efforts = () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Effort and context size:/ }));
+      return within(screen.getByRole("radiogroup", { name: "Effort" }))
+        .getAllByRole("radio")
+        .map((r) => r.textContent);
+    };
     state.model = "gpt-6.1-sol";
     const { unmount } = render(<ChatView />);
-    expect(efforts()).not.toContain("none");
+    expect(efforts()).not.toContain("None");
     unmount();
     state.model = "gpt-6-luna";
     render(<ChatView />);
-    expect(efforts()).toContain("none");
+    expect(efforts()).toContain("None");
   });
 
   it("switching to Sol at effort none lands on low instead of a value Sol rejects", () => {
     state.effort = "none";
     render(<ChatView />);
-    fireEvent.change(screen.getAllByRole("combobox")[0], { target: { value: "gpt-6.1-sol" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Model:/ }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "GPT-6.1 Sol" }));
     expect(state.setControls).toHaveBeenCalledWith({ model: "gpt-6.1-sol", effort: "low" });
   });
 
@@ -1691,16 +1763,21 @@ describe("ChatView: chats of a project", () => {
     });
   });
 
-  describe("a long chat", () => {
+  describe("the context ring under the box", () => {
     const withContext = (tokens: number) => {
       state.turns = [turn("t1", "hello")];
       state.session = { context_tokens: tokens, cost_usd: 0 };
     };
+    const ring = () => screen.getByRole("button", { name: /^Context window:/ });
+    const openRing = () => {
+      fireEvent.click(ring());
+      return screen.getByRole("dialog", { name: "Context window" });
+    };
 
-    it("offers a new chat once the conversation is long, and explains why", () => {
+    it("offers a new chat from its details, and explains why a long chat is worth one", () => {
       withContext(100_000);
       render(<ChatView />);
-      const link = screen.getByRole("button", { name: "Start a new chat" });
+      const link = within(openRing()).getByRole("button", { name: "Start a new chat" });
       expect(link).toHaveAttribute(
         "title",
         expect.stringContaining("slower and uses more credits"),
@@ -1709,10 +1786,43 @@ describe("ChatView: chats of a project", () => {
       expect(state.newChat).toHaveBeenCalledTimes(1);
     });
 
-    it("says nothing about it in a chat that is not long yet", () => {
-      withContext(99_999);
+    // The server's own count of the window (the round's `context`), never the app's guess: 104K of 272K is 38%.
+    it("reads the server's count of the window when the round gave one, and the app's estimate as about otherwise", () => {
+      state.turns = [turn("t1", "hello")];
+      state.session = {
+        cost_usd: 0.2,
+        context_tokens: 150_000,
+        context: { window: 272_000, reply_reserve: 32_768, input_tokens: 104_213 },
+        credits: 38.6,
+      };
+      const { unmount } = render(<ChatView />);
+      expect(ring()).toHaveAccessibleName("Context window: 104K of 272K used (38%)");
+      expect(within(openRing()).getByText("38.6")).toBeInTheDocument();
+      unmount();
+      withContext(150_000);
       render(<ChatView />);
-      expect(screen.queryByRole("button", { name: "Start a new chat" })).toBeNull();
+      expect(ring()).toHaveAccessibleName("Context window: about 150K of 272K used (55%)");
+    });
+
+    it("hands Compact now to the compaction flow, whatever it provides", () => {
+      withContext(200_000);
+      const opened = vi.fn();
+      const takeBack = provideCompactNow(opened);
+      try {
+        render(<ChatView />);
+        fireEvent.click(within(openRing()).getByRole("button", { name: "Compact now" }));
+        expect(opened).toHaveBeenCalledTimes(1);
+      } finally {
+        takeBack();
+      }
+    });
+
+    it("offers neither action in a chat with nothing in it", () => {
+      state.session = { context_tokens: 0, cost_usd: 0 };
+      render(<ChatView />);
+      const details = openRing();
+      for (const name of ["Compact now", "Start a new chat"])
+        expect(within(details).getByRole("button", { name })).toBeDisabled();
     });
 
     it.each([
@@ -1723,7 +1833,12 @@ describe("ChatView: chats of a project", () => {
       withContext(250_000);
       Object.assign(state, patch);
       render(<ChatView />);
-      expect(screen.queryByRole("button", { name: "Start a new chat" })).toBeNull();
+      const details = openRing();
+      for (const name of ["Compact now", "Start a new chat"]) {
+        const button = within(details).getByRole("button", { name });
+        expect(button).toBeDisabled();
+        expect(button).toHaveAttribute("title", "Available when the assistant is done");
+      }
     });
   });
 

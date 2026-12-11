@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
+import { contextUse, estimatedWindow } from "../agent/contextWindow";
 import { startDesktopSignIn } from "../api/desktopAuth";
-import type { ApprovalMode, Attachment, FileNode, SessionState } from "../api/types";
-import { refreshUsage } from "../api/usage";
+import { agentEventContext, recordContextMeter, type AgentEventContext } from "../api/agentEvents";
+import type { Attachment, FileNode } from "../api/types";
 import type { FeedbackKind } from "../api/feedback";
 import { BRAND } from "../brand";
 import { isOutOfCredits } from "../lib/outOfCredits";
@@ -21,7 +22,9 @@ import {
 } from "../lib/upload";
 import { useChat } from "../store/chat";
 import { isDraft, useComposer } from "../store/composer";
-import { effortsFor, PICKER_MODELS } from "../store/chatControls";
+import { effortsFor } from "../store/chatControls";
+import { compactNow } from "../store/compactNow";
+import { LONG_WINDOW } from "../store/contextSize";
 import { chatTitle } from "../store/chatTranscript";
 import { useAuth } from "../store/auth";
 import { useEditor } from "../store/editor";
@@ -43,8 +46,12 @@ import {
 import ApprovalBar from "./ApprovalBar";
 import ChatHistoryMenu, { ICON_BUTTON, PlusIcon } from "./ChatHistoryMenu";
 import ConfirmDialog from "./ConfirmDialog";
+import ContextRing from "./ContextRing";
+import EffortWindowPanel from "./EffortWindowPanel";
 import MessagePart from "./MessagePart";
+import ModelPicker from "./ModelPicker";
 import { Pane } from "./Pane";
+import PermissionModeMenu from "./PermissionModeMenu";
 import ReportProblemDialog from "./ReportProblemDialog";
 import { trackLabelById } from "./timeline/labels";
 import StatusLine from "./StatusLine";
@@ -59,12 +66,6 @@ import McpChip from "./McpChip";
 import { useProjectNotice } from "../store/projectNotice";
 import { attachmentsFromUploads, mediaKindFromName } from "./chatMedia";
 
-const MODES: ApprovalMode[] = ["default", "autopilot"];
-// "default" alone says nothing about what it decides; the value stays as the stored/wire form.
-const MODE_LABELS: Record<ApprovalMode, string> = {
-  default: "Default permissions",
-  autopilot: "Autopilot",
-};
 const COMPOSER_MIN_HEIGHT = 40;
 const COMPOSER_MAX_HEIGHT = 220;
 
@@ -126,8 +127,6 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     send,
     approve,
     deny,
-    undo,
-    redo,
     restoreTo,
     stop,
     canContinue,
@@ -427,13 +426,28 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     void send(t, atts);
   };
 
-  const canUndo = session?.can_undo ?? false;
-  const canRedo = session?.can_redo ?? false;
-
   // The assistant is working, the project is closing, or a chat is being swapped: chats cannot be
   // put away or opened for the moment.
   const busy = streaming || Boolean(pending?.length) || closing || switching;
   const canNewChat = Boolean(projectId) && turns.length > 0 && !busy;
+  // How full the chat's window is (the ring under the box), and the standard size the effort panel names: the window of
+  // the last round unless that round ran at the longer size.
+  const meter = contextUse(session, model);
+  const standardWindow = meter.window < LONG_WINDOW ? meter.window : estimatedWindow(model);
+  // Why the ring's two actions cannot be taken right now, if they cannot.
+  const ringBlocked = busy
+    ? "Available when the assistant is done"
+    : canNewChat
+      ? undefined
+      : "Nothing in this chat yet";
+  // The ring's events are filed under this chat, whatever round last labelled the agent's events.
+  const meterLabels = (): AgentEventContext => ({
+    surface: "app",
+    model,
+    project_id: projectId ?? "",
+    transcript_id: transcriptId ?? "",
+    generation: agentEventContext().generation,
+  });
   // The prompt a Restore Checkpoint handed back, so Undo restore can take it out of the composer again.
   const restoredPrompt = useRef<string | null>(null);
   // It belongs to the chat it came from: another chat or project must not inherit it.
@@ -449,7 +463,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
 
   // Restoring a checkpoint takes the conversation back to before that prompt, so the prompt
   // and everything after it leave the transcript and the text returns to the composer, ready
-  // to edit and resend. Redo is still reachable from the toolbar above. When the project has changed
+  // to edit and resend. Undo restore brings it all back until the next message. When the project has changed
   // since this chat last touched it, the store asks first (`rewind`) and nothing happens yet.
   const onRestore = async (turnId: string) => {
     const prompt = await restoreTo(turnId);
@@ -740,56 +754,6 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
         <SpeechCardPane
           chat={projectDir && transcriptId ? { dir: projectDir, session: transcriptId } : null}
         />
-        {attachments.length > 0 && (
-          <div className="mb-2 flex flex-wrap gap-1.5">
-            {attachments.map((a, i) => (
-              <span
-                key={i}
-                className="flex items-center gap-1 rounded bg-neutral-800 px-2 py-0.5 text-[11px] text-neutral-300"
-              >
-                <span>
-                  {a.kind === "video"
-                    ? "\uD83C\uDFAC"
-                    : a.kind === "audio"
-                      ? "\uD83C\uDFB5"
-                      : "\uD83D\uDDBC"}
-                </span>
-                <span className="max-w-[160px] truncate">{a.caption ?? a.path}</span>
-                <button
-                  type="button"
-                  onClick={() => setAttachments((prev) => prev.filter((_, j) => j !== i))}
-                  className="ml-0.5 text-neutral-500 hover:text-neutral-200"
-                  aria-label="remove attachment"
-                >
-                  ×
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
-        {pendingMentions.length > 0 && (
-          <div className="mb-2 flex flex-wrap gap-1.5">
-            {pendingMentions.map((m) => {
-              const key = mentionKey(m);
-              return (
-                <span
-                  key={key}
-                  className="flex items-center gap-1 rounded bg-accent/20 px-2 py-0.5 text-[11px] text-accent"
-                >
-                  <span className="max-w-[180px] truncate">@{mentionLabel(m)}</span>
-                  <button
-                    type="button"
-                    onClick={() => removeMention(key)}
-                    className="ml-0.5 text-accent/70 hover:text-accent"
-                    aria-label="remove mention"
-                  >
-                    ×
-                  </button>
-                </span>
-              );
-            })}
-          </div>
-        )}
         {picker && picker.options.length > 0 && (
           <div className="mb-2 max-h-56 overflow-y-auto rounded-lg border border-edge bg-neutral-900 py-1 text-sm shadow-xl">
             {picker.options.map((o) => (
@@ -830,18 +794,74 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
             </Button>
           </div>
         )}
-        <div className="flex min-w-0 flex-col gap-2">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/*,video/*,audio/*"
-            multiple
-            className="hidden"
-            onChange={(e) => void onPickFiles(e)}
-          />
-          {/* The halo lives on a wrapper, not the textarea: a textarea's pseudo-elements are
-              unreliable across engines, and the ring has to sit OUTSIDE the input's own box. */}
-          <div className={cn("halo relative min-w-0 w-full rounded-lg", streaming && "halo-on")}>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*,video/*,audio/*"
+          multiple
+          className="hidden"
+          onChange={(e) => void onPickFiles(e)}
+        />
+        {/* The message box (the owner's design of 11 Dec 2026, like Copilot's): attach, @ and what is attached on
+            its top row, the model and the "Effort · Window" button on its bottom row, Send on the right. The halo
+            lives on a wrapper: its ring has to sit OUTSIDE the box's own border, and the box sits above its glow. */}
+        <div className={cn("halo relative min-w-0 w-full rounded-lg", streaming && "halo-on")}>
+          <div
+            role="group"
+            aria-label="Message box"
+            className="relative z-10 min-w-0 rounded-lg border border-edge bg-neutral-900 p-1.5 focus-within:border-accent"
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-0.5">
+              <button
+                type="button"
+                disabled={!projectId || streaming || uploading || !aiReady}
+                onClick={() => void onAttachClick()}
+                title="Attach images, video, or audio"
+                aria-label="Attach images, video, or audio"
+                className={BOX_BUTTON}
+              >
+                {uploading ? "\u2026" : <PaperclipIcon />}
+              </button>
+              <button
+                type="button"
+                disabled={!projectId || streaming || !aiReady}
+                onClick={() => (picker && !picker.fromAt ? setPicker(null) : openPicker("", false))}
+                title="Add editor context — playhead, range, clip, gap, or media"
+                className={BOX_BUTTON}
+              >
+                @
+              </button>
+              {attachments.map((a, i) => (
+                <span key={i} className={cn(BOX_CHIP, "bg-neutral-800 text-neutral-300")}>
+                  <span aria-hidden>{attachmentIcon(a.kind)}</span>
+                  <span className="max-w-[160px] truncate">{a.caption ?? a.path}</span>
+                  <button
+                    type="button"
+                    onClick={() => setAttachments((prev) => prev.filter((_, j) => j !== i))}
+                    className="px-0.5 text-neutral-500 hover:text-neutral-200"
+                    aria-label="remove attachment"
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+              {pendingMentions.map((m) => {
+                const key = mentionKey(m);
+                return (
+                  <span key={key} className={cn(BOX_CHIP, "bg-accent/20 text-accent")}>
+                    <span className="max-w-[180px] truncate">@{mentionLabel(m)}</span>
+                    <button
+                      type="button"
+                      onClick={() => removeMention(key)}
+                      className="px-0.5 text-accent/70 hover:text-accent"
+                      aria-label="remove mention"
+                    >
+                      ×
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
             <textarea
               value={text}
               ref={composerRef}
@@ -856,89 +876,68 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
               }}
               placeholder="Message the editor…"
               rows={1}
-              className="relative z-10 h-10 min-h-10 w-full resize-none overflow-y-hidden rounded-lg border border-edge bg-neutral-900 px-3 py-2 text-sm leading-5 outline-none focus:border-accent"
+              className="block h-10 min-h-10 w-full resize-none overflow-y-hidden bg-transparent px-1.5 py-1.5 text-sm leading-5 outline-none"
             />
-          </div>
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <Button
-              variant="ghost"
-              disabled={!projectId || streaming || uploading || !aiReady}
-              onClick={() => void onAttachClick()}
-              title="Attach images, video, or audio"
-            >
-              {uploading ? "\u2026" : "\uD83D\uDCCE"}
-            </Button>
-            <Button
-              variant="ghost"
-              disabled={!projectId || streaming || !aiReady}
-              onClick={() => (picker && !picker.fromAt ? setPicker(null) : openPicker("", false))}
-              title="Add editor context — playhead, range, clip, gap, or media"
-            >
-              @
-            </Button>
-            {streaming ? (
-              <Button className="ml-auto shrink-0" variant="danger" onClick={() => void stop()}>
-                ⏹ Stop
-              </Button>
-            ) : (
-              <Button
-                className="ml-auto shrink-0"
-                variant="primary"
-                disabled={uploading || switching || !text.trim() || !aiReady}
-                onClick={onSend}
-              >
-                Send
-              </Button>
-            )}
+            {/* Positioned: the model list and the effort panel open above this row, as drawn. */}
+            <div className="relative flex min-w-0 items-center gap-0.5">
+              <ModelPicker
+                model={model}
+                onChange={(v) =>
+                  setControls(
+                    effortsFor(v).includes(effort) ? { model: v } : { model: v, effort: "low" },
+                  )
+                }
+              />
+              <span aria-hidden className="mx-0.5 h-3 w-px shrink-0 bg-neutral-700" />
+              <EffortWindowPanel
+                model={model}
+                effort={effort}
+                onEffort={(v) => setControls({ effort: v })}
+                chatId={transcriptId}
+                standardWindow={standardWindow}
+                onLongSessionsPressed={() =>
+                  recordContextMeter("long_sessions", meter, meterLabels())
+                }
+              />
+              {streaming ? (
+                <Button
+                  className="ml-auto h-7 shrink-0 px-2 py-0 text-xs"
+                  variant="danger"
+                  onClick={() => void stop()}
+                >
+                  ⏹ Stop
+                </Button>
+              ) : (
+                <button
+                  type="button"
+                  aria-label="Send"
+                  title="Send"
+                  disabled={uploading || switching || !text.trim() || !aiReady}
+                  onClick={onSend}
+                  className="ml-auto inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-brand text-white transition hover:bg-brand-hi disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-brand"
+                >
+                  <SendIcon />
+                </button>
+              )}
+            </div>
           </div>
         </div>
 
-        <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5 text-xs [&>select]:max-w-full [&>select]:min-w-0">
-          <Select
-            value={model}
-            onChange={(v) =>
-              setControls(
-                effortsFor(v).includes(effort) ? { model: v } : { model: v, effort: "low" },
-              )
-            }
-            options={PICKER_MODELS}
-          />
-          <Select
-            value={effort}
-            onChange={(v) => setControls({ effort: v })}
-            options={effortsFor(model)}
-          />
-          <Select
-            value={mode}
-            onChange={(v) => setControls({ mode: v as ApprovalMode })}
-            options={MODES}
-            labels={MODE_LABELS}
-            title="Default permissions asks before anything paid, downloaded or deleted. Autopilot runs them."
-          />
-          <button
-            disabled={!canUndo || streaming}
-            onClick={() => void undo()}
-            title="Undo"
-            aria-label="Undo"
-            className="rounded px-1.5 py-1 text-neutral-400 hover:bg-neutral-800 disabled:opacity-30"
-          >
-            ↶
-          </button>
-          <button
-            disabled={!canRedo || streaming}
-            onClick={() => void redo()}
-            title="Redo"
-            aria-label="Redo"
-            className="rounded px-1.5 py-1 text-neutral-400 hover:bg-neutral-800 disabled:opacity-30"
-          >
-            ↷
-          </button>
+        {/* Under the box: the permission mode on the left with the MCP chip, the context ring on the right. Positioned:
+            the mode's list opens above this row. */}
+        <div className="relative mt-1.5 flex min-w-0 items-center gap-1 text-xs leading-4">
+          <PermissionModeMenu mode={mode} onChange={(m) => setControls({ mode: m })} />
           <McpChip />
-          <div className="ml-auto min-w-0 max-w-full">
-            <ContextMeter
+          <div className="ml-auto shrink-0">
+            <ContextRing
               session={session}
               model={model}
-              onNewChat={canNewChat ? () => void newChat() : undefined}
+              onNewChat={() => void newChat()}
+              onCompactNow={compactNow}
+              blocked={ringBlocked}
+              onReport={(action, reading, via) =>
+                recordContextMeter(action, reading, meterLabels(), via)
+              }
             />
           </div>
         </div>
@@ -976,96 +975,46 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   );
 }
 
-/** A chat this long makes every step slower and dearer: each step re-reads the whole conversation. */
-const LONG_CHAT_TOKENS = 100_000;
+/** The look of the attach and @ buttons on the message box's top row. */
+const BOX_BUTTON =
+  "inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-sm leading-none text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200 disabled:opacity-40 disabled:hover:bg-transparent";
+/** The look of what is attached, beside them. */
+const BOX_CHIP = "ml-1 flex h-5 min-w-0 items-center gap-1 rounded pl-2 pr-1 text-[11px] leading-4";
 
-function ContextMeter({
-  session,
-  model,
-  onNewChat,
-}: {
-  session: SessionState | null;
-  model: string;
-  /** Offered once the chat is long; absent while a new chat cannot be started. */
-  onNewChat?: () => void;
-}) {
-  const used = session?.context_tokens ?? 0;
-  const max = contextWindow(model);
-  const pct = max > 0 ? Math.min(100, Math.round((used / max) * 100)) : 0;
-  // The credits are on the status bar now, which reads the balance when it appears; a turn changes it, so it is read
-  // again after each one, here, where the turn's cost is known.
-  useEffect(() => {
-    void refreshUsage();
-  }, [session?.cost_usd]);
+/** What an attachment's chip shows before its name. */
+function attachmentIcon(kind: string | null | undefined): string {
+  if (kind === "video") return "\uD83C\uDFAC";
+  if (kind === "audio") return "\uD83C\uDFB5";
+  if (kind === "document") return "\uD83D\uDCC4";
+  return "\uD83D\uDDBC";
+}
+
+const ICON = {
+  width: 14,
+  height: 14,
+  viewBox: "0 0 16 16",
+  fill: "none",
+  stroke: "currentColor",
+  strokeLinecap: "round",
+  strokeLinejoin: "round",
+  "aria-hidden": true,
+} as const;
+
+function PaperclipIcon() {
   return (
-    <div
-      className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-neutral-500"
-      title={`${used.toLocaleString()} / ${max.toLocaleString()} context tokens`}
-    >
-      <div className="h-1.5 w-16 overflow-hidden rounded-full bg-neutral-800">
-        <div
-          className={cn(
-            "h-full",
-            pct > 90 ? "bg-red-500" : pct > 70 ? "bg-amber-500" : "bg-accent",
-          )}
-          style={{ width: `${pct}%` }}
-        />
-      </div>
-      <span className="tabular-nums">
-        {fmtTok(used)}/{fmtTok(max)} · {pct}%
-      </span>
-      {onNewChat && used >= LONG_CHAT_TOKENS && (
-        <button
-          type="button"
-          onClick={onNewChat}
-          title="Every step re-reads the whole chat, so a long one is slower and uses more credits. Your timeline and media are not changed."
-          className="whitespace-nowrap font-medium text-accent underline underline-offset-2 hover:text-indigo-300"
-        >
-          Start a new chat
-        </button>
-      )}
-    </div>
+    <svg {...ICON} strokeWidth={1.5}>
+      <path
+        d="M11 5.5V11a3 3 0 0 1-6 0V4.25a2 2 0 0 1 4 0V10.5a1 1 0 0 1-2 0V5.5"
+        transform="rotate(45 8 8)"
+      />
+    </svg>
   );
 }
 
-function contextWindow(model: string): number {
-  const m = model.toLowerCase();
-  if (m.startsWith("gemini")) return 1_000_000;
-  if (m.startsWith("gpt")) return 400_000;
-  return 200_000;
-}
-
-function fmtTok(n: number): string {
-  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
-  if (n >= 1e3) return `${Math.round(n / 1e3)}K`;
-  return String(n);
-}
-
-function Select({
-  value,
-  onChange,
-  options,
-  labels,
-  title,
-}: {
-  value: string;
-  onChange: (v: string) => void;
-  options: string[];
-  labels?: Record<string, string>;
-  title?: string;
-}) {
+function SendIcon() {
   return (
-    <select
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-      title={title}
-      className="rounded border border-edge bg-neutral-900 px-2 py-1"
-    >
-      {options.map((o) => (
-        <option key={o} value={o}>
-          {labels?.[o] ?? o}
-        </option>
-      ))}
-    </select>
+    <svg {...ICON} strokeWidth={1.75}>
+      <path d="M8 12.5v-9M4.25 7.25 8 3.5l3.75 3.75" />
+    </svg>
   );
 }
