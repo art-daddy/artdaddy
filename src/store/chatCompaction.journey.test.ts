@@ -1264,6 +1264,9 @@ describe("a round the server refuses as too long before any model call (nothing 
     expect(text).toMatch(/It wasn.t sent\./);
     // The server's figure is its own estimate, well above the count the ring shows: the card gives no figure.
     expect(text).not.toMatch(TOKEN_FIGURE);
+    // A refusal that ran nothing says nothing of what a round costs: the Compact dialog's estimate is still the last
+    // answered round's (1 credit), not the refusal's 0.
+    expect(useChat.getState().roundCredits).toBe(1);
     // Nothing more goes out by itself.
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(since(mark)).toEqual(["round", "summary", "round"]);
