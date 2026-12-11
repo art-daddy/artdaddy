@@ -19,7 +19,6 @@ vi.mock("../lib/upload", async (importOriginal) => {
   const real = await importOriginal<typeof import("../lib/upload")>();
   return {
     uploadFiles: vi.fn(),
-    importViaDialog: vi.fn(async () => null), // web by default: callers fall back to the input
     importPaths: vi.fn(async () => []),
     importFootage: vi.fn(async () => []),
     filesFromItems: vi.fn(() => []),
@@ -29,6 +28,11 @@ vi.mock("../lib/upload", async (importOriginal) => {
   };
 });
 vi.mock("../lib/files", () => ({ listProjectFiles: () => Promise.resolve([]) }));
+// The paperclip's OS dialog: web (no dialog) unless a test picks files in it.
+const attachDialog = vi.hoisted(() => ({
+  pickAttachPaths: vi.fn(async (): Promise<string[] | null> => null),
+}));
+vi.mock("./attachDialog", () => ({ pickAttachPaths: attachDialog.pickAttachPaths }));
 // What a drop turns away is reported (the editor stream and the funnel marker): captured here, not sent.
 vi.mock("../api/editorEvents", async (orig) => ({
   ...(await orig<typeof import("../api/editorEvents")>()),
@@ -61,13 +65,7 @@ vi.mock("../api/usage", async (importOriginal) => ({
 const startDesktopSignIn = vi.hoisted(() => vi.fn());
 vi.mock("../api/desktopAuth", () => ({ startDesktopSignIn }));
 
-import {
-  uploadFiles,
-  importViaDialog,
-  importPaths,
-  importFootage,
-  filesFromItems,
-} from "../lib/upload";
+import { uploadFiles, importPaths, importFootage, filesFromItems } from "../lib/upload";
 import { recordImport } from "../api/editorEvents";
 import { refusedNotice } from "../agent/refusedFrames";
 import { DISCORD_URL } from "../lib/community";
@@ -91,6 +89,8 @@ import {
 } from "../store/speechWakeHost";
 import ChatView from "./ChatView";
 import { provideCompactNow } from "../store/compactNow";
+import { __resetDocumentReader, provideDocumentReader } from "../store/documentReader";
+import { useProjectNotice } from "../store/projectNotice";
 import { resetLiveWait, useLiveWait } from "../store/liveWait";
 import { STARTER_PROMPTS } from "./starterPrompts";
 import { useCompatibility } from "../update/compatibility";
@@ -154,6 +154,8 @@ beforeEach(() => {
   vi.mocked(importPaths).mockResolvedValue([]);
   vi.mocked(importFootage).mockResolvedValue([]);
   vi.mocked(filesFromItems).mockReturnValue([]);
+  attachDialog.pickAttachPaths.mockReset().mockResolvedValue(null);
+  __resetDocumentReader();
   useEditor.setState({ projectId: null, store: null });
 });
 
@@ -305,7 +307,7 @@ describe("ChatView", () => {
     render(<ChatView />);
     const box = screen.getByRole("group", { name: "Message box" });
     const inBox = [
-      screen.getByTitle("Attach images, video, or audio"),
+      screen.getByTitle("Attach"),
       screen.getByTitle(/^Add editor context/),
       screen.getByPlaceholderText("Message the editor…"),
       screen.getByRole("button", { name: "Model: GPT-6 Luna" }),
@@ -378,28 +380,28 @@ describe("ChatView", () => {
   // On macOS a file input never opens its dialog while the window keeps native drag-drop, so the
   // desktop path must go through the OS dialog and must NOT fall back to clicking the input.
   it("attaches through the OS dialog on desktop, without touching the file input", async () => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (importViaDialog as any).mockResolvedValue([
-      { path: "/m/library/shot.mp4", name: "shot.mp4", rel: "library/shot.mp4" },
+    attachDialog.pickAttachPaths.mockResolvedValue(["/m/library/shot.mp4"]);
+    vi.mocked(importPaths).mockResolvedValue([
+      { path: "/m/library/shot.mp4", name: "shot.mp4", rel: "library/shot.mp4", id: "media_s" },
     ]);
     const { container } = render(<ChatView />);
     const input = container.querySelector('input[type="file"]') as HTMLInputElement;
     const clicked = vi.spyOn(input, "click");
 
-    fireEvent.click(screen.getByTitle("Attach images, video, or audio"));
+    fireEvent.click(screen.getByTitle("Attach"));
 
     expect(await screen.findByText("shot.mp4")).toBeInTheDocument();
+    expect(importPaths).toHaveBeenCalledWith("p1", ["/m/library/shot.mp4"]);
     expect(clicked).not.toHaveBeenCalled();
   });
 
   it("still falls back to the file input on web", async () => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (importViaDialog as any).mockResolvedValue(null); // web
+    attachDialog.pickAttachPaths.mockResolvedValue(null); // web
     const { container } = render(<ChatView />);
     const input = container.querySelector('input[type="file"]') as HTMLInputElement;
     const clicked = vi.spyOn(input, "click");
 
-    fireEvent.click(screen.getByTitle("Attach images, video, or audio"));
+    fireEvent.click(screen.getByTitle("Attach"));
 
     await waitFor(() => expect(clicked).toHaveBeenCalled());
   });
@@ -927,9 +929,7 @@ describe("ChatView", () => {
     // No phantom chip for media that never landed...
     await waitFor(() => expect(screen.queryByText("bad.png")).not.toBeInTheDocument());
     // ...and the button is usable again rather than stuck on its uploading spinner.
-    await waitFor(() =>
-      expect(screen.getByTitle("Attach images, video, or audio")).not.toBeDisabled(),
-    );
+    await waitFor(() => expect(screen.getByTitle("Attach")).not.toBeDisabled());
   });
 
   it("survives an import that rejects outright", async () => {
@@ -941,9 +941,7 @@ describe("ChatView", () => {
       target: { files: [new File(["x"], "bad.png", { type: "image/png" })] },
     });
     // The composer must not be left permanently disabled by a throw.
-    await waitFor(() =>
-      expect(screen.getByTitle("Attach images, video, or audio")).not.toBeDisabled(),
-    );
+    await waitFor(() => expect(screen.getByTitle("Attach")).not.toBeDisabled());
   });
 
   describe("starter prompts", () => {
@@ -1049,6 +1047,121 @@ describe("ChatView drop", () => {
       },
       "p1",
     ]);
+  });
+
+  // Documents (the scrum master, 11 Dec 2026): a PDF dragged from Explorer attaches. Reading it is the read_file
+  // change's (store/documentReader.ts); what the agent is sent is the reader's reference, never the file's path
+  // (art-daddy/backlog#80).
+  describe("documents", () => {
+    const REF = { path: "doc_0123456789ab", kind: "document", caption: "notes.pdf" };
+    const reading = () => screen.queryByRole("status", { name: /^Reading / });
+
+    beforeEach(() => {
+      platformName = "tauri";
+      useProjectNotice.getState().clear();
+    });
+
+    it("hands a dropped document to the reader and sends the reference it gives back, never the file's path", async () => {
+      const attach = vi.fn(async () => ({ ok: true as const, attachment: { ...REF } }));
+      provideDocumentReader({ extensions: ["pdf", "docx"], attach });
+      render(<ChatView />);
+      osDrop({ paths: ["/Users/me/notes.pdf", "/Users/me/clip.mov"], target: "chat" });
+
+      await waitFor(() => expect(screen.getByText("notes.pdf")).toBeInTheDocument());
+      await waitFor(() => expect(reading()).toBeNull());
+      expect(attach).toHaveBeenCalledWith("/Users/me/notes.pdf", { projectId: "p1" });
+      // The media beside it goes into the library as before; the document is neither imported nor turned away.
+      expect(importPaths).toHaveBeenCalledWith("p1", ["/Users/me/clip.mov"]);
+      expect(recordImport).not.toHaveBeenCalled();
+
+      fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
+        target: { value: "summarise it" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      expect(state.send).toHaveBeenCalledWith("summarise it", [REF]);
+      expect(JSON.stringify(state.send.mock.calls)).not.toContain("/Users/me");
+    });
+
+    it("says why the reader could not attach a document, and leaves no chip for it", async () => {
+      provideDocumentReader({
+        extensions: ["pdf"],
+        attach: async () => ({
+          ok: false as const,
+          reason: "notes.pdf is locked with a password.",
+        }),
+      });
+      render(<ChatView />);
+      osDrop({ paths: ["/Users/me/notes.pdf"], target: "chat" });
+
+      await waitFor(() =>
+        expect(useProjectNotice.getState().message).toBe("notes.pdf is locked with a password."),
+      );
+      await waitFor(() => expect(reading()).toBeNull());
+      expect(screen.queryByText("notes.pdf")).toBeNull();
+      expect(recordImport).not.toHaveBeenCalled();
+    });
+
+    it("shows a document on its chip while it is read, and sends nothing before it is attached", async () => {
+      let finish: (v: { ok: true; attachment: typeof REF }) => void = () => {};
+      provideDocumentReader({
+        extensions: ["pdf"],
+        attach: () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      });
+      render(<ChatView />);
+      osDrop({ paths: ["/Users/me/notes.pdf"], target: "chat" });
+      expect(await screen.findByRole("status", { name: "Reading notes.pdf" })).toBeInTheDocument();
+      const box = screen.getByPlaceholderText(/Message the editor/);
+      fireEvent.change(box, { target: { value: "summarise it" } });
+      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+      fireEvent.keyDown(box, { key: "Enter", shiftKey: false });
+      expect(state.send).not.toHaveBeenCalled();
+
+      await act(async () => finish({ ok: true, attachment: { ...REF } }));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      expect(state.send).toHaveBeenCalledWith("summarise it", [REF]);
+    });
+
+    it("hands what the paperclip picked to its door: a document to the reader, media to the library", async () => {
+      const attach = vi.fn(async () => ({
+        ok: true as const,
+        attachment: { ...REF, caption: "brief.pdf" },
+      }));
+      provideDocumentReader({ extensions: ["pdf"], attach });
+      attachDialog.pickAttachPaths.mockResolvedValue(["C:\\clips\\a.mp4", "C:\\docs\\brief.pdf"]);
+      vi.mocked(importPaths).mockResolvedValue([
+        { path: "C:\\clips\\a.mp4", name: "a.mp4", rel: "library/a.mp4", id: "media_a" },
+      ]);
+      render(<ChatView />);
+      fireEvent.click(screen.getByTitle("Attach"));
+
+      await waitFor(() => expect(screen.getByText("brief.pdf")).toBeInTheDocument());
+      expect(screen.getByText("a.mp4")).toBeInTheDocument();
+      expect(importPaths).toHaveBeenCalledWith("p1", ["C:\\clips\\a.mp4"]);
+      expect(attach).toHaveBeenCalledWith("C:\\docs\\brief.pdf", { projectId: "p1" });
+    });
+
+    it("gives a project left while a document was read none of it", async () => {
+      let finish: (v: { ok: true; attachment: typeof REF }) => void = () => {};
+      provideDocumentReader({
+        extensions: ["pdf"],
+        attach: () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      });
+      const view = render(<ChatView />);
+      osDrop({ paths: ["/Users/me/notes.pdf"], target: "chat" });
+      expect(await screen.findByRole("status", { name: "Reading notes.pdf" })).toBeInTheDocument();
+      state.projectId = "p2";
+      view.rerender(<ChatView />);
+      await act(async () => finish({ ok: true, attachment: { ...REF } }));
+      await waitFor(() => expect(reading()).toBeNull());
+      expect(screen.queryByText("notes.pdf")).toBeNull();
+    });
   });
 
   it("attaches what the clipboard actually carried, by the shared reader", async () => {

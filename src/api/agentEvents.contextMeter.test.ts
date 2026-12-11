@@ -29,7 +29,6 @@ import {
   __resetAgentEvents,
   __setContextMeterEventsShipped,
   AGENT_EVENT_KINDS,
-  agentEventContext,
   CONTEXT_METER_ACTIONS,
   CONTEXT_METER_EVENTS_SHIPPED,
   CONTEXT_METER_KINDS,
@@ -40,16 +39,14 @@ import {
   recordContextMeter,
   setAgentContext,
   UNDO_EVENT_KINDS,
-  type AgentEventContext,
+  type ContextMeterChat,
 } from "./agentEvents";
 import { useAuth } from "../store/auth";
 
 const posted: Array<Record<string, unknown>> = [];
 
-/** The chat the ring belongs to, labelled the way the chat view labels it. */
-const chatLabels = (): AgentEventContext => ({
-  ...agentEventContext(),
-  surface: "app",
+/** The chat the ring belongs to, as the chat view names it. */
+const chatLabels = (): ContextMeterChat => ({
   model: "gpt-6-luna",
   project_id: "proj-1",
   transcript_id: "chat-1",

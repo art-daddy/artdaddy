@@ -83,6 +83,17 @@ export default function ContextRing({
   reading.current = { pct: use.pct, window: use.window, estimated: use.estimated };
   const report = useRef(onReport);
   report.current = onReport;
+  // Telling is never worth the ring: a report that fails is dropped, and the details still open and act.
+  const tell = (action: ContextMeterAction, via?: ContextMeterVia) => {
+    try {
+      if (via) report.current?.(action, reading.current, via);
+      else report.current?.(action, reading.current);
+    } catch {
+      // nothing: the event is lost, not the ring
+    }
+  };
+  const tellRef = useRef(tell);
+  tellRef.current = tell;
 
   // The credits are on the status bar, which reads the balance when it appears; a turn changes it, so it is read
   // again after each one, here, where the turn's cost is known.
@@ -114,16 +125,16 @@ export default function ContextRing({
       return;
     }
     if (told.current) return;
-    const tell = () => {
+    const look = () => {
       told.current = true;
-      report.current?.("open", reading.current, open);
+      tellRef.current("open", open);
     };
     if (open === "click") {
-      tell();
+      look();
       return;
     }
-    const look = setTimeout(tell, HOVER_LOOK_MS);
-    return () => clearTimeout(look);
+    const timer = setTimeout(look, HOVER_LOOK_MS);
+    return () => clearTimeout(timer);
   }, [open]);
 
   const enter = () => {
@@ -144,7 +155,7 @@ export default function ContextRing({
   };
   const act = (action: ContextMeterAction, run: () => void) => {
     if (blocked) return;
-    report.current?.(action, reading.current);
+    tell(action);
     close();
     run();
   };

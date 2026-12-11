@@ -717,19 +717,24 @@ export interface ContextMeterReading {
   estimated: boolean;
 }
 
+/** The chat a context ring event belongs to: the chat view's own, whatever round last labelled the agent's events. */
+export type ContextMeterChat = Pick<AgentEventContext, "model" | "project_id" | "transcript_id">;
+
 /** The person opened the context ring's details (and how), pressed one of their buttons, or pressed longer sessions
  *  while they cannot be chosen yet: the action's word, how full the window was, and nothing of the chat. Sent only by a
- *  build that tells it (CONTEXT_METER_EVENTS_SHIPPED), filed under the chat's own labels. */
+ *  build that tells it (CONTEXT_METER_EVENTS_SHIPPED), filed under the chat it belongs to; a build that does not tell
+ *  it does nothing at all here. */
 export function recordContextMeter(
   action: ContextMeterAction,
   reading: ContextMeterReading,
-  labels: AgentEventContext = agentEventContext(),
+  chat?: ContextMeterChat,
   via?: ContextMeterVia,
 ): void {
   if (!contextMeterShipped) return;
   // The words are a closed list on the wire whatever a caller passed: anything else is not told.
   if (!(CONTEXT_METER_ACTIONS as readonly string[]).includes(action)) return;
   const how = via && (CONTEXT_METER_VIAS as readonly string[]).includes(via) ? via : undefined;
+  const labels = agentEventContext();
   push(
     {
       kind: "context_meter",
@@ -740,7 +745,15 @@ export function recordContextMeter(
       window: clampTo(reading.window, MAX_CONTEXT_WINDOW),
       estimated: reading.estimated === true,
     },
-    labels,
+    chat
+      ? {
+          ...labels,
+          surface: "app",
+          model: chat.model,
+          project_id: chat.project_id,
+          transcript_id: chat.transcript_id,
+        }
+      : labels,
   );
 }
 

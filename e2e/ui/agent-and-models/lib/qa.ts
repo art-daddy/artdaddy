@@ -316,7 +316,7 @@ export class AgentRig {
   async attach(fixture: string): Promise<void> {
     const page = await this.shell.addMedia(fixture);
     this.shell.pickFiles([page]);
-    await this.page.getByTitle("Attach images, video, or audio").click();
+    await this.page.getByTitle("Attach", { exact: true }).click();
     const name = page.split("/").pop()!;
     await expect(this.pane.getByText(name, { exact: true })).toBeVisible({ timeout: 20_000 });
   }

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 
 import { contextUse, estimatedWindow } from "../agent/contextWindow";
 import { startDesktopSignIn } from "../api/desktopAuth";
-import { agentEventContext, recordContextMeter, type AgentEventContext } from "../api/agentEvents";
+import { recordContextMeter, type ContextMeterChat } from "../api/agentEvents";
 import type { Attachment, FileNode } from "../api/types";
 import type { FeedbackKind } from "../api/feedback";
 import { BRAND } from "../brand";
@@ -17,7 +17,6 @@ import {
   uploadFiles as importFiles,
   importFootage,
   importPaths,
-  importViaDialog,
   MEDIA_RE,
 } from "../lib/upload";
 import { useChat } from "../store/chat";
@@ -25,6 +24,7 @@ import { isDraft, useComposer } from "../store/composer";
 import { effortsFor } from "../store/chatControls";
 import { compactNow } from "../store/compactNow";
 import { LONG_WINDOW } from "../store/contextSize";
+import { attachDocument, isDocumentPath } from "../store/documentReader";
 import { chatTitle } from "../store/chatTranscript";
 import { useAuth } from "../store/auth";
 import { useEditor } from "../store/editor";
@@ -65,6 +65,7 @@ import { Button, cn } from "./ui";
 import McpChip from "./McpChip";
 import { useProjectNotice } from "../store/projectNotice";
 import { attachmentsFromUploads, mediaKindFromName } from "./chatMedia";
+import { pickAttachPaths } from "./attachDialog";
 
 const COMPOSER_MIN_HEIGHT = 40;
 const COMPOSER_MAX_HEIGHT = 220;
@@ -155,6 +156,9 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   const [text, setText] = useState("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [uploading, setUploading] = useState(false);
+  // The documents the reader is reading now (store/documentReader.ts), by name: each shows on its chip until it is
+  // attached, and nothing is sent before they are.
+  const [readingDocs, setReadingDocs] = useState<string[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
@@ -337,6 +341,30 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
       .finally(() => setUploading(false));
   }, [projectId, storeReady, addAttachments]);
 
+  // Documents go to the reader (store/documentReader.ts) one at a time, each on its own chip while it is read; what
+  // the reader gives back is attached, and why it could not be is said. A project left meanwhile gets none of them.
+  const attachDocuments = useCallback(
+    async (paths: readonly string[]) => {
+      const pid = projectId ?? null;
+      for (const p of paths) {
+        const name = p.split(/[\\/]/).pop() || p;
+        setReadingDocs((prev) => [...prev, name]);
+        try {
+          const got = await attachDocument(p, pid);
+          if ((liveProject.current ?? null) !== pid) continue;
+          if (got.ok) setAttachments((prev) => [...prev, got.attachment]);
+          else useProjectNotice.getState().notify(got.reason);
+        } finally {
+          setReadingDocs((prev) => {
+            const i = prev.indexOf(name);
+            return i < 0 ? prev : [...prev.slice(0, i), ...prev.slice(i + 1)];
+          });
+        }
+      }
+    },
+    [projectId],
+  );
+
   const uploadFiles = async (files: File[]) => {
     if (!projectId || files.length === 0) return;
     setUploading(true);
@@ -362,7 +390,12 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     if (!projectId) return;
     const off = onOsDrop("chat", (d) => {
       setDragOver(false);
-      const media = acceptDroppedPaths(d.paths, projectId);
+      // A document goes to the reader; everything else through the door every drop uses.
+      void attachDocuments(d.paths.filter((p) => isDocumentPath(p)));
+      const media = acceptDroppedPaths(
+        d.paths.filter((p) => !isDocumentPath(p)),
+        projectId,
+      );
       if (!media.length) return;
       setUploading(true);
       void importPaths(projectId, media)
@@ -374,20 +407,24 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
       off();
       offOver();
     };
-  }, [projectId, addAttachments]);
+  }, [projectId, addAttachments, attachDocuments]);
 
   /** Desktop opens the OS dialog; the hidden input is the WEB fallback only — a file input
-   *  never opens on macOS while the window keeps native drag-drop. */
+   *  never opens on macOS while the window keeps native drag-drop. Documents go to the reader, the rest into the
+   *  library by reference. */
   const onAttachClick = async () => {
     if (!projectId) return;
     setUploading(true);
+    let documents: string[] = [];
     try {
-      const picked = await importViaDialog(projectId, "Attach media");
+      const picked = await pickAttachPaths();
       if (picked === null) {
         fileInputRef.current?.click();
         return;
       }
-      addAttachments(picked);
+      documents = picked.filter((p) => isDocumentPath(p));
+      const media = picked.filter((p) => !isDocumentPath(p));
+      if (media.length) addAttachments(await importPaths(projectId, media));
     } catch (e) {
       useProjectNotice
         .getState()
@@ -395,6 +432,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     } finally {
       setUploading(false);
     }
+    await attachDocuments(documents);
   };
 
   const onPickFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -418,7 +456,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
       openSignIn();
       return;
     }
-    if (!text.trim() || streaming || switching || uploading) return;
+    if (!text.trim() || streaming || switching || uploading || readingDocs.length) return;
     const t = text;
     const atts = attachments;
     setText("");
@@ -441,13 +479,11 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
       ? undefined
       : "Nothing in this chat yet";
   // The ring's events are filed under this chat, whatever round last labelled the agent's events.
-  const meterLabels = (): AgentEventContext => ({
-    surface: "app",
+  const meterChat: ContextMeterChat = {
     model,
     project_id: projectId ?? "",
     transcript_id: transcriptId ?? "",
-    generation: agentEventContext().generation,
-  });
+  };
   // The prompt a Restore Checkpoint handed back, so Undo restore can take it out of the composer again.
   const restoredPrompt = useRef<string | null>(null);
   // It belongs to the chat it came from: another chat or project must not inherit it.
@@ -816,8 +852,8 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                 type="button"
                 disabled={!projectId || streaming || uploading || !aiReady}
                 onClick={() => void onAttachClick()}
-                title="Attach images, video, or audio"
-                aria-label="Attach images, video, or audio"
+                title="Attach"
+                aria-label="Attach"
                 className={BOX_BUTTON}
               >
                 {uploading ? "\u2026" : <PaperclipIcon />}
@@ -843,6 +879,20 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                   >
                     ×
                   </button>
+                </span>
+              ))}
+              {readingDocs.map((name, i) => (
+                <span
+                  key={`reading-${i}`}
+                  role="status"
+                  aria-label={`Reading ${name}`}
+                  className={cn(BOX_CHIP, "bg-neutral-800 text-neutral-400")}
+                >
+                  <span aria-hidden className="animate-pulse">
+                    {attachmentIcon("document")}
+                  </span>
+                  <span className="max-w-[160px] truncate">{name}</span>
+                  <span aria-hidden>{"\u2026"}</span>
                 </span>
               ))}
               {pendingMentions.map((m) => {
@@ -895,9 +945,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                 onEffort={(v) => setControls({ effort: v })}
                 chatId={transcriptId}
                 standardWindow={standardWindow}
-                onLongSessionsPressed={() =>
-                  recordContextMeter("long_sessions", meter, meterLabels())
-                }
+                onLongSessionsPressed={() => recordContextMeter("long_sessions", meter, meterChat)}
               />
               {streaming ? (
                 <Button
@@ -912,7 +960,9 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                   type="button"
                   aria-label="Send"
                   title="Send"
-                  disabled={uploading || switching || !text.trim() || !aiReady}
+                  disabled={
+                    uploading || readingDocs.length > 0 || switching || !text.trim() || !aiReady
+                  }
                   onClick={onSend}
                   className="ml-auto inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-brand text-white transition hover:bg-brand-hi disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-brand"
                 >
@@ -936,7 +986,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
               onCompactNow={compactNow}
               blocked={ringBlocked}
               onReport={(action, reading, via) =>
-                recordContextMeter(action, reading, meterLabels(), via)
+                recordContextMeter(action, reading, meterChat, via)
               }
             />
           </div>
