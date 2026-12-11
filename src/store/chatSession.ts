@@ -2,6 +2,7 @@
 // so the client owns the running cost/tokens + undo/redo flags for display and
 // reopen. Pure functions over the turns list.
 import type { ApprovalMode, SessionState } from "../api/types";
+import { readRoundContext } from "../agent/contextWindow";
 import type { Turn } from "./chatTranscript";
 
 /** Client-owned undo/redo availability, derived from the turns. */
@@ -13,12 +14,16 @@ export function undoFlags(turns: Turn[]): { can_undo: boolean; can_redo: boolean
 }
 
 /** Build a client-side SessionState: cost/tokens carry from the last server turn
- *  (or 0), undo/redo derive from the turns. */
+ *  (or 0), undo/redo derive from the turns. The window's account and the credits ride along as they were saved, so
+ *  a reopened chat's meter reads what it read when the chat was put away; a malformed account is dropped and the
+ *  meter falls back to its estimate. */
 export function localSession(
   turns: Turn[],
   mode: ApprovalMode,
   base?: SessionState | null,
 ): SessionState {
+  const context = readRoundContext(base?.context);
+  const credits = base?.credits;
   return {
     cost_usd: base?.cost_usd ?? 0,
     input_tokens: base?.input_tokens ?? 0,
@@ -29,6 +34,11 @@ export function localSession(
     finished: base?.finished ?? true,
     pending: base?.pending ?? false,
     final_mp4: base?.final_mp4,
+    ...(context ? { context } : {}),
+    ...(credits === null ||
+    (typeof credits === "number" && Number.isFinite(credits) && credits >= 0)
+      ? { credits }
+      : {}),
     ...undoFlags(turns),
   };
 }

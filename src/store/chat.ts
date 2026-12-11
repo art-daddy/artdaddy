@@ -13,6 +13,7 @@ import { collectInferenceAttachments } from "../agent/attachments";
 import { historyAttachments } from "../agent/historyFrames";
 import { markRefusedFrames, refusedFramesOf, refusedNotice } from "../agent/refusedFrames";
 import { runBounded, timedOutResult, toolBoundMs } from "../agent/toolBound";
+import { foldRoundWindow } from "../agent/contextWindow";
 import { useLiveWait } from "./liveWait";
 import type { InferenceAttachment, RoundInput, ToolResultItem, Usage } from "../agent/types";
 import { captureError, setCorrelation } from "../observability/sentry";
@@ -639,7 +640,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
   }
 
   // ── client-owned loop (behind the flag) ──────────────────────────
-  function accumulateUsage(u: Usage): void {
+  function accumulateUsage(u: Usage, context?: unknown): void {
     set((s) => {
       const b = s.session ?? localSession(s.turns, s.mode);
       return {
@@ -650,6 +651,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           reasoning_tokens: (b.reasoning_tokens ?? 0) + (u.reasoning_tokens ?? 0),
           context_tokens: u.input_tokens ?? b.context_tokens,
           cost_usd: (b.cost_usd ?? 0) + (u.cost_usd ?? 0),
+          ...foldRoundWindow(b, u, context),
         },
       };
     });
@@ -833,9 +835,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       },
       mode: () => get().mode,
       stopped: () => halted(),
-      onUsage: (u) => {
+      onUsage: (u, context) => {
         // A superseded turn's usage must not accumulate onto the NEXT turn's session.
-        if (!superseded()) accumulateUsage(u);
+        if (!superseded()) accumulateUsage(u, context);
       },
       session: liveSession,
       onToolError: (name, _args, err) => captureError(err, { tool: name }),
