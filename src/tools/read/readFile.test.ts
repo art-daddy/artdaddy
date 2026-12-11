@@ -3,8 +3,10 @@
 // model reads is asserted, and that nothing is ever written into the project by a read.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { __bufferedAgentEvents, __resetAgentEvents } from "../../api/agentEvents";
 import { __resetDocuments, attachDocument, documentsBlock } from "../../agent/documents";
 import { composeModelText } from "../../agent/compose";
+import { useAuth } from "../../store/auth";
 import { makeDocx } from "../../test/docxWriter";
 import { makePdf } from "../../test/pdfWriter";
 import { createToolRegistry } from "..";
@@ -321,6 +323,116 @@ describe("read_file: attached documents", () => {
     const r = await attachDocument("D:/Footage/take.mp4", { projectId: null });
     expect(r.ok).toBe(false);
   });
+});
+
+describe("read_file: what the tool-call record keeps", () => {
+  // read_file has no event of its own. The tool_call record every call makes keeps the first characters of the
+  // answer (PRIVACY.txt names the length), and that is what counts reads by kind, by source and by size, and how
+  // often a cap cut one. So every fact of a reply must survive that cut, whatever was read and however much.
+  const FACTS = [
+    "ok",
+    "kind",
+    "source",
+    "shown",
+    "total_lines",
+    "total_pages",
+    "total_cues",
+    "total_sections",
+    "total_entries",
+    "chars",
+    "tokens",
+    "capped",
+    "clipped_lines",
+    "matches",
+    "more_matches",
+  ];
+  const before = useAuth.getState();
+  beforeEach(() => {
+    __resetAgentEvents();
+    useAuth.setState({ status: "unlocked", profile: null, hasStoredSession: true });
+  });
+  afterEach(() => {
+    __resetAgentEvents();
+    useAuth.setState(before, true);
+  });
+
+  const lines = (n: number, f: (i: number) => string) =>
+    Array.from({ length: n }, (_, i) => f(i + 1)).join("\n");
+  const cues = lines(
+    800,
+    (i) =>
+      `${i}\n00:${String(Math.floor(i / 60) % 60).padStart(2, "0")}:${String(i % 60).padStart(2, "0")},000 --> 00:00:59,000\nsmoky line ${i}\n`,
+  );
+
+  it.each([
+    [
+      "a log",
+      "D:/logs/big.log",
+      "x".repeat(2_500) + "\n" + lines(4_500, (i) => `entry ${i}`),
+      {},
+      "log",
+    ],
+    [
+      "minified JSON",
+      "D:/data/rows.json",
+      JSON.stringify(lines(3_000, (i) => `row ${i}`).split("\n")),
+      {},
+      "json",
+    ],
+    ["a CSV", "D:/data/rows.csv", "a,b\n" + lines(3_000, (i) => `${i},value ${i}`), {}, "csv"],
+    ["subtitles, by find", "D:/subs/talk.srt", cues, { find: "smoky" }, "subtitles"],
+  ] as const)("keeps every fact of %s", async (_what, file, text, extra, kind) => {
+    disk.put(file, text);
+    await expectFactsKept({ path: file, ...extra }, kind, "path");
+  });
+
+  it("keeps every fact of a Word read with a long outline", async () => {
+    const blocks = Array.from({ length: 150 }, (_, i) => [
+      { heading: 1, text: `Section number ${i + 1} with a fairly long heading` },
+      { p: [`words of section ${i + 1} `.repeat(8)] },
+    ]).flat();
+    disk.put("D:/docs/long.docx", makeDocx(blocks));
+    await expectFactsKept({ path: "D:/docs/long.docx" }, "docx", "path");
+  });
+
+  it("keeps every fact of a PDF read without pages, and by pages", async () => {
+    const pages = Array.from({ length: 40 }, (_, i) => [`Page ${i + 1} `.repeat(60)]);
+    const outline = pages.map((_, i) => ({
+      title: `Chapter ${i + 1}: ${"a long bookmark title ".repeat(4)}`,
+      page: i + 1,
+    }));
+    disk.put("D:/docs/book.pdf", makePdf({ pages, outline }));
+    await expectFactsKept({ path: "D:/docs/book.pdf" }, "pdf", "path");
+    __resetAgentEvents();
+    await expectFactsKept({ path: "D:/docs/book.pdf", pages: "1-20" }, "pdf", "path");
+  });
+
+  it("keeps every fact of a folder and of an attached document", async () => {
+    for (let i = 0; i < 230; i++) disk.put(`D:/Many/file-${String(i).padStart(3, "0")}.txt`, "x");
+    await expectFactsKept({ path: "D:/Many" }, "folder", "path");
+    __resetAgentEvents();
+    disk.put(
+      "D:/Private/notes.md",
+      lines(3_000, (i) => `note ${i}`),
+    );
+    const att = await attachWith(new ProjectStoreAccess(DIR, disk), "D:/Private/notes.md");
+    await expectFactsKept({ path: att.path }, "markdown", "attachment");
+  });
+
+  /** Read through the registry (the one door every call is recorded at) and hold the record to the reply. */
+  async function expectFactsKept(args: Record<string, unknown>, kind: string, source: string) {
+    const reply = await read(args);
+    expect(reply).toMatchObject({ ok: true, kind, source });
+    const calls = __bufferedAgentEvents().filter((e) => e.kind === "tool_call");
+    expect(calls).toHaveLength(1);
+    const kept = String(calls[0].result);
+    // The case is a real test only when the record had to cut the answer.
+    expect(kept.length).toBeLessThan(JSON.stringify(reply).length);
+    for (const key of FACTS) {
+      if (reply[key] === undefined) continue;
+      expect(kept, key).toContain(`${JSON.stringify(key)}:${JSON.stringify(reply[key])}`);
+    }
+  }
 });
 
 /** attachDocument with the test's disk standing in for the project's store. */
