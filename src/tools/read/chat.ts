@@ -1,9 +1,12 @@
 // read_file on "chat": this conversation as numbered lines, so the agent can page through it or
-// `find` in it, including what a compaction summarised away. Read from the live chat when the call
-// comes from it (the newest turn may not be on disk yet), else from the chat file on disk.
-// Pictures and the model's encrypted reasoning are left out; tool results are laid out as JSON so
-// their ids can be found line by line.
-import type { TranscriptRequest } from "../../api/types";
+// `find` in it, including what a compaction summarised away (art-daddy/backlog#229). What is in it is
+// the chat's whole history as store/chatTranscript.ts chatHistory gives it: every message, reply,
+// call and result (each result whole, as the model first saw it, never the stub a compaction sends in
+// its place), and each summary where it was made, with the turns before it marked. Read from the live
+// chat when the call comes from it (the newest turn may not be on disk yet), else from the chat file
+// on disk. Pictures and the model's encrypted reasoning are left out; tool results are laid out as
+// JSON so their ids can be found line by line.
+import type { ChatHistoryEntry, Turn } from "../../store/chatTranscript";
 import { agentCallOf } from "../agentCall";
 import type { ClientToolContext } from "../context";
 import { splitLines } from "./lines";
@@ -21,61 +24,92 @@ function asJson(value: unknown): string {
   }
 }
 
-/** The conversation as lines: each message the person sent, then what the assistant said and did. */
-export function chatLines(requests: readonly TranscriptRequest[]): string[] {
+/** A result's JSON (the history keeps it on one line) laid out on lines. */
+function jsonLines(text: string): string[] {
+  try {
+    return splitLines(asJson(JSON.parse(text)));
+  } catch {
+    return splitLines(text);
+  }
+}
+
+/** The conversation as lines: each message, then what the assistant said and did. `turns` are the
+ *  chat's turns the entries were made from, for what each message carried with it. */
+export function chatLines(entries: readonly ChatHistoryEntry[], turns: readonly Turn[]): string[] {
+  const byId = new Map(turns.map((t) => [t.id, t]));
   const out: string[] = [];
-  requests.forEach((r, i) => {
-    const undone = r.undone ? " (taken back with Undo)" : "";
-    out.push(`=== Message ${i + 1}: the person${undone} ===`);
-    out.push(...splitLines(r.message?.text ?? ""));
-    for (const a of r.message?.attachments ?? []) {
-      const name = a.caption ?? a.name ?? a.path ?? "a file";
-      out.push(
-        `[attached ${a.kind ?? "file"}: ${name}${a.path && a.path !== name ? ` (${a.path})` : ""}]`,
-      );
+  let message = 0;
+  let current: string | null = null;
+  let assistant = false;
+  for (const e of entries) {
+    const turn = byId.get(e.turn_id);
+    if (e.turn_id !== current) {
+      current = e.turn_id;
+      assistant = false;
+      message += 1;
+      const who =
+        e.role === "app" || (e.role !== "user" && turn?.system) ? "the app" : "the person";
+      const flag = e.undone
+        ? " (taken back)"
+        : e.compacted
+          ? " (before the summary: the agent now reads it only there)"
+          : "";
+      out.push(`=== Message ${message}: ${who}${flag} ===`);
     }
-    const parts = r.response ?? [];
-    if (parts.length) out.push(`--- the assistant ---`);
-    for (const p of parts) {
-      if (p.kind === "text" && typeof p.text === "string") out.push(...splitLines(p.text));
-      else if (p.kind === "tool_call")
+    if (e.role === "user" || e.role === "app") {
+      out.push(...splitLines(e.text));
+      for (const a of turn?.attachments ?? []) {
+        const name = a.caption ?? a.path ?? "a file";
         out.push(
-          `[called ${String(p.name ?? "a tool")} ${asJson(p.args ?? {}).replace(/\s*\n\s*/g, " ")}]`,
+          `[attached ${a.kind ?? "file"}: ${name}${a.path && a.path !== name ? ` (${a.path})` : ""}]`,
         );
-      else if (p.kind === "tool_result") {
-        out.push(`[result of ${String(p.name ?? "the tool")}]`);
-        out.push(...splitLines(asJson(p.model_result ?? p.result ?? {})));
-      } else if (p.kind === "error" && typeof p.error === "string") out.push(`[error: ${p.error}]`);
-      else if ((p.kind === "summary" || p.kind === "compaction") && typeof p.text === "string") {
-        out.push("[summary of the conversation before this point]");
-        out.push(...splitLines(p.text));
       }
+      continue;
     }
-  });
+    if (e.role === "summary") {
+      out.push("--- the app compacted the conversation here ---");
+      out.push(...splitLines(e.text));
+      assistant = false;
+      continue;
+    }
+    if (!assistant) {
+      out.push("--- the assistant ---");
+      assistant = true;
+    }
+    if (e.role === "reply") out.push(...splitLines(e.text));
+    else if (e.role === "call")
+      out.push(`[called ${e.tool ?? "a tool"} ${e.text.replace(/\s*\n\s*/g, " ")}]`);
+    else {
+      out.push(`[result of ${e.tool ?? "the tool"}]`);
+      out.push(...jsonLines(e.text));
+    }
+  }
   return out;
 }
 
-/** The chat's requests: the live chat's turns when the call came from it, else the file on disk. */
-async function chatRequests(ctx: ClientToolContext): Promise<TranscriptRequest[] | null> {
+/** The chat's turns: the live chat's when the call came from it, else the open chat's file on disk,
+ *  when that file is this chat (never another chat's). */
+async function chatTurns(ctx: ClientToolContext): Promise<Turn[] | null> {
   const chatId = ctx.origin?.chatSessionId ?? agentCallOf(ctx.store)?.labels.transcript_id ?? "";
   const projectId = agentCallOf(ctx.store)?.labels.project_id ?? "";
   if (projectId) {
     try {
-      const [{ getChatStore }, { buildRequests }] = await Promise.all([
-        import("../../store/chat"),
-        import("../../store/chatTranscript"),
-      ]);
+      const { getChatStore } = await import("../../store/chat");
       const state = getChatStore(projectId).getState();
-      if (!chatId || state.transcriptId === chatId) return buildRequests(state.turns);
+      if (!chatId || state.transcriptId === chatId) return state.turns;
     } catch {
       /* no live chat here (a test, the eval lane): read the file */
     }
   }
   try {
-    const { loadSession } = await import("../../store/transcriptFile");
+    // What readChatHistory reads (transcriptFile.ts), from the one read that also says which chat the file holds.
+    const [{ loadSession }, { mapRequests }] = await Promise.all([
+      import("../../store/transcriptFile"),
+      import("../../store/chatTranscript"),
+    ]);
     const session = await loadSession(ctx.store);
     if (chatId && session.transcriptId && session.transcriptId !== chatId) return null;
-    return session.requests;
+    return mapRequests(session.requests);
   } catch {
     return null;
   }
@@ -84,9 +118,10 @@ async function chatRequests(ctx: ClientToolContext): Promise<TranscriptRequest[]
 export async function readChat(ctx: ClientToolContext, req: ReadRequest): Promise<ReaderResult> {
   if (req.pages !== undefined || req.section !== undefined)
     return { error: "the chat is read by offset/limit (lines) or searched with find." };
-  const requests = await chatRequests(ctx);
-  if (!requests) return { error: "this conversation could not be read from this project." };
-  const lines = chatLines(requests);
+  const turns = await chatTurns(ctx);
+  if (!turns) return { error: "this conversation could not be read from this project." };
+  const { chatHistory } = await import("../../store/chatTranscript");
+  const lines = chatLines(chatHistory(turns), turns);
   if (!lines.length) return { shown: "the chat is empty", totals: { lines: 0 }, content: "" };
   if (req.find !== undefined) return findIn(lines, req, "lines");
   const page = pageLines(lines, { offset: req.offset, limit: req.limit });
