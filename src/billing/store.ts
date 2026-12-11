@@ -11,7 +11,8 @@
 //  * A purchase's request id comes from ./intents and is kept, per server and account, until the SERVER says how the
 //    purchase ended (paid, refused outright, or a payment that failed without taking money). Until then the same id
 //    is re-sent, and the server hands back what it already made; an answer that was lost is asked for by that id.
-//    Time alone never replaces it.
+//    Time alone never replaces it. The account is the one /me named for the grant's own server and sign-in
+//    (src/store/auth.ts): an older answer about who is signed in never picks the id, and without one nothing is bought.
 //  * The screen shows what the SERVER says (plans, prices, credits, what can be done). It never
 //    adds, converts or predicts a number of its own, except the plain product of a whole-dollar
 //    top-up and the rate the server published, which the server re-checks and grants itself.
@@ -22,7 +23,7 @@ import { create } from "zustand";
 import { refreshUsage } from "../api/usage";
 import { isExpected, toUserMessage } from "../lib/errors";
 import { captureError } from "../observability/sentry";
-import { useAuth } from "../store/auth";
+import { verifiedAccount } from "../store/auth";
 import { billingApi, type BillingApi } from "./api";
 import { BillingError } from "./errors";
 import { formatDate, planLabel } from "./format";
@@ -49,9 +50,10 @@ export interface BillingDeps {
   now: () => number;
   /** The balance readout elsewhere in the app follows what billing learns. */
   onChanged: () => void;
-  /** The account the server verified for this session (/me): a purchase's request id is kept for it alone. Null
-   *  while it is not known, and then nothing is bought. */
-  account: () => string | null;
+  /** The account the server verified (/me) for the server and the sign-in `grant` was given for: a purchase's request
+   *  id is kept for it alone. Null while it is not known for exactly those (not read yet, or read for another server
+   *  or an earlier sign-in), and then nothing is bought. */
+  account: (grant: BillingGrant) => string | null;
 }
 
 export interface WaitingFor {
@@ -181,8 +183,9 @@ export function createBillingStore(deps: BillingDeps) {
       return value;
     };
 
-    const account = (): string => {
-      const verified = deps.account();
+    /** The account the work's purchase is for: the one /me named under the work's own grant, or a refusal. */
+    const account = (w: Work): string => {
+      const verified = deps.account(w.grant);
       if (!verified)
         throw new BillingError(409, "billing_account_unknown", "the account is not known yet");
       return verified;
@@ -312,7 +315,7 @@ export function createBillingStore(deps: BillingDeps) {
       key: string,
       request: (id: string) => Promise<CheckoutView>,
     ): Promise<void> => {
-      const a: Awaiting = { key, account: account(), id: "" };
+      const a: Awaiting = { key, account: account(w), id: "" };
       a.id = intentId(w.grant, a.account, key);
       let view: CheckoutView;
       try {
@@ -418,7 +421,7 @@ export function createBillingStore(deps: BillingDeps) {
         const preview = get().preview;
         if (!preview) return;
         await run(`change:${preview.to_plan}`, async (w) => {
-          const a: Awaiting = { key: changeIntent(preview.to_plan), account: account(), id: "" };
+          const a: Awaiting = { key: changeIntent(preview.to_plan), account: account(w), id: "" };
           a.id = intentId(w.grant, a.account, a.key);
           // A failure keeps the id: the server says to read the billing status and never to use a new one. There is
           // no way to ask the server about one change by its id, so an unconfirmed change keeps its id for good and
@@ -482,5 +485,5 @@ export const useBilling = createBillingStore({
   openLink: (url, grant) => openBillingLink(url, grant),
   now: () => Date.now(),
   onChanged: () => void refreshUsage(),
-  account: () => useAuth.getState().profile?.user_id || null,
+  account: (grant) => verifiedAccount(grant.server, grant.epoch),
 });
