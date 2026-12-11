@@ -976,7 +976,10 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
         {/* Under the box: the permission mode on the left with the MCP chip, the context ring on the right. Positioned:
             the mode's list opens above this row. */}
         <div className="relative mt-1.5 flex min-w-0 items-center gap-1 text-xs leading-4">
-          <PermissionModeMenu mode={mode} onChange={(m) => setControls({ mode: m })} />
+          {/* The mode's name is never cut short in a narrow pane: the MCP chip beside it gives way first. */}
+          <div className="shrink-0">
+            <PermissionModeMenu mode={mode} onChange={(m) => setControls({ mode: m })} />
+          </div>
           <McpChip />
           <div className="ml-auto shrink-0">
             <ContextRing
