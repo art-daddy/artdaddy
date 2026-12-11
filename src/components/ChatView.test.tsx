@@ -1862,7 +1862,7 @@ describe("ChatView: chats of a project", () => {
       state.turns = [turn("t1", "hi")];
       const view = render(<ChatView />);
       expect(screen.queryByRole("button", { name: "Undo restore" })).toBeNull();
-      // A record that no longer names the first hidden turn is not what is offered: the hidden turn itself is.
+      // A record that names no turn hidden at the chat's end is not what is offered: the hidden turn itself is.
       restoredState();
       state.restored = { turnId: "no-such-turn", before: null, hid: [] };
       view.rerender(<ChatView />);
@@ -2012,6 +2012,30 @@ describe("ChatView: chats of a project", () => {
         expect(
           screen.getByRole("dialog", { name: "Compact the conversation" }),
         ).toBeInTheDocument();
+      } finally {
+        closeCompactDialog();
+      }
+    });
+
+    // Review of #182, finding 1: a compaction never runs over an approval. The dialog was opened while the chat was idle,
+    // then a background job's turn stopped to ask the person: its Compact can no longer be pressed, and says why.
+    it("cannot compact from a dialog left open when an approval comes in", () => {
+      withContext(200_000);
+      state.compactNow = vi.fn(async () => true);
+      try {
+        const view = render(<ChatView />);
+        fireEvent.click(within(openRing()).getByRole("button", { name: "Compact now" }));
+        state.pending = [
+          { call_id: "g1", name: "generate_image", arguments: { prompt: "a cup of espresso" } },
+        ];
+        view.rerender(<ChatView />);
+        const compact = within(
+          screen.getByRole("dialog", { name: "Compact the conversation" }),
+        ).getByRole("button", { name: "Compact" });
+        expect(compact).toBeDisabled();
+        expect(compact).toHaveAttribute("title", "Available when the assistant is done");
+        fireEvent.click(compact);
+        expect(state.compactNow).not.toHaveBeenCalled();
       } finally {
         closeCompactDialog();
       }

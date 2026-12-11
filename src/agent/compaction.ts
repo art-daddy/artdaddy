@@ -15,7 +15,13 @@
 // (until the next message); a turn taken back takes its compactions with it.
 import type { TranscriptPart, TranscriptRequest } from "../api/types";
 import type { Turn } from "../store/chatTranscript";
-import { formatTokens, readRoundContext, type RoundContext } from "./contextWindow";
+import {
+  ESTIMATED_REPLY_RESERVE,
+  estimatedWindow,
+  formatTokens,
+  readRoundContext,
+  type RoundContext,
+} from "./contextWindow";
 import { STATE_BLOCK_MARK } from "./stateBlock";
 import { toolEffect } from "./toolEffect";
 
@@ -35,6 +41,9 @@ export const FRAME_TOKENS = 500;
 export const DEFAULT_OVERHEAD_TOKENS = 35_000;
 /** The person's earlier requests carried word for word past a second summary, newest kept first. */
 export const CARRY_MAX_CHARS = 60_000;
+/** OpenAI's price step for the GPT chat models, the window the owner set for them (decision 2): the most the app takes a
+ *  window to be before a round of the chat has reported the real one. */
+export const PRICE_STEP_TOKENS = 272_000;
 
 export const COMPACTION_PART = "compaction";
 
@@ -468,6 +477,20 @@ export function windowReadingOf(raw: unknown, model = ""): WindowReading | null 
   if (!context) return null;
   const ran = isObject(raw) && typeof raw.model === "string" && raw.model ? raw.model : model;
   return { ...context, model: ran };
+}
+
+/** The window a round is measured against when no round of the chat has reported one (a chat from before the server
+ *  said, a reopened one, an older server): the app's own figure for the model (agent/contextWindow.ts), never above the
+ *  price step. A request the server never counted is held to it, so it cannot reach the long-context price unseen. */
+export function assumedWindow(model: string): WindowReading {
+  const window = Math.min(estimatedWindow(model), PRICE_STEP_TOKENS);
+  return {
+    model,
+    window,
+    reply_reserve: Math.min(ESTIMATED_REPLY_RESERVE, window),
+    input_tokens: 0,
+    estimated: true,
+  };
 }
 
 // ── A compaction's own facts ────────────────────────────────────────────────────────────────────────────────────────

@@ -27,6 +27,7 @@ import {
   type RoundGate,
 } from "../agent/compactor";
 import {
+  assumedWindow,
   autoCompactionAllowed,
   historyUnits,
   windowReadingOf,
@@ -665,7 +666,9 @@ export async function driveScenario(
       newId: () => `eval${++compactSeq}`,
     };
     const gate: RoundGate | null = chat && {
-      window: () => chat.reading,
+      window: () => chat.reading ?? assumedWindow(model),
+      // A case with a prior chat runs only against a server that rebuilds the history (checked after each round).
+      canCompact: () => true,
       takeRequest: () => null,
       autoAllowed: () => !chat.blocked && autoCompactionAllowed(chat.turns),
       started: (trigger) => {

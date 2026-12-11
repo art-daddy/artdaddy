@@ -15,10 +15,13 @@ export default function CompactDialog({
   onCompact,
   creditsEstimate,
   disabled,
+  blockedReason,
 }: {
   onCompact: (focus?: string) => void | Promise<unknown>;
   creditsEstimate: number | null;
   disabled: boolean;
+  /** Why Compact cannot be pressed while it is disabled, on hover. */
+  blockedReason?: string;
 }) {
   const open = useCompactDialog((s) => s.open);
   const [focus, setFocus] = useState("");
@@ -106,6 +109,7 @@ export default function CompactDialog({
             type="button"
             onClick={compact}
             disabled={disabled}
+            title={disabled ? blockedReason : undefined}
             className="rounded-md bg-neutral-100 px-3 py-1.5 text-sm font-medium text-neutral-900 hover:bg-white disabled:opacity-50"
           >
             Compact

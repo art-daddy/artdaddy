@@ -76,19 +76,22 @@ function hiddenEndStart(turns: readonly Turn[]): number {
 
 /** What "Undo restore" brings back now, or null when nothing hidden at the chat's end can come back.
  *
- *  The chat's last Restore Checkpoint, while it still describes the chat: the turn it went back before is the first of
- *  the turns hidden at the end. Otherwise the first of those turns on its own, with the timeline it ended on (or, when
- *  it never recorded an end, the one the next turn began on): an older build's composer Undo hid turns one at a time
- *  and kept no record, and its Redo brought them back the same way. A turn that never replaced the timeline brings
- *  nothing back but itself. */
+ *  The chat's last Restore Checkpoint first, while the turn it went back before is still hidden at the chat's end: the
+ *  newest restore is undone with its own record, so what was on screen when it was made (the agent's work and hand
+ *  edits alike) comes back. Turns hidden before that turn were hidden before it was sent, so a message has moved the
+ *  chat past them: they are gone for good, and never come back in its place. Undoing it offers the restore it was made
+ *  on top of (`prev`), and so on. With no such record, the first hidden turn on its own, with the timeline it ended on
+ *  (or, when it never recorded an end, the one the next turn began on): an older build's composer Undo hid turns one
+ *  at a time and kept no record, and its Redo brought them back the same way. A turn that never replaced the timeline
+ *  brings nothing back but itself. */
 export function restoreOffer(
   record: RestoreRecord | null | undefined,
   turns: readonly Turn[],
 ): RestoreRecord | null {
   const start = hiddenEndStart(turns);
   if (start < 0) return null;
+  if (record && turns.findIndex((t) => t.id === record.turnId) >= start) return record;
   const first = turns[start];
-  if (record && record.turnId === first.id) return record;
   const before = first.checkpoint
     ? (first.timelineAfter ?? turns[start + 1]?.checkpoint ?? null)
     : null;
@@ -134,10 +137,10 @@ export function mapRequests(reqs: TranscriptRequest[]): Turn[] {
     ...(r.message?.timeline_changed ? { timelineChanged: true } : {}),
     ...(r.message?.state_block ? { stateBlock: r.message.state_block } : {}),
     ...(r.message?.import_note ? { importNote: r.message.import_note } : {}),
-    // The app wrote this message (a finished job's note). Files written before the flag was saved say so by its lead.
-    ...(r.message?.from_app === true || (r.message?.text ?? "").startsWith(JOB_WAKE_LEAD)
-      ? { system: true as const }
-      : {}),
+    // The app wrote this message (a finished job's note): said only by the mark the app saved with it when it wrote it,
+    // never guessed from the words, which a person may type too. A file saved before the mark existed reads as the
+    // person's: their words are never taken from the model on a guess.
+    ...(r.message?.from_app === true ? { system: true as const } : {}),
     parts: r.response ?? [],
     // Written while the turn had not ended, and never rewritten: a reload or a crash cut it short.
     status: (r.unfinished

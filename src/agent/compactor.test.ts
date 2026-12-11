@@ -316,13 +316,15 @@ function reading(window: number): WindowReading {
 }
 
 interface GateOptions {
-  reading?: WindowReading | null;
+  reading: WindowReading;
   request?: { trigger: "manual" | "retry"; focus?: string } | null;
   auto?: boolean;
+  /** False for a server that does not rebuild the model's input from the transcript: no summary can be asked for. */
+  canCompact?: boolean;
 }
 
 /** The chat store's side of the gate; `log` records when a compaction began and how it ended. */
-function gate(opts: GateOptions = {}) {
+function gate(opts: GateOptions) {
   let request = opts.request ?? null;
   const log: string[] = [];
   const takeRequest = vi.fn<RoundGate["takeRequest"]>(() => {
@@ -331,7 +333,8 @@ function gate(opts: GateOptions = {}) {
     return taken;
   });
   const g: RoundGate = {
-    window: () => opts.reading ?? null,
+    window: () => opts.reading,
+    canCompact: () => opts.canCompact ?? true,
     takeRequest,
     autoAllowed: () => opts.auto ?? true,
     started: (trigger) => void log.push(`started ${trigger}`),
@@ -723,6 +726,17 @@ describe("compactOnce: what the server answers", () => {
       },
     ],
     [
+      // The summary was not written (the model failed, or its answer was cut): the chat keeps its whole history.
+      "the server could not write the summary (502 compaction_failed)",
+      async () => {
+        throw new RoundHttpError(
+          502,
+          "compaction_failed",
+          JSON.stringify({ detail: { error: "compaction_failed", error_code: "" } }),
+        );
+      },
+    ],
+    [
       "the connection dropped",
       async () => {
         throw new TypeError("Failed to fetch");
@@ -758,6 +772,21 @@ describe("compactOnce: what the server answers", () => {
 });
 
 describe("compactOnce: Stop, a newer message, and failures that end the turn", () => {
+  // Finding 1 of the review of #182: nothing billed starts after Stop. The summary call is the paid one; a Stop that came
+  // while its pictures were read must keep it from being sent at all, not only from being written.
+  it("sends no summary when Stop comes while the pictures for it are read", async () => {
+    const controller = new AbortController();
+    const h = harness(longChat());
+    h.frames.mockImplementation(async () => {
+      controller.abort();
+      return [FRAME];
+    });
+    const pending = compactOnce(h.deps, options({ force: true, signal: controller.signal }));
+    expect((await failure(pending)).name).toBe("AbortError");
+    expect(h.send).not.toHaveBeenCalled();
+    expect(h.commit).not.toHaveBeenCalled();
+  });
+
   it("writes nothing when Stop ends the summary call", async () => {
     const controller = new AbortController();
     const { send, sending } = waitingSend();
@@ -893,22 +922,39 @@ describe("historyEstimate, historyFrameCount and withPart", () => {
 });
 
 describe("beforeRound: the gate before every model round", () => {
-  it("sends the round as it is before any round has reported the window, however long the chat", async () => {
-    const h = harness(staleReads());
-    const g = gate({ reading: null });
-    expect(await beforeRound(h.deps, g.gate, signal())).toBeNull();
+  // Finding 3 of the review of #182: these two cases used to say that a chat no round had measured was sent as it was,
+  // and that only a compaction asked for ran then. The window is now never unknown (the store holds such a chat to the
+  // window it assumes, compaction.ts assumedWindow); what stays out of compaction is a server that cannot take one.
+  it("where no summary can be asked for (an older server), compacts nothing, even when asked, and refuses what does not fit", async () => {
+    const start = staleReads();
+    const estimate = historyEstimate(start, null);
+    const window = Math.floor(estimate / 2);
+    const h = harness(start);
+    const g = gate({ reading: reading(window), canCompact: false, request: { trigger: "manual" } });
+    expect(await beforeRound(h.deps, g.gate, signal())).toMatchObject({
+      kind: "error",
+      error_code: CONTEXT_TOO_LONG,
+      input_tokens: estimate,
+      window,
+      // "Compact and retry" cannot help there: the card offers only a new chat.
+      compactable: false,
+    });
     expect(h.send).not.toHaveBeenCalled();
     expect(h.commit).not.toHaveBeenCalled();
+    expect(g.takeRequest).not.toHaveBeenCalled();
     expect(g.log).toEqual([]);
   });
 
-  it("still makes the compaction the person asked for before the window is known", async () => {
-    const h = harness(staleReads());
-    const g = gate({ reading: null, request: { trigger: "manual" } });
+  it("where no summary can be asked for, sends a round that fits, past COMPACT_AT of the window or not", async () => {
+    const start = staleReads();
+    const h = harness(start);
+    const g = gate({
+      reading: reading(reachedBy(historyEstimate(start, null))),
+      canCompact: false,
+    });
     expect(await beforeRound(h.deps, g.gate, signal())).toBeNull();
-    expect(h.send).toHaveBeenCalledTimes(1);
-    expect(h.commit.mock.calls.map(([, part]) => part.method)).toEqual(["summary"]);
-    expect(g.log).toEqual(["started manual", "ended compacted"]);
+    expect(h.send).not.toHaveBeenCalled();
+    expect(h.commit).not.toHaveBeenCalled();
   });
 
   it("compacts a chat that reached COMPACT_AT of the window, then sends the round that now fits", async () => {

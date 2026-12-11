@@ -14,7 +14,9 @@ import {
   DEFAULT_OVERHEAD_TOKENS,
   FRAME_TOKENS,
   LEAD_HEAD,
+  PRICE_STEP_TOKENS,
   afterSummaryTokens,
+  assumedWindow,
   autoCompactionAllowed,
   carriedRequests,
   clearableReads,
@@ -873,6 +875,25 @@ describe("windowReadingOf: the window the server reports each round", () => {
 
   it.each(unreadable)("is null for %s", (_what, value) => {
     expect(windowReadingOf(value)).toBeNull();
+  });
+});
+
+// Finding 3 of the review of art-daddy/artdaddy#182: a chat no round has measured (an older or reopened one) was sent
+// whole, however long. The gate now holds it to this window, which never passes the price step whatever the app's own
+// table guesses for the model (1M for a Gemini id, the meter's old guess).
+describe("assumedWindow: the window before any round has reported one", () => {
+  it.each([
+    ["gpt-6-luna", 272_000],
+    ["gpt-6.1-sol", 272_000],
+    ["gemini-3-pro", PRICE_STEP_TOKENS],
+    ["some-model-the-app-does-not-know", 200_000],
+    ["", 200_000],
+  ])("is the app's figure for %s, never above the price step", (model, window) => {
+    const assumed = assumedWindow(model);
+    expect(assumed).toMatchObject({ model, window, input_tokens: 0, estimated: true });
+    expect(assumed.window).toBeLessThanOrEqual(PRICE_STEP_TOKENS);
+    expect(assumed.reply_reserve).toBeGreaterThan(0);
+    expect(assumed.reply_reserve).toBeLessThanOrEqual(assumed.window);
   });
 });
 

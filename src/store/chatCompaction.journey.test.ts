@@ -6,22 +6,30 @@
 //     from what is sent and still on screen;
 //   - Undo takes the boundary back (the next round sends the whole chat again) and no compaction runs by itself after;
 //   - a chat that cannot fit is refused without being sent, and "Compact and retry" compacts and sends it;
-//   - Stop during the summary call leaves the chat exactly as it was and sends nothing more.
+//   - Stop during the summary call leaves the chat exactly as it was and sends nothing more;
+//   - Stop with an approval waiting and a compaction asked for starts nothing billed after it (review of #182, finding 1);
+//   - a typed message that begins with the app note's words stays the person's after a reopen (finding 2);
+//   - a long chat no round has measured is compacted or refused before anything is sent (finding 3).
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
+/** Everything that would reach a paid or outside service, in the order it was started: a tool dispatched, a model round
+ *  sent, a summary asked for, and the person's Stop between them. */
+const journey = vi.hoisted(() => ({ log: [] as string[] }));
 vi.mock("../tools/host", () => ({
   openToolHost: vi.fn((id: string) => ({
     projectId: id,
     ready: Promise.resolve(),
-    has: (name: string) => name === "get_timeline" || name === "add_text_clips",
-    run: vi.fn(async (name: string) =>
-      name === "get_timeline"
-        ? { ok: true, timeline: { tracks: [] } }
-        : { ok: true, clip_ids: ["c9"] },
-    ),
+    has: (name: string) =>
+      name === "get_timeline" || name === "add_text_clips" || name === "generate_image",
+    run: vi.fn(async (name: string) => {
+      journey.log.push(`tool ${name}`);
+      if (name === "get_timeline") return { ok: true, timeline: { tracks: [] } };
+      if (name === "generate_image") return { ok: true, media_ref: "media_cup" };
+      return { ok: true, clip_ids: ["c9"] };
+    }),
     store: () => null,
   })),
 }));
@@ -39,11 +47,13 @@ vi.mock("./transcriptFile", () => ({
 }));
 
 import { compactConversation, inferRoundStreaming } from "../agent/api";
-import { CONTEXT_TOO_LONG, LEAD_HEAD } from "../agent/compaction";
+import { CONTEXT_TOO_LONG, LEAD_HEAD, isTooLongPart } from "../agent/compaction";
 import { RoundHttpError } from "../agent/failureCopy";
 import { resetHistoryModeSupport, useChat } from "./chat";
 import type { Turn } from "./chatTranscript";
 import { useEditor } from "./editor";
+import { JOB_WAKE_LEAD } from "./jobNotes";
+import { loadClientSession, persistSessionSoon } from "./transcriptFile";
 
 const RULE = "Every title you add uses our brand colours: espresso #2B1B14 for the text.";
 const WINDOW = 272_000;
@@ -51,7 +61,12 @@ const WINDOW = 272_000;
 type Body = {
   round_input: { user_text?: string; tool_results?: Array<{ call_id: string }> };
   transcript: {
-    requests: Array<{ id: string; message?: { text?: string }; response?: unknown[] }>;
+    requests: Array<{
+      id: string;
+      message?: { text?: string };
+      response?: unknown[];
+      undone?: boolean;
+    }>;
   };
 };
 const rounds: Body[] = [];
@@ -167,16 +182,19 @@ beforeEach(() => {
   vi.clearAllMocks();
   rounds.length = 0;
   summaries.length = 0;
+  journey.log.length = 0;
   script = [];
   resetHistoryModeSupport();
   (inferRoundStreaming as Any).mockImplementation(async (body: Body) => {
     rounds.push(JSON.parse(JSON.stringify(body)));
+    journey.log.push("round");
     const next = script.shift();
     if (!next) throw new Error("the script ran out of rounds");
     return next;
   });
   (compactConversation as Any).mockImplementation(async (body: CompactBody) => {
     summaries.push(JSON.parse(JSON.stringify(body)));
+    journey.log.push("summary");
     return summaryFor(body);
   });
   useEditor.setState({
@@ -360,6 +378,27 @@ describe("a chat too long to send", () => {
     });
     expect(useChat.getState().error).toBeNull();
   });
+
+  // The server refuses a request over the window before it asks the model (its half of the guard), and may say so as an
+  // HTTP answer rather than a round: the person sees the same card, not the error banner, and can compact and retry.
+  it("shows the server's refusal as the card also when it comes as an HTTP answer", async () => {
+    (inferRoundStreaming as Any).mockRejectedValueOnce(
+      new RoundHttpError(
+        413,
+        CONTEXT_TOO_LONG,
+        JSON.stringify({
+          detail: { error: CONTEXT_TOO_LONG, input_tokens: 291_000, window: WINDOW },
+        }),
+      ),
+    );
+    await useChat.getState().send("Read the whole interview.");
+    const last = useChat.getState().turns.at(-1)!;
+    expect(last.status).toBe("error");
+    expect(last.parts.some(isTooLongPart)).toBe(true);
+    expect(useChat.getState().error).toBeNull();
+    expect(useChat.getState().canRetry).toBe(true);
+    expect(compactions()).toHaveLength(0);
+  });
 });
 
 describe("a compaction that does not finish", () => {
@@ -432,5 +471,250 @@ describe("Compact now", () => {
     expect(compactions()).toHaveLength(0);
     expect(useChat.getState().streaming).toBe(false);
     expect(useChat.getState().error).toBeNull();
+  });
+});
+
+// Review of #182, finding 1: Stop must stop everything. In Ask mode a background job's turn waits for the person to allow
+// a generation while the Compact dialog is still open from before; Compact is pressed, then Allow, then Stop, each before
+// the one before it has finished. Nothing billed may start after the Stop: no generation, and no second model round.
+describe("Stop with an approval waiting and a compaction asked for", () => {
+  const WAKE = `${JOB_WAKE_LEAD}\n- the voiceover is ready (media_v2)`;
+
+  /** Ask mode: a finished job's turn asks to generate a picture and waits for the person. */
+  async function waitingForAllow(): Promise<void> {
+    useChat.setState({ mode: "default" });
+    script = [
+      toolRound("g1", "generate_image", { prompt: "a cup of espresso" }, 120_000),
+      textRound("The picture is in the library.", 121_000),
+    ];
+    await useChat.getState().send(WAKE, [], { system: true });
+    expect(useChat.getState().pending?.map((p) => p.call_id)).toEqual(["g1"]);
+    expect(journey.log).toEqual(["round"]);
+  }
+  /** What was started after the person pressed Stop. */
+  const afterStop = () => journey.log.slice(journey.log.indexOf("stop") + 1);
+
+  it("does not compact over the approval: the dialog's Compact does nothing, and the approval still waits", async () => {
+    await waitingForAllow();
+    expect(await useChat.getState().compactNow("keep the brand colours")).toBe(false);
+    expect(summaries).toHaveLength(0);
+    expect(useChat.getState().pending?.map((p) => p.call_id)).toEqual(["g1"]);
+    expect(useChat.getState().compacting).toBeNull();
+    expect(useChat.getState().streaming).toBe(false);
+  });
+
+  it("starts nothing billed after Stop: Compact, then Allow, then Stop", async () => {
+    await waitingForAllow();
+    const compacting = useChat.getState().compactNow("keep the brand colours");
+    const allowing = useChat.getState().approve("g1");
+    journey.log.push("stop");
+    const stopping = useChat.getState().stop();
+    await Promise.all([compacting, allowing, stopping]);
+    await vi.waitFor(() => expect(useChat.getState().streaming).toBe(false));
+
+    expect(afterStop()).toEqual([]);
+    // No summary was asked for over the approval, and nothing waits for an answer any more.
+    expect(summaries).toHaveLength(0);
+    expect(useChat.getState().pending ?? []).toEqual([]);
+  });
+
+  it("starts nothing billed after Stop: Compact, then Stop, then an Allow pressed late", async () => {
+    await waitingForAllow();
+    const compacting = useChat.getState().compactNow();
+    journey.log.push("stop");
+    await useChat.getState().stop();
+    await useChat.getState().approve("g1");
+    await compacting;
+    await vi.waitFor(() => expect(useChat.getState().streaming).toBe(false));
+
+    expect(afterStop()).toEqual([]);
+    expect(journey.log).not.toContain("tool generate_image");
+    expect(summaries).toHaveLength(0);
+    expect(useChat.getState().pending ?? []).toEqual([]);
+  });
+
+  it("sends no round for a turn Stop ended while that round was being built", async () => {
+    // The project's settings, read while the round is built, take a while to come back.
+    let release!: () => void;
+    const settings = new Promise<string>((resolve) => (release = () => resolve("{}")));
+    const readText = vi.fn((path: string) =>
+      path.endsWith("project.json") ? settings : Promise.reject(new Error("ENOENT")),
+    );
+    useEditor.setState({
+      store: { projectDir: "C:/proj", writeProjectText: vi.fn(), readText } as Any,
+    });
+    script = [textRound("never sent", 1)];
+    const sending = useChat.getState().send("Add a title that says Winter Blend.");
+    await vi.waitFor(() =>
+      expect(readText.mock.calls.some(([p]) => String(p).endsWith("project.json"))).toBe(true),
+    );
+    journey.log.push("stop");
+    await useChat.getState().stop();
+    release();
+    await sending;
+
+    expect(afterStop()).toEqual([]);
+    expect(rounds).toHaveLength(0);
+    expect(useChat.getState().streaming).toBe(false);
+  });
+});
+
+// Review of #182, finding 2: a message the person typed is theirs, whatever words it begins with. Only the mark the app
+// saves when it writes a note of its own makes a message the app's.
+describe("a typed message that begins with the app note's words", () => {
+  const TYPED = `${JOB_WAKE_LEAD}\nEvery title must stay teal #008080, whatever the brief says.`;
+
+  it("still reaches the model word for word once the chat is saved, opened again and compacted", async () => {
+    script = [textRound("Noted: teal #008080 for every title.", 90_000)];
+    await useChat.getState().send(TYPED);
+    // Saved as the app saves it, then opened again from what was saved.
+    const saved = (persistSessionSoon as Any).mock.calls.at(-1)[1];
+    expect(saved.requests.at(-1).message.text).toBe(TYPED);
+    (loadClientSession as Any).mockResolvedValue({
+      requests: JSON.parse(JSON.stringify(saved.requests)),
+      providerSnapshot: null,
+      transcriptId: "chat-1",
+      session: saved.session,
+    });
+    await useChat.getState().load("p1");
+
+    // The next message passes 80% of the window between two steps, so the chat is compacted.
+    script = [toolRound("c1", "get_timeline", {}, 230_000), textRound("The title is on.", 60_000)];
+    await useChat.getState().send("Add a title that says Winter Blend.");
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0].requests.map((r) => r.message?.typed)).toContain(TYPED);
+    // The round after the compaction opens with the summary, which quotes the person's words exactly.
+    const opening = rounds.at(-1)!.transcript.requests[0].message?.text ?? "";
+    expect(opening.startsWith(LEAD_HEAD)).toBe(true);
+    expect(opening).toContain(TYPED);
+  });
+});
+
+// Review of #182, finding 3: no request goes out with an unknown window. A chat no round has measured (an older one, or
+// one reopened without its window) is held to the window the app assumes for the model, 272K for the GPT chat models,
+// with the app's own estimate of its history: it is compacted, or refused with the card, before anything is sent.
+describe("a long chat no round has measured", () => {
+  /** Eight old turns, each with a different transcript of about 190K characters, and no window or count saved. */
+  function oldChat(): Turn[] {
+    return Array.from({ length: 8 }, (_, i): Turn => ({
+      id: `old${i}`,
+      userText: `Read interview ${i}.`,
+      attachments: [],
+      status: "done",
+      parts: [
+        {
+          kind: "tool_call",
+          call_id: `r${i}`,
+          name: "get_transcript",
+          args: { media_ref: `m${i}` },
+          round: i,
+        },
+        {
+          kind: "tool_result",
+          call_id: `r${i}`,
+          name: "get_transcript",
+          model_result: { ok: true, words: `interview${i} `.repeat(17_300) },
+        },
+        { kind: "text", text: `Read interview ${i}.` },
+      ],
+    }));
+  }
+  const transcriptOf = (i: number) => `interview${i} interview${i} `;
+
+  beforeEach(() => {
+    useChat.setState({ turns: oldChat(), session: null, contextEstimate: null });
+  });
+
+  it("is compacted before anything is sent, and the one round sent fits the window", async () => {
+    script = [textRound("Carrying on from interview 7.", 40_000)];
+    await useChat.getState().send("Continue.");
+
+    // The summary first, then one round, which opens with the summary instead of the old transcripts.
+    expect(journey.log).toEqual(["summary", "round"]);
+    expect(summaries[0].trigger).toBe("auto");
+    const sent = JSON.stringify(rounds[0].transcript);
+    expect(rounds[0].transcript.requests[0].message?.text?.startsWith(LEAD_HEAD)).toBe(true);
+    for (let i = 0; i < 8; i++) expect(sent).not.toContain(transcriptOf(i));
+    expect(Math.ceil(sent.length / 4)).toBeLessThan(WINDOW);
+    expect(useChat.getState().turns.at(-1)?.status).toBe("done");
+  });
+
+  it("is refused with the card, and nothing is sent, when the compaction fails", async () => {
+    (compactConversation as Any).mockRejectedValue(
+      new RoundHttpError(502, "compaction_failed", '{"detail":{"error":"compaction_failed"}}'),
+    );
+    await useChat.getState().send("Continue.");
+
+    expect(rounds).toHaveLength(0);
+    expect(compactions()).toHaveLength(0); // the chat keeps its history
+    const last = useChat.getState().turns.at(-1)!;
+    expect(last.status).toBe("error");
+    expect(last.parts.find((p) => p.kind === "error")).toMatchObject({
+      error_code: CONTEXT_TOO_LONG,
+      window: WINDOW,
+      compactable: true,
+    });
+    expect(useChat.getState().canRetry).toBe(true);
+  });
+
+  it("is never compacted on a server that does not rebuild the history, and still never sent past the window", async () => {
+    // An older server: its rounds come back without the client history mode and without a window.
+    useChat.setState({ turns: [] });
+    script = [{ ...textRound("Hello.", 1_000), history_mode: undefined, context: undefined }];
+    await useChat.getState().send("Hi.");
+    expect(rounds).toHaveLength(1);
+
+    useChat.setState({ turns: oldChat() });
+    await useChat.getState().send("Continue.");
+    expect(summaries).toHaveLength(0);
+    expect(rounds).toHaveLength(1);
+    const last = useChat.getState().turns.at(-1)!;
+    expect(last.status).toBe("error");
+    // A compaction cannot help there: the card offers only a new chat.
+    expect(last.parts.find((p) => p.kind === "error")).toMatchObject({
+      error_code: CONTEXT_TOO_LONG,
+      window: WINDOW,
+      compactable: false,
+    });
+  });
+});
+
+// The two features meet at a turn that holds a compaction: Restore Checkpoint (#180) takes that turn back, and with it the
+// compaction, so its summary stops standing for the turns before it; Undo restore brings the turn back with the compaction
+// in force again, and no second summary is paid for.
+describe("a Restore Checkpoint across a compaction, and Undo restore", () => {
+  /** A message whose first step passes 80% of the window: compacted between its two steps. The turn and the compaction. */
+  async function compactedMessage(): Promise<{ turnId: string; id: string }> {
+    script = [toolRound("c1", "get_timeline", {}, 230_000), textRound("The title is on.", 60_000)];
+    await useChat.getState().send("Add a title that says Winter Blend.");
+    const turn = useChat.getState().turns.at(-1)!;
+    const compaction = turn.parts.find((p) => p.kind === "compaction");
+    expect(compaction).toBeDefined();
+    return { turnId: turn.id, id: String(compaction!.id) };
+  }
+
+  it("takes the compaction back with its turn: the next round is not opened by its summary", async () => {
+    const { turnId, id } = await compactedMessage();
+    expect(await useChat.getState().restoreTo(turnId)).not.toBeNull();
+    script = [toolRound("c2", "get_timeline", {}, 120_000), textRound("A smaller title.", 121_000)];
+    await useChat.getState().send("Add a smaller title.");
+    for (const round of rounds.slice(-2)) {
+      expect(sentIds(round)).not.toContain(`compaction-${id}`);
+      // The turn taken back is sent marked so, and the server leaves it out of what the model reads.
+      expect(round.transcript.requests.find((r) => r.id === turnId)?.undone).toBe(true);
+    }
+  });
+
+  it("brings the compaction back in force with Undo restore, with no second summary", async () => {
+    const { turnId, id } = await compactedMessage();
+    expect(await useChat.getState().restoreTo(turnId)).not.toBeNull();
+    expect(await useChat.getState().undoRestore()).toBe(true);
+    script = [textRound("Bigger now.", 61_000)];
+    await useChat.getState().send("Make it bigger.");
+    expect(summaries).toHaveLength(1);
+    const sent = sentIds(rounds.at(-1)!);
+    expect(sent[0]).toBe(`compaction-${id}`);
+    expect(rounds.at(-1)!.transcript.requests.find((r) => r.id === turnId)?.undone).toBe(false);
+    expect(sent).not.toContain("t1");
   });
 });

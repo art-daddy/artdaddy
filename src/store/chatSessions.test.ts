@@ -45,7 +45,11 @@ vi.mock("../tools/host", () => ({
 vi.mock("../agent/api", () => ({ inferRound: vi.fn(), inferRoundStreaming: vi.fn() }));
 vi.mock("../lib/attention", () => ({ askForAttention: vi.fn(async () => undefined) }));
 vi.mock("../agent/attachments", () => ({ collectInferenceAttachments: vi.fn() }));
-vi.mock("../agent/historyFrames", () => ({ historyAttachments: vi.fn(async () => []) }));
+// The gate before every round counts the history's pictures with the module's own pure functions; only the read is faked.
+vi.mock("../agent/historyFrames", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../agent/historyFrames")>()),
+  historyAttachments: vi.fn(async () => []),
+}));
 vi.mock("../lib/desktop", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/desktop")>()),
   storeForProject: vi.fn(),
@@ -800,36 +804,129 @@ describe("Undo restore", () => {
     expect(await chatState().undoRestore()).toBe(false); // nothing is left hidden
   });
 
-  // Any mix of restores and (older builds') undos, then Undo restore until it offers nothing: every turn is back, the
-  // timeline is where the chat last left it, and at every step the hidden turns are the chat's end.
-  it("brings back everything any mix of restores and undos hid, one step at a time", async () => {
+  // Any mix of restores, messages, hand edits, Undo restores, reopenings and (older builds') undos, then Undo restore
+  // until it offers nothing. What a restore replaced, the agent's work and hand edits alike, comes back when Undo restore
+  // is pressed: the newest restore first, with exactly the timeline it replaced and the turns it hid, until a message
+  // moves the chat on. What a message moved the chat past stays gone, and the saved chat says what the screen says. With
+  // no message and no hand edit, every turn comes back and the timeline is where the chat last left it.
+  it("never loses what a restore replaced, in any mix of restores, messages, hand edits and Undo restores", async () => {
+    /** A number: restore before that shown turn (modulo how many are shown). */
+    type Op = number | "send" | "hand" | "undoRestore" | "reopen" | "olderUndo";
+    const op = fc.oneof(
+      { arbitrary: fc.nat({ max: 3 }) as fc.Arbitrary<Op>, weight: 3 },
+      { arbitrary: fc.constant<Op>("send"), weight: 2 },
+      { arbitrary: fc.constant<Op>("hand"), weight: 2 },
+      { arbitrary: fc.constant<Op>("undoRestore"), weight: 2 },
+      { arbitrary: fc.constant<Op>("reopen"), weight: 1 },
+      { arbitrary: fc.constant<Op>("olderUndo"), weight: 1 },
+    );
+    const examples: [number, Op[]][] = [
+      // The second review's journey: back before A, send B, a hand edit, back before B, Undo restore.
+      [1, [0, "send", "hand", 0, "undoRestore"]],
+      // A restore kept under a newer one across a turn the chat moved past, then both undone.
+      [2, [1, "send", "hand", 1, 0, "undoRestore", "undoRestore"]],
+    ];
     await fc.assert(
       fc.asyncProperty(
         fc.integer({ min: 1, max: 4 }),
-        fc.array(fc.oneof(fc.constant(-1), fc.nat({ max: 3 })), { minLength: 1, maxLength: 5 }),
+        fc.array(op, { minLength: 1, maxLength: 8 }),
         async (n, ops) => {
           await openProject();
-          for (let k = 1; k <= n; k += 1) await say(`turn ${k}`, tl(`t${k}`));
-          for (const op of ops) {
-            const shown = chatState().turns.filter((t) => !t.undone);
-            if (!shown.length) break;
-            if (op < 0) await chatState().undo();
-            else await chatState().restoreTo(shown[op % shown.length].id);
+          let made = 0;
+          for (let k = 1; k <= n; k += 1) await say(`turn ${k}`, tl(`t${++made}`));
+          /** What each restore since the chat last moved on replaced and hid, newest last: what Undo restore owes. */
+          const owed: { before: Any; hid: string[] }[] = [];
+          /** Turns hidden when a message was sent: the chat moved past them. */
+          const gone = new Set<string>();
+          const hiddenIds = () =>
+            chatState()
+              .turns.filter((t) => t.undone)
+              .map((t) => t.id);
+          const agree = async () => {
+            if (chatState().rewind) await chatState().confirmRewind();
+          };
+          /** Press Undo restore, agreeing if asked. False when it offered nothing. */
+          const undoRestore = async (): Promise<boolean> => {
+            const want = owed.at(-1);
+            const hiddenBefore = hiddenIds();
+            if (!(await chatState().undoRestore())) {
+              if (!chatState().rewind) {
+                expect(want).toBeUndefined(); // it offers nothing only once nothing is owed
+                return false;
+              }
+              await chatState().confirmRewind();
+            }
+            if (want) {
+              // The newest restore, whole: exactly the timeline it replaced, and exactly the turns it hid.
+              const name = (t: Any) => t?.tracks?.[0]?.clips?.[0]?.id;
+              expect(name(liveTimeline())).toBe(name(want.before));
+              expect(liveTimeline()).toEqual(want.before);
+              expect(hiddenIds()).toEqual(hiddenBefore.filter((id) => !want.hid.includes(id)));
+              owed.pop();
+            }
+            return true;
+          };
+          for (const o of ops) {
+            if (o === "send") {
+              for (const id of hiddenIds()) gone.add(id);
+              owed.length = 0;
+              await say(`turn ${made + 1}`, tl(`t${++made}`));
+            } else if (o === "hand") {
+              useEditor.setState({ timeline: tl(`h${++made}`) });
+            } else if (o === "undoRestore") {
+              await undoRestore();
+            } else if (o === "reopen") {
+              await flush();
+              await chatState().load("p1");
+            } else if (o === "olderUndo") {
+              // What an older build's composer Undo did: hide the last shown turn and drop the restore record.
+              const shownBefore = chatState().turns.filter((t) => !t.undone).length;
+              await chatState().undo();
+              await agree();
+              if (chatState().turns.filter((t) => !t.undone).length < shownBefore) owed.length = 0;
+            } else {
+              const turns = chatState().turns;
+              const shown = turns.filter((t) => !t.undone);
+              if (!shown.length) continue;
+              const at = turns.indexOf(shown[o % shown.length]);
+              const before = liveTimeline();
+              const hid = turns
+                .slice(at)
+                .filter((t) => !t.undone)
+                .map((t) => t.id);
+              await chatState().restoreTo(turns[at].id);
+              await agree();
+              owed.push({ before, hid });
+            }
+            await flush();
+            expect(openFile().requests.map((r: Any) => Boolean(r.undone))).toEqual(
+              chatState().turns.map((t) => Boolean(t.undone)),
+            );
           }
-          for (let step = 0; step <= n; step += 1) {
-            const hidden = chatState().turns.map((t) => Boolean(t.undone));
-            const first = hidden.indexOf(true);
-            expect(first < 0 || hidden.slice(first).every(Boolean)).toBe(true);
-            if (first < 0) break;
-            expect(await chatState().undoRestore()).toBe(true);
+          const most = chatState().turns.length;
+          for (let step = 0; step <= most; step += 1) {
+            if (!ops.includes("send")) {
+              // With no message sent, the hidden turns are the chat's end at every step.
+              const hidden = chatState().turns.map((t) => Boolean(t.undone));
+              const first = hidden.indexOf(true);
+              expect(first < 0 || hidden.slice(first).every(Boolean)).toBe(true);
+            }
+            if (!(await undoRestore())) break;
           }
-          expect(chatState().turns.map((t) => Boolean(t.undone))).toEqual(Array(n).fill(false));
-          expect(liveTimeline()).toEqual(tl(`t${n}`));
+          expect(owed).toEqual([]); // every restore was undone, newest first
+          expect(chatState().turns.at(-1)?.undone).toBe(false); // nothing is left hidden at the chat's end
+          if (!ops.includes("olderUndo")) expect(hiddenIds().sort()).toEqual([...gone].sort());
+          if (!ops.includes("send") && !ops.includes("hand")) {
+            expect(chatState().turns.map((t) => Boolean(t.undone))).toEqual(Array(n).fill(false));
+            expect(liveTimeline()).toEqual(tl(`t${n}`));
+          }
           await flush();
-          expect(openFile().requests.map((r: Any) => r.undone)).toEqual(Array(n).fill(false));
+          expect(openFile().requests.map((r: Any) => Boolean(r.undone))).toEqual(
+            chatState().turns.map((t) => Boolean(t.undone)),
+          );
         },
       ),
-      { numRuns: 40 },
+      { numRuns: 100, examples },
     );
   });
 

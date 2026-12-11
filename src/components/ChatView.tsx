@@ -1109,11 +1109,13 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
         onCancel={() => setReportingTurn(null)}
         onSubmit={submitReport}
       />
-      {/* "Compact now" opens this (the context window's popover); the focus line is optional. */}
+      {/* "Compact now" opens this (the context window's popover); the focus line is optional. An approval that came while
+          it was open must be answered first: a compaction never runs over one. */}
       <CompactDialog
         onCompact={(focus) => compactChatNow(focus)}
         creditsEstimate={roundCredits}
-        disabled={closing || switching || Boolean(compacting)}
+        disabled={closing || switching || Boolean(compacting) || Boolean(pending?.length)}
+        blockedReason="Available when the assistant is done"
       />
       {/* Going back replaces the timeline. When something outside this chat changed it since (by
           hand, or in another chat), that work would go with it, so the person agrees first. */}
