@@ -170,10 +170,13 @@ test("A8: the mode is kept when the project is opened again", async ({ qa, cw })
   await expect(cw.modeButton).toContainText("Auto");
 });
 
-test("A9: 'Connect your own agent/MCP' still opens its panel", async ({ qa, cw }) => {
+test("A9: 'Connect your own agent/MCP' still opens its panel (a regression guard: green before and after)", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await cw.mcpChip.click();
-  await expect(qa.page.getByText(/MCP/).filter({ hasNot: cw.mcpChip }).first()).toBeVisible();
+  await expect(qa.page.getByText("Connect an AI agent", { exact: true })).toBeVisible();
 });
 
 test("A11: @ opens the editor context from its new place, and so does typing @", async ({
@@ -181,6 +184,10 @@ test("A11: @ opens the editor context from its new place, and so does typing @",
   cw,
 }) => {
   await qa.openProject(PROJECT);
+  // Its new place: inside the box, on the top row above the text (mockup frame 1).
+  const at = await cw.mentionButton.boundingBox();
+  const text = await qa.composer.boundingBox();
+  expect(at!.y + at!.height).toBeLessThanOrEqual(text!.y + 2);
   await cw.mentionButton.click();
   await expect(qa.pane.getByText(/playhead/i).first()).toBeVisible();
   await qa.page.keyboard.press("Escape");

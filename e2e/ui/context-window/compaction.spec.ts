@@ -367,6 +367,9 @@ test("C11b: an automatic compaction that fails does not stop a round that still 
   qa.server.script(sayAt("Answered uncompacted.", { input: 219_000, credits: 0.5 }));
   await qa.send("go on");
   await expect(qa.reply("Answered uncompacted.")).toBeVisible();
+  // A compaction was really asked for (without it this test would pass on an app that never compacts)...
+  expect(cw.desk.triggers()).toEqual(["auto"]);
+  // ...it failed, and the round still went, whole.
   expect(cw.roundText()).not.toContain(HEAD);
   expect(await savedCompactions(qa)).toHaveLength(0);
 });
