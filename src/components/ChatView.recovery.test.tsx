@@ -6,14 +6,21 @@
 // Driven through the real chat view, the real chat store, a real open document and the real engine over an in-memory
 // disk. What is asserted is the saved project (internals/timeline.json), the saved chat (internals/transcript.json) and
 // what the chat shows, never which function was called.
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+// The assistant's side of a turn is the test's to play: the runner hands the test the channel its events go out on.
+const runner = vi.hoisted(() => ({
+  deps: null as { emit: (event: string, data: unknown) => void } | null,
+}));
 vi.mock("../agent/loop", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../agent/loop")>()),
   ClientTurnRunner: class {
     pending: unknown = null;
     canRetry = false;
+    constructor(deps: { emit: (event: string, data: unknown) => void }) {
+      runner.deps = deps;
+    }
     start = async () => {};
     takeUnsentResults = () => [];
     approve = async () => {};
@@ -103,9 +110,15 @@ async function savedTimeline(): Promise<Timeline> {
   return disk.fs.json(joinPath(DIR, INTERNAL_DIR, "timeline.json")) as Timeline;
 }
 /** The chat as it is saved. */
-async function savedChat(): Promise<{ requests: TranscriptRequest[] }> {
+async function savedChat(): Promise<{
+  requests: TranscriptRequest[];
+  restore?: { turnId: string; before: Timeline | null };
+}> {
   await flushPendingSession(DIR);
-  return disk.fs.json(joinPath(DIR, SESSION_REL)) as { requests: TranscriptRequest[] };
+  return disk.fs.json(joinPath(DIR, SESSION_REL)) as {
+    requests: TranscriptRequest[];
+    restore?: { turnId: string; before: Timeline | null };
+  };
 }
 
 const A_TEXT = "move the intro to ten seconds";
@@ -166,6 +179,7 @@ const undoRestore = () => screen.queryByRole("button", { name: "Undo restore" })
 const restoreBar = () => undoRestore()?.closest<HTMLElement>('[role="status"]') ?? null;
 
 beforeEach(async () => {
+  runner.deps = null;
   disk = chatDisk(DIR);
   vi.mocked(storeForProject).mockResolvedValue(disk.store);
   doc = new ProjectDocument(asProjectId("proj"), {
@@ -281,5 +295,68 @@ describe("restore before B, then before A, then Undo restore", () => {
     await waitFor(() => expect(screen.getByText(`Done: ${B_TEXT}.`)).toBeInTheDocument());
     expect(startOf(await savedTimeline(), "intro")).toBe(300);
     expect(startOf(await savedTimeline(), "outro")).toBe(400);
+  });
+});
+
+// The second review's journey (11 Dec 2026). Going back before A and then sending B moves the chat past A. Going back
+// before B keeps what was on screen, B's work and a hand edit, and Undo restore must bring exactly that back: the
+// newest restore first, with its own record. Undoing A's instead brought the intro back at 300 and lost the 777 for good.
+describe("go back before A, send B, edit by hand, go back before B, then Undo restore", () => {
+  it("brings back B and the hand edit, in the saved project and the saved chat, and A stays gone", async () => {
+    const { t0, t1 } = await threeStates();
+    await openWith([request("turn-a", A_TEXT, t0, t1)], t1);
+    const composer = screen.getByPlaceholderText(/Message the editor/);
+
+    // Go back before A: its move of the intro to 300 is taken back.
+    fireEvent.click(restoreButtons()[0]);
+    await waitFor(() => expect(composer).toHaveValue(A_TEXT));
+    expect(startOf(await savedTimeline(), "intro")).toBe(0);
+
+    // Send B. The assistant moves the outro to 400 and finishes.
+    fireEvent.change(composer, { target: { value: B_TEXT } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(runner.deps).not.toBeNull());
+    await act(async () => {
+      await applyOp(disk.store, "move_clips", moveTo("outro", 400));
+      runner.deps!.emit("text", { text: `Done: ${B_TEXT}.` });
+      runner.deps!.emit("turn_done", { approval_mode: "default", finished: true, pending: false });
+    });
+    await waitFor(() => expect(screen.getByText(`Done: ${B_TEXT}.`)).toBeInTheDocument());
+
+    // The intro is dragged to 777 by hand.
+    await act(async () => {
+      await useEditor.getState().moveClip("intro", { toTimelineIn: 777 });
+    });
+    expect(startOf(await savedTimeline(), "intro")).toBe(777);
+
+    // Go back before B. The hand edit was made outside the chat, so it asks first, and the person agrees.
+    fireEvent.click(restoreButtons()[0]); // A is hidden: this is B's
+    const ask = await screen.findByRole("dialog", { name: "Go back?" });
+    fireEvent.click(within(ask).getByRole("button", { name: "Go back anyway" }));
+    await waitFor(() => expect(screen.queryByText(`Done: ${B_TEXT}.`)).toBeNull());
+    expect(startOf(await savedTimeline(), "intro")).toBe(0);
+    // What the restore replaced is kept with the chat: B's work and the hand edit.
+    const kept = (await savedChat()).restore;
+    expect(startOf(kept?.before ?? undefined, "intro")).toBe(777);
+    expect(startOf(kept?.before ?? undefined, "outro")).toBe(400);
+
+    const offered = restoreBar()?.textContent ?? "";
+    fireEvent.click(undoRestore()!);
+    await waitFor(() => expect(screen.queryAllByText(/^Done: /)).toHaveLength(1));
+
+    // The newest restore was undone: B's work and the hand edit are back.
+    const saved = await savedTimeline();
+    expect(startOf(saved, "intro")).toBe(777);
+    expect(startOf(saved, "outro")).toBe(400);
+    expect(screen.getByText(`Done: ${B_TEXT}.`)).toBeInTheDocument();
+    expect(offered).toContain(`Went back to before “${B_TEXT}”`);
+    // A stays where sending B left it: gone for good. Nothing is left to undo.
+    const chat = await savedChat();
+    expect(chat.requests.map((r) => [r.message?.text, r.undone])).toEqual([
+      [A_TEXT, true],
+      [B_TEXT, false],
+    ]);
+    expect(chat.restore).toBeUndefined();
+    expect(undoRestore()).toBeNull();
   });
 });

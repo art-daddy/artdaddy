@@ -359,6 +359,9 @@ describe("restoreOffer", () => {
     expect(restoreOffer(null, [shown("a"), shown("b")])).toBeNull();
     expect(restoreOffer(null, [hidden("a"), shown("b")])).toBeNull();
     expect(restoreOffer(null, [])).toBeNull();
+    // A restore the chat has moved past: a message was sent after it.
+    const passed = { turnId: "a", before: tl("screen"), hid: ["a"] };
+    expect(restoreOffer(passed, [hidden("a"), shown("b")])).toBeNull();
   });
 
   it("offers the chat's restore while it names the first of the turns hidden at the end", () => {
@@ -366,9 +369,19 @@ describe("restoreOffer", () => {
     expect(restoreOffer(record, [shown("a"), hidden("b"), hidden("c")])).toBe(record);
   });
 
-  it("without such a record, offers the first hidden turn alone, with the timeline it ended on", () => {
-    const stale = { turnId: "c", before: tl("screen"), hid: ["c"] };
-    for (const record of [null, stale])
+  // b was hidden by a restore, then c was sent, so the chat moved past b; then c was restored before. c's record is the
+  // newest restore, and what it replaced (c's work and any hand edit) is what Undo restore must bring back.
+  it("offers the newest restore first, also when turns the chat moved past are hidden before it", () => {
+    const record = { turnId: "c", before: tl("screen"), hid: ["c"] };
+    expect(restoreOffer(record, [shown("a"), hidden("b"), hidden("c")])).toBe(record);
+  });
+
+  it("without a record for a turn hidden at the end, offers the first hidden turn alone, with the timeline it ended on", () => {
+    for (const record of [
+      null,
+      { turnId: "a", before: tl("screen"), hid: ["a"] }, // its turn is shown
+      { turnId: "x", before: tl("screen"), hid: ["x"] }, // names no turn of this chat
+    ])
       expect(restoreOffer(record, [shown("a"), hidden("b"), hidden("c")])).toEqual({
         turnId: "b",
         before: tl("b-after"),
