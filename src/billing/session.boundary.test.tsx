@@ -47,9 +47,10 @@ vi.mock("../components/AuthProvider", () => ({
 
 import App from "../App";
 import { authedFetch, setClerkTokenProvider } from "../api/auth";
-import { setApiBase } from "../api/config";
+import { apiBase, setApiBase } from "../api/config";
 import { signOutDesktop } from "../api/desktopAuth";
 import { __resetDeviceHash } from "../api/device";
+import { identityChanged, identityEpoch } from "../api/identity";
 import { clearUsage, getUsage, refreshUsage } from "../api/usage";
 import { useAuth } from "../store/auth";
 import BillingNavigator from "./BillingNavigator";
@@ -94,11 +95,25 @@ class Server {
   checkoutGate: ReturnType<typeof deferred<void>> | null = null;
   /** The next checkout is made, but its answer is lost on the way back. */
   loseNextCheckoutAnswer = false;
+  /** /me answers held, per account, until the test lets them go. */
+  readonly meGates = new Map<string, ReturnType<typeof deferred<void>>>();
   readonly purchases = new Map<string, unknown>();
 
   constructor(readonly origin: string) {}
 
-  async answer(method: string, path: string, body: unknown): Promise<Response> {
+  /** Hold the next /me answer for `account` (who the token says is asking) until the test lets it go. */
+  holdMe(account: string): ReturnType<typeof deferred<void>> {
+    const gate = deferred<void>();
+    this.meGates.set(account, gate);
+    return gate;
+  }
+
+  async answer(
+    method: string,
+    path: string,
+    body: unknown,
+    account: string | null,
+  ): Promise<Response> {
     const json = (value: unknown, status = 200) =>
       new Response(JSON.stringify(value), {
         status,
@@ -111,7 +126,23 @@ class Server {
       if (gate) await gate.promise;
       return json(reply);
     }
-    if (path === "/me") return json({ user_id: "", email: "", display_name: "", image_url: "" });
+    if (path === "/me") {
+      // Who is asking, as the real server reads it from the session's token.
+      const gate = account === null ? undefined : this.meGates.get(account);
+      if (gate) {
+        this.meGates.delete(account!);
+        await gate.promise;
+      }
+      return account === null
+        ? json({ detail: "Unauthorized" }, 401)
+        : json({
+            user_id: account,
+            email: `${account}@example.com`,
+            display_name: account,
+            image_url: "",
+            metered: true,
+          });
+    }
     if (path === "/billing/plans") return json(samples.plans);
     if (path === "/billing/state" || path === "/billing/refresh") return json(samples.state_new);
     if (path === "/billing/checkouts" && method === "POST") {
@@ -145,6 +176,8 @@ const checkoutIds = () =>
     .map((s) => (s.body as { request_id: string }).request_id);
 const commands = (name: string) => mocks.invoked.filter((c) => c.cmd === name);
 
+/** Signed in as `account`, with its /me already read for the server in use and the sign-in in force now (what the app's
+ *  own check leaves behind: src/store/auth.ts). */
 function signIn(account: string): void {
   setClerkTokenProvider(async () => `token-${account}`);
   useAuth.setState({
@@ -157,6 +190,7 @@ function signIn(account: string): void {
       image_url: "",
       metered: true,
     },
+    profileFor: { server: apiBase(), epoch: identityEpoch() },
   });
 }
 
@@ -197,7 +231,8 @@ beforeEach(() => {
       });
       const target = servers[url.origin];
       if (!target || target.down) throw new TypeError("Failed to fetch");
-      return target.answer(init?.method ?? "GET", url.pathname, body);
+      const token = headers.get("Authorization")?.match(/^Bearer token-(.+)$/);
+      return target.answer(init?.method ?? "GET", url.pathname, body, token ? token[1] : null);
     }),
   );
   vi.stubGlobal(
@@ -215,7 +250,12 @@ afterEach(() => {
   setApiBase(null);
   __resetDeviceHash();
   localStorage.clear();
-  useAuth.setState({ status: "checking", profile: null, hasStoredSession: false });
+  useAuth.setState({
+    status: "checking",
+    profile: null,
+    profileFor: null,
+    hasStoredSession: false,
+  });
 });
 
 function Where() {
@@ -523,6 +563,8 @@ describe("finding 4: a purchase keeps its request id until the server says how i
       setApiBase(B);
       useBilling.getState().reset();
     });
+    // A change of server is checked again (src/components/AuthProvider.tsx): /me is read afresh from B.
+    signIn("user_a");
     await readUsage();
     server(B).loseNextCheckoutAnswer = true;
     await act(async () => {
@@ -534,6 +576,133 @@ describe("finding 4: a purchase keeps its request id until the server says how i
       B,
     ]);
     expect(onB).not.toBe(onA);
+  });
+});
+
+describe("a purchase is kept for the account this server verified for this sign-in, never for an older answer's", () => {
+  /** Who /me says is signed in, asked the way the app asks it: its own check (src/store/auth.ts) on the session's
+   *  token, which reads /usage and then /me. */
+  function checkAs(account: string): Promise<void> {
+    setClerkTokenProvider(async () => `token-${account}`);
+    return useAuth.getState().verify();
+  }
+
+  /** A's check is under way and its /me is out, held by the server. */
+  async function aIsBeingChecked(): Promise<{
+    late: ReturnType<typeof deferred<void>>;
+    checking: Promise<void>;
+  }> {
+    const late = server(A).holdMe("user_a");
+    let checking!: Promise<void>;
+    act(() => {
+      checking = checkAs("user_a");
+    });
+    await waitFor(() => expect(seen.some((s) => s.path === "/me")).toBe(true));
+    return { late, checking };
+  }
+
+  /** A signs out: what the account menu does (src/components/AccountMenu.tsx). */
+  function signOut(): void {
+    act(() => {
+      void signOutDesktop();
+      useAuth.getState().markLocked();
+    });
+  }
+
+  async function landed(checking: Promise<void>): Promise<void> {
+    await act(async () => {
+      await checking;
+    });
+    await settle();
+  }
+
+  async function buyTopup(): Promise<void> {
+    await act(async () => {
+      await useBilling.getState().buyTopup(25);
+    });
+  }
+
+  it("A's /me, still out when A signed out, lands after B is in: B's retry after a lost answer keeps its id", async () => {
+    const a = await aIsBeingChecked();
+    signOut();
+    await landed(checkAs("user_b"));
+    expect(getUsage().billing).toBe("test");
+    expect(useAuth.getState().profile?.user_id).toBe("user_b");
+
+    server(A).loseNextCheckoutAnswer = true;
+    await buyTopup();
+    expect(useBilling.getState().error).not.toBeNull();
+    a.late.resolve();
+    await landed(a.checking);
+    await buyTopup();
+
+    const [first, retry] = checkoutIds();
+    expect(retry).toBe(first);
+    expect(server(A).purchases.size).toBe(1);
+    expect(useAuth.getState().profile?.user_id).toBe("user_b");
+  });
+
+  it("the other order, A's late /me before B's own: nothing is bought until B's /me, then one id", async () => {
+    const a = await aIsBeingChecked();
+    signOut();
+    const lateB = server(A).holdMe("user_b");
+    let checkingB!: Promise<void>;
+    act(() => {
+      checkingB = checkAs("user_b");
+    });
+    await waitFor(() => expect(getUsage().billing).toBe("test")); // billing is open for B
+    a.late.resolve();
+    await landed(a.checking);
+
+    await buyTopup();
+    expect(checkoutIds()).toEqual([]);
+    expect(useBilling.getState().error).toMatch(/couldn't confirm your account/);
+    expect(localStorage.getItem("artdaddy.billing.intents.v2")).toBeNull();
+
+    lateB.resolve();
+    await landed(checkingB);
+    server(A).loseNextCheckoutAnswer = true;
+    await buyTopup();
+    await buyTopup();
+    const [first, retry] = checkoutIds();
+    expect(retry).toBe(first);
+    expect(server(A).purchases.size).toBe(1);
+  });
+
+  it("an answer about who is signed in, from the server the app was pointed away from, is not kept", async () => {
+    const a = await aIsBeingChecked();
+    act(() => setApiBase(B));
+    await landed(checkAs("user_b"));
+    a.late.resolve();
+    await landed(a.checking);
+    expect(useAuth.getState().profile?.user_id).toBe("user_b");
+  });
+
+  it("a profile still held from the last sign-in names nobody for the next: nothing is bought until its own /me", async () => {
+    await landed(checkAs("user_a"));
+    expect(useAuth.getState().profile?.user_id).toBe("user_a");
+    // A sign-in completes while A's profile is still held: a sign-in finished in the browser moves the identity
+    // (src/api/desktopAuth.ts) and the app checks the new session, but nothing clears the old profile first.
+    act(() => identityChanged());
+    const lateB = server(A).holdMe("user_b");
+    let checkingB!: Promise<void>;
+    act(() => {
+      checkingB = checkAs("user_b");
+    });
+    await waitFor(() => expect(getUsage().billing).toBe("test")); // billing is open for B
+
+    await buyTopup();
+    expect(checkoutIds()).toEqual([]);
+    expect(useBilling.getState().error).toMatch(/couldn't confirm your account/);
+
+    lateB.resolve();
+    await landed(checkingB);
+    server(A).loseNextCheckoutAnswer = true;
+    await buyTopup();
+    await buyTopup();
+    const [first, retry] = checkoutIds();
+    expect(retry).toBe(first);
+    expect(server(A).purchases.size).toBe(1);
   });
 });
 

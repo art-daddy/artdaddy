@@ -116,12 +116,67 @@ describe("what each call sends, and what it makes of the answer", () => {
     expect(lastCall().body).toEqual({ request_id: "r-3", plan: "max" });
     expect(view).toEqual(samples.change_upgrade);
   });
+});
 
-  it("gives every call a deadline, so a hung server cannot hold the screen forever", async () => {
-    mocks.authedFetch.mockResolvedValue(json(samples.plans));
-    await billingApi.plans(grant);
-    expect(lastCall().init.signal).toBeInstanceOf(AbortSignal);
+/** Every billing call, under the grant of the test in progress. */
+const CALLS: [string, () => Promise<unknown>][] = [
+  ["plans", () => billingApi.plans(grant)],
+  ["state", () => billingApi.state(grant)],
+  ["refresh", () => billingApi.refresh(grant)],
+  [
+    "createCheckout",
+    () => billingApi.createCheckout(grant, { request_id: "r", kind: "plan", plan: "pro" }),
+  ],
+  ["checkout", () => billingApi.checkout(grant, "r")],
+  ["previewChange", () => billingApi.previewChange(grant, "pro")],
+  ["changePlan", () => billingApi.changePlan(grant, "r", "pro")],
+  ["cancelScheduledChange", () => billingApi.cancelScheduledChange(grant)],
+  ["portal", () => billingApi.portal(grant)],
+];
+
+describe("a server that never answers cannot hold the screen forever", () => {
+  afterEach(() => {
+    vi.useRealTimers();
   });
+
+  /** Let `ms` pass on the test's clock, then let everything that set off run to its end. */
+  async function after(ms: number): Promise<void> {
+    await vi.advanceTimersByTimeAsync(ms);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  it.each(CALLS)(
+    "%s: given up within two minutes as a timeout, outcome unknown; never before a waking server could answer",
+    async (_name, call) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      // The platform's timeout signal, on the test's clock, as the real one is on the app's (the test page's own runs
+      // on a timer that fake timers do not reach).
+      vi.spyOn(AbortSignal, "timeout").mockImplementation((ms: number) => {
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(new DOMException("timed out", "TimeoutError")), ms);
+        return controller.signal;
+      });
+      // Like a real fetch, the request ends only when its own signal says so: no answer ever comes.
+      mocks.authedFetch.mockImplementation(
+        (_url: string, init: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            const signal = init.signal;
+            signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+          }),
+      );
+      let outcome: unknown = "waiting";
+      void call().then(
+        (value) => (outcome = value),
+        (error: unknown) => (outcome = error),
+      );
+      await after(60_000); // a server waking from idle, then its calls to the payment provider
+      expect(outcome).toBe("waiting");
+      await after(60_000);
+      expect(outcome).toBeInstanceOf(BillingError);
+      expect(outcome).toMatchObject({ code: "timeout", status: 0 });
+      expect((outcome as BillingError).outcomeUnknown).toBe(true);
+    },
+  );
 });
 
 describe("the grant, checked at the last moment", () => {
