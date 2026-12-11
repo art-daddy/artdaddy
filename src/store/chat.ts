@@ -13,7 +13,6 @@ import {
   type CompactorDeps,
 } from "../agent/compactor";
 import {
-  BREAKDOWN_AT,
   CONTEXT_TOO_LONG,
   autoCompactionAllowed,
   contextBreakdown,
@@ -39,6 +38,7 @@ import { collectInferenceAttachments } from "../agent/attachments";
 import { historyAttachments } from "../agent/historyFrames";
 import { markRefusedFrames, refusedFramesOf, refusedNotice } from "../agent/refusedFrames";
 import { runBounded, timedOutResult, toolBoundMs } from "../agent/toolBound";
+import { AMBER_PCT, foldRoundWindow } from "../agent/contextWindow";
 import { useLiveWait } from "./liveWait";
 import type { InferenceAttachment, RoundInput, ToolResultItem, Usage } from "../agent/types";
 import { captureError, setCorrelation } from "../observability/sentry";
@@ -174,8 +174,6 @@ interface ChatState {
   /** The chat's last real count of the model's input against the size of what that round sent (agent/compaction.ts):
    *  what every estimate of this chat is scaled by. Kept with the chat. */
   contextEstimate: Calibration | null;
-  /** The model's window as this chat's last round reported it (api-contract.md, section 1). */
-  contextReading: WindowReading | null;
   /** What the chat's last round cost, in credits (null when not known): about what a summary of it costs. */
   roundCredits: number | null;
   /** What has been noted once for this chat (agent/contextTelemetry.ts). Kept with the chat. */
@@ -707,7 +705,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
   }
 
   // ── client-owned loop (behind the flag) ──────────────────────────
-  function accumulateUsage(u: Usage): void {
+  function accumulateUsage(u: Usage, context?: unknown): void {
     set((s) => {
       const b = s.session ?? localSession(s.turns, s.mode);
       return {
@@ -718,6 +716,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           reasoning_tokens: (b.reasoning_tokens ?? 0) + (u.reasoning_tokens ?? 0),
           context_tokens: u.input_tokens ?? b.context_tokens,
           cost_usd: (b.cost_usd ?? 0) + (u.cost_usd ?? 0),
+          ...foldRoundWindow(b, u, context),
         },
       };
     });
@@ -738,12 +737,11 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
 
   // ── The context window: compaction, the "too long" refusal and the window's numbers (art-daddy/backlog#229) ──────
 
-  /** The model's window: from this chat's last round, else as the chat's saved session last held it. */
+  /** The model's window, as the ring reads it: the server's account kept in the chat's session (agent/contextWindow.ts,
+   *  folded in after every round), with the chat's model. Null before any round of this chat has reported one. */
   function windowNow(): WindowReading | null {
     const s = get();
-    return (
-      s.contextReading ?? windowReadingOf((s.session as { context?: unknown } | null)?.context)
-    );
+    return windowReadingOf(s.session?.context, s.model);
   }
 
   // The tool list the app sends, for the window breakdown: the same every round, so measured once.
@@ -774,15 +772,15 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     }
   }
 
-  /** A round's real count of the model's input (its `context` block), against the size of what it sent: the window the
-   *  chat now holds, the scale every later estimate uses, and the chat's first pass of three quarters. */
+  /** A round's real count of the model's input (its `context` block), against the size of what it sent: the scale every
+   *  later estimate uses, and the chat's first pass of the ring's amber line. The window itself is folded into the
+   *  session with the round's usage (agent/contextWindow.ts foldRoundWindow), where the ring and the gate read it. */
   function noteRound(context: unknown, units: number): void {
-    const reading = windowReadingOf(context);
+    const reading = windowReadingOf(context, get().model);
     if (!reading) return; // no count (a refused round, an older server): keep the last one
     const passed =
-      reading.input_tokens >= BREAKDOWN_AT * reading.window && !get().contextMarks?.passed_75;
+      reading.input_tokens * 100 >= AMBER_PCT * reading.window && !get().contextMarks?.passed_75;
     set({
-      contextReading: reading,
       ...(units > 0 && reading.input_tokens > 0
         ? { contextEstimate: { input_tokens: reading.input_tokens, units } }
         : {}),
@@ -1084,9 +1082,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       },
       mode: () => get().mode,
       stopped: () => halted(),
-      onUsage: (u) => {
+      onUsage: (u, context) => {
         // A superseded turn's usage must not accumulate onto the NEXT turn's session.
-        if (!superseded()) accumulateUsage(u);
+        if (!superseded()) accumulateUsage(u, context);
       },
       session: liveSession,
       onToolError: (name, _args, err) => captureError(err, { tool: name }),
@@ -1294,7 +1292,6 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     compacting: null,
     compactionNote: null,
     contextEstimate: null,
-    contextReading: null,
     roundCredits: null,
     contextMarks: null,
     error: null,
@@ -1340,7 +1337,6 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         compacting: null,
         compactionNote: null,
         contextEstimate: null,
-        contextReading: null,
         contextMarks: null,
         error: null,
         providerSnapshot: null,
@@ -1394,7 +1390,6 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         compacting: null,
         compactionNote: null,
         contextEstimate: null,
-        contextReading: null,
         contextMarks: null,
         error: null,
         providerSnapshot: null,

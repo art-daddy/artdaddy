@@ -198,7 +198,6 @@ beforeEach(() => {
     compacting: null,
     compactionNote: null,
     contextEstimate: null,
-    contextReading: null,
     contextMarks: null,
     model: "gpt-6-luna",
     effort: "medium",
@@ -278,11 +277,15 @@ describe("a chat too long to send", () => {
   it("is refused without being sent, and Compact and retry compacts it and sends it", async () => {
     // The window was last measured nearly full, and the person took the last compaction back: nothing compacts by itself.
     useChat.setState({
-      contextReading: {
-        model: "gpt-6-luna",
-        window: WINDOW,
-        reply_reserve: 32_768,
-        input_tokens: 270_000,
+      session: {
+        cost_usd: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        reasoning_tokens: 0,
+        approval_mode: "autopilot",
+        finished: true,
+        pending: false,
+        context: { window: WINDOW, reply_reserve: 32_768, input_tokens: 270_000 },
       },
       contextEstimate: { input_tokens: 270_000, units: 70_000 },
     });

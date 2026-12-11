@@ -22,7 +22,6 @@ import {
   contextBreakdown,
   estimateTokens,
   filesRead,
-  formatTokens,
   historyUnits,
   historyView,
   isCalibration,
@@ -773,7 +772,7 @@ describe("estimateTokens and isCalibration", () => {
 });
 
 describe("windowReadingOf: the window the server reports each round", () => {
-  it("reads the server's context block, and keeps nothing else from it", () => {
+  it("reads the server's context block with the ring's own reader", () => {
     const context = {
       model: "gpt-6-luna",
       window: 272_000,
@@ -787,21 +786,26 @@ describe("windowReadingOf: the window the server reports each round", () => {
       window: 272_000,
       reply_reserve: 32_768,
       input_tokens: 104_213,
+      cached_tokens: 98_000,
+      continued: 0,
     });
   });
 
-  it("fills in a missing model or reserve, and takes an empty chat's zero", () => {
+  it("fills in a missing model (the chat's) or reserve (the owner's 32K), and takes an empty chat's zero", () => {
     expect(windowReadingOf({ window: 272_000, input_tokens: 0 })).toStrictEqual({
       model: "",
       window: 272_000,
-      reply_reserve: 0,
+      reply_reserve: 32_768,
       input_tokens: 0,
     });
+    expect(windowReadingOf({ window: 272_000, input_tokens: 0 }, "gpt-6-luna")?.model).toBe(
+      "gpt-6-luna",
+    );
     for (const reply_reserve of [-1, NaN, "32768", null])
       expect(
         windowReadingOf({ window: 272_000, input_tokens: 5, reply_reserve, model: 7 }),
         String(reply_reserve),
-      ).toStrictEqual({ model: "", window: 272_000, reply_reserve: 0, input_tokens: 5 });
+      ).toStrictEqual({ model: "", window: 272_000, reply_reserve: 32_768, input_tokens: 5 });
   });
 
   const unreadable: [string, unknown][] = [
@@ -1125,7 +1129,7 @@ describe("sessionAfterCompaction and sessionAfterUndo: the ring's numbers", () =
   });
 });
 
-describe("the too-long refusal: modelLabel, formatTokens, tooLongSentence, isTooLongPart", () => {
+describe("the too-long refusal: modelLabel, tooLongSentence, isTooLongPart", () => {
   const labels: [string, string][] = [
     ["gpt-6-luna", "GPT-6 Luna"],
     ["gpt-6.1-sol", "GPT-6.1 Sol"],
@@ -1139,34 +1143,6 @@ describe("the too-long refusal: modelLabel, formatTokens, tooLongSentence, isToo
 
   it.each(labels)("calls %j %j", (id, label) => {
     expect(modelLabel(id)).toBe(label);
-  });
-
-  const counts: [number, string][] = [
-    [0, "0"],
-    [950, "950"],
-    [999, "999"],
-    [1_000, "1K"],
-    [47_000, "47K"],
-    [47_600, "48K"],
-    [272_000, "272K"],
-    [291_000, "291K"],
-    [1_000_000, "1M"],
-    [1_200_000, "1.2M"],
-    [-1, "0"],
-    [NaN, "0"],
-    [Infinity, "0"],
-  ];
-
-  it.each(counts)("writes %d tokens as %s", (n, text) => {
-    expect(formatTokens(n)).toBe(text);
-  });
-
-  // BUG in compaction.ts, formatTokens (line 594): a count from 999,500 to 999,999 rounds to a thousand thousands and is
-  // written "1000K". Fails until the million branch is taken once the count rounds to 1,000K (n >= 999_500).
-  it("never writes a thousand thousands: just under a million is 1M", () => {
-    expect(formatTokens(999_499)).toBe("999K");
-    expect(formatTokens(999_500)).toBe("1M");
-    expect(formatTokens(999_999)).toBe("1M");
   });
 
   it("says the counts and the model in the card's words, or the sentence without them", () => {

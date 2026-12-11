@@ -170,7 +170,7 @@ describe("an error round that refuses a request too long for the window", () => 
     expect(error.error).toMatch(/291K/);
     expect(error.error).toMatch(/272K/);
     expect(error.error).toMatch(/wasn't sent/);
-    expect(h.onUsage).toHaveBeenCalledWith({});
+    expect(h.onUsage).toHaveBeenCalledWith({}, undefined);
     expect(h.ended()).toEqual(["error"]);
   });
 });

@@ -1,6 +1,6 @@
 // The app's `context_breakdown` event: where the tokens in the model's window go, as numbers (the instructions, the tool
 // list, the project, the conversation, the pictures and the rest), with the model's id and the window's size. It is noted
-// at a compaction, at a "too long" refusal, and once per chat when the chat first passes BREAKDOWN_AT of its window.
+// at a compaction, at a "too long" refusal, and once per chat when the chat first passes the ring's amber line (AMBER_PCT, agent/contextWindow.ts).
 //
 // DARK: nothing is sent. The privacy policy (src-tauri/PRIVACY.txt) does not say the app records token counts by part
 // of the window, and the server does not accept the event yet. Turning it on takes, in this order: the owner's approved

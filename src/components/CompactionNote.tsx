@@ -2,7 +2,8 @@
 // works from in place of the older steps. The chat itself keeps every step.
 import { useState, type ReactNode } from "react";
 
-import { formatTokens, type CompactionPart } from "../agent/compaction";
+import { type CompactionPart } from "../agent/compaction";
+import { formatTokens } from "../agent/contextWindow";
 
 /** What a compaction costs, as the chat writes it ("2 credits", "1 credit", "0.4 credits": whole from 10 up, else to
  *  one decimal), or null when the amount is not known. */

@@ -1,6 +1,7 @@
 // Domain types for the ArtDaddy API. Request-body shapes are also mirrored in the
 // generated src/api/schema.d.ts (from the server OpenAPI); responses are plain
 // dicts server-side, so they're typed here.
+import type { RoundContext } from "../agent/contextWindow";
 import type { Mention } from "../timeline/mentions";
 
 export interface Canvas {
@@ -43,6 +44,10 @@ export interface SessionState {
   cost_usd: number;
   input_tokens: number;
   context_tokens?: number;
+  /** The server's account of the window after the chat's last round, kept with the chat (agent/contextWindow.ts). */
+  context?: RoundContext;
+  /** The credits this chat has used; null once the total is not known (agent/contextWindow.ts). */
+  credits?: number | null;
   output_tokens: number;
   reasoning_tokens: number;
   approval_mode: string;

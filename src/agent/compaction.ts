@@ -15,16 +15,16 @@
 // (until the next message); a turn taken back takes its compactions with it.
 import type { TranscriptPart, TranscriptRequest } from "../api/types";
 import type { Turn } from "../store/chatTranscript";
+import { formatTokens, readRoundContext, type RoundContext } from "./contextWindow";
 import { STATE_BLOCK_MARK } from "./stateBlock";
 import { toolEffect } from "./toolEffect";
 
 // ── The owner's numbers (spec context-window.md, decisions 6 and 12) ────────────────────────────────────────────────
 
 /** A compaction runs before the next round once that round would fill this share of the model's full window
- *  (owner, 11 Dec 2026: 80% of the full window, about 218K of 272K). */
+ *  (owner, 11 Dec 2026: 80% of the full window, about 218K of 272K). The ring's 75% and 90% are in
+ *  agent/contextWindow.ts. */
 export const COMPACT_AT = 0.8;
-/** The once-per-chat window breakdown is noted when the chat first passes this share (the ring turns amber). */
-export const BREAKDOWN_AT = 0.75;
 /** A read whose result is at least this long (about 500 tokens) is worth clearing at a compaction. */
 export const BULKY_CHARS = 2_000;
 /** UTF-8 bytes of text per token, the server's own rough count (token_estimate.py). */
@@ -457,26 +457,17 @@ export function estimateTokens(units: number, calibration: Calibration | null): 
   return Math.round(units * scale);
 }
 
-/** The model's window as the server reports it each round (api-contract.md, section 1). */
-export interface WindowReading {
-  model: string;
-  window: number;
-  reply_reserve: number;
-  input_tokens: number;
-}
+/** The model's window for a decision before a round: the server's account of it, read with the ring's own reader
+ *  (agent/contextWindow.ts, the one definition of the window), and the model the chat runs. */
+export type WindowReading = RoundContext & { model: string };
 
-/** A round's `context` block (outside data), or null when it is absent or does not read. */
-export function windowReadingOf(v: unknown): WindowReading | null {
-  if (!isObject(v)) return null;
-  const { window, reply_reserve, input_tokens, model } = v;
-  if (!finiteNumber(window) || window <= 0) return null;
-  if (!finiteNumber(input_tokens) || input_tokens < 0) return null;
-  return {
-    model: typeof model === "string" ? model : "",
-    window,
-    reply_reserve: finiteNumber(reply_reserve) && reply_reserve >= 0 ? reply_reserve : 0,
-    input_tokens,
-  };
+/** A round's `context` block (outside data) as a WindowReading, or null when it is absent or does not read. The block's
+ *  own model is kept when it names one (the model that ran), else `model`. */
+export function windowReadingOf(raw: unknown, model = ""): WindowReading | null {
+  const context = readRoundContext(raw);
+  if (!context) return null;
+  const ran = isObject(raw) && typeof raw.model === "string" && raw.model ? raw.model : model;
+  return { ...context, model: ran };
 }
 
 // ── A compaction's own facts ────────────────────────────────────────────────────────────────────────────────────────
@@ -634,16 +625,8 @@ export function modelLabel(model: string): string {
   return `GPT-${m[1]} ${m[2][0].toUpperCase()}${m[2].slice(1).toLowerCase()}`;
 }
 
-/** 291K, 1.2M, 950: how the chat writes a count of tokens. */
-export function formatTokens(n: number): string {
-  if (!Number.isFinite(n) || n < 0) return "0";
-  // From 999,500 a thousands count would round to "1000K".
-  if (n >= 999_500) return `${(n / 1e6).toFixed(1).replace(/\.0$/, "")}M`;
-  if (n >= 1e3) return `${Math.round(n / 1e3)}K`;
-  return String(Math.round(n));
-}
-
-/** The sentence of the "Too long for this chat" card (mockups-final.html, frame 8). */
+/** The sentence of the "Too long for this chat" card (mockups-final.html, frame 8), its numbers written as the ring
+ *  writes them (agent/contextWindow.ts formatTokens). */
 export function tooLongSentence(
   inputTokens: number | null,
   window: number | null,
