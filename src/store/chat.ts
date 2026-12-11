@@ -7,7 +7,7 @@ import {
   compactOnce,
   historyEstimate,
   historyFrameCount,
-  prepareRound,
+  sendRound,
   type CompactionOutcome,
   type CompactorDeps,
   type OutgoingRound,
@@ -18,7 +18,11 @@ import {
   autoCompactionAllowed,
   contextBreakdown,
   historyView,
+  isCutReply,
+  isTooLongPart,
+  keepStreamedText,
   lastAppliedTurn,
+  refusalCost,
   requestUnits,
   sessionAfterCompaction,
   sessionAfterUndo,
@@ -42,7 +46,13 @@ import { markRefusedFrames, refusedFramesOf, refusedNotice } from "../agent/refu
 import { runBounded, timedOutResult, toolBoundMs } from "../agent/toolBound";
 import { AMBER_PCT, foldRoundWindow } from "../agent/contextWindow";
 import { useLiveWait } from "./liveWait";
-import type { InferenceAttachment, RoundInput, ToolResultItem, Usage } from "../agent/types";
+import type {
+  InferenceAttachment,
+  RoundInput,
+  RoundResultDTO,
+  ToolResultItem,
+  Usage,
+} from "../agent/types";
 import { captureError, setCorrelation } from "../observability/sentry";
 import { isExpected } from "../lib/errors";
 import { describeTurnFailure } from "../agent/failureCopy";
@@ -119,6 +129,9 @@ export function resetHistoryModeSupport(): void {
 /** Shown when a chat could not be written to disk before it was replaced: the chat is left as it was. */
 const PUT_AWAY_FAILED = "This chat could not be saved, so it was left as it is.";
 const OPEN_CHAT_FAILED = "That chat could not be opened.";
+/** Said when a compaction is asked of a server that cannot take one: an older server is sent the chat as it is. */
+export const COMPACT_UNAVAILABLE =
+  "This chat can't be compacted on this server. Start a new chat to carry on.";
 
 export interface RestoredPrompt {
   text: string;
@@ -174,6 +187,10 @@ interface ChatState {
   compacting: { startedAt: number; trigger: CompactionTrigger } | null;
   /** What to tell the person about a compaction they asked for that did not happen; gone with the next message. */
   compactionNote: string | null;
+  /** Why no compaction can be made in this chat, in the person's words, or null when one can: the chat's model answers
+   *  from a server known not to take one (an older server, which is sent the chat as it is). The compaction dialog says
+   *  it and offers no Compact. */
+  compactBlocked: string | null;
   /** The chat's last real count of the model's input against the size of what that round sent (agent/compaction.ts):
    *  what every estimate of this chat is scaled by. Kept with the chat. */
   contextEstimate: Calibration | null;
@@ -561,13 +578,15 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         if (!chunk) break;
         set((s) => ({
           turns: withLast(s.turns, (t) => {
-            const last = t.parts[t.parts.length - 1];
+            // The answer of a round sent again takes the place of the text its refused attempt showed before it stopped.
+            const parts = kind === "text" ? t.parts.filter((p) => !isCutReply(p)) : t.parts;
+            const last = parts[parts.length - 1];
             if (last && last.kind === kind && last.partial) {
-              const parts = t.parts.slice(0, -1);
-              parts.push({ ...last, text: String(last.text ?? "") + chunk });
-              return { ...t, parts };
+              const next = parts.slice(0, -1);
+              next.push({ ...last, text: String(last.text ?? "") + chunk });
+              return { ...t, parts: next };
             }
-            return { ...t, parts: [...t.parts, { kind, text: chunk, partial: true }] };
+            return { ...t, parts: [...parts, { kind, text: chunk, partial: true }] };
           }),
         }));
         break;
@@ -591,10 +610,18 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             // Authoritative parts supersede everything streamed for this round: the round
             // result is the record, the deltas were a preview of it. ALL partials go, not
             // just this kind -- a tool-call round streams prose that never becomes a part.
+            // An answer (text, or a call) also takes the place of the text a refused attempt
+            // of the round showed before it stopped part-way.
             // `kind` is written AFTER the payload: a tool result reporting its own `kind`
             // (inspect_media, generate_video) otherwise renamed the part and it stopped being
             // a tool_result in the transcript.
-            parts: [...t.parts.filter((p) => !p.partial), { ...data, kind: event }],
+            parts: [
+              ...t.parts.filter(
+                (p) =>
+                  !p.partial && !((event === "text" || event === "tool_call") && isCutReply(p)),
+              ),
+              { ...data, kind: event },
+            ],
           })),
         }));
         // A crash mid-turn used to leave only the user's message on disk: the transcript
@@ -694,11 +721,21 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             // An error round is worth sending again: the provider may have recovered, and a picture it
             // refused is already marked, so the round no longer carries it.
             canRetry: Boolean(currentRunner?.canRetry),
-            turns: withLast(s.turns, (t) => ({
-              ...t,
-              status: "error",
-              parts: [...t.parts, { kind: "error", ...data }],
-            })),
+            turns: withLast(s.turns, (t) => {
+              // A refusal that came after the round's model call ran (its reply cut at the reply reserve, the rest over
+              // the window) keeps what that call's stream showed: the person read it, and it was charged. The turn's
+              // end clears only what is still a preview. The card then says the answer stopped part-way.
+              const kept = tooLong ? keepStreamedText(t.parts) : null;
+              const ran = data?.ran === true || kept !== null;
+              return {
+                ...t,
+                status: "error",
+                parts: [
+                  ...(kept ?? t.parts),
+                  { kind: "error", ...data, ...(ran ? { ran: true } : {}) },
+                ],
+              };
+            }),
           }),
           { outcome: "error", code: errorCode },
         );
@@ -856,6 +893,84 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     }
   }
 
+  /** Whether the chat's model answers from a server known not to rebuild its input from the chat (an older one, which is
+   *  sent the chat as it is): no compaction can change what it is given, and it has no summary to give. */
+  function olderServer(): boolean {
+    return historyModeSupport.get(String(get().model ?? "")) === false;
+  }
+
+  /** What the compaction dialog says, and why it offers no Compact: the chat's server cannot take one. Null when it can. */
+  function compactBlockedNow(): string | null {
+    return olderServer() ? COMPACT_UNAVAILABLE : null;
+  }
+
+  /** A compaction asked for while no turn runs ("Compact now", or "Compact and retry" on the "Too long for this chat"
+   *  card), on the idle chat: Stop and a project switch end it, nothing starts or resumes a turn while it runs, and it
+   *  writes into the chat only while it is still current. Its outcome, or null when it could not start or was stopped
+   *  (then nothing was written, and nothing is said). */
+  async function compactIdle(
+    trigger: "manual" | "retry",
+    focus: string | undefined,
+  ): Promise<CompactionOutcome | null> {
+    const s = get();
+    if (!s.projectId || s.closing || s.switching || s.compacting || compactOp) return null;
+    if (s.pending?.length) return null;
+    // A turn that Stop ended can still be finishing a step (a tool that ignored the Stop): not idle either.
+    if (!lastAppliedTurn(s.turns) || inflightOps > 0 || currentExec?.inflight) return null;
+    const projectId = s.projectId;
+    const ed = useEditor.getState();
+    const clientOwned = Boolean(ed.store) && ed.projectId === projectId;
+    let done!: () => void;
+    const op = {
+      controller: new AbortController(),
+      done: new Promise<void>((resolve) => (done = resolve)),
+    };
+    compactOp = op;
+    const isCurrent = () => compactOp === op && !op.controller.signal.aborted;
+    // The chat is busy while it runs: nothing is sent, Stop shows and cancels it.
+    set({
+      streaming: true,
+      compacting: { startedAt: Date.now(), trigger },
+      compactionNote: null,
+      error: null,
+    });
+    try {
+      let host: ToolHost | null = clientOwned ? openToolHost(projectId) : null;
+      if (host) await host.ready.catch(() => (host = null));
+      const project = (clientOwned && ed.store ? await projectConfig(ed.store) : undefined) ?? null;
+      if (!isCurrent()) return null;
+      const outcome = await compactOnce(compactorDeps(host, isCurrent, project), {
+        trigger,
+        ...(focus ? { focus } : {}),
+        force: true,
+        window: windowNow()?.window ?? null,
+        signal: op.controller.signal,
+      });
+      if (isCurrent()) {
+        const note = compactionNoteFor(outcome);
+        if (note) set({ compactionNote: note });
+        if (outcome.kind === "failed") captureError(outcome.error, { phase: "compaction" });
+      }
+      return outcome;
+    } catch (e) {
+      // Stopped, or the chat was put away or the project switched: nothing was written, and nothing is said.
+      const aborted =
+        op.controller.signal.aborted || (e as { name?: unknown })?.name === "AbortError";
+      if (!aborted && isCurrent()) {
+        if (!isExpected(e)) captureError(e, { phase: "compaction" });
+        set({ error: describeTurnFailure(e).message });
+      }
+      return null;
+    } finally {
+      if (compactOp === op) {
+        compactOp = null;
+        // The chat is idle again, unless a turn is somehow running now: that turn owns the busy flag.
+        set({ compacting: null, ...(currentExec?.inflight ? {} : { streaming: false }) });
+      }
+      done();
+    }
+  }
+
   /** A round's tool outputs for calls the history still holds: a summary that took in a call takes its debt with it
    *  (answering a call the model is no longer sent is refused by the provider). */
   function answerableInput(input: RoundInput, turns: Turn[]): RoundInput {
@@ -937,6 +1052,96 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         },
       };
     };
+    /** Send one measured request, as it is, and learn from its answer: the request agent/compactor.ts sendRound hands
+     *  over, once, and once more after the server refused it for free and a compaction changed the chat. */
+    const sendPrepared = async (body: InferBody): Promise<RoundResultDTO> => {
+      const { model, projectId, transcriptId } = get();
+      traceLabels = { ...traceLabels, model };
+      setCorrelation({ project_id: projectId, transcript_id: transcriptId, model_id: model });
+      // Same three facts the crash reporter needs, for the same reason: a tool trace that
+      // cannot say which model and which transcript produced it answers no question worth
+      // asking. Set per round, because the picker can change between them.
+      setAgentContext({
+        surface: "app",
+        model,
+        project_id: traceLabels.project_id,
+        transcript_id: traceLabels.transcript_id,
+      });
+      // The request's last moment before it is sent: a turn that Stop ended, or that a newer one replaced, while this
+      // round was being built sends nothing, whatever it awaited (a compaction, the project's settings, the pictures).
+      if (halted()) {
+        const stopped = new Error("the turn was stopped before this round was sent");
+        stopped.name = "AbortError";
+        throw stopped;
+      }
+      if (!superseded()) useLiveWait.getState().roundSent();
+      // The pictures this request carries: this round's own (until the server has said it rebuilds the model's
+      // input from the transcript) and the history's.
+      exec.telemetry.timer.roundSent(
+        (body.attachments?.length ?? 0) + (body.history_frames?.length ?? 0),
+      );
+      const dto = await inferRoundStreaming(
+        body,
+        // Deltas are live presentation only. They go through the SAME supersede
+        // guard as every other event, so a stale turn cannot paint into the new one.
+        (d) => {
+          exec.telemetry.timer.roundDelta();
+          if (superseded()) return;
+          useLiveWait.getState().roundWriting();
+          apply({ event: `delta_${d.kind}`, data: { text: d.text } });
+        },
+        exec.controller.signal,
+        {
+          // The request waiting rather than the model: reconnecting, or the last request still finishing.
+          wait: (wait) => {
+            if (!superseded()) useLiveWait.getState().roundNoted(wait);
+            exec.telemetry.timer.noteWait(wait);
+          },
+          sent: (bytes) => {
+            if (!superseded()) useLiveWait.getState().requestSent();
+            exec.telemetry.timer.bytesSent(bytes);
+          },
+          head: () => {
+            // The server's answer began: from here a slow round is the model's, not a server that is waking.
+            if (!superseded()) useLiveWait.getState().roundAnswered();
+            exec.telemetry.timer.roundHead();
+          },
+          timing: (timing) => exec.telemetry.noteServerTiming(timing),
+        },
+      );
+      // Learn the mode from a real answer only: an error round may come from a path that
+      // never got as far as choosing one, and must not demote this model to the chain.
+      const modelKey = String(body.model ?? "");
+      if (dto.history_mode === "client") historyModeSupport.set(modelKey, true);
+      else if (body.history_mode === "client" && dto.kind !== "error")
+        historyModeSupport.set(modelKey, false);
+      const ranHistory = dto.history_mode === "client";
+      if (!superseded()) {
+        set({
+          providerSnapshot: ranHistory
+            ? {}
+            : (dto.provider_snapshot ?? body.provider_snapshot ?? null),
+          // A server that answered without rebuilding the input from the chat cannot take a compaction: the dialog says so.
+          compactBlocked: compactBlockedNow(),
+        });
+        // The round's real count of the model's input, against the size of what it was sent, read as that server
+        // read it: the scale every later measure of a request uses.
+        const context = (dto as { context?: unknown }).context;
+        if (ranHistory && windowReadingOf(context))
+          noteRound(context, requestUnits(body, "client"));
+        // What a round that ran cost: about what a summary of the chat costs. A refusal before any model call cost
+        // nothing and says nothing about that.
+        const credits = (dto.usage as { credits?: unknown } | undefined)?.credits;
+        if (
+          typeof credits === "number" &&
+          Number.isFinite(credits) &&
+          credits >= 0 &&
+          refusalCost(dto).ran
+        )
+          set({ roundCredits: credits });
+      }
+      return dto;
+    };
     return {
       eventContext: () => ({ ...traceLabels }),
       infer: (roundInput: RoundInput, attachments?: InferenceAttachment[]) =>
@@ -948,6 +1153,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           // it is, gets no compaction, only the refusal. It is measured against the window the chat's last round
           // reported, or, before any has (an older or reopened chat), the one the app assumes for the model: never sent
           // unmeasured. A compaction is part of building the round's request: the status line shows it in its place.
+          // The server's own refusal of the request as too long, made before any model call and for free, is met here
+          // too: one compaction and one more send (agent/compactor.ts sendRound).
           // A compaction the person asked for while no turn ran finishes first: two never write at once.
           if (compactOp) await compactOp.done;
           const projectEd = useEditor.getState();
@@ -955,7 +1162,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           // round's, so the server builds the same instructions and the cache serves them).
           const cfg = projectEd.store ? await projectConfig(projectEd.store) : undefined;
           let trigger: CompactionTrigger = "auto";
-          const prepared = await prepareRound(
+          return sendRound(
             compactorDeps(exec.host, () => !halted(), cfg ?? null),
             {
               window: () => windowNow() ?? assumedWindow(get().model),
@@ -981,88 +1188,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
                   captureError(outcome.error, { phase: "compaction" });
               },
             },
+            (prepared) => sendPrepared(prepared.body),
             exec.controller.signal,
           );
-          if ("refusal" in prepared) return prepared.refusal;
-          // The request measured: from here it is only sent, as it is.
-          const { body } = prepared.send;
-          const { model, projectId, transcriptId } = get();
-          traceLabels = { ...traceLabels, model };
-          setCorrelation({ project_id: projectId, transcript_id: transcriptId, model_id: model });
-          // Same three facts the crash reporter needs, for the same reason: a tool trace that
-          // cannot say which model and which transcript produced it answers no question worth
-          // asking. Set per round, because the picker can change between them.
-          setAgentContext({
-            surface: "app",
-            model,
-            project_id: traceLabels.project_id,
-            transcript_id: traceLabels.transcript_id,
-          });
-          // The round's last moment before it is sent: a turn that Stop ended, or that a newer one replaced, while this
-          // round was being built sends nothing, whatever it awaited (a compaction, the project's settings, the pictures).
-          if (halted()) {
-            const stopped = new Error("the turn was stopped before this round was sent");
-            stopped.name = "AbortError";
-            throw stopped;
-          }
-          if (!superseded()) useLiveWait.getState().roundSent();
-          // The pictures this request carries: this round's own (until the server has said it rebuilds the model's
-          // input from the transcript) and the history's.
-          exec.telemetry.timer.roundSent(
-            (body.attachments?.length ?? 0) + (body.history_frames?.length ?? 0),
-          );
-          const dto = await inferRoundStreaming(
-            body,
-            // Deltas are live presentation only. They go through the SAME supersede
-            // guard as every other event, so a stale turn cannot paint into the new one.
-            (d) => {
-              exec.telemetry.timer.roundDelta();
-              if (superseded()) return;
-              useLiveWait.getState().roundWriting();
-              apply({ event: `delta_${d.kind}`, data: { text: d.text } });
-            },
-            exec.controller.signal,
-            {
-              // The request waiting rather than the model: reconnecting, or the last request still finishing.
-              wait: (wait) => {
-                if (!superseded()) useLiveWait.getState().roundNoted(wait);
-                exec.telemetry.timer.noteWait(wait);
-              },
-              sent: (bytes) => {
-                if (!superseded()) useLiveWait.getState().requestSent();
-                exec.telemetry.timer.bytesSent(bytes);
-              },
-              head: () => {
-                // The server's answer began: from here a slow round is the model's, not a server that is waking.
-                if (!superseded()) useLiveWait.getState().roundAnswered();
-                exec.telemetry.timer.roundHead();
-              },
-              timing: (timing) => exec.telemetry.noteServerTiming(timing),
-            },
-          );
-          // Learn the mode from a real answer only: an error round may come from a path that
-          // never got as far as choosing one, and must not demote this model to the chain.
-          const modelKey = String(body.model ?? "");
-          if (dto.history_mode === "client") historyModeSupport.set(modelKey, true);
-          else if (body.history_mode === "client" && dto.kind !== "error")
-            historyModeSupport.set(modelKey, false);
-          const ranHistory = dto.history_mode === "client";
-          if (!superseded()) {
-            set({
-              providerSnapshot: ranHistory
-                ? {}
-                : (dto.provider_snapshot ?? body.provider_snapshot ?? null),
-            });
-            // The round's real count of the model's input, against the size of what it was sent, read as that server
-            // read it: the scale every later measure of a request uses.
-            const context = (dto as { context?: unknown }).context;
-            if (ranHistory && windowReadingOf(context))
-              noteRound(context, requestUnits(body, "client"));
-            const credits = (dto.usage as { credits?: unknown } | undefined)?.credits;
-            if (typeof credits === "number" && Number.isFinite(credits) && credits >= 0)
-              set({ roundCredits: credits });
-          }
-          return dto;
         }),
       runTool: async (name, args, trace) => {
         // Core fix: a superseded/stopped turn NEVER runs a tool -> no hidden edits on
@@ -1321,6 +1449,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     restored: null,
     compacting: null,
     compactionNote: null,
+    compactBlocked: null,
     contextEstimate: null,
     roundCredits: null,
     contextMarks: null,
@@ -1343,7 +1472,11 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       set((s) => ({ pendingMentions: s.pendingMentions.filter((m) => mentionKey(m) !== key) })),
     clearMentions: () => set({ pendingMentions: [] }),
 
-    setControls: (p) => set(p),
+    setControls: (p) => {
+      set(p);
+      // What the chat's server can do is known per model: a new model may answer from a server that can compact.
+      if (p.model !== undefined) set({ compactBlocked: compactBlockedNow() });
+    },
 
     deactivate: () => {
       // Retire the active turn + reset to idle WITHOUT opening another project.
@@ -2031,7 +2164,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         attachments: 0,
       });
       // The failed attempt is replaced by the new one: its sentence is gone from the turn (the failure itself
-      // stays in the report context), so a success does not leave an error above it.
+      // stays in the report context), so a success does not leave an error above it. Text a refused round's stream
+      // showed before it stopped part-way stays until the new attempt's answer takes its place (apply): it was read
+      // and paid for, and is never part of what the model is sent (store/chatTranscript.ts).
       set((s) => ({
         canRetry: false,
         turns: withLast(s.turns, (t) => ({
@@ -2050,6 +2185,12 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // An approval waits for the person: the chat is not idle, and a compaction must never run over it (an answer
       // given meanwhile could start paid work that a Stop meant to end). The dialog says so (ChatView).
       if (s.pending?.length) return false;
+      // A server that is sent the chat as it is (an older one) has nothing a summary could replace: it is never asked
+      // for one, and the person is told so plainly.
+      if (olderServer()) {
+        set({ compactionNote: COMPACT_UNAVAILABLE });
+        return false;
+      }
       const wanted = focus?.trim() ? focus.trim() : undefined;
       // A turn is running: it compacts before its next step, inside the turn, where Stop already reaches it.
       if (s.streaming) {
@@ -2060,60 +2201,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         };
         return true;
       }
-      // A turn that Stop ended can still be finishing a step (a tool that ignored the Stop): not idle either.
-      if (!lastAppliedTurn(s.turns) || inflightOps > 0 || currentExec?.inflight) return false;
-      const ed = useEditor.getState();
-      const clientOwned = Boolean(ed.store) && ed.projectId === s.projectId;
-      let done!: () => void;
-      const op = {
-        controller: new AbortController(),
-        done: new Promise<void>((resolve) => (done = resolve)),
-      };
-      compactOp = op;
-      const isCurrent = () => compactOp === op && !op.controller.signal.aborted;
-      // The chat is busy while it runs: nothing is sent, Stop shows and cancels it.
-      set({
-        streaming: true,
-        compacting: { startedAt: Date.now(), trigger: "manual" },
-        compactionNote: null,
-        error: null,
-      });
-      try {
-        let host: ToolHost | null = clientOwned ? openToolHost(s.projectId) : null;
-        if (host) await host.ready.catch(() => (host = null));
-        const project =
-          (clientOwned && ed.store ? await projectConfig(ed.store) : undefined) ?? null;
-        if (!isCurrent()) return false;
-        const outcome = await compactOnce(compactorDeps(host, isCurrent, project), {
-          trigger: "manual",
-          ...(wanted ? { focus: wanted } : {}),
-          force: true,
-          window: windowNow()?.window ?? null,
-          signal: op.controller.signal,
-        });
-        if (isCurrent()) {
-          const note = compactionNoteFor(outcome);
-          if (note) set({ compactionNote: note });
-          if (outcome.kind === "failed") captureError(outcome.error, { phase: "compaction" });
-        }
-        return outcome.kind === "compacted";
-      } catch (e) {
-        // Stopped, or the chat was put away or the project switched: nothing was written, and nothing is said.
-        const aborted =
-          op.controller.signal.aborted || (e as { name?: unknown })?.name === "AbortError";
-        if (!aborted && isCurrent()) {
-          if (!isExpected(e)) captureError(e, { phase: "compaction" });
-          set({ error: describeTurnFailure(e).message });
-        }
-        return false;
-      } finally {
-        if (compactOp === op) {
-          compactOp = null;
-          // The chat is idle again, unless a turn is somehow running now: that turn owns the busy flag.
-          set({ compacting: null, ...(currentExec?.inflight ? {} : { streaming: false }) });
-        }
-        done();
-      }
+      return (await compactIdle("manual", wanted))?.kind === "compacted";
     },
 
     undoCompaction: async () => {
@@ -2145,12 +2233,37 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     },
 
     compactAndRetry: async () => {
-      const { projectId, streaming, closing, switching, canRetry } = get();
-      if (!projectId || streaming || closing || switching || !canRetry) return;
-      if (!currentRunner?.canRetry || !currentExec) return;
-      // The round that was refused is sent again, compacted first, whatever the window's numbers say.
-      currentExec.compaction = { request: { trigger: "retry" }, autoOff: false };
-      await get().retry();
+      const { projectId, streaming, closing, switching, canRetry, compacting, pending } = get();
+      if (!projectId || streaming || closing || switching || !canRetry || compacting || compactOp)
+        return;
+      if (pending?.length || !currentRunner?.canRetry || !currentExec) return;
+      // "Compact and retry" on a server known not to take a compaction: never asked, and told plainly (the card offers
+      // only a new chat there; this is for any other way in).
+      if (olderServer()) {
+        set({ compactionNote: COMPACT_UNAVAILABLE });
+        return;
+      }
+      // The compaction first, on the idle chat, as "Compact now" makes it (Stop ends it). The round that was refused goes
+      // out again only once the chat is smaller: a compaction that was refused, found nothing or failed leaves the chat
+      // as it was, which the round's refusal stands for, so nothing is sent and the card stays, its note beside it.
+      const outcome = await compactIdle("retry", undefined);
+      if (outcome?.kind === "compacted") {
+        // A fresh go at the round, on the smaller chat: it may compact by itself again if it must.
+        const exec = currentExec;
+        if (exec) exec.compaction = { request: null, autoOff: false };
+        await get().retry();
+        return;
+      }
+      // Refused as too large, or nothing to compact: the same would happen again, so the card offers only a new chat.
+      if (outcome?.kind === "too_large" || outcome?.kind === "nothing") {
+        set((s) => ({
+          turns: withLast(s.turns, (t) => ({
+            ...t,
+            parts: t.parts.map((p) => (isTooLongPart(p) ? { ...p, compactable: false } : p)),
+          })),
+        }));
+        persistCurrentSession();
+      }
     },
 
     refreshState: async () => {

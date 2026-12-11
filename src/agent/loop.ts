@@ -18,6 +18,7 @@ import { capToolResult } from "./truncate";
 import { scrubAbsolutePaths } from "./scrubPaths";
 import { MAX_CONCURRENT_READS, toolEffect } from "./toolEffect";
 import { refusedFramesOf } from "./refusedFrames";
+import { CONTEXT_TOO_LONG, refusalCost } from "./compaction";
 import {
   createToolTrace,
   flushAgentEvents,
@@ -238,9 +239,18 @@ export class ClientTurnRunner {
     if (rr.kind === "error") {
       // The typed code and the failed call's id travel with the sentence when the round has them, so the store can
       // report the turn by the failure's name. A round without them emits exactly what it always did. A refusal of a
-      // request too long for the window (the server's, or the app's own before sending) also carries its two numbers
-      // and whether a compaction can help, for the "Too long for this chat" card.
-      const extra = rr as { input_tokens?: unknown; window?: unknown; compactable?: unknown };
+      // request too long for the window (the server's, or the app's own before sending) also carries its two numbers,
+      // whether a compaction can help, whether its figure is the app's own measure, and what it cost: the credits it
+      // booked, and whether a model call of it ran (then the answer stopped part-way and was charged, and the card must
+      // not say it was not sent).
+      const extra = rr as {
+        input_tokens?: unknown;
+        window?: unknown;
+        compactable?: unknown;
+        by_app?: unknown;
+      };
+      const tooLong = rr.error_code === CONTEXT_TOO_LONG;
+      const cost = tooLong ? refusalCost(rr) : null;
       this.d.emit("error", {
         error: rr.error || "error",
         ...(rr.error_code ? { error_code: rr.error_code } : {}),
@@ -248,6 +258,9 @@ export class ClientTurnRunner {
         ...(Number.isFinite(extra.input_tokens) ? { input_tokens: extra.input_tokens } : {}),
         ...(Number.isFinite(extra.window) ? { window: extra.window } : {}),
         ...(typeof extra.compactable === "boolean" ? { compactable: extra.compactable } : {}),
+        ...(tooLong && extra.by_app === true ? { by_app: true } : {}),
+        ...(cost && cost.credits !== null ? { credits: cost.credits } : {}),
+        ...(cost?.ran ? { ran: true } : {}),
       });
       return;
     }

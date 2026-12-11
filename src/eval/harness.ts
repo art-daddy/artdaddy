@@ -19,12 +19,11 @@ import { agentEventContext } from "../api/agentEvents";
 import type { InferenceAttachment, RoundInput, RoundResultDTO, Usage } from "../agent/types";
 import {
   historyEstimate,
-  prepareRound,
+  sendRound,
   withPart,
   type CompactRequestBody,
   type CompactorDeps,
   type OutgoingRound,
-  type PreparedRound,
   type RoundGate,
 } from "../agent/compactor";
 import {
@@ -719,34 +718,49 @@ export async function driveScenario(
         if (outcome?.kind !== "compacted") chat.blocked = true;
       },
     };
-    /** Before a round: the app's gate for a case with a prior chat, which builds the round's request with `build`,
-     *  compacts when it would fill the window and measures the request it then hands back to be sent as it is, or
-     *  refuses it. A compaction that failed, or that even the summary request was too long for, ends the run before the
-     *  round is sent: the app would send the whole conversation as it is, which costs a round and cannot show what the
-     *  case is about. A case without a prior chat sends the chained form, unmeasured, as before: the conversation it
-     *  continues is kept on the server's side. */
+    /** A round of a case with a prior chat, from its request to the answer, through the app's own gate (agent/compactor.ts
+     *  sendRound): it builds the round's request with `build`, compacts when it would fill the window, measures the
+     *  request it then hands to `sendOne` as it is, or refuses it; and when the server refuses it as too long before any
+     *  model call (for free), compacts once more and sends it once more, as the app does. A compaction that failed, or
+     *  that even the summary request was too long for, ends the run before a round is sent: the app would send the whole
+     *  conversation as it is, which costs a round and cannot show what the case is about. A case without a prior chat
+     *  sends the chained form, unmeasured, as before: the conversation it continues is kept on the server's side. */
     const gateRound = async (
       build: () => Promise<OutgoingRound<InferenceRequest>>,
-    ): Promise<PreparedRound<InferenceRequest>> => {
-      if (!compactor || !gate) return { send: await build(), estimate: 0 };
+      sendOne: (body: InferenceRequest) => Promise<RoundResultDTO>,
+    ): Promise<RoundResultDTO> => {
+      if (!compactor || !gate) return sendOne((await build()).body);
       const ran = compactions.length;
-      let prepared: PreparedRound<InferenceRequest>;
+      let sent = 0;
+      const stopBeforeRound = (): void => {
+        if (compactStop) throw compactStop;
+        const last = compactions.length > ran ? compactions[compactions.length - 1] : null;
+        if (!sent && last && (last.outcome === "failed" || last.outcome === "too_large"))
+          throw new Error(
+            `the compaction before round ${rounds + 1} ended ${last.outcome}` +
+              `${last.error ? ` (${last.error})` : ""}; no round was sent`,
+          );
+      };
+      let answer: RoundResultDTO;
       try {
-        prepared = await prepareRound(compactor, { ...gate, build }, new AbortController().signal);
+        answer = await sendRound(
+          compactor,
+          { ...gate, build },
+          async ({ body }) => {
+            stopBeforeRound();
+            sent += 1;
+            return sendOne(body);
+          },
+          new AbortController().signal,
+        );
       } catch (e) {
         const last = compactions[compactions.length - 1];
         if (last && compactions.length > ran && last.outcome === "stopped")
           last.error = errorText(e);
         throw compactStop ?? e;
       }
-      if (compactStop) throw compactStop;
-      const last = compactions.length > ran ? compactions[compactions.length - 1] : null;
-      if (last && (last.outcome === "failed" || last.outcome === "too_large"))
-        throw new Error(
-          `the compaction before round ${rounds + 1} ended ${last.outcome}` +
-            `${last.error ? ` (${last.error})` : ""}; no round was sent`,
-        );
-      return prepared;
+      stopBeforeRound();
+      return answer;
     };
 
     let snapshot: Record<string, unknown> | null = null;
@@ -790,56 +804,56 @@ export async function driveScenario(
             : {}),
         },
       });
-      const prepared = await gateRound(build);
-      if ("refusal" in prepared) return prepared.refusal;
-      // The request measured, sent as it is.
-      const { body } = prepared.send;
-      opts.budget.startRound();
-      // Its size as a server that rebuilds the history reads it: what that round's real count is set against.
-      const units = chat ? requestUnits(body, "client") : 0;
-      const sentAt = now();
-      const dto = await send(body);
-      const modelMs = now() - sentAt;
-      snapshot = chat && dto.history_mode === "client" ? {} : (dto.provider_snapshot ?? snapshot);
-      rounds += 1;
-      const cost = countUsage(dto.usage ?? {});
-      roundClocks.push({
-        round: rounds,
-        turn,
-        modelMs,
-        toolMs: 0,
-        tools: 0,
-        firstTokenMs: null,
-        costKnown: cost !== null,
-      });
-      if (cost === null) {
-        // Tokens were spent and the server named no price: the cap can no longer bound the
-        // campaign, so it ends here rather than counting the round as free.
-        const reason = "a model round used tokens and its reply carried no cost (usage.cost_usd)";
-        opts.budget.stop(reason);
-        throw new Error(`eval stopped: ${reason}`);
-      }
-      if (chat) {
-        // The window and the real count the round reports (api-contract section 1); a round that reports none leaves
-        // the last ones in place, as the app keeps its last number.
-        const reading = windowReadingOf((dto as RoundResultDTO & { context?: unknown }).context);
-        if (reading) {
-          chat.reading = reading;
-          if (reading.input_tokens > 0)
-            chat.calibration = { input_tokens: reading.input_tokens, units };
+      /** One request out, as it is, counted and paid for as a round, and what its answer says. */
+      const sendOne = async (body: InferenceRequest): Promise<RoundResultDTO> => {
+        opts.budget.startRound();
+        // Its size as a server that rebuilds the history reads it: what that round's real count is set against.
+        const units = chat ? requestUnits(body, "client") : 0;
+        const sentAt = now();
+        const dto = await send(body);
+        const modelMs = now() - sentAt;
+        snapshot = chat && dto.history_mode === "client" ? {} : (dto.provider_snapshot ?? snapshot);
+        rounds += 1;
+        const cost = countUsage(dto.usage ?? {});
+        roundClocks.push({
+          round: rounds,
+          turn,
+          modelMs,
+          toolMs: 0,
+          tools: 0,
+          firstTokenMs: null,
+          costKnown: cost !== null,
+        });
+        if (cost === null) {
+          // Tokens were spent and the server named no price: the cap can no longer bound the
+          // campaign, so it ends here rather than counting the round as free.
+          const reason = "a model round used tokens and its reply carried no cost (usage.cost_usd)";
+          opts.budget.stop(reason);
+          throw new Error(`eval stopped: ${reason}`);
         }
-        if (unsentLead && body.transcript?.requests[0]?.id === unsentLead.id) {
-          unsentLead.record.summarySentInRound = rounds;
-          unsentLead = null;
+        if (chat) {
+          // The window and the real count the round reports (api-contract section 1); a round that reports none leaves
+          // the last ones in place, as the app keeps its last number.
+          const reading = windowReadingOf((dto as RoundResultDTO & { context?: unknown }).context);
+          if (reading) {
+            chat.reading = reading;
+            if (reading.input_tokens > 0)
+              chat.calibration = { input_tokens: reading.input_tokens, units };
+          }
+          if (unsentLead && body.transcript?.requests[0]?.id === unsentLead.id) {
+            unsentLead.record.summarySentInRound = rounds;
+            unsentLead = null;
+          }
+          if (dto.history_mode === "client") chat.history = "client";
+          else if (dto.kind !== "error")
+            throw new Error(
+              "the server did not rebuild the model's input from the conversation (no history_mode in its reply): " +
+                "a case with a prior chat needs a server that does",
+            );
         }
-        if (dto.history_mode === "client") chat.history = "client";
-        else if (dto.kind !== "error")
-          throw new Error(
-            "the server did not rebuild the model's input from the conversation (no history_mode in its reply): " +
-              "a case with a prior chat needs a server that does",
-          );
-      }
-      return dto;
+        return dto;
+      };
+      return gateRound(build, sendOne);
     };
 
     const deps: LoopDeps = {

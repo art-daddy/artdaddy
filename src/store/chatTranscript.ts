@@ -7,6 +7,7 @@ import {
   COMPACTION_PART,
   compactionOf,
   historyView,
+  isCutReply,
   type CompactionRequest,
 } from "../agent/compaction";
 import type { RoundInput, ToolResultItem } from "../agent/types";
@@ -218,6 +219,9 @@ function historyRequests(turns: Turn[]): TranscriptRequest[] {
         }),
         attachments: rest.message?.attachments,
       },
+      // The text a refused round showed before it stopped part-way is the chat's record of what was read and paid for,
+      // never the model's answer: the round that wrote it is sent again as it was.
+      response: (rest.response ?? []).filter((p) => !isCutReply(p)),
     }),
   );
 }

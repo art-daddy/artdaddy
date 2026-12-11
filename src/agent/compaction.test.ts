@@ -1337,15 +1337,18 @@ describe("the too-long refusal: modelLabel, tooLongSentence, isTooLongPart", () 
     expect(modelLabel(id)).toBe(label);
   });
 
-  it("says the counts and the model in the card's words, or the sentence without them", () => {
-    // Frame 8 of the approved mockups, with the app's straight apostrophe.
+  it("says the app's own counts and the model in the card's words, or the sentence without them", () => {
+    // Frame 8 of the approved mockups, with the app's straight apostrophe. The counts are the app's own measure, an
+    // estimate on the ring's scale, so they are said as one ("about"); the server's figure never reaches this sentence.
     expect(tooLongSentence(291_000, 272_000, "gpt-6-luna")).toBe(
-      "Your message and the chat come to 291K tokens; GPT-6 Luna holds 272K. It wasn't sent.",
+      "Your message and the chat come to about 291K tokens; GPT-6 Luna holds 272K. It wasn't sent.",
     );
-    const plain = "Your message and the chat are too long for this model. It wasn't sent.";
+    const plain = "Your message and the chat are too long for GPT-6 Luna. It wasn't sent.";
     expect(tooLongSentence(null, 272_000, "gpt-6-luna")).toBe(plain);
     expect(tooLongSentence(291_000, null, "gpt-6-luna")).toBe(plain);
-    expect(tooLongSentence(null, null, "")).toBe(plain);
+    expect(tooLongSentence(null, null, "")).toBe(
+      "Your message and the chat are too long for this model. It wasn't sent.",
+    );
   });
 
   it("knows the refusal by the server's code and by the app's own, and nothing else", () => {
