@@ -15,6 +15,7 @@ import type { ClientToolContext } from "../context";
 import { joinPath, ProjectStoreAccess, type DirEntry, type FsLike } from "../store";
 import { fileKindOf, normalizePath, refusedLocation } from "./readFile";
 import { MAX_LINES } from "./limits";
+import { CUT } from "./record";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -326,9 +327,9 @@ describe("read_file: attached documents", () => {
 });
 
 describe("read_file: what the tool-call record keeps", () => {
-  // read_file has no event of its own. The tool_call record every call makes keeps the first characters of the
-  // answer (PRIVACY.txt names the length), and that is what counts reads by kind, by source and by size, and how
-  // often a cap cut one. So every fact of a reply must survive that cut, whatever was read and however much.
+  // read_file has no event of its own. The tool_call record every call makes keeps the facts of the answer and
+  // none of what was read (record.ts), and that is what counts reads by kind, by source and by size, and how
+  // often a cap cut one. So every fact of a reply must be in it, whatever was read and however much.
   const FACTS = [
     "ok",
     "kind",
@@ -425,12 +426,17 @@ describe("read_file: what the tool-call record keeps", () => {
     expect(reply).toMatchObject({ ok: true, kind, source });
     const calls = __bufferedAgentEvents().filter((e) => e.kind === "tool_call");
     expect(calls).toHaveLength(1);
-    const kept = String(calls[0].result);
-    // The case is a real test only when the record had to cut the answer.
-    expect(kept.length).toBeLessThan(JSON.stringify(reply).length);
+    const kept = JSON.parse(String(calls[0].result));
+    // The facts and nothing else: no text, outline or notice of what was read.
+    expect(Object.keys(kept).filter((key) => !FACTS.includes(key))).toEqual([]);
     for (const key of FACTS) {
       if (reply[key] === undefined) continue;
-      expect(kept, key).toContain(`${JSON.stringify(key)}:${JSON.stringify(reply[key])}`);
+      // What a find looked for is the document's words too: `shown` keeps how many matched, not what.
+      const want =
+        key === "shown" && typeof args.find === "string"
+          ? String(reply.shown).replace(JSON.stringify(args.find), CUT)
+          : reply[key];
+      expect(kept[key], key).toEqual(want);
     }
   }
 });
