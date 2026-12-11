@@ -1382,13 +1382,14 @@ describe("the too-long refusal: modelLabel, tooLongSentence, isTooLongPart", () 
 // the card says, and what happens to the text the stream showed.
 describe("what a too-long refusal cost: refusalCost, refusedForFree", () => {
   const ran = { window: 272_000, reply_reserve: 32_768, input_tokens: 231_000, continued: 1 };
-  const refusal = (fields: Record<string, unknown>) => ({
+  type Fields = { usage?: unknown; context?: unknown };
+  const refusal = (fields: Fields) => ({
     kind: "error",
     error_code: CONTEXT_TOO_LONG,
     ...fields,
   });
 
-  it.each<[string, Record<string, unknown>, { ran: boolean; credits: number | null }, boolean]>([
+  it.each<[string, Fields, { ran: boolean; credits: number | null }, boolean]>([
     [
       "before any call: nothing booked, no account of the window",
       { usage: { credits: 0 } },
