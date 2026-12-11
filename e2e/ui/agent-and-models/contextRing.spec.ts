@@ -92,20 +92,32 @@ test.describe("the context ring", () => {
     ).toBeVisible();
   });
 
+  // Judged on the colours the browser drew, not on class names: a test that read the classes passed with the CSS rules
+  // behind them gone. The colours are the approved design's (mockups-final.html): grey #A3A3A3 with a #D4D4D4 arc, then
+  // the warning colour #FBBF24 and the error colour #F87171 for both the figure and the arc.
   test("turns amber at three quarters of the window and red at nine tenths", async ({ qa }) => {
+    const GREY = { text: "rgb(163, 163, 163)", arc: "rgb(212, 212, 212)" };
+    const AMBER = { text: "rgb(251, 191, 36)", arc: "rgb(251, 191, 36)" };
+    const RED = { text: "rgb(248, 113, 113)", arc: "rgb(248, 113, 113)" };
+    /** The colour of the ring's figure and of its arc (the second circle; the first is the track), as computed. */
+    const drawn = () =>
+      qa.contextRing.evaluate((ring) => {
+        const arc = ring.querySelectorAll("circle")[1];
+        return { text: getComputedStyle(ring).color, arc: arc ? getComputedStyle(arc).stroke : "" };
+      });
+
     await qa.openProject();
     await exchange(qa, 1, { inWindow: 203_999 });
     await expect(qa.contextRing).toHaveText("74%");
-    await expect(qa.contextRing).not.toHaveClass(/\btext-(warning|error)\b/);
+    await expect.poll(drawn).toEqual(GREY);
 
     await exchange(qa, 2, { inWindow: 204_000 });
     await expect(qa.contextRing).toHaveText("75%");
-    await expect(qa.contextRing).toHaveClass(/\btext-warning\b/);
+    await expect.poll(drawn).toEqual(AMBER);
 
     await exchange(qa, 3, { inWindow: 245_000 });
     await expect(qa.contextRing).toHaveText("90%");
-    await expect(qa.contextRing).toHaveClass(/\btext-error\b/);
-    await expect(qa.contextRing).not.toHaveClass(/\btext-warning\b/);
+    await expect.poll(drawn).toEqual(RED);
   });
 
   test("a round refused before any answer keeps the ring at its last reading", async ({ qa }) => {

@@ -1940,6 +1940,9 @@ describe("ChatView: chats of a project", () => {
       expect(ring()).toHaveAccessibleName("Context window: about 150K of 272K used (55%)");
     });
 
+    // A seam check only: it proves the button hands over to whatever the compaction flow provides, not that a
+    // compaction happens. The outcome (the dialog, the compacted chat) is checked on the integration branch, where
+    // ctxw-compaction's flow is wired in (review of #180, finding 6).
     it("hands Compact now to the compaction flow, whatever it provides", () => {
       withContext(200_000);
       const opened = vi.fn();
