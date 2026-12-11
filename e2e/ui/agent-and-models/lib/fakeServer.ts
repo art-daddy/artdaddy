@@ -35,6 +35,8 @@ export interface Seen {
   /** How the answer ended: written to the end, cut by the script, or the app hung up first. */
   end?: "complete" | "cut" | "left";
   endedAt?: number;
+  /** The names of the headers the app sent (lower case, as Node reads them), never their values. */
+  headers?: string[];
 }
 
 const CORS = {
@@ -68,6 +70,16 @@ export class FakeArtDaddy {
   aiAnswer: (name: string, body: unknown) => { status: number; body: unknown } = () => ({
     status: 503,
     body: { detail: { error: "internal_error" } },
+  });
+  /** How the billing routes (/billing/...) answer. The default is today's server, which has none. Nothing behind them
+   *  reaches a payment provider. */
+  billingAnswer: (
+    method: string,
+    path: string,
+    body: unknown,
+  ) => { status: number; body: unknown } = () => ({
+    status: 404,
+    body: { detail: "Not Found" },
   });
 
   private readonly replies: ReplySource[] = [];
@@ -159,6 +171,7 @@ export class FakeArtDaddy {
       path: url.pathname,
       body,
       at: performance.now(),
+      headers: Object.keys(req.headers).sort(),
     };
     this.seen.push(seen);
 
@@ -219,6 +232,10 @@ export class FakeArtDaddy {
     }
     if (p.startsWith("/ai/")) {
       const a = this.aiAnswer(p.slice("/ai/".length), body);
+      return json(a.status, a.body);
+    }
+    if (p === "/billing" || p.startsWith("/billing/")) {
+      const a = this.billingAnswer(seen.method, p, body);
       return json(a.status, a.body);
     }
     return json(404, { detail: "Not Found" });
