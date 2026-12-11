@@ -2,6 +2,7 @@
 // model the app offers by its name (never its id), GPT-6 Luna first with the one in use ticked, and hands back the id
 // of the model chosen; choosing the one in use changes nothing.
 import { fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { PICKER_MODELS } from "../store/chatControls";
@@ -85,5 +86,30 @@ describe("the model picker", () => {
     fireEvent.focus(listed("GPT-6.1 Sol"));
     expect(screen.queryByRole("tooltip")).toBeNull();
     expect(listed("GPT-6.1 Sol")).not.toHaveAttribute("aria-describedby");
+  });
+});
+
+describe("the model picker from the keyboard", () => {
+  it("opens on Enter onto the model in use, and the arrows and Enter choose another", async () => {
+    const user = userEvent.setup();
+    const { onChange } = renderPicker("gpt-6-luna");
+    await user.tab();
+    await user.keyboard("{Enter}");
+    expect(listed("GPT-6 Luna")).toHaveFocus();
+    await user.keyboard("{ArrowDown}");
+    expect(listed("GPT-6.1 Sol")).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith("gpt-6.1-sol");
+    expect(list()).toBeNull();
+    expect(modelButton()).toHaveFocus();
+  });
+
+  it("starts on the first model when the one in use is not offered", async () => {
+    const user = userEvent.setup();
+    renderPicker("gpt-5.2-chat");
+    await user.tab();
+    await user.keyboard("{ArrowDown}");
+    expect(listed("GPT-6 Luna")).toHaveFocus();
   });
 });

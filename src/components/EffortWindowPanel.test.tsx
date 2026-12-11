@@ -4,7 +4,8 @@
 // their cost said in relative terms only; and, once they can be chosen, the choice kept for the one chat it was made
 // in, across a restart.
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
-import type { ComponentProps } from "react";
+import userEvent from "@testing-library/user-event";
+import { useState, type ComponentProps } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __resetContextSizes, __setLongSessionsAvailable } from "../store/contextSize";
@@ -242,5 +243,113 @@ describe("the context size row", () => {
     expect(longSessions()).toHaveAttribute("aria-disabled", "true");
     act(() => __setLongSessionsAvailable(true));
     expect(button().textContent).toBe("Medium · 1M");
+  });
+});
+
+// The native selects it replaced were worked from the keyboard; so is the panel (review of #180, finding 4). Real key
+// presses, through user-event, in a chat that keeps what is chosen: what has the focus and what the button then says
+// is what is asserted.
+describe("the Effort · Window panel from the keyboard", () => {
+  /** The panel in a chat that takes the effort chosen, as the message box does. */
+  function Chat({ model = "gpt-6-luna" }: { model?: string }) {
+    const [effort, setEffort] = useState("medium");
+    return (
+      <EffortWindowPanel
+        model={model}
+        effort={effort}
+        onEffort={setEffort}
+        chatId="chat-a"
+        standardWindow={272_000}
+      />
+    );
+  }
+  const effort = (name: string) => within(effortRow()).getByRole("radio", { name });
+
+  it("opens on Enter onto the effort in use; the arrows, Home and End choose; Escape closes onto its button", async () => {
+    const user = userEvent.setup();
+    render(<Chat />);
+    await user.tab();
+    expect(button()).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(panel()).not.toBeNull();
+    expect(effort("Medium")).toHaveFocus();
+    await user.keyboard("{ArrowRight}");
+    expect(effort("High")).toHaveFocus();
+    expect(button().textContent).toBe("High · 272K");
+    await user.keyboard("{ArrowDown}");
+    expect(button().textContent).toBe("Extra high · 272K");
+    await user.keyboard("{ArrowRight}"); // past the last: the first
+    expect(effort("None")).toHaveFocus();
+    expect(button().textContent).toBe("None · 272K");
+    await user.keyboard("{ArrowLeft}"); // before the first: the last
+    expect(button().textContent).toBe("Extra high · 272K");
+    await user.keyboard("{Home}");
+    expect(effort("None")).toHaveFocus();
+    expect(button().textContent).toBe("None · 272K");
+    await user.keyboard("{End}");
+    expect(effort("Extra high")).toHaveFocus();
+    await user.keyboard("{ArrowUp}");
+    expect(button().textContent).toBe("High · 272K");
+    await user.keyboard("{Escape}");
+    expect(panel()).toBeNull();
+    expect(button()).toHaveFocus();
+    expect(button().textContent).toBe("High · 272K");
+  });
+
+  it("opens on Space, and Tab moves from the effort row to the size row, where the keys skip 1M while it cannot be chosen", async () => {
+    const user = userEvent.setup();
+    render(<Chat />);
+    await user.tab();
+    await user.keyboard(" ");
+    expect(effort("Medium")).toHaveFocus();
+    await user.tab();
+    expect(standardSize()).toHaveFocus();
+    await user.keyboard("{ArrowRight}");
+    expect(standardSize()).toHaveFocus();
+    await user.keyboard("{End}");
+    expect(standardSize()).toBeChecked();
+    expect(button().textContent).toBe("Medium · 272K");
+  });
+
+  it("chooses 1M from the keys once longer sessions can be chosen, and 272K again", async () => {
+    __setLongSessionsAvailable(true);
+    const user = userEvent.setup();
+    render(<Chat />);
+    await user.tab();
+    await user.keyboard("{Enter}");
+    await user.tab();
+    await user.keyboard("{ArrowRight}");
+    expect(longSessions()).toHaveFocus();
+    expect(button().textContent).toBe("Medium · 1M");
+    await user.keyboard("{Home}");
+    expect(standardSize()).toHaveFocus();
+    expect(button().textContent).toBe("Medium · 272K");
+  });
+
+  it("chooses with Enter or Space an effort the focus is on, and offers each row one stop for Tab", async () => {
+    const user = userEvent.setup();
+    render(<Chat model="gpt-6.1-sol" />);
+    await user.tab();
+    await user.keyboard("{Enter}");
+    // One stop per row: the effort in use, then the size in use.
+    expect(
+      efforts()
+        .filter((e) => e.tabIndex === 0)
+        .map((e) => e.textContent),
+    ).toEqual(["Medium"]);
+    effort("Low").focus();
+    await user.keyboard(" ");
+    expect(button().textContent).toBe("Low · 272K");
+    effort("High").focus();
+    await user.keyboard("{Enter}");
+    expect(button().textContent).toBe("High · 272K");
+  });
+
+  it("opens on a pointer press without taking the focus off the button", async () => {
+    const user = userEvent.setup();
+    render(<Chat />);
+    await user.click(button());
+    expect(panel()).not.toBeNull();
+    expect(button()).toHaveFocus();
   });
 });
