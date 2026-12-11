@@ -16,7 +16,8 @@ const BY_CODE: Record<string, string> = {
   billing_topup_needs_plan: "Top-ups are for accounts with an active plan.",
   billing_checkout_open:
     "You have an unfinished checkout. Finish it (you can change plan afterwards), wait a moment if it is still being prepared, or try again within 24 hours.",
-  billing_checkout_unresolved: "We couldn't confirm that checkout. Please try again in a moment.",
+  billing_checkout_unresolved:
+    "We couldn't confirm that checkout yet. Please try again in a moment: it picks up the same checkout, not a new one.",
   billing_request_conflict: "That request no longer matches. Please try again.",
   billing_checkout_not_found: "We couldn't find that checkout.",
   billing_plan_unknown: "That plan isn't available.",
@@ -31,7 +32,7 @@ const BY_CODE: Record<string, string> = {
   billing_change_pending:
     "You have an upgrade waiting for payment. Finish it, or let it expire, before changing plan again.",
   billing_change_unresolved:
-    "We couldn't confirm that change. Check your plan below, then try again if you need to.",
+    "We couldn't confirm that change yet. Please check your plan again later; trying again now won't make a second change.",
   billing_no_scheduled_change: "There is no scheduled change to cancel.",
   billing_customer_not_found:
     "You don't have billing details yet. They are created when you buy a plan.",
@@ -46,6 +47,9 @@ const BY_CODE: Record<string, string> = {
   network: "We couldn't reach the server. Check your connection and try again.",
   timeout:
     "That took too long, so we can't tell whether it went through. Check your plan below before trying again.",
+  // The app's own: no server sends these.
+  billing_account_unknown: "We couldn't confirm your account yet. Please try again in a moment.",
+  billing_payment_failed: "That payment didn't go through. You can start a new one.",
 };
 
 /** The sentence for a server error code, or null when the code has none (a test fails on that). */

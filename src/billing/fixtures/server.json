@@ -1,5 +1,5 @@
 {
-  "_about": "Captured from the real billing service by utils/export_billing_fixtures.py in the server repository. Do not edit by hand: change the server, run that script, and fix whatever the client's tests then say.",
+  "_about": "Captured from the real billing service by utils/export_billing_fixtures.py in the server repository, as its public copy (utils/billing_fixture_projection.py): only what the app reads, none of the ledger's own fields. Do not edit by hand: change the server, run that script, and fix whatever the client's tests then say.",
   "error_codes": [
     "billing_auth_unavailable",
     "billing_blocked",
@@ -314,11 +314,9 @@
       "upgrade_collection": "payment_link",
       "wallet": {
         "frozen": false,
-        "lots": 2,
         "operator": 0.0,
         "plan": 6500.0,
         "spendable": 10000.0,
-        "standing": true,
         "topup": 3500.0
       }
     },
@@ -342,11 +340,9 @@
       "upgrade_collection": "payment_link",
       "wallet": {
         "frozen": false,
-        "lots": 0,
         "operator": 0.0,
         "plan": 0.0,
         "spendable": 0,
-        "standing": false,
         "topup": 0.0
       }
     },
@@ -370,11 +366,9 @@
       "upgrade_collection": "payment_link",
       "wallet": {
         "frozen": false,
-        "lots": 1,
         "operator": 0.0,
         "plan": 6500.0,
         "spendable": 6500.0,
-        "standing": true,
         "topup": 0.0
       }
     },
@@ -398,11 +392,9 @@
       "upgrade_collection": "payment_link",
       "wallet": {
         "frozen": true,
-        "lots": 1,
         "operator": 0.0,
         "plan": 6500.0,
         "spendable": 0.0,
-        "standing": true,
         "topup": 0.0
       }
     },
@@ -438,11 +430,9 @@
       "upgrade_collection": "payment_link",
       "wallet": {
         "frozen": false,
-        "lots": 1,
         "operator": 0.0,
         "plan": 6500.0,
         "spendable": 6500.0,
-        "standing": true,
         "topup": 0.0
       }
     },
@@ -470,11 +460,9 @@
       "upgrade_collection": "payment_link",
       "wallet": {
         "frozen": false,
-        "lots": 1,
         "operator": 0.0,
         "plan": 3000.0,
         "spendable": 3000.0,
-        "standing": true,
         "topup": 0.0
       }
     },
@@ -490,11 +478,9 @@
       "upgrade_collection": "payment_link",
       "wallet": {
         "frozen": false,
-        "lots": 0,
         "operator": 0.0,
         "plan": 0.0,
         "spendable": 0,
-        "standing": false,
         "topup": 0.0
       }
     },
@@ -518,11 +504,9 @@
       "upgrade_collection": "payment_link",
       "wallet": {
         "frozen": false,
-        "lots": 2,
         "operator": 0.0,
         "plan": 6500.0,
         "spendable": 10000.0,
-        "standing": true,
         "topup": 3500.0
       }
     },
@@ -546,11 +530,9 @@
       "upgrade_collection": "payment_link",
       "wallet": {
         "frozen": false,
-        "lots": 1,
         "operator": 0.0,
         "plan": 6500.0,
         "spendable": 6500.0,
-        "standing": true,
         "topup": 0.0
       }
     },
@@ -574,11 +556,9 @@
       "upgrade_collection": "payment_link",
       "wallet": {
         "frozen": false,
-        "lots": 2,
         "operator": 0.0,
         "plan": 6500.0,
         "spendable": 10000.0,
-        "standing": true,
         "topup": 3500.0
       }
     },
@@ -658,16 +638,12 @@
       "metered": true,
       "over": false,
       "pause_scope": null,
-      "pool": "paid",
       "remaining": 10750.0,
       "used": 0.0,
       "wallet": {
         "frozen": false,
-        "lots": 2,
-        "operator": 0.0,
         "plan": 6500.0,
         "spendable": 10000.0,
-        "standing": true,
         "topup": 3500.0
       }
     },

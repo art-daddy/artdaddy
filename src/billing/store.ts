@@ -1,10 +1,18 @@
 // The billing screen's state and every action it can take.
 //
 // The rules that matter for money live here, in one place a test can reach:
+//  * Billing work only under the billing grant (./session.ts). Each action captures the grant it starts under and
+//    every request, write, payment page and timer read it makes is checked against it at the last moment: a sign-out,
+//    a change of server or billing closing in between makes it commit nothing (an answer that arrives afterwards is
+//    dropped without a trace). When a grant ends the store is emptied at once, so a later visitor never sees this
+//    account's plan.
 //  * One action at a time (`busy`): a second click while the first is in flight does nothing, so a
 //    nervous double click cannot start two purchases.
-//  * A purchase's request id comes from ./intents: the same id is re-sent after a failure (the
-//    server then hands back what it already made) and dropped once the request succeeded.
+//  * A purchase's request id comes from ./intents and is kept, per server and account, until the SERVER says how the
+//    purchase ended (paid, refused outright, or a payment that failed without taking money). Until then the same id
+//    is re-sent, and the server hands back what it already made; an answer that was lost is asked for by that id.
+//    Time alone never replaces it. The account is the one /me named for the grant's own server and sign-in
+//    (src/store/auth.ts): an older answer about who is signed in never picks the id, and without one nothing is bought.
 //  * The screen shows what the SERVER says (plans, prices, credits, what can be done). It never
 //    adds, converts or predicts a number of its own, except the plain product of a whole-dollar
 //    top-up and the rate the server published, which the server re-checks and grants itself.
@@ -15,11 +23,19 @@ import { create } from "zustand";
 import { refreshUsage } from "../api/usage";
 import { isExpected, toUserMessage } from "../lib/errors";
 import { captureError } from "../observability/sentry";
+import { verifiedAccount } from "../store/auth";
 import { billingApi, type BillingApi } from "./api";
 import { BillingError } from "./errors";
 import { formatDate, planLabel } from "./format";
 import { changeIntent, clearIntent, intentId, planIntent, topupIntent } from "./intents";
 import { openBillingLink } from "./openLink";
+import {
+  BillingClosed,
+  billingAllowed,
+  billingGrant,
+  onBillingRevoked,
+  type BillingGrant,
+} from "./session";
 import type {
   BillingState,
   CheckoutView,
@@ -30,10 +46,14 @@ import type {
 
 export interface BillingDeps {
   api: BillingApi;
-  openLink: (url: string) => Promise<boolean>;
+  openLink: (url: string, grant: BillingGrant) => Promise<boolean>;
   now: () => number;
   /** The balance readout elsewhere in the app follows what billing learns. */
   onChanged: () => void;
+  /** The account the server verified (/me) for the server and the sign-in `grant` was given for: a purchase's request
+   *  id is kept for it alone. Null while it is not known for exactly those (not read yet, or read for another server
+   *  or an earlier sign-in), and then nothing is bought. */
+  account: (grant: BillingGrant) => string | null;
 }
 
 export interface WaitingFor {
@@ -85,6 +105,17 @@ export function signatureOf(state: BillingState): string {
   ]);
 }
 
+/** Has the server said how this checkout ended: paid, refused outright, or a payment that failed without taking money?
+ *  Only then may its request id be given up. */
+export function checkoutEnded(view: CheckoutView): boolean {
+  return (
+    view.state === "rejected" ||
+    view.payment_status === "succeeded" ||
+    view.payment_status === "failed" ||
+    view.payment_status === "cancelled"
+  );
+}
+
 const MIN_REFRESH_GAP_MS = 5_000;
 
 /** The server could not say what a request did (no answer, or it says it is unresolved): read, do not guess. */
@@ -97,11 +128,24 @@ function outcomeUnsure(e: unknown): boolean {
   );
 }
 
-/** A reply that arrived after the store was reset (the account signed out): dropped without a trace. */
+/** A reply that arrived after the store was reset, or after its grant ended: dropped without a trace. */
 class StaleReply extends Error {}
 
 function report(e: unknown, action: string): void {
   if (!isExpected(e)) captureError(e, { phase: "billing", action });
+}
+
+/** One piece of billing work: the grant it runs under, and the store's generation when it started. */
+interface Work {
+  grant: BillingGrant;
+  mine: number;
+}
+
+/** A checkout whose payment page was opened, waited for: once the account changes, its outcome is asked for. */
+interface Awaiting {
+  key: string;
+  id: string;
+  account: string;
 }
 
 export function createBillingStore(deps: BillingDeps) {
@@ -110,21 +154,60 @@ export function createBillingStore(deps: BillingDeps) {
     let refreshing: Promise<void> | null = null;
     /** Bumped by `reset`: what was asked before it must not reach what is shown after it. */
     let epoch = 0;
+    /** The grant what is shown belongs to. */
+    let session: BillingGrant | null = null;
+    let awaiting: Awaiting | null = null;
 
-    /** An api call whose answer, or failure, is thrown away if the store was reset while it was out. */
-    const fresh = async <T>(call: Promise<T>): Promise<T> => {
-      const mine = epoch;
+    /** Start a piece of billing work, under the grant in force now; null (and nothing happens) while billing is off. */
+    const begin = (): Work | null => {
+      const grant = billingGrant();
+      if (grant === null) return null;
+      if (session !== null && session !== grant) get().reset(); // shown under an older grant
+      session = grant;
+      return { grant, mine: epoch };
+    };
+
+    /** May work that started as `w` still commit anything? */
+    const live = (w: Work): boolean => w.mine === epoch && billingAllowed(w.grant);
+
+    /** An api call whose answer, or failure, is thrown away if the store was reset, or its grant ended, while it was
+     *  out. */
+    const fresh = async <T>(w: Work, call: Promise<T>): Promise<T> => {
       let value: T;
       try {
         value = await call;
       } catch (e) {
-        throw mine === epoch ? e : new StaleReply();
+        throw live(w) && !(e instanceof BillingClosed) ? e : new StaleReply();
       }
-      if (mine !== epoch) throw new StaleReply();
+      if (!live(w)) throw new StaleReply();
       return value;
     };
 
-    const apply = (state: BillingState) => {
+    /** The account the work's purchase is for: the one /me named under the work's own grant, or a refusal. */
+    const account = (w: Work): string => {
+      const verified = deps.account(w.grant);
+      if (!verified)
+        throw new BillingError(409, "billing_account_unknown", "the account is not known yet");
+      return verified;
+    };
+
+    /** The server ended this purchase (paid, refused, failed without money): its id may go. Only that id. */
+    const ended = (w: Work, a: Awaiting): void => {
+      if (live(w)) clearIntent(w.grant, a.account, a.key, a.id);
+    };
+
+    /** Ask what became of a checkout that was waited for. A failure says nothing: the next purchase of the same thing
+     *  re-sends the id, and the server answers for it then. */
+    const confirmEnded = async (w: Work, a: Awaiting): Promise<void> => {
+      try {
+        if (checkoutEnded(await fresh(w, deps.api.checkout(w.grant, a.id)))) ended(w, a);
+      } catch {
+        /* see above */
+      }
+    };
+
+    const apply = (w: Work, state: BillingState) => {
+      if (!live(w)) return;
       const { waiting, state: previous } = get();
       const signature = signatureOf(state);
       const changed = previous === null || signatureOf(previous) !== signature;
@@ -138,33 +221,52 @@ export function createBillingStore(deps: BillingDeps) {
             ? { waiting: { ...waiting, signature } }
             : {}),
       });
+      if (landed && awaiting !== null) {
+        const waitedFor = awaiting;
+        awaiting = null;
+        void confirmEnded(w, waitedFor);
+      }
       if (changed) deps.onChanged(); // the balance shown elsewhere follows, but only when something moved
     };
 
-    /** One action at a time. Returns without doing anything when another is running. */
-    const run = async (key: string, work: () => Promise<void>) => {
-      if (get().busy !== null) return;
-      const mine = epoch;
+    /** A fresh read of the account, for work already under way (it runs under that work's grant). */
+    const reread = async (w: Work): Promise<void> => {
+      if (!live(w)) return;
+      lastRefreshAt = deps.now();
+      try {
+        apply(w, await fresh(w, deps.api.refresh(w.grant)));
+      } catch {
+        /* quiet: the screen shows what it has */
+      }
+    };
+
+    /** One action at a time. Returns without doing anything when another is running, or while billing is off. */
+    const run = async (key: string, work: (w: Work) => Promise<void>) => {
+      const w = begin();
+      if (w === null || get().busy !== null) return;
       set({ busy: key, error: null, notice: null });
       try {
-        await work();
+        await work(w);
       } catch (e) {
-        if (e instanceof StaleReply) return;
+        if (e instanceof StaleReply || e instanceof BillingClosed || !live(w)) return;
         report(e, key.split(":")[0]);
         set({ error: toUserMessage(e) });
         if (outcomeUnsure(e)) {
           // What the request did is not known, so what the person was looking at may be stale:
           // close it and show what the account really is before anything is tried again.
           set({ preview: null });
-          void get().refresh({ quiet: true, force: true });
+          void reread(w);
         }
       } finally {
-        if (mine === epoch) set({ busy: null });
+        if (w.mine === epoch) set({ busy: null });
       }
     };
 
-    const openAndWait = async (url: string): Promise<boolean> => {
-      const opened = await deps.openLink(url);
+    /** Open a payment page and wait for the account to change. False when it did not open, or when the work ended
+     *  while the browser was being asked (then nothing is written). */
+    const openAndWait = async (w: Work, url: string): Promise<boolean> => {
+      const opened = await deps.openLink(url, w.grant);
+      if (!live(w)) return false;
       if (!opened) {
         set({ error: "We couldn't open your browser. Please try again." });
         return false;
@@ -175,9 +277,9 @@ export function createBillingStore(deps: BillingDeps) {
     };
 
     /** What to do with the checkout a request answered with: open its payment page, or say why not. */
-    const present = async (view: CheckoutView, intent: string): Promise<void> => {
+    const present = async (w: Work, view: CheckoutView, a: Awaiting): Promise<void> => {
       if (view.state === "rejected") {
-        clearIntent(intent); // Dodo refused it outright, so nothing exists and a new request is safe
+        ended(w, a); // Dodo refused it outright, so nothing exists and a new request is safe
         throw new BillingError(400, "billing_product_not_supported", "rejected");
       }
       if (view.state !== "ready" || !view.checkout_url) {
@@ -185,10 +287,14 @@ export function createBillingStore(deps: BillingDeps) {
         throw new BillingError(409, "billing_checkout_unresolved", `checkout is ${view.state}`);
       }
       if (view.payment_status === "succeeded") {
-        clearIntent(intent); // paid: the next purchase of this is a new one
+        ended(w, a); // paid: the next purchase of this is a new one
         set({ notice: "That payment has already gone through." });
-        await get().refresh({ quiet: true, force: true });
+        await reread(w);
         return;
+      }
+      if (view.payment_status === "failed" || view.payment_status === "cancelled") {
+        ended(w, a); // no money moved, and its page is a dead end: the next try is a new payment
+        throw new BillingError(402, "billing_payment_failed", `payment ${view.payment_status}`);
       }
       if (view.payment_status === "processing") {
         // On its way: the id stays (if it fails, the same page lets the person pay again).
@@ -197,26 +303,30 @@ export function createBillingStore(deps: BillingDeps) {
           notice: "Your payment is being processed. This page updates as soon as it lands.",
           waiting: { since: deps.now(), signature: state ? signatureOf(state) : null },
         });
+        awaiting = a;
         return;
       }
-      if (await openAndWait(view.checkout_url)) clearIntent(intent); // opened: the next purchase is a new intent
+      // Opened or not, the id stays until the server says how this purchase ended: a retry gets this same checkout.
+      if (await openAndWait(w, view.checkout_url)) awaiting = a;
     };
 
     const checkout = async (
-      intent: string,
+      w: Work,
+      key: string,
       request: (id: string) => Promise<CheckoutView>,
     ): Promise<void> => {
-      const id = intentId(intent, deps.now());
+      const a: Awaiting = { key, account: account(w), id: "" };
+      a.id = intentId(w.grant, a.account, key);
       let view: CheckoutView;
       try {
-        view = await fresh(request(id));
+        view = await fresh(w, request(a.id));
       } catch (e) {
         if (!(e instanceof BillingError) || e.code !== "billing_checkout_unresolved") throw e;
         // The server is still making this checkout, or lost the answer. It says to read that
         // request's status and never to start a new request, so the id stays and its status is read.
-        view = await fresh(deps.api.checkout(id));
+        view = await fresh(w, deps.api.checkout(w.grant, a.id));
       }
-      await present(view, intent);
+      await present(w, view, a);
     };
 
     const describeChange = (view: PlanChangeView): string => {
@@ -231,6 +341,9 @@ export function createBillingStore(deps: BillingDeps) {
       return "Your upgrade is being processed. Your new credits arrive when the payment lands.";
     };
 
+    // A grant that ends (sign-out, a change of server, billing closing) takes everything shown with it, at once.
+    onBillingRevoked(() => get().reset());
+
     return {
       plans: null,
       state: null,
@@ -242,9 +355,14 @@ export function createBillingStore(deps: BillingDeps) {
       preview: null,
 
       load: async () => {
+        const w = begin();
+        if (w === null) return;
         set({ loading: true, error: null });
         try {
-          const [plans, state] = await fresh(Promise.all([deps.api.plans(), deps.api.state()]));
+          const [plans, state] = await fresh(
+            w,
+            Promise.all([deps.api.plans(w.grant), deps.api.state(w.grant)]),
+          );
           set({ plans, state, loading: false });
         } catch (e) {
           if (e instanceof StaleReply) return;
@@ -258,19 +376,20 @@ export function createBillingStore(deps: BillingDeps) {
       },
 
       refresh: async (options) => {
+        const w = begin();
+        if (w === null) return;
         if (refreshing) return refreshing;
         if (!options?.force && deps.now() - lastRefreshAt < MIN_REFRESH_GAP_MS) return;
         lastRefreshAt = deps.now();
-        const mine = epoch;
         const reading = (async () => {
           try {
-            apply(await fresh(deps.api.refresh()));
+            apply(w, await fresh(w, deps.api.refresh(w.grant)));
           } catch (e) {
             if (e instanceof StaleReply) return;
             report(e, "refresh");
             if (!options?.quiet) set({ error: toUserMessage(e) });
           } finally {
-            if (mine === epoch) refreshing = null;
+            if (w.mine === epoch) refreshing = null;
           }
         })();
         refreshing = reading;
@@ -278,22 +397,22 @@ export function createBillingStore(deps: BillingDeps) {
       },
 
       buyPlan: (plan) =>
-        run(`plan:${plan}`, () =>
-          checkout(planIntent(plan), (id) =>
-            deps.api.createCheckout({ request_id: id, kind: "plan", plan }),
+        run(`plan:${plan}`, (w) =>
+          checkout(w, planIntent(plan), (id) =>
+            deps.api.createCheckout(w.grant, { request_id: id, kind: "plan", plan }),
           ),
         ),
 
       buyTopup: (usd) =>
-        run("topup", () =>
-          checkout(topupIntent(usd), (id) =>
-            deps.api.createCheckout({ request_id: id, kind: "topup", topup_usd: usd }),
+        run("topup", (w) =>
+          checkout(w, topupIntent(usd), (id) =>
+            deps.api.createCheckout(w.grant, { request_id: id, kind: "topup", topup_usd: usd }),
           ),
         ),
 
       previewChange: (plan) =>
-        run(`preview:${plan}`, async () => {
-          set({ preview: await fresh(deps.api.previewChange(plan)) });
+        run(`preview:${plan}`, async (w) => {
+          set({ preview: await fresh(w, deps.api.previewChange(w.grant, plan)) });
         }),
 
       dismissPreview: () => set({ preview: null }),
@@ -301,38 +420,41 @@ export function createBillingStore(deps: BillingDeps) {
       confirmChange: async () => {
         const preview = get().preview;
         if (!preview) return;
-        await run(`change:${preview.to_plan}`, async () => {
-          const intent = changeIntent(preview.to_plan);
-          // A failure keeps the id: the server says to read the billing status and never to use a new one.
-          const view = await fresh(
-            deps.api.changePlan(intentId(intent, deps.now()), preview.to_plan),
-          );
-          clearIntent(intent); // done: the next change to this plan is a new decision
+        await run(`change:${preview.to_plan}`, async (w) => {
+          const a: Awaiting = { key: changeIntent(preview.to_plan), account: account(w), id: "" };
+          a.id = intentId(w.grant, a.account, a.key);
+          // A failure keeps the id: the server says to read the billing status and never to use a new one. There is
+          // no way to ask the server about one change by its id, so an unconfirmed change keeps its id for good and
+          // the person is asked to check again later; the same id can never make a second change.
+          const view = await fresh(w, deps.api.changePlan(w.grant, a.id, preview.to_plan));
+          if (view.state !== "ready")
+            throw new BillingError(409, "billing_change_unresolved", `change is ${view.state}`);
+          ended(w, a); // the server made this change: the next change to this plan is a new decision
           set({ preview: null });
-          if (view.payment_link) await openAndWait(view.payment_link);
+          if (view.payment_link) await openAndWait(w, view.payment_link);
           else set({ notice: describeChange(view) });
-          await get().refresh({ quiet: true, force: true });
+          await reread(w);
         });
       },
 
       keepPlan: () =>
-        run("keep", async () => {
-          apply(await fresh(deps.api.cancelScheduledChange()));
+        run("keep", async (w) => {
+          apply(w, await fresh(w, deps.api.cancelScheduledChange(w.grant)));
           set({ notice: "Your plan will stay as it is." });
         }),
 
       openPortal: () =>
-        run("portal", async () => {
-          const { portal_url } = await fresh(deps.api.portal());
-          if (!(await deps.openLink(portal_url))) {
+        run("portal", async (w) => {
+          const { portal_url } = await fresh(w, deps.api.portal(w.grant));
+          if (!(await deps.openLink(portal_url, w.grant)) && live(w)) {
             set({ error: "We couldn't open your browser. Please try again." });
           }
         }),
 
       continueUpgrade: () =>
-        run("continue", async () => {
+        run("continue", async (w) => {
           const link = get().state?.pending_change?.payment_link;
-          if (link) await openAndWait(link);
+          if (link) await openAndWait(w, link);
         }),
 
       stopWaiting: () => set({ waiting: null }),
@@ -341,6 +463,8 @@ export function createBillingStore(deps: BillingDeps) {
         epoch += 1;
         refreshing = null;
         lastRefreshAt = -Infinity;
+        session = null;
+        awaiting = null;
         set({
           plans: null,
           state: null,
@@ -358,7 +482,8 @@ export function createBillingStore(deps: BillingDeps) {
 
 export const useBilling = createBillingStore({
   api: billingApi,
-  openLink: openBillingLink,
+  openLink: (url, grant) => openBillingLink(url, grant),
   now: () => Date.now(),
   onChanged: () => void refreshUsage(),
+  account: (grant) => verifiedAccount(grant.server, grant.epoch),
 });

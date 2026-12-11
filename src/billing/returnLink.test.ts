@@ -1,19 +1,30 @@
 // The link back from the payment page. It is a nudge anything on the computer can send, so what
 // matters is what it is NOT: it carries no instruction, and it must not be mistaken for anything else.
+// And a request to show billing is billing work: made only while billing is open, kept only while the grant it was
+// made under lasts (a sign-out or a change of server drops it), and with billing off not even claimed.
 import fc from "fast-check";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { endBilling, grantBilling } from "../test/billingKit";
 import {
   __resetBillingRequests,
-  getBillingRequest,
+  billingRequestVersion,
   handleBillingLink,
   isBillingReturnUrl,
   requestBillingScreen,
   subscribeBillingRequests,
   takeBillingRequest,
 } from "./returnLink";
+import type { BillingGrant } from "./session";
 
-afterEach(() => __resetBillingRequests());
+let grant: BillingGrant;
+beforeEach(() => {
+  grant = grantBilling();
+});
+afterEach(() => {
+  __resetBillingRequests();
+  endBilling();
+});
 
 describe("isBillingReturnUrl", () => {
   it("accepts exactly the return link, with or without a trailing slash", () => {
@@ -117,26 +128,34 @@ describe("isBillingReturnUrl", () => {
 describe("handling a link", () => {
   it("makes a request for the return link and says it was handled", () => {
     expect(handleBillingLink("artdaddy://billing/return")).toBe(true);
-    expect(getBillingRequest()).toEqual({ version: 1, kind: "return" });
+    expect(takeBillingRequest()).toEqual({ version: 1, kind: "return", grant });
   });
 
   it("leaves every other link alone, so the sign-in handler still gets its own", () => {
     for (const url of ["artdaddy://auth/callback?code=abc", "https://example.com", "garbage"]) {
       expect(handleBillingLink(url), url).toBe(false);
     }
-    expect(getBillingRequest().version).toBe(0);
+    expect(billingRequestVersion()).toBe(0);
   });
 
   it("trusts nothing the link carries: the same request comes from any query", () => {
     handleBillingLink("artdaddy://billing/return?status=succeeded&credits=1000000");
-    expect(getBillingRequest()).toEqual({ version: 1, kind: "return" });
+    expect(takeBillingRequest()).toEqual({ version: 1, kind: "return", grant });
+  });
+
+  it("with billing off does not even claim the return link: it goes where it always went, and nothing is kept", () => {
+    endBilling();
+    expect(handleBillingLink("artdaddy://billing/return")).toBe(false);
+    expect(billingRequestVersion()).toBe(0);
+    grantBilling();
+    expect(takeBillingRequest()).toBeNull();
   });
 });
 
 describe("the request, acted on once", () => {
   it("is taken once: a screen that mounts again cannot replay it", () => {
     requestBillingScreen("return");
-    expect(takeBillingRequest()).toEqual({ version: 1, kind: "return" });
+    expect(takeBillingRequest()).toMatchObject({ version: 1, kind: "return" });
     expect(takeBillingRequest()).toBeNull();
     expect(takeBillingRequest()).toBeNull();
   });
@@ -148,9 +167,9 @@ describe("the request, acted on once", () => {
   it("gives a second request after the first was taken, and only the latest if two arrive together", () => {
     requestBillingScreen("open");
     requestBillingScreen("return");
-    expect(takeBillingRequest()).toEqual({ version: 2, kind: "return" });
+    expect(takeBillingRequest()).toMatchObject({ version: 2, kind: "return" });
     requestBillingScreen("open");
-    expect(takeBillingRequest()).toEqual({ version: 3, kind: "open" });
+    expect(takeBillingRequest()).toMatchObject({ version: 3, kind: "open" });
   });
 
   it("tells every listener, and stops telling one that has gone", () => {
@@ -174,5 +193,30 @@ describe("the request, acted on once", () => {
     subscribeBillingRequests(() => calls.push("second"));
     requestBillingScreen();
     expect(calls).toEqual(["first", "second"]);
+  });
+});
+
+describe("the request belongs to the grant it was made under", () => {
+  it("is not made while billing is off", () => {
+    endBilling();
+    expect(requestBillingScreen("open")).toBe(false);
+    expect(billingRequestVersion()).toBe(0);
+  });
+
+  it("is dropped, and the listeners told, the moment billing ends (a sign-out, a change of server)", () => {
+    const told = vi.fn();
+    subscribeBillingRequests(told);
+    requestBillingScreen("return");
+    endBilling();
+    expect(told).toHaveBeenCalledTimes(2);
+    expect(billingRequestVersion()).toBe(0);
+    grantBilling();
+    expect(takeBillingRequest()).toBeNull();
+  });
+
+  it("is never acted on under a newer grant (billing closed and opened again)", () => {
+    requestBillingScreen("open");
+    grantBilling();
+    expect(takeBillingRequest()).toBeNull();
   });
 });

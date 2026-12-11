@@ -27,6 +27,7 @@ import {
 } from "./messages";
 import { maxNudge, renewalProcessing } from "./nudges";
 import { openBillingLink, RULE_PAGES } from "./openLink";
+import { billingGrant } from "./session";
 import { useBilling } from "./store";
 import type { BillingState, PlanInfo, PlanPreviewView, PlansView } from "./types";
 
@@ -319,38 +320,37 @@ export default function BillingPage({
   const navigate = useNavigate();
   const location = useLocation();
   const usage = useSyncExternalStore(subscribeUsage, getUsage);
-  const [checked, setChecked] = useState(false);
+  // Billing work happens only under the billing grant (./session.ts): without one this screen shows nothing, asks
+  // nothing and listens for nothing, and the app leaves it (src/App.tsx).
+  const grant = useSyncExternalStore(subscribeUsage, billingGrant);
   const s = store();
-  const available = usage.billing !== undefined;
 
-  // The usage read says whether this account has billing at all: until it has answered, say nothing.
+  // Opening the page is the moment the balance needs to be current.
   useEffect(() => {
-    let live = true;
-    void refreshUsage().finally(() => live && setChecked(true));
-    return () => {
-      live = false;
-    };
+    void refreshUsage();
   }, []);
 
-  // Leaving (or signing out, which clears `usage.billing`) drops everything shown: a later visitor
-  // must never see this account's plan, and an answer still in flight is thrown away.
+  // What is shown belongs to the grant it was read under. When the grant ends (a sign-out, a change of server, billing
+  // closing) or the page goes, it is dropped, so a later visitor never sees this account's plan, and an answer still
+  // in flight is thrown away (the store also empties itself the moment a grant ends).
   useEffect(() => {
-    if (!available) return;
+    if (!grant) return;
     void store.getState().load();
     return () => store.getState().reset();
-  }, [store, available]);
+  }, [store, grant]);
 
-  // Back from the browser: look again at once.
+  // Back from the browser: look again at once. Only while billing is open.
   useEffect(() => {
+    if (!grant) return;
     const onFocus = () => void store.getState().refresh({ quiet: true });
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [store]);
+  }, [store, grant]);
 
-  // A payment was started: keep looking, quickly at first, until the account changes.
+  // A payment was started: keep looking, quickly at first, until the account changes. Only while billing is open.
   const waitingSince = s.waiting?.since ?? null;
   useEffect(() => {
-    if (waitingSince === null) return;
+    if (!grant || waitingSince === null) return;
     const startedAt = Date.now();
     let attempt = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -364,7 +364,7 @@ export default function BillingPage({
     };
     schedule();
     return () => clearTimeout(timer);
-  }, [store, waitingSince, pollDelay]);
+  }, [store, grant, waitingSince, pollDelay]);
 
   const back = () => (location.key === "default" ? navigate("/") : navigate(-1));
 
@@ -387,20 +387,7 @@ export default function BillingPage({
     </div>
   );
 
-  if (!available) {
-    return frame(
-      checked ? (
-        <p className="mt-6 text-sm text-ink-dim">
-          Plans and credits aren't available right now. If you expect to see them, check your
-          connection and open this page again.
-        </p>
-      ) : (
-        <div className="mt-6">
-          <Spinner />
-        </div>
-      ),
-    );
-  }
+  if (!grant) return null;
 
   const { plans, state } = s;
   const busy = s.busy !== null;

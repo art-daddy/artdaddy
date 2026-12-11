@@ -5,12 +5,16 @@
 //
 // The same reply says whether paid plans are open for this account (`billing`), and whether the server wants this
 // computer's hash (`device_hash`). Each is off unless the newest reply says exactly so: an older server says neither.
+// Both belong to the server that said it and the account it said it for: a reply is read for the server and identity
+// it was sent under (src/api/identity.ts), and any change of either ends them at once (src/billing/session.ts).
 import { authedFetch } from "./auth";
 import { apiBase } from "./config";
-import { forgetDeviceHashAnswer, noteDeviceHashAnswer } from "./device";
+import { noteDeviceHashAnswer } from "./device";
+import { identityChanged, identityEpoch, onIdentityChange } from "./identity";
 import { ArtDaddyError } from "../lib/errors";
 import { DISCORD_URL } from "../lib/community";
 import { parseFreeGrant } from "../billing/parse";
+import { billingGrant, setBillingGrant, type BillingGrant } from "../billing/session";
 import type { FreeGrant } from "../billing/types";
 import {
   CREDIT_LIMIT,
@@ -120,6 +124,8 @@ function set(next: Partial<UsageState>): void {
   }
   if (merged.wallet === undefined) delete merged.wallet;
   if (merged.freeGrant === undefined) delete merged.freeGrant;
+  // The permission ends with what is shown, and before anyone is told: billing work never outlives the screen's word.
+  if (merged.billing === undefined) setBillingGrant(null);
   // Keep object identity stable when nothing changed (avoids useSyncExternalStore churn).
   if (
     merged.metered === state.metered &&
@@ -137,10 +143,32 @@ function set(next: Partial<UsageState>): void {
   for (const fn of [...listeners]) fn();
 }
 
+/** Billing (and the device answer, ./device.ts) belong to the account on the server that said so: any change of
+ *  either ends them at once, before anything else can read them. Listened for from the first read of /usage, the only
+ *  thing that can open billing, so nothing is ever open without it. */
+let listening = false;
+function listenForIdentityChanges(): void {
+  if (listening) return;
+  listening = true;
+  onIdentityChange(() => set({ ...NO_BILLING }));
+}
+
+/** The grant a reply carries, for the server and identity it was sent under: the one already held when nothing about
+ *  it changed (so work under it carries on), a new one otherwise. */
+function grantFor(server: string, epoch: number, mode: UsageState["billing"]): BillingGrant | null {
+  if (mode === undefined) return null;
+  const held = billingGrant();
+  return held && held.server === server && held.epoch === epoch && held.mode === mode
+    ? held
+    : { server, epoch, mode };
+}
+
 /** Fetch the caller's credit balance. No-op visual when unmetered/unreachable. */
 export async function refreshUsage(): Promise<void> {
   const revision = ++balanceRevision;
   const server = apiBase();
+  const epoch = identityEpoch();
+  listenForIdentityChanges();
   let askedForTheHash = false;
   try {
     const res = await authedFetch(`${server}/usage`);
@@ -148,7 +176,7 @@ export async function refreshUsage(): Promise<void> {
     const j = (await res.json()) as Partial<UsageState> & { pause_scope?: unknown };
     if (revision !== balanceRevision) return;
     const raw = j as unknown as Record<string, unknown>;
-    askedForTheHash = noteDeviceHashAnswer(raw.device_hash === "send", server);
+    askedForTheHash = noteDeviceHashAnswer(raw.device_hash === "send", server, epoch);
     if (!j.metered) {
       set({ metered: false, over: false, globalPaused: undefined, ...NO_BILLING });
       return;
@@ -158,6 +186,11 @@ export async function refreshUsage(): Promise<void> {
     let globalPaused = state.globalPaused;
     if (j.over === false || (j.over === true && j.pause_scope === "user")) globalPaused = undefined;
     else if (j.over === true && j.pause_scope === "global") globalPaused = true;
+    // What this reply says about billing counts only for the server and the account it was sent for: one that lands
+    // after either changed opens nothing.
+    const billing =
+      server === apiBase() && epoch === identityEpoch() ? billingFields(raw) : NO_BILLING;
+    setBillingGrant(grantFor(server, epoch, billing.billing));
     set({
       metered: true,
       used: Number(j.used ?? 0),
@@ -166,7 +199,7 @@ export async function refreshUsage(): Promise<void> {
       over: globalPaused === true || j.over === true || (limit > 0 && remaining <= 0),
       globalPaused,
       held: heldFrom(j.held),
-      ...billingFields(raw),
+      ...billing,
     });
   } catch {
     /* offline / unreachable — leave the last known balance */
@@ -232,10 +265,10 @@ export function markOverLimit(detail: unknown): void {
 
 /** Drop the balance when the identity goes away — a signed-out or revoked session
  *  must never keep showing the previous account's credits. Billing and the server's answer about the device hash go
- *  with it: they belong to that account. */
+ *  with it: they belong to that account (src/api/identity.ts tells everything that holds one). */
 export function clearUsage(): void {
   balanceRevision += 1;
-  forgetDeviceHashAnswer();
+  identityChanged();
   set({
     metered: false,
     used: 0,

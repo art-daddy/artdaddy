@@ -57,6 +57,21 @@ describe("error messages", () => {
     }
   });
 
+  it("an unconfirmed change or checkout says to come back, and that the same request is what a retry sends", () => {
+    expect(messageForCode("billing_change_unresolved")).toMatch(/again later/i);
+    expect(messageForCode("billing_change_unresolved")).toMatch(/won't make a second change/i);
+    expect(messageForCode("billing_checkout_unresolved")).toMatch(/same checkout, not a new one/i);
+  });
+
+  it("has sentences for the app's own codes too, in the same plain words, promising nothing about money", () => {
+    for (const code of ["billing_account_unknown", "billing_payment_failed"]) {
+      const text = messageForCode(code);
+      expect(text, code).not.toBeNull();
+      expect(text!, code).not.toMatch(/billing_|Dodo|ledger|exception|undefined|null/i);
+      expect(text!, code).not.toMatch(/not (been )?charged|no charge|refund/i);
+    }
+  });
+
   it("falls back to what the status means for a code it has never seen", () => {
     expect(billingMessage("brand_new_code", 401)).toMatch(/sign in/i);
     expect(billingMessage("brand_new_code", 403)).toMatch(/access/i);
