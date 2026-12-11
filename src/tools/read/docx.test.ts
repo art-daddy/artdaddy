@@ -35,10 +35,15 @@ const RECIPE: DocxBlock[] = [
 ];
 
 describe("parseDocx", () => {
-  const doc = parseDocx(makeDocx(RECIPE));
-  if (isRefusal(doc)) throw new Error(doc.error);
+  /** Parsed inside each test, so each test is held to the code it runs. */
+  const recipe = () => {
+    const doc = parseDocx(makeDocx(RECIPE));
+    if (isRefusal(doc)) throw new Error(doc.error);
+    return doc;
+  };
 
   it("cuts sections at built-in heading styles, a custom style with an outline level and a direct outline level", () => {
+    const doc = recipe();
     expect(doc.sections.map((s) => [s.section, s.title, s.level])).toEqual([
       ["0", "(before the first heading)", 1],
       ["1", "Beans", 1],
@@ -49,13 +54,14 @@ describe("parseDocx", () => {
   });
 
   it("never shows deleted revision text or a field's instruction, but shows the field's result", () => {
-    const all = doc.lines.join("\n");
+    const all = recipe().lines.join("\n");
     expect(all).not.toContain("SECRETDELETED");
     expect(all).not.toContain("MERGEFORMAT");
     expect(all).toContain("Page 7");
   });
 
   it("keeps tabs and line breaks, lists, table rows and decoded entities", () => {
+    const doc = recipe();
     expect(doc.lines).toContain("Roast to second crack.\tRest a day.");
     expect(doc.lines).toContain("Then grind.");
     expect(doc.lines).toContain("- First step");
@@ -64,6 +70,54 @@ describe("parseDocx", () => {
     expect(doc.lines.join("\n")).toContain("gammaword & more <ok>.");
     // The tab stops in a paragraph's properties are not text.
     expect(doc.lines.join("\n")).not.toMatch(/^\t/m);
+  });
+
+  it("writes each heading as a line of #, one per level, with a blank line before it", () => {
+    const doc = recipe();
+    const at = doc.lines.indexOf("## Roasting");
+    expect(at).toBeGreaterThan(0);
+    expect(doc.lines[at - 1]).toBe("");
+    expect(doc.lines).toContain("# Beans");
+    expect(doc.lines[doc.lines.length - 1]).not.toBe("");
+  });
+
+  it("decodes the character references a word processor writes, and leaves an impossible one as it is", () => {
+    const doc = parseDocx(
+      makeDocx([
+        { p: [{ raw: "It&#8217;s &#x2014; &#X41; &amp;&quot;&apos; &#99999999; &bogus;" }] },
+      ]),
+    );
+    expect(isRefusal(doc) ? [] : doc.lines).toEqual([`It’s — A &"' &#99999999; &bogus;`]);
+  });
+
+  it("finds a heading by the style it is based on, by the Title style, and not at outline level 9", () => {
+    const doc = parseDocx(
+      makeDocx([
+        { p: ["Opening"], style: "Title" },
+        { p: ["Lead in"], style: "ChapterLead" },
+        { p: ["Just body text"], outline: 9 },
+        { p: ["A note"], style: "Normal" },
+      ]),
+    );
+    expect(isRefusal(doc) ? [] : doc.sections.map((s) => [s.title, s.level])).toEqual([
+      ["Opening", 1],
+      ["Lead in", 1],
+    ]);
+  });
+
+  it("reads a no-break hyphen as a hyphen, and a line break in a table cell as a space", () => {
+    const doc = parseDocx(
+      makeDocx([
+        { p: ["well", { nbh: true }, "known"] },
+        { table: [[["first", { br: true }, "second"], "x"]] },
+      ]),
+    );
+    expect(isRefusal(doc) ? [] : doc.lines).toEqual(["well-known", "first second | x"]);
+  });
+
+  it("takes its title from the document's properties", () => {
+    const doc = parseDocx(makeDocx([{ p: ["x"] }], { title: "Shoot & script" }));
+    expect(isRefusal(doc) ? null : doc.title).toBe("Shoot & script");
   });
 
   it("finds Heading1 by its id when the file has no styles part", () => {
@@ -110,6 +164,74 @@ describe("readDocx", () => {
 
   it("refuses pages: a Word document has none", () => {
     expect(isRefusal(readDocx(bytes, { pages: "1" }))).toBe(true);
+  });
+
+  it("says an empty document is empty, and that a document without headings has no sections", () => {
+    expect(readDocx(makeDocx([]), {})).toMatchObject({
+      shown: "the document is empty",
+      totals: { lines: 0, sections: 0 },
+      content: "",
+    });
+    const flat = makeDocx([{ p: ["only words"] }]);
+    expect((readDocx(flat, { section: "1" }) as Any).error).toMatch(/no headings/);
+    expect(answer(readDocx(flat, {})).content).toBe("1\tonly words");
+  });
+
+  it("a section asked for by words names the other sections that hold them", () => {
+    const two = makeDocx([
+      { heading: 1, text: "Coffee beans" },
+      { p: ["first"] },
+      { heading: 1, text: "Coffee brewing" },
+      { p: ["second"] },
+    ]);
+    const a = answer(readDocx(two, { section: "coffee" }));
+    expect(a.content).toContain("first");
+    expect(a.content).not.toContain("second");
+    expect(a.notice).toContain("Other sections with those words: 2.");
+  });
+
+  it("find inside one section looks only there", () => {
+    const two = makeDocx([
+      { heading: 1, text: "One" },
+      { p: ["smoky one"] },
+      { heading: 1, text: "Two" },
+      { p: ["smoky two"] },
+    ]);
+    const a = answer(readDocx(two, { section: "2", find: "smoky" }));
+    expect(a.matches).toBe(1);
+    expect(a.content).toMatch(/^\d+\t§2\tsmoky two$/);
+    expect(a.shown).toContain('section 2 "Two"');
+  });
+
+  it("each outline entry gives the lines where its section is, indented by level", () => {
+    const a = answer(readDocx(bytes, {}));
+    const entries = (a.outline ?? "").split("\n");
+    expect(entries.length).toBe(5);
+    for (const entry of entries) {
+      const m = /^( *)([\d.]+) {2}(.+) \(lines (\d+)-(\d+)\)$/.exec(entry);
+      expect(m, entry).not.toBeNull();
+      const [, indent, number, title, from, to] = m!;
+      expect(indent.length).toBe(2 * (number.split(".").length - 1));
+      const part = answer(
+        readDocx(bytes, { offset: Number(from), limit: Number(to) - Number(from) + 1 }),
+      );
+      const first = part.content.split("\n")[0];
+      expect(first.startsWith(`${from}\t`)).toBe(true);
+      if (number !== "0") expect(first).toContain(`# ${title}`);
+      expect(part.content.split("\n").length).toBe(Number(to) - Number(from) + 1);
+    }
+  });
+
+  it("lists at most 200 sections in the outline and counts the rest", () => {
+    const many = makeDocx(
+      Array.from({ length: 205 }, (_, i): DocxBlock[] => [
+        { heading: 1, text: `Part ${i + 1}` },
+        { p: [`text ${i + 1}`] },
+      ]).flat(),
+    );
+    const outline = (answer(readDocx(many, {})).outline ?? "").split("\n");
+    expect(outline).toHaveLength(201);
+    expect(outline[200]).toBe("... and 5 more sections");
   });
 
   it("reads the whole document with numbered lines and an outline", () => {

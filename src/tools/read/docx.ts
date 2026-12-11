@@ -349,7 +349,7 @@ function pickSection(
     .map((s) => s.section)
     .join(", ");
   return {
-    error: doc.sections.length
+    error: doc.sections.some((s) => s.section !== "0")
       ? `there is no section "${want}". The sections are: ${numbers}${doc.sections.length > 30 ? ", ..." : ""}.`
       : `this document has no headings, so it has no sections: read it with offset/limit or find.`,
   };

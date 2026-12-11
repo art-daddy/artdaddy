@@ -8,12 +8,16 @@ export type DocxRun =
   | { tab: true }
   | { br: true }
   | { deleted: string }
-  | { field: { instr: string; result: string } };
+  | { field: { instr: string; result: string } }
+  /** A no-break hyphen, written as Word writes it: an element, not a character. */
+  | { nbh: true }
+  /** Text written into the XML as it is, for character references such as &#8217;. */
+  | { raw: string };
 
 export type DocxBlock =
   | { heading: number; text: string; style?: string }
   | { p: DocxRun[]; style?: string; outline?: number; list?: boolean }
-  | { table: string[][] };
+  | { table: (string | DocxRun[])[][] };
 
 const W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 
@@ -25,6 +29,8 @@ function run(r: DocxRun): string {
     return `<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">${esc(r)}</w:t></w:r>`;
   if ("tab" in r) return "<w:r><w:tab/></w:r>";
   if ("br" in r) return "<w:r><w:br/></w:r>";
+  if ("nbh" in r) return "<w:r><w:noBreakHyphen/></w:r>";
+  if ("raw" in r) return `<w:r><w:t xml:space="preserve">${r.raw}</w:t></w:r>`;
   if ("deleted" in r)
     return `<w:del w:id="1" w:author="x"><w:r><w:delText>${esc(r.deleted)}</w:delText></w:r></w:del>`;
   return (
@@ -51,7 +57,8 @@ function block(b: DocxBlock): string {
   if ("p" in b) return para(b.p, b);
   const rows = b.table
     .map(
-      (cells) => `<w:tr>${cells.map((c) => `<w:tc><w:tcPr/>${para([c])}</w:tc>`).join("")}</w:tr>`,
+      (cells) =>
+        `<w:tr>${cells.map((c) => `<w:tc><w:tcPr/>${para(typeof c === "string" ? [c] : c)}</w:tc>`).join("")}</w:tr>`,
     )
     .join("");
   return `<w:tbl><w:tblPr/>${rows}</w:tbl>`;
