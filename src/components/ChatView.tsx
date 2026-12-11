@@ -30,8 +30,7 @@ import { attachDocument, isDocumentPath } from "../store/documentReader";
 import { chatTitle, restoreOffer } from "../store/chatTranscript";
 import { useAuth } from "../store/auth";
 import { useEditor } from "../store/editor";
-import { subscribeJobSettled } from "../store/jobNotes";
-import { onProjectJobsOpened, openedProjectJobs } from "../tools/genJobs";
+import { onProjectJobsChanged, openedProjectJobs } from "../tools/genJobs";
 import {
   discardFirstPrompt,
   peekFirstFootage,
@@ -477,7 +476,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   const meter = contextUse(session, model);
   const standardWindow = meter.window < LONG_WINDOW ? meter.window : estimatedWindow(model);
   // What the chat's paid tools were charged, for the ring's credits: the project's record of each generation, read again
-  // whenever one ends.
+  // whenever it changes (read at the project's opening, a generation begun, a job ended).
   const [generations, setGenerations] = useState<readonly GenerationRecord[] | null>(null);
   useEffect(() => {
     setGenerations(null);
@@ -498,17 +497,12 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
         () => undefined,
       );
     read();
-    const offSettled = subscribeJobSettled((dir) => {
-      if (dir === projectDir) read();
-    });
-    // The project may read its record after this pane appears: read it then.
-    const offOpened = onProjectJobsOpened((dir) => {
+    const off = onProjectJobsChanged((dir) => {
       if (dir === projectDir) read();
     });
     return () => {
       live = false;
-      offSettled();
-      offOpened();
+      off();
     };
   }, [projectDir]);
   const toolCredits = useMemo(

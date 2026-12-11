@@ -4,8 +4,10 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
+import { PAID_TOOLS } from "./loop";
 import {
   chatTotalCredits,
+  GENERATION_TOOLS,
   paidToolCredits,
   type ChargedTurn,
   type GenerationRecord,
@@ -147,5 +149,80 @@ describe("the credits of a chat's paid tools, over any mix of generations", () =
         },
       ),
     );
+  });
+});
+
+describe("the credits of a chat's paid tools, at the edges", () => {
+  it("counts every generation tool the app has, each by what its order was charged", () => {
+    // Every paid tool whose name says it generates is one whose order reports its charge: a new one left out would read as
+    // unknown, and one listed that is not paid would never be asked about.
+    const generating = [...PAID_TOOLS].filter((name) => name.startsWith("generate_"));
+    expect(new Set(generating)).toEqual(new Set(GENERATION_TOOLS));
+    for (const name of GENERATION_TOOLS) {
+      const call = {
+        name,
+        result: { ok: true, status: "generating", media_ref: `media_gen_${name}` },
+      };
+      expect(
+        paidToolCredits([turn([call])], [done(`media_gen_${name}`, 3)], PAID_TOOLS),
+        name,
+      ).toBe(3);
+    }
+  });
+
+  it("is unknown for a record whose charge is not a count of credits", () => {
+    for (const odd of [-5, Number.NaN, Number.POSITIVE_INFINITY, "24"] as unknown[])
+      expect(
+        paidToolCredits(
+          [turn([image("media_gen_a")])],
+          [{ ...done("media_gen_a", 0), charged_credits: odd as number }],
+          PAID,
+        ),
+        String(odd),
+      ).toBeNull();
+  });
+
+  it("reads placeholders only where a result names them, and matches a record by any it shares", () => {
+    const odd = {
+      name: "generate_image",
+      result: {
+        ok: true,
+        status: "generating",
+        assets: [null, { media_ref: 7 }, { media_ref: "media_gen_b" }],
+      },
+    };
+    const wider = {
+      kind: "generation",
+      status: "done",
+      media_refs: ["media_gen_b", "media_gen_c"],
+      charged_credits: 4,
+    };
+    expect(paidToolCredits([turn([odd])], [wider], PAID)).toBe(4);
+    const unnamed = {
+      name: "generate_image",
+      result: { ok: true, status: "generating", assets: [{ kind: "image" }] },
+    };
+    expect(paidToolCredits([turn([unnamed])], [], PAID)).toBe(0); // named nothing: nothing went out
+  });
+
+  it("pairs a call with its result by call id, and passes over parts that name neither", () => {
+    const parts = [
+      { kind: "tool_call", name: "add_clips" }, // no call id, not paid
+      { kind: "tool_result", ok: true }, // no call id, no name
+      { kind: "tool_call", call_id: "x", name: "generate_image" },
+      {
+        kind: "tool_result",
+        call_id: "x",
+        ok: true,
+        status: "generating",
+        media_ref: "media_gen_x",
+      },
+    ];
+    const noRefs = { kind: "generation", status: "done", charged_credits: 9 } as GenerationRecord;
+    expect(
+      paidToolCredits([{ status: "done", parts }], [noRefs, done("media_gen_x", 2)], PAID),
+    ).toBe(2);
+    const unpaired = [{ kind: "tool_call", name: "generate_image" }];
+    expect(paidToolCredits([{ status: "done", parts: unpaired }], [], PAID)).toBeNull();
   });
 });

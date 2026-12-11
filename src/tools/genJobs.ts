@@ -137,13 +137,7 @@ export function openProjectJobs(
   if (!existing) {
     existing = (async () => {
       const ledger = await JobLedger.open(store);
-      for (const watch of [...openedWatchers]) {
-        try {
-          watch(key);
-        } catch {
-          // a reader's trouble is its own: the open goes on
-        }
-      }
+      jobsChanged(key);
       if (!opts.reconciled) await reconcilePendingMedia(store).catch(() => []);
       await failOrphanedPlaceholders(store, ledger).catch(() => []);
       for (const rec of ledger.adopted())
@@ -165,15 +159,25 @@ export function openedProjectJobs(projectDir: string): Promise<JobLedger> | null
   return ledgers.get(projectDir) ?? null;
 }
 
-const openedWatchers = new Set<(projectDir: string) => void>();
+const changeWatchers = new Set<(projectDir: string) => void>();
 
-/** Hear when a project's job ledger has been read, the first time this launch: a reader that came before it (the chat's credits)
- *  reads it then. */
-export function onProjectJobsOpened(watch: (projectDir: string) => void): () => void {
-  openedWatchers.add(watch);
+/** Hear when a project's job ledger changes: read for the first time this launch, a generation begun, a job settled. A reader of
+ *  the records (the chat's credits) reads them again then. */
+export function onProjectJobsChanged(watch: (projectDir: string) => void): () => void {
+  changeWatchers.add(watch);
   return () => {
-    openedWatchers.delete(watch);
+    changeWatchers.delete(watch);
   };
+}
+
+function jobsChanged(projectDir: string): void {
+  for (const watch of [...changeWatchers]) {
+    try {
+      watch(projectDir);
+    } catch {
+      // a reader's trouble is its own: the job goes on
+    }
+  }
 }
 
 /** Fail the placeholders no running job is making any more, with the reason the job's own record gives. A generation that failed
@@ -334,6 +338,7 @@ export async function submitGeneration(spec: SubmitSpec): Promise<SubmitResult> 
     await Promise.allSettled(ids.map((id) => failPendingClip(store, id, why)));
     throw e;
   }
+  jobsChanged(store.projectDir);
 
   const task = settleLater(spec, ledger, jobId, ids, orderId, sentAs).finally(refreshUsage);
   inflight.add(task);
@@ -524,6 +529,7 @@ async function failJob(
     }),
   );
   await ledger.settle(jobId, { status, error, charged_credits: charge });
+  jobsChanged(store.projectDir);
   notifyJobSettled(store.projectDir, {
     id: jobId,
     tool: job.tool,
@@ -620,6 +626,7 @@ async function landOutputs(
     ...(failures.length ? { error: failures.join("; ") } : {}),
     charged_credits: charge,
   });
+  jobsChanged(store.projectDir);
   notifyJobSettled(store.projectDir, {
     id: jobId,
     tool: job.tool,

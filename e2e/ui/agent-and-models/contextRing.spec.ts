@@ -11,7 +11,11 @@ import {
   heldAnswerWithAccount,
   type Account,
 } from "./fixtures/replies/windowAccount";
+import type { Reply } from "./lib/reply";
 import { expect, test, type AgentRig } from "./lib/qa";
+import { askImage } from "../generation/fixtures/replies/generate";
+import { test as withGeneration } from "../generation/lib/gen";
+import { imageAnswer } from "../generation/lib/genDesk";
 
 /** One exchange: the person asks, the scripted answer comes with its account, and the turn ends. */
 async function exchange(qa: AgentRig, n: number, account: Account): Promise<void> {
@@ -259,4 +263,55 @@ test.describe("longer sessions in the effort panel", () => {
     expect(rounds).toHaveLength(2);
     expect(settingsOf(rounds[1].body)).toEqual(settingsOf(rounds[0].body));
   });
+});
+
+// The chat's credits count what its paid tools were charged, not only its rounds (review of #180, finding 3): the whole path,
+// from the order the server charged to the ring's details. The round that asked for the picture was charged 1 credit, the rounds
+// after it nothing, and the picture's order 24.
+withGeneration.describe("the chat's credits with a picture it made", () => {
+  withGeneration.setTimeout(120_000);
+
+  /** The same scripted round, charged `credits`. */
+  const charged = (reply: Reply, credits: number): Reply =>
+    reply.kind !== "stream"
+      ? reply
+      : {
+          ...reply,
+          steps: reply.steps.map((step) =>
+            "result" in step
+              ? { ...step, result: { ...step.result, usage: { ...step.result.usage, credits } } }
+              : step,
+          ),
+        };
+
+  withGeneration(
+    "add what the picture's order was charged to the rounds' credits once it is made: 1 and 24 make 25",
+    async ({ qa, gen }) => {
+      gen.desk.next("generate_image", { kind: "order", answer: imageAnswer() });
+      qa.server.script(
+        charged(askImage(), 1),
+        answerWithAccount("The picture is on its way.", { inWindow: 20_000, credits: 0 }),
+      );
+      await qa.openProject();
+      await qa.pickMode("Auto");
+      await qa.send("Make an opening picture of a paper boat");
+      await expect(qa.reply("The picture is on its way.")).toBeVisible({ timeout: 20_000 });
+      await qa.idle();
+      // While the picture is being made nothing is charged for it yet: the chat has used its round's 1 credit.
+      await qa.openContextRing();
+      await expect(qa.chatCredits).toHaveText("1");
+      await qa.closeContextRing();
+
+      // The server makes it and charges its order 24 credits; the app collects it and wakes the assistant, whose round costs
+      // nothing.
+      qa.server.script(
+        answerWithAccount("Your picture is ready.", { inWindow: 21_000, credits: 0 }),
+      );
+      gen.desk.finish(undefined, 24);
+      await expect(qa.reply("Your picture is ready.")).toBeVisible({ timeout: 30_000 });
+      await qa.idle();
+      await qa.openContextRing();
+      await expect(qa.chatCredits).toHaveText("25");
+    },
+  );
 });
