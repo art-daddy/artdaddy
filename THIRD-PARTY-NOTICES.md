@@ -4,7 +4,7 @@ ArtDaddy ships several programs it did not write. They keep their own licenses, 
 those licenses are why this application is distributed under the GPL: the bundled
 ffmpeg builds are GPL, and a work that conveys them must be GPL-compatible.
 
-Nothing here is statically linked into the application. Each is an independent
+Apart from the one library under "A library inside the application" below, nothing here is linked into the application. Each is an independent
 executable that ArtDaddy launches as a subprocess ("sidecar") and communicates with
 over its command line and standard streams.
 
@@ -46,6 +46,16 @@ stages it only when its size and SHA-256 equal the values pinned in `src/tools/s
 The `whisper-cli` that runs it is built from whisper.cpp's source by this repository's workflows, with the small changes
 in `scripts/smoke-whisper.mjs`.
 
+## A library inside the application
+
+| Component | Upstream | License |
+| --- | --- | --- |
+| pdf.js 5.4.624, legacy build (`pdf.min.mjs`, `pdf.worker.min.mjs`) | [mozilla/pdf.js](https://github.com/mozilla/pdf.js), as published in the npm package `pdfjs-dist` | Apache-2.0 |
+
+The assistant's `read_file` tool uses pdf.js to read the text of a PDF. The two files ship unmodified in
+`public/pdfjs/` with pdf.js's license beside them (`public/pdfjs/LICENSE`); their SHA-256 hashes equal those of the
+same files in `pdfjs-dist@5.4.624`. The app loads them only when a PDF is read. Word files are read by the app's own
+code on top of `fflate` (MIT), which the app already uses for project bundles.
 ## Obtaining the source of bundled GPL components
 
 The ffmpeg builds are unmodified upstream releases. Their corresponding source is

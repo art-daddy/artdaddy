@@ -252,7 +252,10 @@ const PHRASES: Record<string, Phrase> = {
   read_file: {
     bare: "read a file",
     ing: "Reading a file",
-    done: (a) => `Read ${fileName(a.path) || "a file"}`,
+    done: (a, r) =>
+      s(r.kind) === "chat"
+        ? "Read the earlier chat"
+        : `Read ${s(r.file) || fileName(a.path) || "a file"}`,
   },
   video_get_metadata: {
     bare: "read video details",
