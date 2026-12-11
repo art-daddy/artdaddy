@@ -11,6 +11,7 @@
 // window spec, decision 7): every other tool names media by reference. Nothing it reads is copied
 // into the project or added to the library. Pictures, sound and video are left to the media tools.
 // The format readers beside it (text, subtitles, PDF, Word) are pure; this file only finds the bytes.
+import { stoppedAnswer } from "../../lib/stopped";
 import { kindOf } from "../../media/formats";
 import type { ClientToolContext } from "../context";
 import { isAbsolutePath, joinPath, MAX_HEAP_READ_BYTES, type ProjectStoreAccess } from "../store";
@@ -84,29 +85,6 @@ const NOT_READ: Record<string, string> = {
   dll: "a program library",
 };
 
-const MEDIA_EXTRA = new Set([
-  "wmv",
-  "flv",
-  "mpg",
-  "mpeg",
-  "mts",
-  "m2ts",
-  "3gp",
-  "mxf",
-  "braw",
-  "r3d",
-  "wma",
-  "aif",
-  "aiff",
-  "opus",
-  "psd",
-  "raw",
-  "cr2",
-  "nef",
-  "arw",
-  "dng",
-]);
-
 /** The extension, lower case, without the dot ("" when there is none). */
 export function extensionOf(name: string): string {
   const base = name.replace(/\\/g, "/").split("/").pop() ?? "";
@@ -123,12 +101,11 @@ export function fileKindOf(name: string): FileKind | null {
   return TEXT_EXTS[ext] ?? null;
 }
 
-/** Media the media tools read: the app's own formats and the common ones it does not open. */
+/** Media the app takes, which the media tools read (media/formats.ts keeps the list). A media type it
+ *  does not take is binary to read_file, and refused as such. */
 function isMediaName(name: string): boolean {
   const kind = kindOf(name);
-  return (
-    kind === "video" || kind === "image" || kind === "audio" || MEDIA_EXTRA.has(extensionOf(name))
-  );
+  return kind === "video" || kind === "image" || kind === "audio";
 }
 
 const MEDIA_REFUSAL =
@@ -425,7 +402,7 @@ export async function readFileTool(
   }
   const where = await locate(ctx.store, path);
   if ("error" in where) return fail(where.error);
-  if (ctx.signal?.aborted) return fail("cancelled");
+  if (ctx.signal?.aborted) return stoppedAnswer();
   let stat: { isDirectory: boolean; size: number } | null;
   try {
     const isDir = await ctx.store.isDirectory(where.abs);
@@ -453,7 +430,9 @@ export async function readFileTool(
   if (!kind) {
     const head = await ctx.store.readHead(where.abs, 8192);
     if (!head || looksBinary(head))
-      return fail(`${where.name} is not a text, PDF or Word file, so read_file cannot read it.`);
+      return fail(
+        `${where.name} is not a text, PDF or Word file, so read_file cannot read it. Pictures, sound and video go through the media tools.`,
+      );
     kind = "text";
   }
   if (

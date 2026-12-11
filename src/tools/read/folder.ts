@@ -1,6 +1,7 @@
 // read_file on a folder: its names (at most MAX_FOLDER_ENTRIES), or with `find`, the files under it
 // that hold the words, those files first and then the matching lines. Search is not limited to code:
 // subtitles, logs, CSV, Markdown, JSON, text, Word and PDF files all count.
+import { STOPPED_ERROR } from "../../lib/stopped";
 import type { ProjectStoreAccess } from "../store";
 import {
   count,
@@ -154,7 +155,7 @@ async function searchFolder(
     }
   };
   await walk(root, "", 1);
-  if (signal?.aborted) return { error: "cancelled" };
+  if (signal?.aborted) return { error: STOPPED_ERROR };
   const named = hits.slice(0, SEARCH_MAX_HITS);
   const head = named.map(
     (h) => `${h.rel}\t${count(h.total)} ${h.total === 1 ? "match" : "matches"}`,
