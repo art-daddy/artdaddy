@@ -11,7 +11,7 @@ import { describe, expect, it, vi } from "vitest";
 import { SessionExpiredError } from "../api/http";
 import type { TranscriptPart } from "../api/types";
 import { CreditLimitError } from "../api/usage";
-import { requestsForHistory, type Turn } from "../store/chatTranscript";
+import { buildRequests, requestsForHistory, type Turn } from "../store/chatTranscript";
 import { JOB_WAKE_LEAD } from "../store/jobNotes";
 import { ClientUpdateRequiredError } from "../update/updater";
 import {
@@ -20,23 +20,27 @@ import {
   COMPACTION_PART,
   CONTEXT_TOO_LONG,
   LEAD_HEAD,
+  estimateTokens,
+  requestUnits,
   type Calibration,
   type CompactionPart,
+  type HistoryMode,
   type WindowReading,
 } from "./compaction";
 import {
-  beforeRound,
   compactOnce,
   historyEstimate,
   historyFrameCount,
+  prepareRound,
   withPart,
   type CompactOptions,
   type CompactorDeps,
+  type OutgoingRound,
   type RoundGate,
 } from "./compactor";
 import { RoundHttpError } from "./failureCopy";
 import { HISTORY_FRAMES_MAX } from "./historyFrames";
-import type { InferenceAttachment } from "./types";
+import type { InferenceAttachment, RoundResultDTO } from "./types";
 
 type Part = TranscriptPart;
 type Send = CompactorDeps["send"];
@@ -319,28 +323,53 @@ interface GateOptions {
   reading: WindowReading;
   request?: { trigger: "manual" | "retry"; focus?: string } | null;
   auto?: boolean;
-  /** False for a server that does not rebuild the model's input from the transcript: no summary can be asked for. */
-  canCompact?: boolean;
+  /** How the server reads the round's request: "legacy" for one that does not rebuild the model's input from the
+   *  transcript (an older server), where no summary can be asked for. Default "client". */
+  history?: HistoryMode;
 }
 
-/** The chat store's side of the gate; `log` records when a compaction began and how it ended. */
-function gate(opts: GateOptions) {
+/** The chat store's side of the gate, over the harness's chat: the round's request is the history as the chat sends it
+ *  now, with its pictures. `log` records when a compaction began and how it ended; `built` every request it built. */
+function gate(h: { chat: () => Turn[] }, opts: GateOptions) {
   let request = opts.request ?? null;
   const log: string[] = [];
+  const built: OutgoingRound[] = [];
   const takeRequest = vi.fn<RoundGate["takeRequest"]>(() => {
     const taken = request;
     request = null;
     return taken;
   });
+  const build = vi.fn<RoundGate["build"]>(async () => {
+    const turns = h.chat();
+    const round: OutgoingRound = {
+      history: opts.history ?? "client",
+      body: {
+        transcript: { requests: requestsForHistory(turns) },
+        history_frames: Array.from({ length: historyFrameCount(turns) }, () => FRAME),
+      },
+    };
+    built.push(round);
+    return round;
+  });
   const g: RoundGate = {
     window: () => opts.reading,
-    canCompact: () => opts.canCompact ?? true,
+    build,
     takeRequest,
     autoAllowed: () => opts.auto ?? true,
     started: (trigger) => void log.push(`started ${trigger}`),
     ended: (outcome) => void log.push(`ended ${outcome?.kind ?? "null"}`),
   };
-  return { gate: g, log, takeRequest };
+  return { gate: g, log, takeRequest, build, built };
+}
+
+/** What the gate hands the round: the refusal, or null when the request it built goes out. */
+async function roundAnswer(
+  deps: CompactorDeps,
+  g: RoundGate,
+  s: AbortSignal,
+): Promise<RoundResultDTO | null> {
+  const prepared = await prepareRound(deps, g, s);
+  return "refusal" in prepared ? prepared.refusal : null;
 }
 
 describe("compactOnce: the free step comes first", () => {
@@ -921,7 +950,7 @@ describe("historyEstimate, historyFrameCount and withPart", () => {
   });
 });
 
-describe("beforeRound: the gate before every model round", () => {
+describe("prepareRound: the gate before every model round", () => {
   // Finding 3 of the review of #182: these two cases used to say that a chat no round had measured was sent as it was,
   // and that only a compaction asked for ran then. The window is now never unknown (the store holds such a chat to the
   // window it assumes, compaction.ts assumedWindow); what stays out of compaction is a server that cannot take one.
@@ -930,8 +959,12 @@ describe("beforeRound: the gate before every model round", () => {
     const estimate = historyEstimate(start, null);
     const window = Math.floor(estimate / 2);
     const h = harness(start);
-    const g = gate({ reading: reading(window), canCompact: false, request: { trigger: "manual" } });
-    expect(await beforeRound(h.deps, g.gate, signal())).toMatchObject({
+    const g = gate(h, {
+      reading: reading(window),
+      history: "legacy",
+      request: { trigger: "manual" },
+    });
+    expect(await roundAnswer(h.deps, g.gate, signal())).toMatchObject({
       kind: "error",
       error_code: CONTEXT_TOO_LONG,
       input_tokens: estimate,
@@ -948,21 +981,86 @@ describe("beforeRound: the gate before every model round", () => {
   it("where no summary can be asked for, sends a round that fits, past COMPACT_AT of the window or not", async () => {
     const start = staleReads();
     const h = harness(start);
-    const g = gate({
+    const g = gate(h, {
       reading: reading(reachedBy(historyEstimate(start, null))),
-      canCompact: false,
+      history: "legacy",
     });
-    expect(await beforeRound(h.deps, g.gate, signal())).toBeNull();
+    expect(await roundAnswer(h.deps, g.gate, signal())).toBeNull();
     expect(h.send).not.toHaveBeenCalled();
     expect(h.commit).not.toHaveBeenCalled();
+  });
+
+  // Review of #182, round 2: the size check measured the chat's history as a server that rebuilds it is sent it, while
+  // an older server was sent another request, the chat as it is. What it measures is now the request it built, and that
+  // request is what it hands back to be sent.
+  it("hands back the very request it built, measured as it is", async () => {
+    const counted: Calibration = { input_tokens: 130, units: 100 };
+    const h = harness(staleReads(), { calibration: counted });
+    const g = gate(h, { reading: reading(1_000_000) });
+    const prepared = await prepareRound(h.deps, g.gate, signal());
+    expect(g.build).toHaveBeenCalledTimes(1);
+    if (!("send" in prepared)) throw new Error("the round was refused");
+    expect(prepared.send).toBe(g.built[0]);
+    expect(prepared.estimate).toBe(
+      estimateTokens(requestUnits(g.built[0].body, g.built[0].history), counted),
+    );
+  });
+
+  it("builds the request again after a compaction, and hands back the compacted chat's, measured", async () => {
+    const start = staleReads();
+    const window = reachedBy(historyEstimate(start, null));
+    const h = harness(start);
+    const g = gate(h, { reading: reading(window) });
+    const prepared = await prepareRound(h.deps, g.gate, signal());
+    expect(h.commit).toHaveBeenCalledTimes(1);
+    expect(g.build).toHaveBeenCalledTimes(2);
+    if (!("send" in prepared)) throw new Error("the round was refused");
+    expect(prepared.send).toBe(g.built[1]);
+    // The old reads go out cleared, not whole, and what was measured is that request.
+    const sent = JSON.stringify(prepared.send.body);
+    expect(sent).not.toContain("OUT-c0");
+    expect(sent).not.toContain("OUT-c1");
+    expect(prepared.estimate).toBe(estimateTokens(requestUnits(g.built[1].body, "client"), null));
+    expect(prepared.estimate).toBeLessThan(COMPACT_AT * window);
+  });
+
+  it("measures an older server's request as that server reads it: the chat as it is, the round's own input and pictures", async () => {
+    const start = staleReads();
+    const h = harness(start);
+    // An older server is sent every turn in full (no compaction applied), and the round's own input and pictures.
+    const sent: OutgoingRound = {
+      history: "legacy",
+      body: {
+        transcript: { requests: buildRequests(start) },
+        round_input: { user_text: "y".repeat(40_000) },
+        attachments: [FRAME, FRAME],
+      },
+    };
+    const size = requestUnits(sent.body, "legacy");
+    // Read as a server that rebuilds the history reads it, the same request would have fitted.
+    expect(requestUnits(sent.body, "client")).toBeLessThan(size - 10_000);
+    const g = gate(h, { reading: reading(size - 1), request: { trigger: "manual" } });
+    const refused = await roundAnswer(h.deps, { ...g.gate, build: async () => sent }, signal());
+    expect(refused).toMatchObject({
+      error_code: CONTEXT_TOO_LONG,
+      input_tokens: size,
+      compactable: false,
+    });
+    expect(h.send).not.toHaveBeenCalled();
+    expect(h.commit).not.toHaveBeenCalled();
+    expect(g.takeRequest).not.toHaveBeenCalled();
+    const fits = gate(h, { reading: reading(size) });
+    expect(
+      await roundAnswer(h.deps, { ...fits.gate, build: async () => sent }, signal()),
+    ).toBeNull();
   });
 
   it("compacts a chat that reached COMPACT_AT of the window, then sends the round that now fits", async () => {
     const start = staleReads();
     const window = reachedBy(historyEstimate(start, null));
     const h = harness(start);
-    const g = gate({ reading: reading(window) });
-    expect(await beforeRound(h.deps, g.gate, signal())).toBeNull();
+    const g = gate(h, { reading: reading(window) });
+    expect(await roundAnswer(h.deps, g.gate, signal())).toBeNull();
     expect(h.send).not.toHaveBeenCalled();
     expect(
       h.commit.mock.calls.map(([turnId, part]) => [turnId, part.method, part.trigger]),
@@ -974,8 +1072,8 @@ describe("beforeRound: the gate before every model round", () => {
   it("leaves a chat below COMPACT_AT of the window alone", async () => {
     const start = staleReads();
     const h = harness(start);
-    const g = gate({ reading: reading(roomFor(historyEstimate(start, null))) });
-    expect(await beforeRound(h.deps, g.gate, signal())).toBeNull();
+    const g = gate(h, { reading: reading(roomFor(historyEstimate(start, null))) });
+    expect(await roundAnswer(h.deps, g.gate, signal())).toBeNull();
     expect(h.send).not.toHaveBeenCalled();
     expect(h.commit).not.toHaveBeenCalled();
     expect(g.log).toEqual([]);
@@ -988,7 +1086,7 @@ describe("beforeRound: the gate before every model round", () => {
     const twice: Calibration = { input_tokens: 2 * size, units: size };
     const h = harness(start, { calibration: twice });
     expect(
-      await beforeRound(h.deps, gate({ reading: reading(roomFor(size)) }).gate, signal()),
+      await roundAnswer(h.deps, gate(h, { reading: reading(roomFor(size)) }).gate, signal()),
     ).toBeNull();
     expect(h.commit).toHaveBeenCalledTimes(1);
   });
@@ -998,8 +1096,8 @@ describe("beforeRound: the gate before every model round", () => {
     const estimate = historyEstimate(start, null);
     const window = Math.floor(estimate / 2);
     const h = harness(start);
-    const g = gate({ reading: reading(window), auto: false });
-    expect(await beforeRound(h.deps, g.gate, signal())).toMatchObject({
+    const g = gate(h, { reading: reading(window), auto: false });
+    expect(await roundAnswer(h.deps, g.gate, signal())).toMatchObject({
       kind: "error",
       error_code: CONTEXT_TOO_LONG,
       input_tokens: estimate,
@@ -1014,12 +1112,12 @@ describe("beforeRound: the gate before every model round", () => {
   it("still makes the compaction the person asks for then (Compact and retry), and sends the round", async () => {
     const start = staleReads();
     const h = harness(start);
-    const g = gate({
+    const g = gate(h, {
       reading: reading(Math.floor(historyEstimate(start, null) / 2)),
       auto: false,
       request: { trigger: "retry" },
     });
-    expect(await beforeRound(h.deps, g.gate, signal())).toBeNull();
+    expect(await roundAnswer(h.deps, g.gate, signal())).toBeNull();
     expect(h.send).toHaveBeenCalledTimes(1);
     expect(h.send.mock.calls[0][0].trigger).toBe("retry");
     expect(g.log).toEqual(["started retry", "ended compacted"]);
@@ -1027,12 +1125,12 @@ describe("beforeRound: the gate before every model round", () => {
 
   it("takes a request once: the round after it compacts nothing more", async () => {
     const h = harness(staleReads());
-    const g = gate({
+    const g = gate(h, {
       reading: reading(1_000_000),
       request: { trigger: "manual", focus: "keep the music cues" },
     });
-    expect(await beforeRound(h.deps, g.gate, signal())).toBeNull();
-    expect(await beforeRound(h.deps, g.gate, signal())).toBeNull();
+    expect(await roundAnswer(h.deps, g.gate, signal())).toBeNull();
+    expect(await roundAnswer(h.deps, g.gate, signal())).toBeNull();
     expect(g.takeRequest).toHaveBeenCalledTimes(2);
     expect(h.send).toHaveBeenCalledTimes(1);
     expect(h.send.mock.calls[0][0].focus).toBe("keep the music cues");
@@ -1043,8 +1141,8 @@ describe("beforeRound: the gate before every model round", () => {
   it("asks an automatic summary for no focus", async () => {
     const start = longChat();
     const h = harness(start);
-    const g = gate({ reading: reading(reachedBy(historyEstimate(start, null))) });
-    expect(await beforeRound(h.deps, g.gate, signal())).toBeNull();
+    const g = gate(h, { reading: reading(reachedBy(historyEstimate(start, null))) });
+    expect(await roundAnswer(h.deps, g.gate, signal())).toBeNull();
     expect(h.send).toHaveBeenCalledTimes(1);
     expect(h.send.mock.calls[0][0].trigger).toBe("auto");
     expect(h.send.mock.calls[0][0]).not.toHaveProperty("focus");
@@ -1054,8 +1152,8 @@ describe("beforeRound: the gate before every model round", () => {
     const controller = new AbortController();
     const { send, sending } = waitingSend();
     const h = harness(staleReads(), { send });
-    const g = gate({ reading: reading(1_000_000), request: { trigger: "manual" } });
-    const pending = beforeRound(h.deps, g.gate, controller.signal);
+    const g = gate(h, { reading: reading(1_000_000), request: { trigger: "manual" } });
+    const pending = roundAnswer(h.deps, g.gate, controller.signal);
     await sending;
     expect(g.log).toEqual(["started manual"]);
     controller.abort();
@@ -1074,8 +1172,8 @@ describe("beforeRound: the gate before every model round", () => {
         throw new RoundHttpError(500, null, "Internal Server Error");
       },
     });
-    const g = gate({ reading: reading(window) });
-    const refused = await beforeRound(h.deps, g.gate, signal());
+    const g = gate(h, { reading: reading(window) });
+    const refused = await roundAnswer(h.deps, g.gate, signal());
     // The one call made was the summary's; the round itself is refused here, before anything is sent for it.
     expect(h.send).toHaveBeenCalledTimes(1);
     expect(h.commit).not.toHaveBeenCalled();
@@ -1101,8 +1199,8 @@ describe("beforeRound: the gate before every model round", () => {
         throw new RoundHttpError(413, CONTEXT_TOO_LONG, TOO_LONG);
       },
     });
-    const g = gate({ reading: reading(reachedBy(clearedEstimate(start, "t2", ["c0", "c1"]))) });
-    expect(await beforeRound(h.deps, g.gate, signal())).toMatchObject({
+    const g = gate(h, { reading: reading(reachedBy(clearedEstimate(start, "t2", ["c0", "c1"]))) });
+    expect(await roundAnswer(h.deps, g.gate, signal())).toMatchObject({
       error_code: CONTEXT_TOO_LONG,
       compactable: false,
     });
@@ -1111,7 +1209,7 @@ describe("beforeRound: the gate before every model round", () => {
   });
 });
 
-// BUG in compactor.ts, beforeRound (line 298): the refusal says a compaction can help unless the server answered 413.
+// BUG in compactor.ts, beforeRound (now prepareRound): the refusal says a compaction can help unless the server answered 413.
 // When the compaction it has just tried found no turn before the last to summarize and nothing to clear, "Compact and
 // retry" runs the same compaction, finds the same nothing and shows the same card again: a button that can never help.
 // This fails until `compactable` is false for that outcome too.
@@ -1125,8 +1223,8 @@ describe("a chat whose last turn alone does not fit", () => {
     ];
     const window = Math.floor(historyEstimate(start, null) / 1.1);
     const h = harness(start);
-    const g = gate({ reading: reading(window) });
-    const refused = await beforeRound(h.deps, g.gate, signal());
+    const g = gate(h, { reading: reading(window) });
+    const refused = await roundAnswer(h.deps, g.gate, signal());
     expect(g.log).toEqual(["started auto", "ended nothing"]);
     expect(h.send).not.toHaveBeenCalled();
     expect(refused).toMatchObject({ error_code: CONTEXT_TOO_LONG, compactable: false });
@@ -1165,8 +1263,8 @@ describe("a turn the person took back", () => {
 
   it("makes no compaction (a paid summary) and no refusal", async () => {
     const h = harness(start());
-    const g = gate({ reading: reading(272_000) });
-    expect(await beforeRound(h.deps, g.gate, signal())).toBeNull();
+    const g = gate(h, { reading: reading(272_000) });
+    expect(await roundAnswer(h.deps, g.gate, signal())).toBeNull();
     expect(h.send).not.toHaveBeenCalled();
     expect(h.commit).not.toHaveBeenCalled();
   });

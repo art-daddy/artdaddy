@@ -11,6 +11,7 @@ import {
   BULKY_CHARS,
   CARRY_MAX_CHARS,
   COMPACTION_PART,
+  FRAME_TOKENS,
   carriedRequests,
   clearableReads,
   compactionOf,
@@ -18,6 +19,7 @@ import {
   estimateTokens,
   filesRead,
   historyView,
+  requestUnits,
   stableJson,
   utf8Length,
   type Calibration,
@@ -608,6 +610,112 @@ describe("estimateTokens: rules for any calibration", () => {
         expect(estimate).toBeLessThanOrEqual(Math.round(u * 4));
       }),
       { numRuns: 300 },
+    );
+  });
+});
+
+// How the server that gets a round's request reads it (compaction.ts requestUnits): one that rebuilds the history reads
+// the transcript and its pictures; an older one the transcript, the round's own input and its pictures; before a server
+// has said which, the larger counts. Turns taken back, and the timelines a turn keeps, are never read.
+describe("requestUnits: rules for any round's request", () => {
+  const words = fc.string({ unit: "grapheme", maxLength: 300 });
+  const asked = fc.record({
+    id: fc.string({ maxLength: 8 }),
+    message: fc.record({ text: words }),
+    response: fc.array(fc.record({ kind: fc.constant("text"), text: words }), { maxLength: 3 }),
+  });
+  const pictures = fc.array(fc.constant({ kind: "image", b64: "AA==" }), { maxLength: 4 });
+  const roundInput = fc.oneof(
+    fc.constant(undefined),
+    fc.record({ user_text: words }),
+    fc.record({
+      tool_results: fc.array(fc.record({ call_id: fc.string({ maxLength: 6 }), result: words }), {
+        maxLength: 3,
+      }),
+    }),
+  );
+  const request = fc.record({
+    requests: fc.array(asked, { maxLength: 5 }),
+    round_input: roundInput,
+    attachments: pictures,
+    history_frames: pictures,
+  });
+  const bodyOf = (r: {
+    requests: unknown[];
+    round_input: unknown;
+    attachments: unknown[];
+    history_frames: unknown[];
+  }) => ({
+    transcript: { requests: r.requests },
+    round_input: r.round_input,
+    attachments: r.attachments,
+    history_frames: r.history_frames,
+  });
+  const modes = ["client", "legacy", "unknown"] as const;
+
+  it("counts a request no answer has said how it reads as the larger of the two readings", () => {
+    fc.assert(
+      fc.property(request, (r) => {
+        const b = bodyOf(r);
+        expect(requestUnits(b, "unknown")).toBe(
+          Math.max(requestUnits(b, "client"), requestUnits(b, "legacy")),
+        );
+      }),
+      { numRuns: 200 },
+    );
+  });
+
+  it("never counts a turn taken back, or the timelines a turn keeps, however the request is read", () => {
+    const takenBack = fc.record({
+      id: fc.string({ maxLength: 8 }),
+      message: fc.record({ text: words }),
+      response: fc.constant([]),
+      undone: fc.constant(true),
+    });
+    const timeline = fc.record({ timeline: fc.record({ notes: words }) });
+    fc.assert(
+      fc.property(
+        request,
+        fc.array(fc.tuple(fc.nat(6), takenBack), { maxLength: 3 }),
+        fc.array(fc.tuple(fc.nat(6), timeline), { maxLength: 3 }),
+        (r, inserted, kept) => {
+          const requests: unknown[] = r.requests.map((q) => ({ ...q }));
+          for (const [at, checkpoint] of kept)
+            if (requests.length)
+              requests[at % requests.length] = {
+                ...(requests[at % requests.length] as object),
+                checkpoint,
+              };
+          for (const [at, q] of inserted) requests.splice(at % (requests.length + 1), 0, q);
+          for (const mode of modes)
+            expect(requestUnits(bodyOf({ ...r, requests }), mode)).toBe(
+              requestUnits(bodyOf(r), mode),
+            );
+        },
+      ),
+      { numRuns: 200 },
+    );
+  });
+
+  it("counts the round's own input and pictures only for an older server, and the history's pictures only for one that rebuilds the history", () => {
+    fc.assert(
+      fc.property(request, words, pictures, (r, more, extra) => {
+        const grown = bodyOf({
+          ...r,
+          round_input: { user_text: more, before: r.round_input ?? null },
+          attachments: [...r.attachments, ...extra],
+        });
+        expect(requestUnits(grown, "client")).toBe(requestUnits(bodyOf(r), "client"));
+        expect(requestUnits(grown, "legacy")).toBeGreaterThanOrEqual(
+          requestUnits(bodyOf(r), "legacy") + extra.length * FRAME_TOKENS,
+        );
+        const framed = bodyOf({ ...r, history_frames: [...r.history_frames, ...extra] });
+        expect(requestUnits(framed, "legacy")).toBe(requestUnits(bodyOf(r), "legacy"));
+        expect(requestUnits(framed, "client")).toBe(
+          requestUnits(bodyOf(r), "client") + extra.length * FRAME_TOKENS,
+        );
+      }),
+      { numRuns: 200 },
     );
   });
 });

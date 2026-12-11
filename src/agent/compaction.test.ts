@@ -34,6 +34,7 @@ import {
   leadText,
   modelLabel,
   parseCompactReply,
+  requestUnits,
   sessionAfterCompaction,
   sessionAfterUndo,
   stableJson,
@@ -779,6 +780,91 @@ describe("historyUnits: the size of a request before its real count", () => {
     const blob = (n: number) =>
       request("hi", [{ kind: "reasoning_item", id: "rs_1", encrypted_content: "gAAAA".repeat(n) }]);
     expect(historyUnits(blob(100_000), 0)).toBe(historyUnits(blob(1), 0));
+  });
+});
+
+// The size check before a round measures the request the round sends (compactor.ts prepareRound), as the server that
+// gets it reads it: one that rebuilds the history reads the transcript and its pictures; an older one the transcript,
+// the round's own input and its pictures; before a server has said which it is, the larger counts.
+describe("requestUnits: what a round's request gives the model", () => {
+  const PICTURE = { kind: "image", b64: "AA==" };
+  const asked = (n: number) => ({ id: `r${n}`, message: { text: `request ${n}` }, response: [] });
+  const body = (over: Record<string, unknown> = {}) => ({
+    transcript: { requests: [asked(1), asked(2)] },
+    round_input: { user_text: "next" },
+    attachments: [] as unknown[],
+    history_frames: [] as unknown[],
+    ...over,
+  });
+
+  it("is, for a server that rebuilds the history, the transcript and its pictures, never the round's own input or pictures", () => {
+    const plain = requestUnits(body(), "client");
+    expect(plain).toBe(historyUnits([asked(1), asked(2)], 0));
+    expect(
+      requestUnits(
+        body({ round_input: { user_text: "z".repeat(8_000) }, attachments: [PICTURE] }),
+        "client",
+      ),
+    ).toBe(plain);
+    expect(requestUnits(body({ history_frames: [PICTURE, PICTURE] }), "client")).toBe(
+      plain + 2 * FRAME_TOKENS,
+    );
+  });
+
+  it("is, for an older server, the transcript, the round's own input and its pictures, never the history's pictures", () => {
+    const plain = requestUnits(body(), "legacy");
+    expect(
+      requestUnits(body({ round_input: { user_text: `next${"z".repeat(8_000)}` } }), "legacy"),
+    ).toBe(plain + 2_000);
+    expect(requestUnits(body({ attachments: [PICTURE, PICTURE, PICTURE] }), "legacy")).toBe(
+      plain + 3 * FRAME_TOKENS,
+    );
+    expect(requestUnits(body({ history_frames: [PICTURE] }), "legacy")).toBe(plain);
+  });
+
+  it("is, before the server has said how it reads it, the larger of the two", () => {
+    const pictures = body({ history_frames: Array.from({ length: 30 }, () => PICTURE) });
+    const words = body({ round_input: { user_text: "z".repeat(80_000) } });
+    for (const b of [pictures, words, body()])
+      expect(requestUnits(b, "unknown")).toBe(
+        Math.max(requestUnits(b, "client"), requestUnits(b, "legacy")),
+      );
+    expect(requestUnits(pictures, "unknown")).toBeGreaterThan(requestUnits(pictures, "legacy"));
+    expect(requestUnits(words, "unknown")).toBeGreaterThan(requestUnits(words, "client"));
+  });
+
+  it.each(["client", "legacy", "unknown"] as const)(
+    "never counts a turn taken back, or the timelines a turn keeps (read as %s)",
+    (mode) => {
+      const plain = requestUnits(body(), mode);
+      const takenBack = {
+        id: "r9",
+        message: { text: "w".repeat(100_000) },
+        response: [],
+        undone: true,
+      };
+      const kept = {
+        ...asked(2),
+        checkpoint: { timeline: { notes: "t".repeat(100_000) }, timeline_after: { notes: "a" } },
+      };
+      expect(
+        requestUnits(body({ transcript: { requests: [asked(1), takenBack, kept] } }), mode),
+      ).toBe(plain);
+    },
+  );
+
+  it("measures a chat as an older server is sent it, whole, and as a server that rebuilds it is sent it, compacted", () => {
+    const turns = [
+      turn("t0", read("c0", "get_transcript", { media_ref: "m1" }, 400_000)),
+      turn("t1", [{ kind: "text", text: "noted" }]),
+    ];
+    turns[1].parts.push(compaction({ id: "s1", method: "summary" }));
+    const whole = requestUnits({ transcript: { requests: buildRequests(turns) } }, "legacy");
+    const compacted = requestUnits(
+      { transcript: { requests: requestsForHistory(turns) } },
+      "client",
+    );
+    expect(whole - compacted).toBeGreaterThan((2 * 400_000) / 4 - 1_000);
   });
 });
 

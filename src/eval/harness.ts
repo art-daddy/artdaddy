@@ -18,21 +18,23 @@ import { readStateBlock } from "../agent/stateBlock";
 import { agentEventContext } from "../api/agentEvents";
 import type { InferenceAttachment, RoundInput, RoundResultDTO, Usage } from "../agent/types";
 import {
-  beforeRound,
   historyEstimate,
-  historyFrameCount,
+  prepareRound,
   withPart,
   type CompactRequestBody,
   type CompactorDeps,
+  type OutgoingRound,
+  type PreparedRound,
   type RoundGate,
 } from "../agent/compactor";
 import {
   assumedWindow,
   autoCompactionAllowed,
-  historyUnits,
+  requestUnits,
   windowReadingOf,
   type Calibration,
   type CompactionTrigger,
+  type HistoryMode,
   type WindowReading,
 } from "../agent/compaction";
 import { RoundHttpError, serverCodeOf } from "../agent/failureCopy";
@@ -569,6 +571,9 @@ export async function driveScenario(
           turns: priorTurns(prior),
           reading: null as WindowReading | null,
           calibration: null as Calibration | null,
+          /** How the server reads the case's rounds: not known until one answers (a case runs only against a server
+           *  that rebuilds the history, checked after each round). */
+          history: "unknown" as HistoryMode,
           /** An automatic compaction could not help in this user turn: none runs again until the next message. */
           blocked: false,
         }
@@ -685,10 +690,8 @@ export async function driveScenario(
       }),
       newId: () => `eval${++compactSeq}`,
     };
-    const gate: RoundGate | null = chat && {
+    const gate: Omit<RoundGate<InferenceRequest>, "build"> | null = chat && {
       window: () => chat.reading ?? assumedWindow(model),
-      // A case with a prior chat runs only against a server that rebuilds the history (checked after each round).
-      canCompact: () => true,
       takeRequest: () => null,
       autoAllowed: () => !chat.blocked && autoCompactionAllowed(chat.turns),
       started: (trigger) => {
@@ -739,16 +742,20 @@ export async function driveScenario(
         if (outcome?.kind !== "compacted") chat.blocked = true;
       },
     };
-    /** Before a round of a case with a prior chat: the app's gate, then a refusal of a request too long to send, or
-     *  null. A compaction that failed, or that even the summary request was too long for, ends the run before the round
-     *  is sent: the app would send the whole conversation as it is, which costs a round and cannot show what the case is
-     *  about. */
-    const gateRound = async (): Promise<RoundResultDTO | null> => {
-      if (!compactor || !gate) return null;
+    /** Before a round: the app's gate for a case with a prior chat, which builds the round's request with `build`,
+     *  compacts when it would fill the window and measures the request it then hands back to be sent as it is, or
+     *  refuses it. A compaction that failed, or that even the summary request was too long for, ends the run before the
+     *  round is sent: the app would send the whole conversation as it is, which costs a round and cannot show what the
+     *  case is about. A case without a prior chat sends the chained form, unmeasured, as before: the conversation it
+     *  continues is kept on the server's side. */
+    const gateRound = async (
+      build: () => Promise<OutgoingRound<InferenceRequest>>,
+    ): Promise<PreparedRound<InferenceRequest>> => {
+      if (!compactor || !gate) return { send: await build(), estimate: 0 };
       const ran = compactions.length;
-      let refusal: RoundResultDTO | null;
+      let prepared: PreparedRound<InferenceRequest>;
       try {
-        refusal = await beforeRound(compactor, gate, new AbortController().signal);
+        prepared = await prepareRound(compactor, { ...gate, build }, new AbortController().signal);
       } catch (e) {
         const last = compactions[compactions.length - 1];
         if (last && compactions.length > ran && last.outcome === "stopped")
@@ -762,7 +769,7 @@ export async function driveScenario(
           `the compaction before round ${rounds + 1} ended ${last.outcome}` +
             `${last.error ? ` (${last.error})` : ""}; no round was sent`,
         );
-      return refusal;
+      return prepared;
     };
 
     let snapshot: Record<string, unknown> | null = null;
@@ -785,33 +792,38 @@ export async function driveScenario(
         roundLimitReached = true;
         throw new Error("recovery scenario model-round limit reached");
       }
-      const refusal = await gateRound();
-      if (refusal) return refusal;
-      opts.budget.startRound();
-      // A case with a prior chat sends the whole conversation, as the app does, and measures it as the app measures it.
-      const history = chat ? requestsForHistory(chat.turns) : null;
-      const units = chat && history ? historyUnits(history, historyFrameCount(chat.turns)) : 0;
-      const sentAt = now();
-      const dto = await send({
-        round_input: roundInput,
-        provider_snapshot: snapshot,
-        model,
-        effort,
-        mode,
-        // The server refuses a call that does not name the tool catalog it was built against (426), as the app does.
-        catalog_id: setup.catalogId,
-        app_version: appVersion,
-        ...(history
-          ? {
-              transcript: { requests: history },
-              history_mode: "client" as const,
-              history_frames: [],
-            }
-          : {}),
+      /** The request this round sends. A case with a prior chat sends the whole conversation, as the app does. */
+      const build = async (): Promise<OutgoingRound<InferenceRequest>> => ({
+        history: chat?.history ?? "legacy",
+        body: {
+          round_input: roundInput,
+          provider_snapshot: snapshot,
+          model,
+          effort,
+          mode,
+          // The server refuses a call that does not name the tool catalog it was built against (426), as the app does.
+          catalog_id: setup.catalogId,
+          app_version: appVersion,
+          ...(chat
+            ? {
+                transcript: { requests: requestsForHistory(chat.turns) },
+                history_mode: "client" as const,
+                history_frames: [],
+              }
+            : {}),
+        },
       });
+      const prepared = await gateRound(build);
+      if ("refusal" in prepared) return prepared.refusal;
+      // The request measured, sent as it is.
+      const { body } = prepared.send;
+      opts.budget.startRound();
+      // Its size as a server that rebuilds the history reads it: what that round's real count is set against.
+      const units = chat ? requestUnits(body, "client") : 0;
+      const sentAt = now();
+      const dto = await send(body);
       const modelMs = now() - sentAt;
-      snapshot =
-        history && dto.history_mode === "client" ? {} : (dto.provider_snapshot ?? snapshot);
+      snapshot = chat && dto.history_mode === "client" ? {} : (dto.provider_snapshot ?? snapshot);
       rounds += 1;
       const cost = countUsage(dto.usage ?? {});
       roundClocks.push({
@@ -830,7 +842,7 @@ export async function driveScenario(
         opts.budget.stop(reason);
         throw new Error(`eval stopped: ${reason}`);
       }
-      if (chat && history) {
+      if (chat) {
         // The window and the real count the round reports (api-contract section 1); a round that reports none leaves
         // the last ones in place, as the app keeps its last number.
         const reading = windowReadingOf((dto as RoundResultDTO & { context?: unknown }).context);
@@ -839,11 +851,12 @@ export async function driveScenario(
           if (reading.input_tokens > 0)
             chat.calibration = { input_tokens: reading.input_tokens, units };
         }
-        if (unsentLead && history[0]?.id === unsentLead.id) {
+        if (unsentLead && body.transcript?.requests[0]?.id === unsentLead.id) {
           unsentLead.record.summarySentInRound = rounds;
           unsentLead = null;
         }
-        if (dto.kind !== "error" && dto.history_mode !== "client")
+        if (dto.history_mode === "client") chat.history = "client";
+        else if (dto.kind !== "error")
           throw new Error(
             "the server did not rebuild the model's input from the conversation (no history_mode in its reply): " +
               "a case with a prior chat needs a server that does",

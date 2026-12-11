@@ -1,7 +1,8 @@
-// The compaction flow, apart from any store. Before every model round: compact a chat whose next request would fill
-// COMPACT_AT of the model's window (or that the person asked to compact), then refuse, without sending it, a request
-// that still cannot fit. A compaction itself: clear old bulky reads (free), and when that is not enough, ask the
-// server for a summary on the chat's own model (POST /inference/compact, charged like a round).
+// The compaction flow, apart from any store. Before every model round: build the round's request, compact a chat whose
+// request would fill COMPACT_AT of the model's window (or that the person asked to compact), then refuse, without
+// sending it, a request that still cannot fit. What is measured is the request the round then sends, as the server
+// reads it. A compaction itself: clear old bulky reads (free), and when that is not enough, ask the server for a summary
+// on the chat's own model (POST /inference/compact, charged like a round).
 //
 // The chat store drives it for the person's chat (store/chat.ts) and the eval harness for its runs, each with its own
 // deps; the rules live here once. The commit is the deps' `commit`: it writes the compaction into the transcript only
@@ -25,11 +26,14 @@ import {
   historyView,
   lastAppliedTurn,
   parseCompactReply,
+  requestUnits,
   tooLongSentence,
   type Calibration,
   type CompactionPart,
   type CompactionRequest,
   type CompactionTrigger,
+  type HistoryMode,
+  type RoundRequestShape,
   type WindowReading,
 } from "./compaction";
 import { RoundHttpError } from "./failureCopy";
@@ -99,9 +103,10 @@ export function historyFrameCount(turns: Turn[]): number {
   return keptFrames(historyFrameRefs(historyView(turns).turns)).length;
 }
 
-/** The size, in the estimate's units, of the request the server will rebuild for this chat: the history as
- *  requestsForHistory sends it, less the turns taken back (the server never gives those to the model), with its
- *  pictures. The calibration of a round measures what it sent with this same function. */
+/** The size, in the estimate's units, of the request a server that rebuilds the history is sent for this chat: the
+ *  history as requestsForHistory sends it, less the turns taken back (the server never gives those to the model), with
+ *  its pictures as the transcript counts them. A compaction's own estimates use it; the size check before a round
+ *  measures the request it built (compaction.ts requestUnits), which comes to the same for such a request. */
 export function historyUnitsOf(turns: Turn[]): number {
   return historyUnits(
     requestsForHistory(turns).filter((r) => !r.undone),
@@ -244,14 +249,22 @@ export async function compactOnce(
   );
 }
 
+/** A round's request as it goes out: the body, built once from the chat as it stood, and how the server reads it. The
+ *  size check measures this object, and the caller sends this same object. */
+export interface OutgoingRound<B extends RoundRequestShape = RoundRequestShape> {
+  body: B;
+  history: HistoryMode;
+}
+
 /** What the gate before a round needs from its caller. */
-export interface RoundGate {
+export interface RoundGate<B extends RoundRequestShape = RoundRequestShape> {
   /** The model's window: as the chat's last round reported it, else the one the app assumes for the model before any has
    *  (compaction.ts assumedWindow). Never unknown: no round is sent unmeasured. */
   window: () => WindowReading;
-  /** Whether a summary can be asked for here: not where the server does not rebuild the model's input from the
-   *  transcript (an older server). Such a chat is never compacted, only refused when it cannot fit. */
-  canCompact: () => boolean;
+  /** The request this round sends, built from the chat as it stands now: once, and once more after a compaction changed
+   *  the chat. One that goes out as an older server's (history "legacy": the chat as it is, every turn in full) is never
+   *  compacted there, only refused when it cannot fit. */
+  build: () => Promise<OutgoingRound<B>>;
   /** A compaction the person asked for (by hand while the turn ran, or Compact and retry), taken once. */
   takeRequest: () => { trigger: "manual" | "retry"; focus?: string } | null;
   /** May a compaction run by itself now? (Not after the person's Undo; not again in a turn where one could not help.) */
@@ -260,6 +273,10 @@ export interface RoundGate {
   started?: (trigger: CompactionTrigger) => void;
   ended?: (outcome: CompactionOutcome | null) => void;
 }
+
+/** The round's request, measured, to be sent as it is; or its refusal, with nothing sent. */
+export type PreparedRound<B extends RoundRequestShape = RoundRequestShape> =
+  { send: OutgoingRound<B>; estimate: number } | { refusal: RoundResultDTO };
 
 /** The refusal of a request that cannot fit, as the round's own error frame (api-contract.md, section 2): it ends the
  *  turn with the "Too long for this chat" card, and nothing was sent. `compactable` false: a compaction cannot help. */
@@ -284,24 +301,29 @@ export function tooLongRound(
   return result;
 }
 
-/** Before a model round (every one: a message's first, each step between tool calls, a retry, a Continue): compact a
- *  chat whose next request would fill COMPACT_AT of the window, or that the person asked to compact, then refuse a
- *  request that still cannot fit. Null: send the round. */
-export async function beforeRound(
+/** Before a model round (every one: a message's first, each step between tool calls, an answered approval, a retry, a
+ *  Continue): build the round's request, compact a chat whose request would fill COMPACT_AT of the window (or that the
+ *  person asked to compact) and build it again, then refuse a request that still cannot fit. What is measured is the
+ *  request built, as the server reads it (compaction.ts requestUnits), and that same request is what the caller sends:
+ *  the size check and the send cannot drift apart. */
+export async function prepareRound<B extends RoundRequestShape>(
   deps: CompactorDeps,
-  gate: RoundGate,
+  gate: RoundGate<B>,
   signal: AbortSignal,
-): Promise<RoundResultDTO | null> {
+): Promise<PreparedRound<B>> {
   const reading = gate.window();
-  const compactable = gate.canCompact();
-  // Where no summary can be asked for, a request for one stays untaken: the round is only measured.
+  const measure = (out: OutgoingRound<B>): number =>
+    estimateTokens(requestUnits(out.body, out.history), deps.calibration());
+  let round = await gate.build();
+  let estimate = measure(round);
+  // A summary can be asked for only where the request goes out as the client's history: an older server is sent the
+  // chat as it is, whatever a compaction made of it. A request for one stays untaken there.
+  const compactable = round.history !== "legacy";
   const request = compactable ? gate.takeRequest() : null;
   let outcome: CompactionOutcome | null = null;
   const due =
     compactable &&
-    (request !== null ||
-      (gate.autoAllowed() &&
-        historyEstimate(deps.turns(), deps.calibration()) >= COMPACT_AT * reading.window));
+    (request !== null || (gate.autoAllowed() && estimate >= COMPACT_AT * reading.window));
   if (due) {
     const trigger: CompactionTrigger = request?.trigger ?? "auto";
     gate.started?.(trigger);
@@ -316,14 +338,20 @@ export async function beforeRound(
     } finally {
       gate.ended?.(outcome);
     }
+    // The chat the round sends changed: its request is built again, and that one is measured and sent.
+    if (outcome?.kind === "compacted") {
+      round = await gate.build();
+      estimate = measure(round);
+    }
   }
-  const estimate = historyEstimate(deps.turns(), deps.calibration());
-  if (estimate <= reading.window) return null;
+  if (estimate <= reading.window) return { send: round, estimate };
   // "Compact and retry" can help only where a summary can be asked for, and when no compaction ran just now or one
   // failed: one that ran, found nothing, or was refused as too large leaves nothing more to compact.
-  return tooLongRound(
-    estimate,
-    reading,
-    compactable && (outcome === null || outcome.kind === "failed"),
-  );
+  return {
+    refusal: tooLongRound(
+      estimate,
+      reading,
+      compactable && (outcome === null || outcome.kind === "failed"),
+    ),
+  };
 }

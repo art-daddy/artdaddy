@@ -1,16 +1,16 @@
 import { useStore, type StateCreator } from "zustand";
 import { createStore, type StoreApi } from "zustand/vanilla";
 
-import { compactConversation, inferRoundStreaming } from "../agent/api";
+import { compactConversation, inferRoundStreaming, type InferBody } from "../agent/api";
 import { ClientTurnRunner, PAID_TOOLS, type LoopDeps } from "../agent/loop";
 import {
-  beforeRound,
   compactOnce,
   historyEstimate,
   historyFrameCount,
-  historyUnitsOf,
+  prepareRound,
   type CompactionOutcome,
   type CompactorDeps,
+  type OutgoingRound,
 } from "../agent/compactor";
 import {
   CONTEXT_TOO_LONG,
@@ -19,6 +19,7 @@ import {
   contextBreakdown,
   historyView,
   lastAppliedTurn,
+  requestUnits,
   sessionAfterCompaction,
   sessionAfterUndo,
   undoableCompaction,
@@ -898,29 +899,67 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         exec.telemetry.timer.roundEnded();
       }
     };
+    /** The request one round sends, built from the chat as it stands now: the one object the size check measures and
+     *  the transport then sends (agent/compactor.ts prepareRound builds it again only after a compaction changed the
+     *  chat). Client-owned history (Phase 1, option A): the server is asked to rebuild the model's whole input from the
+     *  transcript. Until a server has said it does that for this model, the request stays valid for the chained path
+     *  too (round_input, the chain token, this round's frames). The history's own frames ride `history_frames` from the
+     *  first round, which a server without the mode ignores, so the first round after a restart already shows them;
+     *  once the mode is confirmed, nothing rides `attachments` twice. A server that said it does not (an older one) is
+     *  sent the chat as it is, every turn in full, whatever a compaction made of it. */
+    const buildRound = async (
+      roundInput: RoundInput,
+      attachments: InferenceAttachment[] | undefined,
+      project: Record<string, unknown> | null,
+    ): Promise<OutgoingRound<InferBody>> => {
+      const { model, effort, providerSnapshot, projectId, transcriptId, turns } = get();
+      const support = historyModeSupport.get(String(model ?? ""));
+      const history = support !== false;
+      // The frames of what the history still sends in full: a compaction's summary took in the rest.
+      const historyFrames = history
+        ? await historyAttachments(historyView(turns).turns, exec.host.store())
+        : [];
+      return {
+        history: support === true ? "client" : support === false ? "legacy" : "unknown",
+        body: {
+          round_input: history ? answerableInput(roundInput, turns) : roundInput,
+          attachments: support === true ? [] : attachments,
+          model,
+          effort,
+          project_id: projectId ?? undefined,
+          transcript_id: transcriptId ?? undefined,
+          transcript: history
+            ? { requests: requestsForHistory(turns) }
+            : transcriptForRound(base, roundInput, turns),
+          provider_snapshot: providerSnapshot,
+          ...(history ? { history_mode: "client" as const, history_frames: historyFrames } : {}),
+          project,
+        },
+      };
+    };
     return {
       eventContext: () => ({ ...traceLabels }),
       infer: (roundInput: RoundInput, attachments?: InferenceAttachment[]) =>
         inLiveRound(async () => {
           // Every round passes here (a message's first, each step between tool calls, an answered approval, a retry, a
-          // Continue), so this is where a chat that would fill the window is compacted first, and one that still cannot
-          // fit is refused without being sent. It is measured against the window the chat's last round reported, or,
-          // before any has (an older or reopened chat), the one the app assumes for the model: never sent unmeasured. A
-          // server that does not rebuild the model's input from the transcript gets no compaction, only the refusal.
-          // A compaction is part of building the round's request: the status line shows it in its place.
+          // Continue), so this is where its request is built, a chat whose request would fill the window is compacted
+          // first, and one that still cannot fit is refused without being sent. What is measured is the request built,
+          // as the server reads it, and that same request is what is sent. An older server, which is sent the chat as
+          // it is, gets no compaction, only the refusal. It is measured against the window the chat's last round
+          // reported, or, before any has (an older or reopened chat), the one the app assumes for the model: never sent
+          // unmeasured. A compaction is part of building the round's request: the status line shows it in its place.
           // A compaction the person asked for while no turn ran finishes first: two never write at once.
           if (compactOp) await compactOp.done;
-          const compactable = historyModeSupport.get(String(get().model ?? "")) !== false;
           const projectEd = useEditor.getState();
           // The project's settings, read once for the round and for a summary asked for before it (the same as the
           // round's, so the server builds the same instructions and the cache serves them).
           const cfg = projectEd.store ? await projectConfig(projectEd.store) : undefined;
           let trigger: CompactionTrigger = "auto";
-          const refusal = await beforeRound(
+          const prepared = await prepareRound(
             compactorDeps(exec.host, () => !halted(), cfg ?? null),
             {
               window: () => windowNow() ?? assumedWindow(get().model),
-              canCompact: () => compactable,
+              build: () => buildRound(roundInput, attachments, cfg ?? null),
               takeRequest: () => {
                 const asked = exec.compaction.request;
                 exec.compaction.request = null;
@@ -944,8 +983,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             },
             exec.controller.signal,
           );
-          if (refusal) return refusal;
-          const { model, effort, providerSnapshot, projectId, transcriptId } = get();
+          if ("refusal" in prepared) return prepared.refusal;
+          // The request measured: from here it is only sent, as it is.
+          const { body } = prepared.send;
+          const { model, projectId, transcriptId } = get();
           traceLabels = { ...traceLabels, model };
           setCorrelation({ project_id: projectId, transcript_id: transcriptId, model_id: model });
           // Same three facts the crash reporter needs, for the same reason: a tool trace that
@@ -957,20 +998,6 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             project_id: traceLabels.project_id,
             transcript_id: traceLabels.transcript_id,
           });
-          // Client-owned history (Phase 1, option A): ask the server to rebuild the model's whole
-          // input from the transcript. Until a server has said it does that for this model, the
-          // request stays valid for the chained path too (round_input, the chain token, this
-          // round's frames). The history's own frames ride `history_frames` from the first round,
-          // which a server without the mode ignores, so the first round after a restart already
-          // shows them; once the mode is confirmed, nothing rides `attachments` twice.
-          const turns = get().turns;
-          const modelKey = String(model ?? "");
-          const support = historyModeSupport.get(modelKey);
-          const history = support !== false;
-          // The frames of what the history still sends in full: a compaction's summary took in the rest.
-          const historyFrames = history
-            ? await historyAttachments(historyView(turns).turns, exec.host.store())
-            : [];
           // The round's last moment before it is sent: a turn that Stop ended, or that a newer one replaced, while this
           // round was being built sends nothing, whatever it awaited (a compaction, the project's settings, the pictures).
           if (halted()) {
@@ -982,26 +1009,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           // The pictures this request carries: this round's own (until the server has said it rebuilds the model's
           // input from the transcript) and the history's.
           exec.telemetry.timer.roundSent(
-            (support === true ? 0 : (attachments?.length ?? 0)) +
-              (history ? historyFrames.length : 0),
+            (body.attachments?.length ?? 0) + (body.history_frames?.length ?? 0),
           );
           const dto = await inferRoundStreaming(
-            {
-              round_input: history ? answerableInput(roundInput, turns) : roundInput,
-              attachments: support === true ? [] : attachments,
-              model,
-              effort,
-              project_id: projectId ?? undefined,
-              transcript_id: transcriptId ?? undefined,
-              transcript: history
-                ? { requests: requestsForHistory(turns) }
-                : transcriptForRound(base, roundInput, turns),
-              provider_snapshot: providerSnapshot,
-              ...(history
-                ? { history_mode: "client" as const, history_frames: historyFrames }
-                : {}),
-              project: cfg ?? null,
-            },
+            body,
             // Deltas are live presentation only. They go through the SAME supersede
             // guard as every other event, so a stale turn cannot paint into the new one.
             (d) => {
@@ -1031,16 +1042,22 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           );
           // Learn the mode from a real answer only: an error round may come from a path that
           // never got as far as choosing one, and must not demote this model to the chain.
+          const modelKey = String(body.model ?? "");
           if (dto.history_mode === "client") historyModeSupport.set(modelKey, true);
-          else if (history && dto.kind !== "error") historyModeSupport.set(modelKey, false);
+          else if (body.history_mode === "client" && dto.kind !== "error")
+            historyModeSupport.set(modelKey, false);
           const ranHistory = dto.history_mode === "client";
           if (!superseded()) {
             set({
-              providerSnapshot: ranHistory ? {} : (dto.provider_snapshot ?? providerSnapshot),
+              providerSnapshot: ranHistory
+                ? {}
+                : (dto.provider_snapshot ?? body.provider_snapshot ?? null),
             });
-            // The round's real count of the model's input, against the size of what it was sent (the same turns).
+            // The round's real count of the model's input, against the size of what it was sent, read as that server
+            // read it: the scale every later measure of a request uses.
             const context = (dto as { context?: unknown }).context;
-            if (ranHistory && windowReadingOf(context)) noteRound(context, historyUnitsOf(turns));
+            if (ranHistory && windowReadingOf(context))
+              noteRound(context, requestUnits(body, "client"));
             const credits = (dto.usage as { credits?: unknown } | undefined)?.credits;
             if (typeof credits === "number" && Number.isFinite(credits) && credits >= 0)
               set({ roundCredits: credits });
