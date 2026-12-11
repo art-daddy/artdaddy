@@ -7,6 +7,7 @@ import { __bufferedAgentEvents, __resetAgentEvents } from "../../api/agentEvents
 import { __resetDocuments, attachDocument, documentsBlock } from "../../agent/documents";
 import { composeModelText } from "../../agent/compose";
 import { useAuth } from "../../store/auth";
+import { cp1252 } from "../../test/cp1252";
 import { makeDocx } from "../../test/docxWriter";
 import { makePdf } from "../../test/pdfWriter";
 import { createToolRegistry } from "..";
@@ -286,6 +287,86 @@ describe("read_file: folders", () => {
     expect(files).toContain("notes/b.log");
     expect(files).not.toContain("c.txt");
     expect(lines).toContain("smoky again");
+  });
+});
+
+describe("read_file: text encodings", () => {
+  const SAVED = "Café crème – €3.50 “quoted” it’s";
+  const readers = {
+    "a path": async (p: string) => read({ path: p }),
+    "an attached document": async (p: string) =>
+      read({ path: (await attachWith(new ProjectStoreAccess(DIR, disk), p)).path }),
+  };
+
+  for (const [how, readBy] of Object.entries(readers)) {
+    it(`keeps the characters of a Windows-1252 file read by ${how}`, async () => {
+      disk.put("D:/old/menu.txt", cp1252(`${SAVED}\nsecond line\n`));
+      const r = await readBy("D:/old/menu.txt");
+      expect(r).toMatchObject({ ok: true, kind: "text" });
+      expect(r.content).toBe(`1\t${SAVED}\n2\tsecond line`);
+      expect(r.content).not.toContain("\ufffd");
+    });
+
+    it(`reads valid UTF-8 as it is, accents, Japanese and a byte order mark, by ${how}`, async () => {
+      const text = "Café crème – €3.50\n日本語のテキスト\nहिन्दी";
+      disk.put("D:/new/plain.txt", text);
+      disk.put(
+        "D:/new/bom.txt",
+        Uint8Array.from([0xef, 0xbb, 0xbf, ...new TextEncoder().encode(text)]),
+      );
+      for (const name of ["plain", "bom"]) {
+        const r = await readBy(`D:/new/${name}.txt`);
+        expect(r.content, name).toBe(
+          text
+            .split("\n")
+            .map((l, i) => `${i + 1}\t${l}`)
+            .join("\n"),
+        );
+      }
+    });
+
+    it(`still refuses a binary file as not text, by ${how}`, async () => {
+      // Bytes a Windows-1252 decoder would "read" without complaint, so only the binary check refuses them.
+      disk.put(
+        "D:/x/blob.txt",
+        Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0, 1, 2, 0xe9, 0xe8, 0, 3]),
+      );
+      disk.put("D:/x/controls.txt", Uint8Array.from(Array.from({ length: 300 }, (_, i) => i % 7)));
+      for (const name of ["blob", "controls"]) {
+        const r = await readBy(`D:/x/${name}.txt`).catch((e: Error) => ({
+          ok: false,
+          error: e.message,
+        }));
+        expect(r.ok, name).toBe(false);
+        expect(String(r.error), name).toMatch(/not (a )?text/);
+      }
+    });
+  }
+
+  it("an attached Windows-1252 file rides in the message with its characters", async () => {
+    disk.put("D:/old/menu.txt", cp1252(`${SAVED}\nsecond line\n`));
+    const att = await attachWith(new ProjectStoreAccess(DIR, disk), "D:/old/menu.txt");
+    const text = composeModelText("use this", [att], []);
+    expect(text).toContain(`${SAVED}\nsecond line`);
+    expect(text).not.toContain("\ufffd");
+  });
+
+  it("reads a Windows-1252 subtitle file and finds its words", async () => {
+    disk.put(
+      "D:/subs/old.srt",
+      cp1252("1\n00:00:01,000 --> 00:00:02,000\nUn café, s’il vous plaît\n"),
+    );
+    const r = await read({ path: "D:/subs/old.srt", find: "café" });
+    expect(r).toMatchObject({ ok: true, kind: "subtitles", matches: 1 });
+    expect(r.content).toContain("Un café, s’il vous plaît");
+  });
+
+  it("finds a word with an accent in a Windows-1252 file inside a folder", async () => {
+    disk.put("D:/Notes/old.txt", cp1252("the Café list\n"));
+    const r = await read({ path: "D:/Notes", find: "Café" });
+    expect(r.ok).toBe(true);
+    expect(String(r.content)).toContain("old.txt");
+    expect(String(r.content)).toContain("the Café list");
   });
 });
 

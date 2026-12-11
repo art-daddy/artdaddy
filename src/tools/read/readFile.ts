@@ -16,6 +16,7 @@ import { kindOf } from "../../media/formats";
 import type { ClientToolContext } from "../context";
 import { isAbsolutePath, joinPath, MAX_HEAP_READ_BYTES, type ProjectStoreAccess } from "../store";
 import { readChat } from "./chat";
+import { decodeText } from "./decodeText";
 import { documentPath, isDocumentRef } from "../../agent/documents";
 import { readDocx } from "./docx";
 import { readFolder } from "./folder";
@@ -285,15 +286,6 @@ export function looksBinary(head: Uint8Array): boolean {
     if (b < 9 || (b > 13 && b < 32)) control++;
   }
   return n > 0 && control / n > 0.1;
-}
-
-/** Text from bytes: UTF-8 (a BOM dropped), or UTF-16 when it says so. */
-function decodeText(bytes: Uint8Array): string {
-  if (bytes[0] === 0xff && bytes[1] === 0xfe)
-    return new TextDecoder("utf-16le").decode(bytes.subarray(2));
-  if (bytes[0] === 0xfe && bytes[1] === 0xff)
-    return new TextDecoder("utf-16be").decode(bytes.subarray(2));
-  return new TextDecoder("utf-8").decode(bytes);
 }
 
 /** Read one file as `kind`. */
