@@ -54,6 +54,7 @@ import { INTERNAL_DIR, ProjectStoreAccess, joinPath, type FsLike } from "../tool
 import { gradeRun } from "./oracle";
 import { stageFaults } from "./faults";
 import { useFootage } from "./footage";
+import { useDocuments } from "./documents";
 import { registerJourneyStubs } from "./journey";
 import { registerJobStubs, type JobBoard } from "./jobs";
 import {
@@ -509,6 +510,8 @@ export async function driveScenario(
       registerStudioStubs(registry, studio, 30, () => loadTimeline(store));
       // A case with its own footage: the library, looks, speech and probe answer from it.
       if (scenario.footage) useFootage(registry, ctx, scenario.footage);
+      // A case whose person keeps documents on their computer: read_file reads them (documents.ts).
+      if (scenario.documents) useDocuments(registry, ctx, scenario.documents);
       // Generations and exports that run past the turn, landing when a later user turn begins (jobs.ts).
       if (scenario.jobs)
         board = registerJobStubs(registry, studio, scenario.jobs, {

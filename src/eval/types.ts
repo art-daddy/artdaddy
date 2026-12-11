@@ -5,6 +5,7 @@
 import type { BusyPart } from "../timeline/exportActivity";
 import type { Timeline } from "../timeline/model";
 import type { Mention } from "../timeline/mentions";
+import type { CaseDocuments } from "./documents";
 import type { Footage } from "./footage";
 import type { ReferenceStep } from "./reference";
 
@@ -507,6 +508,9 @@ interface ScenarioBase {
   /** The case's own library of clips with known content (footage.ts), on the "studio" surface: the
    *  library, look, speech and caption stand-ins answer from it, and the probe knows its files. */
   footage?: Footage;
+  /** Files the person keeps on their computer, outside the project, by the absolute path the prompt names (a PDF, a Word
+   *  file, subtitles): read_file reads them with the real tool (documents.ts). Built from our own fixtures. */
+  documents?: CaseDocuments;
   /** Generations and exports run past the turn that starts them, as in the app, and land when a later user turn begins
    *  (src/eval/jobs.ts). Studio cases only. Without it the studio stand-ins land everything at once. */
   jobs?: JobPlan;
