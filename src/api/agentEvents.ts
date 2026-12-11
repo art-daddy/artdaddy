@@ -113,6 +113,35 @@ export const UNDO_VIAS = ["editor", "chat", "hand"] as const;
  *  users before the website's privacy page says it. */
 export const UNDO_EVENTS_SHIPPED = true;
 
+/** The context ring under the message box (components/ContextRing.tsx) and the longer-sessions choice beside the effort
+ *  (components/EffortWindowPanel.tsx), art-daddy/backlog#229. A list of its own and not part of AGENT_EVENT_KINDS, so a
+ *  server that predates it drops the kind and keeps the rest of the flush. */
+export const CONTEXT_METER_KINDS = ["context_meter"] as const;
+/** What the person did: opened the ring's details, pressed "Compact now" or "Start a new chat" in them, or pressed
+ *  longer sessions while they cannot be chosen yet. */
+export const CONTEXT_METER_ACTIONS = ["open", "compact_now", "new_chat", "long_sessions"] as const;
+/** How the details opened: the pointer resting on the ring, or a click (or the keys). */
+export const CONTEXT_METER_VIAS = ["hover", "click"] as const;
+/** The largest window an event may name, in tokens; a number past it is clamped, never sent. */
+export const MAX_CONTEXT_WINDOW = 100_000_000;
+
+/** Whether this build sends the context ring's events. Off: neither privacy document says them yet (the wiki's rule 7:
+ *  a kind of data the policy does not disclose stays unsent until the owner approves the words in both). Turned on in
+ *  one change with that wording, once the server keeps the kind. */
+export const CONTEXT_METER_EVENTS_SHIPPED = false;
+
+let contextMeterShipped: boolean = CONTEXT_METER_EVENTS_SHIPPED;
+
+/** Whether the context ring's events are told by this build right now. */
+export function contextMeterEventsOn(): boolean {
+  return contextMeterShipped;
+}
+
+/** Tests only. */
+export function __setContextMeterEventsShipped(value: boolean): void {
+  contextMeterShipped = value;
+}
+
 let undoShipped: boolean = UNDO_EVENTS_SHIPPED;
 
 /** Whether the undo events are told by this build right now: the one question every place that notices one asks first, so a
@@ -129,6 +158,9 @@ export function __setUndoEventsShipped(value: boolean): void {
 export type AgentEventKind = (typeof AGENT_EVENT_KINDS)[number];
 export type UndoEventKind = (typeof UNDO_EVENT_KINDS)[number];
 export type UndoVia = (typeof UNDO_VIAS)[number];
+export type ContextMeterKind = (typeof CONTEXT_METER_KINDS)[number];
+export type ContextMeterAction = (typeof CONTEXT_METER_ACTIONS)[number];
+export type ContextMeterVia = (typeof CONTEXT_METER_VIAS)[number];
 export type TurnOutcome = (typeof TURN_OUTCOMES)[number];
 export type TurnTrigger = (typeof TURN_TRIGGERS)[number];
 export type TurnStateRead = (typeof TURN_STATE_READS)[number];
@@ -146,7 +178,7 @@ export interface AgentEvent extends Partial<
     number
   >
 > {
-  kind: AgentEventKind | UndoEventKind;
+  kind: AgentEventKind | UndoEventKind | ContextMeterKind;
   at: number;
   name?: string;
   call_id?: string;
@@ -169,8 +201,14 @@ export interface AgentEvent extends Partial<
   bytes_up?: number;
   /** A look: its source's codec, one short label (tools/lookReport.ts `codecLabel`). */
   codec?: string;
-  /** An undo event: where the person undid or brought back the agent's edit. */
-  via?: UndoVia;
+  /** An undo event: where the person undid or brought back the agent's edit. A context ring event: how its details
+   *  opened. */
+  via?: UndoVia | ContextMeterVia;
+  /** A context ring event: the whole percent of the window in use, the window in tokens, and whether the app had to
+   *  estimate them (no server had said). */
+  pct?: number;
+  window?: number;
+  estimated?: boolean;
 }
 
 /** Matches AgentEventItem on the server. Truncating HERE as well keeps a pathological
@@ -669,6 +707,43 @@ export function recordAgentEditUndo(
   );
 }
 
+/** What the context ring's details showed when the person acted on them. */
+export interface ContextMeterReading {
+  /** Whole percent of the window in use. */
+  pct: number;
+  /** The window, in tokens. */
+  window: number;
+  /** The app's estimate rather than a server's count. */
+  estimated: boolean;
+}
+
+/** The person opened the context ring's details (and how), pressed one of their buttons, or pressed longer sessions
+ *  while they cannot be chosen yet: the action's word, how full the window was, and nothing of the chat. Sent only by a
+ *  build that tells it (CONTEXT_METER_EVENTS_SHIPPED), filed under the chat's own labels. */
+export function recordContextMeter(
+  action: ContextMeterAction,
+  reading: ContextMeterReading,
+  labels: AgentEventContext = agentEventContext(),
+  via?: ContextMeterVia,
+): void {
+  if (!contextMeterShipped) return;
+  // The words are a closed list on the wire whatever a caller passed: anything else is not told.
+  if (!(CONTEXT_METER_ACTIONS as readonly string[]).includes(action)) return;
+  const how = via && (CONTEXT_METER_VIAS as readonly string[]).includes(via) ? via : undefined;
+  push(
+    {
+      kind: "context_meter",
+      at: Date.now() / 1000,
+      name: action,
+      ...(how ? { via: how } : {}),
+      pct: clampTo(reading.pct, 100),
+      window: clampTo(reading.window, MAX_CONTEXT_WINDOW),
+      estimated: reading.estimated === true,
+    },
+    labels,
+  );
+}
+
 /** Send whatever is buffered. Never throws and never blocks a turn. */
 export async function flushAgentEvents(): Promise<void> {
   if (flushTimer) clearTimeout(flushTimer);
@@ -788,6 +863,7 @@ export function __resetAgentEvents(): void {
   inFlight.clear();
   context = { surface: "app", model: "", project_id: "", transcript_id: "" };
   undoShipped = UNDO_EVENTS_SHIPPED;
+  contextMeterShipped = CONTEXT_METER_EVENTS_SHIPPED;
 }
 
 /** Tests only. */
