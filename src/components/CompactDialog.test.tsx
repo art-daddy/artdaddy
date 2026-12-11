@@ -186,3 +186,32 @@ describe("CompactDialog: compacting the conversation by hand", () => {
     expect(dialog()).toBeNull();
   });
 });
+
+// QA row G2 (art-daddy/artdaddy#183): where the chat's server cannot take a compaction at all (an older one, which is sent
+// the chat as it is), the dialog says so plainly and offers what can be done; it never offers a Compact that cannot work.
+describe("CompactDialog: a chat no compaction can be made in", () => {
+  const WHY = "This chat can't be compacted on this server. Start a new chat to carry on.";
+
+  it("says why, and offers a new chat instead of Compact", async () => {
+    const onNewChat = vi.fn();
+    const { user, onCompact } = setup({ unavailable: WHY, onNewChat });
+    openIt();
+    expect(dialog()).toHaveAccessibleDescription(WHY);
+    expect(screen.queryByRole("button", { name: "Compact" })).toBeNull();
+    expect(screen.queryByRole("textbox", { name: FIELD })).toBeNull();
+    await user.click(button("Start a new chat"));
+    expect(onNewChat).toHaveBeenCalledTimes(1);
+    expect(dialog()).toBeNull();
+    expect(onCompact).not.toHaveBeenCalled();
+  });
+
+  it("can still be closed without doing anything", async () => {
+    const onNewChat = vi.fn();
+    const { user, onCompact } = setup({ unavailable: WHY, onNewChat });
+    openIt();
+    await user.click(button("Cancel"));
+    expect(dialog()).toBeNull();
+    expect(onNewChat).not.toHaveBeenCalled();
+    expect(onCompact).not.toHaveBeenCalled();
+  });
+});

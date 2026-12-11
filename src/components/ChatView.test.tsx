@@ -135,6 +135,7 @@ function baseState() {
     cancelRewind: vi.fn(),
     stop: vi.fn(),
     sendFeedback: vi.fn(async () => true),
+    compactBlocked: null,
   };
 }
 
@@ -1949,6 +1950,44 @@ describe("ChatView: chats of a project", () => {
         expect(
           screen.getByRole("dialog", { name: "Compact the conversation" }),
         ).toBeInTheDocument();
+      } finally {
+        closeCompactDialog();
+      }
+    });
+
+    // QA row G2 (art-daddy/artdaddy#183): on a server known to be older the chat cannot be compacted. The dialog says
+    // so and offers a new chat, never a Compact that cannot work; nor does the "Too long" card offer Compact and retry.
+    it("says plainly, where the chat's server cannot compact it, what can be done instead", () => {
+      const WHY = "This chat can't be compacted on this server. Start a new chat to carry on.";
+      withContext(200_000);
+      state.compactBlocked = WHY;
+      state.compactNow = vi.fn(async () => true);
+      state.canRetry = true;
+      state.turns = [
+        {
+          ...turn("t1", "Read the whole interview."),
+          status: "error",
+          parts: [
+            {
+              kind: "error",
+              error: "too long",
+              error_code: "context_too_long",
+              input_tokens: 291_000,
+              window: 272_000,
+            },
+          ],
+        },
+      ];
+      try {
+        render(<ChatView />);
+        expect(screen.queryByRole("button", { name: "Compact and retry" })).toBeNull();
+        fireEvent.click(within(openRing()).getByRole("button", { name: "Compact now" }));
+        const asked = screen.getByRole("dialog", { name: "Compact the conversation" });
+        expect(asked).toHaveAccessibleDescription(WHY);
+        expect(within(asked).queryByRole("button", { name: "Compact" })).toBeNull();
+        fireEvent.click(within(asked).getByRole("button", { name: "Start a new chat" }));
+        expect(state.newChat).toHaveBeenCalledTimes(1);
+        expect(state.compactNow).not.toHaveBeenCalled();
       } finally {
         closeCompactDialog();
       }

@@ -1530,3 +1530,203 @@ describe("one message, whatever the server answers", () => {
     );
   });
 });
+
+// QA rows D4 and RS2 (art-daddy/artdaddy#183), proven on the real local server: "Compact and retry" on the card, and the
+// summary itself refused as too long (413). The app sent the message again, the server refused it again, and the same
+// card came back still offering "Compact and retry", beside "This chat is too long to compact": a loop the person could
+// press forever. A compaction that was refused, or could not be made, never leads to a resend: nothing is sent, and the
+// card offers only what can still work.
+
+/** The person took the latest compaction back: nothing compacts by itself until one they ask for. */
+function undidACompaction(): void {
+  useChat.setState((s) => ({
+    turns: s.turns.map((t, i) =>
+      i === s.turns.length - 1
+        ? {
+            ...t,
+            parts: [
+              ...t.parts,
+              {
+                kind: "compaction",
+                id: "taken-back",
+                method: "cleared",
+                trigger: "auto",
+                cleared: [],
+                before_tokens: 1,
+                after_tokens: 1,
+                undone: true,
+              },
+            ],
+          }
+        : t,
+    ),
+  }));
+}
+
+/** The server's answers to the summary request (POST /inference/compact), as the real one gives them. */
+const compactRefusals = {
+  "too large (413)": () =>
+    new RoundHttpError(
+      413,
+      CONTEXT_TOO_LONG,
+      JSON.stringify({
+        detail: {
+          error: CONTEXT_TOO_LONG,
+          reason: "This chat is too long even to summarize. Start a new chat to go on.",
+          input_tokens: 301_000,
+          window: WINDOW,
+        },
+      }),
+    ),
+  "nothing to compact (409)": () =>
+    new RoundHttpError(
+      409,
+      "nothing_to_compact",
+      JSON.stringify({
+        detail: {
+          error: "nothing_to_compact",
+          reason: "This chat has no tool round to compact yet.",
+        },
+      }),
+    ),
+};
+
+describe("Compact and retry when the compaction is refused or cannot be made", () => {
+  /** A message the server refused for free, in a chat where nothing compacts by itself: the card offers Compact and
+   *  retry. The server would refuse the message again, were it sent again. */
+  async function refusedCard(): Promise<void> {
+    await lastCounted77();
+    undidACompaction();
+    script = [refusedUnsent(), refusedUnsent(), refusedUnsent()];
+    await useChat.getState().send("Add a title that says Winter Blend.");
+    expect(lastTurn().status).toBe("error");
+    expect(cardOf()).toBeDefined();
+    expect(cardOf()?.compactable).not.toBe(false);
+    expect(useChat.getState().canRetry).toBe(true);
+  }
+
+  it.each(Object.entries(compactRefusals))(
+    "sends nothing when the summary is refused as %s, and offers only Start a new chat",
+    async (_why, refusal) => {
+      await refusedCard();
+      (compactConversation as Any).mockImplementation(async (body: CompactBody) => {
+        summaries.push(JSON.parse(JSON.stringify(body)));
+        journey.log.push("summary");
+        throw refusal();
+      });
+      const mark = journey.log.length;
+      await useChat.getState().compactAndRetry();
+      // Time for a round the app might still send.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(since(mark)).toEqual(["summary"]);
+      expect(summaries.at(-1)?.trigger).toBe("retry");
+      const card = cardOf();
+      expect(lastTurn().status).toBe("error");
+      expect(cardText(card)).toMatch(/It wasn.t sent\./);
+      // The card offers only Start a new chat: a compaction cannot help (components/ChatView.tsx reads compactable).
+      expect(card?.compactable).toBe(false);
+      expect(useChat.getState().compactionNote).toMatch(/too long to compact|nothing to compact/i);
+      // No compaction was made (the one there is the person's Undo of an earlier one).
+      expect(compactions().filter((p) => !p.undone)).toHaveLength(0);
+      expect(useChat.getState().streaming).toBe(false);
+
+      // Pressed again (an old screen, a quick second click): still nothing is sent.
+      const again = journey.log.length;
+      await useChat.getState().compactAndRetry();
+      expect(journey.log.slice(again).filter((x) => x === "round")).toEqual([]);
+    },
+  );
+
+  it("sends nothing when the summary call fails, and still offers Compact and retry, which may work next time", async () => {
+    await refusedCard();
+    (compactConversation as Any).mockImplementation(async (body: CompactBody) => {
+      summaries.push(JSON.parse(JSON.stringify(body)));
+      journey.log.push("summary");
+      throw new RoundHttpError(
+        502,
+        "compaction_failed",
+        JSON.stringify({ detail: { error: "compaction_failed", credits: 0.4 } }),
+      );
+    });
+    const mark = journey.log.length;
+    await useChat.getState().compactAndRetry();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(since(mark)).toEqual(["summary"]);
+    expect(lastTurn().status).toBe("error");
+    expect(cardOf()?.compactable).not.toBe(false);
+    expect(useChat.getState().canRetry).toBe(true);
+    expect(useChat.getState().compactionNote).toMatch(/couldn.t be compacted/i);
+  });
+
+  it("keeps the answer that stopped part-way, and its card, when the summary for it is refused as too large", async () => {
+    await lastCounted77();
+    script = [stoppedPartWay(SHOWN, 2.35), refusedUnsent(), refusedUnsent()];
+    await useChat.getState().send("Plan the teaser.");
+    (compactConversation as Any).mockImplementation(async (body: CompactBody) => {
+      summaries.push(JSON.parse(JSON.stringify(body)));
+      journey.log.push("summary");
+      throw compactRefusals["too large (413)"]();
+    });
+    const mark = journey.log.length;
+    await useChat.getState().compactAndRetry();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(since(mark)).toEqual(["summary"]);
+    // What was read and paid for is still in the chat, and the card still says what it cost.
+    expect(
+      lastTurn().parts.some((p) => p.kind === "text" && !p.partial && p.text === SHOWN.join("")),
+    ).toBe(true);
+    const text = cardText(cardOf());
+    expect(text).toMatch(/stopped part-way/);
+    expect(text).toMatch(/2\.35 credits/);
+    expect(cardOf()?.compactable).toBe(false);
+  });
+});
+
+// QA row G2 (art-daddy/artdaddy#183): a server already known to be older (its rounds come back without the client history
+// mode; it has no /inference/compact) was still asked for a summary by "Compact now", which then said "Try again in a
+// moment". Such a server is sent the chat as it is, so a summary could replace nothing: it is never asked for one, and the
+// person is told plainly what can be done.
+describe("a server known to be older", () => {
+  async function olderServerChat(): Promise<void> {
+    useChat.setState({ turns: [] });
+    script = [older(textRound("Hello.", 1_000))];
+    await useChat.getState().send("Hi.");
+    useChat.setState((s) => ({ turns: [...longChat(), ...s.turns] }));
+  }
+
+  it("is never asked for a summary: Compact now says plainly that this chat cannot be compacted there", async () => {
+    await olderServerChat();
+    const mark = journey.log.length;
+    expect(await useChat.getState().compactNow("keep the brand colours")).toBe(false);
+    expect(since(mark)).toEqual([]);
+    expect(summaries).toHaveLength(0);
+    expect(useChat.getState().compactionNote).toMatch(/can.t be compacted/i);
+    expect(useChat.getState().compactionNote).not.toMatch(/try again/i);
+    expect(compactions()).toHaveLength(0);
+    // The dialog is told the same, so it offers no Compact (components/CompactDialog.tsx).
+    expect(useChat.getState().compactBlocked).toMatch(/can.t be compacted/i);
+  });
+
+  it("is not asked for one while a turn runs either", async () => {
+    await olderServerChat();
+    let release!: () => void;
+    const answered = new Promise<void>((resolve) => (release = resolve));
+    (inferRoundStreaming as Any).mockImplementationOnce(async (body: Body) => {
+      rounds.push(JSON.parse(JSON.stringify(body)));
+      journey.log.push("round");
+      await answered;
+      return older(textRound("Done.", 1_000));
+    });
+    const mark = journey.log.length;
+    const sending = useChat.getState().send("Add a title.");
+    await vi.waitFor(() => expect(journey.log.length).toBeGreaterThan(mark));
+    expect(await useChat.getState().compactNow()).toBe(false);
+    release();
+    await sending;
+    expect(since(mark)).toEqual(["round"]);
+    expect(summaries).toHaveLength(0);
+  });
+});
