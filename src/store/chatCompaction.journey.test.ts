@@ -11,7 +11,11 @@
 //   - a typed message that begins with the app note's words stays the person's after a reopen (finding 2);
 //   - a long chat no round has measured is compacted or refused before anything is sent (finding 3);
 //   - a compacted chat that an older server answers is measured as that server is sent it, whole, on every kind of round
-//     (round 2 of the review): refused with the card and nothing sent when it cannot fit, sent when it can.
+//     (round 2 of the review): refused with the card and nothing sent when it cannot fit, sent when it can;
+//   - the server's own refusal of a chat the app measures under its line (art-daddy/Akaru#50, round 2): when it ran and
+//     charged nothing, the app compacts once and sends the round once more, with no question and no card, on every kind
+//     of round; the card when Stop is pressed or it is refused again; when a model call of it ran and was charged, no
+//     second request, the text shown stays and the card says what it cost.
 import fc from "fast-check";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -64,7 +68,12 @@ import {
   isTooLongPart,
   utf8Length,
 } from "../agent/compaction";
+import { chatCredits } from "../agent/contextWindow";
 import { RoundHttpError } from "../agent/failureCopy";
+import type { TranscriptPart } from "../api/types";
+import { TooLongNotice } from "../components/TooLongCard";
+import { render } from "@testing-library/react";
+import { createElement } from "react";
 import { resetHistoryModeSupport, useChat } from "./chat";
 import type { Turn } from "./chatTranscript";
 import { useEditor } from "./editor";
@@ -207,13 +216,19 @@ beforeEach(() => {
   journey.timelineChars = 0;
   script = [];
   resetHistoryModeSupport();
-  (inferRoundStreaming as Any).mockImplementation(async (body: Body) => {
-    rounds.push(JSON.parse(JSON.stringify(body)));
-    journey.log.push("round");
-    const next = script.shift();
-    if (!next) throw new Error("the script ran out of rounds");
-    return next;
-  });
+  (inferRoundStreaming as Any).mockImplementation(
+    async (body: Body, onDelta?: (d: { kind: string; text: string }) => void) => {
+      rounds.push(JSON.parse(JSON.stringify(body)));
+      journey.log.push("round");
+      const next = script.shift();
+      if (!next) throw new Error("the script ran out of rounds");
+      // An answer the server refused as an HTTP error; or text it streamed before its result frame.
+      if (next.throws) throw next.throws;
+      const { deltas, ...answer } = next as { deltas?: string[] };
+      for (const text of deltas ?? []) onDelta?.({ kind: "text", text });
+      return deltas ? answer : next;
+    },
+  );
   (compactConversation as Any).mockImplementation(async (body: CompactBody) => {
     summaries.push(JSON.parse(JSON.stringify(body)));
     journey.log.push("summary");
@@ -403,23 +418,27 @@ describe("a chat too long to send", () => {
 
   // The server refuses a request over the window before it asks the model (its half of the guard), and may say so as an
   // HTTP answer rather than a round: the person sees the same card, not the error banner, and can compact and retry.
+  // Such a refusal ran nothing and charged nothing, so the app first compacts once and sends the round once more
+  // (art-daddy/Akaru#50, round 2); the card is what is left when that is refused too.
   it("shows the server's refusal as the card also when it comes as an HTTP answer", async () => {
-    (inferRoundStreaming as Any).mockRejectedValueOnce(
-      new RoundHttpError(
+    const refusal = () => ({
+      throws: new RoundHttpError(
         413,
         CONTEXT_TOO_LONG,
         JSON.stringify({
           detail: { error: CONTEXT_TOO_LONG, input_tokens: 291_000, window: WINDOW },
         }),
       ),
-    );
+    });
+    script = [refusal(), refusal()];
     await useChat.getState().send("Read the whole interview.");
     const last = useChat.getState().turns.at(-1)!;
     expect(last.status).toBe("error");
     expect(last.parts.some(isTooLongPart)).toBe(true);
     expect(useChat.getState().error).toBeNull();
     expect(useChat.getState().canRetry).toBe(true);
-    expect(compactions()).toHaveLength(0);
+    expect(rounds).toHaveLength(2);
+    expect(compactions()).toHaveLength(1);
   });
 });
 
@@ -1112,6 +1131,402 @@ describe("what the size check measures is the request that goes out", () => {
         expect(Math.abs(Number(card?.input_tokens) - size)).toBeLessThanOrEqual(2);
       }),
       { numRuns: 40 },
+    );
+  });
+});
+
+// ── The server's refusal of a request over the window (art-daddy/Akaru#50, round 2) ─────────────────────────────────────
+//
+// The server measures every request it would send with its own estimate, high on purpose against the real count (about
+// 1.25x for a typical chat, 1.35x for prose), and refuses, before any model call and for free, one that estimate puts over
+// the window: "context_too_long", usage.credits 0 and no account of the window (nothing ran). The app compacts at 80% of the
+// window by ITS measure, calibrated to the real count, so a chat it measures at 77% can be refused. It then compacts as it
+// would at its own line, asking nothing (decision 15, Ask mode included), and sends the same round once more; the card
+// shows only when Stop is pressed, nothing can be compacted, or the round is refused again. Never more than one summary
+// and two requests.
+//
+// A refusal that comes after a model call of the round ran (its reply cut at the reply reserve, the continuation over the
+// window) was charged: it is never sent again by itself, the text the stream showed stays in the chat, and the card says
+// what happened and what it cost, never that the message was not sent or that nothing was charged.
+
+/** The server's refusal of a request over the window, before any model call: nothing ran, nothing was charged. Its figure
+ *  is the server's own estimate (api-contract.md, Changes, 11 Dec 23:15). */
+const refusedUnsent = (input_tokens = 300_000) => ({
+  kind: "error",
+  pending_calls: [],
+  final_text: "",
+  error:
+    "This chat has grown too long for the AI model to read, so it could not answer. Nothing was charged. Start a new chat to go on.",
+  error_code: CONTEXT_TOO_LONG,
+  input_tokens,
+  window: WINDOW,
+  finish_reason: "",
+  usage: { credits: 0 },
+  provider_snapshot: {},
+  history_mode: "client",
+});
+
+/** A round whose reply was cut at the reply reserve and whose continuation would not fit: the call that ran was charged
+ *  `credits` (left out: the charge is not known, as after a cut stream, which also brings no account of the window). The
+ *  stream showed `deltas` before the result frame. */
+const stoppedPartWay = (deltas: string[], credits?: number) => ({
+  kind: "error",
+  pending_calls: [],
+  final_text: "",
+  error:
+    "This chat has grown too long for the AI model to finish its answer, so it stopped part-way. Start a new chat to go on.",
+  error_code: CONTEXT_TOO_LONG,
+  input_tokens: 290_000,
+  window: WINDOW,
+  finish_reason: "",
+  usage:
+    credits === undefined
+      ? {}
+      : { input_tokens: 231_000, output_tokens: 32_768, cost_usd: 0.31, credits },
+  provider_snapshot: {},
+  history_mode: "client",
+  ...(credits === undefined ? {} : { context: { ...context(231_000), continued: 1 } }),
+  deltas,
+});
+
+/** What the stream showed of a reply that stopped part-way. */
+const SHOWN = [
+  "Here is the plan for the teaser. ",
+  "First the hook: her line about the launch, then",
+];
+
+/** The chat's last round counted 77% of the window (and charged 1 credit): under the app's own line of 80%, so the app
+ *  sends the next message as it is. */
+async function lastCounted77(): Promise<void> {
+  script = [
+    {
+      ...textRound("Noted: the second take.", Math.round(0.77 * WINDOW)),
+      usage: { credits: 1 },
+    },
+  ];
+  await useChat.getState().send("Use the second take of interview 2.");
+  expect(useChat.getState().turns.at(-1)?.status).toBe("done");
+}
+
+/** What was started from `mark` on: model rounds sent, summaries asked for, tools run, Stop pressed. */
+const since = (mark: number) => journey.log.slice(mark);
+const lastTurn = () => useChat.getState().turns.at(-1)!;
+const cardOf = () => lastTurn().parts.find(isTooLongPart);
+
+/** The "Too long for this chat" card a refusal part shows, as the person reads it. */
+function cardText(part: TranscriptPart | undefined): string {
+  expect(part, "the turn shows no card").toBeDefined();
+  const view = render(createElement(TooLongNotice, { part: part!, model: "gpt-6-luna" }));
+  const text = view.container.textContent ?? "";
+  view.unmount();
+  return text;
+}
+
+/** A token figure written as the ring writes one (291K, 1.2M), or the word tokens. */
+const TOKEN_FIGURE = /tokens|\d+(\.\d+)?[KM]\b/;
+
+describe("a round the server refuses as too long before any model call (nothing charged)", () => {
+  it("compacts a chat the app measures at 77% once and sends the same round once more, with no card", async () => {
+    await lastCounted77();
+    const mark = journey.log.length;
+    script = [refusedUnsent(), textRound("The title is on: Winter Blend, in espresso.", 60_000)];
+    await useChat.getState().send("Add a title that says Winter Blend.");
+
+    // The app sent it as it measured it (under its own line), the server refused it, and the app compacted the chat once
+    // and sent the same round again, opened by the summary.
+    expect(since(mark)).toEqual(["round", "summary", "round"]);
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0].trigger).toBe("auto");
+    const [refused, again] = rounds.slice(-2);
+    expect(refused.transcript.requests[0].message?.text?.startsWith(LEAD_HEAD)).toBe(false);
+    expect(again.transcript.requests[0].message?.text?.startsWith(LEAD_HEAD)).toBe(true);
+    expect(again.transcript.requests.at(-1)?.message?.text).toContain(
+      "Add a title that says Winter Blend.",
+    );
+    expect(again.round_input).toEqual(refused.round_input);
+    // No card: the turn ended with the answer, and the chat shows the one compaction.
+    expect(lastTurn().status).toBe("done");
+    expect(cardOf()).toBeUndefined();
+    expect(compactions()).toHaveLength(1);
+    expect(useChat.getState().error).toBeNull();
+  });
+
+  it("shows the card when the round is refused again after the compaction: one summary, two requests, no loop", async () => {
+    await lastCounted77();
+    const mark = journey.log.length;
+    script = [refusedUnsent(), refusedUnsent(), textRound("never sent", 1)];
+    await useChat.getState().send("Add a title that says Winter Blend.");
+
+    expect(since(mark)).toEqual(["round", "summary", "round"]);
+    expect(summaries).toHaveLength(1);
+    expect(lastTurn().status).toBe("error");
+    const text = cardText(cardOf());
+    expect(text).toMatch(/It wasn.t sent\./);
+    // The server's figure is its own estimate, well above the count the ring shows: the card gives no figure.
+    expect(text).not.toMatch(TOKEN_FIGURE);
+    // Nothing more goes out by itself.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(since(mark)).toEqual(["round", "summary", "round"]);
+    expect(script).toHaveLength(1);
+  });
+
+  it("does the same when the refusal comes as an HTTP answer", async () => {
+    await lastCounted77();
+    const mark = journey.log.length;
+    const body = JSON.stringify({
+      detail: { error: CONTEXT_TOO_LONG, input_tokens: 300_000, window: WINDOW },
+    });
+    script = [
+      { throws: new RoundHttpError(413, CONTEXT_TOO_LONG, body) },
+      textRound("The title is on.", 60_000),
+    ];
+    await useChat.getState().send("Add a title that says Winter Blend.");
+    expect(since(mark)).toEqual(["round", "summary", "round"]);
+    expect(lastTurn().status).toBe("done");
+    expect(cardOf()).toBeUndefined();
+    expect(useChat.getState().error).toBeNull();
+  });
+
+  it("ends everything when Stop is pressed during that compaction: nothing more is sent, and the card says why", async () => {
+    await lastCounted77();
+    let started!: () => void;
+    const begun = new Promise<void>((resolve) => (started = resolve));
+    (compactConversation as Any).mockImplementation(
+      (_body: CompactBody, signal: AbortSignal) =>
+        new Promise((_resolve, reject) => {
+          journey.log.push("summary");
+          started();
+          signal.addEventListener("abort", () =>
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+          );
+        }),
+    );
+    script = [refusedUnsent(), textRound("never sent", 1)];
+    const sending = useChat.getState().send("Add a title that says Winter Blend.");
+    // The compaction begins after the refusal (a message that ends first never compacted).
+    await Promise.race([begun, sending]);
+    expect(useChat.getState().compacting).not.toBeNull();
+    journey.log.push("stop");
+    await useChat.getState().stop();
+    await sending;
+    await vi.waitFor(() => expect(useChat.getState().streaming).toBe(false));
+
+    expect(journey.log.slice(journey.log.indexOf("stop") + 1)).toEqual([]);
+    expect(script).toHaveLength(1);
+    expect(compactions()).toHaveLength(0);
+    expect(useChat.getState().compacting).toBeNull();
+    // What the person is left with is the refusal, from which they may still compact and retry.
+    expect(cardText(cardOf())).toMatch(/It wasn.t sent\./);
+    expect(useChat.getState().canRetry).toBe(true);
+  });
+
+  it("asks no question for that compaction in Ask mode (decision 15)", async () => {
+    useChat.setState({ mode: "default" });
+    await lastCounted77();
+    // What waits for the person at the moment the paid summary is asked for: a question would be waiting then.
+    const waiting: number[] = [];
+    (compactConversation as Any).mockImplementation(async (body: CompactBody) => {
+      waiting.push(useChat.getState().pending?.length ?? 0);
+      summaries.push(JSON.parse(JSON.stringify(body)));
+      journey.log.push("summary");
+      return summaryFor(body);
+    });
+    const mark = journey.log.length;
+    script = [refusedUnsent(), textRound("The title is on.", 60_000)];
+    await useChat.getState().send("Add a title that says Winter Blend.");
+    expect(since(mark)).toEqual(["round", "summary", "round"]);
+    expect(waiting).toEqual([0]);
+    expect(useChat.getState().pending ?? []).toEqual([]);
+    expect(lastTurn().status).toBe("done");
+  });
+});
+
+// Every round passes the one boundary where its request is built and sent (store/chat.ts, infer): the first of a message,
+// each step after tool calls, a round after Allow or Deny, after Continue and after Try again. On each, the server's
+// refusal of a chat the app measures under its line is met the same way.
+describe("on every kind of round", () => {
+  const STEP = Math.round(0.775 * WINDOW);
+
+  it("a step after a tool call", async () => {
+    await lastCounted77();
+    const mark = journey.log.length;
+    script = [
+      toolRound("c1", "get_timeline", {}, STEP),
+      refusedUnsent(),
+      textRound("The title is on.", 60_000),
+    ];
+    await useChat.getState().send("Look at the timeline, then add the title.");
+    expect(since(mark)).toEqual(["round", "tool get_timeline", "round", "summary", "round"]);
+    expect(lastTurn().status).toBe("done");
+    expect(cardOf()).toBeUndefined();
+  });
+
+  it.each(["Allow", "Deny"] as const)("the round after %s", async (answer) => {
+    useChat.setState({ mode: "default" });
+    await lastCounted77();
+    script = [toolRound("g1", "generate_image", { prompt: "a cup of espresso" }, STEP)];
+    await useChat.getState().send("Make a picture of a cup of espresso.");
+    expect(useChat.getState().pending?.map((p) => p.call_id)).toEqual(["g1"]);
+    const mark = journey.log.length;
+    script = [refusedUnsent(), textRound("Done.", 60_000)];
+    if (answer === "Allow") await useChat.getState().approve("g1");
+    else await useChat.getState().deny(undefined, "g1");
+    expect(since(mark)).toEqual([
+      ...(answer === "Allow" ? ["tool generate_image"] : []),
+      "round",
+      "summary",
+      "round",
+    ]);
+    expect(lastTurn().status).toBe("done");
+    expect(cardOf()).toBeUndefined();
+  });
+
+  it("the round after Continue", async () => {
+    useChat.setState({ mode: "default" }); // Ask: a turn checks in after 40 steps
+    await lastCounted77();
+    script = [timelineReads(40)];
+    await useChat.getState().send("Read every version of the timeline.");
+    expect(useChat.getState().canContinue).toBe(true);
+    const mark = journey.log.length;
+    script = [refusedUnsent(), textRound("Read them all.", 60_000)];
+    await useChat.getState().continueRun();
+    expect(since(mark)).toEqual(["round", "summary", "round"]);
+    expect(lastTurn().status).toBe("done");
+    expect(cardOf()).toBeUndefined();
+  });
+
+  it("the round after Try again", async () => {
+    await lastCounted77();
+    script = [failedRound];
+    await useChat.getState().send("Add a title that says Winter Blend.");
+    expect(useChat.getState().canRetry).toBe(true);
+    const mark = journey.log.length;
+    script = [refusedUnsent(), textRound("The title is on.", 60_000)];
+    await useChat.getState().retry();
+    expect(since(mark)).toEqual(["round", "summary", "round"]);
+    expect(lastTurn().status).toBe("done");
+    expect(cardOf()).toBeUndefined();
+  });
+});
+
+describe("a round refused as too long after its model call ran (charged)", () => {
+  it("is not sent again by itself; the text it showed stays; the card says it stopped part-way and what it cost", async () => {
+    await lastCounted77();
+    const mark = journey.log.length;
+    script = [stoppedPartWay(SHOWN, 2.35), textRound("never sent", 1)];
+    await useChat.getState().send("Plan the teaser.");
+
+    expect(since(mark)).toEqual(["round"]);
+    expect(summaries).toHaveLength(0);
+    const turn = lastTurn();
+    expect(turn.status).toBe("error");
+    // What the stream showed stays in the chat, whole, as the turn's own text (not a preview a turn's end wipes) ...
+    expect(turn.parts.filter((p) => p.kind === "text" && !p.partial).map((p) => p.text)).toEqual([
+      SHOWN.join(""),
+    ]);
+    // ... and in the chat's file.
+    const saved = (persistSessionSoon as Any).mock.calls.at(-1)[1];
+    expect(JSON.stringify(saved.requests.at(-1).response)).toContain(SHOWN[1]);
+    const text = cardText(cardOf());
+    expect(text).toMatch(/stopped part-way/);
+    expect(text).toMatch(/2\.35 credits/);
+    expect(text).not.toMatch(/wasn.t sent|was not sent|not sent|nothing was charged/i);
+    expect(text).not.toMatch(TOKEN_FIGURE);
+    // The chat's credits, as the ring's popover adds them up: the last round's 1 and this answer's 2.35.
+    expect(chatCredits(useChat.getState().session)).toBeCloseTo(3.35, 9);
+    // The person may compact and retry; nothing did it for them.
+    expect(useChat.getState().canRetry).toBe(true);
+  });
+
+  it("says the cost is not known when the server could not say, and still never that it was not sent", async () => {
+    await lastCounted77();
+    const mark = journey.log.length;
+    script = [stoppedPartWay(SHOWN), textRound("never sent", 1)];
+    await useChat.getState().send("Plan the teaser.");
+    expect(since(mark)).toEqual(["round"]);
+    expect(
+      lastTurn().parts.some((p) => p.kind === "text" && !p.partial && p.text === SHOWN.join("")),
+    ).toBe(true);
+    const text = cardText(cardOf());
+    expect(text).toMatch(/stopped part-way/);
+    expect(text).toMatch(/not known/);
+    expect(text).not.toMatch(/wasn.t sent|was not sent|not sent|nothing was charged|\d credits?/i);
+  });
+
+  it("is written again by Compact and retry: one summary, one request, and the new answer replaces the cut one", async () => {
+    await lastCounted77();
+    script = [stoppedPartWay(SHOWN, 2.35)];
+    await useChat.getState().send("Plan the teaser.");
+    const mark = journey.log.length;
+    script = [textRound("The whole plan: the hook, three beats, the logo.", 60_000)];
+    await useChat.getState().compactAndRetry();
+
+    expect(since(mark)).toEqual(["summary", "round"]);
+    expect(summaries.at(-1)?.trigger).toBe("retry");
+    const turn = lastTurn();
+    expect(turn.status).toBe("done");
+    expect(turn.parts.filter((p) => p.kind === "text").map((p) => p.text)).toEqual([
+      "The whole plan: the hook, three beats, the logo.",
+    ]);
+    // The round sent again is the one refused, exactly: the cut answer is not in what the model is sent.
+    expect(JSON.stringify(rounds.at(-1)!.transcript)).not.toContain(SHOWN[1]);
+  });
+});
+
+// The rule under every case above: whatever the server answers, one message costs at most one summary and two requests,
+// and a second request goes out only after a refusal that ran nothing and charged nothing.
+describe("one message, whatever the server answers", () => {
+  const answers = {
+    unsent: () => refusedUnsent(),
+    unsentHttp: () => ({
+      throws: new RoundHttpError(
+        413,
+        CONTEXT_TOO_LONG,
+        JSON.stringify({ detail: { error: CONTEXT_TOO_LONG } }),
+      ),
+    }),
+    charged: () => stoppedPartWay(SHOWN, 2.35),
+    unknown: () => stoppedPartWay(SHOWN),
+    failed: () => failedRound,
+    answered: () => textRound("Done.", 60_000),
+  };
+  type Answer = keyof typeof answers;
+  const arbAnswer = fc.constantFrom(...(Object.keys(answers) as Answer[]));
+
+  it("costs at most one summary and two requests; the second only after a refusal that charged nothing", async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.array(arbAnswer, { minLength: 3, maxLength: 3 }), async (given) => {
+        rounds.length = 0;
+        summaries.length = 0;
+        journey.log.length = 0;
+        resetHistoryModeSupport();
+        useChat.setState({
+          turns: longChat(),
+          session: null,
+          contextEstimate: null,
+          providerSnapshot: null,
+          streaming: false,
+          pending: null,
+          canRetry: false,
+          canContinue: false,
+          error: null,
+          compacting: null,
+          compactionNote: null,
+          restored: null,
+          rewind: null,
+          mode: "autopilot",
+        });
+        await lastCounted77();
+        const mark = journey.log.length;
+        script = given.map((a) => answers[a]());
+        await useChat.getState().send("Add a title that says Winter Blend.");
+        const started = since(mark);
+        expect(started.filter((x) => x === "summary").length).toBeLessThanOrEqual(1);
+        expect(started.filter((x) => x === "round").length).toBeLessThanOrEqual(2);
+        if (started.filter((x) => x === "round").length === 2)
+          expect(["unsent", "unsentHttp"]).toContain(given[0]);
+      }),
+      { numRuns: 25 },
     );
   });
 });

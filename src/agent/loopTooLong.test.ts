@@ -166,12 +166,95 @@ describe("an error round that refuses a request too long for the window", () => 
       input_tokens: 291_000,
       window: 272_000,
       compactable: true,
+      // Its figure is the app's own measure, and it cost nothing: nothing was sent.
+      by_app: true,
+      credits: 0,
     });
+    expect(error).not.toHaveProperty("ran");
     expect(error.error).toMatch(/291K/);
     expect(error.error).toMatch(/272K/);
     expect(error.error).toMatch(/wasn't sent/);
-    expect(h.onUsage).toHaveBeenCalledWith({}, undefined);
+    // Known to have cost nothing, so the chat's total of credits stays known (an absent charge would make it unknown).
+    expect(h.onUsage).toHaveBeenCalledWith({ credits: 0 }, undefined);
     expect(h.ended()).toEqual(["error"]);
+  });
+});
+
+// After the server's round 2 (art-daddy/Akaru#50) a refusal can come after a model call of the round ran: the reply was cut
+// at the reply reserve and the request that would continue it is over the window. That call was charged. The store must be
+// told so, with what the round booked, or its card says "It wasn't sent" of an answer that was written and paid for.
+describe("what the refusal cost", () => {
+  const ranContext = {
+    window: 272_000,
+    reply_reserve: 32_768,
+    input_tokens: 231_000,
+    continued: 1,
+  };
+  const tooLong = (fields: Record<string, unknown>) =>
+    errorRound({ error_code: CONTEXT_TOO_LONG, input_tokens: 290_000, window: 272_000, ...fields });
+
+  it("hands on the credits the round booked, and that a model call of it ran", async () => {
+    const h = harness([
+      tooLong({ usage: { input_tokens: 231_000, credits: 2.35 }, context: ranContext }),
+    ]);
+    await h.runner.start("Plan the teaser.");
+    expect(h.errors()).toStrictEqual([
+      {
+        error: TOO_LONG,
+        error_code: CONTEXT_TOO_LONG,
+        input_tokens: 290_000,
+        window: 272_000,
+        credits: 2.35,
+        ran: true,
+      },
+    ]);
+  });
+
+  it.each<[string, Record<string, unknown>, Record<string, unknown>]>([
+    [
+      "the window's account alone (the charge not known)",
+      { usage: {}, context: ranContext },
+      { ran: true },
+    ],
+    ["a charge alone", { usage: { credits: 0.4 } }, { credits: 0.4, ran: true }],
+    [
+      "the server's refusal before any call: nothing, and no account",
+      { usage: { credits: 0 } },
+      { credits: 0 },
+    ],
+    ["a charge that does not read", { usage: { credits: "2.35" } }, {}],
+    ["a charge below nothing", { usage: { credits: -1 } }, {}],
+    ["an account that does not read", { usage: {}, context: { window: "big" } }, {}],
+  ])("reads it from %s", async (_what, fields, said) => {
+    const h = harness([tooLong(fields)]);
+    await h.runner.start("Plan the teaser.");
+    expect(h.errors()).toStrictEqual([
+      {
+        error: TOO_LONG,
+        error_code: CONTEXT_TOO_LONG,
+        input_tokens: 290_000,
+        window: 272_000,
+        ...said,
+      },
+    ]);
+  });
+
+  it("adds neither to another error round, whatever it booked", async () => {
+    const h = harness([
+      errorRound({
+        error: "The AI provider had a problem and did not finish.",
+        error_code: "provider_timeout",
+        usage: { credits: 3 },
+        context: ranContext,
+      }),
+    ]);
+    await h.runner.start("hi");
+    expect(h.errors()).toStrictEqual([
+      {
+        error: "The AI provider had a problem and did not finish.",
+        error_code: "provider_timeout",
+      },
+    ]);
   });
 });
 
