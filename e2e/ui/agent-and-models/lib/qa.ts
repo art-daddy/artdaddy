@@ -107,6 +107,149 @@ export class AgentRig {
     return this.pane.getByText(text);
   }
 
+  // The message box's controls (the owner's design of 11 Dec 2026): the model and the "Effort ·
+  // Window" button inside the box, the permission mode and the context ring under it. Each opens a
+  // menu or a panel above it that covers part of the box, Send included: the helpers close what they
+  // open.
+
+  /** The model picker: a button that names the model ("Model: GPT-6 Luna"). */
+  get modelButton(): Locator {
+    return this.pane.getByRole("button", { name: /^Model: / });
+  }
+
+  /** The "Effort · Window" button beside it ("Effort and context size: Medium · 272K"). */
+  get effortButton(): Locator {
+    return this.pane.getByRole("button", { name: /^Effort and context size: / });
+  }
+
+  /** The permission mode under the box ("Permissions: Ask"). */
+  get modeButton(): Locator {
+    return this.pane.getByRole("button", { name: /^Permissions: / });
+  }
+
+  /** The effort and context size panel, while it is open. */
+  get effortPanel(): Locator {
+    return this.pane.getByRole("dialog", { name: "Effort and context size", exact: true });
+  }
+
+  /** One effort in the panel's Effort row ("None", "Low", "Medium", "High", "Extra high"). */
+  effortChoice(label: string): Locator {
+    return this.effortPanel
+      .getByRole("radiogroup", { name: "Effort", exact: true })
+      .getByRole("radio", { name: label, exact: true });
+  }
+
+  /** Open the model menu (unless it is open) and return it. */
+  async openModelMenu(): Promise<Locator> {
+    return this.openMenu(this.modelButton, "Model");
+  }
+
+  /** Choose a model by the name the menu shows ("GPT-6.1 Sol"): the menu closes, and the button
+   *  names it. */
+  async pickModel(label: string): Promise<void> {
+    const menu = await this.openModelMenu();
+    await menu.getByRole("menuitemradio", { name: label, exact: true }).click();
+    await expect(menu).toHaveCount(0);
+    await expect(this.modelButton).toHaveAccessibleName(`Model: ${label}`);
+  }
+
+  /** Choose a permission mode by its name ("Ask", "Auto"): the menu closes, and the button names it. */
+  async pickMode(label: string): Promise<void> {
+    const menu = await this.openMenu(this.modeButton, "Permissions");
+    await menu.getByRole("menuitemradio", { name: label, exact: true }).click();
+    await expect(menu).toHaveCount(0);
+    await expect(this.modeButton).toHaveAccessibleName(`Permissions: ${label}`);
+  }
+
+  /** Open the effort and context size panel (unless it is open) and return it. */
+  async openEffortPanel(): Promise<Locator> {
+    if (!(await this.effortPanel.isVisible())) await this.effortButton.click();
+    await expect(this.effortPanel).toBeVisible();
+    return this.effortPanel;
+  }
+
+  /** Close the effort panel with Escape. */
+  async closeEffortPanel(): Promise<void> {
+    await this.page.keyboard.press("Escape");
+    await expect(this.effortPanel).toHaveCount(0);
+  }
+
+  /** Choose an effort in the panel ("High"), then close the panel: the button names the effort. */
+  async pickEffort(label: string): Promise<void> {
+    await this.openEffortPanel();
+    await this.effortChoice(label).click();
+    await expect(this.effortChoice(label)).toBeChecked();
+    await this.closeEffortPanel();
+    await expect(this.effortButton).toHaveAccessibleName(
+      new RegExp(`^Effort and context size: ${escapeRegExp(label)} · `),
+    );
+  }
+
+  /** The context ring ("Context window: about 120K of 272K used (44%)"); it shows the percent. */
+  get contextRing(): Locator {
+    return this.pane.getByRole("button", { name: /^Context window: / });
+  }
+
+  /** The ring's details, while they are open. */
+  get contextDetails(): Locator {
+    return this.pane.getByRole("dialog", { name: "Context window", exact: true });
+  }
+
+  /** What the open details say this chat has used, in credits ("1.6"; "—" when it is not known). */
+  get chatCredits(): Locator {
+    return this.contextDetails
+      .getByText("Credits used by this chat", { exact: true })
+      .locator("xpath=following-sibling::*[1]");
+  }
+
+  /** Open the ring's details with a click (unless they are open) and return them. */
+  async openContextRing(): Promise<Locator> {
+    if (!(await this.contextDetails.isVisible())) await this.contextRing.click();
+    await expect(this.contextDetails).toBeVisible();
+    return this.contextDetails;
+  }
+
+  /** Close the ring's details with Escape. */
+  async closeContextRing(): Promise<void> {
+    await this.page.keyboard.press("Escape");
+    await expect(this.contextDetails).toHaveCount(0);
+  }
+
+  /** The "⟲ Restore Checkpoint" above the message `text` in the chat (every message sent with a project
+   *  open has one). */
+  checkpointOf(text: string): Locator {
+    return this.pane
+      .getByText(text, { exact: true })
+      .locator("xpath=ancestor::div[.//button[contains(., 'Restore Checkpoint')]][1]")
+      .getByRole("button", { name: "Restore Checkpoint" });
+  }
+
+  /** "Undo restore", in the bar above the box from a Restore Checkpoint until the next message. */
+  get undoRestoreButton(): Locator {
+    return this.pane.getByRole("button", { name: "Undo restore", exact: true });
+  }
+
+  /** Go back to before the message `text` with its Restore Checkpoint, as a person does, and wait until
+   *  the chat offers Undo restore: the timeline has been put back by then. */
+  async restoreCheckpoint(text: string): Promise<void> {
+    await this.checkpointOf(text).click();
+    await expect(this.undoRestoreButton).toBeVisible({ timeout: 15_000 });
+  }
+
+  /** Undo the last Restore Checkpoint from the bar above the box, and wait until the bar has gone. */
+  async undoRestore(): Promise<void> {
+    await this.undoRestoreButton.click();
+    await expect(this.undoRestoreButton).toHaveCount(0, { timeout: 15_000 });
+  }
+
+  /** Open a message-box menu named `name` with its button (unless it is open) and return it. */
+  private async openMenu(button: Locator, name: string): Promise<Locator> {
+    const menu = this.pane.getByRole("menu", { name, exact: true });
+    if (!(await menu.isVisible())) await button.click();
+    await expect(menu).toBeVisible();
+    return menu;
+  }
+
   /** The id of the open project, from the route (`/p/<id>`). */
   projectId(): string {
     const m = /\/p\/([^/?#]+)/.exec(this.page.url());
@@ -173,7 +316,7 @@ export class AgentRig {
   async attach(fixture: string): Promise<void> {
     const page = await this.shell.addMedia(fixture);
     this.shell.pickFiles([page]);
-    await this.page.getByTitle("Attach images, video, or audio").click();
+    await this.page.getByTitle("Attach", { exact: true }).click();
     const name = page.split("/").pop()!;
     await expect(this.pane.getByText(name, { exact: true })).toBeVisible({ timeout: 20_000 });
   }
@@ -345,6 +488,10 @@ function summarize(body: unknown): unknown {
       typeof v === "string" && v.length > 400 ? `${v.slice(0, 400)}… (${v.length} chars)` : v,
     ),
   );
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 export { expect };
