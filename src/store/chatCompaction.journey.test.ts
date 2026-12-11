@@ -9,15 +9,18 @@
 //   - Stop during the summary call leaves the chat exactly as it was and sends nothing more;
 //   - Stop with an approval waiting and a compaction asked for starts nothing billed after it (review of #182, finding 1);
 //   - a typed message that begins with the app note's words stays the person's after a reopen (finding 2);
-//   - a long chat no round has measured is compacted or refused before anything is sent (finding 3).
+//   - a long chat no round has measured is compacted or refused before anything is sent (finding 3);
+//   - a compacted chat that an older server answers is measured as that server is sent it, whole, on every kind of round
+//     (round 2 of the review): refused with the card and nothing sent when it cannot fit, sent when it can.
+import fc from "fast-check";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
 /** Everything that would reach a paid or outside service, in the order it was started: a tool dispatched, a model round
- *  sent, a summary asked for, and the person's Stop between them. */
-const journey = vi.hoisted(() => ({ log: [] as string[] }));
+ *  sent, a summary asked for, and the person's Stop between them. `timelineChars`: how long a timeline read comes back. */
+const journey = vi.hoisted(() => ({ log: [] as string[], timelineChars: 0 }));
 vi.mock("../tools/host", () => ({
   openToolHost: vi.fn((id: string) => ({
     projectId: id,
@@ -26,7 +29,12 @@ vi.mock("../tools/host", () => ({
       name === "get_timeline" || name === "add_text_clips" || name === "generate_image",
     run: vi.fn(async (name: string) => {
       journey.log.push(`tool ${name}`);
-      if (name === "get_timeline") return { ok: true, timeline: { tracks: [] } };
+      if (name === "get_timeline")
+        return {
+          ok: true,
+          timeline: { tracks: [] },
+          ...(journey.timelineChars ? { notes: "n".repeat(journey.timelineChars) } : {}),
+        };
       if (name === "generate_image") return { ok: true, media_ref: "media_cup" };
       return { ok: true, clip_ids: ["c9"] };
     }),
@@ -47,7 +55,15 @@ vi.mock("./transcriptFile", () => ({
 }));
 
 import { compactConversation, inferRoundStreaming } from "../agent/api";
-import { CONTEXT_TOO_LONG, LEAD_HEAD, isTooLongPart } from "../agent/compaction";
+import {
+  CONTEXT_TOO_LONG,
+  DEFAULT_OVERHEAD_TOKENS,
+  FRAME_TOKENS,
+  LEAD_HEAD,
+  TEXT_BYTES_PER_TOKEN,
+  isTooLongPart,
+  utf8Length,
+} from "../agent/compaction";
 import { RoundHttpError } from "../agent/failureCopy";
 import { resetHistoryModeSupport, useChat } from "./chat";
 import type { Turn } from "./chatTranscript";
@@ -60,12 +76,17 @@ const WINDOW = 272_000;
 
 type Body = {
   round_input: { user_text?: string; tool_results?: Array<{ call_id: string }> };
+  attachments?: unknown[];
+  provider_snapshot?: Record<string, unknown> | null;
+  history_mode?: string;
+  history_frames?: unknown[];
   transcript: {
     requests: Array<{
       id: string;
       message?: { text?: string };
       response?: unknown[];
       undone?: boolean;
+      checkpoint?: unknown;
     }>;
   };
 };
@@ -183,6 +204,7 @@ beforeEach(() => {
   rounds.length = 0;
   summaries.length = 0;
   journey.log.length = 0;
+  journey.timelineChars = 0;
   script = [];
   resetHistoryModeSupport();
   (inferRoundStreaming as Any).mockImplementation(async (body: Body) => {
@@ -716,5 +738,376 @@ describe("a Restore Checkpoint across a compaction, and Undo restore", () => {
     expect(sent[0]).toBe(`compaction-${id}`);
     expect(rounds.at(-1)!.transcript.requests.find((r) => r.id === turnId)?.undone).toBe(false);
     expect(sent).not.toContain("t1");
+  });
+});
+
+// Review of #182, round 2: a server that does not rebuild the model's input from the transcript (an older one) is sent
+// the chat as it is, every turn in full, whatever a compaction made of it earlier. That is the request it is given and
+// bills, so that is the request the size check measures. Such a server is never asked for a summary: a chat that cannot
+// fit there gets the card and nothing is sent, and one that fits still goes.
+
+/** `count` turns, each reading a different interview's transcript of about `chars` characters. */
+function interviews(count: number, chars: number): Turn[] {
+  return Array.from({ length: count }, (_, i): Turn => {
+    const word = `interview${i} `;
+    return {
+      id: `iv${i}`,
+      userText: `Read interview ${i}.`,
+      attachments: [],
+      status: "done",
+      parts: [
+        {
+          kind: "tool_call",
+          call_id: `iv${i}`,
+          name: "get_transcript",
+          args: { media_ref: `m${i}` },
+          round: i,
+        },
+        {
+          kind: "tool_result",
+          call_id: `iv${i}`,
+          name: "get_transcript",
+          model_result: { ok: true, words: word.repeat(Math.ceil(chars / word.length)) },
+        },
+        { kind: "text", text: `Read interview ${i}.` },
+      ],
+    };
+  });
+}
+const wordsOf = (i: number) => `interview${i} interview${i} `;
+
+/** An older server's answer: no client history mode and no window, and the chain it keeps on its side. */
+const older = (dto: Record<string, unknown>) => ({
+  ...dto,
+  history_mode: undefined,
+  context: undefined,
+  provider_snapshot: { previous_response_id: "resp_older" },
+});
+
+const failedRound = {
+  kind: "error",
+  pending_calls: [],
+  final_text: "",
+  error: "The AI service had a problem.",
+  finish_reason: "",
+  usage: {},
+  provider_snapshot: {},
+};
+
+/** One round that reads the timeline `n` times. */
+const timelineReads = (n: number) => ({
+  ...toolRound("v0", "get_timeline", {}, 0),
+  pending_calls: Array.from({ length: n }, (_, k) => ({
+    call_id: `v${k}`,
+    name: "get_timeline",
+    arguments: { version: k },
+  })),
+});
+
+/** Close the chat and open it again from what the app saved: the chain the provider kept is not carried over. */
+async function reopen(): Promise<void> {
+  const saved = (persistSessionSoon as Any).mock.calls.at(-1)[1];
+  (loadClientSession as Any).mockResolvedValue({
+    ...JSON.parse(JSON.stringify(saved)),
+    providerSnapshot: null,
+  });
+  await useChat.getState().load("p1");
+}
+
+/** The chat compacted by hand where a summary can be made, then its next message answered by an older server. */
+async function compactedThenOlder(chat: Turn[]): Promise<void> {
+  useChat.setState({ turns: chat, session: null, contextEstimate: null });
+  expect(await useChat.getState().compactNow()).toBe(true);
+  script = [older(textRound("On it.", 1_000))];
+  await useChat.getState().send("Go on.");
+  expect(rounds.at(-1)?.history_mode).toBe("client");
+  expect(useChat.getState().turns.at(-1)?.status).toBe("done");
+}
+
+describe("a compacted chat that an older server answers", () => {
+  it("refuses the next message with the card, and sends nothing, once the reopened chat cannot fit whole", async () => {
+    await compactedThenOlder(interviews(8, 190_000));
+    await reopen();
+    const mark = journey.log.length;
+    await useChat.getState().send("Continue.");
+
+    // Nothing paid was started: no round, and no summary (an older server is never asked for one).
+    expect(journey.log.slice(mark)).toEqual([]);
+    const last = useChat.getState().turns.at(-1)!;
+    expect(last.status).toBe("error");
+    const card = last.parts.find(isTooLongPart);
+    expect(card).toMatchObject({
+      error_code: CONTEXT_TOO_LONG,
+      window: WINDOW,
+      compactable: false,
+    });
+    // Its figure is the request an older server is given: every transcript in full, not the summary standing for them.
+    expect(Number(card?.input_tokens)).toBeGreaterThan((8 * 190_000) / 4);
+    expect(useChat.getState().error).toBeNull();
+  });
+
+  it("refuses Retry and Compact and retry the same way: no round and no summary", async () => {
+    await compactedThenOlder(interviews(8, 190_000));
+    await reopen();
+    // What an older server would answer, were anything sent.
+    script = [older(failedRound), older(failedRound), older(failedRound)];
+    const mark = journey.log.length;
+    await useChat.getState().send("Continue.");
+    expect(useChat.getState().canRetry).toBe(true);
+    await useChat.getState().retry();
+    expect(useChat.getState().canRetry).toBe(true);
+    await useChat.getState().compactAndRetry();
+
+    expect(journey.log.slice(mark)).toEqual([]);
+    const last = useChat.getState().turns.at(-1)!;
+    expect(last.status).toBe("error");
+    expect(last.parts.filter(isTooLongPart)).toEqual([
+      expect.objectContaining({ error_code: CONTEXT_TOO_LONG, compactable: false }),
+    ]);
+  });
+
+  it("refuses the round after Continue the same way, with the chain an older server keeps", async () => {
+    useChat.setState({ mode: "default" }); // Ask: a turn checks in after 40 steps
+    await compactedThenOlder(interviews(4, 200_000));
+    // The whole chat fits, so the message goes out as it is; its 40 reads of the timeline come back long, and the turn
+    // checks in before it sends them.
+    journey.timelineChars = 6_000;
+    script = [older(timelineReads(40)), older(textRound("never sent", 1))];
+    await useChat.getState().send("Read every version of the timeline.");
+    expect(rounds.at(-1)?.history_mode).toBeUndefined();
+    expect(rounds.at(-1)?.provider_snapshot).toEqual({ previous_response_id: "resp_older" });
+    expect(useChat.getState().canContinue).toBe(true);
+
+    const mark = journey.log.length;
+    await useChat.getState().continueRun();
+    expect(journey.log.slice(mark)).toEqual([]);
+    expect(useChat.getState().turns.at(-1)!.parts.find(isTooLongPart)).toMatchObject({
+      error_code: CONTEXT_TOO_LONG,
+      window: WINDOW,
+      compactable: false,
+    });
+  });
+
+  it("still sends a chat that fits, every turn in full, the timelines saved with it not counted", async () => {
+    useChat.setState({ turns: [] });
+    script = [older(textRound("Hello.", 1_000))];
+    await useChat.getState().send("Hi.");
+    // Three reads; each turn keeps the timeline before and after it, as every turn does (a big project's are big). The
+    // model never reads those.
+    const timeline = (i: number) => ({ tracks: [{ id: `v${i}`, note: "x".repeat(300_000) }] }) as Any;
+    const chat = interviews(3, 100_000).map((t, i) => ({
+      ...t,
+      checkpoint: timeline(i),
+      timelineAfter: timeline(i + 1),
+    }));
+    useChat.setState((s) => ({ turns: [...s.turns, ...chat] }));
+    script = [older(textRound("Carrying on.", 1_000))];
+    await useChat.getState().send("Continue.");
+
+    expect(rounds).toHaveLength(2);
+    const body = rounds[1];
+    expect(body.history_mode).toBeUndefined();
+    const sent = JSON.stringify(body.transcript);
+    for (let i = 0; i < 3; i++) expect(sent).toContain(wordsOf(i));
+    expect(useChat.getState().turns.at(-1)?.status).toBe("done");
+  });
+
+  it("on a server that rebuilds the history, the same chat compacts and goes out within the window", async () => {
+    useChat.setState({ turns: [] });
+    script = [textRound("Hello.", 35_100)];
+    await useChat.getState().send("Hi.");
+    useChat.setState((s) => ({ turns: [...s.turns, ...interviews(8, 190_000)] }));
+    script = [textRound("Carrying on from interview 7.", 60_000)];
+    const mark = journey.log.length;
+    await useChat.getState().send("Continue.");
+
+    expect(journey.log.slice(mark)).toEqual(["summary", "round"]);
+    const body = rounds.at(-1)!;
+    expect(body.history_mode).toBe("client");
+    expect(body.transcript.requests[0].message?.text?.startsWith(LEAD_HEAD)).toBe(true);
+    const sent = JSON.stringify(body.transcript);
+    for (let i = 0; i < 8; i++) expect(sent).not.toContain(wordsOf(i));
+    expect(DEFAULT_OVERHEAD_TOKENS + Math.ceil(sent.length / 4)).toBeLessThanOrEqual(WINDOW);
+    expect(useChat.getState().turns.at(-1)?.status).toBe("done");
+  });
+});
+
+// The rule under the cases above, for any chat and any server: the figure the size check gives when it refuses a round is
+// the size of the very request that goes out when the round fits. A size is the server's rough count, as the app counts
+// it before any real count (agent/compaction.ts): the fixed part, the text's UTF-8 bytes / 4 and 500 for each picture. A
+// server that rebuilds the history reads the transcript and its pictures; an older one the transcript, the round's own
+// input and its pictures; before a server has said which it is, the larger counts. Turns taken back, and the timelines a
+// turn keeps, are never read by the model.
+describe("what the size check measures is the request that goes out", () => {
+  type Server = "client" | "legacy" | "unknown";
+  const HUGE = 50_000_000;
+  const quarter = (v: unknown) =>
+    Math.ceil(
+      utf8Length(JSON.stringify(v, (k, x) => (k === "encrypted_content" ? "" : x)) ?? "") /
+        TEXT_BYTES_PER_TOKEN,
+    );
+  function sizeOf(body: Body, server: Server): number {
+    const read = body.transcript.requests
+      .filter((r) => !r.undone)
+      .map(({ checkpoint: _checkpoint, ...r }) => r);
+    const frames = (list: unknown[] | undefined) => (list?.length ?? 0) * FRAME_TOKENS;
+    const asHistory = DEFAULT_OVERHEAD_TOKENS + quarter(read) + frames(body.history_frames);
+    const asOlder =
+      DEFAULT_OVERHEAD_TOKENS + quarter(read) + quarter(body.round_input) + frames(body.attachments);
+    if (server === "client") return asHistory;
+    return server === "legacy" ? asOlder : Math.max(asHistory, asOlder);
+  }
+  const sessionWith = (window: number) =>
+    ({
+      cost_usd: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      reasoning_tokens: 0,
+      approval_mode: "autopilot",
+      finished: true,
+      pending: false,
+      context: { window, reply_reserve: 32_768, input_tokens: 0 },
+    }) as Any;
+
+  const arbTurn = fc.record({
+    words: fc.string({ unit: "grapheme", maxLength: 60 }),
+    /** How long the turn's read came back, in characters. */
+    read: fc.integer({ min: 200, max: 40_000 }),
+    undone: fc.boolean(),
+    /** How long the timeline the turn keeps is, in characters (none: it kept none). */
+    timeline: fc.option(fc.integer({ min: 1, max: 30_000 }), { nil: null }),
+  });
+  const arbCase = fc.record({
+    turns: fc.array(arbTurn, { minLength: 1, maxLength: 4 }),
+    /** The turn a summary was made in, still in force unless that turn was taken back. */
+    summaryAt: fc.option(fc.nat(3), { nil: null }),
+    server: fc.constantFrom<Server>("client", "legacy", "unknown"),
+    chain: fc.boolean(),
+    message: fc.string({ unit: "grapheme", minLength: 1, maxLength: 8_000 }),
+  });
+  type Case = typeof arbCase extends fc.Arbitrary<infer T> ? T : never;
+
+  function chatOf(c: Case): Turn[] {
+    const turns = c.turns.map(
+      (t, i): Turn => ({
+        id: `p${i}`,
+        userText: `Step ${i}: ${t.words}`,
+        attachments: [],
+        status: "done",
+        undone: t.undone,
+        ...(t.timeline ? { checkpoint: { tracks: [{ id: "v", note: "t".repeat(t.timeline) }] } as Any } : {}),
+        parts: [
+          {
+            kind: "tool_call",
+            call_id: `p${i}`,
+            name: "get_transcript",
+            args: { media_ref: `m${i}` },
+            round: i,
+          },
+          {
+            kind: "tool_result",
+            call_id: `p${i}`,
+            name: "get_transcript",
+            model_result: { ok: true, words: `w${i} `.repeat(Math.ceil(t.read / 3)) },
+          },
+          { kind: "text", text: `Done ${i}.` },
+          ...(c.summaryAt === i
+            ? [
+                {
+                  kind: "compaction",
+                  id: `s${i}`,
+                  method: "summary",
+                  trigger: "auto",
+                  cleared: [],
+                  summary_text: "The person is cutting a promo from their interviews.",
+                  before_tokens: 1,
+                  after_tokens: 1,
+                  at: "2026-12-11T10:00:00.000Z",
+                },
+              ]
+            : []),
+        ],
+      }),
+    );
+    // The person took the latest compaction back: nothing compacts by itself, so both sends build the same request.
+    turns.push({
+      id: "pz",
+      userText: "Thanks.",
+      attachments: [],
+      status: "done",
+      parts: [
+        { kind: "text", text: "Ok." },
+        {
+          kind: "compaction",
+          id: "off",
+          method: "cleared",
+          trigger: "auto",
+          cleared: [],
+          before_tokens: 1,
+          after_tokens: 1,
+          undone: true,
+        },
+      ],
+    });
+    return turns;
+  }
+
+  it("for any chat and any server, the refusal's figure is the size of the request that goes out when it fits", async () => {
+    await fc.assert(
+      fc.asyncProperty(arbCase, async (c) => {
+        rounds.length = 0;
+        summaries.length = 0;
+        journey.log.length = 0;
+        resetHistoryModeSupport();
+        const idle = {
+          streaming: false,
+          pending: null,
+          canRetry: false,
+          canContinue: false,
+          error: null,
+          compacting: null,
+          compactionNote: null,
+          restored: null,
+          rewind: null,
+        };
+        useChat.setState({
+          ...idle,
+          turns: [],
+          session: sessionWith(HUGE),
+          contextEstimate: null,
+          providerSnapshot: null,
+        });
+        const answer = { ...textRound("Done.", 0), context: undefined };
+        // The server says what it is with its first answer; one that has not answered yet has not said.
+        if (c.server !== "unknown") {
+          script = [c.server === "client" ? answer : older(answer)];
+          await useChat.getState().send("Hi.");
+        }
+        const start = {
+          ...idle,
+          turns: [...useChat.getState().turns, ...chatOf(c)],
+          providerSnapshot: c.chain ? { previous_response_id: "resp_1" } : null,
+        };
+        const message = `Go on. ${c.message}`;
+
+        // A window nothing fits in: the round is refused, nothing goes out, and the card gives what was measured.
+        useChat.setState({ ...start, session: sessionWith(1) });
+        const before = rounds.length;
+        await useChat.getState().send(message);
+        expect(rounds).toHaveLength(before);
+        const card = useChat.getState().turns.at(-1)!.parts.find(isTooLongPart);
+        expect(card).toMatchObject({ compactable: c.server !== "legacy" });
+
+        // A window everything fits in: the same request goes out, and it is the size the card gave.
+        useChat.setState({ ...start, session: sessionWith(HUGE) });
+        script = [c.server === "legacy" ? older(answer) : answer];
+        await useChat.getState().send(message);
+        expect(rounds).toHaveLength(before + 1);
+        const size = sizeOf(rounds.at(-1)!, c.server);
+        // Within the rounding of each part of the count.
+        expect(Math.abs(Number(card?.input_tokens) - size)).toBeLessThanOrEqual(2);
+      }),
+      { numRuns: 40 },
+    );
   });
 });
