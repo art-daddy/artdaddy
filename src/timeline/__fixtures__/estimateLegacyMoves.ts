@@ -70,8 +70,9 @@ export function onePassOnChip(
 /** Whether the segments' population reaches a case: the dialog's estimate of an export the planner draws in segments. Written from the rule
  *  (exportSegments.ts and its design), not from the code that applies it: Fast on an AMD chip at a picture a size class stands for; an export
  *  the Automatic policy streams (the golden recorded the streamed engine for it, or it has more than 32 sources); longer than one part of the
- *  streamed engine (a minute of its whole frames a second); a whole frame rate, delivered at that rate; and its segments (0.3 bits a delivered
- *  pixel) and its sound (64-bit stereo at 48 kHz) within 12 GB of scratch. */
+ *  streamed engine (a minute of its whole frames a second); a whole frame rate of 4 frames a second or more (below it a slideshow keeps
+ *  today's path: the owner's choice of 11 Dec 2026), delivered at that rate; and its segments (0.3 bits a delivered pixel) and its sound
+ *  (64-bit stereo at 48 kHz) within 12 GB of scratch. */
 export function segmentsOnChip(
   entry: {
     call: "dialog" | "export";
@@ -94,7 +95,7 @@ export function segmentsOnChip(
     (entry.engine === "partition-pipes-v1" || workload.visualClips + workload.audioClips > 32) &&
     frames > fps * 60 &&
     Number.isInteger(workload.fps) &&
-    workload.fps > 0 &&
+    workload.fps >= 4 &&
     output.fps === workload.fps &&
     scratch <= SEGMENT_SCRATCH_BYTES
   );
