@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 
 import { DECODED_FRAME_FIELD } from "./decodedFrames";
 import { DECODER_SHARE, FFMPEG_AUTO_THREADS, FRAMES_PER_THREAD } from "./decoderBudget";
+import type { ChipMaker } from "./exportEncoder";
 import { deliveredPicture, dialogCalibrationEngine } from "./exportOptions";
 import { GIB, ceilingBytes } from "./exportPlan";
 import { SEGMENTS_AT_ONCE } from "./exportSegments";
@@ -61,6 +62,33 @@ function cuts(count: number, each: number, canvas = VERTICAL): Timeline {
             timeline_out: count * each,
           },
         ],
+      },
+    ],
+  } as Any as Timeline;
+}
+
+/** Two clips of `seconds` each from two sources, one after the other, with no sound: the chip smoke's projects of two looks across a part's end
+ *  (chipOnePass.smoke.e2e.ts `twoLooks`, two 31-second clips at one frame a second on a 4K canvas). */
+function twoClips(
+  seconds: number,
+  canvas: { width: number; height: number; fps: number },
+): Timeline {
+  return {
+    canvas,
+    tracks: [
+      {
+        id: "video",
+        kind: "video",
+        z: 0,
+        clips: [0, 1].map((index) => ({
+          id: `look${index}`,
+          kind: "video",
+          media_ref: `/clips/look${index}.mp4`,
+          source_in: 0,
+          source_out: seconds,
+          timeline_in: index * seconds,
+          timeline_out: (index + 1) * seconds,
+        })),
       },
     ],
   } as Any as Timeline;
@@ -319,6 +347,35 @@ describe("everything outside the rule keeps today's plan", () => {
         }
       }
   });
+
+  it("a long slideshow below 4 frames a second (1, 2, 3 and 3.99), with the switch on, the chip smoke's 4K projects at one a second among them", () => {
+    // The owner's choice of 11 Dec 2026 (art-daddy/backlog#474, option A with (c)): an export below 4 frames a second, as the project states
+    // its rate, keeps today's path whatever the switch and the rest of the rule say. The same projects at 4 a second are drawn in segments, so
+    // the rate alone keeps these on today's plan.
+    const fourK = (fps: number) => ({ width: 3840, height: 2160, fps });
+    const projects: Array<[string, (fps: number) => Timeline, Any]> = [
+      ["HD, 41 sources, 80 s", (fps) => cuts(40, 2, { ...VERTICAL, fps }), DELIVERABLE],
+      ["4K, 11 sources, 80 s", (fps) => cuts(10, 8, fourK(fps)), DELIVERABLE],
+      [
+        "4K, two clips of 31 s, to 480p",
+        (fps) => twoClips(31, fourK(fps)),
+        { ...DELIVERABLE, resolution: "480p" },
+      ],
+    ];
+    for (const [name, at, options] of projects) {
+      expect(
+        build(at(4), options).segments?.count,
+        `${name} at 4: drawn in segments`,
+      ).toBeGreaterThan(1);
+      for (const fps of [1, 2, 3, 3.99])
+        for (const switched of [options, { ...options, segments: true }]) {
+          const plan = today(at(fps), switched);
+          expect(plan.transport, `${name} at ${fps}: streamed`).toBe("partition-pipes-v1");
+          expect(plan.steps!.length, `${name} at ${fps}: in more than one part`).toBeGreaterThan(1);
+          expect(plan.encoder, `${name} at ${fps}: on the chip`).toBe("chip-amd");
+        }
+    }
+  });
 });
 
 describe("the ways back from a segmented export are today's commands", () => {
@@ -474,6 +531,29 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
       cuts(10, 120, fourK(30)),
       DELIVERABLE,
     ],
+    // A slideshow below 4 frames a second keeps today's path (the owner's choice of 11 Dec 2026); at 4 the same project is drawn in segments.
+    [
+      "HD, 41 sources, 80 s at 3, AMD (a slideshow)",
+      cuts(40, 2, { ...VERTICAL, fps: 3 }),
+      DELIVERABLE,
+    ],
+    [
+      "HD, 41 sources, 80 s at 3.99, AMD (a slideshow)",
+      cuts(40, 2, { ...VERTICAL, fps: 3.99 }),
+      DELIVERABLE,
+    ],
+    ["HD, 41 sources, 80 s at 4, AMD", cuts(40, 2, { ...VERTICAL, fps: 4 }), DELIVERABLE],
+    ["4K, 11 sources, 80 s at 1, AMD (a slideshow)", cuts(10, 8, fourK(1)), DELIVERABLE],
+    [
+      "4K, two clips of 31 s at 1, AMD, to 480p (a slideshow)",
+      twoClips(31, fourK(1)),
+      { ...DELIVERABLE, resolution: "480p" },
+    ],
+    [
+      "4K, two clips of 31 s at 4, AMD, to 480p",
+      twoClips(31, fourK(4)),
+      { ...DELIVERABLE, resolution: "480p" },
+    ],
   ];
 
   it.each(rows)("%s", (_name, timeline, options) => {
@@ -509,5 +589,48 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
     const twenty = of("4K, 11 sources, 20 min, AMD (past the scratch with its sound)");
     expect(twenty.transport).toBe("partition-pipes-v1");
     expect(twenty.segments).toBeUndefined();
+  });
+
+  it("holds a slideshow below 4 frames a second on today's streamed export, read by the dialog as any export outside the rule, and the same project at 4 in segments", () => {
+    const sides: Array<[string, boolean]> = [
+      ["HD, 41 sources, 80 s at 3, AMD (a slideshow)", false],
+      ["HD, 41 sources, 80 s at 3.99, AMD (a slideshow)", false],
+      ["4K, 11 sources, 80 s at 1, AMD (a slideshow)", false],
+      ["4K, two clips of 31 s at 1, AMD, to 480p (a slideshow)", false],
+      ["HD, 41 sources, 80 s at 4, AMD", true],
+      ["4K, two clips of 31 s at 4, AMD, to 480p", true],
+    ];
+    /** What the dialog reads for a row's project on a maker's chip, and the plan the planner makes of it. */
+    const of = (name: string) => {
+      const [, timeline, options] = rows.find(([row]) => row === name)!;
+      const plan = build(timeline, options);
+      const output = deliveredPicture(plan.workload, {
+        resolution: options.resolution,
+        fps: options.fps ?? null,
+      });
+      const read = (chip: ChipMaker) =>
+        dialogCalibrationEngine(plan.workload, output, options.mode, { chip });
+      return { plan, read };
+    };
+    for (const [name, segmented] of sides) {
+      const { plan, read } = of(name);
+      expect(plan.segments !== undefined, `${name}: drawn in segments`).toBe(segmented);
+      expect(plan.transport, `${name}: today's streamed export`).toBe(
+        segmented ? undefined : "partition-pipes-v1",
+      );
+      expect(read("amd") === "segments-v1", `${name}: the dialog reads segmented runs`).toBe(
+        segmented,
+      );
+      // Outside the rule the dialog reads what it reads for the same project on a maker segments are not measured on (exportOptions.ts
+      // `dialogCalibrationEngine`): the streamed export for one streamed for its picture, one pass for one streamed only for its many
+      // sources, as before phase 3.
+      if (!segmented) expect(read("amd"), `${name}: as outside the rule`).toBe(read("nvidia"));
+    }
+    // The 4K slideshows, streamed for their picture: the dialog reads the streamed export the planner makes of them.
+    for (const name of [
+      "4K, 11 sources, 80 s at 1, AMD (a slideshow)",
+      "4K, two clips of 31 s at 1, AMD, to 480p (a slideshow)",
+    ])
+      expect(of(name).read("amd"), name).toBe(of(name).plan.selection?.backend);
   });
 });

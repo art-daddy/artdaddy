@@ -72,6 +72,15 @@ const BREAKS: ReadonlyArray<[SegmentRefusal, Partial<SegmentFacts>]> = [
   ["frame_rate", { canvasFps: 23.976, fps: 23, outFps: 23 }],
   // The render's clock and the project's rate disagreeing at all.
   ["frame_rate", { canvasFps: 25 }],
+  // A slideshow: a long project below 4 frames a second, at a whole rate the render draws as it states (the owner's choice of 11 Dec 2026).
+  ["slideshow", { fps: 3, canvasFps: 3, outFps: 3 }],
+  ["slideshow", { fps: 2, canvasFps: 2, outFps: 2 }],
+  ["slideshow", { fps: 1, canvasFps: 1, outFps: 1 }],
+  // The chip smoke's 4K projects at one frame a second: two clips of 31 s in two parts, delivered at 480p.
+  [
+    "slideshow",
+    { fps: 1, canvasFps: 1, outFps: 1, frames: 62, parts: 2, width: 854, height: 480 },
+  ],
   ["scratch", { width: 7680, height: 4320, frames: 30 * 60 * 30 }],
 ];
 
@@ -87,19 +96,19 @@ const anyFactsArb: fc.Arbitrary<SegmentFacts> = fc.record({
   switchedOff: fc.boolean(),
   encoder: fc.constantFrom("chip" as const, "processor" as const),
   maker: fc.constantFrom(null, ...CHIP_MAKERS),
-  fps: fc.constantFrom(0, 1, 23.976, 24, 25, 29.97, 30, 50, 60, 120),
-  canvasFps: fc.constantFrom(0, 1, 23.976, 24, 25, 29.97, 30, 50, 59.94, 60, 120),
-  outFps: fc.constantFrom(1, 24, 25, 30, 50, 60, 120),
+  fps: fc.constantFrom(0, 1, 2, 3, 4, 23.976, 24, 25, 29.97, 30, 50, 60, 120),
+  canvasFps: fc.constantFrom(0, 1, 2, 3, 3.99, 4, 23.976, 24, 25, 29.97, 30, 50, 59.94, 60, 120),
+  outFps: fc.constantFrom(1, 2, 3, 4, 24, 25, 30, 50, 60, 120),
   frames: fc.integer({ min: 1, max: 4 * 60 * 60 * 60 }),
   width: fc.integer({ min: 16, max: 7680 }),
   height: fc.integer({ min: 16, max: 4320 }),
   sound: fc.boolean(),
 });
 
-/** An export the design admits, of any whole rate, length over a minute, picture, number of parts and sound. */
+/** An export the design admits, of any whole rate from 4 frames a second, length over a minute, picture, number of parts and sound. */
 const admittedArb: fc.Arbitrary<SegmentFacts> = fc
   .record({
-    fps: fc.constantFrom(1, 24, 25, 30, 50, 60, 120),
+    fps: fc.constantFrom(4, 5, 24, 25, 30, 50, 60, 120),
     minutes: fc.double({ min: 1.0001, max: 20, noNaN: true }),
     parts: fc.integer({ min: 2, max: 200 }),
     width: fc.integer({ min: 16, max: 1920 }),
@@ -146,6 +155,8 @@ function admitted(facts: SegmentFacts): boolean {
     facts.canvasFps > 0 &&
     facts.fps === facts.canvasFps &&
     facts.outFps === facts.fps &&
+    // Not a slideshow: 4 frames a second or more, as the project states its rate (the owner's choice of 11 Dec 2026).
+    facts.canvasFps >= 4 &&
     segmentScratchBytes(facts) <= SEGMENT_SCRATCH_BYTES
   );
 }
@@ -217,6 +228,35 @@ describe("which exports are drawn in segments", () => {
           // Long enough at the render's count: the rate is what refuses it.
           if (fps > 0 && counted.frames > fps * STREAMED_PART_SECONDS)
             expect(refusal, JSON.stringify(counted)).toBe("frame_rate");
+        },
+      ),
+      { numRuns: 500 },
+    );
+  });
+
+  it("never segments a slideshow, a long project below 4 frames a second at any rate, whole or not, and segments the same export at 4", () => {
+    // The owner's choice of 11 Dec 2026 (art-daddy/backlog#474, option A with (c)): such an export keeps today's path whatever else holds.
+    fc.assert(
+      fc.property(
+        admittedArb,
+        fc.constantFrom(1, 2, 3),
+        fc.constantFrom(0.5, 1.5, 2.997, 3.5, 3.99),
+        (facts, whole, fractional) => {
+          // The same export, as long, at another rate the project states: the render counts its whole part and delivers that.
+          const seconds = facts.frames / facts.fps;
+          const at = (rate: number): SegmentFacts => {
+            const counted = Math.trunc(rate);
+            return {
+              ...facts,
+              fps: counted,
+              canvasFps: rate,
+              outFps: counted,
+              frames: Math.ceil(seconds * counted),
+            };
+          };
+          expect(segmentRefusal(at(whole)), `${whole} a second`).toBe("slideshow");
+          expect(segmentRefusal(at(fractional)), `${fractional} a second`).not.toBeNull();
+          expect(segmentRefusal(at(4)), "4 a second").toBeNull();
         },
       ),
       { numRuns: 500 },
