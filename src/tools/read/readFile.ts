@@ -356,8 +356,8 @@ export function requestOf(args: Record<string, unknown>): ReadRequest {
   return req;
 }
 
-/** The reply: what was read and how much FIRST (a telemetry record keeps the first 2,000 characters
- *  of a tool's answer), then what the model reads, then how to read on. */
+/** The reply: what was read and how much first, then what the model reads, then how to read on. The
+ *  usage record of the call keeps the facts and none of what was read (record.ts). */
 function reply(kind: string, source: ReadSource, file: string, a: ReaderAnswer): Result {
   const out: Result = { ok: true, kind, source, file, shown: a.shown };
   if (a.totals.lines !== undefined) out.total_lines = a.totals.lines;

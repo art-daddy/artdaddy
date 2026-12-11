@@ -19,8 +19,8 @@ export interface ReadRequest {
 }
 
 /** What a reader was able to answer. The tool adds `ok: true`, the kind, the file's name and the
- *  source around it, in that order and before these, so a telemetry record cut at 2,000 characters
- *  still holds what was read and how much (api/agentEvents.ts keeps the first 2,000). */
+ *  source around it, in that order and before these. The usage record of the call keeps the facts
+ *  among them and none of the text (record.ts). */
 export interface ReaderAnswer {
   /** In words, what part of the file is shown: "lines 1-2,000 of 5,412", "pages 3-7 of 212",
    *  "section 4 (lines 120-188)", "7 matches", "the whole file (58 lines)", "outline only". */
