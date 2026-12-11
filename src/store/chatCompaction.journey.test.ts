@@ -1137,13 +1137,13 @@ describe("what the size check measures is the request that goes out", () => {
 
 // ── The server's refusal of a request over the window (art-daddy/Akaru#50, round 2) ─────────────────────────────────────
 //
-// The server measures every request it would send with its own estimate, high on purpose against the real count (about
-// 1.25x for a typical chat, 1.35x for prose), and refuses, before any model call and for free, one that estimate puts over
-// the window: "context_too_long", usage.credits 0 and no account of the window (nothing ran). The app compacts at 80% of the
-// window by ITS measure, calibrated to the real count, so a chat it measures at 77% can be refused. It then compacts as it
-// would at its own line, asking nothing (decision 15, Ask mode included), and sends the same round once more; the card
-// shows only when Stop is pressed, nothing can be compacted, or the round is refused again. Never more than one summary
-// and two requests.
+// The server measures every request it would send with its own count, and refuses, before any model call and for free, one
+// that count puts over the window: "context_too_long", usage.credits 0 and no account of the window (nothing ran). Its
+// count need not match the app's (round 2's estimate ran about 1.25x the real count for a typical chat, 1.35x for prose).
+// The app compacts at 80% of the window by ITS measure, calibrated to the real count, so a chat it measures at 77% can be
+// refused. It then compacts as it would at its own line, asking nothing (decision 15, Ask mode included), and sends the
+// same round once more; the card shows only when Stop is pressed, nothing can be compacted, or the round is refused again.
+// Never more than one summary and two requests.
 //
 // A refusal that comes after a model call of the round ran (its reply cut at the reply reserve, the continuation over the
 // window) was charged: it is never sent again by itself, the text the stream showed stays in the chat, and the card says
@@ -1262,7 +1262,7 @@ describe("a round the server refuses as too long before any model call (nothing 
     expect(lastTurn().status).toBe("error");
     const text = cardText(cardOf());
     expect(text).toMatch(/It wasn.t sent\./);
-    // The server's figure is its own estimate, well above the count the ring shows: the card gives no figure.
+    // The server refused what the app measured as fitting, so its figure would contradict the ring: the card gives none.
     expect(text).not.toMatch(TOKEN_FIGURE);
     // A refusal that ran nothing says nothing of what a round costs: the Compact dialog's estimate is still the last
     // answered round's (1 credit), not the refusal's 0.

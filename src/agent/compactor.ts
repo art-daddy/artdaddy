@@ -444,9 +444,9 @@ const withCompactable = (answer: RoundResultDTO, compactable: boolean): RoundRes
   ({ ...answer, compactable }) as RoundResultDTO;
 
 /** A model round, from its request to the server's answer: prepared (built, compacted when due, measured: prepareRound),
- *  sent, and answered. The server measures every request with its own estimate, high on purpose against the real count
- *  the app's line is drawn on (art-daddy/Akaru#50), so it can refuse, before any model call and for free, a chat the app
- *  measured under that line. Such a refusal is answered as the app's own line would have been: the chat is compacted
+ *  sent, and answered. The server measures every request with its own count, which need not match the measure the app's
+ *  line is drawn on (art-daddy/Akaru#50), so it can refuse, before any model call and for free, a chat the app measured
+ *  under that line. Such a refusal is answered as the app's own line would have been: the chat is compacted
  *  once, with no question asked (decision 15), and the same round is sent once more. The card is what is left instead
  *  when Stop is pressed (or the chat moves on) before it goes, a compaction cannot run by itself or finds nothing, or the
  *  round is refused again. A refusal after which something ran or may have been charged is never sent again unasked: that

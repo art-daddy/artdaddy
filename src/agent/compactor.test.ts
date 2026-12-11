@@ -1275,9 +1275,10 @@ describe("a turn the person took back", () => {
 
 // ── sendRound: the server's refusal of a round as too long (art-daddy/Akaru#50, round 2) ─────────────────────────────────
 //
-// The server refuses, before any model call and for free, a request its own estimate (high on purpose against the real
-// count) puts over the window. Such a refusal is met as the app's own line would have been: one compaction, no question,
-// and the same round once more. A refusal after which something ran or may have been charged is never sent again unasked.
+// The server refuses, before any model call and for free, a request its own count puts over the window, and that count
+// need not match the app's measure (round 2's estimate ran about 1.25x the real count). Such a refusal is met as the app's
+// own line would have been: one compaction, no question, and the same round once more. A refusal after which something
+// ran or may have been charged is never sent again unasked.
 // The card is what is left when the compaction cannot run or help, Stop comes first, or the round is refused again; it
 // offers "Compact and retry" only while a compaction can still help. One call: at most two sends and one summary.
 describe("sendRound: a round the server refuses as too long", () => {

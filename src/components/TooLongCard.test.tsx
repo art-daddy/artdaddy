@@ -33,9 +33,9 @@ describe("TooLongNotice: a message that was not sent", () => {
     );
   });
 
-  // The server's figure is its own estimate, high on purpose (about 1.25x the real count for a typical chat): beside the
-  // ring, which shows the real count, any figure from it would contradict what the person sees. So the card says it
-  // without one.
+  // The server refused a request the app had measured as fitting, so its count and the app's disagree: beside the ring,
+  // which shows the app's measure, any figure from it would contradict what the person sees (round 2's estimate ran
+  // about 1.25x the real count for a typical chat). So the card says it without one.
   it("gives no figure from the server's refusal, only the model's name", () => {
     render(<TooLongNotice part={refusal()} model="gpt-6-luna" />);
     const alert = screen.getByRole("alert");

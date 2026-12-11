@@ -261,9 +261,10 @@ describe("a summary call that cannot be counted or that fails sends no round", (
   });
 });
 
-// The server's refusal of a round over the window, before any model call and for free (art-daddy/Akaru#50, round 2): its
-// estimate runs high on purpose, so it can refuse a chat the app measures under its own line. The harness meets it as the
-// app does (agent/compactor.ts sendRound): one compaction, no question, and the same round sent once more.
+// The server's refusal of a round over the window, before any model call and for free (art-daddy/Akaru#50, round 2): it
+// counts with its own measure, which need not match the app's, so it can refuse a chat the app measures under its own
+// line. The harness meets it as the app does (agent/compactor.ts sendRound): one compaction, no question, and the same
+// round sent once more.
 describe("a round the server refuses as too long before any model call", () => {
   /** A lighter chat before the request: the rule, one recording read, and the question. */
   const lighterChat = () => {

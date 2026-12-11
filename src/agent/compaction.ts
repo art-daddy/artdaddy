@@ -753,8 +753,9 @@ const positive = (v: unknown): number | null =>
 
 /** What the card says of a refusal part (the turn's error part, read from the chat's file: outside data). A part whose
  *  round ran a model call says it stopped part-way and what it cost. Otherwise nothing was sent: the figure is given only
- *  when it is the app's own measure (`by_app`), never the server's, whose estimate runs well above the real count the
- *  ring shows (about 1.25x for a typical chat, by design), and only against a named model. */
+ *  when it is the app's own measure (`by_app`), and only against a named model. Never the server's: it refused a request
+ *  the app had measured as fitting, so its count and the app's disagree, and beside the ring (the app's measure) any
+ *  figure of its would contradict what the person sees. */
 export function tooLongCard(part: TranscriptPart, model: string): string {
   const named = typeof model === "string" ? model : "";
   if (part.ran === true) {
