@@ -143,8 +143,8 @@ describe("breakdownPayload: what the event would carry", () => {
     const model = (id: string) => breakdownPayload(event({ model: id }))?.model;
     expect(model("gpt-6.1-sol")).toBe("gpt-6.1-sol");
     expect(model(" gpt 6 luna\n")).toBe("gpt6luna");
-    expect(model("C:\\Users\\someone\\models\\gpt-6-luna")).toBe("gpt-6-luna");
-    expect(model("/home/someone/models/gpt-6-luna")).toBe("gpt-6-luna");
+    expect(model("D:\\models\\local\\gpt-6-luna")).toBe("gpt-6-luna");
+    expect(model("/opt/models/gpt-6-luna")).toBe("gpt-6-luna");
     expect(model("m".repeat(100))).toBe("m".repeat(64));
   });
 
