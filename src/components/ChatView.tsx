@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { contextUse, estimatedWindow } from "../agent/contextWindow";
+import { DOCUMENT_EXTENSIONS, attachDocument as attachForReadFile } from "../agent/documents";
 import { PAID_TOOLS } from "../agent/loop";
 import { paidToolCredits, type GenerationRecord } from "../agent/toolCredits";
 import { startDesktopSignIn } from "../api/desktopAuth";
@@ -27,7 +28,7 @@ import { effortsFor } from "../store/chatControls";
 import { compactNow, provideCompactNow } from "../store/compactNow";
 import { openCompactDialog } from "../store/compactDialog";
 import { LONG_WINDOW } from "../store/contextSize";
-import { attachDocument, isDocumentPath } from "../store/documentReader";
+import { attachDocument, isDocumentPath, provideDocumentReader } from "../store/documentReader";
 import { chatTitle, restoreOffer } from "../store/chatTranscript";
 import { useAuth } from "../store/auth";
 import { useEditor } from "../store/editor";
@@ -171,6 +172,12 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   const windowModel = model;
   // The ring's "Compact now" opens the dialog that asks what to keep (store/compactNow.ts is its seam).
   useEffect(() => provideCompactNow(openCompactDialog), []);
+  // A document picked with the paperclip or dropped on the chat goes to read_file's reader, which attaches it by a doc_
+  // reference (store/documentReader.ts is the message box's seam, agent/documents.ts the reader).
+  useEffect(
+    () => provideDocumentReader({ extensions: DOCUMENT_EXTENSIONS, attach: attachForReadFile }),
+    [],
+  );
   const openSignIn = () => void startDesktopSignIn();
   const verifyAuth = useAuth((s) => s.verify);
   const aiReady = aiStatus === "unlocked";

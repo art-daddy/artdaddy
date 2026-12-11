@@ -94,6 +94,14 @@ import { useProjectNotice } from "../store/projectNotice";
 import { resetLiveWait, useLiveWait } from "../store/liveWait";
 import { STARTER_PROMPTS } from "./starterPrompts";
 import { useCompatibility } from "../update/compatibility";
+import { composeModelText } from "../agent/compose";
+import { __resetDocuments } from "../agent/documents";
+import type { Attachment } from "../api/types";
+import { makePdf } from "../test/pdfWriter";
+import { ProjectDisk } from "../test/projectDisk";
+import { agentToolContext } from "../tools/agentStore";
+import { readFileTool } from "../tools/read/readFile";
+import { ProjectStoreAccess } from "../tools/store";
 
 function baseState() {
   return {
@@ -1045,10 +1053,10 @@ describe("ChatView drop", () => {
     await waitFor(() => expect(importPaths).not.toHaveBeenCalled());
   });
 
-  it("ignores a dropped path that is not media, and says it turned it away", async () => {
+  it("ignores a dropped path that is neither media nor a document, and says it turned it away", async () => {
     platformName = "tauri";
     render(<ChatView />);
-    osDrop({ paths: ["/Users/me/notes.pdf"], target: "chat" });
+    osDrop({ paths: ["/Volumes/Shoot/notes.zip"], target: "chat" });
     await waitFor(() => expect(importPaths).not.toHaveBeenCalled());
     // Not a dead window: one word, and the path handed only to recordImport, which sends nothing of it in this build and,
     // once the build tells them, only the file's own name and type (editorEvents.importNames.test.ts).
@@ -1059,7 +1067,7 @@ describe("ChatView drop", () => {
         reason: "unsupported_type",
         media: "unknown",
         via: "reference",
-        name: "/Users/me/notes.pdf",
+        name: "/Volumes/Shoot/notes.zip",
       },
       "p1",
     ]);
@@ -1067,7 +1075,8 @@ describe("ChatView drop", () => {
 
   // Documents (the scrum master, 11 Dec 2026): a PDF dragged from Explorer attaches. Reading it is the read_file
   // change's (store/documentReader.ts); what the agent is sent is the reader's reference, never the file's path
-  // (art-daddy/backlog#80).
+  // (art-daddy/backlog#80). The view provides read_file's own reader when it mounts; a test that holds the message
+  // box's side of the seam on its own puts its reader in place after that (the newest reader wins).
   describe("documents", () => {
     const REF = { path: "doc_0123456789ab", kind: "document", caption: "notes.pdf" };
     const reading = () => screen.queryByRole("status", { name: /^Reading / });
@@ -1079,8 +1088,8 @@ describe("ChatView drop", () => {
 
     it("hands a dropped document to the reader and sends the reference it gives back, never the file's path", async () => {
       const attach = vi.fn(async () => ({ ok: true as const, attachment: { ...REF } }));
-      provideDocumentReader({ extensions: ["pdf", "docx"], attach });
       render(<ChatView />);
+      provideDocumentReader({ extensions: ["pdf", "docx"], attach });
       osDrop({ paths: ["/Volumes/Shoot/notes.pdf", "/Volumes/Shoot/clip.mov"], target: "chat" });
 
       await waitFor(() => expect(screen.getByText("notes.pdf")).toBeInTheDocument());
@@ -1099,6 +1108,7 @@ describe("ChatView drop", () => {
     });
 
     it("says why the reader could not attach a document, and leaves no chip for it", async () => {
+      render(<ChatView />);
       provideDocumentReader({
         extensions: ["pdf"],
         attach: async () => ({
@@ -1106,7 +1116,6 @@ describe("ChatView drop", () => {
           reason: "notes.pdf is locked with a password.",
         }),
       });
-      render(<ChatView />);
       osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
 
       await waitFor(() =>
@@ -1119,6 +1128,7 @@ describe("ChatView drop", () => {
 
     it("shows a document on its chip while it is read, and sends nothing before it is attached", async () => {
       let finish: (v: { ok: true; attachment: typeof REF }) => void = () => {};
+      render(<ChatView />);
       provideDocumentReader({
         extensions: ["pdf"],
         attach: () =>
@@ -1126,7 +1136,6 @@ describe("ChatView drop", () => {
             finish = resolve;
           }),
       });
-      render(<ChatView />);
       osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
       expect(await screen.findByRole("status", { name: "Reading notes.pdf" })).toBeInTheDocument();
       const box = screen.getByPlaceholderText(/Message the editor/);
@@ -1146,12 +1155,12 @@ describe("ChatView drop", () => {
         ok: true as const,
         attachment: { ...REF, caption: "brief.pdf" },
       }));
-      provideDocumentReader({ extensions: ["pdf"], attach });
       attachDialog.pickAttachPaths.mockResolvedValue(["C:\\clips\\a.mp4", "C:\\docs\\brief.pdf"]);
       vi.mocked(importPaths).mockResolvedValue([
         { path: "C:\\clips\\a.mp4", name: "a.mp4", rel: "library/a.mp4", id: "media_a" },
       ]);
       render(<ChatView />);
+      provideDocumentReader({ extensions: ["pdf"], attach });
       fireEvent.click(screen.getByTitle("Attach"));
 
       await waitFor(() => expect(screen.getByText("brief.pdf")).toBeInTheDocument());
@@ -1162,6 +1171,7 @@ describe("ChatView drop", () => {
 
     it("gives a project left while a document was read none of it", async () => {
       let finish: (v: { ok: true; attachment: typeof REF }) => void = () => {};
+      const view = render(<ChatView />);
       provideDocumentReader({
         extensions: ["pdf"],
         attach: () =>
@@ -1169,7 +1179,6 @@ describe("ChatView drop", () => {
             finish = resolve;
           }),
       });
-      const view = render(<ChatView />);
       osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
       expect(await screen.findByRole("status", { name: "Reading notes.pdf" })).toBeInTheDocument();
       state.projectId = "p2";
@@ -1177,6 +1186,60 @@ describe("ChatView drop", () => {
       await act(async () => finish({ ok: true, attachment: { ...REF } }));
       await waitFor(() => expect(reading()).toBeNull());
       expect(screen.queryByText("notes.pdf")).toBeNull();
+    });
+
+    // The whole path, with no reader of the test's own: the view's reader (agent/documents.ts) attaches a PDF dropped on
+    // the chat, the agent is told to read it with read_file by its reference, and read_file reads that reference.
+    it("offers a PDF dropped on the chat to read_file, by a reference read_file reads", async () => {
+      __resetDocuments();
+      const disk = new ProjectDisk();
+      // Twelve pages: more than ride in a message whole, so the message says how to read it.
+      const pages = Array.from({ length: 12 }, (_, i) => [
+        `Scene ${i + 1}: the line of page ${i + 1}.`,
+      ]);
+      disk.put("/Volumes/Shoot/notes.pdf", makePdf({ pages }));
+      const store = new ProjectStoreAccess("/Volumes/Projects/p1", disk);
+      useEditor.setState({ projectId: "p1", store });
+      render(<ChatView />);
+      osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
+
+      await waitFor(() => expect(screen.getByText("notes.pdf")).toBeInTheDocument());
+      await waitFor(() => expect(reading()).toBeNull());
+      expect(importPaths).not.toHaveBeenCalled();
+      expect(recordImport).not.toHaveBeenCalled();
+      fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
+        target: { value: "what does page 11 say?" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      expect(state.send).toHaveBeenCalledTimes(1);
+      const sent = state.send.mock.calls[0][1] as Attachment[];
+      expect(sent).toEqual([
+        {
+          path: expect.stringMatching(/^doc_[0-9a-f]{12}$/),
+          kind: "document",
+          caption: "notes.pdf",
+        },
+      ]);
+
+      const told = composeModelText("what does page 11 say?", sent, []);
+      expect(told).toContain(`read_file with path="${sent[0].path}"`);
+      expect(told).toContain("PDF, 12 pages");
+      expect(told).not.toContain("/Volumes/Shoot");
+
+      const reply = (await readFileTool(
+        { path: sent[0].path, pages: "11" },
+        {
+          ...agentToolContext({
+            store,
+            runner: { run: async () => ({ code: 0, stdout: "", stderr: "" }) },
+          }),
+          surface: "app",
+        },
+      )) as Record<string, unknown>;
+      expect(reply).toMatchObject({ ok: true, source: "attachment", kind: "pdf" });
+      expect(String(reply.content)).toContain("the line of page 11");
+      expect(String(reply.content)).not.toContain("the line of page 12");
+      __resetDocuments();
     });
   });
 
