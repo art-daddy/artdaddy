@@ -9,7 +9,10 @@ import { expect, test } from "./lib/rig";
 
 const PROJECT = "sweep_qa_ctxw_composer";
 
-test("A1/A14: at rest the box holds Attach, @, the text, the model, the effort and Send; Ask, the MCP chip and the ring sit under it", async ({ qa, cw }) => {
+test("A1/A14: at rest the box holds Attach, @, the text, the model, the effort and Send; Ask, the MCP chip and the ring sit under it", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   const box = await qa.composer.boundingBox();
   const inBox = async (l: import("@playwright/test").Locator) => {
@@ -45,13 +48,19 @@ test("A1/A14: at rest the box holds Attach, @, the text, the model, the effort a
   await qa.page.screenshot({ path: test.info().outputPath("at-rest.png") });
 });
 
-test("A2: the model picker changes the model the next round asks for; Escape changes nothing", async ({ qa, cw }) => {
+test("A2: the model picker changes the model the next round asks for; Escape changes nothing", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await cw.modelButton.click();
   await qa.page.keyboard.press("Escape");
   await expect(cw.modelButton).toContainText("GPT-6 Luna");
   await cw.modelButton.click();
-  await qa.page.getByRole("menuitemradio", { name: /GPT-6\.1 Sol/ }).or(qa.page.getByRole("option", { name: /GPT-6\.1 Sol/ })).click();
+  await qa.page
+    .getByRole("menuitemradio", { name: /GPT-6\.1 Sol/ })
+    .or(qa.page.getByRole("option", { name: /GPT-6\.1 Sol/ }))
+    .click();
   await expect(cw.modelButton).toContainText("GPT-6.1 Sol");
   qa.server.script(say("Sol here."));
   await qa.send("hello");
@@ -59,7 +68,10 @@ test("A2: the model picker changes the model the next round asks for; Escape cha
   expect((cw.lastRound() as { model?: string }).model).toBe("gpt-6.1-sol");
 });
 
-test("A3/A5: one panel for the effort and the window; 1M is shown, off, with its relative cost only", async ({ qa, cw }) => {
+test("A3/A5: one panel for the effort and the window; 1M is shown, off, with its relative cost only", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   const t0 = Date.now();
   await cw.effortButton.click();
@@ -71,7 +83,9 @@ test("A3/A5: one panel for the effort and the window; 1M is shown, off, with its
   await expect(cw.effortPanel).toContainText("Higher cost: about 2x per step above 272K");
   await expect(cw.effortPanel).toContainText("Longer sessions, available when our quota allows.");
   await expect(cw.effortPanel).not.toContainText(/\$|per token|per 1M|USD/i);
-  const oneM = cw.effortPanel.getByRole("radio", { name: /1M/ }).or(cw.effortPanel.getByRole("button", { name: /1M/ }));
+  const oneM = cw.effortPanel
+    .getByRole("radio", { name: /1M/ })
+    .or(cw.effortPanel.getByRole("button", { name: /1M/ }));
   await expect(oneM).toBeDisabled();
   await oneM.click({ force: true });
   await expect(cw.effortButton).toContainText("· 272K");
@@ -79,10 +93,16 @@ test("A3/A5: one panel for the effort and the window; 1M is shown, off, with its
   await expect(cw.effortPanel).toBeHidden();
 });
 
-test("A4: the chosen effort reads on the button and is what the next round asks for", async ({ qa, cw }) => {
+test("A4: the chosen effort reads on the button and is what the next round asks for", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await cw.effortButton.click();
-  await cw.effortPanel.getByRole("radio", { name: "High", exact: true }).or(cw.effortPanel.getByRole("button", { name: "High", exact: true })).click();
+  await cw.effortPanel
+    .getByRole("radio", { name: "High", exact: true })
+    .or(cw.effortPanel.getByRole("button", { name: "High", exact: true }))
+    .click();
   await qa.page.keyboard.press("Escape");
   await expect(cw.effortButton).toContainText("High · 272K");
   qa.server.script(say("Thinking harder."));
@@ -95,18 +115,29 @@ test("A6: Ask and Auto each say what they mean on hover", async ({ qa, cw }) => 
   await qa.openProject(PROJECT);
   await cw.modeButton.click();
   await expect(cw.modeMenu).toBeVisible();
-  const ask = cw.modeMenu.getByRole("menuitemradio", { name: /^Ask/ }).or(cw.modeMenu.getByRole("menuitem", { name: /^Ask/ }));
-  const auto = cw.modeMenu.getByRole("menuitemradio", { name: /^Auto/ }).or(cw.modeMenu.getByRole("menuitem", { name: /^Auto/ }));
+  const ask = cw.modeMenu
+    .getByRole("menuitemradio", { name: /^Ask/ })
+    .or(cw.modeMenu.getByRole("menuitem", { name: /^Ask/ }));
+  const auto = cw.modeMenu
+    .getByRole("menuitemradio", { name: /^Auto/ })
+    .or(cw.modeMenu.getByRole("menuitem", { name: /^Auto/ }));
   await ask.hover();
-  await expect(qa.page.getByRole("tooltip")).toHaveText("You're asked before anything that spends credits or deletes.");
+  await expect(qa.page.getByRole("tooltip")).toHaveText(
+    "You're asked before anything that spends credits or deletes.",
+  );
   await auto.hover();
-  await expect(qa.page.getByRole("tooltip")).toHaveText("Works on its own to finish the job; it doesn't ask you before generating.");
+  await expect(qa.page.getByRole("tooltip")).toHaveText(
+    "Works on its own to finish the job; it doesn't ask you before generating.",
+  );
 });
 
 test("A7: Ask asks before a paid tool and a delete; Auto does not", async ({ qa, cw }) => {
   await qa.openProject(PROJECT);
   qa.server.script(
-    callTools([{ name: "generate_image", arguments: { prompt: "a paper boat", aspect_ratio: "16:9" } }], "Making it."),
+    callTools(
+      [{ name: "generate_image", arguments: { prompt: "a paper boat", aspect_ratio: "16:9" } }],
+      "Making it.",
+    ),
   );
   await qa.send("make a picture");
   await expect(qa.pane.getByRole("button", { name: /^Allow/ })).toBeVisible();
@@ -119,7 +150,10 @@ test("A7: Ask asks before a paid tool and a delete; Auto does not", async ({ qa,
   await cw.modeMenu.getByText("Auto", { exact: true }).click();
   await expect(cw.modeButton).toContainText("Auto");
   qa.server.script(
-    callTools([{ name: "generate_image", arguments: { prompt: "a paper boat", aspect_ratio: "16:9" } }], "Making it."),
+    callTools(
+      [{ name: "generate_image", arguments: { prompt: "a paper boat", aspect_ratio: "16:9" } }],
+      "Making it.",
+    ),
     say("Tried."),
   );
   await qa.send("make a picture");
@@ -142,7 +176,10 @@ test("A9: 'Connect your own agent/MCP' still opens its panel", async ({ qa, cw }
   await expect(qa.page.getByText(/MCP/).filter({ hasNot: cw.mcpChip }).first()).toBeVisible();
 });
 
-test("A11: @ opens the editor context from its new place, and so does typing @", async ({ qa, cw }) => {
+test("A11: @ opens the editor context from its new place, and so does typing @", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await cw.mentionButton.click();
   await expect(qa.pane.getByText(/playhead/i).first()).toBeVisible();
@@ -152,7 +189,9 @@ test("A11: @ opens the editor context from its new place, and so does typing @",
   await expect(qa.pane.getByText(/playhead/i).first()).toBeVisible();
 });
 
-test("A12: keys: Enter sends once, Shift+Enter breaks the line, Tab walks the controls in order", async ({ qa, cw }) => {
+test("A12: keys: Enter sends once, Shift+Enter breaks the line, Tab walks the controls in order", async ({
+  qa,
+}) => {
   await qa.openProject(PROJECT);
   await qa.composer.click();
   await qa.composer.type("line one");
@@ -168,15 +207,35 @@ test("A12: keys: Enter sends once, Shift+Enter breaks the line, Tab walks the co
   const order: string[] = [];
   for (let i = 0; i < 6; i++) {
     await qa.page.keyboard.press("Tab");
-    order.push(await qa.page.evaluate(() => (document.activeElement?.getAttribute("aria-label") || document.activeElement?.textContent || "").trim().slice(0, 40)));
+    order.push(
+      await qa.page.evaluate(() =>
+        (
+          document.activeElement?.getAttribute("aria-label") ||
+          document.activeElement?.textContent ||
+          ""
+        )
+          .trim()
+          .slice(0, 40),
+      ),
+    );
   }
   expect(order.join(" | ")).toMatch(/GPT-6.*Medium · 272K.*(Ask|Auto).*Context window/s);
 });
 
-test("A13: in the narrowest pane nothing is cut off and the ring stays on screen", async ({ qa, cw }) => {
+test("A13: in the narrowest pane nothing is cut off and the ring stays on screen", async ({
+  qa,
+  cw,
+}) => {
   await qa.page.setViewportSize({ width: 1024, height: 700 });
   await qa.openProject(PROJECT);
-  for (const l of [cw.attachButton, cw.modelButton, cw.effortButton, qa.sendButton, cw.modeButton, cw.ring]) {
+  for (const l of [
+    cw.attachButton,
+    cw.modelButton,
+    cw.effortButton,
+    qa.sendButton,
+    cw.modeButton,
+    cw.ring,
+  ]) {
     await expect(l).toBeVisible();
     const fits = await l.evaluate((el) => el.scrollWidth <= el.clientWidth + 1);
     expect(fits).toBe(true);

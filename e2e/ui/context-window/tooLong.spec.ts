@@ -21,7 +21,10 @@ async function fullChat(qa: AgentRig, input: number): Promise<void> {
   await qa.idle();
 }
 
-test("D1: the server's typed refusal shows the card with both ways on, never the vendor's words", async ({ qa, cw }) => {
+test("D1: the server's typed refusal shows the card with both ways on, never the vendor's words", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await fullChat(qa, 200_000);
   await cw.watchPane(/Too long for this chat/);
@@ -29,11 +32,18 @@ test("D1: the server's typed refusal shows the card with both ways on, never the
   await qa.send(ASK);
   await expect(cw.tooLongCard).toBeVisible();
   const round = qa.server.modelRounds().at(-1)!;
-  record(cw.wait("too long card after the refusal"), (await cw.textSeenAt(/Too long for this chat/)) - cw.epoch(round.endedAt));
-  await expect(cw.tooLongCard).toContainText("Your message and the chat come to 291K tokens; GPT-6 Luna holds 272K. It wasn't sent.");
+  record(
+    cw.wait("too long card after the refusal"),
+    (await cw.textSeenAt(/Too long for this chat/)) - cw.epoch(round.endedAt),
+  );
+  await expect(cw.tooLongCard).toContainText(
+    "Your message and the chat come to 291K tokens; GPT-6 Luna holds 272K. It wasn't sent.",
+  );
   await expect(cw.compactAndRetry).toBeVisible();
   await expect(cw.newChatOnCard).toBeVisible();
-  await expect(qa.pane).not.toContainText(/azure error|context_length_exceeded|maximum context length/i);
+  await expect(qa.pane).not.toContainText(
+    /azure error|context_length_exceeded|maximum context length/i,
+  );
 });
 
 test("D2: a message that cannot fit even after a compaction is never sent", async ({ qa, cw }) => {
@@ -46,26 +56,37 @@ test("D2: a message that cannot fit even after a compaction is never sent", asyn
   const sent = Date.now();
   await qa.send(`${ASK}\n${wordsWorth(60_000)}`);
   await expect(cw.tooLongCard).toBeVisible();
-  record(cw.wait("too long card after Send (nothing sent)"), (await cw.textSeenAt(/Too long for this chat/)) - sent);
+  record(
+    cw.wait("too long card after Send (nothing sent)"),
+    (await cw.textSeenAt(/Too long for this chat/)) - sent,
+  );
   expect(qa.server.modelRounds().length).toBe(roundsBefore);
   // Only "Start a new chat" is offered when even the summary does not fit.
   await expect(cw.newChatOnCard).toBeVisible();
   await expect(cw.compactAndRetry).toHaveCount(0);
 });
 
-test("D3: Compact and retry compacts once, then sends the same message once", async ({ qa, cw }) => {
+test("D3: Compact and retry compacts once, then sends the same message once", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await fullChat(qa, 200_000);
   qa.server.script(tooLongRound(291_000));
   await qa.send(ASK);
   await expect(cw.tooLongCard).toBeVisible();
   cw.desk.next({ kind: "ok", answer: compacted(["add the captions", ASK]) });
-  qa.server.script(sayAt("The strongest opening is the smoky-notes line.", { input: 60_000, credits: 1 }));
+  qa.server.script(
+    sayAt("The strongest opening is the smoky-notes line.", { input: 60_000, credits: 1 }),
+  );
   await cw.watchPane(/The strongest opening/);
   const pressed = Date.now();
   await cw.compactAndRetry.click();
   await expect(qa.reply("The strongest opening is the smoky-notes line.")).toBeVisible();
-  record(cw.wait("compact and retry to the first words"), (await cw.textSeenAt(/The strongest opening/)) - pressed);
+  record(
+    cw.wait("compact and retry to the first words"),
+    (await cw.textSeenAt(/The strongest opening/)) - pressed,
+  );
   expect(cw.desk.triggers()).toEqual(["retry"]);
   const rounds = qa.server.modelRounds();
   const retried = rounds.filter((r) => JSON.stringify(r.body).includes(ASK));
@@ -74,7 +95,10 @@ test("D3: Compact and retry compacts once, then sends the same message once", as
   await expect(cw.tooLongCard).toHaveCount(0);
 });
 
-test("D4: when the retry's summary does not fit either, only a new chat is offered", async ({ qa, cw }) => {
+test("D4: when the retry's summary does not fit either, only a new chat is offered", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await fullChat(qa, 200_000);
   qa.server.script(tooLongRound(291_000));
@@ -87,7 +111,10 @@ test("D4: when the retry's summary does not fit either, only a new chat is offer
   expect(cw.desk.triggers()).toEqual(["retry"]);
 });
 
-test("D5: Start a new chat from the card opens an empty chat and keeps the typed message", async ({ qa, cw }) => {
+test("D5: Start a new chat from the card opens an empty chat and keeps the typed message", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await fullChat(qa, 200_000);
   qa.server.script(tooLongRound(291_000));

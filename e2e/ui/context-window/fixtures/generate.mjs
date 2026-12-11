@@ -3,7 +3,15 @@
 // returns the path(s) and the facts a test asserts, and writes the same bytes on every run. The committed
 // fixtures are in ./documents (FIXTURES); their facts are in ./documents/manifest.json (manifest()).
 import { Buffer } from "node:buffer";
-import { closeSync, copyFileSync, mkdirSync, openSync, readFileSync, writeFileSync, writeSync } from "node:fs";
+import {
+  closeSync,
+  copyFileSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -33,7 +41,8 @@ export function textLines(dir, name = "lines.txt", n = 5000, { needles } = {}) {
   ];
   const at = new Map();
   for (const nd of list) {
-    if (!(nd.line >= 1 && nd.line <= n)) throw new RangeError(`needle line ${nd.line} is outside 1-${n}`);
+    if (!(nd.line >= 1 && nd.line <= n))
+      throw new RangeError(`needle line ${nd.line} is outside 1-${n}`);
     at.set(nd.line, [...(at.get(nd.line) ?? []), nd.text]);
   }
   const width = Math.max(5, String(n).length);
@@ -46,7 +55,12 @@ export function textLines(dir, name = "lines.txt", n = 5000, { needles } = {}) {
   const file = path.join(ensureDir(dir), name);
   const data = Buffer.from(out.join("\n") + "\n", "utf8");
   writeFileSync(file, data);
-  return { path: file, lines: n, bytes: data.length, needles: list.map(({ text, line }) => ({ text, line })) };
+  return {
+    path: file,
+    lines: n,
+    bytes: data.length,
+    needles: list.map(({ text, line }) => ({ text, line })),
+  };
 }
 
 /** A render log: exactly 500 WARN lines, 7 ERROR lines, NEEDLE-LOG-TAIL on the 3rd-last line. */
@@ -68,7 +82,8 @@ export function bigLog(dir, lines = 30000) {
   for (let i = 1; i <= lines; i++) {
     const ts = new Date(t0 + i * 37).toISOString();
     const frame = pad(i, 6);
-    if (warn.has(i)) out.push(`${ts} WARN  render: frame ${frame} took ${45 + (i % 40)} ms (budget 40 ms)`);
+    if (warn.has(i))
+      out.push(`${ts} WARN  render: frame ${frame} took ${45 + (i % 40)} ms (budget 40 ms)`);
     else if (errorSet.has(i)) out.push(`${ts} ERROR render: frame ${frame} dropped, retrying`);
     else if (i === needleLine) out.push(`${ts} INFO  render: done NEEDLE-LOG-TAIL`);
     else if (i % 250 === 0) out.push(`${ts} INFO  mux: wrote segment ${i / 250}`);
@@ -116,9 +131,15 @@ export function minifiedJson(dir, kb = 300) {
     kind: ti === 2 ? "audio" : "video",
     clips: Array.from({ length: perTrack }, (_, ci) => clip(ti, ci)),
   }));
-  const obj = { schema: "artdaddy.fixture.timeline/1", project: { name: "Ember & Oak winter blend promo", fps: 30 }, tracks };
+  const obj = {
+    schema: "artdaddy.fixture.timeline/1",
+    project: { name: "Ember & Oak winter blend promo", fps: 30 },
+    tracks,
+  };
   const ci = Math.floor(perTrack * 0.2);
-  tracks[3].clips[ci].effects[1].params.note = { deep: { deeper: ["x", { needle: "NEEDLE-JSON-GEN-DEEP" }] } };
+  tracks[3].clips[ci].effects[1].params.note = {
+    deep: { deeper: ["x", { needle: "NEEDLE-JSON-GEN-DEEP" }] },
+  };
   let text = JSON.stringify(obj);
   while (Buffer.byteLength(text) < target) {
     tracks[3].clips.push(clip(3, tracks[3].clips.length));
@@ -148,7 +169,9 @@ export function bigCsv(dir, rows = 5000) {
   for (let r = 1; r <= rows; r++) {
     let notes = r % 10 === 0 ? '"wide, slow"' : "ok";
     if (r === needleRow) notes = `NEEDLE-BIGCSV-${r}`;
-    out.push(`S${pad(r, 5)},${1 + Math.floor((r - 1) / 50)},${1 + (r % 4)},${(1.5 + (r % 7) * 0.5).toFixed(1)},${notes}`);
+    out.push(
+      `S${pad(r, 5)},${1 + Math.floor((r - 1) / 50)},${1 + (r % 4)},${(1.5 + (r % 7) * 0.5).toFixed(1)},${notes}`,
+    );
   }
   const file = path.join(ensureDir(dir), "big.csv");
   const data = Buffer.from(out.join("\r\n") + "\r\n", "utf8");
@@ -215,7 +238,9 @@ export function pdfOver20MB(dir) {
     for (let k = 0; k < chunks; k++) put(chunk);
     str("\nendstream\nendobj\n");
     const xref = pos;
-    str("xref\n0 7\n0000000000 65535 f \n" + offsets.map((o) => `${pad(o, 10)} 00000 n \n`).join(""));
+    str(
+      "xref\n0 7\n0000000000 65535 f \n" + offsets.map((o) => `${pad(o, 10)} 00000 n \n`).join(""),
+    );
     str(`trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
   } finally {
     closeSync(fd);

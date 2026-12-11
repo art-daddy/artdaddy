@@ -18,7 +18,10 @@ async function projectFiles(dir: string): Promise<string[]> {
   return out;
 }
 
-test("A10/F19/F21: a small document attached is a chip in the box, inlined in the message, never imported", async ({ qa, cw }) => {
+test("A10/F19/F21: a small document attached is a chip in the box, inlined in the message, never imported", async ({
+  qa,
+  cw,
+}) => {
   const id = await qa.openProject(PROJECT);
   const libraryBefore = JSON.stringify(await qa.savedLibrary(id));
   const filesBefore = await projectFiles(qa.shell.projectDir(id));
@@ -35,7 +38,8 @@ test("A10/F19/F21: a small document attached is a chip in the box, inlined in th
   await qa.send("what does the brief say?");
   await expect(qa.reply("I read the brief.")).toBeVisible();
   const sent = cw.roundText(0);
-  for (const n of ["NEEDLE-BRIEF-P1", "NEEDLE-BRIEF-P2", "NEEDLE-BRIEF-P3"]) expect(sent).toContain(n);
+  for (const n of ["NEEDLE-BRIEF-P1", "NEEDLE-BRIEF-P2", "NEEDLE-BRIEF-P3"])
+    expect(sent).toContain(n);
   expect(JSON.stringify(await qa.savedLibrary(id))).toBe(libraryBefore);
   expect((await projectFiles(qa.shell.projectDir(id))).filter((f) => f.includes("brief"))).toEqual(
     filesBefore.filter((f) => f.includes("brief")),
@@ -48,7 +52,10 @@ test("A10: the chip's × takes the document off the message", async ({ qa, cw })
   await cw.attachButton.click();
   const chip = qa.pane.getByText("brief-3p.pdf", { exact: true });
   await expect(chip).toBeVisible();
-  await qa.pane.getByRole("button", { name: /remove/i }).first().click();
+  await qa.pane
+    .getByRole("button", { name: /remove/i })
+    .first()
+    .click();
   await expect(chip).toHaveCount(0);
   qa.server.script(say("Nothing attached."));
   await qa.send("anything attached?");
@@ -56,7 +63,10 @@ test("A10: the chip's × takes the document off the message", async ({ qa, cw })
   expect(cw.roundText(0)).not.toContain("NEEDLE-BRIEF-P1");
 });
 
-test("F20: a document past the inline limit arrives as its path and size, not its words", async ({ qa, cw }) => {
+test("F20: a document past the inline limit arrives as its path and size, not its words", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   // By tokens: about 30,500 tokens of Word text in a 6 KB file.
   const byTokens = await cw.putDocument("no-headings.docx");

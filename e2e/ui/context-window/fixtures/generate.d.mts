@@ -1,6 +1,7 @@
 // Types for generate.mjs (the read_file QA fixtures). Paths are absolute when the caller's are.
 
-export type FixtureKind = "pdf" | "docx" | "doc" | "srt" | "vtt" | "txt" | "json" | "csv" | "bin" | "zip";
+export type FixtureKind =
+  "pdf" | "docx" | "doc" | "srt" | "vtt" | "txt" | "json" | "csv" | "bin" | "zip";
 
 export interface Needle {
   text: string;
@@ -80,16 +81,35 @@ export declare function bigLog(
 export declare function minifiedJson(
   dir: string,
   kb?: number,
-): { path: string; bytes: number; prettyLines: number; needle: { text: string; pointer: string; prettyLine: number } };
+): {
+  path: string;
+  bytes: number;
+  prettyLines: number;
+  needle: { text: string; pointer: string; prettyLine: number };
+};
 
 export declare function bigCsv(
   dir: string,
   rows?: number,
-): { path: string; rows: number; lines: number; bytes: number; needle: { text: string; row: number; line: number } };
+): {
+  path: string;
+  rows: number;
+  lines: number;
+  bytes: number;
+  needle: { text: string; row: number; line: number };
+};
 
-export declare function hugeText(dir: string, mb?: number): { path: string; bytes: number; lines: number };
+export declare function hugeText(
+  dir: string,
+  mb?: number,
+): { path: string; bytes: number; lines: number };
 
-export declare function pdfOver20MB(dir: string): { path: string; bytes: number; pages: 1; text: "BIG-PDF" };
+export declare function pdfOver20MB(dir: string): {
+  path: string;
+  bytes: number;
+  pages: 1;
+  text: "BIG-PDF";
+};
 
 export declare function manyFiles(
   dir: string,

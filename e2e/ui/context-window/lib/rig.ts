@@ -102,8 +102,8 @@ export class ContextRig {
       const seen: Array<{ at: number; text: string }> = [];
       w.__cwRing = seen;
       const note = () => {
-        const el = [...document.querySelectorAll('section[aria-label="Assistant"] button')].find((b) =>
-          (b.getAttribute("aria-label") ?? "").startsWith("Context window"),
+        const el = [...document.querySelectorAll('section[aria-label="Assistant"] button')].find(
+          (b) => (b.getAttribute("aria-label") ?? "").startsWith("Context window"),
         );
         const text = (el?.textContent ?? "").trim();
         if (text && seen[seen.length - 1]?.text !== text)
@@ -121,14 +121,17 @@ export class ContextRig {
   /** When the ring first read `re` since `watchRing()` (epoch ms), or null. */
   async ringReadAt(re: RegExp): Promise<number | null> {
     const seen = await this.page.evaluate(
-      () => (window as unknown as { __cwRing?: Array<{ at: number; text: string }> }).__cwRing ?? [],
+      () =>
+        (window as unknown as { __cwRing?: Array<{ at: number; text: string }> }).__cwRing ?? [],
     );
     return seen.find((s) => re.test(s.text))?.at ?? null;
   }
   /** The texts the ring showed since `watchRing()`, in order. */
   async ringTexts(): Promise<string[]> {
     return this.page.evaluate(() =>
-      ((window as unknown as { __cwRing?: Array<{ text: string }> }).__cwRing ?? []).map((s) => s.text),
+      ((window as unknown as { __cwRing?: Array<{ text: string }> }).__cwRing ?? []).map(
+        (s) => s.text,
+      ),
     );
   }
   /** A moment the fake server noted (performance.now() in this process), as epoch ms. */
@@ -147,9 +150,14 @@ export class ContextRig {
         const note = () => {
           const text = document.querySelector('section[aria-label="Assistant"]')?.textContent ?? "";
           for (const [key, re] of res)
-            if (seen[key] === undefined && re.test(text)) seen[key] = performance.timeOrigin + performance.now();
+            if (seen[key] === undefined && re.test(text))
+              seen[key] = performance.timeOrigin + performance.now();
         };
-        new MutationObserver(note).observe(document.body, { subtree: true, childList: true, characterData: true });
+        new MutationObserver(note).observe(document.body, {
+          subtree: true,
+          childList: true,
+          characterData: true,
+        });
         note();
       },
       patterns.map((p) => [p.source, p.flags] as [string, string]),
@@ -162,7 +170,8 @@ export class ContextRig {
       (k) => (window as unknown as { __cwSeen?: Record<string, number> }).__cwSeen?.[k],
       key,
     );
-    if (at === undefined) throw new Error(`the pane never showed ${pattern} (or it was not watched)`);
+    if (at === undefined)
+      throw new Error(`the pane never showed ${pattern} (or it was not watched)`);
     return at;
   }
   async openPopover(how: "hover" | "click"): Promise<void> {
@@ -260,7 +269,13 @@ export const test = agentTest.extend<{ cw: ContextRig }>({
     await use(rig);
     await info.attach("compactions.json", {
       body: JSON.stringify(
-        desk.requests.map((r) => ({ ...r, body: { ...r.body, requests: `[${(r.body.requests as unknown[] | undefined)?.length ?? 0} requests]` } })),
+        desk.requests.map((r) => ({
+          ...r,
+          body: {
+            ...r.body,
+            requests: `[${(r.body.requests as unknown[] | undefined)?.length ?? 0} requests]`,
+          },
+        })),
         null,
         2,
       ),

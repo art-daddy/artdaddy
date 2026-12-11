@@ -44,16 +44,22 @@ function section(title: string, lines: string[]): string {
   return `${title}\n${(lines.length ? lines : ["(none)"]).map((l) => `- ${l}`).join("\n")}`;
 }
 
-/** summary_text exactly as the server renders it (compaction.py `render`, every message kept). */
-export function renderSummary(s: CompactSummary): string {
+/** summary_text exactly as the server renders it (compaction.py `render`). `keptFrom` is how many of the person's
+ *  oldest messages were summarized instead of quoted (0: every message quoted word for word). */
+export function renderSummary(s: CompactSummary, keptFrom = 0): string {
   const parts = [HEAD];
   if (s.goal) parts.push(`Goal: ${s.goal}`);
   if (s.requests_verbatim.length)
     parts.push(
       "What the person asked, word for word, oldest first:\n\n" +
         s.requests_verbatim
-          .map((m, i) => `${i + 1}. The person wrote:\n"""\n${m}\n"""`)
+          .map((m, i) => `${keptFrom + i + 1}. The person wrote:\n"""\n${m}\n"""`)
           .join("\n\n"),
+    );
+  if (keptFrom)
+    parts.push(
+      `Their first ${keptFrom} message${keptFrom !== 1 ? "s" : ""}, summarized: ` +
+        (s.earlier_requests || "(not summarized)"),
     );
   parts.push(section("Decisions and preferences:", s.decisions));
   parts.push(section("Done so far:", s.done));
@@ -83,12 +89,18 @@ export function mockupSummary(typed: string[]): CompactSummary {
 /** A compaction that worked: `before` and `after` in tokens (the mockup's 231K -> 47K), `credits` booked. */
 export function compacted(
   typed: string[],
-  o: { before?: number; after?: number; credits?: number | null; summary?: CompactSummary } = {},
+  o: {
+    before?: number;
+    after?: number;
+    credits?: number | null;
+    summary?: CompactSummary;
+    keptFrom?: number;
+  } = {},
 ): CompactAnswer {
   const summary = o.summary ?? mockupSummary(typed);
   const answer: CompactAnswer = {
     summary,
-    summary_text: renderSummary(summary),
+    summary_text: renderSummary(summary, o.keptFrom ?? 0),
     before_tokens: o.before ?? 231_000,
     after_tokens: o.after ?? 47_000,
     usage: {
@@ -101,6 +113,67 @@ export function compacted(
   };
   if (o.credits !== null) answer.credits = o.credits ?? 2;
   return answer;
+}
+
+// ── The server's own choice of what is quoted (compaction.py `person_messages`, `plan`) ─────────────────────────────
+
+/** About how many tokens of the person's own messages the server quotes word for word; past it the oldest are
+ *  summarized (decision 6). The newest message is always quoted, however long. */
+export const VERBATIM_BUDGET_TOKENS = 15_000;
+
+/** The server's estimate of a text's tokens (token_estimate.py `text_tokens`: UTF-8 bytes / 4, rounded up). */
+export function textTokens(text: string): number {
+  return Math.ceil(Buffer.byteLength(text, "utf8") / 4);
+}
+
+/** Every message the person wrote, oldest first, as the server reads them from what the app sent: the `typed` words
+ *  when present, else the message's text; a message the app wrote itself (`from_app`) and an undone turn are not the
+ *  person's. */
+export function personMessages(requests: unknown): string[] {
+  const out: string[] = [];
+  for (const req of Array.isArray(requests) ? requests : []) {
+    if (!req || typeof req !== "object" || (req as { undone?: unknown }).undone) continue;
+    const message = (req as { message?: Record<string, unknown> }).message;
+    if (!message || message.from_app === true) continue;
+    const text = typeof message.typed === "string" ? message.typed : message.text;
+    if (typeof text === "string" && text.trim()) out.push(text);
+  }
+  return out;
+}
+
+/** What the server quotes and what it summarizes: the newest messages while they fit the budget (the newest always). */
+export function planLikeServer(
+  messages: string[],
+  budget = VERBATIM_BUDGET_TOKENS,
+): { verbatim: string[]; earlier: string[]; keptFrom: number } {
+  let keptFrom = messages.length;
+  let used = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const cost = textTokens(messages[i]);
+    if (keptFrom < messages.length && used + cost > budget) break;
+    used += cost;
+    keptFrom = i;
+  }
+  return { verbatim: messages.slice(keptFrom), earlier: messages.slice(0, keptFrom), keptFrom };
+}
+
+/** The words the scripted model writes for the summarized oldest messages (its `earlier_requests`). */
+export const EARLIER_SUMMARY =
+  "EARLIER-REQUESTS-SUMMARY: the person first asked for a vertical promo and its pacing.";
+
+/** The answer the real server would give to THIS request: the person's words taken from what the app sent, quoted or
+ *  summarized by the server's own rule, the rest of the summary scripted. Use it as a function outcome:
+ *  `cw.desk.next((body) => ({ kind: "ok", answer: compactedFor(body) }))`. */
+export function compactedFor(
+  body: Record<string, unknown>,
+  o: { before?: number; after?: number; credits?: number | null } = {},
+): CompactAnswer {
+  const plan = planLikeServer(personMessages(body.requests));
+  const summary = {
+    ...mockupSummary(plan.verbatim),
+    earlier_requests: plan.keptFrom ? EARLIER_SUMMARY : "",
+  };
+  return compacted(plan.verbatim, { ...o, summary, keptFrom: plan.keptFrom });
 }
 
 export interface HttpError {
@@ -127,7 +200,10 @@ export function nothingToCompact(): HttpError {
   return {
     status: 409,
     body: {
-      detail: { error: "nothing_to_compact", reason: "This chat has no tool round to compact yet." },
+      detail: {
+        error: "nothing_to_compact",
+        reason: "This chat has no tool round to compact yet.",
+      },
     },
   };
 }
@@ -149,5 +225,8 @@ export function compactTooLong(inputTokens = 301_000, window = 272_000): HttpErr
 
 /** 402: out of credits, as any paid route answers (server `_require_credits`). */
 export function compactOutOfCredits(used = 500, limit = 500): HttpError {
-  return { status: 402, body: { detail: { error: "credit_limit_reached", scope: "user", used, limit } } };
+  return {
+    status: 402,
+    body: { detail: { error: "credit_limit_reached", scope: "user", used, limit } },
+  };
 }

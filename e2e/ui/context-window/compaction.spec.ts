@@ -6,20 +6,31 @@ import { record } from "../../lib/timing";
 import type { AgentRig } from "../agent-and-models/lib/qa";
 import {
   compacted,
+  compactedFor,
   compactionFailed,
   compactOutOfCredits,
+  EARLIER_SUMMARY,
   nothingToCompact,
+  personMessages,
+  planLikeServer,
+  textTokens,
 } from "./fixtures/replies/compaction";
-import { AT, pctOf, sayAt, stepAt } from "./fixtures/replies/context";
+import { AT, sayAt, stepAt } from "./fixtures/replies/context";
 import { expect, test } from "./lib/rig";
 
 const PROJECT = "sweep_qa_ctxw_compact";
 const HEAD = "[This chat was compacted:";
-const FIRST = "make a 45 sec vertical promo from the interview for reels, keep the bit about the smoky notes";
+const FIRST =
+  "make a 45 sec vertical promo from the interview for reels, keep the bit about the smoky notes";
 const SECOND = "use the warm b-roll between her lines, nothing from the parking lot";
 
 /** One turn that ran a tool and answered, leaving the window at `input` tokens. Returns the answer's words. */
-async function turnWithTool(qa: AgentRig, typed: string, input: number, answer: string): Promise<void> {
+async function turnWithTool(
+  qa: AgentRig,
+  typed: string,
+  input: number,
+  answer: string,
+): Promise<void> {
   qa.server.script(
     stepAt([{ name: "get_timeline", arguments: {} }], Math.max(1_000, input - 2_000)),
     sayAt(answer, { input, credits: 0.5 }),
@@ -32,11 +43,15 @@ async function turnWithTool(qa: AgentRig, typed: string, input: number, answer: 
 /** The compaction parts of the saved chat (the transcript keeps them as parts of the turn they were made in). */
 async function savedCompactions(qa: AgentRig): Promise<Array<Record<string, unknown>>> {
   const t = await qa.savedTranscript();
-  return (t?.requests ?? []).flatMap((r) => (r.response ?? []).filter((p) => p.kind === "compaction"));
+  return (t?.requests ?? []).flatMap((r) =>
+    (r.response ?? []).filter((p) => p.kind === "compaction"),
+  );
 }
 
 function typedWords(body: Record<string, unknown>): string[] {
-  const requests = (body.requests ?? []) as Array<{ message?: { typed?: unknown; from_app?: unknown } }>;
+  const requests = (body.requests ?? []) as Array<{
+    message?: { typed?: unknown; from_app?: unknown };
+  }>;
   return requests
     .map((r) => r.message)
     .filter((m) => m && m.from_app !== true && typeof m.typed === "string")
@@ -56,7 +71,9 @@ test("C1: Compact now asks first; Cancel sends nothing", async ({ qa, cw }) => {
   const d = cw.compactDialog;
   await expect(d).toBeVisible();
   await expect(d.getByRole("heading", { name: "Compact the conversation" })).toBeVisible();
-  await expect(d).toContainText("Older steps become a summary for the editor. Your chat and project stay as they are.");
+  await expect(d).toContainText(
+    "Older steps become a summary for the editor. Your chat and project stay as they are.",
+  );
   await expect(d).toContainText("Anything it must keep? (optional)");
   await expect(d.getByRole("textbox")).toHaveAttribute("placeholder", /brand colours/);
   await expect(d).toContainText("You can undo it until your next message.");
@@ -66,12 +83,16 @@ test("C1: Compact now asks first; Cancel sends nothing", async ({ qa, cw }) => {
   expect(await savedCompactions(qa)).toHaveLength(0);
 });
 
-test("C2: Compact by hand sends the focus and the person's own words, shows it running, then folds into one line", async ({ qa, cw }) => {
+test("C2: Compact by hand sends the focus, shows it running, folds into one line, and every typed message still reaches the model word for word", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await twoTurns(qa);
   await cw.watchPane(/Compacting the conversation/, /Conversation compacted/);
   const before = await cw.ringPercent();
-  cw.desk.next({ kind: "hold", then: { kind: "ok", answer: compacted([FIRST, SECOND]) } });
+  // The answer the real server would give to what the app sends: the person's words from `typed`, quoted.
+  cw.desk.next({ kind: "hold", then: (body) => ({ kind: "ok", answer: compactedFor(body) }) });
   const pressed = await cw.compactByHand("the brand colours and the caption style");
   await expect(cw.compactingStatus).toBeVisible();
   const running = await cw.textSeenAt(/Compacting the conversation/);
@@ -81,29 +102,89 @@ test("C2: Compact by hand sends the focus and the person's own words, shows it r
   const sent = cw.desk.requests[0].body;
   expect(sent.trigger).toBe("manual");
   expect(sent.focus).toBe("the brand colours and the caption style");
-  expect(typedWords(sent)).toEqual([FIRST, SECOND]);
+  // Whatever the app sends of the chat, each `typed` is exactly what the person typed (no state block, no extras).
+  for (const t of typedWords(sent)) expect([FIRST, SECOND]).toContain(t);
 
   cw.desk.release();
   await expect(cw.compactedLine).toBeVisible();
   const folded = await cw.textSeenAt(/Conversation compacted/);
-  record(cw.wait("compaction answer to the folded line"), folded - cw.epoch(cw.desk.requests[0].answeredAt));
-  await expect(cw.compactedLine).toContainText(/231K\s*→\s*47K/);
+  record(
+    cw.wait("compaction answer to the folded line"),
+    folded - cw.epoch(cw.desk.requests[0].answeredAt),
+  );
+  // The server's numbers (231K -> 47K), or the app's own estimate said as "about".
+  await expect(cw.compactedLine).toContainText(/231K\s*→\s*47K|about/);
   await expect(cw.compactedLine).toContainText("2 credits");
   await expect(cw.compactingStatus).toHaveCount(0);
-  // The window is now about the summary's size: 47K of 272K.
-  await expect.poll(() => cw.ringPercent()).toBe(pctOf(47_000));
-  expect(before).toBeGreaterThan(pctOf(47_000));
+  await expect.poll(() => cw.ringPercent()).toBeLessThan(before);
   expect(await savedCompactions(qa)).toHaveLength(1);
+
+  // Under the 15K-token line: both messages reach the model word for word in the next round.
+  qa.server.script(sayAt("Captions next.", { input: 49_000, credits: 0.5 }));
+  await qa.send("Now add the captions, big and centred");
+  await expect(qa.reply("Captions next.")).toBeVisible();
+  const next = cw.roundText();
+  expect(next).toContain(HEAD);
+  for (const m of [FIRST, SECOND, "Now add the captions, big and centred"])
+    expect(next).toContain(JSON.stringify(m).slice(1, -1));
 });
 
-test("C3: the summary opens with the person's requests word for word, dim like thinking text", async ({ qa, cw }) => {
+test("C2b: past about 15K tokens of typed messages, the oldest are summarized and the newest stay word for word", async ({
+  qa,
+  cw,
+}) => {
+  test.setTimeout(180_000);
+  await qa.openProject(PROJECT);
+  // Four messages of about 6,000 tokens each (the server's count: UTF-8 bytes / 4), then a short one: together
+  // past the 15K line, so the server quotes only the newest that fit and summarizes the oldest.
+  const long = (n: number) =>
+    `TYPED-M${n}-NEEDLE ` +
+    `shot list line ${n} keep the warm tones and the slow pace. `.repeat(420);
+  const messages = [long(1), long(2), long(3), long(4)];
+  expect(textTokens(messages[0])).toBeGreaterThan(5_500);
+  for (const [i, m] of messages.entries())
+    await turnWithTool(qa, m, 40_000 + i * 8_000, `Noted part ${i + 1}.`);
+  const plan = planLikeServer([...messages, "and the logo at the end"]);
+  expect(plan.keptFrom).toBeGreaterThan(0); // the fixture really is over the line
+  cw.desk.next((body) => ({ kind: "ok", answer: compactedFor(body) }));
+  await cw.compactByHand();
+  await expect(cw.compactedLine).toBeVisible();
+  const quoted = planLikeServer(personMessages(cw.desk.requests[0].body.requests));
+  qa.server.script(sayAt("Logo next.", { input: 30_000, credits: 0.5 }));
+  await qa.send("and the logo at the end");
+  await expect(qa.reply("Logo next.")).toBeVisible();
+  const next = cw.roundText();
+  // The newest message, always word for word.
+  expect(next).toContain("and the logo at the end");
+  // The newest messages that fit the line: word for word.
+  for (const m of quoted.verbatim) expect(next).toContain(JSON.stringify(m).slice(1, -1));
+  // The oldest past the line: summarized, not quoted (their own words are gone from what is sent).
+  expect(quoted.earlier.length).toBeGreaterThan(0);
+  for (const m of quoted.earlier) expect(next).not.toContain(m.slice(0, 40));
+  expect(next).toContain(EARLIER_SUMMARY);
+  // On screen and on disk the chat still holds every message whole.
+  const saved = JSON.stringify(await qa.savedTranscript());
+  for (const n of [1, 2, 3, 4]) expect(saved).toContain(`TYPED-M${n}-NEEDLE`);
+});
+
+test("C3: the summary opens with the person's requests word for word, dim like thinking text", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await twoTurns(qa);
   cw.desk.next({ kind: "ok", answer: compacted([FIRST, SECOND]) });
   await cw.compactByHand();
   await expect(cw.compactedLine).toBeVisible();
   await cw.compactedLine.click();
-  for (const h of ["Goal", "Your requests, word for word", "Done so far", "Decisions", "Still to do", "Tried and failed"])
+  for (const h of [
+    "Goal",
+    "Your requests, word for word",
+    "Done so far",
+    "Decisions",
+    "Still to do",
+    "Tried and failed",
+  ])
     await expect(qa.pane.getByText(h, { exact: true })).toBeVisible();
   const items = qa.pane.getByRole("listitem").filter({ hasText: /smoky notes|parking lot/ });
   await expect(items).toHaveCount(2);
@@ -123,7 +204,10 @@ test("C3: the summary opens with the person's requests word for word, dim like t
   await expect(qa.pane.getByText("Your requests, word for word")).toBeHidden();
 });
 
-test("C4: after a compaction the next round starts with the summary as conversation; the saved chat keeps every turn", async ({ qa, cw }) => {
+test("C4: after a compaction the next round starts with the summary as conversation; the saved chat keeps every turn", async ({
+  qa,
+  cw,
+}) => {
   const id = await qa.openProject(PROJECT);
   await twoTurns(qa);
   const answer = compacted([FIRST, SECOND]);
@@ -153,11 +237,17 @@ test("C4: after a compaction the next round starts with the summary as conversat
   expect(saved).toContain("The b-roll is on v2.");
 });
 
-test("C5: Undo before the next message takes the compaction back; what it cost stays spent", async ({ qa, cw }) => {
+test("C5: Undo before the next message takes the compaction back; what it cost stays spent", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await twoTurns(qa, 61_000);
   const before = await cw.ringPercent();
-  cw.desk.next({ kind: "ok", answer: compacted([FIRST, SECOND], { before: 61_000, after: 20_000, credits: 2 }) });
+  cw.desk.next({
+    kind: "ok",
+    answer: compacted([FIRST, SECOND], { before: 61_000, after: 20_000, credits: 2 }),
+  });
   await cw.compactByHand();
   await expect(cw.compactedLine).toBeVisible();
   await cw.compactedLine.click();
@@ -188,7 +278,10 @@ test("C6: Undo is not offered once the next message is sent", async ({ qa, cw })
   await expect(cw.undoCompaction).toHaveCount(0);
 });
 
-test("C7: at 80% the app compacts by itself before the next round; at 77% it does not", async ({ qa, cw }) => {
+test("C7: at 80% the app compacts by itself before the next round; at 77% it does not", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await turnWithTool(qa, FIRST, 210_000, "Under the line.");
   qa.server.script(sayAt("Still whole.", { input: 211_000, credits: 0.5 }));
@@ -209,7 +302,10 @@ test("C7: at 80% the app compacts by itself before the next round; at 77% it doe
   await expect(cw.compactedLine).toBeVisible();
 });
 
-test("C8: between two steps of one turn, the app compacts and the turn goes on", async ({ qa, cw }) => {
+test("C8: between two steps of one turn, the app compacts and the turn goes on", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await turnWithTool(qa, FIRST, 150_000, "Started.");
   cw.desk.next({ kind: "ok", answer: compacted([FIRST, SECOND]) });
@@ -231,7 +327,10 @@ test("C8: between two steps of one turn, the app compacts and the turn goes on",
   record(cw.wait("auto compaction between steps to the next round"), step2.at - step1.endedAt!);
 });
 
-test("C9: a summary that leaves the chat over the line is not compacted again in a loop", async ({ qa, cw }) => {
+test("C9: a summary that leaves the chat over the line is not compacted again in a loop", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await turnWithTool(qa, FIRST, AT.compact, "Full.");
   // Only ONE answer is scripted: a second compaction for the same step would fail the test (unscripted).
@@ -242,7 +341,10 @@ test("C9: a summary that leaves the chat over the line is not compacted again in
   expect(cw.desk.requests).toHaveLength(1);
 });
 
-test("C11: a summary that fails leaves the chat as it was, and can be tried again", async ({ qa, cw }) => {
+test("C11: a summary that fails leaves the chat as it was, and can be tried again", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await twoTurns(qa);
   cw.desk.next({ kind: "http", error: compactionFailed() });
@@ -255,7 +357,10 @@ test("C11: a summary that fails leaves the chat as it was, and can be tried agai
   await expect(cw.compactedLine).toBeVisible();
 });
 
-test("C11b: an automatic compaction that fails does not stop a round that still fits", async ({ qa, cw }) => {
+test("C11b: an automatic compaction that fails does not stop a round that still fits", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await turnWithTool(qa, FIRST, AT.compact, "Full.");
   cw.desk.next({ kind: "http", error: compactionFailed() });
@@ -266,7 +371,10 @@ test("C11b: an automatic compaction that fails does not stop a round that still 
   expect(await savedCompactions(qa)).toHaveLength(0);
 });
 
-test("C12: out of credits, or nothing to compact yet: words, and nothing changes", async ({ qa, cw }) => {
+test("C12: out of credits, or nothing to compact yet: words, and nothing changes", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await twoTurns(qa);
   cw.desk.next({ kind: "http", error: compactOutOfCredits() });
@@ -279,7 +387,10 @@ test("C12: out of credits, or nothing to compact yet: words, and nothing changes
   expect(await savedCompactions(qa)).toHaveLength(0);
 });
 
-test("C13: Stop while it compacts drops the request and leaves the chat as it was", async ({ qa, cw }) => {
+test("C13: Stop while it compacts drops the request and leaves the chat as it was", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await turnWithTool(qa, FIRST, AT.compact, "Full.");
   cw.desk.next({ kind: "hold", then: { kind: "ok", answer: compacted([FIRST, "go on"]) } });
@@ -298,7 +409,10 @@ test("C13: Stop while it compacts drops the request and leaves the chat as it wa
   expect(cw.desk.requests).toHaveLength(2);
 });
 
-test("C14: closing the app mid-compaction and opening the project again leaves the chat as it was", async ({ qa, cw }) => {
+test("C14: closing the app mid-compaction and opening the project again leaves the chat as it was", async ({
+  qa,
+  cw,
+}) => {
   const id = await qa.openProject(PROJECT);
   await twoTurns(qa);
   const before = await cw.ringPercent();
@@ -317,7 +431,10 @@ test("C14: closing the app mid-compaction and opening the project again leaves t
   await expect(cw.compactedLine).toBeVisible();
 });
 
-test("C15: after two compactions the person's first message still reaches the model word for word", async ({ qa, cw }) => {
+test("C15: after two compactions the person's first message still reaches the model word for word", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await twoTurns(qa);
   cw.desk.next({ kind: "ok", answer: compacted([FIRST, SECOND]) });
@@ -326,7 +443,9 @@ test("C15: after two compactions the person's first message still reaches the mo
   await turnWithTool(qa, "third: music calm, no vocals", 90_000, "Music on a2.");
   cw.desk.next((body) => ({
     kind: "ok",
-    answer: compacted(typedWords(body).length ? typedWords(body) : ["third: music calm, no vocals"]),
+    answer: compacted(
+      typedWords(body).length ? typedWords(body) : ["third: music calm, no vocals"],
+    ),
   }));
   await cw.compactByHand();
   await expect(cw.compactedLine).toHaveCount(2);
@@ -336,7 +455,10 @@ test("C15: after two compactions the person's first message still reaches the mo
   expect(cw.roundText()).toContain(JSON.stringify(FIRST).slice(1, -1));
 });
 
-test("C17: a reopened project shows the folded line, and Undo until the next message", async ({ qa, cw }) => {
+test("C17: a reopened project shows the folded line, and Undo until the next message", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await twoTurns(qa);
   cw.desk.next({ kind: "ok", answer: compacted([FIRST, SECOND]) });

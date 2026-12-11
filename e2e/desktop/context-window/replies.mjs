@@ -294,7 +294,10 @@ export function nothingToCompact() {
   return {
     status: 409,
     body: {
-      detail: { error: "nothing_to_compact", reason: "This chat has no tool round to compact yet." },
+      detail: {
+        error: "nothing_to_compact",
+        reason: "This chat has no tool round to compact yet.",
+      },
     },
   };
 }

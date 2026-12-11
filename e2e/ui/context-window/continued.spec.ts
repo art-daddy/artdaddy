@@ -33,5 +33,7 @@ test("E2: a reply still cut after the third continuation says it was cut short",
   await qa.send("write everything");
   await expect(qa.reply(/Part four/)).toBeVisible();
   await qa.idle();
-  await expect(qa.pane.getByText(/cut short|was cut|too long to finish|stopped at the limit/i)).toBeVisible();
+  await expect(
+    qa.pane.getByText(/cut short|was cut|too long to finish|stopped at the limit/i),
+  ).toBeVisible();
 });

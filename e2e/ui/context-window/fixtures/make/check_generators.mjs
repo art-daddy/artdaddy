@@ -24,7 +24,9 @@ const facts = {
   FIXTURES,
   manifestFiles: manifest().files.length,
   textLines: textLines(out),
-  textLinesCustom: textLines(out, "short.txt", 12, { needles: [{ text: "NEEDLE-CUSTOM-7", line: 7 }] }),
+  textLinesCustom: textLines(out, "short.txt", 12, {
+    needles: [{ text: "NEEDLE-CUSTOM-7", line: 7 }],
+  }),
   bigLog: bigLog(out),
   minifiedJson: minifiedJson(out),
   bigCsv: bigCsv(out),

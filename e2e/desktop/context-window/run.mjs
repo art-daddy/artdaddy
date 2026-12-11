@@ -390,7 +390,9 @@ function copiesOf(id, before, names) {
     .map((f) => f.rel);
   const rows = libraryRows(id);
   const newRows = rows.filter((r) => !before.rows.includes(r.id)).map((r) => r.id);
-  const naming = rows.filter((r) => names.some((n) => JSON.stringify(r).includes(n))).map((r) => r.id);
+  const naming = rows
+    .filter((r) => names.some((n) => JSON.stringify(r).includes(n)))
+    .map((r) => r.id);
   return { copies, newRows, naming };
 }
 
@@ -706,7 +708,8 @@ async function turnWithTool(t, typed, input, answer) {
   );
   await send(t.d, typed);
   const v = await answerOrQuestion(t.d, answer, 60_000);
-  if (v !== "answer") throw new Error(`the turn "${typed.slice(0, 30)}…" did not end in its answer (${v})`);
+  if (v !== "answer")
+    throw new Error(`the turn "${typed.slice(0, 30)}…" did not end in its answer (${v})`);
   await waitIdle(t.d);
 }
 
@@ -803,7 +806,7 @@ const scenarios = [
         await press(t.d, "L.modeEl()", "the permission mode");
         await t.d
           .clickText(UI.modeNames[0], {
-            sel: '[role=menuitemradio],[role=menuitem],[role=option],button',
+            sel: "[role=menuitemradio],[role=menuitem],[role=option],button",
             ms: 5_000,
           })
           .catch(() => {});
@@ -849,7 +852,9 @@ const scenarios = [
       t.check(
         "the round after carries read_file's result",
         !!read,
-        carried ? carried.toolResults.map((r) => r.name).join(", ") || "no tool result" : "no round",
+        carried
+          ? carried.toolResults.map((r) => r.name).join(", ") || "no tool result"
+          : "no round",
       );
       for (const n of NEEDLES) t.check(`…with ${n}`, text.includes(n), brief(text, 200));
       if (asked?.endedAt !== undefined && carried) {
@@ -950,16 +955,16 @@ const scenarios = [
         await t.d.click(UI.composer);
         const t0 = performance.now();
         await t.d.type("still typing");
-        const echoed = await t.d
-          .waitFor(L(`L.composerValue() === 'still typing'`), 5_000)
-          .then(
-            () => true,
-            () => false,
-          );
+        const echoed = await t.d.waitFor(L(`L.composerValue() === 'still typing'`), 5_000).then(
+          () => true,
+          () => false,
+        );
         t.check(
           "the chat box still takes typing",
           echoed,
-          echoed ? `${Math.round(performance.now() - t0)} ms` : await t.d.eval(L("L.composerValue()")),
+          echoed
+            ? `${Math.round(performance.now() - t0)} ms`
+            : await t.d.eval(L("L.composerValue()")),
         );
         await clearComposer(t.d);
         const seen = await seenQuestions(t.d);
@@ -1003,7 +1008,8 @@ const scenarios = [
         !!chip,
         chip ?? brief(await t.d.eval(L("L.zoneText()"))),
       );
-      if (chip) t.time(wait("a PDF dropped from the shell to its chip"), Date.now() - drop.released);
+      if (chip)
+        t.time(wait("a PDF dropped from the shell to its chip"), Date.now() - drop.released);
       await sleep(500);
       t.check(
         "the drop sent nothing to the model by itself",
@@ -1078,7 +1084,10 @@ const scenarios = [
       const want = pctOf(61_000);
       const ringBefore =
         (await t.d
-          .waitFor(L(`(() => { const r = L.ring(); return r && r.pct === ${want} ? r : null; })()`), 10_000)
+          .waitFor(
+            L(`(() => { const r = L.ring(); return r && r.pct === ${want} ? r : null; })()`),
+            10_000,
+          )
           .catch(() => null)) ?? (await t.d.eval(L("L.ring()")));
       t.check(
         `the ring follows the server: ${want}% after the second turn`,
@@ -1116,7 +1125,9 @@ const scenarios = [
           t.note(
             `still open after File > Exit; dialogs: ${JSON.stringify(await d.eval(L("L.dialogNames()")).catch(() => null))}`,
           );
-          await d.screenshot(path.join(runDir, "quit-mid-compaction-still-open.png")).catch(() => {});
+          await d
+            .screenshot(path.join(runDir, "quit-mid-compaction-still-open.png"))
+            .catch(() => {});
         }
         t.app.kill();
         for (let i = 0; i < 75 && t.app.running(); i += 1) await sleep(200);
@@ -1147,7 +1158,9 @@ const scenarios = [
       // The wait a person feels: from opening the project to the chat as it was, its ring showing the saved figure.
       const ringAgain = await t.d
         .waitFor(
-          L(`(() => { const r = L.ring(); return r && r.pct === ${ringBefore?.pct ?? -1} ? r : null; })()`),
+          L(
+            `(() => { const r = L.ring(); return r && r.pct === ${ringBefore?.pct ?? -1} ? r : null; })()`,
+          ),
           30_000,
         )
         .catch(() => null);
@@ -1160,11 +1173,12 @@ const scenarios = [
         `"${ringNow?.label}" (before: "${ringBefore?.label}")${ringAgain ? `, ${reopenMs} ms after File > Open Project` : ""}`,
       );
       const folded = await t.d.eval(L("L.folded()"));
-      t.check("no folded line: no half compaction", folded.length === 0, folded.join(" | ") || "none");
       t.check(
-        `no "${UI.compacting}…" left running`,
-        !(await t.d.eval(L("L.compacting()"))),
+        "no folded line: no half compaction",
+        folded.length === 0,
+        folded.join(" | ") || "none",
       );
+      t.check(`no "${UI.compacting}…" left running`, !(await t.d.eval(L("L.compacting()"))));
       t.check(
         "the saved chat holds no compaction",
         savedCompactions(project.id).length === 0,
@@ -1216,7 +1230,9 @@ const scenarios = [
         !!saved,
         `${savedCompactions(project.id).length}`,
       );
-      t.note(`the folded line: "${line}"; the ring after it: "${(await t.d.eval(L("L.ring()")))?.label}"`);
+      t.note(
+        `the folded line: "${line}"; the ring after it: "${(await t.d.eval(L("L.ring()")))?.label}"`,
+      );
     },
   },
   {
@@ -1248,11 +1264,12 @@ const scenarios = [
         out.status === 200 && !out.isError && !out.timedOut,
         `HTTP ${out.status}${out.isError ? ", isError" : ""}${out.timedOut ? ", no answer" : ""}`,
       );
-      t.check(`the reply carries page 2 (${NEEDLE[2]})`, text.includes(NEEDLE[2]), brief(text, 300));
       t.check(
-        "…and not pages 1 or 3",
-        !text.includes(NEEDLE[1]) && !text.includes(NEEDLE[3]),
+        `the reply carries page 2 (${NEEDLE[2]})`,
+        text.includes(NEEDLE[2]),
+        brief(text, 300),
       );
+      t.check("…and not pages 1 or 3", !text.includes(NEEDLE[1]) && !text.includes(NEEDLE[3]));
       if (out.status === 200) t.time(wait("read_file over MCP, one page of a PDF"), ms);
       await sleep(1000);
       const seen = await seenQuestions(t.d);
@@ -1515,8 +1532,7 @@ async function main() {
         status: c.status,
         left: !!c.left,
         unscripted: !!c.unscripted,
-        answeredAfterMs:
-          c.answeredAt === undefined ? null : Math.round(c.answeredAt - c.at),
+        answeredAfterMs: c.answeredAt === undefined ? null : Math.round(c.answeredAt - c.at),
         leftAfterMs: c.endedAt === undefined ? null : Math.round(c.endedAt - c.at),
       })),
       unscripted: standIn.unscripted,

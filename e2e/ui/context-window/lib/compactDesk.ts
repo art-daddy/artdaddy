@@ -28,9 +28,14 @@ export interface CompactRequest {
 export type CompactOutcome =
   | { kind: "ok"; answer: CompactAnswer; delayMs?: number }
   | { kind: "http"; error: HttpError; delayMs?: number }
-  /** The answer waits until the test calls `release()` (then the next outcome in `afterHold` answers it), or the
-   *  app hangs up. */
-  | { kind: "hold"; then: Exclude<CompactOutcome, { kind: "hold" }> }
+  /** The answer waits until the test calls `release()` (then `then` answers it, worked out from what the app sent
+   *  when it is a function), or the app hangs up. */
+  | {
+      kind: "hold";
+      then:
+        | Exclude<CompactOutcome, { kind: "hold" }>
+        | ((body: Record<string, unknown>) => Exclude<CompactOutcome, { kind: "hold" }>);
+    }
   /** The network fails (the server is unreachable). */
   | { kind: "abort" };
 
@@ -95,7 +100,8 @@ export class CompactDesk {
         headers: {
           ...CORS,
           "Access-Control-Allow-Methods": "POST, OPTIONS",
-          "Access-Control-Allow-Headers": request.headers()["access-control-request-headers"] ?? "*",
+          "Access-Control-Allow-Headers":
+            request.headers()["access-control-request-headers"] ?? "*",
         },
       });
       return;
@@ -126,7 +132,7 @@ export class CompactDesk {
       const then = outcome.then;
       if (this.releasesAhead > 0) this.releasesAhead -= 1;
       else await new Promise<void>((resolve) => this.holds.push(resolve));
-      outcome = then;
+      outcome = typeof then === "function" ? then(body) : then;
     }
     if (seen.left) return; // the app hung up while it was held: nothing to answer
     try {
@@ -139,7 +145,11 @@ export class CompactDesk {
         const payload = outcome.kind === "ok" ? outcome.answer : outcome.error.body;
         await route.fulfill({
           status,
-          headers: { ...CORS, "Content-Type": "application/json", "X-Request-ID": `qa-compact-${this.requests.length}` },
+          headers: {
+            ...CORS,
+            "Content-Type": "application/json",
+            "X-Request-ID": `qa-compact-${this.requests.length}`,
+          },
           body: JSON.stringify(payload),
         });
         seen.status = status;

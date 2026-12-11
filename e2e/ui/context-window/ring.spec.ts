@@ -21,7 +21,10 @@ import { expect, test } from "./lib/rig";
 
 const PROJECT = "sweep_qa_ctxw_ring";
 
-test("B1: the ring reads the server's last call, as a percent of the whole 272K window", async ({ qa, cw }) => {
+test("B1: the ring reads the server's last call, as a percent of the whole 272K window", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await cw.watchRing();
   qa.server.script(sayAt("Here's a first cut.", { input: MOCKUP_INPUT, credits: 1.2 }));
@@ -58,7 +61,10 @@ test("B2: grey under 75%, amber from 75% exactly, red from 90% exactly", async (
   }
 });
 
-test("B2b: red from 90% exactly (a single step that jumps past 80% straight to 90%)", async ({ qa, cw }) => {
+test("B2b: red from 90% exactly (a single step that jumps past 80% straight to 90%)", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   // One turn whose tool round reports 89%, then its answer 90%: the ring follows each round. Whatever the app does
   // before the NEXT message (it compacts: compaction.spec.ts), these rounds were already answered.
@@ -71,7 +77,10 @@ test("B2b: red from 90% exactly (a single step that jumps past 80% straight to 9
   expect(await cw.ringLevel()).toBe("red");
 });
 
-test("B3: hovering opens the details, the pointer can move into them, leaving closes them", async ({ qa, cw }) => {
+test("B3: hovering opens the details, the pointer can move into them, leaving closes them", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   qa.server.script(sayAt("Done.", { input: MOCKUP_INPUT, credits: 1 }));
   await qa.send("hi");
@@ -86,7 +95,10 @@ test("B3: hovering opens the details, the pointer can move into them, leaving cl
   await expect(cw.popover).toBeHidden({ timeout: 2_000 });
 });
 
-test("B4: a click keeps the details open; a click outside or Escape closes them; keys reach the ring", async ({ qa, cw }) => {
+test("B4: a click keeps the details open; a click outside or Escape closes them; keys reach the ring", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   qa.server.script(sayAt("Done.", { input: MOCKUP_INPUT, credits: 1 }));
   await qa.send("hi");
@@ -107,7 +119,10 @@ test("B4: a click keeps the details open; a click outside or Escape closes them;
   await expect(cw.ring).toBeFocused();
 });
 
-test("B5: the details hold one bar with the reply's room hatched, the credits and two actions, and nothing else", async ({ qa, cw }) => {
+test("B5: the details hold one bar with the reply's room hatched, the credits and two actions, and nothing else", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   qa.server.script(sayAt("Done.", { input: MOCKUP_INPUT, credits: 38.6 }));
   await qa.send("hi");
@@ -134,7 +149,10 @@ test("B5: the details hold one bar with the reply's room hatched, the credits an
   await expect(cw.popover).not.toContainText(/1M|Reserved|Free\b|\$|per token|per 1M/i);
 });
 
-test("B6: the credits add every booked round and the summary, and survive a reopen", async ({ qa, cw }) => {
+test("B6: the credits add every booked round and the summary, and survive a reopen", async ({
+  qa,
+  cw,
+}) => {
   const id = await qa.openProject(PROJECT);
   qa.server.script(
     stepAt([{ name: "get_timeline", arguments: {} }], 60_000, 1.2),
@@ -145,7 +163,10 @@ test("B6: the credits add every booked round and the summary, and survive a reop
   await cw.openPopover("click");
   await expect(cw.popover).toContainText("1.6");
   await qa.page.keyboard.press("Escape");
-  cw.desk.next({ kind: "ok", answer: compacted(["first"], { before: 61_000, after: 20_000, credits: 2 }) });
+  cw.desk.next({
+    kind: "ok",
+    answer: compacted(["first"], { before: 61_000, after: 20_000, credits: 2 }),
+  });
   await cw.compactByHand();
   await expect(cw.compactedLine).toBeVisible();
   await cw.openPopover("click");
@@ -156,7 +177,10 @@ test("B6: the credits add every booked round and the summary, and survive a reop
   await expect(cw.popover).toContainText("3.6");
 });
 
-test("B7: a round whose charge is not known makes the chat's credits unknown, for good", async ({ qa, cw }) => {
+test("B7: a round whose charge is not known makes the chat's credits unknown, for good", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   qa.server.script(sayAt("One.", { input: 50_000, credits: 1 }), sayAt("Two.", { input: 52_000 }));
   await qa.send("one");
@@ -170,19 +194,26 @@ test("B7: a round whose charge is not known makes the chat's credits unknown, fo
   await expect(cw.popover).toContainText("—");
 });
 
-test("B8: no account from the server keeps the last figure; an older server's count reads 'about'", async ({ qa, cw }) => {
+test("B8: no account from the server keeps the last figure; an older server's count reads 'about'", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   qa.server.script(sayAt("Yes.", { input: MOCKUP_INPUT, credits: 1 }));
   await qa.send("one");
   await expect(cw.ring).toContainText("38%");
   await qa.idle();
   // Refused at the door: no round ran, nothing measured.
-  qa.server.script(httpAnswer(402, { error: "credit_limit_reached", scope: "user", used: 500, limit: 500 }));
+  qa.server.script(
+    httpAnswer(402, { error: "credit_limit_reached", scope: "user", used: 500, limit: 500 }),
+  );
   await qa.send("two");
   await qa.idle();
   await expect(cw.ring).toContainText("38%");
   // An older server: input in usage, no context block.
-  qa.server.script(stream("older server", { result: withWindow(textResult("Old."), { legacyInput: 136_000 }) }));
+  qa.server.script(
+    stream("older server", { result: withWindow(textResult("Old."), { legacyInput: 136_000 }) }),
+  );
   await qa.send("three");
   await qa.idle();
   await cw.openPopover("click");
@@ -214,7 +245,10 @@ test("B10: a reopened project shows the chat's saved figure, not 0%", async ({ q
   await expect(cw.ring).toContainText("38%");
 });
 
-test("B11: 'Start a new chat' in the details empties the ring and keeps the old chat whole", async ({ qa, cw }) => {
+test("B11: 'Start a new chat' in the details empties the ring and keeps the old chat whole", async ({
+  qa,
+  cw,
+}) => {
   const id = await qa.openProject(PROJECT);
   qa.server.script(sayAt("Old chat.", { input: MOCKUP_INPUT, credits: 2 }));
   await qa.send("one");
@@ -231,7 +265,10 @@ test("B11: 'Start a new chat' in the details empties the ring and keeps the old 
     .toContain(`${old?.id}.json`);
 });
 
-test("B12: while the assistant works, 'Compact now' and 'Start a new chat' are off and say why", async ({ qa, cw }) => {
+test("B12: while the assistant works, 'Compact now' and 'Start a new chat' are off and say why", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   qa.server.script(sayAt("Before.", { input: MOCKUP_INPUT, credits: 1 }));
   await qa.send("one");
@@ -248,11 +285,20 @@ test("B12: while the assistant works, 'Compact now' and 'Start a new chat' are o
   await qa.idle();
 });
 
-test("B13: the window comes from the server's account of the model that ran, not from a table in the app", async ({ qa, cw }) => {
+test("B13: the window comes from the server's account of the model that ran, not from a table in the app", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   // A retired model the server serves with its own, smaller window (128,000): 64,000 is 50% of it, 23% of 272K.
   qa.server.script(
-    sayAt("Served.", { input: 64_000, credits: 1, model: "gpt-5.3-chat", window: 128_000, reserve: 16_384 }),
+    sayAt("Served.", {
+      input: 64_000,
+      credits: 1,
+      model: "gpt-5.3-chat",
+      window: 128_000,
+      reserve: 16_384,
+    }),
   );
   await qa.send("one");
   await expect(cw.ring).toContainText("50%");
