@@ -20,7 +20,9 @@ export type DocxRun =
 export type DocxBlock =
   | { heading: number; text: string; style?: string }
   | { p: DocxRun[]; style?: string; outline?: number; list?: boolean }
-  | { table: (string | DocxRun[])[][] };
+  | { table: (string | DocxRun[])[][] }
+  /** A content control of a building-block gallery, as Word wraps a table of contents it inserts. */
+  | { sdt: string; blocks: DocxBlock[] };
 
 const W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 
@@ -67,6 +69,11 @@ function para(
 function block(b: DocxBlock): string {
   if ("heading" in b) return para([b.text], { style: b.style ?? `Heading${b.heading}` });
   if ("p" in b) return para(b.p, b);
+  if ("sdt" in b)
+    return (
+      `<w:sdt><w:sdtPr><w:id w:val="1"/><w:docPartObj><w:docPartGallery w:val="${esc(b.sdt)}"/><w:docPartUnique/></w:docPartObj></w:sdtPr>` +
+      `<w:sdtContent>${b.blocks.map(block).join("\n")}</w:sdtContent></w:sdt>`
+    );
   const rows = b.table
     .map(
       (cells) =>
@@ -81,6 +88,11 @@ const STYLES = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
   <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
   <w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>
   <w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:pPr><w:outlineLvl w:val="1"/></w:pPr></w:style>
+  <w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:basedOn w:val="Normal"/></w:style>
+  <w:style w:type="paragraph" w:styleId="TOCHeading"><w:name w:val="TOC Heading"/><w:basedOn w:val="Heading1"/><w:pPr><w:outlineLvl w:val="9"/></w:pPr></w:style>
+  <w:style w:type="paragraph" w:styleId="ContentsHeading"><w:name w:val="Contents Heading"/><w:basedOn w:val="Heading1"/></w:style>
+  <w:style w:type="paragraph" w:styleId="TOC1"><w:name w:val="toc 1"/><w:basedOn w:val="Normal"/></w:style>
+  <w:style w:type="paragraph" w:styleId="TOC2"><w:name w:val="toc 2"/><w:basedOn w:val="Normal"/></w:style>
   <w:style w:type="paragraph" w:styleId="Chapter"><w:name w:val="Chapter Title"/><w:basedOn w:val="Normal"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>
   <w:style w:type="paragraph" w:styleId="ChapterLead"><w:name w:val="Chapter Lead"/><w:basedOn w:val="Chapter"/></w:style>
 </w:styles>`;

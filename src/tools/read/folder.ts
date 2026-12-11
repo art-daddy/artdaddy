@@ -3,6 +3,7 @@
 // subtitles, logs, CSV, Markdown, JSON, text, Word and PDF files all count.
 import { STOPPED_ERROR } from "../../lib/stopped";
 import type { ProjectStoreAccess } from "../store";
+import { decodeText } from "./decodeText";
 import {
   count,
   MAX_FIND_MATCHES,
@@ -113,7 +114,7 @@ async function linesOf(store: ProjectStoreAccess, abs: string): Promise<string[]
   if (bytes === null || bytes > MAX_TEXT_BYTES) return null;
   const raw = await store.readBytes(abs);
   if (raw.subarray(0, 8192).includes(0)) return null;
-  return splitLines(new TextDecoder("utf-8").decode(raw));
+  return splitLines(decodeText(raw));
 }
 
 async function searchFolder(

@@ -11,6 +11,7 @@
 // it cuts each one's section (documentTags) out of the prompt it records.
 import type { Attachment } from "../api/types";
 import { estimateTokens, MAX_TEXT_BYTES, MAX_TOKENS } from "../tools/read/limits";
+import { decodeText } from "../tools/read/decodeText";
 import { extensionOf, looksBinary, refusedLocation } from "../tools/read/readFile";
 import {
   INTERNAL_DIR,
@@ -161,7 +162,7 @@ export async function describeDocument(
   if (bytes > MAX_TEXT_BYTES) return { reason: `${name} is too large to read (over 32 MB).` };
   const raw = await store.readBytes(abs);
   if (looksBinary(raw.subarray(0, 8192))) return { reason: `${name} is not a text file.` };
-  const text = new TextDecoder("utf-8").decode(raw).replace(/^\uFEFF/, "");
+  const text = decodeText(raw).replace(/^\uFEFF/, "");
   const lines =
     text === "" ? 0 : text.split(/\r\n|\n|\r/).length - (/(\r\n|\n|\r)$/.test(text) ? 1 : 0);
   return {

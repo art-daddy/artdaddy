@@ -105,15 +105,15 @@ function readStyles(xml: string | null): Map<string, Style> {
   return styles;
 }
 
-/** A style's heading level (1 at the top), or 0 for body text. */
+/** A style's heading level (1 at the top), or 0 for body text. The Title style is no heading: Word
+ *  gives it no outline level, so the headings' own numbers stay the document's own. */
 function styleLevel(styles: Map<string, Style>, id: string | null): number {
   let at = id;
   for (let hops = 0; at && hops < 12; hops++) {
     const s = styles.get(at);
-    const name = (s?.name || (s ? "" : at)).toLowerCase().replace(/\s+/g, " ");
+    const name = styleName(styles, at);
     const heading = /^heading ?([1-9])$/.exec(name);
     if (heading) return Number(heading[1]);
-    if (name === "title") return 1;
     if (s?.outline !== null && s?.outline !== undefined)
       return s.outline >= 0 && s.outline <= 8 ? s.outline + 1 : 0;
     if (!s) return 0;
@@ -122,22 +122,52 @@ function styleLevel(styles: Map<string, Style>, id: string | null): number {
   return 0;
 }
 
+/** A style's name as a word processor shows it, lower case; its id stands in when the file has no such style. */
+function styleName(styles: Map<string, Style>, id: string): string {
+  const s = styles.get(id);
+  return (s?.name || (s ? "" : id)).toLowerCase().replace(/\s+/g, " ");
+}
+
+/** What a style says about a table of contents: "title" for the style of its heading (Word's TOC
+ *  Heading, a word processor's Contents Heading), "entry" for the style of a line in it (toc 1 to
+ *  toc 9, Contents 1 to 9, Table of Figures), or null. A style based on one of these is one too. */
+function tocStyleKind(styles: Map<string, Style>, id: string | null): "title" | "entry" | null {
+  let at = id;
+  for (let hops = 0; at && hops < 12; hops++) {
+    const name = styleName(styles, at);
+    if (/^(toc|contents) ?heading$/.test(name)) return "title";
+    if (/^(toc|contents) ?[1-9]$/.test(name) || name === "table of figures") return "entry";
+    const s = styles.get(at);
+    if (!s) return null;
+    at = s.basedOn;
+  }
+  return null;
+}
+
 interface Para {
   text: string;
   style: string | null;
   outline: number | null;
   list: boolean;
+  /** Inside a content control Word made for a table of contents. */
+  toc: boolean;
+  /** The text of the field instructions the paragraph holds. */
+  instr: string;
 }
 
+type Block = Para | { row: string };
+
 /** The body's blocks in order: paragraphs and table rows. */
-function readBody(xml: string): Array<Para | { row: string }> {
-  const out: Array<Para | { row: string }> = [];
+function readBody(xml: string): Block[] {
+  const out: Block[] = [];
   let para: Para | null = null;
   // A text box is a paragraph inside a paragraph: the one around it waits here until it closes.
   const outer: Para[] = [];
   let pPr = 0;
   let run = 0;
   let inText = 0; // inside a w:t: the only text that is the document's
+  let inInstr = 0; // inside a field's instruction
+  const controls: boolean[] = []; // the open content controls: true for a table of contents
   // Inside deleted or moved-away text, a field's instruction, or the copy of a text box Word keeps
   // for older readers (mc:Fallback), which would show its text a second time.
   let skip = 0;
@@ -145,6 +175,7 @@ function readBody(xml: string): Array<Para | { row: string }> {
   const rows: string[][] = []; // the open table rows
   for (const t of scan(xml)) {
     if (t.text !== undefined) {
+      if (para && inInstr > 0) para.instr += t.text;
       if (para && run > 0 && inText > 0 && skip === 0 && pPr === 0) para.text += t.text;
       continue;
     }
@@ -158,6 +189,10 @@ function readBody(xml: string): Array<Para | { row: string }> {
       tag === "delText" ||
       tag === "Fallback"
     ) {
+      if (tag === "instrText") {
+        if (opens && !t.self) inInstr++;
+        else if (t.close) inInstr = Math.max(0, inInstr - 1);
+      }
       if (opens && !t.self) skip++;
       else if (t.close) skip = Math.max(0, skip - 1);
       continue;
@@ -167,11 +202,26 @@ function readBody(xml: string): Array<Para | { row: string }> {
         if (opens && !t.self) inText++;
         else if (t.close) inText = Math.max(0, inText - 1);
         break;
+      case "sdt":
+        if (opens && !t.self) controls.push(false);
+        else if (t.close) controls.pop();
+        break;
+      case "docPartGallery":
+        if (opens && controls.length && /table of contents/i.test(attr(t.attrs ?? "", "val") ?? ""))
+          controls[controls.length - 1] = true;
+        break;
       case "p":
         if (skip > 0) break;
         if (opens) {
           if (para) outer.push(para);
-          para = { text: "", style: null, outline: null, list: false };
+          para = {
+            text: "",
+            style: null,
+            outline: null,
+            list: false,
+            toc: controls.some(Boolean),
+            instr: "",
+          };
         }
         if (closes && para) {
           const p = para;
@@ -259,6 +309,20 @@ export function parseDocx(bytes: Uint8Array): DocxDoc | ReaderRefusal {
     return { error: "this could not be read as a Word .docx file (it has no document part)." };
   const styles = readStyles(files["word/styles.xml"] ? strFromU8(files["word/styles.xml"]) : null);
   const blocks = readBody(strFromU8(docXml));
+  // A line of a table of contents, or what makes the paragraph one: its style, the content control
+  // Word wraps it in, or the TOC field that builds it.
+  const tocLine = (b: Block | undefined): boolean =>
+    b !== undefined &&
+    !("row" in b) &&
+    (b.toc || /^\s*TOC\b/i.test(b.instr) || tocStyleKind(styles, b.style) === "entry");
+  // The block after `i` that holds something, as a person reading on would see it.
+  const nextBlock = (i: number): Block | undefined => {
+    for (let j = i + 1; j < blocks.length; j++) {
+      const b = blocks[j];
+      if ("row" in b || b.text.trim() !== "" || b.instr.trim() !== "" || b.toc) return b;
+    }
+    return undefined;
+  };
   const lines: string[] = [];
   const headings: { line: number; level: number; title: string }[] = [];
   const push = (line: string): void => {
@@ -266,25 +330,30 @@ export function parseDocx(bytes: Uint8Array): DocxDoc | ReaderRefusal {
     if (clean === "" && (lines.length === 0 || lines[lines.length - 1] === "")) return;
     lines.push(clean);
   };
-  for (const b of blocks) {
+  blocks.forEach((b, i) => {
     if ("row" in b) {
       push(b.row);
-      continue;
+      return;
     }
     const direct =
       b.outline !== null ? (b.outline >= 0 && b.outline <= 8 ? b.outline + 1 : 0) : null;
     const level = direct ?? styleLevel(styles, b.style);
-    if (level > 0 && b.text.trim()) {
+    // The heading of a table of contents is its title, not a section: the document's own
+    // headings keep the numbers they have in the document.
+    const tocTitle =
+      level > 0 &&
+      (tocLine(b) || tocStyleKind(styles, b.style) === "title" || tocLine(nextBlock(i)));
+    if (level > 0 && !tocTitle && b.text.trim()) {
       const title = b.text.replace(/\s+/g, " ").trim();
       if (lines.length && lines[lines.length - 1] !== "") lines.push("");
       lines.push(`${"#".repeat(level)} ${title}`);
       headings.push({ line: lines.length, level, title });
-      continue;
+      return;
     }
     const parts = splitLines(b.text);
     if (!parts.length) push("");
-    parts.forEach((p, i) => push(b.list && i === 0 ? `- ${p}` : p));
-  }
+    parts.forEach((p, k) => push(b.list && k === 0 ? `- ${p}` : p));
+  });
   while (lines.length && lines[lines.length - 1] === "") lines.pop();
   const core = files["docProps/core.xml"] ? strFromU8(files["docProps/core.xml"]) : "";
   const title = /<dc:title>([\s\S]*?)<\/dc:title>/.exec(core)?.[1];
