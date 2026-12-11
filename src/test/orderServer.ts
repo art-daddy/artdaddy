@@ -77,6 +77,8 @@ export class FakeOrderServer {
   strictLinks = false;
   /** Called when a result is being downloaded, before it is served: a test can change the order here, as time passing would. */
   onDownload: ((order: FakeOrder | undefined) => void) | null = null;
+  /** True: a delivered order says its bill is not settled yet, as the server does while it waits for the vendor's bill. */
+  billPending = false;
 
   /** Answer the next `times` requests whose "METHOD path" matches with a network drop or a given status. `lose-answer`: the server
    *  handles the request (an order is made, a result is collected) but the answer never reaches the app. `hang`: the request never
@@ -100,6 +102,7 @@ export class FakeOrderServer {
     const base = (state: keyof Template): View => {
       const v = clone(t[state]) as View;
       v.order_id = order.id;
+      if (this.billPending && "charged_credits" in v) v.bill_pending = true;
       return v;
     };
     switch (order.state) {

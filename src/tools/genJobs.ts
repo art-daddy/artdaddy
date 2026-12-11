@@ -16,15 +16,18 @@ import { reportAppError } from "../api/appEvents";
 import { apiBase, sameServer } from "../api/config";
 import { signedInUser } from "../api/exportOwner";
 import { CreditLimitError, getUsage, refreshUsage } from "../api/usage";
+import { RateLimitError } from "../api/http";
 import {
   ackOrder,
   acknowledgeAcceptedOrder,
   downloadOrderResult,
   isOrderVerdict,
   newOrderId,
+  OrderFailedError,
   OrderNotFoundError,
   orderPolling,
   OrderWaitSuspended,
+  takeDeliveredCharge,
   waitForOrder,
 } from "../api/orders";
 import { notifyJobSettled } from "../store/jobNotes";
@@ -134,6 +137,13 @@ export function openProjectJobs(
   if (!existing) {
     existing = (async () => {
       const ledger = await JobLedger.open(store);
+      for (const watch of [...openedWatchers]) {
+        try {
+          watch(key);
+        } catch {
+          // a reader's trouble is its own: the open goes on
+        }
+      }
       if (!opts.reconciled) await reconcilePendingMedia(store).catch(() => []);
       await failOrphanedPlaceholders(store, ledger).catch(() => []);
       for (const rec of ledger.adopted())
@@ -148,6 +158,23 @@ export function openProjectJobs(
 const NO_RECORD =
   "this generation did not finish, and the app has no record of it still running. It may still have been charged";
 const LANDED_NOWHERE = "the finished file could not be found in the project";
+
+/** The project's job ledger if the project has already opened it, without opening it: for a reader (the chat's credits) that must
+ *  not start the reconciliation an open does. */
+export function openedProjectJobs(projectDir: string): Promise<JobLedger> | null {
+  return ledgers.get(projectDir) ?? null;
+}
+
+const openedWatchers = new Set<(projectDir: string) => void>();
+
+/** Hear when a project's job ledger has been read, the first time this launch: a reader that came before it (the chat's credits)
+ *  reads it then. */
+export function onProjectJobsOpened(watch: (projectDir: string) => void): () => void {
+  openedWatchers.add(watch);
+  return () => {
+    openedWatchers.delete(watch);
+  };
+}
 
 /** Fail the placeholders no running job is making any more, with the reason the job's own record gives. A generation that failed
  *  while its project was closed could not say so in the catalog (the gate refuses a write from a session that ended), so its clip
@@ -422,7 +449,11 @@ async function settleLater(
       return;
     }
     if (!(e instanceof GenerationOverdue)) {
-      await failJob(job, e instanceof Error ? e.message : String(e));
+      await failJob(
+        job,
+        e instanceof Error ? e.message : String(e),
+        chargeOf(orderId, e, accepted),
+      );
       return;
     }
     overdue = e;
@@ -435,7 +466,8 @@ async function settleLater(
 
   if (overdue) {
     // A tool whose results cannot be brought back has no order to ask about: it is simply given up on, as it always was.
-    if (!isResultTool(job.tool)) await failJob(job, overdue.message);
+    if (!isResultTool(job.tool))
+      await failJob(job, overdue.message, chargeOf(orderId, overdue, true));
     else
       await takeOverOrder(job, orderId, {
         notFound: { message: overdue.message, status: "failed" },
@@ -444,8 +476,23 @@ async function settleLater(
   }
 
   // The server keeps the finished file until the app says it has it, so say so only once it is on disk and the job is settled.
-  const landed = await landOutputs(job, outputs);
+  const landed = await landOutputs(job, outputs, chargeOf(orderId));
   if (landed.ok > 0 && landed.deferred === 0) await acknowledgeAcceptedOrder(orderId);
+}
+
+/** What a generation was charged, for its chat's "Credits used by this chat" (agent/toolCredits.ts), said once its job ends.
+ *  The server's own figure when the app saw its order delivered (null while the server says the bill is not settled); nothing
+ *  when the server refused the call or failed the order, as a failed order is never charged, save a result lost after it may
+ *  have been; otherwise not known to the app (null): an answer given inline has no order to say what it cost, and an order the
+ *  server took but the app never heard the end of may have been charged. */
+function chargeOf(orderId: string, failed?: unknown, accepted = false): number | null {
+  const seen = takeDeliveredCharge(orderId);
+  if (seen !== undefined) return seen;
+  if (failed === undefined) return null;
+  if (failed instanceof OrderFailedError) return failed.code === "result_lost" ? null : 0;
+  if (failed instanceof RateLimitError || failed instanceof CreditLimitError) return 0;
+  if (failed instanceof GeneratedResultError || failed instanceof OrderNotFoundError) return null;
+  return accepted ? null : 0;
 }
 
 /** Something went wrong after the server took the order, and it was not the server's verdict: the result is charged for and still
@@ -462,10 +509,11 @@ function endsTheJob(e: unknown): boolean {
 }
 
 /** Fail a job: its placeholders still being made are failed (one that already landed is not undone by a job that failed for the
- *  rest), the ledger row is closed and the chat is told. */
+ *  rest), the ledger row is closed with what it was charged (see chargeOf) and the chat is told. */
 async function failJob(
   job: JobInfo,
   error: string,
+  charge: number | null,
   status: "failed" | "interrupted" = "failed",
 ): Promise<void> {
   const { store, ledger, jobId } = job;
@@ -475,7 +523,7 @@ async function failJob(
         await failPendingClip(store, id, error);
     }),
   );
-  await ledger.settle(jobId, { status, error });
+  await ledger.settle(jobId, { status, error, charged_credits: charge });
   notifyJobSettled(store.projectDir, {
     id: jobId,
     tool: job.tool,
@@ -525,6 +573,7 @@ interface Landing {
 async function landOutputs(
   job: JobInfo,
   outputs: GeneratedOutput[],
+  charge: number | null,
   alreadyLanded: ReadonlySet<number> = new Set(),
 ): Promise<Landing> {
   const { store, ledger, jobId, ids } = job;
@@ -569,6 +618,7 @@ async function landOutputs(
     status: ok.length ? "done" : "failed",
     media_refs: ok.length ? ok : ids,
     ...(failures.length ? { error: failures.join("; ") } : {}),
+    charged_credits: charge,
   });
   notifyJobSettled(store.projectDir, {
     id: jobId,
@@ -622,7 +672,8 @@ async function resumeOrderJob(
     ...(rec.api ? { api: rec.api } : {}),
   };
   if (!isResultTool(rec.tool)) {
-    await failJob(job, `${rec.label} cannot be brought back by this version of the app.`);
+    // Its order was taken and never heard the end of: what it cost is not known to the app.
+    await failJob(job, `${rec.label} cannot be brought back by this version of the app.`, null);
     return;
   }
   await takeOverOrder(job, rec.order_id as string, { notFound: CLOSED_BEFORE_IT_FINISHED });
@@ -642,7 +693,7 @@ async function takeOverOrder(
     const alreadyLanded = new Set(states.flatMap((s, i) => (s === "ready" ? [i] : [])));
     if (ids.length > 0 && alreadyLanded.size === ids.length) {
       // The app stopped after the files landed and before it said so: only the bookkeeping is left.
-      await landOutputs(job, [], alreadyLanded);
+      await landOutputs(job, [], chargeOf(orderId), alreadyLanded);
       await ackOrder(orderId);
       return;
     }
@@ -657,7 +708,7 @@ async function takeOverOrder(
         runner: await ffmpegOrNull(),
         orderId,
       });
-      const landed = await landOutputs(job, outputs, alreadyLanded);
+      const landed = await landOutputs(job, outputs, chargeOf(orderId), alreadyLanded);
       if (landed.ok > 0 && landed.deferred === 0) await ackOrder(orderId);
     } finally {
       releaseSlot();
@@ -670,13 +721,13 @@ async function takeOverOrder(
         keepRunning(job, e);
         return;
       }
-      await failJob(job, opts.notFound.message, opts.notFound.status);
+      await failJob(job, opts.notFound.message, chargeOf(orderId, e, true), opts.notFound.status);
       return;
     }
     if (!endsTheJob(e)) {
       keepRunning(job, e);
       return;
     }
-    await failJob(job, e instanceof Error ? e.message : String(e));
+    await failJob(job, e instanceof Error ? e.message : String(e), chargeOf(orderId, e, true));
   }
 }

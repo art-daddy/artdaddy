@@ -275,6 +275,16 @@ describe("the ring's details", () => {
     expect(within(details()!).queryByTitle("Not known for this chat")).toBeNull();
   });
 
+  it("add what the chat's paid tools were charged to its rounds' credits, and show a dash when that is not known", () => {
+    const view = renderRing({ session: session({ credits: 1 }) });
+    view.rerender({ toolCredits: 24 });
+    fireEvent.click(ring());
+    expect(creditsShown()).toBe("25");
+    view.rerender({ toolCredits: null });
+    expect(creditsShown()).toBe("—");
+    expect(within(details()!).getByTitle("Not known for this chat")).toHaveTextContent("—");
+  });
+
   it("open while the pointer rests on the ring, and close shortly after it leaves", () => {
     renderRing();
     restOnRing();

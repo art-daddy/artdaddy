@@ -9,7 +9,8 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../agent/loop", () => ({
+vi.mock("../agent/loop", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../agent/loop")>()),
   ClientTurnRunner: class {
     pending: unknown = null;
     canRetry = false;

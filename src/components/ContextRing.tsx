@@ -15,6 +15,7 @@ import {
 import type { ContextMeterAction, ContextMeterReading, ContextMeterVia } from "../api/agentEvents";
 import type { SessionState } from "../api/types";
 import { refreshUsage } from "../api/usage";
+import { chatTotalCredits } from "../agent/toolCredits";
 import { POPOVER, TIP } from "./ChoiceMenu";
 import { Button, cn } from "./ui";
 import { useDismiss, type DismissReason } from "./useDismiss";
@@ -51,6 +52,7 @@ const HATCH =
 export default function ContextRing({
   session,
   model,
+  toolCredits = 0,
   onNewChat,
   onCompactNow,
   blocked,
@@ -59,6 +61,9 @@ export default function ContextRing({
   session: SessionState | null;
   /** The model the next round runs on: what the estimate assumes when no server has given a window. */
   model: string;
+  /** What the chat's paid tools were charged (agent/toolCredits.ts), or null when a charge is not known: part of "Credits
+   *  used by this chat". */
+  toolCredits?: number | null;
   onNewChat: () => void;
   onCompactNow: () => void;
   /** Why neither action can be taken now (the assistant is working, the chat is empty), or nothing when both can. */
@@ -71,7 +76,7 @@ export default function ContextRing({
   ) => void;
 }) {
   const use = contextUse(session, model);
-  const credits = chatCredits(session);
+  const credits = chatTotalCredits(chatCredits(session), toolCredits);
   const [open, setOpen] = useState<ContextMeterVia | null>(null);
   const [reserveTip, setReserveTip] = useState(false);
   const root = useRef<HTMLDivElement>(null);

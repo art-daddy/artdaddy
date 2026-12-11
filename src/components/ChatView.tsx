@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { contextUse, estimatedWindow } from "../agent/contextWindow";
+import { PAID_TOOLS } from "../agent/loop";
+import { paidToolCredits, type GenerationRecord } from "../agent/toolCredits";
 import { startDesktopSignIn } from "../api/desktopAuth";
 import { recordContextMeter, type ContextMeterChat } from "../api/agentEvents";
 import type { Attachment, FileNode } from "../api/types";
@@ -28,6 +30,8 @@ import { attachDocument, isDocumentPath } from "../store/documentReader";
 import { chatTitle, restoreOffer } from "../store/chatTranscript";
 import { useAuth } from "../store/auth";
 import { useEditor } from "../store/editor";
+import { subscribeJobSettled } from "../store/jobNotes";
+import { onProjectJobsOpened, openedProjectJobs } from "../tools/genJobs";
 import {
   discardFirstPrompt,
   peekFirstFootage,
@@ -472,6 +476,45 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   // the last round unless that round ran at the longer size.
   const meter = contextUse(session, model);
   const standardWindow = meter.window < LONG_WINDOW ? meter.window : estimatedWindow(model);
+  // What the chat's paid tools were charged, for the ring's credits: the project's record of each generation, read again
+  // whenever one ends.
+  const [generations, setGenerations] = useState<readonly GenerationRecord[] | null>(null);
+  useEffect(() => {
+    setGenerations(null);
+    if (!projectDir) return;
+    let live = true;
+    const read = () =>
+      void openedProjectJobs(projectDir)?.then(
+        (ledger) =>
+          live &&
+          setGenerations(
+            ledger.list().map((j) => ({
+              kind: j.kind,
+              status: j.status,
+              media_refs: j.media_refs,
+              charged_credits: j.charged_credits,
+            })),
+          ),
+        () => undefined,
+      );
+    read();
+    const offSettled = subscribeJobSettled((dir) => {
+      if (dir === projectDir) read();
+    });
+    // The project may read its record after this pane appears: read it then.
+    const offOpened = onProjectJobsOpened((dir) => {
+      if (dir === projectDir) read();
+    });
+    return () => {
+      live = false;
+      offSettled();
+      offOpened();
+    };
+  }, [projectDir]);
+  const toolCredits = useMemo(
+    () => paidToolCredits(turns, generations, PAID_TOOLS),
+    [turns, generations],
+  );
   // Why the ring's two actions cannot be taken right now, if they cannot.
   const ringBlocked = busy
     ? "Available when the assistant is done"
@@ -988,6 +1031,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
             <ContextRing
               session={session}
               model={model}
+              toolCredits={toolCredits}
               onNewChat={() => void newChat()}
               onCompactNow={compactNow}
               blocked={ringBlocked}
