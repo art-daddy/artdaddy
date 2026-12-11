@@ -3,7 +3,7 @@
 // for, answered with its page count and its bookmarks, so the model can choose what to read.
 // pdf.js does the reading (pdfjs.ts loads it the first time a PDF is read). Every call opens its
 // own copy of the document and destroys it before it answers.
-import type { PDFDocumentLoadingTask, PDFDocumentProxy } from "./pdfjsApi";
+import type { PDFDocumentLoadingTask, PDFDocumentProxy } from "pdfjs-dist/legacy/build/pdf.mjs";
 
 import { STOPPED_ERROR } from "../../lib/stopped";
 import {

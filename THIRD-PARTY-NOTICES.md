@@ -50,12 +50,12 @@ in `scripts/smoke-whisper.mjs`.
 
 | Component | Upstream | License |
 | --- | --- | --- |
-| pdf.js 5.4.624, legacy build (`pdf.min.mjs`, `pdf.worker.min.mjs`) | [mozilla/pdf.js](https://github.com/mozilla/pdf.js), as published in the npm package `pdfjs-dist` | Apache-2.0 |
+| pdf.js 5.4.624, legacy build | [mozilla/pdf.js](https://github.com/mozilla/pdf.js), the npm package `pdfjs-dist` | Apache-2.0 |
 
-The assistant's `read_file` tool uses pdf.js to read the text of a PDF. The two files ship unmodified in
-`public/pdfjs/` with pdf.js's license beside them (`public/pdfjs/LICENSE`); their SHA-256 hashes equal those of the
-same files in `pdfjs-dist@5.4.624`. The app loads them only when a PDF is read. Word files are read by the app's own
-code on top of `fflate` (MIT), which the app already uses for project bundles.
+The assistant's `read_file` tool uses pdf.js to read the text of a PDF. It is an npm dependency, built into the app
+unmodified as a part the app loads only when a PDF is read, with its worker as a file of its own; its license ships in
+the package (`node_modules/pdfjs-dist/LICENSE`). Word files are read by the app's own code on top of `fflate` (MIT),
+which the app already uses for project bundles.
 ## Obtaining the source of bundled GPL components
 
 The ffmpeg builds are unmodified upstream releases. Their corresponding source is

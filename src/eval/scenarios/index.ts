@@ -1,6 +1,7 @@
 import type { Scenario } from "../types";
 import { WITHDRAWN_TOOLS } from "../../contract/withdrawn";
 import { CANONICAL } from "./canonical";
+import { DOCUMENT_SCENARIOS } from "./documents";
 import { EFFECT_SCENARIOS } from "./effects";
 import { EXPORT_SCENARIOS, RECOVERY_SCENARIOS } from "./exports";
 import { COMPLAINT_SCENARIOS } from "./gap_complaints";
@@ -43,6 +44,7 @@ const scenarios: Scenario[] = [
   ...GAP_LANGUAGES,
   ...IMAGE_MODEL_SCENARIOS,
   ...VOICE_SCENARIOS,
+  ...DOCUMENT_SCENARIOS,
 ];
 
 const withdrawn = new Set(WITHDRAWN_TOOLS);
