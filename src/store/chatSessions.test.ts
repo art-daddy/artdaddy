@@ -2,6 +2,7 @@
 // over work made outside a chat. These drive the real store and the real chat files over an in-memory disk,
 // and assert what is on the disk and on screen afterwards, not which calls were made.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import fc from "fast-check";
 
 const h = vi.hoisted(() => ({
   runnerStart: vi.fn(async (_t: string) => {}),
@@ -751,13 +752,85 @@ describe("Undo restore", () => {
     expect(openFile().restore).toBeUndefined();
   });
 
-  it("a second restore replaces it, and undoing that one returns to where the second began", async () => {
+  it("a second restore keeps the first under it: undoing them in turn returns to where each began", async () => {
     const ids = await restored(); // timeline t1, turns two+three hidden
     await chatState().restoreTo(ids[0]); // further back: timeline t0
-    expect(chatState().restored).toEqual({ turnId: ids[0], before: tl("t1"), hid: [ids[0]] });
-    await chatState().undoRestore();
+    expect(chatState().restored).toEqual({
+      turnId: ids[0],
+      before: tl("t1"),
+      hid: [ids[0]],
+      prev: { turnId: ids[1], before: tl("t3"), hid: [ids[1], ids[2]] },
+    });
+    expect(await chatState().undoRestore()).toBe(true);
     expect(liveTimeline()).toEqual(tl("t1"));
     expect(chatState().turns.map((t) => Boolean(t.undone))).toEqual([false, true, true]);
+    // The first restore is the next to undo, on screen and in the saved chat.
+    expect(chatState().restored).toEqual({
+      turnId: ids[1],
+      before: tl("t3"),
+      hid: [ids[1], ids[2]],
+    });
+    await flush();
+    expect(openFile().restore).toEqual({ turnId: ids[1], before: tl("t3"), hid: [ids[1], ids[2]] });
+    expect(await chatState().undoRestore()).toBe(true);
+    expect(liveTimeline()).toEqual(tl("t3"));
+    expect(chatState().turns.map((t) => Boolean(t.undone))).toEqual([false, false, false]);
+    expect(chatState().restored).toBeNull();
+  });
+
+  it("brings back, one at a time, the turns an older build's Undo hid, each with the timeline it ended on", async () => {
+    await say("one", tl("t1"));
+    await say("two", tl("t2"));
+    // What the older build's composer Undo left, twice: the turns marked undone, the timeline where the first began,
+    // and no restore record.
+    useChat.setState({
+      turns: chatState().turns.map((t) => ({ ...t, undone: true })),
+      restored: null,
+    });
+    useEditor.setState({ timeline: tl("t0") });
+
+    expect(await chatState().undoRestore()).toBe(true);
+    expect(liveTimeline()).toEqual(tl("t1"));
+    expect(chatState().turns.map((t) => Boolean(t.undone))).toEqual([false, true]);
+    expect(await chatState().undoRestore()).toBe(true);
+    expect(liveTimeline()).toEqual(tl("t2"));
+    expect(chatState().turns.map((t) => Boolean(t.undone))).toEqual([false, false]);
+    await flush();
+    expect(openFile().requests.map((r: Any) => r.undone)).toEqual([false, false]);
+    expect(await chatState().undoRestore()).toBe(false); // nothing is left hidden
+  });
+
+  // Any mix of restores and (older builds') undos, then Undo restore until it offers nothing: every turn is back, the
+  // timeline is where the chat last left it, and at every step the hidden turns are the chat's end.
+  it("brings back everything any mix of restores and undos hid, one step at a time", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 1, max: 4 }),
+        fc.array(fc.oneof(fc.constant(-1), fc.nat({ max: 3 })), { minLength: 1, maxLength: 5 }),
+        async (n, ops) => {
+          await openProject();
+          for (let k = 1; k <= n; k += 1) await say(`turn ${k}`, tl(`t${k}`));
+          for (const op of ops) {
+            const shown = chatState().turns.filter((t) => !t.undone);
+            if (!shown.length) break;
+            if (op < 0) await chatState().undo();
+            else await chatState().restoreTo(shown[op % shown.length].id);
+          }
+          for (let step = 0; step <= n; step += 1) {
+            const hidden = chatState().turns.map((t) => Boolean(t.undone));
+            const first = hidden.indexOf(true);
+            expect(first < 0 || hidden.slice(first).every(Boolean)).toBe(true);
+            if (first < 0) break;
+            expect(await chatState().undoRestore()).toBe(true);
+          }
+          expect(chatState().turns.map((t) => Boolean(t.undone))).toEqual(Array(n).fill(false));
+          expect(liveTimeline()).toEqual(tl(`t${n}`));
+          await flush();
+          expect(openFile().requests.map((r: Any) => r.undone)).toEqual(Array(n).fill(false));
+        },
+      ),
+      { numRuns: 40 },
+    );
   });
 
   it("survives closing and reopening the project", async () => {

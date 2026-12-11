@@ -3,6 +3,7 @@
 // each says what it means while it is pointed at or has the keyboard's focus, choosing the mode already in use changes
 // nothing, and the values the app stores and sends stay "default" and "autopilot".
 import { fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import type { ApprovalMode } from "../api/types";
@@ -187,5 +188,75 @@ describe("the permission mode", () => {
         fireEvent.mouseLeave(choice(name));
       }
     }
+  });
+});
+
+// The native select it replaced was worked from the keyboard; so is the menu (review of #180, finding 4). Real key
+// presses, through user-event: what has the focus, what is shown and what is chosen afterwards is what is asserted.
+describe("the permission mode from the keyboard", () => {
+  it("opens on Enter onto the mode in use, moves with the arrows, Home and End, and chooses with Enter", async () => {
+    const user = userEvent.setup();
+    const { onChange } = renderMenu("default");
+    await user.tab();
+    expect(modeButton()).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(menu()).not.toBeNull();
+    expect(choice("Ask")).toHaveFocus();
+    expect(tips()).toEqual([ASK_MEANS]); // what a mode means follows the keys
+    await user.keyboard("{ArrowDown}");
+    expect(choice("Auto")).toHaveFocus();
+    expect(tips()).toEqual([AUTO_MEANS]);
+    await user.keyboard("{ArrowDown}"); // past the last: back to the first
+    expect(choice("Ask")).toHaveFocus();
+    await user.keyboard("{End}");
+    expect(choice("Auto")).toHaveFocus();
+    await user.keyboard("{Home}");
+    expect(choice("Ask")).toHaveFocus();
+    await user.keyboard("{ArrowUp}"); // before the first: the last
+    expect(choice("Auto")).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith("autopilot");
+    expect(menu()).toBeNull();
+    expect(modeButton()).toHaveFocus();
+  });
+
+  it("opens on Space and on an arrow key as well, and chooses with Space", async () => {
+    const user = userEvent.setup();
+    const { onChange } = renderMenu("autopilot");
+    await user.tab();
+    await user.keyboard(" ");
+    expect(choice("Auto")).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(menu()).toBeNull();
+    await user.keyboard("{ArrowDown}");
+    expect(menu()).not.toBeNull();
+    expect(choice("Auto")).toHaveFocus();
+    await user.keyboard("{ArrowUp}");
+    expect(choice("Ask")).toHaveFocus();
+    await user.keyboard(" ");
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith("default");
+    expect(menu()).toBeNull();
+    expect(modeButton()).toHaveFocus();
+  });
+
+  it("closes on Escape without choosing, the keys back on its button", async () => {
+    const user = userEvent.setup();
+    const { onChange } = renderMenu("default");
+    await user.tab();
+    await user.keyboard("{Enter}{ArrowDown}{Escape}");
+    expect(menu()).toBeNull();
+    expect(modeButton()).toHaveFocus();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("opens on a pointer press without taking the focus off the button, so no meaning shows by itself", async () => {
+    const user = userEvent.setup();
+    renderMenu("default");
+    await user.click(modeButton());
+    expect(menu()).not.toBeNull();
+    expect(modeButton()).toHaveFocus();
+    expect(tips()).toEqual([]);
   });
 });

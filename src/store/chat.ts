@@ -84,6 +84,7 @@ import {
   buildRequests,
   lastKeptTimeline,
   requestsForHistory,
+  restoreOffer,
   transcriptForRound,
   unansweredCalls,
 } from "./chatTranscript";
@@ -1210,7 +1211,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       return i >= 0 ? (turns[i].checkpoint ?? null) : null;
     }
     if (action === "undo_restore") {
-      const turn = turns.find((t) => t.id === get().restored?.turnId);
+      const turn = turns.find((t) => t.id === restoreOffer(get().restored, turns)?.turnId);
       return turn?.checkpoint ?? null;
     }
     return lastKeptTimeline(turns); // undo and restore: where the last kept turn left it
@@ -1713,6 +1714,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         const cp = turns[i].checkpoint;
         const before = cp ? (ed.timeline ?? null) : null; // what the restore replaces
         const hid = turns.filter((t, k) => k >= i && !t.undone).map((t) => t.id);
+        // A restore that can still be undone stays undoable under this one: going back twice loses neither step.
+        const last = get().restored;
+        const prev = last && restoreOffer(last, turns) === last ? last : null;
         if (cp) {
           const takenBack = agentEditsOfCalls(
             ed.store.projectDir,
@@ -1727,7 +1731,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           turns: next,
           providerSnapshot: null,
           // Offered only when it can be undone whole: a timeline to bring back, if one was replaced.
-          restored: hid.length && (!cp || before) ? { turnId, before, hid } : null,
+          restored:
+            hid.length && (!cp || before)
+              ? { turnId, before, hid, ...(prev ? { prev } : {}) }
+              : null,
           rewind: null,
           session: s.session ? { ...s.session, ...undoFlags(next) } : s.session,
         }));
@@ -1742,24 +1749,27 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       if (get().streaming || get().closing || get().switching) return false;
       return trackOp(async () => {
         const { projectId, turns, restored } = get();
-        if (!projectId || !restored) return false;
+        // The last restore, or the first turn an older build's Undo hid at the end (see restoreOffer).
+        const offer = restoreOffer(restored, turns);
+        if (!projectId || !offer) return false;
         const ed = useEditor.getState();
         if (!ed.store || ed.projectId !== projectId) return false;
         if (!opts?.confirmed && changedOutsideChat(turns, "undo_restore")) {
           set({ rewind: { action: "undo_restore" } });
           return false;
         }
-        const hid = new Set(restored.hid);
+        const hid = new Set(offer.hid);
         const next = turns.map((t) => (hid.has(t.id) ? { ...t, undone: false } : t));
-        if (restored.before) {
-          if (!(await replaceTimeline(ed.store, restored.before))) return false; // project closed mid-restore
+        if (offer.before) {
+          if (!(await replaceTimeline(ed.store, offer.before))) return false; // project closed mid-restore
           noteChatRedo(toolCallIds(turns.filter((t) => hid.has(t.id))));
           await ed.reload();
         }
         set((s) => ({
           turns: next,
           providerSnapshot: null,
-          restored: null,
+          // The restore this one was made on top of is the next to undo.
+          restored: offer === restored ? (offer.prev ?? null) : null,
           rewind: null,
           session: s.session ? { ...s.session, ...undoFlags(next) } : s.session,
         }));

@@ -712,8 +712,9 @@ describe("ChatView", () => {
   });
 
   // The owner, 11 Dec 2026: the composer's undo and redo are dropped; the per-message Restore Checkpoint and Undo
-  // restore stay. Even with undo and redo available in the session, the box offers neither.
-  it("offers no Undo or Redo of its own, while each message keeps its Restore Checkpoint", () => {
+  // restore stay. A chat saved with a turn the old composer Undo hid (no restore record) shows neither button, and the
+  // hidden turn is still offered back by Undo restore.
+  it("offers no Undo or Redo of its own; a turn the old Undo hid comes back through Undo restore", () => {
     state.session = {
       can_undo: true,
       can_redo: true,
@@ -727,10 +728,25 @@ describe("ChatView", () => {
     };
     state.turns = [
       { id: "t1", userText: "hi", attachments: [], parts: [], status: "done", checkpoint: true },
+      {
+        id: "t2",
+        userText: "make the intro shorter",
+        attachments: [],
+        parts: [],
+        status: "done",
+        checkpoint: true,
+        undone: true,
+      },
     ];
+    state.restored = null;
     render(<ChatView />);
     expect(screen.queryByRole("button", { name: /^(Undo|Redo)$/ })).toBeNull();
     expect(screen.queryByText(/^[↶↷]$/)).toBeNull();
+    expect(screen.queryByText("make the intro shorter")).toBeNull();
+    const bar = screen.getByRole("button", { name: "Undo restore" }).closest("[role=status]");
+    expect(bar).toHaveTextContent("Went back to before “make the intro shorter”");
+    fireEvent.click(screen.getByRole("button", { name: "Undo restore" }));
+    expect(state.undoRestore).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("button", { name: /Restore Checkpoint/ }));
     expect(state.restoreTo).toHaveBeenCalledWith("t1");
     expect(state.undo).not.toHaveBeenCalled();
@@ -1779,13 +1795,20 @@ describe("ChatView: chats of a project", () => {
       expect(state.undoRestore).toHaveBeenCalledTimes(1);
     });
 
-    it("is not there when nothing was restored, or when the turn it names is gone", () => {
+    it("is there only while turns are hidden at the chat's end: not before any, and not once a message followed them", () => {
       state.turns = [turn("t1", "hi")];
-      render(<ChatView />);
+      const view = render(<ChatView />);
       expect(screen.queryByRole("button", { name: "Undo restore" })).toBeNull();
+      // A record that no longer names the first hidden turn is not what is offered: the hidden turn itself is.
       restoredState();
       state.restored = { turnId: "no-such-turn", before: null, hid: [] };
-      render(<ChatView />);
+      view.rerender(<ChatView />);
+      expect(
+        screen.getByRole("button", { name: "Undo restore" }).closest("[role=status]"),
+      ).toHaveTextContent("Went back to before “make the intro much shorter and punchier…”");
+      // A message sent after them moves the chat on: what they were is gone for good.
+      state.turns = [...state.turns, turn("t3", "something else")];
+      view.rerender(<ChatView />);
       expect(screen.queryByRole("button", { name: "Undo restore" })).toBeNull();
     });
 

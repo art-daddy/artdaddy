@@ -48,6 +48,9 @@ export interface RestoreRecord {
   turnId: string;
   before: Timeline | null;
   hid: string[];
+  /** The restore this one was made on top of, while that one could still be undone: undoing this one offers it next,
+   *  so going back twice loses neither step. An older build reads the record without it. */
+  prev?: RestoreRecord;
 }
 
 /** A record read from disk is trusted only in this shape; anything else is no record. */
@@ -58,8 +61,38 @@ export function isRestoreRecord(v: unknown): v is RestoreRecord {
     typeof r.turnId === "string" &&
     Array.isArray(r.hid) &&
     r.hid.every((id) => typeof id === "string") &&
-    (r.before === null || (typeof r.before === "object" && r.before !== undefined))
+    (r.before === null || (typeof r.before === "object" && r.before !== undefined)) &&
+    (r.prev === undefined || isRestoreRecord(r.prev))
   );
+}
+
+/** Where the turns hidden at the chat's end begin, or -1 when its last turn is shown. Only those can come back: a
+ *  message sent after a restore moves the chat on, and what it hid is then gone for good. */
+function hiddenEndStart(turns: readonly Turn[]): number {
+  let start = -1;
+  for (let k = turns.length - 1; k >= 0 && turns[k].undone; k--) start = k;
+  return start;
+}
+
+/** What "Undo restore" brings back now, or null when nothing hidden at the chat's end can come back.
+ *
+ *  The chat's last Restore Checkpoint, while it still describes the chat: the turn it went back before is the first of
+ *  the turns hidden at the end. Otherwise the first of those turns on its own, with the timeline it ended on (or, when
+ *  it never recorded an end, the one the next turn began on): an older build's composer Undo hid turns one at a time
+ *  and kept no record, and its Redo brought them back the same way. A turn that never replaced the timeline brings
+ *  nothing back but itself. */
+export function restoreOffer(
+  record: RestoreRecord | null | undefined,
+  turns: readonly Turn[],
+): RestoreRecord | null {
+  const start = hiddenEndStart(turns);
+  if (start < 0) return null;
+  const first = turns[start];
+  if (record && record.turnId === first.id) return record;
+  const before = first.checkpoint
+    ? (first.timelineAfter ?? turns[start + 1]?.checkpoint ?? null)
+    : null;
+  return { turnId: first.id, before, hid: [first.id] };
 }
 
 /** The most characters of its first message a chat is called by. */

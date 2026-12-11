@@ -1,7 +1,10 @@
 // A small menu in the message box: a button that names the current choice and opens a list above it, the current
 // choice ticked. The model picker and the permission mode use it; a choice can carry a sentence shown beside it while
-// the pointer rests on it (or it has the keyboard's focus).
-import { useCallback, useId, useLayoutEffect, useRef, useState } from "react";
+// the pointer rests on it (or it has the keyboard's focus). It is worked from the keyboard as the native select it
+// replaced was: Enter, Space or an arrow on the button opens the list onto the current choice, the arrows, Home and End
+// move through it, Enter or Space chooses, and Escape closes it onto the button.
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import type { KeyboardEvent } from "react";
 
 import { cn } from "./ui";
 import { useDismiss, type DismissReason } from "./useDismiss";
@@ -27,6 +30,27 @@ export const TIP =
 
 const TIP_WIDTH = 200;
 const TIP_GAP = 12;
+
+/** The keys that move the focus through a row: a list moves with Up and Down, a row of segments with all four arrows. */
+export type KeyAxis = "vertical" | "both";
+
+/** Where a key moves the focus in a row of `count` items from `at` (-1: none of them has it), wrapping at the ends, or
+ *  null for a key that moves nothing. The menus and the effort panel share it. */
+export function stepTo(
+  key: string,
+  at: number,
+  count: number,
+  axis: KeyAxis = "vertical",
+): number | null {
+  if (count <= 0) return null;
+  const next = axis === "both" ? ["ArrowDown", "ArrowRight"] : ["ArrowDown"];
+  const prev = axis === "both" ? ["ArrowUp", "ArrowLeft"] : ["ArrowUp"];
+  if (key === "Home") return 0;
+  if (key === "End") return count - 1;
+  if (next.includes(key)) return at < 0 ? 0 : (at + 1) % count;
+  if (prev.includes(key)) return at <= 0 ? count - 1 : at - 1;
+  return null;
+}
 
 export function Caret() {
   return (
@@ -77,6 +101,10 @@ export default function ChoiceMenu<T extends string>({
   const menu = useRef<HTMLDivElement>(null);
   const items = useRef(new Map<T, HTMLButtonElement>());
   const tipId = `${useId()}-tip`;
+  // The keys that opened the list put the focus on the current choice once it is drawn; a pointer leaves it on the
+  // button, so no sentence shows by itself.
+  const keyed = useRef(false);
+  const focusOnOpen = useRef(false);
   const close = useCallback((reason?: DismissReason | "chosen") => {
     setOpen(false);
     setPointed(null);
@@ -87,6 +115,47 @@ export default function ChoiceMenu<T extends string>({
   const label = choices.find((c) => c.value === value)?.label ?? value;
   const tip = choices.find((c) => c.value === pointed)?.tip;
   const leave = (v: T) => setPointed((p) => (p === v ? null : p));
+  const focusAt = (i: number) => {
+    const c = choices[i];
+    if (c) items.current.get(c.value)?.focus();
+  };
+  const current = () =>
+    Math.max(
+      0,
+      choices.findIndex((c) => c.value === value),
+    );
+  const openByKeys = () => {
+    focusOnOpen.current = true;
+    setOpen(true);
+  };
+
+  // Only the opening places the focus: the flag is spent at once, so later renders leave it where the keys moved it.
+  useEffect(() => {
+    if (!open || !focusOnOpen.current) return;
+    focusOnOpen.current = false;
+    const at = Math.max(
+      0,
+      choices.findIndex((c) => c.value === value),
+    );
+    const c = choices[at];
+    if (c) items.current.get(c.value)?.focus();
+  }, [open, choices, value]);
+
+  const onButtonKey = (e: KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === "Enter" || e.key === " ") keyed.current = true;
+    else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (open) focusAt(current());
+      else openByKeys();
+    }
+  };
+  const onMenuKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    const at = choices.findIndex((c) => items.current.get(c.value) === document.activeElement);
+    const to = stepTo(e.key, at, choices.length);
+    if (to === null) return;
+    e.preventDefault();
+    focusAt(to);
+  };
 
   // Beside the pointed choice, as drawn, while the pane has room on that side; above the list when it has not, so a
   // narrow pane does not cut the sentence off.
@@ -112,14 +181,30 @@ export default function ChoiceMenu<T extends string>({
         aria-label={`${name}: ${label}`}
         aria-haspopup="menu"
         aria-expanded={open}
-        onClick={() => (open ? close() : setOpen(true))}
+        onKeyDown={onButtonKey}
+        onMouseDown={() => {
+          keyed.current = false;
+        }}
+        onClick={() => {
+          const byKeys = keyed.current;
+          keyed.current = false;
+          if (open) close();
+          else if (byKeys) openByKeys();
+          else setOpen(true);
+        }}
         className={cn(PICK_BUTTON, open && "bg-neutral-800 text-neutral-100")}
       >
         <span className="min-w-0 truncate">{label}</span>
         {caret && <Caret />}
       </button>
       {open && (
-        <div ref={menu} role="menu" aria-label={name} className={cn(POPOVER, "p-1", menuClassName)}>
+        <div
+          ref={menu}
+          role="menu"
+          aria-label={name}
+          onKeyDown={onMenuKey}
+          className={cn(POPOVER, "p-1", menuClassName)}
+        >
           {choices.map((c) => (
             <button
               key={c.value}
@@ -129,6 +214,7 @@ export default function ChoiceMenu<T extends string>({
               }}
               type="button"
               role="menuitemradio"
+              tabIndex={-1}
               aria-checked={c.value === value}
               aria-describedby={tip && pointed === c.value ? tipId : undefined}
               onMouseEnter={() => setPointed(c.value)}

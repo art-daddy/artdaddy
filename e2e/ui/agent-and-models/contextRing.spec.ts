@@ -11,7 +11,11 @@ import {
   heldAnswerWithAccount,
   type Account,
 } from "./fixtures/replies/windowAccount";
+import type { Reply } from "./lib/reply";
 import { expect, test, type AgentRig } from "./lib/qa";
+import { askImage } from "../generation/fixtures/replies/generate";
+import { test as withGeneration } from "../generation/lib/gen";
+import { imageAnswer } from "../generation/lib/genDesk";
 
 /** One exchange: the person asks, the scripted answer comes with its account, and the turn ends. */
 async function exchange(qa: AgentRig, n: number, account: Account): Promise<void> {
@@ -92,20 +96,32 @@ test.describe("the context ring", () => {
     ).toBeVisible();
   });
 
+  // Judged on the colours the browser drew, not on class names: a test that read the classes passed with the CSS rules
+  // behind them gone. The colours are the approved design's (mockups-final.html): grey #A3A3A3 with a #D4D4D4 arc, then
+  // the warning colour #FBBF24 and the error colour #F87171 for both the figure and the arc.
   test("turns amber at three quarters of the window and red at nine tenths", async ({ qa }) => {
+    const GREY = { text: "rgb(163, 163, 163)", arc: "rgb(212, 212, 212)" };
+    const AMBER = { text: "rgb(251, 191, 36)", arc: "rgb(251, 191, 36)" };
+    const RED = { text: "rgb(248, 113, 113)", arc: "rgb(248, 113, 113)" };
+    /** The colour of the ring's figure and of its arc (the second circle; the first is the track), as computed. */
+    const drawn = () =>
+      qa.contextRing.evaluate((ring) => {
+        const arc = ring.querySelectorAll("circle")[1];
+        return { text: getComputedStyle(ring).color, arc: arc ? getComputedStyle(arc).stroke : "" };
+      });
+
     await qa.openProject();
     await exchange(qa, 1, { inWindow: 203_999 });
     await expect(qa.contextRing).toHaveText("74%");
-    await expect(qa.contextRing).not.toHaveClass(/\btext-(warning|error)\b/);
+    await expect.poll(drawn).toEqual(GREY);
 
     await exchange(qa, 2, { inWindow: 204_000 });
     await expect(qa.contextRing).toHaveText("75%");
-    await expect(qa.contextRing).toHaveClass(/\btext-warning\b/);
+    await expect.poll(drawn).toEqual(AMBER);
 
     await exchange(qa, 3, { inWindow: 245_000 });
     await expect(qa.contextRing).toHaveText("90%");
-    await expect(qa.contextRing).toHaveClass(/\btext-error\b/);
-    await expect(qa.contextRing).not.toHaveClass(/\btext-warning\b/);
+    await expect.poll(drawn).toEqual(RED);
   });
 
   test("a round refused before any answer keeps the ring at its last reading", async ({ qa }) => {
@@ -247,4 +263,55 @@ test.describe("longer sessions in the effort panel", () => {
     expect(rounds).toHaveLength(2);
     expect(settingsOf(rounds[1].body)).toEqual(settingsOf(rounds[0].body));
   });
+});
+
+// The chat's credits count what its paid tools were charged, not only its rounds (review of #180, finding 3): the whole path,
+// from the order the server charged to the ring's details. The round that asked for the picture was charged 1 credit, the rounds
+// after it nothing, and the picture's order 24.
+withGeneration.describe("the chat's credits with a picture it made", () => {
+  withGeneration.setTimeout(120_000);
+
+  /** The same scripted round, charged `credits`. */
+  const charged = (reply: Reply, credits: number): Reply =>
+    reply.kind !== "stream"
+      ? reply
+      : {
+          ...reply,
+          steps: reply.steps.map((step) =>
+            "result" in step
+              ? { ...step, result: { ...step.result, usage: { ...step.result.usage, credits } } }
+              : step,
+          ),
+        };
+
+  withGeneration(
+    "add what the picture's order was charged to the rounds' credits once it is made: 1 and 24 make 25",
+    async ({ qa, gen }) => {
+      gen.desk.next("generate_image", { kind: "order", answer: imageAnswer() });
+      qa.server.script(
+        charged(askImage(), 1),
+        answerWithAccount("The picture is on its way.", { inWindow: 20_000, credits: 0 }),
+      );
+      await qa.openProject();
+      await qa.pickMode("Auto");
+      await qa.send("Make an opening picture of a paper boat");
+      await expect(qa.reply("The picture is on its way.")).toBeVisible({ timeout: 20_000 });
+      await qa.idle();
+      // While the picture is being made nothing is charged for it yet: the chat has used its round's 1 credit.
+      await qa.openContextRing();
+      await expect(qa.chatCredits).toHaveText("1");
+      await qa.closeContextRing();
+
+      // The server makes it and charges its order 24 credits; the app collects it and wakes the assistant, whose round costs
+      // nothing.
+      qa.server.script(
+        answerWithAccount("Your picture is ready.", { inWindow: 21_000, credits: 0 }),
+      );
+      gen.desk.finish(undefined, 24);
+      await expect(qa.reply("Your picture is ready.")).toBeVisible({ timeout: 30_000 });
+      await qa.idle();
+      await qa.openContextRing();
+      await expect(qa.chatCredits).toHaveText("25");
+    },
+  );
 });
