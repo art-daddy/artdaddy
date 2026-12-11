@@ -10,6 +10,7 @@ import type { Timeline } from "../timeline/model";
 import catalog from "../contract/catalog.json";
 import { ALL_SCENARIOS, DISABLED_SCENARIOS, RECOVERY_LANE } from "./scenarios";
 import { CANONICAL } from "./scenarios/canonical";
+import { DOCUMENT_SCENARIOS } from "./scenarios/documents";
 import { EFFECT_SCENARIOS } from "./scenarios/effects";
 import { EXPORT_SCENARIOS, RECOVERY_SCENARIOS } from "./scenarios/exports";
 import { COMPLAINT_SCENARIOS } from "./scenarios/gap_complaints";
@@ -133,6 +134,7 @@ describe("caption-look eval graders (validated without the model)", () => {
       ...GAP_LANGUAGES,
       ...IMAGE_MODEL_SCENARIOS,
       ...VOICE_SCENARIOS,
+      ...DOCUMENT_SCENARIOS,
     ];
     const withdrawn = new Set(
       catalog.tools.filter((tool) => tool.status === "withdrawn").map((tool) => tool.name),
