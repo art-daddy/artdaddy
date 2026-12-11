@@ -1799,7 +1799,7 @@ describe("ChatView: chats of a project", () => {
       state.turns = [turn("t1", "hi")];
       const view = render(<ChatView />);
       expect(screen.queryByRole("button", { name: "Undo restore" })).toBeNull();
-      // A record that no longer names the first hidden turn is not what is offered: the hidden turn itself is.
+      // A record that names no turn hidden at the chat's end is not what is offered: the hidden turn itself is.
       restoredState();
       state.restored = { turnId: "no-such-turn", before: null, hid: [] };
       view.rerender(<ChatView />);
