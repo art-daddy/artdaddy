@@ -43,10 +43,13 @@ import { authedFetch } from "../api/auth";
 import { attachmentsFromUploads } from "../components/chatMedia";
 import { catalogIdentity } from "../contract";
 import { DEFAULT_EFFORT } from "../store/chatControls";
-import { requestsForHistory, type Turn } from "../store/chatTranscript";
+import { requestsForHistory, buildRequests, type Turn } from "../store/chatTranscript";
+import { persistSession } from "../store/transcriptFile";
 import { ensureTimeline, loadTimeline } from "../timeline/engine";
 import { registerTimelineTools } from "../timeline/ops";
+import { agentToolContext } from "../tools/agentStore";
 import { setProjectSettingsTool } from "../tools/project";
+import { readFileTool } from "../tools/read/readFile";
 import type { CommandResult, CommandRunner } from "../tools/command";
 import type { ClientToolContext } from "../tools/context";
 import type { ToolHost } from "../tools/host";
@@ -576,6 +579,23 @@ export async function driveScenario(
         ...EVAL_CHAT_WINDOW,
         input_tokens: historyEstimate(chat.turns, null),
       };
+    // A summary tells the agent the whole chat is kept and how to read it: read_file, path "chat" (agent/compaction.ts
+    // CHAT_POINTER). So a case with a prior chat offers the real read_file where its surface offers none, and before
+    // each read the harness writes the conversation to the project's chat file as the app keeps it
+    // (store/transcriptFile.ts), which is where read_file's chat input reads it from (tools/read/chat.ts).
+    if (chat && !registry.has("read_file"))
+      registry.register("read_file", (args) =>
+        readFileTool(args, agentToolContext({ ...ctx, surface: "app" })),
+      );
+    const writeChatFile = async (): Promise<void> => {
+      if (!chat) return;
+      await persistSession(ctx.store, {
+        requests: buildRequests(chat.turns),
+        providerSnapshot: null,
+        transcriptId: EVAL_TRANSCRIPT_ID,
+        session: null,
+      });
+    };
     /** The turn the app adds when the person sends message `index` (0 = the request): the words they typed and what
      *  came with them, which the history composes into the model's text as composeTurn does. */
     const userTurn = (
@@ -851,6 +871,7 @@ export async function driveScenario(
           });
           return { ok: false, error: `tool '${name}' is not available in this eval harness` };
         }
+        if (chat && name === "read_file") await writeChatFile();
         const r = (
           recovery
             ? await recovery.execute(name, a, rounds)

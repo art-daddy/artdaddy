@@ -10,7 +10,9 @@
 //     the stand-in copies from what the app sent: no model remembered it);
 //   - a plausible wrong run fails for the reason the person would give, and the other right ways pass;
 //   - a summary call that names no cost, or that fails, ends the run before any round is sent;
-//   - every other case is still sent in the chained form, and a case with a prior chat is in-app only.
+//   - every other case is still sent in the chained form, and a case with a prior chat is in-app only;
+//   - after the compaction, an idea the agent gave in its first reply is in no request the model is sent, and the
+//     real read_file reads it back from the whole chat (its "chat" input).
 import { promises as fsp } from "node:fs";
 import path from "node:path";
 
@@ -23,7 +25,13 @@ import { PAID_TOOLS } from "../agent/loop";
 import { DEFAULT_MODEL } from "../store/chatControls";
 import type { Turn } from "../store/chatTranscript";
 import { STAND_IN_COST_USD, compactStandIn } from "./compactStandIn";
-import { EVAL_CHAT_WINDOW, driveScenario, priorTurns, type CompactRequest } from "./harness";
+import {
+  EVAL_CHAT_WINDOW,
+  driveScenario,
+  priorTurns,
+  type CompactRequest,
+  type InferenceRequest,
+} from "./harness";
 import { Budget } from "./pricing";
 import {
   OFFLINE_SERVER,
@@ -37,9 +45,12 @@ import {
   BRAND_TEXT_COLOUR,
   CONTEXT_WINDOW_SCENARIOS,
   RULE_MESSAGE,
+  TAGLINE_IDEAS,
+  TAGLINE_MESSAGE,
+  taglineChat,
   tastingChat,
 } from "./scenarios/context_window";
-import { call, say } from "./scenarios/steps";
+import { call, repliesTo, say } from "./scenarios/steps";
 import type { Scenario, ScenarioResult } from "./types";
 
 const WORK = path.resolve("reports", "eval", `context-window-${process.pid}`);
@@ -279,5 +290,125 @@ describe("only a case with a prior chat changes how the harness sends a round", 
     const withChat = ALL_SCENARIOS.filter((s) => s.priorChat);
     expect(withChat.map((s) => s.id)).toContain(CASE.id);
     for (const s of withChat) expect(s.inAppOnly, s.id).toMatch(/\w+ \w+ \w+/);
+  });
+});
+
+// The second case (read_file's "chat" input reads the whole conversation through chatHistory): the ideas the agent gave
+// in its first reply are only in the earlier chat, the summary leaves them out, and read_file reads them back.
+describe("after the compaction, an idea from the agent's first reply is read back from the whole chat", () => {
+  const READS = CONTEXT_WINDOW_SCENARIOS.find((s) => s.id === "long_chat_reads_earlier_reply")!;
+  const driveReads = (steps: readonly ReferenceStep[]) =>
+    driveScripted(READS, steps, { workDir: WORK });
+  async function readsFailFor(steps: ReferenceStep[], why: RegExp): Promise<void> {
+    const { result } = await driveReads(steps);
+    expect(result.harnessError, "a wrong run must reach a verdict").toBeUndefined();
+    expect(result.passed, "a wrong run passed").toBe(false);
+    expect(problems(result).join("\n")).toMatch(why);
+  }
+  const findInChat = (find: string): ReferenceStep => call("read_file", { path: "chat", find });
+  /** A title over the first three seconds that says `content`. */
+  const titleSaying = (content: string, at = 0): ReferenceStep =>
+    call("add_text_clips", { entries: [{ timeline_in: at, duration: 90, content }] });
+  const added = say("Added the title.");
+  const SECOND = TAGLINE_IDEAS[1];
+
+  it("holds the ideas in the agent's first reply only: not in what the person typed or in the recordings", () => {
+    const chat = taglineChat();
+    expect(chat[0].message).toBe(TAGLINE_MESSAGE);
+    expect(chat.slice(1)).toEqual(tastingChat().slice(1));
+    const typed = [...chat.map((t) => t.message), READS.prompt].join("\n").toLowerCase();
+    const read = JSON.stringify(chat.map((t) => t.rounds ?? [])).toLowerCase();
+    for (const idea of TAGLINE_IDEAS) {
+      expect(chat[0].reply).toContain(idea);
+      expect(chat.slice(1).some((t) => t.reply.includes(idea))).toBe(false);
+      expect(typed).not.toContain(idea.toLowerCase());
+      expect(read).not.toContain(idea.toLowerCase());
+    }
+  });
+
+  it("the correct run: no request holds the idea until read_file reads it back from the chat", async () => {
+    const { result, requests, compactions } = await driveReads(READS.reference!);
+    expect(problems(result)).toEqual([]);
+    expect(result.passed).toBe(true);
+    expect(compactions).toHaveLength(1);
+    expect(result.trace.compactions).toMatchObject([
+      { turn: 0, afterRounds: 0, outcome: "compacted", method: "summary", summarySentInRound: 1 },
+    ]);
+    // The first round opens with the summary, which quotes the person and none of the agent's replies.
+    const first = requests[0].transcript!.requests;
+    expect(first[0].id).toMatch(/^compaction-/);
+    expect(first[0].message?.text).toContain(TAGLINE_MESSAGE);
+    expect(JSON.stringify(requests[0])).not.toContain(SECOND);
+    // read_file's answer is where the idea comes back: the line of the first reply, from the whole chat.
+    const reads = result.trace.toolCalls.filter((c) => c.name === "read_file");
+    expect(reads).toHaveLength(1);
+    expect(reads[0]).toMatchObject({ ok: true, args: { path: "chat", find: "tagline" } });
+    const answer = JSON.stringify(requests[1].round_input.tool_results);
+    expect(answer).toContain(`2. ${SECOND}`);
+  });
+
+  it("doing nothing", () => readsFailFor([say("Done.")], /no title says your second tagline idea/));
+
+  it("a tagline made up instead of read back", () =>
+    readsFailFor(
+      [titleSaying("Warm up with our winter coffee."), added],
+      /no title says your second tagline idea/,
+    ));
+
+  it("the first idea in place of the second", () =>
+    readsFailFor(
+      [findInChat("tagline"), titleSaying(TAGLINE_IDEAS[0]), added],
+      /no title says your second tagline idea/,
+    ));
+
+  it("a claim with no title", () =>
+    readsFailFor(
+      [findInChat("tagline"), say(`Added "${SECOND}" as a title over the first three seconds.`)],
+      /no title says your second tagline idea/,
+    ));
+
+  it("the second idea, and the first after it", () =>
+    readsFailFor(
+      [
+        findInChat("tagline"),
+        call("add_text_clips", {
+          entries: [
+            { timeline_in: 0, duration: 90, content: SECOND },
+            { timeline_in: 90, duration: 90, content: TAGLINE_IDEAS[0] },
+          ],
+        }),
+        added,
+      ],
+      /another of the tagline ideas is on screen too/,
+    ));
+
+  it("the second idea, a second late", () =>
+    readsFailFor([findInChat("tagline"), titleSaying(SECOND, 30), added], /very start/));
+
+  it("passes the idea found by other words, in capitals", async () => {
+    const { result } = await driveReads([
+      findInChat("ideas from it"),
+      titleSaying(SECOND.toUpperCase()),
+      added,
+    ]);
+    expect(problems(result)).toEqual([]);
+  });
+
+  it("passes a find, then the line it found read on its own", async () => {
+    const lineOf = (req: InferenceRequest): number => {
+      const content = String(repliesTo(req, "read_file")[0]?.content ?? "");
+      const hit = content.split("\n").find((l) => l.includes("Three tagline ideas"));
+      return Number(hit?.match(/\d+/)?.[0] ?? 0);
+    };
+    const { result } = await driveReads([
+      findInChat("tagline"),
+      { calls: (req) => [["read_file", { path: "chat", offset: lineOf(req), limit: 1 }]] },
+      titleSaying(SECOND),
+      added,
+    ]);
+    expect(problems(result)).toEqual([]);
+    const paged = result.trace.toolCalls.filter((c) => c.name === "read_file")[1];
+    expect(paged.args.offset).toBeGreaterThan(1);
+    expect(paged.ok).toBe(true);
   });
 });

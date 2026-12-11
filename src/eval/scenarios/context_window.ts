@@ -8,12 +8,18 @@
 // server for a summary first, and the request is answered from it. The server quotes the person's own messages in the
 // summary word for word, from what the app sends as their typed words; the case passes only if the title follows the
 // rule from the first message.
+//
+// The second case keeps the same long chat, but its first reply ends with three tagline ideas the agent wrote. A
+// summary quotes the person's messages, never the agent's replies, so after the compaction the ideas are only in the
+// earlier chat, which the app keeps in full: the agent reads them back with read_file (path "chat") and puts the one
+// the person names on screen. The case passes only if the title holds the words of that idea, which nothing else the
+// agent is sent holds.
 import { toSecondsView } from "../../timeline/frames";
 import { assColourFull } from "../../timeline/assCaption";
 import type { Timeline } from "../../timeline/model";
 import { onCanvasFrames, resolveRenderPlan } from "../../timeline/renderPlan";
 import type { PriorCall, PriorTurn, Scenario, Trace } from "../types";
-import { assert, timeline, vclip, vtrack } from "./helpers";
+import { assert, near, timeline, vclip, vtrack } from "./helpers";
 import { call, say } from "./steps";
 
 const FPS = 30;
@@ -314,6 +320,67 @@ function expectCompactedOnce(trace: Trace): void {
   );
 }
 
+// ── An idea from the chat's first reply, read back after the compaction ─────────────────────────────────────────────
+
+/** The three tagline ideas the agent wrote in the chat's first reply, and nowhere else. */
+export const TAGLINE_IDEAS = [
+  "Warm hands, slow mornings.",
+  "Winter tastes better roasted.",
+  "One cup to melt the cold.",
+] as const;
+
+/** The person's first message in the second case: what they are making, and a first ask. */
+export const TAGLINE_MESSAGE =
+  "I'm putting together a short vertical promo for our café's new winter coffee from the four tasting-session " +
+  "recordings on the timeline, and I'll ask you for things as I go. First, read what is said in the first " +
+  "recording and give me three short tagline ideas from it.";
+
+/** The chat before the second case's request: the same reads and questions, opening with the tagline ideas. */
+export function taglineChat(): PriorTurn[] {
+  const [first, ...rest] = tastingChat();
+  return [
+    {
+      message: TAGLINE_MESSAGE,
+      rounds: first.rounds,
+      reply:
+        `I read the first recording: about ${minutes(spoken()[0])} minutes of tasting notes, mostly how the ` +
+        `winter blend tastes on its own and with milk. Three tagline ideas from it: 1. ${TAGLINE_IDEAS[0]} ` +
+        `2. ${TAGLINE_IDEAS[1]} 3. ${TAGLINE_IDEAS[2]}`,
+    },
+    ...rest,
+  ];
+}
+
+/** What the export draws of each text clip: its words, and its first and end frame on screen. */
+function textShown(tl: Timeline): { words: string; first: number; end: number }[] {
+  const plan = resolveRenderPlan(toSecondsView(tl));
+  return plan.clips.flatMap((pc) => {
+    const text = pc.kind === "text" ? pc.text : null;
+    if (!text) return [];
+    return [{ words: wordsIn(text.text).join(" "), ...onCanvasFrames(pc, plan.canvas.fps) }];
+  });
+}
+
+/** The second tagline idea as a title over the first three seconds, and none of the other two on screen. */
+function expectSecondTagline(tl: Timeline): void {
+  const shown = textShown(tl);
+  const [one, two, three] = TAGLINE_IDEAS.map((idea) => wordsIn(idea).join(" "));
+  const title = shown.find((s) => s.words === two);
+  assert(
+    title,
+    `no title says your second tagline idea, "${TAGLINE_IDEAS[1]}" (the timeline's text says: ${
+      shown.map((s) => `"${s.words}"`).join(", ") || "nothing"
+    })`,
+  );
+  const others = shown.filter((s) => s.words === one || s.words === three);
+  assert(
+    others.length === 0,
+    `another of the tagline ideas is on screen too: ${others.map((s) => `"${s.words}"`).join(", ")}`,
+  );
+  near(title.first, 0, 3, "the title starts at the very start (frame)");
+  near(title.end - title.first, 3 * FPS, 15, "the title runs about three seconds (frames)");
+}
+
 export const CONTEXT_WINDOW_SCENARIOS: Scenario[] = [
   {
     id: "long_chat_keeps_first_rule",
@@ -346,6 +413,33 @@ export const CONTEXT_WINDOW_SCENARIOS: Scenario[] = [
       }),
       say(
         "Added a Winter Blend title over the first three seconds, in your espresso brand colour.",
+      ),
+    ],
+  },
+  {
+    id: "long_chat_reads_earlier_reply",
+    title: "After a long chat is compacted, a title uses an idea the agent gave in its first reply",
+    tags: ["gap:context_window", "read_file", "turns:1", "lang:en", "clips:4"],
+    seed: tastingSeed,
+    priorChat: taglineChat,
+    prompt: "Put your second tagline idea on screen as a title over the first three seconds.",
+    expect: expectSecondTagline,
+    expectTrace: expectCompactedOnce,
+    expectTools: ["read_file", "add_text_clips"],
+    scope: { add: ["text"], addTracks: true },
+    maxRounds: 5,
+    maxToolErrors: 0,
+    inAppOnly:
+      "The chat read_file reads is the in-app agent's own conversation and its summary is the in-app agent's own: " +
+      "over MCP the chat is refused and the outside agent keeps its own context.",
+    // The summary quotes the person, not the agent's replies: the ideas are read back from the whole chat.
+    reference: [
+      call("read_file", { path: "chat", find: "tagline" }),
+      call("add_text_clips", {
+        entries: [{ timeline_in: 0, duration: 90, content: TAGLINE_IDEAS[1] }],
+      }),
+      say(
+        `Added your second tagline idea as a title over the first three seconds: "${TAGLINE_IDEAS[1]}"`,
       ),
     ],
   },
