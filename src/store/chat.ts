@@ -258,7 +258,9 @@ interface ChatState {
   /** Take back the latest compaction, while the turn it was made in is still the chat's last ("Undo until your next
    *  message"): it removes the boundary and nothing else. */
   undoCompaction: () => Promise<boolean>;
-  /** "Compact and retry" on the "Too long for this chat" card: compact, then send the refused round again. */
+  /** "Compact and retry" on the "Too long for this chat" card: compact the idle chat first (as "Compact now" does), then
+   *  send the refused round again, only if the compaction made the chat smaller. A compaction that was refused, found
+   *  nothing or failed sends nothing; the card stays, offering only what can still work. */
   compactAndRetry: () => Promise<void>;
   refreshState: () => Promise<void>;
   sendFeedback: (
