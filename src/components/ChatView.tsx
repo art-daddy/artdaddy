@@ -25,7 +25,7 @@ import { effortsFor } from "../store/chatControls";
 import { compactNow } from "../store/compactNow";
 import { LONG_WINDOW } from "../store/contextSize";
 import { attachDocument, isDocumentPath } from "../store/documentReader";
-import { chatTitle } from "../store/chatTranscript";
+import { chatTitle, restoreOffer } from "../store/chatTranscript";
 import { useAuth } from "../store/auth";
 import { useEditor } from "../store/editor";
 import {
@@ -516,7 +516,9 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     restoredPrompt.current = null;
   };
 
-  const restoredTurn = restoreRecord ? turns.find((t) => t.id === restoreRecord.turnId) : undefined;
+  // What Undo restore brings back: the last restore, or a turn an older build's Undo hid at the chat's end.
+  const offer = restoreOffer(restoreRecord, turns);
+  const restoredTurn = offer ? turns.find((t) => t.id === offer.turnId) : undefined;
   const visibleTurns = turns.filter((t) => !t.undone);
 
   return (
@@ -739,8 +741,9 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
         </div>
       )}
 
-      {/* A Restore Checkpoint is one click from being undone until the next message is sent. */}
-      {restoreRecord && restoredTurn && (
+      {/* Until the next message is sent, what a Restore Checkpoint (or an older build's Undo) hid is one click from
+          coming back, one step at a time, newest first. */}
+      {restoredTurn && (
         <div
           role="status"
           className="flex shrink-0 items-center justify-between gap-2 border-t border-edge bg-neutral-900/60 px-5 py-2 text-xs text-neutral-300"
