@@ -3,11 +3,12 @@
 // turns the refusal into the "too long" card. The other rows of this lane answer from scripted replies built from the
 // server's shapes; these rows send the app's own requests to a real server, so the shapes and the words are the server's.
 //
-// Run against a local QA server started from the server's integration head with no vendor key of ours: its Azure
-// endpoint points at a local recorder that bills nothing and logs every request it gets (README, "The real server").
-//   ARTDADDY_QA_REAL_SERVER=http://127.0.0.1:8411  ARTDADDY_QA_VENDOR_LOG=<the recorder's log>
+// Run against a local QA server started from the server's integration head with no vendor key: a placeholder key, and
+// its Azure endpoint pointed at the recorder this file starts (ARTDADDY_QA_VENDOR_PORT, 8412), which bills nothing,
+// answers every request 400 and counts it (README, "I. The real server's free refusals").
+//   ARTDADDY_QA_REAL_SERVER=http://127.0.0.1:8411
 // Skipped when ARTDADDY_QA_REAL_SERVER is not set.
-import { existsSync, readFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
 import type { Page, Route } from "@playwright/test";
 import { record } from "../../lib/timing";
 import type { AgentRig } from "../agent-and-models/lib/qa";
@@ -16,7 +17,7 @@ import { sayAt, stepAt, tooLongRound } from "./fixtures/replies/context";
 import { expect, test } from "./lib/rig";
 
 const REAL = (process.env.ARTDADDY_QA_REAL_SERVER ?? "").replace(/\/$/, "");
-const VENDOR_LOG = process.env.ARTDADDY_QA_VENDOR_LOG ?? "";
+const VENDOR_PORT = Number(process.env.ARTDADDY_QA_VENDOR_PORT ?? 8412);
 const PROJECT = "sweep_qa_ctxw_realserver";
 const ASK = "Read the whole interview and pick the strongest opening line";
 const WINDOW = 272_000;
@@ -28,11 +29,34 @@ test.skip(
 
 type Seen = { path: string; status: number; body: string; ms: number };
 
-/** How many requests reached the vendor's stand-in so far (every one is a line of its log). */
+// The vendor's stand-in: the QA server's only way out to a model. It counts what reaches it and answers nothing useful.
+let vendor: Server | undefined;
+let vendorSeen = 0;
+test.beforeAll(async () => {
+  vendor = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      vendorSeen += 1;
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: { message: "QA stand-in: no model here", type: "invalid_request_error" },
+        }),
+      );
+    });
+  });
+  await new Promise<void>((ok, fail) => {
+    vendor!.once("error", fail);
+    vendor!.listen(VENDOR_PORT, "127.0.0.1", ok);
+  });
+});
+test.afterAll(async () => {
+  await new Promise<void>((ok) => (vendor ? vendor.close(() => ok()) : ok()));
+});
+
+/** How many requests reached the vendor's stand-in so far. */
 function vendorRequests(): number {
-  if (!VENDOR_LOG || !existsSync(VENDOR_LOG))
-    throw new Error("ARTDADDY_QA_VENDOR_LOG names no log");
-  return readFileSync(VENDOR_LOG, "utf8").split("\n").filter(Boolean).length;
+  return vendorSeen;
 }
 
 /** About `tokens` tokens of plain words, at the server's rough 4 characters a token. */

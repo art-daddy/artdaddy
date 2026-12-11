@@ -202,10 +202,19 @@ because the app scales its own measure by the server's count only within 0.25x t
 
 `realServer.spec.ts` sends the app's own requests to a local QA server started from the server's integration head
 instead of the scripted one, the newest message made about 300,000 tokens longer on the way so the chat is over the
-window as the server counts it. The QA server has no vendor key of ours: it runs with a placeholder key and its Azure
-endpoint pointed at a local recorder that bills nothing and logs every request it gets, so a row can prove that a
-refusal sent the vendor nothing. Skipped unless `ARTDADDY_QA_REAL_SERVER` names the server
-(`ARTDADDY_QA_VENDOR_LOG`: the recorder's log).
+window as the server counts it. The QA server has no vendor key: it runs with a placeholder key and its Azure endpoint
+pointed at a recorder the spec starts (port `ARTDADDY_QA_VENDOR_PORT`, 8412), which bills nothing, answers every
+request 400 and counts it, so a row can prove that a refusal sent the vendor nothing. Skipped unless
+`ARTDADDY_QA_REAL_SERVER` names the server. From a worktree of the server (never a checkout that holds a `.env`), in
+PowerShell, with no other `AZURE_*`, `OPENAI_*`, `GOOGLE_*`, `VERTEX_*` or `GEMINI_*` variable set:
+
+```
+$env:ARTDADDY_AUTH_DISABLED='1'; $env:AZURE_COSMOS_ENDPOINT=' '; $env:AZURE_COSMOS_KEY=' '
+$env:AZURE_OPENAI_API_KEY='placeholder'; $env:AZURE_OPENAI_ENDPOINT='http://127.0.0.1:8412'
+python -m src.akaru.server --port 8411
+```
+
+then `ARTDADDY_QA_REAL_SERVER=http://127.0.0.1:8411 npm run e2e:ui -- e2e/ui/context-window/realServer.spec.ts`.
 
 | #   | scenario                                        | user action                                         | expected result                                                                                                                                                                                                                                                     | covered by               | level       | status  | latency matters | needs model           |
 | --- | ----------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ | ----------- | ------- | --------------- | --------------------- |
