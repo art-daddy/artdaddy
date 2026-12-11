@@ -894,7 +894,8 @@ describe("a compacted chat that an older server answers", () => {
     await useChat.getState().send("Hi.");
     // Three reads; each turn keeps the timeline before and after it, as every turn does (a big project's are big). The
     // model never reads those.
-    const timeline = (i: number) => ({ tracks: [{ id: `v${i}`, note: "x".repeat(300_000) }] }) as Any;
+    const timeline = (i: number) =>
+      ({ tracks: [{ id: `v${i}`, note: "x".repeat(300_000) }] }) as Any;
     const chat = interviews(3, 100_000).map((t, i) => ({
       ...t,
       checkpoint: timeline(i),
@@ -953,7 +954,10 @@ describe("what the size check measures is the request that goes out", () => {
     const frames = (list: unknown[] | undefined) => (list?.length ?? 0) * FRAME_TOKENS;
     const asHistory = DEFAULT_OVERHEAD_TOKENS + quarter(read) + frames(body.history_frames);
     const asOlder =
-      DEFAULT_OVERHEAD_TOKENS + quarter(read) + quarter(body.round_input) + frames(body.attachments);
+      DEFAULT_OVERHEAD_TOKENS +
+      quarter(read) +
+      quarter(body.round_input) +
+      frames(body.attachments);
     if (server === "client") return asHistory;
     return server === "legacy" ? asOlder : Math.max(asHistory, asOlder);
   }
@@ -988,47 +992,47 @@ describe("what the size check measures is the request that goes out", () => {
   type Case = typeof arbCase extends fc.Arbitrary<infer T> ? T : never;
 
   function chatOf(c: Case): Turn[] {
-    const turns = c.turns.map(
-      (t, i): Turn => ({
-        id: `p${i}`,
-        userText: `Step ${i}: ${t.words}`,
-        attachments: [],
-        status: "done",
-        undone: t.undone,
-        ...(t.timeline ? { checkpoint: { tracks: [{ id: "v", note: "t".repeat(t.timeline) }] } as Any } : {}),
-        parts: [
-          {
-            kind: "tool_call",
-            call_id: `p${i}`,
-            name: "get_transcript",
-            args: { media_ref: `m${i}` },
-            round: i,
-          },
-          {
-            kind: "tool_result",
-            call_id: `p${i}`,
-            name: "get_transcript",
-            model_result: { ok: true, words: `w${i} `.repeat(Math.ceil(t.read / 3)) },
-          },
-          { kind: "text", text: `Done ${i}.` },
-          ...(c.summaryAt === i
-            ? [
-                {
-                  kind: "compaction",
-                  id: `s${i}`,
-                  method: "summary",
-                  trigger: "auto",
-                  cleared: [],
-                  summary_text: "The person is cutting a promo from their interviews.",
-                  before_tokens: 1,
-                  after_tokens: 1,
-                  at: "2026-12-11T10:00:00.000Z",
-                },
-              ]
-            : []),
-        ],
-      }),
-    );
+    const turns = c.turns.map((t, i): Turn => ({
+      id: `p${i}`,
+      userText: `Step ${i}: ${t.words}`,
+      attachments: [],
+      status: "done",
+      undone: t.undone,
+      ...(t.timeline
+        ? { checkpoint: { tracks: [{ id: "v", note: "t".repeat(t.timeline) }] } as Any }
+        : {}),
+      parts: [
+        {
+          kind: "tool_call",
+          call_id: `p${i}`,
+          name: "get_transcript",
+          args: { media_ref: `m${i}` },
+          round: i,
+        },
+        {
+          kind: "tool_result",
+          call_id: `p${i}`,
+          name: "get_transcript",
+          model_result: { ok: true, words: `w${i} `.repeat(Math.ceil(t.read / 3)) },
+        },
+        { kind: "text", text: `Done ${i}.` },
+        ...(c.summaryAt === i
+          ? [
+              {
+                kind: "compaction",
+                id: `s${i}`,
+                method: "summary",
+                trigger: "auto",
+                cleared: [],
+                summary_text: "The person is cutting a promo from their interviews.",
+                before_tokens: 1,
+                after_tokens: 1,
+                at: "2026-12-11T10:00:00.000Z",
+              },
+            ]
+          : []),
+      ],
+    }));
     // The person took the latest compaction back: nothing compacts by itself, so both sends build the same request.
     turns.push({
       id: "pz",

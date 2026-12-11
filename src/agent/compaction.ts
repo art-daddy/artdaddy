@@ -432,6 +432,51 @@ export function historyUnits(requests: readonly unknown[], frames: number): numb
   );
 }
 
+/** How the server reads a round's request, as its answers have said (`history_mode` "client" when it rebuilt the
+ *  model's input from the transcript): "client", it does; "legacy", it does not (an older server: the model is given the
+ *  transcript, the round's own input and its pictures, or a chain the server keeps that holds the same); "unknown", no
+ *  answer has said yet. */
+export type HistoryMode = "client" | "legacy" | "unknown";
+
+/** The parts of a round's request (POST /inference) that can reach the model. */
+export interface RoundRequestShape {
+  round_input?: unknown;
+  attachments?: readonly unknown[] | null;
+  transcript?: { requests?: readonly unknown[] } | null;
+  history_frames?: readonly unknown[] | null;
+}
+
+/** The transcript's requests the model is given: not the turns taken back, and without the timelines a turn keeps
+ *  (an older server's body carries them; the model never reads them). */
+function requestsGiven(requests: readonly unknown[] | undefined): unknown[] {
+  return (requests ?? [])
+    .filter((r) => !(isObject(r) && r.undone))
+    .map((r) => {
+      if (!isObject(r) || !("checkpoint" in r)) return r;
+      const { checkpoint: _checkpoint, ...rest } = r;
+      return rest;
+    });
+}
+
+/** The size, in the estimate's units, of what the request `body` gives the model, read as `mode` says: the transcript and
+ *  its pictures where the server rebuilds the history; the transcript, the round's own input and its pictures where it
+ *  does not; the larger of the two while that is not known. The size check before a round (compactor.ts prepareRound)
+ *  measures with this the very request the round then sends. */
+export function requestUnits(body: RoundRequestShape, mode: HistoryMode): number {
+  const requests = requestsGiven(body.transcript?.requests);
+  const asHistory = historyUnits(requests, body.history_frames?.length ?? 0);
+  if (mode === "client") return asHistory;
+  const input =
+    body.round_input === undefined
+      ? 0
+      : Math.ceil(
+          utf8Length(JSON.stringify(body.round_input, withoutReasoningBlobs) ?? "") /
+            TEXT_BYTES_PER_TOKEN,
+        );
+  const asLegacy = historyUnits(requests, body.attachments?.length ?? 0) + input;
+  return mode === "legacy" ? asLegacy : Math.max(asHistory, asLegacy);
+}
+
 /** The last round's real count against the size of what it sent: what the estimate is scaled by. Kept with the chat,
  *  so the first message after a restart is measured the same way. */
 export interface Calibration {
