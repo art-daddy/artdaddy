@@ -2,7 +2,8 @@
 // request would fill COMPACT_AT of the model's window (or that the person asked to compact), then refuse, without
 // sending it, a request that still cannot fit. What is measured is the request the round then sends, as the server
 // reads it. A compaction itself: clear old bulky reads (free), and when that is not enough, ask the server for a summary
-// on the chat's own model (POST /inference/compact, charged like a round).
+// on the chat's own model (POST /inference/compact, charged like a round). The server's own refusal of a request it
+// counts over the window, made before any model call and for free, is met the same way, once (sendRound).
 //
 // The chat store drives it for the person's chat (store/chat.ts) and the eval harness for its runs, each with its own
 // deps; the rules live here once. The commit is the deps' `commit`: it writes the compaction into the transcript only
@@ -26,6 +27,8 @@ import {
   historyView,
   lastAppliedTurn,
   parseCompactReply,
+  refusedForFree,
+  refusedWindow,
   requestUnits,
   tooLongSentence,
   type Calibration,
@@ -124,6 +127,20 @@ export function withPart(turns: Turn[], turnId: string, part: CompactionPart): T
   return turns.map((t) => (t.id === turnId ? { ...t, parts: [...t.parts, part] } : t));
 }
 
+/** What a summary of the chat would be asked to cover now (the requests before its last applied turn, which stays in
+ *  full), or null when there is nothing a summary could stand for: no turn before it, or only the summary in force. */
+function summaryRequests(turns: Turn[], keepId: string): CompactionRequest[] | null {
+  const requests = requestsForCompaction(turns, keepId);
+  return requests.length <= (historyView(turns).lead ? 1 : 0) ? null : requests;
+}
+
+/** Whether a summary could still be made of this chat: it holds turns before its last that no summary in force stands
+ *  for. What "Compact and retry" can still do once a compaction ran or could not run. */
+export function canSummarize(turns: Turn[]): boolean {
+  const keep = lastAppliedTurn(turns);
+  return keep !== null && summaryRequests(turns, keep.id) !== null;
+}
+
 function abortError(): Error {
   const e = new Error("the compaction was stopped");
   e.name = "AbortError";
@@ -192,9 +209,8 @@ export async function compactOnce(
   }
 
   const view = historyView(turns);
-  const requests = requestsForCompaction(turns, keep.id);
-  if (requests.length <= (view.lead ? 1 : 0))
-    return cleared.length ? finish(clearing) : { kind: "nothing" };
+  const requests = summaryRequests(turns, keep.id);
+  if (!requests) return cleared.length ? finish(clearing) : { kind: "nothing" };
   const at = view.turns.findIndex((t) => t.id === keep.id);
   const earlier = at < 0 ? [] : view.turns.slice(0, at);
 
@@ -274,47 +290,67 @@ export interface RoundGate<B extends RoundRequestShape = RoundRequestShape> {
   ended?: (outcome: CompactionOutcome | null) => void;
 }
 
-/** The round's request, measured, to be sent as it is; or its refusal, with nothing sent. */
+/** The round's request, measured, to be sent as it is (with the compaction made for it, if one was); or its refusal, with
+ *  nothing sent. */
 export type PreparedRound<B extends RoundRequestShape = RoundRequestShape> =
-  { send: OutgoingRound<B>; estimate: number } | { refusal: RoundResultDTO };
+  | { send: OutgoingRound<B>; estimate: number; compaction?: CompactionOutcome | null }
+  | { refusal: RoundResultDTO };
 
 /** The refusal of a request that cannot fit, as the round's own error frame (api-contract.md, section 2): it ends the
- *  turn with the "Too long for this chat" card, and nothing was sent. `compactable` false: a compaction cannot help. */
+ *  turn with the "Too long for this chat" card, and nothing was sent, so nothing was charged. Its figure is the app's own
+ *  measure (`by_app`). `compactable` false: a compaction cannot help. */
 export function tooLongRound(
   estimate: number,
   reading: WindowReading,
   compactable: boolean,
 ): RoundResultDTO {
-  const result: RoundResultDTO & { input_tokens: number; window: number; compactable: boolean } = {
+  const result: RoundResultDTO & {
+    input_tokens: number;
+    window: number;
+    compactable: boolean;
+    by_app: true;
+  } = {
     kind: "error",
     pending_calls: [],
     final_text: "",
     error: tooLongSentence(estimate, reading.window, reading.model),
     error_code: CONTEXT_TOO_LONG,
     finish_reason: "",
-    usage: {},
+    usage: { credits: 0 },
     provider_snapshot: {},
     input_tokens: estimate,
     window: reading.window,
     compactable,
+    by_app: true,
   };
   return result;
+}
+
+/** The server refused the round's request `round` as too long for the window, before any model call (refusedForFree):
+ *  the round's next preparation compacts as at the app's own line, measured as the server counted (`input_tokens`, its
+ *  estimate of `round`; null when it gave none). */
+export interface RefusedRound<B extends RoundRequestShape = RoundRequestShape> {
+  round: OutgoingRound<B>;
+  input_tokens: number | null;
 }
 
 /** Before a model round (every one: a message's first, each step between tool calls, an answered approval, a retry, a
  *  Continue): build the round's request, compact a chat whose request would fill COMPACT_AT of the window (or that the
  *  person asked to compact) and build it again, then refuse a request that still cannot fit. What is measured is the
  *  request built, as the server reads it (compaction.ts requestUnits), and that same request is what the caller sends:
- *  the size check and the send cannot drift apart. */
+ *  the size check and the send cannot drift apart. After the server refused that request for free (`refused`), it starts
+ *  from it and compacts as at its own line, with no question asked (decision 15), wherever a compaction may run by
+ *  itself; the window it aims under is the one the server counts against (compaction.ts refusedWindow). */
 export async function prepareRound<B extends RoundRequestShape>(
   deps: CompactorDeps,
   gate: RoundGate<B>,
   signal: AbortSignal,
+  refused?: RefusedRound<B>,
 ): Promise<PreparedRound<B>> {
   const reading = gate.window();
   const measure = (out: OutgoingRound<B>): number =>
     estimateTokens(requestUnits(out.body, out.history), deps.calibration());
-  let round = await gate.build();
+  let round = refused ? refused.round : await gate.build();
   let estimate = measure(round);
   // A summary can be asked for only where the request goes out as the client's history: an older server is sent the
   // chat as it is, whatever a compaction made of it. A request for one stays untaken there.
@@ -323,7 +359,8 @@ export async function prepareRound<B extends RoundRequestShape>(
   let outcome: CompactionOutcome | null = null;
   const due =
     compactable &&
-    (request !== null || (gate.autoAllowed() && estimate >= COMPACT_AT * reading.window));
+    (request !== null ||
+      (gate.autoAllowed() && (refused !== undefined || estimate >= COMPACT_AT * reading.window)));
   if (due) {
     const trigger: CompactionTrigger = request?.trigger ?? "auto";
     gate.started?.(trigger);
@@ -332,7 +369,9 @@ export async function prepareRound<B extends RoundRequestShape>(
         trigger,
         ...(request?.focus ? { focus: request.focus } : {}),
         force: request !== null,
-        window: reading.window,
+        window: refused
+          ? refusedWindow(reading.window, estimate, refused.input_tokens)
+          : reading.window,
         signal,
       });
     } finally {
@@ -344,7 +383,7 @@ export async function prepareRound<B extends RoundRequestShape>(
       estimate = measure(round);
     }
   }
-  if (estimate <= reading.window) return { send: round, estimate };
+  if (estimate <= reading.window) return { send: round, estimate, compaction: outcome };
   // "Compact and retry" can help only where a summary can be asked for, and when no compaction ran just now or one
   // failed: one that ran, found nothing, or was refused as too large leaves nothing more to compact.
   return {
@@ -354,4 +393,113 @@ export async function prepareRound<B extends RoundRequestShape>(
       compactable && (outcome === null || outcome.kind === "failed"),
     ),
   };
+}
+
+const isAbort = (e: unknown): boolean => (e as { name?: unknown } | null)?.name === "AbortError";
+
+/** The server's HTTP refusal of a round as too long for the window (a refusal before the round runs is an HTTP error,
+ *  api-contract.md: nothing was spent) as the round's own error frame, so it is met as the frame is. */
+function httpRefusal(e: RoundHttpError): RoundResultDTO {
+  let detail: Record<string, unknown> = {};
+  try {
+    const parsed = (JSON.parse(e.message.replace(/^\d+: /, "")) as { detail?: unknown } | null)
+      ?.detail;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+      detail = parsed as Record<string, unknown>;
+  } catch {
+    /* no body that reads: the refusal without its figures */
+  }
+  const count = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v > 0;
+  const requestId = (e as { requestId?: unknown }).requestId;
+  return {
+    kind: "error",
+    pending_calls: [],
+    final_text: "",
+    error: e.userMessage,
+    error_code: CONTEXT_TOO_LONG,
+    finish_reason: "",
+    usage: { credits: 0 },
+    provider_snapshot: {},
+    ...(count(detail.input_tokens) ? { input_tokens: detail.input_tokens } : {}),
+    ...(count(detail.window) ? { window: detail.window } : {}),
+    ...(typeof requestId === "string" && requestId ? { request_id: requestId } : {}),
+  } as RoundResultDTO;
+}
+
+/** One request out: the server's answer, with its HTTP refusal of a request too long for the window read as a frame. */
+async function sendOne<B extends RoundRequestShape>(
+  send: (round: OutgoingRound<B>) => Promise<RoundResultDTO>,
+  round: OutgoingRound<B>,
+): Promise<RoundResultDTO> {
+  try {
+    return await send(round);
+  } catch (e) {
+    if (e instanceof RoundHttpError && e.serverCode === CONTEXT_TOO_LONG) return httpRefusal(e);
+    throw e;
+  }
+}
+
+/** A refusal as the card shows it: `compactable` says whether "Compact and retry" can still help. */
+const withCompactable = (answer: RoundResultDTO, compactable: boolean): RoundResultDTO =>
+  ({ ...answer, compactable }) as RoundResultDTO;
+
+/** A model round, from its request to the server's answer: prepared (built, compacted when due, measured: prepareRound),
+ *  sent, and answered. The server measures every request with its own count, which need not match the measure the app's
+ *  line is drawn on (art-daddy/Akaru#50), so it can refuse, before any model call and for free, a chat the app measured
+ *  under that line. Such a refusal is answered as the app's own line would have been: the chat is compacted
+ *  once, with no question asked (decision 15), and the same round is sent once more. The card is what is left instead
+ *  when Stop is pressed (or the chat moves on) before it goes, a compaction cannot run by itself or finds nothing, or the
+ *  round is refused again. A refusal after which something ran or may have been charged is never sent again unasked: that
+ *  would charge the answer again.
+ *
+ *  So one call sends at most two requests and asks for at most one summary, and the second request goes only after a
+ *  refusal that ran nothing and charged nothing, built from the chat as the compaction left it. `send` sends one request
+ *  as it is (the caller's last checks, its transport, what it learns from the answer). */
+export async function sendRound<B extends RoundRequestShape>(
+  deps: CompactorDeps,
+  gate: RoundGate<B>,
+  send: (round: OutgoingRound<B>) => Promise<RoundResultDTO>,
+  signal: AbortSignal,
+): Promise<RoundResultDTO> {
+  const prepared = await prepareRound(deps, gate, signal);
+  if ("refusal" in prepared) return prepared.refusal;
+  const answer = await sendOne(send, prepared.send);
+  if (!refusedForFree(answer)) return answer;
+  // Whether "Compact and retry" can still help, after the compaction `seen` (null: none ran): not after one the server
+  // refused as too large or one that found nothing to compact, which would do the same again; after one that failed,
+  // it may; otherwise only while a summary can still be made.
+  const helps = (seen: CompactionOutcome | null | undefined): boolean =>
+    seen?.kind === "too_large" || seen?.kind === "nothing"
+      ? false
+      : seen?.kind === "failed" || canSummarize(deps.turns());
+  // An older server is sent the chat as it is: no compaction changes what it is given.
+  if (prepared.send.history === "legacy") return withCompactable(answer, false);
+  // A compaction already found impossible for this round (refused as too large, or nothing to compact) would be again.
+  const before = prepared.compaction;
+  if (before?.kind === "too_large" || before?.kind === "nothing")
+    return withCompactable(answer, false);
+  if (signal.aborted) return withCompactable(answer, helps(before));
+  const counted = (answer as { input_tokens?: unknown }).input_tokens;
+  let again: PreparedRound<B>;
+  try {
+    again = await prepareRound(deps, gate, signal, {
+      round: prepared.send,
+      input_tokens: typeof counted === "number" && Number.isFinite(counted) ? counted : null,
+    });
+  } catch (e) {
+    // Stopped, or the chat moved on, during the compaction: nothing more is sent, and the refusal is what is left.
+    if (signal.aborted || isAbort(e)) return withCompactable(answer, helps(before));
+    throw e;
+  }
+  if ("refusal" in again) return again.refusal;
+  const made = again.compaction;
+  // No compaction could run by itself (the person's Undo said no, or one could not help in this turn), or it found
+  // nothing, was too large to make, or failed: the chat is as it was, and the same request would be refused again.
+  if (made?.kind !== "compacted") return withCompactable(answer, helps(made ?? before));
+  if (signal.aborted) return withCompactable(answer, helps(made));
+  const second = await sendOne(send, again.send);
+  // Refused again: the card, offering "Compact and retry" only while a summary can still be made.
+  return second.kind === "error" && second.error_code === CONTEXT_TOO_LONG
+    ? withCompactable(second, helps(made))
+    : second;
 }

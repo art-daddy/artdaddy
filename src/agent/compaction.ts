@@ -18,6 +18,7 @@ import type { Turn } from "../store/chatTranscript";
 import {
   ESTIMATED_REPLY_RESERVE,
   estimatedWindow,
+  formatChatCredits,
   formatTokens,
   readRoundContext,
   type RoundContext,
@@ -713,16 +714,63 @@ export function modelLabel(model: string): string {
   return `GPT-${m[1]} ${m[2][0].toUpperCase()}${m[2].slice(1).toLowerCase()}`;
 }
 
-/** The sentence of the "Too long for this chat" card (mockups-final.html, frame 8), its numbers written as the ring
- *  writes them (agent/contextWindow.ts formatTokens). */
+/** The sentence of the "Too long for this chat" card for a message nothing of which was sent to the model
+ *  (mockups-final.html, frame 8). The sizes are the app's own measure, an estimate on the ring's scale, written as the
+ *  ring writes them (agent/contextWindow.ts formatTokens); without them it is said without a figure. */
 export function tooLongSentence(
   inputTokens: number | null,
   window: number | null,
   model: string,
 ): string {
   if (inputTokens !== null && window !== null)
-    return `Your message and the chat come to ${formatTokens(inputTokens)} tokens; ${modelLabel(model)} holds ${formatTokens(window)}. It wasn't sent.`;
-  return "Your message and the chat are too long for this model. It wasn't sent.";
+    return `Your message and the chat come to about ${formatTokens(inputTokens)} tokens; ${modelLabel(model)} holds ${formatTokens(window)}. It wasn't sent.`;
+  const named = model.trim() ? modelLabel(model) : "this model";
+  return `Your message and the chat are too long for ${named}. It wasn't sent.`;
+}
+
+/** Credits as the card writes them, the way the ring's popover does (agent/contextWindow.ts formatChatCredits), with a
+ *  sliver said as one: a charge never reads as nothing. */
+function creditsWords(credits: number): string {
+  if (credits > 0 && credits < 0.01) return "less than 0.01 credits";
+  const n = formatChatCredits(credits);
+  return `${n} credit${n === "1" ? "" : "s"}`;
+}
+
+/** The sentence of the card for a refusal that came after a model call of the round ran: the reply was cut at the reply
+ *  reserve and the rest would not fit (api-contract.md, Changes, 11 Dec 23:15). That call was charged, so the card says
+ *  what happened and what it cost (null: not known), and never that the message was not sent. */
+export function stoppedPartWaySentence(model: string, credits: number | null): string {
+  const who = model.trim() ? modelLabel(model) : "the AI model";
+  const cost =
+    credits === null
+      ? "What this answer cost is not known."
+      : `This answer used ${creditsWords(credits)}.`;
+  return `This chat has grown too long for ${who} to finish its answer, so it stopped part-way. ${cost}`;
+}
+
+const positive = (v: unknown): number | null =>
+  typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
+
+/** What the card says of a refusal part (the turn's error part, read from the chat's file: outside data). A part whose
+ *  round ran a model call says it stopped part-way and what it cost. Otherwise nothing was sent: the figure is given only
+ *  when it is the app's own measure (`by_app`), and only against a named model. Never the server's: it refused a request
+ *  the app had measured as fitting, so its count and the app's disagree, and beside the ring (the app's measure) any
+ *  figure of its would contradict what the person sees. */
+export function tooLongCard(part: TranscriptPart, model: string): string {
+  const named = typeof model === "string" ? model : "";
+  if (part.ran === true) {
+    const credits = part.credits;
+    return stoppedPartWaySentence(
+      named,
+      typeof credits === "number" && Number.isFinite(credits) && credits >= 0 ? credits : null,
+    );
+  }
+  const own = part.by_app === true && Boolean(named.trim());
+  return tooLongSentence(
+    own ? positive(part.input_tokens) : null,
+    own ? positive(part.window) : null,
+    named,
+  );
 }
 
 /** Whether a turn's error part is the "too long" refusal, the server's or the app's own. */
@@ -731,6 +779,71 @@ export function isTooLongPart(part: TranscriptPart): boolean {
     part.kind === "error" &&
     (part.error_code === CONTEXT_TOO_LONG || part.code === CONTEXT_TOO_LONG)
   );
+}
+
+/** What a round's answer says it cost (outside data): the credits it booked (null when the server did not say: the charge
+ *  is not known), and whether a model call of it ran (it brought the server's account of the window, or booked a charge). */
+export function refusalCost(answer: { usage?: unknown; context?: unknown }): {
+  ran: boolean;
+  credits: number | null;
+} {
+  const raw = isObject(answer.usage) ? answer.usage.credits : undefined;
+  const credits = finiteNumber(raw) && raw >= 0 ? raw : null;
+  return { ran: readRoundContext(answer.context) !== null || (credits ?? 0) > 0, credits };
+}
+
+/** The server's refusal of a round's request as too long for the window, made before any model call: nothing ran and it
+ *  is known to have cost nothing (usage.credits 0, no account of the window). The one refusal the app may answer by
+ *  compacting and sending the round again by itself; any other (a charge booked, or not known) is never sent again
+ *  unasked. */
+export function refusedForFree(answer: {
+  kind?: unknown;
+  error_code?: unknown;
+  usage?: unknown;
+  context?: unknown;
+}): boolean {
+  if (answer.kind !== "error" || answer.error_code !== CONTEXT_TOO_LONG) return false;
+  const cost = refusalCost(answer);
+  return !cost.ran && cost.credits === 0;
+}
+
+/** The window a compaction after the server's refusal aims under, in the app's own measure: the model's window, scaled
+ *  by how much higher the server counted the refused request (`theirs`, its estimate; null when it gave none) than the app
+ *  did (`ours`). The server refused it, so it counted it over the window at least. A compaction measured against it is
+ *  held to COMPACT_AT of the window as the server counts, so a clearing the server would still refuse is not taken as
+ *  enough. Never looser than the window. */
+export function refusedWindow(window: number, ours: number, theirs: number | null): number {
+  const counted = Math.max(theirs !== null && Number.isFinite(theirs) ? theirs : 0, window);
+  if (!(window > 0) || !(ours > 0) || !Number.isFinite(ours)) return window;
+  return Math.max(1, Math.floor(window * Math.min(1, ours / counted)));
+}
+
+/** A finished text part the turn keeps from a refused round's stream: the words the person read before it stopped
+ *  part-way. Its round is replaced when the person tries it again. */
+export function isCutReply(part: TranscriptPart): boolean {
+  return part.kind === "text" && part.cut === true;
+}
+
+/** The turn's parts with the text its round's stream showed so far kept as one finished text part, marked `cut` (where
+ *  the first of it stood), or null when the stream showed no text. What else the stream showed (the reasoning) stays a
+ *  preview, which the turn's end clears. */
+export function keepStreamedText(parts: readonly TranscriptPart[]): TranscriptPart[] | null {
+  const streamed = (p: TranscriptPart) => p.kind === "text" && Boolean(p.partial);
+  const text = parts
+    .filter(streamed)
+    .map((p) => String(p.text ?? ""))
+    .join("");
+  if (!text.trim()) return null;
+  const out: TranscriptPart[] = [];
+  let placed = false;
+  for (const part of parts) {
+    if (!streamed(part)) out.push(part);
+    else if (!placed) {
+      out.push({ kind: "text", text, cut: true });
+      placed = true;
+    }
+  }
+  return out;
 }
 
 // ── Where the window's tokens go (the app's context_breakdown event; dark until its privacy wording is approved) ────

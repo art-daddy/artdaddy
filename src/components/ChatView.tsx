@@ -786,6 +786,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                   canCompact={
                     canRetry &&
                     turn.id === turns.at(-1)?.id &&
+                    !windowChat.compactBlocked &&
                     !turn.parts.some((p) => isTooLongPart(p) && p.compactable === false)
                   }
                   busy={streaming || switching}
@@ -1110,12 +1111,15 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
         onSubmit={submitReport}
       />
       {/* "Compact now" opens this (the context window's popover); the focus line is optional. An approval that came while
-          it was open must be answered first: a compaction never runs over one. */}
+          it was open must be answered first: a compaction never runs over one. Where the chat's server cannot take a
+          compaction (an older one), it says so and offers a new chat instead. */}
       <CompactDialog
         onCompact={(focus) => compactChatNow(focus)}
         creditsEstimate={roundCredits}
         disabled={closing || switching || Boolean(compacting) || Boolean(pending?.length)}
         blockedReason="Available when the assistant is done"
+        unavailable={windowChat.compactBlocked ?? null}
+        onNewChat={() => void newChat()}
       />
       {/* Going back replaces the timeline. When something outside this chat changed it since (by
           hand, or in another chat), that work would go with it, so the person agrees first. */}
