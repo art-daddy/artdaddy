@@ -57,6 +57,13 @@ export const ROUND_SERVER_CODES: Readonly<Record<string, Described>> = {
     message: "That request was too big to send. Remove some attachments, or start a new chat.",
     retryable: false,
   },
+  // A chat too long for the model's window (art-daddy/backlog#229). Sending it again as it is fails the same way, but
+  // the turn's card offers "Compact and retry", which needs the round kept: so it counts as one that can be retried.
+  context_too_long: {
+    message:
+      "This chat is too long for the AI model, so your message was not sent. Compact the conversation, or start a new chat.",
+    retryable: true,
+  },
   internal_error: {
     message: `The service ran into a problem. Your project is safe. Try again in a moment, and if it keeps happening ${REPORT}.`,
     retryable: true,

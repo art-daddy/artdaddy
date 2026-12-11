@@ -42,7 +42,17 @@ import {
 } from "../timeline/mentionOptions";
 import ApprovalBar from "./ApprovalBar";
 import ChatHistoryMenu, { ICON_BUTTON, PlusIcon } from "./ChatHistoryMenu";
+import CompactDialog from "./CompactDialog";
+import CompactingLine from "./CompactingLine";
+import CompactionNote from "./CompactionNote";
 import ConfirmDialog from "./ConfirmDialog";
+import { TooLongActions, TooLongNotice } from "./TooLongCard";
+import {
+  compactionOf,
+  isHiddenCompaction,
+  isTooLongPart,
+  undoableCompaction,
+} from "../agent/compaction";
 import MessagePart from "./MessagePart";
 import { Pane } from "./Pane";
 import ReportProblemDialog from "./ReportProblemDialog";
@@ -150,6 +160,11 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     cancelRewind,
   } = useChat();
   const aiStatus = useAuth((s) => s.status);
+  // The context window (art-daddy/backlog#229): a compaction running, what to say about one asked for, and its actions.
+  const windowChat = useChat();
+  const { compacting, compactionNote, compactNow, undoCompaction, compactAndRetry, roundCredits } =
+    windowChat;
+  const windowModel = windowChat.contextReading?.model || model;
   const openSignIn = () => void startDesktopSignIn();
   const verifyAuth = useAuth((s) => s.verify);
   const aiReady = aiStatus === "unlocked";
@@ -468,6 +483,16 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
 
   const restoredTurn = restoreRecord ? turns.find((t) => t.id === restoreRecord.turnId) : undefined;
   const visibleTurns = turns.filter((t) => !t.undone);
+  // The compaction Undo takes back, while its turn is the chat's last and nothing is running.
+  const undoableId =
+    streaming || switching || closing ? null : (undoableCompaction(turns)?.id ?? null);
+  const lastVisibleId = visibleTurns.at(-1)?.id;
+
+  // "Start a new chat" on the "Too long for this chat" card: the message that did not fit goes to the new chat's
+  // composer, so nothing has to be typed again.
+  const newChatWith = async (turn: (typeof turns)[number]) => {
+    if (await newChat()) putBack({ text: turn.userText, attachments: turn.attachments });
+  };
 
   return (
     <Pane
@@ -585,17 +610,32 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                 />
                 <div className="min-w-0 flex-1 space-y-2">
                   {buildRows(
-                    turn.parts,
+                    turn.parts.filter((p) => !isHiddenCompaction(p)),
                     summaryCtx,
                     turn.status === "streaming" || turn.status === "awaiting",
-                  ).map((row) =>
-                    row.kind === "tools" ? (
-                      <ToolCalls key={row.key} calls={row.calls} ctx={summaryCtx} />
-                    ) : (
-                      <MessagePart key={row.key} part={row.part} />
-                    ),
+                  ).map((row) => {
+                    if (row.kind === "tools")
+                      return <ToolCalls key={row.key} calls={row.calls} ctx={summaryCtx} />;
+                    const compaction = compactionOf(row.part);
+                    if (compaction)
+                      return (
+                        <CompactionNote
+                          key={row.key}
+                          part={compaction}
+                          undoable={compaction.id === undoableId}
+                          busy={streaming || switching}
+                          onUndo={() => void undoCompaction()}
+                        />
+                      );
+                    if (isTooLongPart(row.part))
+                      return <TooLongNotice key={row.key} part={row.part} model={windowModel} />;
+                    return <MessagePart key={row.key} part={row.part} />;
+                  })}
+                  {compacting && turn.id === lastVisibleId ? (
+                    <CompactingLine since={compacting.startedAt} />
+                  ) : (
+                    (turn.status === "streaming" || turn.status === "awaiting") && <StatusLine />
                   )}
-                  {(turn.status === "streaming" || turn.status === "awaiting") && <StatusLine />}
                 </div>
               </div>
             )}
@@ -640,25 +680,43 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                 </button>
               </div>
             )}
-            {turn.status === "error" && (
-              <div className="flex flex-wrap items-center gap-3 self-start">
-                {canRetry && turn.id === turns.at(-1)?.id && (
-                  <Button variant="primary" onClick={() => void retry()}>
-                    ↻ Try again
-                  </Button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setReportingTurn(turn.id)}
-                  disabled={Boolean(rated[turn.id])}
-                  className="text-[11px] text-red-300/80 underline hover:text-red-200 disabled:text-neutral-500 disabled:no-underline"
-                >
-                  {rated[turn.id] ? "Report sent — thanks" : "Report this problem"}
-                </button>
-              </div>
-            )}
+            {turn.status === "error" &&
+              (turn.parts.some(isTooLongPart) ? (
+                // Too long for this chat: compact and send it again, or carry on in a new chat.
+                <TooLongActions
+                  canCompact={
+                    canRetry &&
+                    turn.id === turns.at(-1)?.id &&
+                    !turn.parts.some((p) => isTooLongPart(p) && p.compactable === false)
+                  }
+                  busy={streaming || switching}
+                  onCompactAndRetry={() => void compactAndRetry()}
+                  onNewChat={() => void newChatWith(turn)}
+                />
+              ) : (
+                <div className="flex flex-wrap items-center gap-3 self-start">
+                  {canRetry && turn.id === turns.at(-1)?.id && (
+                    <Button variant="primary" onClick={() => void retry()}>
+                      ↻ Try again
+                    </Button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setReportingTurn(turn.id)}
+                    disabled={Boolean(rated[turn.id])}
+                    className="text-[11px] text-red-300/80 underline hover:text-red-200 disabled:text-neutral-500 disabled:no-underline"
+                  >
+                    {rated[turn.id] ? "Report sent — thanks" : "Report this problem"}
+                  </button>
+                </div>
+              ))}
           </div>
         ))}
+        {compactionNote && (
+          <p role="status" className="text-center text-[11px] text-neutral-500">
+            {compactionNote}
+          </p>
+        )}
         {canContinue && (
           <div className="mx-auto flex max-w-[85%] flex-col items-center gap-2 rounded-lg border border-edge bg-neutral-900/60 px-4 py-3 text-center">
             <p className="text-xs text-neutral-400">
@@ -947,6 +1005,12 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
         open={reportingTurn !== null}
         onCancel={() => setReportingTurn(null)}
         onSubmit={submitReport}
+      />
+      {/* "Compact now" opens this (the context window's popover); the focus line is optional. */}
+      <CompactDialog
+        onCompact={(focus) => compactNow(focus)}
+        creditsEstimate={roundCredits}
+        disabled={closing || switching || Boolean(compacting)}
       />
       {/* Going back replaces the timeline. When something outside this chat changed it since (by
           hand, or in another chat), that work would go with it, so the person agrees first. */}

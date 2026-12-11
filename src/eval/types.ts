@@ -262,6 +262,57 @@ export interface RecoveryEvidence {
   violations: string[];
 }
 
+/** A tool call the agent made in the conversation before a case's request, and what it returned. */
+export interface PriorCall {
+  name: string;
+  args: Record<string, unknown>;
+  /** The tool's reply, as the model saw it. */
+  result: Record<string, unknown>;
+}
+
+/** One exchange of the conversation before a case's request (Scenario.priorChat). */
+export interface PriorTurn {
+  /** What the person typed. */
+  message: string;
+  /** The tool calls the agent made for it, one list per model round, in order. */
+  rounds?: readonly (readonly PriorCall[])[];
+  /** The agent's reply that ended the exchange. */
+  reply: string;
+}
+
+/** One compaction the app's gate ran before a model round (agent/compactor.ts), in a case with a prior chat. */
+export interface CompactionRecord {
+  /** The user turn it ran in (0 = the request) and how many model rounds had been sent before it. */
+  turn: number;
+  afterRounds: number;
+  trigger: "auto" | "manual" | "retry";
+  /** How it ended (agent/compactor.ts CompactionOutcome), or "stopped" when it threw. */
+  outcome: "compacted" | "nothing" | "too_large" | "failed" | "stopped";
+  /** What it did when it compacted: wrote a summary, or only cleared old reads (free, no call). */
+  method?: "summary" | "cleared";
+  /** The app's estimates of the next request before and after, in tokens. */
+  before_tokens?: number;
+  after_tokens?: number;
+  /** How many old tool outputs it stopped sending. */
+  cleared?: number;
+  /** What the summary call reported (absent when no call answered): its tokens and cost as a round reports them,
+   *  the credits the server booked, and the server's own counts of the request before and after. */
+  usage?: {
+    input_tokens: number;
+    output_tokens: number;
+    reasoning_tokens: number;
+    cached_tokens: number;
+    cost_usd: number | null;
+  };
+  credits?: number | null;
+  server_before_tokens?: number;
+  server_after_tokens?: number;
+  ms: number;
+  /** The first model round whose request opened with this summary; absent when none did. */
+  summarySentInRound?: number;
+  error?: string;
+}
+
 /** The full trace of one driven scenario (what the model did + what it cost). */
 export interface Trace {
   toolCalls: ToolCall[];
@@ -296,6 +347,9 @@ export interface Trace {
    *  the edit, so a judge reading the trace does not have to infer it from the tool calls. */
   diff?: TimelineDiff;
   checks?: CheckResult[];
+  /** The compactions the app's gate ran before the run's rounds (a case with a prior chat only). Their summary
+   *  calls are counted in `usage` too. */
+  compactions?: CompactionRecord[];
 }
 
 /** Friction signals mined from the trace — fire EVEN when the task passes. */
@@ -478,6 +532,14 @@ interface ScenarioBase {
    *  case that has one. The client's own runners ignore it, and the case still needs its
    *  reference. */
   inAppOnly?: string;
+  /** The conversation before the case's request, pre-filled: no model built it. The harness then
+   *  runs the app's client-owned history and its compaction gate, as the app does (store/chat.ts,
+   *  agent/compactor.ts): every round sends the whole conversation, and before each round a chat
+   *  that would fill most of the model's window is compacted (POST /inference/compact). Before the
+   *  first round the window is the one the chat's last round would have reported
+   *  (harness.ts EVAL_CHAT_WINDOW). Only the in-app harness keeps a conversation, so a case with
+   *  one is `inAppOnly`. */
+  priorChat?: () => readonly PriorTurn[];
 }
 
 export type Scenario = ScenarioBase &

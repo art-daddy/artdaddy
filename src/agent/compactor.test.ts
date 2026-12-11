@@ -1,0 +1,1087 @@
+// compactor.ts from the outside. One compaction of a chat: the old bulky reads are cleared first, for free, and the
+// chat's own model is asked for a summary only when that is not enough or the person asked for one; the chat is written
+// to once, and only while the work that made the compaction is still current. Then the gate before every model round:
+// compact at COMPACT_AT of the window, and refuse, without sending it, a request that still cannot fit.
+//
+// The chats are built from the parts the agent loop writes (loop.ts): a call with its round, and an answer spread for
+// the chat with the result whole under model_result. `commit` writes into the chat as the chat store does, and `send`
+// stands for POST /inference/compact.
+import { describe, expect, it, vi } from "vitest";
+
+import { SessionExpiredError } from "../api/http";
+import type { TranscriptPart } from "../api/types";
+import { CreditLimitError } from "../api/usage";
+import { requestsForHistory, type Turn } from "../store/chatTranscript";
+import { JOB_WAKE_LEAD } from "../store/jobNotes";
+import { ClientUpdateRequiredError } from "../update/updater";
+import {
+  CHAT_POINTER,
+  COMPACT_AT,
+  COMPACTION_PART,
+  CONTEXT_TOO_LONG,
+  LEAD_HEAD,
+  type Calibration,
+  type CompactionPart,
+  type WindowReading,
+} from "./compaction";
+import {
+  beforeRound,
+  compactOnce,
+  historyEstimate,
+  historyFrameCount,
+  withPart,
+  type CompactOptions,
+  type CompactorDeps,
+  type RoundGate,
+} from "./compactor";
+import { RoundHttpError } from "./failureCopy";
+import { HISTORY_FRAMES_MAX } from "./historyFrames";
+import type { InferenceAttachment } from "./types";
+
+type Part = TranscriptPart;
+type Send = CompactorDeps["send"];
+
+/** Characters of output in one big read: about 25K tokens, and its part carries them twice (spread and model_result). */
+const BIG = 100_000;
+const NOW = Date.parse("2026-12-11T10:00:00.000Z");
+/** The project as the app reads it for the summary's opening message. */
+const STATE = '[Project state - read for you by the app just now]\n{"clips":4,"tracks":2}';
+/** The project as the app read it for the person's first message. */
+const FIRST_STATE = '[Project state - read for you by the app just now]\n{"clips":0,"tracks":1}';
+const FRAME: InferenceAttachment = {
+  kind: "image",
+  b64: "AA==",
+  ext: ".jpg",
+  call_id: "c0",
+  index: 0,
+};
+const IDENTITY = {
+  model: "gpt-6-luna",
+  effort: "medium",
+  project: null,
+  project_id: "p1",
+  transcript_id: "t1",
+};
+const SUMMARY = {
+  goal: "A 60-second teaser from the interview.",
+  requests_verbatim: [
+    "Make a 60-second teaser from the interview.",
+    "What does she say about the launch?",
+  ],
+  earlier_requests: "",
+  done: ["Found the launch quote (clip v1_3)."],
+  decisions: ["Her voice stays above the music."],
+  todo: ["Add captions."],
+  failed: [],
+};
+const SUMMARY_TEXT =
+  "Goal: a 60-second teaser from the interview.\nDone: found the launch quote (clip v1_3).\nTo do: add captions.";
+const NOTHING_TO_COMPACT = JSON.stringify({
+  detail: { error: "nothing_to_compact", reason: "no tool round to compact" },
+});
+const TOO_LONG = JSON.stringify({
+  detail: { error: CONTEXT_TOO_LONG, input_tokens: 290_000, window: 272_000 },
+});
+
+/** The server's answer to a summary request, with any field replaced. */
+function reply(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    summary: SUMMARY,
+    summary_text: SUMMARY_TEXT,
+    before_tokens: 231_000,
+    after_tokens: 47_000,
+    usage: { input_tokens: 0, output_tokens: 0, cost_usd: 0 },
+    credits: 2,
+    ...over,
+  };
+}
+
+function callPart(id: string, name: string, args: Record<string, unknown> = {}): Part {
+  return { kind: "tool_call", call_id: id, name, args, round: 1 };
+}
+
+/** A tool's answer as the loop writes it: the result spread for the chat, whole under model_result, and the pictures the
+ *  model was shown. */
+function answer(id: string, name: string, out: Record<string, unknown>, frames = 0): Part {
+  return {
+    ...out,
+    kind: "tool_result",
+    call_id: id,
+    name,
+    model_result: out,
+    ...(frames
+      ? {
+          frame_refs: Array.from({ length: frames }, (_, i) => ({
+            path: `internals/cache/frames/${id}_${i}.jpg`,
+            caption: `@${i}s`,
+          })),
+        }
+      : {}),
+  };
+}
+
+/** A call and its successful answer: `size` characters of output that start with OUT-<id>. */
+function read(
+  id: string,
+  name: string,
+  args: Record<string, unknown>,
+  size: number,
+  frames = 0,
+): Part[] {
+  return [
+    callPart(id, name, args),
+    answer(id, name, { ok: true, text: `OUT-${id} ${"x".repeat(size)}` }, frames),
+  ];
+}
+
+const say = (text: string): Part => ({ kind: "text", text });
+
+function turn(id: string, userText: string, parts: Part[], over: Partial<Turn> = {}): Turn {
+  return { id, userText, attachments: [], parts, status: "done", ...over };
+}
+
+/** A clearing of `ids`, to measure what the chat would hold after one. */
+function clearing(ids: string[]): CompactionPart {
+  return {
+    kind: COMPACTION_PART,
+    id: "probe",
+    method: "cleared",
+    trigger: "auto",
+    cleared: ids,
+    before_tokens: 0,
+    after_tokens: 0,
+  };
+}
+
+function summaryPart(id: string, over: Partial<CompactionPart> = {}): CompactionPart {
+  return {
+    kind: COMPACTION_PART,
+    id,
+    method: "summary",
+    trigger: "auto",
+    cleared: [],
+    summary_text: `Goal: a teaser (summary ${id}).`,
+    before_tokens: 200_000,
+    after_tokens: 40_000,
+    ...over,
+  };
+}
+
+/** Three turns that each read the whole timeline: the two older reads are big, and the latest makes them stale. */
+function staleReads(): Turn[] {
+  return [
+    turn("t0", "Cut the intro to five seconds.", [
+      ...read("c0", "get_timeline", {}, BIG),
+      say("Cut."),
+    ]),
+    turn("t1", "Tighten the middle.", [
+      ...read("c1", "get_timeline", {}, BIG),
+      callPart("w1", "move_clips", { clip_ids: ["v1_2"], timeline_in: 120 }),
+      answer("w1", "move_clips", { ok: true }),
+      say("Tightened."),
+    ]),
+    turn("t2", "Now the ending.", [
+      ...read("c2", "get_timeline", {}, 3_000),
+      say("Looking at it."),
+    ]),
+  ];
+}
+
+/** A long chat with nothing the free step may clear: each big read is the only read of what it read, or a paid one. The
+ *  person's first message carries the app's additions, a finished job wrote one message, and two turns were taken back,
+ *  the last one among them. */
+function longChat(): Turn[] {
+  return [
+    turn(
+      "t0",
+      "Make a 60-second teaser from the interview.",
+      [
+        ...read("c0", "inspect_media", { media_ref: "m1" }, BIG),
+        callPart("f0", "read_file", { path: "D:/scripts/episode-3.pdf", pages: "1-20" }),
+        answer("f0", "read_file", {
+          ok: true,
+          file: "episode-3.pdf",
+          kind: "pdf",
+          shown: "pages 1-20 of 48",
+          text: "INT. STUDIO - DAY",
+        }),
+        say("I watched the interview and read the script."),
+      ],
+      {
+        attachments: [{ path: "library/media_m1.mp4", kind: "video", caption: "interview" }],
+        stateBlock: FIRST_STATE,
+      },
+    ),
+    turn("t1", `${JOB_WAKE_LEAD}\n- the voiceover is ready (media_v2)`, [say("Noted.")], {
+      system: true,
+    }),
+    turn("t2", "use the second take instead", [say("Switched.")], { undone: true }),
+    turn("t3", "What does she say about the launch?", [
+      ...read("c3", "video_ask", { media_ref: "m1", question: "the launch" }, BIG),
+      ...read("c4", "video_ask", { media_ref: "m1", question: "the launch" }, BIG),
+      say("She calls it a relief."),
+    ]),
+    turn("t4", "Now add captions in the style of the brief.", [
+      callPart("f4", "read_file", { path: "D:/briefs/captions.docx" }),
+      answer("f4", "read_file", { ok: true, kind: "docx", shown: "section 1 of 3", text: "Bold" }),
+      say("Adding captions."),
+    ]),
+    turn("t5", "no, stop", [], { undone: true }),
+  ];
+}
+
+interface HarnessOptions {
+  send?: Send;
+  /** The work that made the compaction is no longer current when it is written (a new message, another project). */
+  superseded?: boolean;
+  calibration?: Calibration | null;
+  stateBlock?: CompactorDeps["stateBlock"];
+}
+
+/** Deps over an in-memory chat, as the chat store provides them. */
+function harness(start: Turn[], opts: HarnessOptions = {}) {
+  let turns = start;
+  const send = vi.fn<Send>(opts.send ?? (async () => reply()));
+  const commit = vi.fn<CompactorDeps["commit"]>((turnId, part) => {
+    if (opts.superseded) return false;
+    turns = turns.map((t) => (t.id === turnId ? { ...t, parts: [...t.parts, part] } : t));
+    return true;
+  });
+  const stateBlock = vi.fn<CompactorDeps["stateBlock"]>(opts.stateBlock ?? (async () => STATE));
+  const frames = vi.fn<CompactorDeps["frames"]>(async () => [FRAME]);
+  const deps: CompactorDeps = {
+    turns: () => turns,
+    commit,
+    send,
+    stateBlock,
+    frames,
+    calibration: () => opts.calibration ?? null,
+    isPaid: (tool) => tool === "video_ask",
+    identity: () => ({ ...IDENTITY }),
+    newId: () => "k1",
+    now: () => NOW,
+  };
+  return { deps, send, commit, stateBlock, frames, chat: () => turns };
+}
+
+function options(over: Partial<CompactOptions> = {}): CompactOptions {
+  return {
+    trigger: "auto",
+    force: false,
+    window: 1_000_000,
+    signal: new AbortController().signal,
+    ...over,
+  };
+}
+
+const signal = (): AbortSignal => new AbortController().signal;
+
+/** What a promise rejected with; the test fails if it resolved. */
+function failure(p: Promise<unknown>): Promise<Error> {
+  return p.then(
+    () => {
+      throw new Error("expected it to fail");
+    },
+    (e: unknown) => e as Error,
+  );
+}
+
+const stopped = (): Error =>
+  Object.assign(new Error("The operation was aborted."), { name: "AbortError" });
+
+/** A summary call that waits until it is stopped, as fetch does; `sending` resolves once it was made. */
+function waitingSend(): { send: Send; sending: Promise<void> } {
+  let made!: () => void;
+  const sending = new Promise<void>((resolve) => (made = resolve));
+  const send: Send = (_body, callSignal) => {
+    made();
+    return new Promise((_resolve, reject) => {
+      if (callSignal.aborted) reject(stopped());
+      callSignal.addEventListener("abort", () => reject(stopped()), { once: true });
+    });
+  };
+  return { send, sending };
+}
+
+/** The chat's estimate once the reads `ids` are cleared in turn `turnId`. */
+const clearedEstimate = (turns: Turn[], turnId: string, ids: string[]): number =>
+  historyEstimate(withPart(turns, turnId, clearing(ids)), null);
+/** A window whose COMPACT_AT share a chat of `estimate` tokens has reached (with a token to spare for rounding). */
+const reachedBy = (estimate: number): number => Math.floor(estimate / COMPACT_AT) - 1;
+/** A window whose COMPACT_AT share a chat of `estimate` tokens is still below. */
+const roomFor = (estimate: number): number => Math.ceil(estimate / COMPACT_AT) + 1;
+
+function reading(window: number): WindowReading {
+  return { model: "gpt-6-luna", window, reply_reserve: 32_768, input_tokens: 0 };
+}
+
+interface GateOptions {
+  reading?: WindowReading | null;
+  request?: { trigger: "manual" | "retry"; focus?: string } | null;
+  auto?: boolean;
+}
+
+/** The chat store's side of the gate; `log` records when a compaction began and how it ended. */
+function gate(opts: GateOptions = {}) {
+  let request = opts.request ?? null;
+  const log: string[] = [];
+  const takeRequest = vi.fn<RoundGate["takeRequest"]>(() => {
+    const taken = request;
+    request = null;
+    return taken;
+  });
+  const g: RoundGate = {
+    window: () => opts.reading ?? null,
+    takeRequest,
+    autoAllowed: () => opts.auto ?? true,
+    started: (trigger) => void log.push(`started ${trigger}`),
+    ended: (outcome) => void log.push(`ended ${outcome?.kind ?? "null"}`),
+  };
+  return { gate: g, log, takeRequest };
+}
+
+describe("compactOnce: the free step comes first", () => {
+  it("clears the old bulky reads, in the last turn, and asks for no summary when that is enough", async () => {
+    const start = staleReads();
+    const h = harness(start);
+    const out = await compactOnce(h.deps, options());
+
+    expect(h.send).not.toHaveBeenCalled();
+    expect(h.commit).toHaveBeenCalledTimes(1);
+    const [turnId, part] = h.commit.mock.calls[0];
+    expect(out).toEqual({ kind: "compacted", part });
+    expect(turnId).toBe("t2");
+    expect(part).toMatchObject({
+      kind: COMPACTION_PART,
+      id: "k1",
+      method: "cleared",
+      trigger: "auto",
+      at: new Date(NOW).toISOString(),
+    });
+    expect([...part.cleared].sort()).toEqual(["c0", "c1"]);
+    // A clearing is free: it has no summary and no cost, not even a cost of nothing.
+    expect(part).not.toHaveProperty("summary_text");
+    expect(part).not.toHaveProperty("credits");
+    expect(part.before_tokens).toBe(historyEstimate(start, null));
+    expect(part.after_tokens).toBeLessThan(part.before_tokens);
+    // What it records is what the chat now measures.
+    expect(part.after_tokens).toBe(historyEstimate(h.chat(), null));
+    // From now on the model gets no word of the old reads and the latest read whole; the chat keeps every output.
+    const next = JSON.stringify(requestsForHistory(h.chat()));
+    expect(next).not.toContain("OUT-c0");
+    expect(next).not.toContain("OUT-c1");
+    expect(next).toContain("OUT-c2");
+    const kept = JSON.stringify(h.chat());
+    for (const id of ["c0", "c1", "c2"]) expect(kept).toContain(`OUT-${id}`);
+  });
+
+  it("makes it in the last turn the chat has not taken back", async () => {
+    const h = harness([
+      ...staleReads(),
+      turn("t3", "undo that", [say("Undone.")], { undone: true }),
+    ]);
+    await compactOnce(h.deps, options());
+    expect(h.commit.mock.calls.map(([turnId]) => turnId)).toEqual(["t2"]);
+  });
+
+  it("asks for a summary when clearing alone would leave the chat at COMPACT_AT of the window or more", async () => {
+    const cleared = clearedEstimate(staleReads(), "t2", ["c0", "c1"]);
+
+    const enough = harness(staleReads());
+    await compactOnce(enough.deps, options({ window: roomFor(cleared) }));
+    expect(enough.send).not.toHaveBeenCalled();
+    expect(enough.commit.mock.calls.map(([, part]) => part.method)).toEqual(["cleared"]);
+
+    const start = staleReads();
+    const rounds = new Map(requestsForHistory(start).map((r) => [r.id, r]));
+    const short = harness(start);
+    await compactOnce(short.deps, options({ window: reachedBy(cleared) }));
+    expect(short.send).toHaveBeenCalledTimes(1);
+    expect(short.commit.mock.calls.map(([, part]) => part.method)).toEqual(["summary"]);
+    // The summary is asked over what the rounds sent, old reads included, so the provider's cache serves it.
+    const [body] = short.send.mock.calls[0];
+    expect(body.requests.map((r) => r.id)).toEqual(["t0", "t1"]);
+    for (const r of body.requests) {
+      const { typed: _typed, from_app: _fromApp, ...message } = r.message!;
+      expect({ ...r, message }).toEqual(rounds.get(r.id));
+    }
+  });
+
+  it("asks for the summary the person asked for even when clearing alone would do", async () => {
+    const h = harness(staleReads());
+    await compactOnce(h.deps, options({ trigger: "manual", force: true }));
+    expect(h.send).toHaveBeenCalledTimes(1);
+    expect(h.commit.mock.calls[0][1]).toMatchObject({ method: "summary", trigger: "manual" });
+  });
+});
+
+describe("compactOnce: the summary", () => {
+  it("is asked for the turns before the last one, each with the person's own words or marked as the app's", async () => {
+    const start = longChat();
+    const rounds = new Map(requestsForHistory(start).map((r) => [r.id, r]));
+    const h = harness(start);
+    await compactOnce(
+      h.deps,
+      options({ trigger: "manual", focus: "keep the captions style", force: true }),
+    );
+
+    expect(h.send).toHaveBeenCalledTimes(1);
+    const [body] = h.send.mock.calls[0];
+    expect(body).toMatchObject({
+      ...IDENTITY,
+      trigger: "manual",
+      focus: "keep the captions style",
+      history_frames: [FRAME],
+    });
+    // Up to the last turn the chat has not taken back (t4), which stays in full; the turns taken back are left out.
+    expect(body.requests.map((r) => r.id)).toEqual(["t0", "t1", "t3"]);
+    const [first, wake, third] = body.requests;
+    expect(first.message?.typed).toBe("Make a 60-second teaser from the interview.");
+    // The model's text carries what the app added to the message; the words the server may quote do not.
+    expect(first.message?.text).toContain(FIRST_STATE);
+    expect(first.message?.text).toContain("library/media_m1.mp4");
+    expect(first.message?.typed).not.toContain("[Project state");
+    expect(first.message).not.toHaveProperty("from_app");
+    expect(wake.message?.from_app).toBe(true);
+    expect(wake.message).not.toHaveProperty("typed");
+    expect(third.message?.typed).toBe("What does she say about the launch?");
+    // Otherwise each is the message the chat's rounds send, so the provider's cache serves it.
+    for (const r of body.requests) {
+      const { typed: _typed, from_app: _fromApp, ...message } = r.message!;
+      expect({ ...r, message }).toEqual(rounds.get(r.id));
+    }
+    // The pictures re-sent are those of the turns it summarizes, never the turn kept in full.
+    const looked = h.frames.mock.calls[0][0].map((t) => t.id);
+    expect(looked).toEqual(expect.arrayContaining(["t0", "t1", "t3"]));
+    expect(looked).not.toContain("t4");
+  });
+
+  it("is written into the last turn with what the chat needs from it later", async () => {
+    const start = longChat();
+    const h = harness(start);
+    const out = await compactOnce(h.deps, options({ force: true }));
+
+    expect(h.commit).toHaveBeenCalledTimes(1);
+    const [turnId, part] = h.commit.mock.calls[0];
+    expect(out).toEqual({ kind: "compacted", part });
+    expect(turnId).toBe("t4");
+    expect(part).toMatchObject({
+      kind: COMPACTION_PART,
+      id: "k1",
+      method: "summary",
+      trigger: "auto",
+      summary: SUMMARY,
+      summary_text: SUMMARY_TEXT,
+      credits: 2,
+      state_block: STATE,
+      at: new Date(NOW).toISOString(),
+    });
+    // The files read before the turn it is made in; the one read in that turn is still sent whole.
+    expect(part.files_read).toEqual([
+      { path: "D:/scripts/episode-3.pdf", kind: "pdf", shown: "pages 1-20 of 48" },
+    ]);
+    // A paid read is never cleared, however stale: reading it again would bill the person again.
+    expect(part.cleared).toEqual([]);
+    expect(part).not.toHaveProperty("carried");
+    expect(part.before_tokens).toBe(historyEstimate(start, null));
+    expect(part.after_tokens).toBeLessThan(part.before_tokens);
+    expect(part.after_tokens).toBe(historyEstimate(h.chat(), null));
+    // From now on the model gets the summary as one opening message, then the turn it was made in.
+    const next = requestsForHistory(h.chat());
+    expect(next.slice(0, 2).map((r) => r.id)).toEqual(["compaction-k1", "t4"]);
+    const lead = next[0].message?.text ?? "";
+    expect(lead.startsWith(LEAD_HEAD)).toBe(true);
+    expect(lead.endsWith(CHAT_POINTER)).toBe(true);
+    expect(lead).toContain(SUMMARY_TEXT);
+    expect(lead).toContain(STATE);
+    expect(lead).toContain("D:/scripts/episode-3.pdf");
+    const json = JSON.stringify(next);
+    for (const id of ["c0", "c3", "c4"]) expect(json).not.toContain(`OUT-${id}`);
+  });
+
+  it("carries the person's requests and the files of the summary before it", async () => {
+    const s1 = summaryPart("s1", {
+      summary: {
+        goal: "A teaser.",
+        requests_verbatim: ["Make a teaser from the interview.", "Keep her voice above the music."],
+        earlier_requests: "",
+        done: [],
+        decisions: [],
+        todo: [],
+        failed: [],
+      },
+      summary_text: "Goal: a teaser. Done: the intro.",
+      carried: ["Use the blue grade everywhere."],
+      files_read: [{ path: "D:/briefs/brief.txt", kind: "text" }],
+    });
+    const h = harness([
+      turn(
+        "t0",
+        "Use the blue grade everywhere.",
+        read("c0", "inspect_media", { media_ref: "m1" }, BIG),
+      ),
+      turn("t1", "Keep her voice above the music.", [
+        ...read("c1", "inspect_media", { media_ref: "m2" }, BIG),
+        s1,
+        say("Carrying on."),
+      ]),
+      turn("t2", "Add a title card from the script.", [
+        callPart("f2", "read_file", { path: "D:/scripts/titles.pdf" }),
+        answer("f2", "read_file", { ok: true, kind: "pdf", shown: "page 1 of 1", text: "TITLE" }),
+        ...read("c2", "inspect_media", { media_ref: "m3" }, BIG),
+      ]),
+      turn("t3", "Now export it.", [say("Exporting.")]),
+    ]);
+    await compactOnce(h.deps, options({ force: true }));
+
+    // The summary in force stands for the turns before it, marked as the app's.
+    const [body] = h.send.mock.calls[0];
+    expect(body.requests.map((r) => r.id)).toEqual(["compaction-s1", "t1", "t2"]);
+    expect(body.requests[0].message?.from_app).toBe(true);
+    expect(body.requests[0].message).not.toHaveProperty("typed");
+    expect(body.requests[0].message?.text?.startsWith(LEAD_HEAD)).toBe(true);
+    const part = h.commit.mock.calls[0][1];
+    expect(part.carried).toEqual([
+      "Use the blue grade everywhere.",
+      "Make a teaser from the interview.",
+      "Keep her voice above the music.",
+    ]);
+    expect(part).not.toHaveProperty("carried_dropped");
+    expect(part.files_read).toEqual([
+      { path: "D:/briefs/brief.txt", kind: "text" },
+      { path: "D:/scripts/titles.pdf", kind: "pdf", shown: "page 1 of 1" },
+    ]);
+  });
+
+  it.each<[string, Record<string, unknown>, number | undefined]>([
+    ["a cost", { credits: 2 }, 2],
+    ["a cost of nothing", { credits: 0 }, 0],
+    ["no cost", {}, undefined],
+    ["a cost that is not a number", { credits: "2" }, undefined],
+    ["a cost below nothing", { credits: -1 }, undefined],
+    ["a cost of null", { credits: null }, undefined],
+  ])(
+    "records what it cost only when the server said so, never a made-up zero: %s",
+    async (_what, cost, expected) => {
+      const { credits: _credits, ...rest } = reply();
+      const h = harness(longChat(), { send: async () => ({ ...rest, ...cost }) });
+      await compactOnce(h.deps, options({ force: true }));
+      const part = h.commit.mock.calls[0][1];
+      if (expected === undefined) expect(part).not.toHaveProperty("credits");
+      else expect(part.credits).toBe(expected);
+    },
+  );
+
+  it("is made without the project state when that cannot be read", async () => {
+    const unreadable: CompactorDeps["stateBlock"][] = [
+      async () => null,
+      async () => {
+        throw new Error("no project is open");
+      },
+    ];
+    for (const stateBlock of unreadable) {
+      const h = harness(longChat(), { stateBlock });
+      expect((await compactOnce(h.deps, options({ force: true }))).kind).toBe("compacted");
+      expect(h.commit.mock.calls[0][1]).not.toHaveProperty("state_block");
+    }
+  });
+});
+
+describe("compactOnce: nothing to compact", () => {
+  it("does nothing to a chat with no turn before its last, whoever asked", async () => {
+    const chats: Turn[][] = [
+      [turn("t0", "hi", [say("Hello.")])],
+      [turn("t0", "hi", [say("Hello.")], { undone: true }), turn("t1", "again", [say("Hi.")])],
+      [turn("t0", "hi", [say("Hello.")], { undone: true })],
+      [],
+    ];
+    for (const start of chats)
+      for (const force of [false, true]) {
+        const h = harness(start);
+        expect(await compactOnce(h.deps, options({ force, window: 40_000 }))).toEqual({
+          kind: "nothing",
+        });
+        expect(h.send).not.toHaveBeenCalled();
+        expect(h.commit).not.toHaveBeenCalled();
+      }
+  });
+
+  it("only clears when the one turn read the same thing twice", async () => {
+    const h = harness([
+      turn("t0", "Look at it twice.", [
+        ...read("c0", "get_timeline", {}, BIG),
+        ...read("c1", "get_timeline", {}, 3_000),
+      ]),
+    ]);
+    const out = await compactOnce(h.deps, options({ trigger: "manual", force: true }));
+    expect(h.send).not.toHaveBeenCalled();
+    expect(out.kind).toBe("compacted");
+    expect(h.commit.mock.calls[0][1]).toMatchObject({ method: "cleared", cleared: ["c0"] });
+  });
+
+  it("asks for no second summary when nothing came before the turn that holds the first", async () => {
+    const h = harness([
+      turn("t0", "Make a teaser.", read("c0", "inspect_media", { media_ref: "m1" }, BIG)),
+      turn("t1", "Add captions.", [summaryPart("s1"), say("Adding captions.")]),
+    ]);
+    expect(await compactOnce(h.deps, options({ trigger: "manual", force: true }))).toEqual({
+      kind: "nothing",
+    });
+    expect(h.send).not.toHaveBeenCalled();
+    expect(h.commit).not.toHaveBeenCalled();
+  });
+});
+
+describe("compactOnce: what the server answers", () => {
+  const nothingToCompact = async (): Promise<unknown> => {
+    throw new RoundHttpError(409, "nothing_to_compact", NOTHING_TO_COMPACT);
+  };
+
+  it("keeps the free clearing when the server finds nothing to summarize (409)", async () => {
+    const start = staleReads();
+    const h = harness(start, { send: nothingToCompact });
+    const out = await compactOnce(
+      h.deps,
+      options({ window: reachedBy(clearedEstimate(start, "t2", ["c0", "c1"])) }),
+    );
+    expect(h.send).toHaveBeenCalledTimes(1);
+    expect(out.kind).toBe("compacted");
+    expect(h.commit).toHaveBeenCalledTimes(1);
+    const [turnId, part] = h.commit.mock.calls[0];
+    expect(turnId).toBe("t2");
+    expect(part.method).toBe("cleared");
+    expect([...part.cleared].sort()).toEqual(["c0", "c1"]);
+    expect(part).not.toHaveProperty("credits");
+  });
+
+  it("is nothing when the server finds nothing to summarize and nothing could be cleared (409)", async () => {
+    const h = harness(longChat(), { send: nothingToCompact });
+    expect(await compactOnce(h.deps, options({ force: true }))).toEqual({ kind: "nothing" });
+    expect(h.commit).not.toHaveBeenCalled();
+  });
+
+  it("writes nothing, not even the clearing, when even the summary request does not fit (413)", async () => {
+    const start = staleReads();
+    const h = harness(start, {
+      send: async () => {
+        throw new RoundHttpError(413, CONTEXT_TOO_LONG, TOO_LONG);
+      },
+    });
+    const out = await compactOnce(
+      h.deps,
+      options({ window: reachedBy(clearedEstimate(start, "t2", ["c0", "c1"])) }),
+    );
+    expect(out).toEqual({ kind: "too_large" });
+    expect(h.commit).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, Send]>([
+    [
+      "the server failed (500)",
+      async () => {
+        throw new RoundHttpError(500, null, "Internal Server Error");
+      },
+    ],
+    [
+      "the connection dropped",
+      async () => {
+        throw new TypeError("Failed to fetch");
+      },
+    ],
+    ["the answer's summary text is blank", async () => reply({ summary_text: "  " })],
+    ["the answer has no summary", async () => reply({ summary: "Goal: a teaser." })],
+    ["the answer is not an object", async () => "Goal: a teaser."],
+    ["the answer is empty", async () => null],
+  ])("leaves the chat as it was when %s", async (_what, send) => {
+    const start = staleReads();
+    const before = JSON.stringify(start);
+    const h = harness(start, { send });
+    const out = await compactOnce(
+      h.deps,
+      options({ window: reachedBy(clearedEstimate(start, "t2", ["c0", "c1"])) }),
+    );
+    expect(out.kind).toBe("failed");
+    expect(h.commit).not.toHaveBeenCalled();
+    expect(JSON.stringify(h.chat())).toBe(before);
+  });
+
+  it("hands back the failure it was given", async () => {
+    const error = new RoundHttpError(500, null, "Internal Server Error");
+    const h = harness(longChat(), {
+      send: async () => {
+        throw error;
+      },
+    });
+    const out = await compactOnce(h.deps, options({ force: true }));
+    expect(out.kind === "failed" && out.error).toBe(error);
+  });
+});
+
+describe("compactOnce: Stop, a newer message, and failures that end the turn", () => {
+  it("writes nothing when Stop ends the summary call", async () => {
+    const controller = new AbortController();
+    const { send, sending } = waitingSend();
+    const start = longChat();
+    const before = JSON.stringify(start);
+    const h = harness(start, { send });
+    const pending = compactOnce(h.deps, options({ force: true, signal: controller.signal }));
+    await sending;
+    controller.abort();
+    expect((await failure(pending)).name).toBe("AbortError");
+    expect(h.commit).not.toHaveBeenCalled();
+    expect(JSON.stringify(h.chat())).toBe(before);
+  });
+
+  it("writes nothing when the summary arrives after Stop (the call ignored it)", async () => {
+    const controller = new AbortController();
+    const h = harness(longChat(), {
+      send: async () => {
+        controller.abort();
+        return reply();
+      },
+    });
+    const pending = compactOnce(h.deps, options({ force: true, signal: controller.signal }));
+    expect((await failure(pending)).name).toBe("AbortError");
+    expect(h.commit).not.toHaveBeenCalled();
+  });
+
+  it("writes nothing, not even the clearing, when Stop comes with the server's refusal", async () => {
+    const controller = new AbortController();
+    const start = staleReads();
+    const h = harness(start, {
+      send: async () => {
+        controller.abort();
+        throw new RoundHttpError(409, "nothing_to_compact", NOTHING_TO_COMPACT);
+      },
+    });
+    const window = reachedBy(clearedEstimate(start, "t2", ["c0", "c1"]));
+    await failure(compactOnce(h.deps, options({ window, signal: controller.signal })));
+    expect(h.commit).not.toHaveBeenCalled();
+  });
+
+  it("writes no clearing after Stop", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const h = harness(staleReads());
+    const pending = compactOnce(h.deps, options({ signal: controller.signal }));
+    expect((await failure(pending)).name).toBe("AbortError");
+    expect(h.commit).not.toHaveBeenCalled();
+  });
+
+  it("ends as stopped when the work was superseded before it could be written", async () => {
+    for (const [start, force] of [
+      [staleReads(), false],
+      [longChat(), true],
+    ] as const) {
+      const h = harness(start, { superseded: true });
+      expect((await failure(compactOnce(h.deps, options({ force })))).name).toBe("AbortError");
+      expect(h.chat()).toBe(start);
+    }
+  });
+
+  it.each<[string, () => Error]>([
+    ["the credits ran out", () => new CreditLimitError({ used: 500, limit: 500 })],
+    ["the session is gone", () => new SessionExpiredError()],
+    ["an update is needed", () => new ClientUpdateRequiredError()],
+  ])("ends the turn, as a round would, when %s", async (_what, make) => {
+    const error = make();
+    const start = staleReads();
+    const h = harness(start, {
+      send: async () => {
+        throw error;
+      },
+    });
+    const window = reachedBy(clearedEstimate(start, "t2", ["c0", "c1"]));
+    expect(await failure(compactOnce(h.deps, options({ window })))).toBe(error);
+    expect(h.commit).not.toHaveBeenCalled();
+  });
+});
+
+describe("historyEstimate, historyFrameCount and withPart", () => {
+  it("counts each picture the history re-sends: none refused, taken back or cleared, and no more than the rounds send", () => {
+    const looked: Part = {
+      ...answer("c1", "inspect_media", { ok: true, text: "three frames" }),
+      frame_refs: [
+        { path: "internals/cache/frames/c1_0.jpg", refused: true },
+        { path: "internals/cache/frames/c1_1.jpg" },
+        { path: "internals/cache/frames/c1_2.jpg", caption: "@2s" },
+      ],
+    };
+    const turns = [
+      turn("t0", "look", read("c0", "get_timeline", {}, 3_000, 2)),
+      turn("t1", "look closer", [callPart("c1", "inspect_media", { media_ref: "m1" }), looked]),
+      turn("t2", "and that", read("c2", "inspect_media", { media_ref: "m2" }, 100, 4), {
+        undone: true,
+      }),
+      turn("t3", "again", read("c3", "get_timeline", {}, 3_000)),
+    ];
+    expect(historyFrameCount(turns)).toBe(4);
+    expect(historyFrameCount(withPart(turns, "t3", clearing(["c0"])))).toBe(2);
+
+    const many = [
+      turn("t0", "every frame", read("c0", "inspect_media", {}, 100, HISTORY_FRAMES_MAX + 1)),
+    ];
+    expect(historyFrameCount(many)).toBeGreaterThan(0);
+    expect(historyFrameCount(many)).toBeLessThanOrEqual(HISTORY_FRAMES_MAX);
+  });
+
+  it("counts a picture the model is shown, and not one the provider refused", () => {
+    const shown = [turn("t0", "look", read("c0", "inspect_media", { media_ref: "m1" }, 100, 2))];
+    const refused = shown.map((t) => ({
+      ...t,
+      parts: t.parts.map((p) => {
+        const refs = p.frame_refs;
+        if (!Array.isArray(refs)) return p;
+        return { ...p, frame_refs: refs.map((r: object) => ({ ...r, refused: true })) };
+      }),
+    }));
+    expect(historyEstimate(shown, null)).toBeGreaterThan(historyEstimate(refused, null));
+  });
+
+  it("adds a part at the end of the named turn only, and changes nothing it was given", () => {
+    const start = staleReads();
+    const before = JSON.stringify(start);
+    const part = clearing(["c0"]);
+    const out = withPart(start, "t1", part);
+    expect(out.map((t) => t.id)).toEqual(["t0", "t1", "t2"]);
+    expect(out[1].parts).toEqual([...start[1].parts, part]);
+    expect(out[0]).toEqual(start[0]);
+    expect(out[2]).toEqual(start[2]);
+    expect(JSON.stringify(start)).toBe(before);
+    expect(withPart(start, "t9", part)).toEqual(start);
+  });
+});
+
+describe("beforeRound: the gate before every model round", () => {
+  it("sends the round as it is before any round has reported the window, however long the chat", async () => {
+    const h = harness(staleReads());
+    const g = gate({ reading: null });
+    expect(await beforeRound(h.deps, g.gate, signal())).toBeNull();
+    expect(h.send).not.toHaveBeenCalled();
+    expect(h.commit).not.toHaveBeenCalled();
+    expect(g.log).toEqual([]);
+  });
+
+  it("still makes the compaction the person asked for before the window is known", async () => {
+    const h = harness(staleReads());
+    const g = gate({ reading: null, request: { trigger: "manual" } });
+    expect(await beforeRound(h.deps, g.gate, signal())).toBeNull();
+    expect(h.send).toHaveBeenCalledTimes(1);
+    expect(h.commit.mock.calls.map(([, part]) => part.method)).toEqual(["summary"]);
+    expect(g.log).toEqual(["started manual", "ended compacted"]);
+  });
+
+  it("compacts a chat that reached COMPACT_AT of the window, then sends the round that now fits", async () => {
+    const start = staleReads();
+    const window = reachedBy(historyEstimate(start, null));
+    const h = harness(start);
+    const g = gate({ reading: reading(window) });
+    expect(await beforeRound(h.deps, g.gate, signal())).toBeNull();
+    expect(h.send).not.toHaveBeenCalled();
+    expect(
+      h.commit.mock.calls.map(([turnId, part]) => [turnId, part.method, part.trigger]),
+    ).toEqual([["t2", "cleared", "auto"]]);
+    expect(historyEstimate(h.chat(), null)).toBeLessThan(COMPACT_AT * window);
+    expect(g.log).toEqual(["started auto", "ended compacted"]);
+  });
+
+  it("leaves a chat below COMPACT_AT of the window alone", async () => {
+    const start = staleReads();
+    const h = harness(start);
+    const g = gate({ reading: reading(roomFor(historyEstimate(start, null))) });
+    expect(await beforeRound(h.deps, g.gate, signal())).toBeNull();
+    expect(h.send).not.toHaveBeenCalled();
+    expect(h.commit).not.toHaveBeenCalled();
+    expect(g.log).toEqual([]);
+  });
+
+  it("measures the chat by its last real count", async () => {
+    // The same chat is below the share by its size alone, and past it once its real count says it is twice that.
+    const start = staleReads();
+    const size = historyEstimate(start, null);
+    const twice: Calibration = { input_tokens: 2 * size, units: size };
+    const h = harness(start, { calibration: twice });
+    expect(
+      await beforeRound(h.deps, gate({ reading: reading(roomFor(size)) }).gate, signal()),
+    ).toBeNull();
+    expect(h.commit).toHaveBeenCalledTimes(1);
+  });
+
+  it("never compacts by itself once the person took a compaction back, and refuses what does not fit", async () => {
+    const start = staleReads();
+    const estimate = historyEstimate(start, null);
+    const window = Math.floor(estimate / 2);
+    const h = harness(start);
+    const g = gate({ reading: reading(window), auto: false });
+    expect(await beforeRound(h.deps, g.gate, signal())).toMatchObject({
+      kind: "error",
+      error_code: CONTEXT_TOO_LONG,
+      input_tokens: estimate,
+      window,
+      compactable: true,
+    });
+    expect(h.send).not.toHaveBeenCalled();
+    expect(h.commit).not.toHaveBeenCalled();
+    expect(g.log).toEqual([]);
+  });
+
+  it("still makes the compaction the person asks for then (Compact and retry), and sends the round", async () => {
+    const start = staleReads();
+    const h = harness(start);
+    const g = gate({
+      reading: reading(Math.floor(historyEstimate(start, null) / 2)),
+      auto: false,
+      request: { trigger: "retry" },
+    });
+    expect(await beforeRound(h.deps, g.gate, signal())).toBeNull();
+    expect(h.send).toHaveBeenCalledTimes(1);
+    expect(h.send.mock.calls[0][0].trigger).toBe("retry");
+    expect(g.log).toEqual(["started retry", "ended compacted"]);
+  });
+
+  it("takes a request once: the round after it compacts nothing more", async () => {
+    const h = harness(staleReads());
+    const g = gate({
+      reading: reading(1_000_000),
+      request: { trigger: "manual", focus: "keep the music cues" },
+    });
+    expect(await beforeRound(h.deps, g.gate, signal())).toBeNull();
+    expect(await beforeRound(h.deps, g.gate, signal())).toBeNull();
+    expect(g.takeRequest).toHaveBeenCalledTimes(2);
+    expect(h.send).toHaveBeenCalledTimes(1);
+    expect(h.send.mock.calls[0][0].focus).toBe("keep the music cues");
+    expect(h.commit).toHaveBeenCalledTimes(1);
+    expect(g.log).toEqual(["started manual", "ended compacted"]);
+  });
+
+  it("asks an automatic summary for no focus", async () => {
+    const start = longChat();
+    const h = harness(start);
+    const g = gate({ reading: reading(reachedBy(historyEstimate(start, null))) });
+    expect(await beforeRound(h.deps, g.gate, signal())).toBeNull();
+    expect(h.send).toHaveBeenCalledTimes(1);
+    expect(h.send.mock.calls[0][0].trigger).toBe("auto");
+    expect(h.send.mock.calls[0][0]).not.toHaveProperty("focus");
+  });
+
+  it("says when a compaction began and how it ended, also when Stop ended it", async () => {
+    const controller = new AbortController();
+    const { send, sending } = waitingSend();
+    const h = harness(staleReads(), { send });
+    const g = gate({ reading: reading(1_000_000), request: { trigger: "manual" } });
+    const pending = beforeRound(h.deps, g.gate, controller.signal);
+    await sending;
+    expect(g.log).toEqual(["started manual"]);
+    controller.abort();
+    expect((await failure(pending)).name).toBe("AbortError");
+    expect(g.log).toEqual(["started manual", "ended null"]);
+    expect(h.commit).not.toHaveBeenCalled();
+  });
+
+  it("refuses, without sending it, a round that still cannot fit after the compaction failed", async () => {
+    const start = staleReads();
+    const window = reachedBy(clearedEstimate(start, "t2", ["c0", "c1"]));
+    const counted: Calibration = { input_tokens: 110, units: 100 };
+    const h = harness(start, {
+      calibration: counted,
+      send: async () => {
+        throw new RoundHttpError(500, null, "Internal Server Error");
+      },
+    });
+    const g = gate({ reading: reading(window) });
+    const refused = await beforeRound(h.deps, g.gate, signal());
+    // The one call made was the summary's; the round itself is refused here, before anything is sent for it.
+    expect(h.send).toHaveBeenCalledTimes(1);
+    expect(h.commit).not.toHaveBeenCalled();
+    expect(g.log).toEqual(["started auto", "ended failed"]);
+    expect(refused).toMatchObject({
+      kind: "error",
+      pending_calls: [],
+      final_text: "",
+      usage: {},
+      error_code: CONTEXT_TOO_LONG,
+      input_tokens: historyEstimate(start, counted),
+      window,
+      compactable: true,
+    });
+    expect(refused?.error).toMatch(/GPT-6 Luna/);
+    expect(refused?.error).toMatch(/wasn't sent/);
+  });
+
+  it("says a compaction cannot help once even the summary request did not fit (413)", async () => {
+    const start = staleReads();
+    const h = harness(start, {
+      send: async () => {
+        throw new RoundHttpError(413, CONTEXT_TOO_LONG, TOO_LONG);
+      },
+    });
+    const g = gate({ reading: reading(reachedBy(clearedEstimate(start, "t2", ["c0", "c1"]))) });
+    expect(await beforeRound(h.deps, g.gate, signal())).toMatchObject({
+      error_code: CONTEXT_TOO_LONG,
+      compactable: false,
+    });
+    expect(g.log).toEqual(["started auto", "ended too_large"]);
+    expect(h.commit).not.toHaveBeenCalled();
+  });
+});
+
+// BUG in compactor.ts, beforeRound (line 298): the refusal says a compaction can help unless the server answered 413.
+// When the compaction it has just tried found no turn before the last to summarize and nothing to clear, "Compact and
+// retry" runs the same compaction, finds the same nothing and shows the same card again: a button that can never help.
+// This fails until `compactable` is false for that outcome too.
+describe("a chat whose last turn alone does not fit", () => {
+  it("is refused with only Start a new chat: no compaction can make it smaller", async () => {
+    const start = [
+      turn("t0", "Read me the whole script.", [
+        ...read("c0", "read_file", { path: "D:/scripts/all.txt" }, 4 * BIG),
+        say("Here it is."),
+      ]),
+    ];
+    const window = Math.floor(historyEstimate(start, null) / 1.1);
+    const h = harness(start);
+    const g = gate({ reading: reading(window) });
+    const refused = await beforeRound(h.deps, g.gate, signal());
+    expect(g.log).toEqual(["started auto", "ended nothing"]);
+    expect(h.send).not.toHaveBeenCalled();
+    expect(refused).toMatchObject({ error_code: CONTEXT_TOO_LONG, compactable: false });
+  });
+});
+
+// BUG in compactor.ts, historyEstimate (line 104): the estimate is taken over requestsForHistory(turns), which holds every
+// turn the person took back (Undo, Restore Checkpoint), while the server builds the model's input from the turns not
+// taken back only. A big turn taken back keeps counting: the chat is compacted (a paid summary) or refused as too long
+// for words the model is never sent. These fail until the estimate counts only the turns not taken back (and the
+// chat's recorded count is measured the same way).
+describe("a turn the person took back", () => {
+  const start = (): Turn[] => [
+    turn("t0", "Make a teaser.", [
+      ...read("c0", "inspect_media", { media_ref: "m1" }, 2_000),
+      say("Done."),
+    ]),
+    turn(
+      "t1",
+      "Read the whole script.",
+      [...read("c1", "read_file", { path: "D:/scripts/all.txt" }, 4 * BIG), say("Read it.")],
+      { undone: true },
+    ),
+    turn("t2", "Add a title.", [say("Adding.")]),
+  ];
+
+  it("adds nothing to the estimate: the model is never sent it", () => {
+    const turns = start();
+    expect(historyEstimate(turns, null)).toBe(
+      historyEstimate(
+        turns.filter((t) => !t.undone),
+        null,
+      ),
+    );
+  });
+
+  it("makes no compaction (a paid summary) and no refusal", async () => {
+    const h = harness(start());
+    const g = gate({ reading: reading(272_000) });
+    expect(await beforeRound(h.deps, g.gate, signal())).toBeNull();
+    expect(h.send).not.toHaveBeenCalled();
+    expect(h.commit).not.toHaveBeenCalled();
+  });
+});
