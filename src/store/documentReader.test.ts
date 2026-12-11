@@ -24,8 +24,10 @@ describe("before a reader is provided", () => {
     expect(documentExtensions()).toEqual([]);
     expect(isDocumentPath("C:\\docs\\brief.pdf")).toBe(false);
     const got = await attachDocument("C:\\docs\\brief.pdf", "p1");
-    expect(got.ok).toBe(false);
-    expect(got.ok ? "" : got.reason).toContain("brief.pdf");
+    expect(got).toEqual({
+      ok: false,
+      reason: "brief.pdf can't be attached: this version can't read documents.",
+    });
   });
 });
 
@@ -80,7 +82,7 @@ describe("with a reader", () => {
           attach: reads({ ok: true, attachment: { path, kind: "document", caption: "brief.pdf" } }),
         });
         const got = await attachDocument("C:\\docs\\brief.pdf", "p1");
-        expect(got.ok).toBe(false);
+        expect(got).toEqual({ ok: false, reason: "brief.pdf can't be attached." });
       }),
     );
   });
