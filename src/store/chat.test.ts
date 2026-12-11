@@ -101,7 +101,9 @@ vi.mock("../agent/attachments", () => ({ collectInferenceAttachments: vi.fn() })
 const { HISTORY_FRAMES } = vi.hoisted(() => ({
   HISTORY_FRAMES: [{ kind: "image", b64: "SElTVA==", ext: ".jpg", call_id: "c1", index: 0 }],
 }));
-vi.mock("../agent/historyFrames", () => ({
+// The gate before every round counts the history's pictures with the module's own pure functions; only the read is faked.
+vi.mock("../agent/historyFrames", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../agent/historyFrames")>()),
   historyAttachments: vi.fn(async () => HISTORY_FRAMES),
 }));
 vi.mock("./transcriptFile", () => ({
@@ -2588,6 +2590,8 @@ describe("useChat tells the status line what the turn is waiting on", () => {
       },
     );
     const firstRound = first.infer({ user_text: "hi" }, []);
+    // Its request is out before the next message retires the turn: a retired turn sends nothing new.
+    await vi.waitFor(() => expect(finishFirst).toBeTypeOf("function"));
     await useChat.getState().send("second message"); // retires the first turn
     (inferRoundStreaming as Any).mockImplementationOnce(() => new Promise(() => undefined));
     void lastDeps.infer({ user_text: "second" }, []);
@@ -2617,6 +2621,8 @@ describe("useChat tells the status line what the turn is waiting on", () => {
       },
     );
     const firstRound = first.infer({ user_text: "hi" }, []);
+    // Its request is out before the next message retires the turn: a retired turn sends nothing new.
+    await vi.waitFor(() => expect(finishFirst).toBeTypeOf("function"));
     await useChat.getState().send("second message"); // retires the first turn
     (inferRoundStreaming as Any).mockImplementationOnce(() => new Promise(() => undefined));
     void lastDeps.infer({ user_text: "second" }, []);
@@ -2634,6 +2640,8 @@ describe("useChat tells the status line what the turn is waiting on", () => {
       () => new Promise((resolve) => (finishFirst = resolve)),
     );
     const firstRound = first.infer({ user_text: "hi" }, []);
+    // Its request is out before the next message retires the turn: a retired turn sends nothing new.
+    await vi.waitFor(() => expect(finishFirst).toBeTypeOf("function"));
     await useChat.getState().send("second message"); // retires the first turn
     (inferRoundStreaming as Any).mockImplementationOnce(() => new Promise(() => undefined));
     void lastDeps.infer({ user_text: "second" }, []);
@@ -2661,7 +2669,8 @@ describe("useChat tells the status line what the turn is waiting on", () => {
       "a model round",
       async () => {
         (inferRoundStreaming as Any).mockImplementationOnce(() => new Promise(() => undefined));
-        void lastDeps.infer({ user_text: "hi" }, []);
+        // A round Stop ends before it is sent rejects with an AbortError, which the runner catches.
+        void lastDeps.infer({ user_text: "hi" }, []).catch(() => undefined);
         expect(live().round).not.toBeNull();
       },
     ],

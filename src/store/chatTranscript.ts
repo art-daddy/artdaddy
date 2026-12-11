@@ -134,10 +134,10 @@ export function mapRequests(reqs: TranscriptRequest[]): Turn[] {
     ...(r.message?.timeline_changed ? { timelineChanged: true } : {}),
     ...(r.message?.state_block ? { stateBlock: r.message.state_block } : {}),
     ...(r.message?.import_note ? { importNote: r.message.import_note } : {}),
-    // The app wrote this message (a finished job's note). Files written before the flag was saved say so by its lead.
-    ...(r.message?.from_app === true || (r.message?.text ?? "").startsWith(JOB_WAKE_LEAD)
-      ? { system: true as const }
-      : {}),
+    // The app wrote this message (a finished job's note): said only by the mark the app saved with it when it wrote it,
+    // never guessed from the words, which a person may type too. A file saved before the mark existed reads as the
+    // person's: their words are never taken from the model on a guess.
+    ...(r.message?.from_app === true ? { system: true as const } : {}),
     parts: r.response ?? [],
     // Written while the turn had not ended, and never rewritten: a reload or a crash cut it short.
     status: (r.unfinished

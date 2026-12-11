@@ -595,12 +595,9 @@ describe("chatHistory: the whole chat, as read_file reads it", () => {
   });
 });
 
-// BUG in chatTranscript.ts: a turn's `system` flag (a message the app wrote, such as a finished job's note) lives only in
-// memory. buildRequests (line 124) never writes it to the chat file and mapRequests (line 91) never reads it back, so
-// once the chat is opened again the app's message is the person's: requestsForCompaction sends it as `typed`, which the
-// server may quote in the summary as something the person asked for, and chatHistory gives it the role "user". These
-// fail until the flag is saved and read back (a file written before that could read a message that starts with
-// JOB_WAKE_LEAD as the app's, as chatTitle does).
+// A turn's `system` flag (a message the app wrote, such as a finished job's note) is saved with the chat as `from_app` and
+// read back from it; nothing else makes a message the app's. Review of #182, finding 2: the words never decide it, so a
+// message the person typed that begins like the app's note, or a file saved before the mark existed, is the person's.
 describe("a message the app wrote, once the chat is saved and opened again", () => {
   const reopened = (): Turn[] =>
     mapRequests(
@@ -621,6 +618,24 @@ describe("a message the app wrote, once the chat is saved and opened again", () 
     const wake = requestsForCompaction(reopened(), "t2").find((r) => r.id === "t1");
     expect(wake?.message?.from_app).toBe(true);
     expect(wake?.message).not.toHaveProperty("typed");
+  });
+
+  it("is never guessed from the words: a message saved without the mark is the person's, however it begins", () => {
+    const typed = `${JOB_WAKE_LEAD}\nEvery title must stay teal #008080.`;
+    const turns = mapRequests(
+      JSON.parse(
+        JSON.stringify(
+          buildRequests([
+            turn("t0", typed, [...read("c0", "get_timeline"), say("Noted.")]),
+            turn("t1", "Add captions.", [say("Adding.")]),
+          ]),
+        ),
+      ),
+    );
+    const sent = requestsForCompaction(turns, "t1").find((r) => r.id === "t0");
+    expect(sent?.message?.typed).toBe(typed);
+    expect(sent?.message).not.toHaveProperty("from_app");
+    expect(chatHistory(turns)[0]).toMatchObject({ turn_id: "t0", role: "user", text: typed });
   });
 
   it("is still the app's in the whole chat", () => {

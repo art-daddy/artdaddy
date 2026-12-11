@@ -35,7 +35,11 @@ vi.mock("../tools/host", () => ({
 vi.mock("../agent/api", () => ({ inferRound: vi.fn(), inferRoundStreaming: vi.fn() }));
 vi.mock("../lib/attention", () => ({ askForAttention: vi.fn(async () => undefined) }));
 vi.mock("../agent/attachments", () => ({ collectInferenceAttachments: vi.fn() }));
-vi.mock("../agent/historyFrames", () => ({ historyAttachments: vi.fn(async () => []) }));
+// The gate before every round counts the history's pictures with the module's own pure functions; only the read is faked.
+vi.mock("../agent/historyFrames", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../agent/historyFrames")>()),
+  historyAttachments: vi.fn(async () => []),
+}));
 vi.mock("../lib/desktop", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/desktop")>()),
   storeForProject: vi.fn(),

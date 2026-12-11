@@ -14,6 +14,7 @@ import {
 } from "../agent/compactor";
 import {
   CONTEXT_TOO_LONG,
+  assumedWindow,
   autoCompactionAllowed,
   contextBreakdown,
   historyView,
@@ -233,7 +234,8 @@ interface ChatState {
   /** Send the round that failed again, exactly as it was, without retyping anything. */
   retry: () => Promise<void>;
   /** Compact the conversation now ("Compact now"; `focus` is what the person asked it to keep). While a turn runs it
-   *  compacts before that turn's next step. False when it did not happen or could not be asked for. */
+   *  compacts before that turn's next step; never while an approval waits for the person. False when it did not happen
+   *  or could not be asked for. */
   compactNow: (focus?: string) => Promise<boolean>;
   /** Take back the latest compaction, while the turn it was made in is still the chat's last ("Undo until your next
    *  message"): it removes the boundary and nothing else. */
@@ -363,8 +365,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
   }
   let currentRunner: ClientTurnRunner | null = null;
   let currentExec: TurnExecution | null = null;
-  // A compaction the person asked for while no turn was running ("Compact now"): Stop and a project switch end it, and a
-  // turn that resumes meanwhile (an approval answered) waits for it, so two compactions never write at once.
+  // A compaction the person asked for while no turn was running ("Compact now"): Stop and a project switch end it. It
+  // starts only while the chat is idle (no turn running, no approval waiting) and nothing starts or resumes a turn while
+  // it runs, so two compactions never write at once and no answer is left queued behind it for a Stop to miss.
   let compactOp: { controller: AbortController; done: Promise<void> } | null = null;
   // Results a retired runner still owed the provider, held until a turn starts with them.
   // Taken BEFORE supersede() drops the runner: taking them after (as send() did) always got
@@ -897,22 +900,27 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     };
     return {
       eventContext: () => ({ ...traceLabels }),
-      infer: async (roundInput: RoundInput, attachments?: InferenceAttachment[]) => {
-        // Every round passes here (a message's first, each step between tool calls, a retry, a Continue), so this is
-        // where a chat that would fill the window is compacted first, and one that still cannot fit is refused
-        // without being sent. Only where the server rebuilds the model's input from the transcript, and only once a
-        // round has reported the window (or the person asked for a compaction): otherwise the round goes as before.
-        const gate = compactOp !== null || exec.compaction.request !== null || windowNow() !== null;
-        if (gate && historyModeSupport.get(String(get().model ?? "")) !== false) {
+      infer: (roundInput: RoundInput, attachments?: InferenceAttachment[]) =>
+        inLiveRound(async () => {
+          // Every round passes here (a message's first, each step between tool calls, an answered approval, a retry, a
+          // Continue), so this is where a chat that would fill the window is compacted first, and one that still cannot
+          // fit is refused without being sent. It is measured against the window the chat's last round reported, or,
+          // before any has (an older or reopened chat), the one the app assumes for the model: never sent unmeasured. A
+          // server that does not rebuild the model's input from the transcript gets no compaction, only the refusal.
+          // A compaction is part of building the round's request: the status line shows it in its place.
           // A compaction the person asked for while no turn ran finishes first: two never write at once.
           if (compactOp) await compactOp.done;
-          const ed = useEditor.getState();
-          const project = (ed.store ? await projectConfig(ed.store) : undefined) ?? null;
+          const compactable = historyModeSupport.get(String(get().model ?? "")) !== false;
+          const projectEd = useEditor.getState();
+          // The project's settings, read once for the round and for a summary asked for before it (the same as the
+          // round's, so the server builds the same instructions and the cache serves them).
+          const cfg = projectEd.store ? await projectConfig(projectEd.store) : undefined;
           let trigger: CompactionTrigger = "auto";
           const refusal = await beforeRound(
-            compactorDeps(exec.host, () => !halted(), project),
+            compactorDeps(exec.host, () => !halted(), cfg ?? null),
             {
-              window: windowNow,
+              window: () => windowNow() ?? assumedWindow(get().model),
+              canCompact: () => compactable,
               takeRequest: () => {
                 const asked = exec.compaction.request;
                 exec.compaction.request = null;
@@ -925,8 +933,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
               },
               ended: (outcome) => {
                 if (!superseded()) set({ compacting: null });
-                // One that could not help is not tried again by itself in this turn; one asked for says why it did not
-                // happen.
+                // One that could not help is not tried again by itself in this turn; one asked for says why it did
+                // not happen.
                 if (outcome?.kind !== "compacted") exec.compaction.autoOff = true;
                 const note = trigger === "auto" ? null : compactionNoteFor(outcome);
                 if (note && !superseded()) set({ compactionNote: note });
@@ -937,12 +945,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             exec.controller.signal,
           );
           if (refusal) return refusal;
-        }
-        return inLiveRound(async () => {
           const { model, effort, providerSnapshot, projectId, transcriptId } = get();
           traceLabels = { ...traceLabels, model };
-          const ed = useEditor.getState();
-          const cfg = ed.store ? await projectConfig(ed.store) : undefined;
           setCorrelation({ project_id: projectId, transcript_id: transcriptId, model_id: model });
           // Same three facts the crash reporter needs, for the same reason: a tool trace that
           // cannot say which model and which transcript produced it answers no question worth
@@ -967,6 +971,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           const historyFrames = history
             ? await historyAttachments(historyView(turns).turns, exec.host.store())
             : [];
+          // The round's last moment before it is sent: a turn that Stop ended, or that a newer one replaced, while this
+          // round was being built sends nothing, whatever it awaited (a compaction, the project's settings, the pictures).
+          if (halted()) {
+            const stopped = new Error("the turn was stopped before this round was sent");
+            stopped.name = "AbortError";
+            throw stopped;
+          }
           if (!superseded()) useLiveWait.getState().roundSent();
           // The pictures this request carries: this round's own (until the server has said it rebuilds the model's
           // input from the transcript) and the history's.
@@ -1035,8 +1046,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
               set({ roundCredits: credits });
           }
           return dto;
-        });
-      },
+        }),
       runTool: async (name, args, trace) => {
         // Core fix: a superseded/stopped turn NEVER runs a tool -> no hidden edits on
         // its old project after a switch. Bound to THIS turn's host + abort signal.
@@ -1130,7 +1140,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         finishTurn(
           (s) => ({
             streaming: false,
-            error: message,
+            // A request too long for the window, refused before the model was asked, gets its card in the turn
+            // ("Too long for this chat"), not the banner: the same as the refusal that comes as a round.
+            error: code === CONTEXT_TOO_LONG ? null : message,
             canRetry: failure.retryable && Boolean(currentRunner?.canRetry),
             turns: withLast(s.turns, (t) => ({
               ...t,
@@ -1577,7 +1589,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     },
 
     approve: async (callId) => {
-      if (compactOp) await compactOp.done; // a compaction by hand finishes before the turn resumes
+      // An answer never waits behind a compaction: one that did could start paid work after a Stop meant to end it. None
+      // can run while an approval waits (compactNow refuses); if one did, the approval stays up to be answered after.
+      if (compactOp) return;
       const { projectId, pending, closing } = get();
       if (!projectId || !pending?.length || closing || !currentRunner || !currentExec) return;
       const id = callId ?? pending[0].call_id;
@@ -1593,7 +1607,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     },
 
     deny: async (reason = "user denied this tool call", callId) => {
-      if (compactOp) await compactOp.done;
+      if (compactOp) return; // as approve: an answer never waits behind a compaction
       const { projectId, pending, closing } = get();
       if (!projectId || !pending?.length || closing || !currentRunner || !currentExec) return;
       const id = callId ?? pending[0].call_id;
@@ -1944,12 +1958,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     },
 
     stop: async () => {
-      // Stop during a compaction asked for by hand cancels just that: the chat is left exactly as it was.
-      if (compactOp) {
-        compactOp.controller.abort();
-        return;
-      }
+      // Stop stops everything: a compaction asked for by hand, and the turn, running or waiting for an answer.
+      const op = compactOp;
+      op?.controller.abort();
       if (!currentRunner || !currentExec) return;
+      // Only the compaction was running (the turn before it had ended): the chat is left exactly as it was, with its
+      // Continue or Try again still on offer.
+      if (op && !get().pending?.length && !currentExec.inflight) return;
       currentExec.stopped = true; // end the auto loop at the next gate (a client tool finishes first)
       currentExec.controller.abort(); // cancel the in-flight /inference or server tool NOW
       // Reflect the stop immediately — don't wait for the aborted fetch to unwind.
@@ -2015,6 +2030,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     compactNow: async (focus) => {
       const s = get();
       if (!s.projectId || s.closing || s.switching || s.compacting || compactOp) return false;
+      // An approval waits for the person: the chat is not idle, and a compaction must never run over it (an answer
+      // given meanwhile could start paid work that a Stop meant to end). The dialog says so (ChatView).
+      if (s.pending?.length) return false;
       const wanted = focus?.trim() ? focus.trim() : undefined;
       // A turn is running: it compacts before its next step, inside the turn, where Stop already reaches it.
       if (s.streaming) {
@@ -2025,7 +2043,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         };
         return true;
       }
-      if (!lastAppliedTurn(s.turns) || inflightOps > 0) return false;
+      // A turn that Stop ended can still be finishing a step (a tool that ignored the Stop): not idle either.
+      if (!lastAppliedTurn(s.turns) || inflightOps > 0 || currentExec?.inflight) return false;
       const ed = useEditor.getState();
       const clientOwned = Boolean(ed.store) && ed.projectId === s.projectId;
       let done!: () => void;
@@ -2073,7 +2092,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       } finally {
         if (compactOp === op) {
           compactOp = null;
-          // A turn the person resumed meanwhile waited for this, and owns the busy flag from here.
+          // The chat is idle again, unless a turn is somehow running now: that turn owns the busy flag.
           set({ compacting: null, ...(currentExec?.inflight ? {} : { streaming: false }) });
         }
         done();

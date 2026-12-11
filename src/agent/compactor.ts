@@ -197,8 +197,10 @@ export async function compactOnce(
   let state: string | null;
   try {
     [raw, state] = await Promise.all([
-      deps.frames(earlier).then((frames) =>
-        deps.send(
+      deps.frames(earlier).then((frames) => {
+        // The paid call's last moment: a Stop or a newer message while the pictures were read sends nothing.
+        if (opts.signal.aborted) throw abortError();
+        return deps.send(
           {
             ...deps.identity(),
             requests,
@@ -207,8 +209,8 @@ export async function compactOnce(
             history_frames: frames,
           },
           opts.signal,
-        ),
-      ),
+        );
+      }),
       deps.stateBlock(opts.signal).catch(() => null),
     ]);
   } catch (e) {
@@ -244,8 +246,12 @@ export async function compactOnce(
 
 /** What the gate before a round needs from its caller. */
 export interface RoundGate {
-  /** The model's window, as the chat's last round reported it; null before the first one. */
-  window: () => WindowReading | null;
+  /** The model's window: as the chat's last round reported it, else the one the app assumes for the model before any has
+   *  (compaction.ts assumedWindow). Never unknown: no round is sent unmeasured. */
+  window: () => WindowReading;
+  /** Whether a summary can be asked for here: not where the server does not rebuild the model's input from the
+   *  transcript (an older server). Such a chat is never compacted, only refused when it cannot fit. */
+  canCompact: () => boolean;
   /** A compaction the person asked for (by hand while the turn ran, or Compact and retry), taken once. */
   takeRequest: () => { trigger: "manual" | "retry"; focus?: string } | null;
   /** May a compaction run by itself now? (Not after the person's Undo; not again in a turn where one could not help.) */
@@ -287,13 +293,15 @@ export async function beforeRound(
   signal: AbortSignal,
 ): Promise<RoundResultDTO | null> {
   const reading = gate.window();
-  const request = gate.takeRequest();
+  const compactable = gate.canCompact();
+  // Where no summary can be asked for, a request for one stays untaken: the round is only measured.
+  const request = compactable ? gate.takeRequest() : null;
   let outcome: CompactionOutcome | null = null;
   const due =
-    request !== null ||
-    (reading !== null &&
-      gate.autoAllowed() &&
-      historyEstimate(deps.turns(), deps.calibration()) >= COMPACT_AT * reading.window);
+    compactable &&
+    (request !== null ||
+      (gate.autoAllowed() &&
+        historyEstimate(deps.turns(), deps.calibration()) >= COMPACT_AT * reading.window));
   if (due) {
     const trigger: CompactionTrigger = request?.trigger ?? "auto";
     gate.started?.(trigger);
@@ -302,17 +310,20 @@ export async function beforeRound(
         trigger,
         ...(request?.focus ? { focus: request.focus } : {}),
         force: request !== null,
-        window: reading?.window ?? null,
+        window: reading.window,
         signal,
       });
     } finally {
       gate.ended?.(outcome);
     }
   }
-  if (!reading) return null;
   const estimate = historyEstimate(deps.turns(), deps.calibration());
   if (estimate <= reading.window) return null;
-  // "Compact and retry" can help only when no compaction ran just now, or one failed: one that ran, found nothing, or
-  // was refused as too large leaves nothing more to compact.
-  return tooLongRound(estimate, reading, outcome === null || outcome.kind === "failed");
+  // "Compact and retry" can help only where a summary can be asked for, and when no compaction ran just now or one
+  // failed: one that ran, found nothing, or was refused as too large leaves nothing more to compact.
+  return tooLongRound(
+    estimate,
+    reading,
+    compactable && (outcome === null || outcome.kind === "failed"),
+  );
 }
