@@ -1,9 +1,10 @@
 // Avatar button + dropdown in the menu bar. The app is gated, so this is the one place the
 // signed-in identity is visible and the way out.
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { signOutDesktop } from "../api/desktopAuth";
+import { getUsage, subscribeUsage } from "../api/usage";
 import { useAuth } from "../store/auth";
 
 /** Initials for the avatar fallback — Clerk has no picture for plenty of accounts. */
@@ -23,6 +24,8 @@ export default function AccountMenu() {
   const [signingOut, setSigningOut] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
+  // Plans are offered only where the server says they are open for this account; an older server never says so.
+  const billing = useSyncExternalStore(subscribeUsage, () => getUsage().billing !== undefined);
 
   useEffect(() => {
     if (!open) return;
@@ -84,6 +87,18 @@ export default function AccountMenu() {
             >
               Profile
             </button>
+            {billing && (
+              <button
+                role="menuitem"
+                className="block w-full px-3 py-1.5 text-left text-xs text-neutral-300 hover:bg-neutral-800"
+                onClick={() => {
+                  setOpen(false);
+                  navigate("/billing");
+                }}
+              >
+                Plans &amp; credits
+              </button>
+            )}
             <button
               role="menuitem"
               disabled={signingOut}
