@@ -61,7 +61,12 @@ const WINDOW = 272_000;
 type Body = {
   round_input: { user_text?: string; tool_results?: Array<{ call_id: string }> };
   transcript: {
-    requests: Array<{ id: string; message?: { text?: string }; response?: unknown[] }>;
+    requests: Array<{
+      id: string;
+      message?: { text?: string };
+      response?: unknown[];
+      undone?: boolean;
+    }>;
   };
 };
 const rounds: Body[] = [];
@@ -671,5 +676,45 @@ describe("a long chat no round has measured", () => {
       window: WINDOW,
       compactable: false,
     });
+  });
+});
+
+// The two features meet at a turn that holds a compaction: Restore Checkpoint (#180) takes that turn back, and with it the
+// compaction, so its summary stops standing for the turns before it; Undo restore brings the turn back with the compaction
+// in force again, and no second summary is paid for.
+describe("a Restore Checkpoint across a compaction, and Undo restore", () => {
+  /** A message whose first step passes 80% of the window: compacted between its two steps. The turn and the compaction. */
+  async function compactedMessage(): Promise<{ turnId: string; id: string }> {
+    script = [toolRound("c1", "get_timeline", {}, 230_000), textRound("The title is on.", 60_000)];
+    await useChat.getState().send("Add a title that says Winter Blend.");
+    const turn = useChat.getState().turns.at(-1)!;
+    const compaction = turn.parts.find((p) => p.kind === "compaction");
+    expect(compaction).toBeDefined();
+    return { turnId: turn.id, id: String(compaction!.id) };
+  }
+
+  it("takes the compaction back with its turn: the next round is not opened by its summary", async () => {
+    const { turnId, id } = await compactedMessage();
+    expect(await useChat.getState().restoreTo(turnId)).not.toBeNull();
+    script = [toolRound("c2", "get_timeline", {}, 120_000), textRound("A smaller title.", 121_000)];
+    await useChat.getState().send("Add a smaller title.");
+    for (const round of rounds.slice(-2)) {
+      expect(sentIds(round)).not.toContain(`compaction-${id}`);
+      // The turn taken back is sent marked so, and the server leaves it out of what the model reads.
+      expect(round.transcript.requests.find((r) => r.id === turnId)?.undone).toBe(true);
+    }
+  });
+
+  it("brings the compaction back in force with Undo restore, with no second summary", async () => {
+    const { turnId, id } = await compactedMessage();
+    expect(await useChat.getState().restoreTo(turnId)).not.toBeNull();
+    expect(await useChat.getState().undoRestore()).toBe(true);
+    script = [textRound("Bigger now.", 61_000)];
+    await useChat.getState().send("Make it bigger.");
+    expect(summaries).toHaveLength(1);
+    const sent = sentIds(rounds.at(-1)!);
+    expect(sent[0]).toBe(`compaction-${id}`);
+    expect(rounds.at(-1)!.transcript.requests.find((r) => r.id === turnId)?.undone).toBe(false);
+    expect(sent).not.toContain("t1");
   });
 });
