@@ -36,8 +36,8 @@ describe("with a reader", () => {
       attach: reads({ ok: true, attachment: REF }),
     });
     expect(documentExtensions()).toEqual(["pdf", "docx", "txt"]);
-    expect(isDocumentPath("C:\\Users\\me\\Brief.Pdf")).toBe(true);
-    expect(isDocumentPath("/home/me/notes.TXT")).toBe(true);
+    expect(isDocumentPath("D:\\Shoot\\Brief.Pdf")).toBe(true);
+    expect(isDocumentPath("/mnt/shoot/notes.TXT")).toBe(true);
     expect(isDocumentPath("report.docx")).toBe(true);
     expect(isDocumentPath("clip.mp4")).toBe(false);
     expect(isDocumentPath("captions.srt")).toBe(false);
@@ -60,7 +60,7 @@ describe("with a reader", () => {
       extensions: ["pdf"],
       attach: reads({ ok: true, attachment: { path: REF.path, kind: "document" } }),
     });
-    expect(await attachDocument("C:\\Users\\me\\docs\\brief.pdf", null)).toEqual({
+    expect(await attachDocument("D:\\Shoot\\docs\\brief.pdf", null)).toEqual({
       ok: true,
       attachment: { path: REF.path, kind: "document", caption: "brief.pdf" },
     });

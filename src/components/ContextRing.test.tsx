@@ -246,6 +246,17 @@ describe("the ring's details", () => {
     expect(screen.queryByRole("tooltip")).toBeNull();
   });
 
+  it("draw the part in use and the room kept for the reply in proportion to the whole window", () => {
+    renderRing({ session: session({ context: { ...SERVER_CONTEXT, input_tokens: 136_000 } }) });
+    fireEvent.click(ring());
+    const parts = [
+      ...within(details()!).getByRole("img").querySelectorAll<HTMLElement>("[style]"),
+    ].map((part) => parseFloat(part.style.width));
+    expect(parts).toHaveLength(2);
+    expect(parts[0]).toBeCloseTo(50, 6); // 136K of 272K in use
+    expect(parts[1]).toBeCloseTo((32_768 / 272_000) * 100, 6); // the 32K kept for the reply
+  });
+
   const UNKNOWN: [string, Partial<SessionState>][] = [
     ["a round came back without its charge", { credits: null }],
     ["an older server charged before any count came", { credits: undefined, cost_usd: 0.21 }],

@@ -1065,13 +1065,13 @@ describe("ChatView drop", () => {
       const attach = vi.fn(async () => ({ ok: true as const, attachment: { ...REF } }));
       provideDocumentReader({ extensions: ["pdf", "docx"], attach });
       render(<ChatView />);
-      osDrop({ paths: ["/Users/me/notes.pdf", "/Users/me/clip.mov"], target: "chat" });
+      osDrop({ paths: ["/Volumes/Shoot/notes.pdf", "/Volumes/Shoot/clip.mov"], target: "chat" });
 
       await waitFor(() => expect(screen.getByText("notes.pdf")).toBeInTheDocument());
       await waitFor(() => expect(reading()).toBeNull());
-      expect(attach).toHaveBeenCalledWith("/Users/me/notes.pdf", { projectId: "p1" });
+      expect(attach).toHaveBeenCalledWith("/Volumes/Shoot/notes.pdf", { projectId: "p1" });
       // The media beside it goes into the library as before; the document is neither imported nor turned away.
-      expect(importPaths).toHaveBeenCalledWith("p1", ["/Users/me/clip.mov"]);
+      expect(importPaths).toHaveBeenCalledWith("p1", ["/Volumes/Shoot/clip.mov"]);
       expect(recordImport).not.toHaveBeenCalled();
 
       fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
@@ -1079,7 +1079,7 @@ describe("ChatView drop", () => {
       });
       fireEvent.click(screen.getByRole("button", { name: "Send" }));
       expect(state.send).toHaveBeenCalledWith("summarise it", [REF]);
-      expect(JSON.stringify(state.send.mock.calls)).not.toContain("/Users/me");
+      expect(JSON.stringify(state.send.mock.calls)).not.toContain("/Volumes/Shoot");
     });
 
     it("says why the reader could not attach a document, and leaves no chip for it", async () => {
@@ -1091,7 +1091,7 @@ describe("ChatView drop", () => {
         }),
       });
       render(<ChatView />);
-      osDrop({ paths: ["/Users/me/notes.pdf"], target: "chat" });
+      osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
 
       await waitFor(() =>
         expect(useProjectNotice.getState().message).toBe("notes.pdf is locked with a password."),
@@ -1111,7 +1111,7 @@ describe("ChatView drop", () => {
           }),
       });
       render(<ChatView />);
-      osDrop({ paths: ["/Users/me/notes.pdf"], target: "chat" });
+      osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
       expect(await screen.findByRole("status", { name: "Reading notes.pdf" })).toBeInTheDocument();
       const box = screen.getByPlaceholderText(/Message the editor/);
       fireEvent.change(box, { target: { value: "summarise it" } });
@@ -1154,7 +1154,7 @@ describe("ChatView drop", () => {
           }),
       });
       const view = render(<ChatView />);
-      osDrop({ paths: ["/Users/me/notes.pdf"], target: "chat" });
+      osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
       expect(await screen.findByRole("status", { name: "Reading notes.pdf" })).toBeInTheDocument();
       state.projectId = "p2";
       view.rerender(<ChatView />);
