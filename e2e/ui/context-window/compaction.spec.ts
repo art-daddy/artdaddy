@@ -3,6 +3,7 @@
 // can end. Judged on the screen, on what the app SENT (the compaction request: trigger, focus, the person's typed
 // words; the next model round: the summary first, the old turns gone), and on the saved chat (every old turn kept).
 import { record } from "../../lib/timing";
+import { callTools } from "../agent-and-models/lib/reply";
 import type { AgentRig } from "../agent-and-models/lib/qa";
 import {
   compacted,
@@ -10,13 +11,14 @@ import {
   compactionFailed,
   compactOutOfCredits,
   EARLIER_SUMMARY,
+  mockupSummary,
   nothingToCompact,
   personMessages,
   planLikeServer,
   textTokens,
 } from "./fixtures/replies/compaction";
-import { AT, sayAt, stepAt } from "./fixtures/replies/context";
-import { expect, test } from "./lib/rig";
+import { sayAt, stepAt } from "./fixtures/replies/context";
+import { bulkText, expect, test, type ContextRig } from "./lib/rig";
 
 const PROJECT = "sweep_qa_ctxw_compact";
 const HEAD = "[This chat was compacted:";
@@ -221,9 +223,11 @@ test("C4: after a compaction the next round starts with the summary as conversat
   const history = JSON.stringify((body.transcript as Record<string, unknown> | undefined) ?? body);
   expect(history).toContain(HEAD);
   expect(history).toContain(answer.summary.goal);
-  // The old turns no longer ride along: their answers are gone from what is sent...
+  // The turns before the last one no longer ride along: their answers are gone from what is sent...
   expect(history).not.toContain("First cut is on v1.");
-  expect(history).not.toContain("The b-roll is on v2.");
+  // ...the last turn before the summary is sent in full, its message and its reply word for word (decision 6)...
+  expect(history).toContain("The b-roll is on v2.");
+  expect(history.indexOf(HEAD)).toBeLessThan(history.indexOf("The b-roll is on v2."));
   // ...the person's words reach the model only inside the summary, quoted exactly...
   expect(history).toContain(JSON.stringify(FIRST).slice(1, -1));
   // ...the newest message word for word...
@@ -255,7 +259,7 @@ test("C5: Undo before the next message takes the compaction back; what it cost s
   await expect(cw.compactedLine).toHaveCount(0);
   await expect.poll(() => cw.ringPercent()).toBe(before);
   await cw.openPopover("click");
-  await expect(cw.popover).toContainText(/Credits used by this chat\s*3(\.0+)?\b/); // 0.5 x 2 rounds + 2
+  await expect(cw.popover).toContainText(/Credits used by this chat\s*4(\.0+)?(?![\d.])/); // 2 turns x (0.5 + 0.5) + 2
   await qa.page.keyboard.press("Escape");
   qa.server.script(sayAt("Whole again.", { input: 62_000, credits: 0.5 }));
   await qa.send("carry on");
@@ -278,23 +282,32 @@ test("C6: Undo is not offered once the next message is sent", async ({ qa, cw })
   await expect(cw.undoCompaction).toHaveCount(0);
 });
 
-test("C7: at 80% the app compacts by itself before the next round; at 77% it does not", async ({
+/** About 205K tokens of chat (75%), four turns of real bulk on a server that rebuilds the history: the app's own
+ *  measure follows the chat's real size, so the 80% line is crossed by the chat itself, not by a number a reply claims
+ *  (the app scales its measure by the server's count only within 0.25x to 4x: agent/compaction.ts estimateTokens). */
+async function bulkChat(cw: ContextRig, prefix = "B"): Promise<void> {
+  for (const n of [1, 2, 3, 4])
+    await cw.bulkTurn(bulkText(200, `${prefix}${n}-NEEDLE`), `Noted ${n}.`);
+}
+
+test("C7: the app compacts by itself once the next round would pass 80%, and not before", async ({
   qa,
   cw,
 }) => {
+  test.setTimeout(180_000);
   await qa.openProject(PROJECT);
-  await turnWithTool(qa, FIRST, 210_000, "Under the line.");
-  qa.server.script(sayAt("Still whole.", { input: 211_000, credits: 0.5 }));
+  await bulkChat(cw);
+  // About 75%: under the line, nothing is compacted.
+  qa.server.script(sayAt("Still whole.", { input: 206_000, credits: 0.5 }));
   await qa.send("short one");
   await expect(qa.reply("Still whole.")).toBeVisible();
   await qa.idle();
   expect(cw.desk.requests).toHaveLength(0);
-
-  await turnWithTool(qa, SECOND, AT.compact, "On the line.");
-  cw.desk.next({ kind: "ok", answer: compacted([FIRST, "short one", SECOND]) });
-  qa.server.script(sayAt("After the summary.", { input: 50_000, credits: 0.5 }));
-  await qa.send("and now the captions");
-  await expect(qa.reply("After the summary.")).toBeVisible();
+  // A 100 KB message takes the next round to about 85%: one compaction, before the round.
+  cw.desk.next((body) => ({ kind: "ok", answer: compactedFor(body) }));
+  qa.server.script(sayAt("After the summary.", { input: 80_000, credits: 0.5 }));
+  await qa.send(bulkText(100, "OVER-THE-LINE"));
+  await expect(qa.reply("After the summary.")).toBeVisible({ timeout: 30_000 });
   expect(cw.desk.triggers()).toEqual(["auto"]);
   const round = qa.server.modelRounds().at(-1)!;
   expect(cw.desk.requests[0].answeredAt!).toBeLessThan(round.at);
@@ -306,15 +319,19 @@ test("C8: between two steps of one turn, the app compacts and the turn goes on",
   qa,
   cw,
 }) => {
+  test.setTimeout(180_000);
   await qa.openProject(PROJECT);
-  await turnWithTool(qa, FIRST, 150_000, "Started.");
-  cw.desk.next({ kind: "ok", answer: compacted([FIRST, SECOND]) });
+  await bulkChat(cw);
+  // The turn's first round fits (about 75%); its read of a long document (about 25,000 tokens) takes the next step past
+  // 80%: the compaction comes between the two steps.
+  const doc = await cw.putDocument("no-headings.docx");
+  cw.desk.next((body) => ({ kind: "ok", answer: compactedFor(body) }));
   qa.server.script(
-    stepAt([{ name: "get_timeline", arguments: {} }], AT.compact),
-    sayAt("Finished after the summary.", { input: 52_000, credits: 0.5 }),
+    callTools([{ name: "read_file", arguments: { path: doc } }], "Reading the notes."),
+    sayAt("Finished after the summary.", { input: 90_000, credits: 0.5 }),
   );
-  await qa.send(SECOND);
-  await expect(qa.reply("Finished after the summary.")).toBeVisible();
+  await qa.send("read the notes and carry on");
+  await expect(qa.reply("Finished after the summary.")).toBeVisible({ timeout: 30_000 });
   const rounds = qa.server.modelRounds();
   const step1 = rounds[rounds.length - 2];
   const step2 = rounds[rounds.length - 1];
@@ -322,22 +339,31 @@ test("C8: between two steps of one turn, the app compacts and the turn goes on",
   expect(cw.desk.requests[0].at).toBeGreaterThan(step1.endedAt!);
   expect(cw.desk.requests[0].answeredAt!).toBeLessThan(step2.at);
   expect(JSON.stringify(step2.body)).toContain(HEAD);
-  // The tool's result still reaches the model in the step after the summary.
-  expect(JSON.stringify(step2.body)).toContain("get_timeline");
+  // The read's result still reaches the model in the step after the summary.
+  expect(JSON.stringify(step2.body)).toContain("NEEDLE-NOHEAD-P001");
   record(cw.wait("auto compaction between steps to the next round"), step2.at - step1.endedAt!);
 });
 
-test("C9: a summary that leaves the chat over the line is not compacted again in a loop", async ({
+test("C9: a summary that leaves the chat over the line is not asked for again at the next step", async ({
   qa,
   cw,
 }) => {
+  test.setTimeout(180_000);
   await qa.openProject(PROJECT);
-  await turnWithTool(qa, FIRST, AT.compact, "Full.");
-  // Only ONE answer is scripted: a second compaction for the same step would fail the test (unscripted).
-  cw.desk.next({ kind: "ok", answer: compacted([FIRST, "go on"], { after: 231_200 }) });
-  qa.server.script(sayAt("Sent anyway.", { input: 232_000, credits: 0.5 }));
-  await qa.send("go on");
-  await expect(qa.reply("Sent anyway.").or(cw.tooLongCard)).toBeVisible();
+  await bulkChat(cw);
+  // The summary itself is long (about 200K tokens): after it the chat is still past 80% (about 83%), yet it fits.
+  const long = { ...mockupSummary(["see the summary"]), goal: bulkText(800, "LONG-SUMMARY") };
+  // Only ONE answer is scripted: a second compaction in this turn fails the test as unscripted.
+  cw.desk.next((body) => ({
+    kind: "ok",
+    answer: compacted(personMessages(body.requests), { summary: long, after: 226_000 }),
+  }));
+  qa.server.script(
+    stepAt([{ name: "get_timeline", arguments: {} }], 226_000),
+    sayAt("Done in two steps.", { input: 227_000, credits: 0.5 }),
+  );
+  await qa.send(bulkText(100, "PAST-THE-LINE"));
+  await expect(qa.reply("Done in two steps.").or(cw.tooLongCard)).toBeVisible({ timeout: 60_000 });
   expect(cw.desk.requests).toHaveLength(1);
 });
 
@@ -361,16 +387,18 @@ test("C11b: an automatic compaction that fails does not stop a round that still 
   qa,
   cw,
 }) => {
+  test.setTimeout(180_000);
   await qa.openProject(PROJECT);
-  await turnWithTool(qa, FIRST, AT.compact, "Full.");
+  await bulkChat(cw);
   cw.desk.next({ kind: "http", error: compactionFailed() });
-  qa.server.script(sayAt("Answered uncompacted.", { input: 219_000, credits: 0.5 }));
-  await qa.send("go on");
-  await expect(qa.reply("Answered uncompacted.")).toBeVisible();
+  qa.server.script(sayAt("Answered uncompacted.", { input: 235_000, credits: 0.5 }));
+  await qa.send(bulkText(100, "GO-ON"));
+  await expect(qa.reply("Answered uncompacted.")).toBeVisible({ timeout: 30_000 });
   // A compaction was really asked for (without it this test would pass on an app that never compacts)...
   expect(cw.desk.triggers()).toEqual(["auto"]);
   // ...it failed, and the round still went, whole.
   expect(cw.roundText()).not.toContain(HEAD);
+  expect(cw.roundText()).toContain("B1-NEEDLE");
   expect(await savedCompactions(qa)).toHaveLength(0);
 });
 
@@ -394,21 +422,25 @@ test("C13: Stop while it compacts drops the request and leaves the chat as it wa
   qa,
   cw,
 }) => {
+  test.setTimeout(180_000);
   await qa.openProject(PROJECT);
-  await turnWithTool(qa, FIRST, AT.compact, "Full.");
-  cw.desk.next({ kind: "hold", then: { kind: "ok", answer: compacted([FIRST, "go on"]) } });
-  await qa.send("go on");
-  await expect(cw.compactingStatus).toBeVisible();
+  await bulkChat(cw);
+  cw.desk.next({ kind: "hold", then: (body) => ({ kind: "ok", answer: compactedFor(body) }) });
+  const rounds = qa.server.modelRounds().length;
+  await qa.send(bulkText(100, "GO-ON"));
+  await expect(cw.compactingStatus).toBeVisible({ timeout: 30_000 });
   await qa.stopButton.click();
   await qa.idle();
   await expect.poll(() => cw.desk.requests[0]?.left ?? false).toBe(true);
   await expect(cw.compactedLine).toHaveCount(0);
   expect(await savedCompactions(qa)).toHaveLength(0);
+  // Stop sent nothing to the model either: the round the compaction stood before never went.
+  expect(qa.server.modelRounds().length).toBe(rounds);
   // The next message compacts once, from the chat as it was.
-  cw.desk.next({ kind: "ok", answer: compacted([FIRST, "go on", "again"]) });
-  qa.server.script(sayAt("Now it went.", { input: 50_000, credits: 0.5 }));
+  cw.desk.next((body) => ({ kind: "ok", answer: compactedFor(body) }));
+  qa.server.script(sayAt("Now it went.", { input: 80_000, credits: 0.5 }));
   await qa.send("again");
-  await expect(qa.reply("Now it went.")).toBeVisible();
+  await expect(qa.reply("Now it went.")).toBeVisible({ timeout: 30_000 });
   expect(cw.desk.requests).toHaveLength(2);
 });
 

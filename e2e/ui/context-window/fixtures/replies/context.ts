@@ -51,7 +51,7 @@ export interface ContextBlock {
 }
 
 /** A round's result as the new server sends it: the app's own type plus the two additions. */
-export type ContextRound = RoundResult & {
+export type ContextRound = Omit<RoundResult, "context" | "usage"> & {
   context?: ContextBlock;
   usage: RoundResult["usage"] & { credits?: number };
   /** On a `context_too_long` error round only (server inference.py). */
@@ -88,7 +88,8 @@ export interface WindowOpts {
 
 /** Put the window account and the credits on a round's result, as the server does. */
 export function withWindow(result: RoundResult, o: WindowOpts): ContextRound {
-  const out: ContextRound = { ...result, usage: { ...result.usage } };
+  const { context: _old, ...rest } = result as RoundResult & { context?: unknown };
+  const out: ContextRound = { ...rest, usage: { ...result.usage } };
   if (o.input !== undefined)
     out.context = contextBlock(o.input, {
       model: o.model,
@@ -174,13 +175,12 @@ export function continuedReply(parts: string[], o: WindowOpts = {}): Reply {
   return { kind: "stream", steps, note: `continued ${parts.length - 1} time(s)` };
 }
 
-/** The answer still cut after the third continuation: the server hands back what it has, marked cut. */
+/** A reply the server continued three times, its most, and still had to stop (Akaru#50 round 2): it hands back the text
+ *  it has, every part joined, with `continued: 3` and nothing else that says so (a chat round's finish_reason is empty;
+ *  only a compaction's carries "max_output_tokens"). */
 export function cutAfterThreeReply(parts: string[], o: WindowOpts = {}): Reply {
   const reply = continuedReply(parts, { continued: 3, ...o });
-  if (reply.kind !== "stream") return reply;
-  const last = reply.steps[reply.steps.length - 1];
-  if ("result" in last) last.result = { ...last.result, finish_reason: "max_output_tokens" };
-  return { ...reply, note: "cut after the third continuation" };
+  return reply.kind === "stream" ? { ...reply, note: "continued three times, still cut" } : reply;
 }
 
 /** A tool-call round with the window account, for a turn that runs several steps. */

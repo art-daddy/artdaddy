@@ -48,6 +48,8 @@ const CORS = {
 
 export class CompactDesk {
   readonly requests: CompactRequest[] = [];
+  /** An older server has no compaction route: every request is answered 404, as FastAPI answers an unknown path. */
+  older = false;
   private readonly queue: CompactSource[] = [];
   private readonly holds: Array<() => void> = [];
   private releasesAhead = 0;
@@ -114,6 +116,16 @@ export class CompactDesk {
     }
     const seen: CompactRequest = { body, at: performance.now(), status: "held" };
     this.requests.push(seen);
+    if (this.older) {
+      seen.status = 404;
+      seen.answeredAt = performance.now();
+      await route.fulfill({
+        status: 404,
+        headers: { ...CORS, "Content-Type": "application/json" },
+        body: JSON.stringify({ detail: "Not Found" }),
+      });
+      return;
+    }
     this.pending.set(request, seen);
     const source = this.queue.shift();
     if (!source) {

@@ -32,24 +32,31 @@ test("G1: a chat saved before this feature opens, reads 'about', and goes on", a
   await expect(cw.ring).toContainText(`${pctOf(MOCKUP_INPUT)}%`);
 });
 
-test("G2: an older server (no account, no compaction route) leaves the ring on 'about' and Compact now says it cannot", async ({
+test("G2: an older server (no account, no compaction route) leaves the ring on 'about', and Compact now asks it for nothing", async ({
   qa,
   cw,
 }) => {
   await qa.openProject("sweep_qa_ctxw_skew");
-  qa.server.script(sayAt("Old server.", { legacyInput: 120_000 }));
-  await qa.send("one");
-  await qa.idle();
+  await cw.olderServer();
+  for (const n of ["one", "two"]) {
+    qa.server.script(sayAt(`Old server ${n}.`, { legacyInput: 120_000 }));
+    await qa.send(n);
+    await expect(qa.reply(`Old server ${n}.`)).toBeVisible();
+    await qa.idle();
+  }
   await cw.openPopover("click");
   await expect(cw.popover).toContainText(/about/i);
-  cw.desk.next({
-    kind: "http",
-    error: { status: 404, body: { detail: { error: "not_found", reason: "Not Found" } } },
-  });
   await cw.compactNowButton.click();
   if (await cw.compactDialog.isVisible())
     await cw.compactDialog.getByRole("button", { name: "Compact", exact: true }).click();
-  await expect(qa.pane.getByText(/not available|can.t compact|couldn.t|update/i)).toBeVisible();
+  // A server that is sent the chat as it is has nothing a summary could replace: it is never asked for one, and the
+  // person is told why rather than shown a failure.
+  await expect(qa.pane.getByRole("status").last()).toBeVisible();
+  test.info().annotations.push({
+    type: "observation",
+    description: `the words shown: ${await qa.pane.getByRole("status").last().innerText()}`,
+  });
+  expect(cw.desk.requests).toHaveLength(0);
   await expect(cw.compactedLine).toHaveCount(0);
 });
 

@@ -144,8 +144,9 @@ const UI = {
 
 /** The words an answer must carry (the browser lane's patterns, e2e/ui/context-window/readFile.spec.ts). */
 const WORDS = {
-  /** read_file's refusal of a text file past its 100 MiB cap (src/tools/read/limits.ts MAX_TEXT_BYTES). */
-  tooBig: /100 ?MB|too (large|big)/i,
+  /** read_file's refusal of a text file past its cap ("the file is 101.0 MB; the most read_file reads of a text file
+   *  is 32.0 MB.", src/tools/read/limits.ts on the integration). */
+  tooBig: /\d+(\.\d+)? MB/,
 };
 
 /** The limits a scenario is judged against. The refusal's is the browser lane's starting budget for the same wait

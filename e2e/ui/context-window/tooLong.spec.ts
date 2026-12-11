@@ -95,20 +95,28 @@ test("D3: Compact and retry compacts once, then sends the same message once", as
   await expect(cw.tooLongCard).toHaveCount(0);
 });
 
-test("D4: when the retry's summary does not fit either, only a new chat is offered", async ({
+test("D4: when the retry's summary does not fit either, only a new chat is offered and nothing more is sent", async ({
   qa,
   cw,
 }) => {
   await qa.openProject(PROJECT);
   await fullChat(qa, 200_000);
-  qa.server.script(tooLongRound(291_000));
+  // The second refusal answers the message if the app sends it again after the summary did not fit, as the real server
+  // does (realServer.spec.ts > RS2), so the row is judged on what is sent and offered, not on an unscripted round.
+  qa.server.script(tooLongRound(291_000), tooLongRound(291_000));
   await qa.send(ASK);
   await expect(cw.tooLongCard).toBeVisible();
+  const rounds = qa.server.modelRounds().length;
   cw.desk.next({ kind: "http", error: compactTooLong() });
   await cw.compactAndRetry.click();
-  await expect(cw.compactAndRetry).toHaveCount(0);
-  await expect(cw.newChatOnCard).toBeVisible();
+  await expect(qa.pane).toContainText(/too long to compact/i);
+  await qa.idle();
+  // Time for a round the app might still send to reach the server.
+  await qa.page.waitForTimeout(1_500);
   expect(cw.desk.triggers()).toEqual(["retry"]);
+  expect(qa.server.modelRounds().length, "rounds sent after the summary did not fit").toBe(rounds);
+  await expect(cw.newChatOnCard).toBeVisible();
+  await expect(cw.compactAndRetry).toHaveCount(0);
 });
 
 test("D5: Start a new chat from the card opens an empty chat and keeps the typed message", async ({

@@ -22,6 +22,8 @@ import { readsFile, readsTwice, type ReadArgs } from "./fixtures/replies/readFil
 import { expect, test } from "./lib/rig";
 
 const PROJECT = "sweep_qa_ctxw_read";
+/** Each read in a test ends on its own words, so the wait for one never matches an earlier one. */
+let reads = 0;
 const MEDIA = path.resolve("e2e/ui/agent-and-models/fixtures/media");
 const facts = manifest();
 const file = (name: string) => {
@@ -42,9 +44,10 @@ interface ReadOutcome {
 /** The person asks, the scripted model calls read_file once, the app runs it; the result it sent back. */
 async function read(qa: AgentRig, target: string, args: ReadArgs = {}): Promise<ReadOutcome> {
   const before = qa.server.modelRounds().length;
-  qa.server.script(readsFile(target, args), say("Read."));
+  const done = `Read ${++reads}.`;
+  qa.server.script(readsFile(target, args), say(done));
   await qa.send(`read ${target}`);
-  await expect(qa.reply("Read.")).toBeVisible({ timeout: 60_000 });
+  await expect(qa.reply(done)).toBeVisible({ timeout: 60_000 });
   await qa.idle();
   const rounds = qa.server.modelRounds();
   expect(rounds.length).toBe(before + 2);
@@ -162,11 +165,19 @@ test.describe("read_file", () => {
     expect(page5.text).not.toContain("NEEDLE-PDF-P04");
 
     const p25 = await cw.putDocument("pages-25.pdf");
-    const twenty = await read(qa, p25, { pages: "1-25" });
+    // More than 20 pages in one call is refused with how to ask instead...
+    const tooMany = await read(qa, p25, { pages: "1-25" });
+    expect(tooMany.text).toMatch(/20/);
+    expect(tooMany.text).not.toContain("NEEDLE-P25-P01");
+    // ...and 20 pages come in one call, the 21st in the next.
+    const twenty = await read(qa, p25, { pages: "1-20" });
     record(cw.wait("read_file pdf 20 pages to the result sent"), twenty.ms);
+    expect(twenty.text).toContain("NEEDLE-P25-P01");
     expect(twenty.text).toContain("NEEDLE-P25-P20");
     expect(twenty.text).not.toContain("NEEDLE-P25-P21");
-    expect(twenty.text).toMatch(/21/);
+    const rest = await read(qa, p25, { pages: "21-25" });
+    expect(rest.text).toContain("NEEDLE-P25-P21");
+    expect(rest.text).toContain("NEEDLE-P25-P25");
 
     const p101 = await cw.putDocument("pages-101.pdf");
     const whole = await read(qa, p101, { find: "NEEDLE-LAST-PAGE" });
@@ -175,8 +186,11 @@ test.describe("read_file", () => {
     expect(last.text).toContain("NEEDLE-LAST-PAGE");
 
     const big = pdfOver20MB(await cw.realFolder());
-    const refused = await read(qa, cw.pagePath(big.path), { pages: "1" });
-    expect(refused.text).toMatch(/20 ?MB|too (large|big)/i);
+    // A whole read of a PDF past 20 MB (a find with no pages) is refused; one page of it is not.
+    const refused = await read(qa, cw.pagePath(big.path), { find: "BIG-PDF" });
+    expect(refused.text).toMatch(/20(\.0)? ?MB|too (large|big)/i);
+    const onePage = await read(qa, cw.pagePath(big.path), { pages: "1" });
+    expect(onePage.text).toContain("BIG-PDF");
   });
 
   test("F8: PDF edges: no pages, no text layer, a password, a damaged file, other scripts", async ({
@@ -256,12 +270,23 @@ test.describe("read_file", () => {
     const csv = await read(qa, await cw.putDocument("shots.csv"), { find: "NEEDLE-CSV-250" });
     expect(csv.text).not.toContain("\\ufeff");
     expect(csv.text).toMatch(/\b252\b|\b250\b/);
-    const latin = await read(qa, await cw.putDocument("latin1.txt"));
-    expect(latin.text).toContain("€3.50");
     expect((await read(qa, await cw.putDocument("utf16.txt"), { find: "NEEDLE" })).text).toMatch(
       /\b21\b/,
     );
     expect((await read(qa, await cw.putDocument("empty.txt"))).text).toMatch(/empty/i);
+  });
+
+  test("F11b: a text file saved by an older Windows program (Windows-1252, not UTF-8) keeps its accents and symbols", async ({
+    qa,
+    cw,
+  }) => {
+    // Subtitles, CSV exports and notes from older Windows tools are often in this code page; read as UTF-8, every é,
+    // €, curly quote and dash becomes "�".
+    const latin = await read(qa, await cw.putDocument("latin1.txt"));
+    expect(latin.text).not.toContain("\\ufffd");
+    expect(latin.text).not.toContain("�");
+    expect(latin.text).toContain("€3.50");
+    expect(latin.text).toContain("Café crème");
   });
 
   test("F12: pictures, video and other binaries are refused, media with a pointer to the media tools", async ({
@@ -287,7 +312,8 @@ test.describe("read_file", () => {
     const huge = hugeText(await cw.realFolder(), 101);
     const r = await read(qa, cw.pagePath(huge.path));
     record(cw.wait("read_file 101 MB refused"), r.ms);
-    expect(r.text).toMatch(/100 ?MB|too (large|big)/i);
+    expect(r.text).toMatch(/\d+(\.\d+)? MB/);
+    expect(r.text).not.toMatch(/line 0*1\b/);
     await qa.composer.fill("still typing");
     await expect(qa.composer).toHaveValue("still typing");
   });

@@ -18,6 +18,7 @@ import type { Locator, TestInfo } from "@playwright/test";
 import { expect, test as agentTest, type AgentRig } from "../../agent-and-models/lib/qa";
 import type { Seen } from "../../agent-and-models/lib/fakeServer";
 import { FIXTURES } from "../fixtures/generate.mjs";
+import { sayAt, stepAt } from "../fixtures/replies/context";
 import { CompactDesk } from "./compactDesk";
 
 /** The palette the mockup draws the ring in (tailwind.config.js `warning`/`error`, neutral-400 at rest). */
@@ -46,27 +47,28 @@ export class ContextRig {
   // ── the composer (mockup frames 1 to 3) ──────────────────────────────────────────────────────────────────────────
   /** The one box: attach, @, the files, the text, the model, the effort and window, Send. */
   get box(): Locator {
-    return this.qa.pane.locator("div").filter({ has: this.qa.composer }).last();
+    return this.qa.pane.getByRole("group", { name: "Message box" });
   }
   get attachButton(): Locator {
-    return this.qa.pane.getByRole("button", { name: /^Attach/ });
+    return this.qa.pane.getByRole("button", { name: "Attach", exact: true });
   }
   get mentionButton(): Locator {
-    return this.qa.pane.getByRole("button", { name: /^(@|Add editor context)/ });
+    return this.qa.pane.getByRole("button", { name: "@", exact: true });
   }
+  /** The model picker: "Model: GPT-6 Luna". */
   get modelButton(): Locator {
-    return this.qa.pane.getByRole("button", { name: /GPT-6/ }).first();
+    return this.qa.pane.getByRole("button", { name: /^Model: / });
   }
-  /** "Medium · 272K": one button for the effort and the window. */
+  /** "Medium · 272K": one button for the effort and the window ("Effort and context size: Medium · 272K"). */
   get effortButton(): Locator {
-    return this.qa.pane.getByRole("button", { name: /· 272K|· 1M/ });
+    return this.qa.pane.getByRole("button", { name: /^Effort and context size: / });
   }
   get effortPanel(): Locator {
     return this.page.getByRole("dialog", { name: "Effort and context size" });
   }
-  /** "Ask" or "Auto", under the box on the left. */
+  /** "Ask" or "Auto", under the box on the left ("Permissions: Ask"). */
   get modeButton(): Locator {
-    return this.qa.pane.getByRole("button", { name: /^(Ask|Auto)\b/ });
+    return this.qa.pane.getByRole("button", { name: /^Permissions: / });
   }
   get modeMenu(): Locator {
     return this.page.getByRole("menu", { name: "Permissions" });
@@ -139,6 +141,38 @@ export class ContextRig {
     if (t === undefined) throw new Error("the server noted no time for it");
     return performance.timeOrigin + t;
   }
+  /** From now on, note when the pointer first enters the ring and when its details first show (page clock). */
+  async watchPopover(): Promise<void> {
+    await this.page.evaluate(() => {
+      const w = window as unknown as { __cwPop?: { entered?: number; shown?: number } };
+      const seen: { entered?: number; shown?: number } = (w.__cwPop = {});
+      const isRing = (el: EventTarget | null) =>
+        el instanceof Element &&
+        !!el.closest('button[aria-label^="Context window"]') &&
+        !!el.closest('section[aria-label="Assistant"]');
+      document.addEventListener(
+        "pointerover",
+        (e) => {
+          if (seen.entered === undefined && isRing(e.target)) seen.entered = performance.now();
+        },
+        true,
+      );
+      new MutationObserver(() => {
+        if (
+          seen.shown === undefined &&
+          document.querySelector('[role="dialog"][aria-label="Context window"]')
+        )
+          seen.shown = performance.now();
+      }).observe(document.body, { subtree: true, childList: true });
+    });
+  }
+  /** Milliseconds from the pointer entering the ring to the details showing, or null when either was not seen. */
+  async popoverLatency(): Promise<number | null> {
+    return this.page.evaluate(() => {
+      const s = (window as unknown as { __cwPop?: { entered?: number; shown?: number } }).__cwPop;
+      return s?.entered !== undefined && s?.shown !== undefined ? s.shown - s.entered : null;
+    });
+  }
   /** From now on, note when the assistant pane's text first matches each pattern (epoch ms, the page's clock), so a
    *  wait is timed from the event that started it to the moment the words appeared, not to the next poll. */
   async watchPane(...patterns: RegExp[]): Promise<void> {
@@ -205,9 +239,10 @@ export class ContextRig {
   get compactingStatus(): Locator {
     return this.qa.pane.getByRole("status").filter({ hasText: "Compacting the conversation" });
   }
-  /** The dim line a compaction folds into: "▸ Conversation compacted · 231K → 47K · 2 credits". */
+  /** The dim line a compaction folds into: "▸ Conversation compacted · 231K → about 47K · 2 credits" (a button that
+   *  opens and folds the summary). */
   get compactedLine(): Locator {
-    return this.qa.pane.getByText(/Conversation compacted/);
+    return this.qa.pane.getByRole("button", { name: /Conversation compacted/ });
   }
   get undoCompaction(): Locator {
     return this.qa.pane.getByRole("button", { name: "Undo", exact: true });
@@ -259,6 +294,83 @@ export class ContextRig {
     const rel = path.relative(this.qa.shell.root, real).split(path.sep).join("/");
     return this.qa.shell.virtual(rel);
   }
+
+  // ── an older server, an in-place reopen, real bulk ───────────────────────────────────────────────────────────────
+  /** From now on the server is an older one, as the builders' journey test scripts it (store/chatCompaction.journey.test
+   *  `older`): its round answers carry no `history_mode` and no `context` block and keep a chain of their own, and it
+   *  has no compaction route (404). The fake server still answers each round; its result frame is rewritten on its way
+   *  to the page, so a test can switch servers mid-chat. Only for streams that end by themselves (no hold or hang). */
+  async olderServer(): Promise<void> {
+    this.desk.older = true;
+    await this.page.route(`${this.qa.server.origin}/inference/stream`, async (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      const response = await route.fetch();
+      const text = await response.text();
+      const frames = text.split("\r\n\r\n").map((frame) => {
+        if (!frame.startsWith("event: result")) return frame;
+        const [head, ...rest] = frame.split("\r\n");
+        const data = JSON.parse(rest.join("\r\n").replace(/^data: /, "")) as Record<
+          string,
+          unknown
+        >;
+        delete data.history_mode;
+        delete data.context;
+        data.provider_snapshot = { previous_response_id: "resp_older" };
+        const usage = data.usage as Record<string, unknown> | undefined;
+        if (usage) delete usage.credits;
+        return `${head}\r\ndata: ${JSON.stringify(data)}`;
+      });
+      await route.fulfill({ response, body: frames.join("\r\n\r\n") });
+    });
+  }
+
+  /** Close the project and open it again from File > Open Project, in the same app run (no page load): what the app
+   *  learned about the server this run is kept, as when a person switches projects. */
+  async reopenInPlace(name: string): Promise<void> {
+    const file = this.page.getByRole("button", { name: "File", exact: true });
+    await file.click();
+    await this.page
+      .getByRole("button", { name: /Close Project/i })
+      .first()
+      .click();
+    await expect(this.qa.composer).toHaveCount(0, { timeout: 20_000 });
+    await file.click();
+    await this.page
+      .getByRole("button", { name: /Open Project/i })
+      .first()
+      .click();
+    await this.page.getByRole("button", { name, exact: true }).click();
+    await this.page.waitForURL(/\/p\//, { timeout: 30_000 });
+    await expect(this.qa.composer).toBeEnabled({ timeout: 30_000 });
+  }
+
+  /** One turn of real bulk: the person sends `text`, the model reads the timeline once and answers. Each round reports
+   *  the input the server would count for what was sent (its transcript, about 4 characters a token), so the app's own
+   *  measure, scaled by that count, follows the chat's real size. */
+  async bulkTurn(text: string, answer: string): Promise<void> {
+    const counted = (round: { body: Record<string, unknown> }) => sentTokens(round.body);
+    this.qa.server.script(
+      (round) => stepAt([{ name: "get_timeline", arguments: {} }], counted(round), 0.5),
+      (round) => sayAt(answer, { input: counted(round), credits: 0.5 }),
+    );
+    await this.qa.send(text);
+    await expect(this.qa.reply(answer)).toBeVisible({ timeout: 30_000 });
+    await this.qa.idle();
+  }
+}
+
+/** About how many tokens a round's request holds as a server reads it: its transcript and its own input, by the
+ *  server's rough count (UTF-8 bytes / 4). */
+export function sentTokens(body: Record<string, unknown>): number {
+  const transcript = JSON.stringify(body.transcript ?? {});
+  const input = body.history_mode === "client" ? "" : JSON.stringify(body.round_input ?? {});
+  return Math.ceil((Buffer.byteLength(transcript, "utf8") + Buffer.byteLength(input, "utf8")) / 4);
+}
+
+/** A message of about `kb` kilobytes that starts with `needle` (so a test can find exactly which messages were sent). */
+export function bulkText(kb: number, needle: string): string {
+  const unit = `${needle} keeps the warm tones, the slow pace and the honey captions. `;
+  return `${needle} ${unit.repeat(Math.ceil((kb * 1024) / unit.length))}`.slice(0, kb * 1024);
 }
 
 export const test = agentTest.extend<{ cw: ContextRig }>({

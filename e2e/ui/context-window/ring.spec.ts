@@ -86,12 +86,16 @@ test("B3: hovering opens the details, the pointer can move into them, leaving cl
   await qa.send("hi");
   await qa.idle();
   const t0 = Date.now();
+  await cw.watchPopover();
   await cw.ring.hover();
   await expect(cw.popover).toBeVisible();
-  record(cw.wait("popover opens on hover"), Date.now() - t0);
+  // The app's own latency: from the pointer entering the ring to the details on screen (page clock), not the time
+  // the test's hover action took to get there.
+  record(cw.wait("popover opens on hover"), (await cw.popoverLatency()) ?? Date.now() - t0);
   await cw.compactNowButton.hover();
   await expect(cw.popover).toBeVisible();
-  await qa.composer.hover();
+  // Away from both (the popover lies over the message box, as drawn): the pane's own heading.
+  await qa.pane.getByRole("heading", { name: "Assistant" }).hover();
   await expect(cw.popover).toBeHidden({ timeout: 2_000 });
 });
 
@@ -107,9 +111,10 @@ test("B4: a click keeps the details open; a click outside or Escape closes them;
   await cw.ring.click();
   await expect(cw.popover).toBeVisible();
   record(cw.wait("popover opens on click"), Date.now() - t0);
-  await qa.composer.hover(); // a click-opened popover does not close when the pointer leaves
+  // A click-opened popover does not close when the pointer leaves it.
+  await qa.pane.getByRole("heading", { name: "Assistant" }).hover();
   await expect(cw.popover).toBeVisible();
-  await qa.reply("Done.").click();
+  await qa.pane.getByRole("heading", { name: "Assistant" }).click();
   await expect(cw.popover).toBeHidden();
   await cw.ring.focus();
   await qa.page.keyboard.press("Enter");
@@ -163,18 +168,23 @@ test("B6: the credits add every booked round and the summary, and survive a reop
   await cw.openPopover("click");
   await expect(cw.popover).toContainText("1.6");
   await qa.page.keyboard.press("Escape");
+  // A second turn: a compaction summarizes the turns before the last one, so it needs two.
+  qa.server.script(sayAt("Second.", { input: 62_000, credits: 0.4 }));
+  await qa.send("second");
+  await qa.idle();
   cw.desk.next({
     kind: "ok",
-    answer: compacted(["first"], { before: 61_000, after: 20_000, credits: 2 }),
+    answer: compacted(["first"], { before: 62_000, after: 20_000, credits: 2 }),
   });
   await cw.compactByHand();
   await expect(cw.compactedLine).toBeVisible();
   await cw.openPopover("click");
-  await expect(cw.popover).toContainText("3.6");
+  await expect(cw.popover).toContainText("4");
+  await expect(cw.popover).toContainText(/Credits used by this chat\s*4(?![\d.])/);
   await qa.reopen(PROJECT);
   expect(qa.projectId()).toBe(id);
   await cw.openPopover("click");
-  await expect(cw.popover).toContainText("3.6");
+  await expect(cw.popover).toContainText(/Credits used by this chat\s*4(?![\d.])/);
 });
 
 test("B7: a round whose charge is not known makes the chat's credits unknown, for good", async ({
@@ -258,7 +268,7 @@ test("B11: 'Start a new chat' in the details empties the ring and keeps the old 
   await cw.newChatInPopover.click();
   await expect(cw.ring).toContainText("0%");
   await cw.openPopover("click");
-  await expect(cw.popover).toContainText(/Credits used by this chat\s*0\b/);
+  await expect(cw.popover).toContainText(/Credits used by this chat\s*0(?![\d.])/);
   const chats = path.join(qa.shell.projectDir(id), "internals", "chat", "sessions");
   await expect
     .poll(async () => (await fsp.readdir(chats).catch(() => [])).filter((f) => f.endsWith(".json")))

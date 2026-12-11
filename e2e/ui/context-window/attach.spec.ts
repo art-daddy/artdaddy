@@ -18,6 +18,14 @@ async function projectFiles(dir: string): Promise<string[]> {
   return out;
 }
 
+/** Every string inside a JSON value. */
+function stringsIn(v: unknown): string[] {
+  if (typeof v === "string") return [v];
+  if (Array.isArray(v)) return v.flatMap(stringsIn);
+  if (v && typeof v === "object") return Object.values(v).flatMap(stringsIn);
+  return [];
+}
+
 test("A10/F19/F21: a small document attached is a chip in the box, inlined in the message, never imported", async ({
   qa,
   cw,
@@ -40,6 +48,15 @@ test("A10/F19/F21: a small document attached is a chip in the box, inlined in th
   const sent = cw.roundText(0);
   for (const n of ["NEEDLE-BRIEF-P1", "NEEDLE-BRIEF-P2", "NEEDLE-BRIEF-P3"])
     expect(sent).toContain(n);
+  // What the model reads: the document's whole text between an opening tag that names its ref and its name and a
+  // closing tag that names the same ref (#181 round 3: the server cuts each document out of what it keeps by them).
+  const said = stringsIn(JSON.parse(sent)).find((s) => s.includes("<document ref=")) ?? "";
+  const open = /<document ref="([^"]+)" name="brief-3p\.pdf">/.exec(said);
+  expect(open, "an opening tag that names the document").not.toBeNull();
+  const close = said.indexOf(`</document ref="${open![1]}">`);
+  expect(close, "a closing tag that names the same ref").toBeGreaterThan(open!.index);
+  for (const n of ["NEEDLE-BRIEF-P1", "NEEDLE-BRIEF-P2", "NEEDLE-BRIEF-P3"])
+    expect(said.slice(open!.index, close)).toContain(n);
   expect(JSON.stringify(await qa.savedLibrary(id))).toBe(libraryBefore);
   expect((await projectFiles(qa.shell.projectDir(id))).filter((f) => f.includes("brief"))).toEqual(
     filesBefore.filter((f) => f.includes("brief")),

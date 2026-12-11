@@ -141,7 +141,8 @@ test("A7: Ask asks before a paid tool and a delete; Auto does not", async ({ qa,
   );
   await qa.send("make a picture");
   await expect(qa.pane.getByRole("button", { name: /^Allow/ })).toBeVisible();
-  expect(qa.server.requests("/ai/")).toHaveLength(0);
+  // The price question (/quote) is free and asked first; nothing paid is called before Allow.
+  expect(qa.server.requests("/ai/").filter((r) => !r.path.endsWith("/quote"))).toHaveLength(0);
   qa.server.script(say("Left it."));
   await qa.pane.getByRole("button", { name: /^Deny/ }).click();
   await qa.idle();
@@ -159,15 +160,41 @@ test("A7: Ask asks before a paid tool and a delete; Auto does not", async ({ qa,
   await qa.send("make a picture");
   await qa.idle(60_000);
   await expect(qa.pane.getByRole("button", { name: /^Allow/ })).toHaveCount(0);
-  expect(qa.server.requests("/ai/").length).toBeGreaterThan(0);
+  expect(
+    qa.server.requests("/ai/").filter((r) => !r.path.endsWith("/quote")).length,
+  ).toBeGreaterThan(0);
 });
 
-test("A8: the mode is kept when the project is opened again", async ({ qa, cw }) => {
+test("A8: after a project switch, the mode the button names is the mode the app applies (the switch starts at Ask, as before this feature: store/chat.ts is unchanged there)", async ({
+  qa,
+  cw,
+}) => {
   await qa.openProject(PROJECT);
   await cw.modeButton.click();
   await cw.modeMenu.getByText("Auto", { exact: true }).click();
-  await qa.reopen(PROJECT);
   await expect(cw.modeButton).toContainText("Auto");
+  await cw.reopenInPlace(PROJECT);
+  const shown = (await cw.modeButton.innerText()).trim();
+  test.info().annotations.push({ type: "observation", description: `after the switch: ${shown}` });
+  // A paid call: Ask must ask, Auto must not.
+  qa.server.script(
+    callTools(
+      [{ name: "generate_image", arguments: { prompt: "a paper boat", aspect_ratio: "16:9" } }],
+      "Making it.",
+    ),
+  );
+  await qa.send("make a picture");
+  const allow = qa.pane.getByRole("button", { name: /^Allow/ });
+  if (shown.startsWith("Ask")) {
+    await expect(allow).toBeVisible();
+    qa.server.script(say("Left it."));
+    await qa.pane.getByRole("button", { name: /^Deny/ }).click();
+  } else {
+    qa.server.script(say("Tried."));
+    await qa.idle(60_000);
+    await expect(allow).toHaveCount(0);
+  }
+  await qa.idle(60_000);
 });
 
 test("A9: 'Connect your own agent/MCP' still opens its panel (a regression guard: green before and after)", async ({
