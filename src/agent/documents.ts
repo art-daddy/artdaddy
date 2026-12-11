@@ -7,7 +7,8 @@
 // A small document rides inside the message whole (at most about 25,000 tokens and 256 KB); a bigger
 // one is described (its kind, size, pages or lines) with a pointer to read it in pieces. What the app
 // learned about each one is kept in the project (internals/documents.json), so every later round, and
-// a reload, show the model the same words it saw first.
+// a reload, show the model the same words it saw first. The server keeps none of a document's text:
+// it cuts each one's section (documentTags) out of the prompt it records.
 import type { Attachment } from "../api/types";
 import { estimateTokens, MAX_TEXT_BYTES, MAX_TOKENS } from "../tools/read/limits";
 import { extensionOf, looksBinary, refusedLocation } from "../tools/read/readFile";
@@ -258,6 +259,18 @@ function howToRead(rec: DocumentRecord | undefined, ref: string): string {
   return `Read it in pieces with ${call} (offset/limit, or find).`;
 }
 
+/** The tags around a document's whole text in a message: the opening one names its ref and its name,
+ *  the closing one names the ref again. The server cuts every section, from such an opening tag to the
+ *  first closing tag of the same ref, out of what it keeps of a message (its prompt log), so these words
+ *  are pinned on both sides (documents.test.ts here, the server's test_client_document_wrapper.py):
+ *  change them only together with the server's analytics.py. */
+export function documentTags(ref: string, name: string): { open: string; close: string } {
+  return {
+    open: `<document ref="${ref}" name="${name.replace(/"/g, "'")}">`,
+    close: `</document ref="${ref}">`,
+  };
+}
+
 /** What the model is told about the documents attached to one message: each one whole while they
  *  fit, else described with how to read it. A pure function of the attachments and what the app
  *  learned when they were attached, so every round rebuilds the same words. */
@@ -273,21 +286,23 @@ export function documentsBlock(attachments: readonly Attachment[]): string {
     const rec = known.get(ref);
     const name = a.caption || rec?.name || ref;
     const facts = rec ? `; ${describe(rec)}` : "";
-    if (rec?.inline !== undefined && used + rec.inline.length <= INLINE_MESSAGE_MAX_CHARS) {
-      used += rec.inline.length;
+    const tags = documentTags(ref, name);
+    // A text holding its own closing tag would end its section early, so it is never inlined. It
+    // cannot happen by chance: the ref is random and made after the text was read.
+    const inline = rec?.inline?.includes(tags.close) ? undefined : rec?.inline;
+    if (inline !== undefined && used + inline.length <= INLINE_MESSAGE_MAX_CHARS) {
+      used += inline.length;
       lines.push(`  - ${name} (ref ${ref}${facts}). Its whole text:`);
-      lines.push(
-        `<document ref="${ref}" name="${name.replace(/"/g, "'")}">`,
-        rec.inline,
-        "</document>",
-      );
+      lines.push(tags.open, inline, tags.close);
     } else {
       const why =
-        rec?.inline !== undefined
+        inline !== undefined
           ? "Not included here (this message's documents are long)."
-          : rec
-            ? "Too long to include here."
-            : "";
+          : rec?.inline !== undefined
+            ? "Not included here."
+            : rec
+              ? "Too long to include here."
+              : "";
       lines.push(`  - ${name} (ref ${ref}${facts}). ${why ? `${why} ` : ""}${howToRead(rec, ref)}`);
     }
   }
