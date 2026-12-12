@@ -107,6 +107,8 @@ export interface TranscriptMessage {
   state_block?: string;
   /** What the app told the model about files the person was still importing when it sent this message (agent/importNote.ts): kept verbatim for the same reason. */
   import_note?: string;
+  /** The app wrote this message, not the person (a finished job's note). */
+  from_app?: true;
 }
 
 export interface TranscriptRequest {

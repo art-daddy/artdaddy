@@ -17,6 +17,7 @@ import type { ExportLimit, ExportStarter, TraceEvent } from "./exportVocabulary"
 import { authedFetch, hasSession } from "./auth";
 import type { TurnSummary } from "../agent/turnTiming";
 import type { LookReport } from "../tools/lookReport";
+import { readFileRecord } from "../tools/read/record";
 import { legalText } from "../observability/recentFailures";
 import { isAbortFailure, STOPPED_ERROR, stoppedAnswer } from "../lib/stopped";
 import { hostInfo } from "../platform/host";
@@ -445,6 +446,8 @@ export function recordToolCall(
   },
   labels: AgentEventContext = agentEventContext(),
 ): void {
+  // A read_file call keeps the facts of the read and none of the document's words (tools/read/record.ts).
+  const kept = ev.name === "read_file" ? readFileRecord(ev) : ev;
   push(
     {
       kind: "tool_call",
@@ -453,9 +456,9 @@ export function recordToolCall(
       call_id: ev.call_id ?? "",
       ok: ev.ok,
       ms: Math.max(0, Math.round(ev.ms)),
-      args: preview(ev.args, MAX_ARGS),
-      result: preview(ev.result, MAX_RESULT),
-      error: (ev.error ?? "").slice(0, 500),
+      args: preview(kept.args, MAX_ARGS),
+      result: preview(kept.result, MAX_RESULT),
+      error: (kept.error ?? "").slice(0, 500),
     },
     labels,
   );

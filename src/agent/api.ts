@@ -14,6 +14,7 @@ import { readSSE } from "../api/sse";
 import { CreditLimitError, markOverLimit } from "../api/usage";
 import { hostInfo } from "../platform/host";
 import type { InferenceAttachment, RoundInput, RoundResultDTO } from "./types";
+import type { CompactRequestBody } from "./compactor";
 import { catalogIdentity } from "../contract";
 import { ClientUpdateRequiredError } from "../update/updater";
 import { RoundHttpError, serverCodeOf } from "./failureCopy";
@@ -118,6 +119,36 @@ export async function inferRound(body: InferBody, signal?: AbortSignal): Promise
     return await postJson<RoundResultDTO>(
       api.inferenceUrl(),
       withClientInfo(body),
+      deadline.signal,
+    );
+  } catch (e) {
+    return deadline.rethrow(e);
+  } finally {
+    deadline.done();
+  }
+}
+
+/** Ask the server for a summary of a long chat (POST /inference/compact, api-contract.md section 3): a paid call on the
+ *  chat's own model, admitted and charged like a round, with the same identity and catalog fields. Returns the server's
+ *  answer as it came (agent/compaction.ts parseCompactReply reads it); its typed refusals (402, 409
+ *  nothing_to_compact, 413 context_too_long) throw as a round's do. Same deadline as a round. */
+export async function compactConversation(
+  body: CompactRequestBody,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const deadline = withDeadline(signal, ROUND_TIMEOUT_MS);
+  try {
+    const { os, arch } = hostInfo();
+    return await postJson<unknown>(
+      api.compactUrl(),
+      {
+        ...body,
+        catalog_id: catalogIdentity(),
+        client_os: os,
+        client_arch: arch,
+        app_version: __ARTDADDY_RELEASE__,
+        surface: "app",
+      },
       deadline.signal,
     );
   } catch (e) {

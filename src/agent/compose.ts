@@ -5,6 +5,7 @@
 // on demand via inspect_media (other NLEs: nothing pushed eagerly).
 import type { Attachment } from "../api/types";
 import type { Mention } from "../timeline/mentions";
+import { documentsBlock } from "./documents";
 
 function formatEditorContext(mentions: Mention[]): string {
   if (!mentions.length) return "";
@@ -58,20 +59,24 @@ export function composeModelText(
   const blocks: string[] = [];
   const ctx = formatEditorContext(mentions);
   if (ctx) blocks.push(ctx);
-  if (attachments.length) {
+  // Documents are not library assets: they are read where they are, by their ref (agent/documents.ts).
+  const media = attachments.filter((a) => a.kind !== "document");
+  if (media.length) {
     const lines = [
       "Attached file(s), already saved as project library assets. Reference each by " +
         "its ref in tools (add_clips source, inspect_media, get_transcript, ...) - never " +
         "a filesystem path - and don't ask the user to re-provide them. To SEE or " +
         "analyze one, call `inspect_media` with its ref:",
     ];
-    for (const a of attachments) {
+    for (const a of media) {
       const ref = a.path || a.caption || "file";
       const label = a.caption || "";
       lines.push(`  - ${a.kind ?? "file"}${label ? ` (${label})` : ""}: ${ref}`);
     }
     blocks.push(lines.join("\n"));
   }
+  const docs = documentsBlock(attachments);
+  if (docs) blocks.push(docs);
   if (opts.stateBlock) blocks.push(opts.stateBlock);
   else if (opts.timelineChanged) blocks.push(TIMELINE_CHANGED_NOTE);
   if (opts.importNote) blocks.push(opts.importNote);

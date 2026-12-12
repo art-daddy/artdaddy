@@ -3,6 +3,13 @@
 // (the transcript is the durable conversation; turns are its UI projection).
 import type { Attachment, TranscriptPart, TranscriptRequest } from "../api/types";
 import { composeModelText } from "../agent/compose";
+import {
+  COMPACTION_PART,
+  compactionOf,
+  historyView,
+  isCutReply,
+  type CompactionRequest,
+} from "../agent/compaction";
 import type { RoundInput, ToolResultItem } from "../agent/types";
 import type { Mention } from "../timeline/mentions";
 import type { Timeline } from "../timeline/model";
@@ -131,6 +138,10 @@ export function mapRequests(reqs: TranscriptRequest[]): Turn[] {
     ...(r.message?.timeline_changed ? { timelineChanged: true } : {}),
     ...(r.message?.state_block ? { stateBlock: r.message.state_block } : {}),
     ...(r.message?.import_note ? { importNote: r.message.import_note } : {}),
+    // The app wrote this message (a finished job's note): said only by the mark the app saved with it when it wrote it,
+    // never guessed from the words, which a person may type too. A file saved before the mark existed reads as the
+    // person's: their words are never taken from the model on a guess.
+    ...(r.message?.from_app === true ? { system: true as const } : {}),
     parts: r.response ?? [],
     // Written while the turn had not ended, and never rewritten: a reload or a crash cut it short.
     status: (r.unfinished
@@ -167,6 +178,8 @@ export function buildRequests(turns: Turn[]): TranscriptRequest[] {
       ...(t.timelineChanged ? { timeline_changed: true } : {}),
       ...(t.stateBlock ? { state_block: t.stateBlock } : {}),
       ...(t.importNote ? { import_note: t.importNote } : {}),
+      // Saved so a reopened chat still knows the app wrote it: a summary must never quote it as the person's words.
+      ...(t.system ? { from_app: true as const } : {}),
     },
     response: t.parts.filter((p) => !p.partial),
     checkpoint: {
@@ -184,8 +197,17 @@ export function buildRequests(turns: Turn[]): TranscriptRequest[] {
  *    editor context and attachment notes), not the raw text the chat shows. The model saw the
  *    composed text on the first round; every later round must show it the same bytes.
  *  - The timeline checkpoints are left out: the model never reads them, and they are most of the
- *    bytes. */
+ *    bytes.
+ *  - A compaction in the transcript is applied here, the one place every history sent is built
+ *    (agent/compaction.ts): its summary stands for the turns before it, and the reads it cleared
+ *    are stubbed. A chat with no compaction is sent exactly as it always was. */
 export function requestsForHistory(turns: Turn[]): TranscriptRequest[] {
+  const view = historyView(turns);
+  if (!view.lead && view.turns === turns) return historyRequests(turns);
+  return [...(view.lead ? [view.lead] : []), ...historyRequests(view.turns)];
+}
+
+function historyRequests(turns: Turn[]): TranscriptRequest[] {
   return buildRequests(turns).map(
     ({ checkpoint: _checkpoint, unfinished: _unfinished, ...rest }, i) => ({
       ...rest,
@@ -197,8 +219,92 @@ export function requestsForHistory(turns: Turn[]): TranscriptRequest[] {
         }),
         attachments: rest.message?.attachments,
       },
+      // The text a refused round showed before it stopped part-way is the chat's record of what was read and paid for,
+      // never the model's answer: the round that wrote it is sent again as it was.
+      response: (rest.response ?? []).filter((p) => !isCutReply(p)),
     }),
   );
+}
+
+/** What a summary is asked for (POST /inference/compact): the history as the chat's rounds send it, up to the turn the
+ *  compaction is made in, which stays in full. The same bytes as the rounds' own prefix, so the provider's cache serves
+ *  it. Each message carries the person's own words (`typed`), or says the app wrote it (`from_app`: a finished job's
+ *  note, or an earlier summary), so the server quotes only what the person typed. Turns taken back are left out. */
+export function requestsForCompaction(turns: Turn[], keepFrom: string): CompactionRequest[] {
+  const view = historyView(turns);
+  const at = view.turns.findIndex((t) => t.id === keepFrom);
+  const earlier = (at < 0 ? [] : view.turns.slice(0, at)).filter((t) => !t.undone);
+  const lead: CompactionRequest[] = view.lead
+    ? [{ ...view.lead, message: { ...view.lead.message, from_app: true } }]
+    : [];
+  return [
+    ...lead,
+    ...historyRequests(earlier).map((r, i) => ({
+      ...r,
+      message: {
+        ...r.message,
+        ...(earlier[i].system ? { from_app: true as const } : { typed: earlier[i].userText }),
+      },
+    })),
+  ];
+}
+
+/** One entry of a chat as read_file's chat input pages through it (art-daddy/backlog#229). */
+export interface ChatHistoryEntry {
+  /** Position in the chat, 1-based, oldest first. */
+  n: number;
+  turn_id: string;
+  /** user: what the person typed. app: a message the app wrote (a finished job). reply: the agent's words. call: a
+   *  tool the agent called, with its input. result: what the tool returned, whole, as the model saw it then.
+   *  summary: a compaction's summary as the model read it, or what a clearing left out. */
+  role: "user" | "app" | "reply" | "call" | "result" | "summary";
+  text: string;
+  tool?: string;
+  call_id?: string;
+  /** The turn was taken back (Undo, Restore Checkpoint): the model does not see it. */
+  undone?: true;
+  /** Before the latest summary: the model now sees it only through that summary. */
+  compacted?: true;
+}
+
+/** The WHOLE conversation, the compacted part included, oldest first: what read_file's chat input reads in pieces.
+ *  Read-only; the results are the originals, never the stubs a compaction sends in their place. */
+export function chatHistory(turns: Turn[]): ChatHistoryEntry[] {
+  const keptFrom = historyView(turns).keptFrom;
+  const out: ChatHistoryEntry[] = [];
+  turns.forEach((turn, index) => {
+    const flags = {
+      ...(turn.undone ? { undone: true as const } : {}),
+      ...(!turn.undone && index < keptFrom ? { compacted: true as const } : {}),
+    };
+    const push = (e: Omit<ChatHistoryEntry, "n" | "turn_id">) =>
+      out.push({ n: out.length + 1, turn_id: turn.id, ...e, ...flags });
+    if (turn.userText) push({ role: turn.system ? "app" : "user", text: turn.userText });
+    for (const part of turn.parts) {
+      if (part.partial) continue;
+      const tool = typeof part.name === "string" ? part.name : undefined;
+      const callId = typeof part.call_id === "string" ? part.call_id : undefined;
+      const ids = { ...(tool ? { tool } : {}), ...(callId ? { call_id: callId } : {}) };
+      if (part.kind === "text" && typeof part.text === "string" && part.text)
+        push({ role: "reply", text: part.text });
+      else if (part.kind === "tool_call")
+        push({ role: "call", text: JSON.stringify(part.args ?? part.arguments ?? {}), ...ids });
+      else if (part.kind === "tool_result")
+        push({ role: "result", text: JSON.stringify(part.model_result ?? part) ?? "", ...ids });
+      else if (part.kind === COMPACTION_PART) {
+        const c = compactionOf(part);
+        if (!c || c.undone) continue;
+        push({
+          role: "summary",
+          text:
+            c.method === "summary"
+              ? (c.summary_text ?? "")
+              : `Old tool results were cleared from what the agent re-reads (${c.cleared.length}).`,
+        });
+      }
+    }
+  });
+  return out;
 }
 
 /** Tool calls the transcript shows were never answered, back to the last proof of settlement.

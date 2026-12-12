@@ -238,10 +238,6 @@ test.describe("generating an image", () => {
 
     await qa.reopen(name);
     await expect(qa.reply("Your picture is ready.")).toBeVisible({ timeout: 20_000 });
-    knownBug(
-      "art-daddy/backlog#153: After a restart, the app's 'background work finished' note shows as a message the person typed, with the agent's instructions",
-      /the app's own note reads as a note after a restart/,
-    );
     await expect
       .poll(async () => qa.pane.getByText(WAKE_LEAD).count(), {
         message: "the app's own note reads as a note after a restart",

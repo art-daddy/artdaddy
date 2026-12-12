@@ -88,12 +88,20 @@ import {
   type Settled,
 } from "../store/speechWakeHost";
 import ChatView from "./ChatView";
-import { provideCompactNow } from "../store/compactNow";
+import { closeCompactDialog } from "../store/compactDialog";
 import { __resetDocumentReader, provideDocumentReader } from "../store/documentReader";
 import { useProjectNotice } from "../store/projectNotice";
 import { resetLiveWait, useLiveWait } from "../store/liveWait";
 import { STARTER_PROMPTS } from "./starterPrompts";
 import { useCompatibility } from "../update/compatibility";
+import { composeModelText } from "../agent/compose";
+import { __resetDocuments } from "../agent/documents";
+import type { Attachment } from "../api/types";
+import { makePdf } from "../test/pdfWriter";
+import { ProjectDisk } from "../test/projectDisk";
+import { agentToolContext } from "../tools/agentStore";
+import { readFileTool } from "../tools/read/readFile";
+import { ProjectStoreAccess } from "../tools/store";
 
 function baseState() {
   return {
@@ -135,6 +143,8 @@ function baseState() {
     cancelRewind: vi.fn(),
     stop: vi.fn(),
     sendFeedback: vi.fn(async () => true),
+    compactBlocked: null,
+    setAside: null,
   };
 }
 
@@ -579,6 +589,70 @@ describe("ChatView", () => {
       state.canRetry = true;
       render(<ChatView />);
       expect(screen.getByText("Report this problem")).toBeInTheDocument();
+    });
+
+    // Review of #184, round 1: the answer that stopped part-way, and its card, stay in the turn while the round is tried
+    // again, and stay after an attempt that did not end in an answer.
+    const CUT = "Here is the plan for the teaser. First the hook";
+    const paidCard = {
+      kind: "error",
+      error: "This chat has grown too long for the AI model to finish its answer.",
+      error_code: "context_too_long",
+      ran: true,
+      credits: 2.35,
+    };
+
+    it("offers Try again, not Compact and retry, when the round sent again after the card failed for another reason", () => {
+      state.canRetry = true;
+      state.turns = [
+        {
+          ...failedTurn("t1"),
+          parts: [
+            { kind: "text", text: CUT, cut: true },
+            paidCard,
+            { kind: "error", error: "The connection was lost before the answer came back." },
+          ],
+        },
+      ];
+      render(<ChatView />);
+      expect(screen.getByText(CUT)).toBeInTheDocument();
+      expect(screen.getByText(/stopped part-way/)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Compact and retry" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: /Try again/ }));
+      expect(state.retry).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the paid answer out of view while the round is tried again, as an answer would replace it, and shows it after", () => {
+      const preview = { kind: "text", text: "The whole plan: ", partial: true };
+      const tryingAgain = (parts: unknown[]) => [
+        { ...failedTurn("t1"), status: "streaming", parts },
+      ];
+      // The attempt began: its card is out of view, the text it showed is still there until new words come.
+      state.streaming = true;
+      state.turns = tryingAgain([{ kind: "text", text: CUT, cut: true }, paidCard]);
+      state.setAside = { turnId: "t1", text: false };
+      const view = render(<ChatView />);
+      expect(screen.getByText(CUT)).toBeInTheDocument();
+      expect(screen.queryByText(/stopped part-way/)).toBeNull();
+      // New words came: they take the text's place on screen.
+      state.turns = tryingAgain([{ kind: "text", text: CUT, cut: true }, paidCard, preview]);
+      state.setAside = { turnId: "t1", text: true };
+      view.rerender(<ChatView />);
+      expect(screen.queryByText(CUT)).toBeNull();
+      expect(screen.getByText(/The whole plan/)).toBeInTheDocument();
+      // Stopped before an answer came: the preview goes, and the paid answer and its card are back.
+      state.streaming = false;
+      state.turns = [
+        {
+          ...failedTurn("t1"),
+          status: "done",
+          parts: [{ kind: "text", text: CUT, cut: true }, paidCard],
+        },
+      ];
+      state.setAside = null;
+      view.rerender(<ChatView />);
+      expect(screen.getByText(CUT)).toBeInTheDocument();
+      expect(screen.getByText(/stopped part-way/)).toBeInTheDocument();
     });
   });
 
@@ -1045,10 +1119,10 @@ describe("ChatView drop", () => {
     await waitFor(() => expect(importPaths).not.toHaveBeenCalled());
   });
 
-  it("ignores a dropped path that is not media, and says it turned it away", async () => {
+  it("ignores a dropped path that is neither media nor a document, and says it turned it away", async () => {
     platformName = "tauri";
     render(<ChatView />);
-    osDrop({ paths: ["/Users/me/notes.pdf"], target: "chat" });
+    osDrop({ paths: ["/Volumes/Shoot/notes.zip"], target: "chat" });
     await waitFor(() => expect(importPaths).not.toHaveBeenCalled());
     // Not a dead window: one word, and the path handed only to recordImport, which sends nothing of it in this build and,
     // once the build tells them, only the file's own name and type (editorEvents.importNames.test.ts).
@@ -1059,7 +1133,7 @@ describe("ChatView drop", () => {
         reason: "unsupported_type",
         media: "unknown",
         via: "reference",
-        name: "/Users/me/notes.pdf",
+        name: "/Volumes/Shoot/notes.zip",
       },
       "p1",
     ]);
@@ -1067,7 +1141,8 @@ describe("ChatView drop", () => {
 
   // Documents (the scrum master, 11 Dec 2026): a PDF dragged from Explorer attaches. Reading it is the read_file
   // change's (store/documentReader.ts); what the agent is sent is the reader's reference, never the file's path
-  // (art-daddy/backlog#80).
+  // (art-daddy/backlog#80). The view provides read_file's own reader when it mounts; a test that holds the message
+  // box's side of the seam on its own puts its reader in place after that (the newest reader wins).
   describe("documents", () => {
     const REF = { path: "doc_0123456789ab", kind: "document", caption: "notes.pdf" };
     const reading = () => screen.queryByRole("status", { name: /^Reading / });
@@ -1079,8 +1154,8 @@ describe("ChatView drop", () => {
 
     it("hands a dropped document to the reader and sends the reference it gives back, never the file's path", async () => {
       const attach = vi.fn(async () => ({ ok: true as const, attachment: { ...REF } }));
-      provideDocumentReader({ extensions: ["pdf", "docx"], attach });
       render(<ChatView />);
+      provideDocumentReader({ extensions: ["pdf", "docx"], attach });
       osDrop({ paths: ["/Volumes/Shoot/notes.pdf", "/Volumes/Shoot/clip.mov"], target: "chat" });
 
       await waitFor(() => expect(screen.getByText("notes.pdf")).toBeInTheDocument());
@@ -1099,6 +1174,7 @@ describe("ChatView drop", () => {
     });
 
     it("says why the reader could not attach a document, and leaves no chip for it", async () => {
+      render(<ChatView />);
       provideDocumentReader({
         extensions: ["pdf"],
         attach: async () => ({
@@ -1106,7 +1182,6 @@ describe("ChatView drop", () => {
           reason: "notes.pdf is locked with a password.",
         }),
       });
-      render(<ChatView />);
       osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
 
       await waitFor(() =>
@@ -1119,6 +1194,7 @@ describe("ChatView drop", () => {
 
     it("shows a document on its chip while it is read, and sends nothing before it is attached", async () => {
       let finish: (v: { ok: true; attachment: typeof REF }) => void = () => {};
+      render(<ChatView />);
       provideDocumentReader({
         extensions: ["pdf"],
         attach: () =>
@@ -1126,7 +1202,6 @@ describe("ChatView drop", () => {
             finish = resolve;
           }),
       });
-      render(<ChatView />);
       osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
       expect(await screen.findByRole("status", { name: "Reading notes.pdf" })).toBeInTheDocument();
       const box = screen.getByPlaceholderText(/Message the editor/);
@@ -1146,12 +1221,12 @@ describe("ChatView drop", () => {
         ok: true as const,
         attachment: { ...REF, caption: "brief.pdf" },
       }));
-      provideDocumentReader({ extensions: ["pdf"], attach });
       attachDialog.pickAttachPaths.mockResolvedValue(["C:\\clips\\a.mp4", "C:\\docs\\brief.pdf"]);
       vi.mocked(importPaths).mockResolvedValue([
         { path: "C:\\clips\\a.mp4", name: "a.mp4", rel: "library/a.mp4", id: "media_a" },
       ]);
       render(<ChatView />);
+      provideDocumentReader({ extensions: ["pdf"], attach });
       fireEvent.click(screen.getByTitle("Attach"));
 
       await waitFor(() => expect(screen.getByText("brief.pdf")).toBeInTheDocument());
@@ -1162,6 +1237,7 @@ describe("ChatView drop", () => {
 
     it("gives a project left while a document was read none of it", async () => {
       let finish: (v: { ok: true; attachment: typeof REF }) => void = () => {};
+      const view = render(<ChatView />);
       provideDocumentReader({
         extensions: ["pdf"],
         attach: () =>
@@ -1169,7 +1245,6 @@ describe("ChatView drop", () => {
             finish = resolve;
           }),
       });
-      const view = render(<ChatView />);
       osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
       expect(await screen.findByRole("status", { name: "Reading notes.pdf" })).toBeInTheDocument();
       state.projectId = "p2";
@@ -1178,6 +1253,62 @@ describe("ChatView drop", () => {
       await waitFor(() => expect(reading()).toBeNull());
       expect(screen.queryByText("notes.pdf")).toBeNull();
     });
+
+    // The whole path, with no reader of the test's own: the view's reader (agent/documents.ts) attaches a PDF dropped on
+    // the chat, the agent is told to read it with read_file by its reference, and read_file reads that reference.
+    // pdf.js reads the twelve pages twice, on attaching and by read_file: on CI's Windows runner the first read took
+    // about 1.85 s, past waitFor's 1 s default, so the wait for it and the test have room for a slow runner.
+    it("offers a PDF dropped on the chat to read_file, by a reference read_file reads", async () => {
+      __resetDocuments();
+      const disk = new ProjectDisk();
+      // Twelve pages: more than ride in a message whole, so the message says how to read it.
+      const pages = Array.from({ length: 12 }, (_, i) => [
+        `Scene ${i + 1}: the line of page ${i + 1}.`,
+      ]);
+      disk.put("/Volumes/Shoot/notes.pdf", makePdf({ pages }));
+      const store = new ProjectStoreAccess("/Volumes/Projects/p1", disk);
+      useEditor.setState({ projectId: "p1", store });
+      render(<ChatView />);
+      osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
+
+      await waitFor(() => expect(screen.getByText("notes.pdf")).toBeInTheDocument());
+      await waitFor(() => expect(reading()).toBeNull(), { timeout: 10_000 });
+      expect(importPaths).not.toHaveBeenCalled();
+      expect(recordImport).not.toHaveBeenCalled();
+      fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
+        target: { value: "what does page 11 say?" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      expect(state.send).toHaveBeenCalledTimes(1);
+      const sent = state.send.mock.calls[0][1] as Attachment[];
+      expect(sent).toEqual([
+        {
+          path: expect.stringMatching(/^doc_[0-9a-f]{12}$/),
+          kind: "document",
+          caption: "notes.pdf",
+        },
+      ]);
+
+      const told = composeModelText("what does page 11 say?", sent, []);
+      expect(told).toContain(`read_file with path="${sent[0].path}"`);
+      expect(told).toContain("PDF, 12 pages");
+      expect(told).not.toContain("/Volumes/Shoot");
+
+      const reply = (await readFileTool(
+        { path: sent[0].path, pages: "11" },
+        {
+          ...agentToolContext({
+            store,
+            runner: { run: async () => ({ code: 0, stdout: "", stderr: "" }) },
+          }),
+          surface: "app",
+        },
+      )) as Record<string, unknown>;
+      expect(reply).toMatchObject({ ok: true, source: "attachment", kind: "pdf" });
+      expect(String(reply.content)).toContain("the line of page 11");
+      expect(String(reply.content)).not.toContain("the line of page 12");
+      __resetDocuments();
+    }, 60_000);
   });
 
   it("attaches what the clipboard actually carried, by the shared reader", async () => {
@@ -1940,19 +2071,79 @@ describe("ChatView: chats of a project", () => {
       expect(ring()).toHaveAccessibleName("Context window: about 150K of 272K used (55%)");
     });
 
-    // A seam check only: it proves the button hands over to whatever the compaction flow provides, not that a
-    // compaction happens. The outcome (the dialog, the compacted chat) is checked on the integration branch, where
-    // ctxw-compaction's flow is wired in (review of #180, finding 6).
-    it("hands Compact now to the compaction flow, whatever it provides", () => {
+    it("hands Compact now to the compaction flow: the dialog that asks what to keep opens", () => {
       withContext(200_000);
-      const opened = vi.fn();
-      const takeBack = provideCompactNow(opened);
       try {
         render(<ChatView />);
         fireEvent.click(within(openRing()).getByRole("button", { name: "Compact now" }));
-        expect(opened).toHaveBeenCalledTimes(1);
+        // ChatView provides the compaction flow's opener to the ring's seam (store/compactNow.ts).
+        expect(
+          screen.getByRole("dialog", { name: "Compact the conversation" }),
+        ).toBeInTheDocument();
       } finally {
-        takeBack();
+        closeCompactDialog();
+      }
+    });
+
+    // QA row G2 (art-daddy/artdaddy#183): on a server known to be older the chat cannot be compacted. The dialog says
+    // so and offers a new chat, never a Compact that cannot work; nor does the "Too long" card offer Compact and retry.
+    it("says plainly, where the chat's server cannot compact it, what can be done instead", () => {
+      const WHY = "This chat can't be compacted on this server. Start a new chat to carry on.";
+      withContext(200_000);
+      state.compactBlocked = WHY;
+      state.compactNow = vi.fn(async () => true);
+      state.canRetry = true;
+      state.turns = [
+        {
+          ...turn("t1", "Read the whole interview."),
+          status: "error",
+          parts: [
+            {
+              kind: "error",
+              error: "too long",
+              error_code: "context_too_long",
+              input_tokens: 291_000,
+              window: 272_000,
+            },
+          ],
+        },
+      ];
+      try {
+        render(<ChatView />);
+        expect(screen.queryByRole("button", { name: "Compact and retry" })).toBeNull();
+        fireEvent.click(within(openRing()).getByRole("button", { name: "Compact now" }));
+        const asked = screen.getByRole("dialog", { name: "Compact the conversation" });
+        expect(asked).toHaveAccessibleDescription(WHY);
+        expect(within(asked).queryByRole("button", { name: "Compact" })).toBeNull();
+        fireEvent.click(within(asked).getByRole("button", { name: "Start a new chat" }));
+        expect(state.newChat).toHaveBeenCalledTimes(1);
+        expect(state.compactNow).not.toHaveBeenCalled();
+      } finally {
+        closeCompactDialog();
+      }
+    });
+
+    // Review of #182, finding 1: a compaction never runs over an approval. The dialog was opened while the chat was idle,
+    // then a background job's turn stopped to ask the person: its Compact can no longer be pressed, and says why.
+    it("cannot compact from a dialog left open when an approval comes in", () => {
+      withContext(200_000);
+      state.compactNow = vi.fn(async () => true);
+      try {
+        const view = render(<ChatView />);
+        fireEvent.click(within(openRing()).getByRole("button", { name: "Compact now" }));
+        state.pending = [
+          { call_id: "g1", name: "generate_image", arguments: { prompt: "a cup of espresso" } },
+        ];
+        view.rerender(<ChatView />);
+        const compact = within(
+          screen.getByRole("dialog", { name: "Compact the conversation" }),
+        ).getByRole("button", { name: "Compact" });
+        expect(compact).toBeDisabled();
+        expect(compact).toHaveAttribute("title", "Available when the assistant is done");
+        fireEvent.click(compact);
+        expect(state.compactNow).not.toHaveBeenCalled();
+      } finally {
+        closeCompactDialog();
       }
     });
 
