@@ -1592,11 +1592,11 @@ describe("an answer that stopped part-way and was paid for, while the round is t
     return out;
   }
 
-  /** Summary calls stay open until Stop ends them. Resolves once one has begun. */
+  /** The next summary call stays open until Stop ends it (any later one is answered). Resolves once it has begun. */
   function summaryHeldOpen(): Promise<void> {
     let begun!: () => void;
     const out = new Promise<void>((resolve) => (begun = resolve));
-    (compactConversation as Any).mockImplementation(
+    (compactConversation as Any).mockImplementationOnce(
       (_body: CompactBody, signal: AbortSignal) =>
         new Promise((_resolve, reject) => {
           journey.log.push("summary");
