@@ -2,6 +2,8 @@
 // agent loop (ClientTurnRunner) in autopilot against the REAL model via /inference,
 // executing REAL timeline tools, then captures the full trace + scores it. Mirrors
 // src/agent/synclock.e2e.ts, generalized to any scenario + model + budget guard.
+// Every round goes out as the app sends it (store/chat.ts): the whole conversation as
+// client history, through the app's compaction gate (agent/compactor.ts sendRound).
 // A test can pass `send` to script the model's rounds: the same loop, tools, oracle and
 // records then run with no network and no model.
 //
@@ -192,20 +194,23 @@ async function evalProjectDir(root: string): Promise<string> {
   return dir;
 }
 
-/** The JSON body of one /inference round, as the harness sends it. */
+/** The JSON body of one /inference round, as the harness sends it: every round in the app's client-owned form
+ *  (store/chat.ts buildRound), so none carries a chain the vendor keeps (provider_snapshot.previous_response_id), which
+ *  the server refuses without the conversation since art-daddy/Akaru#50 round 3. */
 export interface InferenceRequest {
   round_input: RoundInput;
+  /** None in a new chat, then none kept after a round the server rebuilt from the conversation (`{}`), as the app's. */
   provider_snapshot: Record<string, unknown> | null;
   model: string;
   effort: string;
   mode: string;
   catalog_id: string;
   app_version: string;
-  /** Sent only by a case with a prior chat (Scenario.priorChat), in the app's client-owned form (store/chat.ts): the
-   *  whole conversation, which the server rebuilds the model's input from, and the pictures it re-sends (none here). */
-  transcript?: { requests: TranscriptRequest[] };
-  history_mode?: "client";
-  history_frames?: InferenceAttachment[];
+  /** The whole conversation, which the server rebuilds the model's input from, and the pictures it re-sends (none
+   *  here: the harness attaches no frames). */
+  transcript: { requests: TranscriptRequest[] };
+  history_mode: "client";
+  history_frames: InferenceAttachment[];
 }
 
 /** The JSON body of one POST /inference/compact, as the harness sends it: the app's body (agent/compactor.ts) and the
@@ -291,8 +296,8 @@ export interface DriveOpts {
   /** Sends one round. Default: POST it to `${server}/inference`. A test passes a scripted one,
    *  which drives the same loop, tools, oracle and records with no network and no model. */
   send?: (request: InferenceRequest) => Promise<RoundResultDTO>;
-  /** Sends one compaction, for a case with a prior chat. Default: POST it to `${server}/inference/compact`. A test
-   *  passes a scripted one (reference.ts). */
+  /** Sends one compaction, when the app's gate makes one (a chat that would fill the window: a case's prior chat).
+   *  Default: POST it to `${server}/inference/compact`. A test passes a scripted one (reference.ts). */
   compact?: (request: CompactRequest) => Promise<unknown>;
   /** Where each run's throwaway project folder is made (default: the OS temp folder). */
   workDir?: string;
@@ -377,7 +382,7 @@ export async function driveScenario(
   let roundLimitReached = false;
   // The person's Stop (Scenario.stopAfter): set once the turn's calls reach the stop point.
   let stopPressed = false;
-  // A case with a prior chat: the compactions the app's gate ran before its rounds.
+  // The compactions the app's gate ran before the run's rounds (a chat that would fill the window: a prior chat's).
   const compactions: CompactionRecord[] = [];
   const usage: Trace["usage"] = {
     inputTokens: 0,
@@ -557,27 +562,28 @@ export async function driveScenario(
       run: async (n, a, o) => registry.run(n, a, o.trace?.context ?? agentEventContext(), o.trace),
     };
 
-    // A case with a prior chat runs the app's client-owned history (store/chat.ts): the conversation kept as the app
-    // keeps it, the compaction gate before every round (agent/compactor.ts), and every round sent with the whole
-    // conversation. Every other case sends the chained form, exactly as before.
+    // Every case runs the app's client-owned history (store/chat.ts), as every app the server accepts does: the
+    // conversation kept as the chat store keeps it, the compaction gate before every round (agent/compactor.ts), and
+    // every round sent with the whole conversation, never a chain the vendor keeps (art-daddy/Akaru#50 round 3 refuses
+    // one). A case with a prior chat starts with that conversation in it; every other case starts with none.
     const prior = scenario.priorChat?.() ?? null;
     if (prior && scenario.stopAfter)
       throw new Error(
         "a case with a prior chat cannot press Stop: its owed outputs are not carried",
       );
-    const chat = prior
-      ? {
-          turns: priorTurns(prior),
-          reading: null as WindowReading | null,
-          calibration: null as Calibration | null,
-          /** How the server reads the case's rounds: not known until one answers (a case runs only against a server
-           *  that rebuilds the history, checked after each round). */
-          history: "unknown" as HistoryMode,
-          /** An automatic compaction could not help in this user turn: none runs again until the next message. */
-          blocked: false,
-        }
-      : null;
-    if (chat)
+    const chat = {
+      turns: prior ? priorTurns(prior) : ([] as Turn[]),
+      /** The window as the chat's last round reported it: a prior chat's own (EVAL_CHAT_WINDOW), and none in a new chat
+       *  until its first round reports one, when the gate measures against the window the app assumes (gate.window). */
+      reading: null as WindowReading | null,
+      calibration: null as Calibration | null,
+      /** How the server reads the case's rounds: not known until one answers (a case runs only against a server
+       *  that rebuilds the history, checked after each round). */
+      history: "unknown" as HistoryMode,
+      /** An automatic compaction could not help in this user turn: none runs again until the next message. */
+      blocked: false,
+    };
+    if (prior)
       chat.reading = {
         model,
         ...EVAL_CHAT_WINDOW,
@@ -586,13 +592,13 @@ export async function driveScenario(
     // A summary tells the agent the whole chat is kept and how to read it: read_file, path "chat" (agent/compaction.ts
     // CHAT_POINTER). So a case with a prior chat offers the real read_file where its surface offers none, and before
     // each read the harness writes the conversation to the project's chat file as the app keeps it
-    // (store/transcriptFile.ts), which is where read_file's chat input reads it from (tools/read/chat.ts).
-    if (chat && !registry.has("read_file"))
+    // (store/transcriptFile.ts), which is where read_file's chat input reads it from (tools/read/chat.ts). A case
+    // without one keeps its surface's tools, and its project no chat file, as before.
+    if (prior && !registry.has("read_file"))
       registry.register("read_file", (args) =>
         readFileTool(args, agentToolContext({ ...ctx, surface: "app" })),
       );
     const writeChatFile = async (): Promise<void> => {
-      if (!chat) return;
       await persistSession(ctx.store, {
         requests: buildRequests(chat.turns),
         providerSnapshot: null,
@@ -620,7 +626,6 @@ export async function driveScenario(
       };
     };
     const addUserTurn = (turnRecord: Turn): void => {
-      if (!chat) return;
       chat.turns = [...chat.turns, turnRecord];
       chat.blocked = false;
     };
@@ -647,7 +652,7 @@ export async function driveScenario(
     let compactSeq = 0;
     /** A summary made and not yet sent: the id its opening request goes by (agent/compaction.ts leadRequest). */
     let unsentLead: { record: CompactionRecord; id: string } | null = null;
-    const compactor: CompactorDeps | null = chat && {
+    const compactor: CompactorDeps = {
       turns: () => chat.turns,
       commit: (turnId, part) => {
         chat.turns = withPart(chat.turns, turnId, part);
@@ -689,7 +694,7 @@ export async function driveScenario(
       }),
       newId: () => `eval${++compactSeq}`,
     };
-    const gate: Omit<RoundGate<InferenceRequest>, "build"> | null = chat && {
+    const gate: Omit<RoundGate<InferenceRequest>, "build"> = {
       window: () => chat.reading ?? assumedWindow(model),
       takeRequest: () => null,
       autoAllowed: () => !chat.blocked && autoCompactionAllowed(chat.turns),
@@ -741,18 +746,16 @@ export async function driveScenario(
         if (outcome?.kind !== "compacted") chat.blocked = true;
       },
     };
-    /** A round of a case with a prior chat, from its request to the answer, through the app's own gate (agent/compactor.ts
-     *  sendRound): it builds the round's request with `build`, compacts when it would fill the window, measures the
-     *  request it then hands to `sendOne` as it is, or refuses it; and when the server refuses it as too long before any
-     *  model call (for free), compacts once more and sends it once more, as the app does. A compaction that failed, or
-     *  that even the summary request was too long for, ends the run before a round is sent: the app would send the whole
-     *  conversation as it is, which costs a round and cannot show what the case is about. A case without a prior chat
-     *  sends the chained form, unmeasured, as before: the conversation it continues is kept on the server's side. */
+    /** A round, from its request to the answer, through the app's own gate (agent/compactor.ts sendRound), whatever the
+     *  case: it builds the round's request with `build`, compacts when it would fill the window, measures the request it
+     *  then hands to `sendOne` as it is, or refuses it; and when the server refuses it as too long before any model call
+     *  (for free), compacts once more and sends it once more, as the app does. A compaction that failed, or that even the
+     *  summary request was too long for, ends the run before a round is sent: the app would send the whole conversation
+     *  as it is, which costs a round and cannot show what the case is about. */
     const gateRound = async (
       build: () => Promise<OutgoingRound<InferenceRequest>>,
       sendOne: (body: InferenceRequest) => Promise<RoundResultDTO>,
     ): Promise<RoundResultDTO> => {
-      if (!compactor || !gate) return sendOne((await build()).body);
       const ran = compactions.length;
       let sent = 0;
       const stopBeforeRound = (): void => {
@@ -806,9 +809,11 @@ export async function driveScenario(
         roundLimitReached = true;
         throw new Error("recovery scenario model-round limit reached");
       }
-      /** The request this round sends. A case with a prior chat sends the whole conversation, as the app does. */
+      /** The request this round sends, as the app sends it (store/chat.ts buildRound): the whole conversation as client
+       *  history, which the server rebuilds the model's input from. Its snapshot is the app's too: none in a new chat, and
+       *  none kept after a round the server rebuilt, so no round carries a chain the vendor keeps. */
       const build = async (): Promise<OutgoingRound<InferenceRequest>> => ({
-        history: chat?.history ?? "legacy",
+        history: chat.history,
         body: {
           round_input: roundInput,
           provider_snapshot: snapshot,
@@ -818,24 +823,20 @@ export async function driveScenario(
           // The server refuses a call that does not name the tool catalog it was built against (426), as the app does.
           catalog_id: setup.catalogId,
           app_version: appVersion,
-          ...(chat
-            ? {
-                transcript: { requests: requestsForHistory(chat.turns) },
-                history_mode: "client" as const,
-                history_frames: [],
-              }
-            : {}),
+          transcript: { requests: requestsForHistory(chat.turns) },
+          history_mode: "client",
+          history_frames: [],
         },
       });
       /** One request out, as it is, counted and paid for as a round, and what its answer says. */
       const sendOne = async (body: InferenceRequest): Promise<RoundResultDTO> => {
         opts.budget.startRound();
         // Its size as a server that rebuilds the history reads it: what that round's real count is set against.
-        const units = chat ? requestUnits(body, "client") : 0;
+        const units = requestUnits(body, "client");
         const sentAt = now();
         const dto = await send(body);
         const modelMs = now() - sentAt;
-        snapshot = chat && dto.history_mode === "client" ? {} : (dto.provider_snapshot ?? snapshot);
+        snapshot = dto.history_mode === "client" ? {} : (dto.provider_snapshot ?? snapshot);
         rounds += 1;
         const cost = countUsage(dto.usage ?? {});
         roundClocks.push({
@@ -854,26 +855,27 @@ export async function driveScenario(
           opts.budget.stop(reason);
           throw new Error(`eval stopped: ${reason}`);
         }
-        if (chat) {
-          // The window and the real count the round reports (api-contract section 1); a round that reports none leaves
-          // the last ones in place, as the app keeps its last number.
-          const reading = windowReadingOf((dto as RoundResultDTO & { context?: unknown }).context);
-          if (reading) {
-            chat.reading = reading;
-            if (reading.input_tokens > 0)
-              chat.calibration = { input_tokens: reading.input_tokens, units };
-          }
-          if (unsentLead && body.transcript?.requests[0]?.id === unsentLead.id) {
-            unsentLead.record.summarySentInRound = rounds;
-            unsentLead = null;
-          }
-          if (dto.history_mode === "client") chat.history = "client";
-          else if (dto.kind !== "error")
-            throw new Error(
-              "the server did not rebuild the model's input from the conversation (no history_mode in its reply): " +
-                "a case with a prior chat needs a server that does",
-            );
+        // The window and the real count the round reports (api-contract section 1); a round that reports none leaves the
+        // last ones in place, as the app keeps its last number.
+        const reading = windowReadingOf((dto as RoundResultDTO & { context?: unknown }).context);
+        if (reading) {
+          chat.reading = reading;
+          if (reading.input_tokens > 0)
+            chat.calibration = { input_tokens: reading.input_tokens, units };
         }
+        if (unsentLead && body.transcript.requests[0]?.id === unsentLead.id) {
+          unsentLead.record.summarySentInRound = rounds;
+          unsentLead = null;
+        }
+        // A server that answered without rebuilding the input from the conversation (an older one) ran the round on a
+        // chain of its own. The app falls back to that chain with such a server; an eval measures the app against
+        // today's server, so the run ends here.
+        if (dto.history_mode === "client") chat.history = "client";
+        else if (dto.kind !== "error")
+          throw new Error(
+            "the server did not rebuild the model's input from the conversation (no history_mode in its reply): " +
+              "an eval round is sent as the app sends it, and needs a server that does",
+          );
         return dto;
       };
       return gateRound(build, sendOne);
@@ -898,7 +900,7 @@ export async function driveScenario(
           });
           return { ok: false, error: `tool '${name}' is not available in this eval harness` };
         }
-        if (chat && name === "read_file") await writeChatFile();
+        if (prior && name === "read_file") await writeChatFile();
         const r = (
           recovery
             ? await recovery.execute(name, a, rounds)
@@ -939,8 +941,8 @@ export async function driveScenario(
         // calls, empty text — indistinguishable from "the model chose to do nothing", which is
         // how 24 scenarios in one campaign were recorded as capability gaps.
         if (event === "error") providerError = String(data.error ?? "unknown provider error");
-        // A case with a prior chat keeps the conversation as the chat store does: every later round is rebuilt from it.
-        if (chat) chat.turns = recordEvent(chat.turns, event, data);
+        // The conversation is kept as the chat store keeps it: every later round is rebuilt from it.
+        chat.turns = recordEvent(chat.turns, event, data);
       },
       mode: () => mode as "autopilot",
       stopped: () => opts.budget.exceeded() || stopPressed,
@@ -954,7 +956,7 @@ export async function driveScenario(
     // first message, so not for a case that continues a prior chat.
     const preload = process.env.ARTDADDY_EVAL_PRELOAD === "1" && !recovery;
     const readBlock = () => readStateBlock(stateHost);
-    const firstBlock = preload && !chat ? await readBlock() : null;
+    const firstBlock = preload && !prior ? await readBlock() : null;
     const stateBlock = !!firstBlock;
     addUserTurn(userTurn(0, scenario.prompt, { stateBlock: firstBlock ?? undefined }));
     // Each message as the app composes it: the words, plus what came with them (eval/turns.ts).
@@ -965,7 +967,7 @@ export async function driveScenario(
     await recovery?.recordClaim(finalText);
     if (providerError && !roundLimitReached) throw new Error(`provider error: ${providerError}`);
     // Multi-turn: replay each follow-up as a new user turn on the SAME runner
-    // (timeline + provider continuity carry over) before scoring the final state.
+    // (the timeline and the conversation carry over) before scoring the final state.
     const followUps =
       scenario.followUps ??
       (recovery?.jobs.some((job) => job.status === "exporting")
@@ -1023,7 +1025,7 @@ export async function driveScenario(
         : {}),
       setup,
       clocks: clocksOf(roundClocks, toolCalls),
-      ...(scenario.priorChat ? { compactions } : {}),
+      ...(scenario.priorChat || compactions.length ? { compactions } : {}),
     };
     // A wasted tool call can BE the regression, so tool errors fail the run (tier0
     // only looks at the end state, which the model usually still reaches). The
@@ -1062,7 +1064,7 @@ export async function driveScenario(
       payload: payloadOf(toolCalls),
       setup,
       clocks: clocksOf(roundClocks, toolCalls),
-      ...(scenario.priorChat ? { compactions } : {}),
+      ...(scenario.priorChat || compactions.length ? { compactions } : {}),
     };
     const empty = { passed: false, violations: [] as string[] };
     return {

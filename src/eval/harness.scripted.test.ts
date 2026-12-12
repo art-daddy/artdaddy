@@ -8,6 +8,7 @@ import path from "node:path";
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { STATE_BLOCK_MARK } from "../agent/stateBlock";
 import { catalogIdentity } from "../contract";
 import { DEFAULT_EFFORT, DEFAULT_MODEL } from "../store/chatControls";
 import {
@@ -346,7 +347,7 @@ describe("every round goes out as the app sends it, so a server that refuses a c
     expect(rounds).toHaveLength(4);
     sentAsTheAppSends(rounds);
     // The follow-up's round carries the first turn whole (its call, the call's answer, the reply), then the follow-up.
-    const [first, second] = rounds[2].transcript!.requests;
+    const [first, second] = rounds[2].transcript.requests;
     expect([first.message?.text, second.message?.text]).toEqual([
       rounds[0].round_input.user_text,
       rounds[2].round_input.user_text,
@@ -364,7 +365,7 @@ describe("every round goes out as the app sends it, so a server that refuses a c
     expect(rounds).toHaveLength(s.reference!.length);
     sentAsTheAppSends(rounds);
     // "Carry on": the conversation holds the calls that ran before Stop, each answered, then the new message.
-    const [stopped, carryOn] = rounds[1].transcript!.requests;
+    const [stopped, carryOn] = rounds[1].transcript.requests;
     const ids = (kind: string) =>
       (stopped.response ?? []).filter((p) => p.kind === kind).map((p) => p.call_id);
     expect(ids("tool_call")).toHaveLength(s.stopAfter!.calls);
@@ -424,6 +425,39 @@ describe("the model is not told which case it is in", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+});
+
+// The app reads the project for the model before the first round of a conversation (store/chat.ts): its first
+// message carries the read, in the round and in the conversation every later round is rebuilt from. A case that
+// continues a prior chat is past that message.
+describe("the app's project read rides the first message of a new conversation only", () => {
+  const withRead = async (s: Scenario, steps: Step[]) => {
+    vi.stubEnv("ARTDADDY_EVAL_PRELOAD", "1");
+    try {
+      return await drive(s, steps);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  };
+
+  it("a case without a prior chat sends it with its request, and its conversation keeps it", async () => {
+    const { result, requests } = await withRead(byId("remove_last"), [
+      { calls: [["remove_clips", { clip_ids: ["c"] }]] },
+      { text: "Removed it." },
+    ]);
+    expect(result.trace.stateBlock).toBe(true);
+    const message = requests[0].round_input.user_text!;
+    expect(message).toContain(STATE_BLOCK_MARK);
+    for (const r of requests) expect(r.transcript?.requests[0]?.message?.text).toBe(message);
+  });
+
+  it("a case with a prior chat sends none", async () => {
+    const s = byId("long_chat_keeps_first_rule");
+    const { result, requests } = await withRead(s, s.reference!);
+    expect(result.harnessError).toBeUndefined();
+    expect(result.trace.stateBlock).toBeUndefined();
+    expect(requests[0].round_input.user_text).toBe(s.prompt);
   });
 });
 
