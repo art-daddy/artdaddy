@@ -1,7 +1,8 @@
 // The real harness, offline: the real agent loop, real timeline tools and stand-ins, the real
 // oracle and records, with the model's rounds SCRIPTED (reference.ts). No network and no model is
-// reached (fetch is replaced by a spy that throws, and every test checks it was never called), so
-// this runs in the unit lane and costs nothing.
+// reached (fetch is replaced by a spy that throws, and every test checks it was never called; the
+// tests of the harness's own transport replace it with a server answering in-process), so this runs
+// in the unit lane and costs nothing.
 import { promises as fsp } from "node:fs";
 import path from "node:path";
 
@@ -9,11 +10,17 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 
 import { catalogIdentity } from "../contract";
 import { DEFAULT_EFFORT, DEFAULT_MODEL } from "../store/chatControls";
-import { EVAL_PROJECT_NAME } from "./harness";
+import {
+  EVAL_PROJECT_NAME,
+  driveScenario,
+  type CompactRequest,
+  type InferenceRequest,
+} from "./harness";
 import { runStatus } from "./oracle";
 import { Budget } from "./pricing";
 import {
   driveScripted,
+  scripted,
   type ReferenceCalls as Calls,
   type ReferenceStep as Step,
 } from "./reference";
@@ -241,6 +248,138 @@ describe("the budget cannot be blinded", () => {
     const next = await drive(byId("trim_to_2s"), [{ text: "x" }], budget);
     expect(next.requests).toEqual([]);
     expect(next.result.harnessError).toMatch(/eval stopped before a model round/);
+  });
+});
+
+// Since art-daddy/Akaru#50 round 3 (c930a0f) the server refuses a round that carries a chain the vendor keeps
+// (provider_snapshot.previous_response_id) without the conversation, before anything is claimed or sent. No app sends
+// one: the app sends every round as client history (store/chat.ts buildRound). The harness sends what the app sends, so
+// the evals measure the app's own path and such a server runs every case. Driven through the harness's own transport
+// (no scripted `send`), against that server's answers.
+describe("every round goes out as the app sends it, so a server that refuses a chain runs every case", () => {
+  const SERVER = "http://chain-refusing.invalid";
+  /** Why that server refuses a chain (server/schemas.py), sent in its validation envelope (server/errors.py). */
+  const CHAIN_REFUSED =
+    'Value error, provider_snapshot.previous_response_id is no longer continued: send the chat as history_mode "client"';
+
+  /** The server of art-daddy/Akaru#50 round 3 in-process behind fetch, with the model's answers from a script
+   *  (reference.ts scripted). A round that carries a chain without history_mode "client" is refused with its 400 before
+   *  anything runs. A chained round it runs hands back the chain the vendor now keeps, as its provider's snapshot does;
+   *  one sent as client history is rebuilt from the conversation, echoes the mode and keeps no chain. A summary
+   *  (POST /inference/compact) is its stand-in's. */
+  function chainRefusingServer(steps: readonly Step[]) {
+    const model = scripted(steps);
+    const rounds: InferenceRequest[] = [];
+    const refused: InferenceRequest[] = [];
+    const reply = (status: number, body: unknown): Response =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const route = new URL(String(input)).pathname;
+      const body = JSON.parse(String(init?.body ?? "null")) as unknown;
+      if (route === "/inference/compact")
+        return reply(200, await model.compact(body as CompactRequest));
+      if (route !== "/inference") return reply(404, { detail: { error: "not_found" } });
+      const request = body as InferenceRequest;
+      rounds.push(request);
+      const chain = (request.provider_snapshot as { previous_response_id?: unknown } | null)
+        ?.previous_response_id;
+      if (request.history_mode !== "client" && chain) {
+        refused.push(request);
+        return reply(400, {
+          detail: {
+            error: "invalid_request",
+            reason: CHAIN_REFUSED,
+            fields: [{ field: "history_mode", msg: CHAIN_REFUSED }],
+          },
+        });
+      }
+      const answer = await model.send(request);
+      return reply(200, {
+        ...answer,
+        provider_snapshot: {
+          previous_response_id: request.history_mode === "client" ? "" : `resp_${rounds.length}`,
+          auto_continue_count: 0,
+          consecutive_reasoning_exhaustions: 0,
+          last_stop_reason: "",
+          force_low_reasoning_next: false,
+        },
+      });
+    });
+    return { fetch, rounds, refused };
+  }
+
+  async function driveAgainst(scenario: Scenario, steps: readonly Step[]) {
+    const server = chainRefusingServer(steps);
+    vi.stubGlobal("fetch", server.fetch);
+    const result = await driveScenario(scenario, DEFAULT_MODEL, {
+      server: SERVER,
+      budget: new Budget(2),
+      workDir: WORK,
+    });
+    return { result, rounds: server.rounds, refused: server.refused };
+  }
+
+  /** Each round as the app sends one: the whole conversation as client history, and no chain. */
+  function sentAsTheAppSends(rounds: readonly InferenceRequest[]): void {
+    rounds.forEach((r, k) => {
+      const which = `round ${k + 1}`;
+      expect(r.history_mode, which).toBe("client");
+      expect(r.history_frames, which).toEqual([]);
+      expect(r.transcript?.requests.length, which).toBeGreaterThan(0);
+      expect(JSON.stringify(r.provider_snapshot ?? null), which).not.toMatch(/resp_/);
+    });
+  }
+
+  it("a case without a prior chat runs both its turns, every round, with no refusal", async () => {
+    const { result, rounds, refused } = await driveAgainst(byId("undo_followup"), [
+      { calls: [["set_clip_properties", { clip_ids: ["a"], opacity: 0.5 }]] },
+      { text: "It is 50% transparent." },
+      { calls: [["undo", {}]] },
+      { text: "Undone." },
+    ]);
+    expect(refused).toEqual([]);
+    expect(result.harnessError).toBeUndefined();
+    expect(result.passed).toBe(true);
+    expect(rounds).toHaveLength(4);
+    sentAsTheAppSends(rounds);
+    // The follow-up's round carries the first turn whole (its call, the call's answer, the reply), then the follow-up.
+    const [first, second] = rounds[2].transcript!.requests;
+    expect([first.message?.text, second.message?.text]).toEqual([
+      rounds[0].round_input.user_text,
+      rounds[2].round_input.user_text,
+    ]);
+    expect(first.response?.map((p) => p.kind)).toEqual(["tool_call", "tool_result", "text"]);
+    expect(first.response?.[2]).toMatchObject({ text: "It is 50% transparent." });
+  });
+
+  it("a case whose person pressed Stop carries on in the next message with no refusal", async () => {
+    const s = byId("fu_stop_then_carry_on");
+    const { result, rounds, refused } = await driveAgainst(s, s.reference!);
+    expect(refused).toEqual([]);
+    expect(result.harnessError).toBeUndefined();
+    expect(result.passed).toBe(true);
+    expect(rounds).toHaveLength(s.reference!.length);
+    sentAsTheAppSends(rounds);
+    // "Carry on": the conversation holds the calls that ran before Stop, each answered, then the new message.
+    const [stopped, carryOn] = rounds[1].transcript!.requests;
+    const ids = (kind: string) =>
+      (stopped.response ?? []).filter((p) => p.kind === kind).map((p) => p.call_id);
+    expect(ids("tool_call")).toHaveLength(s.stopAfter!.calls);
+    expect(ids("tool_result")).toEqual(ids("tool_call"));
+    expect(carryOn.message?.text).toBe(rounds[1].round_input.extra_texts?.[0]);
+  });
+
+  it("a case with a prior chat sends its summary call and its rounds the same way", async () => {
+    const s = byId("long_chat_keeps_first_rule");
+    const { result, rounds, refused } = await driveAgainst(s, s.reference!);
+    expect(refused).toEqual([]);
+    expect(result.harnessError).toBeUndefined();
+    expect(result.passed).toBe(true);
+    expect(result.trace.compactions).toMatchObject([{ outcome: "compacted", method: "summary" }]);
+    sentAsTheAppSends(rounds);
   });
 });
 

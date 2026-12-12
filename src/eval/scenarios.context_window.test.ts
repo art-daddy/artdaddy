@@ -10,7 +10,8 @@
 //     the stand-in copies from what the app sent: no model remembered it);
 //   - a plausible wrong run fails for the reason the person would give, and the other right ways pass;
 //   - a summary call that names no cost, or that fails, ends the run before any round is sent;
-//   - every other case is still sent in the chained form, and a case with a prior chat is in-app only;
+//   - every case is sent as the app sends it (client history, never a chain); a prior chat only fills the conversation
+//     before the request and alone brings read_file and the chat file, and a case with one is in-app only;
 //   - after the compaction, an idea the agent gave in its first reply is in no request the model is sent, and the
 //     real read_file reads it back from the whole chat (its "chat" input).
 import { promises as fsp } from "node:fs";
@@ -52,7 +53,7 @@ import {
   tastingChat,
 } from "./scenarios/context_window";
 import { call, repliesTo, say } from "./scenarios/steps";
-import type { Scenario, ScenarioResult } from "./types";
+import { HARNESS_UNAVAILABLE, type Scenario, type ScenarioResult } from "./types";
 
 const WORK = path.resolve("reports", "eval", `context-window-${process.pid}`);
 
@@ -349,19 +350,52 @@ describe("a round the server refuses as too long before any model call", () => {
   });
 });
 
-describe("only a case with a prior chat changes how the harness sends a round", () => {
-  it("a case without one is sent in the chained form, with no compaction", async () => {
-    const s: Scenario = ALL_SCENARIOS.find((x) => x.id === "remove_last")!;
-    const { result, requests, compactions } = await driveScripted(s, s.reference!, {
+// Every case's rounds go out as the app sends them (store/chat.ts buildRound): the whole conversation as client history,
+// through the app's gate, never a chain, which the server refuses since art-daddy/Akaru#50 round 3. Until then a case
+// without a prior chat was sent in the chained form, and this pinned that form; it now pins the app's. A prior chat only
+// fills the conversation before the request, and it alone brings read_file and the chat file.
+describe("every case is sent as the app sends it; a prior chat only fills the conversation before it", () => {
+  const remove: Scenario = ALL_SCENARIOS.find((x) => x.id === "remove_last")!;
+
+  it("a case without one sends its conversation as client history, never a chain, and compacts nothing", async () => {
+    const { result, requests, compactions } = await driveScripted(remove, remove.reference!, {
       workDir: WORK,
     });
     expect(result.passed).toBe(true);
     expect(compactions).toEqual([]);
     expect(result.trace.compactions).toBeUndefined();
+    expect(requests).toHaveLength(remove.reference!.length);
     for (const r of requests) {
-      expect(r).not.toHaveProperty("transcript");
-      expect(r).not.toHaveProperty("history_mode");
+      expect(r.history_mode).toBe("client");
+      expect(r.history_frames).toEqual([]);
+      expect(r.transcript.requests.map((q) => q.message?.text)).toEqual([remove.prompt]);
     }
+    // As the app sends a new chat's rounds: no chain at first, and none kept after a round the server rebuilt.
+    expect(requests.map((r) => r.provider_snapshot)).toEqual([null, {}, {}]);
+    // The last round's conversation holds every call before it, each with its answer, as the chat store records them.
+    expect(requests[2].transcript.requests[0].response?.map((p) => [p.kind, p.name])).toEqual([
+      ["tool_call", "get_timeline"],
+      ["tool_result", "get_timeline"],
+      ["tool_call", "remove_clips"],
+      ["tool_result", "remove_clips"],
+    ]);
+  });
+
+  it("a case without one gets no read_file its surface lacks, and no chat file to read", async () => {
+    const readChat = call("read_file", { path: "chat" });
+    const timeline = await driveScripted(remove, [readChat, say("Done.")], { workDir: WORK });
+    expect(timeline.result.trace.toolCalls[0]).toMatchObject({
+      name: "read_file",
+      ok: false,
+      error: HARNESS_UNAVAILABLE,
+    });
+    // Where the surface's read_file is the real one (documents.ts), the chat it finds is not this case's.
+    const docs = ALL_SCENARIOS.find((x) => x.id === "doc_subtitles_find_moment")!;
+    const withFiles = await driveScripted(docs, [readChat, say("Done.")], { workDir: WORK });
+    expect(withFiles.result.trace.toolCalls[0].name).toBe("read_file");
+    expect(JSON.stringify(withFiles.requests[1].round_input.tool_results)).not.toContain(
+      docs.prompt,
+    );
   });
 
   it("a case with a prior chat is in the main lane and in-app only", () => {
