@@ -44,14 +44,16 @@ afterAll(() => fsp.rm(WORK, { recursive: true, force: true }));
  *  whole conversation as client history (history_mode "client", transcript.requests, history_frames) and never a chain
  *  the vendor keeps (provider_snapshot.previous_response_id), which the server refuses since art-daddy/Akaru#50 round 3.
  *  The server rebuilds the model's input from that conversation alone, so it ends with the message of the turn the round
- *  belongs to, as that turn's first round was given it, and every call it holds is answered in it. Empty when every
- *  round is the app's. */
+ *  belongs to, as that turn's first round was given it; every call it holds is answered in it; and a round that answers
+ *  calls holds those answers in it too. (A turn's first round may also owe calls Stop left unrun, which the conversation
+ *  does not hold, as the app's does not.) Empty when every round is the app's. */
 function requestProblems(requests: readonly InferenceRequest[]): string[] {
   const problems: string[] = [];
   let message: string | undefined;
   requests.forEach((req, k) => {
     const round = `round ${k + 1}`;
-    message = req.round_input.user_text ?? req.round_input.extra_texts?.[0] ?? message;
+    const opening = req.round_input.user_text ?? req.round_input.extra_texts?.[0];
+    message = opening ?? message;
     if (req.history_mode !== "client")
       problems.push(`${round} was not sent as client history (history_mode "client")`);
     const snapshot = req.provider_snapshot as { previous_response_id?: unknown } | null;
@@ -72,6 +74,12 @@ function requestProblems(requests: readonly InferenceRequest[]): string[] {
         problems.push(
           `${round}: the conversation holds call ${String(p.call_id)} (${String(p.name)}) with no answer`,
         );
+    if (opening === undefined)
+      for (const r of req.round_input.tool_results ?? [])
+        if (!answered.has(r.call_id))
+          problems.push(
+            `${round} answers call ${r.call_id} (${r.name}), and its conversation does not`,
+          );
   });
   return problems;
 }
@@ -221,7 +229,7 @@ describe("the replay and the reason checks can fail", () => {
     expect((await replayProblems(withRef(extra))).join("\n")).toMatch(/left over/);
   });
 
-  it("fails a round sent in the chained form, one whose conversation is not its own, and one with a call unanswered", () => {
+  it("fails a round sent in the chained form, one whose conversation is not its own, and one missing an answer", () => {
     const asked = "Delete the last clip.";
     const call = {
       kind: "tool_call",
@@ -247,8 +255,9 @@ describe("the replay and the reason checks can fail", () => {
       history_frames: [],
     });
     const first = round({ user_text: asked }, asked);
+    const results = [{ call_id: "c1", name: "remove_clips", result: { ok: true } }];
     const next = (text: string, response: TranscriptPart[]) =>
-      requestProblems([first, round({ tool_results: [] }, text, response)]);
+      requestProblems([first, round({ tool_results: results }, text, response)]);
     expect(next(asked, [call, answer])).toEqual([]);
 
     const { history_mode: _mode, transcript: _chat, history_frames: _frames, ...bare } = first;
@@ -264,7 +273,15 @@ describe("the replay and the reason checks can fail", () => {
     ]);
     expect(next(asked, [call])).toEqual([
       "round 2: the conversation holds call c1 (remove_clips) with no answer",
+      "round 2 answers call c1 (remove_clips), and its conversation does not",
     ]);
+    expect(next(asked, [])).toEqual([
+      "round 2 answers call c1 (remove_clips), and its conversation does not",
+    ]);
+    // The message after a Stop owes a call that never ran, which no conversation holds: that is the app's own form.
+    const owed = { call_id: "c2", name: "split_clips", result: { ok: false } };
+    const carryOn = round({ tool_results: [owed], extra_texts: ["Carry on."] }, "Carry on.");
+    expect(requestProblems([first, carryOn])).toEqual([]);
   });
 
   it("fails a case without a prior chat whose correct run the app's gate compacts", async () => {
