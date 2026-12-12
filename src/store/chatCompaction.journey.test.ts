@@ -1534,15 +1534,21 @@ describe("an answer that stopped part-way and was paid for, while the round is t
   /** The paid answer is in the chat and on screen, in every copy of the chat written from `from` on, and in the chat
    *  reopened from the last. */
   async function keptEverywhere(turnId: string, from: number): Promise<void> {
-    holdsPaidAnswer(turnNow(turnId), "the chat");
-    holdsPaidAnswer(onScreen(turnId), "on screen");
+    // The file first: what each copy written held, as its parts' kinds, is named in the failure.
     writes()
       .slice(from)
-      .forEach((saved, i) => holdsPaidAnswer(savedTurn(saved, turnId), `copy ${i + 1} written`));
+      .forEach((saved, i) => {
+        const parts = savedTurn(saved, turnId);
+        holdsPaidAnswer(parts, `copy ${i + 1} written, holding [${partKinds(parts)}]`);
+      });
+    holdsPaidAnswer(turnNow(turnId), "the chat");
+    holdsPaidAnswer(onScreen(turnId), "on screen");
     await reopenLast();
     holdsPaidAnswer(turnNow(turnId), "the reopened chat");
     holdsPaidAnswer(onScreen(turnId), "on screen in the reopened chat");
   }
+  const partKinds = (parts: readonly TranscriptPart[]) =>
+    parts.map((p) => `${p.kind}${p.cut ? " (cut)" : ""}${p.ran ? " (charged)" : ""}`).join(", ");
 
   /** A round stopped part-way and charged 2.35 credits: its text and its card on screen, Compact and retry on offer. */
   async function paidAnswer(): Promise<{ turnId: string; from: number }> {
@@ -1634,6 +1640,38 @@ describe("an answer that stopped part-way and was paid for, while the round is t
       await keptEverywhere(turnId, from);
     },
   );
+
+  it("is still there when the answer sent again ignores Stop for a moment: a late word, then the connection drops", async () => {
+    const { turnId, from } = await paidAnswer();
+    let shown!: () => void;
+    const out = new Promise<void>((resolve) => (shown = resolve));
+    (inferRoundStreaming as Any).mockImplementationOnce(
+      (body: Body, onDelta: (d: { kind: string; text: string }) => void, signal: AbortSignal) => {
+        rounds.push(JSON.parse(JSON.stringify(body)));
+        journey.log.push("round");
+        onDelta({ kind: "text", text: REPLACEMENT[0] });
+        shown();
+        return new Promise((_resolve, reject) =>
+          signal.addEventListener("abort", () =>
+            setTimeout(() => {
+              onDelta({ kind: "text", text: REPLACEMENT[1] });
+              reject(dropped());
+            }, 0),
+          ),
+        );
+      },
+    );
+    const retrying = useChat.getState().compactAndRetry();
+    await out;
+    journey.log.push("stop");
+    await useChat.getState().stop();
+    await retrying;
+
+    expect(afterStop()).toEqual([]);
+    expect(lastTurn().parts.some((p) => p.partial)).toBe(false);
+    expect(texts(turnNow(turnId)).join("")).not.toContain(REPLACEMENT[1]);
+    await keptEverywhere(turnId, from);
+  });
 
   it("is still in the chat, its file and the reopened chat after the connection drops before the answer sent again ends", async () => {
     const { turnId, from } = await paidAnswer();
