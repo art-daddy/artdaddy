@@ -40,15 +40,15 @@ export const SCRIPTED_USAGE: Usage & { cached_tokens: number } = {
   cached_tokens: 800,
 };
 
-/** What a scripted round reports of the model's window when it was sent the whole conversation (a case with a prior
- *  chat), in the server's shape (`context`): the window the catalog gives the app's chat models, and the request's own
- *  size by the app's estimate, since no tokenizer runs here. The app's calibration then reads 1. A round sent in the
- *  chained form reports none, as before. */
+/** What a scripted round reports of the model's window when it was sent the whole conversation (as the harness sends
+ *  every round), in the server's shape (`context`): the window the catalog gives the app's chat models, and the
+ *  request's own size by the app's estimate, since no tokenizer runs here. The app's calibration then reads 1. A round
+ *  sent in the chained form, which no app sends, reports none. */
 export function scriptedContext(req: InferenceRequest): Record<string, unknown> {
   return {
     model: req.model,
     ...EVAL_CHAT_WINDOW,
-    input_tokens: historyUnits(req.transcript?.requests ?? [], req.history_frames?.length ?? 0),
+    input_tokens: historyUnits(req.transcript.requests, req.history_frames.length),
     cached_tokens: 0,
     continued: 0,
   };

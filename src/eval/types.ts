@@ -281,7 +281,8 @@ export interface PriorTurn {
   reply: string;
 }
 
-/** One compaction the app's gate ran before a model round (agent/compactor.ts), in a case with a prior chat. */
+/** One compaction the app's gate ran before a model round (agent/compactor.ts): in a chat that would fill the window,
+ *  which is a case's prior chat. */
 export interface CompactionRecord {
   /** The user turn it ran in (0 = the request) and how many model rounds had been sent before it. */
   turn: number;
@@ -348,8 +349,8 @@ export interface Trace {
    *  the edit, so a judge reading the trace does not have to infer it from the tool calls. */
   diff?: TimelineDiff;
   checks?: CheckResult[];
-  /** The compactions the app's gate ran before the run's rounds (a case with a prior chat only). Their summary
-   *  calls are counted in `usage` too. */
+  /** The compactions the app's gate ran before the run's rounds: a case with a prior chat's, and any other run's that met
+   *  one (none expected). Their summary calls are counted in `usage` too. */
   compactions?: CompactionRecord[];
 }
 
@@ -459,7 +460,7 @@ interface ScenarioBase {
   /** Intent: escape-hatch tools whose use signals a capability gap. */
   flagTools?: string[];
   /** Multi-turn: extra user messages sent SEQUENTIALLY after the first prompt
-   *  completes, on the SAME session (timeline + provider continuity carry over).
+   *  completes, on the SAME session (the timeline and the conversation carry over).
    *  The grader runs on the FINAL timeline after all turns. */
   followUps?: string[];
   /** Which tool surface the harness registers. "timeline" (default) is the
@@ -536,13 +537,12 @@ interface ScenarioBase {
    *  case that has one. The client's own runners ignore it, and the case still needs its
    *  reference. */
   inAppOnly?: string;
-  /** The conversation before the case's request, pre-filled: no model built it. The harness then
-   *  runs the app's client-owned history and its compaction gate, as the app does (store/chat.ts,
-   *  agent/compactor.ts): every round sends the whole conversation, and before each round a chat
-   *  that would fill most of the model's window is compacted (POST /inference/compact). Before the
-   *  first round the window is the one the chat's last round would have reported
-   *  (harness.ts EVAL_CHAT_WINDOW). Only the in-app harness keeps a conversation, so a case with
-   *  one is `inAppOnly`. */
+  /** The conversation before the case's request, pre-filled: no model built it. Every case's rounds go out as the
+   *  app's do (store/chat.ts, agent/compactor.ts): the whole conversation, through the gate that compacts a chat that
+   *  would fill most of the model's window (POST /inference/compact). A case with one starts with these exchanges in
+   *  its conversation, and the harness also offers read_file where its surface has none, with the chat file it reads
+   *  ("chat"). Before the first round the window is the one the chat's last round would have reported
+   *  (harness.ts EVAL_CHAT_WINDOW). Only the in-app harness keeps a conversation, so a case with one is `inAppOnly`. */
   priorChat?: () => readonly PriorTurn[];
 }
 
