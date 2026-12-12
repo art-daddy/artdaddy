@@ -1,17 +1,23 @@
-# Counts with the server's own tokenizer, for the real-server rows (realServer.spec.ts). Run with a server worktree as the
-# working directory and that server's Python:
+# Counts with the vendor's tokenizer as the server ships it, for the real-server rows (realServer.spec.ts). Run with a
+# server worktree as the working directory:
 #   python <this file> request   stdin: a Responses request (instructions, tools, input) as JSON
 #   python <this file> text      stdin: plain text
-# Prints JSON: "o200k" is what the request's text comes to in OpenAI's o200k_base tokenizer (the server's src/akaru/o200k.py),
-# the stand-in for what the vendor would report it read; "guard" is the server's own window-guard count of the request when
-# the server has one to call (null otherwise). Nothing is sent anywhere.
+# Prints {"o200k": N}: what the text comes to in OpenAI's o200k_base tokenizer, the stand-in for what the vendor would
+# report it read. Only the tokenizer's own file is loaded (src/akaru/o200k.py and its data file, standard library only),
+# never the server's package: nothing here reads the server's settings or keys, and nothing is sent anywhere.
+import importlib.util
 import json
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path.cwd()))
-
-from src.akaru import o200k  # noqa: E402
+_FILE = Path.cwd() / "src" / "akaru" / "o200k.py"
+_SPEC = importlib.util.spec_from_file_location("qa_o200k", _FILE)
+if _SPEC is None or _SPEC.loader is None:
+    sys.exit(f"no tokenizer at {_FILE}")
+o200k = importlib.util.module_from_spec(_SPEC)
+# Registered before it runs: its dataclasses look their module up by name.
+sys.modules["qa_o200k"] = o200k
+_SPEC.loader.exec_module(o200k)
 
 
 def tokens(text: str) -> int:
@@ -32,21 +38,6 @@ def texts(value, out):
                 texts(item, out)
 
 
-def guard(request):
-    try:
-        from src.akaru.context_window import request_count
-
-        return request_count(request, None)
-    except ImportError:
-        pass
-    try:
-        from src.akaru.token_estimate import request_tokens
-
-        return request_tokens(request.get("instructions"), request.get("tools"), request.get("input"))
-    except ImportError:
-        return None
-
-
 def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else "request"
     raw = sys.stdin.buffer.read().decode("utf-8")
@@ -59,7 +50,7 @@ def main() -> None:
     texts(items, parts)
     # About four tokens of framing for each message, as the vendor's chat format adds them.
     framing = 4 * (len(items) if isinstance(items, list) else 1) + 3
-    print(json.dumps({"o200k": sum(tokens(p) for p in parts) + framing, "guard": guard(request)}))
+    print(json.dumps({"o200k": sum(tokens(p) for p in parts) + framing}))
 
 
 if __name__ == "__main__":

@@ -41,7 +41,7 @@ test.skip(
 );
 
 type Seen = { path: string; status: number; body: string; ms: number };
-type Counted = { o200k: number; guard?: number | null };
+type Counted = { o200k: number };
 
 /** Count with the server's own tokenizer (lib/serverCount.py, run in a server worktree). */
 function serverCount(mode: "request" | "text", input: string): Promise<Counted> {
@@ -76,7 +76,7 @@ test.beforeAll(async () => {
       if (counting)
         vendorCounts.push(
           await serverCount("request", Buffer.concat(chunks).toString("utf8")).catch(
-            (e: unknown) => ({ o200k: NaN, guard: null, error: String(e) }),
+            (e: unknown) => ({ o200k: NaN, error: String(e) }),
           ),
         );
       res.writeHead(400, { "content-type": "application/json" });
@@ -111,7 +111,7 @@ const corsFor = (origin: string | undefined) => ({
   "access-control-allow-credentials": "true",
 });
 
-type Answered = { refused: boolean; server?: number; vendor?: number; guard?: number | null };
+type Answered = { refused: boolean; server?: number; vendor?: number; body: string };
 
 /** From now on every model round of the app goes to the real server as it is. A round the server refuses reaches the app
  *  as the server refused it; a round it lets through reaches the vendor's stand-in, which counts it, and the app is
@@ -123,9 +123,10 @@ async function viaRealServerCounted(page: Page, origin: string, log: Answered[])
     const headers = { ...req.headers() };
     delete headers.authorization;
     const before = vendorCounts.length;
+    const body = req.postData() ?? "";
     const response = await route.fetch({
       url: `${REAL}/inference/stream`,
-      postData: req.postData() ?? "",
+      postData: body,
       headers,
     });
     const text = await response.text();
@@ -135,6 +136,7 @@ async function viaRealServerCounted(page: Page, origin: string, log: Answered[])
       log.push({
         refused: frame.error_code === "context_too_long",
         server: frame.input_tokens as number,
+        body,
       });
       return route.fulfill({
         status: response.status(),
@@ -142,7 +144,7 @@ async function viaRealServerCounted(page: Page, origin: string, log: Answered[])
         body: text,
       });
     }
-    log.push({ refused: false, vendor: counted.o200k, guard: counted.guard });
+    log.push({ refused: false, vendor: counted.o200k, body });
     const answer = `Noted ${log.filter((r) => !r.refused).length}.`;
     const result = {
       kind: "text",
@@ -441,14 +443,6 @@ test("RS4: a chat at about 95% of the window, as the vendor counts it, is not re
     await qa.send("Which line opens it best?");
     await expect(qa.reply(`Noted ${n + 1}.`).or(cw.tooLongCard)).toBeVisible({ timeout: 90_000 });
     await qa.idle();
-    await test.info().attach("counts.json", {
-      body: JSON.stringify(
-        { ring, answered, compactions: compactions.map((c) => c.status) },
-        null,
-        2,
-      ),
-      contentType: "application/json",
-    });
     const last = answered.at(-1)!;
     expect(last.refused, "the last message refused by the server").toBe(false);
     expect(vendorRequests(), "the last message reached the vendor").toBe(vendorBefore + 1);
@@ -457,11 +451,51 @@ test("RS4: a chat at about 95% of the window, as the vendor counts it, is not re
       0.93 * WINDOW,
     );
     expect(last.vendor!).toBeLessThanOrEqual(WINDOW);
-    // The server's own count of the same request agrees with the vendor's to within about 2%.
-    if (typeof last.guard === "number")
-      expect
-        .soft(Math.abs(last.guard - last.vendor!) / last.vendor!, "server count vs vendor count")
-        .toBeLessThanOrEqual(0.02);
+
+    // The server's own count of that request, read from the server itself: the same request with words of a known count
+    // added is over the window, so the server refuses it with its count (free, nothing reaches the vendor); less the
+    // words, that is its count of the request. It agrees with the vendor's to within about 2%.
+    const extra = `\n${UNIT.repeat(2_000)}`;
+    const extraTokens = (await serverCount("text", extra)).o200k;
+    const padded = JSON.parse(last.body) as {
+      transcript?: { requests?: Array<{ message?: { text?: string } }> };
+    };
+    const message = padded.transcript?.requests?.at(-1)?.message;
+    if (!message) throw new Error("the last request carries no message to add to");
+    message.text = `${message.text ?? ""}${extra}`;
+    const refusal = resultFrame(
+      await (
+        await fetch(`${REAL}/inference/stream`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(padded),
+        })
+      ).text(),
+    );
+    expect(refusal.error_code, "the request with the words added is refused").toBe(
+      "context_too_long",
+    );
+    expect(vendorRequests(), "nothing more reached the vendor").toBe(vendorBefore + 1);
+    const serverCountOfLast = (refusal.input_tokens as number) - extraTokens;
+    await test.info().attach("counts.json", {
+      body: JSON.stringify(
+        {
+          ring,
+          last: { vendor: last.vendor, server: serverCountOfLast },
+          answered: answered.map(({ body: _b, ...a }) => a),
+          compactions: compactions.map((c) => c.status),
+        },
+        null,
+        2,
+      ),
+      contentType: "application/json",
+    });
+    expect
+      .soft(
+        Math.abs(serverCountOfLast - last.vendor!) / last.vendor!,
+        `the server's count ${serverCountOfLast} against the vendor's ${last.vendor}`,
+      )
+      .toBeLessThanOrEqual(0.02);
   } finally {
     counting = false;
   }
