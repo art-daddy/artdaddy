@@ -58,8 +58,10 @@ import EffortWindowPanel from "./EffortWindowPanel";
 import { TooLongActions, TooLongNotice } from "./TooLongCard";
 import {
   compactionOf,
+  endedTooLong,
   isHiddenCompaction,
   isTooLongPart,
+  shownParts,
   undoableCompaction,
 } from "../agent/compaction";
 import MessagePart from "./MessagePart";
@@ -166,7 +168,8 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   const aiStatus = useAuth((s) => s.status);
   // The context window (art-daddy/backlog#229): a compaction running, what to say about one asked for, and its actions.
   const windowChat = useChat();
-  const { compacting, compactionNote, undoCompaction, compactAndRetry, roundCredits } = windowChat;
+  const { compacting, compactionNote, undoCompaction, compactAndRetry, roundCredits, setAside } =
+    windowChat;
   const compactChatNow = windowChat.compactNow;
   const windowModel = model;
   // The ring's "Compact now" opens the dialog that asks what to keep (store/compactNow.ts is its seam).
@@ -702,7 +705,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                 />
                 <div className="min-w-0 flex-1 space-y-2">
                   {buildRows(
-                    turn.parts.filter((p) => !isHiddenCompaction(p)),
+                    shownParts(turn, setAside ?? null).filter((p) => !isHiddenCompaction(p)),
                     summaryCtx,
                     turn.status === "streaming" || turn.status === "awaiting",
                   ).map((row) => {
@@ -773,7 +776,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
               </div>
             )}
             {turn.status === "error" &&
-              (turn.parts.some(isTooLongPart) ? (
+              (endedTooLong(turn.parts) ? (
                 // Too long for this chat: compact and send it again, or carry on in a new chat.
                 <TooLongActions
                   canCompact={

@@ -66,6 +66,7 @@ import {
   LEAD_HEAD,
   TEXT_BYTES_PER_TOKEN,
   isTooLongPart,
+  shownParts,
   utf8Length,
 } from "../agent/compaction";
 import { chatCredits } from "../agent/contextWindow";
@@ -1506,6 +1507,11 @@ describe("an answer that stopped part-way and was paid for, while the round is t
   const savedTurn = (saved: Saved | undefined, id: string) =>
     saved?.requests.find((r) => r.id === id)?.response ?? [];
   const turnNow = (id: string) => useChat.getState().turns.find((t) => t.id === id)?.parts ?? [];
+  /** What the chat shows of a turn now (components/ChatView.tsx shows exactly this). */
+  const onScreen = (id: string) => {
+    const turn = useChat.getState().turns.find((t) => t.id === id);
+    return turn ? shownParts(turn, useChat.getState().setAside) : [];
+  };
   const texts = (parts: readonly TranscriptPart[]) =>
     parts.filter((p) => p.kind === "text" && !p.partial).map((p) => p.text);
 
@@ -1525,14 +1531,17 @@ describe("an answer that stopped part-way and was paid for, while the round is t
     await useChat.getState().load("p1");
   }
 
-  /** The paid answer is in the chat, in every copy of it written from `from` on, and in the chat reopened from the last. */
+  /** The paid answer is in the chat and on screen, in every copy of the chat written from `from` on, and in the chat
+   *  reopened from the last. */
   async function keptEverywhere(turnId: string, from: number): Promise<void> {
     holdsPaidAnswer(turnNow(turnId), "the chat");
+    holdsPaidAnswer(onScreen(turnId), "on screen");
     writes()
       .slice(from)
       .forEach((saved, i) => holdsPaidAnswer(savedTurn(saved, turnId), `copy ${i + 1} written`));
     await reopenLast();
     holdsPaidAnswer(turnNow(turnId), "the reopened chat");
+    holdsPaidAnswer(onScreen(turnId), "on screen in the reopened chat");
   }
 
   /** A round stopped part-way and charged 2.35 credits: its text and its card on screen, Compact and retry on offer. */
@@ -1607,6 +1616,13 @@ describe("an answer that stopped part-way and was paid for, while the round is t
       const shown = sentAgainHeldOpen(REPLACEMENT.slice(0, words));
       const retrying = useChat.getState().compactAndRetry();
       await shown;
+      // While it runs, the chat shows what it always did: the card has made way, and the text too once new words came.
+      const during = onScreen(turnId);
+      expect(during.some(isTooLongPart)).toBe(false);
+      expect(texts(during)).toEqual(words ? [] : [SHOWN.join("")]);
+      expect(during.filter((p) => p.partial).map((p) => p.text)).toEqual(
+        REPLACEMENT.slice(0, words),
+      );
       journey.log.push("stop");
       await useChat.getState().stop();
       await retrying;

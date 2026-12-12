@@ -18,7 +18,7 @@ import {
   autoCompactionAllowed,
   contextBreakdown,
   historyView,
-  isCutReply,
+  isPaidPartial,
   isTooLongPart,
   keepStreamedText,
   lastAppliedTurn,
@@ -30,6 +30,7 @@ import {
   windowReadingOf,
   type Calibration,
   type CompactionTrigger,
+  type SetAside,
   type WindowReading,
 } from "../agent/compaction";
 import { noteContextBreakdown, type BreakdownMoment } from "../agent/contextTelemetry";
@@ -187,6 +188,10 @@ interface ChatState {
   compacting: { startedAt: number; trigger: CompactionTrigger } | null;
   /** What to tell the person about a compaction they asked for that did not happen; gone with the next message. */
   compactionNote: string | null;
+  /** The answer that stopped part-way, and was paid for, that a running attempt of its round keeps out of view, as that
+   *  attempt's answer would replace it (agent/compaction.ts shownParts). The turn and its file still hold it, and it is
+   *  back in view when the attempt ends without an answer. Null when no attempt is replacing one. */
+  setAside: SetAside | null;
   /** Why no compaction can be made in this chat, in the person's words, or null when one can: the chat's model answers
    *  from a server known not to take one (an older server, which is sent the chat as it is). The compaction dialog says
    *  it and offers no Compact. */
@@ -464,7 +469,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     compactOp?.controller.abort();
     compactOp = null;
     useLiveWait.getState().clear();
-    set({ execToken: null, canRetry: false, compacting: null }); // no live execution -> its origin is no longer current
+    // No live execution -> its origin is no longer current; and an attempt it was making of a round no longer keeps the
+    // paid answer it was replacing out of view (a new message sent while that attempt waited for an approval).
+    set({ execToken: null, canRetry: false, compacting: null, setAside: null });
   }
   /** Quiesce transcript producers: retire the in-flight turn (its `emit()` halts, so no more
    *  persistSessionSoon fires) AND retire any pending load (so a stale loadClientSession can't
@@ -578,19 +585,25 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         const kind = event === "delta_text" ? "text" : "reasoning";
         const chunk = String(data?.text ?? "");
         if (!chunk) break;
-        set((s) => ({
-          turns: withLast(s.turns, (t) => {
-            // The answer of a round sent again takes the place of the text its refused attempt showed before it stopped.
-            const parts = kind === "text" ? t.parts.filter((p) => !isCutReply(p)) : t.parts;
-            const last = parts[parts.length - 1];
-            if (last && last.kind === kind && last.partial) {
-              const next = parts.slice(0, -1);
-              next.push({ ...last, text: String(last.text ?? "") + chunk });
-              return { ...t, parts: next };
-            }
-            return { ...t, parts: [...parts, { kind, text: chunk, partial: true }] };
-          }),
-        }));
+        set((s) => {
+          // The first words of a round tried again take the place, on screen only, of the text its earlier attempt showed
+          // before it stopped part-way. The turn keeps that text until the attempt's answer arrives (below).
+          const aside = s.setAside;
+          const writing =
+            kind === "text" && aside !== null && !aside.text && aside.turnId === s.turns.at(-1)?.id;
+          return {
+            ...(writing ? { setAside: { ...aside, text: true } } : {}),
+            turns: withLast(s.turns, (t) => {
+              const last = t.parts[t.parts.length - 1];
+              if (last && last.kind === kind && last.partial) {
+                const next = t.parts.slice(0, -1);
+                next.push({ ...last, text: String(last.text ?? "") + chunk });
+                return { ...t, parts: next };
+              }
+              return { ...t, parts: [...t.parts, { kind, text: chunk, partial: true }] };
+            }),
+          };
+        });
         break;
       }
       // The attempt that produced the text so far was retried or chain-reset upstream,
@@ -605,23 +618,23 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       case "reasoning_item":
       case "tool_call":
       case "tool_result":
-      case "text":
+      case "text": {
+        // An answer of the round (its text, or a tool call) is the one thing that takes the place of what an earlier
+        // attempt of it showed before it stopped part-way and was charged for, the text and its card: the attempt has
+        // completed, so nothing of the turn is kept out of view any more.
+        const answer = event === "text" || event === "tool_call";
         set((s) => ({
+          ...(answer ? { setAside: null } : {}),
           turns: withLast(s.turns, (t) => ({
             ...t,
             // Authoritative parts supersede everything streamed for this round: the round
             // result is the record, the deltas were a preview of it. ALL partials go, not
             // just this kind -- a tool-call round streams prose that never becomes a part.
-            // An answer (text, or a call) also takes the place of the text a refused attempt
-            // of the round showed before it stopped part-way.
             // `kind` is written AFTER the payload: a tool result reporting its own `kind`
             // (inspect_media, generate_video) otherwise renamed the part and it stopped being
             // a tool_result in the transcript.
             parts: [
-              ...t.parts.filter(
-                (p) =>
-                  !p.partial && !((event === "text" || event === "tool_call") && isCutReply(p)),
-              ),
+              ...t.parts.filter((p) => !p.partial && !(answer && isPaidPartial(p))),
               { ...data, kind: event },
             ],
           })),
@@ -632,6 +645,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         // part (never a token delta) and the writer coalesces, so this is cheap.
         persistCurrentSession();
         break;
+      }
       case "final":
         // The server synthesizes `final` from `last_final_text` — it repeats the
         // assistant message already delivered as a `text` part. Ignoring it keeps
@@ -1424,8 +1438,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     const wasInFlight = last?.status === "streaming" || last?.status === "awaiting";
     set(updater);
     // A turn can end with nothing authoritative behind it (Stop mid-stream), which would
-    // leave half a sentence on screen claiming to be the answer.
+    // leave half a sentence on screen claiming to be the answer. An attempt of a round that ends here without an
+    // answer also stops keeping out of view the paid answer it was replacing: the turn never lost it.
     set((s) => ({
+      setAside: null,
       turns: withLast(s.turns, (t) => ({ ...t, parts: t.parts.filter((p) => !p.partial) })),
     }));
     if (wasInFlight) stampTimelineAfter();
@@ -1451,6 +1467,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     restored: null,
     compacting: null,
     compactionNote: null,
+    setAside: null,
     compactBlocked: null,
     contextEstimate: null,
     roundCredits: null,
@@ -2166,15 +2183,18 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         attachments: 0,
       });
       // The failed attempt is replaced by the new one: its sentence is gone from the turn (the failure itself
-      // stays in the report context), so a success does not leave an error above it. Text a refused round's stream
-      // showed before it stopped part-way stays until the new attempt's answer takes its place (apply): it was read
-      // and paid for, and is never part of what the model is sent (store/chatTranscript.ts).
+      // stays in the report context), so a success does not leave an error above it. An answer that stopped part-way and
+      // was paid for is the exception, its text and its card: they stay in the turn, and in its file, until the new
+      // attempt's answer takes their place (apply), and an attempt that ends without one leaves them where they were
+      // (finishTurn). Meanwhile they are out of view as before (setAside). The text is never part of what the model is
+      // sent (store/chatTranscript.ts).
       set((s) => ({
         canRetry: false,
+        setAside: s.turns.length ? { turnId: s.turns[s.turns.length - 1].id, text: false } : null,
         turns: withLast(s.turns, (t) => ({
           ...t,
           status: "streaming",
-          parts: t.parts.filter((p) => p.kind !== "error"),
+          parts: t.parts.filter((p) => p.kind !== "error" || isPaidPartial(p)),
         })),
       }));
       rearm(currentExec);
