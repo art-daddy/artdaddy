@@ -72,9 +72,12 @@ jobs:
           done
       - name: installs, the shipped ffmpeg and the native render program
         run: |
+          # fetch-sidecars.mjs unpacks the ffmpeg .zip with `tar`, which must be Windows' own bsdtar: under Git Bash, GNU tar comes
+          # first on PATH, cannot open a .zip and reads "C:" as a remote host (run 48996994933 failed here). The client's CI runs
+          # the same script under pwsh, where System32 comes first, so it is put first here for that one command.
           for d in ../arm-c ../arm-a; do
             [ -d "$d" ] || continue
-            (cd "$d" && npm ci --no-audit --no-fund && node scripts/fetch-sidecars.mjs --only ffmpeg,ffprobe \
+            (cd "$d" && npm ci --no-audit --no-fund && PATH="/c/Windows/System32:$PATH" node scripts/fetch-sidecars.mjs --only ffmpeg,ffprobe \
               && cargo test --locked --manifest-path src-tauri/Cargo.toml --lib jobs::tests::render_sequence_real_artifact --no-run) || exit 1
           done
       - name: timed runs
