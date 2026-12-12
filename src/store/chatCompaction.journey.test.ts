@@ -1573,8 +1573,9 @@ describe("an answer that stopped part-way and was paid for, while the round is t
     );
   }
 
-  /** The round sent again streams `words` and stays open until Stop ends it. Resolves once the words are shown. */
-  function sentAgainHeldOpen(words: string[]): Promise<void> {
+  /** The next round sent streams `words` and stays open until Stop (or the project closing) ends it. Resolves once the
+   *  words are shown. */
+  function heldOpen(words: string[]): Promise<void> {
     let shown!: () => void;
     const out = new Promise<void>((resolve) => (shown = resolve));
     (inferRoundStreaming as Any).mockImplementationOnce(
@@ -1613,7 +1614,7 @@ describe("an answer that stopped part-way and was paid for, while the round is t
     "is still in the chat, its file and the reopened chat after Stop during the answer sent again, %s",
     async (_when, words) => {
       const { turnId, from } = await paidAnswer();
-      const shown = sentAgainHeldOpen(REPLACEMENT.slice(0, words));
+      const shown = heldOpen(REPLACEMENT.slice(0, words));
       const retrying = useChat.getState().compactAndRetry();
       await shown;
       // While it runs, the chat shows what it always did: the card has made way, and the text too once new words came.
@@ -1754,7 +1755,7 @@ describe("an answer that stopped part-way and was paid for, while the round is t
     await keptEverywhere(turnId, from);
   });
 
-  it("is kept when a new message is sent while the answer sent again waits for an approval", async () => {
+  it("is kept, and back in view at once, when a new message is sent while the answer sent again waits for an approval", async () => {
     useChat.setState({ mode: "default" });
     const { turnId, from } = await paidAnswer();
     sentAgain(
@@ -1764,9 +1765,27 @@ describe("an answer that stopped part-way and was paid for, while the round is t
     await useChat.getState().compactAndRetry();
     expect(useChat.getState().pending?.map((p) => p.call_id)).toEqual(["g1"]);
 
-    script = [textRound("Here is the plan, without the picture.", 61_000)];
-    await useChat.getState().send("Skip the picture.");
-    expect(lastTurn().status).toBe("done");
+    // The new message takes over from the attempt that was waiting: while its own answer is still coming, the earlier
+    // turn shows what it holds again.
+    const shown = heldOpen(["Here is the plan, "]);
+    const sending = useChat.getState().send("Skip the picture.");
+    await shown;
+    expect(lastTurn().id).not.toBe(turnId);
+    holdsPaidAnswer(onScreen(turnId), "on screen while the new message runs");
+    await useChat.getState().stop();
+    await sending;
+    await keptEverywhere(turnId, from);
+  });
+
+  it("is kept when the project is closed and opened again while the answer sent again runs", async () => {
+    const { turnId, from } = await paidAnswer();
+    const shown = heldOpen(REPLACEMENT.slice(0, 1));
+    const retrying = useChat.getState().compactAndRetry();
+    await shown;
+    (loadClientSession as Any).mockResolvedValue({ requests: [], providerSnapshot: null });
+    await useChat.getState().load("p2");
+    await retrying;
+    await reopenLast();
     await keptEverywhere(turnId, from);
   });
 
