@@ -1256,6 +1256,8 @@ describe("ChatView drop", () => {
 
     // The whole path, with no reader of the test's own: the view's reader (agent/documents.ts) attaches a PDF dropped on
     // the chat, the agent is told to read it with read_file by its reference, and read_file reads that reference.
+    // pdf.js reads the twelve pages twice, on attaching and by read_file: on CI's Windows runner the first read took
+    // about 1.85 s, past waitFor's 1 s default, so the wait for it and the test have room for a slow runner.
     it("offers a PDF dropped on the chat to read_file, by a reference read_file reads", async () => {
       __resetDocuments();
       const disk = new ProjectDisk();
@@ -1270,7 +1272,7 @@ describe("ChatView drop", () => {
       osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
 
       await waitFor(() => expect(screen.getByText("notes.pdf")).toBeInTheDocument());
-      await waitFor(() => expect(reading()).toBeNull());
+      await waitFor(() => expect(reading()).toBeNull(), { timeout: 10_000 });
       expect(importPaths).not.toHaveBeenCalled();
       expect(recordImport).not.toHaveBeenCalled();
       fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
@@ -1306,7 +1308,7 @@ describe("ChatView drop", () => {
       expect(String(reply.content)).toContain("the line of page 11");
       expect(String(reply.content)).not.toContain("the line of page 12");
       __resetDocuments();
-    });
+    }, 60_000);
   });
 
   it("attaches what the clipboard actually carried, by the shared reader", async () => {
