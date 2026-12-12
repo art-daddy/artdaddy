@@ -17,8 +17,10 @@
 // #154, round 3: drawn as it is, the first put the end card a frame later). All are branded (the watermark and the end card every export gets).
 // The change must not reach an export the streamed engine draws in more than one part: each part's producer draws only its own sources, and one
 // command drawing all of them is not always the same picture. Two projects cross a part's end with sources of other colour ranges (standard
-// then full range, full range then 10-bit HDR) and must be the streamed export, frame for frame (review of art-daddy/artdaddy#154: 31 of 62
-// frames differed in one pass). Nor an export at a frame rate that is not whole, whose streamed window of the timeline is the render's own
+// then full range, full range then 10-bit HDR) and must keep the streamed engine's parts (review of art-daddy/artdaddy#154: 31 of 62 frames
+// differed in one pass): since phase 3 (exportSegments.ts) Automatic draws them in segments at those parts, so the frames handed to the chip
+// must be the streamed export's, frame for frame, and the chip's own files as many frames at the same times, within the picture rule. Nor an
+// export at a frame rate that is not whole, whose streamed window of the timeline is the render's own
 // count of frames: a second of 4K at 29.97 and at 59.94 must be the streamed export's frames and their count (the narrow check of #154: the end
 // card came one frame later, and a frame more).
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/chipOnePass.smoke.e2e.ts
@@ -334,20 +336,29 @@ function encoding(spec: JobSpec): string[] {
   return spec.steps?.length ? spec.steps[spec.steps.length - 1] : spec.args;
 }
 
-/** The same job with the chip's encode swapped for a lossless one: the frames it decodes to are the frames handed to the encoder. */
+/** The same job with every encode on the chip swapped for a lossless one, and its file written to `file`: the frames it decodes to are the
+ *  frames handed to the encoder. The one command of a one-pass job, the final of a streamed one, each segment of a segmented one (whose join
+ *  copies what the segments encoded). */
 function lossless(spec: JobSpec, file: string): JobSpec {
   const copy = structuredClone(spec);
-  const args = [...encoding(copy)];
-  const at = args.lastIndexOf("-c:v");
   const chip = chipVideoArgs(chipState.maker, "medium");
-  expect(args[at + 1], "the job encodes on the chip").toBe(chip.codec);
-  const rate = tokens(args, chip.rate, at);
-  expect(rate, "the chip's own rate control").toBeGreaterThan(at);
-  args.splice(rate, chip.rate.length, "-preset", "ultrafast", "-qp", "0");
-  args[at + 1] = "libx264";
-  args[args.length - 1] = file;
-  if (copy.steps?.length) copy.steps[copy.steps.length - 1] = args;
-  else copy.args = args;
+  let swapped = 0;
+  const commands = [copy.args, ...(copy.steps ?? [])].map((command) => {
+    const args = [...command];
+    const at = args.lastIndexOf("-c:v");
+    if (at < 0 || args[at + 1] !== chip.codec) return args;
+    const rate = tokens(args, chip.rate, at);
+    expect(rate, "the chip's own rate control").toBeGreaterThan(at);
+    args.splice(rate, chip.rate.length, "-preset", "ultrafast", "-qp", "0");
+    args[at + 1] = "libx264";
+    swapped++;
+    return args;
+  });
+  expect(swapped, "the job encodes on the chip").toBeGreaterThan(0);
+  const last = commands[commands.length - 1];
+  last[last.length - 1] = file;
+  copy.args = commands[0];
+  if (copy.steps?.length) copy.steps = commands.slice(1);
   return copy;
 }
 
@@ -520,7 +531,12 @@ describe("a picture above 1440p the graphics chip encodes, exported in one pass"
 // The streamed engine draws an export longer than one part (exportOptions.ts STREAMED_PART_SECONDS) with several producers, each drawing only
 // its own part's sources into its own lossless intermediate. One command drawing all of them is not always the same picture: two 31-second
 // clips of different colour ranges on either side of a part's end, at one frame a second on a 4K canvas delivered at 480p, gave 31 of 62
-// other frames from frame 31 (review of art-daddy/artdaddy#154). Such an export keeps the streamed engine, and these pin it on real media.
+// other frames from frame 31 (review of art-daddy/artdaddy#154). So the one pass never takes such an export. Since phase 3 of
+// art-daddy/backlog#474 (exportSegments.ts), Automatic draws such a long export the chip encodes in segments: each of the streamed engine's parts
+// drawn by a command of its own, as its producer draws it, and encoded by the chip into a file of its own, the files joined by copying. These
+// pin it on real media: the frames handed to the chip are the streamed export's, frame for frame; the chip's own files have as many frames at
+// the same times, the first segment is the same encode of the same frames, and the picture after the join is within the picture rule (VMAF 98
+// or higher on average, no frame below 95: the owner's choice for long exports, 10 Dec 2026).
 
 /** Two clips of 31 seconds, `first` then `second`: the streamed engine draws them in two parts, a clip each. */
 const PART_PROJECTS: Project[] = [
@@ -533,9 +549,54 @@ const PART_PROJECTS: Project[] = [
 const producers = (spec: JobSpec): number =>
   [spec.args, ...(spec.steps ?? [])].filter((command) => command.includes("ffv1")).length;
 
+/** Every video frame's time in `file`, from its own packets. (A frame that carries side data, as an encode's first frame carries its encoder's
+ *  note, gets a field more in ffprobe's csv: only the time is kept.) */
+async function frameTimes(file: string): Promise<string[]> {
+  const r = await nodeRunner.run("ffprobe", [
+    "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pts_time", "-of", "csv=p=0", file,
+  ]); // prettier-ignore
+  expect(r.code, r.stderr.slice(-600)).toBe(0);
+  return r.stdout
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => line.split(",")[0]);
+}
+
+/** VMAF, PSNR and SSIM of `distorted` against `reference`, frame by frame: the mean and the lowest frame of each. */
+async function pictureScores(reference: string, distorted: string, dir: string): Promise<Rec> {
+  await fsp.mkdir(dir, { recursive: true });
+  const r = await nodeRunner.run(
+    "ffmpeg",
+    [
+      "-v", "error", "-i", distorted, "-i", reference,
+      "-lavfi", "[0:v][1:v]libvmaf=log_fmt=json:log_path=vmaf.json:feature=name=psnr|name=float_ssim:n_threads=4",
+      "-f", "null", "-",
+    ],
+    undefined,
+    dir,
+  ); // prettier-ignore
+  expect(r.code, r.stderr.slice(-800)).toBe(0);
+  const report = JSON.parse(await fsp.readFile(path.join(dir, "vmaf.json"), "utf8")) as {
+    frames: { metrics: Record<string, number> }[];
+  };
+  const summary = (name: string) => {
+    const values = report.frames.map((frame) => frame.metrics[name]);
+    return {
+      mean: values.reduce((sum, value) => sum + value, 0) / values.length,
+      min: Math.min(...values),
+    };
+  };
+  return {
+    frames: report.frames.length,
+    vmaf: summary("vmaf"),
+    psnr_y: summary("psnr_y"),
+    ssim: summary("float_ssim"),
+  };
+}
+
 describe("an export the streamed engine draws in more than one part, from sources of other colour ranges across a part's end", () => {
   for (const project of PART_PROJECTS)
-    it(`${project.name}: streamed as the engine chosen by hand streams it, frame for frame`, async () => {
+    it(`${project.name}: drawn in segments at the streamed engine's parts, the streamed export's frames handed to the chip`, async () => {
       const automatic = await exportOnce(project, "auto");
       const streamed = await exportOnce(project, "partition-pipes-v1");
 
@@ -549,36 +610,65 @@ describe("an export the streamed engine draws in more than one part, from source
       const differ = pictures.automatic.flatMap((sum, index) =>
         sum === pictures.streamed[index] ? [] : [index],
       );
+      const plan = automatic.spec.meta.plan as { stepRoles?: string[]; stepDurations?: number[] };
       const entry: Rec = {
         project: project.name,
         frames: pictures.automatic.length,
         differ: differ.length,
         firstDiffer: differ[0] ?? null,
-        automatic: automatic.spec.meta.renderTransport ?? "one pass",
+        automatic: automatic.spec.meta.renderTransport ?? "step sequence",
+        roles: plan.stepRoles ?? null,
         producers: { automatic: producers(automatic.spec), streamed: producers(streamed.spec) },
         chip: REAL,
       };
-      console.log(`[chip one pass, parts] ${JSON.stringify(entry)}`);
       manifest.push(entry);
       expect(pictures.automatic.length, "frames").toBeGreaterThan(60);
       expect(pictures.automatic.length, "as many frames").toBe(pictures.streamed.length);
       expect(differ, "the frames that differ from the streamed export's").toEqual([]);
 
-      // Automatic draws it as the streamed engine does: in more than one part, never in one command.
+      // Automatic draws it in segments, one for each of the streamed engine's parts, joined last: never in one command, and with no lossless
+      // intermediate.
       expect(producers(streamed.spec), "the streamed engine's producers").toBeGreaterThan(1);
-      expect(automatic.spec.meta.renderTransport, "Automatic: streamed").toBe("partition-pipes-v1");
-      expect(producers(automatic.spec), "Automatic: as many producers").toBe(
-        producers(streamed.spec),
-      );
+      expect(automatic.spec.meta.renderTransport, "Automatic: a sequence of steps").toBeUndefined();
+      expect(
+        plan.stepRoles,
+        "Automatic: a segment for each of the streamed engine's parts, then the join",
+      ).toEqual([...Array.from({ length: producers(streamed.spec) }, () => "segment"), "join"]);
+      expect(producers(automatic.spec), "Automatic: no lossless intermediate").toBe(0);
 
-      // Where this PC's chip encodes, its own two files: every decoded frame equal.
+      // Where this PC's chip encodes, its own two files: as many frames at the same times, the first segment the same encode of the same frames,
+      // and the picture after the join within the picture rule.
       if (REAL) {
         const chipFiles = {
           automatic: await checksums(automatic.delivered!, "v"),
           streamed: await checksums(streamed.delivered!, "v"),
         };
-        expect(chipFiles.automatic, "the chip's files").toEqual(chipFiles.streamed);
+        expect(chipFiles.automatic.length, "the chip's files: as many frames").toBe(
+          chipFiles.streamed.length,
+        );
+        expect(
+          await frameTimes(automatic.delivered!),
+          "the chip's files: every frame's time",
+        ).toEqual(await frameTimes(streamed.delivered!));
+        const first = Math.round(plan.stepDurations![0] * project.canvas.fps);
+        expect(first, "the first segment's frames").toBe(31);
+        expect(chipFiles.automatic.slice(0, first), "the first segment: the same encode").toEqual(
+          chipFiles.streamed.slice(0, first),
+        );
+        const scores = await pictureScores(
+          streamed.delivered!,
+          automatic.delivered!,
+          joinPath(ROOT, `${project.name}-picture`),
+        );
+        entry.chipDiffer = chipFiles.automatic.filter(
+          (sum, index) => sum !== chipFiles.streamed[index],
+        ).length;
+        entry.picture = scores;
+        const vmaf = scores.vmaf as { mean: number; min: number };
+        expect(vmaf.mean, "VMAF on average").toBeGreaterThanOrEqual(98);
+        expect(vmaf.min, "VMAF at the lowest frame").toBeGreaterThanOrEqual(95);
       }
+      console.log(`[chip one pass, parts in segments] ${JSON.stringify(entry)}`);
     }, 900_000);
 });
 
