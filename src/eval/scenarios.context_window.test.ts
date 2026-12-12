@@ -389,13 +389,13 @@ describe("every case is sent as the app sends it; a prior chat only fills the co
       ok: false,
       error: HARNESS_UNAVAILABLE,
     });
-    // Where the surface's read_file is the real one (documents.ts), the chat it finds is not this case's.
+    // Where the surface's read_file is the real one (documents.ts), it finds no chat: the project has no chat file.
     const docs = ALL_SCENARIOS.find((x) => x.id === "doc_subtitles_find_moment")!;
     const withFiles = await driveScripted(docs, [readChat, say("Done.")], { workDir: WORK });
-    expect(withFiles.result.trace.toolCalls[0].name).toBe("read_file");
-    expect(JSON.stringify(withFiles.requests[1].round_input.tool_results)).not.toContain(
-      docs.prompt,
-    );
+    expect(withFiles.result.trace.toolCalls[0]).toMatchObject({ name: "read_file", ok: true });
+    const reply = withFiles.requests[1].round_input.tool_results![0].result;
+    expect(reply.content).toBe("");
+    expect(String(reply.content)).not.toContain(docs.prompt);
   });
 
   it("a case with a prior chat is in the main lane and in-app only", () => {
