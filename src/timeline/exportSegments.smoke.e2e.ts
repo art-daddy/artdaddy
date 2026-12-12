@@ -1,0 +1,344 @@
+// A long export the AMD chip encodes, drawn in segments and joined by copying (exportSegments.ts, art-daddy/backlog#474 phase 3), against
+// today's streamed export of the same timeline, on the shipped ffmpeg.
+//
+// The timeline is the research's L10 in small: 34 cuts of 2 s from one moving pattern with its own sound and music under them (35 sources, so it
+// streams; 68 s, so the streamed engine draws it in two parts), branded with the watermark and the end card every export carries, its spans
+// joined end to end as a cut project's are (fix 4). Both plans are built by the planner and run as the app runs them, command by command in
+// one scratch folder: today's streamed plan with its parts written to files (the bytes the app's pipes carry), the segmented plan as built.
+//   - The frames handed to the encoder, on any machine: every chip encode swapped for a lossless one (a lossless stream decodes to exactly the
+//     frames it was given), the segments joined as the join joins them. Every decoded frame's checksum, their count and their times must be the
+//     streamed export's, and every sample of the sound.
+//   - The chip's own files, where this PC's AMD chip encodes: the same frame count, frame times, length and sound; the picture measured
+//     against the streamed export's file with ffmpeg's VMAF, PSNR and SSIM, and held to the picture rule (VMAF 98 or higher on average, no frame
+//     below 95). Frames before the first join are the same encode, so they must be identical.
+//   npx vitest run --config vitest.smoke.config.ts src/timeline/exportSegments.smoke.e2e.ts
+import { existsSync, promises as fsp } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import { ff, nodeRunner } from "../tools/__e2e";
+import { DECODED_FRAME_FIELD } from "./decodedFrames";
+import { chipVideoArgs } from "./exportEncoder";
+import { GIB, ceilingBytes } from "./exportPlan";
+import type { Timeline } from "./model";
+import { buildRenderCommand, rebuildWithin, type RenderPlan } from "./render";
+
+type Rec = Record<string, unknown>;
+
+const ROOT = path.join(os.tmpdir(), `artdaddy-segments-${Date.now()}`);
+const OUT = path.resolve(process.env.ARTDADDY_QA_SEGMENTS_OUT || "reports/qa/segments");
+const BRAND = path.resolve("src-tauri", "resources", "brand");
+const CANVAS = { width: 640, height: 360, fps: 30 };
+const CUTS = 34;
+const EACH = 2;
+
+const chip = chipVideoArgs("amd", "medium");
+
+/** Whether this PC's AMD chip encodes with the app's own arguments. */
+async function amdWorks(): Promise<boolean> {
+  await fsp.mkdir(ROOT, { recursive: true });
+  const out = path.join(ROOT, "works.mp4");
+  const r = await nodeRunner.run("ffmpeg", [
+    "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=1",
+    "-c:v", chip.codec, "-pix_fmt", chip.pixFmt, ...chip.rate, out,
+  ]); // prettier-ignore
+  await fsp.rm(out, { force: true });
+  return r.code === 0;
+}
+const REAL = await amdWorks();
+
+let pattern = "";
+let music = "";
+let endcardDuration = 0;
+
+beforeAll(async () => {
+  await fsp.mkdir(OUT, { recursive: true });
+  pattern = path.join(ROOT, "pattern.mp4");
+  await ff([
+    "-y", "-v", "error",
+    "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=40,noise=alls=8:allf=t",
+    "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000:duration=40",
+    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-pix_fmt", "yuv420p", "-g", "30",
+    "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+    "-c:a", "aac", "-b:a", "128k", "-shortest", pattern,
+  ]); // prettier-ignore
+  music = path.join(ROOT, "music.wav");
+  await ff(["-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000:duration=70", "-ac", "2", music]); // prettier-ignore
+  const probe = await nodeRunner.run("ffprobe", [
+    "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path.join(BRAND, "endcard-16x9.mp4"),
+  ]); // prettier-ignore
+  endcardDuration = Number(probe.stdout.trim());
+  expect(endcardDuration, probe.stderr).toBeGreaterThan(0);
+});
+afterAll(async () => {
+  await fsp.rm(ROOT, { recursive: true, force: true }).catch(() => undefined);
+});
+
+function timeline(): Timeline {
+  return {
+    canvas: CANVAS,
+    tracks: [
+      {
+        id: "video",
+        kind: "video",
+        z: 0,
+        clips: Array.from({ length: CUTS }, (_, index) => ({
+          id: `cut${index}`,
+          kind: "video",
+          media_ref: pattern,
+          source_in: (index * 7) % 30,
+          source_out: ((index * 7) % 30) + EACH,
+          timeline_in: index * EACH,
+          timeline_out: (index + 1) * EACH,
+        })),
+      },
+      {
+        id: "music",
+        kind: "audio",
+        z: 1,
+        clips: [
+          {
+            id: "song",
+            kind: "audio",
+            media_ref: music,
+            source_in: 0,
+            source_out: CUTS * EACH,
+            timeline_in: 0,
+            timeline_out: CUTS * EACH,
+            volume: 0.5,
+          },
+        ],
+      },
+    ],
+  } as unknown as Timeline;
+}
+
+/** The options a deliverable gets on a PC whose AMD chip passed its test, its sources answered as decoding without see-through areas. */
+function deliverable(segments: boolean): Rec {
+  return {
+    engine: "auto",
+    mode: "fast",
+    chip: "amd",
+    quality: "medium",
+    lean: {
+      zoom: true,
+      fades: true,
+      dip: true,
+      stills: true,
+      grade: true,
+      decoders: true,
+      opaque: new Map([[pattern, true]]),
+    },
+    branding: {
+      watermark: path.join(BRAND, "watermark-16x9.png"),
+      endcard: path.join(BRAND, "endcard-16x9.mp4"),
+      endcardDuration,
+    },
+    ...(segments ? {} : { segments: false }),
+  };
+}
+
+const sequence = (args: readonly string[], seq: readonly string[], from = 0): number => {
+  for (let i = from; i + seq.length <= args.length; i++)
+    if (seq.every((token, offset) => args[i + offset] === token)) return i;
+  return -1;
+};
+
+/** A command with the chip's encode swapped for a lossless one; a command that does not encode on the chip as it is. */
+function lossless(args: readonly string[]): string[] {
+  const out = [...args];
+  const at = out.lastIndexOf("-c:v");
+  if (at < 0 || out[at + 1] !== chip.codec) return out;
+  const rate = sequence(out, chip.rate, at);
+  expect(rate, "the chip's own rate control").toBeGreaterThan(at);
+  out.splice(rate, chip.rate.length, "-preset", "ultrafast", "-qp", "0");
+  out[at + 1] = "libx264";
+  return out;
+}
+
+/** Runs a plan's commands one after another in a folder of its own, as the app's step sequence does: the streamed plan's sound, producers (each
+ *  writes its part to a file, the bytes the app's pipe carries) and final; the segmented plan's sound, segments and join. */
+async function runPlan(plan: RenderPlan, dir: string, swap: boolean): Promise<void> {
+  await fsp.mkdir(dir, { recursive: true });
+  for (const file of plan.assFiles) await fsp.writeFile(path.join(dir, file.name), file.content);
+  const commands = [
+    ...(plan.audio ? [plan.audio.args] : []),
+    ...(plan.steps ?? []).map((step) => step.args),
+    plan.args,
+  ];
+  for (const command of commands) {
+    const args = swap ? lossless(command) : [...command];
+    const r = await nodeRunner.run("ffmpeg", args, undefined, dir);
+    expect(r.code, `${args.slice(-1)[0]}: ${r.stderr.slice(-1500)}`).toBe(0);
+  }
+}
+
+async function frames(file: string, stream: "v" | "a"): Promise<string[]> {
+  const r = await nodeRunner.run("ffmpeg", [
+    "-v", "error", "-threads", "0", "-i", file, "-map", `0:${stream}:0`, "-f", "framemd5", "-",
+  ]); // prettier-ignore
+  expect(r.code, r.stderr.slice(-600)).toBe(0);
+  return r.stdout
+    .split(/\r?\n/)
+    .filter((line) => line && !line.startsWith("#"))
+    .map((line) => line.split(",").at(-1)!.trim());
+}
+
+/** Every video frame's time, from the file's own packets. (A frame that carries side data, as an encode's first frame carries its encoder's
+ *  note, gets a field more in ffprobe's csv: only the time is kept.) */
+async function times(file: string): Promise<string[]> {
+  const r = await nodeRunner.run("ffprobe", [
+    "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pts_time", "-of", "csv=p=0", file,
+  ]); // prettier-ignore
+  expect(r.code, r.stderr.slice(-600)).toBe(0);
+  return r.stdout
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => line.split(",")[0]);
+}
+
+async function duration(file: string): Promise<number> {
+  const r = await nodeRunner.run("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file]); // prettier-ignore
+  return Number(r.stdout.trim());
+}
+
+/** VMAF, PSNR and SSIM of `distorted` against `reference`, per frame: the mean and the lowest frame of each. */
+async function scores(reference: string, distorted: string, dir: string): Promise<Rec> {
+  const log = path.join(dir, "vmaf.json");
+  const r = await nodeRunner.run(
+    "ffmpeg",
+    [
+      "-v", "error", "-i", distorted, "-i", reference,
+      "-lavfi", `[0:v][1:v]libvmaf=log_fmt=json:log_path=vmaf.json:feature=name=psnr|name=float_ssim:n_threads=4`,
+      "-f", "null", "-",
+    ],
+    undefined,
+    dir,
+  ); // prettier-ignore
+  expect(r.code, r.stderr.slice(-800)).toBe(0);
+  const report = JSON.parse(await fsp.readFile(log, "utf8")) as {
+    frames: { metrics: Record<string, number> }[];
+  };
+  const of = (name: string) => report.frames.map((frame) => frame.metrics[name]);
+  const summary = (values: number[]) => ({
+    mean: values.reduce((sum, value) => sum + value, 0) / values.length,
+    min: Math.min(...values),
+  });
+  return {
+    frames: report.frames.length,
+    vmaf: summary(of("vmaf")),
+    psnr_y: summary(of("psnr_y")),
+    ssim: summary(of("float_ssim")),
+  };
+}
+
+describe("a long export the AMD chip encodes, in segments", () => {
+  it("is planned in today's two parts, as a sound step, two segments and a join", () => {
+    const plan = buildRenderCommand(timeline(), path.join(ROOT, "plan.mp4"), deliverable(true));
+    expect(plan.segments).toEqual({ count: 2, frames: [1020, 1020] });
+    expect(plan.steps?.map((step) => step.role)).toEqual(["audio", "segment", "segment"]);
+    const streamed = buildRenderCommand(
+      timeline(),
+      path.join(ROOT, "plan.mp4"),
+      deliverable(false),
+    );
+    expect(streamed.transport).toBe("partition-pipes-v1");
+    expect(streamed.steps?.length).toBe(2);
+  });
+
+  it("hands the encoder the streamed export's frames, at its times, with its sound, its clips decoded on the threads a PC with room gives them", async () => {
+    const dir = path.join(ROOT, "lossless");
+    // As the app plans it on a PC with room: the clips' sources described as the export's load describes them, the plan built again under the
+    // export's memory ceiling (render.ts `planned`), so each segment's clip decoders take the threads the decoder budget gives them.
+    const described = timeline() as unknown as { tracks: { kind: string; clips: Rec[] }[] };
+    for (const clip of described.tracks[0].clips)
+      clip[DECODED_FRAME_FIELD] = { width: CANVAS.width, height: CANVAS.height, pixFmt: "yuv420p" };
+    const plain = buildRenderCommand(
+      described as unknown as Timeline,
+      path.join(dir, "segmented", "film.mp4"),
+      deliverable(true),
+    );
+    const segmented = rebuildWithin(plain, ceilingBytes(16 * GIB))!;
+    const streamed = buildRenderCommand(
+      timeline(),
+      path.join(dir, "streamed", "film.mp4"),
+      deliverable(false),
+    );
+    expect(segmented.segments?.count).toBe(2);
+    // Each clip's decoder: one thread as its producer has, and more under the ceiling (none named: ffmpeg's own count).
+    const oneThreadClips = (plan: RenderPlan) =>
+      (plan.steps ?? [])
+        .filter((step) => step.role === "segment")
+        .flatMap((step) =>
+          step.args.flatMap((arg, at) =>
+            arg === "-i" && step.args[at + 1] === pattern && step.args[at - 2] === "-threads:v"
+              ? [step.args[at - 1]]
+              : arg === "-i" && step.args[at + 1] === pattern
+                ? ["ffmpeg's own"]
+                : [],
+          ),
+        );
+    expect(new Set(oneThreadClips(plain)), "the producer's one thread a clip").toEqual(
+      new Set(["1"]),
+    );
+    expect(oneThreadClips(segmented).length, "every clip").toBe(CUTS);
+    expect(oneThreadClips(segmented), "more threads a clip under the ceiling").not.toContain("1");
+    await runPlan(segmented, path.join(dir, "segmented"), true);
+    await runPlan(streamed, path.join(dir, "streamed"), true);
+    const a = path.join(dir, "segmented", "film.mp4");
+    const b = path.join(dir, "streamed", "film.mp4");
+    const pictures = { segmented: await frames(a, "v"), streamed: await frames(b, "v") };
+    // The video's frames, then the end card's.
+    const expected = CUTS * EACH * CANVAS.fps + Math.ceil(endcardDuration * CANVAS.fps - 1e-6);
+    expect(pictures.streamed.length, "the streamed export's frames").toBe(expected);
+    expect(pictures.segmented.length, "as many frames").toBe(expected);
+    const differ = pictures.segmented.flatMap((sum, index) =>
+      sum === pictures.streamed[index] ? [] : [index],
+    );
+    expect(differ, "the frames handed to the encoder that differ").toEqual([]);
+    expect(await times(a), "every frame at the streamed export's time").toEqual(await times(b));
+    expect(await frames(a, "a"), "every sample of the sound").toEqual(await frames(b, "a"));
+    expect(await duration(a)).toBeCloseTo(await duration(b), 3);
+  }, 900_000);
+
+  it.runIf(REAL)(
+    "on this PC's AMD chip: the same frames, times, length and sound, and the picture within the picture rule",
+    async () => {
+      const dir = path.join(ROOT, "chip");
+      const a = path.join(dir, "segmented", "film.mp4");
+      const b = path.join(dir, "streamed", "film.mp4");
+      const segmented = buildRenderCommand(timeline(), a, deliverable(true));
+      const streamed = buildRenderCommand(timeline(), b, deliverable(false));
+      await runPlan(segmented, path.join(dir, "segmented"), false);
+      await runPlan(streamed, path.join(dir, "streamed"), false);
+      const pictures = { segmented: await frames(a, "v"), streamed: await frames(b, "v") };
+      expect(pictures.segmented.length, "as many frames").toBe(pictures.streamed.length);
+      expect(await times(a), "every frame at the streamed export's time").toEqual(await times(b));
+      expect(await frames(a, "a"), "every sample of the sound").toEqual(await frames(b, "a"));
+      expect(await duration(a)).toBeCloseTo(await duration(b), 3);
+      // Before the first join the segment is the same encode of the same frames.
+      const first = segmented.segments!.frames[0];
+      expect(pictures.segmented.slice(0, first), "the frames before the first join").toEqual(
+        pictures.streamed.slice(0, first),
+      );
+      const measured = await scores(b, a, dir);
+      const differ = pictures.segmented.filter(
+        (sum, index) => sum !== pictures.streamed[index],
+      ).length;
+      const entry = {
+        frames: pictures.segmented.length,
+        differ,
+        bytes: { segmented: (await fsp.stat(a)).size, streamed: (await fsp.stat(b)).size },
+        ...measured,
+      };
+      console.log(`[segments, AMD] ${JSON.stringify(entry)}`);
+      await fsp.writeFile(path.join(OUT, "chip.json"), JSON.stringify(entry, null, 2));
+      expect((measured.vmaf as Rec).mean, "VMAF on average").toBeGreaterThanOrEqual(98);
+      expect((measured.vmaf as Rec).min, "VMAF at the lowest frame").toBeGreaterThanOrEqual(95);
+      expect(existsSync(a)).toBe(true);
+    },
+    900_000,
+  );
+});
