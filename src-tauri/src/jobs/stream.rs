@@ -12,6 +12,7 @@ use shared_child::SharedChild;
 mod pipe;
 mod output;
 mod activity;
+pub(super) mod group;
 
 pub(super) type StartGuard = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 pub(super) type Registry = Arc<Mutex<HashMap<(String, u32), Arc<Control>>>>;
