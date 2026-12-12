@@ -280,6 +280,12 @@ function recordEvent(turns: Turn[], event: string, data: Record<string, unknown>
   return parts ? [...turns.slice(0, -1), { ...last, parts }] : turns;
 }
 
+/** A tool's result as the harness records it: without the frames it showed (`frame_refs`). The harness collects none of
+ *  the loop's attachments and sends no frames (`history_frames` is empty), and a frame the conversation names without its
+ *  picture is one the server tells the model was left out, to be asked for again, which no app round says of a result
+ *  it just showed. Without them, the model reads the result as the round's own tool output carries it. */
+const withoutFrames = ({ frame_refs: _frames, ...part }: Record<string, unknown>) => part;
+
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === "object" && !Array.isArray(v);
 const countOf = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
@@ -941,8 +947,13 @@ export async function driveScenario(
         // calls, empty text — indistinguishable from "the model chose to do nothing", which is
         // how 24 scenarios in one campaign were recorded as capability gaps.
         if (event === "error") providerError = String(data.error ?? "unknown provider error");
-        // The conversation is kept as the chat store keeps it: every later round is rebuilt from it.
-        chat.turns = recordEvent(chat.turns, event, data);
+        // The conversation is kept as the chat store keeps it (a result without the frames no round sends): every later
+        // round is rebuilt from it.
+        chat.turns = recordEvent(
+          chat.turns,
+          event,
+          event === "tool_result" ? withoutFrames(data) : data,
+        );
       },
       mode: () => mode as "autopilot",
       stopped: () => opts.budget.exceeded() || stopPressed,

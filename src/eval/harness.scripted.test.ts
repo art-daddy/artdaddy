@@ -478,6 +478,41 @@ describe("the app's project read rides the first message of a new conversation o
   });
 });
 
+// The harness sends no pictures (history_frames is empty, as it attaches none of the loop's). A frame the conversation
+// names without its picture is one the server tells the model was left out, to be asked for again: so a result that
+// showed frames is recorded without them, and the model reads it as the round's own tool output carries it.
+describe("a result that showed pictures is recorded without them, since no round carries pictures", () => {
+  it("names no frame in the conversation, and the model reads the same result either way", async () => {
+    const framed: Scenario = {
+      ...byId("remove_last"),
+      faults: [
+        {
+          tool: "get_timeline",
+          times: 1,
+          reply: () => ({
+            ok: true,
+            clips: 3,
+            _attachments: [{ kind: "image", path: "inspect/frame_30.jpg", caption: "frame 30" }],
+          }),
+        },
+      ],
+    };
+    const { result, requests } = await drive(framed, [
+      { calls: [["get_timeline", {}]] },
+      { calls: [["remove_clips", { clip_ids: ["c"] }]] },
+      { text: "Removed it." },
+    ]);
+    expect(result.harnessError).toBeUndefined();
+    const [answer] = (requests[1].transcript.requests[0].response ?? []).filter(
+      (p) => p.kind === "tool_result",
+    );
+    expect(answer).not.toHaveProperty("frame_refs");
+    expect(answer.model_result).toEqual(requests[1].round_input.tool_results![0].result);
+    expect(answer.model_result).not.toHaveProperty("_attachments");
+    expect(requests[1].history_frames).toEqual([]);
+  });
+});
+
 // The studio cases a look decides: graded on the outcome, so the free look and the paid one both
 // pass where both can know the answer, and only a look that can know it passes where one cannot.
 describe("the look cases are graded on the outcome, not the route", () => {
