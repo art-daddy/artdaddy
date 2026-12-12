@@ -1,0 +1,137 @@
+// Long exports in segments (art-daddy/backlog#474, phase 3): which exports the streamed engine's parts are each encoded by the graphics chip
+// into a file of their own and joined by copying, instead of being written losslessly into one pipe that one final command reads back and
+// encodes. Pure: nothing here builds a command, reads the PC or starts anything (render.ts builds the segments; the app process runs them as a
+// plain sequence of steps, jobs.rs).
+//
+// What a segment changes and what it does not (the choice of 10 Dec 2026 for art-daddy/backlog#474: all long videos faster, a difference
+// nobody can see): every segment is today's part, drawn by today's builder over today's frames, and handed to the chip exactly as today's
+// final hands those frames to it; the sound is today's one continuous mix, encoded once. Each segment is its own encode, so it starts on a
+// key frame of its own: from the first join on, every frame is the chip's encode of the same picture with another rhythm of key frames,
+// measured at 45.1 dB PSNR on average and 42.4 dB at the lowest frame against the single encode (AMD, 10 Dec 2026). The frames, their times,
+// the length and the sound are today's.
+
+import type { ChipMaker } from "./exportEncoder";
+import { STREAMED_PART_SECONDS } from "./exportOptions";
+
+/** The makers whose chip encodes segments. The picture difference a join makes was measured on AMD only; NVIDIA and Intel encode with other
+ *  rate control and B-frames, and join the list once their difference is measured on such a PC. */
+export const SEGMENT_MAKERS: readonly ChipMaker[] = ["amd"];
+
+/** The most the segments and the sound of one export may take in its scratch, in bytes. The app process gives an export's scratch 20 GB,
+ *  18 GB of it for files (jobs.rs `EXPORT_SCRATCH_LIMIT_BYTES`), and refuses a step that starts with the scratch past it; this keeps a
+ *  third of it free for what the estimate cannot see. */
+export const SEGMENT_SCRATCH_BYTES = 12_000_000_000;
+
+/** What a segment's picture is counted at for the scratch, in bits per delivered pixel: the chip's files at the app's quality measured 0.13
+ *  (the lab's 10- and 60-minute edits of busy footage, 611 MB and 3.5 GB), counted at more than twice that so grainy footage fits too. */
+export const SEGMENT_BITS_PER_PIXEL = 0.3;
+
+/** One second of today's continuous sound as the segments' sound step writes it: lossless 64-bit samples, two channels at 48 kHz. */
+export const SOUND_BYTES_PER_SECOND = 48_000 * 2 * 8;
+
+/** What the rule reads about one export, as its planner knows it. */
+export interface SegmentFacts {
+  /** The engine policy the export asked for: only the Automatic one segments, never an engine chosen by hand. */
+  readonly policy: string;
+  /** Whether today's planner streams this export (render.ts `planRenderCommand`). */
+  readonly streamed: boolean;
+  /** How many parts today's streamed engine draws it in (one producer each). */
+  readonly parts: number;
+  /** Built frugal (ExportOptions `frugal`): today's lean command, never segmented. */
+  readonly frugal: boolean;
+  /** A look at one frame (a frame window), not an export. */
+  readonly look: boolean;
+  /** The lean render paths: absent (`none`: a working render, a clip exported on its own), a plain Try again (`plain`), or on (`on`, a
+   *  whole-timeline deliverable from the Export dialog, the chat or MCP). */
+  readonly lean: "none" | "plain" | "on";
+  /** Cut at a length shorter than the timeline (ExportOptions `maxDurationSec`). */
+  readonly capped: boolean;
+  /** The export's door switched segments off (ExportOptions `segments: false`). */
+  readonly switchedOff: boolean;
+  /** Who makes the file: the graphics chip or the processor. */
+  readonly encoder: "chip" | "processor";
+  /** The chip's maker, when the chip makes it. */
+  readonly maker: ChipMaker | null;
+  /** The whole frames a second the render counts (the canvas's rate cut to a whole number). */
+  readonly fps: number;
+  /** The frames a second of the delivered file. */
+  readonly outFps: number;
+  /** The frames of the export's window (render.ts `streamedWindow`). */
+  readonly frames: number;
+  /** The delivered picture. */
+  readonly width: number;
+  readonly height: number;
+  /** Whether the export has sound. */
+  readonly sound: boolean;
+}
+
+/** Why an export keeps today's path; null when it is drawn in segments. One word per rule, checked in this order. */
+export type SegmentRefusal =
+  | "switched_off"
+  | "policy"
+  | "look"
+  | "frugal"
+  | "capped"
+  | "not_lean"
+  | "plain"
+  | "not_streamed"
+  | "one_part"
+  | "short"
+  | "processor"
+  | "maker"
+  | "frame_rate"
+  | "scratch";
+
+/** The scratch an export's segments and sound are counted at, in bytes (see SEGMENT_BITS_PER_PIXEL and SOUND_BYTES_PER_SECOND). */
+export function segmentScratchBytes(
+  facts: Pick<SegmentFacts, "frames" | "fps" | "width" | "height" | "sound">,
+): number {
+  const picture = (facts.frames * facts.width * facts.height * SEGMENT_BITS_PER_PIXEL) / 8;
+  const sound = facts.sound ? (facts.frames / facts.fps) * SOUND_BYTES_PER_SECOND : 0;
+  return Math.ceil(picture + sound);
+}
+
+/** Why this export keeps today's path, or null when its streamed parts are each encoded by the chip and joined by copying. Only a long export
+ *  (over one part's STREAMED_PART_SECONDS) is segmented: the owner's choice was for long videos, one part has nothing to join, and fix 2
+ *  already draws a 4K picture the chip encodes in one pass; a shorter export the streamed engine draws in several parts for its many sources
+ *  keeps today's frames. The processor never segments: x264 is that export's slowest stage, and its bits run across a join (lookahead). A
+ *  frame-rate change is left alone, because each segment would change its rate from its own start. */
+export function segmentRefusal(facts: SegmentFacts): SegmentRefusal | null {
+  if (facts.switchedOff) return "switched_off";
+  if (facts.policy !== "auto") return "policy";
+  if (facts.look) return "look";
+  if (facts.frugal) return "frugal";
+  if (facts.capped) return "capped";
+  if (facts.lean === "none") return "not_lean";
+  if (facts.lean === "plain") return "plain";
+  if (!facts.streamed) return "not_streamed";
+  if (!(facts.parts > 1)) return "one_part";
+  if (!(facts.frames > facts.fps * STREAMED_PART_SECONDS)) return "short";
+  if (facts.encoder !== "chip") return "processor";
+  const measured: readonly (ChipMaker | null)[] = SEGMENT_MAKERS;
+  if (!measured.includes(facts.maker)) return "maker";
+  if (!(Number.isInteger(facts.fps) && facts.fps > 0 && facts.outFps === facts.fps))
+    return "frame_rate";
+  const scratch = segmentScratchBytes(facts);
+  if (!(Number.isFinite(scratch) && scratch <= SEGMENT_SCRATCH_BYTES)) return "scratch";
+  return null;
+}
+
+/** The scratch file a segment is written to, and the prefix of the files its command reads (its graph, its short input paths, its captions). */
+export function segmentFile(index: number): string {
+  return `seg${index}.nut`;
+}
+export function segmentPrefix(index: number): string {
+  return `seg${index}_`;
+}
+
+/** The list the join reads (the concat demuxer): every segment in order, each with its exact length, its frames over the render's rate, as
+ *  today's final lists its parts, so frame k of the export is at k / fps after the join whatever each segment's file says. */
+export function segmentsConcat(
+  segments: readonly { name: string; frames: number }[],
+  fps: number,
+): string {
+  return `ffconcat version 1.0\n${segments
+    .map((segment) => `file '${segment.name}'\nduration ${(segment.frames / fps).toFixed(9)}`)
+    .join("\n")}\n`;
+}

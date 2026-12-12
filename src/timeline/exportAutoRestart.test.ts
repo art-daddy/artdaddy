@@ -1915,3 +1915,215 @@ describe("the app's own restart is cancelled at once, whatever its new attempt i
     expect(t.jobs.submitted, "the new attempt was not started after the Cancel").toHaveLength(1);
   });
 });
+
+// art-daddy/backlog#474, phase 3: a long export the AMD chip encodes is drawn in segments (exportSegments.ts), each of today's parts encoded by the
+// chip into a file of its own and joined by copying. When it stops, what the app starts again is today's: a stop at the memory cap starts it again
+// once on today's streamed command (its frugal build), a failure of the chip starts it again once on the processor (x264, streamed), and the
+// person's Try again after any other failure is today's command, never in segments. What the app process is handed for each is held to what
+// staging (c9f79d60) hands it for the same edit and the same stop, captured on staging's code by these same journeys. The app process is played.
+describe("a long export drawn in segments, when it stops", () => {
+  const PEAK = 3_865_470_566;
+  const OWN_CEILING = `${resident(PEAK)}native render failed: render resident memory budget exceeded: sampled=${PEAK}, limit=3758096384\n`;
+  const DRIVER_ERROR =
+    "native render failed: [h264_amf @ 0000028f] Error submitting video frame to the encoder\n";
+  const FILTER_ERROR = "native render failed: Error while filtering: Invalid argument\n";
+  const FPS = 30;
+  const block = (frame: number, outMs: number, speed = 1, last = false): string =>
+    `frame=${frame}\nfps=${FPS}\nout_time_us=${Math.round(outMs * 1000)}\nspeed=${speed}x\nprogress=${last ? "end" : "continue"}\n`;
+  const mark = (step: number): string => `artdaddy_step=${step}\n`;
+
+  beforeEach(() => {
+    vi.mocked(findChip).mockImplementation(async (sizeClass) => ({
+      chip: {
+        maker: "amd",
+        adapter: { maker: "amd", device: "test", driver: "0" },
+        sizeClass,
+        ok: true,
+        result: "passed",
+        ssimMilli: 0,
+        ms: 0,
+      },
+      events: [],
+    }));
+  });
+  afterEach(() => {
+    vi.mocked(findChip).mockImplementation(async () => ({ chip: null, events: [] }));
+  });
+
+  /** 41 cuts of 2 s (82 s at 30 fps): 41 sources, so the Automatic engine streams it in two of its parts, and the chip's export of it is drawn
+   *  in segments: its sound, two segments of 1,230 frames, the join. */
+  async function longEdit() {
+    const t = await setup();
+    // A job of several commands writes the file its last command makes: the staged file the export was handed.
+    t.jobs.onStart = (spec) => t.fs.writeTextFile(String(spec.meta.stagePath), "a whole video");
+    await addClipsTool(
+      {
+        entries: Array.from({ length: 40 }, (_, index) => ({
+          media_ref: "a.mp4",
+          timeline_in: 60 * (index + 1),
+          timeline_out: 60 * (index + 2),
+        })),
+      },
+      t.nextPage(),
+    );
+    const first = await t.exportNow();
+    await flush();
+    expect(first.ok, JSON.stringify(first)).toBe(true);
+    expect((t.jobs.submitted[0].meta.plan as Any).stepRoles).toEqual([
+      "audio",
+      "segment",
+      "segment",
+      "join",
+    ]);
+    return { t, first: first.job_id as string };
+  }
+  /** What the app process is handed for a job: its commands and the files staged for them, the staging file's random part set aside, hashed. */
+  const handed = (
+    t: Awaited<ReturnType<typeof setup>>,
+    spec: (typeof t.jobs.submitted)[number],
+  ) => {
+    const unstaged = (text: string) => text.replace(/\.[a-z0-9]{1,6}\.partial/g, ".X.partial");
+    const at = spec.cwd ? `${joinPath(spec.cwd)}/` : null;
+    const files = at
+      ? [...t.fs.files.entries()]
+          .filter(([key]) => key.startsWith(at))
+          .map(([key, value]) => `${key.slice(at.length)}\n${unstaged(String(value))}`)
+          .sort()
+      : [];
+    const text = JSON.stringify([unstaged(JSON.stringify([spec.args, spec.steps ?? []])), files]);
+    return createHash("sha256").update(text).digest("hex");
+  };
+  /** The app process reports the sound made, and the first segment started with no picture yet. */
+  const afterSound = (t: Awaited<ReturnType<typeof setup>>, id: string) =>
+    t.jobs.stdout(id, mark(0) + block(0, 82_000, 40, true) + mark(1) + block(0, 0, 0));
+  /** The app process reports the sound made and the first 300 pictures of the first segment (12 % of them): early in the export. */
+  const early = (t: Awaited<ReturnType<typeof setup>>, id: string) =>
+    t.jobs.stdout(id, mark(0) + block(0, 82_000, 40, true) + mark(1) + block(300, 10_000, 6));
+  /** ... and on: the first segment made, and 600 pictures of the second (74 % of them). */
+  const late = (t: Awaited<ReturnType<typeof setup>>, id: string) =>
+    t.jobs.stdout(id, block(1230, 41_000, 6, true) + mark(2) + block(600, 20_000, 6));
+  /** The sound and both segments made, and the join halfway: it copies the segments into the file and encodes the sound. */
+  const inTheJoin = (t: Awaited<ReturnType<typeof setup>>, id: string) =>
+    t.jobs.stdout(
+      id,
+      mark(0) +
+        block(0, 82_000, 40, true) +
+        mark(1) +
+        block(1230, 41_000, 6, true) +
+        mark(2) +
+        block(1230, 41_000, 6, true) +
+        mark(3) +
+        block(1230, 41_000, 20),
+    );
+
+  /** What staging (c9f79d60) hands the app process for the same edit, after the same stop, captured on staging's code by these journeys (the
+   *  segments left out of them, which staging does not draw): the frugal build after a memory stop, the processor's after the chip's failure,
+   *  and the person's Try again after another failure. */
+  const STAGING_FRUGAL = "f2de36c3ff2631d0dd90ea5388cbd35625a5d82d0c158524d2504d123991f7eb";
+  const STAGING_PROCESSOR = "566c90dc990e7d6568b2b0ef4f3999588afba2eed4b187e773ad9a265dccc84c";
+  const STAGING_TRY_AGAIN = "1f0c148bd68937131d3470e908e23d63d42aac82581a5378a222388a57a30089";
+
+  it.each([
+    ["at its own memory ceiling early", () => OWN_CEILING, early],
+    ["with the PC short of memory early", () => SHORT, early],
+    // The sound runs first and makes no picture: the stop is as early as an export's can be (art-daddy/artdaddy#170 review, B1).
+    [
+      "at its own memory ceiling right after its sound, before its first picture",
+      () => OWN_CEILING,
+      afterSound,
+    ],
+  ])(
+    "stopped %s, it starts again once by itself on today's streamed command, byte for byte staging's, with a memory restart's words",
+    async (_how, stderr, upTo) => {
+      const { t, first } = await longEdit();
+      upTo(t, first);
+      t.jobs.exit(first, -1, stderr());
+      await flush(40);
+      expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+      expect(t.jobs.submitted).toHaveLength(2);
+      const again = t.jobs.submitted[1];
+      expect((again.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
+      expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+      expect(handed(t, again)).toBe(STAGING_FRUGAL);
+      expect(listExportRecords()[0]).toMatchObject({
+        state: "running",
+        attempt: 2,
+        restarted: "gentler_setting",
+        restartReason: "extra_memory",
+      });
+      expect(restartWords("extra_memory")).toEqual(restartWords("memory_short"));
+      const [listed] = await outcomes();
+      expect(listed).toMatchObject({ job_id: first, attempt: 2, restarted: "gentler_setting" });
+      t.jobs.exit(again.id, 0);
+      expect(await whenExportEnds(first)).toMatchObject({ state: "done" });
+      await whenExportsSettle();
+    },
+  );
+
+  it("is not started again once a quarter of its pictures is made, as any export: the stop then is final", async () => {
+    const { t, first } = await longEdit();
+    early(t, first);
+    late(t, first);
+    t.jobs.exit(first, -1, OWN_CEILING);
+    await flush(40);
+    expect(restartDecisions().map((d) => d.record)).toEqual(["late"]);
+    expect(t.jobs.submitted).toHaveLength(1);
+    expect(listExportRecords()[0]).toMatchObject({ job_id: first, state: "failed" });
+  });
+
+  it("stopped by the graphics chip part-way, it starts again once by itself on the processor: x264, streamed, byte for byte staging's", async () => {
+    const { t, first } = await longEdit();
+    early(t, first);
+    t.jobs.exit(first, -1, DRIVER_ERROR);
+    await flush(40);
+    expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+    expect(t.jobs.submitted).toHaveLength(2);
+    const again = t.jobs.submitted[1];
+    expect((again.meta.telemetry as Any).choice?.encoder ?? "x264", "on the processor").toBe(
+      "x264",
+    );
+    expect((again.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
+    expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+    expect(handed(t, again)).toBe(STAGING_PROCESSOR);
+    expect(listExportRecords()[0]).toMatchObject({
+      attempt: 2,
+      restarted: "processor",
+      restartReason: "chip_failed",
+    });
+    t.jobs.exit(again.id, 0);
+    expect(await whenExportEnds(first)).toMatchObject({ state: "done" });
+    await whenExportsSettle();
+  });
+
+  it.each([
+    ["early", early],
+    // A plain cut project (no lean path ran, no spans joined) whose join failed (art-daddy/artdaddy#170 review, S3).
+    ["in its join, after both segments ended,", inTheJoin],
+  ])(
+    "failed %s for a reason the chip does not explain, it is not started again, and the person's Try again is today's command, never in segments",
+    async (_when, upTo) => {
+      const { t, first } = await longEdit();
+      const lean = (t.jobs.submitted[0].meta.telemetry as Any).plan.lean;
+      expect(lean, "a plain cut project").toMatchObject({ ran: [], segmented: true });
+      expect(lean.joined, "no spans joined").toBeUndefined();
+      upTo(t, first);
+      t.jobs.exit(first, -1, FILTER_ERROR);
+      await flush(40);
+      expect(t.jobs.submitted).toHaveLength(1);
+      expect(listExportRecords()[0]).toMatchObject({
+        job_id: first,
+        state: "failed",
+        canRetry: true,
+      });
+      await retryExport(first);
+      await flush(40);
+      expect(t.jobs.submitted).toHaveLength(2);
+      const again = t.jobs.submitted[1];
+      expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+      expect((again.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
+      expect(handed(t, again)).toBe(STAGING_TRY_AGAIN);
+      t.jobs.exit(again.id, 0);
+      await whenExportsSettle();
+    },
+  );
+});

@@ -60,7 +60,13 @@ const RELEASED_FLAG_NAMES = [
   "chip_restart",
 ];
 // Appended after the release decision (disable-only, each with its own entry in the comment block above).
-const LATER_FLAG_NAMES = ["speech_wake", "speech_word_times", "quick_route", "speech_voice_filter"];
+const LATER_FLAG_NAMES = [
+  "speech_wake",
+  "speech_word_times",
+  "quick_route",
+  "speech_voice_filter",
+  "segments",
+];
 
 beforeEach(() => __resetExportFlags());
 afterEach(() => {

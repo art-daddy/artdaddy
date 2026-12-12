@@ -477,8 +477,9 @@ export interface ExportRecord {
   route?: RouteKind;
   /** The export failed in a way a chip can cause, and it ran on one: Try again runs it on the processor. */
   chipFailed?: true;
-  /** Its plan ran a lean render path (leanRecord.ts, Phase 3a) or joined spans (fix 4, `LeanRecord.joined`): when it fails, Try again builds 0.27.0's
-   *  recipe (`plain` of {@link ExportRetry}), so a lean path cannot make the same project fail twice; not after a failure no recipe can cause (ENVIRONMENT_FAILURES). */
+  /** Its plan ran a lean render path (leanRecord.ts, Phase 3a), joined spans (fix 4, `LeanRecord.joined`) or was drawn in segments (`LeanRecord.segmented`,
+   *  exportSegments.ts): when it fails, Try again builds 0.27.0's recipe (`plain` of {@link ExportRetry}), which never segments, so a lean path or a segment
+   *  cannot make the same project fail twice; not after a failure no recipe can cause (ENVIRONMENT_FAILURES). */
   lean?: true;
   /** A way to start this export again is offered (see {@link offerExportRetry}): the card shows Try again on it
    *  once it has failed. */
@@ -628,8 +629,8 @@ const ENVIRONMENT_FAILURES: ReadonlySet<string> = new Set([
   "storage_full",
 ]);
 
-/** Whether starting a failed export again builds 0.27.0's recipe (`plain` of {@link ExportRetry}): it ran a lean render path or joined spans (fix 4), so that
- *  recipe cannot fail the same project twice. Not after a failure no recipe can cause (ENVIRONMENT_FAILURES). The ONE rule: the person's Try again ({@link retryExport}) and the app's own restart on the
+/** Whether starting a failed export again builds 0.27.0's recipe (`plain` of {@link ExportRetry}): it ran a lean render path, joined spans (fix 4) or was drawn in
+ *  segments, so that recipe, which does none of them, cannot fail the same project twice. Not after a failure no recipe can cause (ENVIRONMENT_FAILURES). The ONE rule: the person's Try again ({@link retryExport}) and the app's own restart on the
  *  processor ({@link continueRestart}) both read it, so after the same failure they build the same export. */
 function startsPlain(
   record: Pick<ExportRecord, "lean"> | undefined,
@@ -2326,7 +2327,9 @@ async function admitExport(
       ? { maxRung: rungOf(spec.meta.plan.max_rung) }
       : {}),
     ...(spec.meta?.plan?.ladder ? { ladder: cleanLadder(spec.meta.plan.ladder) } : {}),
-    ...(spec.meta?.plan?.lean?.ran?.length || spec.meta?.plan?.lean?.joined
+    ...(spec.meta?.plan?.lean?.ran?.length ||
+    spec.meta?.plan?.lean?.joined ||
+    spec.meta?.plan?.lean?.segmented
       ? { lean: true as const }
       : {}),
     ...(spec.meta?.choice && spec.meta.choice.encoder !== "x264"
@@ -3119,16 +3122,19 @@ function exportMeta(v: JobView): ExportJobMeta | null {
 
 /** The reader of a render's progress for a page that joins the render where it is: the way the page that started it read it, from the newest block of what the app process kept of its output
  *  (a step marker first for a render made in parts, so that block is read as the part it belongs to). Not the whole of that output: it holds minutes of a long render, and read in one instant it
- *  would look like progress made in no time (ffmpegProgress.ts, `newestProgressBlock`). */
+ *  would look like progress made in no time (ffmpegProgress.ts, `newestProgressBlock`). A long export made in segments is told that every step before the one the app process is at is over
+ *  (the first step not yet done, when its steps run side by side), so its one bar counts them in full. */
 export async function joinedProgressReader(
-  plan: Pick<import("./render").ExportJobPlan, "duration" | "stepDurations"> & {
-    output?: Pick<import("./render").ExportJobPlan["output"], "fps">;
-  },
+  plan: Parameters<(typeof import("./render"))["exportProgressReporter"]>[0],
   v: Pick<JobView, "stdout_tail" | "step">,
 ): Promise<(chunk: string) => void> {
   const { exportProgressReporter } = await import("./render");
-  const read = exportProgressReporter(plan);
-  if (plan.stepDurations) read(`artdaddy_step=${v.step ?? 0}\n`);
+  const step = v.step ?? 0;
+  const read = exportProgressReporter(
+    plan,
+    Array.from({ length: Math.max(0, step) }, (_, index) => index),
+  );
+  if (plan.stepDurations) read(`artdaddy_step=${step}\n`);
   read(newestProgressBlock(v.stdout_tail));
   return read;
 }
