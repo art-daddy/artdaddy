@@ -267,8 +267,9 @@ describe("every round goes out as the app sends it, so a server that refuses a c
    *  (reference.ts scripted). A round that carries a chain without history_mode "client" is refused with its 400 before
    *  anything runs. A chained round it runs hands back the chain the vendor now keeps, as its provider's snapshot does;
    *  one sent as client history is rebuilt from the conversation, echoes the mode and keeps no chain. A summary
-   *  (POST /inference/compact) is its stand-in's. */
-  function chainRefusingServer(steps: readonly Step[]) {
+   *  (POST /inference/compact) is its stand-in's. `older`: a server from before client history, which refuses no chain
+   *  and rebuilds nothing, so every round runs on a chain of its own and no answer carries the mode. */
+  function chainRefusingServer(steps: readonly Step[], older = false) {
     const model = scripted(steps);
     const rounds: InferenceRequest[] = [];
     const refused: InferenceRequest[] = [];
@@ -287,7 +288,7 @@ describe("every round goes out as the app sends it, so a server that refuses a c
       rounds.push(request);
       const chain = (request.provider_snapshot as { previous_response_id?: unknown } | null)
         ?.previous_response_id;
-      if (request.history_mode !== "client" && chain) {
+      if (!older && request.history_mode !== "client" && chain) {
         refused.push(request);
         return reply(400, {
           detail: {
@@ -297,11 +298,13 @@ describe("every round goes out as the app sends it, so a server that refuses a c
           },
         });
       }
-      const answer = await model.send(request);
+      const rebuilt = !older && request.history_mode === "client";
+      const { history_mode: _mode, ...chained } = request;
+      const answer = await model.send(rebuilt ? request : (chained as InferenceRequest));
       return reply(200, {
         ...answer,
         provider_snapshot: {
-          previous_response_id: request.history_mode === "client" ? "" : `resp_${rounds.length}`,
+          previous_response_id: rebuilt ? "" : `resp_${rounds.length}`,
           auto_continue_count: 0,
           consecutive_reasoning_exhaustions: 0,
           last_stop_reason: "",
@@ -312,8 +315,8 @@ describe("every round goes out as the app sends it, so a server that refuses a c
     return { fetch, rounds, refused };
   }
 
-  async function driveAgainst(scenario: Scenario, steps: readonly Step[]) {
-    const server = chainRefusingServer(steps);
+  async function driveAgainst(scenario: Scenario, steps: readonly Step[], older = false) {
+    const server = chainRefusingServer(steps, older);
     vi.stubGlobal("fetch", server.fetch);
     const result = await driveScenario(scenario, DEFAULT_MODEL, {
       server: SERVER,
@@ -380,6 +383,20 @@ describe("every round goes out as the app sends it, so a server that refuses a c
     expect(result.harnessError).toBeUndefined();
     expect(result.passed).toBe(true);
     expect(result.trace.compactions).toMatchObject([{ outcome: "compacted", method: "summary" }]);
+    sentAsTheAppSends(rounds);
+  });
+
+  it("an older server that does not rebuild the conversation ends the run: no round falls back to its chain", async () => {
+    const { result, rounds } = await driveAgainst(
+      byId("undo_followup"),
+      [
+        { calls: [["set_clip_properties", { clip_ids: ["a"], opacity: 0.5 }]] },
+        { text: "It is 50% transparent." },
+      ],
+      true,
+    );
+    expect(result.harnessError).toMatch(/did not rebuild the model's input from the conversation/);
+    expect(rounds).toHaveLength(1);
     sentAsTheAppSends(rounds);
   });
 });
