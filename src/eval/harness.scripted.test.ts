@@ -395,7 +395,9 @@ describe("every round goes out as the app sends it, so a server that refuses a c
       ],
       true,
     );
-    expect(result.harnessError).toMatch(/did not rebuild the model's input from the conversation/);
+    expect(result.harnessError ?? "").toMatch(
+      /did not rebuild the model's input from the conversation/,
+    );
     expect(rounds).toHaveLength(1);
     sentAsTheAppSends(rounds);
   });
