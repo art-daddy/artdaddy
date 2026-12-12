@@ -2,12 +2,15 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildRequests,
+  isRestoreRecord,
   mapRequests,
   requestsForHistory,
+  restoreOffer,
   transcriptForRound,
   unansweredCalls,
   type Turn,
 } from "./chatTranscript";
+import type { Timeline } from "../timeline/model";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -341,5 +344,73 @@ describe("unansweredCalls", () => {
       }),
     ];
     expect(unansweredCalls(turns).map((o) => o.call_id)).toEqual(["a", "b"]);
+  });
+});
+
+// What "Undo restore" brings back. The store's journeys are in chatSessions.test.ts and ChatView.recovery.test.tsx;
+// these pin the choices the offer makes on its own.
+describe("restoreOffer", () => {
+  const tl = (label: string) => ({ fps: 30, tracks: [], label }) as unknown as Timeline;
+  const shown = (id: string, over: Partial<Turn> = {}) =>
+    turn({ id, checkpoint: tl(`${id}-before`), timelineAfter: tl(`${id}-after`), ...over });
+  const hidden = (id: string, over: Partial<Turn> = {}) => shown(id, { undone: true, ...over });
+
+  it("offers nothing while the chat's last turn is shown, even with hidden turns before it", () => {
+    expect(restoreOffer(null, [shown("a"), shown("b")])).toBeNull();
+    expect(restoreOffer(null, [hidden("a"), shown("b")])).toBeNull();
+    expect(restoreOffer(null, [])).toBeNull();
+    // A restore the chat has moved past: a message was sent after it.
+    const passed = { turnId: "a", before: tl("screen"), hid: ["a"] };
+    expect(restoreOffer(passed, [hidden("a"), shown("b")])).toBeNull();
+  });
+
+  it("offers the chat's restore while it names the first of the turns hidden at the end", () => {
+    const record = { turnId: "b", before: tl("screen"), hid: ["b", "c"] };
+    expect(restoreOffer(record, [shown("a"), hidden("b"), hidden("c")])).toBe(record);
+  });
+
+  // b was hidden by a restore, then c was sent, so the chat moved past b; then c was restored before. c's record is the
+  // newest restore, and what it replaced (c's work and any hand edit) is what Undo restore must bring back.
+  it("offers the newest restore first, also when turns the chat moved past are hidden before it", () => {
+    const record = { turnId: "c", before: tl("screen"), hid: ["c"] };
+    expect(restoreOffer(record, [shown("a"), hidden("b"), hidden("c")])).toBe(record);
+  });
+
+  it("without a record for a turn hidden at the end, offers the first hidden turn alone, with the timeline it ended on", () => {
+    for (const record of [
+      null,
+      { turnId: "a", before: tl("screen"), hid: ["a"] }, // its turn is shown
+      { turnId: "x", before: tl("screen"), hid: ["x"] }, // names no turn of this chat
+    ])
+      expect(restoreOffer(record, [shown("a"), hidden("b"), hidden("c")])).toEqual({
+        turnId: "b",
+        before: tl("b-after"),
+        hid: ["b"],
+      });
+  });
+
+  it("brings a turn that never recorded an end back to where the next turn began, else replaces nothing", () => {
+    const cut = { timelineAfter: null };
+    expect(restoreOffer(null, [hidden("a", cut), hidden("b")])?.before).toEqual(tl("b-before"));
+    expect(restoreOffer(null, [shown("z"), hidden("a", cut)])?.before).toBeNull();
+  });
+
+  it("replaces no timeline for a turn that never replaced one", () => {
+    expect(restoreOffer(null, [hidden("a", { checkpoint: null })])).toEqual({
+      turnId: "a",
+      before: null,
+      hid: ["a"],
+    });
+  });
+});
+
+describe("isRestoreRecord", () => {
+  it("accepts a record with the restore it was made on top of, and refuses one whose earlier restore is malformed", () => {
+    const base = { turnId: "a", before: null, hid: ["a"] };
+    expect(isRestoreRecord({ ...base, prev: { turnId: "b", before: null, hid: ["b"] } })).toBe(
+      true,
+    );
+    expect(isRestoreRecord({ ...base, prev: { turnId: 7, hid: [] } })).toBe(false);
+    expect(isRestoreRecord(base)).toBe(true); // what an older build wrote
   });
 });

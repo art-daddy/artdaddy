@@ -19,7 +19,6 @@ vi.mock("../lib/upload", async (importOriginal) => {
   const real = await importOriginal<typeof import("../lib/upload")>();
   return {
     uploadFiles: vi.fn(),
-    importViaDialog: vi.fn(async () => null), // web by default: callers fall back to the input
     importPaths: vi.fn(async () => []),
     importFootage: vi.fn(async () => []),
     filesFromItems: vi.fn(() => []),
@@ -29,6 +28,11 @@ vi.mock("../lib/upload", async (importOriginal) => {
   };
 });
 vi.mock("../lib/files", () => ({ listProjectFiles: () => Promise.resolve([]) }));
+// The paperclip's OS dialog: web (no dialog) unless a test picks files in it.
+const attachDialog = vi.hoisted(() => ({
+  pickAttachPaths: vi.fn(async (): Promise<string[] | null> => null),
+}));
+vi.mock("./attachDialog", () => ({ pickAttachPaths: attachDialog.pickAttachPaths }));
 // What a drop turns away is reported (the editor stream and the funnel marker): captured here, not sent.
 vi.mock("../api/editorEvents", async (orig) => ({
   ...(await orig<typeof import("../api/editorEvents")>()),
@@ -61,13 +65,7 @@ vi.mock("../api/usage", async (importOriginal) => ({
 const startDesktopSignIn = vi.hoisted(() => vi.fn());
 vi.mock("../api/desktopAuth", () => ({ startDesktopSignIn }));
 
-import {
-  uploadFiles,
-  importViaDialog,
-  importPaths,
-  importFootage,
-  filesFromItems,
-} from "../lib/upload";
+import { uploadFiles, importPaths, importFootage, filesFromItems } from "../lib/upload";
 import { recordImport } from "../api/editorEvents";
 import { refusedNotice } from "../agent/refusedFrames";
 import { DISCORD_URL } from "../lib/community";
@@ -90,6 +88,9 @@ import {
   type Settled,
 } from "../store/speechWakeHost";
 import ChatView from "./ChatView";
+import { provideCompactNow } from "../store/compactNow";
+import { __resetDocumentReader, provideDocumentReader } from "../store/documentReader";
+import { useProjectNotice } from "../store/projectNotice";
 import { resetLiveWait, useLiveWait } from "../store/liveWait";
 import { STARTER_PROMPTS } from "./starterPrompts";
 import { useCompatibility } from "../update/compatibility";
@@ -153,6 +154,8 @@ beforeEach(() => {
   vi.mocked(importPaths).mockResolvedValue([]);
   vi.mocked(importFootage).mockResolvedValue([]);
   vi.mocked(filesFromItems).mockReturnValue([]);
+  attachDialog.pickAttachPaths.mockReset().mockResolvedValue(null);
+  __resetDocumentReader();
   useEditor.setState({ projectId: null, store: null });
 });
 
@@ -298,6 +301,59 @@ describe("ChatView", () => {
     expect(state.send).toHaveBeenCalledWith("do it", []);
   });
 
+  // The owner's message box (11 Dec 2026): attach and @ on its top row, the model and the "Effort · Window" button on
+  // its bottom row, Send on the right, all inside the box; the permission mode, the MCP chip and the ring below it.
+  it("holds attach, @, the text, the model, Effort · Window and Send in the box, in that order, and the mode and the ring below it", () => {
+    render(<ChatView />);
+    const box = screen.getByRole("group", { name: "Message box" });
+    const inBox = [
+      screen.getByTitle("Attach"),
+      screen.getByTitle(/^Add editor context/),
+      screen.getByPlaceholderText("Message the editor…"),
+      screen.getByRole("button", { name: "Model: GPT-6 Luna" }),
+      screen.getByRole("button", { name: "Effort and context size: Medium · 272K" }),
+      screen.getByRole("button", { name: "Send" }),
+    ];
+    const follows = (a: Element, b: Element) =>
+      Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+    for (const el of inBox) expect(box).toContainElement(el);
+    for (let i = 1; i < inBox.length; i++) expect(follows(inBox[i - 1], inBox[i])).toBe(true);
+    const below = [
+      screen.getByRole("button", { name: "Permissions: Ask" }),
+      screen.getByText("Connect your own agent/MCP"),
+      screen.getByRole("button", { name: /^Context window:/ }),
+    ];
+    for (const el of below) {
+      expect(box).not.toContainElement(el);
+      expect(follows(box, el)).toBe(true);
+    }
+    for (let i = 1; i < below.length; i++) expect(follows(below[i - 1], below[i])).toBe(true);
+  });
+
+  it("shows a document handed back to the box with its own mark, beside attach and @", async () => {
+    state.turns = [
+      {
+        id: "t1",
+        userText: "read this",
+        attachments: [],
+        parts: [],
+        status: "done",
+        checkpoint: true,
+      },
+    ];
+    state.restoreTo = vi.fn(async () => ({
+      text: "read this",
+      attachments: [{ path: "doc_0123456789ab", kind: "document", caption: "script.pdf" }],
+    }));
+    render(<ChatView />);
+    fireEvent.click(screen.getByRole("button", { name: /Restore Checkpoint/ }));
+    const box = screen.getByRole("group", { name: "Message box" });
+    const name = await within(box).findByText("script.pdf");
+    expect(name.parentElement?.textContent).toContain("\uD83D\uDCC4");
+    fireEvent.click(within(box).getByRole("button", { name: "remove attachment" }));
+    expect(within(box).queryByText("script.pdf")).toBeNull();
+  });
+
   it("uploads a picked file and sends it as an attachment", async () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (uploadFiles as any).mockResolvedValue([
@@ -324,28 +380,28 @@ describe("ChatView", () => {
   // On macOS a file input never opens its dialog while the window keeps native drag-drop, so the
   // desktop path must go through the OS dialog and must NOT fall back to clicking the input.
   it("attaches through the OS dialog on desktop, without touching the file input", async () => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (importViaDialog as any).mockResolvedValue([
-      { path: "/m/library/shot.mp4", name: "shot.mp4", rel: "library/shot.mp4" },
+    attachDialog.pickAttachPaths.mockResolvedValue(["/m/library/shot.mp4"]);
+    vi.mocked(importPaths).mockResolvedValue([
+      { path: "/m/library/shot.mp4", name: "shot.mp4", rel: "library/shot.mp4", id: "media_s" },
     ]);
     const { container } = render(<ChatView />);
     const input = container.querySelector('input[type="file"]') as HTMLInputElement;
     const clicked = vi.spyOn(input, "click");
 
-    fireEvent.click(screen.getByTitle("Attach images, video, or audio"));
+    fireEvent.click(screen.getByTitle("Attach"));
 
     expect(await screen.findByText("shot.mp4")).toBeInTheDocument();
+    expect(importPaths).toHaveBeenCalledWith("p1", ["/m/library/shot.mp4"]);
     expect(clicked).not.toHaveBeenCalled();
   });
 
   it("still falls back to the file input on web", async () => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (importViaDialog as any).mockResolvedValue(null); // web
+    attachDialog.pickAttachPaths.mockResolvedValue(null); // web
     const { container } = render(<ChatView />);
     const input = container.querySelector('input[type="file"]') as HTMLInputElement;
     const clicked = vi.spyOn(input, "click");
 
-    fireEvent.click(screen.getByTitle("Attach images, video, or audio"));
+    fireEvent.click(screen.getByTitle("Attach"));
 
     await waitFor(() => expect(clicked).toHaveBeenCalled());
   });
@@ -590,10 +646,11 @@ describe("ChatView", () => {
     expect(live.container.querySelector(".halo-on")).not.toBeNull();
   });
 
-  it("changing the mode selector calls setControls", () => {
+  it("choosing Auto under the message box sets the autopilot mode, by its new name", () => {
     render(<ChatView />);
-    const selects = screen.getAllByRole("combobox");
-    fireEvent.change(selects[2], { target: { value: "autopilot" } });
+    expect(screen.queryByText(/Default permissions|Autopilot/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Permissions: Ask" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Auto" }));
     expect(state.setControls).toHaveBeenCalledWith({ mode: "autopilot" });
   });
 
@@ -654,7 +711,10 @@ describe("ChatView", () => {
     open.mockRestore();
   });
 
-  it("undo/redo call the store when enabled", () => {
+  // The owner, 11 Dec 2026: the composer's undo and redo are dropped; the per-message Restore Checkpoint and Undo
+  // restore stay. A chat saved with a turn the old composer Undo hid (no restore record) shows neither button, and the
+  // hidden turn is still offered back by Undo restore.
+  it("offers no Undo or Redo of its own; a turn the old Undo hid comes back through Undo restore", () => {
     state.session = {
       can_undo: true,
       can_redo: true,
@@ -666,11 +726,31 @@ describe("ChatView", () => {
       finished: true,
       pending: false,
     };
+    state.turns = [
+      { id: "t1", userText: "hi", attachments: [], parts: [], status: "done", checkpoint: true },
+      {
+        id: "t2",
+        userText: "make the intro shorter",
+        attachments: [],
+        parts: [],
+        status: "done",
+        checkpoint: true,
+        undone: true,
+      },
+    ];
+    state.restored = null;
     render(<ChatView />);
-    fireEvent.click(screen.getByRole("button", { name: /Undo/ }));
-    fireEvent.click(screen.getByRole("button", { name: /Redo/ }));
-    expect(state.undo).toHaveBeenCalled();
-    expect(state.redo).toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: /^(Undo|Redo)$/ })).toBeNull();
+    expect(screen.queryByText(/^[↶↷]$/)).toBeNull();
+    expect(screen.queryByText("make the intro shorter")).toBeNull();
+    const bar = screen.getByRole("button", { name: "Undo restore" }).closest("[role=status]");
+    expect(bar).toHaveTextContent("Went back to before “make the intro shorter”");
+    fireEvent.click(screen.getByRole("button", { name: "Undo restore" }));
+    expect(state.undoRestore).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: /Restore Checkpoint/ }));
+    expect(state.restoreTo).toHaveBeenCalledWith("t1");
+    expect(state.undo).not.toHaveBeenCalled();
+    expect(state.redo).not.toHaveBeenCalled();
   });
 
   it("does not send blank text", () => {
@@ -784,41 +864,51 @@ describe("ChatView", () => {
     expect(state.removeMention).toHaveBeenCalled();
   });
 
-  it("changes model and effort selectors", () => {
+  it("changes the model from the box's model menu and the effort from its Effort · Window panel", () => {
     render(<ChatView />);
-    const selects = screen.getAllByRole("combobox");
-    fireEvent.change(selects[0], { target: { value: "gpt-6.1-sol" } });
+    fireEvent.click(screen.getByRole("button", { name: "Model: GPT-6 Luna" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "GPT-6.1 Sol" }));
     expect(state.setControls).toHaveBeenCalledWith({ model: "gpt-6.1-sol" });
-    fireEvent.change(selects[1], { target: { value: "low" } });
+    fireEvent.click(
+      screen.getByRole("button", { name: /^Effort and context size: Medium · 272K$/ }),
+    );
+    const efforts = screen.getByRole("radiogroup", { name: "Effort" });
+    fireEvent.click(within(efforts).getByRole("radio", { name: "Low" }));
     expect(state.setControls).toHaveBeenCalledWith({ effort: "low" });
   });
 
-  it("offers the two served models, Luna first", () => {
+  it("offers the two served models by name, Luna first", () => {
     render(<ChatView />);
-    const models = [...(screen.getAllByRole("combobox")[0] as HTMLSelectElement).options].map(
-      (o) => o.value,
-    );
-    expect(models).toEqual(["gpt-6-luna", "gpt-6.1-sol"]);
+    fireEvent.click(screen.getByRole("button", { name: /^Model:/ }));
+    const models = within(screen.getByRole("menu", { name: "Model" }))
+      .getAllByRole("menuitemradio")
+      .map((item) => item.textContent?.replace("✓", ""));
+    expect(models).toEqual(["GPT-6 Luna", "GPT-6.1 Sol"]);
   });
 
   // gpt-6.1-sol 400s on effort "none"; Luna accepts it. Both directions, or a filter that hid
   // "none" everywhere would pass.
   it("never offers Sol an effort it rejects, and Luna keeps it", () => {
-    const efforts = () =>
-      [...(screen.getAllByRole("combobox")[1] as HTMLSelectElement).options].map((o) => o.value);
+    const efforts = () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Effort and context size:/ }));
+      return within(screen.getByRole("radiogroup", { name: "Effort" }))
+        .getAllByRole("radio")
+        .map((r) => r.textContent);
+    };
     state.model = "gpt-6.1-sol";
     const { unmount } = render(<ChatView />);
-    expect(efforts()).not.toContain("none");
+    expect(efforts()).not.toContain("None");
     unmount();
     state.model = "gpt-6-luna";
     render(<ChatView />);
-    expect(efforts()).toContain("none");
+    expect(efforts()).toContain("None");
   });
 
   it("switching to Sol at effort none lands on low instead of a value Sol rejects", () => {
     state.effort = "none";
     render(<ChatView />);
-    fireEvent.change(screen.getAllByRole("combobox")[0], { target: { value: "gpt-6.1-sol" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Model:/ }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "GPT-6.1 Sol" }));
     expect(state.setControls).toHaveBeenCalledWith({ model: "gpt-6.1-sol", effort: "low" });
   });
 
@@ -855,9 +945,7 @@ describe("ChatView", () => {
     // No phantom chip for media that never landed...
     await waitFor(() => expect(screen.queryByText("bad.png")).not.toBeInTheDocument());
     // ...and the button is usable again rather than stuck on its uploading spinner.
-    await waitFor(() =>
-      expect(screen.getByTitle("Attach images, video, or audio")).not.toBeDisabled(),
-    );
+    await waitFor(() => expect(screen.getByTitle("Attach")).not.toBeDisabled());
   });
 
   it("survives an import that rejects outright", async () => {
@@ -869,9 +957,7 @@ describe("ChatView", () => {
       target: { files: [new File(["x"], "bad.png", { type: "image/png" })] },
     });
     // The composer must not be left permanently disabled by a throw.
-    await waitFor(() =>
-      expect(screen.getByTitle("Attach images, video, or audio")).not.toBeDisabled(),
-    );
+    await waitFor(() => expect(screen.getByTitle("Attach")).not.toBeDisabled());
   });
 
   describe("starter prompts", () => {
@@ -977,6 +1063,121 @@ describe("ChatView drop", () => {
       },
       "p1",
     ]);
+  });
+
+  // Documents (the scrum master, 11 Dec 2026): a PDF dragged from Explorer attaches. Reading it is the read_file
+  // change's (store/documentReader.ts); what the agent is sent is the reader's reference, never the file's path
+  // (art-daddy/backlog#80).
+  describe("documents", () => {
+    const REF = { path: "doc_0123456789ab", kind: "document", caption: "notes.pdf" };
+    const reading = () => screen.queryByRole("status", { name: /^Reading / });
+
+    beforeEach(() => {
+      platformName = "tauri";
+      useProjectNotice.getState().clear();
+    });
+
+    it("hands a dropped document to the reader and sends the reference it gives back, never the file's path", async () => {
+      const attach = vi.fn(async () => ({ ok: true as const, attachment: { ...REF } }));
+      provideDocumentReader({ extensions: ["pdf", "docx"], attach });
+      render(<ChatView />);
+      osDrop({ paths: ["/Volumes/Shoot/notes.pdf", "/Volumes/Shoot/clip.mov"], target: "chat" });
+
+      await waitFor(() => expect(screen.getByText("notes.pdf")).toBeInTheDocument());
+      await waitFor(() => expect(reading()).toBeNull());
+      expect(attach).toHaveBeenCalledWith("/Volumes/Shoot/notes.pdf", { projectId: "p1" });
+      // The media beside it goes into the library as before; the document is neither imported nor turned away.
+      expect(importPaths).toHaveBeenCalledWith("p1", ["/Volumes/Shoot/clip.mov"]);
+      expect(recordImport).not.toHaveBeenCalled();
+
+      fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
+        target: { value: "summarise it" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      expect(state.send).toHaveBeenCalledWith("summarise it", [REF]);
+      expect(JSON.stringify(state.send.mock.calls)).not.toContain("/Volumes/Shoot");
+    });
+
+    it("says why the reader could not attach a document, and leaves no chip for it", async () => {
+      provideDocumentReader({
+        extensions: ["pdf"],
+        attach: async () => ({
+          ok: false as const,
+          reason: "notes.pdf is locked with a password.",
+        }),
+      });
+      render(<ChatView />);
+      osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
+
+      await waitFor(() =>
+        expect(useProjectNotice.getState().message).toBe("notes.pdf is locked with a password."),
+      );
+      await waitFor(() => expect(reading()).toBeNull());
+      expect(screen.queryByText("notes.pdf")).toBeNull();
+      expect(recordImport).not.toHaveBeenCalled();
+    });
+
+    it("shows a document on its chip while it is read, and sends nothing before it is attached", async () => {
+      let finish: (v: { ok: true; attachment: typeof REF }) => void = () => {};
+      provideDocumentReader({
+        extensions: ["pdf"],
+        attach: () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      });
+      render(<ChatView />);
+      osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
+      expect(await screen.findByRole("status", { name: "Reading notes.pdf" })).toBeInTheDocument();
+      const box = screen.getByPlaceholderText(/Message the editor/);
+      fireEvent.change(box, { target: { value: "summarise it" } });
+      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+      fireEvent.keyDown(box, { key: "Enter", shiftKey: false });
+      expect(state.send).not.toHaveBeenCalled();
+
+      await act(async () => finish({ ok: true, attachment: { ...REF } }));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      expect(state.send).toHaveBeenCalledWith("summarise it", [REF]);
+    });
+
+    it("hands what the paperclip picked to its door: a document to the reader, media to the library", async () => {
+      const attach = vi.fn(async () => ({
+        ok: true as const,
+        attachment: { ...REF, caption: "brief.pdf" },
+      }));
+      provideDocumentReader({ extensions: ["pdf"], attach });
+      attachDialog.pickAttachPaths.mockResolvedValue(["C:\\clips\\a.mp4", "C:\\docs\\brief.pdf"]);
+      vi.mocked(importPaths).mockResolvedValue([
+        { path: "C:\\clips\\a.mp4", name: "a.mp4", rel: "library/a.mp4", id: "media_a" },
+      ]);
+      render(<ChatView />);
+      fireEvent.click(screen.getByTitle("Attach"));
+
+      await waitFor(() => expect(screen.getByText("brief.pdf")).toBeInTheDocument());
+      expect(screen.getByText("a.mp4")).toBeInTheDocument();
+      expect(importPaths).toHaveBeenCalledWith("p1", ["C:\\clips\\a.mp4"]);
+      expect(attach).toHaveBeenCalledWith("C:\\docs\\brief.pdf", { projectId: "p1" });
+    });
+
+    it("gives a project left while a document was read none of it", async () => {
+      let finish: (v: { ok: true; attachment: typeof REF }) => void = () => {};
+      provideDocumentReader({
+        extensions: ["pdf"],
+        attach: () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      });
+      const view = render(<ChatView />);
+      osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
+      expect(await screen.findByRole("status", { name: "Reading notes.pdf" })).toBeInTheDocument();
+      state.projectId = "p2";
+      view.rerender(<ChatView />);
+      await act(async () => finish({ ok: true, attachment: { ...REF } }));
+      await waitFor(() => expect(reading()).toBeNull());
+      expect(screen.queryByText("notes.pdf")).toBeNull();
+    });
   });
 
   it("attaches what the clipboard actually carried, by the shared reader", async () => {
@@ -1594,13 +1795,20 @@ describe("ChatView: chats of a project", () => {
       expect(state.undoRestore).toHaveBeenCalledTimes(1);
     });
 
-    it("is not there when nothing was restored, or when the turn it names is gone", () => {
+    it("is there only while turns are hidden at the chat's end: not before any, and not once a message followed them", () => {
       state.turns = [turn("t1", "hi")];
-      render(<ChatView />);
+      const view = render(<ChatView />);
       expect(screen.queryByRole("button", { name: "Undo restore" })).toBeNull();
+      // A record that names no turn hidden at the chat's end is not what is offered: the hidden turn itself is.
       restoredState();
       state.restored = { turnId: "no-such-turn", before: null, hid: [] };
-      render(<ChatView />);
+      view.rerender(<ChatView />);
+      expect(
+        screen.getByRole("button", { name: "Undo restore" }).closest("[role=status]"),
+      ).toHaveTextContent("Went back to before “make the intro much shorter and punchier…”");
+      // A message sent after them moves the chat on: what they were is gone for good.
+      state.turns = [...state.turns, turn("t3", "something else")];
+      view.rerender(<ChatView />);
       expect(screen.queryByRole("button", { name: "Undo restore" })).toBeNull();
     });
 
@@ -1691,16 +1899,21 @@ describe("ChatView: chats of a project", () => {
     });
   });
 
-  describe("a long chat", () => {
+  describe("the context ring under the box", () => {
     const withContext = (tokens: number) => {
       state.turns = [turn("t1", "hello")];
       state.session = { context_tokens: tokens, cost_usd: 0 };
     };
+    const ring = () => screen.getByRole("button", { name: /^Context window:/ });
+    const openRing = () => {
+      fireEvent.click(ring());
+      return screen.getByRole("dialog", { name: "Context window" });
+    };
 
-    it("offers a new chat once the conversation is long, and explains why", () => {
+    it("offers a new chat from its details, and explains why a long chat is worth one", () => {
       withContext(100_000);
       render(<ChatView />);
-      const link = screen.getByRole("button", { name: "Start a new chat" });
+      const link = within(openRing()).getByRole("button", { name: "Start a new chat" });
       expect(link).toHaveAttribute(
         "title",
         expect.stringContaining("slower and uses more credits"),
@@ -1709,10 +1922,46 @@ describe("ChatView: chats of a project", () => {
       expect(state.newChat).toHaveBeenCalledTimes(1);
     });
 
-    it("says nothing about it in a chat that is not long yet", () => {
-      withContext(99_999);
+    // The server's own count of the window (the round's `context`), never the app's guess: 104K of 272K is 38%.
+    it("reads the server's count of the window when the round gave one, and the app's estimate as about otherwise", () => {
+      state.turns = [turn("t1", "hello")];
+      state.session = {
+        cost_usd: 0.2,
+        context_tokens: 150_000,
+        context: { window: 272_000, reply_reserve: 32_768, input_tokens: 104_213 },
+        credits: 38.6,
+      };
+      const { unmount } = render(<ChatView />);
+      expect(ring()).toHaveAccessibleName("Context window: 104K of 272K used (38%)");
+      expect(within(openRing()).getByText("38.6")).toBeInTheDocument();
+      unmount();
+      withContext(150_000);
       render(<ChatView />);
-      expect(screen.queryByRole("button", { name: "Start a new chat" })).toBeNull();
+      expect(ring()).toHaveAccessibleName("Context window: about 150K of 272K used (55%)");
+    });
+
+    // A seam check only: it proves the button hands over to whatever the compaction flow provides, not that a
+    // compaction happens. The outcome (the dialog, the compacted chat) is checked on the integration branch, where
+    // ctxw-compaction's flow is wired in (review of #180, finding 6).
+    it("hands Compact now to the compaction flow, whatever it provides", () => {
+      withContext(200_000);
+      const opened = vi.fn();
+      const takeBack = provideCompactNow(opened);
+      try {
+        render(<ChatView />);
+        fireEvent.click(within(openRing()).getByRole("button", { name: "Compact now" }));
+        expect(opened).toHaveBeenCalledTimes(1);
+      } finally {
+        takeBack();
+      }
+    });
+
+    it("offers neither action in a chat with nothing in it", () => {
+      state.session = { context_tokens: 0, cost_usd: 0 };
+      render(<ChatView />);
+      const details = openRing();
+      for (const name of ["Compact now", "Start a new chat"])
+        expect(within(details).getByRole("button", { name })).toBeDisabled();
     });
 
     it.each([
@@ -1723,7 +1972,12 @@ describe("ChatView: chats of a project", () => {
       withContext(250_000);
       Object.assign(state, patch);
       render(<ChatView />);
-      expect(screen.queryByRole("button", { name: "Start a new chat" })).toBeNull();
+      const details = openRing();
+      for (const name of ["Compact now", "Start a new chat"]) {
+        const button = within(details).getByRole("button", { name });
+        expect(button).toBeDisabled();
+        expect(button).toHaveAttribute("title", "Available when the assistant is done");
+      }
     });
   });
 

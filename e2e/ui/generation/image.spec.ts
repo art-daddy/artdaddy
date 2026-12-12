@@ -119,23 +119,22 @@ test.describe("generating an image", () => {
     });
   });
 
-  test("in Autopilot the paid call runs without asking and without a price question, once", async ({
+  test("in Auto the paid call runs without asking and without a price question, once", async ({
     qa,
     gen,
   }) => {
     gen.desk.quote.generate_image = 24;
     gen.desk.next("generate_image", { kind: "order", answer: imageAnswer() });
     qa.server.script(askImage(), plainText("The picture is on its way."));
-    const id = await qa.openProject("sweep_qa_gen_autopilot");
-    await qa.pane
-      .locator("select")
-      .filter({ has: qa.page.locator('option[value="autopilot"]') })
-      .selectOption("autopilot");
+    const id = await qa.openProject("sweep_qa_gen_auto");
+    // A new app asks first; the person switches the permission mode under the message box to Auto.
+    await expect(qa.modeButton).toHaveAccessibleName("Permissions: Ask");
+    await qa.pickMode("Auto");
     await qa.send("Make an opening picture of a paper boat");
     await expect(qa.reply("The picture is on its way.")).toBeVisible({ timeout: 20_000 });
     await qa.idle();
     expect((await gen.placeholder(id)).status).toBe("generating");
-    // Autopilot is the person's choice to be asked nothing: no bar, so no price was asked either.
+    // Auto is the person's choice to be asked nothing: no bar, so no price was asked either.
     await expect(gen.allowButton).toHaveCount(0);
     expect(gen.desk.quotes).toHaveLength(0);
     expect(gen.desk.calls("generate_image")).toHaveLength(1);

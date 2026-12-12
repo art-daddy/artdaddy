@@ -42,6 +42,9 @@ export interface RestoreRecord {
   turnId: string;
   before: Timeline | null;
   hid: string[];
+  /** The restore this one was made on top of, while that one could still be undone: undoing this one offers it next,
+   *  so going back twice loses neither step. An older build reads the record without it. */
+  prev?: RestoreRecord;
 }
 
 /** A record read from disk is trusted only in this shape; anything else is no record. */
@@ -52,8 +55,41 @@ export function isRestoreRecord(v: unknown): v is RestoreRecord {
     typeof r.turnId === "string" &&
     Array.isArray(r.hid) &&
     r.hid.every((id) => typeof id === "string") &&
-    (r.before === null || (typeof r.before === "object" && r.before !== undefined))
+    (r.before === null || (typeof r.before === "object" && r.before !== undefined)) &&
+    (r.prev === undefined || isRestoreRecord(r.prev))
   );
+}
+
+/** Where the turns hidden at the chat's end begin, or -1 when its last turn is shown. Only those can come back: a
+ *  message sent after a restore moves the chat on, and what it hid is then gone for good. */
+function hiddenEndStart(turns: readonly Turn[]): number {
+  let start = -1;
+  for (let k = turns.length - 1; k >= 0 && turns[k].undone; k--) start = k;
+  return start;
+}
+
+/** What "Undo restore" brings back now, or null when nothing hidden at the chat's end can come back.
+ *
+ *  The chat's last Restore Checkpoint first, while the turn it went back before is still hidden at the chat's end: the
+ *  newest restore is undone with its own record, so what was on screen when it was made (the agent's work and hand
+ *  edits alike) comes back. Turns hidden before that turn were hidden before it was sent, so a message has moved the
+ *  chat past them: they are gone for good, and never come back in its place. Undoing it offers the restore it was made
+ *  on top of (`prev`), and so on. With no such record, the first hidden turn on its own, with the timeline it ended on
+ *  (or, when it never recorded an end, the one the next turn began on): an older build's composer Undo hid turns one
+ *  at a time and kept no record, and its Redo brought them back the same way. A turn that never replaced the timeline
+ *  brings nothing back but itself. */
+export function restoreOffer(
+  record: RestoreRecord | null | undefined,
+  turns: readonly Turn[],
+): RestoreRecord | null {
+  const start = hiddenEndStart(turns);
+  if (start < 0) return null;
+  if (record && turns.findIndex((t) => t.id === record.turnId) >= start) return record;
+  const first = turns[start];
+  const before = first.checkpoint
+    ? (first.timelineAfter ?? turns[start + 1]?.checkpoint ?? null)
+    : null;
+  return { turnId: first.id, before, hid: [first.id] };
 }
 
 /** The most characters of its first message a chat is called by. */
