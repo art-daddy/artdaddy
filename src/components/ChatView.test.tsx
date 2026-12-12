@@ -144,6 +144,7 @@ function baseState() {
     stop: vi.fn(),
     sendFeedback: vi.fn(async () => true),
     compactBlocked: null,
+    setAside: null,
   };
 }
 
@@ -588,6 +589,70 @@ describe("ChatView", () => {
       state.canRetry = true;
       render(<ChatView />);
       expect(screen.getByText("Report this problem")).toBeInTheDocument();
+    });
+
+    // Review of #184, round 1: the answer that stopped part-way, and its card, stay in the turn while the round is tried
+    // again, and stay after an attempt that did not end in an answer.
+    const CUT = "Here is the plan for the teaser. First the hook";
+    const paidCard = {
+      kind: "error",
+      error: "This chat has grown too long for the AI model to finish its answer.",
+      error_code: "context_too_long",
+      ran: true,
+      credits: 2.35,
+    };
+
+    it("offers Try again, not Compact and retry, when the round sent again after the card failed for another reason", () => {
+      state.canRetry = true;
+      state.turns = [
+        {
+          ...failedTurn("t1"),
+          parts: [
+            { kind: "text", text: CUT, cut: true },
+            paidCard,
+            { kind: "error", error: "The connection was lost before the answer came back." },
+          ],
+        },
+      ];
+      render(<ChatView />);
+      expect(screen.getByText(CUT)).toBeInTheDocument();
+      expect(screen.getByText(/stopped part-way/)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Compact and retry" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: /Try again/ }));
+      expect(state.retry).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the paid answer out of view while the round is tried again, as an answer would replace it, and shows it after", () => {
+      const preview = { kind: "text", text: "The whole plan: ", partial: true };
+      const tryingAgain = (parts: unknown[]) => [
+        { ...failedTurn("t1"), status: "streaming", parts },
+      ];
+      // The attempt began: its card is out of view, the text it showed is still there until new words come.
+      state.streaming = true;
+      state.turns = tryingAgain([{ kind: "text", text: CUT, cut: true }, paidCard]);
+      state.setAside = { turnId: "t1", text: false };
+      const view = render(<ChatView />);
+      expect(screen.getByText(CUT)).toBeInTheDocument();
+      expect(screen.queryByText(/stopped part-way/)).toBeNull();
+      // New words came: they take the text's place on screen.
+      state.turns = tryingAgain([{ kind: "text", text: CUT, cut: true }, paidCard, preview]);
+      state.setAside = { turnId: "t1", text: true };
+      view.rerender(<ChatView />);
+      expect(screen.queryByText(CUT)).toBeNull();
+      expect(screen.getByText(/The whole plan/)).toBeInTheDocument();
+      // Stopped before an answer came: the preview goes, and the paid answer and its card are back.
+      state.streaming = false;
+      state.turns = [
+        {
+          ...failedTurn("t1"),
+          status: "done",
+          parts: [{ kind: "text", text: CUT, cut: true }, paidCard],
+        },
+      ];
+      state.setAside = null;
+      view.rerender(<ChatView />);
+      expect(screen.getByText(CUT)).toBeInTheDocument();
+      expect(screen.getByText(/stopped part-way/)).toBeInTheDocument();
     });
   });
 

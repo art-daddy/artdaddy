@@ -819,9 +819,50 @@ export function refusedWindow(window: number, ours: number, theirs: number | nul
 }
 
 /** A finished text part the turn keeps from a refused round's stream: the words the person read before it stopped
- *  part-way. Its round is replaced when the person tries it again. */
+ *  part-way. An answer of a later attempt of its round takes its place (isPaidPartial). */
 export function isCutReply(part: TranscriptPart): boolean {
   return part.kind === "text" && part.cut === true;
+}
+
+/** The card of an answer that stopped part-way after its model call ran and was charged (not one that was never sent). */
+function isPaidCard(part: TranscriptPart): boolean {
+  return isTooLongPart(part) && part.ran === true;
+}
+
+/** What a turn holds of an answer that stopped part-way and was paid for: the text it showed, and the card that says
+ *  what it cost. It stays in the turn, and in the chat's file, until an answer of a later attempt of its round (its text,
+ *  or a tool call) takes its place: an attempt that ends without one (Stop, a dropped connection, an error) leaves it
+ *  where it was. */
+export function isPaidPartial(part: TranscriptPart): boolean {
+  return isCutReply(part) || isPaidCard(part);
+}
+
+/** What of a turn's paid partial answer a running attempt of its round keeps out of view (store/chat.ts): the card from
+ *  the attempt's start, and the text once the attempt has begun to write (`text`). */
+export interface SetAside {
+  turnId: string;
+  text: boolean;
+}
+
+/** A turn's parts as the chat shows them. While a later attempt of its round runs, the answer that stopped part-way is
+ *  out of view as that attempt's answer would replace it: the card from the attempt's start, the text from its first
+ *  words. Out of view only: the turn and its file still hold it, and it is back in view if the attempt ends without an
+ *  answer. */
+export function shownParts(
+  turn: { id: string; parts: TranscriptPart[] },
+  aside: SetAside | null,
+): TranscriptPart[] {
+  if (!aside || aside.turnId !== turn.id) return turn.parts;
+  return turn.parts.filter((p) => !isPaidCard(p) && !(aside.text && isCutReply(p)));
+}
+
+/** Whether a failed turn ended on the "too long" refusal, so its card's actions are offered (Compact and retry, Start a
+ *  new chat), rather than on another failure after it (Try again): a later attempt of the round that failed for another
+ *  reason, a dropped connection say, leaves the card of the answer that stopped part-way above its own error. */
+export function endedTooLong(parts: readonly TranscriptPart[]): boolean {
+  for (let i = parts.length - 1; i >= 0; i--)
+    if (parts[i].kind === "error") return isTooLongPart(parts[i]);
+  return false;
 }
 
 /** The turn's parts with the text its round's stream showed so far kept as one finished text part, marked `cut` (where
