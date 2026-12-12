@@ -2,7 +2,7 @@
 // as pictures for the by-hand look (e2e/byhand/context-window/look.md, row G6). Each also checks the words the frame
 // shows, so a picture is never taken of the wrong state. The look itself is a person's (or computer use's) judgement.
 import { callTools, stream, textResult } from "../agent-and-models/lib/reply";
-import { compacted } from "./fixtures/replies/compaction";
+import { compacted, compactionFailed } from "./fixtures/replies/compaction";
 import { AT, MOCKUP_INPUT, sayAt, tooLongRound, withWindow } from "./fixtures/replies/context";
 import { expect, test } from "./lib/rig";
 
@@ -96,9 +96,12 @@ test("G6: every screen of the mockups, as the app draws it", async ({ qa, cw }) 
   await cw.compactedLine.click();
   await shot("f7-opened");
 
-  // Frame 8: too long to send.
+  // Frame 8: too long to send. The server's free refusal is compacted by itself first (art-daddy/artdaddy#184); that
+  // compaction fails here, so the card shows with both ways on.
   qa.server.script(tooLongRound(291_000));
+  cw.desk.next({ kind: "http", error: compactionFailed() });
   await qa.send("Read the whole interview and pick the strongest opening line");
   await expect(cw.tooLongCard).toBeVisible();
+  await expect(cw.compactAndRetry).toBeVisible();
   await shot("f8-too-long");
 });

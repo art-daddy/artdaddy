@@ -167,10 +167,15 @@ export const TOO_LONG_SENTENCE =
   "This chat has grown too long for the AI model to read, so it could not answer. Nothing was charged. Start a new chat to go on.";
 
 export function tooLongRound(inputTokens = 291_000, window = WINDOW) {
-  const result = errorResult(TOO_LONG_SENTENCE, "context_too_long");
-  result.input_tokens = inputTokens;
-  result.window = window;
-  result.usage = { ...result.usage, credits: 0 };
+  // In the shape a local server at the integration head sent (twin of context.ts tooLongRound).
+  const result = {
+    ...errorResult(TOO_LONG_SENTENCE, "context_too_long"),
+    finish_reason: "",
+    usage: { credits: 0 },
+    history_mode: "client",
+    input_tokens: inputTokens,
+    window,
+  };
   return stream("refuses: context_too_long", { result });
 }
 

@@ -50,8 +50,9 @@ test.describe("an older server", () => {
     await expect(cw.tooLongCard).toBeVisible({ timeout: 30_000 });
     expect(qa.server.modelRounds().length, "model rounds sent").toBe(rounds);
     expect(cw.desk.requests.length, "compactions asked for").toBe(compactions);
-    // Its figure is the request an older server would be given: the whole chat, not the summary standing for it.
-    const k = /come to (\d+)K tokens/.exec((await cw.tooLongCard.innerText()) ?? "");
+    // Its figure is the app's own measure ("about") of the request an older server would be given: the whole chat, not
+    // the summary standing for it.
+    const k = /come to about (\d+)K tokens/.exec((await cw.tooLongCard.innerText()) ?? "");
     expect(Number(k?.[1])).toBeGreaterThan(272);
     // Only a new chat helps: nothing can be compacted for this server, and Try again would send the same.
     await expect(cw.compactAndRetry).toHaveCount(0);

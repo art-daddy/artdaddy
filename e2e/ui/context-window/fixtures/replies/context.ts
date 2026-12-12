@@ -16,6 +16,7 @@ import {
   stream,
   textResult,
   toolCallsResult,
+  wordsOf,
   type Reply,
   type RoundResult,
   type Step,
@@ -150,12 +151,47 @@ export function kOf(n: number): string {
 export const TOO_LONG_SENTENCE =
   "This chat has grown too long for the AI model to read, so it could not answer. Nothing was charged. Start a new chat to go on.";
 
+/** The server's refusal of a round over the window, made by its window guard before any model call (Akaru#50 round 2):
+ *  free, so `usage.credits` is 0 and there is no `context` block. In the shape a local server at the integration head
+ *  sent (realServer.spec.ts RS1): no finish reason, the client history mode echoed, its own count and the window. */
 export function tooLongRound(inputTokens = 291_000, window = WINDOW): Reply {
-  const result = errorResult(TOO_LONG_SENTENCE, "context_too_long") as ContextRound;
-  result.input_tokens = inputTokens;
-  result.window = window;
-  result.usage = { ...result.usage, credits: 0 };
-  return stream("refuses: context_too_long", { result: result as RoundResult });
+  const result = {
+    ...errorResult(TOO_LONG_SENTENCE, "context_too_long"),
+    finish_reason: "",
+    usage: { credits: 0 },
+    history_mode: "client",
+    input_tokens: inputTokens,
+    window,
+  };
+  return stream("refuses: context_too_long", { result: result as unknown as RoundResult });
+}
+
+/** The server's words for a round refused after a model call of it ran (vendor_outcome.py TOO_LONG_PART_WAY): the reply
+ *  was cut at the reply reserve and its continuation would not fit the window. */
+export const TOO_LONG_PART_WAY_SENTENCE =
+  "This chat has grown too long for the AI model to finish its answer, so it stopped part-way. Start a new chat to go on.";
+
+/** A reply that stopped part-way (Akaru#50 round 2, azure.py `_after_billed_call`): the stream showed `shown` first; the
+ *  call that wrote it ran and was charged `credits`, so the result carries that call's usage and its account of the
+ *  window (continued once, the continuation refused before it was sent). */
+export function stoppedPartWayReply(
+  shown: string[],
+  credits: number,
+  inputTokens = 290_000,
+): Reply {
+  const steps: Step[] = [];
+  for (const piece of shown) for (const w of wordsOf(piece)) steps.push({ delta: w });
+  const result = {
+    ...errorResult(TOO_LONG_PART_WAY_SENTENCE, "context_too_long"),
+    finish_reason: "",
+    usage: { input_tokens: 231_000, output_tokens: RESERVE, cost_usd: 0.31, credits },
+    history_mode: "client",
+    input_tokens: inputTokens,
+    window: WINDOW,
+    context: contextBlock(231_000, { continued: 1 }),
+  };
+  steps.push({ result: result as unknown as RoundResult });
+  return { kind: "stream", steps, note: `stopped part-way, ${credits} credits` };
 }
 
 /** A reply the server had to continue `parts.length - 1` times (each cut at the 32K reserve), streamed as the

@@ -12,7 +12,7 @@ import { createServer, type Server } from "node:http";
 import type { Page, Route } from "@playwright/test";
 import { record } from "../../lib/timing";
 import type { AgentRig } from "../agent-and-models/lib/qa";
-import { compactTooLong, nothingToCompact } from "./fixtures/replies/compaction";
+import { compacted, compactTooLong, nothingToCompact } from "./fixtures/replies/compaction";
 import { sayAt, stepAt, tooLongRound } from "./fixtures/replies/context";
 import { expect, test } from "./lib/rig";
 
@@ -20,6 +20,7 @@ const REAL = (process.env.ARTDADDY_QA_REAL_SERVER ?? "").replace(/\/$/, "");
 const VENDOR_PORT = Number(process.env.ARTDADDY_QA_VENDOR_PORT ?? 8412);
 const PROJECT = "sweep_qa_ctxw_realserver";
 const ASK = "Read the whole interview and pick the strongest opening line";
+const ANSWER = "The strongest opening is the smoky-notes line.";
 const WINDOW = 272_000;
 
 test.skip(
@@ -65,18 +66,22 @@ function padding(tokens: number): string {
   return unit.repeat(Math.ceil((tokens * 4) / unit.length));
 }
 
-/** From now on, the app's requests to `path` go to the real server instead of the scripted one, the newest message of
- *  the chat they carry made `pad` tokens longer, so the chat is over the window as the server counts it. */
+/** From now on, the app's requests to `path` go to the real server instead of the scripted one (the first `limit` of
+ *  them; later ones go on to the scripted server), the newest message of the chat they carry made `pad` tokens longer,
+ *  so the chat is over the window as the server counts it. */
 async function viaRealServer(
   page: Page,
   origin: string,
   path: "/inference/stream" | "/inference/compact",
   pad: number,
   seen: Seen[],
+  limit = Infinity,
 ): Promise<void> {
+  let forwarded = 0;
   await page.route(`${origin}${path}`, async (route: Route) => {
     const req = route.request();
-    if (req.method() !== "POST") return route.fallback();
+    if (req.method() !== "POST" || forwarded >= limit) return route.fallback();
+    forwarded += 1;
     const body = JSON.parse(req.postData() ?? "{}") as Record<string, unknown>;
     const requests = (
       path === "/inference/stream"
@@ -138,7 +143,7 @@ async function fullChat(qa: AgentRig, input: number): Promise<void> {
   await qa.idle();
 }
 
-test("RS1: the real server refuses a round over the window before the vendor sees it; the card shows its count", async ({
+test("RS1: the real server's free refusal (nothing sent to the vendor) is met by one automatic compaction and one more send, with no card", async ({
   qa,
   cw,
 }) => {
@@ -146,40 +151,62 @@ test("RS1: the real server refuses a round over the window before the vendor see
   await fullChat(qa, 200_000);
   const seen: Seen[] = [];
   const vendorBefore = vendorRequests();
-  await viaRealServer(qa.page, qa.server.origin, "/inference/stream", 300_000, seen);
-  await cw.watchPane(/Too long for this chat/);
+  // The message goes to the real server, over its window; the one more send after the compaction (which the real server
+  // cannot write without a model) goes to the scripted server, as one that now fits.
+  await viaRealServer(qa.page, qa.server.origin, "/inference/stream", 300_000, seen, 1);
+  cw.desk.next({ kind: "ok", answer: compacted(["add the captions", ASK]) });
+  qa.server.script(sayAt(ANSWER, { input: 60_000, credits: 1 }));
+  await cw.watchPane(/The strongest opening/);
   const sent = Date.now();
   await qa.send(ASK);
-  await expect(cw.tooLongCard).toBeVisible({ timeout: 60_000 });
+  await expect(qa.reply(ANSWER)).toBeVisible({ timeout: 60_000 });
   record(
-    cw.wait("too long card after Send, real server"),
-    (await cw.textSeenAt(/Too long for this chat/)) - sent,
+    cw.wait("free refusal, compaction and one more send to the first words, real server"),
+    (await cw.textSeenAt(/The strongest opening/)) - sent,
   );
+  await qa.idle();
+  await qa.page.waitForTimeout(1_500);
 
-  const result = resultFrame(seen.at(-1)!.body);
+  expect(seen).toHaveLength(1);
+  const result = resultFrame(seen[0].body);
   expect(result).toMatchObject({ kind: "error", error_code: "context_too_long", window: WINDOW });
   expect(result.input_tokens as number).toBeGreaterThan(WINDOW);
-  expect(result.context, "no context block: nothing was measured").toBeUndefined();
-  expect((result.usage as { credits?: number } | undefined)?.credits ?? 0).toBe(0);
+  // Free: nothing measured, nothing booked. What lets the app compact and send again by itself.
+  expect(result.context, "no context block: no model call ran").toBeUndefined();
+  expect((result.usage as { credits?: number } | undefined)?.credits).toBe(0);
   expect(vendorRequests(), "requests that reached the vendor").toBe(vendorBefore);
 
-  const k = Math.floor((result.input_tokens as number) / 1_000);
-  await expect(cw.tooLongCard).toContainText(
-    `Your message and the chat come to ${k}K tokens; GPT-6 Luna holds 272K. It wasn't sent.`,
-  );
-  await expect(cw.compactAndRetry).toBeVisible();
-  await expect(cw.newChatOnCard).toBeVisible();
+  expect(cw.desk.triggers()).toEqual(["auto"]);
+  const resent = qa.server.modelRounds().filter((r) => JSON.stringify(r.body).includes(ASK));
+  expect(resent, "the one more send").toHaveLength(1);
+  expect(JSON.stringify(resent[0].body)).toContain("[This chat was compacted:");
+  await expect(cw.tooLongCard).toHaveCount(0);
+  await expect(cw.compactDialog).toHaveCount(0);
   await expect(qa.pane).not.toContainText(
     /azure error|context_length_exceeded|grown too long for the AI model/i,
   );
 
-  // The scripted refusal the D rows answer with carries every field the app reads from the real one.
+  // The scripted refusal the D rows answer with is the real one: the fields the app reads, with the same values where
+  // they decide what the app does.
   const scripted = scriptedResult(tooLongRound(291_000));
-  for (const key of ["kind", "error", "error_code", "input_tokens", "window", "usage"])
+  for (const key of [
+    "kind",
+    "error",
+    "error_code",
+    "input_tokens",
+    "window",
+    "usage",
+    "history_mode",
+  ])
     expect(Object.keys(scripted), `the scripted refusal has ${key}`).toContain(key);
+  expect(scripted.context).toBeUndefined();
+  expect((scripted.usage as { credits?: number }).credits).toBe(0);
+  expect(scripted.finish_reason).toBe(result.finish_reason);
+  expect(scripted.history_mode).toBe(result.history_mode);
+  expect(scripted.error).toBe(result.error);
 });
 
-test("RS2: Compact and retry on the real server: the summary does not fit either (413, free); only a new chat is left and nothing more is sent", async ({
+test("RS2: the real server refuses its summary as well (413, free): the card offers only a new chat, and nothing more is sent", async ({
   qa,
   cw,
 }) => {
@@ -191,16 +218,8 @@ test("RS2: Compact and retry on the real server: the summary does not fit either
   await viaRealServer(qa.page, qa.server.origin, "/inference/compact", 300_000, seen);
   await qa.send(ASK);
   await expect(cw.tooLongCard).toBeVisible({ timeout: 60_000 });
-  const rounds = () => seen.filter((s) => s.path === "/inference/stream").length;
-  expect(rounds()).toBe(1);
-
-  await cw.compactAndRetry.click();
-  await expect
-    .poll(() => seen.some((s) => s.path === "/inference/compact"), { timeout: 60_000 })
-    .toBe(true);
-  await expect(qa.pane).toContainText(/too long to compact/i, { timeout: 30_000 });
   await qa.idle();
-  // Give a round the app might still send after the summary failed the time to reach the server.
+  // Give a round the app might still send after the summary was refused the time to reach the server.
   await qa.page.waitForTimeout(3_000);
   await test.info().attach("real-server-sequence.json", {
     body: JSON.stringify(
@@ -218,18 +237,23 @@ test("RS2: Compact and retry on the real server: the summary does not fit either
     ),
     contentType: "application/json",
   });
-  const compaction = seen.find((s) => s.path === "/inference/compact")!;
-  expect(compaction.status).toBe(413);
-  const detail = (JSON.parse(compaction.body) as { detail: Record<string, unknown> }).detail;
+  const rounds = seen.filter((s) => s.path === "/inference/stream");
+  const compactions = seen.filter((s) => s.path === "/inference/compact");
+  expect(compactions, "one automatic compaction, asked of the real server").toHaveLength(1);
+  expect(compactions[0].status).toBe(413);
+  const detail = (JSON.parse(compactions[0].body) as { detail: Record<string, unknown> }).detail;
   expect(detail).toMatchObject({ error: "context_too_long", window: WINDOW });
   expect(detail.input_tokens as number).toBeGreaterThan(WINDOW);
   // The scripted 413 the D and C rows answer with is the real one's shape.
   expect(Object.keys(detail).sort()).toEqual(Object.keys(compactTooLong().body.detail).sort());
   expect(vendorRequests(), "requests that reached the vendor").toBe(vendorBefore);
 
-  // Once even the summary does not fit, the message is not sent again (row D4): the server would only refuse it again,
-  // and "Compact and retry" can only fail the same way, so only "Start a new chat" is left.
-  expect(rounds(), "rounds sent after the summary did not fit").toBe(1);
+  // Once even the summary does not fit, the message is not sent again (rows D4, D4b): the server would only refuse it
+  // again, and "Compact and retry" could only fail the same way, so only "Start a new chat" is left.
+  expect(rounds, "rounds sent: the refused one only").toHaveLength(1);
+  await expect(cw.tooLongCard).toContainText(
+    "Your message and the chat are too long for GPT-6 Luna. It wasn't sent.",
+  );
   await expect(cw.newChatOnCard).toBeVisible();
   await expect(cw.compactAndRetry).toHaveCount(0);
   await expect(qa.pane).not.toContainText(/service ran into a problem/i);

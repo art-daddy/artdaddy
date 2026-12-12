@@ -32,7 +32,7 @@ test("G1: a chat saved before this feature opens, reads 'about', and goes on", a
   await expect(cw.ring).toContainText(`${pctOf(MOCKUP_INPUT)}%`);
 });
 
-test("G2: an older server (no account, no compaction route) leaves the ring on 'about', and Compact now asks it for nothing", async ({
+test("G2: an older server (no account, no compaction route) leaves the ring on 'about'; Compact now asks it for nothing and offers a new chat", async ({
   qa,
   cw,
 }) => {
@@ -47,15 +47,22 @@ test("G2: an older server (no account, no compaction route) leaves the ring on '
   await cw.openPopover("click");
   await expect(cw.popover).toContainText(/about/i);
   await cw.compactNowButton.click();
-  if (await cw.compactDialog.isVisible())
-    await cw.compactDialog.getByRole("button", { name: "Compact", exact: true }).click();
   // A server that is sent the chat as it is has nothing a summary could replace: it is never asked for one, and the
-  // person is told why rather than shown a failure.
-  await expect(qa.pane.getByRole("status").last()).toBeVisible();
-  test.info().annotations.push({
-    type: "observation",
-    description: `the words shown: ${await qa.pane.getByRole("status").last().innerText()}`,
-  });
+  // dialog says so plainly and offers what helps instead (art-daddy/artdaddy#184).
+  await expect(cw.compactDialog).toBeVisible();
+  await expect(cw.compactDialog).toContainText(
+    "This chat can't be compacted on this server. Start a new chat to carry on.",
+  );
+  await expect(cw.compactDialog.getByRole("button", { name: "Compact", exact: true })).toHaveCount(
+    0,
+  );
+  await expect(cw.compactDialog.getByRole("textbox")).toHaveCount(0);
+  const newChat = cw.compactDialog.getByRole("button", { name: "Start a new chat" });
+  await expect(newChat).toBeVisible();
+  expect(cw.desk.requests).toHaveLength(0);
+  await newChat.click();
+  await expect(cw.compactDialog).toHaveCount(0);
+  await expect(qa.reply("Old server one.")).toHaveCount(0);
   expect(cw.desk.requests).toHaveLength(0);
   await expect(cw.compactedLine).toHaveCount(0);
 });

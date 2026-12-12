@@ -42,7 +42,11 @@ colours, nothing extra and nothing missing. The browser lane checks the words an
    message" with Undo in the brand colour.
 8. **Too long (frame 8).** Under the person's message and its 📎 chip: a red-tinted box "⚠ Too long for this chat"
    / "Your message and the chat come to 291K tokens; GPT-6 Luna holds 272K. It wasn't sent."; under it the brand
-   button "Compact and retry" and the grey button "Start a new chat".
+   button "Compact and retry" and the grey button "Start a new chat". Since art-daddy/artdaddy#184 the card gives a
+   figure only when the app measured the chat itself, as "come to about NK tokens"; after the server's refusal it
+   reads "Your message and the chat are too long for GPT-6 Luna. It wasn't sent." (no figure), and that card shows
+   only when the automatic compaction and one more send could not help. These differ from the mockup on purpose
+   (art-daddy/artdaddy#184): judge those words against that pull request, the rest against the frame.
 
 ## Clean-up
 
