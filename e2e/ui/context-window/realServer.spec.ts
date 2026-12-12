@@ -1,14 +1,19 @@
-// The real server's free refusals (art-daddy/backlog#229; Akaru#50 round 2, the window guard): a round, or a compaction,
-// that the server counts over the model's window is refused before anything is sent to the vendor or charged, and the app
-// turns the refusal into the "too long" card. The other rows of this lane answer from scripted replies built from the
-// server's shapes; these rows send the app's own requests to a real server, so the shapes and the words are the server's.
+// The real server's free refusals (art-daddy/backlog#229; Akaru#50 rounds 2 and 3, the window guard): a round, or a
+// compaction, that the server counts over the model's window is refused before anything is sent to the vendor or charged,
+// and the app turns the refusal into its "too long" flow; a chat under the window, counted as the vendor counts it, is not
+// refused. The other rows of this lane answer from scripted replies built from the server's shapes; these rows send the
+// app's own requests to a real server, so the shapes, the words and the counts are the server's.
 //
 // Run against a local QA server started from the server's integration head with no vendor key: a placeholder key, and
-// its Azure endpoint pointed at the recorder this file starts (ARTDADDY_QA_VENDOR_PORT, 8412), which bills nothing,
+// its Azure endpoint pointed at the stand-in this file starts (ARTDADDY_QA_VENDOR_PORT, 8412), which bills nothing,
 // answers every request 400 and counts it (README, "I. The real server's free refusals").
 //   ARTDADDY_QA_REAL_SERVER=http://127.0.0.1:8411
+//   ARTDADDY_QA_SERVER_DIR=<the server worktree>, ARTDADDY_QA_SERVER_PYTHON=<its Python>: RS4 counts with the server's
+//   tokenizer (lib/serverCount.py); ARTDADDY_QA_TOKENIZER_DIR when the server under test has none (an older round).
 // Skipped when ARTDADDY_QA_REAL_SERVER is not set.
+import { spawn } from "node:child_process";
 import { createServer, type Server } from "node:http";
+import { fileURLToPath } from "node:url";
 import type { Page, Route } from "@playwright/test";
 import { record } from "../../lib/timing";
 import type { AgentRig } from "../agent-and-models/lib/qa";
@@ -18,10 +23,17 @@ import { expect, test } from "./lib/rig";
 
 const REAL = (process.env.ARTDADDY_QA_REAL_SERVER ?? "").replace(/\/$/, "");
 const VENDOR_PORT = Number(process.env.ARTDADDY_QA_VENDOR_PORT ?? 8412);
+const SERVER_PYTHON = process.env.ARTDADDY_QA_SERVER_PYTHON ?? "python";
+const TOKENIZER_DIR =
+  process.env.ARTDADDY_QA_TOKENIZER_DIR ?? process.env.ARTDADDY_QA_SERVER_DIR ?? "";
+const COUNT_HELPER = fileURLToPath(new URL("./lib/serverCount.py", import.meta.url));
 const PROJECT = "sweep_qa_ctxw_realserver";
 const ASK = "Read the whole interview and pick the strongest opening line";
 const ANSWER = "The strongest opening is the smoky-notes line.";
 const WINDOW = 272_000;
+const RESERVE = 32_768;
+/** Plain words: about 17 tokens in the vendor's tokenizer (82 characters). */
+const UNIT = "The interview runs long on the warm tones, the slow pace and the honey captions. ";
 
 test.skip(
   !REAL,
@@ -29,15 +41,44 @@ test.skip(
 );
 
 type Seen = { path: string; status: number; body: string; ms: number };
+type Counted = { o200k: number; guard?: number | null };
 
-// The vendor's stand-in: the QA server's only way out to a model. It counts what reaches it and answers nothing useful.
+/** Count with the server's own tokenizer (lib/serverCount.py, run in a server worktree). */
+function serverCount(mode: "request" | "text", input: string): Promise<Counted> {
+  return new Promise((ok, fail) => {
+    const child = spawn(SERVER_PYTHON, [COUNT_HELPER, mode], { cwd: TOKENIZER_DIR });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => (out += String(d)));
+    child.stderr.on("data", (d) => (err += String(d)));
+    child.on("error", fail);
+    child.on("close", (code) =>
+      code === 0
+        ? ok(JSON.parse(out) as Counted)
+        : fail(new Error(`serverCount ${mode} exited ${code}: ${err.slice(-400)}`)),
+    );
+    child.stdin.end(input, "utf8");
+  });
+}
+
+// The vendor's stand-in: the QA server's only way out to a model. It counts what reaches it (and, while `counting`, what
+// each request comes to in the vendor's tokenizer) and answers nothing useful.
 let vendor: Server | undefined;
 let vendorSeen = 0;
+let counting = false;
+const vendorCounts: Counted[] = [];
 test.beforeAll(async () => {
   vendor = createServer((req, res) => {
-    req.resume();
-    req.on("end", () => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", async () => {
       vendorSeen += 1;
+      if (counting)
+        vendorCounts.push(
+          await serverCount("request", Buffer.concat(chunks).toString("utf8")).catch(
+            (e: unknown) => ({ o200k: NaN, guard: null, error: String(e) }),
+          ),
+        );
       res.writeHead(400, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
@@ -60,10 +101,77 @@ function vendorRequests(): number {
   return vendorSeen;
 }
 
-/** About `tokens` tokens of plain words, at the server's rough 4 characters a token. */
+/** About `tokens` tokens of plain words or more: at 4 characters a token, where the vendor's tokenizer makes about 4.8. */
 function padding(tokens: number): string {
-  const unit = "The interview runs long on the warm tones, the slow pace and the honey captions. ";
-  return unit.repeat(Math.ceil((tokens * 4) / unit.length));
+  return UNIT.repeat(Math.ceil((tokens * 4) / UNIT.length));
+}
+
+const corsFor = (origin: string | undefined) => ({
+  "access-control-allow-origin": origin ?? "*",
+  "access-control-allow-credentials": "true",
+});
+
+type Answered = { refused: boolean; server?: number; vendor?: number; guard?: number | null };
+
+/** From now on every model round of the app goes to the real server as it is. A round the server refuses reaches the app
+ *  as the server refused it; a round it lets through reaches the vendor's stand-in, which counts it, and the app is
+ *  answered as the vendor would answer: "Noted N.", with the round's window account at the vendor's count. */
+async function viaRealServerCounted(page: Page, origin: string, log: Answered[]): Promise<void> {
+  await page.route(`${origin}/inference/stream`, async (route: Route) => {
+    const req = route.request();
+    if (req.method() !== "POST") return route.fallback();
+    const headers = { ...req.headers() };
+    delete headers.authorization;
+    const before = vendorCounts.length;
+    const response = await route.fetch({
+      url: `${REAL}/inference/stream`,
+      postData: req.postData() ?? "",
+      headers,
+    });
+    const text = await response.text();
+    const frame = resultFrame(text);
+    const counted = vendorCounts.slice(before).at(-1);
+    if (frame.error_code === "context_too_long" || !counted || !Number.isFinite(counted.o200k)) {
+      log.push({
+        refused: frame.error_code === "context_too_long",
+        server: frame.input_tokens as number,
+      });
+      return route.fulfill({
+        status: response.status(),
+        headers: { ...response.headers(), ...corsFor(req.headers().origin) },
+        body: text,
+      });
+    }
+    log.push({ refused: false, vendor: counted.o200k, guard: counted.guard });
+    const answer = `Noted ${log.filter((r) => !r.refused).length}.`;
+    const result = {
+      kind: "text",
+      pending_calls: [],
+      final_text: answer,
+      error: "",
+      finish_reason: "completed",
+      usage: { input_tokens: counted.o200k, output_tokens: 4, cost_usd: 0, credits: 0.5 },
+      provider_snapshot: {},
+      context_lost: false,
+      reasoning_items: [],
+      history_mode: "client",
+      context: {
+        model: "gpt-6-luna",
+        window: WINDOW,
+        reply_reserve: RESERVE,
+        input_tokens: counted.o200k,
+        cached_tokens: 0,
+        continued: 0,
+      },
+    };
+    await route.fulfill({
+      status: 200,
+      headers: { "content-type": "text/event-stream", ...corsFor(req.headers().origin) },
+      body:
+        `event: delta\r\ndata: ${JSON.stringify({ kind: "text", text: answer })}\r\n\r\n` +
+        `event: result\r\ndata: ${JSON.stringify(result)}\r\n\r\n`,
+    });
+  });
 }
 
 /** From now on, the app's requests to `path` go to the real server instead of the scripted one (the first `limit` of
@@ -153,7 +261,7 @@ test("RS1: the real server's free refusal (nothing sent to the vendor) is met by
   const vendorBefore = vendorRequests();
   // The message goes to the real server, over its window; the one more send after the compaction (which the real server
   // cannot write without a model) goes to the scripted server, as one that now fits.
-  await viaRealServer(qa.page, qa.server.origin, "/inference/stream", 300_000, seen, 1);
+  await viaRealServer(qa.page, qa.server.origin, "/inference/stream", 400_000, seen, 1);
   cw.desk.next({ kind: "ok", answer: compacted(["add the captions", ASK]) });
   qa.server.script(sayAt(ANSWER, { input: 60_000, credits: 1 }));
   await cw.watchPane(/The strongest opening/);
@@ -214,8 +322,8 @@ test("RS2: the real server refuses its summary as well (413, free): the card off
   await fullChat(qa, 200_000);
   const seen: Seen[] = [];
   const vendorBefore = vendorRequests();
-  await viaRealServer(qa.page, qa.server.origin, "/inference/stream", 300_000, seen);
-  await viaRealServer(qa.page, qa.server.origin, "/inference/compact", 300_000, seen);
+  await viaRealServer(qa.page, qa.server.origin, "/inference/stream", 400_000, seen);
+  await viaRealServer(qa.page, qa.server.origin, "/inference/compact", 400_000, seen);
   await qa.send(ASK);
   await expect(cw.tooLongCard).toBeVisible({ timeout: 60_000 });
   await qa.idle();
@@ -287,4 +395,74 @@ test("RS3: Compact now on a chat with no tool round: the real server says there 
   await expect(qa.reply("A cooking reel, then.")).toBeVisible();
   await expect(cw.compactedLine).toHaveCount(0);
   expect(vendorRequests(), "requests that reached the vendor").toBe(vendorBefore);
+});
+
+test("RS4: a chat at about 95% of the window, as the vendor counts it, is not refused by the real server: its count and the vendor's agree", async ({
+  qa,
+  cw,
+}) => {
+  test.skip(
+    !TOKENIZER_DIR,
+    "counts with the server's tokenizer: needs ARTDADDY_QA_SERVER_DIR (and ARTDADDY_QA_SERVER_PYTHON)",
+  );
+  test.setTimeout(420_000);
+  await qa.openProject(PROJECT);
+  counting = true;
+  const answered: Answered[] = [];
+  const compactions: Seen[] = [];
+  await viaRealServerCounted(qa.page, qa.server.origin, answered);
+  // A chat of plain messages has no tool round: the real server has nothing to compact (409), so the chat grows as it is.
+  await viaRealServer(qa.page, qa.server.origin, "/inference/compact", 0, compactions);
+  try {
+    await qa.send("Hello. I will paste the interview in parts.");
+    await expect(qa.reply("Noted 1.")).toBeVisible({ timeout: 60_000 });
+    await qa.idle();
+    // What one UNIT comes to in the vendor's tokenizer, to size each part.
+    const perUnit = (await serverCount("text", UNIT.repeat(1_000))).o200k / 1_000;
+    const target = Math.round(0.95 * WINDOW);
+    for (let part = 1; part <= 8; part++) {
+      const have = answered.filter((a) => !a.refused).at(-1)?.vendor ?? 0;
+      if (have >= target - 4_000) break;
+      // At most about 190 KB a message (the server takes 256 KB), the last one sized to land on the target.
+      const tokens = Math.min(target - have - 1_500, 40_000);
+      await qa.send(`PART-${part} ${UNIT.repeat(Math.max(1, Math.floor(tokens / perUnit)))}`);
+      await expect(qa.reply(`Noted ${part + 1}.`).or(cw.tooLongCard)).toBeVisible({
+        timeout: 90_000,
+      });
+      await qa.idle();
+      await expect(cw.tooLongCard, `part ${part}: the too-long card`).toHaveCount(0);
+      expect(answered.at(-1)?.refused, `part ${part} refused by the server`).toBe(false);
+    }
+    const ring = await cw.ringPercent();
+    // The person sees the chat at about 95%, and sends one more short message.
+    expect(ring, "the ring before the last message").toBeGreaterThanOrEqual(93);
+    const vendorBefore = vendorRequests();
+    const n = answered.filter((a) => !a.refused).length;
+    await qa.send("Which line opens it best?");
+    await expect(qa.reply(`Noted ${n + 1}.`).or(cw.tooLongCard)).toBeVisible({ timeout: 90_000 });
+    await qa.idle();
+    await test.info().attach("counts.json", {
+      body: JSON.stringify(
+        { ring, answered, compactions: compactions.map((c) => c.status) },
+        null,
+        2,
+      ),
+      contentType: "application/json",
+    });
+    const last = answered.at(-1)!;
+    expect(last.refused, "the last message refused by the server").toBe(false);
+    expect(vendorRequests(), "the last message reached the vendor").toBe(vendorBefore + 1);
+    await expect(cw.tooLongCard).toHaveCount(0);
+    expect(last.vendor!, "the vendor's count of the last request").toBeGreaterThanOrEqual(
+      0.93 * WINDOW,
+    );
+    expect(last.vendor!).toBeLessThanOrEqual(WINDOW);
+    // The server's own count of the same request agrees with the vendor's to within about 2%.
+    if (typeof last.guard === "number")
+      expect
+        .soft(Math.abs(last.guard - last.vendor!) / last.vendor!, "server count vs vendor count")
+        .toBeLessThanOrEqual(0.02);
+  } finally {
+    counting = false;
+  }
 });
