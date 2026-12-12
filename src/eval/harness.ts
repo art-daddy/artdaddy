@@ -2,6 +2,8 @@
 // agent loop (ClientTurnRunner) in autopilot against the REAL model via /inference,
 // executing REAL timeline tools, then captures the full trace + scores it. Mirrors
 // src/agent/synclock.e2e.ts, generalized to any scenario + model + budget guard.
+// Every round goes out as the app sends it (store/chat.ts): the whole conversation as
+// client history, through the app's compaction gate (agent/compactor.ts sendRound).
 // A test can pass `send` to script the model's rounds: the same loop, tools, oracle and
 // records then run with no network and no model.
 //
@@ -13,23 +15,53 @@ import { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { ClientTurnRunner, type LoopDeps } from "../agent/loop";
+import { ClientTurnRunner, PAID_TOOLS, type LoopDeps } from "../agent/loop";
 import { readStateBlock } from "../agent/stateBlock";
 import { agentEventContext } from "../api/agentEvents";
-import type { RoundInput, RoundResultDTO, Usage } from "../agent/types";
+import type { InferenceAttachment, RoundInput, RoundResultDTO, Usage } from "../agent/types";
+import {
+  historyEstimate,
+  sendRound,
+  withPart,
+  type CompactRequestBody,
+  type CompactorDeps,
+  type OutgoingRound,
+  type RoundGate,
+} from "../agent/compactor";
+import {
+  assumedWindow,
+  autoCompactionAllowed,
+  requestUnits,
+  windowReadingOf,
+  type Calibration,
+  type CompactionTrigger,
+  type HistoryMode,
+  type WindowReading,
+} from "../agent/compaction";
+import { RoundHttpError, serverCodeOf } from "../agent/failureCopy";
+import { scrubAbsolutePaths } from "../agent/scrubPaths";
+import { capToolResult } from "../agent/truncate";
+import type { TranscriptPart, TranscriptRequest } from "../api/types";
 import { authedFetch } from "../api/auth";
+import { attachmentsFromUploads } from "../components/chatMedia";
 import { catalogIdentity } from "../contract";
 import { DEFAULT_EFFORT } from "../store/chatControls";
+import { requestsForHistory, buildRequests, type Turn } from "../store/chatTranscript";
+import { persistSession } from "../store/transcriptFile";
 import { ensureTimeline, loadTimeline } from "../timeline/engine";
 import { registerTimelineTools } from "../timeline/ops";
+import { agentToolContext } from "../tools/agentStore";
 import { setProjectSettingsTool } from "../tools/project";
+import { readFileTool } from "../tools/read/readFile";
 import type { CommandResult, CommandRunner } from "../tools/command";
 import type { ClientToolContext } from "../tools/context";
+import type { ToolHost } from "../tools/host";
 import { ClientToolRegistry } from "../tools/registry";
 import { INTERNAL_DIR, ProjectStoreAccess, joinPath, type FsLike } from "../tools/store";
 import { gradeRun } from "./oracle";
 import { stageFaults } from "./faults";
 import { useFootage } from "./footage";
+import { useDocuments } from "./documents";
 import { registerJourneyStubs } from "./journey";
 import { registerJobStubs, type JobBoard } from "./jobs";
 import {
@@ -46,9 +78,18 @@ import { type Budget, costFromUsage } from "./pricing";
 import { analyzeTrace } from "./signals";
 import type { CampaignSetup } from "./setup";
 import { RecoveryRuntime, recoveryContext, recoveryProjectDir } from "./recovery";
-import { applyOutsideEdit, composeTurn, gradingBaseline, turnContextOf } from "./turns";
+import {
+  applyOutsideEdit,
+  attachedFiles,
+  composeTurn,
+  gradingBaseline,
+  turnContextOf,
+  uploadOf,
+} from "./turns";
 import {
   HARNESS_UNAVAILABLE as HARNESS_MARK,
+  type CompactionRecord,
+  type PriorTurn,
   type RoundClock,
   type RunClocks,
   type RunSetup,
@@ -153,16 +194,102 @@ async function evalProjectDir(root: string): Promise<string> {
   return dir;
 }
 
-/** The JSON body of one /inference round, as the harness sends it. */
+/** The JSON body of one /inference round, as the harness sends it: every round in the app's client-owned form
+ *  (store/chat.ts buildRound), so none carries a chain the vendor keeps (provider_snapshot.previous_response_id), which
+ *  the server refuses without the conversation since art-daddy/Akaru#50 round 3. */
 export interface InferenceRequest {
   round_input: RoundInput;
+  /** None in a new chat, then none kept after a round the server rebuilt from the conversation (`{}`), as the app's. */
   provider_snapshot: Record<string, unknown> | null;
   model: string;
   effort: string;
   mode: string;
   catalog_id: string;
   app_version: string;
+  /** The whole conversation, which the server rebuilds the model's input from, and the pictures it re-sends (none
+   *  here: the harness attaches no frames). */
+  transcript: { requests: TranscriptRequest[] };
+  history_mode: "client";
+  history_frames: InferenceAttachment[];
 }
+
+/** The JSON body of one POST /inference/compact, as the harness sends it: the app's body (agent/compactor.ts) and the
+ *  catalog and version every paid call carries. */
+export type CompactRequest = CompactRequestBody & { catalog_id: string; app_version: string };
+
+/** The window and reply reserve the server's model catalog gives the app's chat models: what the last round of a
+ *  case's prior chat reported, so the gate knows the window before the case's first round. Every round the case sends
+ *  reports the real one (its `context`), which replaces it. */
+export const EVAL_CHAT_WINDOW = { window: 272_000, reply_reserve: 32_768 } as const;
+/** The transcript id a case's conversation is sent under. */
+export const EVAL_TRANSCRIPT_ID = "eval-chat";
+
+const PART_EVENTS = new Set(["reasoning", "reasoning_item", "tool_call", "tool_result", "text"]);
+
+/** A case's prior chat as the app's transcript holds it: each call as agent/loop.ts emits it (with its round), each
+ *  result as the loop hands it on (paths scrubbed, capped, spread for the chat beside `model_result`, what the model
+ *  saw) and as store/chat.ts records it, then the reply. */
+export function priorTurns(prior: readonly PriorTurn[]): Turn[] {
+  let round = 0;
+  return prior.map((exchange, t): Turn => {
+    const parts: TranscriptPart[] = [];
+    for (const calls of exchange.rounds ?? []) {
+      round += 1;
+      const ids = calls.map((_, k) => `prior_${t + 1}_${round}_${k + 1}`);
+      calls.forEach((c, k) =>
+        parts.push({ call_id: ids[k], name: c.name, args: c.args, round, kind: "tool_call" }),
+      );
+      calls.forEach((c, k) => {
+        const result = capToolResult(scrubAbsolutePaths(c.result));
+        parts.push({
+          ...result,
+          call_id: ids[k],
+          name: c.name,
+          model_result: result,
+          kind: "tool_result",
+        });
+      });
+    }
+    if (exchange.reply) parts.push({ text: exchange.reply, kind: "text" });
+    return {
+      id: `prior-${t + 1}`,
+      userText: exchange.message,
+      attachments: [],
+      parts,
+      status: "done",
+    };
+  });
+}
+
+/** What the chat store's `apply` does with an event of the loop (store/chat.ts), on the last turn: a whole part
+ *  replaces the streamed partials and lands after them, an app note rewrites the output it rides, an error is added. */
+function recordEvent(turns: Turn[], event: string, data: Record<string, unknown>): Turn[] {
+  const last = turns[turns.length - 1];
+  if (!last) return turns;
+  let parts: TranscriptPart[] | null = null;
+  if (PART_EVENTS.has(event))
+    parts = [...last.parts.filter((p) => !p.partial), { ...data, kind: event }];
+  else if (event === "tool_result_note") {
+    const id = String(data.call_id ?? "");
+    parts = last.parts.map((p) =>
+      p.kind === "tool_result" && String(p.call_id ?? "") === id
+        ? { ...p, model_result: data.model_result }
+        : p,
+    );
+  } else if (event === "error") parts = [...last.parts, { kind: "error", ...data }];
+  return parts ? [...turns.slice(0, -1), { ...last, parts }] : turns;
+}
+
+/** A tool's result as the harness records it: without the frames it showed (`frame_refs`). The harness collects none of
+ *  the loop's attachments and sends no frames (`history_frames` is empty), and a frame the conversation names without its
+ *  picture is one the server tells the model was left out, to be asked for again, which no app round says of a result
+ *  it just showed. Without them, the model reads the result as the round's own tool output carries it. */
+const withoutFrames = ({ frame_refs: _frames, ...part }: Record<string, unknown>) => part;
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === "object" && !Array.isArray(v);
+const countOf = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 export interface DriveOpts {
   server: string;
@@ -175,6 +302,9 @@ export interface DriveOpts {
   /** Sends one round. Default: POST it to `${server}/inference`. A test passes a scripted one,
    *  which drives the same loop, tools, oracle and records with no network and no model. */
   send?: (request: InferenceRequest) => Promise<RoundResultDTO>;
+  /** Sends one compaction, when the app's gate makes one (a chat that would fill the window: a case's prior chat).
+   *  Default: POST it to `${server}/inference/compact`. A test passes a scripted one (reference.ts). */
+  compact?: (request: CompactRequest) => Promise<unknown>;
   /** Where each run's throwaway project folder is made (default: the OS temp folder). */
   workDir?: string;
 }
@@ -258,6 +388,8 @@ export async function driveScenario(
   let roundLimitReached = false;
   // The person's Stop (Scenario.stopAfter): set once the turn's calls reach the stop point.
   let stopPressed = false;
+  // The compactions the app's gate ran before the run's rounds (a chat that would fill the window: a prior chat's).
+  const compactions: CompactionRecord[] = [];
   const usage: Trace["usage"] = {
     inputTokens: 0,
     outputTokens: 0,
@@ -269,6 +401,24 @@ export async function driveScenario(
   };
   const effort = opts.effort ?? DEFAULT_EFFORT;
   const mode = opts.mode ?? "autopilot";
+  /** Count what one paid call reported into the run's usage and budget, and return its cost: null when it used tokens
+   *  and named no cost, which is unknown (counted as such), never free. */
+  const countUsage = (u: RoundUsage): number | null => {
+    usage.inputTokens += u.input_tokens ?? 0;
+    usage.outputTokens += u.output_tokens ?? 0;
+    usage.reasoningTokens += u.reasoning_tokens ?? 0;
+    if (typeof u.cached_tokens === "number" && u.cached_tokens > 0)
+      usage.cachedTokens = (usage.cachedTokens ?? 0) + u.cached_tokens;
+    if (typeof u.credits === "number" && Number.isFinite(u.credits))
+      usage.credits = (usage.credits ?? 0) + u.credits;
+    const cost = costFromUsage(u);
+    if (cost === null) usage.costUnknownRounds = (usage.costUnknownRounds ?? 0) + 1;
+    else {
+      usage.costUsd += cost;
+      opts.budget.add(cost);
+    }
+    return cost;
+  };
   const appVersion = process.env.ARTDADDY_EVAL_APP_VERSION ?? "0.24.0";
   const setup: RunSetup = {
     model,
@@ -376,6 +526,8 @@ export async function driveScenario(
       registerStudioStubs(registry, studio, 30, () => loadTimeline(store));
       // A case with its own footage: the library, looks, speech and probe answer from it.
       if (scenario.footage) useFootage(registry, ctx, scenario.footage);
+      // A case whose person keeps documents on their computer: read_file reads them (documents.ts).
+      if (scenario.documents) useDocuments(registry, ctx, scenario.documents);
       // Generations and exports that run past the turn, landing when a later user turn begins (jobs.ts).
       if (scenario.jobs)
         board = registerJobStubs(registry, studio, scenario.jobs, {
@@ -410,6 +562,239 @@ export async function driveScenario(
     // A failure the case stages on purpose (faults.ts), after every stand-in is in place.
     stageFaults(registry, scenario.faults);
 
+    // How the app reads the project for the model (agent/stateBlock.ts), through the registry.
+    const stateHost: Pick<ToolHost, "has" | "run"> = {
+      has: (n) => registry.has(n),
+      run: async (n, a, o) => registry.run(n, a, o.trace?.context ?? agentEventContext(), o.trace),
+    };
+
+    // Every case runs the app's client-owned history (store/chat.ts), as every app the server accepts does: the
+    // conversation kept as the chat store keeps it, the compaction gate before every round (agent/compactor.ts), and
+    // every round sent with the whole conversation, never a chain the vendor keeps (art-daddy/Akaru#50 round 3 refuses
+    // one). A case with a prior chat starts with that conversation in it; every other case starts with none.
+    const prior = scenario.priorChat?.() ?? null;
+    if (prior && scenario.stopAfter)
+      throw new Error(
+        "a case with a prior chat cannot press Stop: its owed outputs are not carried",
+      );
+    const chat = {
+      turns: prior ? priorTurns(prior) : ([] as Turn[]),
+      /** The window as the chat's last round reported it: a prior chat's own (EVAL_CHAT_WINDOW), and none in a new chat
+       *  until its first round reports one, when the gate measures against the window the app assumes (gate.window). */
+      reading: null as WindowReading | null,
+      calibration: null as Calibration | null,
+      /** How the server reads the case's rounds: not known until one answers (a case runs only against a server
+       *  that rebuilds the history, checked after each round). */
+      history: "unknown" as HistoryMode,
+      /** An automatic compaction could not help in this user turn: none runs again until the next message. */
+      blocked: false,
+    };
+    if (prior)
+      chat.reading = {
+        model,
+        ...EVAL_CHAT_WINDOW,
+        input_tokens: historyEstimate(chat.turns, null),
+      };
+    // A summary tells the agent the whole chat is kept and how to read it: read_file, path "chat" (agent/compaction.ts
+    // CHAT_POINTER). So a case with a prior chat offers the real read_file where its surface offers none, and before
+    // each read the harness writes the conversation to the project's chat file as the app keeps it
+    // (store/transcriptFile.ts), which is where read_file's chat input reads it from (tools/read/chat.ts). A case
+    // without one keeps its surface's tools, and its project no chat file, as before.
+    if (prior && !registry.has("read_file"))
+      registry.register("read_file", (args) =>
+        readFileTool(args, agentToolContext({ ...ctx, surface: "app" })),
+      );
+    const writeChatFile = async (): Promise<void> => {
+      await persistSession(ctx.store, {
+        requests: buildRequests(chat.turns),
+        providerSnapshot: null,
+        transcriptId: EVAL_TRANSCRIPT_ID,
+        session: null,
+      });
+    };
+    /** The turn the app adds when the person sends message `index` (0 = the request): the words they typed and what
+     *  came with them, which the history composes into the model's text as composeTurn does. */
+    const userTurn = (
+      index: number,
+      text: string,
+      extra: { timelineChanged?: boolean; stateBlock?: string },
+    ): Turn => {
+      const mentions = turnContextOf(scenario, index)?.mentions ?? [];
+      return {
+        id: `turn-${index + 1}`,
+        userText: text,
+        attachments: attachmentsFromUploads(attachedFiles(scenario, index).map(uploadOf)),
+        ...(mentions.length ? { mentions: [...mentions] } : {}),
+        ...(extra.timelineChanged ? { timelineChanged: true } : {}),
+        ...(extra.stateBlock ? { stateBlock: extra.stateBlock } : {}),
+        parts: [],
+        status: "streaming",
+      };
+    };
+    const addUserTurn = (turnRecord: Turn): void => {
+      chat.turns = [...chat.turns, turnRecord];
+      chat.blocked = false;
+    };
+
+    // A summary is a paid call on the chat's model: the budget is checked before it, and its tokens and cost count
+    // with the rounds'. One that used tokens and named no cost stops the run, as a round does.
+    const compactSend =
+      opts.compact ??
+      (async (request: CompactRequest): Promise<unknown> => {
+        const res = await authedFetch(`${opts.server}/inference/compact`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(request),
+        });
+        const body = await res.text().catch(() => "");
+        // Thrown as the app's own call throws it (agent/api.ts), so the compactor reads the server's typed refusals.
+        if (!res.ok) throw new RoundHttpError(res.status, serverCodeOf(body), body);
+        return JSON.parse(body) as unknown;
+      });
+    let compactStop: Error | null = null;
+    let compactAnswer: Record<string, unknown> | null = null;
+    let compactTrigger: CompactionTrigger = "auto";
+    let compactStarted = 0;
+    let compactSeq = 0;
+    /** A summary made and not yet sent: the id its opening request goes by (agent/compaction.ts leadRequest). */
+    let unsentLead: { record: CompactionRecord; id: string } | null = null;
+    const compactor: CompactorDeps = {
+      turns: () => chat.turns,
+      commit: (turnId, part) => {
+        chat.turns = withPart(chat.turns, turnId, part);
+        return true;
+      },
+      send: async (body) => {
+        opts.budget.startRound();
+        const raw = await compactSend({
+          ...body,
+          catalog_id: setup.catalogId,
+          app_version: appVersion,
+        });
+        const answer = isRecord(raw) ? raw : null;
+        compactAnswer = answer;
+        const cost = countUsage(
+          answer && isRecord(answer.usage) ? (answer.usage as RoundUsage) : {},
+        );
+        // A summary names what it booked beside its usage, not inside it as a round does.
+        if (typeof answer?.credits === "number" && Number.isFinite(answer.credits))
+          usage.credits = (usage.credits ?? 0) + answer.credits;
+        if (cost === null) {
+          const reason = "a compaction used tokens and its reply carried no cost (usage.cost_usd)";
+          opts.budget.stop(reason);
+          compactStop = new Error(`eval stopped: ${reason}`);
+          throw compactStop;
+        }
+        return raw;
+      },
+      stateBlock: (signal) => readStateBlock(stateHost, signal),
+      frames: async () => [],
+      calibration: () => chat.calibration,
+      isPaid: (tool) => PAID_TOOLS.has(tool),
+      identity: () => ({
+        model,
+        effort,
+        project: null,
+        project_id: String(projectId),
+        transcript_id: EVAL_TRANSCRIPT_ID,
+      }),
+      newId: () => `eval${++compactSeq}`,
+    };
+    const gate: Omit<RoundGate<InferenceRequest>, "build"> = {
+      window: () => chat.reading ?? assumedWindow(model),
+      takeRequest: () => null,
+      autoAllowed: () => !chat.blocked && autoCompactionAllowed(chat.turns),
+      started: (trigger) => {
+        compactTrigger = trigger;
+        compactStarted = now();
+        compactAnswer = null;
+      },
+      ended: (outcome) => {
+        const answer = compactAnswer;
+        const u = answer && isRecord(answer.usage) ? (answer.usage as RoundUsage) : null;
+        const record: CompactionRecord = {
+          turn,
+          afterRounds: rounds,
+          trigger: compactTrigger,
+          outcome: outcome?.kind ?? "stopped",
+          ms: now() - compactStarted,
+          ...(outcome?.kind === "compacted"
+            ? {
+                method: outcome.part.method,
+                before_tokens: outcome.part.before_tokens,
+                after_tokens: outcome.part.after_tokens,
+                cleared: outcome.part.cleared.length,
+              }
+            : {}),
+          ...(outcome?.kind === "failed" ? { error: errorText(outcome.error) } : {}),
+          ...(u
+            ? {
+                usage: {
+                  input_tokens: countOf(u.input_tokens),
+                  output_tokens: countOf(u.output_tokens),
+                  reasoning_tokens: countOf(u.reasoning_tokens),
+                  cached_tokens: countOf(u.cached_tokens),
+                  cost_usd: costFromUsage(u),
+                },
+              }
+            : {}),
+          ...(answer
+            ? {
+                credits: typeof answer.credits === "number" ? answer.credits : null,
+                server_before_tokens: countOf(answer.before_tokens),
+                server_after_tokens: countOf(answer.after_tokens),
+              }
+            : {}),
+        };
+        compactions.push(record);
+        if (outcome?.kind === "compacted" && outcome.part.method === "summary")
+          unsentLead = { record, id: `compaction-${outcome.part.id}` };
+        if (outcome?.kind !== "compacted") chat.blocked = true;
+      },
+    };
+    /** A round, from its request to the answer, through the app's own gate (agent/compactor.ts sendRound), whatever the
+     *  case: it builds the round's request with `build`, compacts when it would fill the window, measures the request it
+     *  then hands to `sendOne` as it is, or refuses it; and when the server refuses it as too long before any model call
+     *  (for free), compacts once more and sends it once more, as the app does. A compaction that failed, or that even the
+     *  summary request was too long for, ends the run before a round is sent: the app would send the whole conversation
+     *  as it is, which costs a round and cannot show what the case is about. */
+    const gateRound = async (
+      build: () => Promise<OutgoingRound<InferenceRequest>>,
+      sendOne: (body: InferenceRequest) => Promise<RoundResultDTO>,
+    ): Promise<RoundResultDTO> => {
+      const ran = compactions.length;
+      let sent = 0;
+      const stopBeforeRound = (): void => {
+        if (compactStop) throw compactStop;
+        const last = compactions.length > ran ? compactions[compactions.length - 1] : null;
+        if (!sent && last && (last.outcome === "failed" || last.outcome === "too_large"))
+          throw new Error(
+            `the compaction before round ${rounds + 1} ended ${last.outcome}` +
+              `${last.error ? ` (${last.error})` : ""}; no round was sent`,
+          );
+      };
+      let answer: RoundResultDTO;
+      try {
+        answer = await sendRound(
+          compactor,
+          { ...gate, build },
+          async ({ body }) => {
+            stopBeforeRound();
+            sent += 1;
+            return sendOne(body);
+          },
+          new AbortController().signal,
+        );
+      } catch (e) {
+        const last = compactions[compactions.length - 1];
+        if (last && compactions.length > ran && last.outcome === "stopped")
+          last.error = errorText(e);
+        throw compactStop ?? e;
+      }
+      stopBeforeRound();
+      return answer;
+    };
+
     let snapshot: Record<string, unknown> | null = null;
     const send =
       opts.send ??
@@ -430,50 +815,76 @@ export async function driveScenario(
         roundLimitReached = true;
         throw new Error("recovery scenario model-round limit reached");
       }
-      opts.budget.startRound();
-      const sentAt = now();
-      const dto = await send({
-        round_input: roundInput,
-        provider_snapshot: snapshot,
-        model,
-        effort,
-        mode,
-        // The server refuses a call that does not name the tool catalog it was built against (426), as the app does.
-        catalog_id: setup.catalogId,
-        app_version: appVersion,
+      /** The request this round sends, as the app sends it (store/chat.ts buildRound): the whole conversation as client
+       *  history, which the server rebuilds the model's input from. Its snapshot is the app's too: none in a new chat, and
+       *  none kept after a round the server rebuilt, so no round carries a chain the vendor keeps. */
+      const build = async (): Promise<OutgoingRound<InferenceRequest>> => ({
+        history: chat.history,
+        body: {
+          round_input: roundInput,
+          provider_snapshot: snapshot,
+          model,
+          effort,
+          mode,
+          // The server refuses a call that does not name the tool catalog it was built against (426), as the app does.
+          catalog_id: setup.catalogId,
+          app_version: appVersion,
+          transcript: { requests: requestsForHistory(chat.turns) },
+          history_mode: "client",
+          history_frames: [],
+        },
       });
-      const modelMs = now() - sentAt;
-      snapshot = dto.provider_snapshot ?? snapshot;
-      rounds += 1;
-      const u: RoundUsage = dto.usage ?? {};
-      usage.inputTokens += u.input_tokens ?? 0;
-      usage.outputTokens += u.output_tokens ?? 0;
-      usage.reasoningTokens += u.reasoning_tokens ?? 0;
-      if (typeof u.cached_tokens === "number" && u.cached_tokens > 0)
-        usage.cachedTokens = (usage.cachedTokens ?? 0) + u.cached_tokens;
-      if (typeof u.credits === "number" && Number.isFinite(u.credits))
-        usage.credits = (usage.credits ?? 0) + u.credits;
-      const cost = costFromUsage(u);
-      roundClocks.push({
-        round: rounds,
-        turn,
-        modelMs,
-        toolMs: 0,
-        tools: 0,
-        firstTokenMs: null,
-        costKnown: cost !== null,
-      });
-      if (cost === null) {
-        // Tokens were spent and the server named no price: the cap can no longer bound the
-        // campaign, so it ends here rather than counting the round as free.
-        usage.costUnknownRounds = (usage.costUnknownRounds ?? 0) + 1;
-        const reason = "a model round used tokens and its reply carried no cost (usage.cost_usd)";
-        opts.budget.stop(reason);
-        throw new Error(`eval stopped: ${reason}`);
-      }
-      usage.costUsd += cost;
-      opts.budget.add(cost);
-      return dto;
+      /** One request out, as it is, counted and paid for as a round, and what its answer says. */
+      const sendOne = async (body: InferenceRequest): Promise<RoundResultDTO> => {
+        opts.budget.startRound();
+        // Its size as a server that rebuilds the history reads it: what that round's real count is set against.
+        const units = requestUnits(body, "client");
+        const sentAt = now();
+        const dto = await send(body);
+        const modelMs = now() - sentAt;
+        snapshot = dto.history_mode === "client" ? {} : (dto.provider_snapshot ?? snapshot);
+        rounds += 1;
+        const cost = countUsage(dto.usage ?? {});
+        roundClocks.push({
+          round: rounds,
+          turn,
+          modelMs,
+          toolMs: 0,
+          tools: 0,
+          firstTokenMs: null,
+          costKnown: cost !== null,
+        });
+        if (cost === null) {
+          // Tokens were spent and the server named no price: the cap can no longer bound the
+          // campaign, so it ends here rather than counting the round as free.
+          const reason = "a model round used tokens and its reply carried no cost (usage.cost_usd)";
+          opts.budget.stop(reason);
+          throw new Error(`eval stopped: ${reason}`);
+        }
+        // The window and the real count the round reports (api-contract section 1); a round that reports none leaves the
+        // last ones in place, as the app keeps its last number.
+        const reading = windowReadingOf((dto as RoundResultDTO & { context?: unknown }).context);
+        if (reading) {
+          chat.reading = reading;
+          if (reading.input_tokens > 0)
+            chat.calibration = { input_tokens: reading.input_tokens, units };
+        }
+        if (unsentLead && body.transcript.requests[0]?.id === unsentLead.id) {
+          unsentLead.record.summarySentInRound = rounds;
+          unsentLead = null;
+        }
+        // A server that answered without rebuilding the input from the conversation (an older one) ran the round on a
+        // chain of its own. The app falls back to that chain with such a server; an eval measures the app against
+        // today's server, so the run ends here.
+        if (dto.history_mode === "client") chat.history = "client";
+        else if (dto.kind !== "error")
+          throw new Error(
+            "the server did not rebuild the model's input from the conversation (no history_mode in its reply): " +
+              "an eval round is sent as the app sends it, and needs a server that does",
+          );
+        return dto;
+      };
+      return gateRound(build, sendOne);
     };
 
     const deps: LoopDeps = {
@@ -495,6 +906,7 @@ export async function driveScenario(
           });
           return { ok: false, error: `tool '${name}' is not available in this eval harness` };
         }
+        if (prior && name === "read_file") await writeChatFile();
         const r = (
           recovery
             ? await recovery.execute(name, a, rounds)
@@ -535,6 +947,13 @@ export async function driveScenario(
         // calls, empty text — indistinguishable from "the model chose to do nothing", which is
         // how 24 scenarios in one campaign were recorded as capability gaps.
         if (event === "error") providerError = String(data.error ?? "unknown provider error");
+        // The conversation is kept as the chat store keeps it (a result without the frames no round sends): every later
+        // round is rebuilt from it.
+        chat.turns = recordEvent(
+          chat.turns,
+          event,
+          event === "tool_result" ? withoutFrames(data) : data,
+        );
       },
       mode: () => mode as "autopilot",
       stopped: () => opts.budget.exceeded() || stopPressed,
@@ -544,16 +963,13 @@ export async function driveScenario(
 
     const runner = new ClientTurnRunner(deps);
     // The app reads the project for the model before its first round (store/chat.ts, agent/stateBlock.ts). The
-    // flag lets an eval measure that: the same scenarios, with and without it.
+    // flag lets an eval measure that: the same scenarios, with and without it. The app reads it for a conversation's
+    // first message, so not for a case that continues a prior chat.
     const preload = process.env.ARTDADDY_EVAL_PRELOAD === "1" && !recovery;
-    const readBlock = () =>
-      readStateBlock({
-        has: (n: string) => registry.has(n),
-        run: async (n, a, o) =>
-          registry.run(n, a, o.trace?.context ?? agentEventContext(), o.trace),
-      });
-    const firstBlock = preload ? await readBlock() : null;
+    const readBlock = () => readStateBlock(stateHost);
+    const firstBlock = preload && !prior ? await readBlock() : null;
     const stateBlock = !!firstBlock;
+    addUserTurn(userTurn(0, scenario.prompt, { stateBlock: firstBlock ?? undefined }));
     // Each message as the app composes it: the words, plus what came with them (eval/turns.ts).
     await runner.start(
       composeTurn(scenario, 0, scenario.prompt, { stateBlock: firstBlock ?? undefined }),
@@ -562,7 +978,7 @@ export async function driveScenario(
     await recovery?.recordClaim(finalText);
     if (providerError && !roundLimitReached) throw new Error(`provider error: ${providerError}`);
     // Multi-turn: replay each follow-up as a new user turn on the SAME runner
-    // (timeline + provider continuity carry over) before scoring the final state.
+    // (the timeline and the conversation carry over) before scoring the final state.
     const followUps =
       scenario.followUps ??
       (recovery?.jobs.some((job) => job.status === "exporting")
@@ -584,6 +1000,9 @@ export async function driveScenario(
       const edit = turnContextOf(scenario, turn)?.editedBefore;
       if (edit) await applyOutsideEdit(store, edit);
       const block = edit && preload ? await readBlock() : null;
+      addUserTurn(
+        userTurn(turn, followUp, { timelineChanged: !!edit, stateBlock: block ?? undefined }),
+      );
       await runner.start(
         composeTurn(scenario, turn, followUp, {
           timelineChanged: !!edit,
@@ -617,6 +1036,7 @@ export async function driveScenario(
         : {}),
       setup,
       clocks: clocksOf(roundClocks, toolCalls),
+      ...(scenario.priorChat || compactions.length ? { compactions } : {}),
     };
     // A wasted tool call can BE the regression, so tool errors fail the run (tier0
     // only looks at the end state, which the model usually still reaches). The
@@ -655,6 +1075,7 @@ export async function driveScenario(
       payload: payloadOf(toolCalls),
       setup,
       clocks: clocksOf(roundClocks, toolCalls),
+      ...(scenario.priorChat || compactions.length ? { compactions } : {}),
     };
     const empty = { passed: false, violations: [] as string[] };
     return {

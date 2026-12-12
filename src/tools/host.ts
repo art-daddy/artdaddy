@@ -66,6 +66,14 @@ async function buildContext(
   } catch {
     /* best-effort seed */
   }
+  // What this project's chats attached is learned before any message is composed (send awaits
+  // `ready`), so every round shows the model the same words about a document (agent/documents.ts).
+  try {
+    const { hydrateDocuments } = await import("../agent/documents");
+    await hydrateDocuments(c.store);
+  } catch {
+    /* best-effort: an unknown document ref is still described, and read_file looks it up again */
+  }
 }
 
 class ProjectToolHost implements ToolHost {

@@ -1,4 +1,6 @@
 import fc from "fast-check";
+import { render } from "@testing-library/react";
+import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setApiBase } from "../api/config";
@@ -6,6 +8,7 @@ import { setClerkTokenProvider, setSessionRenewer } from "../api/auth";
 import { RateLimitError, SessionExpiredError } from "../api/http";
 import { StreamStalledError } from "../api/sse";
 import { CreditLimitError } from "../api/usage";
+import { TooLongNotice } from "../components/TooLongCard";
 import { isExpected } from "../lib/errors";
 import { clearRecentFailures } from "../observability/recentFailures";
 import { ClientUpdateRequiredError } from "../update/updater";
@@ -45,6 +48,33 @@ function everySentence(): Array<[string, string]> {
   return out;
 }
 
+/** What the "Too long for this chat" card says for each kind of refusal, as the person reads it: [what, whether a model
+ *  call of the round ran before it (then it was charged, or its charge is not known), the words]. */
+function cardSentences(): Array<[string, boolean, string]> {
+  const base = {
+    kind: "error",
+    error: "too long",
+    error_code: "context_too_long",
+    input_tokens: 291_000,
+    window: 272_000,
+  };
+  const kinds: Array<[string, boolean, Record<string, unknown>]> = [
+    ["the server's refusal before any model call", false, {}],
+    ["the app's own refusal, measured", false, { by_app: true }],
+    ["a refusal after a charged call", true, { ran: true, credits: 2.35 }],
+    ["a refusal after a call charged a sliver", true, { ran: true, credits: 0.004 }],
+    ["a refusal after a call whose charge is not known", true, { ran: true }],
+  ];
+  const out: Array<[string, boolean, string]> = [];
+  for (const model of ["gpt-6-luna", ""])
+    for (const [what, ran, fields] of kinds) {
+      const view = render(createElement(TooLongNotice, { part: { ...base, ...fields }, model }));
+      out.push([`${what}${model ? "" : ", model unnamed"}`, ran, view.container.textContent ?? ""]);
+      view.unmount();
+    }
+  return out;
+}
+
 describe("the app's words for a failed round and the shared list of server codes", () => {
   it("has words for exactly the codes listed as the agent's own (the server guard anchors the list to its source)", () => {
     expect(Object.keys(ROUND_SERVER_CODES).sort()).toEqual([...codes.agent_round].sort());
@@ -81,10 +111,26 @@ describe("every sentence a person can be shown for a failed round", () => {
   });
 
   it("says nothing was charged only where the server refused before it dispatched anything", () => {
-    const claims = sentences
+    const claims = [...sentences, ...cardSentences().map(([what, , text]) => [what, text])]
       .filter(([, text]) => /nothing was charged/i.test(text))
       .map(([what]) => what);
     expect(claims).toEqual(["code metering_unavailable"]);
+  });
+
+  // The "Too long for this chat" card (art-daddy/Akaru#50, round 2): a refusal can come after a model call of the round
+  // ran (its reply cut at the reply reserve, the rest over the window), which was charged. Its card never says the message
+  // was not sent, nor that nothing was charged; one where nothing ran may say it was not sent.
+  it("says a message was not sent only on a card where no model call ran", () => {
+    const cards = cardSentences();
+    expect(cards.filter(([, ran]) => ran).length).toBeGreaterThanOrEqual(3);
+    const untrue = cards
+      .filter(
+        ([, ran, text]) =>
+          ran && /wasn.t sent|was not sent|not sent|nothing was charged/i.test(text),
+      )
+      .map(([what]) => what);
+    expect(untrue).toEqual([]);
+    for (const [what, ran, text] of cards) if (!ran) expect(text, what).toMatch(/It wasn.t sent\./);
   });
 
   it("never shows the raw words of an error nobody typed", () => {
