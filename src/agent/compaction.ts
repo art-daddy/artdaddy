@@ -819,7 +819,7 @@ export function refusedWindow(window: number, ours: number, theirs: number | nul
 }
 
 /** A finished text part the turn keeps from a refused round's stream: the words the person read before it stopped
- *  part-way. Its round is replaced when the person tries it again. */
+ *  part-way. An answer of a later attempt of its round takes its place (isPaidPartial). */
 export function isCutReply(part: TranscriptPart): boolean {
   return part.kind === "text" && part.cut === true;
 }
