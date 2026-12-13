@@ -236,11 +236,25 @@ fn pc_floor_enabled(spec: &JobSpec) -> bool {
   spec.meta.get("pcFloor").and_then(|value| value.as_bool()).unwrap_or(true)
 }
 
+/// The memory a new export can count on (`resources::export_memory`), which sets its limits.
+#[cfg(not(test))]
+fn export_memory() -> Option<u64> { super::resources::export_memory() }
+
+/// A test build reads `ARTDADDY_QA_RENDER_FREE_BYTES` first, so a real render (the smoke tests run this program through
+/// `cargo test`) can run under the limits a PC with that much free memory gets. A shipped build reads only the PC.
+#[cfg(test)]
+fn export_memory() -> Option<u64> {
+  match std::env::var("ARTDADDY_QA_RENDER_FREE_BYTES") {
+    Ok(bytes) => Some(bytes.parse().expect("ARTDADDY_QA_RENDER_FREE_BYTES must be a number of bytes")),
+    Err(_) => super::resources::export_memory(),
+  }
+}
+
 impl Control {
   /// The limits come from the memory the PC can give right now (`budget::render_limits`): never below the fixed
   /// ones, higher on a PC with room.
   fn new(deadline_ms: Option<u64>, final_output: Option<FinalOutput>) -> Result<Self, String> {
-    Self::with_limits(deadline_ms, final_output, super::budget::render_limits(super::resources::export_memory()))
+    Self::with_limits(deadline_ms, final_output, super::budget::render_limits(export_memory()))
   }
 
   fn with_limits(deadline_ms: Option<u64>, final_output: Option<FinalOutput>, limits: super::budget::RenderLimits) -> Result<Self, String> {

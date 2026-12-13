@@ -42,13 +42,40 @@ export function finalEncoderPolicy(
   route: { chip?: ChipMaker | null; faster?: boolean } = {},
 ): { encoder: ExportEncoder; threads: 1 | 2 | null } {
   const chip = mode === "fast" ? (route.chip ?? null) : null;
-  const twoThreads =
-    engine === "partition-pipes-v1" && chip === null && output.width * output.height > 1920 * 1080;
+  const twoThreads = chip === null && streamedOnTwoThreads(output, engine);
   const kind: EncoderKind = chip ?? (route.faster ? "x264_fast" : "x264");
   return {
     encoder: encoderIdFor({ kind, twoThreads }),
     threads: engine === "partition-pipes-v1" ? (twoThreads ? 2 : 1) : null,
   };
+}
+
+/** A picture above this many pixels (6K and 8K; 4096 x 4096 holds every canvas up to 5K) is too large for the memory every PC is given
+ *  when the streamed engine draws it as it draws smaller ones. The limits a 16 GB PC gets (src-tauri/src/jobs/budget.rs `render_limits`:
+ *  3.5 GiB resident and 4 GiB committed at the least) stopped 2 seconds of an 8K canvas at once: its producer's lossless ffv1 encode holds
+ *  a packet buffer of about 1.2 GB for each frame, and x264 holds about 87 MB for each frame in its lookahead (40 at its default preset),
+ *  its B-frames and its threads, and 151 MB for each reference. Measured on 13 Dec 2026, with the shipped ffmpeg, producer and final
+ *  together: 8,696 MiB committed and 7,438 MiB resident (about 2,100 MiB the producer). So above it, and on the streamed engine only (its
+ *  producers draw the canvas, its final encodes the picture the export delivers, and each is held by its own size):
+ *  - the producers hand their frames over raw (render.ts `rawIntermediate`): the same pixels as ffv1 (the delivered file was the same, byte
+ *    for byte, on both encoder settings), 848 MiB in the producer instead of about 2.1 GiB; the frames cross a pipe and are never stored;
+ *  - the processor's final encode runs on one thread instead of two (`streamedOnTwoThreads`), so x264 holds the frames of one thread;
+ *  - x264 looks at most 10 frames ahead (render.ts `LARGE_PICTURE_LOOKAHEAD`, the faster setting's own default), as many as it would
+ *    hold at the faster setting.
+ *  Together 3,730 MiB committed and 3,450 MiB resident at the normal setting, 3,678 and 3,413 at the faster one. At the faster setting (the
+ *  one the app picks for a long export) the file was the same quality (PSNR 43.9474 and SSIM 0.98988 against its source, before and after) and
+ *  the export took 0.44 to 0.88 times as long; at the normal setting the file was 0.65% smaller and 0.22 dB lower in PSNR (SSIM 0.9934 against
+ *  0.9941) and the export took 0.93 to 1.34 times as long (two windows of a busy 16-thread PC each). The same settings on every PC and in a
+ *  frugal build (ExportOptions `frugal`), so what is made never depends on the PC (art-daddy/backlog#599). */
+export const LARGE_PICTURE_PIXELS = 4096 * 4096;
+
+/** Whether the streamed engine's processor encode of a delivered `output` runs on two threads: above HD, up to LARGE_PICTURE_PIXELS. */
+function streamedOnTwoThreads(
+  output: { width: number; height: number },
+  engine: ExportEngine,
+): boolean {
+  const pixels = output.width * output.height;
+  return engine === "partition-pipes-v1" && pixels > 1920 * 1080 && pixels <= LARGE_PICTURE_PIXELS;
 }
 
 // ffmpeg opens every input of a command at the start and decodes each on its own pool of frame threads, so the decoders hold (inputs x
@@ -418,9 +445,7 @@ function processorEquivalent(
   if (encoder === "x264-fast") return "x264-crf";
   if (encoder === "x264-fast-threads2") return "x264-crf-threads2";
   if (encoder.startsWith("chip-"))
-    return engine === "partition-pipes-v1" && output.width * output.height > 1920 * 1080
-      ? "x264-crf-threads2"
-      : "x264-crf";
+    return streamedOnTwoThreads(output, engine) ? "x264-crf-threads2" : "x264-crf";
   return encoder;
 }
 
@@ -849,8 +874,9 @@ export interface ExportOptions {
    *  8 slices themselves, whichever encoder the final runs (ffv1 keeps buffers for every slice; a frugal build cuts today's
    *  lean 4, render.ts `LEAN_INTERMEDIATE_SLICES`), and the clips' decoder threads a memory ceiling gives a one-pass command
    *  the graphics chip encodes beyond today's count (`memoryCeiling`, decoderBudget.ts: 1.0 to 1.1 GB more on a 2-minute
-   *  edit of 14 HD clips). A frugal plan never changes what is made, only how, and it is held to what staging 0a8cffaf built
-   *  (the frugal fixture of exportFullGuard.test.ts). Left out of a frugal build too, so that it stays today's command, though
+   *  edit of 14 HD clips). A frugal plan never changes what is made, only how, and it is held to what staging 0a8cffaf built,
+   *  leaner only for a streamed picture above LARGE_PICTURE_PIXELS (the frugal fixtures of exportFullGuard.test.ts). Left out
+   *  of a frugal build too, so that it stays today's command, though
    *  they spend less memory and so make no export one that spends extra memory: the spans fix 4 joins end to end (render.ts
    *  `joinPlan`), and the watermark made once (a frugal build draws it as that build did, `markEachFrame`). */
   frugal?: boolean;

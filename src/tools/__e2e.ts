@@ -307,8 +307,11 @@ export function mkCtx(dir: string): ClientToolContext {
   return { store: new ProjectStoreAccess(dir, nodeFs), runner: nodeRunner };
 }
 
+/** Run a streamed or sequenced export through the native render program (`cargo test`, so its test-only seams apply):
+ *  `env` adds to its environment, for example `ARTDADDY_QA_RENDER_FREE_BYTES` to run it under a smaller PC's limits. */
 export async function runNativeRenderSequence(
   spec: JobSpec,
+  env: Record<string, string> = {},
 ): Promise<{ code: number | null; stderr: string }> {
   if (!spec.cwd) throw new Error("native render fixture requires a private working directory");
   const file = path.join(spec.cwd, "native-spec.json");
@@ -318,6 +321,7 @@ export async function runNativeRenderSequence(
       cwd: path.resolve(process.cwd(), "src-tauri"),
       env: {
         ...process.env,
+        ...env,
         ARTDADDY_QA_RENDER_SPEC: file,
         ARTDADDY_QA_FFMPEG: shippedSidecar("ffmpeg") ?? shippedSidecarPath("ffmpeg"),
       },

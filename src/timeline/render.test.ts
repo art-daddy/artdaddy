@@ -970,10 +970,11 @@ describe("buildRenderCommand", () => {
           const slices = plan.steps!.map((step) => sliceCount(step.args));
           expect(new Set(slices).size, `${what}: every part is cut alike`).toBe(1);
           expect(slices[0] > 1, what).toBe(label !== "tiny" && label !== "8K");
-          // Each producer's ffv1 encode runs on as many threads as it cuts slices (one when it cuts none).
+          // Each producer's lossless encode runs on as many threads as it cuts slices (one when it cuts none): ffv1, or raw above
+          // 4096x4096 (8K here, art-daddy/backlog#599).
           for (const step of plan.steps!) {
             const codec = step.args.indexOf("-c:v");
-            expect(step.args[codec + 1], what).toBe("ffv1");
+            expect(step.args[codec + 1], what).toBe(label === "8K" ? "rawvideo" : "ffv1");
             expect(
               step.args[step.args.indexOf("-threads:v", codec) + 1],
               `${what}: the producer's encode`,
@@ -1100,6 +1101,113 @@ describe("buildRenderCommand", () => {
     const foreign = { ...buildRenderCommand(one, "/x.mp4", { engine: "partition-pipes-v1" }) };
     expect(rebuildFrugal(foreign)).toBeNull();
     expect(spendsExtraMemory(foreign)).toBe(false);
+  });
+
+  it("hands a picture above 4096x4096 from the producers to the final raw, and encodes it on one x264 thread looking at most 10 frames ahead, on the streamed engine only and in its frugal build alike (art-daddy/backlog#599)", () => {
+    // Above 4096x4096 the streamed engine's ffv1 producers and two-thread x264 final held more than the 4 GiB a 16 GB PC gives an export,
+    // and every 8K export of the 0.31.0 study stopped on one (exportOptions.ts LARGE_PICTURE_PIXELS). Each stage follows the picture it
+    // handles: the producers the canvas, the final the delivered size. Written out here, not read from render.ts.
+    const LARGE = 4096 * 4096;
+    const after = (args: string[], flag: string, from: number): string | null => {
+      const at = args.indexOf(flag, from);
+      return at < 0 ? null : args[at + 1];
+    };
+    const sizes: {
+      label: string;
+      canvas: { width: number; height: number };
+      out: number;
+      options: Any;
+    }[] = [
+      { label: "HD", canvas: { width: 1920, height: 1080 }, out: 1920 * 1080, options: {} },
+      { label: "4K", canvas: { width: 3840, height: 2160 }, out: 3840 * 2160, options: {} },
+      { label: "5K", canvas: { width: 5120, height: 2880 }, out: 5120 * 2880, options: {} },
+      { label: "4096x4096", canvas: { width: 4096, height: 4096 }, out: LARGE, options: {} },
+      { label: "4098x4096", canvas: { width: 4098, height: 4096 }, out: 4098 * 4096, options: {} },
+      { label: "6K", canvas: { width: 6144, height: 3456 }, out: 6144 * 3456, options: {} },
+      { label: "8K", canvas: { width: 7680, height: 4320 }, out: 7680 * 4320, options: {} },
+      { label: "8192x4096", canvas: { width: 8192, height: 4096 }, out: 8192 * 4096, options: {} },
+      {
+        label: "8K delivered at 4K",
+        canvas: { width: 7680, height: 4320 },
+        out: 3840 * 2160,
+        options: { resolution: "2160p" },
+      },
+    ];
+    // x264's own lookahead at each setting (its presets): the normal setting is its default, medium.
+    const encoders: { name: string; options: Any; lookahead: number }[] = [
+      { name: "the normal setting", options: {}, lookahead: 40 },
+      { name: "high quality", options: { quality: "high" }, lookahead: 40 },
+      { name: "the faster setting", options: { faster: true }, lookahead: 10 },
+      { name: "a slow preset", options: { preset: "slow" }, lookahead: 50 },
+      { name: "an ultrafast preset", options: { preset: "ultrafast" }, lookahead: 0 },
+    ];
+    let raw = 0;
+    let capped = 0;
+    for (const { label, canvas, out, options } of sizes)
+      for (const { name, options: encoder, lookahead } of encoders)
+        for (const engine of ["partition-pipes-v1", "file-sequence-v1"] as const)
+          for (const seconds of [2, 130]) {
+            const timeline = tl(
+              [
+                {
+                  media_ref: "/video.mp4",
+                  source_in: 0,
+                  source_out: seconds,
+                  timeline_in: 0,
+                  timeline_out: seconds,
+                },
+                {
+                  kind: "audio",
+                  media_ref: "/a.wav",
+                  source_in: 0,
+                  source_out: seconds,
+                  timeline_in: 0,
+                  timeline_out: seconds,
+                },
+              ],
+              { ...canvas, fps: 30 },
+            );
+            const what = `${label}, ${name}, ${engine}, ${seconds} s`;
+            const streamed = engine === "partition-pipes-v1";
+            const plan = buildRenderCommand(timeline, "/out.mp4", {
+              engine,
+              ...options,
+              ...encoder,
+            });
+            const intermediates = (plan.steps ?? []).map(
+              (step) => step.args[step.args.indexOf("-c:v") + 1],
+            );
+            const large = streamed && canvas.width * canvas.height > LARGE;
+            if (streamed) {
+              expect(plan.transport, what).toBe("partition-pipes-v1");
+              expect(intermediates.length, what).toBeGreaterThan(0);
+              for (const codec of intermediates)
+                expect(codec, what).toBe(large ? "rawvideo" : "ffv1");
+            } else expect(intermediates, what).not.toContain("rawvideo");
+            if (large) raw++;
+            const final = plan.args.lastIndexOf("-c:v");
+            expect(plan.args[final + 1], what).toBe("libx264");
+            if (streamed)
+              expect(after(plan.args, "-threads:v", final), what).toBe(
+                out > 1920 * 1080 && out <= LARGE ? "2" : "1",
+              );
+            const bounded = streamed && out > LARGE && lookahead > 10;
+            expect(after(plan.args, "-rc-lookahead", final), what).toBe(bounded ? "10" : null);
+            if (bounded) capped++;
+            if (large) {
+              // A frugal build is the same command: a hungrier one would be what a memory stop restarts with.
+              const frugal = buildRenderCommand(timeline, "/out.mp4", {
+                engine,
+                ...options,
+                ...encoder,
+                frugal: true,
+              });
+              expect(frugal, what).toEqual(plan);
+              expect(spendsExtraMemory(plan), what).toBe(false);
+            }
+          }
+    expect(raw).toBe(5 * 5 * 2);
+    expect(capped).toBe(4 * 3 * 2);
   });
 
   it("says a watermarked export spends extra memory exactly where the same export unbranded does: the mark made once is not one of those settings, and the frugal build reads the mark for every frame (art-daddy/backlog#474)", () => {

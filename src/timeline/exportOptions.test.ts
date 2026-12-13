@@ -1259,13 +1259,26 @@ describe("what the export dialog says before the click", () => {
     ).toMatchObject({ seconds: 110, guessed: false });
     // A chip named for a picture none of its size classes stands for is the processor's engine: the streamed one, whose processor
     // measurement the chip's first estimate is inferred from.
+    // Above 4096x4096 that engine's final encoder runs on one thread (art-daddy/backlog#599): its measurement is the one read.
     const big: RenderWorkload = { ...cut, width: 7680, height: 4320 };
     const bigOut = { width: 7680, height: 4320, fps: 30 };
-    const bigX264 = { ...x264, workload: big, output: bigOut, elapsedSeconds: 700 };
+    const bigX264 = {
+      ...x264,
+      workload: big,
+      output: bigOut,
+      encoder: "x264-crf" as const,
+      elapsedSeconds: 700,
+    };
     expect(estimateForDialog(big, fast, [bigX264], { chip: "amd" })).toMatchObject({
       seconds: Math.ceil(700 / CHIP_CAUTIOUS_GAIN),
       guessed: true,
     });
+    // A measurement of the two-thread final it had before says nothing about it: the estimate is the one with no history.
+    expect(
+      estimateForDialog(big, fast, [{ ...bigX264, encoder: "x264-crf-threads2" as const }], {
+        chip: "amd",
+      }),
+    ).toEqual(estimateForDialog(big, fast, [], { chip: "amd" }));
     // Two minutes: the streamed engine draws it in two parts, so the chip keeps the streamed engine (one command drawing two parts' sources is
     // not always their pictures): its measurement, not one pass's.
     const long: RenderWorkload = { ...cut, durationSeconds: 120 };
@@ -1813,5 +1826,38 @@ describe("the encoder an export runs and is remembered under", () => {
     expect(
       finalEncoderPolicy(phone, "file-sequence-v1", "fast", { chip: "amd", faster: true }).encoder,
     ).toBe("chip-amd");
+  });
+
+  it("is one thread above 4096x4096 on the streamed engine, at either setting, so an 8K export fits a 16 GB PC's memory (art-daddy/backlog#599)", () => {
+    for (const output of [
+      { width: 4098, height: 4096 },
+      { width: 6144, height: 3456 },
+      { width: 7680, height: 4320 },
+      { width: 8192, height: 4096 },
+    ]) {
+      const what = `${output.width}x${output.height}`;
+      expect(finalEncoderPolicy(output, "partition-pipes-v1"), what).toEqual({
+        encoder: "x264-crf",
+        threads: 1,
+      });
+      expect(
+        finalEncoderPolicy(output, "partition-pipes-v1", "quality", { faster: true }),
+        what,
+      ).toEqual({ encoder: "x264-fast", threads: 1 });
+      // The standard engine never set the thread count, and does not now.
+      expect(finalEncoderPolicy(output, "file-sequence-v1"), what).toEqual({
+        encoder: "x264-crf",
+        threads: null,
+      });
+    }
+    // Up to 4096x4096 (every canvas up to 5K) the streamed engine keeps its two threads.
+    for (const output of [fourK, { width: 5120, height: 2880 }, { width: 4096, height: 4096 }])
+      expect(
+        finalEncoderPolicy(output, "partition-pipes-v1"),
+        `${output.width}x${output.height}`,
+      ).toEqual({
+        encoder: "x264-crf-threads2",
+        threads: 2,
+      });
   });
 });
