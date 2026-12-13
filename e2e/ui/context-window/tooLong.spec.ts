@@ -93,7 +93,7 @@ test("D1: the server's free refusal is met by one automatic compaction, with no 
   qa.server.script(tooLongRound(291_000), sayAt(ANSWER, { input: 60_000, credits: 1 }));
   cw.desk.next({ kind: "ok", answer: compacted(["add the captions", ASK]) });
   await cw.watchPane(/The strongest opening/);
-  const sent = Date.now();
+  const sent = cw.now();
   await qa.send(ASK);
   await expect(qa.reply(ANSWER)).toBeVisible();
   record(
@@ -128,7 +128,7 @@ test("D1b: refused again after its compaction: the card, without a figure, only 
   record(
     cw.wait("too long card after the refusal"),
     (await cw.textSeenAt(/Too long for this chat/)) -
-      cw.epoch(qa.server.modelRounds().at(-1)!.endedAt),
+      cw.noted(qa.server.modelRounds().at(-1)!.endedAt),
   );
   await qa.idle();
   await settle(qa);
@@ -155,7 +155,7 @@ test("D2: a message that cannot fit even after a compaction is never sent; the c
   // The automatic compaction cannot bring it under: the summary itself does not fit (413).
   cw.desk.next({ kind: "http", error: compactTooLong() });
   await cw.watchPane(/Too long for this chat/);
-  const sent = Date.now();
+  const sent = cw.now();
   await qa.send(`${ASK}\n${wordsWorth(60_000)}`);
   await expect(cw.tooLongCard).toBeVisible();
   record(
@@ -184,7 +184,7 @@ test("D3: Compact and retry compacts first, then sends the same message once, on
   cw.desk.next({ kind: "ok", answer: compacted(["add the captions", ASK]) });
   qa.server.script(sayAt(ANSWER, { input: 60_000, credits: 1 }));
   await cw.watchPane(/The strongest opening/);
-  const pressed = Date.now();
+  const pressed = cw.now();
   await cw.compactAndRetry.click();
   await expect(qa.reply(ANSWER)).toBeVisible();
   record(

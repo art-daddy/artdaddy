@@ -33,7 +33,7 @@ test("B1: the ring reads the server's last call, as a percent of the whole 272K 
   const round = qa.server.modelRounds()[0];
   const shown = await cw.ringReadAt(/38%/);
   expect(shown).not.toBeNull();
-  record(cw.wait("ring shows the new percent after a reply"), shown! - cw.epoch(round.endedAt));
+  record(cw.wait("ring shows the new percent after a reply"), shown! - cw.noted(round.endedAt));
 
   await cw.openPopover("click");
   await expect(cw.popover).toContainText("Context window");
@@ -56,7 +56,7 @@ test("B1b: the ring's wait is timed on one clock: a page clock 2 s behind the te
   const shown = await cw.ringReadAt(/38%/);
   expect(shown).not.toBeNull();
   // A wait cannot end before it began, and a person-visible ring does not take seconds to follow a reply.
-  const wait = shown! - cw.epoch(round.endedAt);
+  const wait = shown! - cw.noted(round.endedAt);
   expect(wait).toBeGreaterThanOrEqual(0);
   expect(wait).toBeLessThan(1_500);
 });
