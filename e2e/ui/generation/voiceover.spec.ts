@@ -1,10 +1,11 @@
 // QA of art-daddy/artdaddy#158 (art-daddy/backlog#16): voice-over on the 3.8 voices. What a person gets
 // when they ask the assistant for a narration: the price before paying, the call that is sent (the words
 // alone, the delivery note on its own, the 3.8 voice each choice names), the WAV that lands and how long
-// it is on the timeline, a failed voice-over, the app quit while one is being made, Undo and Redo, and a
-// project saved by an earlier app. Judged on the screen, the saved project (library.json, timeline.json,
-// jobs.json, the WAV) and what the paid side saw. Nothing reaches a vendor: the answers are written here
-// in the shapes the server gives (art-daddy/Akaru#38, "Contract for the next app release").
+// it is on the timeline, a failed voice-over, the app quit while one is being made, going back from the
+// chat (Restore Checkpoint) and forward again (Undo restore), and a project saved by an earlier app.
+// Judged on the screen, the saved project (library.json, timeline.json, jobs.json, the WAV) and what the
+// paid side saw. Nothing reaches a vendor: the answers are written here in the shapes the server gives
+// (art-daddy/Akaru#38, "Contract for the next app release").
 import { promises as fsp } from "node:fs";
 import path from "node:path";
 
@@ -581,7 +582,7 @@ test.describe("voice-over on the 3.8 voices", () => {
     expect((await savedJobs(qa, id)).map((j) => j.status)).not.toContain("failed");
   });
 
-  test("placed with no length once it has landed, the clip is exactly as long as the speech (not the bill); Undo takes it off and Redo puts it back", async ({
+  test("placed with no length once it has landed, the clip is exactly as long as the speech (not the bill); going back from the message takes it off and Undo restore puts it back", async ({
     qa,
     gen,
   }) => {
@@ -589,6 +590,7 @@ test.describe("voice-over on the 3.8 voices", () => {
     // 1.5 s of speech billed as 2.4 s: a clip placed by the bill would be 72 frames instead of 45.
     gen.desk.next("voiceover", { kind: "inline", answer: voiceAnswer(1.5, 24_000, 60) });
     const id = await qa.openProject("sweep_qa_voice_place");
+    const asked = "Record a short welcome narration and put it at the start";
     let ref = "";
     let placed: ToolResult | undefined;
     qa.server.script(
@@ -604,7 +606,7 @@ test.describe("voice-over on the 3.8 voices", () => {
         return plainText("The narration is on the timeline.");
       },
     );
-    await qa.send("Record a short welcome narration and put it at the start");
+    await qa.send(asked);
     await gen.allowButton.click();
     await expect(qa.reply("The narration is on the timeline.")).toBeVisible({ timeout: 30_000 });
     await qa.idle();
@@ -621,12 +623,20 @@ test.describe("voice-over on the 3.8 voices", () => {
     expect(wavSeconds((await gen.fileOf(row))!).seconds).toBe(1.5);
     await expect(qa.timelineClip(String(clips[0].id))).toBeVisible();
 
-    await qa.pane.getByRole("button", { name: "Undo", exact: true }).click();
+    // The way back is the person's own message: its Restore Checkpoint takes the timeline back to
+    // before the request (the narration leaves the timeline and stays in the library) and puts the
+    // request back in the box; Undo restore puts the narration back. (The app's note that woke the
+    // assistant to place it has a Restore Checkpoint too, but going back from it would put the app's
+    // note in the box as if the person had typed it.)
+    await qa.restoreCheckpoint(asked);
     await expect(qa.timelineClip(String(clips[0].id))).toHaveCount(0);
     await expect.poll(async () => clipsOf(await qa.savedTimeline(id))).toHaveLength(0);
-    await qa.pane.getByRole("button", { name: "Redo", exact: true }).click();
+    expect(await gen.row(ref, id)).toMatchObject({ source: { duration_s: 1.5 } });
+    await expect(qa.composer).toHaveValue(asked);
+    await qa.undoRestore();
     await expect(qa.timelineClip(String(clips[0].id))).toBeVisible();
     await expect.poll(async () => clipsOf(await qa.savedTimeline(id))).toEqual(clips);
+    await expect(qa.composer).toHaveValue("");
     expect(gen.desk.calls()).toHaveLength(1);
   });
 

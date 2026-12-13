@@ -58,6 +58,7 @@
     "@tauri-apps/plugin-shell": "^2.3.5",
     "fflate": "^0.8.3",
     "mp4box": "^0.5.2",
+    "pdfjs-dist": "5.4.624",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-resizable-panels": "^2.1.9",

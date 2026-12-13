@@ -139,7 +139,7 @@ const NOT_WALKED: Record<string, string> = {
   new_project: "works on the app's list of projects, not one open project",
   open_project: "works on the app's list of projects, not one open project",
   pack_project: "writes a project bundle with the real file system",
-  read_file: "reads a file of the app's own data",
+  read_file: "reads a file or folder on the person's computer",
   rename_project: "works on the app's list of projects, not one open project",
   run_ffmpeg: "runs the real ffmpeg",
   video_ask: "a paid vendor call",
