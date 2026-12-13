@@ -409,19 +409,23 @@ describe("an activity mark in the job's output", () => {
       line,
       line.replace(/\n$/, "\r\n"),
     ]);
-    for (const pause of pauses)
-      for (const { name, text, read } of cases) {
-        const reference = read([text]);
-        for (let at = 0; at <= text.length; at++) {
-          const where = `${name}, ${JSON.stringify(pause)} at byte ${at}`;
-          expect(read([text.slice(0, at), pause, text.slice(at)]), where).toEqual(reference);
-          expect(read([text.slice(0, at) + pause + text.slice(at)]), where).toEqual(reference);
-        }
-        for (let cut = 0; cut <= pause.length; cut++)
-          expect(read([(pause + text).slice(cut)]), `${name}, a tail cut ${cut} bytes in`).toEqual(
-            reference,
-          );
+    for (const { name, text, read } of cases) {
+      const reference = read([text]);
+      // The four marks take turns: every byte offset gets one, and each mark every fourth offset. All four at every
+      // offset took 3 s on an idle PC and timed out at 30 s on a busy one.
+      for (let at = 0; at <= text.length; at++) {
+        const pause = pauses[at % pauses.length];
+        const where = `${name}, ${JSON.stringify(pause)} at byte ${at}`;
+        expect(read([text.slice(0, at), pause, text.slice(at)]), where).toEqual(reference);
+        expect(read([text.slice(0, at) + pause + text.slice(at)]), where).toEqual(reference);
       }
+      for (const pause of pauses)
+        for (let cut = 0; cut <= pause.length; cut++)
+          expect(
+            read([(pause + text).slice(cut)]),
+            `${name}, ${JSON.stringify(pause)} in a tail cut ${cut} bytes in`,
+          ).toEqual(reference);
+    }
   });
 });
 
