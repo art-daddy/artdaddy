@@ -56,6 +56,8 @@ export interface OrderView {
   updated_at: number;
   result?: OrderResultLink;
   charged_credits?: number;
+  /** Delivered while its bill is not settled yet: `charged_credits` is only what has been booked so far. */
+  bill_pending?: true;
   error?: OrderFailure;
 }
 
@@ -212,6 +214,7 @@ export const orderPolling = {
 export function __resetOrderPolling(): void {
   orderPolling.sleep = abortableSleep;
   accepted.clear();
+  delivered.clear();
 }
 
 /** How long to wait before asking about a still-running order again (``attempt`` counts the answers so far): quick at first,
@@ -310,6 +313,7 @@ export function parseOrderView(raw: unknown): OrderView {
       ...(detail ? { detail } : {}),
     };
   }
+  if (view.charged_credits !== undefined && o.bill_pending === true) view.bill_pending = true;
   return view;
 }
 
@@ -354,7 +358,23 @@ export async function getOrder(orderId: string, signal?: AbortSignal): Promise<O
   } catch {
     throw unreadable();
   }
-  return parseOrderView(body);
+  const view = parseOrderView(body);
+  if (view.charged_credits !== undefined)
+    delivered.set(view.order_id, view.bill_pending ? null : view.charged_credits);
+  return view;
+}
+
+/** What each order the app has seen delivered (ready, collected or expired) was charged: its credits, or null while the
+ *  server says its bill is not settled yet. Every answer about an order passes through `getOrder`, so this is the server's
+ *  own figure, never an estimate. */
+const delivered = new Map<string, number | null>();
+
+/** The charge the server reported for an order the app saw delivered, taken from the record so it is read once; undefined
+ *  when the app never saw it delivered. */
+export function takeDeliveredCharge(orderId: string): number | null | undefined {
+  const charge = delivered.get(orderId);
+  delivered.delete(orderId);
+  return charge;
 }
 
 /** Whether a 404 is the server saying, in its own words, that it has no such order. */

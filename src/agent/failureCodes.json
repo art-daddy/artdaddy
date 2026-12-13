@@ -2,6 +2,7 @@
   "agent_round": [
     "account_busy",
     "catalog_unavailable",
+    "context_too_long",
     "internal_error",
     "invalid_request",
     "metering_unavailable",
@@ -26,8 +27,10 @@
     "billing_request_conflict",
     "billing_storage_unavailable",
     "billing_unauthorized",
+    "compaction_failed",
     "invalid_webhook_payload",
     "invalid_webhook_signature",
+    "nothing_to_compact",
     "order_id_reused",
     "order_not_found",
     "order_not_ready",

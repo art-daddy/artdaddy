@@ -6,6 +6,8 @@ import { useNavigate } from "react-router-dom";
 import { signOutDesktop } from "../api/desktopAuth";
 import { formatCredits, getUsage, refreshUsage, subscribeUsage } from "../api/usage";
 import { BRAND } from "../brand";
+import { formatDate } from "../billing/format";
+import { freeGrantMessage } from "../billing/messages";
 import { useAuth } from "../store/auth";
 import DiscordCreditsCta from "./DiscordCreditsCta";
 import { CREDITS_PAUSED, OUT_OF_CREDITS } from "../lib/outOfCredits";
@@ -93,6 +95,19 @@ export default function ProfilePage() {
                     </>
                   )}
                 </p>
+              )}
+              {/* Only where the server says paid plans are open for this account: then why free credits are
+                  missing, and the way to the plans. Buying is not promised here: the plans screen says what can be
+                  bought. */}
+              {usage.billing && usage.freeGrant && (
+                <p className="mt-2 text-xs text-ink-dim">
+                  {freeGrantMessage(usage.freeGrant, { canBuy: false, formatDate })}
+                </p>
+              )}
+              {usage.billing && (
+                <Button className="mt-3" onClick={() => navigate("/billing")}>
+                  Plans &amp; credits
+                </Button>
               )}
             </div>
           ) : (

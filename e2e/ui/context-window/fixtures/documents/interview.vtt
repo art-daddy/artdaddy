@@ -1,0 +1,204 @@
+WEBVTT - Winter blend interview (test fixture)
+
+NOTE
+This file is a test fixture. The names in it are invented.
+NOTE blocks are comments, not cues.
+
+STYLE
+::cue {
+  color: #fff8e7;
+}
+::cue(.drink) {
+  color: #ffcc66;
+}
+
+intro
+00:01.000 --> 00:04.980 align:start position:10%
+<v Host>Good morning. This is Ember &amp; Oak, and this is Mira Sol.
+
+00:05.137 --> 00:08.072
+<v Mira Sol>Morning! Mind the grinder, it's loud.</v>
+
+00:08.266 --> 00:10.816
+<v Host>How long have you worked here?
+
+00:11.047 --> 00:14.092
+<v Mira Sol>Six winters. I started as a dishwasher.</v>
+
+00:14.360 --> 00:16.580
+<v Host>And now you run the bar.
+
+00:16.885 --> 00:20.535
+<v Mira Sol>On weekdays, yes. Weekends belong to my colleague.</v>
+
+00:20.877 --> 00:23.812
+<v Host>What's the first thing you do at six?
+
+00:24.191 --> 00:28.446
+<v Mira Sol>Lights, then the machine.
+It needs twenty minutes to warm up.</v>
+
+00:28.862 --> 00:31.742
+<v Mira Sol>Then I taste the first shot. Always.
+
+00:32.195 --> 00:34.635
+<v Host>Even before your own coffee?</v>
+
+00:35.125 --> 00:38.170
+<v Mira Sol>That is my own coffee. Quality control.
+
+the-blend
+00:38.297 --> 00:40.902 line:85% align:center
+<v Host>Tell me about the winter blend.</v>
+
+00:41.066 --> 00:45.101
+<v Mira Sol>It's two beans. One from a high farm, one from a low one.
+
+00:45.302 --> 00:48.787
+<v Mira Sol>The high one is bright, a bit like orange peel.</v>
+
+00:49.025 --> 00:52.950
+<v Mira Sol>The low one is heavy.
+Chocolate, toast, a little smoke.
+
+00:53.225 --> 00:56.545
+<v Mira Sol>Together they taste like a café in December.</v>
+
+00:56.857 --> 00:59.022
+<v Host>Who decided on the mix? <c.drink>NEEDLE-VTT-017</c>
+
+00:59.371 --> 01:02.581
+<v Mira Sol>We all did. Twelve tastings, one argument.</v>
+
+01:02.967 --> 01:04.362
+<v Host>Only one?
+
+01:04.785 --> 01:06.400
+<v Mira Sol>One long one.</v>
+
+01:06.860 --> 01:08.310
+<v Mira Sol><i>(laughter)</i>
+
+01:08.807 --> 01:11.137
+<v Host>What do you drink it with?</v>
+
+01:11.271 --> 01:13.711
+<v Mira Sol>Milk, mostly. It loves milk.
+
+01:13.882 --> 01:16.982
+<v Mira Sol>A flat white is the best way to meet it.</v>
+
+01:17.190 --> 01:18.640
+<v Host>And black?
+
+01:18.885 --> 01:22.315
+<v Mira Sol>Black is fine, if you like a strong handshake.</v>
+
+the-promo
+01:22.597 --> 01:24.982
+<v Host>Let's talk about the promo.
+
+01:25.301 --> 01:28.181
+<v Mira Sol>Forty-five seconds. That's not long.</v>
+
+01:28.537 --> 01:31.582
+<v Mira Sol>No. Every second has to earn its place.
+
+01:31.975 --> 01:34.690
+<v Host>What did you want people to feel?</v>
+
+NOTE second half: timestamps with hours from here on. NEEDLE-VTT-NOTE
+
+00:01:35.120 --> 00:01:37.945
+<v Mira Sol>Warm. Like coming in from the snow.
+
+00:01:38.412 --> 00:01:41.017
+<v Mira Sol>We open on steam by the window.</v>
+
+00:01:41.521 --> 00:01:45.501
+<v Mira Sol>Then the grinder, really close.
+You can almost smell it.
+
+00:01:45.642 --> 00:01:47.642
+<v Host>Who chose the music?</v>
+
+00:01:47.820 --> 00:01:50.590
+<v Mira Sol>The crew found <00:01:48.220>a slow <00:01:48.720>piano piece.
+
+00:01:50.805 --> 00:01:53.465
+<v Mira Sol>I wanted something with a cello.</v>
+
+00:01:53.717 --> 00:01:55.772
+<v Host>Did you win that one?
+
+00:01:56.061 --> 00:01:57.731
+<v Mira Sol>Not this time.</v>
+
+00:01:58.057 --> 00:02:00.002
+<v Mira Sol><i>Next winter, maybe.</i>
+
+00:02:00.365 --> 00:02:02.695
+<v Host>What was the hardest shot?</v>
+
+00:02:03.095 --> 00:02:06.030
+<v Mira Sol>Latte art. On camera, my hands shook.
+
+00:02:06.467 --> 00:02:09.127
+<v Host>NEEDLE-VTT-042 You poured a rosetta in the end.</v>
+
+00:02:09.601 --> 00:02:12.756
+<v Mira Sol>Take nine. Nobody counts the first eight.
+
+dessert
+00:02:13.267 --> 00:02:15.927 align:start position:10%
+<v Host>Is there a dessert in the promo?</v>
+
+00:02:16.075 --> 00:02:19.780
+<v Mira Sol>Yes, a crème brûlée cake
+from the bakery next door.
+
+00:02:19.965 --> 00:02:22.515
+<v Mira Sol>We crack the top with a spoon.</v>
+
+00:02:22.737 --> 00:02:25.342
+<v Mira Sol>That sound is in the final mix.
+
+00:02:25.601 --> 00:02:28.426
+<v Mira Sol>It took four cakes to get it right.</v>
+
+00:02:28.722 --> 00:02:30.942
+<v Host>Who ate the other three?
+
+00:02:31.275 --> 00:02:33.440
+<v Mira Sol>The crew. Very quickly.</v>
+
+00:02:33.810 --> 00:02:36.195
+<v Host>Tell me about the regulars.
+
+00:02:36.602 --> 00:02:40.472
+<v Mira Sol>There's a teacher who orders the same thing every day.</v>
+
+00:02:40.916 --> 00:02:43.851
+<v Mira Sol>A small cortado, extra hot, no sugar.
+
+00:02:44.332 --> 00:02:47.762
+<v Mira Sol>He reads the paper for exactly twenty minutes.</v>
+
+00:02:48.280 --> 00:02:51.710
+<v Mira Sol>Then he makes the same joke about the weather.
+
+00:02:51.865 --> 00:02:53.810
+<v Host>Is he in the promo?</v>
+
+00:02:54.002 --> 00:02:56.772
+<v Mira Sol>In the background. He asked to be.
+
+00:02:57.001 --> 00:02:59.166
+<v Mira Sol>He wore his best scarf.</v>
+
+00:02:59.432 --> 00:03:02.037
+<v Host>Does the café change in winter?
+
+outro
+00:03:02.340 --> 00:03:05.550 line:0 align:end
+<v Mira Sol>Everything slows down. People stay longer. NEEDLE-VTT-060</v>

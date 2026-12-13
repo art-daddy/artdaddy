@@ -30,31 +30,13 @@ function ctxWith(fs: MockFs = new MockFs()): ClientToolContext {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
+// read_file itself is tested in read/readFile.test.ts; these hold the rules it kept from the old tool.
 describe("read_file", () => {
-  it("reads a project file and reports totals", async () => {
+  it("reads a project file by its project path", async () => {
     const fs = new MockFs();
     fs.files.set(joinPath(DIR, "notes.md"), "hello");
-    const r = (await readFileTool({ path_or_key: "notes.md" }, ctxWith(fs))) as Any;
-    expect(r.ok).toBe(true);
-    expect(r.content).toBe("hello");
-    expect(r.total_chars).toBe(5);
-    expect(r.truncated).toBe(false);
-  });
-  it("truncates at the read cap", async () => {
-    const fs = new MockFs();
-    fs.files.set(joinPath(DIR, "big.txt"), "x".repeat(200_005));
-    const r = (await readFileTool({ path_or_key: "big.txt" }, ctxWith(fs))) as Any;
-    expect(r.truncated).toBe(true);
-    expect(String(r.content).length).toBe(200_000);
-    expect(r.total_chars).toBe(200_005);
-  });
-  it("rejects escapes, missing files, and bad input", async () => {
-    expect(((await readFileTool({ path_or_key: "../../etc/passwd" }, ctxWith())) as Any).ok).toBe(
-      false,
-    );
-    expect(((await readFileTool({ path_or_key: "nope.txt" }, ctxWith())) as Any).ok).toBe(false);
-    expect(((await readFileTool({}, ctxWith())) as Any).ok).toBe(false);
-    expect(((await readFileTool({ path_or_key: "x" }, null)) as Any).ok).toBe(false);
+    const r = (await readFileTool({ path: "notes.md" }, ctxWith(fs))) as Any;
+    expect(r).toMatchObject({ ok: true, kind: "markdown", source: "project", content: "1\thello" });
   });
 
   // What a tool wrote for the model to read: run_ffmpeg returns the output_ref of any output that is
@@ -63,59 +45,18 @@ describe("read_file", () => {
     const fs = new MockFs();
     fs.files.set(joinPath(DIR, "internals/cache/ffmpeg/silence.txt"), "silence_start=0.5");
     const r = (await readFileTool(
-      { path_or_key: "internals/cache/ffmpeg/silence.txt" },
+      { path: "internals/cache/ffmpeg/silence.txt" },
       ctxWith(fs),
     )) as Any;
-    expect(r).toMatchObject({
-      ok: true,
-      content: "silence_start=0.5",
-      path: "internals/cache/ffmpeg/silence.txt",
-    });
+    expect(r).toMatchObject({ ok: true, source: "output_ref", content: "1\tsilence_start=0.5" });
   });
 
-  // The other 19 calls guessed a file name (a timeline, a transcript, a script, a brief). The model
-  // read the answer as "wrong name", and tried the next. Say what the file would have been for.
-  describe("a miss says where to go instead", () => {
-    const GUESSES = [
-      "timeline.json",
-      "timeline_json",
-      "transcript.json",
-      "transcript.txt",
-      "script.txt",
-      "edit_plan.json",
-      "docs/identity.txt",
-    ];
-    it.each(GUESSES)(
-      "%s: names the tool for each thing the model may have wanted",
-      async (name) => {
-        const r = (await readFileTool({ path_or_key: name }, ctxWith())) as Any;
-        expect(r.ok).toBe(false);
-        const msg = String(r.error);
-        expect(msg).toContain(`file not found: ${name}`);
-        expect(msg).toMatch(/get_timeline/);
-        expect(msg).toMatch(/get_transcript/);
-        expect(msg).toMatch(/inspect_media/);
-        expect(msg).toMatch(/get_project_state/);
-        expect(msg).toMatch(/ask the user to paste/i);
-        expect(msg).toMatch(/output_ref/);
-      },
-    );
-
-    it("a path outside the project says the same, and that it is outside", async () => {
-      for (const ref of ["C:/Users/someone/brief.md", "/etc/hosts", "../up.txt"]) {
-        const r = (await readFileTool({ path_or_key: ref }, ctxWith())) as Any;
-        expect(r.ok, ref).toBe(false);
-        expect(String(r.error), ref).toMatch(/not inside this project/);
-        expect(String(r.error), ref).toMatch(/ask the user to paste/i);
-      }
-    });
-
-    it("an empty request says what to pass", async () => {
-      const r = (await readFileTool({}, ctxWith())) as Any;
-      expect(r.ok).toBe(false);
-      expect(String(r.error)).toMatch(/path_or_key is required/);
-      expect(String(r.error)).toMatch(/output_ref/);
-    });
+  it("an empty request says what to pass", async () => {
+    const r = (await readFileTool({}, ctxWith())) as Any;
+    expect(r.ok).toBe(false);
+    expect(String(r.error)).toMatch(/path is required/);
+    expect(String(r.error)).toMatch(/output_ref/);
+    expect(((await readFileTool({ path: "x" }, null)) as Any).ok).toBe(false);
   });
 
   // The editor's own records are not for reading by path: the document in memory can be ahead of
@@ -144,7 +85,7 @@ describe("read_file", () => {
         "internals/styles/house.md",
       ])
         fs.files.set(joinPath(DIR, p), '{"secret":"D:/Users/someone/private.mp4"}');
-      const r = (await readFileTool({ path_or_key: name }, ctxWith(fs))) as Any;
+      const r = (await readFileTool({ path: name }, ctxWith(fs))) as Any;
       expect(r.ok).toBe(false);
       expect(r).not.toHaveProperty("content");
       expect(JSON.stringify(r)).not.toContain("private.mp4");
@@ -164,13 +105,12 @@ describe("read_file", () => {
         "internals/cache/research/page.html",
         "docs/timeline.json",
       ]) {
-        const r = (await readFileTool({ path_or_key: name }, ctxWith(fs))) as Any;
+        const r = (await readFileTool({ path: name }, ctxWith(fs))) as Any;
         expect(r.ok, name).toBe(true);
       }
     });
   });
 });
-
 describe("write_file", () => {
   it("writes text and reports the byte length", async () => {
     const fs = new MockFs();

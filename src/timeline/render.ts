@@ -49,6 +49,8 @@ import {
   outputFps,
   outputSize,
   STREAMED_PART_SECONDS,
+  STREAMED_SOURCE_INPUTS,
+  type CalibrationEngine,
   type ExportEncoder,
   type ExportEngine,
   type ExportMode,
@@ -81,6 +83,7 @@ import { refusalReport, type ExportRefusalFacts } from "../api/agentEvents";
 import { decideRung, type RungDecision } from "./exportRung";
 import { decodePlan, sampleSpots } from "./finishedFileSample";
 import {
+  SEGMENTS_AT_ONCE,
   segmentFile,
   segmentPrefix,
   segmentRefusal,
@@ -1127,8 +1130,8 @@ const commandOf = (one: RenderPlan): string =>
   JSON.stringify([one.args, one.steps, one.audio, one.filterComplex, one.assFiles]);
 
 /** The same export built under a memory ceiling (ExportOptions `memoryCeiling`, decoderBudget.ts), or null for a plan not made by
- *  `buildRenderCommand`. Only the clips' decoder thread counts of a one-pass command the graphics chip encodes can differ; a plan the
- *  ceiling does not change is given back as it was, the same object. */
+ *  `buildRenderCommand`. Only the clips' decoder thread counts of a one-pass command the graphics chip encodes, or of the segments of a long
+ *  export (exportSegments.ts), can differ; a plan the ceiling does not change is given back as it was, the same object. */
 export function rebuildWithin(plan: RenderPlan, ceiling: number): RenderPlan | null {
   const within = rebuilders.get(plan)?.({ memoryCeiling: ceiling }) ?? null;
   return within !== null && commandOf(within) === commandOf(plan) ? plan : within;
@@ -1355,7 +1358,7 @@ function planRenderCommand(
     !window &&
     !options.frugal &&
     policy === "auto" &&
-    built.sources.length <= 32 &&
+    built.sources.length <= STREAMED_SOURCE_INPUTS &&
     exceedsOnePass(workload, picture, "processor") &&
     !exceedsOnePass(
       workload,
@@ -1384,7 +1387,8 @@ function planRenderCommand(
   const stream =
     !window &&
     (policy === "partition-pipes-v1" ||
-      (policy === "auto" && (plan.sources.length > 32 || commandPressure || resourcePressure)));
+      (policy === "auto" &&
+        (plan.sources.length > STREAMED_SOURCE_INPUTS || commandPressure || resourcePressure)));
   const selection: BackendSelection = {
     version: 1,
     policy,
@@ -1433,14 +1437,17 @@ function planRenderCommand(
   return { ...segmentedRenderPlan(raw, outPath, options, plan), selection, workload, encoder };
 }
 
-/** What the rule of exportSegments.ts reads about an export the planner streams, from its streamed plan. */
+/** What the rule of exportSegments.ts reads about an export the planner streams, from its streamed plan. The project's own rate is read as it
+ *  states it (`canvasFps`, never cut): the render's clock (`streamedWindow`) and the delivered rate are counted at its whole part, where a
+ *  rate that is not whole reads as one that is (29.97 as 29, review of #170, S1). */
 function segmentFacts(
   raw: Timeline,
   options: ExportOptions,
   policy: string,
   streamed: CompiledRenderPlan,
 ): SegmentFacts {
-  const { fps, frames } = streamedWindow(toSecondsView(raw), options);
+  const timeline = toSecondsView(raw);
+  const { fps, frames } = streamedWindow(timeline, options);
   return {
     policy,
     streamed: true,
@@ -1453,6 +1460,7 @@ function segmentFacts(
     encoder: finalEncoderKind(streamed.output, options.mode, { chip: options.chip }),
     maker: options.chip ?? null,
     fps,
+    canvasFps: canvasFps(timeline),
     outFps: streamed.output.fps,
     frames,
     width: streamed.output.width,
@@ -1895,8 +1903,9 @@ function buildSingleRenderCommand(
     options.mode === "fast" && options.chip
       ? chipVideoArgs(options.chip, options.quality ?? "medium")
       : null;
-  // The ceiling this export was planned under (ExportOptions `memoryCeiling`) reaches only a one-pass command the graphics chip encodes: there
-  // the clips' decoders set the pace, and more of their threads made a 2-minute HD edit of 14 clips twice as fast. Where x264 encodes, it
+  // The ceiling this export was planned under (ExportOptions `memoryCeiling`) reaches only a command the graphics chip encodes and nothing paces
+  // from outside, a one-pass command or a segment of a long export (exportSegments.ts, given its share of the ceiling): there the clips'
+  // decoders set the pace, and more of their threads made a 2-minute HD edit of 14 clips twice as fast. Where x264 encodes, it
   // is the slowest stage and takes every processor it can, and in a streamed export the final paces its parts: there more decoder threads
   // only took processor time from them (measured slower, art-daddy/backlog#474), so those keep today's counts, as do a look's frame
   // window and the sound pass. A streamed part never names the chip, which encodes only its final. The threads beyond today's count spend
@@ -3391,8 +3400,11 @@ function segmentedChipPlan(
     const name = segmentFile(index);
     const prefix = segmentPrefix(index);
     // The end card follows the video's last frame, so only the last segment draws it; every segment carries the watermark over its own frames.
-    // A segment's clips keep its producer's decoder threads, whatever the export's memory ceiling: the decoder budget (fix 3, decoderBudget.ts)
-    // was measured on one command for the whole export, and segments may run side by side.
+    // No final paces a segment, so, as in the chip's one pass, its clips' decoders set its pace: they take the threads the decoder budget gives
+    // them (fix 3, decoderBudget.ts) on the export's memory ceiling shared by the segments that may run at once (SEGMENTS_AT_ONCE), so those
+    // segments' decoders together hold no more than one command's may. One segment of the 10-minute vertical edit on this PC's AMD chip took
+    // 40.0 s on one decoder thread a clip and 19.6 s on four, every packet the chip made the same (E-THREADS, 10 Dec 2026). Without a ceiling
+    // (a plan not built for this PC's memory) they keep their producer's one thread a clip.
     const branding =
       options.branding && index < ranges.length - 1
         ? { ...options.branding, endcard: null, endcardDuration: 0 }
@@ -3405,7 +3417,10 @@ function segmentedChipPlan(
         range: { from: range.from, to: range.to },
         ...(leanForParts ? { lean: leanForParts } : {}),
         branding,
-        memoryCeiling: undefined,
+        memoryCeiling:
+          options.memoryCeiling === undefined
+            ? undefined
+            : options.memoryCeiling / SEGMENTS_AT_ONCE,
         segmentPart: true,
       },
       undefined,
@@ -5805,6 +5820,14 @@ export interface Carried {
   route?: RouteKind;
 }
 
+/** The population this PC's measurements of a plan's export are kept under and read from (exportOptions.ts `CalibrationEngine`): its
+ *  selection's backend, except a long export drawn in segments (`segmentedChipPlan`), which runs on the one-pass engine's backend as a plain
+ *  step sequence but is measured apart, as `segments-v1`. The ONE reading for a plan: what its run is learned under (`prepareRenderSubmission`)
+ *  and what its rung, its frugal build and its estimate read (`planned`, the queue through the recorded descriptor). */
+function calibrationEngineOf(plan: RenderPlan): CalibrationEngine {
+  return plan.segments ? "segments-v1" : (plan.selection?.backend ?? "file-sequence-v1");
+}
+
 /** The command of an export at the rung the plan chooses for this PC right now (exportPlan.ts): the gentlest
  *  rung only when this PC's own history says the normal one will not fit its free memory. Decided here, once,
  *  because the command is captured and fingerprinted from this point on. The free memory is read once, here: the
@@ -5828,7 +5851,7 @@ async function planned(
     workload: built.workload,
     output: built.output,
     quality: job.quality || "medium",
-    engine: built.selection?.backend ?? "file-sequence-v1",
+    engine: calibrationEngineOf(built),
     encoder: built.encoder ?? ("x264-crf" as const),
   };
   const decision = await decideRung({
@@ -5974,7 +5997,7 @@ export async function prepareRenderSubmission(
       workload: renderPlan.workload,
       output: renderPlan.output,
       quality: request.quality || "medium",
-      engine: renderPlan.selection.backend,
+      engine: calibrationEngineOf(renderPlan),
       encoder: renderPlan.encoder ?? ("x264-crf" as const),
       revision: EXPORT_SPEED_REVISION,
       // Left out at the normal rung, so every measurement made before rungs existed reads the same.
@@ -6092,7 +6115,7 @@ export async function prepareRenderSubmission(
                 ? {
                     renderParallel: {
                       independent: [0, renderPlan.steps.length - 1],
-                      width: 2,
+                      width: SEGMENTS_AT_ONCE,
                     },
                   }
                 : {}),

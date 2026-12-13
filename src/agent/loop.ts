@@ -18,6 +18,7 @@ import { capToolResult } from "./truncate";
 import { scrubAbsolutePaths } from "./scrubPaths";
 import { MAX_CONCURRENT_READS, toolEffect } from "./toolEffect";
 import { refusedFramesOf } from "./refusedFrames";
+import { CONTEXT_TOO_LONG, refusalCost } from "./compaction";
 import {
   createToolTrace,
   flushAgentEvents,
@@ -106,8 +107,9 @@ export interface LoopDeps {
   mode: () => ApprovalMode;
   /** User pressed Stop — force manual approval + halt the auto loop. */
   stopped: () => boolean;
-  /** Fold one round's usage into the running session cost/tokens. */
-  onUsage: (usage: Usage) => void;
+  /** Fold one round's usage into the running session cost/tokens, with the server's account of the window after it
+   *  (the round's `context`, outside data; absent from an older server). */
+  onUsage: (usage: Usage, context?: unknown) => void;
   /** Build the SessionState payload for turn_paused / turn_done. */
   session: () => Record<string, unknown>;
   /** Report an unexpected tool exception (best-effort telemetry). Optional. */
@@ -229,18 +231,36 @@ export class ClientTurnRunner {
   }
 
   private async handle(rr: RoundResultDTO): Promise<void> {
-    this.d.onUsage(rr.usage ?? {});
+    this.d.onUsage(rr.usage ?? {}, rr.context);
     // Pictures the provider refused go to the store FIRST, whatever the round became: they are marked in the transcript before
     // the round's own events land, so the next round, even a retry of this one, no longer carries them.
     const refused = refusedFramesOf(rr.refused_frames);
     if (refused.length) this.d.emit("frames_refused", { frames: refused });
     if (rr.kind === "error") {
       // The typed code and the failed call's id travel with the sentence when the round has them, so the store can
-      // report the turn by the failure's name. A round without them emits exactly what it always did.
+      // report the turn by the failure's name. A round without them emits exactly what it always did. A refusal of a
+      // request too long for the window (the server's, or the app's own before sending) also carries its two numbers,
+      // whether a compaction can help, whether its figure is the app's own measure, and what it cost: the credits it
+      // booked, and whether a model call of it ran (then the answer stopped part-way and was charged, and the card must
+      // not say it was not sent).
+      const extra = rr as {
+        input_tokens?: unknown;
+        window?: unknown;
+        compactable?: unknown;
+        by_app?: unknown;
+      };
+      const tooLong = rr.error_code === CONTEXT_TOO_LONG;
+      const cost = tooLong ? refusalCost(rr) : null;
       this.d.emit("error", {
         error: rr.error || "error",
         ...(rr.error_code ? { error_code: rr.error_code } : {}),
         ...(rr.request_id ? { request_id: rr.request_id } : {}),
+        ...(Number.isFinite(extra.input_tokens) ? { input_tokens: extra.input_tokens } : {}),
+        ...(Number.isFinite(extra.window) ? { window: extra.window } : {}),
+        ...(typeof extra.compactable === "boolean" ? { compactable: extra.compactable } : {}),
+        ...(tooLong && extra.by_app === true ? { by_app: true } : {}),
+        ...(cost && cost.credits !== null ? { credits: cost.credits } : {}),
+        ...(cost?.ran ? { ran: true } : {}),
       });
       return;
     }

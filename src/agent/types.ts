@@ -8,6 +8,9 @@ export interface Usage {
   reasoning_tokens?: number;
   context_tokens?: number;
   cost_usd?: number;
+  /** The credits the round was charged once settled (0 for an unmetered account). A server leaves it out only when
+   *  the charge is not known; an older server never sends it. */
+  credits?: number;
 }
 
 export interface PendingCall {
@@ -32,6 +35,9 @@ export interface RoundResultDTO {
   credit_limit?: unknown;
   finish_reason: string;
   usage: Usage;
+  /** The server's account of the window after this round (read by agent/contextWindow.ts). Outside data: absent from
+   *  an older server and from a round no model call answered. */
+  context?: unknown;
   provider_snapshot: Record<string, unknown>;
   /** This round's encrypted reasoning (client-owned history only). The app keeps it in the
    *  transcript and sends it back, so the model keeps its reasoning without a server chain. */
