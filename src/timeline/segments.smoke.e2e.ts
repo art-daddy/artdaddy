@@ -7,7 +7,8 @@
 // videos faster, tiny invisible difference") is what a person must get:
 //   - today's frame count, every frame's time, today's length and today's sound, sample for sample;
 //   - after each join, the chip's encode of today's frames from a key frame of its own: a difference under the picture rule of 14 Nov 2026, a
-//     VMAF of 98 or more on average with no frame below 95 against today's file; before the first join, today's frames exactly;
+//     VMAF of 98 or more on average with no frame below 95 against today's file, held on the frames from the first join on (the whole file's
+//     numbers beside them, src/test/pictureRule.ts); before the first join, today's frames exactly;
 //   - every export the rule leaves alone: today's job, command for command, and today's file: byte for byte, or every encoded packet of its
 //     picture and sound with its times where ffmpeg interleaves the same packets in another order (it can, run to run, at 2 frames a second).
 // Each project is built once and exported twice through the door on Automatic: as it is, and with the rule switched off, which is today's
@@ -25,6 +26,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { useExportJob } from "../store/exportJob";
 import { FakeJobs } from "../test/fakeJobs";
+import { PICTURE_RULE } from "../test/pictureRule";
 import type { ClientToolContext } from "../tools/context";
 import { __resetJobSupervisor, __setJobSupervisor, type JobSpec } from "../tools/jobSupervisor";
 import { joinPath } from "../tools/store";
@@ -98,8 +100,9 @@ vi.mock("./exportSegments", async (importOriginal) => {
 const ROOT = joinPath(os.tmpdir(), `artdaddy-segments-door-${Date.now()}`);
 const OUT = path.resolve(process.env.ARTDADDY_QA_SEGMENTS_DOOR_OUT || "reports/qa/segments-door");
 
-/** The picture rule of 14 Nov 2026 for a change that is not the same pixels: against today's file, VMAF on average and at its lowest frame. */
-const BAR = { mean: 98, min: 95 };
+/** The picture rule of 14 Nov 2026 for a change that is not the same pixels (src/test/pictureRule.ts): against today's file, VMAF on average
+ *  and at its lowest frame, over the frames from the first join on. */
+const BAR = { mean: PICTURE_RULE.vmafMean, min: PICTURE_RULE.vmafMin };
 
 /** Whether this PC's AMD chip encodes with the app's own arguments. ARTDADDY_QA_NO_CHIP=1 runs the test as a PC without one does (CI). */
 async function amdEncodes(): Promise<boolean> {
@@ -299,14 +302,15 @@ function cuts(
 }
 
 /** Two clips across the streamed engine's part's end, full range then 10-bit HDR, at one frame a second on a 4K canvas, delivered at 480p: the
- *  shape whose one command over every source drew other pictures (31 of 62 frames, review of art-daddy/artdaddy#154). A segment draws only its
- *  own part's sources, as today's producer does, so its frames must be today's. */
+ *  shape whose one command over every source drew other pictures (31 of 62 frames, review of art-daddy/artdaddy#154). At one frame a second it
+ *  is a slideshow (under exportSegments.ts `SEGMENT_MIN_FPS`), which the owner's choice of 11 Dec 2026 keeps on today's path: its job and its
+ *  file must be today's. */
 const looks: Project = {
   name: "4k-1fps-full-range-then-hdr-to-480p",
   canvas: { width: 3840, height: 2160, fps: 1 },
   mode: "fast",
   maker: "amd",
-  answer: null,
+  answer: "slideshow",
   build: async (ctx) => {
     const a = await libRef(ctx, await looked("bt709-pc", 31), "video");
     const b = await libRef(ctx, await looked("hdr10", 31), "video");
@@ -319,18 +323,20 @@ const looks: Project = {
 };
 
 /** Drawn in segments: 42 cuts at 30 frames a second, 1,833 frames (two parts, of 916 and 917 frames: the first one's length in seconds,
- *  30.5333..., does not end, so the second segment's times rest on how the list writes it), and the 4K looks. */
-const SEGMENTED: Project[] = [cuts("cuts-30fps-1833-frames", 30, 1833, 45), looks];
+ *  30.5333..., does not end, so the second segment's times rest on how the list writes it). */
+const SEGMENTED: Project[] = [cuts("cuts-30fps-1833-frames", 30, 1833, 45)];
 
-/** Left on today's path by the rule (exportSegments.ts `segmentRefusal`), each a cut export like the first, at 2 frames a second (the fewest
- *  frames that still make two parts): 61.5 s delivered at another frame rate, encoded by the processor (Quality), encoded by another maker's
- *  chip (NVIDIA: not measured); and 59 s, in one part (30 cuts), or in two parts for its 60 cuts' readers but no longer than a part (short). */
+/** Left on today's path by the rule (exportSegments.ts `segmentRefusal`): cut exports like the first, at 2 frames a second (the fewest frames
+ *  that still make two parts), each for a reason the rule reads before the slideshow's: 61.5 s delivered at another frame rate, encoded by the
+ *  processor (Quality), encoded by another maker's chip (NVIDIA: not measured); and 59 s, in one part (30 cuts), or in two parts for its 60
+ *  cuts' readers but no longer than a part (short). And the 4K looks, a slideshow. */
 const TODAYS: Project[] = [
   cuts("cuts-2fps-at-1fps", 2, 123, 3, { fps: 1 }, { answer: "frame_rate" }),
   cuts("cuts-2fps-on-x264", 2, 123, 3, {}, { mode: "quality", answer: "processor" }),
   cuts("cuts-2fps-nvidia", 2, 123, 3, {}, { maker: "nvidia", answer: "maker" }),
   cuts("cuts-2fps-59s-one-part", 2, 118, 4, {}, { answer: "one_part" }),
   cuts("cuts-2fps-59s-two-parts", 2, 118, 2, {}, { answer: "short" }),
+  looks,
 ];
 
 // ---- The door ----------------------------------------------------------------------------------------------------------------------------
@@ -871,12 +877,15 @@ describe("a long export the AMD chip encodes, drawn in segments and joined: toda
           },
         });
         console.log(`[segments door, AMD] ${JSON.stringify(entry)}`);
-        expect(mean(scored.vmaf), "VMAF against today's file, on average").toBeGreaterThanOrEqual(
-          BAR.mean,
-        );
+        // The rule holds on the frames from the first join on, the whole file's numbers beside them in the entry: the frames before it are
+        // today's, checked above, and pooled with the ones that differ they would carry an average those do not have (review of #170, S2).
         expect(
-          Math.min(...scored.vmaf),
-          "VMAF against today's file, its lowest frame",
+          mean(after.vmaf),
+          "VMAF against today's file from the first join on, on average",
+        ).toBeGreaterThanOrEqual(BAR.mean);
+        expect(
+          Math.min(...after.vmaf),
+          "VMAF against today's file from the first join on, its lowest frame",
         ).toBeGreaterThanOrEqual(BAR.min);
       }
       manifest.push(entry);
