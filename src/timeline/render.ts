@@ -5824,7 +5824,7 @@ export interface Carried {
  *  selection's backend, except a long export drawn in segments (`segmentedChipPlan`), which runs on the one-pass engine's backend as a plain
  *  step sequence but is measured apart, as `segments-v1`. The ONE reading for a plan: what its run is learned under (`prepareRenderSubmission`)
  *  and what its rung, its frugal build and its estimate read (`planned`, the queue through the recorded descriptor). */
-function calibrationEngineOf(plan: RenderPlan): CalibrationEngine {
+export function calibrationEngineOf(plan: RenderPlan): CalibrationEngine {
   return plan.segments ? "segments-v1" : (plan.selection?.backend ?? "file-sequence-v1");
 }
 
