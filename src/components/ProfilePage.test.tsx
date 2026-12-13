@@ -62,6 +62,7 @@ afterEach(() => {
 
 describe("ProfilePage", () => {
   it("offers a paid plan's two branding switches, both on, and none to a free account", async () => {
+    mocks.usage = { ...mocks.usage, billing: "live" };
     const policy = { user_id: "user_abc", watermark: true, end_card: true };
     mocks.fetchExportPolicy.mockResolvedValue({
       ...policy,
