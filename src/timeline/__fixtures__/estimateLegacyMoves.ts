@@ -17,6 +17,10 @@
 // dialog reads for such an export: its number is 0.27.0's own function (`estimateExport`) for that population. The golden has no run of it, so
 // such a case says what 0.27.0 says of the streamed export it replaces (its time and file; the memory of segments is nobody's until they have
 // run). A change of that rule shows up as a change of SEGMENTS_ON_CHIP_CASES or SEGMENTS_ON_CHIP_CHANGED.
+//
+// 13 Dec 2026 (confirm review of art-daddy/artdaddy#178, N1): the dialog counts the scratch of the sound only where sound clips play, as the
+// planner counts it only where the export has a sound mix, which only they make; it counted the sound for every export. No case of the golden
+// moves: every workload of it longer than a minute has sound clips, so SEGMENTS_ON_CHIP_CASES and SEGMENTS_ON_CHIP_CHANGED stay as they were.
 import { sizeClassOf } from "../exportEncoder";
 import {
   exceedsFileSequencePicture,
@@ -72,7 +76,7 @@ export function onePassOnChip(
  *  the Automatic policy streams (the golden recorded the streamed engine for it, or it has more than 32 sources); longer than one part of the
  *  streamed engine (a minute of its whole frames a second); a whole frame rate of 4 frames a second or more (below it a slideshow keeps
  *  today's path: the owner's choice of 11 Dec 2026), delivered at that rate; and its segments (0.3 bits a delivered pixel) and its sound
- *  (64-bit stereo at 48 kHz) within 12 GB of scratch. */
+ *  (64-bit stereo at 48 kHz, where sound clips play: an export without them has no sound) within 12 GB of scratch. */
 export function segmentsOnChip(
   entry: {
     call: "dialog" | "export";
@@ -86,7 +90,7 @@ export function segmentsOnChip(
   const frames = Math.round(workload.durationSeconds * fps);
   const scratch =
     (frames * output.width * output.height * SEGMENT_BITS_PER_PIXEL) / 8 +
-    (frames / fps) * SOUND_BYTES_PER_SECOND;
+    (workload.audioClips > 0 ? (frames / fps) * SOUND_BYTES_PER_SECOND : 0);
   return (
     entry.call === "dialog" &&
     entry.route.mode === "fast" &&

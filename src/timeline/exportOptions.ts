@@ -615,10 +615,12 @@ export function deliveredPicture(
  *  plan exists: the streamed engine where the Automatic policy streams it for its picture or layers (`exceedsOnePass`), the segments where the
  *  rule of exportSegments.ts would draw that streamed export in segments, read with the facts the dialog has (Automatic, a deliverable with the
  *  lean paths, not frugal, not capped, the delivered picture and rate, the length at the render's whole count of frames a second, sound
- *  counted in), else the one-pass engine. The planner also streams an export for its many sources, and for those the segments are told by the
+ *  counted in where sound clips play, as the planner counts it where the export has a sound mix, which only they make: confirm review of #178,
+ *  N1), else the one-pass engine. The planner also streams an export for its many sources, and for those the segments are told by the
  *  same count of sources the planner reads (its clips' inputs: STREAMED_SOURCE_INPUTS); outside the rule nothing here moves (the
  *  dialog still reads such an export as one pass, as before). What the dialog cannot see keeps the plan's own population apart from this one: a
- *  frugal build, a plain Try again, a command too long, or the scratch of an export without sound at the edge of the limit. */
+ *  frugal build, a plain Try again, a command too long, or, at the edge of the limit, a sound clip whose file proves to have no sound stream,
+ *  which the render drops. */
 export function dialogCalibrationEngine(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
@@ -648,7 +650,7 @@ export function dialogCalibrationEngine(
       frames,
       width: output.width,
       height: output.height,
-      sound: true,
+      sound: workload.audioClips > 0,
     });
     if (refusal === null) return "segments-v1";
   }

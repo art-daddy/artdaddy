@@ -505,6 +505,9 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
     }));
     return { ...timeline, tracks: [video, { ...music, clips }] } as Any as Timeline;
   };
+  /** The same project without its music: no sound clip plays, so its export has no sound. */
+  const silent = (timeline: Timeline): Timeline =>
+    ({ ...timeline, tracks: [(timeline as Any).tracks[0]] }) as Any as Timeline;
   const rows: Array<[string, Timeline, Any]> = [
     ["HD, 41 sources, 80 s, AMD", LONG, DELIVERABLE],
     ["HD, 41 sources, 80 s, NVIDIA", LONG, { ...DELIVERABLE, chip: "nvidia" }],
@@ -529,6 +532,12 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
     [
       "4K, 11 sources, 20 min, AMD (past the scratch with its sound)",
       cuts(10, 120, fourK(30)),
+      DELIVERABLE,
+    ],
+    // The same twenty minutes without its sound: within the scratch, so drawn in segments (confirm review of #178, N1).
+    [
+      "4K, 10 sources, 20 min without sound, AMD (within the scratch)",
+      silent(cuts(10, 120, fourK(30))),
       DELIVERABLE,
     ],
     // A slideshow below 4 frames a second keeps today's path (the owner's choice of 11 Dec 2026); at 4 the same project is drawn in segments.
@@ -589,6 +598,41 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
     const twenty = of("4K, 11 sources, 20 min, AMD (past the scratch with its sound)");
     expect(twenty.transport).toBe("partition-pipes-v1");
     expect(twenty.segments).toBeUndefined();
+  });
+
+  it("counts the sound in the scratch where the planner counts it: twenty minutes of 4K without sound drawn in segments and with its sound streamed whole, each read by the dialog as its plan's own population (confirm review of #178, N1)", () => {
+    const of = (name: string) => {
+      const [, timeline, options] = rows.find(([row]) => row === name)!;
+      const plan = build(timeline, options);
+      const output = deliveredPicture(plan.workload, {
+        resolution: options.resolution,
+        fps: options.fps ?? null,
+      });
+      const read = dialogCalibrationEngine(plan.workload, output, options.mode, {
+        chip: options.chip,
+      });
+      return { plan, read };
+    };
+    const without = of("4K, 10 sources, 20 min without sound, AMD (within the scratch)");
+    const withSound = of("4K, 11 sources, 20 min, AMD (past the scratch with its sound)");
+    // The same picture, rate, length and layers, told apart only by the sound: the planner draws the one without it in segments, and the one
+    // with it is past the scratch (exportSegments.ts `segmentScratchBytes`).
+    expect({ ...without.plan.workload, audioClips: 1 }).toEqual(withSound.plan.workload);
+    expect(without.plan.workload.audioClips).toBe(0);
+    expect(without.plan.segments, "without sound: drawn in segments").toBeDefined();
+    expect(withSound.plan.segments, "with its sound: not in segments").toBeUndefined();
+    expect(withSound.plan.transport, "with its sound: today's streamed export").toBe(
+      "partition-pipes-v1",
+    );
+    // Each is read by the dialog as the population its plan's run is measured under (render.ts `calibrationEngineOf`: the segments' own where
+    // it is drawn in segments, else its selection's backend).
+    for (const [name, { plan, read }] of [
+      ["without sound", without],
+      ["with its sound", withSound],
+    ] as const)
+      expect(read, `${name}: the plan's own population`).toBe(
+        plan.segments ? "segments-v1" : plan.selection?.backend,
+      );
   });
 
   it("holds a slideshow below 4 frames a second on today's streamed export, read by the dialog as any export outside the rule, and the same project at 4 in segments", () => {
