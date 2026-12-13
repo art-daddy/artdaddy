@@ -48,7 +48,7 @@ function expectCaptionsOnTheVoice(
 test.describe("captions from the assistant", () => {
   test.setTimeout(180_000);
 
-  test("a spoken clip gets captions of exactly its words, on the voice, on a captions track; one Undo takes the set away", async ({
+  test("a spoken clip gets captions of exactly its words, on the voice, on a captions track; one Restore Checkpoint takes the set away and Undo restore brings it back", async ({
     qa,
   }) => {
     const speech = await SpeechStandIn.install(qa);
@@ -99,13 +99,22 @@ test.describe("captions from the assistant", () => {
     // The person sees them on the timeline.
     for (const c of captions) await expect(qa.timelineClip(c.id)).toBeVisible();
 
-    // One Undo takes the whole set away, and the project is as it was before.
-    await qa.pane.getByRole("button", { name: "Undo", exact: true }).click();
+    // The chat's way back takes the whole set away at once: the Restore Checkpoint of the message
+    // that asked for them, and the project is as it was before it.
+    await qa.restoreCheckpoint("Add captions");
     for (const c of captions) await expect(qa.timelineClip(c.id)).toHaveCount(0);
     await expect
       .poll(async () => captionsOf(await qa.savedTimeline()).length, { timeout: 10_000 })
       .toBe(0);
     expect(clipsOf(await qa.savedTimeline())).toEqual(clipsOf(before));
+    await expect(qa.composer).toHaveValue("Add captions");
+
+    // Undo restore brings the same set back, as it was.
+    await qa.undoRestore();
+    await expect
+      .poll(async () => captionsOf(await qa.savedTimeline()), { timeout: 10_000 })
+      .toEqual(captions);
+    for (const c of captions) await expect(qa.timelineClip(c.id)).toBeVisible();
   });
 
   test("captions asked for in the language the background transcription already heard use its words: no second run of the engine", async ({

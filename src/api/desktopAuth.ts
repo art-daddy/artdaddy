@@ -17,6 +17,7 @@ import {
 } from "./authEvents";
 import { apiBase } from "./config";
 import { SessionRenewalUnavailableError } from "./http";
+import { identityChanged } from "./identity";
 import { noteServerAnswered } from "./serverContact";
 
 const DESKTOP_AUTH_URL = "https://artdaddy.app/auth";
@@ -268,6 +269,7 @@ export async function startDesktopSignIn(): Promise<Outcome> {
   // This is the explicit way out of a signed-out state. It invalidates any old refresh result
   // while the browser owns the new authentication attempt.
   sessionGeneration += 1;
+  identityChanged();
   const { verifier, challenge } = await generatePkcePair();
   const state = generateState();
   // Names this try for what is reported about it. The sign-in page reads it back from the address so that the
@@ -456,6 +458,7 @@ async function completeDeepLinkCallback(url: string): Promise<Outcome> {
   // A deliberate sign-in is a new session authority. It supersedes any stale boot refresh
   // before that refresh can clear or commit against the newly authenticated identity.
   const signInGeneration = ++sessionGeneration;
+  identityChanged();
   if (!(await commitTokens(exchanged.tokens, signInGeneration))) {
     return fail("not_saved", "signed in, but the session could not be saved");
   }
@@ -649,6 +652,9 @@ export async function signOutDesktop(): Promise<void> {
   // keychain write that may already be in flight. Sign-out is the final session mutation.
   refreshBlocked = true;
   sessionGeneration += 1;
+  // Whatever was granted to this account (billing, the computer's hash) ends here, before the first await: nothing of
+  // it may run while the sign-out is still clearing the keychain (src/api/identity.ts).
+  identityChanged();
   desiredRefreshToken = null;
   lateAnswer = null;
   storedSession = false;

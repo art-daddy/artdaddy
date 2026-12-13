@@ -117,17 +117,14 @@ test.describe("when the turn cannot happen", () => {
   }) => {
     qa.server.script(modelNotAllowed());
     await qa.openProject();
-    const model = qa.pane
-      .locator("select")
-      .filter({ has: qa.page.locator('option[value="gpt-6.1-sol"]') });
-    await model.selectOption("gpt-6.1-sol");
+    await qa.pickModel("GPT-6.1 Sol");
     await qa.send("Hello");
     await expect(
       qa.pane.getByText(/The AI model you picked isn't available right now/).first(),
     ).toBeVisible({ timeout: 15_000 });
     await qa.idle();
     await expect(tryAgain(qa)).toHaveCount(0);
-    await expect(model).toHaveValue("gpt-6.1-sol");
+    await expect(qa.modelButton).toHaveAccessibleName("Model: GPT-6.1 Sol");
     await qa.page.waitForTimeout(1500);
     const rounds = qa.server.modelRounds();
     expect(rounds).toHaveLength(1);
