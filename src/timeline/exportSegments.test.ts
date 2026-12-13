@@ -77,10 +77,7 @@ const BREAKS: ReadonlyArray<[SegmentRefusal, Partial<SegmentFacts>]> = [
   ["slideshow", { fps: 2, canvasFps: 2, outFps: 2 }],
   ["slideshow", { fps: 1, canvasFps: 1, outFps: 1 }],
   // The chip smoke's 4K projects at one frame a second: two clips of 31 s in two parts, delivered at 480p.
-  [
-    "slideshow",
-    { fps: 1, canvasFps: 1, outFps: 1, frames: 62, parts: 2, width: 854, height: 480 },
-  ],
+  ["slideshow", { fps: 1, canvasFps: 1, outFps: 1, frames: 62, parts: 2, width: 854, height: 480 }],
   ["scratch", { width: 7680, height: 4320, frames: 30 * 60 * 30 }],
 ];
 
