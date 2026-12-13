@@ -36,7 +36,9 @@ import {
   describeWaiting,
   expectationForAssistant,
   failureOf,
+  isHeld,
   ordinal,
+  PAUSED_WORDS,
   plainFailure,
   QUIET_BUSY_NOTE_SECONDS,
   QUIET_SECONDS,
@@ -1103,5 +1105,131 @@ describe("what the Export dialog says about its own export", () => {
               if (said.fraction !== null)
                 expect(said.fraction >= 0 && said.fraction <= 1).toBe(true);
             }
+  });
+});
+
+// The app holds an export still while the PC is short of memory (art-daddy/backlog#600). Nothing is made while it is held, so nothing that reads the
+// clock as the render's pace (a figure of the time left, a silence, the grey line, a speed) may be said of it: the card and the Export dialog say the
+// design's words and keep the bar where it was.
+describe("what is said of an export the app holds because the PC is short of memory", () => {
+  // Held for 5 minutes, after 5 minutes without a new picture: were it not held, this render would be "No progress for 10 min".
+  const held = (over: Partial<LiveFacts> = {}): LiveFacts =>
+    live({
+      paused: true,
+      pausedAt: T0 - 300_000,
+      lastMoveAt: T0 - 600_000,
+      timeLeft: FOUR_MIN,
+      busy: false,
+      ...over,
+    });
+  // The dialog's own job, moved by another export (see "what the Export dialog says about its own export"): never what is said of a held one.
+  const job = {
+    phase: "rendering" as const,
+    fraction: 0.8,
+    timeLeft: { kind: "left", seconds: 30 } as TimeLeft,
+    speed: 3,
+  };
+
+  it("says the paused words and nothing else on the card while it is preparing or rendering", () => {
+    for (const stage of ["preparing", "rendering"] as const)
+      for (const parts of [{}, { step: 1, steps: 4 }, { step: 3, steps: 4 }]) {
+        const facts = held({ stage, ...parts });
+        expect(isHeld(facts)).toBe(true);
+        expect(describeStageLine(facts, T0)).toBe(PAUSED_WORDS);
+        expect(describeLiveStatus(facts, T0)).toBe(PAUSED_WORDS);
+      }
+    // The words claim nothing is being made: no figure, no share, no time.
+    expect(PAUSED_WORDS).not.toMatch(/\d|%|left|Finishing|longer|Estimating|picture|progress/i);
+  });
+
+  it("says the plain words once the render is over, whatever the hold's flag still says", () => {
+    for (const stage of ["queued", "checking", "saving"] as const) {
+      const facts = held({ stage });
+      const plain: LiveFacts = { ...facts, paused: false };
+      expect(isHeld(facts)).toBe(false);
+      expect(describeStageLine(facts, T0)).toBe(describeStageLine(plain, T0));
+      expect(describeLiveStatus(facts, T0)).toBe(describeLiveStatus(plain, T0));
+      expect(describeLiveStatus(facts, T0)).not.toBe(PAUSED_WORDS);
+    }
+  });
+
+  it("gives no time left while held, and none from ffmpeg's own pace after a hold, which counts the time held", () => {
+    expect(timeLeftSeconds(held({ lastMoveAt: T0 }), T0 + 20_000)).toBeNull();
+    // ffmpeg's own guess (`etaSec`) is its output over its whole run: after 5 minutes held it reads the render as slower than it goes.
+    expect(timeLeftSeconds(live({ lastMoveAt: T0 }), T0 + 20_000)).toBe(240);
+    expect(timeLeftSeconds(live({ lastMoveAt: T0, heldMs: 300_000 }), T0 + 20_000)).toBeNull();
+    // The rule's own figure is counted on a clock that leaves the hold out (exportWords.timeLeft.test.ts): it is said again after the hold.
+    expect(
+      describeLiveStatus(
+        live({ lastMoveAt: T0, heldMs: 300_000, timeLeft: FOUR_MIN }),
+        T0 + 20_000,
+      ),
+    ).toBe("Rendering and encoding · 52% · about 4 min left");
+  });
+
+  it("says the paused words in the Export dialog too, with the bar where it was, no speed and no time left", () => {
+    expect(
+      describeDialogProgress({ own: { ...held(), speed: 2.1 }, place: null, ...job }, T0),
+    ).toEqual({ status: PAUSED_WORDS, fraction: 0.52, speed: null, timeLeft: "" });
+    // After the hold the rule's figure is said again, but not ffmpeg's speed, which counts the time held.
+    expect(
+      describeDialogProgress(
+        {
+          own: { ...live({ heldMs: 300_000, timeLeft: FOUR_MIN }), speed: 2.1 },
+          place: null,
+          ...job,
+        },
+        T0 + 20_000,
+      ),
+    ).toEqual({
+      status: "Rendering and encoding · 52%",
+      fraction: 0.52,
+      speed: null,
+      timeLeft: "about 4 min left",
+    });
+  });
+
+  it("never says a figure, a silence, the grey line or a speed while held, whatever the feed holds (property)", () => {
+    const answers: TimeLeft[] = [
+      NO_TIME_LEFT,
+      FOUR_MIN,
+      { kind: "finishing" },
+      { kind: "longer" },
+      { kind: "estimating" },
+    ];
+    const HOURS = 8 * 3_600_000;
+    fc.assert(
+      fc.property(
+        fc.constantFrom("preparing" as const, "rendering" as const),
+        fc.constantFrom(false, true, null),
+        fc.constantFrom(...answers),
+        fc.option(fc.double({ min: 0, max: 1, noNaN: true }), { nil: null }),
+        fc.integer({ min: -HOURS, max: HOURS }),
+        fc.integer({ min: -HOURS, max: HOURS }),
+        fc.integer({ min: 0, max: HOURS }),
+        fc.integer({ min: 0, max: HOURS }),
+        (stage, busy, timeLeft, fraction, moved, pausedAt, heldMs, later) => {
+          const facts = held({
+            stage,
+            busy,
+            busyParts: ["processor", "memory"],
+            timeLeft,
+            fraction,
+            lastMoveAt: T0 + moved,
+            pausedAt: T0 + pausedAt,
+            heldMs,
+          });
+          const now = T0 + later;
+          expect(describeLiveStatus(facts, now)).toBe(PAUSED_WORDS);
+          expect(quietSeconds(facts, now)).toBe(0);
+          expect(describeQuietNote(facts, now)).toBeNull();
+          expect(timeLeftSeconds(facts, now)).toBeNull();
+          expect(
+            describeDialogProgress({ own: { ...facts, speed: 2.1 }, place: null, ...job }, now),
+          ).toMatchObject({ status: PAUSED_WORDS, speed: null, timeLeft: "" });
+        },
+      ),
+      { numRuns: 300 },
+    );
   });
 });

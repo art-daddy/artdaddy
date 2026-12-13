@@ -1263,6 +1263,304 @@ describe("RunWatch.timedWork: a run's time is the export working only when the w
   });
 });
 
+describe("RunWatch while the app holds the export because the PC is short of memory (art-daddy/backlog#600)", () => {
+  const PAUSED = "artdaddy_paused=memory\n";
+  const RESUMED = "artdaddy_resumed\n";
+  /** Held processes use nothing. */
+  const FROZEN: Activity = { cpuMsPerSecond: 0 };
+
+  /** A watch as the queue runs it: the idle rule on (unless `idleRule` is false) and the four-hour question with what earlier
+   *  attempts ran. `pass` plays the run on in the queue's five-second ticks, a new picture at each or standing still with its
+   *  processes doing `activity`, the app process's mark at every tick. `held` plays a hold as the app process says it: once
+   *  when it begins and again with every mark. Each question is kept with when it was asked, in seconds from the start. */
+  function holding(over: { idleRule?: boolean; ranBeforeMs?: number } = {}) {
+    const t = clockAt(0);
+    const trace = new ExportTrace(t.clock);
+    const at = () => t.clock() / 1000;
+    const asked: Array<{ kind: StallKind; seconds: number; at: number }> = [];
+    const askedLong: Array<{ seconds: number; at: number }> = [];
+    let cleared = 0;
+    let clearedLong = 0;
+    const w = new RunWatch(trace, 60_000, t.clock, undefined, {
+      enforce: () => true,
+      idleRule: () => over.idleRule !== false,
+      onStall: (kind, seconds) => asked.push({ kind, seconds, at: at() }),
+      onCleared: () => cleared++,
+      longRun: {
+        ranBeforeMs: over.ranBeforeMs ?? 0,
+        onAsk: (seconds) => askedLong.push({ seconds, at: at() }),
+        onCleared: () => clearedLong++,
+      },
+    });
+    let frame = 0;
+    let cpu = 0;
+    let read = 0;
+    const mark = () => formatActivityMark({ cpuMs: cpu, readBytes: read });
+    /** Five seconds of `activity` on the processes' counters, and the mark that says so ("" when it cannot be read). */
+    const use = (activity: Activity) => {
+      if (activity === "none") return "";
+      cpu += 5 * activity.cpuMsPerSecond;
+      read += 5 * (activity.readBytesPerSecond ?? 0);
+      return mark();
+    };
+    w.chunk(mark());
+    const pass = (seconds: number, activity: Activity | "moving" = "moving") => {
+      for (let s = 0; s < seconds; s += 5) {
+        t.advance(5000);
+        if (activity === "moving") {
+          frame++;
+          w.chunk(block(frame, frame * 33));
+        }
+        const said = use(activity === "moving" ? BUSY : activity);
+        if (said) w.chunk(said);
+        w.tick();
+      }
+    };
+    const held = (seconds: number, activity: Activity = FROZEN) => {
+      w.chunk(PAUSED);
+      for (let s = 0; s < seconds; s += 5) {
+        t.advance(5000);
+        w.chunk(use(activity) + PAUSED);
+        w.tick();
+      }
+    };
+    const resumed = () => w.chunk(RESUMED + mark());
+    const events = (name: string) => trace.snapshot().filter((e) => e.e === name);
+    return {
+      t,
+      w,
+      at,
+      asked,
+      askedLong,
+      pass,
+      held,
+      resumed,
+      events,
+      cleared: () => cleared,
+      clearedLong: () => clearedLong,
+    };
+  }
+
+  it("takes the hold out of the no-progress count and out of the run's time, and asks nothing while it lasts", () => {
+    const { w, asked, pass, held, resumed, events } = holding();
+    pass(60);
+    held(600);
+    expect(w.paused()).toBe(true);
+    expect(asked).toEqual([]);
+    expect(events("stall_detected")).toEqual([]);
+    expect(w.ranMs()).toBe(60_000);
+    resumed();
+    expect(w.paused()).toBe(false);
+    pass(STALL_STOP_SECONDS - 5, IDLE);
+    expect(asked).toEqual([]);
+    pass(5, IDLE);
+    // A whole idle limit of its own after the hold: the ten minutes held count for nothing.
+    expect(asked).toEqual([
+      { kind: "frozen", seconds: STALL_STOP_SECONDS, at: 660 + STALL_STOP_SECONDS },
+    ]);
+    expect(w.ranMs()).toBe((60 + STALL_STOP_SECONDS) * 1000);
+  });
+
+  it("says neither working nor idle while held, whatever the held processes report, and reads them afresh after", () => {
+    for (const activity of [FROZEN, IDLE, BUSY, DISK]) {
+      const { w, pass, held, resumed } = holding();
+      pass(60);
+      expect(w.busy()).toBe(true);
+      held(60, activity);
+      expect(w.busy()).toBeNull();
+      expect(w.busyParts()).toEqual([]);
+      resumed();
+      pass(BUSY_WINDOW_SECONDS, BUSY);
+      expect(w.busy()).toBe(true);
+    }
+  });
+
+  it("counts the four-hour question's running without the hold", () => {
+    const { askedLong, pass, held, resumed } = holding({
+      ranBeforeMs: (LONG_RUN_SECONDS - 120) * 1000,
+    });
+    pass(60);
+    held(600);
+    expect(askedLong).toEqual([]);
+    resumed();
+    pass(55);
+    expect(askedLong).toEqual([]);
+    pass(5);
+    expect(askedLong).toEqual([{ seconds: LONG_RUN_SECONDS, at: 720 }]);
+  });
+
+  it("takes the no-progress question away when the hold begins: the export is not standing still, the app holds it", () => {
+    const { w, pass, held, cleared, events } = holding();
+    pass(60);
+    pass(STALL_STOP_SECONDS, IDLE);
+    expect(w.asking()).toMatchObject({ kind: "frozen" });
+    held(5);
+    expect(w.asking()).toBeNull();
+    expect(cleared()).toBe(1);
+    expect(events("dialog_choice")).toMatchObject([{ v: "dismiss", m: ANSWERER_CODE.app }]);
+  });
+
+  it("keeps the four-hour question up through a hold for the person to answer, and asks nothing more", () => {
+    const { w, asked, askedLong, pass, held, resumed, clearedLong } = holding({
+      ranBeforeMs: LONG_RUN_SECONDS * 1000,
+    });
+    pass(5);
+    expect(w.askingLong()).not.toBeNull();
+    held(600);
+    expect(w.askingLong()).not.toBeNull();
+    expect(clearedLong()).toBe(0);
+    expect(asked).toEqual([]);
+    resumed();
+    expect(w.answer("continue", ANSWERER_CODE.card, "long_run")).toBe(true);
+    expect(clearedLong()).toBe(1);
+    expect(askedLong).toHaveLength(1);
+  });
+
+  it("asks neither question while held: the four-hour one that made way comes back after the hold, not in it", () => {
+    const { w, askedLong, pass, held, resumed } = holding({
+      ranBeforeMs: LONG_RUN_SECONDS * 1000,
+    });
+    pass(5);
+    pass(STALL_STOP_SECONDS, IDLE);
+    expect(w.asking()).not.toBeNull(); // it took the four-hour question's place
+    expect(w.askingLong()).toBeNull();
+    held(600);
+    expect(w.asking()).toBeNull();
+    expect(w.askingLong()).toBeNull();
+    expect(askedLong).toHaveLength(1);
+    resumed();
+    pass(5);
+    expect(askedLong).toEqual([
+      { seconds: LONG_RUN_SECONDS + 5, at: 5 },
+      {
+        seconds: LONG_RUN_SECONDS + 5 + STALL_STOP_SECONDS + 5,
+        at: 5 + STALL_STOP_SECONDS + 600 + 5,
+      },
+    ]);
+  });
+
+  it("ends a hold the app stops saying ACTIVITY_STALE_SECONDS after it last said it, and counts it only until then", () => {
+    // The idle rule off: with no activity read, the idle limit alone is the rule.
+    const { w, asked, pass } = holding({ idleRule: false });
+    pass(60);
+    w.chunk(PAUSED);
+    pass(ACTIVITY_STALE_SECONDS, "none");
+    expect(w.paused()).toBe(true);
+    pass(5, "none");
+    expect(w.paused()).toBe(false); // the app process may be gone
+    pass(100, "none");
+    w.chunk(PAUSED);
+    expect(w.paused()).toBe(true);
+    w.chunk(RESUMED);
+    expect(w.paused()).toBe(false);
+    pass(70, "none");
+    expect(asked).toEqual([]);
+    pass(5, "none");
+    // The silence counts from the last picture at 60 s, without the 20 s the hold was said for.
+    expect(asked).toEqual([
+      {
+        kind: "frozen",
+        seconds: STALL_STOP_SECONDS,
+        at: 60 + ACTIVITY_STALE_SECONDS + STALL_STOP_SECONDS,
+      },
+    ]);
+  });
+
+  it("takes out a hold that ends before the next tick: memory came back within seconds", () => {
+    const { t, w, asked, pass, resumed } = holding();
+    pass(60);
+    w.chunk(PAUSED);
+    t.advance(4000);
+    resumed();
+    expect(w.paused()).toBe(false);
+    pass(STALL_STOP_SECONDS - 5, IDLE);
+    expect(asked).toEqual([]);
+    pass(5, IDLE);
+    expect(asked).toEqual([
+      { kind: "frozen", seconds: STALL_STOP_SECONDS, at: 64 + STALL_STOP_SECONDS },
+    ]);
+  });
+
+  it("takes the time the PC slept during a hold out once, not twice", () => {
+    const { t, w, asked, pass, held, resumed } = holding();
+    pass(60);
+    held(100);
+    t.advance(600_000); // asleep: no tick and no mark
+    held(100);
+    resumed();
+    expect(w.ranMs()).toBe(60_000);
+    pass(STALL_STOP_SECONDS - 5, IDLE);
+    expect(asked).toEqual([]);
+    pass(5, IDLE);
+    expect(asked).toEqual([
+      { kind: "frozen", seconds: STALL_STOP_SECONDS, at: 860 + STALL_STOP_SECONDS },
+    ]);
+  });
+
+  it("does nothing with a let-go mark when nothing is held", () => {
+    const { w, pass } = holding();
+    pass(600);
+    expect(w.busy()).toBe(true);
+    w.chunk(RESUMED);
+    expect(w.paused()).toBe(false);
+    expect(w.busy()).toBe(true); // what the processes did is still what they do
+    pass(600);
+    w.finish();
+    expect(w.timedWork()).toBe(true);
+  });
+
+  it("keeps a hold out of the longest gap, and never learns a held run's time as this PC's pace", () => {
+    const { w, pass, held, resumed } = holding();
+    pass(60);
+    held(600);
+    resumed();
+    pass(60);
+    expect(w.finish()).toBe(5);
+    expect(w.timedWork()).toBe(false);
+  });
+
+  it("asks the same questions after the same running, however long the hold (property)", () => {
+    type Step = { seconds: number; activity: Activity | "moving" };
+    const step = fc.record({
+      seconds: fc.integer({ min: 1, max: 40 }).map((n) => n * 5),
+      activity: fc.constantFrom<Activity | "moving">("moving", IDLE, BUSY, DISK, "none"),
+    });
+    const play = (before: Step[], after: Step[], ranBeforeMs: number, heldSeconds: number) => {
+      const run = holding({ ranBeforeMs });
+      for (const s of before) run.pass(s.seconds, s.activity);
+      const from = run.at();
+      run.held(heldSeconds);
+      run.resumed();
+      for (const s of after) run.pass(s.seconds, s.activity);
+      const longest = run.w.finish();
+      const unheld = (at: number) => (at > from ? at - heldSeconds : at);
+      return {
+        asked: run.asked.map((q) => ({ ...q, at: unheld(q.at) })),
+        askedLong: run.askedLong.map((q) => ({ ...q, at: unheld(q.at) })),
+        cleared: run.cleared(),
+        clearedLong: run.clearedLong(),
+        ranMs: run.w.ranMs(),
+        longest,
+      };
+    };
+    fc.assert(
+      fc.property(
+        fc.array(step, { minLength: 1, maxLength: 6 }),
+        fc.array(step, { maxLength: 6 }),
+        fc.constantFrom(0, (LONG_RUN_SECONDS - 900) * 1000),
+        fc.integer({ min: 1, max: 240 }),
+        fc.integer({ min: 1, max: 240 }),
+        (before, after, ranBeforeMs, a, b) => {
+          expect(play(before, after, ranBeforeMs, a * 5)).toEqual(
+            play(before, after, ranBeforeMs, b * 5),
+          );
+        },
+      ),
+      { numRuns: 150 },
+    );
+  }, 60_000);
+});
+
 describe("SleepWatch: whether the PC slept after the render, while the file was checked and saved (art-daddy/backlog#366)", () => {
   /** A watch on a fake clock, ticked every 5 s as the queue ticks it after a render. */
   function watching() {

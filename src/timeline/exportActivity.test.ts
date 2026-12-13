@@ -2,6 +2,9 @@
 // progress" stop asks of the readings. A new PURE module, so: scripted processes whose outcome is what the person sees
 // (a stop, or none), the edge of every threshold, and properties over the traces the ring can hold, checked against a
 // second reading of the rule written differently and against what the generated process REALLY used.
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
@@ -17,10 +20,13 @@ import {
   IDLE_WINDOW_SECONDS,
   formatActivityMark,
   parseActivityMarks,
+  parsePauseMarks,
   quietVerdict,
   stripActivityMarks,
+  stripPauseMarks,
   type ActivityMark,
   type ActivityVerdict,
+  type PauseMark,
 } from "./exportActivity";
 import { quietSeconds, type LiveFacts, type LiveStageName } from "./exportWords";
 
@@ -932,6 +938,67 @@ describe("the activity mark", () => {
       stripActivityMarks(text);
     }
     expect(performance.now() - started).toBeLessThan(5_000);
+  });
+});
+
+describe("the pause marks (art-daddy/backlog#600)", () => {
+  // The app process prints them (src-tauri/src/jobs/stream.rs); they are read from its source, so the two sides cannot drift.
+  const stream = readFileSync(
+    path.resolve(__dirname, "../../src-tauri/src/jobs/stream.rs"),
+    "utf8",
+  ).replace(/\r\n/g, "\n");
+  const printed = (name: string): string => {
+    const found = new RegExp(`const ${name}: &str = ("[^"\\n]*");`).exec(stream);
+    expect(found, `stream.rs no longer declares ${name}`).not.toBeNull();
+    return JSON.parse(found![1]) as string;
+  };
+  const crlf = (line: string) => line.replace(/\n$/, "\r\n");
+
+  it("reads the marks the app process prints, the export held and the export let go, and takes them out", () => {
+    const paused = printed("PAUSED_MARK");
+    const resumed = printed("RESUMED_MARK");
+    expect(parsePauseMarks(paused)).toEqual(["paused"]);
+    expect(parsePauseMarks(resumed)).toEqual(["resumed"]);
+    expect(stripPauseMarks(paused + resumed)).toBe("");
+    // A Windows pipe may add a CR; a mark can land inside one of ffmpeg's lines.
+    expect(parsePauseMarks(crlf(paused) + crlf(resumed))).toEqual(["paused", "resumed"]);
+    expect(stripPauseMarks(`out_time_us=40${crlf(paused)}00000\n${resumed}`)).toBe(
+      "out_time_us=4000000\n",
+    );
+  });
+
+  it("is not an activity mark, and an activity mark is not one: each reader takes only its own", () => {
+    const pauses = printed("PAUSED_MARK") + printed("RESUMED_MARK");
+    expect(parseActivityMarks(pauses)).toEqual([]);
+    expect(stripActivityMarks(pauses)).toBe(pauses);
+    const activity = formatActivityMark({ cpuMs: 12, readBytes: 34, faults: 5, outBytes: 6 });
+    expect(parsePauseMarks(activity)).toEqual([]);
+    expect(stripPauseMarks(activity)).toBe(activity);
+  });
+
+  it("reads the marks and nothing else out of text around them, and takes out the marks and nothing else (property)", () => {
+    const lines: Record<PauseMark, string> = {
+      paused: printed("PAUSED_MARK"),
+      resumed: printed("RESUMED_MARK"),
+    };
+    // The letters of the marks without their underscore, and what a progress line is made of: never a mark by itself.
+    const noise = fc.string({
+      unit: fc.constantFrom(..."artdypusemo=0123456789,.-: \r\n"),
+      maxLength: 30,
+    });
+    const piece = fc.oneof(
+      noise.map((text) => ({ text }) as const),
+      fc.constantFrom<PauseMark>("paused", "resumed").map((mark) => ({ mark }) as const),
+    );
+    fc.assert(
+      fc.property(fc.array(piece, { maxLength: 12 }), fc.boolean(), (pieces, windows) => {
+        const line = (mark: PauseMark) => (windows ? crlf(lines[mark]) : lines[mark]);
+        const text = pieces.map((p) => ("text" in p ? p.text : line(p.mark))).join("");
+        expect(stripPauseMarks(text)).toBe(pieces.map((p) => ("text" in p ? p.text : "")).join(""));
+        expect(parsePauseMarks(text)).toEqual(pieces.flatMap((p) => ("mark" in p ? [p.mark] : [])));
+      }),
+      { numRuns: 500 },
+    );
   });
 });
 

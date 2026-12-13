@@ -401,6 +401,28 @@ describe("an activity mark in the job's output", () => {
     feed(lf.slice(100));
     expect(records.map((record) => record.frame)).toEqual([30, 60, 90]);
   });
+
+  // The app process says the same way that it holds the export while the PC is short of memory, and that it lets it go
+  // (src-tauri/src/jobs/stream.rs `PAUSED_MARK`, `RESUMED_MARK`; art-daddy/backlog#600).
+  it("gives the same records with a pause mark anywhere, as its own chunk, glued into one or cut through by a tail", () => {
+    const pauses = ["artdaddy_paused=memory\n", "artdaddy_resumed\n"].flatMap((line) => [
+      line,
+      line.replace(/\n$/, "\r\n"),
+    ]);
+    for (const pause of pauses)
+      for (const { name, text, read } of cases) {
+        const reference = read([text]);
+        for (let at = 0; at <= text.length; at++) {
+          const where = `${name}, ${JSON.stringify(pause)} at byte ${at}`;
+          expect(read([text.slice(0, at), pause, text.slice(at)]), where).toEqual(reference);
+          expect(read([text.slice(0, at) + pause + text.slice(at)]), where).toEqual(reference);
+        }
+        for (let cut = 0; cut <= pause.length; cut++)
+          expect(read([(pause + text).slice(cut)]), `${name}, a tail cut ${cut} bytes in`).toEqual(
+            reference,
+          );
+      }
+  });
 });
 
 // A page that takes an export over after a reload is handed what the app process kept of the job's output, up to 64 KiB (some 280 blocks), in one go. All it needs is where the render is now: the
@@ -508,6 +530,19 @@ describe("newestProgressBlock", () => {
         expect(records.length).toBeLessThanOrEqual(2);
       }
     }
+  });
+
+  it("still leaves the newest block's record when a pause mark lands anywhere in the output, even inside a line (art-daddy/backlog#600)", () => {
+    for (const pause of ["artdaddy_paused=memory\n", "artdaddy_resumed\n"])
+      for (const crlf of [false, true]) {
+        const text = run(4, crlf);
+        const newest = readAll(text).at(-1);
+        for (let at = 0; at <= text.length; at++) {
+          const records = readAll(newestProgressBlock(text.slice(0, at) + pause + text.slice(at)));
+          expect(records.at(-1), `${pause.trim()}, crlf ${crlf}, in byte ${at}`).toEqual(newest);
+          expect(records.length).toBeLessThanOrEqual(2);
+        }
+      }
   });
 });
 

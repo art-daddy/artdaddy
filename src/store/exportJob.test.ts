@@ -17,7 +17,12 @@ import { NO_TIME_LEFT, startPace, type TimeLeft } from "../timeline/exportTimeLe
 
 /** What the rule says from a run's first report until it can read a pace. */
 const ESTIMATING: TimeLeft = { kind: "estimating" };
-import { describeDialogProgress, describeLiveStatus, quietSeconds } from "../timeline/exportWords";
+import {
+  describeDialogProgress,
+  describeLiveStatus,
+  quietSeconds,
+  timeLeftNow,
+} from "../timeline/exportWords";
 import { playSteady, steadyReports, type SteadyReport } from "../test/steadyFeed";
 
 const sample: ExportCalibration = {
@@ -1106,6 +1111,138 @@ describe("the time left of the running export, as the store keeps it", () => {
     expect(live().timeLeft).toEqual({ kind: "left", seconds: 180 });
     expect(describeLiveStatus(live(), Date.now())).toBe(
       "Still working · 2 min in · Encoding · 44% · about 3 min left",
+    );
+  });
+});
+
+// The app holds a render still while the PC is short of memory (art-daddy/backlog#600; exportTrace.ts RunWatch `paused`, through the queue). Nothing is
+// made while it is held, and the time held is not the render going slowly or standing still: the store leaves it out of the rule's clock and of the quiet,
+// so what is said after the hold is what a render that was never held says.
+describe("an export the app holds because the PC is short of memory, as the store keeps it", () => {
+  const ORIGIN = 50_000_000;
+  const fresh = () => {
+    useExportJob.getState().reset();
+    useExportJob.setState({ live: null, finishing: {} });
+    vi.setSystemTime(ORIGIN);
+  };
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"], now: ORIGIN });
+    fresh();
+  });
+  afterEach(() => vi.useRealTimers());
+  const state = () => useExportJob.getState();
+  const live = () => state().live!;
+  const at = (ms: number) => vi.setSystemTime(ORIGIN + ms);
+  const report = (r: Pick<SteadyReport, "fraction" | "frame">) =>
+    state().update({ fraction: r.fraction, frame: r.frame, speed: 1, etaSec: 12 });
+  const begin = (jobId: string) => {
+    state().beginLive(jobId);
+    state().setLiveStage(jobId, "rendering");
+  };
+
+  it("counts the quiet on from where it was when the hold began, through two holds, and changes nothing when told twice", () => {
+    begin("a");
+    playSteady(report, { total: 300, from: 0, to: 60, origin: ORIGIN });
+    at(61_000);
+    expect(quietSeconds(live(), Date.now())).toBe(1);
+    state().setLivePaused("a", true);
+    expect(live()).toMatchObject({ paused: true, pausedAt: ORIGIN + 61_000 });
+    // Told again during the same hold: nothing changes, and the hold's start stays where it was.
+    at(90_000);
+    const holding = state().live;
+    state().setLivePaused("a", true);
+    expect(state().live).toBe(holding);
+    // Ten minutes held: the quiet is the second it was, never "No progress for 10 min".
+    at(661_000);
+    state().setLivePaused("a", false);
+    expect(live()).toMatchObject({ paused: false, heldMs: 600_000 });
+    expect(live().pausedAt).toBeUndefined();
+    expect(quietSeconds(live(), Date.now())).toBe(1);
+    expect(describeLiveStatus(live(), Date.now())).not.toMatch(/No progress|no new picture/i);
+    // A second hold, 40 s later, adds to the first.
+    at(701_000);
+    state().setLivePaused("a", true);
+    at(731_000);
+    state().setLivePaused("a", false);
+    expect(live().heldMs).toBe(630_000);
+    expect(quietSeconds(live(), Date.now())).toBe(41);
+    const after = state().live;
+    state().setLivePaused("a", false);
+    expect(state().live).toBe(after);
+  });
+
+  it("never puts the last movement past now when a block that moved lands during the hold", () => {
+    begin("a");
+    playSteady(report, { total: 300, from: 0, to: 60, origin: ORIGIN });
+    state().setLivePaused("a", true);
+    // ffmpeg's last block before it was held, read after the hold began.
+    at(62_000);
+    report({ fraction: 61 / 300, frame: 61 * 30 });
+    at(662_000);
+    state().setLivePaused("a", false);
+    expect(live().lastMoveAt).toBeLessThanOrEqual(Date.now());
+    expect(quietSeconds(live(), Date.now())).toBe(0);
+  });
+
+  it("finds the hold's export among those finishing, and changes nothing for an export it does not know", () => {
+    begin("a");
+    at(10_000);
+    state().setLivePaused("a", true);
+    at(20_000);
+    begin("b");
+    state().setLivePaused("a", false);
+    expect(state().finishing["a"]).toMatchObject({ paused: false, heldMs: 10_000 });
+    expect(live()).toMatchObject({ jobId: "b" });
+    expect(live().paused).toBeUndefined();
+    const before = state();
+    state().setLivePaused("nobody", true);
+    state().setLivePaused("nobody", false);
+    expect(state()).toBe(before);
+  });
+
+  it("says after a hold, report by report, what a render that was never held says: the rule's answer, the time left told and the quiet (property)", () => {
+    type Said = { rule: TimeLeft; told: TimeLeft; quiet: number };
+    const now = () => Date.now();
+    const saidOf = (): Said => ({
+      rule: live().timeLeft,
+      told: timeLeftNow(live(), now()),
+      quiet: quietSeconds(live(), now()),
+    });
+    // A steady render of `total` s played second by second, held for `hold` ms just after its report at `holdAt` s; by the render's own second.
+    const played = (total: number, holdAt: number, hold: number) => {
+      fresh();
+      begin("a");
+      const said = new Map<number, Said>();
+      let resumed: Said | null = null;
+      for (const r of steadyReports({ total, from: 0, to: total })) {
+        at(r.at * 1000 + (r.at > holdAt ? hold : 0));
+        report(r);
+        said.set(r.at, saidOf());
+        if (r.at === holdAt && hold > 0) {
+          state().setLivePaused("a", true);
+          at(r.at * 1000 + hold);
+          state().setLivePaused("a", false);
+          resumed = saidOf();
+        }
+      }
+      return { said, resumed };
+    };
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 60, max: 600 }),
+        fc.double({ min: 0, max: 1, noNaN: true }),
+        fc.integer({ min: 1, max: 3_600_000 }),
+        (total, where, hold) => {
+          const holdAt = 1 + Math.floor(where * (total - 2));
+          const plain = played(total, holdAt, 0).said;
+          const held = played(total, holdAt, hold);
+          // At the moment the hold ends, it is the moment it began.
+          expect(held.resumed).toEqual(plain.get(holdAt));
+          for (const [t, answer] of plain) expect(held.said.get(t), `${t} s in`).toEqual(answer);
+        },
+      ),
+      // The witness: a 300 s render held 10 minutes after a minute (1 + floor(0.2 * 298) = 60 s).
+      { numRuns: 40, examples: [[300, 0.2, 600_000]] },
     );
   });
 });

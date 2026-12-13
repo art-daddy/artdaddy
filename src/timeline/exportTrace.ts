@@ -426,12 +426,10 @@ export class RunWatch {
     }
     // What the processors and the disk have done is not life: it is kept for the one question of whether a silent
     // export is idle. What the app wrote to the output file for the export is: ffmpeg made those bytes, even when its
-    // own progress lines stand still because the file cannot be written as fast as it is made. A held export's
-    // processes use nothing by design, so what they did while held says nothing about whether they are hung.
+    // own progress lines stand still because the file cannot be written as fast as it is made.
     const seconds = this.clock() / 1000;
-    const held = this.paused();
     for (const reading of parseActivityMarks(text)) {
-      if (!held) this.ring.push(seconds, reading);
+      this.ring.push(seconds, reading);
       if (reading.outBytes === undefined) continue;
       if (this.lastWritten >= 0 && reading.outBytes > this.lastWritten) this.alive();
       this.lastWritten = Math.max(this.lastWritten, reading.outBytes);

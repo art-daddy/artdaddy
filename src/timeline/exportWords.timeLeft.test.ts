@@ -22,6 +22,7 @@ import {
   describeTimeLeft,
   nextWordsChangeAt,
   QUIET_SECONDS,
+  runningAt,
   shownTimeLeftSeconds,
   timeLeftNow,
   type LiveFacts,
@@ -513,6 +514,88 @@ describe("the moment the words change by the clock alone (when the card and the 
             if (due !== null && t >= due) continue;
             expect(JSON.stringify(timeLeftNow(live, t)), `${t - NOW} ms`).toBe(said);
           }
+        },
+      ),
+      { numRuns: 300 },
+    );
+  });
+});
+
+// The app holds an export still while the PC is short of memory (art-daddy/backlog#600). Nothing is made while it is held, so the time held is not the
+// render slowing down: the rule's clock (`runningAt`, the clock the store feeds the rule with) stands still while it is held, and after the hold the
+// words say what they would have said with no hold, each change moved by the time held.
+describe("the time left of an export the app held because the PC was short of memory", () => {
+  const HOURS = 8 * 3_600_000;
+  // The render of "the moment the words change by the clock alone": 1 % a second for 30 s, its newest picture now, on a clock that was never held.
+  const paced = (pace = 0.01): LiveFacts => {
+    let state = startPace();
+    for (let t = 0; t <= 30; t++)
+      state = notePace(state, { at: NOW - 30_000 + t * 1000, fraction: t * pace });
+    return feed({ lastMoveAt: NOW, pace: state, timeLeft: state.value });
+  };
+  // The same render held for `held` ms from its newest picture, as the store leaves it when the hold ends: the time held is added to `heldMs`, and its
+  // last movement moves on by the time held (store/exportJob.ts `setLivePaused`).
+  const resumed = (held: number, pace = 0.01): LiveFacts => {
+    const plain = paced(pace);
+    return { ...plain, heldMs: held, lastMoveAt: plain.lastMoveAt + held };
+  };
+
+  it("stands the rule's clock still while held and runs it with the wall clock otherwise, never ahead of it (property)", () => {
+    fc.assert(
+      fc.property(
+        fc.oneof(
+          fc.integer({ min: 0, max: HOURS }),
+          fc.constantFrom(Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -5_000),
+        ),
+        fc.boolean(),
+        fc.integer({ min: -HOURS, max: HOURS }),
+        fc.integer({ min: 0, max: HOURS }),
+        fc.integer({ min: 0, max: HOURS }),
+        (heldMs, paused, since, a, b) => {
+          const facts = { paused, pausedAt: NOW + since, heldMs };
+          const early = NOW + Math.min(a, b);
+          const late = NOW + Math.max(a, b);
+          const [first, then] = [runningAt(facts, early), runningAt(facts, late)];
+          expect(then).toBeLessThanOrEqual(late);
+          expect(then).toBeGreaterThanOrEqual(first);
+          if (!paused) expect(then - first).toBe(late - early);
+          else if (early >= NOW + since) expect(then).toBe(first);
+        },
+      ),
+      { numRuns: 500 },
+    );
+  });
+
+  it("says nothing by the clock while held: no withdrawal, no silence, no time left", () => {
+    const holding: LiveFacts = { ...paced(), paused: true, pausedAt: NOW + 5_000 };
+    for (const now of [NOW + 5_000, NOW + 20_000, NOW + 59_500, NOW + 299_500, NOW + HOURS]) {
+      expect(nextWordsChangeAt(holding, now), `${now - NOW} ms`).toBeNull();
+      expect(timeLeftNow(holding, now), `${now - NOW} ms`).toEqual(NO_TIME_LEFT);
+    }
+  });
+
+  it("says the figure again after a 10-minute hold, and withdraws it 20 s of running after the newest picture, not at once", () => {
+    const HELD = 600_000;
+    const after = resumed(HELD);
+    expect(timeLeftNow(after, NOW + HELD)).toEqual(paced().timeLeft);
+    expect(timeLeftNow(after, NOW + HELD).kind).toBe("left");
+    expect(nextWordsChangeAt(after, NOW + HELD)).toBe(NOW + HELD + 20_000);
+    expect(timeLeftNow(after, NOW + HELD + 19_999).kind).toBe("left");
+    expect(timeLeftNow(after, NOW + HELD + 20_000)).toEqual({ kind: "estimating" });
+  });
+
+  it("says after a hold what it says with no hold at the same running time, each change moved by the time held (property)", () => {
+    fc.assert(
+      fc.property(
+        fc.double({ min: 0.002, max: 0.02, noNaN: true }),
+        fc.integer({ min: 0, max: HOURS }),
+        fc.integer({ min: 0, max: 400_000 }),
+        (pace, held, ran) => {
+          const plain = paced(pace);
+          const after = resumed(held, pace);
+          expect(timeLeftNow(after, NOW + held + ran)).toEqual(timeLeftNow(plain, NOW + ran));
+          const due = nextWordsChangeAt(plain, NOW + ran);
+          expect(nextWordsChangeAt(after, NOW + held + ran)).toBe(due === null ? null : due + held);
         },
       ),
       { numRuns: 300 },

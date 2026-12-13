@@ -482,6 +482,47 @@ describe("with the verdict of the stall rule (B6)", () => {
   });
 });
 
+// The app holds an export still while the PC is short of memory (art-daddy/backlog#600): the card says it is paused, so no banner may say it is slow or
+// has stopped moving, and the time held is not the render's pace once it goes on.
+describe("while the app holds the export because the PC is short of memory", () => {
+  it("takes the slow banner down and says nothing of a stop while held, whatever the processors read, and the assistant's row does not call it slow", () => {
+    for (let t = TICK; t <= 90; t += TICK) tick(t, paced(t, 400));
+    expect(helpOf3c(JOB)!.view.kind).toBe("slow");
+    // Held from 90 s for ten minutes: nothing new is made, and the feed stands where it was.
+    const readings = [true, false, null] as const;
+    for (let t = 95; t <= 700; t += TICK) {
+      const busy = readings[(t / TICK) % readings.length];
+      const state = tick(t, paced(90, 400, { paused: true, pausedAt: START + 90_000, busy }))!;
+      expect(state.view.kind, `${t} s`).toBe("none");
+      expect(state.keptGoing, `${t} s`).toBe(false);
+      expect(helpRowOf3c(JOB), `${t} s`).toBeNull();
+    }
+  });
+
+  it("counts the 90 s before the slow banner, and the pace it reads, on the clock that stops while held", () => {
+    const plain = replay(() => 400, 200).find((s) => s.kind === "slow")!;
+    expect(plain.t).toBe(SLOW_AFTER_SECONDS);
+    __resetHelp3c();
+    __resetFacts3c();
+    const HELD = 600;
+    const seen: Array<{ t: number; kind: string; view: HelpView | null }> = [];
+    const look = (t: number, feed: LiveFacts) => {
+      const state = tick(t, feed);
+      seen.push({ t, kind: state?.view.kind ?? "gone", view: state?.view ?? null });
+    };
+    for (let t = TICK; t <= 50; t += TICK) look(t, paced(t, 400));
+    // Held from 50 s for ten minutes.
+    for (let t = 55; t <= 50 + HELD; t += TICK)
+      look(t, paced(50, 400, { paused: true, pausedAt: START + 50_000 }));
+    // Then the render goes on at its pace: each report lands ten minutes later than it would have.
+    for (let t = 50 + HELD + TICK; t <= 200 + HELD; t += TICK)
+      look(t, paced(t - HELD, 400, { heldMs: HELD * 1000, lastMoveAt: START + t * 1000 }));
+    const held = seen.find((s) => s.kind === "slow")!;
+    expect(held.t).toBe(SLOW_AFTER_SECONDS + HELD);
+    expect(held.view).toEqual(plain.view);
+  });
+});
+
 describe("the switch for the help (S2): read at every look, never remembered", () => {
   it("shows nothing at all from the first tick with the switch off", () => {
     __setExportFlag("export_help", false);

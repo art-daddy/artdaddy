@@ -231,7 +231,9 @@ export function timeLeftNow(live: LiveFacts, now: number): TimeLeft {
   if (live.stage !== "rendering" || quietSeconds(live, now) >= QUIET_SECONDS) return NO_TIME_LEFT;
   if (isHeld(live) || inEarlierPart(live)) return NO_TIME_LEFT;
   const said = readTimeLeft(live.timeLeft);
-  return said.kind === "left" && live.pace !== undefined && nothingMadeFor(live.pace, runningAt(live, now))
+  return said.kind === "left" &&
+    live.pace !== undefined &&
+    nothingMadeFor(live.pace, runningAt(live, now))
     ? { kind: "estimating" }
     : said;
 }
