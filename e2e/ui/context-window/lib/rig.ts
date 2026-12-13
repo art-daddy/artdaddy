@@ -97,6 +97,22 @@ export class ContextRig {
     const found = Object.entries(RING_COLOURS).find(([, c]) => c === colour);
     return found ? found[0] : colour;
   }
+  /** Test-only: make the page's wall clock (`performance.timeOrigin`) read `ms` later (negative: earlier) than the
+   *  real one, in this page and in any page it loads next, as two clocks that disagree. `ARTDADDY_E2E_PAGE_CLOCK_SKEW_MS`
+   *  does it for every test of the lane, to see that no wait it records still depends on the page's clock. */
+  async skewPageClock(ms: number): Promise<void> {
+    const apply = (skew: number) => {
+      const real = Object.getOwnPropertyDescriptor(Performance.prototype, "timeOrigin")!;
+      Object.defineProperty(Performance.prototype, "timeOrigin", {
+        configurable: true,
+        get() {
+          return real.get!.call(this) + skew;
+        },
+      });
+    };
+    await this.page.addInitScript(apply, ms);
+    await this.page.evaluate(apply, ms);
+  }
   /** From now on, note every text the ring shows and when (epoch ms, the page's clock), however briefly. */
   async watchRing(): Promise<void> {
     await this.page.evaluate(() => {
@@ -378,6 +394,8 @@ export const test = agentTest.extend<{ cw: ContextRig }>({
     const desk = new CompactDesk(qa.server.origin);
     await desk.install(qa.page);
     const rig = new ContextRig(qa, desk, info);
+    const skew = Number(process.env.ARTDADDY_E2E_PAGE_CLOCK_SKEW_MS);
+    if (Number.isFinite(skew) && skew !== 0) await rig.skewPageClock(skew);
     await use(rig);
     await info.attach("compactions.json", {
       body: JSON.stringify(
