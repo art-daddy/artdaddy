@@ -60,7 +60,16 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run format:check
+      # The type check outgrew the heap node gives itself on the macOS runners. Node sizes its default heap by the
+      # machine's memory: 2 GB on the 7 GB macOS runners, 4 GB on the 16 GB Windows and Linux ones. Measured on 13 Dec
+      # 2026 (node 20, TypeScript 5.9.3), tsc --noEmit peaks at 2,192 MB and keeps 2,047 MB live at ec7149ac, where
+      # both macOS jobs ran out of memory; 7426a0fe, the last commit that fitted, kept 1,974 MB live
+      # (art-daddy/backlog#618). The code grew, no one type did, so the build gets the same 4 GB on every runner, in
+      # this step only. The desktop job's tauri build and the three release workflows' builds run `npm run build`
+      # first and carry the same raise.
       - run: npm run build # tsc --noEmit && vite build
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
       - run: npm test -- --maxWorkers=2 --reporter=default --reporter=json --outputFile=reports/qa/signoff/unit.json
       - uses: actions/upload-artifact@v4
         if: always()
@@ -394,6 +403,9 @@ jobs:
         # without the private key (never given to a PR build) tauri wrote both installers and then exited 1 on
         # "A public key has been found, but no private key" - the job was red on every run.
         shell: bash
+        # It runs `npm run build` first: the same heap as the build step of the test job above (art-daddy/backlog#618).
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
         run: npx tauri build --config src-tauri/tauri.dev.conf.json
 
   # The tool contract, read-only. `codegen --check` fails when the authored catalog
